@@ -315,7 +315,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: 'remote-control-linux-${{ matrix.flavor }}-${{ matrix.arch }}'
-          path: dist/*
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
           if-no-files-found: error
 
   publish:

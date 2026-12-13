@@ -6,7 +6,7 @@ Use the Linux packages workflow for native amd64/arm64 artifacts, or from the ro
 bash .github/scripts/package-linux.sh path/to/remote-control desktop amd64 1.3.0 dist
 ```
 
-Pick `headless` for a `--no-default-features` build. Use the version reported by the binary, not a Git tag with a `v` prefix. The script checks the Linux ELF interpreter, ELF architecture, version, command set and, on desktop, the system media ABIs before creating `.deb`, `.tar.gz`, SHA-256 checksums and metadata. Headless and desktop Debian packages conflict because they install the same executable name. An amd64 headless release is built on Ubuntu 22.04; desktop builds use Ubuntu 24.04. Files produced by the workflow are build artifacts, not published releases.
+Pick `headless` for a `--no-default-features` build. Use the version reported by the binary, not a Git tag with a `v` prefix. The script checks the Linux ELF interpreter, ELF architecture, version, command set and, on desktop, the system media ABIs before creating `.deb` and `.tar.gz`. Headless and desktop Debian packages conflict because they install the same executable name. An amd64 headless release is built on Ubuntu 22.04; desktop builds use Ubuntu 24.04. Files produced by the workflow are build artifacts, not published releases.
 
 ## System FFmpeg
 

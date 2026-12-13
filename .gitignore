@@ -18,3 +18,4 @@ target/
 
 # Local scratch build dirs
 /target-*/
+/video/

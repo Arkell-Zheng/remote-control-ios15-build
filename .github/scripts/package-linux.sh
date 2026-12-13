@@ -103,8 +103,3 @@ dpkg-deb --root-owner-group --build "$root" "$out/$name.deb"
 tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -C "$work" -cf - "$name" | gzip -n > "$out/$name.tar.gz"
 [[ $(dpkg-deb -f "$out/$name.deb" Architecture) == "$arch" ]]
 [[ $(dpkg-deb -f "$out/$name.deb" Package) == "$pkg" ]]
-(cd "$out"; sha256sum -- "$name.deb" "$name.tar.gz" > "$name.SHA256SUMS")
-
-# Updating stays disabled. This metadata describes packages, not a signed updater manifest.
-printf '{"platform":"linux","arch":"%s","flavor":"%s","version":"%s","glibc_min":"%s","deb":"%s.deb","tar_gz":"%s.tar.gz","checksums":"%s.SHA256SUMS"}\n' \
-    "$arch" "$kind" "$version" "$glibc" "$name" "$name" "$name" > "$out/$name.json"
