@@ -165,37 +165,45 @@ struct Look {
 }
 
 fn look() -> Look {
-    // Allow: follows the active theme accent (soft sky/glacier blue by default).
+    // Allow: restrained ink primary with subtle theme-hue tinting.
     // Deny: alert red tint + subtle crimson border + red text.
     let is_light = theme::light();
     let derived = theme::derive_theme(theme::axes(), is_light);
     if is_light {
-        let (allow_base, allow_hover) = if derived.tinted {
-            (theme::rgb_u32(derived.accent), theme::rgb_u32(derived.accent_hi))
+        let (allow_base, allow_hover, allow_fg) = if derived.tinted {
+            (
+                theme::rgb_u32(derived.btn_primary),
+                theme::rgb_u32(derived.btn_hover),
+                theme::rgb_u32(derived.on_accent),
+            )
         } else {
-            (0x167be8, 0x2888f2)
+            (0x6b6d71, 0x5e6164, 0xffffff)
         };
         Look {
             bg: rgb(0xfbfbfc),
             title: rgb(0x1d1d1f),
             body: rgb(0x727277),
             deny: ([rgb(0xfdebec), rgb(0xfad9db), rgb(0xd92d20)], Some(rgb(0xf2b8bc))),
-            allow: ([rgb(allow_base), rgb(allow_hover), rgb(0xffffff)], None),
+            allow: ([rgb(allow_base), rgb(allow_hover), rgb(allow_fg)], None),
             edge: ([0.0; 3], 0.12),
             shadow: (0.22, 16.0, 40.0),
         }
     } else {
-        let (allow_base, allow_hover) = if derived.tinted {
-            (theme::rgb_u32(derived.accent_lo), theme::rgb_u32(derived.accent))
+        let (allow_base, allow_hover, allow_fg) = if derived.tinted {
+            (
+                theme::rgb_u32(derived.btn_primary),
+                theme::rgb_u32(derived.btn_hover),
+                theme::rgb_u32(derived.on_accent),
+            )
         } else {
-            (0x3484e0, 0x4694ee)
+            (0xa8abae, 0xb6b9bd, 0x101214)
         };
         Look {
             bg: rgb(0x24252c),
             title: rgb(0xf5f5f7),
             body: rgb(0xa3a4ad),
             deny: ([rgb(0x47282c), rgb(0x592e33), rgb(0xff6b63)], Some(rgb(0x78383f))),
-            allow: ([rgb(allow_base), rgb(allow_hover), rgb(0xffffff)], None),
+            allow: ([rgb(allow_base), rgb(allow_hover), rgb(allow_fg)], None),
             edge: ([255.0; 3], 0.10),
             shadow: (0.45, 18.0, 48.0),
         }

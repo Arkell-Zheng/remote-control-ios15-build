@@ -65,9 +65,11 @@ pub(super) struct Pal {
     pub(super) pop: Color32,
     /// The side pane's selected line.
     pub(super) nav_ind: Color32,
-    /// The primary button, top to bottom (one colour in the dark theme).
+    /// The primary button, top to bottom (subtle ink tone with light theme tinting).
     pub(super) btn_primary: Color32,
     pub(super) btn_primary_lo: Color32,
+    pub(super) btn_primary_hover: Color32,
+    pub(super) btn_primary_hover_lo: Color32,
     pub(super) on_accent: Color32,
     /// The inner top light of raised controls.
     pub(super) btn_rim: Color32,
@@ -124,12 +126,14 @@ pub(super) static DARK: Pal = Pal {
     shadow: rgba(0x000000, 0.35),
     pop: rgba(0x282a34, 0.96),
     nav_ind: rgba(0xffffff, 0.10),
-    btn_primary: hex(0x3d8eea),
-    btn_primary_lo: hex(0x2b7bd6),
-    on_accent: hex(0xffffff),
+    btn_primary: hex(0xa8abae),
+    btn_primary_lo: hex(0xa8abae),
+    btn_primary_hover: hex(0xb6b9bd),
+    btn_primary_hover_lo: hex(0xb6b9bd),
+    on_accent: hex(0x101214),
     btn_rim: rgba(0xffffff, 0.12),
-    switch_on: rgba(0xffffff, 0.44),
-    switch_on_lo: rgba(0xffffff, 0.28),
+    switch_on: hex(0xa8abae),
+    switch_on_lo: hex(0xa8abae),
     switch_off: rgba(0x000000, 0.26),
     green: hex(0x30d158),
     green_tint: rgba(0x30d158, 0.14),
@@ -149,7 +153,7 @@ pub(super) static DARK: Pal = Pal {
     tinted: false,
     accent: hex(0x0a84ff),
     accent_text: hex(0x6cb6ff),
-    accent_glow: rgba(0x2b7bd6, 0.36),
+    accent_glow: rgba(0x2b7bd6, 0.22),
     av_tint: rgba(0xffffff, 0.10),
     av_fg: hex(0xf5f5f7),
     av_ring: rgba(0xffffff, 0.08),
@@ -175,12 +179,14 @@ pub(super) static LIGHT: Pal = Pal {
     shadow: rgba(0x282c36, 0.20),
     pop: rgba(0xfcfcfe, 0.97),
     nav_ind: rgba(0xffffff, 0.78),
-    btn_primary: hex(0x1f84f2),
-    btn_primary_lo: hex(0x0a70e0),
+    btn_primary: hex(0x6b6d71),
+    btn_primary_lo: hex(0x6b6d71),
+    btn_primary_hover: hex(0x5e6164),
+    btn_primary_hover_lo: hex(0x5e6164),
     on_accent: hex(0xffffff),
     btn_rim: rgba(0xffffff, 0.90),
-    switch_on: rgba(0x3c3e4a, 0.62),
-    switch_on_lo: rgba(0x2c2e38, 0.70),
+    switch_on: hex(0x6b6d71),
+    switch_on_lo: hex(0x6b6d71),
     switch_off: rgba(0x000000, 0.09),
     green: hex(0x28b44c),
     green_tint: rgba(0x34c759, 0.14),
@@ -200,7 +206,7 @@ pub(super) static LIGHT: Pal = Pal {
     tinted: false,
     accent: hex(0x007aff),
     accent_text: hex(0x0066d6),
-    accent_glow: rgba(0x0a70e0, 0.28),
+    accent_glow: rgba(0x0a70e0, 0.18),
     av_tint: rgba(0xffffff, 0.70),
     av_fg: hex(0x1d1d1f),
     av_ring: rgba(0x000000, 0.075),
@@ -226,11 +232,14 @@ pub(super) fn build_pal(light: bool, axes: theme::ThemeAxes) -> Pal {
     p.solid = rgb3(d.solid_base);
     p.accent = rgb3(d.accent);
     p.accent_text = rgb3(if light { d.accent_lo } else { d.accent_hi });
-    p.accent_glow = rgba3(d.accent, if light { 0.30 } else { 0.40 });
-    p.btn_primary = rgb3(d.accent_hi);
-    p.btn_primary_lo = rgb3(d.accent_lo);
-    p.switch_on = rgb3(d.accent_hi);
-    p.switch_on_lo = rgb3(d.accent);
+    p.accent_glow = rgba3(d.accent, if light { 0.18 } else { 0.24 });
+    p.btn_primary = rgb3(d.btn_primary);
+    p.btn_primary_lo = rgb3(d.btn_primary_lo);
+    p.btn_primary_hover = rgb3(d.btn_hover);
+    p.btn_primary_hover_lo = rgb3(d.btn_hover_lo);
+    p.on_accent = rgb3(d.on_accent);
+    p.switch_on = p.btn_primary;
+    p.switch_on_lo = p.btn_primary;
     p.shadow = rgba3(d.shadow, if light { 0.22 } else { 0.38 });
     p.nav_ind = if light { rgba(0xffffff, 0.82) } else { rgba3(d.accent, 0.15) };
     p.av_tint = rgba3(d.accent, if light { 0.13 } else { 0.17 });

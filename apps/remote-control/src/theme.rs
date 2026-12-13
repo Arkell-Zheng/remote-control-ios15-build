@@ -379,6 +379,11 @@ pub struct DerivedTheme {
     pub accent: [u8; 3],
     pub accent_hi: [u8; 3],
     pub accent_lo: [u8; 3],
+    pub btn_primary: [u8; 3],
+    pub btn_primary_lo: [u8; 3],
+    pub btn_hover: [u8; 3],
+    pub btn_hover_lo: [u8; 3],
+    pub on_accent: [u8; 3],
     pub shadow: [u8; 3],
 }
 
@@ -432,6 +437,14 @@ pub fn oklch_rgb(l: f32, c: f32, h_deg: f32) -> [u8; 3] {
     [linear_to_srgb_u8(rgb[0]), linear_to_srgb_u8(rgb[1]), linear_to_srgb_u8(rgb[2])]
 }
 
+fn rel_lum(c: [u8; 3]) -> f32 {
+    let lin = |u: u8| {
+        let s = u as f32 / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+}
+
 pub fn derive_theme(axes: ThemeAxes, light: bool) -> DerivedTheme {
     let a = axes.clamped();
     let v = a.vivid as f32 / 100.0;
@@ -440,7 +453,21 @@ pub fn derive_theme(axes: ThemeAxes, light: bool) -> DerivedTheme {
     let h2 = (h1 + 22.0 + hs * 108.0) % 360.0;
     let h3 = (h1 - 18.0 - hs * 62.0).rem_euclid(360.0);
     let wash_c = 0.175 * v.powf(0.85);
-    let acc_c = 0.145 * (v * 1.35).min(1.0);
+    let s_acc = (v * 1.35).min(1.0);
+    let acc_c = (if light { 0.125 } else { 0.112 }) * s_acc;
+    let s_btn = (v * 1.25).min(1.0);
+    let btn_c = (if light { 0.105 } else { 0.090 }) * s_btn;
+    let is_bright_hue = light && (55.0..=145.0).contains(&h1);
+    let (btn_primary, btn_hover) = if is_bright_hue {
+        (oklch_rgb(0.800, 0.115 * s_btn, h1), oklch_rgb(0.760, 0.120 * s_btn, h1))
+    } else {
+        (
+            oklch_rgb(if light { 0.535 } else { 0.740 }, btn_c, h1),
+            oklch_rgb(if light { 0.490 } else { 0.785 }, btn_c * 1.05, h1),
+        )
+    };
+    let dark_ink = oklch_rgb(0.180, 0.024 * s_btn, h1);
+    let on_accent = if rel_lum(btn_primary) > 0.20 { dark_ink } else { [255, 255, 255] };
     DerivedTheme {
         tinted: a.vivid > 3,
         c1: oklch_rgb(if light { 0.77 } else { 0.56 }, wash_c, h1),
@@ -448,9 +475,14 @@ pub fn derive_theme(axes: ThemeAxes, light: bool) -> DerivedTheme {
         c3: oklch_rgb(if light { 0.76 } else { 0.48 }, wash_c * (0.35 + 0.65 * hs), h3),
         base_tint: oklch_rgb(if light { 0.965 } else { 0.165 }, 0.028 * v, h1),
         solid_base: oklch_rgb(if light { 0.95 } else { 0.185 }, 0.018 * v, h1),
-        accent: oklch_rgb(if light { 0.54 } else { 0.73 }, acc_c, h1),
-        accent_hi: oklch_rgb(if light { 0.60 } else { 0.78 }, acc_c, h1),
-        accent_lo: oklch_rgb(if light { 0.47 } else { 0.64 }, acc_c, h1),
+        accent: oklch_rgb(if light { 0.535 } else { 0.740 }, acc_c, h1),
+        accent_hi: oklch_rgb(if light { 0.600 } else { 0.790 }, acc_c, h1),
+        accent_lo: oklch_rgb(if light { 0.440 } else { 0.650 }, acc_c, h1),
+        btn_primary,
+        btn_primary_lo: btn_primary,
+        btn_hover,
+        btn_hover_lo: btn_hover,
+        on_accent,
         shadow: oklch_rgb(if light { 0.30 } else { 0.10 }, 0.075 * v, h1),
     }
 }
@@ -617,12 +649,25 @@ mod tests {
 
     #[test]
     fn oklch_derivation_stays_valid_across_all_hues() {
+        fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+            let (la, lb) = (rel_lum(a), rel_lum(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
         for h in (0..360).step_by(15) {
             let a = ThemeAxes { hue: h, harmony: 60, vivid: 75, angle: 315, motion: 30, style: ThemeStyle::Aurora };
             for is_light in [false, true] {
                 let d = derive_theme(a, is_light);
                 assert!(d.tinted);
                 assert_ne!(d.accent, [0, 0, 0]);
+                let min_ratio = if is_light { 4.5 } else { 7.0 };
+                assert!(
+                    contrast(d.btn_primary, d.on_accent) >= min_ratio,
+                    "hue={h} light={is_light} primary contrast too low"
+                );
+                assert!(
+                    contrast(d.btn_hover, d.on_accent) >= min_ratio,
+                    "hue={h} light={is_light} hover contrast too low"
+                );
             }
         }
     }

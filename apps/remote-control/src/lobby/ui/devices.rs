@@ -410,32 +410,8 @@ pub(super) fn dev_inset_shadow(p: &egui::Painter, rect: Rect, r: f32, dy: f32, b
 
 /// CSS `box-shadow: inset 0 1px 0 color` (top, or `inset 0 -1px 0` at the
 /// bottom): a hairline along the inside edge that thins down the corners.
-pub(super) fn dev_edge_light(p: &egui::Painter, rect: Rect, r: f32, color: Color32, top: bool) {
-    let r = r.min(rect.height() / 2.0).min(rect.width() / 2.0);
-    let mut pts = Vec::new();
-    let corners = if top {
-        [(pos2(rect.left() + r, rect.top() + r), 180.0), (pos2(rect.right() - r, rect.top() + r), 270.0)]
-    } else {
-        [(pos2(rect.right() - r, rect.bottom() - r), 0.0), (pos2(rect.left() + r, rect.bottom() - r), 90.0)]
-    };
-    for (c, a0) in corners {
-        for k in 0..=8 {
-            let a = (a0 + 90.0 * k as f32 / 8.0f32).to_radians();
-            pts.push(c + r * vec2(a.cos(), a.sin()));
-        }
-    }
-    let dy = if top { 1.0 } else { -1.0 };
-    let mut mesh = egui::Mesh::default();
-    for &q in &pts {
-        mesh.colored_vertex(q, color);
-        mesh.colored_vertex(q + vec2(0.0, dy), color);
-    }
-    for i in 0..pts.len() as u32 - 1 {
-        let a = 2 * i;
-        mesh.add_triangle(a, a + 1, a + 2);
-        mesh.add_triangle(a + 1, a + 3, a + 2);
-    }
-    p.add(mesh);
+pub(super) fn dev_edge_light(p: &egui::Painter, rect: Rect, r: f32, color: Color32, top: bool, inset: f32) {
+    p.add(w_edge_light(rect, r, color, top, inset));
 }
 
 /// `--sh-sm`: the shadow under cards, (dy, blur, spread, colour).
@@ -562,7 +538,6 @@ impl<'a> DevBtn<'a> {
         let hot = on && r.hovered();
         let down = on && r.is_pointer_button_down_on();
         let ht = dev_tween(&ctx, id.with("hot"), hot as u8 as f32, 0.2, dev_ease);
-        let st = dev_tween(&ctx, id.with("glow"), hot as u8 as f32, 0.25, dev_ease);
         // `:active` shrinks it in 0.1 s; it springs back in 0.45 s.
         let scale = dev_tween(&ctx, id.with("down"), if down { 0.93 } else { 1.0 }, if down { 0.1 } else { 0.45 }, dev_spring);
         let start = dev_mark(ui);
@@ -570,11 +545,13 @@ impl<'a> DevBtn<'a> {
         let c = pal();
         let fade = if on { 1.0 } else { 0.42 };
         let rad = self.radius.unwrap_or(rect.height() / 2.0);
+        let light = theme::light();
         let fg = match self.look {
             DevLook::Normal => {
                 p.rect_filled(rect, rad, c.fill.lerp_to_gamma(c.fill_hover, ht).gamma_multiply(fade));
                 p.rect_stroke(rect, rad, Stroke::new(1.0, c.stroke.gamma_multiply(fade)), StrokeKind::Inside);
-                dev_edge_light(&p, rect, rad, c.btn_rim.gamma_multiply(fade), true);
+                let rim = if light { rgba(0xffffff, 0.80) } else { c.btn_rim };
+                dev_edge_light(&p, rect, rad, rim.gamma_multiply(fade), true, 1.0);
                 c.text
             }
             DevLook::Ghost => {
@@ -584,34 +561,37 @@ impl<'a> DevBtn<'a> {
                 c.text2.lerp_to_gamma(c.text, ht)
             }
             DevLook::Primary => {
-                let (dy, blur) = (8.0 + 2.0 * st, 18.0 + 6.0 * st);
-                dev_shadow(&p, rect, rad, dy, blur, -6.0, dev_glow().gamma_multiply(fade));
-                let k = 1.0 + 0.06 * ht;
-                let (hi, lo) = (dev_bright(c.btn_primary, k), dev_bright(c.btn_primary_lo, k));
-                if hi == lo {
-                    p.rect_filled(rect, rad, hi.gamma_multiply(fade));
+                let (dy, blur, sh_col) = if light {
+                    (1.0, 3.0, rgba(0x000000, 0.08))
                 } else {
-                    dev_fill(&p, rect, rad, |q| dev_linear(rect, 180.0, &[(0.0, hi), (1.0, lo)], q).gamma_multiply(fade));
-                }
-                dev_edge_light(&p, rect, rad, rgba(0xffffff, 0.38 + 0.07 * st).gamma_multiply(fade), true);
-                dev_edge_light(&p, rect, rad, rgba(0x000000, 0.12).gamma_multiply(fade), false);
+                    (1.5, 4.0, rgba(0x000000, 0.24))
+                };
+                dev_shadow(&p, rect, rad, dy, blur, 0.0, sh_col.gamma_multiply(fade));
+                let fill = c.btn_primary.lerp_to_gamma(c.btn_primary_hover, ht);
+                let border = if light { rgba(0x000000, 0.10) } else { rgba(0xffffff, 0.14) };
+                p.rect(rect, rad, fill.gamma_multiply(fade), Stroke::new(1.0, border.gamma_multiply(fade)), StrokeKind::Inside);
                 c.on_accent
             }
             DevLook::Warm => {
-                let (dy, blur) = (6.0 + 2.0 * st, 14.0 + 4.0 * st);
-                let glow = if theme::light() { rgba(0xd47e00, 0.30) } else { rgba(0xd98a18, 0.36) };
-                dev_shadow(&p, rect, rad, dy, blur, -5.0, glow.gamma_multiply(fade));
-                let k = 1.0 + 0.06 * ht;
-                let (hi, lo) = if theme::light() { (hex(0xe88d10), hex(0xcf7200)) } else { (hex(0xe8931a), hex(0xcf770a)) };
-                let (hi, lo) = (dev_bright(hi, k), dev_bright(lo, k));
-                dev_fill(&p, rect, rad, |q| dev_linear(rect, 180.0, &[(0.0, hi), (1.0, lo)], q).gamma_multiply(fade));
-                dev_edge_light(&p, rect, rad, rgba(0xffffff, 0.34 + 0.06 * st).gamma_multiply(fade), true);
-                dev_edge_light(&p, rect, rad, rgba(0x000000, 0.14).gamma_multiply(fade), false);
-                Color32::WHITE
+                let (dy, blur, sh_col) = if light {
+                    (1.0, 3.0, rgba(0x000000, 0.08))
+                } else {
+                    (1.5, 4.0, rgba(0x000000, 0.26))
+                };
+                dev_shadow(&p, rect, rad, dy, blur, 0.0, sh_col.gamma_multiply(fade));
+                let fill = if light {
+                    hex(0xefb14e).lerp_to_gamma(hex(0xe7a132), ht)
+                } else {
+                    hex(0xe6ac4c).lerp_to_gamma(hex(0xf1ba59), ht)
+                };
+                let border = if light { rgba(0x9a5800, 0.22) } else { rgba(0xffffff, 0.16) };
+                p.rect(rect, rad, fill.gamma_multiply(fade), Stroke::new(1.0, border.gamma_multiply(fade)), StrokeKind::Inside);
+                if light { hex(0x492200) } else { hex(0x1d0d03) }
             }
             DevLook::Soft => {
                 p.rect_filled(rect, rad, dev_tint(false).lerp_to_gamma(dev_tint(true), ht).gamma_multiply(fade));
-                dev_edge_light(&p, rect, rad, c.btn_rim.gamma_multiply(fade), true);
+                let rim = if light { rgba(0xffffff, 0.35) } else { c.btn_rim };
+                dev_edge_light(&p, rect, rad, rim.gamma_multiply(fade), true, 0.5);
                 dev_blue_text()
             }
         };
@@ -1026,7 +1006,7 @@ impl App {
 
         // Outer pill stroke, top specular rim, and vertical divider.
         p.rect_stroke(split_rect, 19.0, Stroke::new(1.0, pill_stroke.gamma_multiply(fade)), StrokeKind::Inside);
-        dev_edge_light(&p, split_rect, 19.0, pill_rim.gamma_multiply(fade), true);
+        dev_edge_light(&p, split_rect, 19.0, pill_rim.gamma_multiply(fade), true, 1.0);
         let sep_x = main_rect.right() + 0.5;
         p.vline(sep_x, (split_rect.top() + 8.0)..=(split_rect.bottom() - 8.0), Stroke::new(1.0, c.sep.gamma_multiply(fade)));
 
@@ -1866,7 +1846,7 @@ impl App {
         } else {
             p.rect_filled(av, 11.0, lit(fill));
         }
-        dev_edge_light(&p, av, 11.0, edge, true);
+        dev_edge_light(&p, av, 11.0, edge, true, 0.5);
         let form_glyph = match d.form {
             rc_proto::proto::FORM_TABLET => ic::TABLET,
             rc_proto::proto::FORM_PHONE => ic::PHONE,

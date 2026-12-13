@@ -267,31 +267,56 @@ pub(super) fn w_shadow(rect: Rect, radius: f32, s: WShadow) -> egui::Shape {
     egui::Shape::mesh(mesh)
 }
 
-/// A rounded rectangle filled top to bottom from `top` to `bottom`, with
-/// a soft 1px edge like egui's own shapes.
-pub(super) fn w_fill(rect: Rect, radius: f32, top: Color32, bottom: Color32) -> egui::Shape {
-    if top == bottom {
-        return egui::Shape::rect_filled(rect, radius, top);
+/// CSS `box-shadow: inset 0 1px 0 color` (top) or `inset 0 -1px 0 color`
+/// (bottom): a 1px hairline tucked `inset` points inside the box, generated in
+/// monotonic angle order and fading smoothly to zero before the side midpoints.
+pub(super) fn w_edge_light(rect: Rect, radius: f32, color: Color32, top: bool, inset: f32) -> egui::Shape {
+    use egui::epaint::{PathShape, PathStroke};
+    if color.a() == 0 || !rect.is_positive() {
+        return egui::Shape::Noop;
     }
-    let outline = w_outline(rect, radius, 4.0);
-    let n = outline.len() as u32;
-    let col = |y: f32| top.lerp_to_gamma(bottom, ((y - rect.top()) / rect.height()).clamp(0.0, 1.0));
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.center(), col(rect.center().y));
-    for &(q, nrm) in &outline {
-        let v = q - nrm * 0.5;
-        mesh.colored_vertex(v, col(v.y));
+    let r = rect.shrink(inset);
+    if !r.is_positive() {
+        return egui::Shape::Noop;
     }
-    for &(q, nrm) in &outline {
-        mesh.colored_vertex(q + nrm * 0.5, Color32::TRANSPARENT);
+    let rad = (radius - inset).max(0.0).min(r.width() / 2.0).min(r.height() / 2.0);
+    let mut points = Vec::new();
+    if rad <= 0.0 {
+        if top {
+            points.push(pos2(r.left(), r.top()));
+            points.push(pos2(r.right(), r.top()));
+        } else {
+            points.push(pos2(r.right(), r.bottom()));
+            points.push(pos2(r.left(), r.bottom()));
+        }
+    } else {
+        let segs = ((rad / 2.0).ceil() as usize).clamp(6, 16);
+        let corners = if top {
+            [(pos2(r.left() + rad, r.top() + rad), 180.0f32), (pos2(r.right() - rad, r.top() + rad), 270.0f32)]
+        } else {
+            [(pos2(r.right() - rad, r.bottom() - rad), 0.0f32), (pos2(r.left() + rad, r.bottom() - rad), 90.0f32)]
+        };
+        for (c, a0) in corners {
+            for k in 0..=segs {
+                let a = (a0 + 90.0 * k as f32 / segs as f32).to_radians();
+                let pt = c + rad * vec2(a.cos(), a.sin());
+                if points.last().is_none_or(|prev: &Pos2| (*prev - pt).length_sq() > 1e-6) {
+                    points.push(pt);
+                }
+            }
+        }
     }
-    for i in 0..n {
-        let j = (i + 1) % n;
-        mesh.add_triangle(0, 1 + i, 1 + j);
-        mesh.add_triangle(1 + i, 1 + j, 1 + n + i);
-        mesh.add_triangle(1 + j, 1 + n + j, 1 + n + i);
-    }
-    egui::Shape::mesh(mesh)
+    let stroke = PathStroke::new_uv(1.0, move |_, q| {
+        let k = if rad <= 0.0 {
+            1.0
+        } else if top {
+            ((r.top() + rad - q.y) / rad).clamp(0.0, 1.0)
+        } else {
+            ((q.y - (r.bottom() - rad)) / rad).clamp(0.0, 1.0)
+        };
+        color.gamma_multiply(k * k)
+    });
+    egui::Shape::Path(PathShape { points, closed: false, fill: Color32::TRANSPARENT, stroke })
 }
 
 /// The light that follows the pointer over a card (`radial-gradient(…
@@ -465,10 +490,8 @@ impl<'a> Btn<'a> {
         let ctx = ui.ctx().clone();
         let hot = on && (r.hovered() || r.has_focus());
         let down = on && r.is_pointer_button_down_on();
-        // Fills and colours take .2s, shadows .25s; a press shrinks in .1s and
-        // springs back in .45s.
+        // Fills and colours take .2s; a press shrinks in .1s and springs back in .45s.
         let ht = w_anim(&ctx, r.id.with("hot"), hot as u8 as f32, 0.2, W_EASE);
-        let st = w_anim(&ctx, r.id.with("sh"), hot as u8 as f32, 0.25, W_EASE);
         let press = w_anim(&ctx, r.id.with("down"), down as u8 as f32, if down { 0.1 } else { 0.45 }, W_SPRING);
         let scale = 1.0 - 0.07 * press;
         let br = Rect::from_center_size(rect.center(), rect.size() * scale);
@@ -480,9 +503,7 @@ impl<'a> Btn<'a> {
         if !self.enabled {
             p.multiply_opacity(0.42);
         }
-        let rim_top = |p: &egui::Painter, col: Color32| {
-            p.add(w_shadow(br, rad, WShadow::inset(0.0, 1.0, 0.0, 0.0, col)));
-        };
+        let light = theme::light();
         let text = match self.look {
             Look::Normal if self.color == Some(c.green) => {
                 p.rect(br, rad, c.green_tint, Stroke::new(1.0, c.green_tint), StrokeKind::Inside);
@@ -490,20 +511,22 @@ impl<'a> Btn<'a> {
             }
             Look::Normal => {
                 p.rect(br, rad, c.fill.lerp_to_gamma(c.fill_hover, ht), Stroke::new(1.0, c.stroke), StrokeKind::Inside);
-                rim_top(&p, c.btn_rim);
+                let rim = if light { rgba(0xffffff, 0.80) } else { c.btn_rim };
+                p.add(w_edge_light(br, rad, rim, true, 1.0));
                 c.text
             }
             Look::Primary => {
-                let k = if hot { 1.06 } else { 1.0 };
                 if on {
-                    let glow = w_accent_glow();
-                    p.add(w_shadow(br, rad, WShadow::outer(0.0, 8.0 + 2.0 * st, 18.0 + 6.0 * st, -6.0, glow)));
+                    let sh = if light {
+                        WShadow::outer(0.0, 1.0, 3.0, 0.0, rgba(0x000000, 0.08))
+                    } else {
+                        WShadow::outer(0.0, 1.5, 4.0, 0.0, rgba(0x000000, 0.24))
+                    };
+                    p.add(w_shadow(br, rad, sh));
                 }
-                p.add(w_fill(br, rad, w_bright(c.btn_primary, k), w_bright(c.btn_primary_lo, k)));
-                if on {
-                    rim_top(&p, rgba(0xffffff, 0.38 + 0.07 * st));
-                    p.add(w_shadow(br, rad, WShadow::inset(0.0, -1.0, 0.0, 0.0, rgba(0x000000, 0.12))));
-                }
+                let fill = c.btn_primary.lerp_to_gamma(c.btn_primary_hover, ht);
+                let border = if light { rgba(0x000000, 0.10) } else { rgba(0xffffff, 0.14) };
+                p.rect(br, rad, fill, Stroke::new(1.0, border), StrokeKind::Inside);
                 c.on_accent
             }
             Look::Ghost => {
@@ -512,8 +535,8 @@ impl<'a> Btn<'a> {
             }
             Look::Danger => {
                 let k = if hot { 1.15 } else { 1.0 };
-                p.rect_filled(br, rad, w_bright(c.red_tint, k));
-                rim_top(&p, c.btn_rim);
+                let danger_border = if light { rgba(0xe0352b, 0.18) } else { rgba(0xff6961, 0.22) };
+                p.rect(br, rad, w_bright(c.red_tint, k), Stroke::new(1.0, danger_border), StrokeKind::Inside);
                 w_bright(c.danger, k)
             }
             Look::Link => {
@@ -527,7 +550,8 @@ impl<'a> Btn<'a> {
         let trail_w = trail_w * scale;
         let mut x = br.center().x - (icon_w + g.size().x + trail_w) / 2.0;
         if self.busy {
-            w_spin(&p, pos2(x + 6.5 * scale, br.center().y), 5.5 * scale, 2.0, w_accent_text());
+            let spin_col = if matches!(self.look, Look::Primary) { text } else { w_accent_text() };
+            w_spin(&p, pos2(x + 6.5 * scale, br.center().y), 5.5 * scale, 2.0, spin_col);
             x += icon_w;
         } else if let Some(ch) = self.icon {
             glyph(&p, pos2(x + icon_size * scale / 2.0, br.center().y), ch, icon_size * scale, text);
@@ -592,24 +616,23 @@ pub(super) fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, name: &str
         p.multiply_opacity(0.35);
     }
     let rad = 14.0;
-    if *on && !light {
-        p.add(w_shadow(rect, rad, WShadow::outer(0.0, 0.0, 16.0, -6.0, rgba(0xffffff, 0.45))));
-    }
     p.rect_filled(rect, rad, c.switch_off.gamma_multiply(off));
     if *on {
-        p.add(w_fill(rect, rad, c.switch_on, c.switch_on_lo));
+        p.rect_filled(rect, rad, c.switch_on);
     }
-    let shadows: &[WShadow] = match (light, *on) {
-        (false, false) => &[WShadow::inset(0.0, 1.0, 2.0, 0.0, rgba(0x000000, 0.28)), WShadow::inset(0.0, 0.0, 0.0, 1.0, rgba(0xffffff, 0.07))],
-        (false, true) => &[WShadow::inset(0.0, 1.0, 0.0, 0.0, rgba(0xffffff, 0.40)), WShadow::inset(0.0, 0.0, 0.0, 1.0, rgba(0xffffff, 0.16))],
-        (true, false) => &[WShadow::inset(0.0, 1.0, 2.0, 0.0, rgba(0x000000, 0.12))],
-        (true, true) => &[WShadow::inset(0.0, 1.0, 0.0, 0.0, rgba(0xffffff, 0.22))],
-    };
-    for s in shadows {
-        if s.blur == 0.0 && s.x == 0.0 && s.y == 0.0 {
-            p.rect_stroke(rect, rad, Stroke::new(s.spread, s.color), StrokeKind::Inside);
-        } else {
-            p.add(w_shadow(rect, rad, *s));
+    match (light, *on) {
+        (false, false) => {
+            p.add(w_shadow(rect, rad, WShadow::inset(0.0, 1.0, 2.0, 0.0, rgba(0x000000, 0.28))));
+            p.rect_stroke(rect, rad, Stroke::new(1.0, rgba(0xffffff, 0.07)), StrokeKind::Inside);
+        }
+        (false, true) => {
+            p.rect_stroke(rect, rad, Stroke::new(1.0, rgba(0xffffff, 0.14)), StrokeKind::Inside);
+        }
+        (true, false) => {
+            p.add(w_shadow(rect, rad, WShadow::inset(0.0, 1.0, 2.0, 0.0, rgba(0x000000, 0.12))));
+        }
+        (true, true) => {
+            p.rect_stroke(rect, rad, Stroke::new(1.0, rgba(0x000000, 0.08)), StrokeKind::Inside);
         }
     }
     let knob = Rect::from_min_size(pos2(rect.left() + left, rect.top() + 2.0), vec2(kw, 24.0));
@@ -619,7 +642,8 @@ pub(super) fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, name: &str
         p.add(w_shadow(knob, kr, s.alpha(1.0 - lens)));
     }
     p.add(w_shadow(knob, kr, WShadow::outer(0.0, 6.0, 16.0, 0.0, rgba(0x000000, 0.22)).alpha(lens)));
-    p.rect_filled(knob, kr, Color32::WHITE.lerp_to_gamma(rgba(0xffffff, 0.28), lens));
+    let knob_col = c.on_accent.lerp_to_gamma(Color32::WHITE, off);
+    p.rect_filled(knob, kr, knob_col.lerp_to_gamma(rgba(0xffffff, 0.28), lens));
     if lens > 0.0 {
         p.add(w_shadow(knob, kr, WShadow::inset(0.0, 2.0, 3.0, 0.0, rgba(0xffffff, 0.55)).alpha(lens)));
         p.rect_stroke(knob, kr, Stroke::new(1.0, rgba(0xffffff, 0.85).gamma_multiply(lens)), StrokeKind::Inside);
@@ -999,7 +1023,7 @@ pub(super) fn set_seg(ui: &mut egui::Ui, labels: &[&str], on: usize) -> Option<u
     let thumb = Rect::from_min_size(pos2(rect.left() + tx, rect.top() + 3.0), vec2(tw, 28.0));
     p.add(w_shadow(thumb, 14.0, WShadow::outer(0.0, 2.0, 8.0, 0.0, rgba(0x000000, 0.18))));
     p.rect_filled(thumb, 14.0, if theme::light() { Color32::WHITE } else { c.fill_hover });
-    p.add(w_shadow(thumb, 14.0, WShadow::inset(0.0, 1.0, 0.0, 0.0, c.btn_rim)));
+    p.add(w_edge_light(thumb, 14.0, c.btn_rim, true, 0.5));
     let mut picked = None;
     for (i, (g, br)) in gs.into_iter().zip(rects).enumerate() {
         let b = ui.interact(br, r.id.with(i), Sense::click());
@@ -1301,10 +1325,20 @@ pub(super) fn set_chip(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Respons
     let rad = br.height() / 2.0;
     let p = ui.painter();
     let text_col = if on {
-        p.add(w_shadow(br, rad, WShadow::outer(0.0, 4.0, 12.0, -6.0, rgba(0x000000, 0.45))));
-        p.add(w_fill(br, rad, c.btn_primary, c.btn_primary_lo));
-        p.add(w_shadow(br, rad, WShadow::inset(0.0, 1.0, 0.0, 0.0, rgba(0xffffff, 0.3))));
-        c.on_accent
+        let light = theme::light();
+        let (fill, border, fg) = if c.tinted {
+            (
+                c.accent.gamma_multiply(if light { 0.13 } else { 0.17 }),
+                c.accent.gamma_multiply(if light { 0.34 } else { 0.36 }),
+                c.accent_text,
+            )
+        } else if light {
+            (rgba(0x000000, 0.07), rgba(0x000000, 0.18), c.text)
+        } else {
+            (rgba(0xffffff, 0.12), rgba(0xffffff, 0.24), c.text)
+        };
+        p.rect(br, rad, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        fg
     } else {
         p.rect(br, rad, c.fill.lerp_to_gamma(c.fill_hover, ht), Stroke::new(1.0, c.stroke), StrokeKind::Inside);
         c.text
@@ -1426,4 +1460,47 @@ pub(super) fn menu_head(ui: &mut egui::Ui, text: &str) {
     chrome_menu_motion(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.7), Sense::hover());
     ui.painter().text(pos2(rect.left() + 10.0, rect.top() + 5.0 + 8.3), Align2::LEFT_CENTER, text, font(11.5), pal().text3);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_light_stays_inset_monotonic_and_fades_at_side_midpoints() {
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(120.0, 32.0));
+        let col = rgba(0xffffff, 0.80);
+
+        for (top, inset) in [(true, 0.5), (true, 1.0), (false, 0.5)] {
+            let shape = w_edge_light(rect, 16.0, col, top, inset);
+            let egui::Shape::Path(path) = shape else {
+                panic!("expected PathShape");
+            };
+            assert!(!path.closed);
+            assert!(path.points.len() >= 14);
+            let inner = rect.shrink(inset);
+            for w in path.points.windows(2) {
+                if top {
+                    assert!(w[1].x >= w[0].x - 1e-4, "top arc x must be non-decreasing");
+                } else {
+                    assert!(w[1].x <= w[0].x + 1e-4, "bottom arc x must be non-increasing");
+                }
+            }
+            for &q in &path.points {
+                assert!(q.x >= inner.left() - 1e-3 && q.x <= inner.right() + 1e-3);
+                assert!(q.y >= inner.top() - 1e-3 && q.y <= inner.bottom() + 1e-3);
+            }
+            if let egui::epaint::ColorMode::UV(f) = &path.stroke.color {
+                assert_eq!(f(rect, path.points[0]).a(), 0);
+                assert_eq!(f(rect, *path.points.last().unwrap()).a(), 0);
+                let apex = pos2(rect.center().x, if top { inner.top() } else { inner.bottom() });
+                assert_eq!(f(rect, apex), col);
+            } else {
+                panic!("expected UV color mode for edge light fade");
+            }
+        }
+
+        assert!(matches!(w_edge_light(rect, 16.0, Color32::TRANSPARENT, true, 0.5), egui::Shape::Noop));
+        assert!(matches!(w_edge_light(rect, 16.0, col, true, 20.0), egui::Shape::Noop));
+    }
 }
