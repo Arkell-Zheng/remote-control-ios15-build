@@ -1,4 +1,11 @@
 use super::*;
+
+#[cfg(windows)]
+const LOCAL_PLATFORM: u8 = proto::PLATFORM_WINDOWS;
+#[cfg(target_os = "macos")]
+const LOCAL_PLATFORM: u8 = proto::PLATFORM_MACOS;
+#[cfg(target_os = "linux")]
+const LOCAL_PLATFORM: u8 = proto::PLATFORM_LINUX;
 #[cfg(win_mac_desktop)]
 use super::hosting::{lan_consent_expired, lan_visibility_changed, should_prompt_remember_popup};
 #[cfg(win_mac_desktop)]
@@ -94,6 +101,7 @@ impl Shared {
         let phone = proto::is_mobile(platform, form);
         if let Some(p) = st.peers.get_mut(id) {
             p.phone = phone;
+            p.platform = platform;
             if form != proto::FORM_UNKNOWN {
                 p.form = form;
             }
@@ -350,7 +358,7 @@ impl Shared {
                     name: st.settings.shown_name(),
                     home: url_list(&self.home_list(st)),
                     token,
-                    platform: proto::PLATFORM_PC,
+                    platform: LOCAL_PLATFORM,
                     form: discovery::local_device_form(),
                     version: crate::release::APP_VERSION.to_string(),
                 },
@@ -366,7 +374,7 @@ impl Shared {
                 home,
                 token,
                 event,
-                platform: proto::PLATFORM_PC,
+                platform: LOCAL_PLATFORM,
                 form: discovery::local_device_form(),
                 version: crate::release::APP_VERSION.to_string(),
                 direct_wan_candidates: self.local_meet_wan(st, id, event == meet::EVENT_NONE && token.is_none()),
@@ -577,7 +585,7 @@ impl Shared {
             name: st.settings.shown_name(),
             home: url_list(&self.home_list(st)),
             event,
-            platform: proto::PLATFORM_PC,
+            platform: LOCAL_PLATFORM,
             form: discovery::local_device_form(),
             version: crate::release::APP_VERSION.to_string(),
             direct_wan_candidates: self.local_meet_wan(st, &from, regular && event == meet::EVENT_NONE),
@@ -774,7 +782,7 @@ impl Shared {
             name: st.settings.shown_name(),
             home: url_list(&self.home_list(&st)),
             event: meet::EVENT_NONE,
-            platform: proto::PLATFORM_PC,
+            platform: LOCAL_PLATFORM,
             form: discovery::local_device_form(),
             version: crate::release::APP_VERSION.to_string(),
             direct_wan_candidates: Vec::new(),

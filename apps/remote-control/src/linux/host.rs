@@ -116,17 +116,20 @@ pub async fn session(
     trusted: bool,
     floor: cc::Floor,
 ) -> Result<()> {
+    // The node registered this connection under its admission mutex. The
+    // contender must release that registration before returning without a lease.
     let Ok(_exclusive) = ACTIVE.try_lock() else {
+        sessions::remove(&conn);
         conn.close(net::CLOSE_BUSY.into(), b"another desktop session is active");
         bail!("another desktop session is active");
     };
-    sessions::track(&conn);
     let lease = Lease {
         conn,
         output: Arc::default(),
         stopped: Arc::default(),
     };
     let conn = &lease.conn;
+    ensure!(conn.close_reason().is_none(), "desktop session closed before setup");
     if !trusted
         || hello.private_grant.is_some()
         || hello.caps & proto::CAN_DETACHED_DISPLAY != 0
@@ -478,7 +481,7 @@ async fn handle(
         }
         Msg::Audio(cfg) => {
             ch.audio
-                .send_replace(cfg.enabled && !cfg.lossless && cfg.channels == 2);
+                .send_replace(active && cfg.enabled && !cfg.lossless && cfg.channels == 2);
         }
         Msg::ClipOffer {
             seq,

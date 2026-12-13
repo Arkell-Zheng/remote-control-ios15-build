@@ -153,6 +153,7 @@ struct Peer {
     redial: u64,
     /// It said it is a mobile device (phone or tablet) in its last hello or welcome.
     phone: bool,
+    platform: u8,
     /// Hardware form factor (`proto::FORM_*`), from hello/welcome or LAN discovery.
     form: u8,
     /// App version reported in the peer's last hello or welcome (empty for older peers).
@@ -226,6 +227,8 @@ struct St {
     /// The confirmation popup is up, for this device.
     asking: Option<String>,
     hosting: Option<Hosting>,
+    /// Admitted terminal streams, excluding pooled connections and idle LINGER.
+    active_terms: usize,
     /// Service mode: when the lobby last asked for a snapshot.
     lobby_seen: Option<Instant>,
     lobby_window: Option<String>,
@@ -255,7 +258,7 @@ struct St {
 
 struct Shared {
     opts: Options,
-    #[cfg(win_mac_desktop)]
+    #[cfg(windows)]
     pending_update: tokio::sync::Semaphore,
     secret: SecretKey,
     me: EndpointId,

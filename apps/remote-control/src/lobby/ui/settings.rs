@@ -309,6 +309,10 @@ impl App {
                 let installed = b.service_installed();
                 let busy = b.busy();
                 let (title, desc) = match (installed, snap.service) {
+                    _ if b.retired() => (
+                        tr("旧版大厅", "Previous lobby version"),
+                        tr("请重新打开已安装的新版程序，不要从备份切换服务", "Reopen the installed app instead of using this backup"),
+                    ),
                     (true, true) if missing => (
                         tr("运行中（原程序已被重命名或移动）", "Running (original executable renamed or moved)"),
                         tr("点击「切换至此版本」以更新后台服务路径", "Click \"Use This Version\" to update the background service path"),
@@ -339,6 +343,7 @@ impl App {
                     ),
                 };
                 Item::new(Lead::Icon(ic::SERVICE), title).desc(desc).first(true).right_width(280.0).show(ui, |ui| {
+                    if b.retired() { return; }
                     if let Some(what) = &busy {
                         let label = if what.contains("卸载") || what.to_ascii_lowercase().contains("uninstall") {
                             tr("卸载中…", "Uninstalling…")
@@ -490,16 +495,10 @@ impl App {
         }
 
         if !self.host_only && snap.fleet_mode {
-            let online_pcs: Vec<(EndpointId, String, String)> = snap
-                .devs
-                .iter()
+            let online_pcs: Vec<_> = snap.devs.iter()
                 .filter(|d| d.listed && !d.phone && matches!(d.status, Status::Online { .. }))
-                .map(|d| (d.id, d.name.clone(), d.version.clone()))
                 .collect();
-            let outdated_count = online_pcs
-                .iter()
-                .filter(|(_, _, v)| v.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, v))
-                .count();
+            let windows: Vec<_> = online_pcs.iter().filter(|d| d.can_remote_update()).collect();
             set_head(
                 ui,
                 tr("远程运维与批量部署", "Fleet Management & Batch Deploy"),
@@ -509,28 +508,31 @@ impl App {
                 )),
             );
             group(ui, |ui| {
-                let batch_desc = if is_en() {
-                    format!("{} online PC(s), {} older/unknown version", online_pcs.len(), outdated_count)
-                } else {
-                    format!("当前 {} 台在线电脑，其中 {} 台版本较旧或未知", online_pcs.len(), outdated_count)
-                };
-                Item::new(Lead::Icon(ic::REFRESH), tr("批量远程升级", "Batch Remote Update"))
-                    .desc(&batch_desc)
-                    .first(true)
-                    .show(ui, |ui| {
-                        let targets: Vec<(EndpointId, String)> = online_pcs
-                            .iter()
-                            .filter(|(_, _, v)| v.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, v))
-                            .map(|(id, name, _)| (*id, name.clone()))
-                            .collect();
-                        if Btn::new(tr("升级旧版设备", "Update Outdated"))
-                            .enabled(!targets.is_empty())
-                            .show(ui)
-                            .clicked()
-                        {
-                            self.trigger_batch_remote_update(ui.ctx(), targets);
-                        }
-                    });
+                let updating = self.remote_update.upgrade().is_some();
+                if !windows.is_empty() || updating {
+                    let targets: Vec<_> = windows.iter()
+                        .filter(|d| d.version.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, &d.version))
+                        .map(|d| d.id)
+                        .collect();
+                    let batch_desc = if is_en() {
+                        format!("{} Windows PCs online, {} older/unknown version", windows.len(), targets.len())
+                    } else {
+                        format!("当前 {} 台 Windows 电脑在线，其中 {} 台版本较旧或未知", windows.len(), targets.len())
+                    };
+                    Item::new(Lead::Icon(ic::REFRESH), tr("批量远程升级", "Batch Remote Update"))
+                        .desc(&batch_desc)
+                        .first(true)
+                        .show(ui, |ui| {
+                            let label = if updating { tr("升级中…", "Updating…") } else { tr("升级旧版设备", "Update Outdated") };
+                            if Btn::new(label)
+                                .enabled(!updating && !targets.is_empty())
+                                .show(ui)
+                                .clicked()
+                            {
+                                self.trigger_batch_remote_update(ui.ctx(), targets);
+                            }
+                        });
+                }
                 let sync_desc = if snap.relays.is_empty() {
                     tr("同步本机公网中转开关到全部在线设备", "Sync public relay setting to all online PCs")
                 } else {
@@ -538,9 +540,10 @@ impl App {
                 };
                 Item::new(Lead::Icon(ic::SERVER), tr("批量同步中转配置", "Sync Relay Config"))
                     .desc(sync_desc)
+                    .first(windows.is_empty() && !updating)
                     .show(ui, |ui| {
                         let targets: Vec<(EndpointId, String)> =
-                            online_pcs.iter().map(|(id, name, _)| (*id, name.clone())).collect();
+                            online_pcs.iter().map(|d| (d.id, d.name.clone())).collect();
                         if Btn::new(tr("同步到全部在线设备", "Sync to Online PCs"))
                             .enabled(!targets.is_empty())
                             .show(ui)

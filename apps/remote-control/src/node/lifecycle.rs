@@ -274,6 +274,7 @@ impl Node {
             pending_enrolls,
             asking: None,
             hosting: None,
+            active_terms: 0,
             lobby_seen,
             lobby_window: None,
             closed_window: None,
@@ -308,7 +309,7 @@ impl Node {
             #[cfg(target_os = "linux")]
             listener: Mutex::default(),
             lock: Mutex::new(Some(lock)),
-            #[cfg(win_mac_desktop)]
+            #[cfg(windows)]
             pending_update: tokio::sync::Semaphore::new(1),
             stopped: Default::default(),
             leaving: Default::default(),

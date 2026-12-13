@@ -2137,9 +2137,15 @@ impl App {
             } else {
                 None
             };
-            if menu_item_enabled(ui, Some(ic::REFRESH), tr("远程升级", "Remote Update"), upd_sub, false, false, online).clicked() {
-                ui.close();
-                self.trigger_remote_update(ui.ctx(), d.id, d.name.clone());
+            if d.can_remote_update() {
+                let job = self.remote_update.upgrade();
+                let updating = job.as_ref().is_some_and(|j| j.targets.contains(&d.id));
+                let title = if updating { tr("升级中…", "Updating…") } else { tr("远程升级", "Remote Update") };
+                let sub = if updating { None } else { upd_sub };
+                if menu_item_enabled(ui, Some(ic::REFRESH), title, sub, false, false, online && job.is_none()).clicked() {
+                    ui.close();
+                    self.trigger_remote_update(ui.ctx(), d.id, d.name.clone());
+                }
             }
             if self.fleet_mode
                 && menu_item_enabled(ui, Some(ic::GEAR), tr("远程配置", "Remote Config"), None, false, false, online).clicked()

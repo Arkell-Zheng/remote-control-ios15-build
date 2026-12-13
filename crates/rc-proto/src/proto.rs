@@ -801,6 +801,10 @@ impl W<'_> {
 pub const PLATFORM_PC: u8 = 0;
 /// An Android device (phone or tablet).
 pub const PLATFORM_ANDROID: u8 = 1;
+// Explicit OS in the existing meet platform byte; a generic PC does not imply Windows.
+pub const PLATFORM_WINDOWS: u8 = 2;
+pub const PLATFORM_MACOS: u8 = 3;
+pub const PLATFORM_LINUX: u8 = 4;
 
 /// Hardware form factor (`MeetHi` / `MeetWelcome` optional trailing byte and
 /// `RCD1` LAN discovery optional trailing byte).

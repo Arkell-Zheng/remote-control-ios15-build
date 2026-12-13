@@ -216,8 +216,32 @@ fn select_newest_manifest(manifests: Vec<Manifest>) -> Option<Manifest> {
 }
 
 pub async fn check() -> Result<CheckResult> {
+    let manifest = latest_manifest(manifest_urls()).await?;
+    if is_newer(&manifest.version, APP_VERSION) {
+        Ok(CheckResult::Available(manifest))
+    } else {
+        Ok(CheckResult::UpToDate { current: APP_VERSION.to_string() })
+    }
+}
+
+// Remote updates target Windows even when the controller is a Mac.
+pub async fn ensure_controller_current() -> Result<()> {
+    let latest = latest_manifest(crate::release::manifest_urls_for("latest.json")).await
+        .context(crate::i18n::tr("无法核对线上签名版本，未发起远程升级", "Cannot verify the latest signed release; remote update cancelled"))?;
+    check_controller_version(APP_VERSION, &latest.version)
+}
+
+pub fn check_controller_version(controller: &str, latest: &str) -> Result<()> {
+    let current = parse_semver(controller).context("invalid controller version")?;
+    let required = parse_semver(latest).context("invalid target version")?;
+    if current < required {
+        bail!("{} ({controller} < {latest})", crate::i18n::tr("请先升级本机，再发起远程升级", "Update this computer before updating remote devices"));
+    }
+    Ok(())
+}
+
+async fn latest_manifest(urls: Vec<String>) -> Result<Manifest> {
     let client = http_client(CHECK_TIMEOUT)?;
-    let urls = manifest_urls();
     let mut set = tokio::task::JoinSet::new();
     for url in urls {
         let c = client.clone();
@@ -257,15 +281,7 @@ pub async fn check() -> Result<CheckResult> {
         }
     }
 
-    if let Some(manifest) = select_newest_manifest(valid) {
-        let ver = manifest.version.trim().trim_start_matches('v').to_string();
-        if is_newer(&ver, APP_VERSION) {
-            return Ok(CheckResult::Available(manifest));
-        }
-        return Ok(CheckResult::UpToDate { current: APP_VERSION.to_string() });
-    }
-
-    bail!("all update sources failed: {}", errors.join("; "))
+    select_newest_manifest(valid).ok_or_else(|| anyhow!("all update sources failed: {}", errors.join("; ")))
 }
 
 #[cfg(windows)]
@@ -772,6 +788,19 @@ fn replace_file_atomic(target: &Path, replacement: &Path, backup: Option<&Path>)
     std::fs::rename(replacement, target)
 }
 
+pub(crate) fn replace_installed(target: &Path, tmp: &Path, backup: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match replace_file_atomic(target, tmp, Some(backup)) {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => return Err(e).context("replace installed executable"),
+        }
+    }
+}
+
 // ReplaceFileW error 1177 can leave the original under the backup name and no target.
 fn restore_original(target: &Path, backup: &Path, old_sha: &str) -> Result<()> {
     if file_sha256(target).is_ok_and(|s| s == old_sha) {
@@ -980,7 +1009,10 @@ fn verify_service_healthy(target: &Path, pid: u32, version: &str, legacy_rollbac
 
 fn spawn_lobby_for_current_context(exe: &Path) -> Result<()> {
     if crate::install::current_process_is_system() {
-        let _ = crate::install::spawn_in_active_console_user(exe)?;
+        #[cfg(windows)]
+        crate::install::spawn_in_active_console_user(exe, false)?;
+        #[cfg(not(windows))]
+        crate::install::spawn_in_active_console_user(exe)?;
         return Ok(());
     }
     Command::new(exe)
@@ -1088,10 +1120,11 @@ fn confirm_interrupted_start(target: &Path, state: &UpdateState, result: &Path) 
     } else {
         return Ok(false);
     };
-    if state.attempt_id.is_some() && read_update_result(result).is_some_and(|receipt|
-        receipt.attempt_id == state.attempt_id && receipt.target_version == state.expected_version && receipt.status == status
-    ) {
-        finish_attempt(target, result, state, status, if status == "ok" { "" } else { "previous rollback confirmed" })?;
+    if state.attempt_id.is_some() && let Some(receipt) = read_update_result(result)
+        && receipt.attempt_id == state.attempt_id && receipt.target_version == state.expected_version
+        && (receipt.status == status || (status == "ok" && receipt.status == "lobby_pending"))
+    {
+        finish_attempt(target, result, state, &receipt.status, &receipt.error)?;
         return Ok(true);
     }
     if state.service {
@@ -1104,7 +1137,11 @@ fn confirm_interrupted_start(target: &Path, state: &UpdateState, result: &Path) 
     } else if verify_binary_runnable(target, Some(if status == "ok" { &state.expected_version } else { &state.old_version })).is_err() {
         return Ok(false);
     }
-    finish_attempt(target, result, state, status, if status == "rolled_back" { "original version recovered" } else { "" })?;
+    if cfg!(windows) && state.service && state.attempt_id.is_some() && status == "ok" {
+        finish_attempt(target, result, state, "lobby_pending", "service recovered; lobby handoff unconfirmed")?;
+    } else {
+        finish_attempt(target, result, state, status, if status == "rolled_back" { "original version recovered" } else { "" })?;
+    }
     Ok(true)
 }
 
@@ -1179,22 +1216,16 @@ pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
             return Err(e);
         }
     };
+    #[cfg(windows)]
+    let old_lobby = (args.service && system && !args.elevated)
+        .then(|| crate::lobby::handoff::capture(&target));
     let install = (|| -> Result<()> {
         let old_pid = if args.service {
             crate::install::stop_service_and_wait_exit()?
         } else {
             None
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match replace_file_atomic(&target, &tmp, Some(&backup)) {
-                Ok(()) => break,
-                Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                Err(e) => return Err(e).context("replace installed executable"),
-            }
-        }
+        replace_installed(&target, &tmp, &backup)?;
         if file_sha256(&target)? != state.new_sha256 { bail!("installed executable differs from staged update"); }
         if args.service {
             let pid = crate::install::start_service_fresh()?;
@@ -1216,6 +1247,23 @@ pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
         }
         finish_attempt(&target, &res_dir, &state, "rolled_back", &format!("{e:#}"))?;
         return Err(e);
+    }
+    // The installed service is healthy. A UI failure must never roll it back,
+    // but must not publish a full-success receipt either.
+    #[cfg(windows)]
+    if let Some(previous) = old_lobby {
+        let result = previous.and_then(|old| {
+            crate::lobby::handoff::handoff(old, args.open_lobby, &target, &backup, |hidden| {
+                crate::install::spawn_in_active_console_user(&target, hidden)
+            })
+        });
+        return match result {
+            Ok(()) => finish_attempt(&target, &res_dir, &state, "ok", ""),
+            Err(e) => {
+                crate::log!("service updated; lobby handoff pending: {e:#}");
+                finish_attempt(&target, &res_dir, &state, "lobby_pending", &format!("{e:#}"))
+            }
+        };
     }
     finish_attempt(&target, &res_dir, &state, "ok", "")?;
     if args.service && args.open_lobby && !args.elevated {
@@ -1360,6 +1408,16 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_update_requires_controller_at_least_as_new_as_target() {
+        assert!(check_controller_version("1.2.9", "v1.2.10").is_err());
+        assert!(check_controller_version("1.2.10-rc", "v1.2.10").is_err());
+        assert!(check_controller_version("", "1.2.10").is_err());
+        assert!(check_controller_version("1.2.10", "bad").is_err());
+        assert!(check_controller_version("1.2.10", "v1.2.10").is_ok());
+        assert!(check_controller_version("1.3.0", "v1.2.10").is_ok());
+    }
 
     #[test]
     fn semver_ordering() {

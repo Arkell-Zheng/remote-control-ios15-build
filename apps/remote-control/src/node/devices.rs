@@ -288,26 +288,6 @@ impl Node {
 
     /// Revokes `id` from the device list, disconnecting any active session from it.
     pub(super) fn revoke_device(&self, id: EndpointId) -> Result<String> {
-        let active_match = {
-            let st = self.sh.st.lock().unwrap();
-            if let Some(h) = st.hosting.as_ref().filter(|h| h.id == id) {
-                h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
-                true
-            } else {
-                false
-            }
-        };
-        if active_match {
-            host::close_sessions(net::CLOSE_DISCONNECTED);
-            #[cfg(win_mac_desktop)]
-            let privacy = self.sh.privacy.clone();
-            #[cfg(win_mac_desktop)]
-            if privacy.is_active() {
-                let _ = std::thread::Builder::new()
-                    .name("privacy-revoke".into())
-                    .spawn(move || privacy.on_host_disconnect());
-            }
-        }
         let removed = self.sh.drop_guest(id, "revoked")?;
         Ok(if removed { id.fmt_short().to_string() } else { format!("{} (not listed)", id.fmt_short()) })
     }
@@ -397,6 +377,7 @@ impl Node {
         // The user's later "ask me" wins even if the controller's batch ACK is in flight.
         if !on { self.sh.clear_pending(&mut st, &id)?; }
         if let Some(d) = st.store.get_mut(&id) {
+            let downgraded = d.auto_accept && !on;
             d.auto_accept = on;
             self.sh.save(&mut st);
             #[cfg(windows)]
@@ -404,6 +385,7 @@ impl Node {
                 st.suggest = Some(self.sh.shown_name(&st, &id));
             }
             self.sh.ensure(&mut st, id);
+            if downgraded { self.sh.disconnect_hosted_device(st, id); }
         }
         Ok(String::new())
     }

@@ -55,6 +55,7 @@ impl Peer {
             keep_wait: KEEP_WAIT,
             redial: 0,
             phone: false,
+            platform: proto::PLATFORM_PC,
             form: proto::FORM_UNKNOWN,
             version: String::new(),
             called: None,

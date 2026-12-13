@@ -1,5 +1,5 @@
 use super::*;
-use super::hosting::term_proxy_loop;
+use super::hosting::{self, Access, term_proxy_loop};
 use super::pairing::fresh_wan_hints;
 use super::relay::relays_of;
 use super::state::process_alive;
@@ -44,8 +44,9 @@ impl Node {
             "admin-trigger-update" => {
                 return match parse_id(1) {
                     Some(id) => {
-                        let request = if f.get(2) == Some(&"receipt-v1") { "receipt-v1" } else { "" };
-                        let result = self.admin_call(id, proto::ADMIN_TRIGGER_UPDATE, request.into(), Duration::from_secs(190));
+                        let result = self.admin_call(
+                            id, proto::ADMIN_TRIGGER_UPDATE, crate::release::APP_VERSION.into(), Duration::from_secs(190),
+                        );
                         match result {
                             Err(e) if e.is::<meet::AdminAnswerUnknown>() => {
                                 format!("ok\nunknown\t{}", format!("{e:#}").replace(['\t', '\r', '\n'], " "))
@@ -486,9 +487,13 @@ impl Node {
     fn admin_call(&self, id: EndpointId, kind: u8, payload: String, wait: Duration) -> Result<String> {
         let conn = {
             let st = self.sh.st.lock().unwrap();
-            st.peers
-                .get(&id)
-                .and_then(|p| p.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned())
+            let peer = st.peers.get(&id);
+            if matches!(kind, proto::ADMIN_CHECK_UPDATE | proto::ADMIN_TRIGGER_UPDATE)
+                && !peer.is_some_and(|p| p.platform == proto::PLATFORM_WINDOWS && !p.phone)
+            {
+                return Err(anyhow!("{}", crate::i18n::tr("仅支持远程升级 Windows 设备", "Only Windows targets support remote update")));
+            }
+            peer.and_then(|p| p.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned())
         }
         .ok_or_else(|| anyhow!("{}", crate::i18n::tr("目标设备当前不在线", "Target device is offline")))?;
         let (ok, resp) = self.sh.rt.block_on(meet::ask_admin(&conn, kind, payload, wait))?;
@@ -535,11 +540,21 @@ impl Shared {
         out
     }
 
-    async fn apply_admin_config(self: &Arc<Self>, payload: &str) -> Result<String> {
-        let mut relay_codes: Vec<String> = Vec::new();
-        let mut clear_relays = false;
+    async fn apply_admin_config(self: &Arc<Self>, from: EndpointId, payload: &str) -> Result<String> {
+        // Decode first, then authorize and commit the entire request under one lock.
+        let mut relay_codes = Vec::new();
+        for line in payload.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            if k.trim() != "relay_code" || v.trim().is_empty() { continue; }
+            let urls = RelayCode::decode(v.trim()).context("invalid relay code")?.urls;
+            if urls.is_empty() { bail!("relay code has no valid URLs"); }
+            relay_codes.push(urls);
+        }
+        let unlocked = hosting::unlock_check(self, Access::AdminWrite).await;
         {
             let mut st = self.st.lock().unwrap();
+            ensure_admin_write(&st, from, unlocked)?;
+            let mut clear_relays = false;
             let before = relays_of(&st.settings, &st.relay_active);
             #[cfg(win_mac_desktop)]
             let before_boot = st.settings.boot_online;
@@ -556,7 +571,6 @@ impl Shared {
                     "host_only" => st.settings.host_only = v == "1" || v == "true",
                     "relay_primary" => st.settings.primary = v == "1" || v == "true",
                     "clear_relays" if v == "1" || v == "true" => clear_relays = true,
-                    "relay_code" if !v.is_empty() => relay_codes.push(v.to_string()),
                     "relay" => {
                         let urls = relay_urls(v);
                         if !urls.is_empty() && !st.settings.relays.iter().flatten().any(|u| urls.contains(u)) {
@@ -570,6 +584,12 @@ impl Shared {
                 st.settings.relays.clear();
                 st.settings.primary = false;
             }
+            for urls in relay_codes {
+                rc_relay::tls::learn_all(&urls);
+                if !st.settings.relays.iter().flatten().any(|u| urls.contains(u)) {
+                    st.settings.relays.push(urls);
+                }
+            }
             #[cfg(win_mac_desktop)]
             crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
             #[cfg(win_mac_desktop)]
@@ -581,22 +601,54 @@ impl Shared {
             }
             self.settings_changed(&mut st, before);
         }
-        // Join any supplied `rcr1...` relay codes asynchronously.
-        for code in relay_codes {
-            let parsed = rc_ident::relay_code::RelayCode::decode(&code).context("invalid relay code")?;
-            let urls: Vec<RelayUrl> = parsed.urls;
-            if urls.is_empty() {
-                return Err(anyhow!("relay code has no valid URLs"));
-            }
-            rc_relay::tls::learn_all(&urls);
-            let mut st = self.st.lock().unwrap();
-            let before = relays_of(&st.settings, &st.relay_active);
-            if !st.settings.relays.iter().flatten().any(|u| urls.contains(u)) {
-                st.settings.relays.push(urls);
-            }
-            self.settings_changed(&mut st, before);
-        }
         Ok(self.admin_config_text())
+    }
+
+    #[cfg(windows)]
+    fn ensure_update_idle(&self, st: &St, from: EndpointId) -> Result<()> {
+        ensure_admin_write(st, from, hosting::desktop_unlocked)?;
+        let controller = st.hosting.as_ref().filter(|h| h.uses != 0).map(|h| h.id);
+        let owner = controller.filter(|id| *id == from).map(|id| id.to_string());
+        check_update_idle(st.active_terms, controller, from, self.privacy.blocks_remote_update(owner.as_deref()))
+    }
+
+    #[cfg(windows)]
+    async fn trigger_update(self: &Arc<Self>, from: EndpointId, controller_version: &str) -> Result<String> {
+        let _permit = self.pending_update.try_acquire()
+            .map_err(|_| anyhow!("{}", crate::i18n::tr("更新正在进行", "An update is already in progress")))?;
+        self.ensure_update_idle(&self.st.lock().unwrap(), from)?;
+        let svc = self.opts.service;
+        crate::update::can_apply_unattended(svc)?;
+        let manifest = match crate::update::check().await? {
+            crate::update::CheckResult::UpToDate { current } => return Ok(format!("up_to_date\t{current}")),
+            crate::update::CheckResult::Available(m) => m,
+        };
+        // A newer release may have appeared after the controller's preflight.
+        crate::update::check_controller_version(controller_version, &manifest.version)?;
+        self.ensure_update_idle(&self.st.lock().unwrap(), from)?;
+        let stage = crate::update::download_and_stage(&manifest, |_, _| {}).await?;
+        let next_ver = manifest.version.trim().trim_start_matches('v');
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|e| anyhow!("update receipt: {e}"))?;
+        let attempt = hex(&nonce);
+        {
+            // Downloads do not block sessions. Serialize only the final busy
+            // check and successful handoff with admission, including pooled streams.
+            let st = self.st.lock().unwrap();
+            self.ensure_update_idle(&st, from)?;
+            crate::update::spawn_apply_for_attempt(
+                &stage, svc, !svc || self.lobby_open(&st), Some(next_ver), self.opts.key.parent(), Some(&attempt),
+            )?;
+            self.pending_update.close();
+        }
+        let node = Node { sh: self.clone() };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            node.stop_for_handoff().await;
+            crate::goaway::done();
+            std::process::exit(0);
+        });
+        Ok(format!("updating\t{next_ver}\t{attempt}"))
     }
 
     pub(super) async fn handle_admin(self: &Arc<Self>, from: EndpointId, kind: u8, payload: String) -> Msg {
@@ -616,15 +668,15 @@ impl Shared {
         }
         match kind {
             proto::ADMIN_GET_CONFIG => Msg::AdminResp { ok: true, payload: self.admin_config_text() },
-            proto::ADMIN_SET_CONFIG => match self.apply_admin_config(&payload).await {
+            proto::ADMIN_SET_CONFIG => match self.apply_admin_config(from, &payload).await {
                 Ok(cfg) => Msg::AdminResp { ok: true, payload: cfg },
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
             },
-            #[cfg(not(win_mac_desktop))]
+            #[cfg(not(windows))]
             proto::ADMIN_CHECK_UPDATE | proto::ADMIN_TRIGGER_UPDATE => {
-                Msg::AdminResp { ok: false, payload: "self-update is not supported on Linux".into() }
+                Msg::AdminResp { ok: false, payload: "Remote self-update is available only on Windows".into() }
             }
-            #[cfg(win_mac_desktop)]
+            #[cfg(windows)]
             proto::ADMIN_CHECK_UPDATE => match crate::update::check().await {
                 Ok(crate::update::CheckResult::UpToDate { current }) => {
                     Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
@@ -635,62 +687,50 @@ impl Shared {
                 }
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
             },
-            #[cfg(win_mac_desktop)]
-            proto::ADMIN_TRIGGER_UPDATE => {
-                let Ok(permit) = self.pending_update.try_acquire() else {
-                    return Msg::AdminResp { ok: false, payload: crate::i18n::tr("更新正在进行", "An update is already in progress").into() };
-                };
-                let svc = self.opts.service;
-                if let Err(e) = crate::update::can_apply_unattended(svc) {
-                    return Msg::AdminResp { ok: false, payload: format!("{e:#}") };
-                }
-                match crate::update::check().await {
-                    Ok(crate::update::CheckResult::UpToDate { current }) => {
-                        Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
-                    }
-                    Ok(crate::update::CheckResult::Available(manifest)) => {
-                        let next_ver = manifest.version.trim().trim_start_matches('v').to_string();
-                        match crate::update::download_and_stage(&manifest, |_, _| {}).await {
-                            Ok(stage) => {
-                                let mut nonce = [0; 16];
-                                if let Err(e) = getrandom::fill(&mut nonce) {
-                                    return Msg::AdminResp { ok: false, payload: format!("update receipt: {e}") };
-                                }
-                                let attempt = hex(&nonce);
-                                let open_lobby = !svc || {
-                                    let st = self.st.lock().unwrap();
-                                    self.lobby_open(&st)
-                                };
-                                // The updater waits for this PID. A spawn error must leave the current node online.
-                                if let Err(e) = crate::update::spawn_apply_for_attempt(
-                                    &stage, svc, open_lobby, Some(&next_ver), self.opts.key.parent(), Some(&attempt),
-                                ) {
-                                    return Msg::AdminResp { ok: false, payload: format!("{e:#}") };
-                                }
-                                permit.forget();
-                                let node = Node { sh: self.clone() };
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
-                                    node.stop_for_handoff().await;
-                                    crate::goaway::done();
-                                    std::process::exit(0);
-                                });
-                                let reply = if payload == "receipt-v1" {
-                                    format!("updating\t{next_ver}\t{attempt}")
-                                } else {
-                                    format!("updating\t{next_ver}")
-                                };
-                                Msg::AdminResp { ok: true, payload: reply }
-                            }
-                            Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
-                        }
-                    }
-                    Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
-                }
-            }
+            #[cfg(windows)]
+            proto::ADMIN_TRIGGER_UPDATE => match self.trigger_update(from, &payload).await {
+                Ok(reply) => Msg::AdminResp { ok: true, payload: reply },
+                Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+            },
             _ => Msg::AdminResp { ok: false, payload: format!("unknown admin kind {kind}") },
         }
     }
+}
+
+fn ensure_admin_write(st: &St, from: EndpointId, unlocked: impl FnOnce() -> bool) -> Result<()> {
+    hosting::check_access(st, &from, Access::AdminWrite, unlocked).map_err(|_| anyhow!("{}", crate::i18n::tr(
+        "无权限：设备授权已撤销或锁屏策略禁止远程管理",
+        "Remote management denied: device permission revoked or screen lock policy",
+    )))
+}
+
+#[cfg(windows)]
+fn check_update_idle(terms: usize, controller: Option<EndpointId>, from: EndpointId, privacy_busy: bool) -> Result<()> {
+    use crate::i18n::tr;
+    if terms != 0 {
+        return Err(anyhow!("{}", tr("设备正忙：终端或文件会话仍在使用", "Device busy: terminal or file session active")));
+    }
+    if privacy_busy {
+        return Err(anyhow!("{}", tr("设备正忙：隐私屏正在使用或恢复", "Device busy: privacy screen in use or restoring")));
+    }
+    if controller.is_some_and(|id| id != from) {
+        return Err(anyhow!("{}", tr("设备正忙：其他设备正在控制", "Device busy: another controller is connected")));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn update_only_interrupts_requesters_own_desktop() {
+    let me = iroh::SecretKey::from_bytes(&[11; 32]).public();
+    let other = iroh::SecretKey::from_bytes(&[12; 32]).public();
+    assert!(check_update_idle(0, None, me, false).is_ok());
+    assert!(check_update_idle(0, Some(me), me, false).is_ok());
+    assert!(check_update_idle(1, Some(me), me, false).is_err());
+    assert!(check_update_idle(1, None, me, false).is_err());
+    assert!(check_update_idle(0, Some(other), me, false).is_err());
+    assert!(check_update_idle(0, None, me, true).is_err());
+    assert!(check_update_idle(0, Some(me), me, true).is_err());
 }
 
 #[cfg(win_mac_desktop)]
@@ -756,7 +796,8 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
         .or_else(|| st.store.get(id).map(|d| d.form))
         .unwrap_or(proto::FORM_UNKNOWN);
     let version = p.map(|p| p.version.as_str()).unwrap_or("");
-    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\n", listed as u8, auto as u8)
+    let platform = p.map_or(proto::PLATFORM_PC, |p| p.platform);
+    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\n", listed as u8, auto as u8)
 }
 
 /// The pipe the lobby uses to reach the node in the service's helper.

@@ -471,6 +471,26 @@ fn driver_status_msg(state: DriverState) -> Msg {
     }
 }
 
+/// Register once under the node's admission lock, before any async setup.
+pub(crate) fn register_desktop(conn: &Connection, hello: &Hello, peer_id: &str) {
+    let replaced = replace_session(&mut SESSIONS.lock().unwrap(), conn);
+    {
+        let mut peers = PEER_SESSIONS.lock().unwrap();
+        for old in &replaced {
+            peers.unregister_replaced(old.stable_id());
+        }
+        // A scoped child must not extend its parent's grace or display ownership.
+        if hello.private_grant.is_none() {
+            let primary = hello.caps & crate::proto::CAN_DETACHED_DISPLAY == 0;
+            peers.register(conn.stable_id(), peer_id.to_owned(), primary);
+        }
+    }
+    for old in replaced {
+        log!("{} reconnected: ending its old session", conn.remote_id().fmt_short());
+        old.close(0u32.into(), b"replaced");
+    }
+}
+
 /// Streams to an admitted viewer until either side ends the session.
 /// `service`: this is the service's helper (files are read as the console user).
 #[allow(clippy::too_many_arguments)]
@@ -489,23 +509,7 @@ pub async fn session(
     floor: crate::cc::Floor,
 ) -> Result<()> {
     let id = conn.stable_id();
-    let primary = hello.caps & crate::proto::CAN_DETACHED_DISPLAY == 0;
     let private_child = hello.private_grant.is_some();
-    let replaced = replace_session(&mut SESSIONS.lock().unwrap(), &conn);
-    {
-        let mut peers = PEER_SESSIONS.lock().unwrap();
-        for old in &replaced {
-            peers.unregister_replaced(old.stable_id());
-        }
-        // A scoped child must not extend its parent's grace or display ownership.
-        if !private_child {
-            peers.register(id, peer_id.clone(), primary);
-        }
-    }
-    for old in replaced {
-        log!("{} reconnected: ending its old session", conn.remote_id().fmt_short());
-        old.close(0u32.into(), b"replaced");
-    }
     let mut disconnect_grace = crate::privacy::RECONNECT_GRACE;
     let r = stream(
         &conn,
@@ -638,6 +642,7 @@ async fn stream(
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
 ) -> Result<()> {
+    if conn.close_reason().is_some() { anyhow::bail!("desktop session closed before setup"); }
     // The session is already authenticated. A detached role only removes
     // device-wide services; it never grants admission or elevates permissions.
     let shared_services = hello.caps & crate::proto::CAN_DETACHED_DISPLAY == 0;
@@ -706,7 +711,7 @@ async fn stream(
     // Reconcile virtual displays against Windows CCD before privacy screen or initial
     // monitor probe so missing/CCD-inactive persistent displays self-heal and stale
     // ephemeral ghost entries are pruned.
-    if shared_services && !needs_private_target && !rdp_active
+    if allow_privacy && !needs_private_target && !rdp_active
         && let Some(vd) = vdisplay.clone()
     {
         match tokio::task::spawn_blocking(move || vd.reconcile_displays()).await {
@@ -729,14 +734,14 @@ async fn stream(
         None => DriverState::NotInstalled,
     };
     let driver_ready = init_driver_state == DriverState::Installed;
-    let supports_vdisplay_memory = shared_services && !read_only && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
+    let supports_vdisplay_memory = allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
     let want_vdisplay_restore = supports_vdisplay_memory
         && !rdp_active
         && !hello.restore_vdisplays.is_empty()
         && vdisplay.is_some();
 
     let first = want_vdisplay_restore.then(|| hello.restore_vdisplays[0]);
-    let first_restored = if shared_services && !read_only && !rdp_active && !active_for_peer && driver_ready
+    let first_restored = if allow_privacy && !rdp_active && !active_for_peer && driver_ready
         && let Some((kind, spec)) = headless_target(&vdisp_hello, first)
         && let Some(vd) = vdisplay.clone()
     {
@@ -979,7 +984,7 @@ async fn stream(
         let caps = if read_only { 0 } else { hello.caps };
         std::thread::Builder::new().name("cursor".into()).spawn(move || cursor::watch(out, sh, caps))?;
     }
-    let want_windows = shared_services && (hello.caps & crate::proto::CAN_NO_WINDOWS) == 0;
+    let want_windows = shared_services && !read_only && (hello.caps & crate::proto::CAN_NO_WINDOWS) == 0;
     let win_watch = if want_windows {
         // Icons and thumbnails go on their own low-priority stream: a burst of
         // them must not hold up the control stream (pongs, cursor, stats).
@@ -1004,15 +1009,16 @@ async fn stream(
         sh.win_watch_mode.store(crate::proto::WIN_WATCH_OFF, Ordering::Relaxed);
         None
     };
-    let clip = if shared_services {
-        let clip = ClipSync::start_clip(conn, wtx.clone(), true, service)
+    let clip = if shared_services && !read_only {
+        ClipSync::start_clip(conn, wtx.clone(), true, service)
             .inspect_err(|e| log!("clipboard sharing off: {e:#}"))
-            .ok();
-        tokio::spawn(crate::uni_demux::accept_uni_loop(conn.clone(), clip.as_ref().map(Arc::downgrade), None));
-        clip
+            .ok()
     } else {
         None
     };
+    if shared_services {
+        tokio::spawn(crate::uni_demux::accept_uni_loop(conn.clone(), clip.as_ref().map(Arc::downgrade), None));
+    }
     {
         let (tx, wtx, conn) = (tx.clone(), wtx.clone(), conn.clone());
         tokio::spawn(async move {
@@ -1027,7 +1033,7 @@ async fn stream(
         });
     }
     let audio_paused = Arc::new(AtomicBool::new(false));
-    let audio_host = shared_services.then(|| AudioHost::start(
+    let audio_host = (shared_services && !read_only).then(|| AudioHost::start(
         conn.clone(),
         tokio::runtime::Handle::current(),
         audio_paused.clone(),
@@ -1355,6 +1361,17 @@ enum InjectCmd {
     Cursor { display: DisplayRect, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
 
+// Default-deny new control messages for a view-only session. Host maintenance
+// additionally requires this host's "My devices" grant, never a client claim.
+fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool {
+    match msg {
+        Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
+        | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. } => !read_only && allow_privacy,
+        Msg::Ping { .. } | Msg::RequestKeyframe | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
+        _ => !read_only,
+    }
+}
+
 /// Applies the viewer's input until the control stream ends.
 /// All `SetThreadDesktop` / `SendInput` / `GetCursorPos` calls are isolated to
 /// a dedicated OS thread so Tokio worker threads never have their desktop
@@ -1389,7 +1406,7 @@ async fn control_loop(
     let touch_output = sh.clone();
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         let mut inj = Injector::new(init_display);
-        let mut gamepad_host = shared_services.then(|| crate::gamepad::GamepadHost::new(wtx_gamepad));
+        let mut gamepad_host = (shared_services && !read_only).then(|| crate::gamepad::GamepadHost::new(wtx_gamepad));
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
         let touch_ready = |display| !touch_output.stop.load(Ordering::Relaxed)
@@ -1514,6 +1531,28 @@ async fn control_loop(
             Ok(m) => m,
             Err(e) => break Err(e),
         };
+        if !host_message_allowed(&msg, read_only, allow_privacy) {
+            let error = crate::i18n::tr(
+                "仅「我的设备」的非只读连接可以更改系统设置",
+                "Only a writable connection from My Devices can change system settings",
+            );
+            let reply = match msg {
+                Msg::GamepadDriverInstall => Msg::GamepadDriverStatus {
+                    status: crate::proto::GDRIVER_FAILED, error: error.into(),
+                },
+                Msg::VirtualDisplayDriverInstall => Msg::VirtualDisplayDriverStatus {
+                    status: VDRIVER_FAILED, error: error.into(),
+                },
+                Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::SetMonitorDpi { .. } =>
+                    Msg::VirtualDisplayError { message: error.into() },
+                Msg::SetPrivacyScreen { .. } => Msg::PrivacyScreenState {
+                    on: privacy.is_active(), error: error.into(), allowed: false,
+                },
+                _ => continue,
+            };
+            let _ = wtx.send(reply);
+            continue;
+        }
         // Queue manual topology changes behind the initial restore snapshot.
         if matches!(msg, Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. }
             | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. } | Msg::SetMonitorDpi { .. })
@@ -1593,13 +1632,6 @@ async fn control_loop(
                 }
             }
             Msg::GamepadDriverInstall if shared_services => {
-                if read_only {
-                    let _ = wtx.send(Msg::GamepadDriverStatus {
-                        status: crate::proto::GDRIVER_FAILED,
-                        error: crate::i18n::tr("只读连接无法安装手柄驱动", "Read-only connection cannot install the gamepad driver").into(),
-                    });
-                    continue;
-                }
                 if crate::gamepad::driver_installed() {
                     let _ = inj_tx.send(InjectCmd::GamepadResetNotice);
                     let _ = wtx.send(Msg::GamepadDriverStatus {
@@ -1693,12 +1725,6 @@ async fn control_loop(
                 let _ = wtx.send(roster);
             }
             Msg::VirtualDisplayCreate { width, height, hz, dpi_percent, auto } if shared_services => {
-                if read_only {
-                    let _ = wtx.send(Msg::VirtualDisplayError {
-                        message: crate::i18n::tr("只读连接无法新建虚拟屏", "Read-only connection cannot create virtual displays").into(),
-                    });
-                    continue;
-                }
                 let d_kind = if auto { DisplayKind::Auto } else { DisplayKind::Temporary };
                 let Some(vd) = vdisplay.cloned() else {
                     let _ = wtx.send(Msg::VirtualDisplayError {
@@ -1739,12 +1765,6 @@ async fn control_loop(
                 }
             }
             Msg::VirtualDisplayClose { id } if shared_services => {
-                if read_only {
-                    let _ = wtx.send(Msg::VirtualDisplayError {
-                        message: crate::i18n::tr("只读连接无法关闭虚拟屏", "Read-only connection cannot close virtual displays").into(),
-                    });
-                    continue;
-                }
                 let Some(vd) = vdisplay.cloned() else {
                     let _ = wtx.send(Msg::VirtualDisplayError {
                         message: crate::i18n::tr("当前主机未启用虚拟屏管理", "Virtual display manager is unavailable on this host").into(),
@@ -1788,12 +1808,6 @@ async fn control_loop(
                 }
             }
             Msg::VirtualDisplayDriverInstall if shared_services => {
-                if read_only {
-                    let _ = wtx.send(Msg::VirtualDisplayError {
-                        message: crate::i18n::tr("只读连接无法安装虚拟屏驱动", "Read-only connection cannot install the virtual display driver").into(),
-                    });
-                    continue;
-                }
                 let Some(vd) = vdisplay.cloned() else {
                     let _ = wtx.send(Msg::VirtualDisplayDriverStatus {
                         status: VDRIVER_FAILED,
@@ -1840,26 +1854,6 @@ async fn control_loop(
                 }
             }
             Msg::SetPrivacyScreen { on } if shared_services => {
-                if read_only {
-                    let _ = wtx.send(Msg::PrivacyScreenState {
-                        on: privacy.is_active(),
-                        error: crate::i18n::tr("只读连接无法开关隐私屏", "Read-only connection cannot toggle privacy screen").into(),
-                        allowed: false,
-                    });
-                    continue;
-                }
-                if on && !allow_privacy {
-                    let _ = wtx.send(Msg::PrivacyScreenState {
-                        on: privacy.is_active(),
-                        error: crate::i18n::tr(
-                            "仅免确认设备（我的设备）可开启隐私屏",
-                            "Only auto-accept devices (My devices) can enable privacy screen",
-                        )
-                        .into(),
-                        allowed: false,
-                    });
-                    continue;
-                }
                 #[cfg(target_os = "macos")]
                 let previous = if on && sh.output.permits(generation) && !privacy.is_active() {
                     sh.uncovered_output().map(|screen| (crate::privacy::cover_gen(), screen))
@@ -1930,7 +1924,7 @@ async fn control_loop(
                 } else {
                     let state = sh.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        state.monitors.restore_privacy(|| p.disable_from_peer(&cid))
+                        state.monitors.restore_privacy(|| p.disable_from_peer(&cid, false))
                     }).await;
                     match res {
                         Ok(Ok(())) => {
@@ -2123,7 +2117,27 @@ async fn control_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionConn, replace_session};
+    use super::{Msg, SessionConn, host_message_allowed, replace_session};
+
+    #[test]
+    fn view_only_blocks_input_and_maintenance_requires_host_grant() {
+        for msg in [
+            Msg::VirtualDisplayCreate { width: 1920, height: 1080, hz: 60, dpi_percent: 100, auto: false },
+            Msg::VirtualDisplayClose { id: "a".into() },
+            Msg::VirtualDisplayDriverInstall,
+            Msg::SetMonitorDpi { monitor_id: "a".into(), dpi_percent: 125 },
+            Msg::GamepadDriverInstall,
+            Msg::SetPrivacyScreen { on: false },
+        ] {
+            for (ro, grant) in [(false, false), (true, false), (true, true), (false, true)] {
+                assert_eq!(host_message_allowed(&msg, ro, grant), !ro && grant);
+            }
+        }
+        assert!(host_message_allowed(&Msg::RequestKeyframe, true, false));
+        assert!(!host_message_allowed(&Msg::SendSas, true, false));
+        assert!(!host_message_allowed(&Msg::Key { scan: 1, down: true }, true, false));
+        assert!(!host_message_allowed(&Msg::Probe { x: 1, y: 1 }, true, false));
+    }
     use iroh::{EndpointId, SecretKey};
 
     #[cfg(windows)]

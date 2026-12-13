@@ -75,8 +75,16 @@ pub fn secure_screen_hint() -> u8 {
     }
 }
 
-/// The session dictionary's `CGSSessionScreenIsLocked` key.
 pub fn screen_locked() -> bool {
+    session_locked().unwrap_or(false)
+}
+
+pub(crate) fn unlocked_for_access() -> bool {
+    session_locked() == Some(false)
+}
+
+/// A missing lock key means unlocked; a missing session is not a grant.
+fn session_locked() -> Option<bool> {
     use std::ffi::c_void;
     type CFDictionaryRef = *const c_void;
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -94,12 +102,16 @@ pub fn screen_locked() -> bool {
     unsafe {
         let d = CGSessionCopyCurrentDictionary();
         if d.is_null() {
-            return false;
+            return None;
         }
         let k = "CGSSessionScreenIsLocked";
         let key = crate::macsys::cf_string(k);
         let v = CFDictionaryGetValue(d, key);
-        let locked = !v.is_null() && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
+        let locked = if v.is_null() {
+            Some(false)
+        } else {
+            (CFGetTypeID(v) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(v))
+        };
         CFRelease(key);
         CFRelease(d);
         locked

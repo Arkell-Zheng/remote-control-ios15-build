@@ -776,7 +776,8 @@ impl App {
             crate::consent::peek();
         }
 
-        let suggest = snap.suggest.is_some() && snap.hosting.is_none();
+        let retired = self.b.retired();
+        let suggest = !retired && snap.suggest.is_some() && snap.hosting.is_none();
         let idle = self.b.busy().is_none();
         dev_reveal(ui, Id::new("card-suggest"), suggest, GAP, |ui| {
             banner(
@@ -796,10 +797,11 @@ impl App {
             )
         });
 
-        let other = self.b.service_other() && !self.update_later;
+        let other = !retired && self.b.service_other() && !self.update_later;
         let missing = self.b.service_missing();
         let mut later = false;
         dev_reveal(ui, Id::new("card-update"), other, GAP, |ui| {
+            if retired { return; }
             let msg = if missing {
                 tr(
                     "后台服务原程序路径无效（可能已被重命名或移动），建议切换至此版本",

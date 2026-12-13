@@ -399,12 +399,14 @@ impl PrivacyController {
         Ok(String::new())
     }
 
-    /// The controller turns it off: only the one that turned it on may.
-    pub fn disable_from_peer(&self, peer: &str) -> Result<()> {
+    /// Only the current owner's request or revocation may lower its cover.
+    pub fn disable_from_peer(&self, peer: &str, lock_first: bool) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if lock_first && !self.is_active() { return Ok(()); }
         if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer) {
             bail!("仅原主控可关闭隐私屏 / Only the owning controller may disable privacy screen");
         }
-        self.disable(false)
+        self.disable_locked(lock_first)
     }
 
     /// Turns the privacy screen off. `lock_first`: the controller left or
@@ -412,6 +414,10 @@ impl PrivacyController {
     /// cover waits for the lock screen); else the cover goes at once.
     pub fn disable(&self, lock_first: bool) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
+        self.disable_locked(lock_first)
+    }
+
+    fn disable_locked(&self, lock_first: bool) -> Result<()> {
         self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
         let Some(mut active) = self.inner.state.lock().unwrap().take() else { return Ok(()) };
         active.done.store(true, Ordering::SeqCst);

@@ -42,6 +42,8 @@ use windows::{
 
 use crate::{log, net};
 
+pub(crate) const WINDOW_CLASS: windows::core::PCWSTR = w!("remote-control-goaway");
+
 /// Set by the service to stop its helper (service stopped).
 pub const HELPER_STOP: &str = r"Global\remote-control-helper-stop";
 /// Set by the service when Windows is shutting down.
@@ -238,7 +240,7 @@ unsafe extern "system" fn on_console(ctrl: u32) -> BOOL {
 fn window_thread() -> windows::core::Result<()> {
     unsafe {
         let inst = GetModuleHandleW(None)?;
-        let class = w!("remote-control-goaway");
+        let class = WINDOW_CLASS;
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc);
         // Top-level and never shown: message-only windows get no WM_ENDSESSION.

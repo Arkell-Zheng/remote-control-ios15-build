@@ -148,9 +148,17 @@ pub struct Dev {
     pub name: String,
     pub ask: Ask,
     pub phone: bool,
+    pub platform: u8,
     pub form: u8,
     /// App version reported by the peer in MeetHi/MeetWelcome (empty for older peers).
     pub version: String,
+}
+
+impl Dev {
+    // The controller's local auto-accept flag describes the opposite direction.
+    pub fn can_remote_update(&self) -> bool {
+        self.listed && !self.phone && self.platform == rc_proto::proto::PLATFORM_WINDOWS
+    }
 }
 
 /// A request to remember each other, while it waits for an answer.
@@ -301,6 +309,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                     phone: g(11) == "1",
                     form: g(12).parse().unwrap_or(0),
                     version: g(13),
+                    platform: g(14).parse().unwrap_or(rc_proto::proto::PLATFORM_PC),
                 });
             }
             "vdisplay-recovery" => s.vdisplay_recovery = true,
@@ -406,6 +415,7 @@ struct Sh {
     service_installed: AtomicBool,
     service_other: AtomicBool,
     service_missing: AtomicBool,
+    retired: AtomicBool,
     /// Whether the window shows (not only the tray icon).
     visible: AtomicBool,
     /// Counts the window's showings: the node takes a window shown again as
@@ -550,10 +560,15 @@ impl Sh {
             _ => false,
         };
         let missing = svc_exe.as_ref().is_some_and(|p| !p.exists());
+        #[cfg(windows)]
+        let retired = me.as_deref().is_some_and(install::retired_image);
+        #[cfg(not(windows))]
+        let retired = false;
+        let prev_retired = self.retired.swap(retired, Ordering::SeqCst);
         let prev_installed = self.service_installed.swap(installed, Ordering::SeqCst);
         let prev_other = self.service_other.swap(other, Ordering::SeqCst);
         let prev_missing = self.service_missing.swap(missing, Ordering::SeqCst);
-        if prev_installed != installed || prev_other != other || prev_missing != missing {
+        if prev_installed != installed || prev_other != other || prev_missing != missing || prev_retired != retired {
             self.changed();
         }
         running
@@ -601,7 +616,8 @@ impl Sh {
             if last_mode_check.elapsed() >= Duration::from_secs(1) {
                 last_mode_check = Instant::now();
                 let running = self.refresh_service_cache() && !self.own_node;
-                let busy = self.busy.lock().unwrap().is_some();
+                // A renamed lobby must not start a second node while the service restarts.
+                let busy = self.busy.lock().unwrap().is_some() || self.retired.load(Ordering::SeqCst);
                 let mode = match &*self.mode.lock().unwrap() {
                     Mode::Local(_) => 0,
                     Mode::Remote => 1,
@@ -698,6 +714,7 @@ impl Backend {
             service_installed: AtomicBool::new(false),
             service_other: AtomicBool::new(false),
             service_missing: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             visible: visible.into(),
             shown: Default::default(),
         });
@@ -854,6 +871,10 @@ impl Backend {
             self.sh.note(Tone::Err, format!("{e:#}"));
         }
         self.refresh();
+    }
+
+    pub fn ensure_controller_current(&self) -> Result<()> {
+        self.sh.rt.block_on(crate::update::ensure_controller_current())
     }
 
     pub fn request(&self, line: &str) -> Result<String> {
@@ -1146,6 +1167,10 @@ impl Backend {
 
     pub fn service_other(&self) -> bool {
         self.sh.service_other.load(Ordering::SeqCst)
+    }
+
+    pub fn retired(&self) -> bool {
+        self.sh.retired.load(Ordering::SeqCst)
     }
 
     pub fn service_missing(&self) -> bool {
@@ -1587,6 +1612,9 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
     let report = key.with_file_name("service-setup.log");
     let _ = std::fs::remove_file(&report);
     let exe = install::live_exe()?;
+    if install && install::retired_image(&exe) {
+        anyhow::bail!("cannot reinstall from a retired update backup");
+    }
     let params = format!(
         "{} --from-lobby \"{}\" --lobby-pid {}",
         if install { "install-service" } else { "uninstall-service" },

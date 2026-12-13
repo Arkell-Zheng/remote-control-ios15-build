@@ -25,7 +25,7 @@ use windows::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
             },
             Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
-            RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
+            RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken},
             Services::{
                 QueryServiceStatusEx, SC_HANDLE, SC_STATUS_PROCESS_INFO, SERVICE_STATUS_PROCESS,
             },
@@ -164,6 +164,14 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// A retired image may still have a live window while the new service starts.
+pub fn retired_image(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else { return false };
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".exe.update-backup") || name.ends_with(".exe.old")
+        || name.rsplit_once(".exe.old.").is_some_and(|(_, n)| matches!(n, "1" | "2" | "3" | "4"))
 }
 
 /// Whether a running service should silently update SCM from `configured` to
@@ -534,21 +542,25 @@ pub fn start_service_fresh() -> Result<u32> {
     bail!("service did not reach Running with a valid PID (state: {state:?})")
 }
 
-/// Launches `exe` (the lobby) under the active interactive console user's token
-/// when called from SYSTEM. Returns `Ok(false)` if no interactive user is signed
-/// in on the console session.
-pub fn spawn_in_active_console_user(exe: &Path) -> Result<bool> {
-    let session = unsafe { WTSGetActiveConsoleSessionId() };
-    if session == u32::MAX {
-        return Ok(false);
+/// The updater inherits the helper's interactive session. Never reopen a lobby
+/// in another user's desktop if the console changed hands during the update.
+pub fn active_console_session() -> Result<u32> {
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.context("updater session")?;
+    if session == 0 || session != unsafe { WTSGetActiveConsoleSessionId() } {
+        bail!("no matching interactive console session");
     }
+    Ok(session)
+}
+
+pub fn spawn_in_active_console_user(exe: &Path, hidden: bool) -> Result<u32> {
+    let session = active_console_session()?;
     let mut tok = HANDLE::default();
-    if unsafe { WTSQueryUserToken(session, &mut tok) }.is_err() {
-        return Ok(false);
-    }
+    unsafe { WTSQueryUserToken(session, &mut tok) }.context("console user unavailable")?;
     let mut env = std::ptr::null_mut();
     let has_env = unsafe { CreateEnvironmentBlock(&mut env, Some(tok), false) }.is_ok();
-    let cmd_str = format!("\"{}\"", exe.display());
+    let mode = if hidden { "lobby --hidden" } else { "lobby" };
+    let cmd_str = format!("\"{}\" {mode}", exe.display());
     let mut cmd: Vec<u16> = cmd_str.encode_utf16().chain([0]).collect();
     let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain([0]).collect();
     let si = STARTUPINFOW {
@@ -586,7 +598,7 @@ pub fn spawn_in_active_console_user(exe: &Path) -> Result<bool> {
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
     }
-    Ok(true)
+    Ok(pi.dwProcessId)
 }
 
 /// Starts the service. Works for an interactive non-admin user once SDDL is set.
@@ -691,6 +703,9 @@ fn helper_exes() -> Vec<PathBuf> {
 
 pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>) -> Result<()> {
     require_admin()?;
+    if retired_image(&live_exe()?) {
+        bail!("cannot install a retired update backup; reopen the installed application");
+    }
     let user_key = user_key.map(Path::to_path_buf).unwrap_or_else(net::default_key_path);
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
     let exes = helper_exes();
@@ -801,7 +816,7 @@ pub fn status() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exe_of, live_exe, should_self_heal_service_exe};
+    use super::{exe_of, live_exe, retired_image, should_self_heal_service_exe};
     use std::path::PathBuf;
 
     #[test]
@@ -840,6 +855,10 @@ mod tests {
         let existing_other = root.join("remote-control-v2.exe");
         let update_backup = root.join("remote-control.exe.old");
         let update_backup_n = root.join("remote-control.exe.old.1");
+        assert!(retired_image(&update_backup));
+        assert!(retired_image(&update_backup_n));
+        assert!(retired_image(&root.join("RC.EXE.update-backup")));
+        assert!(!retired_image(&root.join("rc.old.exe")));
         std::fs::write(&renamed, b"exe").unwrap();
         std::fs::write(&existing_other, b"exe").unwrap();
         std::fs::write(&update_backup, b"exe").unwrap();

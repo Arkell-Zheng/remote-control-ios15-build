@@ -200,6 +200,15 @@ impl PrivacyController {
         self.inner.state.lock().unwrap().is_some() || self.is_recovering()
     }
 
+    // Only the active controller may interrupt its own privacy session.
+    // A detached session or unfinished restoration has no safe handoff.
+    #[cfg(windows)]
+    pub(crate) fn blocks_remote_update(&self, controller: Option<&str>) -> bool {
+        self.inner.state.lock().unwrap().as_ref()
+            .is_some_and(|s| Some(s.owner_peer_id.as_str()) != controller)
+            || self.is_recovering()
+    }
+
     pub(crate) fn is_recovering(&self) -> bool {
         self.inner.recovery.lock().unwrap().is_some()
     }
@@ -609,13 +618,14 @@ impl PrivacyController {
         self.disable_locked(lock_first)
     }
 
-    pub fn disable_from_peer(&self, peer: &str) -> Result<()> {
+    pub fn disable_from_peer(&self, peer: &str, lock_first: bool) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
+        if lock_first && !self.is_active() { return Ok(()); }
         if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer)
             || self.inner.recovery.lock().unwrap().as_ref().is_some_and(|p| p.owner.as_deref() != Some(peer)) {
             bail!("仅原主控可关闭隐私屏 / Only the owning controller may disable privacy screen");
         }
-        self.disable_locked(false)
+        self.disable_locked(lock_first)
     }
 
     fn disable_locked(&self, lock_first: bool) -> Result<()> {

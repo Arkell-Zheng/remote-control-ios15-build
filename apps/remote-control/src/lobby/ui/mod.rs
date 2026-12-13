@@ -296,6 +296,7 @@ pub struct App {
     remote_cfg: Option<RemoteConfigModal>,
     pub(super) remote_cfg_generation: u64,
     admin_events: Arc<Mutex<Vec<RemoteAdminEvent>>>,
+    remote_update: std::sync::Weak<RemoteUpdateJob>,
     deploy_opts: DeployExportOpts,
 }
 
@@ -361,6 +362,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 remote_cfg: None,
                 remote_cfg_generation: 0,
                 admin_events: Arc::new(Mutex::new(Vec::new())),
+                remote_update: Default::default(),
                 deploy_opts: DeployExportOpts::default(),
             }
         },
@@ -981,9 +983,25 @@ mod tests {
             name: "Device".into(),
             ask: Ask::None,
             phone,
+            platform: rc_proto::proto::PLATFORM_PC,
             form: 0,
             version: String::new(),
         }
+    }
+
+    #[test]
+    fn remote_update_uses_peer_os_not_reverse_trust() {
+        use rc_proto::proto::*;
+        let mut d = test_device(false, Status::Online { path: PathKind::Direct, rtt_ms: 1.0 });
+        for platform in [PLATFORM_PC, PLATFORM_MACOS, PLATFORM_LINUX, PLATFORM_ANDROID] {
+            d.platform = platform;
+            assert!(!d.can_remote_update());
+        }
+        d.platform = PLATFORM_WINDOWS;
+        d.auto = false;
+        assert!(d.can_remote_update());
+        d.phone = true;
+        assert!(!d.can_remote_update());
     }
 
     #[test]

@@ -1076,6 +1076,51 @@ fn headless_remember_popup_policy() {
     assert!(!should_prompt_remember_popup(false, false, false));
 }
 
+// Use the headless hosting slot so no native control bar or real desktop is opened.
+#[cfg(target_os = "linux")]
+#[test]
+fn revoke_between_admission_and_registration_cuts_only_the_current_device() -> Result<()> {
+    use super::hosting::can_register;
+    let dir = temp_dir("revoke-before-track");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let node = rt.block_on(Node::start(opts))?;
+    let peer = id(61);
+    let other = id(62);
+    {
+        let _rt = rt.enter();
+        for downgrade in [true, false] {
+            {
+                let mut st = node.sh.st.lock().unwrap();
+                st.store.add(peer).auto_accept = true;
+                st.peers.entry(peer).or_insert_with(Peer::new).running = true;
+                st.hosting = Some(Hosting {
+                    id: peer, name: String::new(), uses: 1, idle_since: None, cut: Default::default(),
+                });
+                assert!(can_register(&st, peer));
+                assert!(!can_register(&st, other));
+            }
+            node.sh.drop_guest(other, "unrelated")?;
+            assert!(can_register(&node.sh.st.lock().unwrap(), peer));
+            if downgrade {
+                node.set_auto(peer, false)?;
+            } else {
+                node.sh.drop_guest(peer, "kicked on relay")?;
+            }
+            let mut st = node.sh.st.lock().unwrap();
+            assert!(!can_register(&st, peer));
+            assert_eq!(st.store.get(&peer).is_some(), downgrade);
+            st.hosting = None;
+        }
+    }
+    rt.block_on(node.stop());
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[test]
 fn allow_and_revoke_device_requests_mutate_store() {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -1525,11 +1570,10 @@ fn batch_enroll_one_way_cap_and_revoke_e2e() {
     rt.block_on(ctrl_node.stop());
     let _ = std::fs::remove_dir_all(&root);
 }
-#[cfg(target_os = "linux")]
 #[test]
-fn linux_pairing_only_reaches_desktop_consent() -> Result<()> {
-    use super::hosting::{Access, linux_access};
-    let dir = temp_dir("linux-permissions");
+fn terminal_and_admin_writes_require_current_owner_and_lock_policy() -> Result<()> {
+    use super::hosting::{Access, check_access};
+    let dir = temp_dir("terminal-permissions");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
     let mut opts = test_options();
     opts.key = dir.join("device.key");
@@ -1545,21 +1589,31 @@ fn linux_pairing_only_reaches_desktop_consent() -> Result<()> {
         st.store.add(allowed).auto_accept = true;
         st.store.add(removed).auto_accept = true;
         st.store.forget(&removed);
+        st.handoff_host = Some((paired, String::new(), Instant::now() + Duration::from_secs(30)));
         for lock_control in [false, true] {
             st.settings.lock_control = lock_control;
             #[cfg(linux_desktop)]
             {
-                assert_eq!(linux_access(&st, &paired, Access::Desktop), Ok(()));
-                assert_eq!(linux_access(&st, &allowed, Access::Desktop), Ok(()));
-                assert_eq!(linux_access(&st, &removed, Access::Desktop), Err(net::CLOSE_NOT_MET));
-                assert_eq!(linux_access(&st, &id(96), Access::Desktop), Err(net::CLOSE_NOT_MET));
+                assert_eq!(check_access(&st, &paired, Access::Desktop, || false), Ok(()));
+                assert_eq!(check_access(&st, &allowed, Access::Desktop, || false), Ok(()));
+                assert_eq!(check_access(&st, &removed, Access::Desktop, || false), Err(net::CLOSE_NOT_MET));
+                assert_eq!(check_access(&st, &id(96), Access::Desktop, || false), Err(net::CLOSE_NOT_MET));
             }
-            for access in [Access::Shell, Access::Command] {
-                assert_eq!(linux_access(&st, &paired, access), Err(net::CLOSE_LOCKED));
-                assert_eq!(linux_access(&st, &removed, access), Err(net::CLOSE_NOT_MET));
+            for access in [Access::Shell, Access::Command, Access::AdminWrite] {
+                assert_eq!(check_access(&st, &paired, access, || true), Err(net::CLOSE_LOCKED));
+                assert_eq!(check_access(&st, &removed, access, || true), Err(net::CLOSE_NOT_MET));
+                assert_eq!(check_access(&st, &id(96), access, || true), Err(net::CLOSE_NOT_MET));
+                assert_eq!(check_access(&st, &allowed, access, || false).is_ok(), lock_control);
+                assert_eq!(check_access(&st, &allowed, access, || true), Ok(()));
+                #[cfg(not(feature = "desktop"))]
+                {
+                    let headless = rt.block_on(super::hosting::unlock_check(&node.sh, access));
+                    assert_eq!(check_access(&st, &allowed, access, headless), Ok(()));
+                }
+                st.store.get_mut(&allowed).unwrap().auto_accept = false;
+                assert_eq!(check_access(&st, &allowed, access, || true), Err(net::CLOSE_LOCKED));
+                st.store.get_mut(&allowed).unwrap().auto_accept = true;
             }
-            assert_eq!(linux_access(&st, &allowed, Access::Shell).is_ok(), lock_control);
-            assert_eq!(linux_access(&st, &allowed, Access::Command), Ok(()));
         }
     }
     rt.block_on(node.stop());

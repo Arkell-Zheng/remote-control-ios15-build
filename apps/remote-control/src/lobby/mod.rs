@@ -3,6 +3,8 @@
 //! notification area: closing the window hides it, 退出 there quits.
 
 mod backend;
+#[cfg(windows)]
+pub(crate) mod handoff;
 #[cfg_attr(target_os = "macos", path = "../mac/lobby_host.rs")]
 mod host;
 mod qr;

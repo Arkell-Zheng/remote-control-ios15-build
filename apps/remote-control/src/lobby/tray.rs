@@ -30,7 +30,7 @@ use windows::{
     core::{HSTRING, PCWSTR, w},
 };
 
-const CLASS: PCWSTR = w!("remote-control-tray");
+pub(super) const CLASS: PCWSTR = w!("remote-control-tray");
 /// From the icon (`uCallbackMessage`).
 const WM_TRAY: u32 = WM_APP + 1;
 /// From a second lobby: show the window.
