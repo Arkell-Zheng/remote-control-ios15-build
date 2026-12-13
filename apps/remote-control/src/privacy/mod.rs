@@ -188,7 +188,7 @@ impl PrivacyController {
             }),
         };
         if let Some(vd) = &ctrl.inner.vdisplay { vd.bind_display_gate(Arc::downgrade(&ctrl.inner)); }
-        if !cfg!(test) && let Err(e) = ctrl.recover_if_needed(false) {
+        if !cfg!(test) && let Err(e) = ctrl.recover_from_marker(false, true) {
             ctrl.mark_restore_pending(None, None, true);
             log!("privacy: retained recovery file: {e:#}");
         }
@@ -859,12 +859,15 @@ impl PrivacyController {
 
     /// Called when the node/service stops. On OS shutdown/reboot (`os_shutdown`),
     /// restores displays and removes the recovery marker without locking.
-    pub fn shutdown(&self, os_shutdown: bool) {
+    pub fn shutdown(&self, os_shutdown: bool) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
+        if let Some(vd) = &self.inner.vdisplay { vd.cancel_persistent_restore(); }
         if os_shutdown && self.is_recovering() {
-            let _ = self.recover_if_needed(false); // Windows itself is shutting down; no session can resume.
+            self.recover_if_needed(false) // Windows itself is shutting down; no session can resume.
         } else if self.is_active() {
-            let _ = self.disable_locked(!os_shutdown);
+            self.disable_locked(!os_shutdown)
+        } else {
+            Ok(())
         }
     }
 }

@@ -15,6 +15,15 @@ impl PrivacyController {
         result.map(Some)
     }
 
+    pub(crate) fn restore_persistent(gate: &Weak<Inner>) {
+        let Some(inner) = gate.upgrade() else { return; };
+        let ctrl = Self { inner };
+        let _op = ctrl.inner.op_lock.lock().unwrap();
+        if !ctrl.is_active() && let Some(vd) = &ctrl.inner.vdisplay {
+            vd.restore_persistent_locked();
+        }
+    }
+
     pub(crate) fn set_display_dpi(&self, m: &crate::proto::MonitorDesc, percent: u16,
         peer: &str, session_id: usize) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();

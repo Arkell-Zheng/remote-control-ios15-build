@@ -177,6 +177,7 @@ fn reconnect_invalidates_a_collected_grace_expiry() {
             }),
             on_change: Mutex::new(None),
             display_gate: Mutex::new(None),
+            restore_pending: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             wake: std::sync::Condvar::new(),
             watchdog: Mutex::new(None),
@@ -831,6 +832,29 @@ fn reconcile_skips_when_guard_blocks() {
     assert!(!rep.changed());
     mgr.shutdown(false);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue52_persistent_restore_survives_a_closed_gate_and_is_consumed_once() {
+    use std::sync::atomic::Ordering;
+    let dir = std::env::temp_dir().join(iroh::SecretKey::generate().public().to_string());
+    let vd = VirtualDisplayManager::new("restore".into(), dir.join("vdisplays.txt"), None);
+    let pending = || vd.inner.restore_pending.load(Ordering::Acquire);
+    vd.bind_display_gate(std::sync::Weak::new());
+    vd.restore_persistent();
+    assert!(pending());
+
+    // A live, idle gate can now claim the startup work. Empty config never probes the driver.
+    let _privacy = crate::privacy::PrivacyController::new(dir.join("device.key"), false, Some(vd.clone()));
+    vd.resume_idle_expiry();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pending() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!pending());
+    vd.resume_idle_expiry();
+    assert!(!pending());
+    vd.shutdown(false);
 }
 
 #[test]

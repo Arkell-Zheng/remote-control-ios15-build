@@ -334,10 +334,7 @@ impl Node {
                     sh.changed();
                 }
             }));
-            let vd_restore = vd.clone();
-            let _ = std::thread::Builder::new()
-                .name("vdisplay-restore".into())
-                .spawn(move || vd_restore.restore_persistent());
+            vd.restore_persistent();
         }
         {
             // One after the other, not all at once (public relays rate-limit
@@ -429,13 +426,8 @@ impl Node {
         // After the sessions on them are gone, and before the service may
         // start: it would not know the controllers' displays (they would
         // never expire), and the persistent ones need pings until it does.
-        // Restore physical displays BEFORE tearing down virtual displays on handoff.
         #[cfg(win_mac_desktop)]
-        self.sh.privacy.shutdown(false);
-        #[cfg(win_mac_desktop)]
-        if let Some(vd) = &self.sh.vdisplay {
-            vd.shutdown(true);
-        }
+        self.shutdown_displays(false, true);
         self.sh.st.lock().unwrap().hosting = None;
         self.sh.lock.lock().unwrap().take();
         log!("node stopped for handoff");
@@ -489,21 +481,48 @@ impl Node {
         }
         let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
         self.sh.close_endpoint(left).await;
-        // Always restore physical displays BEFORE closing SudoVDA virtual displays.
         #[cfg(win_mac_desktop)]
-        self.sh.privacy.shutdown(code == net::CLOSE_SHUTDOWN);
-        #[cfg(win_mac_desktop)]
-        if let Some(vd) = &self.sh.vdisplay {
-            // In service mode, helper stops on user switch / logoff are followed
-            // by a new helper within ~0.5s: keeping the persistent displays
-            // avoids flicker and lets the new helper renew the 3s watchdog; on
-            // real service stop SudoVDA's 3s watchdog auto-cleans them. The
-            // controllers' displays go at once (the new helper would not know
-            // them). On shutdown or non-service exit, all go.
-            let keep = self.sh.opts.service && code != net::CLOSE_SHUTDOWN;
-            vd.shutdown(keep);
+        {
+            let os_shutdown = code == net::CLOSE_SHUTDOWN;
+            // Keep persistent displays across helper switches; the watchdog
+            // removes them if the service really stops.
+            self.shutdown_displays(os_shutdown, self.sh.opts.service && !os_shutdown);
         }
     }
+
+    #[cfg(win_mac_desktop)]
+    fn shutdown_displays(&self, os_shutdown: bool, keep_persistent: bool) {
+        #[cfg(windows)]
+        let restore = self.sh.privacy.shutdown(os_shutdown);
+        #[cfg(target_os = "macos")]
+        let restore = {
+            self.sh.privacy.shutdown(os_shutdown);
+            Ok(())
+        };
+        shutdown_displays_after_privacy(restore, || {
+            if let Some(vd) = &self.sh.vdisplay {
+                vd.shutdown(keep_persistent);
+            }
+        });
+    }
+}
+
+#[cfg(win_mac_desktop)]
+fn shutdown_displays_after_privacy(restore: Result<()>, shutdown: impl FnOnce()) {
+    match restore {
+        Ok(()) => shutdown(),
+        Err(e) => log!("privacy: restore not confirmed; leaving virtual displays attached: {e:#}"),
+    }
+}
+
+#[cfg(all(test, windows, feature = "desktop"))]
+#[test]
+fn unconfirmed_privacy_restore_does_not_remove_virtual_displays() {
+    let mut calls = 0;
+    shutdown_displays_after_privacy(Err(anyhow::anyhow!("restore pending")), || calls += 1);
+    assert_eq!(calls, 0);
+    shutdown_displays_after_privacy(Ok(()), || calls += 1);
+    assert_eq!(calls, 1);
 }
 
 pub(super) fn on_addr_change(sh: &Shared, ips_changed: bool) {

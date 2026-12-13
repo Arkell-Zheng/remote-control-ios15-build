@@ -71,6 +71,7 @@ pub(super) struct ManagerInner {
     /// Optional gate returning `false` while background display reconciliation
     /// must not run (e.g. while privacy screen is active with physical monitors off).
     pub(super) display_gate: Mutex<Option<std::sync::Weak<crate::privacy::Inner>>>,
+    pub(super) restore_pending: AtomicBool,
     pub(super) stop: AtomicBool,
     /// Wakes the watchdog when a display is added or on shutdown.
     pub(super) wake: std::sync::Condvar,
@@ -104,6 +105,7 @@ impl VirtualDisplayManager {
             }),
             on_change: Mutex::new(on_change),
             display_gate: Mutex::new(None),
+            restore_pending: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             wake: std::sync::Condvar::new(),
             watchdog: Mutex::new(None),
@@ -238,30 +240,38 @@ impl VirtualDisplayManager {
         *self.inner.watchdog.lock().unwrap() = handle;
     }
 
-    /// Restores all persistent displays saved in `vdisplays.txt` if the driver is installed.
     pub fn restore_persistent(&self) {
-        if let Err(e) = self.background(None, |_| {
-            if !vdisplay_driver::driver_installed() {
-                return Ok(());
+        self.inner.restore_pending.store(true, Ordering::Release);
+        self.spawn_pending_restore();
+    }
+
+    pub(crate) fn cancel_persistent_restore(&self) {
+        self.inner.restore_pending.store(false, Ordering::Release);
+    }
+
+    fn spawn_pending_restore(&self) {
+        if !self.inner.restore_pending.load(Ordering::Acquire) { return; }
+        let Some(gate) = self.inner.display_gate.lock().unwrap().clone() else { return; };
+        if let Err(e) = thread::Builder::new()
+            .name("vdisplay-restore".into())
+            .spawn(move || crate::privacy::PrivacyController::restore_persistent(&gate))
+        {
+            log!("vdisplay: could not start persistent restore: {e:#}");
+        }
+    }
+
+    /// Startup and recovery may race. Only the worker holding the idle privacy gate can claim the request.
+    pub(crate) fn restore_persistent_locked(&self) {
+        if !self.inner.restore_pending.swap(false, Ordering::AcqRel) { return; }
+        let saved = self.inner.state.lock().unwrap().config.displays.clone();
+        if saved.is_empty() || !vdisplay_driver::driver_installed() { return; }
+        log!("vdisplay: restoring {} persistent virtual display(s)", saved.len());
+        for d in saved {
+            if let Err(e) =
+                self.create_persistent(Some(d.slot), d.width, d.height, d.hz, d.dpi_percent, true)
+            {
+                log!("vdisplay: failed to restore persistent slot {}: {e:#}", d.slot);
             }
-            let saved = {
-                let st = self.inner.state.lock().unwrap();
-                st.config.displays.clone()
-            };
-            if saved.is_empty() {
-                return Ok(());
-            }
-            log!("vdisplay: restoring {} persistent virtual display(s)", saved.len());
-            for d in saved {
-                if let Err(e) =
-                    self.create_persistent(Some(d.slot), d.width, d.height, d.hz, d.dpi_percent, true)
-                {
-                    log!("vdisplay: failed to restore persistent slot {}: {e:#}", d.slot);
-                }
-            }
-            Ok(())
-        }) {
-            log!("vdisplay: persistent restore: {e:#}");
         }
     }
 
@@ -1110,8 +1120,9 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// Recovery can postpone expiry for more than just the privacy owner.
+    /// Both recovery paths call this only after the layout is verified and the marker cleared.
     pub(crate) fn resume_idle_expiry(&self) {
+        self.spawn_pending_restore();
         let owners = {
             let st = self.inner.state.lock().unwrap();
             st.displays

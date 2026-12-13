@@ -115,7 +115,7 @@ impl PrivacyController {
         self.recover_from_marker(lock_first, false)
     }
 
-    pub(super) fn recover_from_marker(&self, lock_first: bool, reconnect: bool) -> Result<()> {
+    pub(super) fn recover_from_marker(&self, lock_first: bool, passive: bool) -> Result<()> {
         let path = &self.inner.recovery_file;
         if !path.try_exists()? {
             if self.inner.recovery.lock().unwrap().is_some() {
@@ -131,14 +131,14 @@ impl PrivacyController {
         let pause = desktop_icons::pause_auto_guard();
         let managed = self.inner.vdisplay.as_ref().map(|vd| vd.list()).unwrap_or_default();
         let pending = self.inner.recovery.lock().unwrap().clone();
-        let owned_teardown = !reconnect && pending.as_ref().is_some_and(|p| p.owner.is_some());
+        let owned_teardown = !passive && pending.as_ref().is_some_and(|p| p.owner.is_some());
         // Only a stale record or new connection needs a passive preflight. Active teardown
         // must still be able to lock and restore when the current desktop cannot be queried.
         let (before, before_modes) = if owned_teardown { Default::default() } else { query_active_config()? };
-        let physical_visible = before.iter().any(|p|
+        let physical_visible = |paths: &[DISPLAYCONFIG_PATH_INFO]| paths.iter().any(|p|
             !is_headless_placeholder_path(p) && !path_is_virtual(p, &managed));
         let Some(m) = marker else {
-            if !physical_visible {
+            if !physical_visible(&before) {
                 self.lock_for_recovery(lock_first)?;
                 restore_display_config(None, None);
             }
@@ -153,7 +153,7 @@ impl PrivacyController {
             (raw_paths, raw_modes)
         };
         let temporary = m.created_vdisp_id.as_deref();
-        if m.had_physical && physical_visible {
+        if m.had_physical && physical_visible(&before) {
             let temp = temporary.and_then(|id| managed.iter().find(|d| d.id.eq_ignore_ascii_case(id)));
             if temporary.is_some() && self.inner.vdisplay.is_none() {
                 bail!("无法核实临时隐私屏 / Cannot verify the temporary privacy display");
@@ -169,14 +169,14 @@ impl PrivacyController {
             }
             let matches = |p: &[DISPLAYCONFIG_PATH_INFO], q: &[DISPLAYCONFIG_MODE_INFO]|
                 same_saved_layout_with_managed(&paths, &modes, p, q, &managed);
-            let ready = matches(&before, &before_modes);
+            let ready = check_saved_layout(&paths, &modes, &before, &before_modes, &managed)
+                .inspect_err(|diff| log!("privacy: saved layout mismatch: {diff:#}")).is_ok();
             let want = collect_active_targets(&paths);
             let live_phys: Vec<_> = baseline.iter().copied().filter(|p| !path_is_virtual(p, &managed)).collect();
             let live = collect_active_targets(&live_phys);
-            // Reconnect may retire its own temporary display, never rewrite a mismatched visible desktop.
-            // Startup recovery (!reconnect) may also restore partial physical wake-ups or crash-leftover temp displays
-            // as long as no unknown output is active.
-            let may_restore = !reconnect && !live.is_empty() && live.iter().all(|id| want.contains(id));
+            // Startup and reconnect may only observe a mismatched visible desktop.
+            let may_restore = !passive && !live.is_empty() && live.iter().all(|id| want.contains(id));
+            if !ready && !passive && !may_restore { bail!(LAYOUT_MISMATCH); }
             let temp_slice = temp.map(std::slice::from_ref).unwrap_or_default();
             let baseline_managed: Vec<_> = managed.iter().filter(|d| temp.is_none_or(|t| d.id != t.id)).cloned().collect();
             if (ready && temp.is_some()) || (!ready && may_restore) {
@@ -207,7 +207,9 @@ impl PrivacyController {
                 },
                 |rollback| query_active_config().ok().map(|(p, q)| {
                     if rollback { same_saved_layout_with_managed(&baseline, &before_modes, &p, &q, temp_slice) }
-                    else { matches(&p, &q) && (!ready || same_saved_layout_with_managed(&baseline, &before_modes, &p, &q, &baseline_managed)) }
+                    else if passive && !ready {
+                        physical_visible(&p) && complete(&p, &q) && matches(&p, &q)
+                    } else { matches(&p, &q) && (!ready || same_saved_layout_with_managed(&baseline, &before_modes, &p, &q, &baseline_managed)) }
                 }),
                 || thread::sleep(Duration::from_millis(250)))?;
         } else {
@@ -454,16 +456,30 @@ pub(super) fn check_saved_layout(
         let q = now.iter().find(|q| same_target(p, q)).ok_or_else(|| error("missing output"))?;
         let (x,y,w,h) = source_rect(p, saved_modes).ok_or_else(|| error("saved source mode"))?;
         let (lx,ly,lw,lh) = source_rect(q, modes).ok_or_else(|| error("live source mode"))?;
-        if (w,h) != (lw,lh) { return Err(error("resolution")); }
-        if (x + dx,y + dy) != (lx,ly) { return Err(error("position")); }
-        if p.targetInfo.rotation != q.targetInfo.rotation { return Err(error("rotation")); }
-        if !same_refresh(p.targetInfo.refreshRate, q.targetInfo.refreshRate) { return Err(error("refresh rate")); }
+        let (x, y) = (x + dx, y + dy);
+        let rate_error = |field: &str, want: DISPLAYCONFIG_RATIONAL, got: DISPLAYCONFIG_RATIONAL|
+            error(&format!("{field}: expected {}/{}, got {}/{}", want.Numerator, want.Denominator, got.Numerator, got.Denominator));
+        if (w,h) != (lw,lh) { return Err(error(&format!("resolution: expected {w}x{h}, got {lw}x{lh}"))); }
+        if (x,y) != (lx,ly) { return Err(error(&format!("position: expected ({x},{y}), got ({lx},{ly})"))); }
+        if id.rotation != q.targetInfo.rotation {
+            return Err(error(&format!("rotation: expected {}, got {}", id.rotation.0, q.targetInfo.rotation.0)));
+        }
+        if !same_refresh(id.refreshRate, q.targetInfo.refreshRate) {
+            return Err(rate_error("refresh rate", id.refreshRate, q.targetInfo.refreshRate));
+        }
         if !path_is_virtual(p, managed) {
             let want = target_signal(p, saved_modes).ok_or_else(|| error("saved target signal"))?;
             let got = target_signal(q, modes).ok_or_else(|| error("target signal"))?;
-            if want.activeSize != got.activeSize { return Err(error("signal resolution")); }
-            if want.scanLineOrdering != got.scanLineOrdering { return Err(error("scan order")); }
-            if !same_refresh(want.vSyncFreq, got.vSyncFreq) { return Err(error("signal refresh rate")); }
+            if want.activeSize != got.activeSize {
+                return Err(error(&format!("signal resolution: expected {}x{}, got {}x{}",
+                    want.activeSize.cx, want.activeSize.cy, got.activeSize.cx, got.activeSize.cy)));
+            }
+            if want.scanLineOrdering != got.scanLineOrdering {
+                return Err(error(&format!("scan order: expected {}, got {}", want.scanLineOrdering.0, got.scanLineOrdering.0)));
+            }
+            if !same_refresh(want.vSyncFreq, got.vSyncFreq) {
+                return Err(rate_error("signal refresh rate", want.vSyncFreq, got.vSyncFreq));
+            }
         }
     }
     if let Some(q) = now.iter().find(|q| !expected.iter().any(|p| same_target(p,q)) && !path_is_virtual(q, managed)) {
@@ -504,17 +520,18 @@ pub(super) fn rollback_covers_targets(live: &[ActiveTargetKey], before: &[Active
     live.iter().all(|t| before.contains(t) || requested.contains(t))
 }
 
+const LAYOUT_MISMATCH: &str = "原显示器布局不匹配；请在被控机恢复原显示模式后重连 / Restore the original display mode locally, then reconnect";
+
 pub(super) fn recover_visible_layout(
     matches: bool, retire_temporary: bool, may_restore: bool, mut apply: impl FnMut(bool) -> Result<()>,
     mut observe: impl FnMut(bool) -> Option<bool>, mut wait: impl FnMut(),
 ) -> Result<()> {
-    if matches && !retire_temporary {
+    if !retire_temporary && (matches || !may_restore) {
+        // A previous helper's SudoVDA output may outlive it by ~3 s; wait for seven good samples without writing.
         if settle_saved_layout(|| observe(false), || {}, &mut wait) { return Ok(()); }
-        bail!("原显示器布局未稳定；未改动当前显示配置 / Original layout unstable; current settings left unchanged");
+        if matches { bail!("原显示器布局未稳定；未改动当前显示配置 / Original layout unstable; current settings left unchanged"); }
     }
-    if !matches && !may_restore {
-        bail!("原显示器布局不匹配；请在被控机恢复原显示模式后重连 / Restore the original display mode locally, then reconnect");
-    }
+    if !matches && !may_restore { bail!(LAYOUT_MISMATCH); }
     let attempt = apply(false).and_then(|()| {
         if !settle_saved_layout(|| observe(false), || {}, &mut wait) {
             bail!("原显示器布局未稳定恢复 / Original display layout did not stabilize");
@@ -531,6 +548,27 @@ pub(super) fn recover_visible_layout(
         return Err(e);
     }
     Ok(())
+}
+
+#[test]
+fn issue52_passive_recovery_accepts_a_late_stable_match_without_writing() {
+    let mut samples = 0;
+    recover_visible_layout(false, false, false,
+        |_| panic!("passive recovery must not apply or roll back"),
+        |_| { samples += 1; Some(samples > 12) }, || {}).unwrap();
+    assert_eq!(samples, 19, "three seconds of drift, then seven matching observations");
+}
+
+#[test]
+fn issue52_passive_recovery_exhausts_its_budget_without_writing() {
+    for owned_temp in [false, true] {
+        let mut waits = 0;
+        let err = recover_visible_layout(false, owned_temp, false,
+            |_| panic!("do not retire a temporary display or overwrite the desktop"),
+            |_| Some(owned_temp), || waits += 1).unwrap_err();
+        assert_eq!(waits, if owned_temp { 0 } else { 19 });
+        assert_eq!(err.to_string(), LAYOUT_MISMATCH);
+    }
 }
 
 fn log_recovery_outputs(stage: &str, paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) {
