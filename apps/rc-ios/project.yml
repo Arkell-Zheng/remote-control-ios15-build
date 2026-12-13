@@ -38,6 +38,9 @@ targets:
         UIApplicationSupportsIndirectInputEvents: true
         UIStatusBarHidden: false
         UIViewControllerBasedStatusBarAppearance: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSPhotoLibraryAddUsageDescription: 用于保存收到的照片和视频。
         NSCameraUsageDescription: 用于扫描电脑上的连接码或中转码二维码。
         NSLocalNetworkUsageDescription: 用于发现并连接同一局域网里运行 Remote Control 的电脑。
         UISupportedInterfaceOrientations:

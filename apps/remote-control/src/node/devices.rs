@@ -405,6 +405,7 @@ impl Node {
             }
             self.sh.ensure(&mut st, id);
         }
+        if !on { self.sh.revoke_file_offers(&mut st, id); }
         Ok(String::new())
     }
 

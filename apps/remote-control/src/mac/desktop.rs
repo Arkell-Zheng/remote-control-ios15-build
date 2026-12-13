@@ -77,6 +77,11 @@ pub fn secure_screen_hint() -> u8 {
 
 /// The session dictionary's `CGSSessionScreenIsLocked` key.
 pub fn screen_locked() -> bool {
+    session_state().1
+}
+
+/// (On the console, locked) from one Quartz snapshot. No dictionary is not a GUI session.
+pub(crate) fn session_state() -> (bool, bool) {
     use std::ffi::c_void;
     type CFDictionaryRef = *const c_void;
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -94,14 +99,18 @@ pub fn screen_locked() -> bool {
     unsafe {
         let d = CGSessionCopyCurrentDictionary();
         if d.is_null() {
-            return false;
+            return (false, false);
         }
-        let k = "CGSSessionScreenIsLocked";
-        let key = crate::macsys::cf_string(k);
-        let v = CFDictionaryGetValue(d, key);
-        let locked = !v.is_null() && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
-        CFRelease(key);
+        let flag = |name| {
+            let key = crate::macsys::cf_string(name);
+            if key.is_null() { return false; }
+            let v = CFDictionaryGetValue(d, key);
+            CFRelease(key);
+            !v.is_null() && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v)
+        };
+        // CGSession.h defines kCGSessionOnConsoleKey with the extra S in the CFString.
+        let state = (flag("kCGSSessionOnConsoleKey"), flag("CGSSessionScreenIsLocked"));
         CFRelease(d);
-        locked
+        state
     }
 }

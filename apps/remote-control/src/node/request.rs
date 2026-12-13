@@ -4,12 +4,63 @@ use super::pairing::fresh_wan_hints;
 use super::relay::relays_of;
 use super::state::process_alive;
 
+// A tray poll can receive text without making the window "open" for codes.
+// A replacement node must receive a fresh poll, even in the same process.
+#[cfg(win_mac_desktop)]
+struct TextLobby {
+    node: std::sync::Weak<Shared>,
+    window: String,
+    seen: Instant,
+}
+
+#[cfg(win_mac_desktop)]
+impl TextLobby {
+    fn alive(&self) -> bool {
+        self.seen.elapsed() < super::state::LOBBY_GONE && process_alive(&self.window)
+    }
+}
+
+#[cfg(all(test, win_mac_desktop))]
+#[test]
+fn text_lobby_requires_live_process_and_recent_poll_even_in_tray() {
+    let mut poll = TextLobby {
+        node: std::sync::Weak::new(), window: format!("{}-0", std::process::id()), seen: Instant::now(),
+    };
+    assert!(poll.alive());
+    poll.seen -= super::state::LOBBY_GONE;
+    assert!(!poll.alive());
+    poll.seen = Instant::now();
+    poll.window = "0-1".into();
+    assert!(!poll.alive());
+}
+
+#[cfg(win_mac_desktop)]
+static TEXT_LOBBY: Mutex<Option<TextLobby>> = Mutex::new(None);
+
+#[cfg(win_mac_desktop)]
+pub(super) fn text_lobby_active(sh: &Shared) -> bool {
+    TEXT_LOBBY.lock().unwrap().as_ref().is_some_and(|poll| {
+        std::ptr::eq(poll.node.as_ptr(), sh) && poll.alive()
+    })
+}
+
 impl Node {
     /// One request from the lobby (see the module comment and `lobby`).
     pub fn request(&self, line: &str) -> String {
         let f: Vec<&str> = line.split('\t').collect();
         let parse_id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         match f[0] {
+            #[cfg(feature = "desktop")]
+            "file-action" => {
+                let result = (|| -> Result<String> {
+                    let cmd = serde_json::from_str(f.get(1).context("missing file action")?)?;
+                    Ok(serde_json::to_string(&self.file_action(&cmd)?)?)
+                })();
+                return match result {
+                    Ok(payload) => format!("ok\t{payload}"),
+                    Err(e) => format!("err\t{e:#}"),
+                };
+            }
             "version" => return format!("ok\n{}\n", crate::release::APP_VERSION),
             #[cfg(not(win_mac_desktop))]
             "prepare-update" | "admin-check-update" | "admin-trigger-update" => {
@@ -59,10 +110,23 @@ impl Node {
             _ => {}
         }
         let _rt = self.sh.rt.enter();
+        #[cfg(win_mac_desktop)]
+        if let ["snapshot" | "peek", window, "file-text"] = f.as_slice() {
+            *TEXT_LOBBY.lock().unwrap() = Some(TextLobby {
+                node: Arc::downgrade(&self.sh), window: window.to_string(), seen: Instant::now(),
+            });
+        }
         let id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         let r = match f[0] {
             "snapshot" => Ok(self.snapshot(true, f.get(1).copied())),
             "peek" => Ok(self.snapshot(false, None)),
+            #[cfg(win_mac_desktop)]
+            "file-text" => {
+                let item = if super::hosting::text_access(&self.sh).is_ok() {
+                    self.sh.files.inbox.lock().unwrap().pop_front()
+                } else { None };
+                serde_json::to_string(&item).map_err(Into::into)
+            }
             "relay-probe" => {
                 let failed: Vec<Vec<RelayUrl>> = {
                     let st = self.sh.st.lock().unwrap();
@@ -150,6 +214,16 @@ impl Node {
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
+            "set-file-save-dir" => {
+                let path = f.get(1).copied().unwrap_or("");
+                if f.len() > 2 || path.contains(['\r', '\n', '\0'])
+                    || (!path.is_empty() && !std::path::Path::new(path).is_absolute())
+                {
+                    Err(anyhow!("invalid file save directory"))
+                } else {
+                    Ok(self.settings(|s| s.file_save_dir = (!path.is_empty()).then(|| path.to_owned())))
+                }
+            }
             "set-name" => Ok(self.settings(|s| s.name = clean(f.get(1).copied().unwrap_or("")))),
             "set-language" => Ok(self.settings(|s| s.language = crate::i18n::LangPref::parse(f.get(1).copied().unwrap_or("")))),
             "set-theme" => Ok(self.settings(|s| s.theme = crate::theme::ThemePref::parse(f.get(1).copied().unwrap_or("")))),
@@ -163,7 +237,12 @@ impl Node {
             "relay-use" => self.use_relay(f.get(1).copied().unwrap_or("")),
             "relay-no-primary" => Ok(self.no_primary()),
             "relay-remove" => self.remove_relay(f.get(1).copied().unwrap_or("")),
+            "disconnect-files" => {
+                self.disconnect_files();
+                Ok(String::new())
+            }
             "disconnect" => {
+                self.sh.files.disconnect(None);
                 if let Some(h) = &self.sh.st.lock().unwrap().hosting {
                     h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -271,9 +350,15 @@ impl Node {
             sh.opts.service as u8,
             crate::discovery::local_device_form()
         );
+        out += "files-supported\n";
+        #[cfg(win_mac_desktop)]
+        if !sh.files.inbox.lock().unwrap().is_empty() { out += "file-text\n"; }
+        if self.file_sessions_active() {
+            out += "files-active\n";
+        }
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -287,6 +372,7 @@ impl Node {
             s.hide_trans_tip as u8,
             s.theme_axes.as_str(),
             s.fleet_mode as u8,
+            s.file_save_dir.as_deref().unwrap_or(""),
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
@@ -775,7 +861,7 @@ fn test_pipe() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn my_session() -> u32 {
+pub(super) fn my_session() -> u32 {
     let mut s = 0u32;
     unsafe {
         let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(

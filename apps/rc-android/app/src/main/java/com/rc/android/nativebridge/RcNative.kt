@@ -2,6 +2,8 @@ package com.rc.android.nativebridge
 
 interface NativeCallback {
     fun onDevicesUpdated(devicesJson: String)
+    fun onFilePending(json: String) {}
+    fun onFileTransfersUpdated(json: String) {}
     fun onSessionState(sessionToken: Long, state: String, message: String)
     fun onStreamInfo(sessionToken: Long, width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int)
     fun onMonitors(sessionToken: Long, monitorsJson: String, currentIndex: Int)
@@ -53,6 +55,11 @@ object RcNative {
     /** [csv]: the current network's IPv4 addresses as "a.b.c.d/prefix" (which LAN addresses are reachable). */
     external fun nativeSetLocalSubnets(csv: String)
     external fun nativeSetDeviceName(name: String)
+    external fun nativeSendFiles(json: String): Boolean
+    external fun nativeSendFileText(json: String): Boolean
+    external fun nativePullFiles(json: String): Boolean
+    external fun nativeAcceptFiles(json: String): Boolean
+    external fun nativeDeclineFiles(json: String): Boolean
     /** Hardware form factor: 3 = phone, 4 = tablet. */
     external fun nativeSetSelfForm(form: Int)
     /** Sets or clears a local display alias for peer [idHex]. Blank restores the peer's own name. */

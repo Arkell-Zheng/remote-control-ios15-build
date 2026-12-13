@@ -60,6 +60,10 @@ pub fn clean(name: &str) -> String {
 }
 
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    write_atomic_with(path, content, std::fs::OpenOptions::new().write(true).create(true).truncate(true))
+}
+
+pub(crate) fn write_atomic_with(path: &Path, content: &[u8], options: &std::fs::OpenOptions) -> Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -71,8 +75,8 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("data");
     let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let mut f = options.open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
     let res = (|| -> Result<()> {
-        let mut f = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
         f.write_all(content).with_context(|| format!("write {}", tmp.display()))?;
         f.sync_all().with_context(|| format!("sync {}", tmp.display()))?;
         drop(f);
@@ -391,6 +395,7 @@ pub struct Settings {
     /// key (Mac habits: ⌘C copies). Off: the keys go where they sit, ⌘ is the
     /// Windows key and ⌃ is Ctrl. A Mac host always gets ⌘ as ⌘.
     pub cmd_as_ctrl: bool,
+    pub file_save_dir: Option<String>,
 }
 
 impl Default for Settings {
@@ -412,6 +417,7 @@ impl Default for Settings {
             fleet_mode: false,
             ai_admin: true,
             cmd_as_ctrl: false,
+            file_save_dir: None,
         }
     }
 }
@@ -451,6 +457,9 @@ impl Settings {
                     Some(("fleet_mode", v)) => s.fleet_mode = v.trim() == "1",
                     Some(("ai_admin", v)) => s.ai_admin = v.trim() != "0",
                     Some(("cmd_as_ctrl", v)) => s.cmd_as_ctrl = v.trim() == "1",
+                    Some(("file_save_dir", v)) if !v.contains(['\t', '\r', '\0']) && Path::new(v).is_absolute() => {
+                        s.file_save_dir = Some(v.to_owned());
+                    }
                     _ => {}
                 }
             }
@@ -481,6 +490,10 @@ impl Settings {
             self.ai_admin as u8,
             self.cmd_as_ctrl as u8,
         );
+        if let Some(dir) = &self.file_save_dir {
+            anyhow::ensure!(!dir.contains(['\t', '\r', '\n', '\0']), "invalid file save directory");
+            text += &format!("file_save_dir={dir}\n");
+        }
         write_atomic(path, text.as_bytes())
     }
 
@@ -697,6 +710,7 @@ mod tests {
             fleet_mode: true,
             ai_admin: false,
             cmd_as_ctrl: true,
+            file_save_dir: Some(if cfg!(windows) { "D:/收到的文件/Receipts=2026" } else { "/tmp/收到的文件/Receipts=2026" }.into()),
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);

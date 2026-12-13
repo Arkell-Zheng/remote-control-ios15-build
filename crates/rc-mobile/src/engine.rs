@@ -107,6 +107,7 @@ enum PeerStatus {
 }
 
 struct PeerState {
+    files: Option<files::Handle>,
     name: String,
     form: u8,
     lan: Option<(SocketAddr, Instant)>,
@@ -168,6 +169,7 @@ impl Drop for Keeper {
 impl PeerState {
     fn new() -> Self {
         Self {
+            files: None,
             name: String::new(),
             form: FORM_UNKNOWN,
             lan: None,
@@ -581,6 +583,9 @@ fn take_session(inner: &Inner, generation: Option<u64>) -> Option<ActiveSession>
 }
 
 
+#[path = "files.rs"]
+pub mod files;
+
 pub struct Engine {
     rt: Runtime,
     inner: Arc<Inner>,
@@ -717,6 +722,9 @@ impl Engine {
         }
         self.disconnect();
         self.refresh_devices();
+        for sender in self.inner.peers.lock().unwrap().values().filter_map(|p| p.files.as_ref()) {
+            let _ = sender.send(files::Command::Refresh);
+        }
     }
 
     /// Publishes the current lobby state after the app has swapped its callback table.
@@ -2229,6 +2237,9 @@ impl Engine {
                 st.remove_device(&target);
             }
             let mut peers = self.inner.peers.lock().unwrap();
+            if let Some(sender) = peers.get_mut(&target).and_then(|p| p.files.take()) {
+                let _ = sender.send(files::Command::Stop);
+            }
             if was_remembered {
                 peers.get_mut(&target).map(|p| {
                     p.remembered = false;
@@ -2243,7 +2254,7 @@ impl Engine {
                     if let Some(c) = p.conn.take_if(|c| c.side().is_server()) {
                         c.close(0u32.into(), b"forgotten");
                         p.conn_since = None;
-                        p.status = PeerStatus::Offline;
+                        p.file_peer_offline();
                     }
                     p.redial()
                 })
@@ -2984,7 +2995,7 @@ async fn serve_meet(inner: Arc<Inner>, conn: Connection) {
                 .is_some_and(|c| c.stable_id() == conn.stable_id())
         {
             p.conn = None;
-            p.status = PeerStatus::Offline;
+            p.file_peer_offline();
             p.wake.notify_one();
             changed = true;
         }
@@ -3052,6 +3063,7 @@ fn purge_cached_addrs(inner: &Inner, id: &EndpointId, key: &(Arc<Notify>, u64)) 
 }
 
 fn reset_peer_for_lan(p: &mut PeerState) {
+    if let Some(tx) = p.files.take() { let _ = tx.send(files::Command::Stop); }
     p.remembered = false;
     p.tell_remember = false;
     p.ask = Ask::None;
@@ -3255,6 +3267,7 @@ fn on_hi(
     }
     let notice = heard(&mut st, &mut peers, from, event, &inner.guests_wake);
     let mine = if let Some(p) = peers.get_mut(&from) {
+        p.file_hint(inner, from, event);
         let mine = wish_for(&st, &from, p);
         if mine == EVENT_NO { p.say_no = false; }
         mine
@@ -3389,7 +3402,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                             let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key)) else { continue };
                             // An incoming connection established meanwhile still shows the card.
                             if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
-                                p.status = PeerStatus::Offline;
+                                p.file_peer_offline();
                                 p.rtt_filter.reset();
                                 p.conn = None;
                             }
@@ -3443,7 +3456,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                             p.status = PeerStatus::Checking;
                             forget_peer_local(&mut st, &mut peers, &id, &inner.guests_wake);
                         } else if st.is_remembered(&id) {
-                            p.status = PeerStatus::Offline;
+                            p.file_peer_offline();
                         } else {
                             peers.remove(&id);
                         }
@@ -3498,6 +3511,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     } else {
                         PeerStatus::Online { rtt_ms: shown_rtt.round() as i32, path: path_kind }
                     };
+                    p.file_hint(&inner, id, reply_ev);
                     let flags = (p.remembered, p.lan_addr().is_some());
                     if event == EVENT_REMEMBER {
                         st.set_tell_remember(&id, false);
@@ -3552,7 +3566,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                                 {
                                     p.conn = None;
                                     p.rtt_filter.reset();
-                                    p.status = PeerStatus::Offline;
+                                    p.file_peer_offline();
                                 }
                             }
                             emit_devices(&inner);
@@ -3701,7 +3715,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key)) else { continue };
                     if p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id() || c.close_reason().is_some()) {
                         p.conn = None;
-                        p.status = PeerStatus::Offline;
+                        p.file_peer_offline();
                     }
                     p.fails = p.fails.saturating_add(1);
                     net_util::redial_backoff(p.fails)
@@ -4368,10 +4382,22 @@ mod keep_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn mobile_meet_hi_is_refused_and_does_not_trigger_ask_in() {
-        struct NoopCb;
+    pub(super) fn offline_inner(dir: &std::path::Path) -> Arc<Inner> {
+        offline_inner_with_file_events(dir, None)
+    }
+
+    pub(super) fn offline_inner_with_file_events(
+        dir: &std::path::Path,
+        file_events: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, String)>>,
+    ) -> Arc<Inner> {
+        struct NoopCb(Option<tokio::sync::mpsc::UnboundedSender<(&'static str, String)>>);
         impl Callback for NoopCb {
+            fn on_file_pending(&self, json: &str) {
+                if let Some(tx) = &self.0 { let _ = tx.send(("pending", json.to_owned())); }
+            }
+            fn on_file_transfers_updated(&self, json: &str) {
+                if let Some(tx) = &self.0 { let _ = tx.send(("jobs", json.to_owned())); }
+            }
             fn on_devices_updated(&self, _: &str) {}
             fn on_session_state(&self, _: u64, _: &str, _: &str) {}
             fn on_stream_info(&self, _: u64, _: i32, _: i32, _: &str, _: i32, _: i32) {}
@@ -4396,9 +4422,8 @@ mod keep_tests {
             fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
         }
 
-        let dir = std::env::temp_dir().join(format!("rc-mobile-hi-{}", SecretKey::generate().public()));
-        let (secret, store) = Store::load(&dir).unwrap();
-        let inner = Arc::new(Inner {
+        let (secret, store) = Store::load(dir).unwrap();
+        Arc::new(Inner {
             secret: secret.clone(),
             me: secret.public(),
             device_name: Mutex::new("Tablet".into()),
@@ -4420,13 +4445,18 @@ mod keep_tests {
             session_monitor_dpi: Mutex::new(BTreeMap::new()),
             audio: Mutex::new(AudioEngineState::default()),
             audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
-            cb: Arc::new(NoopCb),
+            cb: Arc::new(NoopCb(file_events)),
             detoured: AtomicBool::new(false),
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
-        });
+        })
+    }
 
+    #[tokio::test]
+    async fn mobile_meet_hi_is_refused_and_does_not_trigger_ask_in() {
+        let dir = std::env::temp_dir().join(format!("rc-mobile-hi-{}", SecretKey::generate().public()));
+        let inner = offline_inner(&dir);
         let server_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .alpns(vec![MEET_ALPN.to_vec()])
             .relay_mode(iroh::RelayMode::Disabled)

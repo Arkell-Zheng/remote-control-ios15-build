@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 mod batch;
 mod cc;
 mod discovery;
+mod files;
 #[cfg(feature = "desktop")]
 mod doctor;
 #[cfg_attr(unix, path = "unix/goaway.rs")]

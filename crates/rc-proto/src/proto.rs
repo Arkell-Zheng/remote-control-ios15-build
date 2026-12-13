@@ -28,6 +28,8 @@ pub const EVENT_FORGET: u8 = 2;
 pub const EVENT_ASK: u8 = 3;
 /// I did not agree to remember each other.
 pub const EVENT_NO: u8 = 4;
+/// Authenticated sender has a file offer for this peer.
+pub const EVENT_FILES_PENDING: u8 = 5;
 
 /// I have not met you (no code, not on my LAN, not in my list).
 pub const REFUSE_UNKNOWN: u8 = 1;

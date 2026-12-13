@@ -55,12 +55,14 @@ typedef struct RcCallbacks {
     /// Optional. With every stream info: whether the host is a Mac (it maps PC Ctrl to Command,
     /// Win to Control, Alt to Option), so the app shows its Mac controls.
     void (*on_host_mac)(void *ctx, uint64_t session_token, bool mac);
+    void (*on_file_pending)(void *ctx, const char *json);
+    void (*on_file_transfers_updated)(void *ctx, const char *json);
 } RcCallbacks;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 26 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 28 * sizeof(void *), "Unexpected RcCallbacks layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 26 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 28 * sizeof(void *), "Unexpected RcCallbacks layout");
 #endif
 
 void rc_string_free(char *s);
@@ -71,6 +73,11 @@ void rc_set_broadcasts(const char *csv);
 /// Current LAN interface IPv4 addresses and prefix lengths, comma-separated (e.g. 192.168.1.10/24).
 void rc_set_local_subnets(const char *csv);
 void rc_set_device_name(const char *name);
+bool rc_accept_files(const char *json);
+bool rc_decline_files(const char *json);
+bool rc_send_files(const char *json);
+bool rc_engine_send_text(const char *json);
+bool rc_pull_files(const char *json);
 /// Sets this device's hardware form factor (3 = phone, 4 = tablet).
 void rc_set_self_form(int32_t form);
 /// Sets or clears a local display alias for peer id_hex.

@@ -28,6 +28,14 @@ final class RcBridge {
             let s = RcBridge.str(json)
             RcBridge.main(ctx) { $0.onDevicesUpdated(s) }
         }
+        cb.on_file_pending = { ctx, json in
+            let value = RcBridge.str(json)
+            RcBridge.main(ctx) { FileTransfers.shared.receiveOffer(value, model: $0) }
+        }
+        cb.on_file_transfers_updated = { ctx, json in
+            let value = RcBridge.str(json)
+            RcBridge.main(ctx) { FileTransfers.shared.update(value, model: $0) }
+        }
         cb.on_session_state = { ctx, token, state, message in
             let s = RcBridge.str(state), m = RcBridge.str(message)
             RcBridge.sessionMain(ctx, token: token) { $0.onSessionState(s, m) }
@@ -146,6 +154,11 @@ final class RcBridge {
     func setLanTargets(_ csv: String) { rc_set_broadcasts(csv) }
     func setLocalSubnets(_ csv: String) { rc_set_local_subnets(csv) }
     func setDeviceName(_ name: String) { rc_set_device_name(name) }
+    func acceptFiles(_ json: String) -> Bool { rc_accept_files(json) }
+    func declineFiles(_ json: String) -> Bool { rc_decline_files(json) }
+    func sendFiles(_ json: String) -> Bool { rc_send_files(json) }
+    func sendText(_ json: String) -> Bool { rc_engine_send_text(json) }
+    func pullFiles(_ json: String) -> Bool { rc_pull_files(json) }
     func setSelfForm(_ form: Int) { rc_set_self_form(Int32(clamping: form)) }
     func renameDevice(id: String, alias: String) { rc_rename_device(id, alias) }
     func triggerScan() { rc_trigger_scan() }

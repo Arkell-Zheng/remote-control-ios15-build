@@ -1,6 +1,8 @@
 package com.rc.android.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -57,6 +59,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -71,12 +75,17 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -99,6 +108,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -112,6 +123,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.model.DeviceItem
 import com.rc.android.model.RcUiState
+import com.rc.android.state.RcViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -139,6 +151,27 @@ fun DevicesScreen(
     val c = RcThemeColors.current
     val s = RcL10n.current
     val clipboard = LocalClipboardManager.current
+    val fileVm: RcViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
+    val pendingSendPeerId = rememberSaveable { mutableStateOf<String?>(null) }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { files ->
+        takeFileSendPeer(pendingSendPeerId)?.let { fileVm.sendFiles(it, files) }
+    }
+    val sendFiles: (DeviceItem) -> Unit = { device ->
+        if (!device.isOnline) {
+            fileVm.showToast(s.fileTargetOffline)
+        } else if (pendingSendPeerId.value == null) {
+            pendingSendPeerId.value = device.id
+            filePicker.launch(arrayOf("*/*"))
+        }
+    }
+    var textPeer by remember { mutableStateOf<String?>(null) }
+    val sendText: (DeviceItem) -> Unit = { device ->
+        if (device.isOnline) textPeer = device.id else fileVm.showToast(s.fileTargetOffline)
+    }
+    val incomingTexts by RcViewModel.receivedTexts.collectAsState()
+    val pendingFiles by fileVm.pendingFiles.collectAsState()
+    val busyFiles by fileVm.receivingFiles.collectAsState()
+    val recentFile by fileVm.lastReceivedFile.collectAsState()
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val pullState = rememberPullToRefreshState()
@@ -177,12 +210,14 @@ fun DevicesScreen(
         }
     }
 
-    BackHandler(enabled = addSheetOpen || renamingDeviceId != null) {
-        if (renamingDeviceId != null) {
-            renamingDeviceId = null
-        } else {
-            addSheetOpen = false
-            onClearPasteFeedback()
+    BackHandler(enabled = addSheetOpen || textPeer != null || renamingDeviceId != null) {
+        when {
+            textPeer != null -> textPeer = null
+            renamingDeviceId != null -> renamingDeviceId = null
+            else -> {
+                addSheetOpen = false
+                onClearPasteFeedback()
+            }
         }
     }
 
@@ -198,7 +233,7 @@ fun DevicesScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .glassBackdropSource(glassBackdrop, active = addSheetOpen),
+                .glassBackdropSource(glassBackdrop, active = addSheetOpen || textPeer != null),
         ) {
             AmbientWallpaperBackground()
 
@@ -371,6 +406,14 @@ fun DevicesScreen(
                         ),
                         verticalArrangement = Arrangement.spacedBy(22.dp),
                     ) {
+                        val hasFileDelivery = incomingTexts.isNotEmpty() || recentFile != null || state.devices.any { d ->
+                            val offer = pendingFiles[d.id]
+                            d.isOnline && offer != null && !offer.confirm &&
+                                !(offer.count == offer.textCount && d.id in busyFiles)
+                        }
+                        if (hasFileDelivery) {
+                            item(key = "file_delivery") { FilePendingRows(state.devices) }
+                        }
                         if (state.initError != null) {
                             item(key = "init_error") {
                                 LiquidGlassGroup(cornerRadius = 18.dp) {
@@ -408,6 +451,8 @@ fun DevicesScreen(
                                     onCancelRemember = onCancelRemember,
                                     onForgetDevice = onForgetDevice,
                                     onRetryDevice = onRetryDevice,
+                                    onSendFiles = sendFiles,
+                                    onSendText = sendText,
                                 )
                             }
                         } else if (state.devices.isEmpty()) {
@@ -462,6 +507,8 @@ fun DevicesScreen(
                                     onCancelRemember = onCancelRemember,
                                     onForgetDevice = onForgetDevice,
                                     onRetryDevice = onRetryDevice,
+                                    onSendFiles = sendFiles,
+                                    onSendText = sendText,
                                 )
                             }
                         }
@@ -824,6 +871,16 @@ fun DevicesScreen(
                 }
             }
         }
+
+        val textPeerName = textPeer?.let { peer ->
+            state.devices.firstOrNull { it.id == peer }?.name ?: peer.take(8)
+        }
+        SendTextDialog(
+            targetName = textPeerName,
+            backdrop = glassBackdrop,
+            onSend = { draft -> textPeer?.let { fileVm.sendText(it, draft) } ?: false },
+            onDismiss = { textPeer = null },
+        )
     }
 }
 
@@ -920,6 +977,9 @@ private fun DeviceSectionHeader(
     }
 }
 
+internal fun takeFileSendPeer(pending: MutableState<String?>): String? =
+    pending.value.also { pending.value = null }
+
 @Composable
 private fun DeviceGroupSection(
     title: String,
@@ -938,6 +998,8 @@ private fun DeviceGroupSection(
     onCancelRemember: (DeviceItem) -> Unit,
     onForgetDevice: (DeviceItem) -> Unit,
     onRetryDevice: (DeviceItem) -> Unit,
+    onSendFiles: (DeviceItem) -> Unit,
+    onSendText: (DeviceItem) -> Unit,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -954,26 +1016,30 @@ private fun DeviceGroupSection(
                         horizontalArrangement = Arrangement.spacedBy(11.dp),
                     ) {
                         pair.forEach { device ->
-                            LiquidGlassGroup(
-                                muted = isOfflineSection,
-                                cornerRadius = 20.dp,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                DeviceRow(
-                                    device = device,
-                                    isRenaming = renamingDeviceId == device.id,
-                                    animationsActive = animationsActive,
-                                    onStartRename = { onStartRename(device) },
-                                    onCommitRename = { onCommitRename(device, it) },
-                                    onCancelRename = onCancelRename,
-                                    onSelect = { onSelectDevice(device) },
-                                    onRemember = { onRememberDevice(device) },
-                                    onAgree = { onAgreeRemember(device) },
-                                    onRefuse = { onRefuseRemember(device) },
-                                    onCancelAsk = { onCancelRemember(device) },
-                                    onForget = { onForgetDevice(device) },
-                                    onRetry = { onRetryDevice(device) },
-                                )
+                            key(device.id) {
+                                LiquidGlassGroup(
+                                    muted = isOfflineSection,
+                                    cornerRadius = 20.dp,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    DeviceRow(
+                                        device = device,
+                                        isRenaming = renamingDeviceId == device.id,
+                                        animationsActive = animationsActive,
+                                        onStartRename = { onStartRename(device) },
+                                        onCommitRename = { onCommitRename(device, it) },
+                                        onCancelRename = onCancelRename,
+                                        onSelect = { onSelectDevice(device) },
+                                        onRemember = { onRememberDevice(device) },
+                                        onAgree = { onAgreeRemember(device) },
+                                        onRefuse = { onRefuseRemember(device) },
+                                        onCancelAsk = { onCancelRemember(device) },
+                                        onForget = { onForgetDevice(device) },
+                                        onRetry = { onRetryDevice(device) },
+                                        onSendFiles = { onSendFiles(device) },
+                                        onSendText = { onSendText(device) },
+                                    )
+                                }
                             }
                         }
                         if (pair.size == 1) {
@@ -986,21 +1052,25 @@ private fun DeviceGroupSection(
             // Portrait: iOS Inset Grouped frosted glass card
             LiquidGlassGroup(muted = isOfflineSection, cornerRadius = 22.dp) {
                 devices.forEachIndexed { idx, device ->
-                    DeviceRow(
-                        device = device,
-                        isRenaming = renamingDeviceId == device.id,
-                        animationsActive = animationsActive,
-                        onStartRename = { onStartRename(device) },
-                        onCommitRename = { onCommitRename(device, it) },
-                        onCancelRename = onCancelRename,
-                        onSelect = { onSelectDevice(device) },
-                        onRemember = { onRememberDevice(device) },
-                        onAgree = { onAgreeRemember(device) },
-                        onRefuse = { onRefuseRemember(device) },
-                        onCancelAsk = { onCancelRemember(device) },
-                        onForget = { onForgetDevice(device) },
-                        onRetry = { onRetryDevice(device) },
-                    )
+                    key(device.id) {
+                        DeviceRow(
+                            device = device,
+                            isRenaming = renamingDeviceId == device.id,
+                            animationsActive = animationsActive,
+                            onStartRename = { onStartRename(device) },
+                            onCommitRename = { onCommitRename(device, it) },
+                            onCancelRename = onCancelRename,
+                            onSelect = { onSelectDevice(device) },
+                            onRemember = { onRememberDevice(device) },
+                            onAgree = { onAgreeRemember(device) },
+                            onRefuse = { onRefuseRemember(device) },
+                            onCancelAsk = { onCancelRemember(device) },
+                            onForget = { onForgetDevice(device) },
+                            onRetry = { onRetryDevice(device) },
+                            onSendFiles = { onSendFiles(device) },
+                            onSendText = { onSendText(device) },
+                        )
+                    }
                     if (idx < devices.lastIndex) {
                         HairlineDivider(modifier = Modifier.padding(start = 68.dp))
                     }
@@ -1025,6 +1095,8 @@ private fun DeviceRow(
     onCancelAsk: () -> Unit,
     onForget: () -> Unit,
     onRetry: () -> Unit,
+    onSendFiles: () -> Unit,
+    onSendText: () -> Unit,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -1238,6 +1310,8 @@ private fun DeviceRow(
                         onCancelAsk = onCancelAsk,
                         onRetry = onRetry,
                         onForget = onForget,
+                        onSendFiles = onSendFiles,
+                        onSendText = onSendText,
                     )
                 }
             }
@@ -1263,6 +1337,8 @@ private fun DeviceRow(
                         onCancelAsk = onCancelAsk,
                         onRetry = onRetry,
                         onForget = onForget,
+                        onSendFiles = onSendFiles,
+                        onSendText = onSendText,
                     )
                 }
             }
@@ -1280,16 +1356,23 @@ private fun InlineRenameField(
     val c = RcThemeColors.current
     val s = RcL10n.current
     val focusManager = LocalFocusManager.current
+    val windowInfo = LocalWindowInfo.current
+    val keyboard = LocalSoftwareKeyboardController.current
     val requester = remember { FocusRequester() }
     var value by remember(initialName) {
         mutableStateOf(TextFieldValue(initialName, selection = TextRange(0, initialName.length)))
     }
     var hadFocus by remember { mutableStateOf(false) }
     var committed by remember { mutableStateOf(false) }
+    var focusRequested by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        delay(40L)
-        runCatching { requester.requestFocus() }
+    LaunchedEffect(windowInfo.isWindowFocused) {
+        if (!focusRequested && windowInfo.isWindowFocused) {
+            focusRequested = true
+            withFrameNanos { }
+            runCatching { requester.requestFocus() }
+            keyboard?.show()
+        }
     }
 
     fun finishCommit() {
@@ -1376,13 +1459,14 @@ private fun DeviceMenuAnchor(
     onCancelAsk: () -> Unit,
     onRetry: () -> Unit,
     onForget: () -> Unit,
+    onSendFiles: () -> Unit,
+    onSendText: () -> Unit,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
     val canRecheck = device.status == "offline" || device.status == "unreachable" || device.status == "refused"
     val canRemove = device.remembered || canRecheck
     val canRemember = !device.remembered && device.isOnline && device.ask == "none"
-
     Box {
         Box(
             modifier = Modifier
@@ -1421,7 +1505,7 @@ private fun DeviceMenuAnchor(
             )
             Box(
                 modifier = Modifier
-                    .width(188.dp)
+                    .widthIn(min = 216.dp, max = 252.dp)
                     .shadow(
                         elevation = 16.dp,
                         shape = popShape,
@@ -1433,6 +1517,22 @@ private fun DeviceMenuAnchor(
                     .border(width = 0.9.dp, brush = popRim, shape = popShape),
             ) {
                 Column(modifier = Modifier.padding(6.dp)) {
+                    if (device.form != "phone" && device.form != "tablet") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SendTile(s.fileSend, Icons.Rounded.AttachFile) {
+                                onExpandedChange(false)
+                                onSendFiles()
+                            }
+                            SendTile(s.textTile, Icons.Rounded.TextFields) {
+                                onExpandedChange(false)
+                                onSendText()
+                            }
+                        }
+                        HairlineDivider(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                    }
                     PopoverMenuItem(
                         label = s.menuRename,
                         icon = Icons.Rounded.Edit,
@@ -1486,6 +1586,24 @@ private fun DeviceMenuAnchor(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.SendTile(label: String, icon: ImageVector, onClick: () -> Unit) {
+    val c = RcThemeColors.current
+    Column(
+        Modifier
+            .weight(1f)
+            .clip(RoundedCornerShape(12.dp))
+            .background(c.bgField)
+            .liquidPress(pressedScale = 0.97f, onClick = onClick)
+            .padding(vertical = 9.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = c.label, modifier = Modifier.size(21.dp))
+        Text(label, color = c.label, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }
 }
 

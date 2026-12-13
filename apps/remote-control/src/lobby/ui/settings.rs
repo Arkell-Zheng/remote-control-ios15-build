@@ -186,6 +186,26 @@ impl App {
             ui.scroll_to_rect(self_resp.rect, Some(Align::Center));
         }
 
+        if !backend::PREVIEW {
+            ui.add_space(22.0);
+            set_head(ui, tr("文件传输", "File transfer"), None);
+            group(ui, |ui| {
+                let custom = !snap.file_save_dir.is_empty();
+                let path = if custom { snap.file_save_dir.as_str() } else { tr("下载 / RemoteControl", "Downloads / RemoteControl") };
+                Item::new(Lead::Icon(ic::FOLDER), tr("文件默认保存位置", "Default download folder"))
+                    .desc(path)
+                    .first(true)
+                    .right_width(200.0)
+                    .show(ui, |ui| {
+                        if Btn::new(tr("更改", "Change")).enabled(self.file_picker.is_none()).show(ui).clicked() {
+                            self.file_picker = Some((None, card_files::start_picker(ui, true)));
+                        }
+                        if Btn::new(tr("恢复默认", "Reset")).look(Look::Ghost).enabled(custom).show(ui).clicked() {
+                            b.act("set-file-save-dir\t");
+                        }
+                    });
+            });
+        }
         ui.add_space(22.0);
         set_head(ui, tr("网络与发现", "Network & Discovery"), None);
         let net_hi = self.settings_highlight(ui.ctx(), SettingsTarget::NetCheck);

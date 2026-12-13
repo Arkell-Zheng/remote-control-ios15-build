@@ -1410,6 +1410,84 @@ pub(super) fn menu_item(ui: &mut egui::Ui, icon: Option<char>, text: &str, sub: 
     menu_item_enabled(ui, icon, text, sub, tick, danger, true)
 }
 
+/// Top horizontal 3-tile send bar inside a device card menu.
+/// Returns the clicked tile index (0..3) if any enabled tile was clicked.
+pub(super) fn menu_send_tiles(ui: &mut egui::Ui, tiles: [(char, &str, bool, Option<&str>); 3]) -> Option<usize> {
+    chrome_menu_motion(ui);
+    let pad_x = 4.0;
+    let gap = 5.0;
+    let height = 52.0;
+    let total_w = ui.available_width();
+    let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, height + 4.0), Sense::hover());
+    let inner_w = (total_w - pad_x * 2.0 - gap * 2.0).max(120.0);
+    let tile_w = inner_w / 3.0;
+    let c = pal();
+    let mut clicked = None;
+    for (idx, (_icon, label, enabled, hint)) in tiles.into_iter().enumerate() {
+        let left = row_rect.left() + pad_x + idx as f32 * (tile_w + gap);
+        let rect = Rect::from_min_size(pos2(left, row_rect.top() + 2.0), vec2(tile_w, height));
+        let id = ui.id().with(("send_tile", idx));
+        let mut r = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+        let hot = enabled && ui.rect_contains_pointer(rect);
+        let t = chrome_tween(ui.ctx(), id.with("hot"), hot as u8 as f32, 0.12, chrome_ease);
+        let p = ui.painter();
+        let base_fill = if enabled { c.fill } else { c.fill.gamma_multiply(0.55) };
+        let fill = base_fill.lerp_to_gamma(c.fill_hover, t);
+        p.rect_filled(rect, 10.0, fill);
+        let fade = if enabled { 1.0 } else { 0.36 };
+        let icon_color = c.text2.lerp_to_gamma(c.text, t).gamma_multiply(fade);
+        let label_color = c.text.gamma_multiply(fade);
+        let at = pos2(rect.center().x, rect.top() + 19.0);
+        #[cfg(windows)]
+        glyph(p, at, _icon, 17.0, icon_color);
+        #[cfg(not(windows))]
+        card_files::send_icon(p, at, idx, icon_color);
+        p.text(pos2(rect.center().x, rect.bottom() - 12.5), Align2::CENTER_CENTER, label, font(11.5), label_color);
+        if let Some(tip) = hint {
+            r = r.on_hover_text(tip);
+        }
+        if enabled {
+            r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.clicked() {
+                clicked = Some(idx);
+            }
+        }
+    }
+    clicked
+}
+
+/// Single-row menu toggle with a compact animated switch on the right.
+/// When `warn_on` is true, the active track and icon use warm amber instead of accent.
+pub(super) fn menu_toggle(ui: &mut egui::Ui, icon: char, text: &str, on: bool, warn_on: bool, hint: &str) -> egui::Response {
+    chrome_menu_motion(ui);
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, text));
+    let hot = ui.rect_contains_pointer(rect);
+    let ht = chrome_tween(ui.ctx(), r.id.with("hot"), hot as u8 as f32, 0.12, chrome_ease);
+    let on_t = chrome_tween(ui.ctx(), r.id.with("on"), on as u8 as f32, 0.2, chrome_ease);
+    let p = ui.painter();
+    let c = pal();
+    if ht > 0.0 {
+        p.rect_filled(rect, 9.0, c.fill_hover.gamma_multiply(ht));
+    }
+    let icon_on = if warn_on { c.amber_text } else { c.accent_text };
+    let icon_col = c.text2.lerp_to_gamma(icon_on, on_t);
+    glyph(p, pos2(rect.left() + 17.5, rect.center().y), icon, 15.0, icon_col);
+    p.text(pos2(rect.left() + 35.0, rect.center().y), Align2::LEFT_CENTER, text, font(13.5), c.text);
+
+    let track = Rect::from_min_size(pos2(rect.right() - 42.0, rect.center().y - 9.0), vec2(32.0, 18.0));
+    let track_on = if warn_on { c.amber } else { c.switch_on };
+    let track_col = c.switch_off.lerp_to_gamma(track_on, on_t);
+    p.rect_filled(track, 9.0, track_col);
+    let kx = egui::lerp((track.left() + 9.0)..=(track.right() - 9.0), on_t);
+    let kc = pos2(kx, track.center().y);
+    p.circle_filled(kc + vec2(0.0, 1.0), 7.0, rgba(0x000000, 0.16));
+    p.circle_filled(kc, 7.0, Color32::WHITE);
+
+    r.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// `.menu .sep`: a hairline, 5 points above and below.
 pub(super) fn menu_sep(ui: &mut egui::Ui) {
     chrome_menu_motion(ui);
@@ -1419,11 +1497,4 @@ pub(super) fn menu_sep(ui: &mut egui::Ui) {
         0.0,
         pal().sep,
     );
-}
-
-/// `.menu .mhead`: what the lines under it are about.
-pub(super) fn menu_head(ui: &mut egui::Ui, text: &str) {
-    chrome_menu_motion(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.7), Sense::hover());
-    ui.painter().text(pos2(rect.left() + 10.0, rect.top() + 5.0 + 8.3), Align2::LEFT_CENTER, text, font(11.5), pal().text3);
 }

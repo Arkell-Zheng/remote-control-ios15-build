@@ -107,6 +107,7 @@ impl Shared {
             }
             self.ensure(&mut st, id);
         }
+        if deleted { self.revoke_file_offers(&mut st, id); }
         Ok(deleted || cancelled)
     }
 

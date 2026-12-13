@@ -910,6 +910,14 @@ impl App {
             }
             ui.add_space(20.0);
             self.banners(ui, snap);
+            if snap.files_active {
+                banner(ui, Tint::Red, Lead::Icon(ic::DESKTOP), tr("正在传输文件", "File transfer in progress"), |ui| {
+                    if Btn::new(tr("停止传输", "Stop transfers")).look(Look::Danger).show(ui).clicked() {
+                        self.b.act("disconnect-files");
+                    }
+                });
+                ui.add_space(20.0);
+            }
 
             let sessions = self.b.sessions();
             let at_own_relay = snap.relays.iter().any(|r| r.state == "home");
@@ -1773,6 +1781,17 @@ impl App {
         let menu_open = egui::Popup::is_id_open(&ctx, more_id.with("popup")) || egui::Popup::is_id_open(&ctx, id.with("popup"));
         // `:hover` (also over the card's buttons); `:focus-within` keeps 「…」.
         let hot = ui.rect_contains_pointer(rect);
+        let own = d.listed && d.auto;
+        if !renaming && self.b.file_transfer().is_some() {
+            let sources = card_files::take_drop(ui, rect);
+            if !sources.is_empty() {
+                if let Some(error) = card_files::drop_error(&sources, online, d.phone, own) {
+                    self.toast(Tone::Warn, error);
+                } else {
+                    self.file_request(FileCommand::Send { peer: d.id, sources });
+                }
+            }
+        }
         let shown = hot || menu_open || renaming;
         let pointer = if hot { ctx.pointer_latest_pos() } else { None };
         let c = pal();
@@ -1839,7 +1858,7 @@ impl App {
         // green while controlled, warm while it asks.
         let av = Rect::from_min_size(pos2(rect.left() + 12.0, rect.center().y - 18.0), Vec2::splat(36.0));
         let av_mark = dev_mark(ui);
-        let faded = !ctl && !online && !unreachable;
+        let faded = !ctl && !online && (d.phone || !unreachable);
         let warm = asked && !ctl && !faded;
         if ctl {
             dev_shadow(&p, av, 11.0, 4.0, 12.0, -4.0, c.green);
@@ -1998,6 +2017,18 @@ impl App {
         } else if reconnecting {
             (sub, sub_color, spin) = (tr("正在重连…", "Reconnecting…").into(), c.amber_text, true);
         }
+        if !asked && !renaming && let Some(jobs) = self.file_jobs.get(&d.id)
+            && let Some(label) = card_files::badge(jobs, own)
+        {
+            let hit = Rect::from_min_size(pos2(tx, rect.top() + 32.0), vec2(tw, 19.0));
+            let badge = ui.interact(hit, id.with("file-badge"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            badge.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+            (sub, sub_color, spin) = (label, dev_blue_text(), false);
+            if let Some(job) = card_files::cancel_menu(&badge, jobs, own) {
+                self.file_request(FileCommand::Cancel { peer: d.id, job });
+            }
+        }
         let spin_w = if spin { 13.0 + 6.0 } else { 0.0 };
         let sub_g = one_line(ui, &sub, font(11.5), lit(sub_color), tw - spin_w);
         let sub_cy = rect.top() + if renaming { 45.5 } else { 41.3 };
@@ -2120,6 +2151,36 @@ impl App {
     pub(super) fn row_menu(&mut self, ui: &mut egui::Ui, d: &Dev) {
         let online = matches!(d.status, Status::Online { .. });
         let can_term = !self.host_only && !d.phone;
+        if self.b.file_transfer().is_some() {
+            let can_send = d.send_online().is_some();
+            let can_file = self.file_picker.is_none() && can_send;
+            let can_folder = self.file_picker.is_none() && online && !d.phone;
+            let offline_hint = (!can_send).then(|| tr("仅我的设备支持离线待取", "Offline pending delivery is only for My Devices"));
+            let folder_hint = if !can_send {
+                offline_hint
+            } else if d.phone || !online {
+                Some(card_files::folder_message())
+            } else {
+                None
+            };
+            if let Some(choice) = menu_send_tiles(
+                ui,
+                [
+                    (ic::FILE, tr("文件", "Files"), can_file, offline_hint),
+                    (ic::FOLDER, tr("文件夹", "Folder"), can_folder, folder_hint),
+                    (ic::TEXT, tr("文字", "Text"), can_send, offline_hint),
+                ],
+            ) {
+                ui.close();
+                match choice {
+                    0 => self.file_picker = Some((Some(d.id), card_files::start_picker(ui, false))),
+                    1 => self.file_picker = Some((Some(d.id), card_files::start_picker(ui, true))),
+                    2 => self.text_send = Some(TextSendModal::new(d.id, d.name.clone(), online)),
+                    _ => {}
+                }
+            }
+            menu_sep(ui);
+        }
         if can_term && menu_item_enabled(ui, Some(ic::TERM), tr("终端", "Terminal"), None, false, false, online).clicked() {
             ui.close();
             if super::backend::PREVIEW {
@@ -2154,36 +2215,32 @@ impl App {
                 ui.close();
             }
             menu_sep(ui);
-            menu_head(ui, tr("该设备连入本机时", "When controlling this PC"));
-            for (auto, title, sub) in [
-                (true, tr("我的设备", "My Devices"), tr("免确认", "Auto-accept")),
-                (false, tr("信任设备", "Trusted Devices"), tr("需确认", "Ask first")),
-            ] {
-                if menu_item(ui, None, title, Some(sub), d.auto == auto, false).clicked() {
-                    ui.close();
-                    if d.auto != auto {
-                        self.b.act(&format!("auto\t{}\t{}", d.id, auto as u8));
-                        self.scroll_to_dev = Some(d.id);
-                        self.highlight_dev = Some((d.id, Instant::now()));
-                        let msg = if auto {
-                            if is_en() {
-                                format!(
-                                    "\"{}\" can now connect without confirmation (set it on the other device too for two-way auto-accept)",
-                                    d.name
-                                )
-                            } else if d.phone {
-                                format!("「{}」以后连入本机免确认", d.name)
-                            } else {
-                                format!("「{}」以后连入本机免确认（如需双向免确认，请在对方设备同样设置）", d.name)
-                            }
-                        } else if is_en() {
-                            format!("\"{}\" will now ask before connecting to this PC", d.name)
-                        } else {
-                            format!("「{}」以后连入本机需确认", d.name)
-                        };
-                        self.toast(Tone::Ok, msg);
+            let toggle_hint = tr(
+                "开启后为「我的设备」，远控与传文件免确认；关闭后为「信任设备」，每次需确认",
+                "My Device when on (auto-accept); Trusted Device when off (ask first)",
+            );
+            if menu_toggle(ui, ic::SHIELD, tr("连入免确认", "Auto-accept"), d.auto, true, toggle_hint).clicked() {
+                let auto = !d.auto;
+                self.b.act(&format!("auto\t{}\t{}", d.id, auto as u8));
+                self.scroll_to_dev = Some(d.id);
+                self.highlight_dev = Some((d.id, Instant::now()));
+                let msg = if auto {
+                    if is_en() {
+                        format!(
+                            "\"{}\" can now connect without confirmation (set it on the other device too for two-way auto-accept)",
+                            d.name
+                        )
+                    } else if d.phone {
+                        format!("「{}」以后连入本机免确认", d.name)
+                    } else {
+                        format!("「{}」以后连入本机免确认（如需双向免确认，请在对方设备同样设置）", d.name)
                     }
-                }
+                } else if is_en() {
+                    format!("\"{}\" will now ask before connecting to this PC", d.name)
+                } else {
+                    format!("「{}」以后连入本机需确认", d.name)
+                };
+                self.toast(Tone::Ok, msg);
             }
         }
         if d.listed || can_term {
@@ -2279,6 +2336,130 @@ impl App {
             self.delete(c);
         } else if cancel {
             self.confirm = None;
+        }
+    }
+
+    pub(super) fn text_send_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut m) = self.text_send.take() else { return };
+        let online = self.b.text_target_online(m.id);
+        m.offline = online != Some(true);
+        let screen = ctx.content_rect();
+        let now = ctx.input(|i| i.time);
+        let since = |id: Id| egui::AreaState::load(ctx, id).and_then(|s| s.last_became_visible_at).map_or(0.0, |t| (now - t) as f32);
+        let veil = Id::new("text_send_veil");
+        let fade = chrome_ease_demo((since(veil) / 0.3).min(1.0));
+        let scrim = if theme::light() { rgba(0xe4e5e9, 0.38) } else { rgba(0x020308, 0.48) };
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Area::new(veil).order(Order::Foreground).fixed_pos(screen.min).fade_in(false).show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(r, 0.0, scrim.gamma_multiply(fade));
+            if resp.clicked() {
+                cancel = true;
+            }
+        });
+        let dlg = Id::new("text_send_dlg");
+        let t = since(dlg);
+        let p = chrome_spring_soft((t / 0.55).min(1.0));
+        if t < 0.55 || fade < 1.0 {
+            ctx.request_repaint();
+        }
+        let width = 380.0f32.min(screen.width() * 0.92);
+        let mut send = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let shown = egui::Area::new(dlg).order(Order::Tooltip).anchor(Align2::CENTER_CENTER, Vec2::ZERO).fade_in(false).show(ctx, |ui| {
+            ui.set_opacity(p.clamp(0.0, 1.0));
+            let bg = ui.painter().add(egui::Shape::Noop);
+            let frame = Frame::new().inner_margin(20).show(ui, |ui| {
+                ui.set_width(width - 40.0);
+                ui.horizontal(|ui| {
+                    let title = if is_en() { format!("Send to \"{}\"", m.name) } else { format!("发给「{}」", m.name) };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        let hot = ui.rect_contains_pointer(r);
+                        if hot {
+                            ui.painter().rect_filled(r, 8.0, pal().fill_hover);
+                        }
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, "×", font(16.0), if hot { pal().text } else { pal().text2 });
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            cancel = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(title).font(bold(16.0)).color(pal().text)).truncate());
+                        });
+                    });
+                });
+                ui.add_space(12.0);
+                Frame::new()
+                    .fill(pal().fill)
+                    .stroke(Stroke::new(1.0, pal().stroke))
+                    .corner_radius(12.0)
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(132.0).show(ui, |ui| {
+                            let e = ui.add(
+                                TextEdit::multiline(&mut m.body)
+                                    .id(Id::new("text_send_input"))
+                                    .frame(Frame::NONE)
+                                    .font(font(13.5))
+                                    .text_color(pal().text)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(4)
+                                    .hint_text(RichText::new(tr("输入或粘贴文字、链接…", "Type or paste text or a link…")).color(pal().text3)),
+                            );
+                            if m.focus {
+                                e.request_focus();
+                                m.focus = false;
+                            }
+                        });
+                    });
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let shortcut = if cfg!(target_os = "macos") {
+                        tr("⌘+Enter 发送", "⌘+Enter to send")
+                    } else {
+                        tr("Ctrl+Enter 发送", "Ctrl+Enter to send")
+                    };
+                    let error = m.error();
+                    let enabled = online.is_some() && error.is_none() && !m.body.trim().is_empty();
+                    send &= enabled;
+                    let color = if error.is_some() { pal().danger } else { pal().text3 };
+                    ui.label(RichText::new(error.unwrap_or(shortcut)).size(12.0).color(color));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let send_label = if online.is_none() {
+                            tr("不可发送", "Unavailable")
+                        } else if m.offline { tr("存入待取", "Queue") } else { tr("发送", "Send") };
+                        if Btn::new(send_label).look(Look::Primary).enabled(enabled).height(34.0).min_width(82.0).show(ui).clicked() {
+                            send = true;
+                        }
+                        if Btn::new(tr("取消", "Cancel")).height(34.0).min_width(72.0).show(ui).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+            let rect = frame.response.rect;
+            let (far, near) = if theme::light() {
+                (chrome_shadow(rect.shrink(24.0).translate(vec2(0.0, 40.0)), 22.0, 200.0, rgba(0x282c36, 0.32)), chrome_shadow(rect.translate(vec2(0.0, 10.0)), 22.0, 60.0, rgba(0x282c36, 0.1)))
+            } else {
+                (chrome_shadow(rect.shrink(20.0).translate(vec2(0.0, 40.0)), 22.0, 200.0, rgba(0x000000, 0.7)), chrome_shadow(rect.translate(vec2(0.0, 12.0)), 22.0, 64.0, rgba(0x000000, 0.35)))
+            };
+            let fill = egui::Shape::Rect(egui::epaint::RectShape::new(rect, 22.0, pal().pop, Stroke::new(1.0, pal().stroke), StrokeKind::Inside));
+            ui.painter().set(bg, egui::Shape::Vec(vec![far, near, fill, chrome_top_light(rect, 22.0, pal().btn_rim)]));
+        });
+        let s = 0.86 + 0.14 * p;
+        let lift = if p >= 1.0 {
+            egui::emath::TSTransform::IDENTITY
+        } else {
+            egui::emath::TSTransform::new(shown.response.rect.center().to_vec2() * (1.0 - s) + vec2(0.0, 10.0 * (1.0 - p)), s)
+        };
+        ctx.set_transform_layer(shown.response.layer_id, lift);
+        if !cancel && !send {
+            self.text_send = Some(m);
+            return;
+        }
+        card_files::clear_text_input(ctx);
+        if !cancel {
+            self.file_request(FileCommand::SendText { peer: m.id, text: m.body });
         }
     }
 

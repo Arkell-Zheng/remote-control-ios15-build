@@ -44,6 +44,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -83,11 +84,15 @@ import com.rc.android.model.backLeavesAtOnce
 import com.rc.android.state.RcViewModel
 import com.rc.android.ui.CreateVirtualDisplayOverlay
 import com.rc.android.ui.DevicesScreen
+import com.rc.android.ui.FileReceiveConsent
+import com.rc.android.ui.FileShareTarget
 import com.rc.android.ui.FloatingGlass
 import com.rc.android.ui.FullscreenScreen
 import com.rc.android.ui.HubScreen
+import com.rc.android.ui.IncomingTextBanner
 import com.rc.android.ui.QrScannerScreen
 import com.rc.android.ui.ReleaseNotesOverlay
+import com.rc.android.ui.TextPreviewSheet
 import com.rc.android.update.ReleaseNotesPayload
 import com.rc.android.update.ReleaseNotesStore
 import com.rc.android.ui.RcTheme
@@ -118,6 +123,9 @@ class MainActivity : ComponentActivity() {
             ),
         )
         vm.ensureInitialized(this)
+        if (savedInstanceState == null && intent.flags and android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            vm.handleTransferIntent(this, intent)
+        }
         // The "正在控制 X" notification (its 断开 button) needs this on Android 13+.
         vm.askNotificationPermission = {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -313,6 +321,9 @@ class MainActivity : ComponentActivity() {
             }
 
             RcTheme(darkTheme = isDark, strings = strings) {
+                val receivedTexts by RcViewModel.receivedTexts.collectAsState()
+                val textPreview by vm.textPreview.collectAsState()
+                val isFullscreenOverlay = state.layer == AppLayer.Fullscreen
                 val c = RcThemeColors.current
                 Box(
                     modifier = Modifier
@@ -616,6 +627,47 @@ class MainActivity : ComponentActivity() {
                         },
                     )
 
+                    val bannerText = if (state.layer != AppLayer.Devices && incomingAsk == null) {
+                        receivedTexts.firstOrNull()
+                    } else {
+                        null
+                    }
+                    IncomingTextBanner(
+                        item = bannerText,
+                        devices = state.devices,
+                        darkOverlay = isFullscreenOverlay,
+                        onPreview = { vm.textPreview.value = it },
+                        onAction = { vm.useText(this@MainActivity, it, open = it.isLink) },
+                        onDismiss = { vm.dismissText(this@MainActivity, it) },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .displayCutoutPadding()
+                            .statusBarsPadding()
+                            // Fullscreen capsule: 8 dp inset + 42 dp height.
+                            .padding(top = if (isFullscreenOverlay) 50.dp else 0.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+
+                    FileShareTarget(
+                        vm = vm,
+                        darkOverlay = isFullscreenOverlay,
+                    )
+
+                    FileReceiveConsent(
+                        vm = vm,
+                        devices = state.devices,
+                        darkOverlay = isFullscreenOverlay,
+                    )
+
+                    TextPreviewSheet(
+                        item = textPreview,
+                        devices = state.devices,
+                        darkOverlay = isFullscreenOverlay,
+                        onCopy = { vm.useText(this@MainActivity, it, open = false) },
+                        onOpenLink = { vm.useText(this@MainActivity, it, open = true) },
+                        onDismiss = { vm.textPreview.value = null },
+                    )
+
                     // Floating Liquid Glass Toast
                     AnimatedVisibility(
                         visible = state.toastMessage != null,
@@ -634,12 +686,12 @@ class MainActivity : ComponentActivity() {
                     ) {
                         FloatingGlass(
                             cornerRadius = 999.dp,
-                            darkOverlay = false,
+                            darkOverlay = isFullscreenOverlay,
                             elevation = 10.dp,
                         ) {
                             Text(
                                 text = state.toastMessage.orEmpty(),
-                                color = c.label,
+                                color = if (isFullscreenOverlay) Color.White else c.label,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
                                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
@@ -665,6 +717,11 @@ class MainActivity : ComponentActivity() {
         ThemeMode.Light -> false
         ThemeMode.Dark -> true
         ThemeMode.System -> isNightMode()
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        vm.handleTransferIntent(this, intent)
     }
 
     override fun onResume() {

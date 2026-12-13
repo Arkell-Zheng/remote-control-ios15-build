@@ -220,6 +220,8 @@ struct State {
     hidden: bool,
     /// The timer's text last drawn.
     shown_clock: String,
+    receiving: Box<dyn Fn() -> bool + Send>,
+    receiving_files: bool,
     x: i32,
     y: i32,
     glass: bool,
@@ -244,6 +246,12 @@ impl State {
 
 /// Shows the bar until the returned value is dropped.
 pub fn show(name: &str, on_click: impl Fn() + Send + 'static) -> Bar {
+    show_with_receiving(name, on_click, || false)
+}
+
+pub(crate) fn show_with_receiving(name: &str, on_click: impl Fn() + Send + 'static,
+    receiving: impl Fn() -> bool + Send + 'static,
+) -> Bar {
     let hwnd = Arc::new(AtomicIsize::new(0));
     let now = Instant::now();
     let st = State {
@@ -271,6 +279,8 @@ pub fn show(name: &str, on_click: impl Fn() + Send + 'static) -> Bar {
         tab_drag_start_ratio: 0.5,
         hidden: false,
         shown_clock: String::new(),
+        receiving: Box::new(receiving),
+        receiving_files: false,
         x: 0,
         y: 0,
         glass: false,
@@ -320,8 +330,11 @@ fn clock(d: Duration) -> String {
     }
 }
 
-fn label(name: &str) -> String {
-    if is_en() { format!("{name} is controlling this PC") } else { format!("「{name}」正在控制") }
+fn label(st: &State) -> String {
+    let name = &st.name;
+    let mut label = if is_en() { format!("{name} is controlling this PC") } else { format!("「{name}」正在控制") };
+    if st.receiving_files { label.push_str(tr(" · 正在接收文件", " · Receiving files")); }
+    label
 }
 
 fn hide_label() -> &'static str {
@@ -370,7 +383,7 @@ fn recompute_layout(hwnd: HWND, st: &mut State) {
     let mut m = Canvas::offscreen(1, 1, rgb(pal.solid));
     let f = m.font(px(12), false);
     let clock_sample = if st.started.elapsed().as_secs() >= 3600 { "0:00:00" } else { "00:00" };
-    st.text_w = m.text_width(&label(&st.name), f);
+    st.text_w = m.text_width(&label(st), f);
     st.clock_w = m.text_width(clock_sample, f);
     st.hide_w = px(MIN_HIDE_W).max(m.text_width(hide_label(), f) + px(18));
     st.button_w = px(MIN_BUTTON_W).max(m.text_width(button_label(), f) + px(22));
@@ -787,7 +800,7 @@ fn paint_bar(hwnd: HWND, st: &mut State) {
     c.circle(px(15), cy, px(3) + 1, Some(rgb(pal.red)), None);
     let f = c.font(px(12), false);
     let text_x = if is_en() { px(28) } else { px(26) };
-    c.text(&rect(text_x, 0, text_x + st.text_w + 2, ph), &label(&st.name), f, rgb(pal.text), false);
+    c.text(&rect(text_x, 0, text_x + st.text_w + 2, ph), &label(st), f, rgb(pal.text), false);
     st.shown_clock = clock(st.started.elapsed());
     let cx = text_x + st.text_w + px(8);
     c.text_alpha(&rect(cx, 0, cx + st.clock_w + 2, ph), &st.shown_clock, f, rgb(pal.clock), pal.clock_a, false);
@@ -979,8 +992,15 @@ fn watch(hwnd: HWND, st: &mut State) {
         return;
     }
     let now = Instant::now();
-    if near(hwnd, st) {
+    let receiving = (st.receiving)();
+    if receiving || near(hwnd, st) {
         st.last_near = now;
+    }
+    if receiving != st.receiving_files {
+        st.receiving_files = receiving;
+        recompute_layout(hwnd, st);
+        sync_windows(hwnd, st);
+        repaint(hwnd);
     }
     let open =
         st.tab().is_none() || HOOK.get().is_none() || st.started.elapsed() < FIRST_SHOW || now - st.last_near < LINGER;

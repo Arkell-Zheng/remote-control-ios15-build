@@ -38,6 +38,14 @@ struct JniCallback {
 }
 
 impl JniCallback {
+    fn file_event(&self, method: &str, json: &str) {
+        self.with_env(|env, obj| {
+            if let Ok(value) = env.new_string(json) {
+                let _ = env.call_method(obj, method, "(Ljava/lang/String;)V", &[JValue::Object(&value)]);
+            }
+        });
+    }
+
     fn with_env<F: FnOnce(&mut JNIEnv<'_>, &JObject<'_>)>(&self, f: F) {
         // Stays attached until the thread exits: attaching and detaching on every
         // callback is a full ART thread registration, ~200 times a second while
@@ -62,6 +70,14 @@ impl JniCallback {
 }
 
 impl Callback for JniCallback {
+    fn on_file_pending(&self, json: &str) {
+        self.file_event(rc_mobile::files::PENDING_CALLBACK, json);
+    }
+
+    fn on_file_transfers_updated(&self, json: &str) {
+        self.file_event(rc_mobile::files::TRANSFERS_CALLBACK, json);
+    }
+
     fn on_devices_updated(&self, devices_json: &str) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(devices_json) {
@@ -613,6 +629,52 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetLocalS
     if let Some(eng) = get_engine() {
         eng.set_local_subnets(&raw);
     }
+}
+
+fn file_operation(env: &mut JNIEnv<'_>, json: JString<'_>, op: rc_mobile::files::Operation) -> jboolean {
+    let json = jstr(env, json);
+    let Some(eng) = get_engine() else { return 0 };
+    if let Err(_err) = eng.file_operation(op, &json) {
+        #[cfg(target_os = "android")]
+        log::warn!("file_operation {op:?} rejected: {_err}");
+        return 0;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeAcceptFiles(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
+) -> jboolean {
+    file_operation(&mut env, json, rc_mobile::files::Operation::AcceptFiles)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDeclineFiles(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
+) -> jboolean {
+    file_operation(&mut env, json, rc_mobile::files::Operation::DeclineFiles)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendFiles(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
+) -> jboolean {
+    file_operation(&mut env, json, rc_mobile::files::Operation::SendFiles)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendFileText(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
+) -> jboolean {
+    file_operation(&mut env, json, rc_mobile::files::Operation::SendText)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativePullFiles(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
+) -> jboolean {
+    file_operation(&mut env, json, rc_mobile::files::Operation::PullFiles)
 }
 
 #[unsafe(no_mangle)]

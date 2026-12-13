@@ -93,9 +93,11 @@ pub struct RcCallbacks {
     /// Optional. With every stream info: whether the host is a Mac (it maps PC Ctrl to ⌘,
     /// Win to ⌃, Alt to ⌥), so the app shows its Mac controls.
     pub on_host_mac: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, mac: bool)>,
+    pub on_file_pending: Option<extern "C" fn(ctx: *mut c_void, json: *const c_char)>,
+    pub on_file_transfers_updated: Option<extern "C" fn(ctx: *mut c_void, json: *const c_char)>,
 }
 
-const _: () = assert!(size_of::<RcCallbacks>() == 26 * size_of::<usize>());
+const _: () = assert!(size_of::<RcCallbacks>() == 28 * size_of::<usize>());
 
 // SAFETY: the app promises `ctx` may be used from any thread and stays valid for callbacks
 // already in flight even when the table is replaced.
@@ -120,6 +122,20 @@ fn cs(s: &str) -> CString {
 }
 
 impl Callback for CCallback {
+    fn on_file_pending(&self, json: &str) {
+        let cb = self.current();
+        if let Some(emit) = cb.on_file_pending {
+            emit(cb.ctx, cs(json).as_ptr());
+        }
+    }
+
+    fn on_file_transfers_updated(&self, json: &str) {
+        let cb = self.current();
+        if let Some(emit) = cb.on_file_transfers_updated {
+            emit(cb.ctx, cs(json).as_ptr());
+        }
+    }
+
     fn on_devices_updated(&self, devices_json: &str) {
         let cb = self.current();
         let j = cs(devices_json);
@@ -438,6 +454,48 @@ pub unsafe extern "C" fn rc_set_device_name(name: *const c_char) {
             eng.set_device_name(&name);
         }
     })
+}
+
+unsafe fn file_operation(json: *const c_char, op: rc_mobile::files::Operation) -> bool {
+    ffi(|| false, || {
+        let json = unsafe { rstr(json) };
+        get_engine().is_some_and(|eng| eng.file_operation(op, &json).is_ok())
+    })
+}
+
+/// # Safety
+/// `json` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_accept_files(json: *const c_char) -> bool {
+    unsafe { file_operation(json, rc_mobile::files::Operation::AcceptFiles) }
+}
+
+/// # Safety
+/// `json` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_decline_files(json: *const c_char) -> bool {
+    unsafe { file_operation(json, rc_mobile::files::Operation::DeclineFiles) }
+}
+
+/// # Safety
+/// `json` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_send_files(json: *const c_char) -> bool {
+    unsafe { file_operation(json, rc_mobile::files::Operation::SendFiles) }
+}
+
+/// # Safety
+/// `json` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_engine_send_text(json: *const c_char) -> bool {
+    unsafe { file_operation(json, rc_mobile::files::Operation::SendText) }
+}
+
+/// # Safety
+/// `json` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_pull_files(json: *const c_char) -> bool {
+    unsafe { file_operation(json, rc_mobile::files::Operation::PullFiles) }
 }
 
 /// Sets this iOS/iPadOS device's hardware form factor (`3` = phone, `4` = tablet)
@@ -982,6 +1040,8 @@ mod tests {
             offset_of!(RcCallbacks, on_audio_pcm),
             offset_of!(RcCallbacks, on_clipboard),
             offset_of!(RcCallbacks, on_host_mac),
+            offset_of!(RcCallbacks, on_file_pending),
+            offset_of!(RcCallbacks, on_file_transfers_updated),
         ];
         for (index, offset) in offsets.into_iter().enumerate() {
             assert_eq!(offset, index * size_of::<usize>());
@@ -1091,6 +1151,8 @@ mod tests {
             on_audio_pcm: None,
             on_clipboard: None,
             on_host_mac: None,
+            on_file_pending: None,
+            on_file_transfers_updated: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
