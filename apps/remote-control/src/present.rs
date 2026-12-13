@@ -21,9 +21,12 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0},
         Graphics::{
-            Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D},
+            Direct3D11::{
+                D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11RenderTargetView, ID3D11Texture2D,
+            },
             Dxgi::{
-                Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+                Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
                 DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
@@ -51,8 +54,138 @@ pub struct Presenter {
     size: (u32, u32),
     /// None once it failed: the video processor draws from then on.
     shader: Option<ToRgb>,
+    nv12_path: Nv12Path,
     rtv: Option<ID3D11RenderTargetView>,
     vp: Option<Vp>,
+}
+
+type ProbeKey = (u32, u32);
+
+#[derive(Clone, Copy)]
+enum Nv12Path {
+    Unchecked,
+    Retry(ProbeKey, u8),
+    Shader(ProbeKey),
+    Vp(ProbeKey),
+}
+
+enum Probe {
+    Match,
+    Inconclusive,
+    Mismatch { mean_all: f64, mean_bottom: f64 },
+}
+
+fn compare_nv12_probe(vp: &[u8], shader: &[u8], w: usize, h: usize) -> Probe {
+    let (mut lo, mut hi) = ([u8::MAX; 3], [0u8; 3]);
+    let (mut all, mut bottom) = (0u32, 0u32);
+    let split = w * (h * 2 / 3);
+    for (i, (a, b)) in vp.chunks_exact(4).zip(shader.chunks_exact(4)).enumerate() {
+        for c in 0..3 {
+            let diff = u32::from(a[c].abs_diff(b[c]));
+            all += diff;
+            if i >= split { bottom += diff; }
+            lo[c] = lo[c].min(a[c]);
+            hi[c] = hi[c].max(a[c]);
+        }
+    }
+    let mean_all = all as f64 / (w * h * 3) as f64;
+    let mean_bottom = bottom as f64 / ((w * h - split) * 3) as f64;
+    if mean_all > 12.0 || mean_bottom > 15.0 {
+        Probe::Mismatch { mean_all, mean_bottom }
+    } else if (0..3).all(|c| hi[c] - lo[c] < 24) {
+        Probe::Inconclusive
+    } else {
+        Probe::Match
+    }
+}
+
+fn target_view<'a>(gpu: &Gpu, tex: &ID3D11Texture2D, slot: &'a mut Option<ID3D11RenderTargetView>)
+    -> Result<&'a ID3D11RenderTargetView>
+{
+    if slot.is_none() {
+        unsafe { gpu.device.CreateRenderTargetView(tex, None, Some(slot)) }.context("CreateRenderTargetView")?;
+    }
+    slot.as_ref().context("no render target")
+}
+
+// Check the actual decoder surface: a driver can accept its NV12 views yet sample the wrong rows.
+fn probe_nv12(gpu: &Gpu, shader: &mut ToRgb, pic: &Picture, stream: (u32, u32), key: ProbeKey, retries: u8)
+    -> Result<Nv12Path>
+{
+    const N: usize = 64;
+    let full = RECT { left: 0, top: 0, right: N as i32, bottom: N as i32 };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: N as u32, Height: N as u32, MipLevels: 1, ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, ..Default::default()
+    };
+    let texture = |d: &D3D11_TEXTURE2D_DESC| {
+        let mut t = None;
+        unsafe { gpu.device.CreateTexture2D(d, None, Some(&mut t)) }.context("CreateTexture2D(BGRA probe)")?;
+        t.context("no BGRA probe texture")
+    };
+    let by_vp = texture(&desc)?;
+    Vp::new(gpu, stream, (desc.Width, desc.Height), vp::YUV_709, vp::RGB_FULL)
+        .and_then(|v| v.blt(&pic.tex, pic.slice, &by_vp, full)).context("VP reference unavailable")?;
+    let by_shader = texture(&desc)?;
+    let mut view = None;
+    let rtv = target_view(gpu, &by_shader, &mut view)?;
+    if let Err(e) = shader.draw(gpu, pic, stream, rtv, full) {
+        crate::log!("NV12 probe shader: {e:#}; using video processor");
+        return Ok(Nv12Path::Vp(key));
+    }
+    let staging = texture(&D3D11_TEXTURE2D_DESC {
+        Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..desc
+    })?;
+    let read = |src: &ID3D11Texture2D| -> Result<Vec<u8>> {
+        let mut out = vec![0u8; N * N * 4];
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            gpu.ctx.CopyResource(&staging, src);
+            gpu.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).context("Map(BGRA probe)")?;
+            let pitch = m.RowPitch as usize;
+            let valid = !m.pData.is_null() && pitch >= N * 4;
+            if valid {
+                for (y, row) in out.chunks_exact_mut(N * 4).enumerate() {
+                    std::ptr::copy_nonoverlapping(m.pData.cast::<u8>().add(y * pitch), row.as_mut_ptr(), row.len());
+                }
+            }
+            gpu.ctx.Unmap(&staging, 0);
+            anyhow::ensure!(valid, "invalid BGRA probe mapping");
+        }
+        Ok(out)
+    };
+    Ok(match compare_nv12_probe(&read(&by_vp)?, &read(&by_shader)?, N, N) {
+        Probe::Mismatch { mean_all, mean_bottom } => {
+            crate::log!("NV12 probe mismatch: BindFlags=0x{:x} ArraySize={} slice={} mean_all={mean_all:.2} mean_bottom={mean_bottom:.2}; using video processor",
+                key.0, key.1, pic.slice);
+            Nv12Path::Vp(key)
+        }
+        Probe::Inconclusive if retries < 30 => Nv12Path::Retry(key, retries + 1),
+        _ => Nv12Path::Shader(key),
+    })
+}
+
+impl Nv12Path {
+    fn use_vp(&mut self, gpu: &Gpu, shader: &mut ToRgb, pic: &Picture, stream: (u32, u32)) -> Result<bool> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { pic.tex.GetDesc(&mut desc) };
+        if desc.Format != DXGI_FORMAT_NV12 { return Ok(false); }
+        let key = (desc.BindFlags, desc.ArraySize);
+        let retries = match *self {
+            Self::Shader(k) if k == key => return Ok(false),
+            Self::Vp(k) if k == key => return Ok(true),
+            Self::Retry(k, n) if k == key => n,
+            _ => 0,
+        };
+        let outcome = probe_nv12(gpu, shader, pic, stream, key, retries);
+        if let Some(e) = gpu.device_removed_reason() { return Err(e.into()); }
+        *self = outcome.unwrap_or_else(|e| {
+            crate::log!("NV12 probe unavailable: {e:#}; keeping picture shader");
+            Self::Shader(key)
+        });
+        Ok(matches!(self, Self::Vp(_)))
+    }
 }
 
 fn raw_client_size(hwnd: HWND) -> (i32, i32) {
@@ -117,7 +250,8 @@ impl Presenter {
                 }
                 None
             };
-            Ok(Presenter { hwnd, swap, waitable, wait_acquired: false, cur_latency: 1, size, shader, rtv: None, vp: None })
+            Ok(Presenter { hwnd, swap, waitable, wait_acquired: false, cur_latency: 1, size,
+                shader, nv12_path: Nv12Path::Unchecked, rtv: None, vp: None })
         }
     }
 
@@ -192,15 +326,14 @@ impl Presenter {
             }
             let dest = vp::letterbox(stream, self.size);
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            if !self.shade(gpu, pic, stream, &back, dest) {
-                if gpu.is_warp {
-                    return Err(windows::core::Error::new(windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED,
-                        "WARP has no usable picture shader").into());
-                }
+            if !self.shade(gpu, pic, stream, &back, dest)? {
                 if self.vp.as_ref().is_none_or(|v| v.input != stream) {
                     self.vp = Some(Vp::new(gpu, stream, self.size, vp::YUV_709, vp::RGB_FULL)?);
                 }
                 self.vp.as_ref().expect("set above").blt(&pic.tex, pic.slice, &back, dest)?;
+            }
+            if let Err(e) = self.overlay_cursor(gpu, stream, &back, dest) {
+                crate::log!("cursor overlay: {e:#}");
             }
             drop(back);
             let own_refresh = !crate::window::fullscreen() && crate::quality::frames_fit_screen();
@@ -217,53 +350,55 @@ impl Presenter {
         }
     }
 
-    /// Draws with the shader; false if there is none (any more).
-    fn shade(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32), back: &ID3D11Texture2D, dest: RECT) -> bool {
-        let Some(shader) = self.shader.as_mut() else { return false };
-        let r: Result<()> = (|| {
-            if self.rtv.is_none() {
-                let mut v = None;
-                unsafe { gpu.device.CreateRenderTargetView(back, None, Some(&mut v)) }.context("CreateRenderTargetView")?;
-                self.rtv = v;
+    fn shade(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32), back: &ID3D11Texture2D, dest: RECT) -> Result<bool> {
+        let Some(shader) = self.shader.as_mut() else { return Ok(false); };
+        if !gpu.is_warp && self.nv12_path.use_vp(gpu, shader, pic, stream)? { return Ok(false); }
+        let rtv = match target_view(gpu, back, &mut self.rtv) {
+            Ok(rtv) => rtv,
+            Err(e) if gpu.is_warp => return Err(e),
+            Err(e) => {
+                crate::log!("picture render target: {e:#}; the video processor draws");
+                return Ok(false);
             }
-            let rtv = self.rtv.as_ref().context("no render target")?;
-            shader.draw_target(gpu, pic, stream, rtv, dest, self.size)?;
-            if let Some(cur) = crate::window::host_cursor_overlay() {
-                let (tw, th) = crate::window::viewer_cursor_target_size(
-                    cur.disp_w,
-                    cur.disp_h,
-                    stream,
-                    self.size,
-                    cur.monitor_wh,
-                );
-                let hx = cur.hot_x as f32 * tw as f32 / cur.width.max(1) as f32;
-                let hy = cur.hot_y as f32 * th as f32 / cur.height.max(1) as f32;
-                let cx = dest.left as f32 + (cur.x_norm as f32 / 65535.0) * (dest.right - dest.left).max(1) as f32;
-                let cy = dest.top as f32 + (cur.y_norm as f32 / 65535.0) * (dest.bottom - dest.top).max(1) as f32;
-                shader.draw_cursor(
-                    gpu,
-                    rtv,
-                    cur.shape_id,
-                    cur.width,
-                    cur.height,
-                    &cur.bgra,
-                    cx - hx,
-                    cy - hy,
-                    tw as f32,
-                    th as f32,
-                    dest,
-                )?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = r {
-            let fallback = if gpu.is_warp { "" } else { "; the video processor draws" };
-            crate::log!("picture shader: {e:#}{fallback}");
+        };
+        if let Err(e) = shader.draw_target(gpu, pic, stream, rtv, dest, self.size) {
+            if gpu.is_warp { return Err(e.context("WARP picture shader")); }
+            crate::log!("picture shader: {e:#}; the video processor draws");
             self.shader = None;
             self.rtv = None;
-            return false;
+            return Ok(false);
         }
-        true
+        Ok(true)
+    }
+
+    fn overlay_cursor(&mut self, gpu: &Gpu, stream: (u32, u32), back: &ID3D11Texture2D, dest: RECT) -> Result<()> {
+        let Some(shader) = self.shader.as_mut() else { return Ok(()); };
+        let Some(cur) = crate::window::host_cursor_overlay() else { return Ok(()); };
+        let rtv = target_view(gpu, back, &mut self.rtv)?;
+        let (tw, th) = crate::window::viewer_cursor_target_size(
+            cur.disp_w,
+            cur.disp_h,
+            stream,
+            self.size,
+            cur.monitor_wh,
+        );
+        let hx = cur.hot_x as f32 * tw as f32 / cur.width.max(1) as f32;
+        let hy = cur.hot_y as f32 * th as f32 / cur.height.max(1) as f32;
+        let cx = dest.left as f32 + (cur.x_norm as f32 / 65535.0) * (dest.right - dest.left).max(1) as f32;
+        let cy = dest.top as f32 + (cur.y_norm as f32 / 65535.0) * (dest.bottom - dest.top).max(1) as f32;
+        shader.draw_cursor(
+            gpu,
+            rtv,
+            cur.shape_id,
+            cur.width,
+            cur.height,
+            &cur.bgra,
+            cx - hx,
+            cy - hy,
+            tw as f32,
+            th as f32,
+            dest,
+        )
     }
 
     /// The window's client area no longer matches the back buffers.
@@ -282,6 +417,41 @@ impl Drop for Presenter {
             unsafe {
                 let _ = CloseHandle(h);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compare_nv12_probe, Probe};
+
+    #[test]
+    fn nv12_probe_tolerates_rounding_and_ignores_alpha() {
+        let vp = [20, 20, 20, 255, 180, 180, 180, 255];
+        let shader = [22, 23, 22, 0, 177, 178, 177, 0];
+        assert!(matches!(compare_nv12_probe(&vp, &shader, 1, 2), Probe::Match));
+    }
+
+    #[test]
+    fn nv12_probe_rejects_compressed_picture_and_tinted_lower_third() {
+        let vp: Vec<u8> = (0..6).flat_map(|i| [i * 40; 4]).collect();
+        let mut shader: Vec<u8> = (0..4).flat_map(|i| [i * 60; 4]).collect();
+        shader.extend([0, 255, 0, 255, 255, 0, 255, 255]);
+        assert!(matches!(compare_nv12_probe(&vp, &shader, 1, 6), Probe::Mismatch { .. }));
+        let mut bottom = vp.clone();
+        for b in &mut bottom[16..] { *b += 16; }
+        assert!(matches!(compare_nv12_probe(&vp, &bottom, 1, 6), Probe::Mismatch { .. }));
+    }
+
+    #[test]
+    fn nv12_probe_rejects_green_shader_even_with_black_reference() {
+        assert!(matches!(compare_nv12_probe(&[0, 0, 0, 255], &[0, 77, 0, 255], 1, 1), Probe::Mismatch { .. }));
+    }
+
+    #[test]
+    fn nv12_probe_needs_spatial_contrast() {
+        for frame in [[0; 8], [0, 190, 0, 255, 0, 198, 0, 255]] {
+            assert!(matches!(compare_nv12_probe(&frame, &frame, 1, 2), Probe::Inconclusive));
         }
     }
 }
