@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>开源、免账号的跨平台远程桌面、终端与 AI Agent 控制工具</strong></p>
-  <p>基于 Rust & iroh · Windows / macOS / Linux 三端互控 · 144 fps / 4:4:4 · 虚拟屏 / 隐私屏 / Xbox 手柄 · 支持自建中转</p>
+  <p>基于 Rust & iroh · Windows / macOS / Linux 三端互控 · 144 fps / 4:4:4 · 双向文件传输 · 虚拟屏 / 隐私屏 / Xbox 手柄 · 支持自建中转</p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版 (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像 (CNB)</strong></a>
@@ -30,6 +30,7 @@
 ## 核心特性
 
 - **高刷高清、跨平台互控**：Windows、macOS（测试版）与 Linux（测试版，支持 X11 / Wayland 及无头服务端）均可互控，最高 144 fps、4:4:4 清晰文字和无损音质，支持双向文件剪贴板与跨屏拉窗；Windows 被控另支持无屏建虚拟屏、按屏独立缩放、多屏独立副窗、游戏鼠标与锁屏控制。
+- **双向文件与文本传输**：Windows / macOS / Linux / Android / iOS 全端支持直传文件、文件夹与文本，支持断点续传、离线队列投递、接收确认/拒收与自定义保存目录；锁屏或撤权时实时中断保护。
 - **隐私屏**：远控时一键遮住对方屏幕并锁住本地键鼠，防旁人偷看，支持连上自动开、断开自动锁屏（支持 Windows 与 macOS 被控）。
 - **手机 / 平板导播台**：Android 与 iOS（测试版）都能控 Windows、macOS 与 Linux，连上就能实时预览桌面与所有窗口；支持触控板 / 直触双模式、悬浮键盘和外接键鼠；Android 另有原生多点触控与虚拟手柄（[Android 指南](docs/guides/android.md)），iOS 另有画中画与 Apple Pencil（[iOS 指南](docs/guides/ios.md)）。
 - **Xbox 手柄**：Windows 被控支持实体手柄直通与 Android 屏幕虚拟手柄（最多 4 个、带震动）。
@@ -105,7 +106,7 @@
 
 ### 2. 手机 / 平板控制电脑（Android & iOS 测试版）
 
-双端均支持控制 **Windows、macOS 与 Linux**（连接 Mac 自动切换 Mac 键位与快捷键）：
+双端均支持控制 **Windows、macOS 与 Linux**（连接 Mac 自动切换 Mac 键位与快捷键），并支持与电脑双向互传文件、相册图片与文本：
 
 - **Android**：下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、触控板 / 直触双模式、外接游戏鼠标与虚拟手柄，详见 [Android 使用指南](docs/guides/android.md)。
 - **iOS / iPadOS（测试版，iOS 16+）**：从 GitHub Actions 获取未签名 IPA 自签安装，支持导播台、画中画（PiP）、Apple Pencil 与 iPad 外接键鼠，详见 [iOS 使用指南](docs/guides/ios.md)。

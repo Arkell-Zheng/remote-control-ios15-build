@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>Open-source, account-free cross-platform remote desktop, terminal &amp; AI Agent control tool</strong></p>
-  <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 144 fps / 4:4:4 · Virtual &amp; Privacy Display · Xbox Gamepad · Self-hosted relay</p>
+  <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 144 fps / 4:4:4 · Two-Way File Transfer · Virtual &amp; Privacy Display · Xbox Gamepad · Self-hosted relay</p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
@@ -30,6 +30,7 @@
 ## Key Highlights
 
 - **High-FPS Cross-Platform Desktop**: Windows, macOS (Beta), and Linux (Beta, X11 / Wayland & headless) can all host and control—up to 144 fps, 4:4:4 crisp text, lossless audio, two-way file clipboard, and cross-monitor window pulling. Windows hosts also support virtual screens, per-monitor scaling, pop-out windows, game mouse, and lock-screen control.
+- **Two-Way File & Text Transfer**: Send files, folders, and text across Windows, macOS, Linux, Android, and iOS with resumable transfers, offline queued delivery, accept/decline prompts, custom save folders, and live lock-screen/permission revocation.
 - **Privacy Screen**: One click hides the remote screen and locks local input against onlookers, with optional auto-enable on connect and auto-lock on disconnect (Windows and macOS hosts).
 - **Mobile & Tablet PC Hub**: Both Android and iOS (Beta) control Windows, macOS, and Linux with a live desktop & window hub, Trackpad / Direct-Touch modes, floating keyboard, and external mouse/keyboard. Android adds native multitouch and virtual gamepads ([Android Guide](docs/guides/android.en.md)); iOS adds Picture-in-Picture and Apple Pencil ([iOS Guide](docs/guides/ios.en.md)).
 - **Xbox Gamepad**: Windows hosts support physical controller passthrough and Android on-screen virtual gamepads (up to 4 slots with rumble).
@@ -105,7 +106,7 @@ Computers on the same LAN appear automatically—click **Control** to connect. A
 
 ### 2. Control a Computer from Your Phone / Tablet (Android & iOS Beta)
 
-Both mobile apps control **Windows, macOS, and Linux** hosts (automatically switching to Mac keymaps and shortcuts on Mac hosts):
+Both mobile apps control **Windows, macOS, and Linux** hosts (automatically switching to Mac keymaps and shortcuts on Mac hosts) and exchange files, photos, and text both ways:
 
 - **Android**: Install `remote-control.apk` (~7.4 MB, Android 10+, arm64) for LAN discovery, offline QR scan, PC Hub, Trackpad / Direct-Touch modes, external game mouse, and virtual gamepads—see the [Android Guide](docs/guides/android.en.md).
 - **iOS / iPadOS (Beta, iOS 16+)**: Sideload the unsigned IPA from GitHub Actions for PC Hub, live Picture-in-Picture (PiP), Apple Pencil, and iPad external keyboard & mouse—see the [iOS Guide](docs/guides/ios.en.md).
