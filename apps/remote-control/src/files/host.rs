@@ -14,6 +14,8 @@ pub(crate) struct Host {
     #[cfg(feature = "desktop")]
     pub(crate) pulling: Mutex<HashSet<EndpointId>>,
     #[cfg(feature = "desktop")]
+    pub(crate) unacked: Mutex<HashMap<EndpointId, u128>>,
+    #[cfg(feature = "desktop")]
     pub(crate) inbox: Mutex<std::collections::VecDeque<(String, String)>>,
     #[cfg(windows)]
     receiving: Arc<()>,
@@ -354,7 +356,10 @@ impl Host {
                 Err(_) => return Ok(()),
             };
             let request = Request::decode(read(&mut input).await?)?;
-            ensure!(valid(), "file offer revoked");
+            if !valid() {
+                conn.close(crate::net::CLOSE_DENIED.into(), b"file offer revoked");
+                return Ok(());
+            }
             let offer_id = match &request {
                 Request::GetInit { id, .. } => Some(*id),
                 _ => None,
@@ -399,7 +404,7 @@ impl Host {
                     _ = tokio::time::sleep(Duration::from_millis(300)) => {
                         if !valid() {
                             if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); }
-                            conn.close(crate::net::CLOSE_DISCONNECTED.into(), b"file offer revoked");
+                            conn.close(crate::net::CLOSE_DENIED.into(), b"file offer revoked");
                             return Ok(());
                         }
                         if offer_id.is_some_and(|oid| !self.outbox.lock().unwrap().items.iter().any(|p| p.id == oid && p.peer == id)) {
@@ -420,7 +425,7 @@ impl Host {
     pub(crate) fn disconnect(&self, peer: Option<EndpointId>) {
         for (device, conn) in self.connections.lock().unwrap().values() {
             if peer.is_none_or(|id| id == *device) {
-                conn.close(crate::net::CLOSE_DISCONNECTED.into(), b"file access revoked");
+                conn.close(crate::net::CLOSE_STOPPED.into(), b"file transfer stopped");
             }
         }
         self.peers.lock().unwrap().retain(|id, state| {
@@ -431,11 +436,11 @@ impl Host {
     }
 
     pub(crate) async fn serve(
-        &self, conn: &Connection, id: EndpointId, service: bool, configured: Option<String>, allow_public: bool,
-        valid: impl Fn() -> bool,
+        &self, conn: &Connection, id: EndpointId, service: bool, configured: Option<String>,
+        // None denies access; Some records whether a locked/public destination is allowed.
+        access: impl AsyncFn() -> Option<bool> + Send + Sync + 'static,
     ) -> Result<()> {
-        #[cfg(linux_desktop)]
-        if !allow_public { ensure!(crate::wayland::unlocked().await?, "file access requires an unlocked session"); }
+        let allow_public = access().await.context("file permission changed")?;
         let scope = tokio::task::spawn_blocking(move || Scope::load(service, configured.as_deref(), allow_public)).await??;
         let peer = {
             let mut peers = self.peers.lock().unwrap();
@@ -452,31 +457,29 @@ impl Host {
             }));
             state.clone()
         };
+        let valid = {
+            let conn = conn.clone();
+            let peer = peer.clone();
+            Arc::new(async move || {
+                if access().await.is_some_and(|public| public || peer.scope.home.is_some())
+                    && !peer.revoked.load(Ordering::Acquire) { return true; }
+                conn.close(crate::net::CLOSE_DENIED.into(), b"file access revoked");
+                peer.cancel_all();
+                false
+            })
+        };
         let (stop, _) = watch::channel(false);
         let streams = Arc::new(Semaphore::new(8));
         let mut tick = tokio::time::interval(Duration::from_millis(300));
-        let mut revoked = false;
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    #[cfg(linux_desktop)]
-                    let locked = !allow_public && !crate::wayland::unlocked().await.unwrap_or(false);
-                    #[cfg(not(linux_desktop))]
-                    let locked = false;
-                    if !valid() || locked || peer.revoked.load(Ordering::Acquire) {
-                        revoked = true;
-                        conn.close(crate::net::CLOSE_DISCONNECTED.into(), b"file access revoked");
-                        break;
-                    }
+                    if !valid().await { break; }
                     peer.prune();
                 }
                 stream = conn.accept_bi() => {
                     let Ok((mut out, mut input)) = stream else { break };
-                    if !valid() || peer.revoked.load(Ordering::Acquire) {
-                        conn.close(crate::net::CLOSE_DISCONNECTED.into(), b"file access revoked");
-                        revoked = true;
-                        break;
-                    }
+                    if !valid().await { break; }
                     let Ok(slot) = streams.clone().try_acquire_owned() else {
                         let busy = Reply::Error { code: 429, message: "too many file streams".into() };
                         if let Err(e) = timeout(Duration::from_millis(250), reply(&mut out, busy))
@@ -488,6 +491,7 @@ impl Host {
                     };
                     let mut stopped = stop.subscribe();
                     let state = peer.clone();
+                    let valid = valid.clone();
                     let rt = tokio::runtime::Handle::current();
                     tokio::task::spawn_blocking(move || {
                         let _slot = slot;
@@ -495,7 +499,7 @@ impl Host {
                             tokio::select! {
                                 biased;
                                 _ = stopped.changed() => bail!("file access ended"),
-                                result = state.process(&mut out, &mut input) => result,
+                                result = state.process(&mut out, &mut input, &*valid) => result,
                             }
                         }));
                         if let Err(err) = outcome {
@@ -513,8 +517,7 @@ impl Host {
             }
         }
         stop.send_replace(true);
-        if revoked {
-            peer.cancel_all();
+        if peer.revoked.load(Ordering::Acquire) {
             self.peers.lock().unwrap().retain(|_, state| !Arc::ptr_eq(state, &peer));
         } else {
             let weak = Arc::downgrade(&peer);
@@ -545,7 +548,7 @@ impl Peer {
         for (_, (_, job)) in self.jobs.lock().unwrap().drain() { job.cancel.notify_one(); }
     }
 
-    async fn process(&self, out: &mut SendStream, input: &mut RecvStream) -> Result<()> {
+    async fn process(&self, out: &mut SendStream, input: &mut RecvStream, valid: &impl AsyncFn() -> bool) -> Result<()> {
         let request = Request::decode(read(input).await?)?;
         ensure!(!self.revoked.load(Ordering::Acquire), "file access revoked");
         if self.scope.home.is_none() && !matches!(&request,
@@ -576,7 +579,7 @@ impl Peer {
                     _ = job.cancel.notified() => Reply::Error { code: 499, message: "transfer cancelled".into() },
                     result = async {
                         let _permit = timeout(IO_WAIT, self.slots.acquire()).await??;
-                        self.transfer(&mut state, request, out, input).await
+                        self.transfer(&mut state, request, out, input, valid).await
                     } => result?,
                 }
             }
@@ -585,7 +588,8 @@ impl Peer {
         reply(out, response).await
     }
 
-    async fn transfer(&self, state: &mut Transfer, request: Request, out: &mut SendStream, input: &mut RecvStream) -> Result<Reply> {
+    async fn transfer(&self, state: &mut Transfer, request: Request, out: &mut SendStream,
+                      input: &mut RecvStream, valid: &impl AsyncFn() -> bool) -> Result<Reply> {
         match request {
             Request::PutInit { mut file, len, modified_ms, kind, .. } => {
                 let directory = kind == EntryKind::Directory;
@@ -602,7 +606,7 @@ impl Peer {
                     ensure!(matches!(state, Transfer::Fresh), "transfer id reused");
                     reply(out, Reply::Ready { len, modified_ms, resume_offset: 0 }).await?;
                     receive_file(input, None, 0, 0, |_| {}).await?;
-                    ensure!(!self.revoked.load(Ordering::Acquire), "file access revoked");
+                    ensure!(valid().await, "file access revoked");
                     Dir::open(&path, true)?;
                 } else {
                     if matches!(state, Transfer::Fresh) {
@@ -618,8 +622,9 @@ impl Peer {
                     let offset = part.file.metadata()?.len();
                     reply(out, Reply::Ready { len, modified_ms, resume_offset: offset }).await?;
                     receive_file(input, Some(part), len, offset, |_| {}).await?;
-                    ensure!(!self.revoked.load(Ordering::Acquire), "file access revoked");
-                    let saved = part.finish(len)?;
+                    part.sync(len)?;
+                    ensure!(valid().await, "file access revoked");
+                    let saved = part.publish()?;
                     let name = saved.file_name().unwrap().to_str().unwrap();
                     file.relative = match file.relative.rsplit_once('/') {
                         Some((parent, _)) => format!("{parent}/{name}"),
@@ -824,6 +829,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_files_closes_with_terminal_code() -> Result<()> {
+        use iroh::{Endpoint, RelayMode, endpoint::{presets::Minimal, ConnectionError}};
+        let bind = || Endpoint::builder(Minimal).alpns(vec![FILES_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled).bind_addr("127.0.0.1:0").unwrap().bind();
+        let (a, b) = tokio::try_join!(bind(), bind())?;
+        let addr = b.bound_sockets().into_iter().find(|a| a.is_ipv4() && a.ip().is_loopback()).unwrap();
+        let (client, server) = tokio::join!(
+            a.connect(crate::net::dial_addr(b.id(), &[addr], &[]), FILES_ALPN),
+            async { b.accept().await.unwrap().await.unwrap() },
+        );
+        let host = Host::default();
+        host.connections.lock().unwrap().insert(server.stable_id(), (a.id(), server));
+        host.disconnect(None);
+        assert!(matches!(timeout(Duration::from_secs(5), client?.closed()).await?,
+            ConnectionError::ApplicationClosed(c) if c.error_code.into_inner() == u64::from(crate::net::CLOSE_STOPPED)));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pending_ack_follows_durable_save_and_clears_the_offer() -> Result<()> {
         use iroh::{Endpoint, RelayMode, endpoint::presets::Minimal};
         let root = std::env::temp_dir().join(format!("rc-inbox-{:032x}", nonce()?));
@@ -842,35 +866,54 @@ mod tests {
         q.add(a.id(), std::slice::from_ref(&path), false)?;
         let offer = q.items[0].offer()?;
         let addr = b.bound_sockets().into_iter().find(|a| a.is_ipv4() && a.ip().is_loopback()).unwrap();
-        let (client, server) = tokio::join!(
-            a.connect(crate::net::dial_addr(b.id(), &[addr], &[]), FILES_ALPN),
-            async { b.accept().await.unwrap().await.unwrap() },
-        );
-        let conn = client?;
-        let sender = async {
-            for request in [Request::Pending, Request::GetInit { id: offer.id, offset: 0 }, Request::Ack { id: offer.id }] {
-                let (mut tx, mut rx) = server.accept_bi().await?;
-                assert_eq!(Request::decode(read(&mut rx).await?)?, request);
-                match request {
-                    Request::Pending => reply(&mut tx, Reply::Pending(vec![offer.clone()])).await?,
-                    Request::GetInit { id, .. } => {
-                        let (mut file, stamp) = q.source(server.remote_id(), id, false)?.unwrap();
-                        reply(&mut tx, Reply::Ready { len: stamp.len, modified_ms: offer.modified_ms, resume_offset: 0 }).await?;
-                        send_file(&mut tx, &mut file, &stamp, 0, |_| {}).await?;
+        let unacked = Mutex::default();
+        for lose_ack in [true, false] {
+            let (client, server) = tokio::join!(
+                a.connect(crate::net::dial_addr(b.id(), &[addr], &[]), FILES_ALPN),
+                async { b.accept().await.unwrap().await.unwrap() },
+            );
+            let conn = client?;
+            let sender = async {
+                let mut requests = vec![Request::Pending];
+                if lose_ack { requests.push(Request::GetInit { id: offer.id, offset: 0 }); }
+                requests.push(Request::Ack { id: offer.id });
+                for request in requests {
+                    let (mut tx, mut rx) = server.accept_bi().await?;
+                    assert_eq!(Request::decode(read(&mut rx).await?)?, request);
+                    match request {
+                        Request::Pending => reply(&mut tx, Reply::Pending(vec![offer.clone()])).await?,
+                        Request::GetInit { id, .. } => {
+                            let (mut file, stamp) = q.source(server.remote_id(), id, false)?.unwrap();
+                            reply(&mut tx, Reply::Ready { len: stamp.len, modified_ms: offer.modified_ms, resume_offset: 0 }).await?;
+                            send_file(&mut tx, &mut file, &stamp, 0, |_| {}).await?;
+                        }
+                        Request::Ack { id } => {
+                            assert_eq!(fs::read(dest.join("sample.txt"))?, b"queue");
+                            if lose_ack {
+                                server.close(crate::net::CLOSE_DISCONNECTED.into(), b"lost receipt");
+                                return Ok(());
+                            }
+                            q.remove(server.remote_id(), id)?;
+                            reply(&mut tx, Reply::Done).await?;
+                        }
+                        _ => unreachable!(),
                     }
-                    Request::Ack { id } => {
-                        assert_eq!(fs::read(dest.join("sample.txt"))?, b"queue");
-                        q.remove(server.remote_id(), id)?;
-                        reply(&mut tx, Reply::Done).await?;
-                    }
-                    _ => unreachable!(),
+                    tx.finish()?;
                 }
-                tx.finish()?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let receiver = client::collect(&conn, &unacked, || Ok(dest.clone()), async || true, async || false, |_| unreachable!());
+            let (sent, received) = timeout(Duration::from_secs(10), async { tokio::join!(sender, receiver) }).await?;
+            sent?;
+            if lose_ack {
+                assert!(received.is_err());
+                assert_eq!(unacked.lock().unwrap().get(&b.id()), Some(&offer.id));
+            } else {
+                received?;
+                assert!(unacked.lock().unwrap().is_empty());
             }
-            Ok::<_, anyhow::Error>(())
-        };
-        let receiver = client::collect(&conn, || Ok(dest.clone()), async || true, async || false, |_| unreachable!());
-        timeout(Duration::from_secs(10), async { tokio::try_join!(sender, receiver) }).await??;
+        }
+        assert_eq!(fs::read_dir(&dest)?.count(), 1);
         assert_eq!(fs::read(&q.path)?, b"[]");
         assert_eq!(fs::read(&path)?, b"queue");
         fs::remove_dir_all(root)?;

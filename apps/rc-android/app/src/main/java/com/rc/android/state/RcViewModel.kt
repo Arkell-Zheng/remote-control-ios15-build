@@ -86,6 +86,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import java.io.File
 import java.lang.ref.WeakReference
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -160,6 +162,14 @@ internal fun transferFileName(displayName: String?): String {
         for (ch in base) append(if (ch == ':' || ch.isISOControl()) '_' else ch)
     }
     return name.takeUnless { it.isBlank() || it == "." || it == ".." } ?: "file"
+}
+
+internal fun clearTransferCache(directory: File, idle: Boolean) {
+    val root = directory.toPath()
+    if (!idle || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return
+    Files.walk(root).use { paths ->
+        paths.skip(1).sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+    }
 }
 
 internal suspend fun publishReceivedFiles(
@@ -504,6 +514,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         fileWork.value++
         fileScope.launch {
             try {
+                if (stage != null) cacheCleanup?.join()
                 val accepted = withContext(Dispatchers.IO) {
                     check(stage == null || stage.mkdirs()) { fileStrings.fileCacheError }
                     val request = JSONObject().put("peer", peer).put("id", id)
@@ -680,6 +691,16 @@ class RcViewModel : ViewModel(), NativeCallback {
             return
         }
         initialized = true
+        if (cacheCleanup == null) {
+            val idle = fileStages.isEmpty()
+            cacheCleanup = fileScope.launch(Dispatchers.IO) {
+                try {
+                    clearTransferCache(File(appCtx.cacheDir, "transfer"), idle)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Transfer cache cleanup failed: ${e.javaClass.simpleName}")
+                }
+            }
+        }
         val savedShowStatsHud = loadShowStatsHud(appCtx)
         val modelName = buildDeviceName()
         val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
@@ -2621,6 +2642,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         // The Rust queue and its staging files survive activity teardown within this process.
         private val fileScope = kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate + kotlinx.coroutines.SupervisorJob())
         private val fileStages = mutableMapOf<String, FileStage>()
+        private var cacheCleanup: kotlinx.coroutines.Job? = null
         private var fileOwner: WeakReference<RcViewModel>? = null
         private val fileUi get() = fileOwner?.get()?.takeIf { it.appInForeground && !it.cleared }
         // Pending text is held for exactly as long as the engine remembers its receipt IDs.

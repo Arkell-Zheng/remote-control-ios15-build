@@ -368,14 +368,11 @@ async fn queue(
 ) {
     let mut jobs: VecDeque<Job> = VecDeque::new();
     let mut inbox = Inbox::default();
-    let mut stopped = false;
+    let mut stopped = None;
     while let Some(command) = rx.recv().await {
-        if matches!(command, Command::Stop) {
-            stopped = true;
-            break;
-        }
-        let Some(tx) = sender.upgrade() else {
-            stopped = true;
+        let Some(tx) = sender.upgrade().filter(|_| !matches!(command, Command::Stop)) else {
+            rx.close();
+            stopped = Some(command);
             break;
         };
         let by_id = |id| jobs.iter().position(|j| j.id == id);
@@ -492,9 +489,9 @@ async fn queue(
             let target = if matches!(task, Transfer::Send(_) | Transfer::Text(_)) {
                 Arc::new(Client::new(&client.inner, client.peer))
             } else { client.clone() };
-            let mut work = Work {
-                id: j.id, client: target, tx: tx.clone(), active: None,
-            };
+            // A running job must not keep the queue alive after the peer is forgotten.
+            let finished = sender.clone();
+            let mut work = Work { id: j.id, client: target, active: None };
             tokio::spawn(async move {
                 let preview_only = matches!(task, Transfer::Pull(_, None));
                 let mut output = Output::default();
@@ -513,7 +510,9 @@ async fn queue(
                         }).await;
                     }
                 }
-                let _ = work.tx.send(Command::Finished { id: work.id, result, output, preview_only });
+                if let Some(tx) = finished.upgrade() {
+                    let _ = tx.send(Command::Finished { id: work.id, result, output, preview_only });
+                }
             });
         }
         let snapshots: Vec<_> = jobs.iter().map(Job::snapshot).collect();
@@ -525,28 +524,30 @@ async fn queue(
             j.task.is_some() || j.cancel.is_some() || inbox.pulling == Some(j.id)
         });
     }
-    if stopped || !jobs.is_empty() || !inbox.offers.is_empty() {
-        inbox.set(&client, Vec::new(), false);
-        let mut changed = false;
-        for j in &mut jobs {
-            if j.cancel.take().is_some() || j.task.take().is_some() {
-                j.state = "canceled";
-                changed = true;
-            }
+    inbox.set(&client, Vec::new(), false);
+    let mut canceled = BTreeSet::new();
+    for j in jobs {
+        if j.cancel.is_some() || j.task.is_some() { canceled.insert(j.id); }
+    }
+    // The UI owns staging files as soon as enqueue succeeds, before a Job exists.
+    while let Some(command) = stopped {
+        match command {
+            Command::Send(id, _) | Command::SendText(id, _) | Command::Pull(id, _, _) => { canceled.insert(id); }
+            _ => {}
         }
-        if stopped || changed {
-            client.inner.cb.on_file_transfers_updated(&json!({
-                "peer": client.peer.to_string(),
-                "jobs": jobs.iter().map(Job::snapshot).collect::<Vec<_>>()
-            }).to_string());
-        }
+        stopped = rx.try_recv().ok();
+    }
+    if !canceled.is_empty() {
+        client.inner.cb.on_file_transfers_updated(&json!({
+            "peer": client.peer.to_string(),
+            "jobs": canceled.iter().map(|id| json!({"id": format!("{id:032x}"), "state": "canceled"})).collect::<Vec<_>>()
+        }).to_string());
     }
 }
 
 struct Work {
     id: u128,
     client: Arc<Client>,
-    tx: mpsc::UnboundedSender<Command>,
     active: Option<u128>,
 }
 
@@ -607,8 +608,7 @@ impl std::fmt::Display for RemoteFailure {
 }
 
 fn denied(err: &anyhow::Error) -> bool {
-    matches!(err.downcast_ref::<RemoteFailure>(), Some(RemoteFailure(403)))
-        || err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::PermissionDenied)
+    err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::PermissionDenied)
 }
 
 fn check_space(dir: &Path, total: u64) -> Result<()> {
@@ -749,7 +749,8 @@ impl Work {
         let mut partial = None;
         if item.offer.is_some() {
             check_parent(&item.local)?;
-            let path = item.local.with_file_name(format!(".{id:032x}.rcpart"));
+            ensure!(!item.remote.relative.to_ascii_lowercase().ends_with(".rcpart"), "reserved file name");
+            let path = item.local.with_file_name(format!(".{:032x}.rcpart", new_id()));
             let file = std::fs::File::create_new(&path)?;
             partial = Some((Part(path), fs::File::from_std(file)));
         }
@@ -861,8 +862,8 @@ mod tests {
 
     #[test]
     fn transfer_retries_disconnect_but_not_a_refusal_or_unsupported_alpn() {
-        use rc_proto::proto::{CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_LOCKED, CLOSE_NOT_MET};
-        for code in [CLOSE_DENIED, CLOSE_LOCKED, CLOSE_NOT_MET, CLOSE_DISCONNECTED] {
+        use rc_proto::proto::{CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_LOCKED, CLOSE_NOT_MET, CLOSE_STOPPED};
+        for code in [CLOSE_DENIED, CLOSE_LOCKED, CLOSE_NOT_MET, CLOSE_STOPPED, CLOSE_DISCONNECTED] {
             let close = iroh::endpoint::ApplicationClose { error_code: code.into(), reason: Default::default() };
             assert_eq!(terminal_close(&ConnectionError::ApplicationClosed(close)), code != CLOSE_DISCONNECTED);
         }
@@ -904,6 +905,39 @@ mod tests {
             if tag == kind && matches(&value) { return value; }
         }
         panic!("missing {kind} callback")
+    }
+
+    #[tokio::test]
+    async fn stopping_queue_cancels_running_and_unregistered_ids_once() -> Result<()> {
+        for explicit_stop in [false, true] {
+            let dir = std::env::temp_dir().join(format!("rc-file-stop-{:032x}", new_id()));
+            let (events, mut observed) = mpsc::unbounded_channel();
+            let inner = super::super::keep_tests::offline_inner_with_file_events(&dir, Some(events));
+            let client = Arc::new(Client::new(&inner, SecretKey::generate().public()));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut worker = std::pin::pin!(queue(client, tx.downgrade(), rx));
+            tx.send(Command::SendText(1, "in flight".into())).unwrap();
+            tokio::select! {
+                biased;
+                _ = &mut worker => panic!("queue stopped early"),
+                _ = until(&mut observed, "jobs", |v| v["jobs"][0]["state"] == "running") => {}
+            }
+            if explicit_stop { tx.send(Command::Stop).unwrap(); }
+            tx.send(Command::Send(2, vec![dir.join("queued")])).unwrap();
+            tx.send(Command::Pull(3, 0, None)).unwrap();
+            tx.send(Command::SendText(4, "queued".into())).unwrap();
+            if !explicit_stop { drop(tx); }
+            worker.await;
+            let (tag, payload) = observed.try_recv()?;
+            assert_eq!(tag, "jobs");
+            let value: Value = serde_json::from_str(&payload)?;
+            let jobs = value["jobs"].as_array().unwrap();
+            assert!(jobs.iter().all(|job| job["state"] == "canceled"));
+            assert_eq!(jobs.iter().map(|j| hex_id(&j["id"])).collect::<Result<Vec<_>>>()?, [1, 2, 3, 4]);
+            assert!(observed.try_recv().is_err());
+            fs::remove_dir_all(dir).await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1109,15 +1143,15 @@ mod tests {
         inner.peers.lock().unwrap().insert(server.id(), state);
         *inner.endpoint.lock().unwrap() = Some(mobile.clone());
         let client = Arc::new(Client { inner, peer: server.id(), connection: Mutex::new(Some(conn?)) });
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let work = || Work { id: new_id(), client: client.clone(), tx: tx.clone(),
-            active: None };
+        let work = || Work { id: new_id(), client: client.clone(), active: None };
         let file = dir.join("example.txt");
         fs::write(&file, b"abcde").await?;
         let remote = FilePath { relative: "example.txt".into() };
         let offer = Offer { id: 44, kind: EntryKind::File, name: remote.relative.clone(), len: 5, modified_ms: 42 };
+        let stale = dir.join(format!(".{:032x}.rcpart", offer.id));
+        fs::write(&stale, b"stale").await?;
         let peer = async {
-            for step in 0..5 {
+            for step in 0..6 {
                 if step == 3 {
                     host = server.accept().await.unwrap().await?;
                     assert_eq!(net_util::read_file_identity(&host).await?, "pending:");
@@ -1145,6 +1179,8 @@ mod tests {
                         }
                     }
                     (4, Request::Ack { id: 44 }) => s.write(Reply::Done.encode()?).await?,
+                    (5, Request::PutInit { .. }) =>
+                        s.write(Reply::Error { code: 403, message: "destination denied".into() }.encode()?).await?,
                     other => panic!("unexpected request {other:?}"),
                 }
                 s.send.finish()?;
@@ -1163,6 +1199,12 @@ mod tests {
             inbox.published.insert(output.files[0].1);
             inbox.ack(&client).await?;
             assert!(inbox.published.is_empty());
+            assert_eq!(fs::read(&stale).await?, b"stale");
+            fs::remove_file(&stale).await?;
+            let err = work().run(Transfer::Send(vec![file.clone()]), &mut Output::default()).await.unwrap_err();
+            assert!(matches!(err.downcast_ref::<RemoteFailure>(), Some(RemoteFailure(403))));
+            assert_eq!(err.root_cause().to_string(), "destination denied");
+            assert!(denied(&std::io::Error::from(ErrorKind::PermissionDenied).into()));
             assert!(!dir.read_dir()?.any(|e| e.unwrap().path().extension().is_some_and(|ext| ext == "rcpart")));
             Ok::<_, anyhow::Error>(())
         };

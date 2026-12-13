@@ -177,11 +177,29 @@ fn remote_error(code: u16, message: String) -> anyhow::Error {
 }
 
 pub(crate) async fn collect(
-    c: &Connection, dest: impl Fn() -> Result<PathBuf>, valid: impl AsyncFn() -> bool,
+    c: &Connection, unacked: &Mutex<HashMap<EndpointId, u128>>,
+    dest: impl Fn() -> Result<PathBuf>, valid: impl AsyncFn() -> bool,
     allow_text: impl AsyncFn() -> bool, receive_text: impl Fn(String) -> bool,
 ) -> Result<()> {
     ensure!(valid().await, "file permission changed");
-    let Reply::Pending(offers) = exchange(c, Request::Pending).await? else { bail!("unexpected file offer type") };
+    let Reply::Pending(mut offers) = exchange(c, Request::Pending).await? else { bail!("unexpected file offer type") };
+    // Only one pull runs per peer, and a failed receipt stops the batch.
+    let peer = c.remote_id();
+    let ack = async |id| -> Result<()> {
+        ensure!(exchange(c, Request::Ack { id }).await? == Reply::Done, "receipt not confirmed");
+        unacked.lock().unwrap().remove(&peer);
+        Ok(())
+    };
+    let previous = unacked.lock().unwrap().get(&peer).copied();
+    if let Some(id) = previous {
+        if let Some(index) = offers.iter().position(|o| o.id == id) {
+            ensure!(valid().await, "file permission changed");
+            ack(id).await?;
+            offers.remove(index);
+        } else {
+            unacked.lock().unwrap().remove(&peer);
+        }
+    }
     let mut root = None;
     for Offer { id, name, len, modified_ms, kind } in offers {
         ensure!(valid().await, "file permission changed");
@@ -204,11 +222,13 @@ pub(crate) async fn collect(
                 ensure!(kind == EntryKind::File && response == Reply::Ready { len, modified_ms, resume_offset: 0 }, "file fingerprint mismatch");
                 let mut part = Part::create(&root.as_ref().unwrap().join(&name), len)?;
                 receive_file(&mut input, Some(&mut part), len, 0, |_| {}).await?;
+                part.sync(len)?;
                 ensure!(valid().await, "file permission changed");
-                part.finish(len)?;
+                part.publish()?;
             }
         }
-        ensure!(exchange(c, Request::Ack { id }).await? == Reply::Done, "receipt not confirmed");
+        unacked.lock().unwrap().insert(peer, id);
+        ack(id).await?;
     }
     Ok(())
 }
@@ -244,7 +264,9 @@ impl Client {
                     None => (false, Dir::source(&local)?.1.len),
                 };
                 if folder {
-                    for (name, directory, size) in Dir::open(&local, false)?.entries()? {
+                    let (entries, omitted) = Dir::open(&local, false)?.entries()?;
+                    skipped += omitted;
+                    for (name, directory, size) in entries {
                         pending.push_back((local.join(&name), child(&remote, &name)?, Some((directory, size))));
                     }
                 }
@@ -376,7 +398,8 @@ mod tests {
         fs::write(&path, b"first")?;
         let mut part = Part::create(&path, 3)?;
         part.file.write_all(b"two")?;
-        let new = part.finish(3)?;
+        part.sync(3)?;
+        let new = part.publish()?;
         drop(part);
         assert_eq!(fs::read(&path)?, b"first");
         assert_eq!(fs::read(&new)?, b"two");
@@ -410,7 +433,13 @@ mod tests {
         assert_eq!(server.remote_id(), a.id());
         let host = Host::default();
         let target = dest.to_str().unwrap().to_owned();
-        let task = tokio::spawn(async move { host.serve(&server, server.remote_id(), false, Some(target), true, || true).await });
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let grant = allowed.clone();
+        let task = tokio::spawn(async move {
+            host.serve(&server, server.remote_id(), false, Some(target), async move || {
+                grant.load(std::sync::atomic::Ordering::SeqCst).then_some(true)
+            }).await
+        });
         let (handle, rx) = FileTransferHandle::channel();
         let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
         let c = conn.clone();
@@ -457,16 +486,27 @@ mod tests {
         assert!(matches!(response, Reply::Ready { .. }));
         assert_eq!(exchange(&conn, Request::Cancel { id: 8 }).await?, Reply::Done);
         assert!(matches!(Reply::decode(read(&mut rx).await?)?, Reply::Error { code: 499, .. }));
-        timeout(Duration::from_secs(2), async {
+        let wait_for_cleanup = async || {
             while fs::read_dir(&dest).unwrap().flatten().any(|e| e.path().extension().is_some_and(|s| s == "rcpart")) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await?;
+        };
+        timeout(Duration::from_secs(2), wait_for_cleanup()).await?;
         assert!(!dest.join("cancel").exists());
         drop(handle);
         worker.await?;
-        conn.close(0u32.into(), b"done");
+        let revoked = Request::PutInit { id: 9, file: FilePath { relative: "revoked".into() },
+            len: 0, modified_ms: 0, kind: EntryKind::File };
+        let (mut tx, _rx, response) = start(&conn, revoked).await?;
+        assert!(matches!(response, Reply::Ready { .. }));
+        allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = send(&mut tx, Frame { kind: Kind::Finish, payload: Bytes::new() }).await;
+        assert!(matches!(timeout(Duration::from_secs(5), conn.closed()).await?,
+            iroh::endpoint::ConnectionError::ApplicationClosed(c)
+                if c.error_code.into_inner() == u64::from(crate::net::CLOSE_DENIED)));
         timeout(Duration::from_secs(5), task).await???;
+        timeout(Duration::from_secs(2), wait_for_cleanup()).await?;
+        assert!(!dest.join("revoked").exists());
         fs::remove_dir_all(root)?;
         Ok(())
     }

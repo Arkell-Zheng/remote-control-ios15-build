@@ -399,7 +399,7 @@ async fn receive_pending(sh: &Arc<Shared>, peer: EndpointId) -> Result<()> {
         };
         let result = crate::term_proc::as_file_user(service, |home| {
             rt.block_on(crate::files::client::collect(
-                &conn, || crate::files::default_download_dir(home, save.as_deref(), true), &valid,
+                &conn, &node.files.unacked, || crate::files::default_download_dir(home, save.as_deref(), true), &valid,
                 async || text_available(&node).await.is_ok(), |text| publish_text(&node, from.clone(), text).is_ok(),
             ))
         });
@@ -409,7 +409,7 @@ async fn receive_pending(sh: &Arc<Shared>, peer: EndpointId) -> Result<()> {
                 let st = node.st.lock().unwrap();
                 st.settings.lock_control && file_access(&node, &st, peer) == Ok(FileAccess::Own)
             };
-            return rt.block_on(crate::files::client::collect(&conn, crate::files::public_download_dir, public_valid, async || false, |_| false));
+            return rt.block_on(crate::files::client::collect(&conn, &node.files.unacked, crate::files::public_download_dir, public_valid, async || false, |_| false));
         }
         #[cfg(not(windows))]
         let _ = allow_public;
@@ -561,11 +561,17 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         Ok(permit) => permit,
         Err(code) => return reject(peer, code, "file permission refused"),
     };
-    let valid = || {
-        let st = sh.st.lock().unwrap();
-        file_access(&sh, &st, peer).is_ok_and(|current| current == grant)
+    let node = sh.clone();
+    let access = async move || {
+        let allow_locked = {
+            let st = node.st.lock().unwrap();
+            if file_access(&node, &st, peer) != Ok(grant) { return None; }
+            grant == FileAccess::Own && st.settings.lock_control
+        };
+        #[cfg(linux_desktop)]
+        if !allow_locked && !crate::wayland::unlocked().await.unwrap_or(false) { return None; }
+        Some(allow_locked)
     };
-    if !valid() { return reject(peer, net::CLOSE_DENIED, "file permission changed"); }
     let configured = sh.st.lock().unwrap().settings.file_save_dir.clone();
     #[cfg(win_mac_desktop)]
     let _bar = if grant != FileAccess::Own && desktop::user_desktop_shown() && !sh.privacy.is_active() && sh.st.lock().unwrap().hosting.is_none() {
@@ -574,8 +580,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     } else { None };
     sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
     sh.changed();
-    let allow_public = grant == FileAccess::Own && sh.st.lock().unwrap().settings.lock_control;
-    if let Err(e) = sh.files.serve(&conn, peer, sh.opts.service, configured, allow_public, valid).await {
+    if let Err(e) = sh.files.serve(&conn, peer, sh.opts.service, configured, access).await {
         log!("file transfer from {}: {e:#}", peer.fmt_short());
         reject(peer, net::CLOSE_DENIED, "file scope unavailable");
     }

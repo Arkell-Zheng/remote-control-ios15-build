@@ -1,3 +1,4 @@
+import Darwin
 import PhotosUI
 import QuickLook
 import SwiftUI
@@ -54,6 +55,20 @@ final class FileTransfers: ObservableObject {
     private var uploads: [String: [PickedFile]] = [:]
     private var albumImport: Task<Void, Never>?
     private let bridge = RcBridge.shared
+    private static let downloads = URL.documentsDirectory.appendingPathComponent("RemoteControl", isDirectory: true)
+    private let partialCleanup = Task.detached(priority: .utility) { [directory = FileTransfers.downloads] in
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path) else { return }
+        do {
+            let keys: Set<URLResourceKey> = [.fileResourceTypeKey]
+            guard try directory.resourceValues(forKeys: keys).fileResourceType == .directory else { return }
+            for file in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileResourceTypeKey])
+                where file.lastPathComponent.range(of: #"\A\.[0-9a-f]{32}\.rcpart\z"#, options: .regularExpression) != nil {
+                guard try file.resourceValues(forKeys: keys).fileResourceType == .regular else { continue }
+                if unlink(file.path) != 0 { NSLog("Partial file cleanup failed (%d)", errno) }
+            }
+        } catch { NSLog("Transfer cache cleanup failed (%ld)", (error as NSError).code) }
+    }
 
     private func post(_ action: (String) -> Bool, _ fields: [String: Any], failure: String, model: AppModel) -> Bool {
         do {
@@ -80,23 +95,26 @@ final class FileTransfers: ObservableObject {
     }
 
     func respond(_ offer: FileOffer, accept: Bool, textOnly: Bool = false, model: AppModel) {
-        guard pending[offer.peer]?.batch == offer.batch, receiving[offer.peer] == nil else { return }
-        let request = ["peer": offer.peer, "batch": offer.batch]
-        if accept {
-            let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            var fields = request
-            if !textOnly && offer.textCount < offer.count {
-                fields["dest"] = URL.documentsDirectory.appendingPathComponent("RemoteControl", isDirectory: true).path
+        Task { @MainActor in
+            if accept && !textOnly { await partialCleanup.value }
+            guard pending[offer.peer]?.batch == offer.batch, receiving[offer.peer] == nil else { return }
+            let request = ["peer": offer.peer, "batch": offer.batch]
+            if accept {
+                let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                var fields = request
+                if !textOnly && offer.textCount < offer.count {
+                    fields["dest"] = Self.downloads.path
+                }
+                fields["id"] = id
+                let failure = model.tr("无法开始接收，请重试", "Couldn't start receiving. Try again.")
+                guard post(bridge.pullFiles, fields, failure: failure, model: model) else { return }
+                receiving[offer.peer] = (id, offer)
+            } else {
+                let failure = model.tr("无法拒绝这批内容，请重试", "Couldn't decline these items. Try again.")
+                guard post(bridge.declineFiles, request, failure: failure, model: model) else { return }
             }
-            fields["id"] = id
-            let failure = model.tr("无法开始接收，请重试", "Couldn't start receiving. Try again.")
-            guard post(bridge.pullFiles, fields, failure: failure, model: model) else { return }
-            receiving[offer.peer] = (id, offer)
-        } else {
-            let failure = model.tr("无法拒绝这批内容，请重试", "Couldn't decline these items. Try again.")
-            guard post(bridge.declineFiles, request, failure: failure, model: model) else { return }
+            pending[offer.peer] = nil
         }
-        pending[offer.peer] = nil
     }
 
     func sendText(_ text: String, to peer: String, model: AppModel) -> Bool {
@@ -228,6 +246,11 @@ struct FileInbox: View {
                 HStack {
                     Text(verbatim: offer.summary(model: model)).font(.subheadline).lineLimit(3)
                     Spacer()
+                    if !busy && !offer.confirm {
+                        Button(model.tr("拒绝", "Decline"), role: .destructive) {
+                            files.respond(offer, accept: false, model: model)
+                        }
+                    }
                     Button(busy ? model.tr("接收中…", "Receiving…") : model.tr("接收", "Receive")) {
                         files.respond(offer, accept: true, model: model)
                     }

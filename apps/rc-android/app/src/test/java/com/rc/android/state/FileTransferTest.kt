@@ -15,6 +15,25 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class FileTransferTest {
+    @Test fun startupCleanupLeavesActiveTransfersAndOtherCachesAlone() {
+        val cache = java.nio.file.Files.createTempDirectory("file-transfer").toFile()
+        try {
+            val other = cache.resolve("other").apply { writeText("keep") }
+            val root = cache.resolve("transfer")
+            val part = root.resolve("job/.partial.rcpart")
+            assertTrue(part.parentFile!!.mkdirs())
+            part.writeText("partial")
+            root.resolve("leftover").writeText("old")
+            clearTransferCache(root, idle = false)
+            assertTrue(part.exists())
+            clearTransferCache(root, idle = true)
+            assertTrue(root.list()!!.isEmpty())
+            assertEquals("keep", other.readText())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
     @Test fun onlyBackgroundAppPostsIncomingTextNotification() {
         for (layer in AppLayer.values()) {
             assertFalse(shouldNotifyText(true, layer))

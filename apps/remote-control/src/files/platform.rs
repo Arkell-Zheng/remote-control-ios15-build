@@ -214,8 +214,9 @@ impl Dir {
     }
 
     #[cfg(any(feature = "desktop", test))]
-    pub fn entries(&self) -> Result<Vec<(String, bool, u64)>> {
+    pub fn entries(&self) -> Result<(Vec<(String, bool, u64)>, usize)> {
         let mut entries = vec![];
+        let mut seen = 0;
         let mut add = |name: String, meta: Metadata| {
             if validate(&name).is_err() || !(meta.is_file() || meta.is_dir()) { return; }
             #[cfg(windows)]
@@ -224,7 +225,8 @@ impl Dir {
         };
         #[cfg(windows)]
         for item in fs::read_dir(&self.path)? {
-            let item = item?;
+            seen += 1;
+            let Ok(item) = item else { continue };
             if let (Ok(name), Ok(meta)) = (item.file_name().into_string(), item.metadata()) { add(name, meta); }
         }
         #[cfg(unix)]
@@ -238,13 +240,16 @@ impl Dir {
             }
             while let Some(item) = unsafe { libc::readdir(cursor).as_ref() } {
                 let name = unsafe { CStr::from_ptr(item.d_name.as_ptr()) };
-                if let Ok(n) = name.to_str() && n != "." && n != ".."
+                if matches!(name.to_bytes(), b"." | b"..") { continue; }
+                seen += 1;
+                if let Ok(n) = name.to_str()
                     && let Ok(file) = open_at(&self.fd, name, libc::O_RDONLY)
                     && let Ok(meta) = file.metadata() { add(n.to_owned(), meta); }
             }
             unsafe { libc::closedir(cursor) };
         }
-        Ok(entries)
+        let skipped = seen - entries.len();
+        Ok((entries, skipped))
     }
 
     fn publish(&self, from: &str, file: &File, to: &str) -> io::Result<()> {
@@ -323,9 +328,13 @@ impl Part {
         Ok(Self { dir, target: name.into(), temp, file })
     }
 
-    pub fn finish(&mut self, len: u64) -> Result<PathBuf> {
+    pub fn sync(&self, len: u64) -> Result<()> {
         ensure!(identity(&self.file)?.len == len, "incomplete file");
         self.file.sync_all()?;
+        Ok(())
+    }
+
+    pub fn publish(&mut self) -> Result<PathBuf> {
         let path = Path::new(&self.target);
         let stem = path.file_stem().unwrap().to_str().unwrap();
         let ext = &self.target[stem.len()..];
@@ -360,13 +369,31 @@ fn failed_finish_keeps_partial_for_retry() -> Result<()> {
     let path = base.join(format!("rc-retry-{:032x}", nonce()?));
     let mut part = Part::create(&path, 3)?;
     part.file.write_all(b"ab")?;
-    assert!(part.finish(3).is_err());
+    assert!(part.sync(3).is_err());
     assert_eq!(part.file.metadata()?.len(), 2);
     part.file.write_all(b"c")?;
-    assert_eq!(part.finish(3)?, path);
+    part.sync(3)?;
+    assert_eq!(part.publish()?, path);
     drop(part);
     assert_eq!(std::fs::read(&path)?, b"abc");
     std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn entries_count_rejected_names_without_listing_them() -> Result<()> {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("rc-scan-{:032x}", nonce()?));
+    fs::create_dir(&root)?;
+    #[cfg(unix)]
+    let root = root.canonicalize()?;
+    fs::write(root.join("ok.txt"), b"ok")?;
+    fs::write(root.join("unfinished.rcpart"), b"x")?;
+    let (entries, skipped) = Dir::open(&root, false)?.entries()?;
+    assert_eq!(entries, [("ok.txt".to_owned(), false, 2)]);
+    assert_eq!(skipped, 1);
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
