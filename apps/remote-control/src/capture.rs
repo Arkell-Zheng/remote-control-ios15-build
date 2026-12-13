@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
+        Foundation::S_OK,
         Graphics::{
             Direct3D11::{
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -22,8 +23,8 @@ use windows::{
                 Common::{
                     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput1,
-                IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+                DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+                IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
             },
             Gdi::{
                 BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
@@ -483,12 +484,24 @@ impl Capture {
     }
 }
 
+/// Distinguish AcquireNextFrame from the same HRESULT while opening DXGI.
+#[derive(Debug)]
+pub(crate) struct AcquireFrameInvalidCall;
+
+impl std::fmt::Display for AcquireFrameInvalidCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AcquireNextFrame (DXGI_ERROR_INVALID_CALL)")
+    }
+}
+
 struct FrameGuard<'a>(&'a IDXGIOutputDuplication);
 
 impl Drop for FrameGuard<'_> {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.0.ReleaseFrame();
+        // The projected ReleaseFrame() folds all successful HRESULTs into Ok(()).
+        let hr = unsafe { (Interface::vtable(self.0).ReleaseFrame)(Interface::as_raw(self.0)) };
+        if hr != S_OK {
+            log!("DXGI ReleaseFrame returned HRESULT=0x{:08X}", hr.0);
         }
     }
 }
@@ -521,6 +534,7 @@ fn grab_dxgi(
                     return Ok(Grab::Timeout);
                 }
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => return Ok(Grab::Lost),
+                Err(e) if e.code() == DXGI_ERROR_INVALID_CALL => return Err(e).context(AcquireFrameInvalidCall),
                 Err(e) => return Err(e).context("AcquireNextFrame"),
             }
             (info, res)

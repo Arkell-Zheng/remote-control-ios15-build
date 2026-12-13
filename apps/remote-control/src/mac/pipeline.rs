@@ -27,7 +27,7 @@ use crate::{
     macsys::{self, Rect},
     mf::Codec,
     proto::{FrameHeader, Msg, Quality, Streaming},
-    video_tx::{Plan, VideoTx},
+    video_tx::{Plan, SubmitOutcome, VideoTx},
 };
 
 #[derive(Clone, Copy)]
@@ -467,7 +467,9 @@ impl Drop for StreamingBoost {
 
 /// A Windows private display that could not be captured; never on the Mac.
 #[derive(Debug)]
-pub(crate) struct ExactCaptureUnavailable;
+pub(crate) struct ExactCaptureUnavailable {
+    pub interrupted: bool,
+}
 impl std::fmt::Display for ExactCaptureUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("private output capture could not start")
@@ -896,8 +898,8 @@ fn stream(
             }
         }
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
-        let f = tx.submit(generation, hdr, &e.data, normal, budget, host_us, encode_us);
-        if crate::trace::on() {
+        let outcome = tx.submit(generation, hdr, &e.data, normal, budget, host_us, encode_us);
+        if let SubmitOutcome::Accepted(f) = outcome && crate::trace::on() {
             crate::trace::mark(f, "update", Some(shown_at as i64));
             crate::trace::mark(f, "enc_start", Some(enc_start_ns as i64));
             crate::trace::mark(f, "encoded", Some(encoded_ns as i64));

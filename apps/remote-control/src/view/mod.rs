@@ -838,6 +838,10 @@ fn capture_unavailable_text() -> &'static str {
     tr("已找到指定的虚拟屏，但被控端未能开始抓取这块屏的画面", "The requested virtual display was found, but the host could not start capturing it")
 }
 
+fn capture_interrupted_text() -> &'static str {
+    tr("被控端对这块虚拟屏的画面采集已中断", "The host stopped capturing the requested virtual display")
+}
+
 /// A deferred paint can be the first visible picture, even if no more packets arrive.
 fn note_first_present(shown: bool, first: &Once, on_first: impl FnOnce()) {
     if shown {

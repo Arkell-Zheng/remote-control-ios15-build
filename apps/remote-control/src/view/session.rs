@@ -87,10 +87,14 @@ pub(super) fn privacy_rebind(reason: &ConnectionError) -> bool {
 // A temporary CCD/driver refusal can settle without the parent roster changing. Retry
 // twice on the identical authorized route; then park until the parent publishes again.
 fn park_refused_scope(reason: &ConnectionError, attempt: u64, bound: &mut u64, retries: &mut (u64,u8)) -> bool {
-    if terminal_close_code(reason) != Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) { return false; }
+    let ConnectionError::ApplicationClosed(c) = reason else { return false };
+    if c.error_code.into_inner() != u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
+        || matches!(c.reason.as_ref(), crate::host::POPOUT_CAPTURE_UNAVAILABLE | crate::host::POPOUT_CAPTURE_INTERRUPTED)
+    {
+        return false;
+    }
     if retries.0 != attempt { *retries = (attempt, 0); }
-    if matches!(reason, ConnectionError::ApplicationClosed(c) if c.reason.as_ref() == crate::host::POPOUT_LAYOUT_BUSY)
-        && retries.1 < 2 { retries.1 += 1; }
+    if c.reason.as_ref() == crate::host::POPOUT_LAYOUT_BUSY && retries.1 < 2 { retries.1 += 1; }
     else { *bound = attempt; }
     true
 }
@@ -978,6 +982,7 @@ fn peer_close_text(code: u64, reason: &[u8]) -> String {
     if code == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) {
         if reason == crate::privacy::RESTORE_INCOMPLETE { return crate::privacy::restore_incomplete().into(); }
         if reason == crate::host::POPOUT_CAPTURE_UNAVAILABLE { return capture_unavailable_text().into(); }
+        if reason == crate::host::POPOUT_CAPTURE_INTERRUPTED { return capture_interrupted_text().into(); }
     }
     if code == u64::from(crate::proto::CLOSE_CAPTURE_FAILED) {
         return rc_viewer::session::capture_failure_text(close_text(code as u32), reason);
@@ -1053,14 +1058,33 @@ mod tests {
         assert_eq!(refusal(app_close(net::CLOSE_DENIED), detail).as_deref(), Some(close_text(net::CLOSE_DENIED)));
         assert_eq!(refusal(ConnectionError::TimedOut, detail).as_deref(), Some(silent_text()));
         assert_eq!(refusal(app_close(display), None).as_deref(), Some(close_text(display)));
-        assert_eq!(peer_close_text(display.into(), crate::host::POPOUT_CAPTURE_UNAVAILABLE), capture_unavailable_text());
-        assert_ne!(peer_close_text(net::CLOSE_DENIED.into(), crate::host::POPOUT_CAPTURE_UNAVAILABLE), capture_unavailable_text());
         let incomplete = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
             error_code: display.into(), reason: crate::privacy::RESTORE_INCOMPLETE.into(),
         });
         assert_eq!(why_closed(&incomplete).as_deref(), Some(crate::privacy::restore_incomplete()));
         assert_eq!(refusal(incomplete, None).as_deref(), Some(crate::privacy::restore_incomplete()));
         assert_eq!(refusal(app_close(display), detail), Some(format!("{}: driver not ready", close_text(display))));
+    }
+
+    #[test]
+    fn private_capture_failures_are_distinct_and_terminal_even_during_rebind() {
+        let display = crate::proto::CLOSE_DISPLAY_UNAVAILABLE;
+        assert_ne!(capture_unavailable_text(), capture_interrupted_text());
+        for (reason, text) in [
+            (crate::host::POPOUT_CAPTURE_UNAVAILABLE, capture_unavailable_text()),
+            (crate::host::POPOUT_CAPTURE_INTERRUPTED, capture_interrupted_text()),
+        ] {
+            let err = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+                error_code: display.into(), reason: reason.into(),
+            });
+            assert_eq!(why_closed(&err).as_deref(), Some(text));
+            assert_eq!(refusal(err.clone(), None).as_deref(), Some(text));
+            assert_ne!(peer_close_text(net::CLOSE_DENIED.into(), reason), text);
+            assert_eq!(rejoin_for(&err, true), None);
+            assert!(!privacy_rebind(&err));
+            assert!(!park_refused_scope(&err, 5, &mut 4, &mut (4, 0)));
+            assert_eq!(reconnect_refusal_action(true, &err, None), ReconnectRefusal::CloseImmediately(text.into()));
+        }
     }
 
     #[test]

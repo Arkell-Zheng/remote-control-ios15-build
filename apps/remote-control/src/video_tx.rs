@@ -229,6 +229,11 @@ const MIN_BPS: f64 = 1.5e6;
 /// starts must still show that the link falls short.
 const MIN_TYPICAL: f64 = 0.5;
 
+pub(crate) enum SubmitOutcome {
+    Accepted(u32),
+    Rejected,
+}
+
 impl VideoTx {
     /// Starts the pacing, feedback and rate-control tasks on the current runtime.
     pub fn start(conn: Connection, floor: cc::Floor, fps: u32, max_bps: f64, want_key: Arc<AtomicBool>, output: Arc<OutputFence>) -> Arc<Self> {
@@ -348,7 +353,7 @@ impl VideoTx {
 
     /// Hands an encoded frame (`header` + `body`) to the network without
     /// concatenating them into a temporary buffer. `budget` is the size the
-    /// encoder was asked for. Returns the frame's number on the wire.
+    /// encoder was asked for. Returns the frame number if queued for sending.
     pub fn submit(
         &self,
         generation: u64,
@@ -358,9 +363,9 @@ impl VideoTx {
         budget: usize,
         host_us: u32,
         encode_us: u32,
-    ) -> u32 {
+    ) -> SubmitOutcome {
         if !self.output.permits(generation) || self.paused.load(Ordering::Relaxed) {
-            return 0;
+            return SubmitOutcome::Rejected;
         }
         let max = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
         let is_key = header.key;
@@ -431,8 +436,9 @@ impl VideoTx {
             .is_err()
         {
             self.pacer_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            return SubmitOutcome::Rejected;
         }
-        f
+        SubmitOutcome::Accepted(f)
     }
 
     /// Counters for the last second; resets them. Also writes one line to the

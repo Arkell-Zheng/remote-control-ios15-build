@@ -58,7 +58,7 @@ use crate::{
     log,
     mf::{self, Codec},
     proto::{FrameHeader, Msg, Quality, Streaming},
-    video_tx::{Plan, VideoTx},
+    video_tx::{Plan, SubmitOutcome, VideoTx},
     vp::{self, Vp},
 };
 
@@ -551,12 +551,15 @@ fn nudge_desktop_composition() -> (u32, u32, u32) {
     }
 }
 
-/// A verified private output exists, but neither permitted capture backend opened it.
+/// The authorized output could not start or resume capture.
 #[derive(Debug)]
-pub(crate) struct ExactCaptureUnavailable;
+pub(crate) struct ExactCaptureUnavailable {
+    pub interrupted: bool,
+}
 impl std::fmt::Display for ExactCaptureUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("private output capture could not start")
+        f.write_str(if self.interrupted { "private output capture interrupted" }
+            else { "private output capture could not start" })
     }
 }
 
@@ -581,9 +584,27 @@ struct Recovery {
     deadline: Option<Instant>,
     retry: Option<Backend>,
     restricted: bool,
+    // Survives retries and encoder restarts, not an output generation change.
+    streamed: bool,
 }
 
 impl Recovery {
+    fn submitted(&mut self, outcome: SubmitOutcome) -> Option<u32> {
+        let SubmitOutcome::Accepted(frame) = outcome else { return None; };
+        if self.deadline.is_some() || !self.streamed {
+            *self = Self { streamed: true, ..Self::default() };
+        }
+        Some(frame)
+    }
+
+    fn failure(&self, exact: bool, e: anyhow::Error) -> anyhow::Error {
+        if e.is::<crate::monitors::DisplayUnavailable>() { return e; }
+        if exact {
+            e.context(ExactCaptureUnavailable { interrupted: self.streamed }).context(crate::monitors::DisplayUnavailable)
+        } else if e.is::<CaptureFailed>() { e }
+        else { e.context(CaptureFailed("Video capture failed")) }
+    }
+
     fn begin(&mut self, now: Instant) -> Instant {
         *self.deadline.get_or_insert(now + Duration::from_secs(8))
     }
@@ -605,8 +626,14 @@ impl Recovery {
         matches!(hr, E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED | DXGI_ERROR_SESSION_DISCONNECTED)
     }
 
-    fn recheck(&mut self, now: Instant, backend: Option<Backend>, hr: Option<windows::core::HRESULT>) -> bool {
-        if !hr.is_some_and(crate::capture::needs_recheck) && hr != Some(DXGI_ERROR_NOT_FOUND) { return false; }
+    fn recheck(&mut self, now: Instant, e: &anyhow::Error) -> bool {
+        let backend = e.downcast_ref::<Backend>().copied();
+        let hr = e.downcast_ref::<windows::core::Error>().map(|e| e.code());
+        // Only a live duplication's AcquireNextFrame failure warrants this retry, not DuplicateOutput.
+        let invalid_frame = backend == Some(Backend::Dxgi) && e.is::<crate::capture::AcquireFrameInvalidCall>();
+        if !invalid_frame && !hr.is_some_and(crate::capture::needs_recheck) && hr != Some(DXGI_ERROR_NOT_FOUND) {
+            return false;
+        }
         if hr.is_some_and(Self::denied) {
             self.restrict(now);
         }
@@ -681,7 +708,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
         let no_display = e.is::<crate::monitors::NoDisplay>();
         let missing = e.is::<crate::monitors::DisplayUnavailable>();
         if missing && sh.monitors.is_detached() { result = Err(e); break; }
-        let recheck = recovery.recheck(now, backend, code);
+        let recheck = recovery.recheck(now, &e);
         let rdp = recovery.restricted && !exact && sh.target_window.load(Ordering::Acquire) == 0
             && crate::desktop::active_rdp_session();
         if recovery.wait_for_output(exact, &e, rdp) {
@@ -717,10 +744,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             }
         }
         log!("capture stopped: {e:#}");
-        result = Err(if missing { e.context(crate::monitors::DisplayUnavailable) }
-            else if exact { e.context(ExactCaptureUnavailable).context(crate::monitors::DisplayUnavailable) }
-            else if e.is::<CaptureFailed>() { e }
-            else { e.context(CaptureFailed("Video capture failed")) });
+        result = Err(recovery.failure(exact, e));
         break;
     }
     unsafe {
@@ -1618,7 +1642,7 @@ fn stream(
             if throttle > 0 { wait.min(Duration::from_millis(50)) } else { wait }
         };
         let wait_ms = wait.as_micros().div_ceil(1000) as u32;
-        let grab_res = match &conv {
+        let grab = match &conv {
             // The agent's slot is converted when it is encoded (below), not on
             // every captured frame: a 144 Hz screen streamed at 60 fps brings
             // more than twice as many.
@@ -1626,14 +1650,7 @@ fn stream(
                 .grab_agent_with(wait_ms, |_| {})
                 .expect("agent conversions are only constructed for Agent capture"),
             _ => cap.grab(gpu, wait_ms),
-        };
-        let grab = match grab_res {
-            // A desktop transition can invalidate the duplication before the 200 ms poll.
-            Err(e) if e.downcast_ref::<windows::core::Error>().is_some_and(|e|
-                e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL)
-                && crate::desktop::switched() => return Ok(Next::Capture),
-            r => r.context(backend)?,
-        };
+        }.context(backend)?;
         match grab {
             Grab::New { present_qpc } => {
                 pending = Some(present_qpc);
@@ -2006,10 +2023,9 @@ fn stream(
         }
         let hevc = enc.format == Codec::Hevc;
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
-        let f = tx.submit(generation, hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
-        if recovery.deadline.is_some() && sh.output.permits(generation) && !tx.is_paused() {
-            *recovery = Recovery::default();
-        }
+        if e.data.is_empty() { continue; }
+        let outcome = tx.submit(generation, hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
+        let Some(f) = recovery.submitted(outcome) else { continue; };
         if crate::trace::on() {
             // The encoder hands frames out in order, one in flight, so the
             // start time belongs to this frame unless it came late (rare).
@@ -2494,6 +2510,60 @@ mod tests {
     }
 
     #[test]
+    fn issue52_only_acquire_invalid_call_reopens_dxgi_within_the_same_deadline() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL;
+        let invalid = || anyhow::Error::new(windows::core::Error::from_hresult(DXGI_ERROR_INVALID_CALL));
+        let open = invalid().context("DuplicateOutput").context(Backend::Dxgi);
+        let grab = invalid().context(crate::capture::AcquireFrameInvalidCall).context(Backend::Dxgi);
+        assert_eq!(grab.downcast_ref::<windows::core::Error>().unwrap().code(), DXGI_ERROR_INVALID_CALL);
+        let now = Instant::now();
+        for exact in [false, true] {
+            for streamed in [false, true] {
+                let mut r = Recovery::default();
+                r.begin(now);
+                if streamed { assert_eq!(r.submitted(SubmitOutcome::Accepted(0)), Some(0)); }
+                assert!(!r.recheck(now, &open));
+                assert_eq!(r.fallback(Backend::Dxgi, exact, &open), None);
+                let deadline = r.begin(now);
+                for elapsed in [0, 2, 7] {
+                    let at = now + Duration::from_secs(elapsed);
+                    assert!(r.recheck(at, &grab));
+                    assert_eq!(r.retry, Some(Backend::Dxgi));
+                    assert_eq!(r.fallback(Backend::Dxgi, exact, &grab), None);
+                    assert_eq!(r.begin(at), deadline);
+                    assert!(r.check(at).is_ok());
+                }
+                let failure = r.failure(exact, r.check(deadline).unwrap_err());
+                if exact {
+                    assert!(failure.is::<crate::monitors::DisplayUnavailable>());
+                    assert_eq!(failure.downcast_ref::<ExactCaptureUnavailable>().unwrap().interrupted, streamed);
+                } else {
+                    assert!(failure.is::<CaptureFailed>());
+                    assert!(!failure.is::<ExactCaptureUnavailable>());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue52_only_queued_pictures_end_recovery_and_mark_an_interruption() {
+        let mut r = Recovery::default();
+        let now = Instant::now();
+        r.restrict(now);
+        let deadline = r.begin(now);
+        assert_eq!(r.submitted(SubmitOutcome::Rejected), None);
+        assert!(r.restricted && !r.streamed);
+        assert!(r.check(deadline).is_err());
+        assert_eq!(r.submitted(SubmitOutcome::Accepted(0)), Some(0));
+        assert!(r.streamed && !r.restricted && r.deadline.is_none());
+        r.begin(deadline);
+        assert_eq!(r.submitted(SubmitOutcome::Rejected), None);
+        assert!(r.streamed && r.deadline.is_some());
+        let missing = r.failure(true, crate::monitors::DisplayUnavailable.into());
+        assert!(!missing.is::<ExactCaptureUnavailable>());
+    }
+
+    #[test]
     fn issue11_stalled_capture_advances_only_on_authorized_outputs() {
         use Backend::*;
         let recovery = Recovery::default();
@@ -2554,14 +2624,14 @@ mod tests {
         for code in [E_ACCESSDENIED, DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_SESSION_DISCONNECTED] {
             let mut r = Recovery::default();
             r.begin(now);
-            let err = windows::core::Error::from_hresult(code).into();
+            let err = anyhow::Error::new(windows::core::Error::from_hresult(code)).context(Dxgi);
             assert_eq!(r.fallback(Wgc, false, &err), None);
             assert_eq!(r.fallback(Dxgi, false, &err), None);
-            assert!(r.recheck(now, Some(Dxgi), Some(code)));
+            assert!(r.recheck(now, &err));
             assert!(r.wait_for_output(false, &err, true));
             assert!(!r.wait_for_output(true, &err, true));
             assert!(!r.wait_for_output(false, &err, false));
-            assert!(r.recheck(now + Duration::from_secs(1), Some(Dxgi), Some(code)));
+            assert!(r.recheck(now + Duration::from_secs(1), &err));
             assert_eq!(capture_backend(r.retry, true, true, r.restricted), Dxgi);
             assert_eq!(r.fallback(Dxgi, false, &windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED).into()), None);
             assert!(r.check(now + Duration::from_secs(2)).is_ok());
@@ -2570,7 +2640,8 @@ mod tests {
         let mut r = Recovery::default();
         let deadline = r.begin(now);
         for code in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
-            assert!(r.recheck(now, Some(Wgc), Some(code)));
+            let err = anyhow::Error::new(windows::core::Error::from_hresult(code)).context(Wgc);
+            assert!(r.recheck(now, &err));
             assert_eq!(r.begin(now + Duration::from_secs(2)), deadline);
         }
         assert!(r.check(deadline).is_err());

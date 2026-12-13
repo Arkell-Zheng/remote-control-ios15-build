@@ -263,6 +263,7 @@ impl Drop for DetachedLease {
 pub(crate) const POPOUT_REBIND: &[u8] = b"privacy display rebind";
 pub(crate) const POPOUT_LAYOUT_BUSY: &[u8] = b"privacy display layout pending";
 pub(crate) const POPOUT_CAPTURE_UNAVAILABLE: &[u8] = b"private display capture unavailable";
+pub(crate) const POPOUT_CAPTURE_INTERRUPTED: &[u8] = b"private display capture interrupted";
 
 fn close_detached_for_privacy(keep_primary: usize) {
     let other: Vec<_> = PEER_SESSIONS.lock().unwrap().active.iter()
@@ -930,8 +931,9 @@ async fn stream(
         std::thread::Builder::new().name("capture".into()).spawn(move || {
             if let Err(e) = pipeline::run(cfg, tx, sh, info) {
                 log!("capture ended: {e:#}");
-                if e.is::<pipeline::ExactCaptureUnavailable>() {
-                    conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), POPOUT_CAPTURE_UNAVAILABLE);
+                if let Some(failure) = e.downcast_ref::<pipeline::ExactCaptureUnavailable>() {
+                    let reason = if failure.interrupted { POPOUT_CAPTURE_INTERRUPTED } else { POPOUT_CAPTURE_UNAVAILABLE };
+                    conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), reason);
                     return;
                 }
                 #[cfg(windows)]
