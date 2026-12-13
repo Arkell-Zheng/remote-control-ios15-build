@@ -13,13 +13,13 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Shell::{
-                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
                 Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
                 DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
-                IMAGE_ICON, IsIconic, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
+                IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
                 PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
                 SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow,
                 ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
@@ -93,26 +93,40 @@ pub fn hide() {
             let _ = ShowWindow(h, SW_HIDE);
         }
     }
-    let icon = ICON.load(Ordering::SeqCst);
-    if icon != 0 && !TOLD.swap(true, Ordering::SeqCst) {
-        let mut nid = notify_data(HWND(icon as *mut _));
-        nid.uFlags = NIF_INFO;
-        nid.dwInfoFlags = NIIF_INFO;
-        let copy = |dst: &mut [u16], s: &str| {
-            let v: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
-            dst[..v.len()].copy_from_slice(&v);
-        };
-        copy(
-            &mut nid.szInfoTitle,
+    if !TOLD.swap(true, Ordering::SeqCst) {
+        notify(
             crate::i18n::tr("Remote Control 还在运行", "Remote Control is still running"),
-        );
-        copy(
-            &mut nid.szInfo,
             crate::i18n::tr("点这里的图标打开窗口，右键可以退出", "Click this icon to open the window, or right-click to quit"),
         );
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+pub fn notify_text() {
+    if window().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) {
+        return;
+    }
+    notify("Remote Control", crate::i18n::tr("收到新文字，点击查看", "New text received. Click to view."));
+}
+
+fn notify(title: &str, message: &str) {
+    let icon = ICON.load(Ordering::SeqCst);
+    if icon == 0 { return; }
+    let mut nid = notify_data(HWND(icon as *mut _));
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    for (dst, s) in [(&mut nid.szInfoTitle[..], title), (&mut nid.szInfo[..], message)] {
+        let max = dst.len().saturating_sub(1);
+        let mut n = 0;
+        for unit in s.encode_utf16().take(max) {
+            dst[n] = unit;
+            n += 1;
         }
+        if n > 0 && (0xD800..=0xDBFF).contains(&dst[n - 1]) {
+            dst[n - 1] = 0;
+        }
+    }
+    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
+        crate::log!("tray: notification unavailable");
     }
 }
 
@@ -192,7 +206,7 @@ fn menu(hwnd: HWND) {
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TRAY => match (lp.0 & 0xffff) as u32 {
-            WM_LBUTTONUP => show(),
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => show(),
             WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd),
             _ => {}
         },

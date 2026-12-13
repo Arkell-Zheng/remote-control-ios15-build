@@ -67,16 +67,28 @@ impl Shared {
         true
     }
 
+    pub(super) fn revoke_file_offers(&self, st: &mut St, peer: EndpointId) {
+        self.files.disconnect(Some(peer));
+        if let Err(e) = self.files.clear_offers(self.me, self.opts.service, |id| id == peer) {
+            let prefix = crate::i18n::tr("无法清理待取文件：", "Couldn't clear pending files: ");
+            self.notice(st, format!("{prefix}{e:#}"));
+        }
+    }
+
     /// Codes void, temporary devices forgotten (`lobby_closed`), and their
     /// meet connections closed now, so their cards go at once over there.
     pub(super) fn forget_strangers(&self, st: &mut St) {
         lobby_closed(st);
+        let abandoned = |id: EndpointId| st.store.get(&id).is_none()
+            && !st.peers.get(&id).is_some_and(|p| p.met == Some(Met::Lan));
         for c in self.meets.lock().unwrap().iter() {
-            let id = c.remote_id();
-            let lan_kept = st.peers.get(&id).is_some_and(|p| p.met == Some(Met::Lan));
-            if st.store.get(&id).is_none() && !lan_kept {
-                c.close(0u32.into(), b"forgotten");
-            }
+            if abandoned(c.remote_id()) { c.close(0u32.into(), b"forgotten"); }
+        }
+        for &id in st.peers.keys().filter(|&&id| abandoned(id)) {
+            self.files.disconnect(Some(id));
+        }
+        if let Err(e) = self.files.clear_offers(self.me, self.opts.service, abandoned) {
+            log!("clear forgotten file offers: {e:#}");
         }
     }
 

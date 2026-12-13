@@ -486,7 +486,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             (hi, sent, is_lan_temp(&st, &id), probe)
         };
         let batch_token = match &hi { Msg::BatchEnroll { token, .. } => Some(*token), _ => None };
-        let regular_hi = matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE, .. });
+        let regular_hi = matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE | meet::EVENT_FILES_PENDING, .. });
         let reply = if lan_temp {
             meet::ask_within(conn, &hi, LAN_ASK_WAIT).await
         } else if probe {
@@ -508,12 +508,16 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                         if let Err(e) = sh.confirm_pending(&mut st, id) { log!("save batch confirmation: {e:#}"); return false; }
                     }
                     let first = sent != meet::EVENT_FORGET && st.peers.get(&id).is_none_or(|p| p.conn.is_none());
-                    let regular = regular_hi && event == meet::EVENT_NONE && conn.remote_id() == id
+                    let regular = regular_hi && matches!(event, meet::EVENT_NONE | meet::EVENT_FILES_PENDING) && conn.remote_id() == id
                         && st.store.get(&id).is_some_and(|d| !d.tell);
                     sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form, version);
                     if regular { sh.receive_meet_wan(&mut st, conn, direct_wan_candidates); }
                     (first, sent == meet::EVENT_FORGET || !sh.wanted(&st, &id))
                 };
+                #[cfg(feature = "desktop")]
+                if regular_hi && event == meet::EVENT_FILES_PENDING && conn.remote_id() == id {
+                    super::hosting::receive_offers(sh, id);
+                }
                 if first {
                     let (k, addr, rtt) = net::selected_path(conn);
                     log!("met {} ({name}) via {} {addr}, {rtt:.0} ms", id.fmt_short(), net::path_label(k));
@@ -651,6 +655,8 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
                 conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"headless host");
             } else if conn.alpn() == term::ALPN {
                 serve_term(sh, conn).await;
+            } else if conn.alpn() == rc_proto::files::FILES_ALPN {
+                super::hosting::serve_files(sh, conn).await;
             } else {
                 conn.close(0u32.into(), b"unknown protocol");
             }
@@ -741,6 +747,10 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 }
                 if forget {
                     break;
+                }
+                #[cfg(feature = "desktop")]
+                if welcomed && token.is_none() && event == meet::EVENT_FILES_PENDING {
+                    super::hosting::receive_offers(&sh, from);
                 }
                 if welcomed && !watching {
                     watching = true;

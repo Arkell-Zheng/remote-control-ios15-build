@@ -15,6 +15,25 @@ pub use iroh::endpoint::PathId;
 use rc_proto::proto::ALPN;
 use crate::select::same_relay;
 
+/// A file connection sends its device proof before any operation. A direct
+/// connection with the device's own key sends an empty proof.
+pub async fn send_file_identity(conn: &Connection, proof: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(proof.len() <= 1024, "file identity proof too long");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = conn.open_uni().await?;
+        stream.write_all(proof.as_bytes()).await?;
+        stream.finish()?;
+        Ok::<_, anyhow::Error>(())
+    }).await?
+}
+
+pub async fn read_file_identity(conn: &Connection) -> anyhow::Result<String> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = conn.accept_uni().await?;
+        Ok::<_, anyhow::Error>(String::from_utf8(stream.read_to_end(1024).await?)?)
+    }).await?
+}
+
 /// The free public relays run by n0 (iroh's defaults), by the number a
 /// connection code carries. They only help two devices meet and find a
 /// direct way; video and input never go through them (see the Windows `host`).

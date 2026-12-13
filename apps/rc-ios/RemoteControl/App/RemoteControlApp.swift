@@ -24,6 +24,7 @@ struct RemoteControlApp: App {
             }
             .animation(Theme.Motion.fade, value: model.layer)
             .modifier(AppAppearanceModifier())
+            .modifier(FileReceiveConsent(model: model))
             .sheet(isPresented: Binding(
                 get: { model.createVirtualDisplayOpen },
                 set: { if !$0 { model.dismissCreateVirtualDisplay() } }

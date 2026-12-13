@@ -304,6 +304,7 @@ impl Node {
         let lan_visibility = watch::channel(st.settings.lan_visible).0;
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             lan_visibility,
+            files: Default::default(),
             detoured: detoured.into(),
             meets: Mutex::default(),
             #[cfg(target_os = "linux")]
@@ -360,7 +361,10 @@ impl Node {
         tokio::spawn(keep_loop(sh.clone()));
         tokio::spawn(v6_loop(sh.clone()));
         tokio::spawn(resume_loop(sh.clone()));
-        Ok(Node { sh })
+        let node = Node { sh };
+        #[cfg(feature = "desktop")]
+        node.load_file_offers();
+        Ok(node)
     }
 
     #[cfg(win_mac_desktop)]
@@ -389,6 +393,7 @@ impl Node {
     /// endpoint closes, the device key is free for another process.
     pub async fn stop(&self) {
         self.sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.sh.files.disconnect(None);
         for p in self.sh.st.lock().unwrap().peers.values() {
             p.wake.notify_one();
         }

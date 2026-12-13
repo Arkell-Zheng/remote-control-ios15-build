@@ -52,6 +52,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.semantics.contentDescription
@@ -59,6 +60,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -72,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
@@ -516,6 +520,259 @@ fun LiquidNavCircleButton(
         contentAlignment = Alignment.Center,
         content = content,
     )
+}
+
+/**
+ * Floating Liquid Glass sheet surface (`30.dp` radius, top grabber, title + circular close button,
+ * `1.dp` diagonal specular rim, optional backdrop blur when `!darkOverlay`).
+ */
+@Composable
+fun LiquidGlassSheetContent(
+    title: String,
+    onDismiss: () -> Unit,
+    darkOverlay: Boolean = false,
+    backdrop: GlassBackdrop? = null,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    val palette = if (darkOverlay) DarkRcPalette else c
+    val sheetShape = RoundedCornerShape(30.dp)
+    val sheetRim = Brush.linearGradient(
+        0.0f to palette.rimHi,
+        0.35f to palette.rimMid,
+        0.65f to Color.Transparent,
+        1.0f to palette.rimLo,
+    )
+    val frosted = backdrop != null && !darkOverlay && supportsBackdropBlur
+
+    Box(
+        modifier = modifier
+            .widthIn(max = 500.dp)
+            .fillMaxWidth()
+            .shadow(
+                elevation = 24.dp,
+                shape = sheetShape,
+                ambientColor = Color(0x5A000000),
+                spotColor = Color(0x5A000000),
+            )
+            .clip(sheetShape)
+            .then(
+                if (frosted) {
+                    Modifier.glassBackdropBlur(backdrop!!, pageColor = c.bg, radius = 32.dp)
+                } else {
+                    Modifier
+                },
+            )
+            .background(palette.sheetBg)
+            .border(width = 1.dp, brush = sheetRim, shape = sheetShape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {}
+            .padding(horizontal = 18.dp, vertical = 18.dp),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .padding(bottom = 2.dp)
+                    .width(36.dp)
+                    .height(4.5.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(palette.label3.copy(alpha = 0.55f)),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = palette.label,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.2).sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(palette.bgField)
+                        .liquidPress(pressedScale = 0.9f, onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = s.close,
+                        tint = palette.label2,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
+
+            content()
+        }
+    }
+}
+
+/**
+ * Full-width/flex Liquid Glass sheet action button (`46.dp` height, `15.dp` radius).
+ */
+@Composable
+fun LiquidSheetButton(
+    text: String,
+    onClick: () -> Unit,
+    primary: Boolean,
+    enabled: Boolean = true,
+    busy: Boolean = false,
+    darkOverlay: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val palette = if (darkOverlay) DarkRcPalette else RcThemeColors.current
+    val interactive = enabled && !busy
+    val shape = RoundedCornerShape(15.dp)
+    val contentColor = if (primary) palette.onPrimary else palette.label
+    val alphaValue = when {
+        busy -> 0.65f
+        !enabled -> 0.45f
+        else -> 1f
+    }
+
+    Box(
+        modifier = modifier
+            .height(46.dp)
+            .alpha(alphaValue)
+            .clip(shape)
+            .then(
+                if (primary) {
+                    Modifier.background(
+                        Brush.verticalGradient(listOf(palette.primaryTop, palette.primaryBottom)),
+                    )
+                } else {
+                    Modifier.background(palette.bgField)
+                },
+            )
+            .liquidPress(enabled = interactive, pressedScale = 0.96f, onClick = onClick)
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (busy) {
+            CircularProgressIndicator(
+                color = contentColor,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(18.dp),
+            )
+        } else {
+            Text(
+                text = text,
+                color = contentColor,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Compact capsule pill action button for inline rows (`32.dp` height, `14.dp` horizontal padding).
+ */
+@Composable
+fun LiquidRowPillButton(
+    text: String,
+    onClick: () -> Unit,
+    primary: Boolean = false,
+    enabled: Boolean = true,
+    darkOverlay: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val palette = if (darkOverlay) DarkRcPalette else RcThemeColors.current
+    val contentColor = if (primary) palette.onPrimary else palette.label
+
+    Box(
+        modifier = modifier
+            .height(32.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(CircleShape)
+            .then(
+                if (primary) {
+                    Modifier.background(
+                        Brush.verticalGradient(listOf(palette.primaryTop, palette.primaryBottom)),
+                    )
+                } else {
+                    Modifier.background(palette.bgField)
+                },
+            )
+            .liquidPress(enabled = enabled, pressedScale = 0.94f, onClick = onClick)
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            color = contentColor,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Monochrome Apple Liquid Glass icon tile matching [DeviceFormIcon]'s tile surface
+ * (`iconTileTop`/`iconTileBottom` gradient + `iconTileRim`/`iconTileRing` specular border).
+ */
+@Composable
+fun LiquidIconTile(
+    icon: ImageVector,
+    tint: Color,
+    containerTint: Color? = null,
+    size: Dp = 40.dp,
+    cornerRadius: Dp = 11.dp,
+    modifier: Modifier = Modifier,
+) {
+    val c = RcThemeColors.current
+    val tileShape = RoundedCornerShape(cornerRadius)
+
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(tileShape)
+            .then(
+                if (containerTint != null) {
+                    Modifier.background(containerTint)
+                } else {
+                    Modifier.background(Brush.verticalGradient(listOf(c.iconTileTop, c.iconTileBottom)))
+                },
+            )
+            .border(
+                width = 0.6.dp,
+                brush = Brush.verticalGradient(
+                    0.0f to c.iconTileRim,
+                    0.45f to c.iconTileRing,
+                    1.0f to c.iconTileRing,
+                ),
+                shape = tileShape,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(size * 0.52f),
+        )
+    }
 }
 
 /**

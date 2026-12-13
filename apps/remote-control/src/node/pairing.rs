@@ -272,6 +272,7 @@ impl Shared {
                     };
                     self.notice(st, msg);
                 }
+                self.revoke_file_offers(st, from);
             }
             Remember::Ignore => {}
         }
@@ -373,7 +374,9 @@ impl Shared {
                 name: st.settings.shown_name(),
                 home,
                 token,
-                event,
+                event: if event == meet::EVENT_NONE && token.is_none() && super::hosting::has_file_offers(self, st, *id) {
+                    meet::EVENT_FILES_PENDING
+                } else { event },
                 platform: LOCAL_PLATFORM,
                 form: discovery::local_device_form(),
                 version: crate::release::APP_VERSION.to_string(),
@@ -531,6 +534,7 @@ impl Shared {
                 if let Some(p) = st.peers.get_mut(id) {
                     p.met = None;
                 }
+                self.revoke_file_offers(st, *id);
             }
             meet::REFUSE_CODE_EXPIRED | meet::REFUSE_CODE_USED | meet::REFUSE_CODE_UNKNOWN => {
                 let prefix = crate::i18n::tr("连接失败：", "Connection failed: ");
@@ -579,12 +583,14 @@ impl Shared {
         let mut st = self.st.lock().unwrap();
         // Capture the trust state before heard() can add a device. No disclosure on pairing,
         // forgetting or refusal, even if the response itself says EVENT_NONE.
-        let regular = event == meet::EVENT_NONE && token.is_none() && conn.remote_id() == from
+        let regular = matches!(event, meet::EVENT_NONE | meet::EVENT_FILES_PENDING) && token.is_none() && conn.remote_id() == from
             && st.store.get(&from).is_some_and(|d| !d.tell);
         let welcome = |st: &St, event: u8| Msg::MeetWelcome {
             name: st.settings.shown_name(),
             home: url_list(&self.home_list(st)),
-            event,
+            event: if event == meet::EVENT_NONE && token.is_none() && super::hosting::has_file_offers(self, st, from) {
+                meet::EVENT_FILES_PENDING
+            } else { event },
             platform: LOCAL_PLATFORM,
             form: discovery::local_device_form(),
             version: crate::release::APP_VERSION.to_string(),
@@ -601,6 +607,7 @@ impl Shared {
             if st.store.devices.iter().any(|d| d.id == from) {
                 st.store.remove(&from);
                 self.save(&mut st);
+                self.revoke_file_offers(&mut st, from);
             }
             if let Some(p) = st.peers.get_mut(&from) {
                 had |= p.met.is_some();

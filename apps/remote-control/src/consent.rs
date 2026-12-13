@@ -47,6 +47,8 @@ pub enum Kind {
     Trusted,
     /// Headless / closed-lobby request to remember each other (`meet::EVENT_ASK`).
     Remember,
+    Files,
+    Text,
 }
 
 /// Only allow or deny: the popup never changes what the device is to this
@@ -114,6 +116,7 @@ enum Anim {
 
 struct Popup {
     name: String,
+    preview: String,
     kind: Kind,
     hover: Option<Hit>,
     pressed: Option<Hit>,
@@ -340,12 +343,17 @@ fn blurred(v: f32, a: f32, b: f32, sigma: f32) -> f32 {
 
 /// Shows the popup; the answer arrives on `Asking::rx`.
 pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
+    ask_with_preview(name, kind, wait, "")
+}
+
+pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -> Asking {
     let hwnd = Arc::new(AtomicIsize::new(0));
     let cancelled = Arc::new(AtomicBool::new(false));
     let (tx, rx) = oneshot::channel();
     let wait_s = wait.as_secs().max(1) as u32;
     let popup = Popup {
         name: name.to_string(),
+        preview: preview.to_owned(),
         kind,
         hover: None,
         pressed: None,
@@ -359,9 +367,13 @@ pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
     };
     let (h, c) = (hwnd.clone(), cancelled.clone());
     let r = std::thread::Builder::new().name("consent".into()).spawn(move || {
-        if let Err(e) = crate::desktop::follow() {
-            log!("confirmation popup: {e:#}");
+        match crate::desktop::follow() {
+            Ok(Some(name)) if popup.kind == Kind::Text && !name.eq_ignore_ascii_case("Default") => return,
+            Err(_) if popup.kind == Kind::Text => return,
+            Err(e) => log!("confirmation popup: {e:#}"),
+            _ => {}
         }
+        if popup.kind == Kind::Text && crate::desktop::session_locked(false) != Some(false) { return; }
         if let Err(e) = run(popup, &h, &c) {
             log!("confirmation popup could not open: {e:#}");
         }
@@ -637,6 +649,10 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
     let heading = match (p.kind, is_en()) {
         (Kind::Remember, true) => format!("{} wants to remember this PC", p.name),
         (Kind::Remember, false) => format!("{} 请求互相记住本机", p.name),
+        (Kind::Text, true) => format!("{} wants to send text · {}s", p.name, p.left_s),
+        (Kind::Text, false) => format!("{} 想发送文字 · {} 秒后自动拒绝", p.name, p.left_s),
+        (Kind::Files, true) => format!("{} wants to send files", p.name),
+        (Kind::Files, false) => format!("{} 想给本机发送文件", p.name),
         (_, true) => format!("{} wants to control this PC", p.name),
         (_, false) => format!("{} 请求控制本机", p.name),
     };
@@ -647,8 +663,12 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
         Kind::New { via_code: true } => tr("临时设备 · 经连接码", "Temporary device · via code"),
         Kind::New { via_code: false } => tr("临时设备 · 来自局域网", "Temporary device · on LAN"),
         Kind::Remember => tr("同意后仅互相可见，控制仍需确认", "Visible after agreeing; control still asks"),
+        Kind::Text => &p.preview,
+        Kind::Files => tr("仅本次允许接收文件", "Accept files for this connection only"),
     };
-    let left = if is_en() {
+    let left = if p.kind == Kind::Text {
+        what.to_owned()
+    } else if is_en() {
         format!("{what} · Auto-deny in {}s", p.left_s)
     } else {
         format!("{what} · {} 秒后自动拒绝", p.left_s)

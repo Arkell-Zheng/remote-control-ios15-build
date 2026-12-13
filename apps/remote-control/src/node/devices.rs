@@ -376,8 +376,9 @@ impl Node {
         let mut st = self.sh.st.lock().unwrap();
         // The user's later "ask me" wins even if the controller's batch ACK is in flight.
         if !on { self.sh.clear_pending(&mut st, &id)?; }
+        let mut downgraded = false;
         if let Some(d) = st.store.get_mut(&id) {
-            let downgraded = d.auto_accept && !on;
+            downgraded = d.auto_accept && !on;
             d.auto_accept = on;
             self.sh.save(&mut st);
             #[cfg(windows)]
@@ -385,8 +386,9 @@ impl Node {
                 st.suggest = Some(self.sh.shown_name(&st, &id));
             }
             self.sh.ensure(&mut st, id);
-            if downgraded { self.sh.disconnect_hosted_device(st, id); }
         }
+        if !on { self.sh.revoke_file_offers(&mut st, id); }
+        if downgraded { self.sh.disconnect_hosted_device(st, id); }
         Ok(String::new())
     }
 

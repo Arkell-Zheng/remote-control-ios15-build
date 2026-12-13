@@ -1,8 +1,17 @@
 package com.rc.android.state
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentResolver
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
@@ -20,8 +29,11 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.app.NotificationCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.rc.android.MainActivity
+import com.rc.android.R
 import com.rc.android.audio.AudioPlayer
 import com.rc.android.input.ExternalMouseState
 import com.rc.android.input.GamepadController
@@ -55,6 +67,8 @@ import com.rc.android.model.StreamMeta
 import com.rc.android.model.ThemeMode
 import com.rc.android.model.TouchMode
 import com.rc.android.ui.DockIconNormalizer
+import com.rc.android.ui.RcStrings
+import com.rc.android.ui.resolveRcStrings
 import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.model.VdisplayPref
 import com.rc.android.model.normalizePhoneDisplaySpec
@@ -62,7 +76,19 @@ import com.rc.android.nativebridge.NativeCallback
 import com.rc.android.nativebridge.RcNative
 import com.rc.android.update.AppUpdater
 import com.rc.android.video.VideoDecoder
+import androidx.core.content.IntentCompat
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import java.io.File
+import java.lang.ref.WeakReference
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -80,6 +106,162 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+internal data class PendingFiles(
+    val batch: String, val count: Int, val bytes: Long, val confirm: Boolean,
+    val textCount: Int, val textPreview: String?,
+)
+internal data class SavedFile(val name: String, val uri: Uri)
+internal data class SharedItems(val files: List<Uri>, val text: String?)
+internal data class ReceivedText(val peer: String, val job: String, val id: String, val text: String) {
+    val token = UUID.randomUUID().toString()
+    val notificationTag get() = job + id
+    val isLink = isWebLink(text)
+}
+
+@Suppress("UNUSED_PARAMETER")
+internal fun shouldNotifyText(inForeground: Boolean, layer: AppLayer): Boolean =
+    !inForeground
+
+internal fun List<ReceivedText>.notificationText(token: String?, keyguardLocked: Boolean?): ReceivedText? =
+    if (keyguardLocked == false) firstOrNull { it.token == token } else null
+
+private data class FileStage(val peer: String, val dir: File?, val batch: String?) {
+    val pull get() = batch != null
+}
+
+internal fun isWebLink(text: String): Boolean {
+    val uri = try { java.net.URI(text) } catch (_: java.net.URISyntaxException) { return false }
+    return (uri.scheme.equals("https", true) || uri.scheme.equals("http", true)) &&
+        !uri.host.isNullOrEmpty() && uri.rawUserInfo == null && !uri.rawAuthority.endsWith(':') &&
+        uri.port != 0 && uri.port <= 65535 && text.none { it.isWhitespace() || it.isISOControl() }
+}
+
+internal fun validTransferText(text: String): Boolean =
+    text.isNotBlank() && '\u0000' !in text && text.length <= 65536 &&
+        text.toByteArray().size <= 64 * 1024 && Charsets.UTF_8.newEncoder().canEncode(text)
+
+internal fun sharedText(action: String?, hasStreams: Boolean, extra: Any?, clip: List<CharSequence>): String? {
+    if (hasStreams || (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE)) return null
+    val lines = when {
+        extra is CharSequence -> listOf(extra)
+        action == Intent.ACTION_SEND_MULTIPLE && extra is List<*> -> extra.filterIsInstance<CharSequence>()
+        else -> emptyList()
+    }.ifEmpty { clip }
+    return lines.takeIf { it.isNotEmpty() }?.joinToString("\n")
+}
+
+internal fun fileMime(name: String): String =
+    if (name.endsWith(".apk", ignoreCase = true)) "application/vnd.android.package-archive"
+    else android.webkit.MimeTypeMap.getSingleton()
+        .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+
+internal fun transferFileName(displayName: String?): String {
+    val base = displayName?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty()
+    val name = buildString(base.length) {
+        for (ch in base) append(if (ch == ':' || ch.isISOControl()) '_' else ch)
+    }
+    return name.takeUnless { it.isBlank() || it == "." || it == ".." } ?: "file"
+}
+
+internal fun clearTransferCache(directory: File, idle: Boolean) {
+    val root = directory.toPath()
+    if (!idle || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return
+    Files.walk(root).use { paths ->
+        paths.skip(1).sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+    }
+}
+
+internal suspend fun publishReceivedFiles(
+    paths: List<String>,
+    saved: MutableList<String>,
+    publish: suspend (String) -> Unit,
+    onFailure: (Exception) -> Unit,
+) {
+    for (path in paths) {
+        try {
+            publish(path)
+            saved += path
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            onFailure(e)
+        }
+    }
+}
+
+private suspend fun copyStream(src: java.io.InputStream, out: java.io.OutputStream) {
+    val buffer = ByteArray(64 * 1024)
+    while (true) {
+        coroutineContext.ensureActive()
+        val count = src.read(buffer)
+        if (count < 0) break
+        out.write(buffer, 0, count)
+    }
+}
+
+internal suspend fun publishWithRollback(
+    copy: suspend () -> Unit,
+    commit: () -> Boolean,
+    delete: () -> Int,
+    onDeleteFailed: () -> Unit = {},
+) {
+    try {
+        copy()
+        coroutineContext.ensureActive()
+        check(commit())
+    } catch (e: Exception) {
+        try {
+            if (delete() != 1) onDeleteFailed()
+        } catch (cleanup: Exception) {
+            e.addSuppressed(cleanup)
+        }
+        throw e
+    }
+}
+
+internal inline fun acknowledgeAndCleanup(
+    sendReceipt: () -> Boolean,
+    cleanup: () -> Unit,
+    onError: (Exception) -> Unit = {},
+): Boolean = try {
+    sendReceipt()
+} catch (e: Exception) {
+    onError(e)
+    false
+} finally {
+    cleanup()
+}
+
+internal fun isUiForeground(
+    ownerPresent: Boolean,
+    ownerInForeground: Boolean,
+    selfInForeground: Boolean,
+    selfCleared: Boolean,
+): Boolean = if (ownerPresent) ownerInForeground else (selfInForeground && !selfCleared)
+
+private suspend fun publishFile(resolver: ContentResolver, file: File): Uri {
+    val mime = fileMime(file.name)
+    // Keep one copy. MediaStore indexes the original MIME type in Downloads for gallery apps.
+    val uri = requireNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+        put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/RemoteControl/")
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }))
+    publishWithRollback(
+        copy = {
+            file.inputStream().use { src ->
+                requireNotNull(resolver.openOutputStream(uri)).use { out -> copyStream(src, out) }
+            }
+        },
+        commit = {
+            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) == 1
+        },
+        delete = { resolver.delete(uri, null, null) },
+        onDeleteFailed = { Log.w("RcViewModel", "Failed to delete rolled-back MediaStore entry") },
+    )
+    return uri
+}
 
 internal fun RcUiState.withDecodedFrame(activeToken: Long, frameToken: Long, width: Int, height: Int): RcUiState =
     if (frameToken != activeToken) this
@@ -132,6 +314,347 @@ class RcViewModel : ViewModel(), NativeCallback {
     private var appContext: Context? = null
     private var appUpdater: AppUpdater? = null
 
+    internal val sharedItems = MutableStateFlow<SharedItems?>(null)
+    internal val pendingFiles = MutableStateFlow<Map<String, PendingFiles>>(emptyMap())
+    internal val receivingFiles = MutableStateFlow<Set<String>>(emptySet())
+    internal val lastReceivedFile = MutableStateFlow<SavedFile?>(null)
+    internal val textPreview = MutableStateFlow<ReceivedText?>(null)
+    private val fileStrings get() = resolveRcStrings(ui.value.appLanguage)
+
+    @Suppress("DEPRECATION")
+    fun handleTransferIntent(context: Context, intent: Intent) {
+        when (intent.action) {
+            SessionService.VIEW_TEXT, SessionService.COPY_TEXT, SessionService.OPEN_TEXT -> {
+                if (intent.component?.className != "${context.packageName}.TextAction") return
+                val item = receivedTexts.value.notificationText(
+                    intent.identifier, context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked,
+                ) ?: return
+                if (intent.action == SessionService.VIEW_TEXT) textPreview.value = item
+                else useText(context, item, open = intent.action == SessionService.OPEN_TEXT)
+                return
+            }
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> Unit
+            else -> return
+        }
+        sharedItems.value = null
+        val share = try {
+            val streams = if (intent.action == Intent.ACTION_SEND) {
+                listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+            } else IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+            val clip = intent.clipData?.let { data -> List(data.itemCount) { data.getItemAt(it) } }.orEmpty()
+            val supplied = streams.ifEmpty { clip.mapNotNull { it.uri } }
+            val files = supplied.filter {
+                it.scheme == "content" && it.authority?.substringAfterLast('@') != "${context.packageName}.update"
+            }.distinct()
+            val hasStreams = streams.isNotEmpty() || supplied.any { it.scheme == "content" }
+            val text = sharedText(intent.action, hasStreams, intent.extras?.get(Intent.EXTRA_TEXT), clip.mapNotNull {
+                it.text ?: it.uri?.toString()?.takeIf(::isWebLink)
+            })
+            SharedItems(files, text)
+        } catch (_: RuntimeException) {
+            showToast(fileStrings.fileUnreadable)
+            return
+        }
+        when {
+            share.text != null && !validTransferText(share.text) -> showToast(fileStrings.textInvalid)
+            share.text == null && share.files.isEmpty() -> showToast(fileStrings.fileNoItems)
+            else -> sharedItems.value = share
+        }
+    }
+
+    internal fun useText(context: Context, item: ReceivedText, open: Boolean) {
+        if (item !in receivedTexts.value || (open && !item.isLink)) return
+        try {
+            if (open) {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.text).normalizeScheme()))
+            } else {
+                requireNotNull(context.getSystemService(ClipboardManager::class.java)).setPrimaryClip(ClipData.newPlainText("text", item.text))
+            }
+        } catch (_: RuntimeException) {
+            showToast(fileStrings.textActionFailed)
+            return
+        }
+        receivedTexts.value -= item
+        if (textPreview.value == item) textPreview.value = null
+        SessionService.cancelText(context, item.notificationTag)
+        fileScope.launch {
+            val sent = withContext(Dispatchers.IO) {
+                RcNative.nativeAcceptFiles(JSONObject().put("peer", item.peer).put("id", item.job)
+                    .put("paths", JSONArray()).put("texts", JSONArray().put(item.id)).toString())
+            }
+            if (!sent) {
+                queueReceivedTexts(listOf(item))
+                showToast(fileStrings.textReceiptFailed)
+            }
+        }
+    }
+
+    internal fun dismissText(context: Context, item: ReceivedText) {
+        if (item !in receivedTexts.value) return
+        receivedTexts.value -= item
+        if (textPreview.value?.id == item.id) textPreview.value = null
+        SessionService.cancelText(context, item.notificationTag)
+        fileScope.launch(Dispatchers.IO) {
+            RcNative.nativeAcceptFiles(JSONObject().put("peer", item.peer).put("id", item.job)
+                .put("paths", JSONArray()).put("texts", JSONArray().put(item.id)).toString())
+        }
+    }
+
+    override fun onFilePending(json: String) {
+        val value = JSONObject(json)
+        val peer = value.getString("peer")
+        val count = value.getInt("count")
+        mainHandler.post {
+            val previous = pendingFiles.value[peer]
+            if (previous?.textPreview != null && previous.confirm) appContext?.let { SessionService.cancelText(it, previous.batch) }
+            if (count == 0) {
+                pendingFiles.value -= peer
+                return@post
+            }
+            val offer = PendingFiles(value.getString("batch"), count, value.getLong("bytes"), value.getBoolean("confirm"),
+                value.getInt("textCount"), value.optString("textPreview").takeIf { value.has("textPreview") })
+            pendingFiles.value += peer to offer
+            if (offer.textCount > 0) {
+                if (!offer.confirm) receiveFiles(peer, offer, textOnly = true)
+                else if (!activeUiForeground()) notifyText(peer, offer.batch, null)
+            }
+        }
+    }
+
+    private fun activeUiForeground(): Boolean {
+        val owner = fileOwner?.get()
+        return isUiForeground(owner != null, owner?.let { it.appInForeground && !it.cleared } == true, appInForeground, cleared)
+    }
+
+    private fun queueReceivedTexts(items: List<ReceivedText>) {
+        receivedTexts.value += items
+        val layer = fileUi?.ui?.value?.layer ?: ui.value.layer
+        if (shouldNotifyText(activeUiForeground(), layer)) {
+            items.forEach { notifyText(it.peer, it.notificationTag, it) }
+        }
+    }
+
+    private fun notifyText(peer: String, tag: String, item: ReceivedText?) {
+        val name = ui.value.devices.firstOrNull { it.id == peer }?.name ?: peer.take(8)
+        appContext?.let { SessionService.notifyText(it, fileStrings, name, tag, item) }
+    }
+
+    internal fun receiveFiles(peer: String, offer: PendingFiles, textOnly: Boolean = offer.textCount == offer.count) {
+        if (pendingFiles.value[peer]?.batch != offer.batch || peer in receivingFiles.value) return
+        if (offer.confirm && offer.textCount > 0) appContext?.let { SessionService.cancelText(it, offer.batch) }
+        receivingFiles.value += peer
+        startFiles(peer, batch = offer.batch, textOnly = textOnly) { _, dir, req ->
+            req.put("batch", offer.batch).put("dest", dir?.absolutePath)
+        }
+    }
+
+    internal fun declineFiles(peer: String, offer: PendingFiles) {
+        if (pendingFiles.value[peer]?.batch != offer.batch) return
+        pendingFiles.value -= peer
+        if (offer.textCount > 0) appContext?.let { SessionService.cancelText(it, offer.batch) }
+        fileScope.launch(Dispatchers.IO) {
+            RcNative.nativeDeclineFiles(JSONObject().put("peer", peer).put("batch", offer.batch).toString())
+        }
+    }
+
+    internal fun sendText(peer: String, text: String): Boolean {
+        if (ui.value.devices.none { it.id == peer && it.isOnline }) {
+            showToast(fileStrings.fileTargetOffline)
+            return false
+        }
+        startFiles(peer, textOnly = true) { _, _, request -> request.put("text", text) }
+        return true
+    }
+
+    internal fun sendFiles(peer: String, items: List<Uri>) {
+        if (items.isEmpty()) return
+        if (ui.value.devices.none { it.id == peer && it.isOnline }) {
+            showToast(fileStrings.fileTargetOffline)
+            return
+        }
+        startFiles(peer) { ctx, stage, request ->
+            requireNotNull(stage)
+            val sources = JSONArray()
+            var skipped = 0
+            for (uri in items) {
+                try {
+                    val displayName = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                    val name = transferFileName(displayName)
+                    var copy = File(stage, name)
+                    var n = 1
+                    while (!copy.createNewFile()) {
+                        val ext = File(name).extension.let { if (it.isEmpty()) "" else ".$it" }
+                        copy = File(stage, "${name.removeSuffix(ext)} (${n++})$ext")
+                    }
+                    requireNotNull(ctx.contentResolver.openInputStream(uri)).use { src ->
+                        copy.outputStream().use { out -> copyStream(src, out) }
+                    }
+                    sources.put(copy.absolutePath)
+                } catch (e: Exception) {
+                    if (e !is SecurityException && e !is java.io.IOException && e !is IllegalArgumentException) throw e
+                    Log.w(TAG, "File staging skipped an item: ${e.javaClass.simpleName}")
+                    skipped++
+                }
+            }
+            check(sources.length() > 0) { fileStrings.fileUnreadable }
+            if (skipped > 0) mainHandler.post { showToast(fileStrings.fileSkipped(skipped)) }
+            request.put("sources", sources)
+        }
+    }
+
+    private fun startFiles(
+        peer: String, batch: String? = null, textOnly: Boolean = false,
+        prepare: suspend (Context, File?, JSONObject) -> Unit,
+    ) {
+        val ctx = appContext ?: return
+        val id = UUID.randomUUID().toString().replace("-", "")
+        val stage = if (textOnly) null else File(ctx.cacheDir, "transfer/$id")
+        fileStages[id] = FileStage(peer, stage, batch)
+        fileWork.value++
+        fileScope.launch {
+            try {
+                if (stage != null) cacheCleanup?.join()
+                val accepted = withContext(Dispatchers.IO) {
+                    check(stage == null || stage.mkdirs()) { fileStrings.fileCacheError }
+                    val request = JSONObject().put("peer", peer).put("id", id)
+                    prepare(ctx, stage, request)
+                    val json = request.toString()
+                    when {
+                        batch != null -> RcNative.nativePullFiles(json)
+                        textOnly -> RcNative.nativeSendFileText(json)
+                        else -> RcNative.nativeSendFiles(json)
+                    }
+                }
+                check(accepted) { fileStrings.fileStartError }
+            } catch (e: Exception) {
+                fileStages.remove(id)
+                if (batch != null) receivingFiles.value -= peer
+                finishFileWork()
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    reportFileFailure("start (${e.javaClass.simpleName})", fileStrings.fileTransferError(e.message))
+                }
+                withContext(NonCancellable + Dispatchers.IO) { stage?.deleteRecursively() }
+            }
+        }
+    }
+
+    private fun reportFileFailure(operation: String, message: String) {
+        Log.w(TAG, "File transfer failed: $operation")
+        fileUi?.let {
+            it.showToast(message)
+            return
+        }
+        val ctx = appContext ?: return
+        val manager = ctx.getSystemService(NotificationManager::class.java) ?: return
+        if (!manager.areNotificationsEnabled()) return
+        val channel = "transfer_failure"
+        val title = fileStrings.fileFailed
+        manager.createNotificationChannel(NotificationChannel(channel, title, NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(
+            ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notice = NotificationCompat.Builder(ctx, channel)
+            .setSmallIcon(R.drawable.ic_stat_rc)
+            .setContentTitle(title)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setAutoCancel(true)
+            .setContentIntent(open)
+            .build()
+        try {
+            manager.notify(7845, notice)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Cannot post transfer failure notification", e)
+        }
+    }
+
+    override fun onFileTransfersUpdated(json: String) {
+        val data = JSONObject(json)
+        val peer = data.getString("peer")
+        val jobs = data.getJSONArray("jobs").let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
+        mainHandler.post {
+            for (job in jobs) {
+                val id = job.getString("id")
+                val state = job.getString("state")
+                if (state !in listOf("completed", "failed", "canceled")) continue
+                val stage = fileStages[id]?.takeIf { it.peer == peer } ?: continue
+                fileStages.remove(id)
+                fileScope.launch {
+                    val saved = mutableListOf<String>()
+                    try {
+                        var failed = 0
+                        if (stage.pull && stage.dir != null) {
+                            val paths = job.optJSONArray("paths")?.let { a ->
+                                List(a.length()) { a.getString(it) }
+                            }.orEmpty()
+                            val ctx = requireNotNull(appContext)
+                            var first: SavedFile? = null
+                            withContext(Dispatchers.IO) {
+                                val root = stage.dir.canonicalFile
+                                publishReceivedFiles(paths, saved, publish = { path ->
+                                    val file = File(path)
+                                    check(file.parentFile?.canonicalFile == root && !java.nio.file.Files.isSymbolicLink(file.toPath()))
+                                    val uri = publishFile(ctx.contentResolver, file)
+                                    if (first == null) first = SavedFile(file.name, uri)
+                                }, onFailure = { error ->
+                                    Log.w(TAG, "File save failed: ${error.javaClass.simpleName}")
+                                    failed++
+                                })
+                            }
+                            if (first != null) lastReceivedFile.value = first
+                        }
+                        val error = job.optString("error").takeUnless { it.isEmpty() || it == "null" }
+                        when {
+                            state == "failed" || (state != "canceled" && error != null) ->
+                                reportFileFailure(if (stage.pull) "receive" else "send", fileStrings.fileTransferError(error))
+                            failed > 0 -> reportFileFailure("save", fileStrings.fileSaveError(fileStrings.fileSkipped(failed)))
+                            state == "completed" -> fileUi?.let { vm ->
+                                if (!stage.pull || vm.ui.value.layer != AppLayer.Devices) vm.showToast(vm.fileStrings.fileComplete)
+                            }
+                        }
+                    } finally {
+                        val acknowledged = withContext(NonCancellable + Dispatchers.IO) {
+                            acknowledgeAndCleanup(
+                                sendReceipt = {
+                                    !stage.pull || stage.dir == null || RcNative.nativeAcceptFiles(
+                                        JSONObject().put("peer", peer).put("id", id).put("paths", JSONArray(saved)).toString(),
+                                    )
+                                },
+                                cleanup = { stage.dir?.deleteRecursively() },
+                                onError = { e -> Log.w(TAG, "File receipt failed: ${e.javaClass.simpleName}") },
+                            )
+                        }
+                        if (stage.pull) {
+                            val texts = job.optJSONArray("texts")
+                            if (texts != null) {
+                                val items = List(texts.length()) { index ->
+                                    val entry = texts.getJSONObject(index)
+                                    ReceivedText(peer, id, entry.getString("id"), entry.getString("text"))
+                                }
+                                queueReceivedTexts(items)
+                            }
+                            receivingFiles.value -= peer
+                            val next = pendingFiles.value[peer]
+                            if (next != null && next.batch != stage.batch && !next.confirm && next.textCount > 0) {
+                                receiveFiles(peer, next, textOnly = true)
+                            }
+                        }
+                        if (!acknowledged) reportFileFailure("receipt", fileStrings.textReceiptFailed)
+                        finishFileWork()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun finishFileWork() {
+        fileWork.value--
+        if (cleared && fileWork.value == 0 && serviceDeviceName(ui.value) == null) {
+            appContext?.let { SessionService.stopOrphaned(it) }
+        }
+    }
+
     /** Lives with the ViewModel so a download keeps going across activity recreation. */
     fun updater(context: Context): AppUpdater =
         appUpdater ?: AppUpdater(context).also { appUpdater = it }
@@ -168,6 +691,16 @@ class RcViewModel : ViewModel(), NativeCallback {
             return
         }
         initialized = true
+        if (cacheCleanup == null) {
+            val idle = fileStages.isEmpty()
+            cacheCleanup = fileScope.launch(Dispatchers.IO) {
+                try {
+                    clearTransferCache(File(appCtx.cacheDir, "transfer"), idle)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Transfer cache cleanup failed: ${e.javaClass.simpleName}")
+                }
+            }
+        }
         val savedShowStatsHud = loadShowStatsHud(appCtx)
         val modelName = buildDeviceName()
         val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
@@ -223,14 +756,15 @@ class RcViewModel : ViewModel(), NativeCallback {
     @Volatile
     private var cleared = false
 
-    /** The foreground service runs exactly while a control session exists (see [SessionService]). */
     private fun watchSessionService(appCtx: Context) {
         SessionService.onDisconnect = serviceDisconnect
         viewModelScope.launch {
-            ui.map { serviceDeviceName(it) }.distinctUntilChanged().collectLatest { name ->
-                if (name != null) {
-                    askNotificationPermission?.invoke()
-                    SessionService.start(appCtx, name)
+            combine(ui.map { serviceDeviceName(it) }, fileWork) { name, count ->
+                name to (count > 0)
+            }.distinctUntilChanged().collectLatest { (name, transferring) ->
+                if (name != null || transferring) {
+                    if (appInForeground) askNotificationPermission?.invoke()
+                    SessionService.start(appCtx, name, transferring)
                 } else {
                     // Keep the network a moment longer: in the background Android blocks it
                     // as soon as the service stops, and the session's close would be lost
@@ -370,6 +904,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** The app came back to the foreground: computers waiting out a redial backoff are tried now. */
     fun onForeground(context: Context) {
         appInForeground = true
+        fileOwner = WeakReference(this)
         val appCtx = context.applicationContext
         acquireMulticastLock(appCtx)
         lifecycleExecutor.execute {
@@ -2104,8 +2639,18 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     companion object {
+        // The Rust queue and its staging files survive activity teardown within this process.
+        private val fileScope = kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate + kotlinx.coroutines.SupervisorJob())
+        private val fileStages = mutableMapOf<String, FileStage>()
+        private var cacheCleanup: kotlinx.coroutines.Job? = null
+        private var fileOwner: WeakReference<RcViewModel>? = null
+        private val fileUi get() = fileOwner?.get()?.takeIf { it.appInForeground && !it.cleared }
+        // Pending text is held for exactly as long as the engine remembers its receipt IDs.
+        internal val receivedTexts = MutableStateFlow<List<ReceivedText>>(emptyList())
+        internal val fileWork = MutableStateFlow(0)
+
         private const val TAG = "RcViewModel"
-        private const val SETTINGS_PREFS = "rc_settings"
+        internal const val SETTINGS_PREFS = "rc_settings"
         private const val HOST_MAC_PREFIX = "host_mac_"
         private const val QUALITY_PREFS = "rc_quality_prefs"
         const val MAX_NAME_LEN = 32

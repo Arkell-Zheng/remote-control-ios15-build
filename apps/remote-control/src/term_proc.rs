@@ -214,6 +214,40 @@ pub fn as_user_with<T>(service: bool, elevated: bool, f: impl FnOnce() -> T) -> 
     if !service {
         return Ok(f());
     }
+    let token = console_token(elevated)?;
+    with_token(&token, f)
+}
+
+#[derive(Debug)]
+pub struct NoFileUser;
+
+impl std::fmt::Display for NoFileUser {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("no signed-in console user for file access")
+    }
+}
+
+impl std::error::Error for NoFileUser {}
+
+/// File access must not inherit the terminal's unattended SYSTEM fallback.
+pub fn as_file_user<T>(service: bool, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    if !service {
+        return f(&home(false)?);
+    }
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    if session == u32::MAX { return Err(NoFileUser.into()); }
+    let mut handle = HANDLE::default();
+    match unsafe { WTSQueryUserToken(session, &mut handle) } {
+        Ok(()) => {}
+        Err(e) if e.code() == windows::Win32::Foundation::ERROR_NO_TOKEN.to_hresult() => return Err(NoFileUser.into()),
+        Err(e) => return Err(e).context("query signed-in console user for file access"),
+    }
+    let token = Owned(handle);
+    let home = profile_dir(&token)?;
+    with_token(&token, || f(&home))?
+}
+
+fn with_token<T>(token: &Owned, f: impl FnOnce() -> T) -> Result<T> {
     struct Revert;
     impl Drop for Revert {
         fn drop(&mut self) {
@@ -222,7 +256,6 @@ pub fn as_user_with<T>(service: bool, elevated: bool, f: impl FnOnce() -> T) -> 
             }
         }
     }
-    let token = console_token(elevated)?;
     unsafe { ImpersonateLoggedOnUser(token.0) }.context("ImpersonateLoggedOnUser")?;
     let _revert = Revert;
     Ok(f())

@@ -39,6 +39,8 @@ use crate::video_rx::{self, FramePush};
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {
     fn on_devices_updated(&self, devices_json: &str);
+    fn on_file_pending(&self, _json: &str) {}
+    fn on_file_transfers_updated(&self, _json: &str) {}
     fn on_session_state(&self, session_token: u64, state: &str, message: &str);
     fn on_stream_info(&self, session_token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32);
     fn on_monitors(&self, session_token: u64, monitors_json: &str, current_index: i32);

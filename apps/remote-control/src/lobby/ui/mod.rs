@@ -36,6 +36,7 @@ use super::{
     host, qr,
 };
 use crate::{
+    files::api::{FileCommand, FileUiEvent, TransferSnapshot, TransferState},
     i18n::{self, LangPref, is_en, tr},
     meet,
     net::PathKind,
@@ -45,6 +46,7 @@ use crate::{
 mod chrome;
 mod devices;
 mod doctor;
+mod card_files;
 #[cfg(target_os = "macos")]
 #[path = "../../mac/lobby_permissions.rs"]
 mod mac_permissions;
@@ -54,6 +56,7 @@ mod settings;
 mod widgets;
 
 use self::{
+    card_files::TextSendModal,
     chrome::*,
     devices::*,
     doctor::*,
@@ -264,6 +267,8 @@ pub struct App {
     /// The unreachable device whose explanation is open.
     pub(super) why: Option<EndpointId>,
     confirm: Option<Confirm>,
+    text_send: Option<TextSendModal>,
+    incoming_text: Option<(String, String)>,
     /// The name in the settings while it is edited.
     pub(super) name: String,
     pub(super) saved: Option<Instant>,
@@ -293,6 +298,8 @@ pub struct App {
     pub(super) theme_diy_open: bool,
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     pub(super) hosting_active: bool,
+    file_picker: Option<(Option<EndpointId>, card_files::PickResult)>,
+    file_jobs: std::collections::HashMap<EndpointId, Vec<TransferSnapshot>>,
     remote_cfg: Option<RemoteConfigModal>,
     pub(super) remote_cfg_generation: u64,
     admin_events: Arc<Mutex<Vec<RemoteAdminEvent>>>,
@@ -329,6 +336,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 renaming: None,
                 why: None,
                 confirm: None,
+                text_send: None,
+                incoming_text: None,
                 name: String::new(),
                 saved: None,
                 adding_relay: false,
@@ -359,6 +368,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 theme_diy_open: false,
                 theme_save_due: None,
                 hosting_active: false,
+                file_picker: None,
+                file_jobs: Default::default(),
                 remote_cfg: None,
                 remote_cfg_generation: 0,
                 admin_events: Arc::new(Mutex::new(Vec::new())),
@@ -435,11 +446,11 @@ impl host::LobbyApp for App {
         }
     }
 
-    fn on_close(&mut self, _ctx: &egui::Context) {
+    fn on_close(&mut self, ctx: &egui::Context) {
         if super::backend::PREVIEW {
             std::process::exit(0);
         }
-        self.hide_to_tray();
+        self.hide_to_tray(ctx);
     }
 
     fn on_exit(&mut self) {
@@ -449,6 +460,27 @@ impl host::LobbyApp for App {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if let Some((peer, rx)) = &self.file_picker {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let peer = *peer;
+                    self.file_picker = None;
+                    match result {
+                        Ok(paths) if paths.is_empty() => {}
+                        Ok(paths) => if let Some(peer) = peer {
+                            self.file_request(FileCommand::Send { peer, sources: paths });
+                        } else if let Some(dir) = paths[0].to_str().filter(|s| !s.contains(['\t', '\n', '\r'])) {
+                            self.b.act(&format!("set-file-save-dir\t{dir}"));
+                        } else {
+                            self.toast(Tone::Err, tr("无法保存该路径", "Unsupported folder path"));
+                        },
+                        Err(e) => self.toast(Tone::Err, e.to_string()),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.file_picker = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         // Windows switched between light and dark since the last frame.
         static STYLED_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let light = theme::light();
@@ -477,6 +509,21 @@ impl host::LobbyApp for App {
         self.fleet_mode = snap.fleet_mode;
         self.hosting_active = snap.hosting.is_some();
         self.take_notices(&snap);
+        for event in self.b.take_file_events(self.incoming_text.is_some()) {
+            match event {
+                FileUiEvent::Text { from, text } => self.incoming_text = Some((from, text)),
+                FileUiEvent::Error { message, .. } => self.toast(Tone::Err, message),
+                FileUiEvent::Jobs { peer, jobs } => {
+                    let previous = self.file_jobs.entry(peer).or_default();
+                    let sent = jobs.iter().any(|j| matches!(j.state, TransferState::Complete) &&
+                        !previous.iter().any(|old| old.id == j.id && matches!(old.state, TransferState::Complete)));
+                    *previous = jobs;
+                    if sent {
+                        self.toast(Tone::Ok, tr("已送达", "Delivered"));
+                    }
+                }
+            }
+        }
         if let Some(res) = self.net_check.take_fix_done() {
             match res {
                 Ok(msg) => {
@@ -574,7 +621,7 @@ impl host::LobbyApp for App {
                 }
             }
         }
-        if self.confirm.is_none() {
+        if self.confirm.is_none() && self.text_send.is_none() {
             self.paste_anywhere(&ctx);
         }
         let esc = ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -665,13 +712,27 @@ impl host::LobbyApp for App {
             .rect;
         self.qr_popover(&ctx, &snap);
         self.toasts(&ctx, content);
+        if self.text_send.is_none() && self.confirm.is_none() && self.remote_cfg.is_none() && self.qr.is_none() {
+            card_files::text_card(&ctx, &mut self.incoming_text);
+        }
         self.confirm_dialog(&ctx);
+        self.text_send_dialog(&ctx);
         self.remote_config_dialog(&ctx, &snap);
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
 
 impl App {
+    fn file_request(&mut self, command: FileCommand) {
+        let Some(files) = self.b.file_transfer() else {
+            self.toast(Tone::Err, tr("文件传输不可用", "File transfer unavailable"));
+            return;
+        };
+        if let Err(e) = files.request(command) {
+            self.toast(Tone::Err, e.to_string());
+        }
+    }
+
     fn flush_theme_save(&mut self) {
         if let Some((axes, _)) = self.theme_save_due.take() {
             self.b.set_theme_axes(axes);
@@ -679,12 +740,15 @@ impl App {
     }
 
     /// Closing the window: it goes to the tray, and counts as closed.
-    fn hide_to_tray(&mut self) {
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.flush_theme_save();
         self.b.flush_undoables();
         self.toasts.clear();
         self.renaming = None;
         self.confirm = None;
+        if self.text_send.take().is_some() {
+            card_files::clear_text_input(ctx);
+        }
         self.qr = None;
         self.update_later = false;
         super::tray::hide();

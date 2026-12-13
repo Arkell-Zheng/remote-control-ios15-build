@@ -258,6 +258,7 @@ struct St {
 
 struct Shared {
     opts: Options,
+    files: crate::files::Host,
     #[cfg(windows)]
     pending_update: tokio::sync::Semaphore,
     secret: SecretKey,

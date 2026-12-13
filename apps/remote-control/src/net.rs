@@ -53,6 +53,7 @@ pub fn node_protocols() -> Vec<Vec<u8>> {
         ALPN.to_vec(),
         crate::meet::ALPN.to_vec(),
         crate::term::ALPN.to_vec(),
+        rc_proto::files::FILES_ALPN.to_vec(),
     ]
 }
 

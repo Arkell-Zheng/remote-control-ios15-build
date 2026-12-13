@@ -26,7 +26,27 @@ mod media;
 #[path = "share.rs"]
 mod share;
 
-pub use consent::{Request, lobby_visible, take_request};
+pub use consent::{Request, lobby_active, lobby_visible, take_request};
+
+pub fn file_approval_available() -> bool {
+    Display::current().is_ok()
+}
+
+pub async fn approve_files(conn: &Connection, peer: &str, preview: Option<&str>) -> bool {
+    let purpose = if preview.is_some() { "Accept this text?" } else { "Accept files for this connection only?" };
+    let Ok(_exclusive) = ACTIVE.try_lock() else { return false };
+    file_approval_available() && crate::wayland::unlocked().await.unwrap_or(false)
+        && consent::approved_with_preview(conn, peer, purpose, preview).await
+        && crate::wayland::unlocked().await.unwrap_or(false)
+}
+
+static FILE_CONTROL: std::sync::Mutex<Option<(usize, InputGate, Arc<AtomicBool>)>> = std::sync::Mutex::new(None);
+
+pub fn file_control_active(sid: usize) -> bool {
+    FILE_CONTROL.lock().unwrap().as_ref().is_some_and(|(id, gate, ready)| {
+        *id == sid && gate.enabled() && ready.load(Ordering::Acquire)
+    })
+}
 pub use share::{can_share_text, share_text_once};
 
 pub type ReadSelection = tokio::sync::oneshot::Sender<Result<String>>;
@@ -63,6 +83,7 @@ struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        *FILE_CONTROL.lock().unwrap() = None;
         self.stopped.store(true, Ordering::Release);
         self.output.block();
         self.conn.close(0u32.into(), b"desktop session ended");
@@ -272,6 +293,7 @@ async fn stream(
     );
     let ready = Arc::new(AtomicBool::new(false));
     let gate = InputGate::new(access.control, response.clone());
+    *FILE_CONTROL.lock().unwrap() = Some((conn.stable_id(), gate.clone(), ready.clone()));
     let report = response.clone();
     let channels = Channels {
         ready: ready.clone(),

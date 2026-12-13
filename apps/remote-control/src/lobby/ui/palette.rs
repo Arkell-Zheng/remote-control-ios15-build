@@ -356,6 +356,9 @@ pub(super) mod ic {
     pub const CHEVRON_DOWN: char = '\u{E70D}';
     pub const CHEVRON_UP: char = '\u{E70E}';
     pub const OPEN_EXTERNAL: char = '\u{E8A7}';
+    pub const FILE: char = '\u{E8A5}';
+    pub const FOLDER: char = '\u{E8B7}';
+    pub const TEXT: char = '\u{E8E4}';
 }
 
 /// macOS: no Segoe icons; Unicode symbols from Apple Symbols / Arial Unicode instead.
@@ -394,6 +397,9 @@ pub(super) mod ic {
     pub const CHEVRON_DOWN: char = '\u{2304}';
     pub const CHEVRON_UP: char = '\u{2303}';
     pub const OPEN_EXTERNAL: char = '\u{2197}';
+    pub const FILE: char = '\u{25A1}';
+    pub const FOLDER: char = '\u{25A3}';
+    pub const TEXT: char = '\u{2261}';
 }
 
 

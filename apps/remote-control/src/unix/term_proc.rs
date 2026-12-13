@@ -38,6 +38,11 @@ pub fn home(_service: bool) -> Result<PathBuf> {
     Ok(home_dir())
 }
 
+pub fn as_file_user<T>(service: bool, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    anyhow::ensure!(unsafe { libc::geteuid() } != 0, "file access requires an unprivileged account");
+    f(&home(service)?)
+}
+
 pub fn as_user<T>(_service: bool, f: impl FnOnce() -> T) -> Result<T> {
     Ok(f())
 }

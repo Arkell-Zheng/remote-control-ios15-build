@@ -1,5 +1,6 @@
 pub mod doctor;
 pub mod engine;
+pub use engine::files;
 pub mod net_util;
 pub mod store;
 

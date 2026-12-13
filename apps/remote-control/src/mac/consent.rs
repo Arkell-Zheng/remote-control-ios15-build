@@ -22,6 +22,8 @@ pub enum Kind {
     New { via_code: bool },
     Trusted,
     Remember,
+    Files,
+    Text,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +59,10 @@ fn quote(s: &str) -> String {
 
 /// Shows the popup; the answer arrives on `Asking::rx`.
 pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
+    ask_with_preview(name, kind, wait, "")
+}
+
+pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -> Asking {
     let (tx, rx) = oneshot::channel();
     let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -64,6 +70,10 @@ pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
     let heading = match (kind, is_en()) {
         (Kind::Remember, true) => format!("{name} wants to remember this Mac"),
         (Kind::Remember, false) => format!("{name} 请求互相记住本机"),
+        (Kind::Text, true) => format!("{name} wants to send text"),
+        (Kind::Text, false) => format!("{name} 想发送文字"),
+        (Kind::Files, true) => format!("{name} wants to send files"),
+        (Kind::Files, false) => format!("{name} 想给本机发送文件"),
         (_, true) => format!("{name} wants to control this Mac"),
         (_, false) => format!("{name} 请求控制本机"),
     };
@@ -72,6 +82,8 @@ pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
         Kind::New { via_code: true } => tr("临时设备 · 经连接码", "Temporary device · via code"),
         Kind::New { via_code: false } => tr("临时设备 · 来自局域网", "Temporary device · on LAN"),
         Kind::Remember => tr("同意后仅互相可见，控制仍需确认", "Visible after agreeing; control still asks"),
+        Kind::Text => preview,
+        Kind::Files => tr("仅本次允许接收文件", "Accept files for this connection only"),
     };
     let left = if is_en() {
         format!("{what}\nAuto-deny in {wait_s} s")
@@ -103,12 +115,11 @@ pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
         .name("consent".into())
         .spawn(move || {
             let spawned = Command::new("/usr/bin/osascript")
-                .arg("-e")
-                .arg(&script)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn();
-            let c = match spawned {
+            let mut c = match spawned {
                 Ok(c) => c,
                 Err(e) => {
                     crate::log!("consent: osascript: {e}");
@@ -116,6 +127,14 @@ pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
                     return;
                 }
             };
+            if let Some(mut input) = c.stdin.take()
+                && std::io::Write::write_all(&mut input, script.as_bytes()).is_err()
+            {
+                let _ = c.kill();
+                let _ = c.wait();
+                let _ = tx.send(Answer::NoAnswer);
+                return;
+            }
             let stdout = {
                 let mut g = child2.lock().unwrap();
                 *g = Some(c);

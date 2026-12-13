@@ -4,7 +4,7 @@
 //! methods here.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, Write},
     path::{Path, PathBuf},
     sync::{
@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use iroh::{EndpointId, SecretKey};
 
-use crate::{host::HostArgs, install, log, net::{self, PathKind}, node};
+use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, host::HostArgs, install, log, net::{self, PathKind}, node};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snap {
@@ -44,6 +44,9 @@ pub struct Snap {
     pub hide_trans_tip: bool,
     /// Show fleet management & batch deployment UI (enabled via `remote-control set fleet on`).
     pub fleet_mode: bool,
+    pub file_save_dir: String,
+    pub files_active: bool,
+    pub files_supported: bool,
     /// Own relays, tried in turn.
     pub relays: Vec<Relay>,
     pub hosting: Option<String>,
@@ -159,6 +162,12 @@ impl Dev {
     pub fn can_remote_update(&self) -> bool {
         self.listed && !self.phone && self.platform == rc_proto::proto::PLATFORM_WINDOWS
     }
+
+    /// Online sends now, offline queues only for My Devices. None disables submission.
+    pub(super) fn send_online(&self) -> Option<bool> {
+        let online = matches!(self.status, Status::Online { .. });
+        (online || self.listed && self.auto).then_some(online)
+    }
 }
 
 /// A request to remember each other, while it waits for an answer.
@@ -265,8 +274,11 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                     has_axes = true;
                 }
                 s.fleet_mode = on(13);
+                s.file_save_dir = g(14);
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
+            "files-active" => s.files_active = true,
+            "files-supported" => s.files_supported = true,
             "hosting" => s.hosting = Some(g(2)),
             "asking" => s.asking = Some(g(1)),
             "notice" => s.notice = Some((g(1), g(2))),
@@ -380,11 +392,28 @@ pub enum Undoable {
 }
 
 enum Mode {
-    Local(node::Node),
+    Local(node::Node, FileTransferHandle),
     /// The service's helper runs the node.
-    Remote,
+    Remote(FileTransferHandle),
     /// Neither (between the two, or the local node failed to start).
     Off,
+}
+
+fn queue_file_event(events: &mut Vec<FileUiEvent>, mut event: FileUiEvent) {
+    if let FileUiEvent::Jobs { peer, jobs } = &mut event
+        && let Some(index) = events.iter().position(|e| matches!(e, FileUiEvent::Jobs { peer: p, .. } if p == peer))
+        && let FileUiEvent::Jobs { jobs: older, .. } = events.remove(index)
+    {
+        // A completed job disappears from the next snapshot; keep it until the UI reads it.
+        for complete in older.into_iter().filter(|job| matches!(job.state, TransferState::Complete)) {
+            if let Some(next) = jobs.iter_mut().find(|job| job.id == complete.id) {
+                *next = complete;
+            } else {
+                jobs.push(complete);
+            }
+        }
+    }
+    events.push(event);
 }
 
 struct Sh {
@@ -395,6 +424,8 @@ struct Sh {
     view_args: Vec<String>,
     rt: tokio::runtime::Runtime,
     mode: Mutex<Mode>,
+    file_events: Mutex<Vec<FileUiEvent>>,
+    file_task_peers: Mutex<BTreeSet<EndpointId>>,
     snap: Mutex<Snap>,
     /// Bumped before mutations and explicit refreshes so older in-flight polls
     /// never overwrite fresher snapshots.
@@ -489,8 +520,8 @@ impl Sh {
     fn request(&self, line: &str) -> Result<String> {
         // The node may wait for the network (the own relay): not under the lock.
         let local = match &*self.mode.lock().unwrap() {
-            Mode::Local(n) => Some(n.clone()),
-            Mode::Remote => None,
+            Mode::Local(n, _) => Some(n.clone()),
+            Mode::Remote(_) => None,
             Mode::Off => return Err(anyhow!("{}", crate::i18n::tr("正在启动", "Starting up"))),
         };
         let answer = match local {
@@ -503,7 +534,19 @@ impl Sh {
         parse_node_reply(&answer)
     }
 
-    fn start_local(&self) {
+    fn file_transfer(&self) -> Option<FileTransferHandle> {
+        let snap = self.snap.lock().unwrap();
+        if snap.host_only { return None; }
+        let supported = snap.files_supported;
+        drop(snap);
+        match &*self.mode.lock().unwrap() {
+            Mode::Local(_, handle) => Some(handle.clone()),
+            Mode::Remote(handle) if supported => Some(handle.clone()),
+            _ => None,
+        }
+    }
+
+    fn start_local(self: &Arc<Self>) {
         let host = HostArgs::defaults();
         let mut opts = host.node_options(false);
         opts.key = self.key.clone();
@@ -511,7 +554,11 @@ impl Sh {
         match self.rt.block_on(node::Node::start(opts)) {
             Ok(n) => {
                 log!("lobby: node running here");
-                *self.mode.lock().unwrap() = Mode::Local(n);
+                let lobby = Arc::downgrade(self);
+                let files = n.file_worker(move |event| {
+                    if let Some(sh) = lobby.upgrade() { sh.file_event(event); }
+                });
+                *self.mode.lock().unwrap() = Mode::Local(n, files);
                 *self.trouble.lock().unwrap() = None;
             }
             Err(e) => {
@@ -521,16 +568,93 @@ impl Sh {
         }
     }
 
+    fn file_event(&self, event: FileUiEvent) {
+        let mut events = self.file_events.lock().unwrap();
+        if let FileUiEvent::Jobs { peer, jobs } = &event {
+            let mut peers = self.file_task_peers.lock().unwrap();
+            if jobs.iter().any(|job| matches!(job.state, TransferState::Queued | TransferState::Running | TransferState::Interrupted)) {
+                peers.insert(*peer);
+            } else {
+                peers.remove(peer);
+            }
+        }
+        #[cfg(windows)]
+        let notify = matches!(event, FileUiEvent::Text { .. });
+        queue_file_event(&mut events, event);
+        drop(events);
+        #[cfg(windows)]
+        if notify { super::tray::notify_text(); }
+        self.changed();
+    }
+
+    fn start_remote(self: &Arc<Self>) {
+        let (handle, rx) = FileTransferHandle::channel();
+        let events = Arc::downgrade(self);
+        let dial = events.clone();
+        self.rt.spawn(crate::files::client::run(
+            rx,
+            move |event| {
+                if let Some(sh) = events.upgrade() { sh.file_event(event); }
+            },
+            move |peer| {
+                let dial = dial.clone();
+                async move {
+                    let sh = dial.upgrade().context("lobby closed")?;
+                    sh.dial_service_files(peer).await
+                }
+            },
+            crate::files::client::service_policy,
+        ));
+        *self.mode.lock().unwrap() = Mode::Remote(handle);
+    }
+
+    async fn dial_service_files(self: Arc<Self>, peer: EndpointId) -> Result<crate::files::client::FileLink> {
+        // Reuse the same signed identity as a lobby-launched viewer without giving the
+        // service any local pathname or reading its long-lived device key.
+        let secret = SecretKey::generate();
+        let session = secret.public();
+        let (plan, proof) = tokio::task::spawn_blocking(move || {
+            anyhow::ensure!(
+                self.file_transfer().is_some() && matches!(*self.mode.lock().unwrap(), Mode::Remote(_)),
+                "file transfer is not available in this lobby"
+            );
+            let plan = self.request(&format!("dial\t{peer}"))?;
+            let proof = self.request(&format!("proof\t{session}"))?;
+            anyhow::ensure!(!proof.is_empty(), "missing service device proof");
+            Ok::<_, anyhow::Error>((plan, proof))
+        }).await??;
+        let mut f = plan.split('\t');
+        let addrs: Vec<_> = f.next().unwrap_or("").split(',').filter_map(|s| s.parse().ok()).collect();
+        let mut via: Vec<_> = f.next().unwrap_or("").split(',').filter_map(|s| s.parse().ok()).collect();
+        let own: Vec<_> = f.next().unwrap_or("").split(',').filter_map(|s| s.parse().ok()).collect();
+        let public = f.next() == Some("1");
+        if via.is_empty() {
+            via = own.clone();
+            if public && via.is_empty() { via.extend(net::public_relays()); }
+        }
+        let relays = net::Relays { own: own.clone(), public, theirs: via.clone(), token: Some(proof.clone()), keep: false };
+        let endpoint = net::endpoint(secret, &relays, true).await?;
+        let result = net::connect_with_fallback(
+            &endpoint, peer, &addrs, &via, &[], rc_proto::files::FILES_ALPN, Duration::from_secs(15), || None,
+        ).await;
+        let conn = match result.result {
+            net::DialResult::Connected(conn) => conn,
+            net::DialResult::Failed(e) => return Err(e.into()),
+            _ => anyhow::bail!("could not reach the file peer"),
+        };
+        Ok(crate::files::client::FileLink::delegated(conn, endpoint, proof))
+    }
+
     fn stop_local(&self) {
         let old = std::mem::replace(&mut *self.mode.lock().unwrap(), Mode::Off);
-        if let Mode::Local(n) = old {
+        if let Mode::Local(n, _) = old {
             self.rt.block_on(n.stop());
         }
     }
 
     fn stop_local_handoff(&self) {
         let old = std::mem::replace(&mut *self.mode.lock().unwrap(), Mode::Off);
-        if let Mode::Local(n) = old {
+        if let Mode::Local(n, _) = old {
             self.rt.block_on(n.stop_for_handoff());
         }
     }
@@ -542,11 +666,8 @@ impl Sh {
     }
 
     fn snapshot_query(&self) -> String {
-        if self.visible.load(Ordering::SeqCst) {
-            format!("snapshot\t{}", self.window_id())
-        } else {
-            "peek".to_string()
-        }
+        let verb = if self.visible.load(Ordering::SeqCst) { "snapshot" } else { "peek" };
+        format!("{verb}\t{}\tfile-text", self.window_id())
     }
 
     fn refresh_service_cache(&self) -> bool {
@@ -605,6 +726,8 @@ impl Sh {
     /// Keeps the mode in line with the service (also when it is installed or
     /// removed from the command line) and the snapshot fresh.
     fn poll(self: &Arc<Self>) {
+        let mut next_files = Instant::now();
+        let mut files_shown = self.shown.load(Ordering::SeqCst);
         let mut last_mode_check = Instant::now() - Duration::from_secs(10);
         let mut remote_failing: Option<Instant> = None;
         let (mut last_autostart_check, mut autostart) = (Instant::now() - Duration::from_secs(60), None);
@@ -619,17 +742,17 @@ impl Sh {
                 // A renamed lobby must not start a second node while the service restarts.
                 let busy = self.busy.lock().unwrap().is_some() || self.retired.load(Ordering::SeqCst);
                 let mode = match &*self.mode.lock().unwrap() {
-                    Mode::Local(_) => 0,
-                    Mode::Remote => 1,
+                    Mode::Local(..) => 0,
+                    Mode::Remote(_) => 1,
                     Mode::Off => 2,
                 };
                 match (running, mode) {
                     (true, 0) => {
                         log!("lobby: the service runs now: it takes over");
                         self.stop_local_handoff();
-                        *self.mode.lock().unwrap() = Mode::Remote;
+                        self.start_remote();
                     }
-                    (true, 2) => *self.mode.lock().unwrap() = Mode::Remote,
+                    (true, 2) => self.start_remote(),
                     (false, 1) if !busy => {
                         // Give a restarting service a moment.
                         if remote_failing.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
@@ -649,7 +772,34 @@ impl Sh {
                 Ok(text) => {
                     remote_failing = None;
                     *self.trouble.lock().unwrap() = None;
+                    if text.lines().any(|line| line == "file-text")
+                        && !self.file_events.lock().unwrap().iter().any(|e| matches!(e, FileUiEvent::Text { .. }))
+                    {
+                        match self.request("file-text").and_then(|s| Ok(serde_json::from_str::<Option<(String, String)>>(&s)?)) {
+                            Ok(Some((from, text))) => self.file_event(FileUiEvent::Text { from, text }),
+                            Ok(None) => {}
+                            Err(e) => log!("lobby: receive text: {e}"),
+                        }
+                    }
                     let (s, has_lang, has_theme, has_axes) = parse_snap(&text);
+                    let shown = self.shown.load(Ordering::SeqCst);
+                    if self.visible.load(Ordering::SeqCst)
+                        && (shown != files_shown || Instant::now() >= next_files)
+                        && !s.host_only
+                        && let Some(files) = self.file_transfer()
+                    {
+                        files_shown = shown;
+                        next_files = Instant::now() + Duration::from_secs(5);
+                        let task_peers = self.file_task_peers.lock().unwrap();
+                        for d in s.devs.iter().filter(|d| {
+                            matches!(d.status, Status::Online { .. }) || d.listed && d.auto || task_peers.contains(&d.id)
+                        }) {
+                            if let Err(e) = files.request(crate::files::api::FileCommand::Refresh { peer: d.id }) {
+                                log!("lobby: refresh file transfers: {e}");
+                                break;
+                            }
+                        }
+                    }
                     let mut cur = self.snap.lock().unwrap();
                     if self.snap_gen.load(Ordering::SeqCst) == seq {
                         if has_lang {
@@ -674,7 +824,7 @@ impl Sh {
                     if first {
                         log!("lobby: snapshot: {e:#}");
                     }
-                    let is_remote = matches!(*self.mode.lock().unwrap(), Mode::Remote);
+                    let is_remote = matches!(*self.mode.lock().unwrap(), Mode::Remote(_));
                     if is_remote {
                         *self.trouble.lock().unwrap() = Some(
                             crate::i18n::tr("正在连接后台服务…", "Connecting to background service…").into(),
@@ -701,6 +851,8 @@ impl Backend {
             view_args,
             rt,
             mode: Mutex::new(Mode::Off),
+            file_events: Mutex::default(),
+            file_task_peers: Mutex::default(),
             snap: Mutex::default(),
             snap_gen: AtomicU64::new(0),
             trouble: Mutex::new(Some(crate::i18n::tr("正在启动…", "Starting up…").into())),
@@ -747,7 +899,7 @@ impl Backend {
         }
         if !own_node && service_up() {
             log!("lobby: the service runs: talking to it");
-            *sh.mode.lock().unwrap() = Mode::Remote;
+            sh.start_remote();
         } else {
             sh.start_local();
         }
@@ -834,6 +986,12 @@ impl Backend {
         self.sh.snap.lock().unwrap().clone()
     }
 
+    pub(super) fn text_target_online(&self, id: EndpointId) -> Option<bool> {
+        let snap = self.sh.snap.lock().unwrap();
+        if snap.host_only || !snap.files_supported { return None; }
+        snap.devs.iter().find(|d| d.id == id)?.send_online()
+    }
+
     pub fn trouble(&self) -> Option<String> {
         self.sh.trouble.lock().unwrap().clone()
     }
@@ -845,6 +1003,18 @@ impl Backend {
     /// Messages for the user since the last call.
     pub fn take_notices(&self) -> Vec<Note> {
         std::mem::take(&mut *self.sh.notes.lock().unwrap())
+    }
+
+    pub fn file_transfer(&self) -> Option<FileTransferHandle> {
+        self.sh.file_transfer()
+    }
+
+    pub fn take_file_events(&self, has_card: bool) -> Vec<FileUiEvent> {
+        let mut events = self.sh.file_events.lock().unwrap();
+        if has_card {
+            return events.extract_if(.., |e| !matches!(e, FileUiEvent::Text { .. })).collect();
+        }
+        std::mem::take(&mut *events)
     }
 
     pub fn sessions(&self) -> BTreeMap<EndpointId, (String, SessionInfo)> {
@@ -1280,7 +1450,7 @@ impl Backend {
     /// so nothing runs the exe any more.
     pub fn quit(&self) {
         self.flush_undoables();
-        let remote = matches!(*self.sh.mode.lock().unwrap(), Mode::Remote);
+        let remote = matches!(*self.sh.mode.lock().unwrap(), Mode::Remote(_));
         self.goodbye(net::CLOSE_STOPPED);
         if remote {
             *self.sh.busy.lock().unwrap() = Some(crate::i18n::tr("正在退出", "Quitting…").into());
@@ -1295,7 +1465,7 @@ impl Backend {
 
     pub fn prepare_for_self_update(&self) {
         self.flush_undoables();
-        let is_remote = matches!(*self.sh.mode.lock().unwrap(), Mode::Remote);
+        let is_remote = matches!(*self.sh.mode.lock().unwrap(), Mode::Remote(_));
         if is_remote {
             // Ask the background service helper to close hosted sessions with
             // `CLOSE_HANDOFF` so viewers automatically reconnect once the
@@ -1313,8 +1483,8 @@ impl Backend {
     /// instead of when the snapshots stop coming.
     pub fn goodbye(&self, code: u32) {
         let node = match &*self.sh.mode.lock().unwrap() {
-            Mode::Local(n) => Some(n.clone()),
-            Mode::Remote => {
+            Mode::Local(n, _) => Some(n.clone()),
+            Mode::Remote(_) => {
                 let _ = crate::pipe::call(node::PIPE, &format!("lobby-closed\t{}", self.sh.window_id()), Duration::from_secs(1));
                 None
             }
@@ -1696,6 +1866,41 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_send_follows_online_and_trust_changes() {
+        let peer = SecretKey::generate().public();
+        let mut snap = parse(&format!("dev\t{peer}\t1\t0\tlan\tonline\t0\t0\t0\tPC\t-\n"));
+        let device = &mut snap.devs[0];
+        assert_eq!(device.send_online(), Some(true));
+        device.status = Status::Offline;
+        assert_eq!(device.send_online(), None);
+        device.auto = true;
+        assert_eq!(device.send_online(), Some(false));
+        device.listed = false;
+        assert_eq!(device.send_online(), None);
+        device.status = Status::Online { rtt_ms: 1.0, path: PathKind::from_code(0) };
+        assert_eq!(device.send_online(), Some(true));
+    }
+
+    #[test]
+    fn file_event_keeps_completion_when_a_refresh_replaces_the_snapshot() {
+        use crate::files::api::TransferSnapshot;
+
+        let peer = SecretKey::generate().public();
+        let mut events = Vec::new();
+        queue_file_event(&mut events, FileUiEvent::Jobs { peer, jobs: vec![TransferSnapshot {
+            id: 1, label: "file".into(), bytes_done: 1, bytes_total: 1, state: TransferState::Complete,
+        }] });
+        for _ in 0..2 {
+            queue_file_event(&mut events, FileUiEvent::Jobs { peer, jobs: Vec::new() });
+        }
+        assert!(matches!(&events[..], [FileUiEvent::Jobs { jobs, .. }] if jobs.len() == 1
+            && matches!(jobs[0].state, TransferState::Complete)));
+        events.clear();
+        queue_file_event(&mut events, FileUiEvent::Jobs { peer, jobs: Vec::new() });
+        assert!(matches!(&events[..], [FileUiEvent::Jobs { jobs, .. }] if jobs.is_empty()));
+    }
 
     #[test]
     fn session_log_retry_preserves_previous_attempt_and_bounds_history() {

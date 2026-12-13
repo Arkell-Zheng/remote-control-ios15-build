@@ -17,11 +17,14 @@ import androidx.core.app.ServiceCompat
 import com.rc.android.BuildConfig
 import com.rc.android.MainActivity
 import com.rc.android.R
+import com.rc.android.model.AppLanguage
 import com.rc.android.nativebridge.RcNative
+import com.rc.android.ui.RcStrings
+import com.rc.android.ui.resolveRcStrings
 import kotlin.concurrent.thread
 
 /**
- * Runs only while a control session exists. Android blocks a background app's network
+ * Runs during control sessions and file transfers. Android blocks a background app's network
  * unless it has a foreground service; with this one the session stays up while the user
  * is in another app (the computer pauses the picture), and the engine ends it after
  * 3 minutes in the background. Shows "正在控制 X" with a 断开 action.
@@ -60,12 +63,13 @@ class SessionService : Service() {
             }
             return START_NOT_STICKY
         }
-        val name = intent?.getStringExtra(EXTRA_NAME).orEmpty()
+        val name = intent?.getStringExtra(EXTRA_NAME)
+        val transferring = intent?.getBooleanExtra(EXTRA_FILES, false) == true
         try {
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
-                notification(name),
+                notification(name, transferring),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
             )
         } catch (e: Exception) {
@@ -96,11 +100,17 @@ class SessionService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
-    private fun notification(name: String): Notification {
+    private fun notification(name: String?, transferring: Boolean): Notification {
+        val prefs = getSharedPreferences(RcViewModel.SETTINGS_PREFS, Context.MODE_PRIVATE)
+        val s = resolveRcStrings(AppLanguage.fromPref(prefs.getString("app_language", null)))
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "正在控制的电脑", NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel(
+                    CHANNEL_ID,
+                    if (s.isEn) "Active remote session" else "正在控制的电脑",
+                    NotificationManager.IMPORTANCE_LOW,
+                ),
             )
         }
         val open = PendingIntent.getActivity(
@@ -116,13 +126,23 @@ class SessionService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_brand)
-            .setContentTitle(if (name.isEmpty()) "正在控制电脑" else "正在控制 $name")
-            .setContentText("在后台超过 3 分钟会自动断开")
+            .setSmallIcon(R.drawable.ic_stat_rc)
+            .setColor(NOTIFICATION_COLOR)
+            .setContentTitle(when {
+                name == null -> s.fileSending
+                name.isEmpty() -> if (s.isEn) "Controlling computer" else "正在控制电脑"
+                else -> if (s.isEn) "Controlling $name" else "正在控制 $name"
+            })
+            .setContentText(
+                if (transferring) s.fileNotification
+                else if (s.isEn) "Disconnects automatically after 3 min in background"
+                else "在后台超过 3 分钟会自动断开",
+            )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(open)
-            .addAction(0, "断开", disconnect)
+            .apply { if (name != null) addAction(0, s.fsDisconnect, disconnect) }
             .build()
     }
 
@@ -130,8 +150,62 @@ class SessionService : Service() {
         private const val TAG = "SessionService"
         private const val CHANNEL_ID = "session"
         private const val NOTIFICATION_ID = 7843
+        private const val NOTIFICATION_COLOR = 0xFF2E5180.toInt()
         private const val EXTRA_NAME = "name"
+        private const val EXTRA_FILES = "files"
         private val ACTION_DISCONNECT = "${BuildConfig.APPLICATION_ID}.DISCONNECT"
+        private const val TEXT_CHANNEL = "incoming_text"
+        private const val TEXT_ID = 7844
+        internal val VIEW_TEXT = "${BuildConfig.APPLICATION_ID}.VIEW_TEXT"
+        internal val COPY_TEXT = "${BuildConfig.APPLICATION_ID}.COPY_TEXT"
+        internal val OPEN_TEXT = "${BuildConfig.APPLICATION_ID}.OPEN_TEXT"
+
+        internal fun notifyText(context: Context, s: RcStrings, name: String, tag: String, item: ReceivedText?) {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (!manager.areNotificationsEnabled()) return
+            if (manager.getNotificationChannel(TEXT_CHANNEL) == null) {
+                manager.createNotificationChannel(
+                    NotificationChannel(TEXT_CHANNEL, s.textReceived, NotificationManager.IMPORTANCE_DEFAULT),
+                )
+            }
+            // Actions route through the private alias. Neither the payload nor its URL leaves the app.
+            fun action(requestCode: Int, kind: String?) = PendingIntent.getActivity(
+                context, requestCode, Intent(context, MainActivity::class.java).apply {
+                    if (kind != null) setClassName(context, "${context.packageName}.TextAction")
+                    action = kind
+                    identifier = item?.token ?: tag
+                },
+                // Preview may be reopened until the user actually copies or opens the text.
+                PendingIntent.FLAG_IMMUTABLE or (if (kind == VIEW_TEXT) 0 else PendingIntent.FLAG_ONE_SHOT),
+            )
+            val subtitle = when {
+                item == null -> if (s.isEn) "Tap to confirm" else "点按确认接收"
+                item.isLink -> if (s.isEn) "Tap to view, copy, or open link" else "点按查看、复制或打开链接"
+                else -> if (s.isEn) "Tap to view or copy" else "点按查看或复制"
+            }
+            val notice = NotificationCompat.Builder(context, TEXT_CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat_rc)
+                .setColor(NOTIFICATION_COLOR)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setShowWhen(true)
+                .setGroup(TEXT_CHANNEL)
+                .setContentTitle(s.textFrom(name))
+                .setContentText(subtitle)
+                .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+                .setAutoCancel(item == null)
+                .setContentIntent(action(0, if (item == null) null else VIEW_TEXT))
+            if (item != null) {
+                notice.addAction(0, s.copyBtn, action(1, COPY_TEXT))
+                if (item.isLink) notice.addAction(0, s.textOpenLink, action(2, OPEN_TEXT))
+            } else {
+                notice.setTimeoutAfter(30_000)
+            }
+            manager.notify(tag, TEXT_ID, notice.build())
+        }
+
+        internal fun cancelText(context: Context, tag: String) {
+            context.getSystemService(NotificationManager::class.java)?.cancel(tag, TEXT_ID)
+        }
 
         /** How long the network stays after a session ends, so its close reaches the computer. */
         const val STOP_DELAY_MS = 1000L
@@ -144,9 +218,10 @@ class SessionService : Service() {
         @Volatile
         private var startedHere = false
 
-        fun start(context: Context, name: String) {
+        fun start(context: Context, name: String?, transferring: Boolean) {
             startedHere = true
             val i = Intent(context, SessionService::class.java).putExtra(EXTRA_NAME, name)
+                .putExtra(EXTRA_FILES, transferring)
             try {
                 context.startForegroundService(i)
             } catch (e: Exception) {
@@ -166,7 +241,7 @@ class SessionService : Service() {
         fun stopOrphaned(context: Context) {
             val appCtx = context.applicationContext
             Handler(Looper.getMainLooper()).postDelayed({
-                if (onDisconnect == null) stop(appCtx)
+                if (onDisconnect == null && RcViewModel.fileWork.value == 0) stop(appCtx)
             }, STOP_DELAY_MS)
         }
     }

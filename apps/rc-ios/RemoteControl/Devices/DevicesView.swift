@@ -4,6 +4,7 @@ import SwiftUI
 /// Content layer: solid cards on the canvas color; the only glass is the system bar.
 struct DevicesView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var files = FileTransfers.shared
     @State private var showAdd = false
     @State private var showSettings = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -25,6 +26,14 @@ struct DevicesView: View {
                     }
                     if model.localNetworkDenied {
                         LocalNetworkBanner(onOpenSettings: model.openAppSettings)
+                    }
+                    let offers = model.devices.compactMap { device -> FileOffer? in
+                        if let transfer = files.receiving[device.id] { return transfer.offer }
+                        guard device.isOnline, let offer = files.pending[device.id], !offer.confirm else { return nil }
+                        return offer
+                    }
+                    if !offers.isEmpty || !files.received.isEmpty || !files.texts.isEmpty {
+                        FileInbox(model: model, offers: offers)
                     }
                     availableSection
                     if !offline.isEmpty {

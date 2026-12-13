@@ -76,15 +76,20 @@ pub fn secure_screen_hint() -> u8 {
 }
 
 pub fn screen_locked() -> bool {
-    session_locked().unwrap_or(false)
+    session_snapshot().and_then(|(_, locked)| locked).unwrap_or(false)
 }
 
 pub(crate) fn unlocked_for_access() -> bool {
-    session_locked() == Some(false)
+    session_snapshot().and_then(|(_, locked)| locked) == Some(false)
+}
+
+/// (On the console, locked) from one Quartz snapshot. No dictionary is not a GUI session.
+pub(crate) fn session_state() -> (bool, bool) {
+    session_snapshot().map(|(on_console, locked)| (on_console, locked.unwrap_or(false))).unwrap_or((false, false))
 }
 
 /// A missing lock key means unlocked; a missing session is not a grant.
-fn session_locked() -> Option<bool> {
+fn session_snapshot() -> Option<(bool, Option<bool>)> {
     use std::ffi::c_void;
     type CFDictionaryRef = *const c_void;
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -104,16 +109,21 @@ fn session_locked() -> Option<bool> {
         if d.is_null() {
             return None;
         }
-        let k = "CGSSessionScreenIsLocked";
-        let key = crate::macsys::cf_string(k);
-        let v = CFDictionaryGetValue(d, key);
-        let locked = if v.is_null() {
-            Some(false)
-        } else {
-            (CFGetTypeID(v) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(v))
+        let bool_key = |name| {
+            let key = crate::macsys::cf_string(name);
+            if key.is_null() { return None; }
+            let v = CFDictionaryGetValue(d, key);
+            CFRelease(key);
+            if v.is_null() {
+                Some(false)
+            } else {
+                (CFGetTypeID(v) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(v))
+            }
         };
-        CFRelease(key);
+        // CGSession.h defines kCGSessionOnConsoleKey with the extra S in the CFString.
+        let on_console = bool_key("kCGSSessionOnConsoleKey").unwrap_or(false);
+        let locked = bool_key("CGSSessionScreenIsLocked");
         CFRelease(d);
-        locked
+        Some((on_console, locked))
     }
 }

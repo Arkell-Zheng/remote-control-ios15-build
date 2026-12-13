@@ -107,6 +107,7 @@ impl Shared {
             }
             self.ensure(&mut st, id);
         }
+        if deleted { self.revoke_file_offers(&mut st, id); }
         // Local removal, explicit revocation and relay removal all come here.
         // Even an unsaved temporary peer may still be in its approved session.
         self.disconnect_hosted_device(st, id);
