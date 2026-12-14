@@ -1,10 +1,11 @@
 # Changelog
 
-## pc-v1.3.3
-当前版本用着正常无需追更；本版仅修复少数机型隐私屏恢复与无实体屏兼容问题
-- 修复无实体屏幕主机存在未纳管虚拟显示器（`INDIRECT_VIRTUAL`，如 `target=0:8xxxx:2xx`）时被误判为物理屏导致 `had_physical=true`，进而在退出或重连恢复时触发 `Original layout did not stabilize: missing output` 死锁的问题（#11）
-- 修复物理屏拔出或全虚拟屏环境下 `privacy-restore.json` 仍要求缺失虚拟输出的问题，并在纯虚拟输出环境下允许安全隔离未纳管虚拟屏
-- 加固重启后 CCD 适配器 LUID 重映射、`QDC_ALL_PATHS` 断连物理屏过滤、Win11 `WTSInfoEx` 锁屏检测，并新增 `vdisplay recover --accept-current` 本地脱困命令
+## v1.3.3
+- 桌面端新增自定义本地快捷键、老板键与全屏切换
+- 修复被控主机静音时丢失音频采集（Windows WASAPI / macOS），以及手动同意非自动接收会话后丢失桌面控制权的问题
+- 优化 Android 与 iOS 触控手势：直触双击锚定、原生触控长按右键，并修复 Android 触控板长按右键延迟，改为达到阈值立即触发
+- 修复无实体屏主机存在未纳管虚拟显示器（`INDIRECT_VIRTUAL`）时的隐私屏恢复死锁问题（#11），加固重启后 LUID 重映射、锁屏检测并新增 `vdisplay recover --accept-current` 脱困命令
+- 加固网络冷拨回退预算、QAD 复探与按连接退避策略，并完成全平台体积、依赖与冗余代码精简
 
 ## v1.3.2
 - 新增跨平台双向文件与文本传输（Windows / macOS / Linux 桌面端、Android 与 iOS）：支持断点续传、离线队列投递、接收确认/拒收与锁屏实时权限回收
