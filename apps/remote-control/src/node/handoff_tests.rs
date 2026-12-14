@@ -34,6 +34,23 @@ fn temp_dir(name: &str) -> PathBuf {
     d
 }
 
+#[cfg(feature = "desktop")]
+#[test]
+fn desktop_manual_allow_preserves_viewer_mode_and_maintenance_grant() {
+    for (read_only, auto_accept) in [(false, false), (true, true), (true, false), (false, true)] {
+        let hello = host::Hello {
+            private_grant: None,
+            caps: 0,
+            quality: Default::default(),
+            vdisplay: proto::VdisplayHello { read_only, ..Default::default() },
+            restore_vdisplays: Vec::new(),
+        };
+        let (hello, allow_privacy) = super::hosting::admitted_desktop(hello, auto_accept);
+        assert_eq!(hello.vdisplay.read_only, read_only, "viewer mode for auto_accept={auto_accept}");
+        assert_eq!(allow_privacy, auto_accept, "host maintenance grant for read_only={read_only}");
+    }
+}
+
 #[test]
 fn disabling_lan_discovery_preserves_explicit_device_relationships() {
     let [lan, saved, code, forgotten, enrollment] = [31, 32, 33, 34, 35].map(id);
