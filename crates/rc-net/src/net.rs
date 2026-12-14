@@ -164,13 +164,6 @@ fn transport(idle: Duration, keep_alive: Duration, floor: crate::cc::Floor) -> Q
         .build()
 }
 
-/// Wait briefly for a relay when the caller has no fast direct candidate.
-pub async fn wait_relay_if_needed(ep: &Endpoint, has_direct: bool, has_relay: bool) {
-    if !has_direct && has_relay {
-        let _ = tokio::time::timeout(RELAY_WARMUP_MAX, ep.online()).await;
-    }
-}
-
 /// Whether a QUIC connection error came from an active peer/transport rejection
 /// during handshake (e.g. a third-party Hysteria2 / HTTP/3 server at a stale IP
 /// replying `CRYPTO_ERROR(120)` / `no_application_protocol`, wrong certificate,
@@ -550,6 +543,31 @@ pub fn path_kind(addr: &TransportAddr) -> PathKind {
         TransportAddr::Relay(u) if public_index(u).is_some() => PathKind::Public,
         TransportAddr::Relay(_) => PathKind::Relay,
         _ => PathKind::Direct,
+    }
+}
+
+/// Sends a short burst of 1-byte datagrams on a meet connection so the
+/// smoothed RTT converges before the next path decision.
+pub async fn settle_rtt(conn: Connection) {
+    const PING: &[u8] = &[0];
+    let (_, start_rtt) = selected_path(&conn);
+    for step in 0..16u8 {
+        if conn.close_reason().is_some() {
+            break;
+        }
+        if conn.send_datagram(PING.into()).is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let _ = conn.send_datagram(PING.into());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (_, rtt) = selected_path(&conn);
+        if step >= 4 && rtt > 0.0 && rtt <= 240.0 {
+            break;
+        }
+        if step >= 8 && start_rtt > 0.0 && rtt >= start_rtt * 0.85 {
+            break;
+        }
     }
 }
 

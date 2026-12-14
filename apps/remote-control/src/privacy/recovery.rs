@@ -57,9 +57,8 @@ pub(super) struct RecoveryMarker {
 }
 
 pub(super) fn boot_id() -> Option<u32> {
-    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters")
-        .ok()?.get_value("BootId").ok()
+    crate::reg::Key::open(crate::reg::HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters")
+        .ok()?.dword("BootId").ok()
 }
 
 pub(super) fn is_new_boot(saved: Option<u32>, current: Option<u32>) -> bool {

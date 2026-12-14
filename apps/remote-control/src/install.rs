@@ -42,10 +42,7 @@ use windows_service::{
     service::{ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType},
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
-use winreg::{
-    RegKey,
-    enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
-};
+use crate::reg::{Key, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
 use crate::{
     net,
@@ -359,37 +356,35 @@ fn kill_leftover_helpers(exes: &[PathBuf], keep: Option<u32>) {
 
 /// Lets services send Ctrl+Alt+Del; remembers the old value once.
 fn set_sas_policy() -> Result<()> {
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let (policy, _) = hklm.create_subkey(POLICY_KEY)?;
-    let (backup, _) = hklm.create_subkey(BACKUP_KEY)?;
-    if backup.get_raw_value("PrevSAS").is_err() && backup.get_raw_value("PrevSASMissing").is_err() {
-        match policy.get_value::<u32, _>(POLICY_VALUE) {
-            Ok(v) => backup.set_value("PrevSAS", &v)?,
-            Err(_) => backup.set_value("PrevSASMissing", &1u32)?,
+    let policy = Key::create(HKEY_LOCAL_MACHINE, POLICY_KEY)?;
+    let backup = Key::create(HKEY_LOCAL_MACHINE, BACKUP_KEY)?;
+    if backup.value_exists("PrevSAS").is_err() && backup.value_exists("PrevSASMissing").is_err() {
+        match policy.dword(POLICY_VALUE) {
+            Ok(v) => backup.set_dword("PrevSAS", v)?,
+            Err(_) => backup.set_dword("PrevSASMissing", 1)?,
         }
     }
     // 1 = services may (3 would also allow ease-of-access apps).
-    let v = policy.get_value::<u32, _>(POLICY_VALUE).unwrap_or(0);
+    let v = policy.dword(POLICY_VALUE).unwrap_or(0);
     if v & 1 == 0 {
-        policy.set_value(POLICY_VALUE, &(v | 1))?;
+        policy.set_dword(POLICY_VALUE, v | 1)?;
     }
     println!("  {POLICY_VALUE} = {} (services may send Ctrl+Alt+Del)", v | 1);
     Ok(())
 }
 
 fn restore_sas_policy() -> Result<()> {
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let Ok(backup) = hklm.open_subkey(BACKUP_KEY) else { return Ok(()) };
-    let (policy, _) = hklm.create_subkey(POLICY_KEY)?;
-    if let Ok(v) = backup.get_value::<u32, _>("PrevSAS") {
-        policy.set_value(POLICY_VALUE, &v)?;
+    let Ok(backup) = Key::open(HKEY_LOCAL_MACHINE, BACKUP_KEY) else { return Ok(()) };
+    let policy = Key::create(HKEY_LOCAL_MACHINE, POLICY_KEY)?;
+    if let Ok(v) = backup.dword("PrevSAS") {
+        policy.set_dword(POLICY_VALUE, v)?;
         println!("  restored {POLICY_VALUE} = {v}");
-    } else if backup.get_raw_value("PrevSASMissing").is_ok() {
+    } else if backup.value_exists("PrevSASMissing").is_ok() {
         let _ = policy.delete_value(POLICY_VALUE);
         println!("  removed {POLICY_VALUE} (it did not exist before)");
     }
     drop(backup);
-    hklm.delete_subkey_all(BACKUP_KEY)?;
+    crate::reg::delete_tree(HKEY_LOCAL_MACHINE, BACKUP_KEY)?;
     Ok(())
 }
 
@@ -696,13 +691,13 @@ pub fn stop_service_now() -> Result<()> {
 /// The lobby starts hidden in the tray at logon (`on`), or not. The lobby
 /// sets this itself: the elevated install may run as another user.
 pub fn set_autostart(exe: &Path, on: bool) -> Result<()> {
-    let (run, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
+    let run = Key::create(HKEY_CURRENT_USER, RUN_KEY)?;
     let value = format!("\"{}\" lobby --hidden", exe.display());
     if on {
-        if run.get_value::<String, _>(RUN_VALUE).ok().as_deref() != Some(value.as_str()) {
-            run.set_value(RUN_VALUE, &value)?;
+        if run.text(RUN_VALUE).ok().as_deref() != Some(value.as_str()) {
+            run.set_text(RUN_VALUE, &value)?;
         }
-    } else if run.get_raw_value(RUN_VALUE).is_ok() {
+    } else if run.value_exists(RUN_VALUE).is_ok() {
         run.delete_value(RUN_VALUE)?;
     }
     Ok(())
@@ -888,10 +883,9 @@ pub fn status() -> Result<()> {
             println!("  {} {:<16} {}", d.id, d.name, if d.auto_accept { "my computer" } else { "trusted" });
         }
     }
-    let policy = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey(POLICY_KEY)
+    let policy = Key::open(HKEY_LOCAL_MACHINE, POLICY_KEY)
         .ok()
-        .and_then(|k| k.get_value::<u32, _>(POLICY_VALUE).ok());
+        .and_then(|k| k.dword(POLICY_VALUE).ok());
     println!("{POLICY_VALUE}: {policy:?}");
     let recovery = crate::privacy::recovery_path(&key);
     println!("privacy-restore.json: {}", if recovery.try_exists()? { "present" } else { "absent" });

@@ -26,8 +26,9 @@ use egui::{Color32, TextureFilter, TextureId, TextureOptions, TextureWrapMode, V
 use egui_winit::winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{DeviceEvent, DeviceId, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
     window::{Theme, Window, WindowId},
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1674,6 +1675,19 @@ impl<A: LobbyApp> ActiveHost<A> {
         }
     }
 
+    fn paste_text(&mut self) {
+        let contents = match crate::clipboard::get_text(self.hwnd) {
+            Ok(contents) => contents,
+            Err(err) => {
+                crate::log!("lobby clipboard paste: {err:#}");
+                return;
+            }
+        };
+        if let Some(contents) = contents.filter(|text| !text.is_empty()) {
+            self.egui_state.egui_input_mut().events.push(egui::Event::Paste(contents.replace("\r\n", "\n")));
+        }
+    }
+
     fn paint(&mut self, event_loop: &ActiveEventLoop, in_resize: bool) {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -1690,8 +1704,26 @@ impl<A: LobbyApp> ActiveHost<A> {
         raw_input.viewports.insert(ViewportId::ROOT, self.viewport_info.clone());
 
         let app = &mut self.app;
-        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             app.ui(ui);
+        });
+
+        full_output.platform_output.commands.retain_mut(|command| match command {
+            egui::OutputCommand::CopyText(text) => {
+                if let Err(err) = crate::clipboard::set_text(self.hwnd, std::mem::take(text)) {
+                    crate::log!("lobby clipboard copy: {err:#}");
+                }
+                false
+            }
+            egui::OutputCommand::OpenUrl(open) => {
+                if (open.url.starts_with("http://") || open.url.starts_with("https://"))
+                    && let Err(err) = crate::doctor::open_shell_target(&open.url)
+                {
+                    crate::log!("lobby open link: {err:#}");
+                }
+                false
+            }
+            egui::OutputCommand::CopyImage(_) => true,
         });
 
         self.egui_state
@@ -1717,14 +1749,7 @@ impl<A: LobbyApp> ActiveHost<A> {
                 egui_winit::ActionRequested::Copy => {
                     self.egui_state.egui_input_mut().events.push(egui::Event::Copy);
                 }
-                egui_winit::ActionRequested::Paste => {
-                    if let Some(contents) = self.egui_state.clipboard_text() {
-                        let contents = contents.replace("\r\n", "\n");
-                        if !contents.is_empty() {
-                            self.egui_state.egui_input_mut().events.push(egui::Event::Paste(contents));
-                        }
-                    }
-                }
+                egui_winit::ActionRequested::Paste => self.paste_text(),
                 egui_winit::ActionRequested::Screenshot(_) => {}
             }
         }
@@ -1927,6 +1952,26 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             }
             other => {
                 let resp = host.egui_state.on_window_event(&host.window, &other);
+                if let WindowEvent::KeyboardInput { event: key, is_synthetic: false, .. } = &other
+                    && key.state == ElementState::Pressed
+                {
+                    let modifiers = host.egui_state.egui_input().modifiers;
+                    let paste = match &key.logical_key {
+                        Key::Named(NamedKey::Paste) => true,
+                        Key::Named(NamedKey::Insert) => modifiers.shift && !modifiers.command && !modifiers.ctrl,
+                        logical => modifiers.command && match logical {
+                            Key::Character(text) => egui::Key::from_name(text).map_or(
+                                key.physical_key == PhysicalKey::Code(KeyCode::KeyV),
+                                |key| key == egui::Key::V,
+                            ),
+                            Key::Unidentified(_) | Key::Dead(_) => key.physical_key == PhysicalKey::Code(KeyCode::KeyV),
+                            _ => false,
+                        },
+                    };
+                    if paste {
+                        host.paste_text();
+                    }
+                }
                 if resp.repaint {
                     host.schedule_repaint(Instant::now());
                 }

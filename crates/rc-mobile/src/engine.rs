@@ -137,7 +137,7 @@ struct PeerState {
     redial_gen: u64,
     wake: Arc<Notify>,
     running: bool,
-    /// Failed dials in a row; sets the redial wait (`net_util::redial_backoff`).
+    /// Failed dials in a row; sets the redial wait (`rc_node::peer_book::redial_wait`).
     fails: u32,
     /// The open meet connection (its `stable_id`) and when `keep_loop` first saw it.
     main_since: Option<(usize, Instant)>,
@@ -3414,7 +3414,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                                 p.conn = None;
                             }
                             p.fails = p.fails.saturating_add(1);
-                            net_util::redial_backoff(p.fails)
+                            rc_node::peer_book::redial_wait(p.fails)
                         };
                         emit_devices(&inner);
                         // LAN discovery, an incoming hello, a tap, the app coming
@@ -3548,7 +3548,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                 let path = (conn.stable_id(), path_kind);
                 if rtt_ms > 240.0 && settled_path != Some(path) {
                     settled_path = Some(path);
-                    spawn_rtt_settle(conn.clone());
+                    tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                 }
 
                 // Warmup ticks: poll every 500 ms for the first 4 s (8 rounds), then every 2 s.
@@ -3594,7 +3594,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                             let direct_now = net_util::direct_addr(&conn);
                             if sample.is_some_and(|(_, _, rtt)| rtt > 280.0) && last_settle.elapsed() >= Duration::from_secs(15) {
                                 last_settle = Instant::now();
-                                spawn_rtt_settle(conn.clone());
+                                tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                             }
                             let own_now = own_map_urls(&inner);
                             let mut changed = false;
@@ -3697,7 +3697,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                         p.ask = Ask::None;
                         p.status = PeerStatus::Refused(rc_node::peer_book::refusal_text(reason).into());
                         p.fails = p.fails.saturating_add(1);
-                        Some(net_util::redial_backoff(p.fails).max(Duration::from_secs(8)))
+                        Some(rc_node::peer_book::redial_wait(p.fails).max(Duration::from_secs(8)))
                     }
                 };
                 if let Some(msg) = notice {
@@ -3725,7 +3725,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                         p.file_peer_offline();
                     }
                     p.fails = p.fails.saturating_add(1);
-                    net_util::redial_backoff(p.fails)
+                    rc_node::peer_book::redial_wait(p.fails)
                 };
                 emit_devices(&inner);
                 tokio::select! {
@@ -3743,30 +3743,6 @@ async fn meet_ask(conn: &Connection, hi: &Msg) -> Result<Msg> {
     let _ = send.finish();
     let msg = tokio::time::timeout(MEET_TIMEOUT, read_msg(&mut recv)).await??;
     Ok(msg)
-}
-
-fn spawn_rtt_settle(conn: Connection) {
-    tokio::spawn(async move {
-        let (_, start_rtt) = net_util::selected_path(&conn);
-        for step in 0..16u8 {
-            if conn.close_reason().is_some() {
-                break;
-            }
-            if conn.send_datagram(bytes::Bytes::from_static(&[0])).is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-            let _ = conn.send_datagram(bytes::Bytes::from_static(&[0]));
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let (_, rtt) = net_util::selected_path(&conn);
-            if step >= 4 && rtt > 0.0 && rtt <= 240.0 {
-                break;
-            }
-            if step >= 8 && start_rtt > 0.0 && rtt >= start_rtt * 0.85 {
-                break;
-            }
-        }
-    });
 }
 
 fn emit_devices(inner: &Arc<Inner>) {
