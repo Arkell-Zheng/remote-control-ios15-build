@@ -1,4 +1,6 @@
 //! Local desktop shortcuts. Canonical text is shared by settings.txt and local IPC.
+#![cfg_attr(not(feature = "desktop"), allow(dead_code))]
+
 use std::fmt;
 
 pub(crate) const ALT: u8 = 1;
