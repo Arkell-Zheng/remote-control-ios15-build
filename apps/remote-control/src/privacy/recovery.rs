@@ -28,7 +28,7 @@ use super::{
     PrivacyController,
     driver::{
         ActiveTargetKey, collect_active_targets, extra_is_restored, is_headless_placeholder_path,
-        lock_workstation_and_wait, path_is_virtual, target_is_active,
+        lock_workstation_and_wait, path_is_virtual, target_is_active, virtual_output,
     },
     restore_incomplete,
 };
@@ -72,11 +72,6 @@ fn same_target(p: &DISPLAYCONFIG_PATH_INFO, q: &DISPLAYCONFIG_PATH_INFO) -> bool
 
 fn same_source(p: &DISPLAYCONFIG_PATH_INFO, q: &DISPLAYCONFIG_PATH_INFO) -> bool {
     same_luid(p.sourceInfo.adapterId, q.sourceInfo.adapterId) && p.sourceInfo.id == q.sourceInfo.id
-}
-
-fn virtual_output(p: &DISPLAYCONFIG_PATH_INFO, managed: &[VirtualDisplayInfo]) -> bool {
-    p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL ||
-        path_is_virtual(p, managed)
 }
 
 pub(super) fn has_visible_physical_output(paths: &[DISPLAYCONFIG_PATH_INFO], managed: &[VirtualDisplayInfo]) -> bool {
@@ -665,6 +660,9 @@ pub(super) fn check_saved_layout_with_all(
         .iter()
         .filter(|p| !path_is_saved_virtual(p, managed))
         .collect();
+    if required.is_empty() && all.is_some_and(|all| confirmed_headless_now(now, all, managed)) {
+        return Ok(());
+    }
     let expected: Vec<&DISPLAYCONFIG_PATH_INFO> = if required.is_empty() {
         saved.iter().collect()
     } else {

@@ -6,7 +6,7 @@ exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch
 [workspace.package]
 edition = "2024"
 license = "AGPL-3.0-only"
-version = "1.3.2"
+version = "1.3.3"
 publish = false
 
 [profile.release]

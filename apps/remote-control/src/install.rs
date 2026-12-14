@@ -127,6 +127,37 @@ fn exe_of(command: &str) -> PathBuf {
     }
 }
 
+fn service_key_of(command: &std::ffi::OsStr) -> Result<Option<PathBuf>> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::{
+        Win32::{Foundation::{HLOCAL, LocalFree}, UI::Shell::CommandLineToArgvW},
+        core::PCWSTR,
+    };
+
+    let wide: Vec<u16> = command.encode_wide().chain([0]).collect();
+    let mut count = 0;
+    // CommandLineToArgvW decodes SCM's Windows quoting; the vector owns its copies.
+    let args = unsafe {
+        let argv = CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count);
+        if argv.is_null() {
+            return Err(std::io::Error::last_os_error()).context("parse service command line");
+        }
+        let args: Vec<_> = std::slice::from_raw_parts(argv, count as usize)
+            .iter()
+            .skip(1)
+            .map(|arg| std::ffi::OsString::from_wide(arg.as_wide()))
+            .collect();
+        let _ = LocalFree(Some(HLOCAL(argv.cast())));
+        args
+    };
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    if args.any(|arg| arg == "--key") {
+        let key = args.next().filter(|arg| !arg.is_empty()).context("missing service --key path")?;
+        return Ok(Some(PathBuf::from(key)));
+    }
+    Ok(None)
+}
+
 /// Current executable path as tracked by the Windows kernel. Unlike
 /// `std::env::current_exe()` (which reads the PEB snapshot taken at process
 /// launch), this reflects renames and same-volume moves while running.
@@ -787,16 +818,30 @@ pub fn uninstall(user_key: Option<&Path>, lobby: Option<u32>) -> Result<()> {
 
 pub fn status() -> Result<()> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    match mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG) {
+    let key = match mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG) {
         Ok(s) => {
             println!("service: {:?}", s.query_status()?.current_state);
-            println!("command: {}", s.query_config()?.executable_path.display());
+            let command = s.query_config()?.executable_path;
+            println!("command: {}", command.display());
+            service_key_of(command.as_os_str())?
+                .unwrap_or_else(|| crate::service::old_data_dir().join("device.key"))
         }
-        Err(_) => println!("service: not installed"),
-    }
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) =>
+        {
+            println!("service: not installed");
+            net::default_key_path()
+        }
+        Err(e) => return Err(e).context("open service for status"),
+    };
     println!("leftover helpers: {:?}", leftover_helpers(&helper_exes(), None));
-    let key = net::default_key_path();
-    match net::load_key(&key) {
+    println!("key: {}", key.display());
+    // Status is observational; net::load_key would create a missing identity.
+    let identity = std::fs::read(&key).context("read existing key").and_then(|bytes| {
+        let key = bytes.as_slice().try_into().context("key file must be 32 bytes")?;
+        Ok(iroh::SecretKey::from_bytes(key))
+    });
+    match identity {
         Ok(k) => println!("device id {}", k.public()),
         Err(e) => println!("device id: cannot read {} ({e:#})", key.display()),
     }
@@ -810,13 +855,15 @@ pub fn status() -> Result<()> {
         .ok()
         .and_then(|k| k.get_value::<u32, _>(POLICY_VALUE).ok());
     println!("{POLICY_VALUE}: {policy:?}");
+    let recovery = crate::privacy::recovery_path(&key);
+    println!("privacy-restore.json: {}", if recovery.try_exists()? { "present" } else { "absent" });
     println!("logs: {}", key.parent().unwrap_or(&key).display());
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{exe_of, live_exe, retired_image, should_self_heal_service_exe};
+    use super::{exe_of, live_exe, retired_image, service_key_of, should_self_heal_service_exe};
     use std::path::PathBuf;
 
     #[test]
@@ -832,6 +879,21 @@ mod tests {
         );
         assert_eq!(exe_of(r"C:\Program Files\remote-control\remote-control.exe service"), p(r"C:\Program Files\remote-control\remote-control.exe"));
         assert_eq!(exe_of(r"C:\x\rc.EXE"), p(r"C:\x\rc.EXE"));
+    }
+
+    #[test]
+    fn service_key_from_scm_command() {
+        let key = |s: &str| service_key_of(std::ffi::OsStr::new(s)).unwrap();
+        assert_eq!(
+            key(r#""D:\a b\remote-control.exe" service --key "C:\Users\测试 Account\device.key""#),
+            Some(PathBuf::from(r"C:\Users\测试 Account\device.key"))
+        );
+        assert_eq!(
+            key(r"C:\RC\remote-control.exe service --key C:\Data\device.key"),
+            Some(PathBuf::from(r"C:\Data\device.key"))
+        );
+        assert_eq!(key(r#""D:\a b\remote-control.exe" service"#), None);
+        assert!(service_key_of(std::ffi::OsStr::new("rc.exe service --key")).is_err());
     }
 
     #[test]

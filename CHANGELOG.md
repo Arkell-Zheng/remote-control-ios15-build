@@ -1,5 +1,11 @@
 # Changelog
 
+## pc-v1.3.3
+当前版本用着正常无需追更；本版仅修复少数机型隐私屏恢复与无实体屏兼容问题
+- 修复无实体屏幕主机存在未纳管虚拟显示器（`INDIRECT_VIRTUAL`，如 `target=0:8xxxx:2xx`）时被误判为物理屏导致 `had_physical=true`，进而在退出或重连恢复时触发 `Original layout did not stabilize: missing output` 死锁的问题（#11）
+- 修复物理屏拔出或全虚拟屏环境下 `privacy-restore.json` 仍要求缺失虚拟输出的问题，并在纯虚拟输出环境下允许安全隔离未纳管虚拟屏
+- 加固重启后 CCD 适配器 LUID 重映射、`QDC_ALL_PATHS` 断连物理屏过滤、Win11 `WTSInfoEx` 锁屏检测，并新增 `vdisplay recover --accept-current` 本地脱困命令
+
 ## v1.3.2
 - 新增跨平台双向文件与文本传输（Windows / macOS / Linux 桌面端、Android 与 iOS）：支持断点续传、离线队列投递、接收确认/拒收与锁屏实时权限回收
 - 加固 Windows 设备授权、远端升级与大厅交接流程，优化 DXGI 抓屏切换恢复、隐私屏退出与虚拟屏拓扑稳定等待
