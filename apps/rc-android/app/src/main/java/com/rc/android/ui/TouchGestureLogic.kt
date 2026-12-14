@@ -3,7 +3,7 @@ package com.rc.android.ui
 import androidx.compose.ui.geometry.Offset
 import kotlin.math.abs
 
-internal const val GESTURE_LONG_PRESS_MS = 350L
+internal const val GESTURE_LONG_PRESS_MS = 260L
 internal const val DIRECT_LONG_PRESS_MS = 250L
 internal const val DIRECT_HOLD_DRAG_SLOP_DP = 18f
 internal const val DIRECT_DOUBLE_TAP_WINDOW_MS = 400L
@@ -116,7 +116,7 @@ internal class TrackpadGestureController(
     /** Remaining ms until single-finger long-press fires, or null if no timer applies. */
     fun longPressRemainingMs(nowMs: Long): Long? {
         if (mode != PadGesture.Pending) return null
-        return (longPressTimeoutMs - (nowMs - downTime)).coerceAtLeast(1L)
+        return (longPressTimeoutMs - (nowMs - downTime)).coerceAtLeast(0L)
     }
 
     fun flushPendingTap() {
@@ -182,6 +182,11 @@ internal class TrackpadGestureController(
         mode = PadGesture.LongPressed
         callbacks.onLongPressRightBuzz()
         callbacks.onRippleAtCursor(isRight = true)
+        val (cx, cy) = callbacks.currentCursor()
+        callbacks.sendMouseMove(cx, cy)
+        callbacks.sendMouseButton(1, true)
+        callbacks.sendMouseButton(1, false)
+        callbacks.onReleaseModifiers()
     }
 
     /**
@@ -222,8 +227,7 @@ internal class TrackpadGestureController(
                 PadGesture.Pending,
                 PadGesture.TrackpadMove,
                 PadGesture.TapDragArmed,
-                PadGesture.Dragging,
-                PadGesture.LongPressed -> {
+                PadGesture.Dragging -> {
                     mode = PadGesture.TwoPending
                     multiDownMs = nowMs
                     multiStartCentroid = centroid
@@ -277,7 +281,7 @@ internal class TrackpadGestureController(
                     prevPinchSpan = span
                     prevScrollMs = nowMs
                 }
-                PadGesture.ThreePending, PadGesture.Done -> {}
+                PadGesture.LongPressed, PadGesture.ThreePending, PadGesture.Done -> {}
             }
             return false
         }
@@ -382,11 +386,7 @@ internal class TrackpadGestureController(
                 }
             }
             PadGesture.LongPressed -> {
-                val (cx, cy) = callbacks.currentCursor()
-                callbacks.sendMouseMove(cx, cy)
-                callbacks.sendMouseButton(1, true)
-                callbacks.sendMouseButton(1, false)
-                callbacks.onReleaseModifiers()
+                // Right-click already fired immediately on timeout; lift is a clean no-op.
             }
             PadGesture.TwoPending -> {
                 if (upMs - multiDownMs <= twoFingerTapMaxMs) {
@@ -496,7 +496,7 @@ internal class DirectGestureController(
 
     fun longPressRemainingMs(nowMs: Long): Long? {
         if (mode != DirectGesture.Pending) return null
-        return (longPressTimeoutMs - (nowMs - downMs)).coerceAtLeast(1L)
+        return (longPressTimeoutMs - (nowMs - downMs)).coerceAtLeast(0L)
     }
 
     fun onFirstDown(pos: Offset, nowMs: Long) {

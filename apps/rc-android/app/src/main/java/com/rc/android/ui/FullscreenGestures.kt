@@ -406,6 +406,11 @@ internal fun Modifier.trackpadGestureInput(
                 try {
                     while (true) {
                         val remaining = directCtrl.longPressRemainingMs(SystemClock.uptimeMillis())
+                        if (remaining != null && remaining <= 0L) {
+                            directCtrl.onLongPressTimeout()
+                            bridge.onCancelLongPressRing()
+                            continue
+                        }
                         val event = if (remaining != null) {
                             withTimeoutOrNull(remaining) { awaitPointerEvent() }
                         } else {
@@ -413,6 +418,7 @@ internal fun Modifier.trackpadGestureInput(
                         }
                         if (event == null) {
                             directCtrl.onLongPressTimeout()
+                            bridge.onCancelLongPressRing()
                             continue
                         }
                         event.changes.forEach { it.consume() }
@@ -451,6 +457,11 @@ internal fun Modifier.trackpadGestureInput(
             try {
                 while (true) {
                     val remaining = trackpadCtrl.longPressRemainingMs(SystemClock.uptimeMillis())
+                    if (remaining != null && remaining <= 0L) {
+                        trackpadCtrl.onLongPressTimeout()
+                        bridge.onCancelLongPressRing()
+                        continue
+                    }
                     val event = if (remaining != null) {
                         withTimeoutOrNull(remaining) { awaitPointerEvent() }
                     } else {
@@ -458,6 +469,7 @@ internal fun Modifier.trackpadGestureInput(
                     }
                     if (event == null) {
                         trackpadCtrl.onLongPressTimeout()
+                        bridge.onCancelLongPressRing()
                         continue
                     }
                     event.changes.forEach { it.consume() }

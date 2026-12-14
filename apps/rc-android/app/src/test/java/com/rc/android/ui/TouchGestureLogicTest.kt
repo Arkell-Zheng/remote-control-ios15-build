@@ -304,20 +304,24 @@ class TouchGestureLogicTest {
 
         ctrl.onFirstDown(Offset(500f, 500f), 100L)
         assertEquals(GESTURE_LONG_PRESS_MS, ctrl.longPressRemainingMs(100L))
+        assertEquals(0L, ctrl.longPressRemainingMs(100L + GESTURE_LONG_PRESS_MS))
         ctrl.onLongPressTimeout()
 
         assertEquals(PadGesture.LongPressed, ctrl.mode)
         assertFalse(ctrl.leftButtonDown)
         assertEquals(1, host.buzzCount)
-        assertEquals(listOf("rippleR"), host.events)
+        assertEquals(
+            listOf("rippleR", "move(0.50,0.50)", "R:down", "R:up", "relMod"),
+            host.events,
+        )
 
-        // Moving finger after long-press must NOT start left-drag
+        // Moving finger after long-press must NOT start left-drag or fire again
         ctrl.onPointerUpdate(listOf(Offset(620f, 560f)), 500L)
         assertEquals(PadGesture.LongPressed, ctrl.mode)
         assertFalse(ctrl.leftButtonDown)
         assertEquals(0, host.events.count { it.startsWith("L:") })
 
-        // Lifting fires right-click
+        // Lifting must NOT fire a duplicate right-click
         assertTrue(ctrl.onPointerUpdate(emptyList(), 550L))
         assertEquals(
             listOf("rippleR", "move(0.50,0.50)", "R:down", "R:up", "relMod"),
@@ -331,15 +335,13 @@ class TouchGestureLogicTest {
         val ctrl = host.newController()
 
         ctrl.onFirstDown(Offset(500f, 500f), 100L)
-        ctrl.onLongPressTimeout()
-        assertEquals(PadGesture.LongPressed, ctrl.mode)
-
-        // Second finger lands and drags in parallel -> 2-finger scroll, NO right-click
-        ctrl.onPointerUpdate(listOf(Offset(500f, 500f), Offset(600f, 500f)), 480L)
+        // Second finger lands before long-press fires -> 2-finger scroll, NO right-click
+        ctrl.onPointerUpdate(listOf(Offset(500f, 500f), Offset(600f, 500f)), 200L)
         assertEquals(PadGesture.TwoPending, ctrl.mode)
-        ctrl.onPointerUpdate(listOf(Offset(500f, 600f), Offset(600f, 600f)), 540L)
+        assertNull(ctrl.longPressRemainingMs(200L))
+        ctrl.onPointerUpdate(listOf(Offset(500f, 600f), Offset(600f, 600f)), 260L)
         assertEquals(PadGesture.TwoScroll, ctrl.mode)
-        assertTrue(ctrl.onPointerUpdate(emptyList(), 600L))
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 320L))
         assertEquals(0, host.events.count { it.startsWith("R:") })
         assertTrue(host.wheels.isNotEmpty())
         assertEquals(0, host.pinchPanCount)
