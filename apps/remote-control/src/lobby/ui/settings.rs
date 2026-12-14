@@ -1055,10 +1055,16 @@ impl App {
                 }
             });
 
-            if snap.vdisplay_recovery
-                && Btn::new(tr("恢复显示布局", "Restore display layout")).enabled(!busy).show(ui).clicked()
-            {
-                self.b.vdisplay_recover();
+            if snap.vdisplay_recovery {
+                ui.horizontal(|ui| {
+                    if Btn::new(tr("恢复显示布局", "Restore display layout")).enabled(!busy).show(ui).clicked() {
+                        self.b.vdisplay_recover(false);
+                    }
+                    if self.b.vdisplay_recover_failed() &&
+                        Btn::new(tr("接受当前布局", "Accept current layout")).enabled(!busy).show(ui).clicked() {
+                        self.b.vdisplay_recover(true);
+                    }
+                });
             }
             if !installed {
                 return;

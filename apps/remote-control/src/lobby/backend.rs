@@ -438,6 +438,7 @@ struct Sh {
     busy: Mutex<Option<String>>,
     /// Creating, closing or installing virtual display / driver.
     vdisplay_busy: AtomicBool,
+    vdisplay_recover_failed: AtomicBool,
     /// The lobby's own messages (sessions, install), not yet shown.
     notes: Mutex<Vec<Note>>,
     job: Mutex<Option<Job>>,
@@ -527,7 +528,7 @@ impl Sh {
         let answer = match local {
             Some(n) => n.request(line),
             None => {
-                let seconds = if line == "vdisplay-recover" || line.starts_with("vdisplay-close\t") { 30 } else { 1 };
+                let seconds = if line == "vdisplay-recover" || line.starts_with("vdisplay-recover\t") || line.starts_with("vdisplay-close\t") { 30 } else { 1 };
                 crate::pipe::call(node::PIPE, line, Duration::from_secs(seconds))?
             }
         };
@@ -860,6 +861,7 @@ impl Backend {
             sessions: Mutex::default(),
             busy: Mutex::default(),
             vdisplay_busy: AtomicBool::new(false),
+            vdisplay_recover_failed: AtomicBool::new(false),
             notes: Mutex::default(),
             job: Mutex::default(),
             undoables: Mutex::default(),
@@ -1371,8 +1373,13 @@ impl Backend {
         self.vdisplay_layout_request(format!("vdisplay-close\t{id}"));
     }
 
-    pub fn vdisplay_recover(&self) {
-        self.vdisplay_layout_request("vdisplay-recover".into());
+    pub fn vdisplay_recover_failed(&self) -> bool {
+        self.sh.vdisplay_recover_failed.load(Ordering::SeqCst)
+    }
+
+    pub fn vdisplay_recover(&self, accept_current: bool) {
+        let request = if accept_current { "vdisplay-recover\taccept" } else { "vdisplay-recover" };
+        self.vdisplay_layout_request(request.into());
     }
 
     fn vdisplay_layout_request(&self, request: String) {
@@ -1383,7 +1390,11 @@ impl Backend {
         b.sh.changed();
         if let Err(e) = std::thread::Builder::new().name("vdisplay-layout".into()).spawn(move || {
             b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
-            if let Err(e) = b.sh.request(&request) {
+            let result = b.sh.request(&request);
+            if request == "vdisplay-recover" || (request == "vdisplay-recover\taccept" && result.is_ok()) {
+                b.sh.vdisplay_recover_failed.store(result.is_err(), Ordering::SeqCst);
+            }
+            if let Err(e) = result {
                 b.sh.note(Tone::Err, format!("{e:#}"));
             }
             b.sh.vdisplay_busy.store(false, Ordering::SeqCst);

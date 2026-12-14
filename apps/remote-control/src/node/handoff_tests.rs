@@ -133,6 +133,49 @@ fn cli_code_requires_open_lobby_but_standalone_host_can_issue() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn persisted_platform_survives_restart_for_offline_windows_row() {
+    let dir = temp_dir("offline-platform");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+    let path = store::devices_path(&dir.join("device.key"));
+    let mut saved = Store::empty(&path);
+    let peer = id(19);
+    saved.add(peer);
+    saved.save().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let start = || {
+        let mut opts = test_options();
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        rt.block_on(Node::start(opts)).unwrap()
+    };
+    let node = start();
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        node.sh.said_platform(&mut st, &peer, proto::PLATFORM_WINDOWS, proto::FORM_DESKTOP);
+        node.sh.said_platform(&mut st, &peer, proto::PLATFORM_PC, proto::FORM_DESKTOP);
+    }
+    rt.block_on(node.stop());
+    drop(node);
+
+    let node = start();
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        let p = st.peers.entry(peer).or_insert_with(Peer::new);
+        assert_eq!(p.platform, proto::PLATFORM_PC);
+        p.status = Status::Offline;
+    }
+    let snapshot = node.request("peek");
+    let prefix = format!("dev\t{peer}\t");
+    let fields: Vec<_> = snapshot.lines().find(|line| line.starts_with(&prefix)).unwrap().split('\t').collect();
+    assert_eq!(fields[5], "offline");
+    assert_eq!(fields[14].parse::<u8>().unwrap(), proto::PLATFORM_WINDOWS);
+    rt.block_on(node.stop());
+    drop(node);
+    drop(rt);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A remembered host starts a fresh node on a new UDP port. Its controller
 /// stays up; no relay, discovery broadcast, second paste or manual retry.
 /// This is a two-endpoint meet test, not a WAN/video or OS-reboot test.

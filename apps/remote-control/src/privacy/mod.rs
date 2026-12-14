@@ -89,7 +89,7 @@ pub(crate) use {
 use recovery::{
     check_saved_layout, recover_visible_layout, rollback_covers_targets, same_saved_layout,
 };
-use recovery::{RecoveryMarker, structs_to_hex, target_signal};
+use recovery::{RecoveryMarker, boot_id, structs_to_hex, target_signal};
 
 #[derive(Clone, Copy)]
 pub(crate) enum PrivacyRequest { Manual, Automatic }
@@ -120,7 +120,7 @@ struct ActivePrivacy {
     // Prior source stays protected until the new exact capture opens (or the old session ends).
     handoff: Option<(String, Weak<AtomicBool>)>,
     created_vdisp_id: Option<String>,
-    saved_paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+    saved_paths: Vec<(DISPLAYCONFIG_PATH_INFO, Option<String>)>,
     saved_modes: Vec<DISPLAYCONFIG_MODE_INFO>,
     icon_snap: Option<desktop_icons::Snapshot>,
     auto_guard_pause: Option<desktop_icons::AutoGuardPause>,
@@ -156,6 +156,7 @@ pub(crate) struct Inner {
     recovery: Mutex<Option<PendingRestore>>,
     pending_lock_peer: Mutex<Option<String>>,
     grace_gen: AtomicU64,
+    recovery_gen: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -185,6 +186,7 @@ impl PrivacyController {
                 recovery: Mutex::new(None),
                 pending_lock_peer: Mutex::new(None),
                 grace_gen: AtomicU64::new(0),
+                recovery_gen: AtomicU64::new(0),
             }),
         };
         if let Some(vd) = &ctrl.inner.vdisplay { vd.bind_display_gate(Arc::downgrade(&ctrl.inner)); }
@@ -216,6 +218,7 @@ impl PrivacyController {
     fn mark_restore_pending(&self, owner: Option<String>, target: Option<String>, lock_first: bool) {
         *self.inner.recovery.lock().unwrap() = Some(PendingRestore { owner, target, lock_first, keep_extra: None });
         crate::host::stop_desktops_for_recovery();
+        if lock_first { self.watch_recovery_on_unlock(); }
     }
 
     /// A new authenticated primary may retry its own interrupted restore. No
@@ -294,10 +297,17 @@ impl PrivacyController {
         old_target_id: &str,
         had_physical: bool,
         old_created_id: Option<&str>,
-        saved_paths: &[DISPLAYCONFIG_PATH_INFO],
+        saved: &[(DISPLAYCONFIG_PATH_INFO, Option<String>)],
         saved_modes: &[DISPLAYCONFIG_MODE_INFO],
         icon_snap: &Option<desktop_icons::Snapshot>,
     ) -> bool {
+        let (saved_paths, path_device_paths): (Vec<_>, Vec<_>) = saved.iter().cloned().unzip();
+        // Preserve the original boot evidence even if querying the registry now fails.
+        let original = match self.read_recovery_marker() {
+            Ok(Some(marker)) => marker,
+            Ok(None) => return false,
+            Err(e) => { log!("privacy: could not read the original recovery record: {e:#}"); return false; }
+        };
         let _ = crate::desktop::follow();
         let Ok((live_paths, _)) = query_active_config() else {
             return false;
@@ -334,7 +344,9 @@ impl PrivacyController {
             version: 1,
             had_physical,
             created_vdisp_id: new_created_id.clone(),
-            paths_hex: structs_to_hex(saved_paths),
+            paths_hex: structs_to_hex(&saved_paths),
+            boot_id: original.boot_id,
+            path_device_paths,
             modes_hex: structs_to_hex(saved_modes),
             icon_snap: icon_snap.clone(),
         };
@@ -522,10 +534,14 @@ impl PrivacyController {
 
         // 3. Persist recovery marker BEFORE disabling physical monitors.
         let (saved_paths, saved_modes) = physical_recovery_snapshot(&saved_paths, &saved_modes, &existing_vdisps);
+        let path_device_paths: Vec<_> = saved_paths.iter().map(|p|
+            crate::ccd::target_device_path(p.targetInfo.adapterId, p.targetInfo.id)).collect();
         let marker = RecoveryMarker {
             version: 1,
             had_physical,
             created_vdisp_id: created_vdisp_id.clone(),
+            boot_id: boot_id(),
+            path_device_paths: path_device_paths.clone(),
             paths_hex: structs_to_hex(&saved_paths),
             modes_hex: structs_to_hex(&saved_modes),
             icon_snap: icon_snap.clone(),
@@ -590,7 +606,7 @@ impl PrivacyController {
             target_vdisp_id: target_id.clone(),
             handoff: None,
             created_vdisp_id,
-            saved_paths,
+            saved_paths: saved_paths.into_iter().zip(path_device_paths).collect(),
             saved_modes,
             icon_snap,
             auto_guard_pause: Some(auto_guard_pause),
@@ -640,7 +656,7 @@ impl PrivacyController {
             p.lock_first
         });
         if let Some(required) = required_lock { return self.retry_recovery(required); }
-        let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
         let mut state = self.inner.state.lock().unwrap();
         let active = state.take();
         if let Some(a) = &active {
@@ -682,41 +698,54 @@ impl PrivacyController {
         // Stop local physical input blocking before restoring displays.
         drop(active.input_blocker.take());
 
-        let res = self.restore_after_privacy(active.had_physical, &active.saved_paths,
+        let res = self.restore_active_snapshot(active.had_physical, &active.saved_paths,
             &active.saved_modes, active.created_vdisp_id.as_deref());
         drop(active.auto_guard_pause.take());
         if let Err(e) = res {
             log!("privacy: {e:#}; retaining original layout for retry");
             crate::host::stop_desktops_for_recovery();
             if should_spawn_unlock_restore(false, active.had_physical, lock_first) {
-                // Never let an old unlock watcher alter a newer privacy session.
-                let ctrl = self.clone();
-                let _ = thread::Builder::new().name("privacy-unlock-restore".into()).spawn(move || {
-                    let deadline = Instant::now() + Duration::from_secs(300);
-                    while Instant::now() < deadline && ctrl.inner.grace_gen.load(Ordering::SeqCst) == epoch {
-                        if crate::desktop::user_desktop_shown() {
-                            let _op = ctrl.inner.op_lock.lock().unwrap();
-                            if ctrl.inner.grace_gen.load(Ordering::SeqCst) == epoch && ctrl.is_recovering()
-                                && let Err(e) = ctrl.recover_if_needed(false) {
-                                log!("privacy: recover on unlock failed: {e:#}");
-                            }
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(500));
-                    }
-                });
+                self.watch_recovery_on_unlock();
             }
             return Err(anyhow!("{}: {e:#}", restore_incomplete()));
         }
 
         self.clear_recovery_file()?;
         *self.inner.recovery.lock().unwrap() = None;
+        self.inner.recovery_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(vd) = &self.inner.vdisplay { vd.resume_idle_expiry(); }
         self.restore_idle_dpi_locked();
         desktop_icons::schedule_restore_when_unlocked(active.icon_snap.take(), true);
 
         log!("privacy: disabled and displays restored");
         Ok(())
+    }
+
+    fn watch_recovery_on_unlock(&self) {
+        let epoch = self.inner.recovery_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let ctrl = self.clone();
+        if let Err(e) = thread::Builder::new().name("privacy-unlock-restore".into()).spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(300);
+            let mut attempts = 0;
+            while Instant::now() < deadline && ctrl.inner.recovery_gen.load(Ordering::SeqCst) == epoch {
+                if crate::desktop::user_desktop_shown() && !crate::desktop::lock_screen_shown() {
+                    {
+                        let _op = ctrl.inner.op_lock.lock().unwrap();
+                        if ctrl.inner.recovery_gen.load(Ordering::SeqCst) != epoch || !ctrl.is_recovering() { return; }
+                        if !crate::desktop::user_desktop_shown() || crate::desktop::lock_screen_shown() { continue; }
+                        match ctrl.recover_if_needed(false) {
+                            Ok(()) => return,
+                            Err(e) => log!("privacy: recover on unlock failed: {e:#}"),
+                        }
+                    }
+                    attempts += 1;
+                    if attempts >= 3 { return; }
+                    thread::sleep(Duration::from_secs(1));
+                } else {
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }) { log!("privacy: could not watch for unlock recovery: {e:#}"); }
     }
 
     pub fn protected_display(&self) -> Option<String> {

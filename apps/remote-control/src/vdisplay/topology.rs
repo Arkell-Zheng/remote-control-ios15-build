@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 use windows::{
     Win32::{
         Devices::Display::{
-            DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
+            DISPLAYCONFIG_MODE_INFO,
             DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
-            DisplayConfigGetDeviceInfo, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
+            QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
             QDC_VIRTUAL_MODE_AWARE, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
             SDC_USE_SUPPLIED_DISPLAY_CONFIG, SET_DISPLAY_CONFIG_FLAGS,
         },
@@ -57,28 +57,7 @@ impl ActivePath {
     }
 
     pub(crate) fn physical_id(&self) -> Option<String> {
-        use windows::Win32::Devices::Display::{
-            DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-        };
-        let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-                adapterId: self.adapter_luid,
-                id: self.target_id,
-            },
-            ..Default::default()
-        };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } != ERROR_SUCCESS.0 as i32 {
-            return None;
-        }
-        let n = info.monitorDevicePath.iter().position(|&c| c == 0)?;
-        if n == 0 {
-            return None;
-        }
-        let path = String::from_utf16(&info.monitorDevicePath[..n])
-            .ok()?
-            .to_ascii_lowercase();
+        let path = crate::ccd::target_device_path(self.adapter_luid, self.target_id)?;
         Some(format!(
             "monitor-{}",
             crate::term::encode_hex_32(&Sha256::digest(path.as_bytes()).into())

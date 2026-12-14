@@ -44,12 +44,12 @@ pub(crate) fn confirmed_headless(vd: Option<&VirtualDisplayManager>) -> Result<b
 pub(crate) fn physical_output_ready(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO],
     managed: &[VirtualDisplayInfo]) -> bool {
     use windows::Win32::Devices::Display::{
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
     };
     paths.iter().any(|p| !is_headless_placeholder_path(p) && !path_is_virtual(p, managed)
         && !matches!(p.targetInfo.outputTechnology, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER
-            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL)
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL)
         && source_rect(p, modes).is_some_and(|(_, _, w, h)| w != 0 && h != 0)
         && super::target_signal(p, modes).is_some())
 }

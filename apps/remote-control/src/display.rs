@@ -114,6 +114,40 @@ impl PrivacyController {
         self.recover_if_needed(false)
     }
 
+    pub(crate) fn accept_current_layout_local(&self) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let (active, owned, saved_icons) = {
+            let state = self.inner.state.lock().unwrap();
+            if state.as_ref().is_some_and(|a| !a.lock_failed) {
+                bail!("Cannot accept a new layout while privacy is active");
+            }
+            (state.is_some(), state.as_ref().and_then(|a| a.created_vdisp_id.clone()),
+                state.as_ref().and_then(|a| a.icon_snap.clone()))
+        };
+        if !active && !self.is_recovering() { return Ok(()); }
+        if crate::desktop::active_rdp_session() || !crate::desktop::user_desktop_shown() ||
+            crate::desktop::lock_screen_shown() ||
+            crate::desktop::session_locked(self.inner.service) != Some(false) {
+            bail!("Accept the layout on the unlocked local Windows console");
+        }
+        crate::host::stop_desktops_for_recovery();
+        let marker = match self.read_recovery_marker() {
+            Ok(marker) => marker,
+            Err(e) => {
+                log!("privacy: cannot read the original recovery layout: {e:#}");
+                None
+            }
+        };
+        let temporary = owned.as_deref().or_else(|| marker.as_ref().and_then(|m| m.created_vdisp_id.as_deref()));
+        if marker.is_none() && temporary.is_none() && self.inner.vdisplay.as_ref().is_some_and(|vd|
+            vd.list().iter().any(|d| d.kind == crate::vdisplay::DisplayKind::Temporary)) {
+            bail!("Cannot identify the old privacy output; recovery record retained");
+        }
+        self.verify_current_layout(temporary)?;
+        let icons = saved_icons.or_else(|| marker.and_then(|m| m.icon_snap));
+        self.finish_marker_recovery(icons)
+    }
+
     pub(crate) fn create_local_display(&self, vd: &VirtualDisplayManager, w: u16, h: u16, hz: u16) -> Result<VirtualDisplayInfo> {
         let _op = self.inner.op_lock.lock().unwrap();
         if self.is_recovering() { bail!("{}", restore_incomplete()); }

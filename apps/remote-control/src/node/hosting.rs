@@ -570,6 +570,8 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
             if let Err(code) = file_access(&sh, &st, peer) {
                 return reject(peer, code, "text permission refused");
             }
+            #[cfg(windows)]
+            if sh.pending_update.is_closed() { return reject(peer, net::CLOSE_BUSY, "update in progress"); }
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
         }
         // Revocation must also reach a connection waiting for its first frame or consent.
@@ -596,6 +598,8 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
             let Ok(grant) = outbound_file_access(&sh, &st, peer) else {
                 return reject(peer, net::CLOSE_DENIED, "file offer denied");
             };
+            #[cfg(windows)]
+            if sh.pending_update.is_closed() { return reject(peer, net::CLOSE_BUSY, "update in progress"); }
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
             grant
         };
@@ -623,13 +627,18 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         if !allow_locked && !crate::wayland::unlocked().await.unwrap_or(false) { return None; }
         Some(allow_locked)
     };
-    let configured = sh.st.lock().unwrap().settings.file_save_dir.clone();
+    let configured = {
+        let st = sh.st.lock().unwrap();
+        #[cfg(windows)]
+        if sh.pending_update.is_closed() { return reject(peer, net::CLOSE_BUSY, "update in progress"); }
+        sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
+        st.settings.file_save_dir.clone()
+    };
     #[cfg(win_mac_desktop)]
     let _bar = if grant != FileAccess::Own && desktop::user_desktop_shown() && !sh.privacy.is_active() && sh.st.lock().unwrap().hosting.is_none() {
         let sh = sh.clone();
         Some(ctlbar::show(&_name, move || sh.files.disconnect(Some(peer))))
     } else { None };
-    sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
     sh.changed();
     if let Err(e) = sh.files.serve(&conn, peer, sh.opts.service, configured, access).await {
         log!("file transfer from {}: {e:#}", peer.fmt_short());

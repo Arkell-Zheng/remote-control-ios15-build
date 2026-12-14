@@ -259,6 +259,10 @@ impl PrivacyController {
         Err(no_virtual_displays())
     }
 
+    pub(crate) fn accept_current_layout_local(&self) -> Result<()> {
+        Err(no_virtual_displays())
+    }
+
     pub(crate) fn create_local_display(
         &self,
         _vd: &VirtualDisplayManager,

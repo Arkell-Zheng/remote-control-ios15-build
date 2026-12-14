@@ -72,6 +72,7 @@ impl Shared {
     pub(super) fn befriend(self: &Arc<Self>, st: &mut St, id: EndpointId, tell: bool) {
         let name = st.peers.get(&id).map(|p| p.name.clone()).unwrap_or_default();
         let phone = st.peers.get(&id).map(|p| p.phone);
+        let platform = st.peers.get(&id).map_or(proto::PLATFORM_PC, |p| p.platform);
         let form = st.peers.get(&id).map(|p| p.form).unwrap_or(proto::FORM_UNKNOWN);
         let d = st.store.add(id);
         if d.name.is_empty() {
@@ -80,6 +81,7 @@ impl Shared {
         if let Some(phone) = phone {
             d.phone = phone;
         }
+        if platform != proto::PLATFORM_PC { d.platform = platform; }
         if form != proto::FORM_UNKNOWN {
             d.form = form;
         }
@@ -109,6 +111,10 @@ impl Shared {
         let dirty = match st.store.get_mut(id) {
             Some(d) => {
                 let mut changed = false;
+                if platform != proto::PLATFORM_PC && d.platform != platform {
+                    d.platform = platform;
+                    changed = true;
+                }
                 if d.phone != phone {
                     d.phone = phone;
                     changed = true;

@@ -82,7 +82,8 @@ fn restore_recovery_preserves_owner_and_retries_verified_headless_marker() {
 
     // Synthetic headless snapshot: no CCD call, driver, lock, input hooks or icon restore.
     let marker = RecoveryMarker { version: 1, had_physical: false, created_vdisp_id: None,
-        paths_hex: String::new(), modes_hex: String::new(), icon_snap: None };
+        paths_hex: String::new(), modes_hex: String::new(), icon_snap: None,
+        boot_id: None, path_device_paths: vec![] };
     std::fs::write(&p.inner.recovery_file, serde_json::to_vec(&marker).unwrap()).unwrap();
     p.recover_local_layout().expect("the local console can complete the journal without the original owner");
     assert!(!p.is_active());
@@ -132,6 +133,7 @@ fn recovery_marker_structs_round_trip() {
         paths_hex: structs_to_hex(&[p]),
         modes_hex: structs_to_hex(&[m]),
         icon_snap: Some(vec![("Google Chrome.lnk".into(), 26, 180)]),
+        boot_id: Some(9), path_device_paths: vec![Some("fixture-monitor".into())],
     };
     let json = serde_json::to_string(&marker).unwrap();
     let back: RecoveryMarker = serde_json::from_str(&json).unwrap();
@@ -277,6 +279,7 @@ fn issue43_rollback_allows_requested_wake_but_not_hotplug() {
 #[test]
 fn issue43_compares_the_active_signal_not_just_desktop_size_and_path_refresh() {
     let mut path = DISPLAYCONFIG_PATH_INFO::default();
+    path.targetInfo.targetAvailable = true.into();
     path.targetInfo.id = 41;
     path.sourceInfo.Anonymous.modeInfoIdx = 0;
     path.targetInfo.Anonymous.modeInfoIdx = 1;
@@ -687,4 +690,85 @@ fn evaluate_create_display_policy_guards_recovery_auto_and_persistence() {
 
     let temp_normal = evaluate_create_display_policy(false, false, false, true, DisplayKind::Temporary).unwrap();
     assert!(temp_normal.persist_topology);
+}
+
+#[test]
+fn recovery_boot_change_requires_two_observations() {
+    use super::recovery::is_new_boot;
+    assert!(is_new_boot(Some(1), Some(2)));
+    assert!(!is_new_boot(Some(1), Some(1)));
+    assert!(!is_new_boot(Some(1), None));
+    assert!(!is_new_boot(None, Some(2)));
+}
+
+#[test]
+fn recovery_remaps_only_one_known_target_and_source() {
+    use super::recovery::remap_saved_targets;
+    let old = LUID { HighPart: 0, LowPart: 3 };
+    let new = LUID { HighPart: 0, LowPart: 4 };
+    let mut p = DISPLAYCONFIG_PATH_INFO::default();
+    p.sourceInfo.adapterId = old;
+    p.sourceInfo.id = 1;
+    p.sourceInfo.Anonymous.modeInfoIdx = 0;
+    p.targetInfo.adapterId = old;
+    p.targetInfo.id = 2;
+    p.targetInfo.targetAvailable = true.into();
+    p.targetInfo.Anonymous.modeInfoIdx = 1;
+    let mut q = p;
+    q.sourceInfo.adapterId = new;
+    q.sourceInfo.id = 10;
+    q.targetInfo.adapterId = new;
+    q.targetInfo.id = 20;
+    let modes = [
+        DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, id: 1, adapterId: old, ..Default::default() },
+        fixture_signal(old, 2),
+    ];
+    let id = Some("fixture-monitor".into());
+    let (paths, updated) = remap_saved_targets(&[p], &modes, &[id.clone()], &[(q, id.clone())]).unwrap();
+    assert_eq!((paths[0].sourceInfo.id, paths[0].targetInfo.id), (10, 20));
+    assert_eq!((updated[2].adapterId.LowPart, updated[3].adapterId.LowPart), (4, 4));
+    assert_eq!((updated[0].id, updated[1].id), (1, 2));
+    let mut second = p;
+    second.targetInfo.id = 3;
+    second.targetInfo.Anonymous.modeInfoIdx = 2;
+    let mut live_second = q;
+    live_second.targetInfo.id = 21;
+    let other_id = Some("second-fixture-monitor".into());
+    let cloned_modes = [modes[0], modes[1], fixture_signal(old, 3)];
+    let (clone, _) = remap_saved_targets(&[p, second], &cloned_modes, &[id.clone(), other_id.clone()],
+        &[(q, id.clone()), (live_second, other_id)]).unwrap();
+    assert_eq!(unsafe { clone[0].sourceInfo.Anonymous.modeInfoIdx }, unsafe { clone[1].sourceInfo.Anonymous.modeInfoIdx });
+    let mut rival = q;
+    rival.sourceInfo.id += 1;
+    assert!(remap_saved_targets(&[p], &modes, &[id.clone()], &[(q, id.clone()), (rival, id)]).is_err());
+}
+
+#[test]
+fn recovery_filters_only_observed_unavailable_targets_and_checks_current_layout() {
+    use super::recovery::{accepted_layout, check_saved_layout_with_all, has_visible_physical_output};
+    use windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED;
+    let mut p = DISPLAYCONFIG_PATH_INFO::default();
+    p.targetInfo.id = 41;
+    p.targetInfo.targetAvailable = true.into();
+    p.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED;
+    p.targetInfo.Anonymous.modeInfoIdx = 1;
+    let mut source = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, ..Default::default() };
+    source.Anonymous.sourceMode.width = 1920;
+    source.Anonymous.sourceMode.height = 1080;
+    let modes = [source, fixture_signal(LUID::default(), 41)];
+    let mut down = p;
+    down.targetInfo.targetAvailable = false.into();
+    let mut vda = p;
+    vda.targetInfo.id = 42;
+    vda.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+    assert!(has_visible_physical_output(&[p], &[]));
+    assert!(!has_visible_physical_output(&[vda], &[]));
+    assert!(check_saved_layout_with_all(&[p], &modes, &[], &[], &[], Some(&[down])).is_ok());
+    assert!(check_saved_layout_with_all(&[p], &modes, &[], &[], &[], Some(&[down, p])).is_err());
+    assert!(check_saved_layout_with_all(&[p], &modes, &[], &[], &[], Some(&[vda])).is_err());
+    assert!(accepted_layout(&[p], &modes, &[p], &[], None));
+    assert!(!accepted_layout(&[down], &modes, &[p], &[], None));
+    assert!(accepted_layout(&[vda], &[], &[down, vda], &[], None));
+    assert!(!accepted_layout(&[vda], &[], &[down, vda], &[], Some(&vda)));
+    assert!(!accepted_layout(&[], &[], &[], &[], None));
 }

@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use iroh::{EndpointId, RelayUrl};
+use rc_proto::proto;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -29,13 +30,15 @@ pub struct Device {
     pub tell: bool,
     /// It said it is a mobile device (phone or tablet); false for a computer.
     pub phone: bool,
+    /// Last explicit platform advertised by this device; generic PC is unknown.
+    pub platform: u8,
     /// Hardware form factor (`rc_proto::proto::FORM_*`: 0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     pub form: u8,
 }
 
 impl Device {
     pub fn new(id: EndpointId) -> Device {
-        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, form: 0 }
+        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, platform: proto::PLATFORM_PC, form: 0 }
     }
 }
 
@@ -52,7 +55,7 @@ pub fn settings_path(key: &Path) -> PathBuf {
     key.with_file_name("settings.txt")
 }
 
-const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone), name, relay addresses, addresses";
+const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone, W/M/L/A = Windows/macOS/Linux/Android), name, relay addresses, addresses";
 
 /// Names go in a tab-separated line.
 pub fn clean(name: &str) -> String {
@@ -235,6 +238,17 @@ impl Store {
             let flags = f.get(1).copied().unwrap_or("");
             let name = f.get(2).map_or(String::new(), |n| clean(n));
             let d = if v2 {
+                let mut platforms = flags.chars().filter_map(|c| match c {
+                    'W' => Some(proto::PLATFORM_WINDOWS),
+                    'M' => Some(proto::PLATFORM_MACOS),
+                    'L' => Some(proto::PLATFORM_LINUX),
+                    'A' => Some(proto::PLATFORM_ANDROID),
+                    _ => None,
+                });
+                let platform = match (platforms.next(), platforms.next()) {
+                    (Some(platform), None) => platform,
+                    _ => proto::PLATFORM_PC,
+                };
                 let form = if flags.contains('T') {
                     rc_proto::proto::FORM_TABLET
                 } else if flags.contains('P') {
@@ -254,7 +268,8 @@ impl Store {
                     addrs: addrs(f.get(4).copied()),
                     forgotten: flags.contains('f'),
                     tell: flags.contains('t'),
-                    phone: flags.contains('p') || matches!(form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET),
+                    phone: flags.contains('p') || proto::is_mobile(platform, form),
+                    platform,
                     form,
                 }
             } else {
@@ -285,9 +300,16 @@ impl Store {
                 rc_proto::proto::FORM_TABLET => "T",
                 _ => "",
             };
-            let is_mobile = d.phone || matches!(d.form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET);
+            let platform_flag = match d.platform {
+                proto::PLATFORM_WINDOWS => "W",
+                proto::PLATFORM_MACOS => "M",
+                proto::PLATFORM_LINUX => "L",
+                proto::PLATFORM_ANDROID => "A",
+                _ => "",
+            };
+            let is_mobile = d.phone || proto::is_mobile(d.platform, d.form);
             let flags = format!(
-                "{}{}{}{}{form_flag}",
+                "{}{}{}{}{form_flag}{platform_flag}",
                 if d.auto_accept { "a" } else { "" },
                 if d.forgotten { "f" } else { "" },
                 if d.tell { "t" } else { "" },
@@ -666,6 +688,35 @@ mod tests {
         let d = Store::load(&p).unwrap().devices.remove(0);
         assert!(d.auto_accept && d.tell && !d.phone);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn platform_flags_round_trip_and_old_v2_falls_back_to_pc() {
+        let dir = temp("platform");
+        let p = dir.join("devices.txt");
+        let cases = [
+            (1, proto::PLATFORM_WINDOWS, "W"), (2, proto::PLATFORM_MACOS, "M"),
+            (3, proto::PLATFORM_LINUX, "L"), (4, proto::PLATFORM_ANDROID, "pA"),
+            (5, proto::PLATFORM_PC, ""),
+        ];
+        let mut s = Store::empty(&p);
+        for (n, platform, _) in cases { s.add(id(n)).platform = platform; }
+        s.save().unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let reloaded = Store::load(&p).unwrap();
+        for (n, platform, flag) in cases {
+            assert!(text.lines().any(|line| line.starts_with(&format!("{}\t{flag}\t", id(n)))));
+            let d = reloaded.get(&id(n)).unwrap();
+            assert_eq!(d.platform, platform);
+            assert_eq!(d.phone, platform == proto::PLATFORM_ANDROID);
+        }
+        std::fs::write(&p, format!("# remote-control devices v2\n{}\ta\told\n{}\tA\tandroid\n{}\tWA\tconflict\n", id(1), id(4), id(5))).unwrap();
+        let old = Store::load(&p).unwrap();
+        assert_eq!(old.get(&id(1)).unwrap().platform, proto::PLATFORM_PC);
+        assert!(old.get(&id(1)).unwrap().auto_accept);
+        assert!(old.get(&id(4)).unwrap().phone);
+        assert_eq!(old.get(&id(5)).unwrap().platform, proto::PLATFORM_PC);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

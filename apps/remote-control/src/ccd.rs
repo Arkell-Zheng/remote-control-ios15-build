@@ -5,6 +5,7 @@ use anyhow::Result;
 use windows::Win32::{
     Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
         DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
         DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_CLONE,
         DISPLAYCONFIG_TOPOLOGY_ID, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
@@ -101,6 +102,24 @@ pub(crate) fn set_display_config(paths: Option<&[DISPLAYCONFIG_PATH_INFO]>, mode
 
 pub(crate) fn same_luid(a: LUID, b: LUID) -> bool {
     a.LowPart == b.LowPart && a.HighPart == b.HighPart
+}
+
+pub(crate) fn target_device_path(adapter_luid: LUID, target_id: u32) -> Option<String> {
+    let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+            adapterId: adapter_luid,
+            id: target_id,
+        },
+        ..Default::default()
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } != ERROR_SUCCESS.0 as i32 {
+        return None;
+    }
+    let len = name.monitorDevicePath.iter().position(|&c| c == 0)?;
+    if len == 0 { return None; }
+    Some(String::from_utf16(&name.monitorDevicePath[..len]).ok()?.to_ascii_lowercase())
 }
 
 pub(crate) fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {

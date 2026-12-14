@@ -287,7 +287,11 @@ impl Node {
             #[cfg(win_mac_desktop)]
             "vdisplay-close" => self.vdisplay_close(f.get(1).copied().unwrap_or("")),
             #[cfg(win_mac_desktop)]
-            "vdisplay-recover" => self.sh.privacy.recover_local_layout().map(|()| String::new()),
+            "vdisplay-recover" => match f.get(1).copied() {
+                None | Some("") => self.sh.privacy.recover_local_layout().map(|()| String::new()),
+                Some("accept") => self.sh.privacy.accept_current_layout_local().map(|()| String::new()),
+                Some(other) => Err(anyhow!("unknown vdisplay-recover mode {other}")),
+            },
             #[cfg(win_mac_desktop)]
             "vdisplay-install" => self.vdisplay_install(),
             #[cfg(win_mac_desktop)]
@@ -695,7 +699,8 @@ impl Shared {
         ensure_admin_write(st, from, hosting::desktop_unlocked)?;
         let controller = st.hosting.as_ref().filter(|h| h.uses != 0).map(|h| h.id);
         let owner = controller.filter(|id| *id == from).map(|id| id.to_string());
-        check_update_idle(st.active_terms, controller, from, self.privacy.blocks_remote_update(owner.as_deref()))
+        let files = self.files.connections.lock().unwrap().len();
+        check_update_idle(st.active_terms, files, controller, from, self.privacy.blocks_remote_update(owner.as_deref()))
     }
 
     #[cfg(windows)]
@@ -791,9 +796,9 @@ fn ensure_admin_write(st: &St, from: EndpointId, unlocked: impl FnOnce() -> bool
 }
 
 #[cfg(windows)]
-fn check_update_idle(terms: usize, controller: Option<EndpointId>, from: EndpointId, privacy_busy: bool) -> Result<()> {
+fn check_update_idle(terms: usize, files: usize, controller: Option<EndpointId>, from: EndpointId, privacy_busy: bool) -> Result<()> {
     use crate::i18n::tr;
-    if terms != 0 {
+    if terms != 0 || files != 0 {
         return Err(anyhow!("{}", tr("设备正忙：终端或文件会话仍在使用", "Device busy: terminal or file session active")));
     }
     if privacy_busy {
@@ -810,13 +815,15 @@ fn check_update_idle(terms: usize, controller: Option<EndpointId>, from: Endpoin
 fn update_only_interrupts_requesters_own_desktop() {
     let me = iroh::SecretKey::from_bytes(&[11; 32]).public();
     let other = iroh::SecretKey::from_bytes(&[12; 32]).public();
-    assert!(check_update_idle(0, None, me, false).is_ok());
-    assert!(check_update_idle(0, Some(me), me, false).is_ok());
-    assert!(check_update_idle(1, Some(me), me, false).is_err());
-    assert!(check_update_idle(1, None, me, false).is_err());
-    assert!(check_update_idle(0, Some(other), me, false).is_err());
-    assert!(check_update_idle(0, None, me, true).is_err());
-    assert!(check_update_idle(0, Some(me), me, true).is_err());
+    assert!(check_update_idle(0, 0, None, me, false).is_ok());
+    assert!(check_update_idle(0, 0, Some(me), me, false).is_ok());
+    assert!(check_update_idle(1, 0, Some(me), me, false).is_err());
+    assert!(check_update_idle(1, 0, None, me, false).is_err());
+    assert!(check_update_idle(0, 1, None, me, false).is_err());
+    assert!(check_update_idle(0, 1, Some(me), me, false).is_err());
+    assert!(check_update_idle(0, 0, Some(other), me, false).is_err());
+    assert!(check_update_idle(0, 0, None, me, true).is_err());
+    assert!(check_update_idle(0, 0, Some(me), me, true).is_err());
 }
 
 #[cfg(win_mac_desktop)]
@@ -882,7 +889,8 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
         .or_else(|| st.store.get(id).map(|d| d.form))
         .unwrap_or(proto::FORM_UNKNOWN);
     let version = p.map(|p| p.version.as_str()).unwrap_or("");
-    let platform = p.map_or(proto::PLATFORM_PC, |p| p.platform);
+    let platform = p.map(|p| p.platform).filter(|&platform| platform != proto::PLATFORM_PC)
+        .or_else(|| st.store.get(id).map(|d| d.platform)).unwrap_or(proto::PLATFORM_PC);
     format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\n", listed as u8, auto as u8)
 }
 
