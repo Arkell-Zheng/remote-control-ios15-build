@@ -293,7 +293,7 @@ fn manual_retry_bumps_redial_and_wakes_in_flight_dial() {
 #[test]
 fn saved_refresh_due_respects_other_routes_discovery_policy_and_cooldown() {
     let now = Instant::now();
-    let timeout = net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false };
+    let timeout = net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false, funnel: Default::default() };
     assert!(saved_refresh_due(true, false, &timeout, None, now));
     assert!(!saved_refresh_due(false, false, &timeout, None, now));
     assert!(!saved_refresh_due(true, true, &timeout, None, now));
@@ -303,7 +303,7 @@ fn saved_refresh_due_respects_other_routes_discovery_policy_and_cooldown() {
     assert!(!saved_refresh_due(true, false, &purged, None, now));
     use iroh::endpoint::ConnectionError;
     let transport = |err: ConnectionError| net::DialOutcome {
-        result: net::DialResult::Failed(err.into()), poisoned_addrs: false,
+        result: net::DialResult::Failed(err.into()), poisoned_addrs: false, funnel: Default::default(),
     };
     assert!(saved_refresh_due(true, false, &transport(ConnectionError::TimedOut), None, now));
     assert!(!saved_refresh_due(true, false, &transport(ConnectionError::LocallyClosed), None, now));

@@ -284,7 +284,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         let mut dial = std::pin::pin!(async {
             if blocked {
                 tokio::time::sleep(CONNECT_WAIT).await;
-                net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false }
+                net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false, funnel: Default::default() }
             } else {
                 let ep = sh.ep();
                 net::connect_with_fallback(&ep, id, &addrs, &relays, &lan_fallback, meet::ALPN, CONNECT_WAIT, || None).await
