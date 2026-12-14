@@ -194,7 +194,7 @@ impl PrivacyController {
         if let Some(vd) = &ctrl.inner.vdisplay { vd.bind_display_gate(Arc::downgrade(&ctrl.inner)); }
         if !cfg!(test) && let Err(e) = ctrl.recover_from_marker(false, true) {
             ctrl.mark_restore_pending(None, None, true);
-            log!("privacy: retained recovery file: {e:#}");
+            log!("privacy: retained recovery file {}: {e:#}", ctrl.inner.recovery_file.display());
         }
         if !cfg!(test) { ctrl.restore_dpi_if_idle(); }
         ctrl

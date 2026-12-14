@@ -128,34 +128,72 @@ fn exe_of(command: &str) -> PathBuf {
 }
 
 fn service_key_of(command: &std::ffi::OsStr) -> Result<Option<PathBuf>> {
+    use clap::Parser;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows::{
         Win32::{Foundation::{HLOCAL, LocalFree}, UI::Shell::CommandLineToArgvW},
         core::PCWSTR,
     };
 
-    let wide: Vec<u16> = command.encode_wide().chain([0]).collect();
-    let mut count = 0;
-    // CommandLineToArgvW decodes SCM's Windows quoting; the vector owns its copies.
-    let args = unsafe {
-        let argv = CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count);
-        if argv.is_null() {
-            return Err(std::io::Error::last_os_error()).context("parse service command line");
+    let split_argv = |units: &[u16]| -> Result<Vec<std::ffi::OsString>> {
+        let wide: Vec<u16> = units.iter().copied().chain([0]).collect();
+        let mut count = 0;
+        // CommandLineToArgvW decodes SCM's Windows quoting; the vector owns its copies.
+        unsafe {
+            let argv = CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count);
+            if argv.is_null() {
+                return Err(std::io::Error::last_os_error()).context("parse service command line");
+            }
+            let args: Vec<_> = std::slice::from_raw_parts(argv, count as usize)
+                .iter()
+                .map(|arg| std::ffi::OsString::from_wide(arg.as_wide()))
+                .collect();
+            let _ = LocalFree(Some(HLOCAL(argv.cast())));
+            Ok(args)
         }
-        let args: Vec<_> = std::slice::from_raw_parts(argv, count as usize)
-            .iter()
-            .skip(1)
-            .map(|arg| std::ffi::OsString::from_wide(arg.as_wide()))
-            .collect();
-        let _ = LocalFree(Some(HLOCAL(argv.cast())));
-        args
     };
-    let mut args = args.iter().take_while(|arg| *arg != "--");
-    if args.any(|arg| arg == "--key") {
-        let key = args.next().filter(|arg| !arg.is_empty()).context("missing service --key path")?;
-        return Ok(Some(PathBuf::from(key)));
+
+    let parse_cli = |args: Vec<std::ffi::OsString>| -> Result<Option<PathBuf>> {
+        let cli = crate::Cli::try_parse_from(args).context("parse service command line")?;
+        match cli.cmd {
+            Some(crate::Cmd::Desktop(crate::DesktopCmd::Service { key })) => Ok(key),
+            _ => bail!("configured command does not start remote-control service"),
+        }
+    };
+
+    let raw: Vec<u16> = command.encode_wide().collect();
+    let trimmed = raw
+        .iter()
+        .position(|&c| c != b' ' as u16 && c != b'\t' as u16)
+        .map_or(&raw[..0], |i| &raw[i..]);
+    let first_err = match split_argv(trimmed).and_then(&parse_cli) {
+        Ok(key) => return Ok(key),
+        Err(e) => e,
+    };
+    if trimmed.first() != Some(&(b'"' as u16)) {
+        for (i, w) in trimmed.windows(4).enumerate() {
+            let is_exe = w[0] == b'.' as u16
+                && w[1].to_le_bytes() == [w[1] as u8, 0] && (w[1] as u8).eq_ignore_ascii_case(&b'e')
+                && w[2].to_le_bytes() == [w[2] as u8, 0] && (w[2] as u8).eq_ignore_ascii_case(&b'x')
+                && w[3].to_le_bytes() == [w[3] as u8, 0] && (w[3] as u8).eq_ignore_ascii_case(&b'e');
+            let end = i + 4;
+            let boundary = trimmed.get(end).is_none_or(|&c| c == b' ' as u16 || c == b'\t' as u16);
+            if !is_exe || !boundary { continue; }
+            let mut args = vec![std::ffi::OsString::from_wide(&trimmed[..end])];
+            let rest = &trimmed[end..];
+            if let Some(j) = rest.iter().position(|&c| c != b' ' as u16 && c != b'\t' as u16) {
+                if let Ok(more) = split_argv(&rest[j..]) {
+                    args.extend(more);
+                } else {
+                    continue;
+                }
+            }
+            if let Ok(key) = parse_cli(args) {
+                return Ok(key);
+            }
+        }
     }
-    Ok(None)
+    Err(first_err)
 }
 
 /// Current executable path as tracked by the Windows kernel. Unlike
@@ -892,7 +930,23 @@ mod tests {
             key(r"C:\RC\remote-control.exe service --key C:\Data\device.key"),
             Some(PathBuf::from(r"C:\Data\device.key"))
         );
+        assert_eq!(
+            key(r"C:\Program Files\remote-control\remote-control.exe service --key C:\Data\device.key"),
+            Some(PathBuf::from(r"C:\Data\device.key"))
+        );
+        assert_eq!(
+            key(r"C:\foo.exe bar\remote-control.exe service --key C:\Data\device.key"),
+            Some(PathBuf::from(r"C:\Data\device.key"))
+        );
+        assert_eq!(
+            key(r"C:\RC\remote-control service --key C:\Data\device.exe"),
+            Some(PathBuf::from(r"C:\Data\device.exe"))
+        );
         assert_eq!(key(r#""D:\a b\remote-control.exe" service"#), None);
+        assert_eq!(
+            key(r#"rc.exe service --key="C:\Data Folder\device.key""#),
+            Some(PathBuf::from(r"C:\Data Folder\device.key"))
+        );
         assert!(service_key_of(std::ffi::OsStr::new("rc.exe service --key")).is_err());
     }
 
