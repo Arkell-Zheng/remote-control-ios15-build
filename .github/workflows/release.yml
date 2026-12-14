@@ -145,7 +145,10 @@ jobs:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
         run: cargo build --release --locked -p remote-control
 
+      # While waiting for SignPath's production certificate (Release certificate 2026),
+      # only run test-signing on untagged dry-runs so tagged releases stay cleanly unsigned.
       - name: Upload unsigned remote-control.exe
+        if: needs.plan.outputs.tag == ''
         id: upload-unsigned-windows
         uses: actions/upload-artifact@v4
         with:
@@ -155,6 +158,7 @@ jobs:
           if-no-files-found: error
 
       - name: Sign remote-control.exe via SignPath
+        if: needs.plan.outputs.tag == ''
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -168,6 +172,7 @@ jobs:
           output-artifact-directory: signed-windows
 
       - name: Verify Authenticode signature
+        if: needs.plan.outputs.tag == ''
         shell: pwsh
         run: |
           $sig = Get-AuthenticodeSignature -LiteralPath signed-windows/remote-control.exe
@@ -177,10 +182,19 @@ jobs:
           }
 
       - name: Upload signed remote-control.exe
+        if: needs.plan.outputs.tag == ''
         uses: actions/upload-artifact@v4
         with:
           name: remote-control-windows-x86_64
           path: signed-windows/remote-control.exe
+          if-no-files-found: error
+
+      - name: Upload unsigned remote-control.exe for tagged release
+        if: needs.plan.outputs.tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-windows-x86_64
+          path: target/release/remote-control.exe
           if-no-files-found: error
 
   android:
