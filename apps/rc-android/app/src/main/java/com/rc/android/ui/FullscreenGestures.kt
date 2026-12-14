@@ -264,6 +264,7 @@ internal fun Modifier.trackpadGestureInput(
         touchSlop = touchSlop,
         pinchSlopPx = bridge.pinchSlopPx,
         densityScale = bridge.density.density,
+        doubleTapMaxDistPx = bridge.doubleTapMaxDistPx,
         callbacks = object : DirectCallbacks {
             override fun onMouseTo(pos: Offset) = moveDirectMouseTo(pos)
             override fun sendMouseButton(button: Int, down: Boolean) {
