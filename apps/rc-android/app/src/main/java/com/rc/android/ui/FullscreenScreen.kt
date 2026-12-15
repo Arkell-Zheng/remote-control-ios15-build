@@ -157,9 +157,6 @@ fun FullscreenScreen(
     onSetTouchMode: (TouchMode) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
     onTouchFrame: (IntArray) -> Unit,
-    clipboardAuto: Boolean = true,
-    onClipboardAuto: (Boolean) -> Unit = {},
-    onSendClipboard: () -> Unit = {},
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
@@ -1350,9 +1347,6 @@ fun FullscreenScreen(
         ) {
             FullscreenControlCenterPopover(
                 state = state,
-                clipboardAuto = clipboardAuto,
-                onClipboardAuto = onClipboardAuto,
-                onSendClipboard = onSendClipboard,
                 liveStats = liveStats,
                 menuPage = menuPage,
                 onCaptureMouse = if (!gameMouseAvailable) null else ({

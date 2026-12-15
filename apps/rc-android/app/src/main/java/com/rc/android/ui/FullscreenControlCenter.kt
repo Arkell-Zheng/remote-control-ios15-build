@@ -46,8 +46,6 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.DesktopMac
-import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mouse
@@ -109,6 +107,7 @@ import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal enum class ControlCenterPage {
@@ -138,9 +137,6 @@ internal fun FullscreenControlCenterPopover(
     onToggleRememberMonitorDpi: () -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
-    clipboardAuto: Boolean,
-    onClipboardAuto: (Boolean) -> Unit,
-    onSendClipboard: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
     onToggleHostAudioMute: () -> Unit,
     onSetHostAudioVolume: (Int, Boolean) -> Unit,
@@ -218,9 +214,6 @@ internal fun FullscreenControlCenterPopover(
                         onSelectMonitor = onSelectMonitor,
                         onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                         onToggleAudioEnabled = onToggleAudioEnabled,
-                        clipboardAuto = clipboardAuto,
-                        onClipboardAuto = onClipboardAuto,
-                        onSendClipboard = onSendClipboard,
                         onSetAudioVolume = onSetAudioVolume,
                         onToggleHostAudioMute = onToggleHostAudioMute,
                         onSetHostAudioVolume = onSetHostAudioVolume,
@@ -317,9 +310,6 @@ private fun ControlCenterRootPage(
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onToggleAudioEnabled: () -> Unit,
-    clipboardAuto: Boolean,
-    onClipboardAuto: (Boolean) -> Unit,
-    onSendClipboard: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
     onToggleHostAudioMute: () -> Unit,
     onSetHostAudioVolume: (Int, Boolean) -> Unit,
@@ -341,7 +331,6 @@ private fun ControlCenterRootPage(
     }
     val fpsSummary = if (state.quality.fpsPreset == 0) s.fsAuto else "${state.quality.fpsPreset}fps"
     val qualitySummary = "$resSummary · $fpsSummary"
-    val monitorCountSummary = if (s.isEn) "${state.monitors.size}" else "${state.monitors.size} 屏"
 
     Column(modifier = Modifier.fillMaxWidth()) {
         // Header: green dot + device name + live fps · ms stats
@@ -434,6 +423,20 @@ private fun ControlCenterRootPage(
             }
         }
 
+        if (!state.hostMac) {
+            P2MenuSep()
+            P2ToggleRow(
+                title = if (s.isEn) "Native multi-touch" else "原生多点触控",
+                subtitle = if (!state.hostSupportsMultiTouch) {
+                    if (s.isEn) "Requires a supported Windows host and input permission" else "需要支持此功能的 Windows 被控端和输入权限"
+                } else if (s.isEn) "In Direct mode, pinch the remote content instead of the local picture"
+                else "直触时用双指缩放远程内容，而不是本地画面",
+                checked = state.nativeMultiTouch,
+                enabled = state.hostSupportsMultiTouch,
+                onCheckedChange = onNativeMultiTouchChange,
+            )
+        }
+
         P2MenuSep()
 
         // Audio section: summary link to aud subpage + dual volume sliders (Host speaker / Stream to phone)
@@ -462,32 +465,20 @@ private fun ControlCenterRootPage(
 
         P2MenuSep()
 
-        P2ToggleRow(
-            title = s.fsClipboardAuto,
-            checked = clipboardAuto,
-            onCheckedChange = onClipboardAuto,
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        P2ActionRow(
-            title = s.fsClipboardSend,
-            onClick = onSendClipboard,
-        )
-        P2MenuSep()
-
-        // 4 navigation rows
-        P2NavRow(
-            icon = if (state.hostMac) Icons.Rounded.DesktopMac else Icons.Rounded.DesktopWindows,
-            title = if (state.hostMac) s.fsNavDisplayTitleMac else s.fsNavDisplayTitle,
-            subtitle = if (state.hostMac) s.fsNavDisplaySubMac else s.fsNavDisplaySub,
-            summary = monitorCountSummary,
-            onClick = { onNavigate(ControlCenterPage.Display) },
-        )
+        // Frequent subpages
         P2NavRow(
             icon = Icons.Rounded.Tune,
             title = s.fsNavQualityTitle,
             subtitle = s.fsNavQualitySub,
             summary = qualitySummary,
             onClick = { onNavigate(ControlCenterPage.Quality) },
+        )
+        P2NavRow(
+            icon = Icons.Rounded.Shield,
+            title = s.fsNavSecurityTitle,
+            subtitle = s.fsNavSecuritySub,
+            summary = if (state.privacyScreen) s.fsPrivacyOnShort else s.fsSystemControlShort,
+            onClick = { onNavigate(ControlCenterPage.Security) },
         )
         if (onCaptureMouse != null) P2NavRow(
             icon = Icons.Rounded.Mouse,
@@ -503,13 +494,10 @@ private fun ControlCenterRootPage(
             summary = if (state.virtualGamepadOpen) s.fsStateOn else s.fsStateOff,
             onClick = { onNavigate(ControlCenterPage.Gamepad) },
         )
-        P2NavRow(
-            icon = Icons.Rounded.Shield,
-            title = s.fsNavSecurityTitle,
-            subtitle = s.fsNavSecuritySub,
-            summary = if (state.privacyScreen) s.fsPrivacyOnShort else s.fsSystemControlShort,
-            onClick = { onNavigate(ControlCenterPage.Security) },
-        )
+
+        P2MenuSep()
+
+        // Low-frequency preferences & guide
         P2NavRow(
             icon = Icons.Rounded.Keyboard,
             title = if (s.isEn) "Keyboard Shortcuts" else "自定义键盘快捷键",
@@ -517,28 +505,12 @@ private fun ControlCenterRootPage(
             summary = if (s.isEn) "$morphOrderCount keys" else "$morphOrderCount 键",
             onClick = { onNavigate(ControlCenterPage.KeyboardShortcuts) },
         )
-
-        P2MenuSep()
-
         P2ToggleRow(
             title = if (s.isEn) "Edge Pill Auto-Hide" else "胶囊贴边缩为光条",
             subtitle = if (s.isEn) "Fold into a light bar at screen edges; tap to expand" else "拖到屏幕边缘自动藏成光条，轻触弹回",
             checked = edgeAutoHide,
             onCheckedChange = onToggleEdgeAutoHide,
         )
-        if (!state.hostMac) P2ToggleRow(
-            title = if (s.isEn) "Native multi-touch" else "原生多点触控",
-            subtitle = if (!state.hostSupportsMultiTouch) {
-                if (s.isEn) "Requires a supported Windows host and input permission" else "需要支持此功能的 Windows 被控端和输入权限"
-            } else if (s.isEn) "In Direct mode, pinch the remote content instead of the local picture"
-            else "直触时用双指缩放远程内容，而不是本地画面",
-            checked = state.nativeMultiTouch,
-            enabled = state.hostSupportsMultiTouch,
-            onCheckedChange = onNativeMultiTouchChange,
-        )
-
-        P2MenuSep()
-
         P2NavRow(
             icon = Icons.Rounded.TouchApp,
             title = if (s.isEn) "Gesture & UI Guide" else "操作指南",
@@ -1838,12 +1810,42 @@ internal fun P2Slider(
                     return ((xPx - thumbRadiusPx) / travel).coerceIn(0f, 1f)
                 }
 
+                val touchSlop = viewConfiguration.touchSlop
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    down.consume()
+                    val down = awaitFirstDown(requireUnconsumed = true)
+                    var claimed = false
                     var lastFrac = xToFraction(down.position.x)
                     var lastPct = (lastFrac * 100f).roundToInt().coerceIn(0, 100)
-                    currentOnStart(lastFrac)
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (change.isConsumed) return@awaitEachGesture
+                        if (!change.pressed) {
+                            change.consume()
+                            lastFrac = xToFraction(change.position.x)
+                            currentOnStart(lastFrac)
+                            currentOnEnd(lastFrac)
+                            return@awaitEachGesture
+                        }
+                        val delta = change.position - down.position
+                        val absX = abs(delta.x)
+                        val absY = abs(delta.y)
+                        if (absX >= touchSlop || absY >= touchSlop) {
+                            if (absX > absY * 1.2f) {
+                                claimed = true
+                                change.consume()
+                                lastFrac = xToFraction(change.position.x)
+                                lastPct = (lastFrac * 100f).roundToInt().coerceIn(0, 100)
+                                currentOnStart(lastFrac)
+                                break
+                            } else {
+                                return@awaitEachGesture
+                            }
+                        }
+                    }
+
+                    if (!claimed) return@awaitEachGesture
                     try {
                         while (true) {
                             val event = awaitPointerEvent()

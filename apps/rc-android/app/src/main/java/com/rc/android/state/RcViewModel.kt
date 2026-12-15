@@ -303,25 +303,14 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val pendingLiveHostVolume = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
     private var clipboardSync: ClipboardSyncManager? = null
-    private val _clipboardAuto = MutableStateFlow(true)
-    val clipboardAuto = _clipboardAuto.asStateFlow()
 
     private fun canSendClipboard(token: Long) =
         sessionGen.get() == token && appInForeground && _ui.value.sessionPhase == SessionPhase.Connected
 
     fun clipboardFocus(focused: Boolean) { clipboardSync?.focus(focused) }
 
-    fun setClipboardAuto(enabled: Boolean) {
-        _clipboardAuto.value = enabled
-        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)?.edit()
-            ?.putBoolean("clipboard_auto", enabled)?.apply()
-        clipboardSync?.enabled(enabled)
-    }
-
-    fun sendLocalClipboard() { clipboardSync?.sendNow() }
-
     override fun onClipboard(sessionToken: Long, format: Int, data: ByteArray) {
-        if (sessionGen.get() != sessionToken || !_clipboardAuto.value) return
+        if (sessionGen.get() != sessionToken) return
         mainHandler.post {
             if (sessionGen.get() == sessionToken) clipboardSync?.remote(sessionToken, format, data)
         }
@@ -728,16 +717,13 @@ class RcViewModel : ViewModel(), NativeCallback {
         val savedShowStatsHud = loadShowStatsHud(appCtx)
         val modelName = buildDeviceName()
         val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
-        _clipboardAuto.value = sp.getBoolean("clipboard_auto", true)
-        clipboardSync = ClipboardSyncManager(appCtx, viewModelScope, ::canSendClipboard, { token, payload, manual ->
+        clipboardSync = ClipboardSyncManager(appCtx, viewModelScope, ::canSendClipboard, { token, payload, _ ->
             sessionCtrlExecutor.execute {
-                if (canSendClipboard(token) && (manual || _clipboardAuto.value)) {
+                if (canSendClipboard(token)) {
                     RcNative.nativeSendClipboard(payload.format, payload.bytes)
                 }
             }
-        }, {
-            showToast(com.rc.android.ui.resolveRcStrings(_ui.value.appLanguage).fsClipboardUnavailable)
-        }).also { it.enabled(_clipboardAuto.value) }
+        }, {}).also { it.enabled(true) }
         val customName = sp.getString("device_name", "").orEmpty()
         val themeMode = ThemeMode.fromPref(sp.getString("theme_mode", null))
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
