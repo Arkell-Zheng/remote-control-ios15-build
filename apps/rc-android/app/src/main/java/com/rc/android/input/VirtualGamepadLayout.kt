@@ -353,16 +353,16 @@ object VirtualGamepadHaptics {
     ) {
         if (style == HapticStyle.OFF || strength <= 0.01f) return
         if (!preview && isRumbleActive()) return
-        runCatching {
+        try {
             val vib = getVibrator(context) ?: return
             val effective = (strength * role.scaleMult).coerceIn(0.06f, 1.0f)
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Android 11 can report composition support without supporting the requested primitive.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val desiredPrimitive = when {
                     role == HapticRole.STICK_EDGE -> VibrationEffect.Composition.PRIMITIVE_TICK
                     style == HapticStyle.SOFT -> VibrationEffect.Composition.PRIMITIVE_TICK
-                    style == HapticStyle.HEAVY && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-                        VibrationEffect.Composition.PRIMITIVE_THUD
+                    style == HapticStyle.HEAVY -> VibrationEffect.Composition.PRIMITIVE_THUD
                     else -> VibrationEffect.Composition.PRIMITIVE_CLICK
                 }
                 val supported = vib.areAllPrimitivesSupported(desiredPrimitive)
@@ -377,7 +377,7 @@ object VirtualGamepadHaptics {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(prim, effective)
                         .compose()
-                    vib.vibrate(effect)
+                    vib.vibrateTouch(context, effect)
                     return
                 }
             }
@@ -391,14 +391,16 @@ object VirtualGamepadHaptics {
             if (vib.hasAmplitudeControl()) {
                 val ms = (baseMs * role.fallbackMsScale).roundToInt().coerceIn(5, 28).toLong()
                 val amp = (effective * 255f).roundToInt().coerceIn(1, 255)
-                vib.vibrate(VibrationEffect.createOneShot(ms, amp))
+                vib.vibrateTouch(context, VibrationEffect.createOneShot(ms, amp))
             } else {
                 val ms = (baseMs * role.fallbackMsScale * (0.5f + effective))
                     .roundToInt()
                     .coerceIn(8, 36)
                     .toLong()
-                vib.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+                vib.vibrateTouch(context, VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
             }
+        } catch (e: SecurityException) {
+            android.util.Log.w("VirtualGamepadHaptics", "Touch feedback rejected", e)
         }
     }
 

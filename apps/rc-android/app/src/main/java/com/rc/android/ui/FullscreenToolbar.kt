@@ -25,6 +25,8 @@ import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
@@ -59,8 +61,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -69,6 +76,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
@@ -182,6 +190,7 @@ internal fun FullscreenCapsuleOverlay(
     zoomScale: Float,
     hasUnsentDraft: Boolean,
     popoverTopPadDpState: MutableState<Dp>,
+    capsuleAtTopCenterState: MutableState<Boolean>? = null,
     onTouchCapsule: () -> Unit,
     onUndimCapsule: () -> Unit,
     onReturnToHub: () -> Unit,
@@ -230,9 +239,18 @@ internal fun FullscreenCapsuleOverlay(
     val capW = capMeasured.width.toFloat().coerceAtLeast(with(density) { 42.dp.toPx() })
     val isLandCap = capCfg.orientation == Configuration.ORIENTATION_LANDSCAPE
     val capH = capMeasured.height.toFloat().coerceAtLeast(with(density) { (if (isLandCap) 34.dp else 38.dp).toPx() })
-    val maxCapX = (screenW - capW - edgePadPx).coerceAtLeast(edgePadPx)
+    val layoutDirection = LocalLayoutDirection.current
+    val leftSafePx = maxOf(
+        WindowInsets.displayCutout.getLeft(density, layoutDirection).toFloat(),
+        edgePadPx,
+    )
+    val rightSafePx = maxOf(
+        WindowInsets.displayCutout.getRight(density, layoutDirection).toFloat(),
+        edgePadPx,
+    )
+    val maxCapX = (screenW - capW - rightSafePx).coerceAtLeast(leftSafePx)
     val maxCapY = (screenH - capH - bottomSafePx).coerceAtLeast(topSafePx)
-    val baseCapX = (capState.nx * screenW - capW / 2f).coerceIn(edgePadPx, maxCapX)
+    val baseCapX = (capState.nx * screenW - capW / 2f).coerceIn(leftSafePx, maxCapX)
     val baseCapY = (capState.ny * screenH - capH / 2f).coerceIn(topSafePx, maxCapY)
 
     val settledCapX by animateFloatAsState(
@@ -269,6 +287,8 @@ internal fun FullscreenCapsuleOverlay(
     val latestCapH by rememberUpdatedState(capH)
     val latestMaxCapX by rememberUpdatedState(maxCapX)
     val latestMaxCapY by rememberUpdatedState(maxCapY)
+    val latestLeftSafePx by rememberUpdatedState(leftSafePx)
+    val latestRightSafePx by rememberUpdatedState(rightSafePx)
     val latestTopSafePx by rememberUpdatedState(topSafePx)
     val latestCurCapX by rememberUpdatedState(curCapX)
     val latestCurCapY by rememberUpdatedState(curCapY)
@@ -280,6 +300,8 @@ internal fun FullscreenCapsuleOverlay(
         val sh = latestScreenH
         val cw = latestCapW
         val ch = latestCapH
+        val leftSafe = latestLeftSafePx
+        val rightSafe = latestRightSafePx
         val topSafe = latestTopSafePx
         // Check Top & Bottom first when clearly at top/bottom bezel.
         if (fingerY <= topSafe + topBottomBandPx || capY <= topSafe + topBottomCapProximityPx) {
@@ -290,8 +312,8 @@ internal fun FullscreenCapsuleOverlay(
         }
         // Snap Left/Right as soon as EITHER the capsule's own edge hits the side bezel OR the finger nears the bezel.
         if (fingerY > topSafe + sideVerticalGuardPx && fingerY < sh - bottomSafePx - sideVerticalGuardPx) {
-            if (capX <= edgePadPx + sideCapProximityPx || fingerX <= sideFingerThresholdPx) return CapsuleSnapEdge.Left
-            if ((capX + cw) >= sw - edgePadPx - sideCapProximityPx || fingerX >= sw - sideFingerThresholdPx) return CapsuleSnapEdge.Right
+            if (capX <= leftSafe + sideCapProximityPx || fingerX <= leftSafe + sideFingerThresholdPx) return CapsuleSnapEdge.Left
+            if ((capX + cw) >= sw - rightSafe - sideCapProximityPx || fingerX >= sw - rightSafe - sideFingerThresholdPx) return CapsuleSnapEdge.Right
         }
         return null
     }
@@ -299,7 +321,7 @@ internal fun FullscreenCapsuleOverlay(
     fun beginCapDrag(fingerRoot: Offset) {
         onTouchCapsule()
         val startTopLeft = Offset(
-            latestCurCapX.coerceIn(edgePadPx, latestMaxCapX),
+            latestCurCapX.coerceIn(latestLeftSafePx, latestMaxCapX),
             latestCurCapY.coerceIn(latestTopSafePx, latestMaxCapY),
         )
         capDragStartFingerRoot = fingerRoot
@@ -314,7 +336,7 @@ internal fun FullscreenCapsuleOverlay(
     fun updateCapDrag(fingerRoot: Offset) {
         capDragFingerRoot = fingerRoot
         val nxPx = (capDragStartTopLeft.x + (fingerRoot.x - capDragStartFingerRoot.x))
-            .coerceIn(edgePadPx, latestMaxCapX)
+            .coerceIn(latestLeftSafePx, latestMaxCapX)
         val nyPx = (capDragStartTopLeft.y + (fingerRoot.y - capDragStartFingerRoot.y))
             .coerceIn(latestTopSafePx, latestMaxCapY)
         capDragPos = Offset(nxPx, nyPx)
@@ -323,7 +345,7 @@ internal fun FullscreenCapsuleOverlay(
 
     fun endCapDrag() {
         if (!capDragging) return
-        val finalX = capDragPos.x.coerceIn(edgePadPx, latestMaxCapX)
+        val finalX = capDragPos.x.coerceIn(latestLeftSafePx, latestMaxCapX)
         val finalY = capDragPos.y.coerceIn(latestTopSafePx, latestMaxCapY)
         val sw = latestScreenW
         val sh = latestScreenH
@@ -375,7 +397,7 @@ internal fun FullscreenCapsuleOverlay(
         val guideLenPx = with(density) { guideLenDp.toPx() }
         val guidePadPx = with(density) { 3.dp.toPx() }
         val guideX = (capDragPos.x + capW / 2f - guideLenPx / 2f)
-            .coerceIn(edgePadPx, (screenW - guideLenPx - edgePadPx).coerceAtLeast(edgePadPx))
+            .coerceIn(leftSafePx, (screenW - guideLenPx - rightSafePx).coerceAtLeast(leftSafePx))
         val guideY = (capDragPos.y + capH / 2f - guideLenPx / 2f)
             .coerceIn(topSafePx, (screenH - guideLenPx - bottomSafePx).coerceAtLeast(topSafePx))
         when (capSnapEdge) {
@@ -500,9 +522,17 @@ internal fun FullscreenCapsuleOverlay(
             (capBottomDp + 8.dp).coerceIn(52.dp, 132.dp)
         else -> (topSafeDp + 12.dp).coerceAtLeast(24.dp)
     }
+    val isCapsuleAtTopCenter = !isCollapsedEdgePill &&
+        !inputBarOpen &&
+        capState.shape == CapsuleShape.Horizontal &&
+        curCapY < with(density) { 120.dp.toPx() } &&
+        capState.nx in 0.25f..0.75f
     SideEffect {
         if (popoverTopPadDpState.value != nextPopoverTopPadDp) {
             popoverTopPadDpState.value = nextPopoverTopPadDp
+        }
+        if (capsuleAtTopCenterState != null && capsuleAtTopCenterState.value != isCapsuleAtTopCenter) {
+            capsuleAtTopCenterState.value = isCapsuleAtTopCenter
         }
     }
 
@@ -566,7 +596,7 @@ internal fun FullscreenCapsuleOverlay(
         CapsuleSnapEdge.Left -> 0f
         CapsuleSnapEdge.Right -> (screenW - hitWPx).coerceAtLeast(0f)
         CapsuleSnapEdge.Top, CapsuleSnapEdge.Bottom ->
-            (capState.nx * screenW - hitWPx / 2f).coerceIn(edgePadPx, (screenW - hitWPx - edgePadPx).coerceAtLeast(edgePadPx))
+            (capState.nx * screenW - hitWPx / 2f).coerceIn(leftSafePx, (screenW - hitWPx - rightSafePx).coerceAtLeast(leftSafePx))
     }
     val pillY = when (activeEdge) {
         CapsuleSnapEdge.Top -> 0f
@@ -854,7 +884,10 @@ internal fun FullscreenCapsuleOverlay(
                         compact = isLandCap,
                         vertical = isVertCap,
                         contentDescription = s.fsMenu,
-                        active = menuExpanded && menuPage != ControlCenterPage.Gamepad,
+                        active = menuExpanded &&
+                            menuPage != ControlCenterPage.Gamepad &&
+                            menuPage != ControlCenterPage.KeyboardMouse &&
+                            menuPage != ControlCenterPage.KeyboardMouseProfiles,
                         neutralActive = true,
                         onClick = {
                             onTouchCapsule()
@@ -900,6 +933,33 @@ internal fun FullscreenCapsuleOverlay(
                     }
                 }
 
+                val kbmQuickButton: @Composable () -> Unit = {
+                    val kbmPageActive = menuExpanded &&
+                        (menuPage == ControlCenterPage.KeyboardMouse || menuPage == ControlCenterPage.KeyboardMouseProfiles)
+                    CapsuleItem(
+                        g = capsuleGrow,
+                        compact = isLandCap,
+                        vertical = isVertCap,
+                        contentDescription = s.kbmStrings.capsuleKbmDesc,
+                        active = kbmPageActive,
+                        onClick = {
+                            onTouchCapsule()
+                            if (kbmPageActive) {
+                                onMenuExpandedChange(false)
+                            } else {
+                                onOpenControlCenter(ControlCenterPage.KeyboardMouse)
+                            }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = VirtualKbmIcon,
+                            contentDescription = null,
+                            tint = if (kbmPageActive) RcInk.onAccent else Color.White,
+                            modifier = Modifier.size(if (isLandCap) 16.dp else 18.dp),
+                        )
+                    }
+                }
+
                 if (isVertCap) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -909,6 +969,9 @@ internal fun FullscreenCapsuleOverlay(
                     ) {
                         if (state.virtualGamepadOpen && !state.hostMac) {
                             gamepadQuickButton()
+                            sep()
+                        } else if (state.virtualKbmOpen) {
+                            kbmQuickButton()
                             sep()
                         }
                         capsuleButtons()
@@ -924,6 +987,9 @@ internal fun FullscreenCapsuleOverlay(
                         if (state.virtualGamepadOpen && !state.hostMac) {
                             sep()
                             gamepadQuickButton()
+                        } else if (state.virtualKbmOpen) {
+                            sep()
+                            kbmQuickButton()
                         }
                     }
                 }
@@ -993,3 +1059,85 @@ private fun CapsuleDivider() {
             .background(Color(0x2EFFFFFF)),
     )
 }
+
+private var _virtualKbmIcon: ImageVector? = null
+
+val VirtualKbmIcon: ImageVector
+    get() {
+        _virtualKbmIcon?.let { return it }
+        return ImageVector.Builder(
+            name = "VirtualKbmIcon",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            val ink = SolidColor(Color.Black)
+            // Back-left keyboard outline with open bottom-right cutout for the overlapping mouse.
+            path(
+                fill = null,
+                stroke = ink,
+                strokeLineWidth = 1.85f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(11.4f, 15.5f)
+                horizontalLineTo(4.5f)
+                quadTo(2.25f, 15.5f, 2.25f, 13.25f)
+                verticalLineTo(6.5f)
+                quadTo(2.25f, 4.25f, 4.5f, 4.25f)
+                horizontalLineTo(15.25f)
+                quadTo(17.5f, 4.25f, 17.5f, 6.5f)
+                verticalLineTo(7.6f)
+            }
+            // Top key ticks and bottom spacebar inside keyboard.
+            path(
+                fill = null,
+                stroke = ink,
+                strokeLineWidth = 1.85f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(5.5f, 7.75f)
+                horizontalLineTo(5.51f)
+                moveTo(9.0f, 7.75f)
+                horizontalLineTo(9.01f)
+                moveTo(12.5f, 7.75f)
+                horizontalLineTo(12.51f)
+                moveTo(5.5f, 11.75f)
+                horizontalLineTo(10.5f)
+            }
+            // Front-right overlapping mouse capsule + centered scroll-wheel tick.
+            path(
+                fill = null,
+                stroke = ink,
+                strokeLineWidth = 1.85f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(13.75f, 13.75f)
+                arcTo(
+                    horizontalEllipseRadius = 4.0f,
+                    verticalEllipseRadius = 4.0f,
+                    theta = 0f,
+                    isMoreThanHalf = false,
+                    isPositiveArc = true,
+                    x1 = 21.75f,
+                    y1 = 13.75f,
+                )
+                verticalLineTo(16.25f)
+                arcTo(
+                    horizontalEllipseRadius = 4.0f,
+                    verticalEllipseRadius = 4.0f,
+                    theta = 0f,
+                    isMoreThanHalf = false,
+                    isPositiveArc = true,
+                    x1 = 13.75f,
+                    y1 = 16.25f,
+                )
+                close()
+                moveTo(17.75f, 12.25f)
+                verticalLineTo(14.5f)
+            }
+        }.build().also { _virtualKbmIcon = it }
+    }

@@ -37,6 +37,17 @@ import com.rc.android.R
 import com.rc.android.audio.AudioPlayer
 import com.rc.android.input.ExternalMouseState
 import com.rc.android.input.GamepadController
+import com.rc.android.input.KbmBlankTapMode
+import com.rc.android.input.KbmCameraMode
+import com.rc.android.input.KbmControl
+import com.rc.android.input.KbmGyroMode
+import com.rc.android.input.KbmImportResult
+import com.rc.android.input.KbmPillPos
+import com.rc.android.input.KbmPillPositions
+import com.rc.android.input.KbmProfile
+import com.rc.android.input.VirtualKbmCodec
+import com.rc.android.input.VirtualKbmStore
+import com.rc.android.input.VirtualKbmTemplates
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
@@ -276,6 +287,16 @@ class RcViewModel : ViewModel(), NativeCallback {
     val liveStats: StateFlow<LiveStats> = _liveStats.asStateFlow()
     private val _hostCursor = MutableStateFlow(HostCursor())
     val hostCursor: StateFlow<HostCursor> = _hostCursor.asStateFlow()
+    private val _virtualKbmProfiles = MutableStateFlow(VirtualKbmTemplates.builtinProfiles())
+    val virtualKbmProfiles: StateFlow<List<KbmProfile>> = _virtualKbmProfiles.asStateFlow()
+    private val _virtualKbmPillPositions = MutableStateFlow(KbmPillPositions())
+    val virtualKbmPillPositions: StateFlow<KbmPillPositions> = _virtualKbmPillPositions.asStateFlow()
+    private val _deletedKbmProfileName = MutableStateFlow<String?>(null)
+    val deletedKbmProfileName: StateFlow<String?> = _deletedKbmProfileName.asStateFlow()
+    private var kbmStore: VirtualKbmStore? = null
+    @Volatile
+    private var kbmReleaseHook: ((Boolean) -> Unit)? = null
+    private val clearDeletedKbmName = Runnable { _deletedKbmProfileName.value = null }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newCachedThreadPool { r ->
@@ -699,6 +720,18 @@ class RcViewModel : ViewModel(), NativeCallback {
                 },
             ).also { it.start() }
         }
+        if (kbmStore == null) {
+            val store = VirtualKbmStore(appCtx)
+            kbmStore = store
+            _virtualKbmProfiles.value = store.profiles
+            _virtualKbmPillPositions.value = store.pillPositions()
+            _ui.update {
+                it.copy(
+                    virtualKbmActiveProfileId = store.currentProfile.id,
+                    virtualKbmRiskNoticeAcknowledged = store.riskNoticeAcknowledged,
+                )
+            }
+        }
         if (initialized) {
             triggerScan(appCtx)
             return
@@ -941,6 +974,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         appInForeground = false
         if (_ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
         onGamepadPause()
+        releaseVirtualKbm(true)
         releaseMulticastLock()
         audioPlayer.stopAndRelease()
         lifecycleExecutor.execute { RcNative.nativeOnBackground() }
@@ -1187,6 +1221,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun returnToHub() {
         val st = _ui.value
         if (st.layer == AppLayer.Fullscreen) {
+            releaseVirtualKbm(false)
             val needRestore = st.activeWindow != null
             decoder.setActiveLayer(AppLayer.Hub.ordinal)
             _ui.update {
@@ -1208,6 +1243,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun disconnectAndReturnToDevices() {
         val gen = sessionGen.incrementAndGet()
+        releaseVirtualKbm(false)
         gamepadController?.disconnectAll()
         decoder.setActiveLayer(AppLayer.Devices.ordinal)
         decoder.resetSession(gen)
@@ -1769,8 +1805,170 @@ class RcViewModel : ViewModel(), NativeCallback {
             )
             return
         }
-        _ui.update { it.copy(virtualGamepadOpen = open) }
+        if (open && _ui.value.virtualKbmOpen) {
+            releaseVirtualKbm(true)
+        }
+        _ui.update {
+            it.copy(
+                virtualGamepadOpen = open,
+                virtualKbmOpen = if (open) false else it.virtualKbmOpen,
+            )
+        }
         gamepadController?.setVirtualActive(open)
+    }
+
+    fun registerKbmReleaseHook(hook: ((Boolean) -> Unit)?) {
+        kbmReleaseHook = hook
+    }
+
+    fun releaseVirtualKbm(sendWireReleaseAll: Boolean = true) {
+        kbmReleaseHook?.invoke(sendWireReleaseAll)
+    }
+
+    private fun requireKbmStore(): VirtualKbmStore =
+        kbmStore ?: VirtualKbmStore(appContext).also { kbmStore = it }
+
+    private fun syncKbmStore(store: VirtualKbmStore) {
+        _virtualKbmProfiles.value = store.profiles
+        _ui.update { it.copy(virtualKbmActiveProfileId = store.currentProfile.id) }
+    }
+
+    fun acknowledgeVirtualKbmRiskNotice() {
+        requireKbmStore().acknowledgeRiskNotice()
+        _ui.update { it.copy(virtualKbmRiskNoticeAcknowledged = true) }
+    }
+
+    fun setVirtualKbmOpen(open: Boolean) {
+        if (!open) {
+            releaseVirtualKbm(true)
+        } else if (_ui.value.virtualGamepadOpen) {
+            gamepadController?.setVirtualActive(false)
+        }
+        _ui.update {
+            it.copy(
+                virtualKbmOpen = open,
+                virtualGamepadOpen = if (open) false else it.virtualGamepadOpen,
+            )
+        }
+    }
+
+    fun selectKbmProfile(id: String) {
+        releaseVirtualKbm(true)
+        val store = requireKbmStore()
+        store.select(id)
+        syncKbmStore(store)
+    }
+
+    fun setKbmCameraMode(mode: KbmCameraMode) {
+        releaseVirtualKbm(true)
+        val store = requireKbmStore()
+        val cur = store.currentProfile
+        store.updateSettings(cur.id, mode, cur.sensitivity, cur.opacity)
+        syncKbmStore(store)
+    }
+
+    fun setVirtualKbmBlankTapMode(mode: KbmBlankTapMode) {
+        releaseVirtualKbm(true)
+        val store = requireKbmStore()
+        store.updateBlankTapMode(mode)
+        syncKbmStore(store)
+    }
+
+    fun saveVirtualKbmPillPos(isPortrait: Boolean, pos: KbmPillPos) {
+        val store = requireKbmStore()
+        store.savePillPos(isPortrait, pos)
+        _virtualKbmPillPositions.value = store.pillPositions()
+    }
+
+    fun setKbmSensitivity(sensitivity: Float) {
+        val store = requireKbmStore()
+        val cur = store.currentProfile
+        store.updateSettings(cur.id, cur.cameraMode, sensitivity, cur.opacity)
+        syncKbmStore(store)
+    }
+
+    fun setKbmOpacity(opacity: Float) {
+        val store = requireKbmStore()
+        val cur = store.currentProfile
+        store.updateSettings(cur.id, cur.cameraMode, cur.sensitivity, opacity)
+        syncKbmStore(store)
+    }
+
+    fun setVirtualKbmGyro(mode: KbmGyroMode, sensitivity: Float) {
+        val store = requireKbmStore()
+        store.updateGyro(mode, sensitivity)
+        syncKbmStore(store)
+    }
+
+    fun setKbmGyroMode(mode: KbmGyroMode) {
+        val store = requireKbmStore()
+        setVirtualKbmGyro(mode, store.currentProfile.gyroSensitivity)
+    }
+
+    fun setKbmGyroSensitivity(sensitivity: Float) {
+        val store = requireKbmStore()
+        setVirtualKbmGyro(store.currentProfile.gyroMode, sensitivity)
+    }
+
+    fun saveKbmLayout(isPortrait: Boolean, controls: List<KbmControl>) {
+        val store = requireKbmStore()
+        val suffix = resolveRcStrings(_ui.value.appLanguage).kbmStrings.customSuffix
+        store.updateLayout(store.currentProfile.id, isPortrait, controls, suffix)
+        syncKbmStore(store)
+    }
+
+    fun createKbmProfile() {
+        val store = requireKbmStore()
+        val s = resolveRcStrings(_ui.value.appLanguage).kbmStrings
+        val idx = store.profiles.count { !it.builtin } + 1
+        store.create("${s.newProfile} $idx")
+        syncKbmStore(store)
+    }
+
+    fun renameKbmProfile(id: String, name: String) {
+        val store = requireKbmStore()
+        store.rename(id, name)
+        syncKbmStore(store)
+    }
+
+    fun duplicateKbmProfile(id: String) {
+        val store = requireKbmStore()
+        val suffix = resolveRcStrings(_ui.value.appLanguage).kbmStrings.customSuffix
+        store.duplicate(id, suffix)
+        syncKbmStore(store)
+    }
+
+    fun deleteKbmProfile(id: String) {
+        val store = requireKbmStore()
+        val targetName = store.profiles.find { it.id == id }?.name ?: return
+        if (store.currentProfile.id == id) releaseVirtualKbm(true)
+        if (store.delete(id)) {
+            syncKbmStore(store)
+            _deletedKbmProfileName.value = targetName
+            mainHandler.removeCallbacks(clearDeletedKbmName)
+            mainHandler.postDelayed(clearDeletedKbmName, 3000L)
+        }
+    }
+
+    fun undoDeleteKbmProfile() {
+        val store = requireKbmStore()
+        mainHandler.removeCallbacks(clearDeletedKbmName)
+        _deletedKbmProfileName.value = null
+        if (store.undoDelete()) {
+            syncKbmStore(store)
+        }
+    }
+
+    fun exportKbmShareCode(profile: KbmProfile): String = VirtualKbmCodec.encodeShareCode(profile)
+
+    fun importKbmShareCode(raw: String): KbmImportResult {
+        val store = requireKbmStore()
+        val result = store.importShareCode(raw)
+        if (result is KbmImportResult.Success) {
+            releaseVirtualKbm(true)
+            syncKbmStore(store)
+        }
+        return result
     }
 
     fun updateVirtualGamepad(
@@ -1809,6 +2007,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     // Input calls only queue a message: they run right here so keys, text and
     // sticky-modifier releases reach the host in the order they were made.
     fun releaseAllInput() {
+        releaseVirtualKbm(false)
         externalMouseState.releaseAll(::sendMouseButton)
         RcNative.nativeReleaseAll()
     }
@@ -1938,6 +2137,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                     layer = if (leave) AppLayer.Hub else st.layer,
                     activeWindow = if (leave) null else st.activeWindow,
                     virtualGamepadOpen = if (resetGamepad) false else st.virtualGamepadOpen,
+                    virtualKbmOpen = if (resetGamepad) false else st.virtualKbmOpen,
                     gamepadDriverStatus = if (resetGamepad) GDRIVER_UNKNOWN else st.gamepadDriverStatus,
                     gamepadDriverError = if (resetGamepad) "" else st.gamepadDriverError,
                     remoteRelativeMouse = if (phase == SessionPhase.Connected) st.remoteRelativeMouse else false,
@@ -1945,6 +2145,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             )
         }
         mainHandler.post {
+            if (phase != SessionPhase.Connected) releaseVirtualKbm(false)
             if (sessionGen.get() == sessionToken) {
                 clipboardSync?.session(sessionToken.takeIf {
                     phase == SessionPhase.Connected || phase == SessionPhase.Paused

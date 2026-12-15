@@ -1,7 +1,9 @@
 package com.rc.android.ui
 
+import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.hardware.display.DisplayManager
 import android.os.SystemClock
 import android.view.PointerIcon as AndroidPointerIcon
 import android.view.Surface
@@ -44,13 +46,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -84,6 +90,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
@@ -93,13 +100,33 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rc.android.BuildConfig
+import com.rc.android.input.DefaultKbmGestureEngine
 import com.rc.android.input.ExternalMouseState
 import com.rc.android.input.GameMouseCapture
 import com.rc.android.input.GameMouseCursor
+import com.rc.android.input.KbmBlankTapMode
+import com.rc.android.input.KbmCameraMode
+import com.rc.android.input.KbmControl
+import com.rc.android.input.KbmGyroMode
+import com.rc.android.input.KbmImportErrorCode
+import com.rc.android.input.KbmImportResult
+import com.rc.android.input.KbmInputSink
+import com.rc.android.input.KbmPillPos
+import com.rc.android.input.KbmPillPositions
+import com.rc.android.input.KbmProfile
+import com.rc.android.input.KbmTimerScheduler
 import com.rc.android.input.VirtualGamepadLayoutConfig
 import com.rc.android.input.VirtualGamepadLayoutStore
+import com.rc.android.input.VirtualKbmGyroController
+import com.rc.android.input.VirtualKbmHapticsPlayer
+import com.rc.android.input.VirtualKbmTemplates
 import com.rc.android.input.gameMouseCursor
+import com.rc.android.model.AppLayer
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
@@ -114,6 +141,7 @@ import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.StreamMeta
 import com.rc.android.model.TouchMode
+import com.rc.android.state.RcViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -141,6 +169,17 @@ internal fun offscreenCursorCenter(
     ) ?: return null
     if (pos.x >= 0f && pos.x < cw && pos.y >= 0f && pos.y < ch) return null
     return mapScreenToStream(Offset(cw / 2, ch / 2), cw, ch, stream.width, stream.height, scale, panX, panY)
+}
+
+// MainActivity draws these scrims in the same window, so they don't cause focus loss.
+@Composable
+private fun transferScrimVisible(state: RcUiState): Boolean {
+    val vm = viewModel<RcViewModel>()
+    if (vm.sharedItems.collectAsState().value != null || vm.textPreview.collectAsState().value != null) return true
+    val pending by vm.pendingFiles.collectAsState()
+    val busy by vm.receivingFiles.collectAsState()
+    val peer = pending.entries.firstOrNull { it.value.confirm && it.key !in busy }?.key ?: return false
+    return state.devices.any { it.id == peer && it.isOnline }
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
@@ -175,6 +214,8 @@ fun FullscreenScreen(
     onToggleLockOnDisconnect: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
+    onMouseDelta: (Int, Int) -> Unit = { _, _ -> },
+    onReleaseAllInput: () -> Unit = {},
     externalMouseState: ExternalMouseState = remember { ExternalMouseState() },
     gameMouse: GameMouseCapture? = null,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
@@ -188,6 +229,28 @@ fun FullscreenScreen(
     onVirtualGamepadState: (Int, Int, Int, Int, Int, Int, Int) -> Unit = { _, _, _, _, _, _, _ -> },
     onInstallGamepadDriver: () -> Unit = {},
     onDismissGamepadDriverBanner: () -> Unit = {},
+    virtualKbmProfiles: List<KbmProfile> = emptyList(),
+    kbmPillPositions: KbmPillPositions = KbmPillPositions(),
+    deletedKbmProfileName: String? = null,
+    onToggleVirtualKbm: (Boolean) -> Unit = {},
+    onAcknowledgeKbmRiskNotice: () -> Unit = {},
+    onSelectKbmProfile: (String) -> Unit = {},
+    onSetKbmCameraMode: (KbmCameraMode) -> Unit = {},
+    onSetKbmBlankTapMode: (KbmBlankTapMode) -> Unit = {},
+    onSetKbmSensitivity: (Float) -> Unit = {},
+    onSetKbmOpacity: (Float) -> Unit = {},
+    onSetKbmGyroMode: (KbmGyroMode) -> Unit = {},
+    onSetKbmGyroSensitivity: (Float) -> Unit = {},
+    onSaveKbmPillPos: (Boolean, KbmPillPos) -> Unit = { _, _ -> },
+    onSaveKbmLayout: (Boolean, List<KbmControl>) -> Unit = { _, _ -> },
+    onCreateKbmProfile: () -> Unit = {},
+    onRenameKbmProfile: (String, String) -> Unit = { _, _ -> },
+    onDuplicateKbmProfile: (String) -> Unit = {},
+    onDeleteKbmProfile: (String) -> Unit = {},
+    onUndoDeleteKbmProfile: () -> Unit = {},
+    onExportKbmShareCode: (KbmProfile) -> String = { "" },
+    onImportKbmShareCode: (String) -> KbmImportResult = { KbmImportResult.Error(KbmImportErrorCode.INVALID_SCHEMA) },
+    onRegisterKbmReleaseHook: (((Boolean) -> Unit)?) -> Unit = {},
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
     initialInputBarOpen: Boolean = false,
@@ -238,10 +301,165 @@ fun FullscreenScreen(
     var touchTutorialVisible by remember { mutableStateOf(false) }
     var kbTutorialVisible by remember { mutableStateOf(false) }
     var gamepadTutorialVisible by remember { mutableStateOf(false) }
+    val isPortrait = config.orientation == Configuration.ORIENTATION_PORTRAIT
+    val kbmProfiles = remember(virtualKbmProfiles) {
+        virtualKbmProfiles.ifEmpty { VirtualKbmTemplates.builtinProfiles() }
+    }
+    val activeKbmProfile = remember(kbmProfiles, state.virtualKbmActiveProfileId) {
+        kbmProfiles.find { it.id == state.virtualKbmActiveProfileId } ?: kbmProfiles.first()
+    }
+    var kbmEditing by remember { mutableStateOf(false) }
+    var kbmTesting by remember { mutableStateOf(false) }
+    var pendingKbmEnableAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    fun requestEnableVirtualKbm(action: () -> Unit) {
+        if (state.virtualKbmRiskNoticeAcknowledged) {
+            action()
+        } else {
+            pendingKbmEnableAction = action
+        }
+    }
+    val capsuleAtTopCenterState = remember { mutableStateOf(true) }
+    val kbmSendKey by rememberUpdatedState(onSendKey)
+    val kbmMouseButton by rememberUpdatedState(onMouseButton)
+    val kbmMouseDelta by rememberUpdatedState(onMouseDelta)
+    val kbmWheel by rememberUpdatedState(onWheel)
+    val kbmReleaseAll by rememberUpdatedState(onReleaseAllInput)
+    val kbmOpen by rememberUpdatedState(state.virtualKbmOpen && state.layer == AppLayer.Fullscreen)
+    // Closing KBM must retire the engine and its debounce jobs, even if releaseAll
+    // re-arms a pending relative-mouse transition during disposal.
+    val kbmScope = key(kbmOpen) { rememberCoroutineScope() }
+    val kbmTimers = remember(kbmScope) {
+        object : KbmTimerScheduler {
+            private val jobs = mutableMapOf<String, Job>()
+            override fun scheduleOnce(key: String, delayMs: Long, action: () -> Unit) {
+                cancel(key)
+                jobs[key] = kbmScope.launch {
+                    delay(delayMs)
+                    jobs.remove(key)
+                    action()
+                }
+            }
+            override fun scheduleRepeat(key: String, initialDelayMs: Long, periodMs: Long, action: () -> Unit) {
+                cancel(key)
+                jobs[key] = kbmScope.launch {
+                    delay(initialDelayMs)
+                    while (true) {
+                        action()
+                        delay(periodMs)
+                    }
+                }
+            }
+            override fun cancel(key: String) { jobs.remove(key)?.cancel() }
+            override fun cancelAll() { jobs.values.forEach { it.cancel() }; jobs.clear() }
+        }
+    }
+    val kbmHapticsPlayer = remember(morphCtx) { VirtualKbmHapticsPlayer(morphCtx) }
+    val kbmEngine = remember(kbmTimers, kbmHapticsPlayer) {
+        DefaultKbmGestureEngine(
+            sink = object : KbmInputSink {
+                override fun sendKey(scan: Int, down: Boolean) = kbmSendKey(scan, down)
+                override fun sendMouseButton(button: Int, down: Boolean) = kbmMouseButton(button, down)
+                override fun sendMouseDelta(dx: Int, dy: Int) = kbmMouseDelta(dx, dy)
+                override fun sendWheel(delta: Int, horizontal: Boolean) = kbmWheel(delta, horizontal)
+                override fun releaseAll() {
+                    if (kbmOpen) kbmReleaseAll()
+                }
+            },
+            scheduler = kbmTimers,
+            onHaptic = { cue, level -> kbmHapticsPlayer.play(level, cue) },
+        )
+    }
+    if (kbmOpen) {
+        DisposableEffect(kbmEngine, onRegisterKbmReleaseHook) {
+            onRegisterKbmReleaseHook(kbmEngine::releaseAll)
+            onDispose {
+                onRegisterKbmReleaseHook(null)
+                kbmEngine.releaseAll(kbmOpen)
+            }
+        }
+        LaunchedEffect(kbmEngine, activeKbmProfile, state.remoteRelativeMouse) {
+            kbmEngine.onRemoteRelativeMouse(state.remoteRelativeMouse)
+        }
+    } else {
+        LaunchedEffect(Unit) {
+            kbmEditing = false
+            kbmTesting = false
+        }
+    }
+    LaunchedEffect(isPortrait) {
+        if (kbmOpen) kbmEngine.releaseAll(true)
+    }
+    val kbmSnapshot by kbmEngine.snapshot.collectAsState()
+    val gyroController = remember(morphCtx) {
+        VirtualKbmGyroController(morphCtx) { dx, dy -> kbmMouseDelta(dx, dy) }
+    }
+    var displayRotation by remember(hostComposeView) {
+        mutableIntStateOf(hostComposeView.display?.rotation ?: Surface.ROTATION_0)
+    }
+    LaunchedEffect(config.orientation, hostComposeView) {
+        displayRotation = hostComposeView.display?.rotation ?: Surface.ROTATION_0
+    }
+    DisposableEffect(morphCtx, hostComposeView) {
+        val dm = morphCtx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val refreshRotation = {
+            displayRotation = hostComposeView.display?.rotation ?: Surface.ROTATION_0
+        }
+        refreshRotation()
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                val currentDisplayId = hostComposeView.display?.displayId
+                if (currentDisplayId == null || displayId == currentDisplayId) {
+                    refreshRotation()
+                }
+            }
+        }
+        dm?.registerDisplayListener(listener, null)
+        onDispose {
+            dm?.unregisterDisplayListener(listener)
+        }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(gyroController, kbmEngine, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> gyroController.start()
+                Lifecycle.Event.ON_PAUSE -> {
+                    gyroController.stop()
+                    if (kbmOpen) kbmEngine.releaseAll(true)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            gyroController.start()
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            gyroController.stop()
+        }
+    }
+    val gyroActive = kbmOpen && state.sessionPhase == SessionPhase.Connected && state.hasFirstFrame &&
+        LocalWindowInfo.current.isWindowFocused && !state.createDisplayOpen &&
+        !kbmEditing && !menuExpanded && pendingKbmEnableAction == null &&
+        !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible &&
+        state.hintCode != HINT_NO_DISPLAY && state.hintCode != HINT_RDP && state.hintCode != HINT_MAC_PERMISSION &&
+        !kbmSnapshot.effectiveCursorUnlocked &&
+        when (activeKbmProfile.gyroMode) {
+            KbmGyroMode.OFF -> false
+            KbmGyroMode.ALWAYS -> true
+            KbmGyroMode.AIM_OR_FIRE -> kbmSnapshot.isAimingOrFiring
+        } && !transferScrimVisible(state)
+    LaunchedEffect(gyroController, gyroActive, activeKbmProfile.gyroSensitivity, displayRotation) {
+        gyroController.updateConfig(gyroActive, activeKbmProfile.gyroSensitivity, displayRotation)
+    }
     var externalMouseActive by remember { mutableStateOf(false) }
     val gameMouseAvailable = gameMouse != null && state.sessionPhase == SessionPhase.Connected &&
         state.hasFirstFrame && !inputBarOpen && !imeShown && !state.createDisplayOpen &&
-        !state.virtualGamepadOpen && !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
+        !state.virtualGamepadOpen && !state.virtualKbmOpen && !kbmEditing &&
+        !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
     LaunchedEffect(gameMouseAvailable, menuExpanded) {
         if (!gameMouseAvailable || menuExpanded) gameMouse?.release()
     }
@@ -276,6 +494,7 @@ fun FullscreenScreen(
         menuExpanded,
         inputBarOpen,
         state.virtualGamepadOpen,
+        state.virtualKbmOpen,
         state.createDisplayOpen,
         onboardingResetTick,
     ) {
@@ -285,6 +504,7 @@ fun FullscreenScreen(
             !menuExpanded &&
             !inputBarOpen &&
             !state.virtualGamepadOpen &&
+            !state.virtualKbmOpen &&
             !state.createDisplayOpen &&
             !touchTutorialVisible &&
             OnboardingStore.shouldShow(morphCtx, OnboardingModule.FullscreenTouch, state.devices.size)
@@ -329,6 +549,11 @@ fun FullscreenScreen(
             keyboardController?.hide()
         } else {
             if (state.virtualGamepadOpen) onToggleVirtualGamepad(false)
+            if (state.virtualKbmOpen) {
+                kbmTimers.cancelAll()
+                kbmEngine.releaseAll(true)
+                onToggleVirtualKbm(false)
+            }
             inputBarOpen = true
             morphImeMode = MorphImeMode.None
             pcKeyboardOpen = false
@@ -528,6 +753,9 @@ fun FullscreenScreen(
         pendingMenuPage = page
         menuPage = page
         gamepadEditing = false
+        kbmEditing = false
+        kbmTesting = false
+        if (kbmOpen) kbmEngine.releaseAll(true)
         onMenuExpandedChange(true)
     }
     LaunchedEffect(menuExpanded) {
@@ -535,6 +763,9 @@ fun FullscreenScreen(
             menuPage = pendingMenuPage ?: ControlCenterPage.Root
             pendingMenuPage = null
             gamepadEditing = false
+            kbmEditing = false
+            kbmTesting = false
+            if (kbmOpen) kbmEngine.releaseAll(true)
         }
     }
     LaunchedEffect(state.virtualGamepadOpen) {
@@ -547,10 +778,10 @@ fun FullscreenScreen(
         if (state.hostMac && state.virtualGamepadOpen) onToggleVirtualGamepad(false)
     }
     BackHandler(enabled = menuExpanded) {
-        if (menuPage != ControlCenterPage.Root) {
-            menuPage = ControlCenterPage.Root
-        } else {
-            onMenuExpandedChange(false)
+        when (menuPage) {
+            ControlCenterPage.KeyboardMouseProfiles -> menuPage = ControlCenterPage.KeyboardMouse
+            ControlCenterPage.Root -> onMenuExpandedChange(false)
+            else -> menuPage = ControlCenterPage.Root
         }
     }
     BackHandler(enabled = gamepadEditing && !menuExpanded) {
@@ -568,6 +799,7 @@ fun FullscreenScreen(
         state.sessionPhase == SessionPhase.Connected
     // Removing a surface, opening the controls or changing display must end the gesture on its old target.
     val nativeInteractive = nativeMode && !menuExpanded && !state.createDisplayOpen &&
+        !state.virtualKbmOpen && !kbmEditing &&
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
     val touchStreamAspect = if (state.streamMeta.width > 0 && state.streamMeta.height > 0) {
         state.streamMeta.width.toDouble() / state.streamMeta.height
@@ -1140,10 +1372,30 @@ fun FullscreenScreen(
                     )
                     .trackpadGestureInput(
                         allowDirectMultiTouch = true,
+                        nativeInteractive = nativeInteractive,
                         bridge = gestureBridge,
                         cancelTapSignal = cancelTapSignal,
                     ),
-            )
+            ) {
+                // Virtual KBM overlay lives inside the gesture Box so externalMousePointerInput
+                // (Initial pass) handles physical mice on the ancestor, while unconsumed touches
+                // (PASSTHROUGH / MMO tap / unlocked cursor) propagate cleanly to trackpadGestureInput.
+                if (kbmOpen && !kbmEditing && !menuExpanded) {
+                    VirtualKbmOverlay(
+                        profile = activeKbmProfile,
+                        engine = kbmEngine,
+                        strings = s.kbmStrings,
+                        isEditing = false,
+                        isTesting = false,
+                        isPortrait = isPortrait,
+                        pillPos = kbmPillPositions.forOrientation(isPortrait),
+                        onSavePillPos = { onSaveKbmPillPos(isPortrait, it) },
+                        capsuleAtTopCenter = capsuleAtTopCenterState.value,
+                        onReleaseTimers = { kbmTimers.cancelAll() },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
             FullscreenCursorOverlay(
                 mouseCursor = mouseCursor,
                 state = state,
@@ -1208,7 +1460,7 @@ fun FullscreenScreen(
         }
 
         // Optional lightweight live FPS + RTT HUD badge in Fullscreen (never intercepts touch)
-        if (state.quality.showStatsHud) {
+        if (state.quality.showStatsHud && !kbmEditing) {
             StatsHudBadge(liveStats, Modifier.align(Alignment.TopStart))
         }
 
@@ -1230,7 +1482,35 @@ fun FullscreenScreen(
             )
         }
 
-        if (gameMouse?.armed == true) {
+        AnimatedVisibility(
+            visible = state.virtualKbmOpen && kbmEditing && !menuExpanded,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(130)),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            VirtualKbmEditor(
+                profile = activeKbmProfile,
+                isPortrait = isPortrait,
+                isTesting = kbmTesting,
+                strings = s.kbmStrings,
+                pillPos = kbmPillPositions.forOrientation(isPortrait),
+                onSavePillPos = { onSaveKbmPillPos(isPortrait, it) },
+                capsuleAtTopCenter = capsuleAtTopCenterState.value,
+                onToggleTest = { kbmTesting = !kbmTesting },
+                onDone = { controls ->
+                    onSaveKbmLayout(isPortrait, controls)
+                    kbmTesting = false
+                    kbmEditing = false
+                },
+                onCancel = {
+                    kbmTesting = false
+                    kbmEditing = false
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        if (gameMouse?.armed == true && !kbmEditing) {
             Text(
                 text = if (gameMouse.granted) {
                     if (s.isEn) "Release mouse · Esc" else "释放鼠标 · Esc"
@@ -1280,50 +1560,53 @@ fun FullscreenScreen(
         val previewMorphBar = menuExpanded && menuPage == ControlCenterPage.KeyboardShortcuts
         val popoverTopPadDpState = remember { mutableStateOf(52.dp) }
 
-        FullscreenCapsuleOverlay(
-            state = state,
-            screenW = screenW,
-            screenH = screenH,
-            edgePadPx = edgePadPx,
-            topSafePx = topSafePx,
-            bottomSafePx = bottomSafePx,
-            capsuleAlpha = capsuleAlpha,
-            capsuleGrow = capsuleGrow,
-            capsuleDimmed = capsuleDimmed,
-            edgeAutoHide = edgeAutoHide,
-            menuExpanded = menuExpanded,
-            menuPage = menuPage,
-            inputBarOpen = inputBarOpen,
-            previewMorphBar = previewMorphBar,
-            zoomScale = zoomScale,
-            hasUnsentDraft = kbDraftField.text.removePrefix(MORPH_DRAFT_SENTINEL).isNotEmpty(),
-            popoverTopPadDpState = popoverTopPadDpState,
-            onTouchCapsule = {
-                cancelTapSignal++
-                lastCapsuleTouchMs = System.currentTimeMillis()
-            },
-            onUndimCapsule = {
-                cancelTapSignal++
-                lastCapsuleTouchMs = System.currentTimeMillis()
-                capsuleDimmed = false
-            },
-            onReturnToHub = onReturnToHub,
-            onSetTouchMode = { mode ->
-                cancelTapSignal++
-                onSetTouchMode(mode)
-            },
-            onShowToast = onShowToast,
-            onResetZoom = {
-                userAdjustedViewport = true
-                zoomScale = 1f
-                panX = 0f
-                panY = 0f
-            },
-            onToggleKeyboard = ::toggleKeyboard,
-            onToggleOrientation = onToggleOrientation,
-            onMenuExpandedChange = onMenuExpandedChange,
-            onOpenControlCenter = ::openControlCenter,
-        )
+        if (!kbmEditing) {
+            FullscreenCapsuleOverlay(
+                state = state,
+                screenW = screenW,
+                screenH = screenH,
+                edgePadPx = edgePadPx,
+                topSafePx = topSafePx,
+                bottomSafePx = bottomSafePx,
+                capsuleAlpha = capsuleAlpha,
+                capsuleGrow = capsuleGrow,
+                capsuleDimmed = capsuleDimmed,
+                edgeAutoHide = edgeAutoHide,
+                menuExpanded = menuExpanded,
+                menuPage = menuPage,
+                inputBarOpen = inputBarOpen,
+                previewMorphBar = previewMorphBar,
+                zoomScale = zoomScale,
+                hasUnsentDraft = kbDraftField.text.removePrefix(MORPH_DRAFT_SENTINEL).isNotEmpty(),
+                popoverTopPadDpState = popoverTopPadDpState,
+                capsuleAtTopCenterState = capsuleAtTopCenterState,
+                onTouchCapsule = {
+                    cancelTapSignal++
+                    lastCapsuleTouchMs = System.currentTimeMillis()
+                },
+                onUndimCapsule = {
+                    cancelTapSignal++
+                    lastCapsuleTouchMs = System.currentTimeMillis()
+                    capsuleDimmed = false
+                },
+                onReturnToHub = onReturnToHub,
+                onSetTouchMode = { mode ->
+                    cancelTapSignal++
+                    onSetTouchMode(mode)
+                },
+                onShowToast = onShowToast,
+                onResetZoom = {
+                    userAdjustedViewport = true
+                    zoomScale = 1f
+                    panX = 0f
+                    panY = 0f
+                },
+                onToggleKeyboard = ::toggleKeyboard,
+                onToggleOrientation = onToggleOrientation,
+                onMenuExpandedChange = onMenuExpandedChange,
+                onOpenControlCenter = ::openControlCenter,
+            )
+        }
 
         // Apple Control Center 1+4 Unified Popover Menu (dynamically clears the top capsule or live keyboard preview)
         AnimatedVisibility(
@@ -1349,10 +1632,15 @@ fun FullscreenScreen(
                 state = state,
                 liveStats = liveStats,
                 menuPage = menuPage,
-                onCaptureMouse = if (!gameMouseAvailable) null else ({
-                    onMenuExpandedChange(false)
-                    gameMouse?.start(hostComposeView) {
-                        onShowToast(if (s.isEn) "Mouse capture unavailable" else "当前无法捕获鼠标")
+                gameMouseArmed = gameMouse?.armed == true,
+                onCaptureMouse = if (!gameMouseAvailable) null else ({ enabled ->
+                    if (enabled) {
+                        onMenuExpandedChange(false)
+                        gameMouse?.start(hostComposeView) {
+                            onShowToast(if (s.isEn) "Mouse capture unavailable" else "当前无法捕获鼠标")
+                        }
+                    } else {
+                        gameMouse?.releaseByUser()
                     }
                 }),
                 onNavigate = { menuPage = it },
@@ -1398,6 +1686,51 @@ fun FullscreenScreen(
                     }
                 },
                 onInstallGamepadDriver = onInstallGamepadDriver,
+                activeKbmProfile = activeKbmProfile,
+                kbmProfiles = kbmProfiles,
+                deletedKbmProfileName = deletedKbmProfileName,
+                onToggleVirtualKbm = { next ->
+                    if (next) {
+                        requestEnableVirtualKbm {
+                            if (inputBarOpen) {
+                                inputBarOpen = false
+                                morphImeMode = MorphImeMode.None
+                                directImeView?.hideKeyboard()
+                            }
+                            onToggleVirtualKbm(true)
+                        }
+                    } else {
+                        onToggleVirtualKbm(false)
+                    }
+                },
+                onSelectKbmProfile = onSelectKbmProfile,
+                onSetKbmCameraMode = onSetKbmCameraMode,
+                onSetKbmBlankTapMode = onSetKbmBlankTapMode,
+                onSetKbmSensitivity = onSetKbmSensitivity,
+                onSetKbmOpacity = onSetKbmOpacity,
+                hasGyroscope = gyroController.hasGyroscope,
+                onSetKbmGyroMode = onSetKbmGyroMode,
+                onSetKbmGyroSensitivity = onSetKbmGyroSensitivity,
+                onStartEditKbmLayout = {
+                    requestEnableVirtualKbm {
+                        if (inputBarOpen) {
+                            inputBarOpen = false
+                            morphImeMode = MorphImeMode.None
+                            directImeView?.hideKeyboard()
+                        }
+                        onMenuExpandedChange(false)
+                        onToggleVirtualKbm(true)
+                        kbmTesting = false
+                        kbmEditing = true
+                    }
+                },
+                onCreateKbmProfile = onCreateKbmProfile,
+                onRenameKbmProfile = onRenameKbmProfile,
+                onDuplicateKbmProfile = onDuplicateKbmProfile,
+                onDeleteKbmProfile = onDeleteKbmProfile,
+                onUndoDeleteKbmProfile = onUndoDeleteKbmProfile,
+                onExportKbmShareCode = onExportKbmShareCode,
+                onImportKbmShareCode = onImportKbmShareCode,
                 onTogglePrivacyScreen = onTogglePrivacyScreen,
                 onToggleAutoPrivacy = onToggleAutoPrivacy,
                 onToggleLockOnDisconnect = onToggleLockOnDisconnect,
@@ -1493,7 +1826,7 @@ fun FullscreenScreen(
         val wheelSidePad = if (isLandscape) 22.dp else 18.dp
         val wheelBottomPad = if (isLandscape) 26.dp else 32.dp
         AnimatedVisibility(
-            visible = zoomScale > 1.05f && state.touchMode == TouchMode.Trackpad && !menuExpanded && !state.virtualGamepadOpen,
+            visible = zoomScale > 1.05f && state.touchMode == TouchMode.Trackpad && !menuExpanded && !state.virtualGamepadOpen && !state.virtualKbmOpen,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.82f,
                 animationSpec = spring(
@@ -1571,7 +1904,7 @@ fun FullscreenScreen(
         val wheelMinOffY = (topSafePx - wheelBaseY).coerceAtMost(0f)
         val wheelMaxOffY = (screenH - wheelSizePx - bottomSafePx - wheelBaseY).coerceAtLeast(0f)
         AnimatedVisibility(
-            visible = !menuExpanded && !state.virtualGamepadOpen && !nativeMode,
+            visible = !menuExpanded && !state.virtualGamepadOpen && !state.virtualKbmOpen && !nativeMode,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.84f,
                 animationSpec = spring(
@@ -2064,6 +2397,31 @@ fun FullscreenScreen(
                 onTogglePcKeyboard = { pcKeyboardOpen = !pcKeyboardOpen },
                 onCollapse = { pcKeyboardOpen = false },
                 macHost = state.hostMac,
+            )
+        }
+
+        val riskAction = pendingKbmEnableAction
+        if (riskAction != null) {
+            AlertDialog(
+                onDismissRequest = { pendingKbmEnableAction = null },
+                title = { Text(s.kbmStrings.riskNoticeTitle) },
+                text = { Text(s.kbmStrings.riskNoticeBody) },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingKbmEnableAction = null
+                            onAcknowledgeKbmRiskNotice()
+                            riskAction()
+                        },
+                    ) {
+                        Text(s.kbmStrings.riskNoticeConfirm)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingKbmEnableAction = null }) {
+                        Text(s.kbmStrings.riskNoticeCancel)
+                    }
+                },
             )
         }
     }

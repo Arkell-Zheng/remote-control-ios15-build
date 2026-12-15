@@ -1,6 +1,7 @@
 package com.rc.android.model
 
 import androidx.compose.ui.graphics.ImageBitmap
+import com.rc.android.input.KBM_DEFAULT_PROFILE_ID
 import java.util.Locale
 
 enum class AppLayer {
@@ -414,6 +415,9 @@ data class RcUiState(
     val gamepadDriverError: String = "",
     val gamepadDriverBannerDismissed: Boolean = false,
     val virtualGamepadOpen: Boolean = false,
+    val virtualKbmOpen: Boolean = false,
+    val virtualKbmActiveProfileId: String = KBM_DEFAULT_PROFILE_ID,
+    val virtualKbmRiskNoticeAcknowledged: Boolean = false,
     val physicalGamepadCount: Int = 0,
     val privacyScreen: Boolean = false,
     val privacyAllowed: Boolean = true,
@@ -475,6 +479,7 @@ data class RcUiState(
         gamepadDriverError = "",
         gamepadDriverBannerDismissed = false,
         virtualGamepadOpen = false,
+        virtualKbmOpen = false,
         physicalGamepadCount = 0,
         privacyScreen = false,
         privacyAllowed = true,
