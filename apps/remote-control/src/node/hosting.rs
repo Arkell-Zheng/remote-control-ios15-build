@@ -578,7 +578,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
                 return reject(peer, code, "text permission refused");
             }
             #[cfg(windows)]
-            if sh.pending_update.is_closed() { return reject(peer, net::CLOSE_BUSY, "update in progress"); }
+            if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
         }
         // Revocation must also reach a connection waiting for its first frame or consent.
@@ -606,7 +606,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
                 return reject(peer, net::CLOSE_DENIED, "file offer denied");
             };
             #[cfg(windows)]
-            if sh.pending_update.is_closed() { return reject(peer, net::CLOSE_BUSY, "update in progress"); }
+            if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
             grant
         };
@@ -637,7 +637,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     let configured = {
         let st = sh.st.lock().unwrap();
         #[cfg(windows)]
-        if sh.pending_update.is_closed() { return reject(peer, net::CLOSE_BUSY, "update in progress"); }
+        if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
         sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
         st.settings.file_save_dir.clone()
     };
@@ -1113,6 +1113,23 @@ pub(super) fn check_access(
     Ok(())
 }
 
+#[cfg(windows)]
+fn check_update_handoff(update: &tokio::sync::Semaphore) -> Result<(), u32> {
+    if update.is_closed() { Err(net::CLOSE_HANDOFF) } else { Ok(()) }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_committed_update_hands_off_new_sessions() {
+    let update = tokio::sync::Semaphore::new(1);
+    let permit = update.try_acquire().unwrap();
+    assert_eq!(check_update_handoff(&update), Ok(())); // Download in progress.
+    update.close();
+    assert_eq!(check_update_handoff(&update), Err(net::CLOSE_HANDOFF));
+    drop(permit);
+    assert_eq!(check_update_handoff(&update), Err(net::CLOSE_HANDOFF));
+}
+
 async fn admit_inner(
     sh: &Arc<Shared>,
     device: EndpointId,
@@ -1131,7 +1148,7 @@ async fn admit_inner(
         }
         check_access(&st, &device, access, desktop_shown)?;
         #[cfg(windows)]
-        if sh.pending_update.is_closed() { return Err(net::CLOSE_BUSY); }
+        check_update_handoff(&sh.pending_update)?;
         let name = sh.shown_name(&st, &device);
         let listed = st.store.get(&device).cloned();
         let auto_accept = listed.as_ref().is_some_and(|d| d.auto_accept);
@@ -1231,7 +1248,7 @@ async fn admit_inner(
         let mut st = sh.st.lock().unwrap();
         st.asking = None;
         #[cfg(windows)]
-        if sh.pending_update.is_closed() { return Err(net::CLOSE_BUSY); }
+        check_update_handoff(&sh.pending_update)?;
         if !desktop_shown() { return Err(net::CLOSE_LOCKED); }
         match answer {
             Answer::Deny => return Err(net::CLOSE_DENIED),

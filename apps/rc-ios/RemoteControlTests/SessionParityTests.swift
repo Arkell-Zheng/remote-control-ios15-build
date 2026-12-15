@@ -2,6 +2,30 @@ import Foundation
 import XCTest
 
 final class SessionParityTests: XCTestCase {
+    func testOrdinaryFirstFrameTimeoutExcludesSuspendedAndSpecialSessions() {
+        func armed(connected: Bool = true, picture: Bool = false, hint: Int = 0,
+                   switching: Bool = false, background: Bool = false, noDisplay: Bool = false) -> Bool {
+            FirstFrameDeadline.shouldArm(connected: connected, hasFirstFrame: picture, hintCode: hint,
+                                         switching: switching, background: background, noDisplay: noDisplay)
+        }
+        XCTAssertTrue(armed())
+        XCTAssertFalse(armed(connected: false))
+        XCTAssertFalse(armed(picture: true))
+        XCTAssertFalse(armed(hint: 2))
+        XCTAssertFalse(armed(switching: true))
+        XCTAssertFalse(armed(background: true))
+        XCTAssertFalse(armed(noDisplay: true))
+    }
+
+    func testFirstFrameDeadlineAllowsOnlyOneAutomaticRetryPerWait() {
+        var deadline = FirstFrameDeadline()
+        XCTAssertTrue(deadline.takeRetry())
+        XCTAssertFalse(deadline.takeRetry())
+        XCTAssertFalse(deadline.takeRetry())
+        deadline = FirstFrameDeadline()
+        XCTAssertTrue(deadline.takeRetry())
+    }
+
     func testWindowCardsStayPutWhenTheHostChangesZOrder() {
         let shown = [window(1), window(2), window(3)]
         let changed = window(3, title: "New title")

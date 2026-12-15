@@ -4,6 +4,22 @@ struct VideoRecoveryGate {
     private(set) var keyEpoch: UInt64 = 0
     private(set) var waitingForKeyframe = true
     private(set) var lastRequestAt: Double?
+    private(set) var awaitingStreamInfo: Bool
+    static let failuresBeforeNotice = 3
+    var formatFailures = 0
+
+    init(awaitingStreamInfo: Bool = false) {
+        self.awaitingStreamInfo = awaitingStreamInfo
+    }
+
+    mutating func noteFormatFailure() -> Bool {
+        formatFailures += 1
+        return formatFailures == Self.failuresBeforeNotice
+    }
+
+    static func shouldReplaceLayer(terminal: Bool, firstFrameReported: Bool, failures: Int) -> Bool {
+        terminal || (!firstFrameReported && failures >= 2)
+    }
 
     mutating func acceptKeyframe() {
         keyEpoch &+= 1
@@ -13,6 +29,7 @@ struct VideoRecoveryGate {
 
     /// Starts the retry clock even when the host has not sent any frames yet.
     mutating func ensureRequested(now: Double) -> Bool {
+        awaitingStreamInfo = false
         guard waitingForKeyframe, lastRequestAt == nil else { return false }
         lastRequestAt = now
         return true
@@ -20,6 +37,7 @@ struct VideoRecoveryGate {
 
     /// Returns true when this broken chain needs an immediate request.
     mutating func loseFrame(after epoch: UInt64? = nil, now: Double) -> Bool {
+        guard !awaitingStreamInfo else { return false }
         if let epoch, epoch != keyEpoch { return false }
         waitingForKeyframe = true
         return ensureRequested(now: now)
@@ -28,6 +46,22 @@ struct VideoRecoveryGate {
     mutating func retryIfDue(now: Double, interval: Double) -> Bool {
         guard waitingForKeyframe, let lastRequestAt, now - lastRequestAt >= interval else { return false }
         self.lastRequestAt = now
+        return true
+    }
+}
+
+/// One automatic reconnect per uninterrupted wait for a picture, not per transport token.
+struct FirstFrameDeadline {
+    private var retried = false
+
+    static func shouldArm(connected: Bool, hasFirstFrame: Bool, hintCode: Int,
+                          switching: Bool, background: Bool, noDisplay: Bool) -> Bool {
+        connected && !hasFirstFrame && hintCode == 0 && !switching && !background && !noDisplay
+    }
+
+    mutating func takeRetry() -> Bool {
+        guard !retried else { return false }
+        retried = true
         return true
     }
 }

@@ -86,6 +86,34 @@ impl IMFAsyncCallback_Impl for EventCallback_Impl {
     }
 }
 
+// An asynchronous MFT can still return an older key while a newer request
+// is pending. Only a key at or after the failed input can satisfy that retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRequest {
+    Idle,
+    Pending,
+    RetryFrom(i64),
+}
+
+impl KeyRequest {
+    fn forced(&mut self, pts: i64, result: Result<()>) {
+        match result {
+            Ok(()) => *self = Self::Idle,
+            Err(err) if *self == Self::Pending => {
+                crate::log!("ForceKeyFrame failed; retrying on next input: {err:#}");
+                *self = Self::RetryFrom(pts);
+            }
+            Err(_) => {} // Keep the first failed timestamp across retries.
+        }
+    }
+
+    fn on_key(&mut self, pts: Option<i64>) {
+        if let Self::RetryFrom(from) = *self && pts.is_some_and(|t| t >= from) {
+            *self = Self::Idle;
+        }
+    }
+}
+
 struct MfEncoder {
     mft: IMFTransform,
     events: IMFMediaEventGenerator,
@@ -102,7 +130,7 @@ struct MfEncoder {
     vbv_frames: f64,
     is_intel: bool,
     index: i64,
-    key_next: bool,
+    key_next: KeyRequest,
     rate_changed: bool,
     /// Per frame given to the encoder and not yet out: (key frame asked for,
     /// bitrate changed just before it).
@@ -122,7 +150,7 @@ struct SwMfEncoder {
     height: u32,
     fps: u32,
     index: i64,
-    key_next: bool,
+    key_next: KeyRequest,
 }
 
 enum Backend {
@@ -389,7 +417,7 @@ impl Encoder {
 
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let seq_header = sequence_header(&mft);
+            let seq_header = sequence_header(&mft, opts.codec);
             let ev = CreateEventW(None, false, false, PCWSTR::null()).context("CreateEventW")?;
             let event_slot = Arc::new(EventSlot { ev: EventHandle(ev), result: Mutex::new(None) });
             let event_cb: IMFAsyncCallback = EventCallback { slot: event_slot.clone() }.into();
@@ -409,7 +437,7 @@ impl Encoder {
                 vbv_frames,
                 is_intel: name.contains("Intel"),
                 index: 0,
-                key_next: true,
+                key_next: KeyRequest::Pending,
                 rate_changed: false,
                 inputs: Default::default(),
             };
@@ -477,7 +505,7 @@ impl Encoder {
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
                 != 0;
             let out_buf_size = info.cbSize.max(512 * 1024);
-            let seq_header = sequence_header(&mft);
+            let seq_header = sequence_header(&mft, Codec::H264);
 
             Ok(Encoder {
                 backend: Backend::SwMf(SwMfEncoder {
@@ -490,7 +518,7 @@ impl Encoder {
                     height,
                     fps: fps.max(1),
                     index: 0,
-                    key_next: true,
+                    key_next: KeyRequest::Pending,
                 }),
                 name,
                 format: Codec::H264,
@@ -537,8 +565,8 @@ impl Encoder {
     pub fn request_key(&mut self) {
         match &mut self.backend {
             Backend::Qsv(q) => q.request_key(),
-            Backend::Mf(m) => m.key_next = true,
-            Backend::SwMf(s) => s.key_next = true,
+            Backend::Mf(m) => m.key_next = KeyRequest::Pending,
+            Backend::SwMf(s) => s.key_next = KeyRequest::Pending,
         }
     }
 
@@ -643,10 +671,8 @@ impl MfEncoder {
         }
         let dur = 10_000_000 / self.fps as i64;
         let sample = mf::sample_from_texture(nv12, self.index * dur, dur)?;
-        let asked = std::mem::take(&mut self.key_next);
-        if asked {
-            let _ = mf::set_u32(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1);
-        }
+        let force = (self.key_next != KeyRequest::Idle)
+            .then(|| mf::set_u32(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1));
         loop {
             match unsafe { self.mft.ProcessInput(0, &sample, 0) } {
                 Ok(()) => break,
@@ -656,20 +682,16 @@ impl MfEncoder {
                     self.credits = 0;
                     while self.credits == 0 {
                         if !self.pump(Some(deadline), rekeys_on_rate_change)? {
-                            if asked {
-                                self.key_next = true;
-                            }
                             return Ok(self.ready.pop_front());
                         }
                     }
                 }
-                Err(e) => {
-                    if asked {
-                        self.key_next = true;
-                    }
-                    return Err(e).context("ProcessInput");
-                }
+                Err(e) => return Err(e).context("ProcessInput"),
             }
+        }
+        let asked = force.is_some();
+        if let Some(result) = force {
+            self.key_next.forced(self.index * dur, result);
         }
         self.index += 1;
         self.credits -= 1;
@@ -753,31 +775,30 @@ impl MfEncoder {
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     let t = self.mft.GetOutputAvailableType(0, 0)?;
                     self.mft.SetOutputType(0, &t, 0)?;
-                    self.seq_header = sequence_header(&self.mft);
+                    self.seq_header = sequence_header(&self.mft, self.format);
                     return Ok(());
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
                 Err(e) => return Err(e).context("ProcessOutput"),
             }
             let sample = sample.context("encoder gave no sample")?;
-            let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+            let mut data = mf::bytes_from_sample(&sample)?;
+            let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 || mf::has_idr(&data, self.format);
             let qp = sample.GetUINT64(&MFSampleExtension_VideoEncodeQP).ok().map(|q| (q & 0xffff) as u32);
             let (asked, after_change) = self.inputs.pop_front().unwrap_or_default();
             if key && !asked && after_change && !*rekeys_on_rate_change {
                 *rekeys_on_rate_change = true;
                 crate::log!("encoder starts a key frame on every bitrate change; changing the bitrate rarely from now on");
             }
-            let mut data = mf::bytes_from_sample(&sample)?;
             // CBR encoders may pad frames with trailing zero bytes or filler data
             // NAL units (H.264 type 12 / HEVC type 38); decoders ignore both.
             let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
             data.truncate(data.len() - trailing_zeros);
             let filler = mf::strip_filler_nalus(&mut data, self.format);
             let padding = trailing_zeros + filler;
-            if key && !self.seq_header.is_empty() && !mf::has_stream_header(&data, self.format) {
-                let mut v = self.seq_header.clone();
-                v.append(&mut data);
-                data = v;
+            if key {
+                self.key_next.on_key(sample.GetSampleTime().ok());
+                complete_keyframe(&mut data, self.format, &mut self.seq_header);
             }
             self.ready.push_back(Encoded { data, key, qp, padding });
             Ok(())
@@ -791,29 +812,27 @@ impl SwMfEncoder {
         if nv12_packed.len() < expected {
             bail!("NV12 buffer too small: got {}, need {expected}", nv12_packed.len());
         }
-        if std::mem::take(&mut self.key_next)
-            && let Some(c) = self.codec.as_ref()
-        {
-            let _ = mf::set_u32(c, &CODECAPI_AVEncVideoForceKeyFrame, 1);
-        }
         let dur = 10_000_000 / self.fps as i64;
         let sample = mf::sample_from_bytes(&nv12_packed[..expected], self.index * dur)?;
         unsafe {
             sample.SetSampleDuration(dur)?;
         }
-        self.index += 1;
-
-        match unsafe { self.mft.ProcessInput(0, &sample, 0) } {
-            Ok(()) => {}
+        let force = self.codec.as_ref().filter(|_| self.key_next != KeyRequest::Idle)
+            .map(|c| mf::set_u32(c, &CODECAPI_AVEncVideoForceKeyFrame, 1));
+        let first = match unsafe { self.mft.ProcessInput(0, &sample, 0) } {
+            Ok(()) => None,
             Err(e) if e.code() == MF_E_NOTACCEPTING => {
                 let first = self.pull()?;
                 unsafe { self.mft.ProcessInput(0, &sample, 0) }.context("ProcessInput (software H.264)")?;
-                if first.is_some() {
-                    return Ok(first);
-                }
+                first
             }
             Err(e) => return Err(e).context("ProcessInput (software H.264)"),
+        };
+        if let Some(result) = force {
+            self.key_next.forced(self.index * dur, result);
         }
+        self.index += 1;
+        if first.is_some() { return Ok(first); }
         self.pull()
     }
 
@@ -845,21 +864,18 @@ impl SwMfEncoder {
                         data.truncate(data.len() - trailing_zeros);
                         let filler = mf::strip_filler_nalus(&mut data, Codec::H264);
                         let padding = trailing_zeros + filler;
-                        let nals = mf::nal_types(&data, Codec::H264);
                         let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0
-                            || nals.contains(&5);
-                        let has_header = nals.iter().any(|&t| Codec::H264.is_stream_header(t));
-                        if key && !has_header && !self.seq_header.is_empty() {
-                            let mut v = self.seq_header.clone();
-                            v.append(&mut data);
-                            data = v;
+                            || mf::has_idr(&data, Codec::H264);
+                        if key {
+                            self.key_next.on_key(sample.GetSampleTime().ok());
+                            complete_keyframe(&mut data, Codec::H264, &mut self.seq_header);
                         }
                         return Ok(Some(Encoded { data, key, qp: None, padding }));
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                         let t = self.mft.GetOutputAvailableType(0, 0)?;
                         self.mft.SetOutputType(0, &t, 0)?;
-                        self.seq_header = sequence_header(&self.mft);
+                        self.seq_header = sequence_header(&self.mft, Codec::H264);
                         let info = self.mft.GetOutputStreamInfo(0)?;
                         self.out_buf_size = self.out_buf_size.max(info.cbSize);
                         continue;
@@ -901,8 +917,62 @@ fn vbv_bits(bitrate: u32, fps: u32, frames: f64, intel_default: bool) -> u32 {
     (bitrate as f64 / fps.max(1) as f64 * frames).max(min) as u32
 }
 
-/// SPS/PPS the encoder publishes on its output type, if any.
-fn sequence_header(mft: &IMFTransform) -> Vec<u8> {
+/// Prefer a complete inline set. With a partial inline set, preserve the inline
+/// parameter sets and fill only the missing types from `cached` in canonical order,
+/// so a newer inline PPS/SPS update is never overwritten by an older cached one.
+fn complete_keyframe(data: &mut Vec<u8>, codec: Codec, cached: &mut Vec<u8>) {
+    let header = mf::stream_header(data, codec);
+    if !header.is_empty() {
+        *cached = header;
+        return;
+    }
+    if cached.is_empty() {
+        return;
+    }
+    let required: &[u8] = match codec {
+        Codec::H264 => &[7, 8],
+        Codec::Hevc => &[32, 33, 34],
+    };
+    let min_len = match codec {
+        Codec::H264 => 2,
+        Codec::Hevc => 3,
+    };
+    let mut merged = Vec::with_capacity(cached.len());
+    for &req in required {
+        let inline_unit = mf::nal_units(data)
+            .filter(|u| u.len() >= min_len && codec.nal_type(u[0]) == req)
+            .last();
+        let chosen = inline_unit.or_else(|| {
+            mf::nal_units(cached)
+                .filter(|u| u.len() >= min_len && codec.nal_type(u[0]) == req)
+                .last()
+        });
+        let Some(unit) = chosen else { return };
+        merged.extend_from_slice(&[0, 0, 0, 1]);
+        merged.extend_from_slice(unit);
+    }
+    let aud = if codec == Codec::H264 { 9 } else { 35 };
+    let mut out = Vec::with_capacity(data.len() + merged.len());
+    let mut inserted = false;
+    for unit in mf::nal_units(data) {
+        let Some(&first) = unit.first() else { continue };
+        let t = codec.nal_type(first);
+        if codec.is_stream_header(t) { continue; }
+        if !inserted && t != aud {
+            out.extend_from_slice(&merged);
+            inserted = true;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(unit);
+    }
+    if inserted {
+        *cached = merged;
+        *data = out;
+    }
+}
+
+/// Only cache complete sets from the current output type, including after a stream change.
+fn sequence_header(mft: &IMFTransform, codec: Codec) -> Vec<u8> {
     unsafe {
         let Ok(t) = mft.GetOutputCurrentType(0) else { return Vec::new() };
         let Ok(n) = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) else { return Vec::new() };
@@ -910,13 +980,62 @@ fn sequence_header(mft: &IMFTransform) -> Vec<u8> {
         if t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut v, None).is_err() {
             return Vec::new();
         }
-        v
+        mf::stream_header(&v, codec)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{INTEL_MF_MIN_VBV_BITS, default_speed, default_vbv_frames, vbv_bits};
+
+    #[test]
+    fn failed_force_retries_until_success_or_matching_key() {
+        use super::KeyRequest;
+        let mut request = KeyRequest::Pending;
+        request.forced(100, Err(anyhow::anyhow!("force failed")));
+        request.forced(200, Err(anyhow::anyhow!("retry failed")));
+        request.on_key(Some(99));
+        assert_eq!(request, KeyRequest::RetryFrom(100));
+        request.on_key(Some(100));
+        assert_eq!(request, KeyRequest::Idle);
+        request = KeyRequest::Pending;
+        request.on_key(Some(200));
+        assert_eq!(request, KeyRequest::Pending);
+        request.forced(300, Err(anyhow::anyhow!("force failed")));
+        request.forced(400, Ok(()));
+        assert_eq!(request, KeyRequest::Idle);
+    }
+
+    #[test]
+    fn keyframes_learn_inline_sets_and_replace_partial_headers_after_aud() {
+        use super::{Codec, complete_keyframe, mf};
+        for (codec, first, aud, sei, idr) in [
+            (Codec::H264, vec![0x67, 0x68], 9, 6, 0x65),
+            (Codec::Hevc, vec![64, 66, 68], 70, 78, 38),
+        ] {
+            let mut cache = Vec::new();
+            let mut frame = vec![0, 0, 1, idr, 1, 2];
+            complete_keyframe(&mut frame, codec, &mut cache);
+            assert!(cache.is_empty());
+            assert_eq!(frame, [0, 0, 1, idr, 1, 2]);
+            for generation in [3, 4] {
+                let header: Vec<_> = first.iter().flat_map(|&h| [0, 0, 0, 1, h, 1, generation]).collect();
+                let full = [header.as_slice(), &[0, 0, 1, idr, 1, 2]].concat();
+                frame = full.clone();
+                complete_keyframe(&mut frame, codec, &mut cache);
+                assert_eq!(frame, full);
+                assert_eq!(cache, header);
+                frame = vec![0, 0, 1, aud, 1, 9, 0, 0, 1, first[0], 1, 8, 0, 0, 1, sei, 1, 7, 0, 0, 1, idr, 1, 6];
+                complete_keyframe(&mut frame, codec, &mut cache);
+                let mut expected_header: Vec<u8> = vec![0, 0, 0, 1, first[0], 1, 8];
+                for &h in &first[1..] {
+                    expected_header.extend_from_slice(&[0, 0, 0, 1, h, 1, generation]);
+                }
+                assert_eq!(mf::stream_header(&frame, codec), expected_header);
+                assert_eq!(frame, [&[0, 0, 0, 1, aud, 1, 9][..], &expected_header, &[0, 0, 0, 1, sei, 1, 7, 0, 0, 0, 1, idr, 1, 6]].concat());
+            }
+        }
+    }
 
     #[test]
     fn default_speed_balances_quality_and_high_refresh() {
@@ -959,6 +1078,7 @@ mod tests {
                 assert!(!nals.is_empty(), "expected H.264 NAL units");
                 if frame.key {
                     assert!(nals.contains(&7), "key frame must include SPS");
+                    assert!(nals.contains(&8), "key frame must include PPS");
                     got_key = true;
                 }
                 got_frames += 1;

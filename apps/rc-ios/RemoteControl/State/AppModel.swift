@@ -47,7 +47,9 @@ final class AppModel: ObservableObject {
     @Published var devices: [DeviceItem] = []
     @Published var activeDevice: DeviceItem?
     @Published private var sessionDrafts: [String: String] = [:]
-    @Published var phase: SessionPhase = .idle
+    @Published var phase: SessionPhase = .idle {
+        didSet { updateFirstFrameTimeout() }
+    }
     @Published var sessionMessage = ""
     @Published var streamSize = CGSize(width: 1920, height: 1080)
     @Published var encoder = ""
@@ -73,12 +75,19 @@ final class AppModel: ObservableObject {
     /// the Mac keys, shortcuts and display controls instead of the Windows ones. Remembered per
     /// computer, so a reconnect does not flash the Windows controls first.
     @Published private(set) var hostMac = false
-    @Published var hintCode = 0
+    @Published var hintCode = 0 {
+        didSet { updateFirstFrameTimeout() }
+    }
     @Published var hintMessage = ""
     @Published var toast: String?
     @Published var pasteFeedback: Feedback?
     @Published var pasteBusy = false
-    @Published var hasFirstFrame = false
+    @Published var hasFirstFrame = false {
+        didSet {
+            if hasFirstFrame { firstFrameDeadline = FirstFrameDeadline() }
+            updateFirstFrameTimeout()
+        }
+    }
     @Published var touchMode: TouchMode = .trackpad
     @Published var cursor: CursorGlyph?
     @Published var cursorVisible = true
@@ -113,13 +122,19 @@ final class AppModel: ObservableObject {
     private var playingAudio = false
     private let pictureInPicture = PictureInPictureCoordinator()
     @Published private(set) var pictureInPicturePhase: PictureInPicturePhase = .idle
-    private var pictureInPictureBackgroundPolicy = PictureInPictureBackgroundPolicy()
+    private var pictureInPictureBackgroundPolicy = PictureInPictureBackgroundPolicy() {
+        didSet { updateFirstFrameTimeout() }
+    }
     private let volumeCommands = AudioVolumeCommands()
     private var localAudioVolume = LocalAudioVolume()
     private let clipboardBridge = ClipboardBridge()
     private var clipboardSync = ClipboardSyncEngine()
-    @Published private var monitorSwitch = MonitorSwitchGate()
+    @Published private var monitorSwitch = MonitorSwitchGate() {
+        didSet { updateFirstFrameTimeout() }
+    }
     private var monitorSwitchTimeout: DispatchWorkItem?
+    private var firstFrameTimeout: DispatchWorkItem?
+    private var firstFrameDeadline = FirstFrameDeadline()
     private var previewNeedsFreshCapture = false
     private var hasReportedMonitors = false
     private(set) var sessionGeneration: UInt64 = 0
@@ -639,7 +654,9 @@ final class AppModel: ObservableObject {
         connect(device, initialDisplay: nil)
     }
 
-    private func connect(_ device: DeviceItem, initialDisplay: MonitorInfo?, window: RunningWindowItem? = nil) {
+    private func connect(_ device: DeviceItem, initialDisplay: MonitorInfo?, window: RunningWindowItem? = nil,
+                         retryingFirstFrame: Bool = false) {
+        if !retryingFirstFrame { firstFrameDeadline = FirstFrameDeadline() }
         pictureInPicture.cancel()
         let targetLayer: AppLayer = initialDisplay == nil ? .hub : layer
         let watchMode: WindowWatchMode = targetLayer == .hub ? .full : (window == nil ? .off : .list)
@@ -653,7 +670,7 @@ final class AppModel: ObservableObject {
         localAudioVolume = LocalAudioVolume()
         volumeCommands.cancelAll()
         // For an explicit switch, discard video until this connection confirms the target.
-        bridge.video.reset(sessionToken: initialDisplay == nil ? generation : 0)
+        bridge.video.reset(sessionToken: initialDisplay == nil ? generation : 0, replaceRenderer: initialDisplay == nil)
         audioPlayer.reset(sessionToken: generation)
         layer = targetLayer
         activeDevice = device
@@ -878,7 +895,7 @@ final class AppModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: timeout)
     }
 
-    private func recoverPreviewAfterFocusFailure(_ message: String) {
+    private func recoverPreviewAfterFocusFailure(_ message: String, redialing: Bool = false) {
         guard monitorSwitch.step == .waitingForFocus else { return }
         resetMonitorSwitch()
         activeWindow = nil
@@ -886,8 +903,11 @@ final class AppModel: ObservableObject {
         // its read-only preview, but fullscreen must start on a fresh capture.
         previewNeedsFreshCapture = true
         hasFirstFrame = false
-        bridge.video.reset(sessionToken: sessionGeneration, replaceRenderer: true)
-        bridge.video.noteStreamInfo()
+        // A redial resets the renderer below and waits for the new stream's Info instead.
+        if !redialing {
+            bridge.video.reset(sessionToken: sessionGeneration, replaceRenderer: true)
+            bridge.video.noteStreamInfo()
+        }
         showToast(message)
     }
 
@@ -1341,14 +1361,52 @@ final class AppModel: ObservableObject {
 
     /// Until the new monitor's first frame shows, the old picture is not what input lands on:
     /// clear it and wait (the connecting overlay covers the screen meanwhile).
-    private func awaitNewPicture() {
+    private func awaitNewPicture(redialing: Bool = false) {
         pictureInPicture.cancel()
         if phase == .connected && hasFirstFrame { bridge.releaseAll() }
         onReleasedAll()
         onPictureChange()
         hostCursor.update(nil)
         hasFirstFrame = false
-        bridge.video.recover()
+        bridge.video.recover(
+            redialToken: redialing ? sessionGeneration : nil,
+            requestImmediately: !redialing && phase == .connected
+        )
+    }
+
+    private var waitingForFirstFrame: Bool {
+        FirstFrameDeadline.shouldArm(
+            connected: phase == .connected, hasFirstFrame: hasFirstFrame, hintCode: hintCode,
+            switching: monitorSwitch.isPending, background: backgroundSince != nil,
+            noDisplay: hasNoDisplay || (hasReportedMonitors && monitors.isEmpty)
+        )
+    }
+
+    private func updateFirstFrameTimeout() {
+        guard waitingForFirstFrame else {
+            firstFrameTimeout?.cancel()
+            firstFrameTimeout = nil
+            return
+        }
+        // Repeated metadata or status callbacks must not keep moving the deadline.
+        guard firstFrameTimeout == nil else { return }
+        let generation = sessionGeneration
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.sessionGeneration == generation, self.waitingForFirstFrame else { return }
+            self.firstFrameTimeout = nil
+            if let device = self.activeDevice, self.firstFrameDeadline.takeRetry() {
+                let targetDisplay: MonitorInfo? = self.layer == .fullscreen
+                    ? self.monitors.first(where: { $0.index == self.currentMonitor })
+                    : nil
+                let targetWindow: RunningWindowItem? = targetDisplay != nil ? self.activeWindow : nil
+                self.connect(device, initialDisplay: targetDisplay, window: targetWindow, retryingFirstFrame: true)
+            } else {
+                self.io.async { self.bridge.disconnect() }
+                self.onSessionState("error", self.tr("等待画面超时，请重新连接。", "Timed out waiting for video. Please reconnect."))
+            }
+        }
+        firstFrameTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
     }
 
     func showToast(_ message: String) {
@@ -1395,7 +1453,7 @@ final class AppModel: ObservableObject {
         let redialing = p == .connecting && (previous == .connected || previous == .paused || hasNoDisplay)
         if redialing && monitorSwitch.isPending {
             if monitorSwitch.step == .waitingForFocus {
-                recoverPreviewAfterFocusFailure("The connection changed before the window could be focused.")
+                recoverPreviewAfterFocusFailure("The connection changed before the window could be focused.", redialing: true)
             } else {
                 failMonitorSwitch("The connection changed before the selected display was ready. Reconnect to try again.")
                 return
@@ -1408,14 +1466,17 @@ final class AppModel: ObservableObject {
         }
         if redialing {
             // A redial opens a new control stream. Wait for its picture (or a fresh headless hint).
-            awaitNewPicture()
+            awaitNewPicture(redialing: true)
             hintCode = 0
             hintMessage = ""
             if createVirtualDisplayOpen { dismissCreateVirtualDisplay() }
             autoDisplayPromptHandled = false
         }
+        phase = p
         if p == .connected && previous == .paused && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
             awaitNewPicture()
+        } else if p == .connected && previous == .connecting && !hasFirstFrame && hintCode == 0 && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
+            bridge.video.noteStreamInfo()
         }
         if monitorSwitch.isPending && monitorSwitch.step != .waitingForFocus && p != previous {
             if p == .waitingConsent {
@@ -1425,7 +1486,6 @@ final class AppModel: ObservableObject {
                 armMonitorSwitchTimeout(seconds: 15)
             }
         }
-        phase = p
         if !(previous == .disconnected && p == .disconnected && message.isEmpty) {
             sessionMessage = Self.forThisDevice(message)
         }
@@ -1491,6 +1551,7 @@ final class AppModel: ObservableObject {
         let hadMonitors = !monitors.isEmpty
         hasReportedMonitors = true
         if monitors != list { monitors = list }
+        updateFirstFrameTimeout()
         let nextIndex = selected?.index ?? 0
         if currentMonitor != nextIndex { currentMonitor = nextIndex }
 

@@ -965,6 +965,10 @@ impl FrameQueue {
         }
     }
 
+    fn clear(&self) {
+        self.inner.lock().unwrap().frames.clear();
+    }
+
     fn close(&self) {
         let mut g = self.inner.lock().unwrap();
         g.closed = true;
@@ -1761,6 +1765,11 @@ async fn run_session(
 
         // A new connection (redialed or another line).
         let Some((new_conn, new_send, new_recv)) = fresh else { continue };
+        // Abort is asynchronous: wait for the old producer before clearing its frames.
+        if let Err(err) = (&mut tasks.video).await && !err.is_cancelled() {
+            tracing::error!(%err, "old video receiver failed during takeover");
+        }
+        frame_q.clear();
         reset_takeover_ui(cb.as_ref(), token, &mut hint);
         conn = new_conn;
         *conn_slot.lock().unwrap() = Some(conn.clone());
@@ -1769,6 +1778,9 @@ async fn run_session(
         dpi_ranges.clear();
         fast_rtt.reset();
         last_emitted_rtt = 0;
+        last_fps = 0;
+        last_kbps = 0;
+        last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away, &cb, token);
@@ -2261,6 +2273,25 @@ mod tests {
         assert_eq!(px(&out, 2)[3], 185);
         assert_eq!(px(&out, 4)[3], 185);
         assert_eq!(px(&out, 6), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn takeover_clears_old_frames_without_closing_the_queue() {
+        let queue = FrameQueue::new();
+        let frame = |frame, key| Delivered {
+            header: rc_proto::proto::FrameHeader {
+                key, hevc: false, yuv444: false, width: 1920, height: 1080, host_us: 0,
+            },
+            data: bytes::Bytes::from_static(b"picture"),
+            complete_at: Instant::now(),
+            frame,
+        };
+        assert!(matches!(queue.push(frame(9, true)), FramePush::Queued));
+        assert!(matches!(queue.push(frame(10, false)), FramePush::Queued));
+        queue.clear();
+        assert!(queue.inner.lock().unwrap().frames.is_empty());
+        assert!(matches!(queue.push(frame(0, true)), FramePush::Queued));
+        assert_eq!(queue.pop().unwrap().frame, 0);
     }
 
     #[test]

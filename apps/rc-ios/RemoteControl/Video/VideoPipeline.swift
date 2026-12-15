@@ -29,8 +29,6 @@ final class VideoPipeline {
     /// While waiting for a keyframe, ask again this often: a still screen sends no frames, so a
     /// lost or undecodable recovery keyframe would otherwise never be retried.
     private static let keyRetryInterval: CFTimeInterval = 1.5
-    /// Repeated format or decode failures before the user is told.
-    private static let failuresBeforeNotice = 3
 
     private let queue = DispatchQueue(label: "rc.video", qos: .userInteractive)
     // Decoder state (used only on `queue`).
@@ -40,7 +38,6 @@ final class VideoPipeline {
     private var decodeRecovery = VideoRecoveryGate()
     private var decodeGeneration: UInt64 = 0
     private var decodeSessionEpoch: UInt64 = 0
-    private var formatFailures = 0
     private var retryTimer: DispatchSourceTimer?
     // Shared by callback, decoder and main queues.
     private let inFlightLock = NSLock()
@@ -58,6 +55,7 @@ final class VideoPipeline {
     private var mainFirstFramePending = false
     private var mainPresentationEpoch: UInt64 = 0
     private var mainKeyEpoch: UInt64 = 0
+    private var mainBackpressureEpoch: UInt64 = .max
     private var mainLastSize = CGSize.zero
     private var mainDecodeFailures = 0
     private var decodeErrorShown = false
@@ -208,7 +206,7 @@ final class VideoPipeline {
     }
 
     /// New session: forget the old stream's format and wait for a keyframe.
-    func reset(sessionToken: UInt64, replaceRenderer: Bool = false) {
+    func reset(sessionToken: UInt64, replaceRenderer: Bool = false, awaitingStreamInfo: Bool = false) {
         inFlightLock.lock()
         activeSessionToken = sessionToken
         sessionResetEpoch &+= 1
@@ -222,6 +220,7 @@ final class VideoPipeline {
             let gen = self.mainGeneration
             self.mainFirstFrameReported = false
             self.mainKeyEpoch = 0
+            self.mainBackpressureEpoch = .max
             self.mainLastSize = .zero
             self.mainDecodeFailures = 0
             self.decodeErrorShown = false
@@ -238,8 +237,8 @@ final class VideoPipeline {
                 self.decodeSessionEpoch = sessionEpoch
                 self.format = nil
                 self.formatSets = []
-                self.decodeRecovery = VideoRecoveryGate()
-                self.formatFailures = 0
+                self.formatHevc = false
+                self.decodeRecovery = VideoRecoveryGate(awaitingStreamInfo: awaitingStreamInfo)
             }
         }
     }
@@ -257,19 +256,26 @@ final class VideoPipeline {
         }
     }
 
-    /// The layer stops decoding while the app is in the background; resume with a keyframe.
-    func recover() {
+    /// Resume the same stream after backgrounding, or forget the old stream on redial.
+    func recover(redialToken: UInt64? = nil, requestImmediately: Bool = true) {
+        if let redialToken {
+            // Redials reuse the bridge token, but must invalidate queued frames and layer readiness.
+            reset(sessionToken: redialToken, replaceRenderer: true, awaitingStreamInfo: true)
+            return
+        }
         onMain {
-            // Clear the old picture before reporting readiness, but keep the stream format.
             self.mainGeneration &+= 1
             let gen = self.mainGeneration
             self.mainFirstFrameReported = false
             self.mainKeyEpoch = 0
+            self.mainBackpressureEpoch = .max
             self.flushForRecovery()
             self.postDecodeReset {
                 self.decodeGeneration = gen
-                self.decodeRecovery = VideoRecoveryGate()
-                self.waitForKeyframe()
+                // Same-stream recovery must never re-arm awaitingStreamInfo: an Info callback
+                // may have already arrived before a foreground transition.
+                self.decodeRecovery = VideoRecoveryGate(awaitingStreamInfo: false)
+                if requestImmediately { self.waitForKeyframe() }
             }
         }
     }
@@ -317,7 +323,7 @@ final class VideoPipeline {
     private func decode(hevc: Bool, key: Bool, width: Int, height: Int, data: Data, sessionEpoch: UInt64) {
         var handedToMain = false
         defer { if !handedToMain { finishSample() } }
-        guard isCurrentSession(sessionEpoch) else { return }
+        guard isCurrentSession(sessionEpoch), !decodeRecovery.awaitingStreamInfo else { return }
         if decodeRecovery.waitingForKeyframe && !key {
             waitForKeyframe()
             return
@@ -326,8 +332,7 @@ final class VideoPipeline {
         let split = AnnexB.split(data, hevc: hevc)
         if !split.parameterSets.isEmpty {
             guard let sets = AnnexB.orderedParameterSets(split.parameterSets, hevc: hevc) else {
-                format = nil
-                formatSets = []
+                noteFormatFailure(hevc: hevc, width: width, height: height)
                 waitForKeyframe()
                 return
             }
@@ -361,20 +366,22 @@ final class VideoPipeline {
             format = f
             formatSets = sets
             formatHevc = hevc
-            formatFailures = 0
+            decodeRecovery.formatFailures = 0
         } else {
-            // Never decode new parameter sets with the old format.
-            format = nil
-            formatSets = []
-            formatFailures += 1
-            if formatFailures == Self.failuresBeforeNotice {
-                let message = Self.decodeErrorText(hevc: hevc, width: width, height: height)
-                let gen = decodeGeneration
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.mainGeneration == gen else { return }
-                    self.reportDecodeError(message)
-                }
-            }
+            noteFormatFailure(hevc: hevc, width: width, height: height)
+        }
+    }
+
+    private func noteFormatFailure(hevc: Bool, width: Int, height: Int) {
+        // Neither incomplete nor invalid parameter sets may reuse the previous format.
+        format = nil
+        formatSets = []
+        guard decodeRecovery.noteFormatFailure() else { return }
+        let message = Self.decodeErrorText(hevc: hevc, width: width, height: height)
+        let gen = decodeGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.mainGeneration == gen else { return }
+            self.reportDecodeError(message)
         }
     }
 
@@ -391,6 +398,12 @@ final class VideoPipeline {
         }
         if !isReadyForMoreMediaData {
             // The renderer's own queue can fill independently of the Swift queue.
+            // Count at most one failure per keyframe epoch before first picture so repeated
+            // backpressure cannot reset the readiness probe forever without replacing the layer.
+            if !mainFirstFrameReported && mainBackpressureEpoch != mainKeyEpoch {
+                mainBackpressureEpoch = mainKeyEpoch
+                noteMainDecodeFailure()
+            }
             recoverLayerForKeyframe(removeImage: !mainFirstFrameReported)
             if !key {
                 notifyDecoderOfLoss(generation: generation, epoch: epoch)
@@ -467,8 +480,11 @@ final class VideoPipeline {
 
     private func recoverLayerForKeyframe(removeImage: Bool) {
         invalidateFirstFrameCheck()
-        // A terminal .failed state without requiresFlushToResumeDecoding requires a fresh layer instance.
-        if rendererStatus == .failed && !requiresFlushToResumeDecoding {
+        // A silent pre-picture stall can survive a flush even without a .failed status.
+        if VideoRecoveryGate.shouldReplaceLayer(
+            terminal: rendererStatus == .failed && !requiresFlushToResumeDecoding,
+            firstFrameReported: mainFirstFrameReported, failures: mainDecodeFailures
+        ) {
             replaceDisplayLayer()
         } else {
             flushRenderer(removeImage: removeImage)
@@ -516,7 +532,7 @@ final class VideoPipeline {
 
     private func noteMainDecodeFailure() {
         mainDecodeFailures += 1
-        if mainDecodeFailures == Self.failuresBeforeNotice {
+        if mainDecodeFailures == VideoRecoveryGate.failuresBeforeNotice {
             reportDecodeError("视频解码失败，正在重试。如果画面一直出不来，请在画质里降低分辨率")
         }
     }
@@ -534,6 +550,7 @@ final class VideoPipeline {
     }
 
     private func retryKeyframeIfWaiting() {
+        guard isCurrentSession(decodeSessionEpoch) else { return }
         if decodeRecovery.retryIfDue(now: CACurrentMediaTime(), interval: Self.keyRetryInterval) {
             requestKeyframe()
         }
@@ -546,6 +563,7 @@ final class VideoPipeline {
     }
 
     private func waitForKeyframe(after epoch: UInt64? = nil) {
+        guard isCurrentSession(decodeSessionEpoch) else { return }
         if decodeRecovery.loseFrame(after: epoch, now: CACurrentMediaTime()) {
             requestKeyframe()
         }

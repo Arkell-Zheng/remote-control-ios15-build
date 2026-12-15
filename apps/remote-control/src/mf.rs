@@ -187,12 +187,11 @@ impl Codec {
         }
     }
 
-    /// Whether `nal_type` is the first parameter set in front of a key frame
-    /// (SPS for H.264, VPS for HEVC).
+    /// Parameter sets required together by a fresh decoder.
     pub fn is_stream_header(self, nal_type: u8) -> bool {
         match self {
-            Codec::H264 => nal_type == 7,
-            Codec::Hevc => nal_type == 32,
+            Codec::H264 => matches!(nal_type, 7 | 8),
+            Codec::Hevc => matches!(nal_type, 32..=34),
         }
     }
 
@@ -346,21 +345,65 @@ pub fn nal_types(b: &[u8], codec: Codec) -> Vec<u8> {
     out
 }
 
-/// Whether an Annex B byte stream contains a stream header NAL unit
-/// (SPS for H.264, VPS for HEVC), without allocating or scanning past the first match.
-pub fn has_stream_header(b: &[u8], codec: Codec) -> bool {
-    let mut i = 0;
-    while i + 3 < b.len() {
-        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
-            if codec.is_stream_header(codec.nal_type(b[i + 3])) {
-                return true;
-            }
-            i += 3;
-        } else {
-            i += 1;
+/// Minimum Annex B NAL length (codec NAL header + at least 1 payload byte) to avoid
+/// accepting header-only truncated NALs as valid parameter sets or IDR slices.
+fn min_nal_len(codec: Codec) -> usize {
+    match codec {
+        Codec::H264 => 2,
+        Codec::Hevc => 3,
+    }
+}
+
+/// Check the first coded slice of this access unit, even if the MFT omitted CleanPoint.
+pub fn has_idr(b: &[u8], codec: Codec) -> bool {
+    let min_len = min_nal_len(codec);
+    for unit in nal_units(b) {
+        let Some(&first) = unit.first() else { continue };
+        let t = codec.nal_type(first);
+        match codec {
+            Codec::H264 if (1..=5).contains(&t) => return t == 5 && unit.len() >= min_len,
+            Codec::Hevc if t <= 31 => return matches!(t, 19 | 20) && unit.len() >= min_len,
+            _ => {}
         }
     }
     false
+}
+
+/// Never mix a partial set from one access unit with a different cached set.
+pub fn has_stream_header(b: &[u8], codec: Codec) -> bool {
+    let min_len = min_nal_len(codec);
+    let mut mask = 0u8;
+    for unit in nal_units(b) {
+        if unit.len() < min_len { continue; }
+        let t = codec.nal_type(unit[0]);
+        match (codec, t) {
+            (Codec::H264, 7) => mask |= 1,
+            (Codec::H264, 8) => mask |= 2,
+            (Codec::Hevc, 32) => mask |= 1,
+            (Codec::Hevc, 33) => mask |= 2,
+            (Codec::Hevc, 34) => mask |= 4,
+            _ => {}
+        }
+    }
+    match codec {
+        Codec::H264 => mask == 0b11,
+        Codec::Hevc => mask == 0b111,
+    }
+}
+
+/// Extract only complete Annex B parameter sets, never the picture, AUD or SEI.
+pub fn stream_header(b: &[u8], codec: Codec) -> Vec<u8> {
+    let min_len = min_nal_len(codec);
+    let mut header = Vec::new();
+    if has_stream_header(b, codec) {
+        for unit in nal_units(b) {
+            if unit.len() >= min_len && codec.is_stream_header(codec.nal_type(unit[0])) {
+                header.extend_from_slice(&[0, 0, 0, 1]);
+                header.extend_from_slice(unit);
+            }
+        }
+    }
+    header
 }
 
 #[cfg(test)]
@@ -374,6 +417,30 @@ mod tests {
         let h = [0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1];
         assert_eq!(super::nal_types(&h, Codec::Hevc), vec![32, 33, 34, 19]);
         assert!(Codec::Hevc.is_stream_header(32) && Codec::H264.is_stream_header(7));
+    }
+
+    #[test]
+    fn extracts_only_complete_parameter_sets_and_identifies_idr() {
+        use super::{Codec::*, has_idr, stream_header};
+        let avc = [0, 0, 1, 9, 16, 0, 0, 0, 1, 0x67, 42, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 9];
+        assert_eq!(stream_header(&avc, H264), [0, 0, 0, 1, 0x67, 42, 0, 0, 0, 1, 0x68, 2]);
+        assert!(stream_header(&avc[..11], H264).is_empty());
+        assert!(has_idr(&avc, H264));
+        assert!(!has_idr(&[0, 0, 1, 0x41, 5], H264));
+
+        let hevc = [0, 0, 1, 64, 1, 5, 0, 0, 1, 66, 1, 6, 0, 0, 1, 68, 1, 7, 0, 0, 1, 38, 1, 8];
+        assert_eq!(super::nal_types(&stream_header(&hevc, Hevc), Hevc), [32, 33, 34]);
+        assert!(stream_header(&hevc[..12], Hevc).is_empty());
+        assert!(stream_header(&hevc[6..], Hevc).is_empty());
+        assert!(has_idr(&hevc, Hevc));
+        assert!(has_idr(&[0, 0, 0, 1, 40, 1, 8], Hevc));
+        assert!(!has_idr(&[0, 0, 1, 42, 1, 8], Hevc));
+
+        // Header-only truncated NALs must never count as valid parameter sets or IDR.
+        assert!(stream_header(&[0, 0, 1, 0x67, 0, 0, 1, 0x68], H264).is_empty());
+        assert!(!has_idr(&[0, 0, 1, 0x65], H264));
+        assert!(stream_header(&[0, 0, 1, 64, 1, 0, 0, 1, 66, 1, 0, 0, 1, 68, 1], Hevc).is_empty());
+        assert!(!has_idr(&[0, 0, 1, 38, 1], Hevc));
     }
 
     #[test]
@@ -429,14 +496,24 @@ mod tests {
             &[0, 0, 0, 1, 0x26, 0x01, 0xaa],
             // HEVC SPS + PPS without VPS
             &[0, 0, 0, 1, 0x42, 0x01, 0, 0, 1, 0x44, 0x01],
-            // HEVC VPS + SPS + PPS + IDR
+            // HEVC VPS + SPS + PPS + IDR (with payload bytes)
+            &[0, 0, 0, 1, 0x40, 0x01, 0xaa, 0, 0, 1, 0x42, 0x01, 0xbb, 0, 0, 1, 0x44, 0x01, 0xcc, 0, 0, 1, 0x26, 0x01, 0xdd],
+            // HEVC header-only truncated VPS + SPS + PPS + IDR (must be rejected)
             &[0, 0, 0, 1, 0x40, 0x01, 0, 0, 1, 0x42, 0x01, 0, 0, 1, 0x44, 0x01, 0, 0, 1, 0x26, 0x01],
             // HEVC AUD followed by VPS
-            &[0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1, 0x40, 0x01],
+            &[0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1, 0x40, 0x01, 0xaa],
         ];
         for &b in cases {
             for codec in [Codec::H264, Codec::Hevc] {
-                let expected = super::nal_types(b, codec).iter().any(|&t| codec.is_stream_header(t));
+                let min_len = super::min_nal_len(codec);
+                let nals: Vec<u8> = super::nal_units(b)
+                    .filter(|u| u.len() >= min_len)
+                    .map(|u| codec.nal_type(u[0]))
+                    .collect();
+                let expected = match codec {
+                    Codec::H264 => (7..=8).all(|t| nals.contains(&t)),
+                    Codec::Hevc => (32..=34).all(|t| nals.contains(&t)),
+                };
                 assert_eq!(super::has_stream_header(b, codec), expected, "codec={codec:?}, bytes={b:02x?}");
             }
         }
