@@ -742,7 +742,8 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
         }
         MonAction::MoreGameMouse => {
             st.more_menu = false;
-            window::request_game_mouse(); // activate after this popup has closed
+            st.more_guide = false;
+            window::request_game_mouse(); // menu start runs after this no-activate popup closes
         }
         MonAction::MoreSendSas => {
             st.more_menu = false;

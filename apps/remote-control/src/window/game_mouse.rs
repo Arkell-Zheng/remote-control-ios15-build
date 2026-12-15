@@ -1,5 +1,6 @@
 //! Opt-in foreground mouse capture. All OS ownership lives on the viewer's UI thread.
 use super::*;
+use crate::{hotkeys::Action, i18n::{is_en, tr}};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
@@ -22,15 +23,16 @@ struct AutoState {
     remote_want: bool,
     auto_suppressed: bool,
     manual: bool,
+    rearm_on_click: bool,
 }
 
 impl AutoState {
-    const DEFAULT: Self = Self { remote_want: false, auto_suppressed: false, manual: false };
+    const DEFAULT: Self = Self { remote_want: false, auto_suppressed: false, manual: false, rearm_on_click: false };
 
     fn on_remote(&mut self, want: bool, is_active: bool) -> AutoAction {
         if want {
             self.remote_want = true;
-            if !self.auto_suppressed && !is_active {
+            if self.should_sync_auto(is_active) {
                 AutoAction::StartAuto
             } else {
                 AutoAction::None
@@ -47,16 +49,25 @@ impl AutoState {
     }
 
     fn on_manual_start(&mut self, is_active: bool) {
+        self.rearm_on_click = false;
         self.auto_suppressed = false;
         if is_active {
             self.manual = true;
         }
     }
 
-    fn on_manual_release(&mut self) {
+    fn on_manual_release(&mut self, release_input: bool, is_active: bool) {
+        self.rearm_on_click = release_input && (is_active || self.remote_want || self.rearm_on_click);
         if self.remote_want {
             self.auto_suppressed = true;
         }
+    }
+
+    fn take_rearm(&mut self) -> bool {
+        if !self.rearm_on_click { return false; }
+        self.rearm_on_click = false;
+        self.auto_suppressed = false;
+        true
     }
 
     fn on_stop(&mut self) {
@@ -68,7 +79,7 @@ impl AutoState {
     }
 
     fn should_sync_auto(&self, is_active: bool) -> bool {
-        self.remote_want && !self.auto_suppressed && !is_active
+        self.remote_want && !self.auto_suppressed && !self.rearm_on_click && !is_active
     }
 }
 
@@ -82,6 +93,8 @@ thread_local! {
     static ESC: Cell<EscHold> = const { Cell::new(EscHold { since: None, fired: false }) };
     /// An automatic start (the host's game hid its cursor) told how to leave once.
     static AUTO_NOTICE_SHOWN: Cell<bool> = const { Cell::new(false) };
+    /// Persistent banner shown while game mouse is manually off but the host game still locks the cursor.
+    static LOCK_NOTICE_SHOWN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// From the keyboard hook: an Esc event. True when Esc has been held long
@@ -104,13 +117,22 @@ pub(super) fn active() -> bool { MODE.load(Ordering::Acquire) & 1 != 0 }
 
 /// How long the notice "game mouse is on, here is how to leave" stays up.
 const NOTICE_SHOWN: Duration = Duration::from_secs(5);
-/// Holding Esc this long (ms) leaves game mouse, for whoever does not know
-/// Ctrl+Alt+Shift+Z; Esc itself still goes to the host as always.
+/// Holding Esc this long (ms) leaves game mouse even with shortcuts disabled.
+/// Esc itself still goes to the host as always.
 const ESC_HOLD_MS: u32 = 1000;
 
-/// The keys that leave game mouse, in words (title bar, menu, notice).
-pub(crate) fn how_to_leave() -> &'static str {
-    crate::i18n::tr("Ctrl+Alt+Shift+Z 或长按 Esc 退出", "Ctrl+Alt+Shift+Z or hold Esc to leave")
+/// The title and capture notice follow the current profile, including disabled bindings.
+pub(super) fn how_to_leave() -> String {
+    let keys = viewer_hotkeys();
+    let mut steps = Vec::new();
+    if let Some(key) = keys.get(Action::GameMouse) {
+        steps.push(if is_en() { format!("{key} to toggle") } else { format!("{key} 切换") });
+    }
+    if let Some(key) = keys.get(Action::Release) {
+        steps.push(if is_en() { format!("{key} to release") } else { format!("{key} 释放键鼠") });
+    }
+    steps.push(tr("长按 Esc 退出", "Hold Esc to leave").to_owned());
+    steps.join(" · ")
 }
 
 /// Longest wait (ms) for the next auto-repeated Esc while it is held: the
@@ -245,17 +267,40 @@ fn register(target: Option<HWND>) -> windows::core::Result<()> {
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
-pub(super) fn start_manual() {
-    HINT.lock().unwrap().suppressed = false;
-    if !captured() && STATE.get().is_some_and(|s| s.input) {
-        super::capture();
+pub(super) fn start_manual(from_menu: bool) {
+    // The no-activate popup has closed by the time this message reaches the viewer.
+    if from_menu {
+        unsafe { let _ = SetForegroundWindow(hwnd()); }
     }
+    if unsafe { GetForegroundWindow() } != hwnd() || !super::input() {
+        start_failed();
+        return;
+    }
+    if !captured() { super::capture(); }
+    HINT.lock().unwrap().suppressed = false;
     AUTO.with(|a| {
         let mut s = a.get();
         s.on_manual_start(active());
         a.set(s);
     });
-    start_with(true);
+    if !start_with(true) {
+        start_failed();
+        return;
+    }
+    let title = if from_menu && viewer_hotkeys().get(Action::GameMouse).is_some() {
+        tr("游戏鼠标已开启，窗口化 3D 游戏推荐用快捷键原地切换", "Game mouse on. Use the shortcut in windowed 3D games.")
+    } else {
+        tr("游戏鼠标已开启", "Game mouse is on")
+    };
+    super::notice::show(title, &how_to_leave(), NOTICE_SHOWN);
+}
+
+fn start_failed() {
+    super::notice::show(
+        tr("游戏鼠标未开启", "Game mouse could not start"),
+        tr("请确认可控制远端，点击画面聚焦后重试", "Check control access, click the picture and retry."),
+        NOTICE_SHOWN,
+    );
 }
 
 fn start_auto() {
@@ -271,6 +316,9 @@ fn set_remote(want: bool, suppressed: bool) {
         a.set(s);
         act
     });
+    if !want {
+        hide_lock_notice();
+    }
     match action {
         AutoAction::None => {}
         AutoAction::StartAuto => start_auto(),
@@ -278,16 +326,108 @@ fn set_remote(want: bool, suppressed: bool) {
     }
 }
 
-pub(super) fn manual_release() {
-    AUTO.with(|a| {
+fn remote_lock_notice_line() -> String {
+    match viewer_hotkeys().get(Action::GameMouse) {
+        Some(key) => {
+            if is_en() {
+                format!("Remote game still locks the mouse: press Esc / Alt+Tab to unlock, or {key} to return.")
+            } else {
+                format!("远端游戏仍锁定鼠标：按游戏 Esc / Alt+Tab 解锁，或按 {key} 回到游戏")
+            }
+        }
+        None => tr(
+            "远端游戏仍锁定鼠标：按游戏 Esc / Alt+Tab 解锁，或从菜单开启游戏鼠标",
+            "Remote game still locks the mouse: press Esc / Alt+Tab to unlock, or re-enable Game mouse from the menu.",
+        )
+        .to_owned(),
+    }
+}
+
+fn show_lock_notice() {
+    LOCK_NOTICE_SHOWN.set(true);
+    super::notice::show_persistent(tr("游戏鼠标已关闭", "Game mouse is off"), &remote_lock_notice_line());
+}
+
+pub(super) fn hide_lock_notice() {
+    if LOCK_NOTICE_SHOWN.replace(false) {
+        super::notice::hide();
+    }
+}
+
+pub(super) fn sync_lock_notice() {
+    let visible = !active()
+        && captured()
+        && CONNECTED.load(Ordering::Acquire)
+        && !no_display()
+        && !super::boss_hidden()
+        && show_arrow_after_manual_off()
+        && unsafe {
+            let h = hwnd();
+            !h.is_invalid()
+                && GetForegroundWindow() == h
+                && !IsIconic(h).as_bool()
+                && IsWindowVisible(h).as_bool()
+        };
+    if visible {
+        show_lock_notice();
+    } else {
+        hide_lock_notice();
+    }
+}
+
+/// Only Release hands control to the local PC until the next picture click.
+/// A toggle-off, long Esc or hidden session must not arm a future capture.
+pub(super) fn manual_release(release_input: bool) {
+    let was_active = active();
+    let remote_locked = AUTO.with(|a| {
         let mut s = a.get();
         let mut hint = HINT.lock().unwrap();
         hint.suppressed = hint.want;
         s.remote_want |= hint.want;
-        s.on_manual_release();
+        s.on_manual_release(release_input, was_active);
         a.set(s);
+        hint.want
     });
     stop("manual release");
+    if show_remote_lock_notice(was_active, remote_locked, release_input, super::boss_hidden()) {
+        show_lock_notice();
+    } else {
+        hide_lock_notice();
+    }
+}
+
+fn show_remote_lock_notice(was_active: bool, remote_locked: bool, release_input: bool, boss_hidden: bool) -> bool {
+    was_active && remote_locked && !release_input && !boss_hidden
+}
+
+pub(super) fn show_arrow_after_manual_off() -> bool {
+    let state = AUTO.get();
+    state.auto_suppressed && !state.rearm_on_click && HINT.lock().unwrap().want
+}
+
+pub(super) fn rearm_on_click() -> bool {
+    let mut state = AUTO.get();
+    if !state.take_rearm() { return false; }
+    AUTO.set(state);
+    let want = {
+        let mut hint = HINT.lock().unwrap();
+        hint.suppressed = false;
+        hint.want
+    };
+    let pic = picture();
+    if !pic.is_invalid() && unsafe { GetFocus() } != pic {
+        unsafe { let _ = SetFocus(Some(pic)); }
+    }
+    // With a live host hint, keep following it (Esc opening a game menu should release).
+    // Windowed games without a hint need an explicit start instead.
+    if !start_with(!want) {
+        start_failed();
+        return false;
+    }
+    if !want {
+        super::notice::show(tr("游戏鼠标已开启", "Game mouse is on"), &how_to_leave(), NOTICE_SHOWN);
+    }
+    true
 }
 
 pub(super) fn reset(reason: &'static str) {
@@ -297,6 +437,7 @@ pub(super) fn reset(reason: &'static str) {
         a.set(s);
     });
     stop(reason);
+    hide_lock_notice();
 }
 
 pub(super) fn sync_auto() {
@@ -305,38 +446,39 @@ pub(super) fn sync_auto() {
     }
 }
 
-fn start_with(manual: bool) {
+fn start_with(manual: bool) -> bool {
+    if active() { return true; }
     let pic = picture();
-    if active() || !CONNECTED.load(Ordering::Acquire) || !captured() || no_display()
+    if !CONNECTED.load(Ordering::Acquire) || !captured() || no_display()
         || !HAS_FRAME.load(Ordering::Acquire) || crate::toolbar::has_popup()
         || crate::toolbar::has_modal_popup()
         || unsafe { GetForegroundWindow() } != hwnd() || pic.is_invalid()
-    { return; }
+    { return false; }
     unsafe {
-        // Only an explicit toolbar action can move keyboard focus into the picture.
+        // Only explicit user actions can move keyboard focus into the picture.
         if manual && GetFocus() != pic { let _ = SetFocus(Some(pic)); }
-        if GetFocus() != pic { return; }
+        if GetFocus() != pic { return false; }
         if !manual {
             // Foreground keyboard focus is not pointer consent: it may be on a
             // toolbar, another monitor, or another app that the user hasn't clicked.
             let mut p = POINT::default();
-            if GetCursorPos(&mut p).is_err() || WindowFromPoint(p) != pic { return; }
+            if GetCursorPos(&mut p).is_err() || WindowFromPoint(p) != pic { return false; }
         }
         // SetFocus can synchronously trigger WM_SETFOCUS -> sync_auto.
         if active() {
             if manual { AUTO.with(|a| { let mut s = a.get(); s.on_manual_start(true); a.set(s); }); }
-            return;
+            return true;
         }
         let mut r = RECT::default();
-        if GetWindowRect(pic, &mut r).is_err() || r.right - r.left < 8 || r.bottom - r.top < 8 { return; }
+        if GetWindowRect(pic, &mut r).is_err() || r.right - r.left < 8 || r.bottom - r.top < 8 { return false; }
         let x = r.left + (r.right - r.left) / 2;
         let y = r.top + (r.bottom - r.top) / 2;
         let anchor = RECT { left: x, top: y, right: x + 1, bottom: y + 1 };
         // Never trap the pointer if registration fails; never recenter it per event.
-        if let Err(e) = register(Some(pic)) { log!("game mouse: raw input unavailable: {e}"); return; }
+        if let Err(e) = register(Some(pic)) { log!("game mouse: raw input unavailable: {e}"); return false; }
         if let Err(e) = ClipCursor(Some(&anchor)) {
             let _ = register(None);
-            log!("game mouse: cursor confinement unavailable: {e}"); return;
+            log!("game mouse: cursor confinement unavailable: {e}"); return false;
         }
         let mut applied = anchor;
         let _ = GetClipCursor(&mut applied);
@@ -352,13 +494,15 @@ fn start_with(manual: bool) {
         set_active(true);
         SetCursor(None);
     }
+    hide_lock_notice();
     set_host_cursor(None);
     log!("game mouse: started ({})", if manual { "manual" } else { "auto" });
     show_title(hwnd());
     // The pointer is gone now; say how to get it back (an automatic start, once a session).
-    if manual || !AUTO_NOTICE_SHOWN.replace(true) {
-        super::notice::show(crate::i18n::tr("游戏鼠标已开启", "Game mouse is on"), how_to_leave(), NOTICE_SHOWN);
+    if !manual && !AUTO_NOTICE_SHOWN.replace(true) {
+        super::notice::show(tr("游戏鼠标已开启", "Game mouse is on"), &how_to_leave(), NOTICE_SHOWN);
     }
+    true
 }
 
 pub(super) fn stop(reason: &'static str) { end_capture(true, reason); }
@@ -370,7 +514,11 @@ fn end_capture(release_buttons: bool, reason: &'static str) {
         a.set(s);
     });
     let Some(ours) = LOCK.take() else { return };
+    if let Some(s) = STATE.get() {
+        s.invalidate_absolute_position();
+    }
     set_active(false);
+    LOCK_NOTICE_SHOWN.set(false);
     super::notice::hide();
     // A press that was going on belongs to this capture, not the next one.
     ESC.set(EscHold::default());
@@ -570,6 +718,15 @@ mod tests {
     }
 
     #[test]
+    fn only_active_manual_off_with_a_live_hint_shows_remote_lock_notice() {
+        assert!(show_remote_lock_notice(true, true, false, false));
+        assert!(!show_remote_lock_notice(false, true, false, false));
+        assert!(!show_remote_lock_notice(true, false, false, false));
+        assert!(!show_remote_lock_notice(true, true, true, false));
+        assert!(!show_remote_lock_notice(true, true, false, true));
+    }
+
+    #[test]
     fn game_mouse_drops_old_motion_after_capture_release_and_reentry() {
         let mode = |ms: u64, on: bool| (ms << 1) | u64::from(on);
         assert!(permits(0, false, Some(10), 12));
@@ -598,7 +755,7 @@ mod tests {
     fn auto_state_manual_release_suppresses_until_remote_false() {
         let mut s = AutoState::DEFAULT;
         assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
-        s.on_manual_release();
+        s.on_manual_release(false, true);
         s.on_stop();
         assert!(s.remote_want);
         assert!(s.auto_suppressed);
@@ -611,6 +768,31 @@ mod tests {
         assert!(!s.auto_suppressed);
         // Next remote true auto-starts again.
         assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
+    }
+
+    #[test]
+    fn release_waits_for_one_picture_click_even_across_focus_and_hint_changes() {
+        let mut s = AutoState::DEFAULT;
+        s.on_manual_release(true, false);
+        assert!(!s.take_rearm()); // ordinary desktop
+        s.on_manual_release(true, true); // manual game capture with no host hint
+        s.on_stop();
+        assert!(s.take_rearm());
+        assert!(!s.take_rearm());
+        s.on_remote(true, false);
+        s.on_manual_release(true, false); // host wants capture, but the viewer lost focus
+        s.on_stop();
+        assert!(s.auto_suppressed);
+        assert!(!s.should_sync_auto(false));
+        s.on_remote(false, false);
+        assert_eq!(s.on_remote(true, false), AutoAction::None);
+        assert!(s.take_rearm());
+        assert!(s.should_sync_auto(false));
+        assert!(!s.take_rearm());
+        s.on_manual_release(true, true);
+        s.on_manual_release(false, true); // explicit off / held Esc overrides a pending click
+        assert!(!s.take_rearm());
+        assert!(s.auto_suppressed);
     }
 
     #[test]
@@ -627,7 +809,8 @@ mod tests {
     fn auto_state_reset_clears_remote_want_and_suppression() {
         let mut s = AutoState::DEFAULT;
         assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
-        s.on_manual_release();
+        s.on_manual_release(true, true);
+        assert!(s.rearm_on_click);
         assert!(s.remote_want);
         assert!(s.auto_suppressed);
         s.on_reset();

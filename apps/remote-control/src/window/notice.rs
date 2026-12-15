@@ -53,6 +53,15 @@ fn window_for(owner: HWND) -> Option<HWND> {
 
 /// Shows `title` over `line`, centred near the top of the picture, for `shown`.
 pub(super) fn show(title: &str, line: &str, shown: Duration) {
+    show_inner(title, line, Some(shown));
+}
+
+/// Shows `title` over `line` until `hide()` or another notice replaces it.
+pub(super) fn show_persistent(title: &str, line: &str) {
+    show_inner(title, line, None);
+}
+
+fn show_inner(title: &str, line: &str, shown: Option<Duration>) {
     let (owner, pic) = (hwnd(), picture());
     let mut r = RECT::default();
     if owner.is_invalid() || pic.is_invalid() || unsafe { GetWindowRect(pic, &mut r) }.is_err() {
@@ -76,8 +85,11 @@ pub(super) fn show(title: &str, line: &str, shown: Duration) {
     let radius = px(12) as f32;
     c.present_layered_with(h, x, y, |x, y, rgb| (rgb, 0.94 * gdi::coverage(card, radius, x, y)));
     unsafe {
+        let _ = KillTimer(Some(h), HIDE_TIMER);
         let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        SetTimer(Some(h), HIDE_TIMER, shown.as_millis().min(u32::MAX as u128) as u32, None);
+        if let Some(shown) = shown {
+            SetTimer(Some(h), HIDE_TIMER, shown.as_millis().min(u32::MAX as u128) as u32, None);
+        }
     }
 }
 

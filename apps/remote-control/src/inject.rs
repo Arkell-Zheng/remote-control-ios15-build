@@ -12,6 +12,7 @@ use std::{
 use crate::proto::{MAX_TOUCH_CONTACTS, TouchFrame, TouchPhase};
 use windows::Win32::{
     Foundation::{POINT, RECT},
+    Graphics::Gdi::ClientToScreen,
     UI::{
         Controls::{
             CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
@@ -33,9 +34,10 @@ use windows::Win32::{
             },
         },
         WindowsAndMessaging::{
-            GetCursorPos, GetSystemMetrics, MSG, PM_NOREMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE, PEN_MASK_NONE,
-            PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+            GetClassNameW, GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, MSG,
+            PM_NOREMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE, PEN_MASK_NONE,
+            PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, XBUTTON1, XBUTTON2,
         },
     },
 };
@@ -51,6 +53,7 @@ pub struct Injector {
     pen_device: Option<Option<HSYNTHETICPOINTERDEVICE>>,
     touch_device: Option<HSYNTHETICPOINTERDEVICE>,
     touch_slots: TouchSlots,
+    touch_log_at: [Option<Instant>; 3],
     touch_commit_at: Option<Instant>,
     touch_heartbeat_at: Option<Instant>,
     pen_down: bool,
@@ -150,10 +153,19 @@ fn query_virtual_desktop() -> RECT {
     }
 }
 
-fn touch_error(site: &str, e: &windows::core::Error) {
-    let hresult = e.code().0 as u32;
-    let win32 = (hresult >> 16 == 0x8007).then_some(hresult & 0xffff);
-    crate::log!("input: native touch win32_error site={site} hresult=0x{hresult:08X} win32={win32:?}: {e}");
+#[derive(Debug, Clone, Copy)]
+enum TouchLog {
+    Gate,
+    Create,
+    Inject,
+}
+
+fn touch_log_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 /// Minimum interval after the first contact's `DOWN` before a standalone `UPDATE`
@@ -226,6 +238,7 @@ impl Injector {
             pen_device: None,
             touch_device: None,
             touch_slots: [None; MAX_TOUCH_CONTACTS],
+            touch_log_at: [None; 3],
             touch_commit_at: None,
             touch_heartbeat_at: None,
             pen_down: false,
@@ -254,14 +267,34 @@ impl Injector {
         }
     }
 
-    fn touch_target_valid(&mut self, not_ready: &impl Fn(RECT) -> Option<&'static str>) -> bool {
-        let reason = not_ready(self.display)
-            .or_else(|| (!crate::desktop::user_desktop_shown()).then_some("desktop_not_shown"))
-            .or_else(|| crate::desktop::switched().then_some("desktop_switched"));
-        if let Some(reason) = reason {
-            self.cancel_touch(reason);
+    fn touch_log(&mut self, stage: TouchLog, reason: &str, error: Option<&windows::core::Error>) {
+        if touch_log_due(&mut self.touch_log_at[stage as usize], Instant::now()) {
+            let hresult = error.map(|e| e.code().0 as u32);
+            let win32 = hresult.filter(|code| code >> 16 == 0x8007).map(|code| code & 0xffff);
+            crate::log!("input: native touch stage={stage:?} reason={reason} hresult={hresult:#x?} win32={win32:?}");
         }
-        reason.is_none()
+    }
+
+    fn accept_touch_desktop(&mut self, state: windows::core::Result<crate::desktop::TouchDesktop>) -> bool {
+        use crate::desktop::TouchDesktop::*;
+        let (reason, error) = match state {
+            Ok(Ready) => return true,
+            Ok(NotDefault) => ("desktop_not_shown", None),
+            Ok(Switched | NeedsAttach) => ("desktop_switched", None),
+            Err(ref e) => ("desktop_probe_failed", Some(e)),
+        };
+        self.touch_log(TouchLog::Gate, reason, error);
+        // A failed probe is not permission to send even a cancellation frame.
+        self.clear_touch(false);
+        false
+    }
+
+    fn touch_target_valid(&mut self, not_ready: &impl Fn(RECT) -> Option<&'static str>) -> bool {
+        if let Some(reason) = not_ready(self.display) {
+            self.cancel_touch(reason);
+            return false;
+        }
+        self.accept_touch_desktop(crate::desktop::touch_desktop())
     }
 
     /// Windows `win32k` holds a newly-injected `POINTER_FLAG_DOWN` until either a
@@ -305,22 +338,32 @@ impl Injector {
                 true
             }
             Err(e) => {
-                touch_error(site, &e);
-                self.cancel_touch("inject_err");
+                self.touch_log(TouchLog::Inject, site, Some(&e));
+                self.cancel_touch_if_safe();
                 false
             }
         }
     }
 
-    pub fn cancel_touch(&mut self, _reason: &str) {
+    pub fn cancel_touch(&mut self, reason: &str) {
+        self.touch_log(TouchLog::Gate, reason, None);
+        self.cancel_touch_if_safe();
+    }
+
+    fn cancel_touch_if_safe(&mut self) {
+        let may_submit = self.touch_device.is_some() && self.touching()
+            && matches!(crate::desktop::touch_desktop(), Ok(crate::desktop::TouchDesktop::Ready));
+        self.clear_touch(may_submit);
+    }
+
+    fn clear_touch(&mut self, may_submit: bool) {
         if let Some(dev) = self.touch_device.take() {
-            // Never replay old contacts onto a new desktop.
-            if self.touching() && crate::desktop::user_desktop_shown() && !crate::desktop::switched() {
+            if may_submit {
                 let contacts: Vec<_> = self.touch_slots.iter().enumerate().filter_map(|(id, p)| {
                     p.map(|p| touch_input(id, POINTER_FLAG_CANCELED | POINTER_FLAG_UP, p))
                 }).collect();
                 if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &contacts) } {
-                    touch_error("cancel", &e);
+                    self.touch_log(TouchLog::Inject, "cancel", Some(&e));
                 }
             }
             unsafe { DestroySyntheticPointerDevice(dev) };
@@ -335,8 +378,6 @@ impl Injector {
             Some("empty_frame")
         } else if self.display.right <= self.display.left || self.display.bottom <= self.display.top {
             Some("invalid_display")
-        } else if !crate::desktop::user_desktop_shown() {
-            Some("desktop_not_shown")
         } else {
             None
         };
@@ -344,27 +385,55 @@ impl Injector {
             self.cancel_touch(reason);
             return;
         }
-        if crate::desktop::switched() {
-            self.cancel_touch("desktop_switched");
-            if !matches!(crate::desktop::follow(), Ok(Some(name)) if name.eq_ignore_ascii_case("Default")) {
+        use crate::desktop::TouchDesktop::*;
+        let state = crate::desktop::touch_desktop();
+        let first_attach = matches!(state, Ok(NeedsAttach)) && !self.touching()
+            && frame.contacts().iter().all(|c| c.phase == TouchPhase::Down);
+        let switched = matches!(state, Ok(Switched));
+        if first_attach || switched {
+            if switched {
+                self.accept_touch_desktop(state);
+            }
+            // Attach for a later frame on a switch; keep the first clean DOWN
+            // in service mode if the thread has never attached before.
+            match crate::desktop::follow_touch() {
+                Ok(Some(name)) if name.eq_ignore_ascii_case("Default") => {}
+                Ok(_) => {
+                    self.accept_touch_desktop(Ok(NotDefault));
+                    return;
+                }
+                Err(e) => {
+                    self.touch_log(TouchLog::Gate, "desktop_follow_failed", e.downcast_ref());
+                    self.clear_touch(false);
+                    return;
+                }
+            }
+            if switched || !self.touch_target_valid(not_ready) {
                 return;
             }
+        } else if !self.accept_touch_desktop(state) {
+            return;
         }
         self.refresh_virtual_desktop(!self.touching());
         let was_touching = self.touching();
         let mut inputs = [POINTER_TYPE_INFO::default(); MAX_TOUCH_CONTACTS];
         let next = match prepare_touch(&self.touch_slots, frame, &self.display, &self.virt, &mut inputs) {
             Ok(next) => next,
-            Err(_) => {
+            Err((reason, _)) => {
                 // A MOVE arriving after a display change must not become a DOWN.
-                self.cancel_touch("prepare_mismatch");
+                self.cancel_touch(reason);
                 return;
             }
         };
         let has_down = frame.contacts().iter().any(|c| c.phase == TouchPhase::Down);
         if self.touch_device.is_none() {
-            self.touch_device = unsafe { CreateSyntheticPointerDevice(PT_TOUCH, MAX_TOUCH_CONTACTS as u32, POINTER_FEEDBACK_DEFAULT) }
-                .inspect_err(|e| touch_error("create_device", e)).ok();
+            match unsafe { CreateSyntheticPointerDevice(PT_TOUCH, MAX_TOUCH_CONTACTS as u32, POINTER_FEEDBACK_DEFAULT) } {
+                Ok(dev) => self.touch_device = Some(dev),
+                Err(e) => {
+                    self.touch_log(TouchLog::Create, "create_device", Some(&e));
+                    return;
+                }
+            }
         }
         let Some(dev) = self.touch_device else {
             return;
@@ -375,8 +444,8 @@ impl Injector {
         if simultaneous {
             let id = usize::from(frame.contacts()[0].id);
             if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &inputs[..1]) } {
-                touch_error("first_down", &e);
-                self.cancel_touch("inject_err");
+                self.touch_log(TouchLog::Inject, "first_down", Some(&e));
+                self.cancel_touch_if_safe();
                 return;
             }
             self.touch_slots[id] = next[id];
@@ -402,8 +471,8 @@ impl Injector {
                 self.touch_frame_submitted(Instant::now(), !was_touching && !simultaneous && has_down);
             }
             Err(e) => {
-                touch_error(if !was_touching && !simultaneous && has_down { "first_down" } else { "frame" }, &e);
-                self.cancel_touch("inject_err");
+                self.touch_log(TouchLog::Inject, if !was_touching && !simultaneous && has_down { "first_down" } else { "frame" }, Some(&e));
+                self.cancel_touch_if_safe();
             }
         }
     }
@@ -558,12 +627,54 @@ impl Injector {
         send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
     }
 
-    /// Relative physical mouse movement (for Android `requestPointerCapture`).
+    fn query_unclipped_foreground_anchor(&self) -> Option<(RECT, i32, i32)> {
+        follow_desktop(false);
+        unsafe {
+            let mut clip = RECT::default();
+            let clip_opt = GetClipCursor(&mut clip).is_ok().then_some(clip);
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() {
+                return None;
+            }
+            let mut class_buf = [0u16; 64];
+            let len = GetClassNameW(fg, &mut class_buf) as usize;
+            let class_name = String::from_utf16_lossy(&class_buf[..len.min(class_buf.len())]);
+            let mut client = RECT::default();
+            if GetClientRect(fg, &mut client).is_err() {
+                return None;
+            }
+            let mut tl = POINT { x: client.left, y: client.top };
+            let mut br = POINT { x: client.right, y: client.bottom };
+            if !ClientToScreen(fg, &mut tl).as_bool() || !ClientToScreen(fg, &mut br).as_bool() {
+                return None;
+            }
+            let fg_client = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+            unclipped_foreground_anchor(self.display, self.virt, clip_opt, fg_client, &class_name)
+        }
+    }
+
+    /// Relative physical mouse movement (for game mouse and Android `requestPointerCapture`).
     pub fn move_delta(&mut self, dx: i16, dy: i16) {
         if dx == 0 && dy == 0 {
             return;
         }
+        self.refresh_virtual_desktop(false);
+        let anchor = self.query_unclipped_foreground_anchor();
+        if let Some((bounds, cx, cy)) = anchor {
+            let mut p = POINT::default();
+            if unsafe { GetCursorPos(&mut p) }.is_err()
+                || p.x < bounds.left || p.x >= bounds.right
+                || p.y < bounds.top || p.y >= bounds.bottom
+            {
+                unsafe { let _ = SetCursorPos(cx, cy); }
+            }
+        }
         send(&[mouse(dx as i32, dy as i32, 0, MOUSEEVENTF_MOVE)]);
+        // Windowed 3D games that read Raw Input without ClipCursor let SendInput drift
+        // the OS cursor outside the window; SetCursorPos recenter does not emit WM_INPUT.
+        if let Some((_, cx, cy)) = anchor {
+            unsafe { let _ = SetCursorPos(cx, cy); }
+        }
     }
 
     pub fn button(&mut self, button: u8, down: bool) {
@@ -675,7 +786,11 @@ impl Injector {
 
     /// Lets go of everything the viewer pressed (focus lost or disconnected).
     pub fn release_all(&mut self, reason: &str) {
-        self.cancel_touch(reason);
+        if self.touching() {
+            self.cancel_touch(reason);
+        } else {
+            self.clear_touch(false);
+        }
         if self.pen_down
             && let Some(Some(dev)) = self.pen_device
         {
@@ -764,9 +879,108 @@ fn desktop_to_synthetic_pointer(virt: &RECT, px: i32, py: i32) -> (i32, i32) {
     ((px - virt.left).clamp(0, max_x), (py - virt.top).clamp(0, max_y))
 }
 
+/// Returns the visible screen bounds and center of an unclipped foreground app window
+/// on `disp`, so relative mouse injection cannot drift the host pointer outside it.
+fn unclipped_foreground_anchor(
+    disp: RECT,
+    virt: RECT,
+    clip: Option<RECT>,
+    fg_client: RECT,
+    class_name: &str,
+) -> Option<(RECT, i32, i32)> {
+    if matches!(
+        class_name,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return None;
+    }
+    if let Some(c) = clip {
+        let clipped = c.left > virt.left || c.top > virt.top || c.right < virt.right || c.bottom < virt.bottom;
+        if clipped {
+            return None;
+        }
+    }
+    let left = fg_client.left.max(disp.left);
+    let top = fg_client.top.max(disp.top);
+    let right = fg_client.right.min(disp.right);
+    let bottom = fg_client.bottom.min(disp.bottom);
+    if right - left < 16 || bottom - top < 16 {
+        return None;
+    }
+    let bounds = RECT { left, top, right, bottom };
+    Some((bounds, left + (right - left) / 2, top + (bottom - top) / 2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unclipped_foreground_anchor_pins_only_unclipped_app_windows() {
+        let disp = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let virt = disp;
+        let win = RECT { left: 200, top: 100, right: 1200, bottom: 700 };
+        assert_eq!(
+            unclipped_foreground_anchor(disp, virt, Some(virt), win, "WindowedGame"),
+            Some((win, 700, 400))
+        );
+        // Locked game already holds ClipCursor: leave it untouched.
+        let lock = RECT { left: 699, top: 399, right: 700, bottom: 400 };
+        assert_eq!(unclipped_foreground_anchor(disp, virt, Some(lock), win, "LockedGame"), None);
+        // Desktop and taskbar must not be pinned.
+        for cls in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            assert_eq!(unclipped_foreground_anchor(disp, virt, Some(virt), disp, cls), None);
+        }
+        // Partially off-screen window is clamped to the streamed display.
+        let off = RECT { left: 1520, top: 100, right: 2320, bottom: 700 };
+        assert_eq!(
+            unclipped_foreground_anchor(disp, virt, None, off, "WindowedGame"),
+            Some((RECT { left: 1520, top: 100, right: 1920, bottom: 700 }, 1720, 400))
+        );
+    }
+
+    #[test]
+    fn unsafe_touch_desktop_discards_contacts_until_a_fresh_down() {
+        use crate::desktop::TouchDesktop::*;
+        use crate::proto::TouchContact;
+        for state in [
+            Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED)),
+            Ok(Switched),
+            Ok(NotDefault),
+        ] {
+            let mut inj = Injector::new(RECT { left: 0, top: 0, right: 100, bottom: 100 });
+            inj.touch_slots[3] = Some(POINT { x: 20, y: 20 });
+            inj.touch_commit_at = Some(Instant::now());
+            inj.touch_heartbeat_at = Some(Instant::now());
+            assert!(!inj.accept_touch_desktop(state));
+            assert!(!inj.touching());
+            assert!(inj.touch_flush_deadline().is_none());
+            assert!(inj.accept_touch_desktop(Ok(Ready)));
+            let frame = |phase| TouchFrame::new(vec![TouchContact { id: 3, phase, x: 10, y: 10 }]).unwrap();
+            let mut out = [POINTER_TYPE_INFO::default(); MAX_TOUCH_CONTACTS];
+            assert_eq!(prepare_touch(&inj.touch_slots, &frame(TouchPhase::Move), &inj.display, &inj.virt, &mut out),
+                Err(("move_on_empty", 3)));
+            assert_eq!(prepare_touch(&inj.touch_slots, &frame(TouchPhase::Up), &inj.display, &inj.virt, &mut out),
+                Err(("up_on_empty", 3)));
+            let next = prepare_touch(&inj.touch_slots, &frame(TouchPhase::Down), &inj.display, &inj.virt, &mut out).unwrap();
+            assert!(next[3].is_some());
+            assert!(unsafe { out[0].Anonymous.touchInfo.pointerInfo.pointerFlags }.contains(POINTER_FLAG_DOWN));
+        }
+    }
+
+    #[test]
+    fn high_rate_touch_logs_are_bounded_independently_by_stage() {
+        let mut slots = [None; 3];
+        let now = Instant::now();
+        for stage in [TouchLog::Gate, TouchLog::Create, TouchLog::Inject] {
+            assert!(touch_log_due(&mut slots[stage as usize], now));
+        }
+        for ms in 1..1000 {
+            assert!(!touch_log_due(&mut slots[TouchLog::Gate as usize], now + Duration::from_millis(ms)));
+            assert!(!touch_log_due(&mut slots[TouchLog::Inject as usize], now + Duration::from_millis(ms)));
+        }
+        assert!(touch_log_due(&mut slots[TouchLog::Gate as usize], now + Duration::from_secs(1)));
+    }
 
     #[test]
     fn expired_touch_flush_drops_contacts_on_a_retired_target() {

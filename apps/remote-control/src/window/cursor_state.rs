@@ -293,6 +293,10 @@ fn should_hide_cursor_at(is_fullscreen: bool, cursor_y_in_pic: Option<i32>, top_
     !matches!(cursor_y_in_pic, Some(y) if y <= top_safe_px)
 }
 
+fn hide_remote_cursor(is_fullscreen: bool, cursor_y: Option<i32>, safe_px: i32, manual_off: bool) -> bool {
+    !manual_off && should_hide_cursor_at(is_fullscreen, cursor_y, safe_px)
+}
+
 fn drain_evicted_built(evicted: &[u32]) -> Vec<HCURSOR> {
     if evicted.is_empty() {
         return Vec::new();
@@ -341,7 +345,11 @@ fn remote_hcursor() -> (Option<Option<HCURSOR>>, Vec<HCURSOR>) {
                 (None, FULLSCREEN_TOP_CURSOR_SAFE_PX)
             };
             return (
-                if should_hide_cursor_at(fullscreen(), cursor_y, safe_px) { Some(None) } else { None },
+                if hide_remote_cursor(fullscreen(), cursor_y, safe_px, game_mouse::show_arrow_after_manual_off()) {
+                    Some(None)
+                } else {
+                    None
+                },
                 to_destroy,
             );
         }
@@ -484,6 +492,14 @@ mod tests {
             viewer_cursor_target_size(72, 72, (2880, 1920), (2176, 1180), Some((2880, 1920))),
             (44, 44)
         );
+    }
+
+    #[test]
+    fn manual_off_uses_the_local_arrow_for_a_hidden_fullscreen_cursor() {
+        assert!(!super::hide_remote_cursor(true, Some(300), 20, true));
+        assert!(super::hide_remote_cursor(true, Some(300), 20, false));
+        assert!(!super::hide_remote_cursor(true, Some(20), 20, false));
+        assert!(!super::hide_remote_cursor(false, Some(300), 20, false));
     }
 
     #[test]
