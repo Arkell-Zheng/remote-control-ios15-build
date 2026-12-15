@@ -1144,6 +1144,7 @@ fn more_guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
         (tr("老板模式", "Boss mode"), label(Action::Boss)),
         (tr("全屏 / 退出全屏", "Toggle fullscreen"), label(Action::Fullscreen)),
         (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), label(Action::Release)),
+        (tr("切换游戏鼠标", "Toggle game mouse"), label(Action::GameMouse)),
         (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc").to_owned()),
         (tr("退出远程会话", "Close remote session"), label(Action::Quit)),
         (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9".to_owned()),
@@ -1275,13 +1276,15 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
     let f = c.font(px(13), false);
     let f_xs = c.font(px(11), false);
     let pad = px(6);
-    let sas = crate::window::viewer_hotkeys().get(crate::hotkeys::Action::Sas).map(|h| h.to_string());
+    let keys = window::viewer_hotkeys();
+    let sas = keys.get(crate::hotkeys::Action::Sas).map(|h| h.to_string());
+    let game_mouse = keys.get(crate::hotkeys::Action::GameMouse).map(|h| h.to_string());
     let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
     if look.input {
         items.push((
             ActionIconKind::GameMouse,
             tr("游戏鼠标", "Game mouse"),
-            Some(window::game_mouse_how_to_leave()),
+            game_mouse.as_deref(),
             MonAction::MoreGameMouse,
         ));
     }

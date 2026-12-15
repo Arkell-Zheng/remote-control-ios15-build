@@ -91,6 +91,7 @@ impl App {
                             Action::Release => tr("释放键鼠焦点", "Release input"),
                             Action::Sas => tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
                             Action::Quit => tr("退出远程会话", "Quit session"),
+                            Action::GameMouse => tr("切换游戏鼠标", "Toggle game mouse"),
                         };
                         let binding = keys.get(action);
                         let recording = current_rec == Some(action);

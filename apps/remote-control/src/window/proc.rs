@@ -377,6 +377,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                 super::refresh_boss_available();
                 set_focused(true);
                 refresh_cursor(picture());
+                game_mouse::sync_lock_notice();
             }
             invalidate_caption(hwnd);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -392,9 +393,9 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             let _ = SetFocus(Some(picture()));
         },
         WM_APP_GAME_MOUSE => match wparam.0 {
-            1 => game_mouse::start_manual(),
+            1 => game_mouse::start_manual(true),
             2 | 3 => game_mouse::apply_hint(lparam.0 as u32, wparam.0 == 2),
-            4 => game_mouse::manual_release(),
+            4 => game_mouse::manual_release(false),
             _ => game_mouse::reset("session/display reset"),
         },
         WM_APP_LOCK_KEYS => {
@@ -443,6 +444,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             invalidate_caption(hwnd);
             crate::toolbar::follow();
             crate::quality::follow_window(hwnd);
+            game_mouse::sync_lock_notice();
             let cb = RESIZE_WAKE.lock().unwrap().clone();
             if let Some(f) = cb {
                 f();
@@ -453,6 +455,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             game_mouse::stop("window move");
             crate::toolbar::follow();
             crate::quality::follow_window(hwnd);
+            game_mouse::sync_lock_notice();
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_DISPLAYCHANGE => {

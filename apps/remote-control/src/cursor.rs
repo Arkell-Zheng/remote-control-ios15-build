@@ -558,10 +558,6 @@ fn rect_non_empty(r: RECT) -> bool {
     r.right > r.left && r.bottom > r.top
 }
 
-fn rects_intersect(a: RECT, b: RECT) -> bool {
-    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
-}
-
 fn is_clipped_on_display(
     disp: RECT,
     clip: Option<RECT>,
@@ -581,13 +577,17 @@ fn is_clipped_on_display(
         || clip.top > virtual_screen.top
         || clip.right < virtual_screen.right
         || clip.bottom < virtual_screen.bottom;
-    if !strictly_smaller || !rects_intersect(clip, disp) {
+    if !strictly_smaller {
         return false;
     }
     let Some(fg) = fg_rect else {
         return false;
     };
-    rect_non_empty(fg) && rects_intersect(fg, disp)
+    let left = clip.left.max(fg.left).max(disp.left);
+    let top = clip.top.max(fg.top).max(disp.top);
+    let right = clip.right.min(fg.right).min(disp.right);
+    let bottom = clip.bottom.min(fg.bottom).min(disp.bottom);
+    left < right && top < bottom
 }
 
 fn query_clipped_on_display(disp: RECT) -> bool {
@@ -1057,6 +1057,18 @@ mod tests {
         let mut hint = RelativeMouseHint::for_viewer(legacy | CAN_PRIVATE_POPOUT | CAN_RELATIVE_MOUSE).unwrap();
         let updates: Vec<_> = [true, true, true, false, false].into_iter().filter_map(|sample| hint.observe(sample)).collect();
         assert_eq!(updates, [Msg::RelativeMouse { active: true }, Msg::RelativeMouse { active: false }]);
+    }
+
+    #[test]
+    fn relative_mouse_clip_requires_shared_area_on_the_streamed_display() {
+        let disp = RECT { left: 0, top: 0, right: 100, bottom: 100 };
+        let clip = RECT { left: 10, top: 10, right: 40, bottom: 40 };
+        let separate = RECT { left: 50, top: 10, right: 90, bottom: 40 };
+        assert!(!is_clipped_on_display(disp, Some(clip), disp, Some(separate)));
+        let touching = RECT { left: 40, ..separate };
+        assert!(!is_clipped_on_display(disp, Some(clip), disp, Some(touching)));
+        let overlapping = RECT { left: 39, ..separate };
+        assert!(is_clipped_on_display(disp, Some(clip), disp, Some(overlapping)));
     }
 
     #[test]

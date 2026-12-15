@@ -99,7 +99,9 @@ pub fn request_game_mouse() {
     let h = hwnd();
     if !h.is_invalid() {
         unsafe {
-            let _ = PostMessageW(Some(h), WM_APP_GAME_MOUSE, WPARAM(1), LPARAM(0));
+            if let Err(err) = PostMessageW(Some(h), WM_APP_GAME_MOUSE, WPARAM(1), LPARAM(0)) {
+                log!("game mouse menu dispatch: {err}");
+            }
         }
     }
 }
@@ -219,7 +221,7 @@ pub(super) fn releasing_capture() -> bool {
 
 /// Ctrl+Alt+Shift+Z: the host lets go of everything, the local system gets keys and mouse back.
 pub(super) fn release() {
-    game_mouse::manual_release();
+    game_mouse::manual_release(true);
     if let Some(s) = STATE.get() {
         s.captured.store(false, Ordering::Relaxed);
     }
@@ -292,6 +294,7 @@ pub(super) fn release_on_focus_loss() {
 pub(super) fn deactivate() {
     set_focused(false);
     release_on_focus_loss();
+    game_mouse::hide_lock_notice();
     SKIP_UP.set(0);
     remove_hook();
     release_mouse_capture();
@@ -446,12 +449,8 @@ pub(super) fn mouse_move(hwnd: HWND, lparam: LPARAM) {
     let mine = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let (sx, sy) = (p.x, p.y);
     let away = outside || hands_off_to(sx, sy, mine);
-    if let Some(s) = STATE.get() {
-        let mut last = s.last_pos.lock().unwrap();
-        if *last == (x, y, sx, sy) {
-            return;
-        }
-        *last = (x, y, sx, sy);
+    if STATE.get().is_some_and(|s| !s.absolute_position_changed((x, y, sx, sy))) {
+        return;
     }
     set_host_cursor(None);
     if away {
@@ -502,13 +501,17 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         }
         return;
     }
-    if !captured() {
-        if pressed && STATE.get().is_some_and(|s| s.input) {
+    let was_captured = captured();
+    if pressed && STATE.get().is_some_and(|s| s.input) {
+        // Deactivation restores ordinary capture on Alt+Tab, not the game capture.
+        if !was_captured { capture(); }
+        let restarted = game_mouse::rearm_on_click();
+        if !was_captured || restarted {
             SKIP_UP.set(SKIP_UP.get() | bit);
-            capture();
+            return;
         }
-        return;
     }
+    if !was_captured { return; }
     mouse_move(pic, lparam);
     unsafe {
         if pressed {
@@ -590,6 +593,13 @@ pub(super) fn run_shortcut(action: Action) {
             super::toggle_fullscreen();
         }
         Action::Release => release(),
+        Action::GameMouse => {
+            if game_mouse::active() {
+                game_mouse::manual_release(false);
+            } else {
+                game_mouse::start_manual(false);
+            }
+        }
         Action::Sas => send_sas(),
         Action::Quit => disconnect(),
     }
@@ -600,6 +610,20 @@ mod tests {
     use super::{outside, should_install_hook, should_release_mouse_capture};
     use crate::window::cursor_state::should_hide_cursor;
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn relative_exit_invalidates_absolute_position_even_at_the_same_point() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let ctrl = crate::view::CtrlTx::new(tx, std::time::Instant::now());
+        let state = super::super::WindowState::new(ctrl, (800, 600), true, false);
+        let anchor = (0, 0, 0, 0);
+        assert!(state.absolute_position_changed(anchor));
+        assert!(!state.absolute_position_changed(anchor));
+        state.invalidate_absolute_position();
+        assert!(state.last_pos.lock().unwrap().is_none());
+        assert!(state.absolute_position_changed(anchor));
+        assert!(!state.absolute_position_changed(anchor));
+    }
 
     #[test]
     fn a_pointer_outside_the_client_area_has_left_the_picture() {

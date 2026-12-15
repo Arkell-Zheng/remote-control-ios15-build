@@ -456,6 +456,7 @@ impl Settings {
         // computer's own, so it goes; paste the relay's code to use it.
         let mut given: Vec<Vec<RelayUrl>> = Vec::new();
         let mut hotkey_values = hotkeys::Action::ALL.map(|a| Ok(s.hotkeys.get(a)));
+        let mut game_mouse_set = false;
         if let Ok(text) = std::fs::read_to_string(path) {
             for line in text.lines() {
                 match line.split_once('=') {
@@ -490,6 +491,7 @@ impl Settings {
                     }
                     Some((key, value)) if key.starts_with("hk_") => {
                         if let Some(action) = hotkeys::Action::ALL.into_iter().find(|a| a.setting() == key) {
+                            game_mouse_set |= action == hotkeys::Action::GameMouse;
                             hotkey_values[action as usize] = hotkeys::Hotkeys::parse_value(value);
                         }
                     }
@@ -497,8 +499,12 @@ impl Settings {
                 }
             }
         }
-        let [a, b, c, d, e] = hotkey_values;
-        let parsed = (|| hotkeys::Hotkeys::new([a?, b?, c?, d?, e?]))();
+        let [a, b, c, d, e, mut game_mouse] = hotkey_values;
+        // An older profile may already use the new default for another action.
+        if !game_mouse_set && [a, b, c, d, e].contains(&game_mouse) {
+            game_mouse = Ok(None);
+        }
+        let parsed = (|| hotkeys::Hotkeys::new([a?, b?, c?, d?, e?, game_mouse?]))();
         match parsed {
             Ok(keys) => s.hotkeys = keys,
             Err(err) => crate::log!("invalid hotkeys in {}: {err}; using defaults", path.display()),
@@ -769,6 +775,24 @@ mod tests {
         assert_eq!(settings.hotkeys, keys);
         std::fs::write(&path, "hk_boss=-\nhk_fullscreen=F11\nhk_quit=F11\n").unwrap();
         assert_eq!(Settings::load(&path).hotkeys, hotkeys::Hotkeys::default());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_shortcuts_keep_existing_game_mouse_binding() {
+        use hotkeys::Action;
+        let dir = temp("legacy-game-mouse");
+        let path = settings_path(&dir.join("device.key"));
+        std::fs::write(&path, "hk_boss=-\nhk_fullscreen=F11\nhk_quit=Ctrl+Alt+Shift+G\n").unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.hotkeys.get(Action::Boss), None);
+        assert_eq!(s.hotkeys.get(Action::Fullscreen), Some("F11".parse().unwrap()));
+        assert_eq!(s.hotkeys.get(Action::Quit), Some("Ctrl+Alt+Shift+G".parse().unwrap()));
+        assert_eq!(s.hotkeys.get(Action::GameMouse), None);
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).hotkeys, s.hotkeys);
+        std::fs::write(&path, "hk_quit=Ctrl+Alt+Shift+G\nhk_game_mouse=F12\n").unwrap();
+        assert_eq!(Settings::load(&path).hotkeys.get(Action::GameMouse), Some("F12".parse().unwrap()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

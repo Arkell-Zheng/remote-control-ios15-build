@@ -484,6 +484,8 @@ fn more_menu_opens_and_closes_user_guide_subview() {
         })
         .collect();
     assert!(texts.contains(&"Ctrl+Alt+Shift+Z"));
+    assert!(texts.contains(&"Ctrl+Alt+Shift+G"));
+    assert!(texts.contains(&tr("长按 Esc", "Hold Esc")));
     assert!(texts.contains(&"Ctrl+Alt+Shift+Q"));
     assert!(texts.contains(&"Ctrl+Alt+End"));
 
@@ -558,9 +560,26 @@ fn mac_host_menus_offer_no_virtual_displays_or_ctrl_alt_del() {
     assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenGuide), None);
     let guide = texts(&more_menu_layout(&px, &st, &look, &PAL_DARK));
     assert!(guide.iter().any(|t| t == "Command"));
+    assert!(guide.iter().any(|t| t == "Ctrl+Alt+Shift+G"));
+    assert!(guide.iter().any(|t| t == tr("长按 Esc", "Hold Esc")));
     assert!(guide.iter().any(|t| t.starts_with(crate::mac_keys::FORCE_QUIT_PC) && t.ends_with("End")));
     // No Mac key symbols: the Windows UI font has none.
     assert!(!guide.iter().any(|t| t.contains(['⌘', '⌥', '⌃', '⇧'])));
+}
+
+#[test]
+fn game_mouse_is_a_shortcut_action_only_for_interactive_sessions() {
+    let st = test_state();
+    let mut look = test_look();
+    for mac in [false, true] {
+        look.host_mac = mac;
+        for input in [true, false] {
+            look.input = input;
+            let menu = more_menu_layout(&|v| v, &st, &look, &PAL_DARK);
+            assert_eq!(texts(&menu).iter().any(|t| t == "Ctrl+Alt+Shift+G"), input);
+            assert_eq!(paint_hits(&menu, &st).iter().any(|(a, _)| *a == MonAction::MoreGameMouse), input);
+        }
+    }
 }
 
 #[test]

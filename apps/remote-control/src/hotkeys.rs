@@ -156,15 +156,17 @@ pub(crate) enum Action {
     Release,
     Sas,
     Quit,
+    GameMouse,
 }
 
 impl Action {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Boss,
         Self::Fullscreen,
         Self::Release,
         Self::Sas,
         Self::Quit,
+        Self::GameMouse,
     ];
 
     pub(crate) fn setting(self) -> &'static str {
@@ -174,12 +176,13 @@ impl Action {
             Self::Release => "hk_release",
             Self::Sas => "hk_sas",
             Self::Quit => "hk_quit",
+            Self::GameMouse => "hk_game_mouse",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Hotkeys([Option<Hotkey>; 5]);
+pub(crate) struct Hotkeys([Option<Hotkey>; 6]);
 
 impl Default for Hotkeys {
     fn default() -> Self {
@@ -189,6 +192,7 @@ impl Default for Hotkeys {
             key(b'Z', CTRL | ALT | SHIFT),
             key(0x23, CTRL | ALT),
             key(b'Q', CTRL | ALT | SHIFT),
+            key(b'G', CTRL | ALT | SHIFT),
         ])
     }
 }
@@ -208,7 +212,7 @@ impl Hotkeys {
         Self::new(entries)
     }
 
-    pub(crate) fn new(entries: [Option<Hotkey>; 5]) -> Result<Self, &'static str> {
+    pub(crate) fn new(entries: [Option<Hotkey>; 6]) -> Result<Self, &'static str> {
         for (i, action) in Action::ALL.into_iter().enumerate() {
             let Some(h) = entries[i] else { continue };
             if action == Action::Boss {
@@ -241,13 +245,13 @@ impl Hotkeys {
         }
     }
 
-    /// Write five fields in Action::ALL order; use `-` for disabled.
+    /// Read six fields in Action::ALL order; use `-` for disabled.
     #[cfg(all(windows, win_mac_desktop))]
     pub(crate) fn parse_fields(fields: &[&str]) -> Result<Self, &'static str> {
         if fields.len() != Action::ALL.len() {
-            return Err("expected five shortcut fields");
+            return Err("expected six shortcut fields");
         }
-        let mut entries = [None; 5];
+        let mut entries = [None; Action::ALL.len()];
         for (slot, field) in entries.iter_mut().zip(fields) {
             *slot = Self::parse_value(field)?;
         }
@@ -508,9 +512,13 @@ mod tests {
     #[test]
     #[cfg(all(windows, win_mac_desktop))]
     fn ipc_preserves_disabled_last_field() {
-        let keys = Hotkeys::default().with(Action::Quit, None).unwrap();
+        let defaults = Hotkeys::default();
+        assert_eq!(defaults.get(Action::GameMouse).unwrap().to_string(), "Ctrl+Alt+Shift+G");
+        let keys = defaults.with(Action::Quit, None).unwrap().with(Action::GameMouse, None).unwrap();
         let encoded = keys.ipc_fields();
-        assert!(encoded.ends_with("\t-"));
+        assert!(encoded.ends_with("\t-\t-"));
+        assert_eq!(encoded.split('\t').count(), 6);
+        assert!(Hotkeys::parse_fields(&["-"; 5]).is_err());
         assert_eq!(
             Hotkeys::parse_fields(&encoded.split('\t').collect::<Vec<_>>()),
             Ok(keys)

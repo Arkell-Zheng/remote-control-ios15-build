@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use windows::Win32::{
     Foundation::HANDLE,
     System::StationsAndDesktops::{
@@ -36,20 +36,24 @@ thread_local! {
 }
 
 /// Opens the input desktop; the caller closes the handle.
-fn open_input() -> Result<(HDESK, String)> {
+fn open_input(require_name: bool) -> windows::core::Result<(HDESK, String)> {
     unsafe {
         // GENERIC_ALL: capture and SendInput both need full access.
-        let d = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x1000_0000))
-            .context("OpenInputDesktop")?;
+        let d = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x1000_0000))?;
         let mut buf = [0u16; 64];
         let mut need = 0u32;
-        let _ = GetUserObjectInformationW(
+        if let Err(e) = GetUserObjectInformationW(
             HANDLE(d.0),
             UOI_NAME,
             Some(buf.as_mut_ptr() as *mut _),
             (buf.len() * 2) as u32,
             Some(&mut need),
-        );
+        ) {
+            if require_name {
+                let _ = CloseDesktop(d);
+                return Err(e);
+            }
+        }
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Ok((d, String::from_utf16_lossy(&buf[..len])))
     }
@@ -66,6 +70,14 @@ pub fn follow() -> Result<Option<String>> {
 /// attached to a desktop and checked within `max_age`. Callers that see
 /// `SendInput` fail should immediately fall back to `follow()`.
 pub fn follow_cached(max_age: Duration) -> Result<Option<String>> {
+    follow_input(max_age, false)
+}
+
+pub(crate) fn follow_touch() -> Result<Option<String>> {
+    follow_input(Duration::ZERO, true)
+}
+
+fn follow_input(max_age: Duration, touch_only: bool) -> Result<Option<String>> {
     if !enabled() {
         return Ok(None);
     }
@@ -76,7 +88,11 @@ pub fn follow_cached(max_age: Duration) -> Result<Option<String>> {
     {
         return Ok(Some(name));
     }
-    let (d, name) = open_input()?;
+    let (d, name) = open_input(touch_only).context("probe input desktop")?;
+    if touch_only && !name.eq_ignore_ascii_case("Default") {
+        unsafe { let _ = CloseDesktop(d); }
+        return Ok(Some(name));
+    }
     let now = Instant::now();
     let same = CURRENT.with(|c| {
         if let Some((_, n, checked)) = c.borrow_mut().as_mut()
@@ -92,10 +108,9 @@ pub fn follow_cached(max_age: Duration) -> Result<Option<String>> {
             let _ = CloseDesktop(d);
             return Ok(Some(name));
         }
-        if SetThreadDesktop(d).is_err() {
-            let e = windows::core::Error::from_thread();
+        if let Err(e) = SetThreadDesktop(d) {
             let _ = CloseDesktop(d);
-            bail!("SetThreadDesktop({name}): {e}");
+            return Err(e).with_context(|| format!("SetThreadDesktop({name})"));
         }
     }
     if let Some((old, _, _)) = CURRENT.with(|c| c.borrow_mut().replace((d.0 as isize, name.clone(), now))) {
@@ -112,7 +127,7 @@ pub fn follow_cached(max_age: Duration) -> Result<Option<String>> {
 /// UAC or Ctrl+Alt+Del screen). A process that is not SYSTEM may not open
 /// the Winlogon desktop at all, which reads as no.
 pub fn user_desktop_shown() -> bool {
-    match open_input() {
+    match open_input(false) {
         Ok((d, name)) => {
             unsafe {
                 let _ = CloseDesktop(d);
@@ -123,13 +138,41 @@ pub fn user_desktop_shown() -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TouchDesktop {
+    Ready,
+    NeedsAttach,
+    Switched,
+    NotDefault,
+}
+
+/// A single fresh observation for both the Default check and the thread check.
+/// Unlike the bool probes used elsewhere, this propagates a failed observation.
+pub(crate) fn touch_desktop() -> windows::core::Result<TouchDesktop> {
+    let (d, name) = open_input(true)?;
+    unsafe { let _ = CloseDesktop(d); }
+    Ok(CURRENT.with(|c| touch_desktop_state(&name, enabled(), c.borrow().as_ref().map(|(_, n, _)| n.as_str()))))
+}
+
+fn touch_desktop_state(input: &str, follow: bool, current: Option<&str>) -> TouchDesktop {
+    if !input.eq_ignore_ascii_case("Default") {
+        return TouchDesktop::NotDefault;
+    }
+    match (follow, current) {
+        (false, _) => TouchDesktop::Ready,
+        (true, None) => TouchDesktop::NeedsAttach,
+        (true, Some(name)) if input.eq_ignore_ascii_case(name) => TouchDesktop::Ready,
+        (true, Some(_)) => TouchDesktop::Switched,
+    }
+}
+
 /// Whether the lock/login screen is currently active (either via WTS session lock —
 /// including Windows 11's LockApp on the Default desktop — or on the Winlogon desktop).
 pub fn lock_screen_shown() -> bool {
     if session_locked(enabled()) == Some(true) {
         return true;
     }
-    match open_input() {
+    match open_input(false) {
         Ok((d, name)) => {
             unsafe {
                 let _ = CloseDesktop(d);
@@ -183,7 +226,7 @@ pub fn switched() -> bool {
     if !enabled() {
         return false;
     }
-    let Ok((d, name)) = open_input() else { return false };
+    let Ok((d, name)) = open_input(false) else { return false };
     unsafe {
         let _ = CloseDesktop(d);
     }
@@ -355,6 +398,17 @@ fn process_running(exe: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn touch_desktop_never_accepts_non_default_or_a_different_followed_desktop() {
+        use super::{TouchDesktop::*, touch_desktop_state};
+        assert_eq!(touch_desktop_state("Default", false, None), Ready);
+        assert_eq!(touch_desktop_state("DEFAULT", true, Some("Default")), Ready);
+        assert_eq!(touch_desktop_state("Default", true, None), NeedsAttach);
+        assert_eq!(touch_desktop_state("Default", true, Some("Winlogon")), Switched);
+        assert_eq!(touch_desktop_state("Winlogon", true, Some("Winlogon")), NotDefault);
+        assert_eq!(touch_desktop_state("Winlogon", false, None), NotDefault);
+    }
+
     #[test]
     fn finds_running_processes() {
         let me = std::env::current_exe().unwrap();

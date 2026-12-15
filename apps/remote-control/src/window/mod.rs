@@ -109,7 +109,7 @@ pub struct WindowState {
     /// The keyboard hook also takes injected events marked `HOOK_TEST_MARK`, and logs (for tests).
     hook_test: bool,
     title: Mutex<String>,
-    last_pos: Mutex<(u16, u16, i32, i32)>,
+    last_pos: Mutex<Option<(u16, u16, i32, i32)>>,
 }
 
 impl WindowState {
@@ -123,8 +123,16 @@ impl WindowState {
             captured: AtomicBool::new(input),
             hook_test,
             title: Mutex::default(),
-            last_pos: Mutex::new((0, 0, 0, 0)),
+            last_pos: Mutex::new(None),
         })
+    }
+
+    fn absolute_position_changed(&self, pos: (u16, u16, i32, i32)) -> bool {
+        self.last_pos.lock().unwrap().replace(pos) != Some(pos)
+    }
+
+    fn invalidate_absolute_position(&self) {
+        self.last_pos.lock().unwrap().take();
     }
 }
 
@@ -197,7 +205,7 @@ fn reload_hotkeys() {
     if let Some(path) = HOTKEY_PATH.get() {
         let next = crate::store::Settings::load(path).hotkeys;
         *HOTKEYS.write().unwrap() = next;
-        crate::toolbar::refresh();
+        if game_mouse::active() { show_title(hwnd()); } else { crate::toolbar::refresh(); }
     }
 }
 
@@ -253,7 +261,7 @@ fn sync_boss_window(hwnd: HWND, hidden: bool) {
             release_on_focus_loss();
             remove_hook();
             release_mouse_capture();
-            game_mouse::manual_release();
+            game_mouse::manual_release(false);
             crate::toolbar::dismiss();
             crate::audio::config::set_boss_muted(true);
             unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
@@ -338,11 +346,6 @@ fn show_title(hwnd: HWND) {
         let _ = SetWindowTextW(hwnd, &HSTRING::from(name()));
     }
     crate::toolbar::refresh();
-}
-
-/// The keys that leave game mouse, in words.
-pub fn game_mouse_how_to_leave() -> &'static str {
-    game_mouse::how_to_leave()
 }
 
 /// Keyboard and mouse may go to the host (not watching only).

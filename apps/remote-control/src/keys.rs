@@ -214,6 +214,9 @@ mod tests {
         for (vk, s) in [(0xA2, 0x1D), (0xA4, 0x38), (0xA0, 0x2A)] {
             assert!(matches!(route(&mut r, vk, s, true, NONE), Route::Remote { .. }));
         }
+        assert_eq!(route(&mut r, b'G'.into(), 0x22, true, NONE), Route::Shortcut(Action::GameMouse));
+        assert_eq!(route(&mut r, b'G'.into(), 0x22, true, NONE), Route::Drop);
+        assert_eq!(route(&mut r, b'G'.into(), 0x22, false, NONE), Route::Drop);
         assert_eq!(route(&mut r, VK_Z, 0x2C, true, NONE), Route::Shortcut(Action::Release));
         r.clear();
         // Ctrl and Alt were held before the hook; Shift goes through it.
