@@ -339,7 +339,7 @@ html[data-theme="glass-light"] .seg-thumb { background: #fff; }
 .desk-ico.sel { background: rgba(120,180,255,.26); border-color: rgba(160,200,255,.45); }
 .desk-ico svg { width: 42px; height: 42px; display: block; margin: 0 auto 4px; filter: drop-shadow(0 2px 3px rgba(0,0,0,.35)); }
 
-.taskbar { position: absolute; left: 0; right: 0; bottom: 0; height: 48px; z-index: 100000; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+.taskbar { position: absolute; left: 0; right: 0; bottom: 0; height: 48px; z-index: 920; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
   padding: 0 8px; background: var(--taskbar); backdrop-filter: blur(40px) saturate(180%); box-shadow: inset 0 1px 0 var(--stroke); color: var(--text); }
 .tb-left { display: flex; align-items: center; gap: 8px; font-size: 12px; padding-left: 6px; color: var(--text); }
 .tb-left .wx { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 10px; border-radius: 6px; }
@@ -364,7 +364,7 @@ html[data-theme="glass-light"] .seg-thumb { background: #fff; }
 .tray svg { width: 16px; height: 16px; }
 .tray.rc svg { width: 17px; height: 17px; }
 .clock { text-align: right; line-height: 1.25; padding: 0 10px; }
-.tray-note { position: absolute; right: 12px; bottom: 60px; z-index: 100001; width: 340px; padding: 14px 14px 12px; border-radius: 10px;
+.tray-note { position: absolute; right: 12px; bottom: 60px; z-index: 930; width: 340px; padding: 14px 14px 12px; border-radius: 10px;
   background: var(--pop); backdrop-filter: var(--pop-filter); box-shadow: inset 0 0 0 1px var(--stroke), var(--sh-md);
   animation: note-in .5s var(--spring-soft); font-size: 13px; }
 .tray-note .h { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); margin-bottom: 6px; }
@@ -613,7 +613,7 @@ html[data-theme="aurora"] .row.ctl::after, html[data-theme="aurora"] .row.asking
 html[data-theme="aurora"] .menu .it:hover { background: linear-gradient(110deg, #3d7bff, #8a5cff); }
 
 /* 提示：灵动岛胶囊，从顶部弹出 */
-.toasts { position: absolute; top: 44px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 8px; z-index: 30; pointer-events: none; }
+.toasts { position: absolute; top: 44px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 8px; z-index: 1300; pointer-events: none; }
 .toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; max-width: 480px; min-height: 40px; padding: 6px 6px 6px 14px; border-radius: 20px;
   background: var(--island); color: #f5f5f7; font-size: 13px; font-weight: 500;
   box-shadow: inset 0 0 0 1px rgba(255,255,255,.08), inset 0 1px 0 rgba(255,255,255,.1), 0 14px 34px -8px rgba(0,0,0,.5);
@@ -629,7 +629,7 @@ html[data-theme="aurora"] .menu .it:hover { background: linear-gradient(110deg, 
 .toast button.icon:hover { background: rgba(255,255,255,.1); color: #fff; }
 
 /* 对话框 */
-.veil { position: absolute; inset: 0; background: var(--scrim); backdrop-filter: blur(8px) saturate(120%); display: grid; place-items: center; z-index: 35; animation: fade .3s var(--ease); }
+.veil { position: absolute; inset: 0; background: var(--scrim); backdrop-filter: blur(8px) saturate(120%); display: grid; place-items: center; z-index: 1100; animation: fade .3s var(--ease); }
 .dialog { width: 400px; max-width: 92%; padding: 22px; border-radius: var(--r-dlg); position: relative;
   background: var(--pop); backdrop-filter: var(--pop-filter); box-shadow: inset 0 0 0 1px var(--stroke), inset 0 1px 0 var(--btn-rim), var(--sh-lg);
   animation: dlg-in .55s var(--spring-soft); }
@@ -707,7 +707,7 @@ html[data-theme="glass-dark"] .dialog.consent { box-shadow: inset 0 0 0 1px var(
 /* 全屏：Windows 11 亚克力悬浮工具栏（36px 高，跟随深浅主题，5px 按钮圆角，健康状态仅显示延迟与微光圆点） */
 html[data-theme^="glass"] { --rd-bar-bg: #1b1d24; --rd-full-bg: rgba(11, 14, 23, .62); --rd-full-edge: rgba(255, 255, 255, .14); --rd-full-fg: #f5f5f7; --rd-full-fg2: #b4b8c4; --rd-full-hover: rgba(255, 255, 255, .11); --rd-full-open: rgba(255, 255, 255, .16); }
 html[data-theme="glass-light"] { --rd-bar-bg: #f3f4f7; --rd-full-bg: rgba(247, 248, 251, .76); --rd-full-edge: rgba(0, 0, 0, .10); --rd-full-fg: #1d1d1f; --rd-full-fg2: #4f525c; --rd-full-hover: rgba(0, 0, 0, .065); --rd-full-open: rgba(0, 0, 0, .095); }
-.rd-win.full { left: 0 !important; top: 0 !important; width: 100%; height: 100%; max-width: none; max-height: none; border-radius: 0; z-index: 200000 !important; animation: none; }
+.rd-win.full { left: 0 !important; top: 0 !important; width: 100%; height: 100%; max-width: none; max-height: none; border-radius: 0; z-index: 1000 !important; animation: none; }
 .rd-win.full::after { display: none; }
 .rd-win.full .rd-bar { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); height: 36px; padding: 0 6px; border-radius: 10px; display: flex; border-bottom: 0;
   background: var(--rd-full-bg); backdrop-filter: blur(22px) saturate(180%); color: var(--rd-full-fg);
@@ -724,8 +724,9 @@ html[data-theme="glass-light"] { --rd-bar-bg: #f3f4f7; --rd-full-bg: rgba(247, 2
 .rd-win.full .rd-badge.on { background: var(--rd-full-open); }
 .rd-win.full .rd-badge .pdot:not(.amber):not(.red) { box-shadow: 0 0 0 3px rgba(48, 209, 88, .22); }
 .rd-win.full .rd-bar button.rd-disc { height: 26px; padding: 0 11px; border-radius: 5px; margin-left: 4px; }
+.rd-win.full .rd-bar.pill-moved { transform: none; }
 .rd-win.full .rd-bar.hide { transform: translate(-50%, -62px) !important; opacity: 0; }
-.rd-win.full .rd-bar.hide[style*='transform:none'] { transform: translateY(-62px) !important; }
+.rd-win.full .rd-bar.pill-moved.hide { transform: translateY(-62px) !important; }
 .rd-hot { position: absolute; top: 0; left: 0; right: 0; height: 10px; z-index: 8; }
 .rd-hot::after { content: ""; position: absolute; top: 5px; left: 50%; width: 48px; height: 4px; margin-left: -24px; border-radius: 2px; background: rgba(246, 247, 250, .56); box-shadow: 0 1px 4px rgba(0,0,0,.35); transition: opacity .26s; }
 .rd-bar:not(.hide) ~ .rd-hot::after { opacity: 0; }
@@ -1267,7 +1268,7 @@ html.embed .stage { width: 100vw; height: 100vh; border-radius: 0; box-shadow: n
 .sc-pop button:hover { background: var(--fill-hover); }
 .sc-pop .sc-sep { height: 1px; background: var(--sep); margin: 4px 6px; }
 /* 本机桌面顶部受控提示条（对应 ctlbar.rs，自适应深浅色与透明开关） */
-.local-ctlbar { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 25;
+.local-ctlbar { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 900;
   height: 34px; padding: 0 6px 0 12px; border-radius: 99px; display: inline-flex; align-items: center; gap: 9px;
   background: rgba(24, 26, 33, .72); backdrop-filter: blur(22px) saturate(180%); color: #f5f5f7; font-size: 12.5px;
   box-shadow: inset 0 0 0 1px rgba(255,255,255,.14), 0 10px 26px -8px rgba(0,0,0,.55); }
@@ -1388,7 +1389,7 @@ html[data-theme="glass-dark"] .code-split {
 .code-split button.split-qr:active { transform: scale(.92); }
 .code-split button.split-qr svg.ic { width: 16px; height: 16px; }
 
-.qr-layer { position: absolute; inset: 0; pointer-events: none; z-index: 65; }
+.qr-layer { position: absolute; inset: 0; pointer-events: none; z-index: 950; }
 .qr-pop {
   pointer-events: auto; position: absolute; width: 288px; padding: 14px 15px 12px;
   border-radius: 22px; transform-origin: top right;
@@ -1980,7 +1981,7 @@ html[data-theme="glass-light"] .rd-reconn-card {
 
 /* ── Animated Cursor Guided Tour (mounted on document.body, outside morphed DOM) ── */
 #rc-tour-layer {
-  position: fixed; inset: 0; z-index: 300000;
+  position: fixed; inset: 0; z-index: 1200;
   pointer-events: none; opacity: 0; visibility: hidden;
   transition: opacity .26s cubic-bezier(.22, 1, .36, 1), visibility .26s ease;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
@@ -2021,7 +2022,7 @@ html[data-theme="glass-light"] #rc-tour-spot {
 }
 #rc-tour-cursor {
   position: fixed; left: 0; top: 0; width: 30px; height: 30px;
-  pointer-events: none; z-index: 300003; opacity: 0;
+  pointer-events: none; z-index: 1203; opacity: 0;
   transform: translate3d(-80px, -80px, 0);
   transition: transform .54s cubic-bezier(.22, 1, .36, 1), opacity .22s ease;
   will-change: transform;
@@ -2037,7 +2038,7 @@ html[data-theme="glass-light"] #rc-tour-spot {
 #rc-tour-cursor.pressing svg { transform: scale(.82) translate(1px, 2px); }
 .rc-tour-ripple {
   position: fixed; width: 16px; height: 16px; margin: -8px 0 0 -8px;
-  border-radius: 50%; pointer-events: none; z-index: 300002;
+  border-radius: 50%; pointer-events: none; z-index: 1202;
   border: 2px solid rgba(96, 165, 250, .95);
   box-shadow: 0 0 12px rgba(96, 165, 250, .55);
   animation: rc-tour-ripple-out .62s cubic-bezier(.16, 1, .3, 1) forwards;
@@ -2052,7 +2053,7 @@ html[data-theme="glass-light"] #rc-tour-spot {
 }
 #rc-tour-card {
   position: fixed; left: 0; top: 0; width: 312px; max-width: calc(100vw - 24px);
-  pointer-events: auto; z-index: 300004;
+  pointer-events: auto; z-index: 1204;
   padding: 12px 14px 11px; border-radius: 16px;
   background: rgba(22, 25, 35, .82); color: #f5f5f7;
   backdrop-filter: blur(26px) saturate(185%);
@@ -2147,7 +2148,7 @@ html[data-theme="glass-light"] .rc-tour-btn:hover:not(:disabled) { background: r
 }
 .rc-tour-btn.play:hover:not(:disabled) { background: linear-gradient(180deg, #60a5fa, #3b82f6); }
 #rc-tour-fab {
-  position: fixed; left: 16px; bottom: 60px; z-index: 299990;
+  position: fixed; left: 16px; bottom: 60px; z-index: 1190;
   height: 34px; padding: 0 13px; border-radius: 99px; border: 0;
   display: inline-flex; align-items: center; gap: 7px; cursor: pointer;
   font-size: 12.5px; font-weight: 600;
@@ -2166,6 +2167,222 @@ html[data-theme="glass-light"] #rc-tour-fab {
   box-shadow: inset 0 0 0 1px rgba(15, 23, 42, .11), 0 10px 24px -8px rgba(15, 23, 42, .22);
 }
 html[data-theme="glass-light"] #rc-tour-fab:hover { background: rgba(255, 255, 255, .96); }
+
+/* ================= v1.3.0-v1.3.3 Features & OS Realism ================= */
+.menu-layer { position: absolute; inset: 0; pointer-events: none; z-index: 920; }
+.menu-layer .menu { pointer-events: auto; }
+.modal-layer { position: absolute; inset: 0; pointer-events: none; z-index: 1100; }
+.modal-layer .veil { pointer-events: auto; }
+.modal-layer .veil.consent-veil { pointer-events: none; }
+
+/* Boss Mode Restore Pill */
+.boss-pill {
+  position: absolute; right: 16px; bottom: 62px; z-index: 1050;
+  height: 36px; padding: 0 8px 0 14px; border-radius: 99px;
+  display: inline-flex; align-items: center; gap: 10px; font-size: 12.5px; font-weight: 550;
+  background: rgba(20, 22, 30, .86); color: #f5f5f7;
+  backdrop-filter: blur(22px) saturate(180%); -webkit-backdrop-filter: blur(22px) saturate(180%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .14), 0 12px 30px -8px rgba(0, 0, 0, .55);
+  animation: island .36s var(--spring-soft);
+}
+html[data-theme="glass-light"] .boss-pill {
+  background: rgba(255, 255, 255, .88); color: #1d1d1f;
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, .12), 0 12px 26px -8px rgba(15, 23, 42, .22);
+}
+.boss-pill .bdot { width: 8px; height: 8px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 0 3px rgba(255, 179, 64, .24); }
+.boss-pill button { height: 24px; padding: 0 11px; border-radius: 99px; font-size: 12px; }
+
+/* Local Win11 Start & Quick Settings Flyouts */
+.local-flyout-backdrop { position: absolute; inset: 0 0 48px 0; z-index: 915; }
+.local-start {
+  position: absolute; left: 50%; bottom: 58px; transform: translateX(-50%); z-index: 925;
+  width: 520px; max-width: calc(100% - 24px); padding: 18px 20px 14px; border-radius: 12px;
+  background: var(--pop); backdrop-filter: blur(36px) saturate(190%); -webkit-backdrop-filter: blur(36px) saturate(190%);
+  box-shadow: inset 0 0 0 1px var(--stroke), 0 24px 60px -14px rgba(0, 0, 0, .52);
+  animation: dlg-in .26s var(--spring-soft); color: var(--text);
+}
+.local-start .ls-search {
+  height: 34px; border-radius: 99px; padding: 0 14px; display: flex; align-items: center; gap: 8px;
+  background: var(--fill); box-shadow: inset 0 0 0 1px var(--stroke); font-size: 12.5px; color: var(--text-2); margin-bottom: 14px;
+}
+.local-start .ls-h { font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 10px; display: flex; justify-content: space-between; }
+.local-start .ls-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-bottom: 14px; }
+.local-start .ls-app {
+  display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 8px 4px; border-radius: 8px;
+  cursor: pointer; font-size: 11px; color: var(--text); transition: background .14s;
+}
+.local-start .ls-app:hover { background: var(--fill-hover); }
+.local-start .ls-app svg { width: 26px; height: 26px; }
+.local-start .ls-foot {
+  display: flex; align-items: center; justify-content: space-between; padding-top: 10px; border-top: 1px solid var(--sep); font-size: 12px; color: var(--text-2);
+}
+.local-qs {
+  position: absolute; right: 12px; bottom: 58px; z-index: 925;
+  width: 316px; padding: 14px; border-radius: 12px;
+  background: var(--pop); backdrop-filter: blur(36px) saturate(190%); -webkit-backdrop-filter: blur(36px) saturate(190%);
+  box-shadow: inset 0 0 0 1px var(--stroke), 0 22px 54px -14px rgba(0, 0, 0, .5);
+  animation: dlg-in .24s var(--spring-soft); color: var(--text);
+}
+.local-qs .qs-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+.local-qs .qs-tile {
+  padding: 10px 8px; border-radius: 8px; background: var(--fill); border: 1px solid var(--stroke);
+  display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; cursor: pointer; transition: background .15s, border-color .15s;
+}
+.local-qs .qs-tile.on { background: var(--accent-tint); border-color: var(--accent); color: var(--text); }
+.local-qs .qs-tile:hover { filter: brightness(1.06); }
+.local-qs .qs-slider { display: flex; align-items: center; gap: 10px; padding: 6px 2px; font-size: 12px; color: var(--text-2); }
+.local-qs .qs-slider input[type="range"] { flex: 1; accent-color: var(--accent); }
+
+/* Bidirectional File / Folder / Text Transfer Modal */
+.ft-veil {
+  position: absolute; inset: 0; z-index: 1100; background: var(--scrim);
+  backdrop-filter: blur(10px) saturate(130%); -webkit-backdrop-filter: blur(10px) saturate(130%);
+  display: grid; place-items: center; animation: fade .2s var(--ease);
+}
+.ft-modal {
+  width: 560px; max-width: calc(100% - 28px); max-height: calc(100% - 80px);
+  display: flex; flex-direction: column; border-radius: 18px; overflow: hidden;
+  background: var(--pop); backdrop-filter: var(--pop-filter);
+  box-shadow: inset 0 0 0 1px var(--stroke), inset 0 1px 0 var(--btn-rim), var(--sh-lg);
+  animation: dlg-in .32s var(--spring-soft); color: var(--text);
+}
+.ft-head {
+  display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--sep);
+}
+.ft-head h4 { margin: 0; font: 650 15px/1.3 var(--font-d); flex: 1; }
+.ft-head select {
+  height: 28px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--stroke);
+  background: var(--fill); color: var(--text); font-size: 12px; outline: none;
+}
+.ft-tabs { display: flex; gap: 6px; padding: 10px 16px 0; }
+.ft-tab {
+  height: 30px; padding: 0 14px; border-radius: 99px; font-size: 12.5px; font-weight: 550;
+  background: transparent; color: var(--text-2); box-shadow: none;
+}
+.ft-tab.on { background: var(--fill-hover); color: var(--text); box-shadow: inset 0 0 0 1px var(--stroke); }
+.ft-body { padding: 12px 16px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.ft-dropzone {
+  padding: 14px; border-radius: 12px; border: 1.5px dashed var(--stroke); background: var(--fill);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.ft-dropzone .ft-dz-tx { font-size: 12.5px; color: var(--text-2); }
+.ft-dropzone .ft-dz-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.ft-list { display: flex; flex-direction: column; gap: 8px; }
+.ft-item {
+  padding: 10px 12px; border-radius: 11px; background: var(--fill); border: 1px solid var(--stroke);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.ft-item-top { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.ft-item-name { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ft-pill {
+  font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 99px;
+  background: var(--accent-tint); color: var(--accent-text); white-space: nowrap;
+}
+.ft-pill.queue { background: var(--amber-tint); color: var(--amber-text); }
+.ft-pill.done { background: var(--green-tint); color: var(--green); }
+.ft-bar { height: 5px; border-radius: 3px; background: rgba(128, 128, 128, .22); overflow: hidden; }
+.ft-bar > i { display: block; height: 100%; border-radius: 3px; background: var(--accent); transition: width .22s linear; }
+.ft-item-meta { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--text-2); gap: 8px; }
+.ft-item-meta button { height: 22px; padding: 0 9px; font-size: 11px; }
+.ft-text-box { display: flex; flex-direction: column; gap: 8px; }
+.ft-text-box textarea {
+  width: 100%; min-height: 76px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--stroke);
+  background: var(--fill); color: var(--text); font: 12.5px/1.45 var(--font); resize: vertical; outline: none; box-sizing: border-box;
+}
+.ft-incoming-card {
+  position: absolute; right: 16px; top: 52px; z-index: 1250; width: 328px; padding: 13px 14px;
+  border-radius: 14px; background: var(--pop); backdrop-filter: blur(28px) saturate(180%);
+  box-shadow: inset 0 0 0 1px var(--stroke), 0 18px 46px -10px rgba(0, 0, 0, .55);
+  animation: note-in .35s var(--spring-soft); color: var(--text);
+}
+.ft-incoming-card .fti-h { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 650; margin-bottom: 4px; }
+.ft-incoming-card .fti-s { font-size: 12px; color: var(--text-2); margin-bottom: 10px; }
+.ft-incoming-card .fti-btns { display: flex; justify-content: flex-end; gap: 6px; }
+.ft-incoming-card .fti-btns button { height: 26px; padding: 0 12px; font-size: 12px; }
+
+/* Custom Hotkeys & Audio Passthrough */
+.hk-key {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border-radius: 7px;
+  font: 600 12px/1 var(--mono, ui-monospace, monospace); color: var(--text);
+  background: var(--fill); border: 1px solid var(--stroke); cursor: pointer; transition: border-color .15s, background .15s;
+}
+.hk-key:hover { background: var(--fill-hover); }
+.hk-key.rec { border-color: var(--accent); background: var(--accent-tint); color: var(--accent-text); }
+.au-pass-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin: 6px 4px 4px; padding: 8px 10px; border-radius: 10px; cursor: pointer;
+  background: var(--fill); border: 1px solid var(--stroke); transition: background .15s, border-color .15s;
+}
+.au-pass-row.on { background: rgba(48, 209, 88, .10); border-color: rgba(48, 209, 88, .34); }
+.au-pass-row .ap-t { font-size: 12px; font-weight: 600; color: var(--text); }
+.au-pass-row .ap-s { font-size: 11px; color: var(--text-2); margin-top: 2px; }
+
+/* Authentic macOS Remote Host Desktop inside Viewer */
+.os.mac-os {
+  background: radial-gradient(circle at 22% 24%, #4f46e5 0%, transparent 48%),
+    radial-gradient(circle at 78% 28%, #0ea5e9 0%, transparent 46%),
+    radial-gradient(circle at 55% 82%, #f43f5e 0%, transparent 52%),
+    linear-gradient(135deg, #0b1026 0%, #1c1b42 46%, #2a183b 100%);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", sans-serif;
+}
+.mac-menubar {
+  position: absolute; top: 0; left: 0; right: 0; height: 28px; z-index: 900;
+  display: flex; align-items: center; justify-content: space-between; padding: 0 14px;
+  background: rgba(18, 20, 28, .54); backdrop-filter: blur(26px) saturate(180%);
+  color: #f5f5f7; font-size: 12.5px; box-shadow: inset 0 -1px 0 rgba(255, 255, 255, .10);
+}
+.mac-mb-l, .mac-mb-r { display: flex; align-items: center; gap: 14px; }
+.mac-mb-l b { font-weight: 650; }
+.mac-mb-l span { opacity: .88; cursor: default; }
+.mac-mb-r span { opacity: .9; font-variant-numeric: tabular-nums; display: inline-flex; align-items: center; gap: 5px; }
+.mac-ctl-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 99px;
+  background: rgba(255, 69, 58, .24); border: 1px solid rgba(255, 69, 58, .45); color: #ffd4d1; font-size: 11px; font-weight: 600;
+}
+.mac-ctl-chip .rdot { width: 6px; height: 6px; border-radius: 50%; background: #ff453a; }
+.os-win.mac-win {
+  border-radius: 11px; background: rgba(28, 30, 38, .92); color: #f1f5f9;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .14), 0 22px 54px -10px rgba(0, 0, 0, .58);
+}
+.os.mac-os .os-win[data-max="1"] { top: 28px !important; height: calc(100% - 96px) !important; }
+.os-win.mac-win .os-title {
+  height: 32px; background: rgba(38, 41, 52, .94); border-bottom: 1px solid rgba(255, 255, 255, .08);
+  padding: 0 12px; display: flex; align-items: center; gap: 10px;
+}
+.mac-tl { display: inline-flex; align-items: center; gap: 7px; flex: none; }
+.mac-tl i { width: 11px; height: 11px; border-radius: 50%; display: block; cursor: pointer; }
+.mac-tl i.r { background: #ff5f57; }
+.mac-tl i.y { background: #febc2e; }
+.mac-tl i.g { background: #28c840; }
+.mac-win-t { flex: 1; text-align: center; font-size: 12px; font-weight: 600; color: rgba(255, 255, 255, .86); padding-right: 46px; }
+.mac-term-body {
+  flex: 1; padding: 12px 14px; font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, monospace;
+  color: #e2e8f0; background: #14161e; overflow: auto; white-space: pre-wrap;
+}
+.mac-term-body .g { color: #4ade80; } .mac-term-body .b { color: #60a5fa; } .mac-term-body .d { color: #94a3b8; }
+.mac-notes-body {
+  flex: 1; display: grid; grid-template-columns: 150px 1fr; min-height: 0; background: #1d1f27;
+}
+.mac-notes-side { border-right: 1px solid rgba(255, 255, 255, .08); padding: 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.mac-notes-item { padding: 7px 9px; border-radius: 7px; color: rgba(255, 255, 255, .72); }
+.mac-notes-item.on { background: rgba(250, 204, 21, .20); color: #fef08a; font-weight: 600; }
+.mac-notes-main { padding: 14px 16px; font-size: 12.5px; line-height: 1.65; color: #e5e7eb; overflow: auto; }
+.mac-dock {
+  position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 900;
+  height: 54px; padding: 0 10px; border-radius: 16px; display: flex; align-items: center; gap: 8px;
+  background: rgba(24, 26, 36, .48); backdrop-filter: blur(28px) saturate(190%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18), 0 16px 36px -8px rgba(0, 0, 0, .55);
+}
+.mac-dock-app {
+  width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; position: relative;
+  cursor: pointer; transition: transform .18s var(--spring-soft); color: #fff; font-size: 11px; font-weight: 700;
+}
+.mac-dock-app:hover { transform: translateY(-4px) scale(1.08); }
+.mac-dock-app.run::after {
+  content: ""; position: absolute; bottom: -5px; left: 50%; width: 4px; height: 4px; margin-left: -2px;
+  border-radius: 50%; background: rgba(255, 255, 255, .85);
+}
+.mac-dock-sep { width: 1px; height: 28px; background: rgba(255, 255, 255, .2); margin: 0 2px; }
 </style>
 
 </head>
@@ -2218,6 +2435,10 @@ pub struct Settings { pub name: String, pub theme: ThemePref, pub theme_axes: Th
 fn read_system_transparency() -> bool { /* Personalize\EnableTransparency */ true }</div>
   <div class="win" id="win"></div>
   <div id="overlay"></div>
+  <div id="desk-flyout-slot"></div>
+  <div id="boss-pill-slot"></div>
+  <div id="ft-modal-slot"></div>
+  <div id="ft-incoming-slot"></div>
   <div id="tray-note-slot"></div>
   <div class="taskbar" id="taskbar"></div>
 </div>
@@ -2655,13 +2876,22 @@ function copyThemeCode() {
   if (navigator.clipboard?.writeText) navigator.clipboard.writeText(code).catch(() => {});
   toast(t('toastThemeCopied', code), 'ok');
 }
-let dialDrag = null;
+let dialDrag = null, dialPointerId = null;
 function startAngleDial(e) {
   const dial = document.getElementById('diy-dial');
   if (!dial) return;
   dialDrag = dial;
-  dial.setPointerCapture?.(e.pointerId);
+  dialPointerId = e.pointerId;
+  try { dial.setPointerCapture?.(e.pointerId); } catch {}
   updateAngleDial(e);
+}
+function endAngleDial() {
+  if (!dialDrag) return;
+  if (dialPointerId != null) {
+    try { if (dialDrag.hasPointerCapture?.(dialPointerId)) dialDrag.releasePointerCapture(dialPointerId); } catch {}
+  }
+  dialDrag = null;
+  dialPointerId = null;
 }
 function updateAngleDial(e) {
   if (!dialDrag) return;
@@ -2673,7 +2903,9 @@ function updateAngleDial(e) {
   applyAxisTokens();
 }
 window.addEventListener('pointermove', e => { if (dialDrag) updateAngleDial(e); });
-window.addEventListener('pointerup', () => { dialDrag = null; });
+window.addEventListener('pointerup', endAngleDial);
+window.addEventListener('pointercancel', endAngleDial);
+window.addEventListener('blur', endAngleDial);
 
 /* ---------- 壁纸：一次性生成的 SVG，静态，不耗电 ---------- */
 const svgUri = s => `url("data:image/svg+xml,${encodeURIComponent(s.replace(/\s+/g, ' '))}")`;
@@ -2834,31 +3066,57 @@ const XT = {
 const xt = (k, ...a) => { const v = (XT[lang] || XT.en)[k]; return typeof v === 'function' ? v(...a) : v; };
 
 /* ---------- 本机桌面外壳：窗口位置、层叠、拖动、任务栏 ---------- */
-let shell = { lobbyMin: false, lobbyMax: false, viewerMin: false, termMin: false, termMax: false, deskSel: null };
+let shell = { lobbyMin: false, lobbyMax: false, viewerMin: false, termMin: false, termMax: false, deskSel: null, flyout: null, bossMode: false, bossSnap: null, qsWifi: true, qsBt: true, qsFocus: false, qsVol: 78, qsBright: 85 };
 const winGeo = {};
 const winZ = { lobby: 10 };
 let zTop = 12;
 const stageEl = () => document.getElementById('stage');
+function nextWinZ() {
+  if (zTop >= 780) {
+    const entries = Object.entries(winZ).sort((a, b) => a[1] - b[1]);
+    let base = 10;
+    entries.forEach(([k]) => {
+      winZ[k] = base++;
+      const el = findDeskWin(k);
+      if (el) el.style.zIndex = winZ[k];
+    });
+    zTop = base;
+  }
+  return ++zTop;
+}
+function findDeskWin(id) {
+  if (id === 'lobby') return document.getElementById('win');
+  if (id === 'viewer') return document.querySelector('#overlay .rd-modal .rd-win');
+  if (id === 'term') return document.querySelector('#overlay .term-win');
+  if (id && id.startsWith('popout-')) return document.querySelector(`#overlay .popout-win[data-sid="${id.slice(7)}"]`);
+  return null;
+}
+function clampDeskPos(x, y, ew) {
+  const st = stageEl();
+  const W = st ? st.clientWidth : 1200;
+  const H = st ? st.clientHeight : 760;
+  return {
+    x: Math.min(Math.max(Math.round(x), 120 - ew), W - 120),
+    y: Math.min(Math.max(Math.round(y), 0), Math.max(0, H - 72)),
+  };
+}
 function placeWin(el, id, dx = 0, dy = 0) {
   if (!el) return;
   el.style.zIndex = winZ[id] || 10;
-  if (el.classList.contains('full') || el.classList.contains('maxed')) return;
-  const st = stageEl(), W = st.clientWidth, H = st.clientHeight - 48;
+  if (el.classList.contains('full') || el.classList.contains('maxed') || el.classList.contains('max')) return;
+  const st = stageEl(), W = st.clientWidth, H = st.clientHeight;
   const ew = el.offsetWidth, eh = el.offsetHeight;
-  const g = winGeo[id] || { x: Math.round((W - ew) / 2 + dx), y: Math.round((H - eh) / 2 + dy) };
-  g.x = Math.min(Math.max(g.x, 120 - ew), W - 120);
-  g.y = Math.min(Math.max(g.y, 4), H - 40);
-  el.style.left = g.x + 'px';
-  el.style.top = g.y + 'px';
+  const raw = winGeo[id] || { x: Math.round((W - ew) / 2 + dx), y: Math.round(((H - 48) - eh) / 2 + dy) };
+  const clamped = clampDeskPos(raw.x, raw.y, ew);
+  if (winGeo[id]) { winGeo[id].x = clamped.x; winGeo[id].y = clamped.y; }
+  el.style.left = clamped.x + 'px';
+  el.style.top = clamped.y + 'px';
 }
 function raiseWin(id) {
-  if (winZ[id] === zTop) return;
-  winZ[id] = ++zTop;
-  const el = id === 'lobby' ? document.getElementById('win') : document.querySelector(id === 'viewer' ? '#overlay .rd-modal .rd-win' : '#overlay .term-win');
-  if (el) el.style.zIndex = zTop;
-  if (id === 'viewer') {
-    document.querySelectorAll('#overlay .popout-win').forEach((pw, idx) => { pw.style.zIndex = Math.max(winZ.viewer + 1, 20) + idx; });
-  }
+  if (!id || winZ[id] === zTop) return;
+  winZ[id] = nextWinZ();
+  const el = findDeskWin(id);
+  if (el) el.style.zIndex = winZ[id];
   renderDesk();
 }
 function topWin() {
@@ -2885,7 +3143,49 @@ function deskToggle(id) {
 }
 function deskMin(id) { shell[id === 'lobby' ? 'lobbyMin' : id === 'viewer' ? 'viewerMin' : 'termMin'] = true; id === 'lobby' ? render() : renderOverlay(); }
 function lobbyMax() { shell.lobbyMax = !shell.lobbyMax; render(); requestAnimationFrame(() => updateScrollbar?.()); }
-function trayOpen() { if (S.closed || shell.lobbyMin) deskToggle('lobby'); else raiseWin('lobby'); }
+function trayOpen() {
+  if (shell.bossMode) { toggleBossMode(false); return; }
+  if (S.closed || shell.lobbyMin) deskToggle('lobby'); else raiseWin('lobby');
+}
+function toggleDeskFlyout(kind, ev) {
+  ev?.stopPropagation();
+  shell.flyout = shell.flyout === kind ? null : kind;
+  renderDeskFlyout();
+}
+function renderDeskFlyout() {
+  const slot = document.getElementById('desk-flyout-slot');
+  if (!slot) return;
+  if (!shell.flyout) { slot.innerHTML = ''; return; }
+  const zh = typeof lang === 'undefined' || lang === 'zh';
+  if (shell.flyout === 'start') {
+    const apps = [
+      ['Remote Control', appIconSvg(), "shell.flyout=null;renderDeskFlyout();trayOpen()"],
+      [zh ? '文件资源管理器' : 'Explorer', OSI.explorer, "shell.flyout=null;renderDeskFlyout()"],
+      ['Edge', OSI.edge, "shell.flyout=null;renderDeskFlyout()"],
+      [zh ? '终端' : 'Terminal', OSI.term, "shell.flyout=null;renderDeskFlyout()"],
+      [zh ? '设置' : 'Settings', OSI.settings, "shell.flyout=null;renderDeskFlyout();S.page='settings';S.closed=false;shell.lobbyMin=false;render()"],
+      [zh ? '文件传输' : 'Transfer', ic('transfer'), "shell.flyout=null;renderDeskFlyout();openFileTransfer()"],
+    ];
+    slot.innerHTML = `<div class="local-flyout-backdrop" onclick="shell.flyout=null;renderDeskFlyout()"></div>
+      <div class="local-start" onclick="event.stopPropagation()" onpointerdown="event.stopPropagation()">
+        <div class="ls-search">${OSLsvg('search')}<span>${zh ? '搜索应用、设置和文档' : 'Search apps, settings, and documents'}</span></div>
+        <div class="ls-h"><span>${zh ? '已固定' : 'Pinned'}</span><span>${zh ? '所有应用 ›' : 'All apps ›'}</span></div>
+        <div class="ls-grid">${apps.map(([nm, icon, fn]) => `<div class="ls-app" onclick="${fn}">${icon}<span>${esc(nm)}</span></div>`).join('')}</div>
+        <div class="ls-foot"><span>${esc(selfName())} · Windows 11 Pro</span><span>Remote Control v1.3.3</span></div>
+      </div>`;
+  } else if (shell.flyout === 'qs') {
+    slot.innerHTML = `<div class="local-flyout-backdrop" onclick="shell.flyout=null;renderDeskFlyout()"></div>
+      <div class="local-qs" onclick="event.stopPropagation()" onpointerdown="event.stopPropagation()">
+        <div class="qs-grid">
+          <div class="qs-tile ${shell.qsWifi ? 'on' : ''}" onclick="shell.qsWifi=!shell.qsWifi;renderDeskFlyout()">${OSLsvg('wifi')}<span>Wi-Fi</span></div>
+          <div class="qs-tile ${shell.qsBt ? 'on' : ''}" onclick="shell.qsBt=!shell.qsBt;renderDeskFlyout()">${ic('bolt')}<span>${zh ? '蓝牙' : 'Bluetooth'}</span></div>
+          <div class="qs-tile ${shell.qsFocus ? 'on' : ''}" onclick="shell.qsFocus=!shell.qsFocus;renderDeskFlyout()">${ic('shield')}<span>${zh ? '勿扰' : 'Focus'}</span></div>
+        </div>
+        <div class="qs-slider">${OSLsvg('vol')}<input type="range" min="0" max="100" value="${shell.qsVol}" oninput="shell.qsVol=+this.value;this.nextElementSibling.textContent=this.value+'%'"><span>${shell.qsVol}%</span></div>
+        <div class="qs-slider">${ic('theme')}<input type="range" min="20" max="100" value="${shell.qsBright}" oninput="shell.qsBright=+this.value;this.nextElementSibling.textContent=this.value+'%'"><span>${shell.qsBright}%</span></div>
+      </div>`;
+  }
+}
 
 function clockText() {
   const d = new Date(), p = n => String(n).padStart(2, '0');
@@ -2905,8 +3205,8 @@ function renderDesk() {
   const rName = remote ? devNameById(remote.id) : '';
   tb.innerHTML = `<div class="tb-left"><div class="wx">${OSI.weather.replace('<svg', '<svg width="24" height="24"')}<div>18°C<small>${xt('weather')}</small></div></div></div>
     <div class="tb-mid">
-      ${app('', OSI.start, 'Start')}
-      <div class="tb-search">${OSLsvg('search').replace('<svg', '<svg width="14" height="14"')}${xt('search')}</div>
+      ${app('', OSI.start, 'Start', false, "toggleDeskFlyout('start',event)")}
+      <div class="tb-search" onclick="toggleDeskFlyout('start',event)">${OSLsvg('search').replace('<svg', '<svg width="14" height="14"')}${xt('search')}</div>
       ${app('', OSI.explorer, xt('explorer'))}
       ${app('', OSI.edge, xt('edge'))}
       ${!S.closed ? app('lobby', appIconSvg(), 'Remote Control', true, "deskToggle('lobby')") : ''}
@@ -2914,11 +3214,11 @@ function renderDesk() {
       ${term ? app('term', OSI.term, t('termHeader', devNameById(term.id, term.fallbackKey)), true, "deskToggle('term')") : ''}
     </div>
     <div class="tb-right">
-      <div class="tray">${OSLsvg('up')}</div>
+      <div class="tray" onclick="toggleDeskFlyout('qs',event)">${OSLsvg('up')}</div>
       <div class="tray rc" title="${esc(xt('trayTip'))}" onclick="trayOpen()">${appIconSvg()}</div>
-      <div class="tray">${OSLsvg('wifi')}${OSLsvg('vol')}</div>
+      <div class="tray" title="${lang === 'zh' ? '快速设置' : 'Quick Settings'}" onclick="toggleDeskFlyout('qs',event)">${OSLsvg('wifi')}${OSLsvg('vol')}</div>
       ${clockHtml('tray clock')}
-      <div class="tray">${OSLsvg('bell')}</div>
+      <div class="tray" onclick="toggleDeskFlyout('qs',event)">${OSLsvg('bell')}</div>
     </div>`;
   const note = document.getElementById('tray-note-slot');
   if (note) {
@@ -2996,10 +3296,34 @@ function afterRender() {
   renderDesk();
   applyAxisTokens();
 }
+function syncRdPillPos() {
+  const rw = document.querySelector('#overlay .rd-modal .rd-win');
+  const bar = rw?.querySelector('.rd-bar');
+  if (!rw || !bar) return;
+  if (remote?.full && remote.pillX != null) {
+    const winW = rw.clientWidth || stageEl()?.clientWidth || window.innerWidth;
+    const barW = bar.offsetWidth || 320;
+    const maxLeft = Math.max(8, winW - barW - 8);
+    const clamped = Math.min(Math.max(8, Math.round(remote.pillX)), maxLeft);
+    remote.pillX = clamped;
+    bar.style.left = clamped + 'px';
+    bar.style.transform = 'none';
+    bar.classList.add('pill-moved');
+  } else {
+    bar.style.left = '';
+    bar.style.transform = '';
+    bar.classList.remove('pill-moved');
+  }
+}
 /* 每次远程窗口重绘后 */
 function afterOverlay(focusId, caret) {
   placeWin(document.querySelector('#overlay .rd-modal .rd-win'), 'viewer', 36, 4);
   placeWin(document.querySelector('#overlay .term-win'), 'term', 150, 50);
+  document.querySelectorAll('#overlay .popout-win').forEach(pw => {
+    const sid = pw.dataset.sid;
+    if (sid) placeWin(pw, 'popout-' + sid);
+  });
+  syncRdPillPos();
   osFit();
   renderDesk();
   syncWashLoop();
@@ -3015,10 +3339,19 @@ function afterOverlay(focusId, caret) {
 
 /* 拖动：本机窗口按标题栏拖；被控端窗口换算成逻辑像素再拖 */
 let drag = null;
+function endDrag() {
+  if (drag?.kind === 'pill' && drag.el) drag.el.classList.remove('dragging');
+  drag = null;
+}
 document.addEventListener('pointerdown', e => {
   if (!S) return;
-  const dw = e.target.closest?.('#win, #overlay .rd-win, #overlay .term-win');
-  if (dw) raiseWin(dw.id === 'win' ? 'lobby' : dw.classList.contains('rd-win') ? 'viewer' : 'term');
+  const pw = e.target.closest?.('#overlay .popout-win');
+  if (pw) {
+    raiseWin('popout-' + pw.dataset.sid);
+  } else {
+    const dw = e.target.closest?.('#win, #overlay .rd-modal .rd-win, #overlay .term-win');
+    if (dw) raiseWin(dw.id === 'win' ? 'lobby' : dw.classList.contains('rd-win') ? 'viewer' : 'term');
+  }
   if (e.button !== 0) return;
   const pillBar = e.target.closest?.('.rd-win.full .rd-bar');
   if (pillBar && !e.target.closest('button, input, .rd-badge')) {
@@ -3033,44 +3366,64 @@ document.addEventListener('pointerdown', e => {
   const h = e.target.closest?.('[data-drag]');
   if (h && !e.target.closest('button, input, .caps span, .rd-tools, .rd-badge')) {
     const el = h.closest('#win, .rd-win, .term-win');
-    if (el && !el.classList.contains('full') && !el.classList.contains('maxed')) {
-      drag = { kind: 'desk', id: h.dataset.drag, el, sx: e.clientX, sy: e.clientY, ox: el.offsetLeft, oy: el.offsetTop };
+    if (el && !el.classList.contains('full') && !el.classList.contains('maxed') && !el.classList.contains('max')) {
+      drag = { kind: 'desk', id: h.dataset.drag, el, ew: el.offsetWidth, sx: e.clientX, sy: e.clientY, ox: el.offsetLeft, oy: el.offsetTop };
       e.preventDefault();
     }
     return;
   }
   const oh = e.target.closest?.('[data-osdrag]');
-  if (oh && remote && !e.target.closest('.os-caps span, .tx, .os-tplus')) {
+  if (oh && remote && !e.target.closest('.os-caps span, .mac-tl i, .tx, .os-tplus')) {
     const id = oh.dataset.osdrag, w = osS().wins[id];
-    if (w && !w.max) { drag = { kind: 'os', id, sx: e.clientX, sy: e.clientY, ox: w.x, oy: w.y, s: oh.closest('.os')?._s || 1 }; e.preventDefault(); }
+    const osEl = oh.closest('.os'), winEl = oh.closest('.os-win');
+    if (w && !w.max && winEl && osEl) {
+      drag = { kind: 'os', id, el: winEl, osEl, sx: e.clientX, sy: e.clientY, ox: w.x, oy: w.y, s: osEl._s || 1 };
+      e.preventDefault();
+    }
   }
 });
 window.addEventListener('pointermove', e => {
   if (!drag) return;
   const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
   if (drag.kind === 'pill') {
-    const nx = Math.max(12, Math.min(drag.rwW - drag.w - 12, drag.ox + dx));
+    const nx = Math.max(8, Math.min(Math.max(8, drag.rwW - drag.w - 8), drag.ox + dx));
     drag.el.style.left = nx + 'px';
     drag.el.style.transform = 'none';
+    drag.el.classList.add('pill-moved');
     if (remote) remote.pillX = Math.round(nx);
     try { localStorage.setItem('rc-v2-pill-x', String(Math.round(nx))); } catch {}
   } else if (drag.kind === 'desk') {
-    const g = winGeo[drag.id] = { x: drag.ox + dx, y: Math.max(0, drag.oy + dy) };
+    const ew = drag.el.offsetWidth || drag.ew || 620;
+    const g = winGeo[drag.id] = clampDeskPos(drag.ox + dx, drag.oy + dy, ew);
     drag.el.style.left = g.x + 'px'; drag.el.style.top = g.y + 'px';
   } else {
     const w = osS().wins[drag.id];
-    w.x = Math.round(drag.ox + dx / drag.s); w.y = Math.max(0, Math.round(drag.oy + dy / drag.s));
-    const el = document.querySelector(`.os-win[data-win="${drag.id}"]`);
-    if (el) { el.style.left = w.x + 'px'; el.style.top = w.y + 'px'; }
+    if (!w) { endDrag(); return; }
+    const osW = Number(drag.osEl?.dataset.w) || 1120;
+    const osH = Number(drag.osEl?.dataset.h) || 630;
+    const isMac = drag.osEl?.classList.contains('mac-os');
+    const minY = isMac ? 28 : 0;
+    const maxY = Math.max(minY, osH - (isMac ? 96 : 80));
+    const minX = 80 - (w.w || 400);
+    const maxX = Math.max(minX, osW - 80);
+    w.x = Math.min(Math.max(Math.round(drag.ox + dx / drag.s), minX), maxX);
+    w.y = Math.min(Math.max(Math.round(drag.oy + dy / drag.s), minY), maxY);
+    drag.el.style.left = w.x + 'px';
+    drag.el.style.top = w.y + 'px';
+    document.querySelectorAll(`.os-win[data-win="${drag.id}"]`).forEach(el => {
+      if (el !== drag.el) { el.style.left = w.x + 'px'; el.style.top = w.y + 'px'; }
+    });
   }
 });
-window.addEventListener('pointerup', () => { if (drag?.kind === 'pill') drag.el.classList.remove('dragging'); drag = null; });
+window.addEventListener('pointerup', endDrag);
+window.addEventListener('pointercancel', endDrag);
+window.addEventListener('blur', endDrag);
 window.addEventListener('resize', () => { if (S) { afterRender(); afterOverlay(); } });
 
 /* =====================================================================
    被控端 Windows 11 画面
    ===================================================================== */
-const OS_DEF = { notepad: { w: 560, h: 370 }, explorer: { w: 760, h: 470 }, ps: { w: 640, h: 380 } };
+const OS_DEF = { notepad: { w: 560, h: 370 }, explorer: { w: 760, h: 470 }, ps: { w: 640, h: 380 }, macTerm: { w: 540, h: 330 }, macNotes: { w: 560, h: 350 } };
 function osInit() {
   return { wins: { notepad: { open: true, x: 240, y: 74, w: 560, h: 370, z: 2, min: false, max: false } }, z: 2, focus: 'notepad', start: false, sel: null,
     ex: { loc: 'pc', back: [], sel: null }, ps: null, note: null };
@@ -3150,20 +3503,22 @@ function osWin(id, cls, titleHtml, body) {
       style="left:${w.x}px;top:${w.y}px;width:${w.w}px;height:${w.h}px;z-index:${w.z}" onpointerdown="osFocusDom('${id}')">
     <div class="os-title" data-osdrag="${id}" ondblclick="if(!event.target.closest('.os-caps'))osMax('${id}')">${titleHtml}${osCaps(id)}</div>${body}</div>`;
 }
-function npHtml() {
+function npHtml(scope = 'main') {
   const o = osS();
   if (o.note == null) o.note = t('notepadText').split('\n').slice(2).join('\n');
   const title = `<div class="os-tabs"><div class="os-tab">${OSI.notepad.replace('<svg', '<svg width="14" height="14"')}<span>README.md</span><span class="tx">${OSLsvg('x')}</span></div><span class="os-tplus">${OSLsvg('plus')}</span></div>`;
   const m = xt('npMenu');
+  const idAttr = scope === 'main' ? 'id="np-text"' : `id="${scope}-np-text"`;
+  const chAttr = scope === 'main' ? 'id="np-chars"' : `id="${scope}-np-chars"`;
   return osWin('notepad', 'np', title, `<div class="np-menu">${m.map(x => `<span>${x}</span>`).join('')}<span class="gear">${OSLsvg('gear').replace('<svg', '<svg width="15" height="15"')}</span></div>
-    <textarea class="np-text" id="np-text" spellcheck="false" oninput="osS().note=this.value;document.getElementById('np-chars').textContent=xt('npChars',this.value.length)">${esc(o.note)}</textarea>
-    <div class="np-status"><span>${xt('npPos')}</span><span id="np-chars">${xt('npChars', o.note.length)}</span><span class="gap"></span><span>100%</span><span>Windows (CRLF)</span><span>UTF-8</span></div>`);
+    <textarea class="np-text" ${idAttr} spellcheck="false" oninput="osS().note=this.value;document.querySelectorAll('.np-chars-val').forEach(el=>el.textContent=xt('npChars',this.value.length))">${esc(o.note)}</textarea>
+    <div class="np-status"><span>${xt('npPos')}</span><span class="np-chars-val" ${chAttr}>${xt('npChars', o.note.length)}</span><span class="gap"></span><span>100%</span><span>Windows (CRLF)</span><span>UTF-8</span></div>`);
 }
 
 const EX_FILES = () => ({
   home: [['desktop', 'folder'], ['downloads', 'folder'], ['documents', 'folder'], ['pictures', 'folder'], ['music', 'folder'], ['videos', 'folder']],
   desktop: [['README.md', 'txt', '2026/11/30 21:10', 2], ['Windows PowerShell', 'lnk', '2026/11/02 09:12', 2]],
-  downloads: [['remote-control.exe', 'exe', '2026/12/11 09:00', 28672], ['RemoteControl-1.2.10.zip', 'zip', '2026/12/11 09:00', 28416], ['SudoVDA-setup.exe', 'exe', '2026/11/21 18:02', 3302]],
+  downloads: [['remote-control.exe', 'exe', '2026/12/15 09:00', 28672], ['RemoteControl-1.3.3.zip', 'zip', '2026/12/15 09:00', 28416], ['SudoVDA-setup.exe', 'exe', '2026/11/21 18:02', 3302]],
   documents: [['Projects', 'folder', '2026/11/28 19:40'], ['会议纪要.txt', 'txt', '2026/11/26 10:15', 4], ['budget-2027.txt', 'txt', '2026/11/20 16:42', 3]],
   pictures: [['Screenshots', 'folder', '2026/11/30 20:01'], ['wallpaper.png', 'png', '2026/11/12 12:30', 2480], ['team.png', 'png', '2026/10/03 18:22', 1910]],
   music: [], videos: [], bin: [],
@@ -3243,11 +3598,12 @@ function psRun(el) {
   else { out(xt('psErr', c.trim().split(/\s+/)[0]), 'err'); out(`${lang === 'zh' ? '所在位置 行:1 字符: 1' : 'At line:1 char:1'}\n+ ${c.trim()}\n+ ~~~~\n`, 'err'); }
   renderOverlay();
 }
-function psHtml() {
+function psHtml(scope = 'main') {
   const p = osS().ps || (osS().ps = psInit());
   const title = `<div class="os-tabs"><div class="os-tab">${OSI.ps.replace('<svg', '<svg width="14" height="14"')}<span>Windows PowerShell</span><span class="tx">${OSLsvg('x')}</span></div><span class="os-tplus">${OSLsvg('plus')}</span><span class="os-tplus">${OSLsvg('chev')}</span></div>`;
   const lines = p.lines.map(([s, cls]) => cls ? `<span class="${cls}">${esc(s)}</span>` : esc(s)).join('\n');
-  return osWin('ps', 'ps', title, `<div class="ps-body" onclick="if(!getSelection().toString())document.getElementById('ps-in')?.focus()">${lines}${lines ? '\n' : ''}<div class="ps-line"><span>PS ${esc(p.cwd)}&gt;&nbsp;</span><input id="ps-in" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')psRun(this)"></div></div>`);
+  const inId = scope === 'main' ? 'id="ps-in"' : `id="${scope}-ps-in"`;
+  return osWin('ps', 'ps', title, `<div class="ps-body" onclick="if(!getSelection().toString())this.querySelector('.ps-in-field')?.focus()">${lines}${lines ? '\n' : ''}<div class="ps-line"><span>PS ${esc(p.cwd)}&gt;&nbsp;</span><input class="ps-in-field" ${inId} autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')psRun(this)"></div></div>`);
 }
 function startHtml() {
   const apps = [['edge', OSI.edge, ''], ['explorer', OSI.explorer, "osOpen('explorer',{loc:'home'})"], ['notepad', OSI.notepad, "osOpen('notepad')"], ['terminal', OSI.term, "osOpen('ps')"],
@@ -3263,21 +3619,82 @@ function startHtml() {
     <div class="st-foot"><div class="st-user"><i>D</i>${xt('user')}</div><div class="st-pw">${OSLsvg('power')}</div></div>
   </div>`;
 }
-function osHtml(cur, primary) {
+function macOsHtml(cur, scope = 'main') {
+  const o = osS();
+  if (!o.wins.macTerm) o.wins.macTerm = { open: true, x: 96, y: 66, w: 540, h: 330, z: 2, min: false, max: false };
+  if (!o.wins.macNotes) o.wins.macNotes = { open: true, x: 460, y: 120, w: 560, h: 350, z: 3, min: false, max: false };
+  const W = 1120, H = Math.round(1120 * cur.h / cur.w);
+  const zh = typeof lang === 'undefined' || lang === 'zh';
+  const [tmStr] = clockText();
+  const tmId = scope === 'main' ? 'id="rd-tm"' : `id="${scope}-rd-tm"`;
+  const macWin = (id, title, body) => {
+    const w = o.wins[id];
+    if (!w || !w.open || w.min) return '';
+    return `<div class="os-win mac-win" data-win="${id}" data-ak="${id}" data-focus="${o.focus === id ? 1 : 0}" data-max="${w.max ? 1 : 0}"
+      style="left:${w.x}px;top:${w.y}px;width:${w.w}px;height:${w.h}px;z-index:${w.z}" onpointerdown="osFocusDom('${id}')">
+      <div class="os-title" data-osdrag="${id}"><span class="mac-tl"><i class="r" onclick="osClose('${id}')"></i><i class="y" onclick="osMin('${id}')"></i><i class="g" onclick="osMax('${id}')"></i></span><span class="mac-win-t">${esc(title)}</span></div>${body}</div>`;
+  };
+  const termBody = `<div class="mac-term-body"><span class="g">peter@MacBook-Pro</span> <span class="b">~/remote-control</span> <span class="d">%</span> uname -m && sw_vers -productVersion
+arm64 · Apple M4 Max
+macOS 26.2 (Tahoe)
+<span class="g">peter@MacBook-Pro</span> <span class="b">~/remote-control</span> <span class="d">%</span> remote-control status
+<span class="g">●</span> P2P Direct (QUIC) · 6 ms · VideoToolbox H.265 120fps
+<span class="g">●</span> Audio Loopback: CoreAudio Tap · 48 kHz Opus
+<span class="g">peter@MacBook-Pro</span> <span class="b">~/remote-control</span> <span class="d">%</span> _</div>`;
+  const notesBody = `<div class="mac-notes-body">
+    <div class="mac-notes-side">
+      <div class="mac-notes-item on">${zh ? 'v1.3.3 发布清单' : 'v1.3.3 Checklist'}</div>
+      <div class="mac-notes-item">${zh ? '快捷键映射' : 'Shortcut Map'}</div>
+      <div class="mac-notes-item">${zh ? '双向文件传输' : 'File Transfer'}</div>
+    </div>
+    <div class="mac-notes-main">
+      <b>Remote Control v1.3.3 · macOS Host</b><br><br>
+      ${zh ? '• 已自动适配 Command / Option 组合键映射<br>• 支持双向文件、文件夹与文本高速传输<br>• 原生 Retina 3024×1964 @ 120Hz 硬件编码<br>• 主机静音时依然支持音频透传采集'
+           : '• Automatic Command / Option shortcut mapping<br>• Bidirectional file, folder & text transfer<br>• Native Retina 3024×1964 @ 120Hz HW encode<br>• Audio passthrough stays active when muted'}
+    </div>
+  </div>`;
+  const dockApps = [
+    ['Finder', '#2563eb', 'F', "osOpen('macNotes')"],
+    ['Safari', '#0ea5e9', 'S', ''],
+    ['Terminal', '#1e293b', '>_', "osOpen('macTerm')"],
+    ['Notes', '#eab308', 'N', "osOpen('macNotes')"],
+    ['Code', '#3b82f6', '{}', ''],
+    ['Settings', '#64748b', '⚙', ''],
+  ];
+  return `<div class="os mac-os" data-os="dark" data-w="${W}" data-h="${H}" style="width:${W}px;height:${H}px" onpointerdown="osBg(event)">
+    <div class="mac-menubar">
+      <div class="mac-mb-l"><b></b><b>${zh ? '访达' : 'Finder'}</b><span>${zh ? '文件' : 'File'}</span><span>${zh ? '编辑' : 'Edit'}</span><span>${zh ? '显示' : 'View'}</span><span>${zh ? '窗口' : 'Window'}</span></div>
+      <div class="mac-mb-r">
+        <span class="mac-ctl-chip"><span class="rdot"></span>${esc(t('ctlBy', selfName()))} · <span class="os-rd-tm" ${tmId}>${rdElapsed()}</span></span>
+        <span>Wi-Fi</span><span>94%</span><span>${esc(tmStr)}</span>
+      </div>
+    </div>
+    ${macWin('macTerm', 'peter@MacBook-Pro — zsh — 92×24', termBody)}
+    ${macWin('macNotes', zh ? '备忘录 — v1.3.3 发布清单' : 'Notes — v1.3.3 Checklist', notesBody)}
+    <div class="mac-dock">
+      ${dockApps.map(([nm, bg, txt, fn], i) => `<div class="mac-dock-app ${i === 2 || i === 3 ? 'run' : ''}" style="background:${bg}" title="${nm}" onclick="${fn}">${txt}</div>`).join('')}
+      <div class="mac-dock-sep"></div>
+      <div class="mac-dock-app" style="background:rgba(255,255,255,.16)" title="${zh ? '废纸篓' : 'Trash'}">🗑</div>
+    </div>
+  </div>`;
+}
+function osHtml(cur, primary, scope = 'main') {
+  if (remote && dev(remote.id)?.os === 'macos') return macOsHtml(cur, scope);
   const o = osS();
   const W = 1120, H = Math.round(1120 * cur.h / cur.w);
   const cls = cur.virtual ? 'virt' : cur.idx === 2 ? 'mon2' : '';
+  const tmId = scope === 'main' ? 'id="rd-tm"' : `id="${scope}-rd-tm"`;
   let h = `<div class="os ${cls}" data-os="${curTheme().os}" data-w="${W}" data-h="${H}" style="width:${W}px;height:${H}px" onpointerdown="osBg(event)">`;
-  h += `<div class="os-ctl"><span class="rdot"></span><span>${esc(t('ctlBy', selfName()))}</span><span class="tm" id="rd-tm">${rdElapsed()}</span><span class="stop" onclick="disconnect()">${t('disconnect')}</span></div>`;
+  h += `<div class="os-ctl"><span class="rdot"></span><span>${esc(t('ctlBy', selfName()))}</span><span class="tm os-rd-tm" ${tmId}>${rdElapsed()}</span><span class="stop" onclick="disconnect()">${t('disconnect')}</span></div>`;
   if (primary) {
     const icons = [['pc', OSI.pc, xt('thisPC'), "osOpen('explorer',{loc:'pc'})"], ['bin', OSI.bin, xt('bin'), "osOpen('explorer',{loc:'bin'})"],
       ['ps', OSI.lnk, xt('psIcon'), "osOpen('ps')"], ['readme', OSI.txt, 'README.md', "osOpen('notepad')"]];
     h += `<div class="os-icons">${icons.map(([k, icon, label, fn]) =>
       `<div class="os-dico ${o.sel === k ? 'sel' : ''}" onpointerdown="osSel('${k}',this)" ondblclick="${fn}">${icon}<div>${esc(label)}</div></div>`).join('')}</div>`;
     const w = o.wins;
-    if (w.notepad?.open && !w.notepad.min) h += npHtml();
+    if (w.notepad?.open && !w.notepad.min) h += npHtml(scope);
     if (w.explorer?.open && !w.explorer.min) h += exHtml();
-    if (w.ps?.open && !w.ps.min) h += psHtml();
+    if (w.ps?.open && !w.ps.min) h += psHtml(scope);
     if (o.start) h += startHtml();
   } else if (cur.virtual) {
     h += `<div class="vd-blank"><b>${esc(vdName(cur))}</b><span>${vdFmt(cur)}</span><span>${t('vdBlankSub')}</span></div>`;
@@ -3321,6 +3738,7 @@ function notifyHostState() {
       empty: savedDevsForEmpty !== null,
       transOff: !!(typeof ui !== 'undefined' && ui?.transOff),
       whiteBg: !!(typeof ui !== 'undefined' && ui?.whiteBg),
+      macHost: Boolean(typeof remote !== 'undefined' && remote && typeof dev === 'function' && dev(remote.id)?.os === 'macos'),
     }, '*');
   } catch {}
 }
@@ -3350,6 +3768,10 @@ function renderScMenu() {
     `<button onclick="scMenuOpen=false;renderScMenu();simulateIncoming()"><span>${zh ? '模拟他人连入本机' : 'Simulate Incoming Control'}</span></button>`,
     `<button onclick="scMenuOpen=false;renderScMenu();simAskIn()"><span>${zh ? '模拟请求记住' : 'Simulate Remember Request'}</span></button>`,
     `<button onclick="scMenuOpen=false;renderScMenu();simDrop()"><span>${zh ? '模拟断线重连' : 'Simulate Disconnect'}</span></button>`,
+    `<div class="sc-sep"></div>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();openFileTransfer()"><span>${zh ? '双向文件 / 文本传输' : 'File / Folder / Text Transfer'}</span></button>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();openHotkeysSettings()"><span>${zh ? '自定义快捷键与老板键' : 'Custom Hotkeys & Boss Key'}</span></button>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();toggleBossMode()"><span>${zh ? '触发老板键一键隐藏' : 'Toggle Boss Mode'}</span><span>${shell.bossMode ? '✓' : ''}</span></button>`,
     `<div class="sc-sep"></div>`,
     `<button onclick="scMenuOpen=false;renderScMenu();toggleWhiteBackdrop()"><span>${zh ? '模拟纯白代码背景' : 'Simulate White Editor Behind'}</span><span>${whiteBg ? '✓' : ''}</span></button>`,
     `<button onclick="scMenuOpen=false;renderScMenu();toggleWinTransparency()"><span>${zh ? '模拟关闭系统透明效果' : 'Simulate Transparency Off'}</span><span>${transOff ? '✓' : ''}</span></button>`,
@@ -3424,6 +3846,9 @@ if (EMBED) {
       else if (m.action === 'whitebg') toggleWhiteBackdrop();
       else if (m.action === 'empty') toggleEmptyMode();
       else if (m.action === 'copy-sample') copySamplePeerCode();
+      else if (m.action === 'file-transfer') openFileTransfer();
+      else if (m.action === 'hotkeys') openHotkeysSettings();
+      else if (m.action === 'boss') toggleBossMode();
       else if (m.action === 'reset') reset();
     }
     if (m.rc === 'tour' && window.rcTour) {
@@ -3484,6 +3909,8 @@ const SVG = {
   pullWin: `<rect x="2" y="2.5" width="12" height="10" rx="1.2"/><path d="M2 5.2h12M9.5 7.4L6 9.8M6 7.4v2.4h2.5"/>`,
   popOut: `<rect x="2.5" y="4.5" width="9" height="9" rx="1.2"/><path d="M8.5 2.5h5v5M13.5 2.5l-5 5"/>`,
   mouse: `<rect x="4.5" y="2" width="7" height="12" rx="3.5"/><path d="M8 2v4.5M4.5 6.5h7"/>`,
+  transfer: `<path d="M5.5 13V3.5M5.5 3.5L3 6M5.5 3.5L8 6M10.5 3v9.5M10.5 12.5L8 10M10.5 12.5L13 10"/>`,
+  keyboard: `<rect x="1.8" y="4" width="12.4" height="8" rx="1.5"/><path d="M4.2 6.8h.8M6.6 6.8h.8M9 6.8h.8M11.4 6.8h.8M5.2 9.5h5.6"/>`,
 };
 const ic = (k, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 16 16">${SVG[k] || ''}</svg>`;
 
@@ -3543,6 +3970,7 @@ const I18N = {
     closeToTray: '关闭窗口到托盘',
     selfDefaultName: '主力机',
     devName_laptop: '笔记本',
+    devName_macbook: 'MacBook Pro · M4',
     devName_desk: '台式机',
     devName_office: '公司电脑',
     devName_study: '书房笔记本',
@@ -3867,6 +4295,7 @@ const I18N = {
     closeToTray: 'Close to tray',
     selfDefaultName: 'Main PC',
     devName_laptop: 'Laptop',
+    devName_macbook: 'MacBook Pro · M4',
     devName_desk: 'Desktop',
     devName_office: 'Work PC',
     devName_study: 'Study Laptop',
@@ -4337,7 +4766,7 @@ function reset() {
       { host: 'relay-a.example.com:7843', state: 'home', rtt: 42 },
       { host: 'relay-b.example.com:7843', state: 'on', rtt: 58 },
     ],
-    set: { public: true, lan: true, svc: 'none', boot: true, lock: true, awake: false, skills: 'outdated', langPref: initLangPref(), themePref: initThemePref(), hideTransTip: false },
+    set: { public: true, lan: true, svc: 'none', boot: true, lock: true, awake: false, skills: 'outdated', langPref: initLangPref(), themePref: initThemePref(), hideTransTip: false, hotkeys: { boss: 'Ctrl+Shift+B', full: 'Ctrl+Alt+F', capture: 'Ctrl+Alt+Shift+Z' } },
     net: { fw: false, priv: false },
     codes: [],
     closed: false,
@@ -4347,6 +4776,7 @@ function reset() {
     page: initPage,
     devs: [
       { id: 'laptop', nameKey: 'laptop', customName: false, name: '', icon: 'laptop', kind: 'mine', online: true, ms: 9, conn: 'direct' },
+      { id: 'macbook', nameKey: 'macbook', customName: false, name: '', icon: 'laptop', kind: 'mine', online: true, ms: 6, conn: 'direct', os: 'macos' },
       { id: 'phone', nameKey: 'phone', customName: false, name: '', icon: 'phone', kind: 'mine', online: true, ms: 12, conn: 'direct', phone: true },
       { id: 'desk', nameKey: 'desk', customName: false, name: '', icon: 'desktop', kind: 'trusted', online: true, ms: 3, conn: 'direct' },
       { id: 'server', nameKey: 'server', customName: false, name: '', icon: 'desktop', kind: 'mine', online: true, ms: 4, conn: 'direct' },
@@ -4355,7 +4785,10 @@ function reset() {
     ],
   };
   menu = null; modal = null; copied = 0; why = null; renaming = null; remote = null; term = null;
-  Object.assign(shell, { lobbyMin: false, lobbyMax: false, viewerMin: false, termMin: false, termMax: false, deskSel: null });
+  Object.assign(shell, { lobbyMin: false, lobbyMax: false, viewerMin: false, termMin: false, termMax: false, deskSel: null, flyout: null, bossMode: false, bossSnap: null });
+  if (typeof ftState !== 'undefined') { ftState.open = false; ftState.incoming = null; renderFileTransfer(); renderIncomingTransfer(); }
+  if (typeof renderBossPill === 'function') renderBossPill();
+  if (typeof renderDeskFlyout === 'function') renderDeskFlyout();
   vdResetState();
   ui = { adding: false, busy: null, saved: 0, probing: false, vdHelp: false, vdAdding: false, vdDraft: null, net: null, upd: 'idle', transOff: false, whiteBg: false, settingsTab: 'general' };
   document.documentElement.classList.remove('trans-off');
@@ -4549,12 +4982,15 @@ function bindScrollbarOnce() {
     const ratio = (sh - ch) / Math.max(1, th - h);
     sc.scrollTop = startScroll + (e.clientY - startY) * ratio;
   });
-  window.addEventListener('mouseup', () => {
+  const endScrollDrag = () => {
     if (!dragging) return;
     dragging = false;
     track.classList.remove('drag');
     kickIdle();
-  });
+  };
+  window.addEventListener('mouseup', endScrollDrag);
+  window.addEventListener('pointercancel', endScrollDrag);
+  window.addEventListener('blur', endScrollDrag);
 }
 
 /* ---------- Device Actions ---------- */
@@ -4834,23 +5270,25 @@ function disconnect() {
   clearInterval(timerHandle);
   render();
   renderOverlay();
+  notifyHostState();
   if (wasId) vdOnDisconnect(wasId);
 }
 
 function openRemote(d, noteKey) {
   S.controlling = d.id;
-  shell.viewerMin = false; winZ.viewer = ++zTop;
+  shell.viewerMin = false; winZ.viewer = nextWinZ();
   remote = {
     id: d.id,
-    ms: d.ms ?? (d.id === 'laptop' ? 9 : d.id === 'desk' ? 3 : d.id === 'study' ? 1 : 26),
+    ms: d.ms ?? (d.id === 'laptop' ? 9 : d.id === 'macbook' ? 6 : d.id === 'desk' ? 3 : d.id === 'study' ? 1 : 26),
     pathKey: d.conn === 'relay' ? 'relay' : 'direct', connKey: d.conn === 'relay' ? 'relay' : 'direct',
     toastKey: noteKey, toastLight: false, t0: Date.now(), pop: null, full: false, barHide: false,
     released: false, releaseCompact: false,
     pillX: (() => { try { const v = Number(localStorage.getItem('rc-v2-pill-x')); return Number.isFinite(v) && v > 0 ? v : null; } catch { return null; } })(),
     q: { res: 'auto', fps: 'auto', rate: 'auto', sharp: false, path: 'auto' },
-    au: { on: true, vol: 100, last: 100, hvol: 100, q: 'std', ch: 'stereo' },
+    au: { on: true, vol: 100, last: 100, hvol: 100, q: 'std', ch: 'stereo', mutePassthrough: true },
   };
   vdConnect();
+  notifyHostState();
   remote.glowAt = Date.now();
   const seq0 = ++rdFlashSeq;
   clearInterval(timerHandle);
@@ -4860,8 +5298,8 @@ function openRemote(d, noteKey) {
     remote.ms = Math.max(1, base + Math.round((Math.random() - 0.5) * 3));
     const el = document.getElementById('rd-stat');
     if (el) el.textContent = rdBadgeText();
-    const tm = document.getElementById('rd-tm');
-    if (tm) tm.textContent = rdElapsed();
+    const elapsed = rdElapsed();
+    document.querySelectorAll('.os-rd-tm').forEach(tm => { tm.textContent = elapsed; });
     if (remote.pop === 'stats') renderRdStats();
   }, 1100);
   render();
@@ -5576,6 +6014,7 @@ function renderMenu() {
   const it = (icon, label, fn, cls = '', extra = '') =>
     `<div class="it ${cls}" onclick="event.stopPropagation();menu=null;renderMenu();${fn}">${icon ? ic(icon) : '<span style="width:15px"></span>'}<span>${label}</span>${extra}</div>`;
   let h = d.phone ? '' : it('term', t('menuTerminal'), d.online ? `openTerm('${d.id}')` : '', d.online ? '' : 'dis');
+  h += it('transfer', lang === 'zh' ? '双向文件 / 文本传输' : 'File / Text Transfer', `openFileTransfer('${d.id}')`);
   if (d.kind !== 'temp') {
     h += it('rename', t('menuRename'), `startRename('${d.id}')`);
     h += `<div class="sep"></div><div class="mhead">${t('menuWhenCtrl')}</div>`;
@@ -5603,15 +6042,44 @@ document.addEventListener('click', e => {
   if (menu) { menu = null; renderMenu(); }
   if (qrPop) { qrPop = null; renderQrPop(); }
 });
+function formatHotkeyEvent(e) {
+  const parts = [];
+  if (e.ctrlKey) parts.push('Ctrl');
+  if (e.altKey) parts.push('Alt');
+  if (e.shiftKey) parts.push('Shift');
+  if (e.metaKey) parts.push('Meta');
+  const k = e.key && e.key.length === 1 ? e.key.toUpperCase() : (e.code?.startsWith('Key') ? e.code.slice(3) : e.key);
+  if (!k || ['Control', 'Alt', 'Shift', 'Meta'].includes(k)) return '';
+  parts.push(k);
+  return parts.join('+');
+}
 document.addEventListener('keydown', e => {
+  if (typeof hkRecording !== 'undefined' && hkRecording) {
+    e.preventDefault();
+    if (e.key === 'Escape') { hkRecording = null; render(); return; }
+    const combo = formatHotkeyEvent(e);
+    if (combo && combo.includes('+')) {
+      S.set.hotkeys[hkRecording] = combo;
+      hkRecording = null;
+      ui.saved = Date.now();
+      render();
+      toast(lang === 'zh' ? `快捷键已更新为 ${combo}` : `Shortcut updated to ${combo}`, 'ok');
+    }
+    return;
+  }
+  const hk = S?.set?.hotkeys || { boss: 'Ctrl+Shift+B', full: 'Ctrl+Alt+F', capture: 'Ctrl+Alt+Shift+Z' };
+  const pressed = formatHotkeyEvent(e);
+  if (pressed && pressed.toLowerCase() === hk.boss.toLowerCase()) { e.preventDefault(); toggleBossMode(); return; }
+  if (remote && pressed && (pressed.toLowerCase() === hk.full.toLowerCase() || pressed.toLowerCase() === 'ctrl+alt+shift+f')) { e.preventDefault(); rdFull(); return; }
+  if (remote && pressed && pressed.toLowerCase() === hk.capture.toLowerCase()) { e.preventDefault(); rdToggleRelease(); return; }
   if (remote && e.ctrlKey && e.altKey && e.shiftKey) {
     const k = (e.key || '').toLowerCase();
-    if (e.code === 'KeyF' || k === 'f') { e.preventDefault(); rdFull(); return; }
     if (e.code === 'KeyP' || k === 'p') { e.preventDefault(); pvToggle(); return; }
-    if (e.code === 'KeyZ' || k === 'z') { e.preventDefault(); rdToggleRelease(); return; }
     if (e.code === 'ArrowRight' || e.key === 'ArrowRight') { e.preventDefault(); vdCycle(); return; }
   }
   if (e.key !== 'Escape') return;
+  if (typeof ftState !== 'undefined' && ftState.open) { ftState.open = false; renderFileTransfer(); return; }
+  if (shell.flyout) { shell.flyout = null; renderDeskFlyout(); return; }
   if (scMenuOpen) { scMenuOpen = false; renderScMenu(); return; }
   if (term) { term = null; renderOverlay(); return; }
   if (remote?.pop) { remote.pop = null; renderViewerMenus(); rdBarArm(); return; }
@@ -5874,11 +6342,19 @@ function settingsHtml() {
       ${ui.transOff ? item('info', lang === 'zh' ? '透明效果未开启' : 'Transparency Effects Off', lang === 'zh' ? 'Windows 已关闭「透明效果」，当前以纯色显示；开启后将实时切换为毛玻璃' : 'Windows "Transparency effects" is off, showing a solid surface; turning it on switches to glass live', `<button onclick="openWinTransSettings()">${lang === 'zh' ? '打开系统设置' : 'Open Settings'}</button>`) : ''}
     </div></div>`;
 
+    const hk = st.hotkeys || { boss: 'Ctrl+Shift+B', full: 'Ctrl+Alt+F', capture: 'Ctrl+Alt+Shift+Z' };
+    const hkBtn = (k) => `<button class="hk-key ${hkRecording === k ? 'rec' : ''}" onclick="startHotkeyRecord('${k}')">${hkRecording === k ? (lang === 'zh' ? '请按组合键…' : 'Press keys…') : esc(hk[k])}</button>`;
+    h += `<div class="sec" id="sec-hotkeys"><div class="sh"><b>${lang === 'zh' ? '快捷键与老板键' : 'Shortcuts & Boss Mode'}</b><span>${lang === 'zh' ? '点击按键可自定义' : 'Click to customize'}</span></div><div class="group">
+      ${item('keyboard', lang === 'zh' ? '老板键（一键隐藏所有窗口）' : 'Boss Key (Instant Hide All)', lang === 'zh' ? '瞬间隐藏大厅与所有远程桌面窗口，并显示低调恢复胶囊' : 'Instantly hide Lobby & remote viewer windows with a discreet restore pill', `${hkBtn('boss')}<button class="soft" onclick="toggleBossMode()">${lang === 'zh' ? '立即隐藏' : 'Hide Now'}</button>`)}
+      ${item('full', lang === 'zh' ? '快捷全屏切换' : 'Quick Fullscreen Toggle', lang === 'zh' ? '在远程会话中快速切入/退出全屏无边框模式' : 'Toggle fullscreen viewer mode during an active remote session', hkBtn('full'))}
+      ${item('lock', lang === 'zh' ? '切换捕获系统组合键' : 'Toggle Capture System Keys', lang === 'zh' ? '控制 Win / Alt+Tab 等组合键是发给远端还是留在本机' : 'Toggle whether Win / Alt+Tab keys go to remote or stay local', `${hkBtn('capture')}<button class="ghost" onclick="resetHotkeys()">${lang === 'zh' ? '恢复默认' : 'Reset'}</button>`)}
+    </div></div>`;
+
     const upd = ui.upd;
     const updRight = upd === 'checking' ? `<button disabled>${t('checkingShort')}</button>`
       : `<button onclick="checkUpdate()">${t(upd === 'latest' ? 'recheck' : 'checkUpd')}</button>`;
     h += `<div class="sec" id="sec-about"><div class="sh"><b>${t('secAbout')}</b><a class="sh-gh" href="https://github.com/Peteroooooooo/remote-control" target="_blank" rel="noopener" title="https://github.com/Peteroooooooo/remote-control">GitHub<svg viewBox="0 0 24 24"><path d="M14 3h7v7M10 14L21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg></a></div><div class="group">
-      ${item('info', 'Remote Control v1.2.10', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
+      ${item('info', 'Remote Control v1.3.3', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
     </div></div>`;
   } else if (tab === 'network') {
     h += `<div class="sec" id="sec-net"><div class="sh"><b>${t('secNet')}</b></div><div class="group">
@@ -6057,7 +6533,7 @@ function render() {
   const ctlSlot = document.getElementById('local-ctlbar-slot');
   if (ctlSlot) {
     ctlSlot.innerHTML = S.hostedById
-      ? `<div class="local-ctlbar"><span class="rdot"></span><span>${t('bannerHosted', devNameById(S.hostedById, 'desk'))}</span><button onclick="stopHosting()">${t('disconnect')}</button></div>`
+      ? `<div class="local-ctlbar" onclick="event.stopPropagation()" onpointerdown="event.stopPropagation()"><span class="rdot"></span><span>${t('bannerHosted', devNameById(S.hostedById, 'desk'))}</span><button onclick="stopHosting()">${t('disconnect')}</button></div>`
       : '';
   }
 
@@ -6114,6 +6590,7 @@ function vdResetState() {
   S.vd = {
     self: vdMakeHost('none', [[2560, 1440, 144]]),
     laptop: vdMakeHost('ok', [[2560, 1600, 165]]),
+    macbook: vdMakeHost('none', [[3024, 1964, 120]]),
     desk: vdMakeHost('ok', [[2560, 1440, 144], [1920, 1080, 60]]),
     server: vdMakeHost('none', []),
   };
@@ -6479,12 +6956,17 @@ function vdMenuHtml() {
         <span class="vd-chip ${curDpi === 0 ? 'on' : ''}" onclick="vdSetDpi('${remote.cur}',0)">${t('vdDpiRestore')}</span>
         ${[100, 125, 150, 175, 200].map(p => `<span class="vd-chip ${curDpi === p ? 'on' : ''}" onclick="vdSetDpi('${remote.cur}',${p})">${p}%</span>`).join('')}
       </div>`;
-    const full = h.virt.length >= VD_MAX;
-    body += `<div class="sep"></div><div class="vd-it add ${full ? 'dis' : ''}" onclick="vdOpenCreate()">${ic('add')}${t('vdAdd')}${full ? `<span class="aux">${t('vdMax')}</span>` : ''}</div>`;
-    const savedCount = h.rememberVdisplays ? (h.virt.length || h.savedVdisplays?.length || 0) : 0;
-    body += `<div class="vd-mem-row" onclick="vdToggleRemember()"><span>${t('vdRememberToggle')}</span>
-      ${savedCount ? `<span class="aux">${t('vdRememberSaved', savedCount)}</span>` : ''}
-      <span class="pv-chk ${h.rememberVdisplays ? 'on' : ''}"></span></div>`;
+    const isMacHost = dev(remote.id)?.os === 'macos';
+    if (isMacHost) {
+      body += `<div class="sep"></div><div class="ft" style="padding:6px 10px">${lang === 'zh' ? 'macOS 主机使用原生 Retina 屏幕（已隐藏 Windows 虚拟屏创建）' : 'macOS host uses native Retina displays (Windows virtual display creation hidden)'}</div>`;
+    } else {
+      const full = h.virt.length >= VD_MAX;
+      body += `<div class="sep"></div><div class="vd-it add ${full ? 'dis' : ''}" onclick="vdOpenCreate()">${ic('add')}${t('vdAdd')}${full ? `<span class="aux">${t('vdMax')}</span>` : ''}</div>`;
+      const savedCount = h.rememberVdisplays ? (h.virt.length || h.savedVdisplays?.length || 0) : 0;
+      body += `<div class="vd-mem-row" onclick="vdToggleRemember()"><span>${t('vdRememberToggle')}</span>
+        ${savedCount ? `<span class="aux">${t('vdRememberSaved', savedCount)}</span>` : ''}
+        <span class="pv-chk ${h.rememberVdisplays ? 'on' : ''}"></span></div>`;
+    }
     if (list.length > 1) {
       const others = list.filter(s => s.id !== remote.cur).slice(0, 2);
       const sampleApps = [['README.md', lang === 'zh' ? '记事本' : 'Notepad'], ['Windows PowerShell', 'PowerShell']];
@@ -6641,8 +7123,17 @@ function rdAudioToggle() {
   renderViewerMenus();
 }
 function rdAudioFoot() {
-  const a = remote.au, m = a.hvol ? '' : t('aMuted');
+  const a = remote.au;
+  const m = a.hvol ? '' : (a.mutePassthrough ? (lang === 'zh' ? ' · 主机静音（音频透传中）' : ' · Host muted (passthrough active)') : t('aMuted'));
   return !a.on ? t('aOff') + m : `${a.q === 'std' ? 'Opus' : t('aPcm')} · ${t(a.ch === 'stereo' ? 'aStereo' : 'aMono')} · 48 kHz${m}`;
+}
+function rdToggleMutePassthrough() {
+  if (!remote) return;
+  remote.au.mutePassthrough = !remote.au.mutePassthrough;
+  vdRdToast(remote.au.mutePassthrough
+    ? (lang === 'zh' ? '已开启主机静音音频透传' : 'Host-muted audio passthrough enabled')
+    : (lang === 'zh' ? '已关闭主机静音音频透传' : 'Host-muted audio passthrough disabled'), 1500, true);
+  renderViewerMenus();
 }
 // Live while dragging; the overlay re-renders on release (onchange) to sync the toolbar button.
 function rdVol(k, v, el) {
@@ -6723,12 +7214,18 @@ function rdPopHtml() {
       ${allowed ? `<div class="pv-auto" onclick="pvToggleAuto()"><span>${t('pvAutoLabel')}</span><span class="pv-chk ${h.autoPrivacy ? 'on' : ''}"></span></div>
         <div class="pv-auto ${pvOn ? 'dis' : ''}" onclick="pvToggleLock()"><span>${t(pvOn ? 'pvLockForced' : 'pvLockLabel')}</span><span class="pv-chk ${lockOn ? 'on' : ''}"></span></div>` : ''}
     </div>`;
+    const isMacHost = dev(remote.id)?.os === 'macos';
+    const hkCap = S?.set?.hotkeys?.capture || 'Ctrl+Alt+Shift+Z';
     body = pvCard + `<div class="sep"></div>`
+      + `<div class="vd-it" onclick="remote.pop=null;renderViewerMenus();openFileTransfer('${remote.id}')"><span style="color:var(--text-2);display:flex">${ic('transfer')}</span><span class="nm2">${lang === 'zh' ? '双向文件 / 文本传输' : 'File / Text Transfer'}</span><span class="more-hint">v1.3.3</span></div>`
       + `<div class="vd-it" onclick="remote.pop=null;vdToggleGameMouse()"><span style="color:${remote.gameMouse ? 'var(--accent-text)' : 'var(--text-2)'};display:flex">${ic('mouse')}</span><span class="nm2">${esc(t('moreGameMouse'))}</span><span class="more-hint">${remote.gameMouse ? esc(t('moreGameMouseHint')) : ''}</span></div>`
-      + `<div class="vd-it" onclick="remote.pop=null;rdToggleRelease()"><span style="color:var(--text-2);display:flex">${ic('lock')}</span><span class="nm2">${esc(t('rdReleaseTitle'))}</span><span class="more-hint">Ctrl+Alt+Shift+Z</span></div>`
+      + `<div class="vd-it" onclick="remote.pop=null;rdToggleRelease()"><span style="color:var(--text-2);display:flex">${ic('lock')}</span><span class="nm2">${esc(t('rdReleaseTitle'))}</span><span class="more-hint">${isMacHost ? '⌘+⌥+Z' : esc(hkCap)}</span></div>`
       + `<div class="sep"></div>`
-      + `<div class="vd-it" onclick="remote.pop=null;rdFlash('cad')"><span style="color:var(--text-2);display:flex">${ic('cad')}</span><span class="nm2">${esc(t('moreSendSas'))}</span><span class="more-hint">Ctrl+Alt+End</span></div>`
-      + `<div class="vd-it" onclick="remote.pop=null;openTerm('${remote.id}')"><span style="color:var(--text-2);display:flex">${ic('term')}</span><span class="nm2">${esc(t('moreTerm'))}</span><span class="more-hint">PowerShell</span></div>`;
+      + (isMacHost
+        ? `<div class="vd-it" onclick="remote.pop=null;vdRdToast(lang==='zh'?'已发送 ⌘+Space 聚焦搜索':'Sent ⌘+Space Spotlight',1400,true);renderViewerMenus()"><span style="color:var(--text-2);display:flex">${ic('cad')}</span><span class="nm2">${lang === 'zh' ? '发送 Spotlight 聚焦' : 'Send Spotlight'}</span><span class="more-hint">⌘+Space</span></div>
+           <div class="vd-it" onclick="remote.pop=null;vdRdToast(lang==='zh'?'已发送 macOS 锁屏快捷键':'Sent macOS Lock Screen',1400,true);renderViewerMenus()"><span style="color:var(--text-2);display:flex">${ic('lock')}</span><span class="nm2">${lang === 'zh' ? '锁定 macOS 屏幕' : 'Lock macOS Screen'}</span><span class="more-hint">⌃+⌘+Q</span></div>`
+        : `<div class="vd-it" onclick="remote.pop=null;rdFlash('cad')"><span style="color:var(--text-2);display:flex">${ic('cad')}</span><span class="nm2">${esc(t('moreSendSas'))}</span><span class="more-hint">Ctrl+Alt+End</span></div>`)
+      + `<div class="vd-it" onclick="remote.pop=null;openTerm('${remote.id}')"><span style="color:var(--text-2);display:flex">${ic('term')}</span><span class="nm2">${esc(t('moreTerm'))}</span><span class="more-hint">${isMacHost ? 'zsh' : 'PowerShell'}</span></div>`;
   } else {
     const a = remote.au;
     const slider = (k, lb, v) => `<div class="vd-row ${v ? '' : 'zero'} ${k === 'hvol' && !v ? 'muted' : ''}"><span class="vd-lb">${lb}</span><input type="range" name="rd-${k}" min="0" max="100" value="${v}"
@@ -6736,6 +7233,11 @@ function rdPopHtml() {
     body = row(t('aRemote'), chips({ on: String(!!a.on) }, 'rdA', 'on', [['true', t('aOn')], ['false', t('aMutedChip')]]))
       + slider('vol', t('aVol'), a.on ? a.vol : 0)
       + slider('hvol', t('aSpk'), a.hvol)
+      + `<div class="au-pass-row ${a.mutePassthrough ? 'on' : ''}" onclick="rdToggleMutePassthrough()">
+          <div><div class="ap-t">${lang === 'zh' ? '主机静音仍可采集音频' : 'Capture audio while host muted'}</div>
+          <div class="ap-s">${a.mutePassthrough ? (lang === 'zh' ? '已启用 · 主机扬声器静音时仍传输声音' : 'Active · Streams audio even when host is muted') : (lang === 'zh' ? '已关闭 · 跟随主机静音状态' : 'Off · Follows host mute state')}</div></div>
+          <span class="pv-chk ${a.mutePassthrough ? 'on' : ''}"></span>
+        </div>`
       + row(t('aQ'), chips(a, 'rdA', 'q', [['std', t('aStd')], ['lossless', t('aLossless')]]))
       + row(t('aCh'), chips(a, 'rdA', 'ch', [['stereo', t('aStereo')], ['mono', t('aMono')]]))
       + `<div class="ft">${rdAudioFoot()}</div>`;
@@ -6822,6 +7324,8 @@ function syncRdToolbar() {
     auBtn.title = t(a.on ? 'tipAudioOn' : 'tipAudioOff') + (a.hvol ? '' : t('tipSpkMuted'));
     auBtn.classList.toggle('on-mon', remote.pop === 'audio');
   }
+  const trBtn = document.getElementById('rd-transfer');
+  if (trBtn) trBtn.title = lang === 'zh' ? '双向文件 / 文本传输' : 'File / Text Transfer';
   const mBtn = document.getElementById('rd-more');
   if (mBtn) {
     mBtn.title = t('tipMore');
@@ -6911,21 +7415,23 @@ function syncRdPopouts() {
     if (!wantIds.has(el.dataset.sid)) el.remove();
   });
   want.forEach(([sid, ps], idx) => {
+    const popKey = 'popout-' + sid;
     const off = 36 + idx * 24;
-    const z = Math.max(winZ.viewer + 1, 20) + idx;
+    if (!winZ[popKey]) winZ[popKey] = nextWinZ();
     let pw = slot.querySelector(`.popout-win[data-sid="${sid}"]`);
     if (!pw) {
-      slot.insertAdjacentHTML('beforeend', `<div class="rd-win popout-win" data-sid="${sid}" style="left:${off}px;top:${off}px;z-index:${z}" onclick="event.stopPropagation()">
-        <div class="rd-bar"><b class="rd-name">${esc(rName)} · ${esc(vdName(ps))}</b>
+      const geo = winGeo[popKey] = clampDeskPos(winGeo[popKey]?.x ?? off, winGeo[popKey]?.y ?? off, 620);
+      slot.insertAdjacentHTML('beforeend', `<div class="rd-win popout-win" data-sid="${sid}" style="left:${geo.x}px;top:${geo.y}px;z-index:${winZ[popKey]}" onclick="event.stopPropagation()">
+        <div class="rd-bar" data-drag="${popKey}"><b class="rd-name">${esc(rName)} · ${esc(vdName(ps))}</b>
           <div class="rd-tools"><span class="rd-badge"><span class="pdot"></span><span>${vdFmt(ps)}</span></span></div>
-          <div class="caps"><span class="x" onclick="remote.popouts=remote.popouts.filter(x=>x!=='${sid}');vdRdToast(t('vdPopOutClose'),1200,true);syncRdPopouts()">${ic('close')}</span></div>
+          <div class="caps"><span class="x" onclick="remote.popouts=remote.popouts.filter(x=>x!=='${sid}');delete winZ['${popKey}'];delete winGeo['${popKey}'];vdRdToast(t('vdPopOutClose'),1200,true);syncRdPopouts()">${ic('close')}</span></div>
         </div>
         <div class="rd-body-wrap" style="position:relative;flex:1;display:flex;min-height:0">
-          <div class="rd-screen">${osHtml(ps, vdScreens(remote.id)[0] === ps)}</div>
+          <div class="rd-screen">${osHtml(ps, vdScreens(remote.id)[0] === ps, 'pop-' + sid)}</div>
         </div>
       </div>`);
     } else {
-      pw.style.zIndex = z;
+      placeWin(pw, popKey);
       const nm = pw.querySelector('.rd-bar .rd-name');
       const nextNm = `${rName} · ${vdName(ps)}`;
       if (nm && nm.textContent !== nextNm) nm.textContent = nextNm;
@@ -6966,13 +7472,7 @@ function renderOverlay() {
       const bar = existingModal.querySelector('.rd-bar');
       if (bar) {
         bar.classList.toggle('hide', Boolean(full && remote.barHide));
-        if (full && remote.pillX) {
-          bar.style.left = remote.pillX + 'px';
-          bar.style.transform = 'none';
-        } else {
-          bar.style.left = '';
-          bar.style.transform = '';
-        }
+        syncRdPillPos();
       }
       syncRdToolbar();
       syncRdScreen();
@@ -6985,7 +7485,7 @@ function renderOverlay() {
       const before = animKeys(rdSlot, OVERLAY_ANIM);
       rdSlot.innerHTML = `<div class="overlay-modal rd-modal ${full ? 'full' : ''}" data-rid="${remote.id}" onclick="if(event.target===this)disconnect()">
         <div class="rd-win ${full ? 'full' : ''} ${remote.max && !full ? 'max' : ''} ${shell.viewerMin ? 'hidden' : ''}">
-          <div class="rd-bar ${full && remote.barHide ? 'hide' : ''}" ${full && remote.pillX ? `style="left:${remote.pillX}px;transform:none"` : ''} data-drag="viewer" ondblclick="if(remote?.full && event.target.closest('.rd-pill-grip')){remote.pillX=null;try{localStorage.removeItem('rc-v2-pill-x')}catch{};renderOverlay()}" onmouseenter="rdBarShow()" onmouseleave="rdBarArm()">
+          <div class="rd-bar ${full && remote.barHide ? 'hide' : ''} ${full && remote.pillX != null ? 'pill-moved' : ''}" ${full && remote.pillX != null ? `style="left:${remote.pillX}px;transform:none"` : ''} data-drag="viewer" ondblclick="if(remote?.full && event.target.closest('.rd-pill-grip')){remote.pillX=null;try{localStorage.removeItem('rc-v2-pill-x')}catch{};renderOverlay()}" onmouseenter="rdBarShow()" onmouseleave="rdBarArm()">
             <span class="rd-pill-grip" title="${lang === 'zh' ? '拖动悬浮条（双击居中）' : 'Drag pill (double-click to center)'}"></span>
             <b class="rd-name">${esc(rName)}</b>
             <div class="rd-tools">
@@ -6994,6 +7494,7 @@ function renderOverlay() {
               ${tb('rd-mon', ic('monitor'), t('tipMonitor'), 'vdToggleMenu()', remote.vmenu ? 'on-mon' : '', remote.cur ? '' : 'disabled')}
               ${tb('rd-quality', ic('sliders'), t('tipQuality'), "rdPop('quality')", remote.pop === 'quality' ? 'on-mon' : '')}
               ${tb('rd-audio', ic(a.on ? 'spk' : 'spkoff') + (a.hvol ? '' : '<span class="mdot"></span>'), t(a.on ? 'tipAudioOn' : 'tipAudioOff') + (a.hvol ? '' : t('tipSpkMuted')), "rdPop('audio')", remote.pop === 'audio' ? 'on-mon' : '', 'oncontextmenu="event.preventDefault();rdAudioToggle()"')}
+              ${tb('rd-transfer', ic('transfer'), lang === 'zh' ? '双向文件 / 文本传输' : 'File / Text Transfer', "openFileTransfer(remote.id)")}
               ${tb('rd-more', ic('more'), t('tipMore'), "rdPop('more')", [remote.pop === 'more' ? 'on-mon' : '', remote.privacy ? 'on-pv' : ''].filter(Boolean).join(' '))}
               ${tb('rd-full-btn', ic(full ? 'unfull' : 'full'), t(full ? 'tipExitFull' : 'tipFull'), 'rdFull()')}
               <span class="rd-sep"></span>
@@ -7107,6 +7608,260 @@ function animKeyList(root, sel) {
 function animKeys(root, sel) { return new Set(animKeyList(root, sel).map(([, k]) => k)); }
 function calmAnims(root, sel, before) {
   animKeyList(root, sel).forEach(([el, k]) => { if (before.has(k)) el.style.animation = 'none'; });
+}
+
+/* ---------- v1.3.0-v1.3.3: Custom Hotkeys, Boss Mode & Bidirectional File/Folder/Text Transfer ---------- */
+let hkRecording = null;
+function startHotkeyRecord(k) {
+  hkRecording = hkRecording === k ? null : k;
+  render();
+}
+function resetHotkeys() {
+  hkRecording = null;
+  S.set.hotkeys = { boss: 'Ctrl+Shift+B', full: 'Ctrl+Alt+F', capture: 'Ctrl+Alt+Shift+Z' };
+  ui.saved = Date.now();
+  render();
+  toast(lang === 'zh' ? '快捷键已恢复默认' : 'Shortcuts reset to defaults', 'info');
+}
+function openHotkeysSettings() {
+  if (shell.bossMode) toggleBossMode(false);
+  S.closed = false; shell.lobbyMin = false;
+  S.page = 'settings';
+  ui.settingsTab = 'general';
+  raiseWin('lobby');
+  render();
+  requestAnimationFrame(() => document.getElementById('sec-hotkeys')?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+}
+function renderBossPill() {
+  const slot = document.getElementById('boss-pill-slot');
+  if (!slot) return;
+  if (!shell.bossMode) { slot.innerHTML = ''; return; }
+  const zh = lang === 'zh';
+  const hk = S?.set?.hotkeys?.boss || 'Ctrl+Shift+B';
+  slot.innerHTML = `<div class="boss-pill" onclick="event.stopPropagation()" onpointerdown="event.stopPropagation()">
+    <span class="bdot"></span>
+    <span>${zh ? `老板键已隐藏所有窗口 (${esc(hk)})` : `Boss Mode Active (${esc(hk)})`}</span>
+    <button class="primary" onclick="toggleBossMode(false)">${zh ? '一键恢复' : 'Restore'}</button>
+  </div>`;
+}
+function toggleBossMode(force) {
+  const next = typeof force === 'boolean' ? force : !shell.bossMode;
+  if (next === shell.bossMode) return;
+  shell.bossMode = next;
+  if (next) {
+    shell.bossSnap = { lobbyMin: shell.lobbyMin, viewerMin: shell.viewerMin, termMin: shell.termMin };
+    shell.lobbyMin = true;
+    shell.viewerMin = true;
+    shell.termMin = true;
+    shell.flyout = null;
+    if (ftState.open) { ftState.open = false; renderFileTransfer(); }
+    document.querySelectorAll('#overlay .popout-win').forEach(el => { el.style.display = 'none'; });
+  } else {
+    const snap = shell.bossSnap || { lobbyMin: false, viewerMin: false, termMin: false };
+    shell.lobbyMin = snap.lobbyMin;
+    shell.viewerMin = snap.viewerMin;
+    shell.termMin = snap.termMin;
+    shell.bossSnap = null;
+    document.querySelectorAll('#overlay .popout-win').forEach(el => { el.style.display = ''; });
+  }
+  renderDeskFlyout();
+  renderBossPill();
+  render();
+  renderOverlay();
+}
+
+const ftState = {
+  open: false,
+  tab: 'files',
+  targetId: 'laptop',
+  incoming: null,
+  timer: null,
+  items: [
+    { id: 'ft1', name: 'design-spec-v1.3.pdf', kind: 'file', size: '18.4 MB', pct: 100, status: 'done', speed: '94.2 MB/s · P2P', dir: 'send' },
+    { id: 'ft2', name: 'src-backup/ (14 files)', kind: 'folder', size: '48.2 MB', pct: 64, status: 'sending', speed: '86.4 MB/s · P2P', dir: 'send' },
+    { id: 'ft3', name: 'release-notes-v1.3.3.zip', kind: 'file', size: '12.6 MB', pct: 28, status: 'queued', speed: 'Offline Queue · Resumable', dir: 'send' },
+  ],
+  texts: [
+    { id: 'tx1', text: 'cargo check -p remote-control && cargo test -p rc-proto', dir: 'send', at: '15:42' },
+    { id: 'tx2', text: 'https://github.com/Peteroooooooo/remote-control/releases/tag/v1.3.3', dir: 'recv', at: '15:48' },
+  ],
+};
+function openFileTransfer(devId) {
+  if (shell.bossMode) toggleBossMode(false);
+  ftState.targetId = devId || remote?.id || S.devs.find(d => d.online && !d.phone)?.id || 'laptop';
+  ftState.open = true;
+  renderFileTransfer();
+  startFtTicker();
+}
+function closeFileTransfer() {
+  ftState.open = false;
+  clearInterval(ftState.timer);
+  ftState.timer = null;
+  renderFileTransfer();
+}
+function updateFtProgress() {
+  const slot = document.getElementById('ft-modal-slot');
+  if (!slot || !ftState.open || ftState.tab !== 'files') return;
+  const zh = lang === 'zh';
+  ftState.items.forEach(it => {
+    const row = slot.querySelector(`.ft-item[data-ftid="${it.id}"]`);
+    if (!row) return;
+    const bar = row.querySelector('.ft-bar > i');
+    if (bar) bar.style.width = it.pct + '%';
+    const pill = row.querySelector('.ft-pill');
+    if (pill) {
+      pill.className = 'ft-pill' + (it.status === 'done' ? ' done' : it.status === 'queued' ? ' queue' : '');
+      pill.textContent = it.status === 'done' ? (zh ? '已完成' : 'Completed')
+        : it.status === 'queued' ? (zh ? '离线队列 / 断点续传' : 'Offline Queue / Resumable')
+        : `${it.pct}%`;
+    }
+    if (it.status === 'done') {
+      const btn = row.querySelector('.ft-item-meta button');
+      if (btn) btn.remove();
+    }
+  });
+}
+function startFtTicker() {
+  clearInterval(ftState.timer);
+  ftState.timer = setInterval(() => {
+    if (!ftState.open) { clearInterval(ftState.timer); ftState.timer = null; return; }
+    let changed = false;
+    ftState.items.forEach(it => {
+      if (it.status === 'sending' && it.pct < 100) {
+        it.pct = Math.min(100, it.pct + 6);
+        if (it.pct >= 100) it.status = 'done';
+        changed = true;
+      }
+    });
+    if (changed) updateFtProgress();
+  }, 500);
+}
+function ftAddSample(kind) {
+  const target = dev(ftState.targetId);
+  const offline = target && !target.online;
+  const seq = ftState.items.length + 1;
+  const item = kind === 'folder'
+    ? { id: 'ft' + Date.now(), name: `assets-pack-${seq}/ (9 files)`, kind: 'folder', size: '31.5 MB', pct: offline ? 0 : 12, status: offline ? 'queued' : 'sending', speed: offline ? 'Offline Queue · Resumable' : '91.8 MB/s · P2P', dir: 'send' }
+    : { id: 'ft' + Date.now(), name: `build-artifact-v1.3.3-${seq}.tar.gz`, kind: 'file', size: '24.8 MB', pct: offline ? 0 : 18, status: offline ? 'queued' : 'sending', speed: offline ? 'Offline Queue · Resumable' : '102.4 MB/s · P2P', dir: 'send' };
+  ftState.items.unshift(item);
+  renderFileTransfer();
+  startFtTicker();
+}
+function ftTogglePause(id) {
+  const it = ftState.items.find(x => x.id === id);
+  if (!it || it.status === 'done') return;
+  it.status = it.status === 'sending' ? 'queued' : 'sending';
+  renderFileTransfer();
+  startFtTicker();
+}
+function ftSendText() {
+  const el = document.getElementById('ft-text-in');
+  const val = el?.value?.trim();
+  if (!val) return;
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  ftState.texts.unshift({ id: 'tx' + Date.now(), text: val, dir: 'send', at: `${p(d.getHours())}:${p(d.getMinutes())}` });
+  el.value = '';
+  renderFileTransfer();
+  toast(lang === 'zh' ? '文本已同步到对端剪贴板' : 'Text sent to peer clipboard', 'ok');
+}
+function ftCopyText(id) {
+  const tx = ftState.texts.find(x => x.id === id);
+  if (!tx) return;
+  navigator.clipboard?.writeText(tx.text).catch(() => {});
+  toast(lang === 'zh' ? '已复制文本' : 'Copied text', 'ok');
+}
+function ftSimulateIncoming() {
+  const peer = devNameById(ftState.targetId, 'laptop');
+  ftState.incoming = { peer, name: 'screenshots-2026-12.zip', size: '14.2 MB' };
+  renderIncomingTransfer();
+}
+function ftAnswerIncoming(accept) {
+  const inc = ftState.incoming;
+  ftState.incoming = null;
+  renderIncomingTransfer();
+  if (!inc) return;
+  if (accept) {
+    ftState.items.unshift({ id: 'ft' + Date.now(), name: inc.name, kind: 'file', size: inc.size, pct: 35, status: 'sending', speed: '88.0 MB/s · P2P', dir: 'recv' });
+    if (ftState.open) { renderFileTransfer(); startFtTicker(); }
+    toast(lang === 'zh' ? `正在接收来自「${inc.peer}」的 ${inc.name}` : `Receiving ${inc.name} from "${inc.peer}"`, 'ok');
+  } else {
+    toast(lang === 'zh' ? `已拒绝来自「${inc.peer}」的文件传输` : `Declined transfer from "${inc.peer}"`, 'info');
+  }
+}
+function renderIncomingTransfer() {
+  const slot = document.getElementById('ft-incoming-slot');
+  if (!slot) return;
+  const inc = ftState.incoming;
+  if (!inc) { slot.innerHTML = ''; return; }
+  const zh = lang === 'zh';
+  slot.innerHTML = `<div class="ft-incoming-card" onclick="event.stopPropagation()" onpointerdown="event.stopPropagation()">
+    <div class="fti-h">${ic('transfer')}<span>${zh ? `来自 ${esc(inc.peer)} 的文件传输` : `Incoming transfer from ${esc(inc.peer)}`}</span></div>
+    <div class="fti-s">${esc(inc.name)} · ${esc(inc.size)} (${zh ? '支持断点续传' : 'Resumable'})</div>
+    <div class="fti-btns">
+      <button class="ghost" onclick="ftAnswerIncoming(false)">${zh ? '拒绝' : 'Reject'}</button>
+      <button class="primary" onclick="ftAnswerIncoming(true)">${zh ? '接收' : 'Accept'}</button>
+    </div>
+  </div>`;
+}
+function renderFileTransfer() {
+  const slot = document.getElementById('ft-modal-slot');
+  if (!slot) return;
+  if (!ftState.open) { slot.innerHTML = ''; return; }
+  const zh = lang === 'zh';
+  const opts = S.devs.filter(d => !d.phone).map(d =>
+    `<option value="${d.id}" ${d.id === ftState.targetId ? 'selected' : ''}>${esc(devName(d))} (${d.online ? (zh ? '在线' : 'Online') : (zh ? '离线队列' : 'Offline Queue')})</option>`
+  ).join('');
+  const body = ftState.tab === 'files'
+    ? `<div class="ft-dropzone">
+         <div class="ft-dz-tx">${zh ? '拖放文件或整个文件夹，支持断点续传与离线排队' : 'Drop files or folders · Resumable & offline queue supported'}</div>
+         <div class="ft-dz-btns">
+           <button class="primary" onclick="ftAddSample('file')">${zh ? '发送文件' : 'Send File'}</button>
+           <button class="soft" onclick="ftAddSample('folder')">${zh ? '发送文件夹' : 'Send Folder'}</button>
+           <button class="ghost" onclick="ftSimulateIncoming()">${zh ? '模拟对方发来文件' : 'Simulate Incoming'}</button>
+         </div>
+       </div>
+       <div class="ft-list">${ftState.items.map(it => {
+         const pillCls = it.status === 'done' ? 'done' : it.status === 'queued' ? 'queue' : '';
+         const pillTxt = it.status === 'done' ? (zh ? '已完成' : 'Completed')
+           : it.status === 'queued' ? (zh ? '离线队列 / 断点续传' : 'Offline Queue / Resumable')
+           : `${it.pct}%`;
+         return `<div class="ft-item" data-ftid="${it.id}">
+           <div class="ft-item-top">
+             <span class="ft-item-name">${it.dir === 'recv' ? '↓ ' : '↑ '}${esc(it.name)}</span>
+             <span class="ft-pill ${pillCls}">${pillTxt}</span>
+           </div>
+           <div class="ft-bar"><i style="width:${it.pct}%"></i></div>
+           <div class="ft-item-meta">
+             <span>${esc(it.size)} · ${esc(it.speed)}</span>
+             ${it.status !== 'done' ? `<button class="ghost" onclick="ftTogglePause('${it.id}')">${it.status === 'sending' ? (zh ? '暂停' : 'Pause') : (zh ? '断点续传' : 'Resume')}</button>` : ''}
+           </div>
+         </div>`;
+       }).join('')}</div>`
+    : `<div class="ft-text-box">
+         <textarea id="ft-text-in" placeholder="${zh ? '输入或粘贴要双向同步的文本 / 命令 / 链接…' : 'Type or paste text, commands, or links to send…'}"></textarea>
+         <div style="display:flex;justify-content:flex-end;gap:8px">
+           <button class="primary" onclick="ftSendText()">${zh ? '发送到对端剪贴板' : 'Send to Peer Clipboard'}</button>
+         </div>
+         <div class="ft-list">${ftState.texts.map(tx => `<div class="ft-item">
+           <div class="ft-item-top"><span class="ft-item-name">${tx.dir === 'recv' ? '↓ ' : '↑ '}${esc(tx.text)}</span><span class="ft-pill done">${esc(tx.at)}</span></div>
+           <div class="ft-item-meta"><span>${tx.dir === 'recv' ? (zh ? '来自对端' : 'From peer') : (zh ? '已发送' : 'Sent')}</span><button class="ghost" onclick="ftCopyText('${tx.id}')">${zh ? '复制' : 'Copy'}</button></div>
+         </div>`).join('')}</div>
+       </div>`;
+  slot.innerHTML = `<div class="ft-veil" onclick="if(event.target===this)closeFileTransfer()" onpointerdown="event.stopPropagation()">
+    <div class="ft-modal" onclick="event.stopPropagation()">
+      <div class="ft-head">
+        ${ic('transfer')}
+        <h4>${zh ? '双向文件 / 文件夹 / 文本传输' : 'Bidirectional File / Folder / Text Transfer'}</h4>
+        <select onchange="ftState.targetId=this.value;renderFileTransfer()">${opts}</select>
+        <button class="icon" onclick="closeFileTransfer()">${ic('close')}</button>
+      </div>
+      <div class="ft-tabs">
+        <button class="ft-tab ${ftState.tab === 'files' ? 'on' : ''}" onclick="ftState.tab='files';renderFileTransfer()">${zh ? '文件 / 文件夹' : 'Files & Folders'}</button>
+        <button class="ft-tab ${ftState.tab === 'text' ? 'on' : ''}" onclick="ftState.tab='text';renderFileTransfer()">${zh ? '快速文本' : 'Quick Text'}</button>
+      </div>
+      <div class="ft-body">${body}</div>
+    </div>
+  </div>`;
 }
 
 document.addEventListener('paste', e => {
