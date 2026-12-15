@@ -21,6 +21,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -79,9 +80,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.rc.android.input.HapticRole
-import com.rc.android.input.HapticStyle
-import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.model.RcUiState
 import com.rc.android.model.TouchMode
 import kotlinx.coroutines.delay
@@ -310,13 +308,7 @@ internal fun FullscreenCapsuleOverlay(
         capDragPos = startTopLeft
         capDragging = true
         capSnapEdge = null
-        VirtualGamepadHaptics.playKeyHaptic(
-            context = context,
-            role = HapticRole.SHOULDER,
-            strength = 0.7f,
-            style = HapticStyle.CRISP,
-            preview = true,
-        )
+        playTouchHaptic(context)
     }
 
     fun updateCapDrag(fingerRoot: Offset) {
@@ -441,7 +433,7 @@ internal fun FullscreenCapsuleOverlay(
         }
     }
 
-    // Long-press (260ms) anywhere on the capsule body initiates zero-jitter root-coord drag
+    // Long-press (350ms) anywhere on the capsule body initiates zero-jitter root-coord drag
     // via PointerEventPass.Initial so child liquidPress buttons never block it, and consumes
     // all subsequent events once active so button onClick never fires on release.
     val capsuleLongPressDragModifier = Modifier.pointerInput(Unit) {
@@ -452,7 +444,7 @@ internal fun FullscreenCapsuleOverlay(
             var lastRoot = downRoot
             val pointerId = down.id
 
-            val abortedEarly = withTimeoutOrNull(260L) {
+            val abortedEarly = withTimeoutOrNull(350L) {
                 while (true) {
                     val ev = awaitPointerEvent(PointerEventPass.Initial)
                     val ch = ev.changes.firstOrNull { it.id == pointerId } ?: return@withTimeoutOrNull true
@@ -615,19 +607,14 @@ internal fun FullscreenCapsuleOverlay(
         Box(
             modifier = Modifier
                 .size(width = hitW, height = hitH)
+                .systemGestureExclusion()
                 .semantics { contentDescription = if (s.isEn) "Expand toolbar" else "展开工具栏" }
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
                         onUndimCapsule()
-                        VirtualGamepadHaptics.playKeyHaptic(
-                            context = context,
-                            role = HapticRole.SHOULDER,
-                            strength = 0.45f,
-                            style = HapticStyle.CRISP,
-                            preview = true,
-                        )
+                        playTouchHaptic(context)
                         while (true) {
                             val ev = awaitPointerEvent()
                             ev.changes.forEach { it.consume() }
@@ -675,6 +662,13 @@ internal fun FullscreenCapsuleOverlay(
             modifier = Modifier
                 .onSizeChanged { capMeasured = it }
                 .onGloballyPositioned { capCoords = it }
+                .then(
+                    if (dockedEdge == CapsuleSnapEdge.Left || dockedEdge == CapsuleSnapEdge.Right) {
+                        Modifier.systemGestureExclusion()
+                    } else {
+                        Modifier
+                    },
+                )
                 .then(capsuleLongPressDragModifier)
                 .graphicsLayer {
                     val sc = if (capDragging) 1.05f else 1f
@@ -745,17 +739,17 @@ internal fun FullscreenCapsuleOverlay(
                             onShowToast(
                                 if (next == TouchMode.Trackpad) {
                                     if (s.isEn) {
-                                        "Trackpad: 1-finger cursor, 2-finger pinch/pan, bottom-right wheel to scroll"
+                                        "Trackpad: 1-finger cursor, 2-finger zoom/scroll, or bottom-right wheel"
                                     } else {
-                                        "触控板：单指移光标，双指缩放拖动，右下轮盘滚动"
+                                        "触控板：单指移光标，双指缩放/滚动，也可按右下轮盘滚动"
                                     }
                                 } else if (state.nativeMultiTouch && state.hostSupportsMultiTouch) {
                                     if (s.isEn) "Native touch: fingers control Windows directly" else "原生触控：多指直接操作 Windows"
                                 } else {
                                     if (s.isEn) {
-                                        "Touch: tap directly, 2-finger pinch/pan, bottom-right wheel to scroll"
+                                        "Touch: tap directly, 2-finger zoom/scroll, or bottom-right wheel"
                                     } else {
-                                        "直触：点哪按哪，双指缩放拖动，右下轮盘滚动"
+                                        "直触：点哪按哪，双指缩放/滚动，也可按右下轮盘滚动"
                                     }
                                 },
                             )

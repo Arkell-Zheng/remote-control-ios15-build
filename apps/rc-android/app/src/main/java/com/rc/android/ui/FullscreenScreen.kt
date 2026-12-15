@@ -2,11 +2,7 @@ package com.rc.android.ui
 
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.os.Build
 import android.os.SystemClock
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
 import android.view.PointerIcon as AndroidPointerIcon
 import android.view.Surface
 import android.view.ViewTreeObserver
@@ -34,22 +30,24 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -72,7 +70,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -85,10 +82,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
@@ -98,12 +93,10 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.rc.android.BuildConfig
 import com.rc.android.input.ExternalMouseState
 import com.rc.android.input.GameMouseCapture
 import com.rc.android.input.GameMouseCursor
-import com.rc.android.input.HapticRole
-import com.rc.android.input.HapticStyle
-import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.input.VirtualGamepadLayoutConfig
 import com.rc.android.input.VirtualGamepadLayoutStore
 import com.rc.android.input.gameMouseCursor
@@ -202,7 +195,6 @@ fun FullscreenScreen(
     val s = RcL10n.current
     val config = LocalConfiguration.current
     val density = LocalDensity.current
-    val haptics = LocalHapticFeedback.current
     val focusManager = LocalFocusManager.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     val imeTargetBottomPx = WindowInsets.imeAnimationTarget.getBottom(density)
@@ -217,6 +209,7 @@ fun FullscreenScreen(
 
     var lastCapsuleTouchMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var capsuleDimmed by remember { mutableStateOf(false) }
+    var cancelTapSignal by remember { mutableIntStateOf(0) }
     var inputBarOpen by remember { mutableStateOf(initialInputBarOpen) }
     var morphImeMode by remember { mutableStateOf(MorphImeMode.None) }
     var pcKeyboardOpen by remember { mutableStateOf(false) }
@@ -231,8 +224,9 @@ fun FullscreenScreen(
         NativeTouchInput(
             schedule = { hostComposeView.postOnAnimation(it) },
             send = { sendNativeFrame(it) },
-            scheduleDelayed = { r, delayMs -> hostComposeView.postDelayed(r, delayMs) },
+            scheduleDelayed = { r, ms -> hostComposeView.postDelayed(r, ms) },
             cancelDelayed = { r -> hostComposeView.removeCallbacks(r) },
+            onHoldHaptic = { playTouchHaptic(morphCtx, heavy = true) },
         )
     }
     // A Mac host has its own shortcut catalogue, order and custom keys; a Windows host keeps MorphKeyStore's.
@@ -566,23 +560,6 @@ fun FullscreenScreen(
         updateGamepadLayout(gamepadLayout.copy(pureGamepadMode = false))
     }
 
-    val vibrator = remember(context) {
-        if (Build.VERSION.SDK_INT >= 31) {
-            context.getSystemService(VibratorManager::class.java)?.defaultVibrator
-        } else {
-            @Suppress("DEPRECATION")
-            context.getSystemService(Vibrator::class.java)
-        }
-    }
-    fun holdBuzz() {
-        val v = vibrator
-        if (v == null || !v.hasVibrator()) {
-            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-            return
-        }
-        runCatching { v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)) }
-            .onFailure { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
-    }
 
     // Set once the user touches the screen: from then on window updates from the PC no longer
     // re-frame the view or move the cursor back to the window's centre. Reset per window/monitor.
@@ -592,13 +569,10 @@ fun FullscreenScreen(
     // Removing a surface, opening the controls or changing display must end the gesture on its old target.
     val nativeInteractive = nativeMode && !menuExpanded && !state.createDisplayOpen &&
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
-    DisposableEffect(
-        nativeInteractive,
-        state.currentMonitorIndex,
-        state.streamMeta.width,
-        state.streamMeta.height,
-        videoContainerSize,
-    ) {
+    val touchStreamAspect = if (state.streamMeta.width > 0 && state.streamMeta.height > 0) {
+        state.streamMeta.width.toDouble() / state.streamMeta.height
+    } else null
+    DisposableEffect(nativeInput, nativeInteractive, state.currentMonitorIndex, touchStreamAspect, videoContainerSize) {
         onDispose { nativeInput.cancel() }
     }
     var userAdjustedViewport by remember { mutableStateOf(false) }
@@ -835,7 +809,7 @@ fun FullscreenScreen(
     fun liveEffectivePanY(): Float = panY + imeLiftY
 
     val doubleTapMaxDistPx = with(density) { 44.dp.toPx() }
-    val pinchSlopPx = with(density) { 18.dp.toPx() }
+    val pinchSlopPx = with(density) { 16.dp.toPx() }
     val autoPanMarginPx = with(density) { 28.dp.toPx() }
     val edgeMarginPx = with(density) { 48.dp.toPx() }
     val edgeMaxStepPx = with(density) { 14.dp.toPx() }
@@ -1023,11 +997,11 @@ fun FullscreenScreen(
     }
 
     val currentToggleKeyboard by rememberUpdatedState { toggleKeyboard() }
-    val gestureBridge = remember(scope, density, haptics, doubleTapMaxDistPx, pinchSlopPx, hostCursor) {
+    val gestureBridge = remember(scope, density, context, doubleTapMaxDistPx, pinchSlopPx, hostCursor) {
         FullscreenGestureBridge(
             scope = scope,
             density = density,
-            haptics = haptics,
+            haptic = { heavy -> playTouchHaptic(context, heavy) },
             doubleTapMaxDistPx = doubleTapMaxDistPx,
             pinchSlopPx = pinchSlopPx,
             hostCursor = hostCursor,
@@ -1068,7 +1042,6 @@ fun FullscreenScreen(
             onDirectHoldArmedPos = { directHoldArmedPos = it },
             onDirectDragPos = { directDragPos = it },
             triggerRipple = ::triggerRipple,
-            holdBuzz = ::holdBuzz,
             onMouseMove = { nx, ny -> currentOnMouseMove(nx, ny) },
             onMouseButton = { btn, down -> currentOnMouseButton(btn, down) },
             onPen = { kind, nx, ny, pressure, tiltX, tiltY, flags ->
@@ -1078,50 +1051,6 @@ fun FullscreenScreen(
             onReleaseModifiers = ::releaseArmedModifiers,
             onToggleKeyboard = { currentToggleKeyboard() },
         )
-    }
-
-    val nativeTouchSlopPx = LocalViewConfiguration.current.touchSlop
-    val nativeHoldDragSlopPx = with(density) { DIRECT_HOLD_DRAG_SLOP_DP.dp.toPx() }
-    val nativeHoldCallbacks = remember(nativeInput) {
-        object : NativeTouchHoldCallbacks {
-            override fun onLongPressStart(pos: Offset, totalMs: Long) {
-                capsuleDimmed = true
-                if (morphImeMode == MorphImeMode.Draft) {
-                    morphImeMode = MorphImeMode.None
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                }
-                startLongPressRing(pos, totalMs)
-            }
-            override fun onLongPressCancel() {
-                cancelLongPressRing()
-            }
-            override fun onHoldArmed(pos: Offset) {
-                cancelLongPressRing()
-                holdBuzz()
-                directHoldArmedPos = pos
-            }
-            override fun onHoldCleared() {
-                directHoldArmedPos = null
-            }
-            override fun onRightClick(pos: Offset, normX: Float, normY: Float) {
-                directHoldArmedPos = null
-                triggerRipple(pos, isRight = true)
-                cursorNormX = normX
-                cursorNormY = normY
-                lastTapNormX = normX
-                lastTapNormY = normY
-                currentOnMouseMove(normX, normY)
-                currentOnMouseButton(1, true)
-                currentOnMouseButton(1, false)
-                releaseArmedModifiers()
-            }
-        }
-    }
-    SideEffect {
-        nativeInput.touchSlopPx = nativeTouchSlopPx
-        nativeInput.holdDragSlopPx = nativeHoldDragSlopPx
-        nativeInput.holdCallbacks = nativeHoldCallbacks
     }
 
     LaunchedEffect(state.remoteRelativeMouse, externalMouseActive, gameMouseAvailable, menuExpanded, gameMouse?.granted) {
@@ -1195,7 +1124,15 @@ fun FullscreenScreen(
                     .then(
                         if (nativeInteractive) {
                             Modifier.pointerInteropFilter { ev ->
-                                nativeInput.motion(ev, ::liveMapToStream)
+                                nativeInput.motion(ev, ::liveMapToStream).also { handled ->
+                                    // Same as the trackpad path: touching the picture blurs the Draft box at once.
+                                    if (handled && ev.actionMasked == android.view.MotionEvent.ACTION_DOWN &&
+                                        liveMapToStream(Offset(ev.x, ev.y), false) != null
+                                    ) {
+                                        gestureBridge.onCapsuleDimmed()
+                                        gestureBridge.onDismissDraftIme()
+                                    }
+                                }
                             }
                         } else {
                             Modifier
@@ -1204,6 +1141,7 @@ fun FullscreenScreen(
                     .trackpadGestureInput(
                         allowDirectMultiTouch = true,
                         bridge = gestureBridge,
+                        cancelTapSignal = cancelTapSignal,
                     ),
             )
             FullscreenCursorOverlay(
@@ -1219,6 +1157,7 @@ fun FullscreenScreen(
                 liveStreamToScreen = ::liveStreamToScreen,
             )
             FullscreenTapRippleOverlay(
+                touchMode = state.touchMode,
                 tapPos = tapPos,
                 tapIsRight = tapIsRight,
                 rippleProgress = rippleProgress,
@@ -1325,8 +1264,16 @@ fun FullscreenScreen(
         val screenW = (if (rootSizePx.width > 0) rootSizePx.width.toFloat() else fallbackScreenW).coerceAtLeast(1f)
         val screenH = (if (rootSizePx.height > 0) rootSizePx.height.toFloat() else fallbackScreenH).coerceAtLeast(1f)
         val edgePadPx = with(density) { 2.dp.toPx() }
-        val topSafePx = with(density) { (if (capLandscape) 3.dp else 28.dp).toPx() }
-        val bottomSafePx = with(density) { 4.dp.toPx() }
+        val topSafePx = maxOf(
+            WindowInsets.statusBars.getTop(density).toFloat(),
+            WindowInsets.displayCutout.getTop(density).toFloat(),
+            with(density) { 3.dp.toPx() },
+        )
+        val bottomSafePx = maxOf(
+            WindowInsets.navigationBars.getBottom(density).toFloat(),
+            WindowInsets.displayCutout.getBottom(density).toFloat(),
+            with(density) { 4.dp.toPx() },
+        )
         var edgeAutoHide by remember(context) {
             mutableStateOf(CapsuleLayoutStore.isEdgeAutoHide(context))
         }
@@ -1351,13 +1298,20 @@ fun FullscreenScreen(
             zoomScale = zoomScale,
             hasUnsentDraft = kbDraftField.text.removePrefix(MORPH_DRAFT_SENTINEL).isNotEmpty(),
             popoverTopPadDpState = popoverTopPadDpState,
-            onTouchCapsule = { lastCapsuleTouchMs = System.currentTimeMillis() },
+            onTouchCapsule = {
+                cancelTapSignal++
+                lastCapsuleTouchMs = System.currentTimeMillis()
+            },
             onUndimCapsule = {
+                cancelTapSignal++
                 lastCapsuleTouchMs = System.currentTimeMillis()
                 capsuleDimmed = false
             },
             onReturnToHub = onReturnToHub,
-            onSetTouchMode = onSetTouchMode,
+            onSetTouchMode = { mode ->
+                cancelTapSignal++
+                onSetTouchMode(mode)
+            },
             onShowToast = onShowToast,
             onResetZoom = {
                 userAdjustedViewport = true
@@ -1617,7 +1571,7 @@ fun FullscreenScreen(
         val wheelMinOffY = (topSafePx - wheelBaseY).coerceAtMost(0f)
         val wheelMaxOffY = (screenH - wheelSizePx - bottomSafePx - wheelBaseY).coerceAtLeast(0f)
         AnimatedVisibility(
-            visible = !menuExpanded && !state.virtualGamepadOpen,
+            visible = !menuExpanded && !state.virtualGamepadOpen && !nativeMode,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.84f,
                 animationSpec = spring(
@@ -1637,6 +1591,7 @@ fun FullscreenScreen(
                 outerSizeDp = wheelSizeDp,
                 dragging = wheelDragging,
                 onScrollStart = {
+                    cancelTapSignal++
                     // In direct touch mode, align the remote cursor with the last tapped pane
                     // so Windows routes wheel events to that exact scrollable region.
                     if (currentState.touchMode == TouchMode.Direct) {
@@ -1647,6 +1602,7 @@ fun FullscreenScreen(
                     currentOnWheel(delta, horizontal)
                 },
                 onCenterDragStart = { fingerRoot ->
+                    cancelTapSignal++
                     wheelDragStartFingerRoot = fingerRoot
                     wheelDragStartOffset = wheelOffsetPx
                     wheelDragging = true
@@ -1832,13 +1788,7 @@ fun FullscreenScreen(
                         val startY = latestCurMorphY
                         val startFinger = lastRoot
                         morphDragPos = Offset(startX, startY)
-                        VirtualGamepadHaptics.playKeyHaptic(
-                            context = context,
-                            role = HapticRole.SHOULDER,
-                            strength = 0.5f,
-                            style = HapticStyle.CRISP,
-                            preview = true,
-                        )
+                        playTouchHaptic(context)
                         try {
                             while (true) {
                                 val ev = awaitPointerEvent(PointerEventPass.Initial)
@@ -1934,7 +1884,6 @@ fun FullscreenScreen(
                 },
                 onHitShortcut = { def -> hitMorphShortcut(def) },
                 onModifierDown = modMachine::onModifierDown,
-                onModifierLongPress = modMachine::onModifierLongPress,
                 onModifierUp = modMachine::onModifierUp,
                 onTogglePcKeyboard = {
                     pcKeyboardOpen = !pcKeyboardOpen
@@ -2100,13 +2049,9 @@ fun FullscreenScreen(
                 suspendDirectIme = true,
                 onToggleModifier = { toggleStickyModifier(it) },
                 onModifierDown = modMachine::onModifierDown,
-                onModifierLongPress = modMachine::onModifierLongPress,
                 onModifierUp = modMachine::onModifierUp,
                 onKey = { scan ->
                     modMachine.fireKey(scan)
-                },
-                onChord = { mod, key ->
-                    modMachine.fireChord(listOf(mod), key)
                 },
                 onSendDraft = { text, withEnter ->
                     sendDraftToRemote(text, withEnter)
@@ -2117,9 +2062,7 @@ fun FullscreenScreen(
                 onDraftFocused = {},
                 onTogglePhoneKeyboard = {},
                 onTogglePcKeyboard = { pcKeyboardOpen = !pcKeyboardOpen },
-                onSendKey = onSendKey,
                 onCollapse = { pcKeyboardOpen = false },
-                onShowToast = onShowToast,
                 macHost = state.hostMac,
             )
         }

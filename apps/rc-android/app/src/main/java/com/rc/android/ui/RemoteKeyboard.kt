@@ -75,22 +75,28 @@ internal fun charToScan(ch: Char): Int {
     }
 }
 
-internal const val MODIFIER_LONG_PRESS_MS = 350L
+internal const val MODIFIER_LOCK_WINDOW_MS = 380L
+internal const val KEY_REPEAT_INITIAL_DELAY_MS = 320L
+
+internal fun keyRepeatIntervalMs(step: Int): Long = (110L - step * 11L).coerceAtLeast(55L)
 
 /**
  * Unified modifier state machine for Ctrl / Alt / Shift / Win:
- * - Short tap (< 350ms, no companion input):
- *     - Ctrl / Alt / Shift: Off <-> Armed (no premature KeyDown; tapping again cancels with zero packets),
- *       or Locked -> Off (sends KeyUp).
- *     - Win: Off -> atomic Win tap (opens Start Menu); Armed/Locked -> Off cleanly.
- * - Long press (350ms, no companion input):
- *     - Ctrl / Alt / Shift: enters Locked (sends KeyDown now; stays held until next short tap).
- *     - Win: enters Armed (single-use wait for next key like D/E/L/R, no premature KeyDown).
- * - Two-handed hold-chord (any companion key or remote pointer action while finger holds modifier):
- *     - Cancels long-press lock, promotes modifier to HoldChord (sends KeyDown right before the
- *       companion input), stays held for repeated chords (e.g. Alt+Tabx3 or Ctrl+multi-click),
- *       and sends KeyUp + returns to Off the instant the finger lifts.
- * - Mac host ([macHost]): Win is ⌃ Control there, so it behaves like Ctrl / Alt / Shift (no Start-menu tap).
+ * - Short tap (< 380ms, no companion input):
+ *     - Ctrl / Alt / Shift (and Mac ⌃):
+ *         - Off -> Armed (zero wire packets; one-shot wraps next key or click).
+ *         - Armed -> Locked when tapped again within [MODIFIER_LOCK_WINDOW_MS] (sends KeyDown;
+ *           stays held until next tap or [releaseAll]).
+ *         - Armed -> Off when tapped again after [MODIFIER_LOCK_WINDOW_MS] (zero wire packets).
+ *         - Locked -> Off (sends KeyUp).
+ *     - Win on Windows: Off -> atomic Win tap (opens Start Menu); Armed/Locked -> Off cleanly.
+ * - Holding a modifier finger down never auto-locks:
+ *     - With a companion key or pointer action: [promoteHeldModifiersForChord] sends KeyDown
+ *       right before the companion input, stays held for repeated chords (e.g. Alt+Tabx3 or
+ *       Ctrl+multi-click), and sends KeyUp + returns to Off on finger lift.
+ *     - Held >= [MODIFIER_LOCK_WINDOW_MS] and lifted alone without companion input: cancels cleanly
+ *       without locking (or opening Start Menu on Win).
+ * - Mac host ([macHost]): Win is ⌃ Control there, so it behaves like Ctrl / Alt / Shift.
  */
 internal class ModifierStateMachine(
     private val states: MutableMap<Int, KeyBarModState>,
@@ -98,14 +104,16 @@ internal class ModifierStateMachine(
     private val onTapKey: (scan: Int) -> Unit,
     private val onSendText: (text: String) -> Unit = {},
     private val macHost: () -> Boolean = { false },
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    /** The Windows-only Win rules: a lone tap opens Start, a long press arms instead of locking. */
+    /** The Windows-only Win rules: a lone short tap opens Start; holding with a key fires a chord. */
     private fun isStartKey(scan: Int): Boolean = scan == Scan.WIN && !macHost()
 
     private val pressedModifiers = LinkedHashSet<Int>()
     private val chordActiveModifiers = LinkedHashSet<Int>()
-    private val lockedByHoldModifiers = LinkedHashSet<Int>()
     private val wireDownModifiers = LinkedHashSet<Int>()
+    private val downAtMs = mutableMapOf<Int, Long>()
+    private val armedAtMs = mutableMapOf<Int, Long>()
     private var gestureGeneration = 0L
 
     private fun ensureWireDown(scan: Int) {
@@ -126,52 +134,66 @@ internal class ModifierStateMachine(
     fun onModifierDown(scan: Int): Long {
         pressedModifiers.add(scan)
         chordActiveModifiers.remove(scan)
-        lockedByHoldModifiers.remove(scan)
+        downAtMs[scan] = clockMs()
         return gestureGeneration
     }
 
-    /** Called when a modifier has been held for [MODIFIER_LONG_PRESS_MS] without companion input. */
-    fun onModifierLongPress(scan: Int, gesture: Long = gestureGeneration): Boolean {
-        if (gesture != gestureGeneration || scan !in pressedModifiers || scan in chordActiveModifiers) return false
-        lockedByHoldModifiers.add(scan)
-        if (isStartKey(scan)) {
-            states[scan] = KeyBarModState.Armed
-        } else {
-            states[scan] = KeyBarModState.Locked
-            ensureWireDown(scan)
-        }
-        return true
-    }
+    /** Retained for call-site compatibility; holding a modifier no longer auto-locks. */
+    fun onModifierLongPress(scan: Int, gesture: Long = gestureGeneration): Boolean = false
 
     fun onModifierUp(scan: Int, canceled: Boolean = false, gesture: Long = gestureGeneration) {
         if (gesture != gestureGeneration) return
         val wasPressed = pressedModifiers.remove(scan)
+        val downAt = downAtMs.remove(scan)
         if (chordActiveModifiers.remove(scan)) {
             ensureWireUp(scan)
+            armedAtMs.remove(scan)
             states[scan] = KeyBarModState.Off
-            return
-        }
-        if (lockedByHoldModifiers.remove(scan)) {
             return
         }
         if (!wasPressed || canceled) return
 
+        val now = clockMs()
+        val heldMs = if (downAt != null) (now - downAt).coerceAtLeast(0L) else 0L
+        val isLongHold = heldMs >= MODIFIER_LOCK_WINDOW_MS
+
         val prev = states[scan] ?: KeyBarModState.Off
         if (isStartKey(scan)) {
             when (prev) {
-                KeyBarModState.Off -> onTapKey(Scan.WIN)
-                KeyBarModState.Armed -> states[scan] = KeyBarModState.Off
+                KeyBarModState.Off -> {
+                    if (!isLongHold) onTapKey(Scan.WIN)
+                }
+                KeyBarModState.Armed -> {
+                    armedAtMs.remove(scan)
+                    states[scan] = KeyBarModState.Off
+                }
                 KeyBarModState.Locked -> {
                     ensureWireUp(scan)
+                    armedAtMs.remove(scan)
                     states[scan] = KeyBarModState.Off
                 }
             }
         } else {
             when (prev) {
-                KeyBarModState.Off -> states[scan] = KeyBarModState.Armed
-                KeyBarModState.Armed -> states[scan] = KeyBarModState.Off
+                KeyBarModState.Off -> {
+                    if (!isLongHold) {
+                        states[scan] = KeyBarModState.Armed
+                        armedAtMs[scan] = now
+                    }
+                }
+                KeyBarModState.Armed -> {
+                    val lastArmed = armedAtMs.remove(scan)
+                    val withinWindow = !isLongHold && lastArmed != null && (now - lastArmed) <= MODIFIER_LOCK_WINDOW_MS
+                    if (withinWindow) {
+                        states[scan] = KeyBarModState.Locked
+                        ensureWireDown(scan)
+                    } else {
+                        states[scan] = KeyBarModState.Off
+                    }
+                }
                 KeyBarModState.Locked -> {
                     ensureWireUp(scan)
+                    armedAtMs.remove(scan)
                     states[scan] = KeyBarModState.Off
                 }
             }
@@ -179,18 +201,16 @@ internal class ModifierStateMachine(
     }
 
     /**
-     * Promotes any currently held modifier fingers (not yet locked by 350ms hold) into active
-     * Hold-Chord state and sends their KeyDown immediately before a companion key or mouse event.
+     * Promotes any currently held modifier fingers into active Hold-Chord state and sends their
+     * KeyDown immediately before a companion key or mouse event.
      */
     fun promoteHeldModifiersForChord() {
         for (scan in pressedModifiers.toList()) {
-            if (scan !in lockedByHoldModifiers) {
-                chordActiveModifiers.add(scan)
-                if (states[scan] != KeyBarModState.Locked) {
-                    states[scan] = KeyBarModState.Armed
-                }
-                ensureWireDown(scan)
+            chordActiveModifiers.add(scan)
+            if (states[scan] != KeyBarModState.Locked) {
+                states[scan] = KeyBarModState.Armed
             }
+            ensureWireDown(scan)
         }
     }
 
@@ -245,6 +265,7 @@ internal class ModifierStateMachine(
             .filter { it.value == KeyBarModState.Armed && it.key !in chordActiveModifiers && it.key !in wireDownModifiers }
             .map { it.key }
         for (m in toClear) {
+            armedAtMs.remove(m)
             states[m] = KeyBarModState.Off
         }
     }
@@ -264,7 +285,8 @@ internal class ModifierStateMachine(
         wireDownModifiers.clear()
         pressedModifiers.clear()
         chordActiveModifiers.clear()
-        lockedByHoldModifiers.clear()
+        downAtMs.clear()
+        armedAtMs.clear()
         for (scan in states.keys.toList()) {
             states[scan] = KeyBarModState.Off
         }

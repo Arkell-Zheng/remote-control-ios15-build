@@ -1,18 +1,11 @@
 package com.rc.android.ui
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,13 +13,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -42,13 +32,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,7 +45,7 @@ import kotlinx.coroutines.launch
 
 internal enum class KeyBarModState { Off, Armed, Locked }
 
-internal enum class KbTab { Ime, Pc, Shortcuts }
+internal enum class KbTab { Ime, Pc }
 
 /** One key on the full PC keyboard. `mod` marks Ctrl/Alt/Shift/Win (sticky). */
 internal data class K(
@@ -71,18 +57,6 @@ internal data class K(
     val caps: Boolean = false,
     val isLetter: Boolean = false,
     val shiftLabel: String? = null,
-)
-
-/** One shortcut button in the P2.3 4-category shortcut panel. */
-private data class ScItem(
-    val labelZh: String,
-    val labelEn: String,
-    val subZh: String,
-    val subEn: String = subZh,
-    val mods: List<Int> = emptyList(),
-    val scan: Int,
-    val repeat: Boolean = false,
-    val danger: Boolean = false,
 )
 
 private fun letters(row: String, base: Int) = row.mapIndexed { i, c ->
@@ -133,7 +107,6 @@ internal fun RemoteKeyBar(
     modStates: Map<Int, KeyBarModState>,
     onToggleModifier: (Int) -> Unit,
     onKey: (Int) -> Unit,
-    onChord: (Int, Int) -> Unit,
     onSendDraft: (text: String, withEnter: Boolean) -> Unit,
     onModifierChordText: (String) -> Unit,
     onDraftFocused: () -> Unit,
@@ -143,18 +116,11 @@ internal fun RemoteKeyBar(
     activeTab: KbTab = if (pcKeyboardOpen) KbTab.Pc else KbTab.Ime,
     suspendDirectIme: Boolean = false,
     panelDragModifier: Modifier = Modifier,
-    onSendKey: ((Int, Boolean) -> Unit)? = null,
     onCollapse: (() -> Unit)? = null,
-    onShowToast: ((String) -> Unit)? = null,
     onModifierDown: ((Int) -> Long)? = null,
-    onModifierLongPress: ((Int, Long) -> Boolean)? = null,
     onModifierUp: ((Int, Boolean, Long) -> Unit)? = null,
     macHost: Boolean = false,
 ) {
-    val isZh = !RcL10n.current.isEn
-    val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
-
     val pcH = if (compact) 25.dp else 34.dp
     val gap = if (compact) 4.dp else 5.dp
     val shift = (modStates[Scan.SHIFT] ?: KeyBarModState.Off) != KeyBarModState.Off
@@ -163,13 +129,10 @@ internal fun RemoteKeyBar(
     var imeView by remember { mutableStateOf<RemoteDirectImeView?>(null) }
 
     val currentOnKey by rememberUpdatedState(onKey)
-    val currentOnChord by rememberUpdatedState(onChord)
-    val currentOnToggleModifier by rememberUpdatedState(onToggleModifier)
     val currentOnSendDraft by rememberUpdatedState(onSendDraft)
     val currentOnModifierChordText by rememberUpdatedState(onModifierChordText)
     val currentOnDraftFocused by rememberUpdatedState(onDraftFocused)
     val currentModStates by rememberUpdatedState(modStates)
-    val currentOnSendKey by rememberUpdatedState(onSendKey)
 
     val imeListener = remember {
         object : RemoteDirectImeView.Listener {
@@ -240,32 +203,6 @@ internal fun RemoteKeyBar(
         }
     }
 
-    /** Sends a real single key, 2-key chord, or 3-key multi-modifier chord to the remote PC. */
-    fun fireShortcut(mods: List<Int>, scan: Int) {
-        when (mods.size) {
-            0 -> currentOnKey(scan)
-            1 -> currentOnChord(mods[0], scan)
-            else -> {
-                val rawSend = currentOnSendKey
-                if (rawSend != null) {
-                    mods.forEach { rawSend(it, true) }
-                    currentOnKey(scan)
-                    mods.asReversed().forEach { rawSend(it, false) }
-                } else {
-                    // Arm leading modifiers via onToggleModifier (sends KeyDown), then fire
-                    // onChord(lastMod, scan) which taps the final chord and releases armed mods.
-                    val leading = mods.dropLast(1)
-                    for (m in leading) {
-                        if ((currentModStates[m] ?: KeyBarModState.Off) == KeyBarModState.Off) {
-                            currentOnToggleModifier(m)
-                        }
-                    }
-                    currentOnChord(mods.last(), scan)
-                }
-            }
-        }
-    }
-
     fun collapseKeyboard() {
         imeView?.hideKeyboard()
         if (onCollapse != null) {
@@ -274,7 +211,6 @@ internal fun RemoteKeyBar(
         }
         if (pcKeyboardOpen) onTogglePcKeyboard()
         if (phoneKeyboardOn) onTogglePhoneKeyboard()
-        if (kbTab == KbTab.Shortcuts) kbTab = KbTab.Ime
     }
 
     // Hidden 1dp native IME sink: ONLY mounted in System IME mode when the floating Draft Pill is NOT open,
@@ -295,7 +231,7 @@ internal fun RemoteKeyBar(
             )
         }
 
-        // 2. Pure PC Full Keyboard (bottom-docked, dedicated top edge drag handle, red-tinted × close at end of Row 0)
+        // 2. Pure PC Full Keyboard (bottom-docked, red-tinted × close separated from Del at end of Row 0)
         if (kbTab == KbTab.Pc) {
             val shape = RoundedCornerShape(20.dp)
             Column(
@@ -311,27 +247,10 @@ internal fun RemoteKeyBar(
                     .padding(
                         start = if (compact) 8.dp else 6.dp,
                         end = if (compact) 8.dp else 6.dp,
-                        top = 2.dp,
+                        top = if (compact) 5.dp else 7.dp,
                         bottom = if (compact) 5.dp else 7.dp,
                     ),
             ) {
-                // Dedicated top edge grab strip: long-press / drag ONLY here to reposition the keyboard
-                // so individual keys (repeat Bksp/arrows, sticky modifiers) are never hijacked.
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(16.dp)
-                        .then(panelDragModifier),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(34.dp)
-                            .height(3.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x40FFFFFF)),
-                    )
-                }
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(gap),
@@ -351,7 +270,6 @@ internal fun RemoteKeyBar(
                                     modStates = modStates,
                                     onToggleModifier = onToggleModifier,
                                     onModifierDown = onModifierDown,
-                                    onModifierLongPress = onModifierLongPress,
                                     onModifierUp = onModifierUp,
                                     onToggleCaps = {
                                         capsOn = !capsOn
@@ -361,6 +279,13 @@ internal fun RemoteKeyBar(
                                 )
                             }
                             if (ri == 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(start = 4.dp, end = 2.dp)
+                                        .width(1.dp)
+                                        .height(pcH * 0.62f)
+                                        .background(Color(0x33FFFFFF)),
+                                )
                                 Box(
                                     modifier = Modifier
                                         .width(24.dp)
@@ -384,131 +309,6 @@ internal fun RemoteKeyBar(
                 }
             }
         }
-
-        // 3. P2.7 Clean Symmetric 12-Key Floating Shortcut Card (4×3 portrait, 6×2 landscape)
-        if (kbTab == KbTab.Shortcuts) {
-            val p27Items = remember {
-                listOf(
-                    ScItem("复制", "Copy", "Ctrl+C", mods = listOf(Scan.CTRL), scan = 0x2E),
-                    ScItem("粘贴", "Paste", "Ctrl+V", mods = listOf(Scan.CTRL), scan = 0x2F),
-                    ScItem("撤销", "Undo", "Ctrl+Z", mods = listOf(Scan.CTRL), scan = 0x2C),
-                    ScItem("全选", "All", "Ctrl+A", mods = listOf(Scan.CTRL), scan = 0x1E),
-                    ScItem("保存", "Save", "Ctrl+S", mods = listOf(Scan.CTRL), scan = 0x1F),
-                    ScItem("切窗", "Switch", "Alt+Tab", mods = listOf(Scan.ALT), scan = Scan.TAB),
-                    ScItem("桌面", "Desktop", "Win+D", mods = listOf(Scan.WIN), scan = 0x20),
-                    ScItem("关窗", "Close", "Alt+F4", mods = listOf(Scan.ALT), scan = Scan.f(4)),
-                    ScItem("任务管理", "Task Mgr", "Ctrl+Shift+Esc", mods = listOf(Scan.CTRL, Scan.SHIFT), scan = Scan.ESC),
-                    ScItem("截图", "Snip", "Win+Shift+S", mods = listOf(Scan.WIN, Scan.SHIFT), scan = 0x1F),
-                    ScItem("锁屏", "Lock", "Win+L", mods = listOf(Scan.WIN), scan = 0x26),
-                    ScItem("安全界", "Security", "Ctrl+Alt+Del", mods = listOf(Scan.CTRL, Scan.ALT), scan = Scan.DELETE, danger = true),
-                )
-            }
-            val cols = if (compact) 6 else 4
-            val cardShape = RoundedCornerShape(22.dp)
-            Column(
-                modifier = Modifier
-                    .widthIn(max = if (compact) 640.dp else 420.dp)
-                    .fillMaxWidth()
-                    .clip(cardShape)
-                    .background(Color(0xEB16171C))
-                    .border(0.75.dp, Color(0x29FFFFFF), cardShape)
-                    .pointerInput(Unit) {
-                        awaitEachGesture { awaitFirstDown(requireUnconsumed = false).consume() }
-                    }
-                    .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 7.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(panelDragModifier)
-                        .padding(horizontal = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (isZh) "常用快捷键" else "Shortcuts",
-                        color = Color(0x94EBEBF5),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Box(
-                        modifier = Modifier
-                            .width(28.dp)
-                            .height(3.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x38FFFFFF)),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x1AFFFFFF))
-                            .clickable { collapseKeyboard() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "×",
-                            color = Color(0xC7FFFFFF),
-                            fontSize = 13.sp,
-                            lineHeight = 13.sp,
-                        )
-                    }
-                }
-                p27Items.chunked(cols).forEach { rowItems ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 6.dp),
-                    ) {
-                        rowItems.forEach { item ->
-                            val pillShape = RoundedCornerShape(if (compact) 10.dp else 12.dp)
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = if (compact) 34.dp else 40.dp)
-                                    .clip(pillShape)
-                                    .background(if (item.danger) Color(0x24FF453A) else Color(0x14FFFFFF))
-                                    .border(
-                                        0.5.dp,
-                                        if (item.danger) Color(0x52FF453A) else Color(0x1FFFFFFF),
-                                        pillShape,
-                                    )
-                                    .clickable {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        fireShortcut(item.mods, item.scan)
-                                        onShowToast?.invoke(
-                                            if (isZh) "已发送 ${item.subZh}（${item.labelZh}）"
-                                            else "Sent ${item.subEn} (${item.labelEn})",
-                                        )
-                                    }
-                                    .padding(horizontal = 4.dp, vertical = if (compact) 4.dp else 5.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
-                            ) {
-                                Text(
-                                    text = if (isZh) item.labelZh else item.labelEn,
-                                    color = if (item.danger) Color(0xFFFF6961) else Color.White,
-                                    fontSize = 11.5.sp,
-                                    lineHeight = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = if (isZh) item.subZh else item.subEn,
-                                    color = Color(0x85EBEBF5),
-                                    fontSize = 9.sp,
-                                    lineHeight = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -521,7 +321,6 @@ private fun RowScope.PcKey(
     modStates: Map<Int, KeyBarModState>,
     onToggleModifier: (Int) -> Unit,
     onModifierDown: ((Int) -> Long)?,
-    onModifierLongPress: ((Int, Long) -> Boolean)?,
     onModifierUp: ((Int, Boolean, Long) -> Unit)?,
     onToggleCaps: () -> Unit,
     onKey: (Int) -> Unit,
@@ -533,14 +332,14 @@ private fun RowScope.PcKey(
     }
     val useShiftLabel = if (k.isLetter) (shift xor capsOn) else shift
     val label = if (useShiftLabel && k.shiftLabel != null) k.shiftLabel else k.label
-    if (k.mod && onModifierDown != null && onModifierLongPress != null && onModifierUp != null) {
+    if (k.mod && onModifierDown != null && onModifierUp != null) {
         ModifierKeyCap(
             label = label,
             height = height,
             highlight = st,
             modifier = Modifier.weight(k.w),
+            isLocked = { (modStates[k.scan] ?: KeyBarModState.Off) == KeyBarModState.Locked },
             onDown = { onModifierDown(k.scan) },
-            onLongPress = { gesture -> onModifierLongPress(k.scan, gesture) },
             onUp = { canceled, gesture -> onModifierUp(k.scan, canceled, gesture) },
         )
     } else {
@@ -556,8 +355,8 @@ private fun RowScope.PcKey(
 
 /**
  * Modifier key cap (Shift / Ctrl / Alt / Win) supporting:
- * - Short tap (< 350ms): one-shot toggle (or Win Start Menu tap)
- * - Long press (350ms): haptic buzz + sticky lock
+ * - Short tap: one-shot Armed (or Win Start Menu tap on Windows)
+ * - Double tap within 380ms: haptic buzz + sticky Locked until next tap
  * - Hold + companion key/click: live two-handed chord, released on lift
  */
 @Composable
@@ -566,14 +365,13 @@ private fun ModifierKeyCap(
     height: Dp,
     highlight: KeyBarModState,
     modifier: Modifier,
+    isLocked: () -> Boolean,
     onDown: () -> Long,
-    onLongPress: (gesture: Long) -> Boolean,
     onUp: (canceled: Boolean, gesture: Long) -> Unit,
 ) {
-    val haptics = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
+    val hapticContext = LocalContext.current
+    val currentIsLocked by rememberUpdatedState(isLocked)
     val currentOnDown by rememberUpdatedState(onDown)
-    val currentOnLongPress by rememberUpdatedState(onLongPress)
     val currentOnUp by rememberUpdatedState(onUp)
     var pressed by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(7.dp)
@@ -604,21 +402,18 @@ private fun ModifierKeyCap(
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false).consume()
                     pressed = true
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    playTouchHaptic(hapticContext)
                     val gesture = currentOnDown()
-                    val longPressJob = scope.launch {
-                        delay(MODIFIER_LONG_PRESS_MS)
-                        if (currentOnLongPress(gesture)) {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        }
-                    }
                     val up = try {
                         waitForUpOrCancellation()
                     } finally {
-                        longPressJob.cancel()
                         pressed = false
                     }
+                    val wasLocked = currentIsLocked()
                     currentOnUp(up == null, gesture)
+                    if (!wasLocked && currentIsLocked()) {
+                        playTouchHaptic(hapticContext, heavy = true)
+                    }
                 }
             },
         contentAlignment = Alignment.Center,
@@ -647,7 +442,7 @@ private fun KeyCap(
     modifier: Modifier,
     onPress: () -> Unit,
 ) {
-    val haptics = LocalHapticFeedback.current
+    val hapticContext = LocalContext.current
     val scope = rememberCoroutineScope()
     val currentOnPress by rememberUpdatedState(onPress)
     var pressed by remember { mutableStateOf(false) }
@@ -679,15 +474,17 @@ private fun KeyCap(
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false).consume()
                     pressed = true
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    playTouchHaptic(hapticContext)
                     currentOnPress()
                     var job: Job? = null
                     if (repeat) {
                         job = scope.launch {
-                            delay(400L)
+                            delay(KEY_REPEAT_INITIAL_DELAY_MS)
+                            var step = 0
                             while (true) {
                                 currentOnPress()
-                                delay(45L)
+                                delay(keyRepeatIntervalMs(step))
+                                step++
                             }
                         }
                     }

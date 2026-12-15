@@ -146,6 +146,7 @@ class MacHostKeysTest {
 
     @Test
     fun macControlIsAPlainStickyModifier() {
+        var nowMs = 1_000L
         val states = mutableMapOf<Int, KeyBarModState>()
         val events = mutableListOf<String>()
         val sm = ModifierStateMachine(
@@ -153,10 +154,12 @@ class MacHostKeysTest {
             onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
             onTapKey = { scan -> events += "tap($scan)" },
             macHost = { true },
+            clockMs = { nowMs },
         )
 
         // Tap ⌃ (Win scan): armed, no Start-menu tap, then ⌃↑ goes out as one chord.
         sm.onModifierDown(Scan.WIN)
+        nowMs += 40L
         sm.onModifierUp(Scan.WIN)
         assertEquals(KeyBarModState.Armed, states[Scan.WIN])
         assertTrue(events.isEmpty())
@@ -164,22 +167,31 @@ class MacHostKeysTest {
         assertEquals(listOf("key(${Scan.WIN},D)", "tap(${Scan.UP})", "key(${Scan.WIN},U)"), events)
         assertEquals(KeyBarModState.Off, states[Scan.WIN])
 
-        // Tap twice: cancels with zero packets.
+        // Tap twice after > 380ms: cancels with zero packets.
         events.clear()
         sm.onModifierDown(Scan.WIN)
+        nowMs += 40L
         sm.onModifierUp(Scan.WIN)
+        nowMs += MODIFIER_LOCK_WINDOW_MS + 50L
         sm.onModifierDown(Scan.WIN)
+        nowMs += 40L
         sm.onModifierUp(Scan.WIN)
         assertEquals(KeyBarModState.Off, states[Scan.WIN])
         assertTrue(events.isEmpty())
 
-        // Long press locks and holds it down until the next tap.
+        // Double-tap within 380ms locks and holds it down until the next tap.
         sm.onModifierDown(Scan.WIN)
-        assertTrue(sm.onModifierLongPress(Scan.WIN))
+        nowMs += 40L
+        sm.onModifierUp(Scan.WIN)
+        nowMs += 120L
+        sm.onModifierDown(Scan.WIN)
+        nowMs += 40L
         sm.onModifierUp(Scan.WIN)
         assertEquals(KeyBarModState.Locked, states[Scan.WIN])
         assertEquals(listOf("key(${Scan.WIN},D)"), events)
+        nowMs += 100L
         sm.onModifierDown(Scan.WIN)
+        nowMs += 40L
         sm.onModifierUp(Scan.WIN)
         assertEquals(KeyBarModState.Off, states[Scan.WIN])
         assertEquals(listOf("key(${Scan.WIN},D)", "key(${Scan.WIN},U)"), events)
@@ -187,6 +199,7 @@ class MacHostKeysTest {
         // Right ⌘ (0xE01D) is its own sticky modifier.
         events.clear()
         sm.onModifierDown(MacScan.RIGHT_COMMAND)
+        nowMs += 40L
         sm.onModifierUp(MacScan.RIGHT_COMMAND)
         sm.fireKey(0x2E)
         assertEquals(listOf("key(${0xE01D},D)", "tap(${0x2E})", "key(${0xE01D},U)"), events)

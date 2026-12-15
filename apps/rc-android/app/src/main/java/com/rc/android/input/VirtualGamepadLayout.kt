@@ -332,7 +332,7 @@ object VirtualGamepadHaptics {
 
     fun isRumbleActive(): Boolean = SystemClock.elapsedRealtime() < rumbleActiveUntilMs.get()
 
-    private fun getVibrator(context: Context): Vibrator? {
+    internal fun getVibrator(context: Context): Vibrator? {
         val appCtx = context.applicationContext
         val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val vm = appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
@@ -416,6 +416,7 @@ object VirtualGamepadHaptics {
         }
     }
 
+    @Synchronized
     fun playGameRumble(context: Context, largeMotor: Int, smallMotor: Int) {
         if (!rumbleInitialized) {
             rumbleStrength = VirtualGamepadLayoutStore.loadRumbleStrength(context)

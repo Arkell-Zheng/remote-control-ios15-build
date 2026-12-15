@@ -149,24 +149,39 @@ class RemoteKeyboardLogicTest {
 
     @Test
     fun globalReleaseForgetsLockedArmedAndInFlightFingersWithoutExtraPackets() {
+        var nowMs = 1_000L
         val states = mutableMapOf<Int, KeyBarModState>()
         val keys = mutableListOf<Pair<Int, Boolean>>()
         val taps = mutableListOf<Int>()
-        val sm = ModifierStateMachine(states, { scan, down -> keys += scan to down }, { taps += it })
+        val sm = ModifierStateMachine(
+            states = states,
+            onSendKey = { scan, down -> keys += scan to down },
+            onTapKey = { taps += it },
+            clockMs = { nowMs },
+        )
 
+        // Double-tap Ctrl within 380ms -> Locked (wire-down).
         sm.onModifierDown(Scan.CTRL)
-        assertTrue(sm.onModifierLongPress(Scan.CTRL)) // Locked finger remains down.
+        nowMs += 40L
+        sm.onModifierUp(Scan.CTRL)
+        nowMs += 120L
+        sm.onModifierDown(Scan.CTRL)
+        nowMs += 40L
+        sm.onModifierUp(Scan.CTRL)
+        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
+
         sm.onModifierDown(Scan.SHIFT)
+        nowMs += 40L
         sm.onModifierUp(Scan.SHIFT) // Armed.
         sm.onModifierDown(Scan.ALT)
         sm.promoteHeldModifiersForChord() // HoldChord on the wire.
-        sm.onModifierDown(Scan.WIN) // Pending long press.
+        sm.onModifierDown(Scan.WIN) // Held finger.
         assertEquals(listOf(Scan.CTRL to true, Scan.ALT to true), keys)
 
         sm.resetAfterGlobalRelease()
         sm.resetAfterGlobalRelease() // Repeated focus-loss notification.
         assertFalse(sm.hasActiveModifier())
-        assertFalse(sm.onModifierLongPress(Scan.WIN)) // Late timeout/lifts have no effect.
+        assertFalse(sm.onModifierLongPress(Scan.WIN))
         for (scan in listOf(Scan.WIN, Scan.ALT, Scan.CTRL)) sm.onModifierUp(scan)
         sm.fireKey(Scan.TAB)
         sm.releaseAll() // Disposal must not queue stale KeyUps.
@@ -174,55 +189,78 @@ class RemoteKeyboardLogicTest {
         assertEquals(listOf(Scan.CTRL to true, Scan.ALT to true), keys)
         assertFalse(sm.hasActiveModifier())
 
-        // A real new press after focus returns must send a fresh wire-down.
+        // A real new double-tap after focus returns must send a fresh wire-down.
         sm.onModifierDown(Scan.CTRL)
-        assertTrue(sm.onModifierLongPress(Scan.CTRL))
+        nowMs += 30L
+        sm.onModifierUp(Scan.CTRL)
+        nowMs += 100L
+        sm.onModifierDown(Scan.CTRL)
+        nowMs += 30L
+        sm.onModifierUp(Scan.CTRL)
+        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
         assertEquals(listOf(Scan.CTRL to true, Scan.ALT to true, Scan.CTRL to true), keys)
     }
 
     @Test
     fun oldGestureCannotAlterNewPressOfSameModifierAfterGlobalRelease() {
+        var nowMs = 1_000L
         val states = mutableMapOf<Int, KeyBarModState>()
         val keys = mutableListOf<Pair<Int, Boolean>>()
-        val sm = ModifierStateMachine(states, { scan, down -> keys += scan to down }, {})
+        val sm = ModifierStateMachine(
+            states = states,
+            onSendKey = { scan, down -> keys += scan to down },
+            onTapKey = {},
+            clockMs = { nowMs },
+        )
 
         val oldGesture = sm.onModifierDown(Scan.CTRL)
         sm.resetAfterGlobalRelease()
         val newGesture = sm.onModifierDown(Scan.CTRL)
-        assertFalse(sm.onModifierLongPress(Scan.CTRL, oldGesture))
         sm.onModifierUp(Scan.CTRL, gesture = oldGesture)
         assertTrue(keys.isEmpty())
+        assertEquals(KeyBarModState.Off, states[Scan.CTRL] ?: KeyBarModState.Off)
 
-        assertTrue(sm.onModifierLongPress(Scan.CTRL, newGesture))
+        nowMs += 40L
         sm.onModifierUp(Scan.CTRL, gesture = newGesture)
+        assertEquals(KeyBarModState.Armed, states[Scan.CTRL])
+        nowMs += 100L
+        val lockGesture = sm.onModifierDown(Scan.CTRL)
+        nowMs += 40L
+        sm.onModifierUp(Scan.CTRL, gesture = lockGesture)
         assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
         assertEquals(listOf(Scan.CTRL to true), keys)
     }
 
     @Test
-    fun modifierShortTapArmsWithoutPrematureKeyDownAndCancelsCleanly() {
+    fun modifierShortTapArmsWithoutPrematureKeyDownAndCancelsAfterWindow() {
+        var nowMs = 1_000L
         val states = mutableMapOf<Int, KeyBarModState>()
         val events = mutableListOf<String>()
         val sm = ModifierStateMachine(
             states = states,
             onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
             onTapKey = { scan -> events += "tap($scan)" },
+            clockMs = { nowMs },
         )
 
         // Tap Alt once -> Armed locally, zero wire packets (no Alt menu focus hijack).
         sm.onModifierDown(Scan.ALT)
+        nowMs += 50L
         sm.onModifierUp(Scan.ALT)
         assertEquals(KeyBarModState.Armed, states[Scan.ALT])
         assertTrue(events.isEmpty())
 
-        // Tap Alt again -> cancels cleanly back to Off, still zero wire packets.
+        // Tap Alt again after > 380ms -> cancels cleanly back to Off, still zero wire packets.
+        nowMs += MODIFIER_LOCK_WINDOW_MS + 50L
         sm.onModifierDown(Scan.ALT)
+        nowMs += 50L
         sm.onModifierUp(Scan.ALT)
         assertEquals(KeyBarModState.Off, states[Scan.ALT])
         assertTrue(events.isEmpty())
 
         // Tap Ctrl once -> Armed -> tap C -> atomic Ctrl Down, tap C, Ctrl Up -> Off.
         sm.onModifierDown(Scan.CTRL)
+        nowMs += 50L
         sm.onModifierUp(Scan.CTRL)
         sm.fireKey(0x2E) // C
         assertEquals(
@@ -233,25 +271,34 @@ class RemoteKeyboardLogicTest {
     }
 
     @Test
-    fun modifierLongPressLocksUntilNextTapAndTwoHandedHoldChordNeverLocks() {
+    fun modifierDoubleTapLocksWithin380msAndHoldNeverAutoLocks() {
+        var nowMs = 1_000L
         val states = mutableMapOf<Int, KeyBarModState>()
         val events = mutableListOf<String>()
         val sm = ModifierStateMachine(
             states = states,
             onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
             onTapKey = { scan -> events += "tap($scan)" },
+            clockMs = { nowMs },
         )
 
-        // Long press Ctrl -> Locked + immediate KeyDown; stays held across C and V until unlocked.
+        // Double-tap Ctrl within 380ms -> Locked + immediate KeyDown; stays held across C and V until unlocked.
         sm.onModifierDown(Scan.CTRL)
-        assertTrue(sm.onModifierLongPress(Scan.CTRL))
+        nowMs += 40L
+        sm.onModifierUp(Scan.CTRL)
+        assertEquals(KeyBarModState.Armed, states[Scan.CTRL])
+        nowMs += 150L
+        sm.onModifierDown(Scan.CTRL)
+        nowMs += 40L
         sm.onModifierUp(Scan.CTRL)
         assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
         sm.fireKey(0x2E) // C
         sm.fireKey(0x2F) // V
         assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
         // Unlock with a single tap
+        nowMs += 100L
         sm.onModifierDown(Scan.CTRL)
+        nowMs += 40L
         sm.onModifierUp(Scan.CTRL)
         assertEquals(KeyBarModState.Off, states[Scan.CTRL])
         assertEquals(
@@ -259,11 +306,20 @@ class RemoteKeyboardLogicTest {
             events,
         )
 
-        // Two-handed hold Alt + tap Tab x3 + lift Alt -> HoldChord, never locks even if 350ms passes!
+        // Holding Ctrl alone for 1000ms without companion input does NOT lock or arm.
+        events.clear()
+        sm.onModifierDown(Scan.CTRL)
+        nowMs += 1_000L
+        assertFalse(sm.onModifierLongPress(Scan.CTRL))
+        sm.onModifierUp(Scan.CTRL)
+        assertEquals(KeyBarModState.Off, states[Scan.CTRL])
+        assertTrue(events.isEmpty())
+
+        // Two-handed hold Alt for > 500ms + tap Tab x3 + lift Alt -> HoldChord, never locks!
         events.clear()
         sm.onModifierDown(Scan.ALT)
+        nowMs += 600L
         sm.fireKey(Scan.TAB)
-        assertFalse(sm.onModifierLongPress(Scan.ALT))
         sm.fireKey(Scan.TAB)
         sm.fireKey(Scan.TAB)
         sm.onModifierUp(Scan.ALT)
@@ -281,54 +337,73 @@ class RemoteKeyboardLogicTest {
     }
 
     @Test
-    fun winKeyShortTapOpensStartMenuAndLongPressOrHoldChordsWorkCleanly() {
+    fun winKeyShortTapOpensStartMenuAndHoldChordsWorkWithoutAutoLock() {
+        var nowMs = 1_000L
         val states = mutableMapOf<Int, KeyBarModState>()
         val events = mutableListOf<String>()
         val sm = ModifierStateMachine(
             states = states,
             onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
             onTapKey = { scan -> events += "tap($scan)" },
+            clockMs = { nowMs },
         )
 
         // Short tap Win -> atomic Start Menu tap, stays Off.
         sm.onModifierDown(Scan.WIN)
+        nowMs += 50L
         sm.onModifierUp(Scan.WIN)
         assertEquals(listOf("tap(${Scan.WIN})"), events)
         assertEquals(KeyBarModState.Off, states[Scan.WIN] ?: KeyBarModState.Off)
 
-        // Long press Win -> Armed with zero packets -> tap again cancels with zero packets.
+        // Long hold Win alone (>= 380ms) -> cancels cleanly, no Start Menu, no lock.
         events.clear()
         sm.onModifierDown(Scan.WIN)
-        assertTrue(sm.onModifierLongPress(Scan.WIN))
+        nowMs += 500L
+        assertFalse(sm.onModifierLongPress(Scan.WIN))
         sm.onModifierUp(Scan.WIN)
-        assertEquals(KeyBarModState.Armed, states[Scan.WIN])
         assertTrue(events.isEmpty())
-        sm.onModifierDown(Scan.WIN)
-        sm.onModifierUp(Scan.WIN)
-        assertEquals(KeyBarModState.Off, states[Scan.WIN])
-        assertTrue(events.isEmpty())
-
-        // Long press Win -> Armed -> tap D -> atomic Win+D -> Off.
-        sm.onModifierDown(Scan.WIN)
-        assertTrue(sm.onModifierLongPress(Scan.WIN))
-        sm.onModifierUp(Scan.WIN)
-        sm.fireKey(0x20) // D
-        assertEquals(
-            listOf("key(${Scan.WIN},D)", "tap(${0x20})", "key(${Scan.WIN},U)"),
-            events,
-        )
-        assertEquals(KeyBarModState.Off, states[Scan.WIN])
+        assertEquals(KeyBarModState.Off, states[Scan.WIN] ?: KeyBarModState.Off)
 
         // Two-handed hold Win + tap E -> live chord, no Start Menu on lift.
         events.clear()
         sm.onModifierDown(Scan.WIN)
+        nowMs += 400L
         sm.fireKey(0x12) // E
-        assertFalse(sm.onModifierLongPress(Scan.WIN))
         sm.onModifierUp(Scan.WIN)
         assertEquals(
             listOf("key(${Scan.WIN},D)", "tap(${0x12})", "key(${Scan.WIN},U)"),
             events,
         )
         assertEquals(KeyBarModState.Off, states[Scan.WIN])
+    }
+
+    @Test
+    fun windowsShortcutPoolAndCustomPunctuationAndRepeatCurveMatchSpec() {
+        val byId = ALL_MORPH_KEYS.associateBy { it.id }
+        assertEquals(listOf(Scan.CTRL, Scan.SHIFT), byId.getValue("redo_shift").mods)
+        assertEquals(0x2C, byId.getValue("redo_shift").scan)
+        assertEquals(listOf(Scan.WIN), byId.getValue("win_space").mods)
+        assertEquals(Scan.SPACE, byId.getValue("win_space").scan)
+        assertEquals(listOf(Scan.WIN), byId.getValue("win_up").mods)
+        assertEquals(Scan.UP, byId.getValue("win_up").scan)
+        assertEquals(listOf(Scan.CTRL), byId.getValue("ctrl_tab").mods)
+        assertEquals(Scan.TAB, byId.getValue("ctrl_tab").scan)
+
+        // Default shortcut bar order remains unchanged (D1 deferred).
+        assertEquals(listOf("copy", "paste", "enter", "bksp", "all", "del", "undo"), DEFAULT_MORPH_KEY_IDS)
+
+        // Custom builder includes punctuation keys with valid PC set-1 scan codes.
+        val choiceByLabel = CUSTOM_KEY_CHOICES.associateBy { it.label }
+        for (ch in ",./;'[]\\`-=") {
+            val choice = choiceByLabel[ch.toString()]
+            assertTrue("Missing punctuation choice $ch", choice != null && choice.scan != 0)
+        }
+
+        // Unified key-repeat curve: 320ms initial, then 110 - step*11 floored at 55ms.
+        assertEquals(320L, KEY_REPEAT_INITIAL_DELAY_MS)
+        assertEquals(110L, keyRepeatIntervalMs(0))
+        assertEquals(99L, keyRepeatIntervalMs(1))
+        assertEquals(55L, keyRepeatIntervalMs(5))
+        assertEquals(55L, keyRepeatIntervalMs(20))
     }
 }

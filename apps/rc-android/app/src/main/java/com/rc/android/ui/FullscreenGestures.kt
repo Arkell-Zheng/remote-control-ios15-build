@@ -3,12 +3,16 @@ package com.rc.android.ui
 import android.os.SystemClock
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.hapticfeedback.HapticFeedback
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
@@ -39,7 +43,7 @@ import kotlin.math.roundToInt
 internal class FullscreenGestureBridge(
     val scope: CoroutineScope,
     val density: Density,
-    val haptics: HapticFeedback,
+    val haptic: (Boolean) -> Unit,
     val doubleTapMaxDistPx: Float,
     val pinchSlopPx: Float,
     val hostCursor: State<HostCursor>,
@@ -68,7 +72,6 @@ internal class FullscreenGestureBridge(
     val onDirectHoldArmedPos: (Offset?) -> Unit,
     val onDirectDragPos: (Offset?) -> Unit,
     val triggerRipple: (Offset, Boolean) -> Unit,
-    val holdBuzz: () -> Unit,
     val onMouseMove: (Float, Float) -> Unit,
     val onMouseButton: (Int, Boolean) -> Unit,
     val onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
@@ -164,101 +167,124 @@ internal fun Modifier.externalMousePointerInput(
 internal fun Modifier.trackpadGestureInput(
     allowDirectMultiTouch: Boolean,
     bridge: FullscreenGestureBridge,
-): Modifier = this.pointerInput(allowDirectMultiTouch) {
-    val touchSlop = viewConfiguration.touchSlop
-    val dragMicroSlopPx = with(bridge.density) { 6.dp.toPx() }
-    var pendingTapJob: Job? = null
-    var directEdgeJob: Job? = null
-    var directEdgeDragPos = Offset.Zero
-
-    fun moveDirectMouseTo(pos: Offset) {
-        bridge.liveMapToStream(pos, true)?.let { (x, y) ->
-            bridge.setLastTapNorm(x, y)
-            bridge.onMouseMove(x, y)
+    cancelTapSignal: Int = 0,
+): Modifier = composed {
+    var cancelPendingTapAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var lastCancelSignal by remember { mutableStateOf(cancelTapSignal) }
+    LaunchedEffect(cancelTapSignal) {
+        if (cancelTapSignal != lastCancelSignal) {
+            lastCancelSignal = cancelTapSignal
+            cancelPendingTapAction?.invoke()
         }
     }
+    this.pointerInput(allowDirectMultiTouch) {
+        val touchSlop = viewConfiguration.touchSlop
+        val dragMicroSlopPx = with(bridge.density) { 6.dp.toPx() }
+        var pendingTapJob: Job? = null
+        var directEdgeJob: Job? = null
+        var directEdgeDragPos = Offset.Zero
+        var lastLocalMoveMs = -1L
 
-    fun syncDirectEdgeAutoPan() {
-        if (bridge.computeEdgeAutoPanTarget(directEdgeDragPos) != null) {
-            if (directEdgeJob?.isActive != true) {
-                directEdgeJob = bridge.scope.launch {
-                    while (true) {
-                        delay(16L)
-                        if (bridge.edgeAutoPan(directEdgeDragPos)) moveDirectMouseTo(directEdgeDragPos) else break
+        fun moveDirectMouseTo(pos: Offset) {
+            bridge.liveMapToStream(pos, true)?.let { (x, y) ->
+                bridge.setLastTapNorm(x, y)
+                bridge.onMouseMove(x, y)
+            }
+        }
+
+        fun syncDirectEdgeAutoPan() {
+            if (bridge.computeEdgeAutoPanTarget(directEdgeDragPos) != null) {
+                if (directEdgeJob?.isActive != true) {
+                    directEdgeJob = bridge.scope.launch {
+                        while (true) {
+                            delay(16L)
+                            if (bridge.edgeAutoPan(directEdgeDragPos)) moveDirectMouseTo(directEdgeDragPos) else break
+                        }
                     }
                 }
+            } else {
+                directEdgeJob?.cancel()
+                directEdgeJob = null
             }
-        } else {
-            directEdgeJob?.cancel()
-            directEdgeJob = null
         }
-    }
 
-    lateinit var trackpadCtrl: TrackpadGestureController
-    trackpadCtrl = TrackpadGestureController(
-        touchSlop = touchSlop,
-        dragMicroSlopPx = dragMicroSlopPx,
-        doubleTapMaxDistPx = bridge.doubleTapMaxDistPx,
-        pinchSlopPx = bridge.pinchSlopPx,
-        densityScale = bridge.density.density,
-        callbacks = object : TrackpadCallbacks {
-            override fun currentCursor(): Pair<Float, Float> = bridge.cursorNormX() to bridge.cursorNormY()
-            override fun sendMouseMove(nx: Float, ny: Float) {
-                bridge.onMouseMove(nx, ny)
-            }
-            override fun sendMouseButton(button: Int, down: Boolean) {
-                bridge.onMouseButton(button, down)
-            }
-            override fun applyTrackpadDelta(dx: Float, dy: Float, dtMs: Float, forceSend: Boolean) {
-                bridge.applyVentoTrackpadDelta(dx, dy, dtMs) { nx, ny ->
+        lateinit var trackpadCtrl: TrackpadGestureController
+        trackpadCtrl = TrackpadGestureController(
+            touchSlop = touchSlop,
+            dragMicroSlopPx = dragMicroSlopPx,
+            doubleTapMaxDistPx = bridge.doubleTapMaxDistPx,
+            pinchSlopPx = bridge.pinchSlopPx,
+            densityScale = bridge.density.density,
+            callbacks = object : TrackpadCallbacks {
+                override fun currentCursor(): Pair<Float, Float> = bridge.cursorNormX() to bridge.cursorNormY()
+                override fun sendMouseMove(nx: Float, ny: Float) {
+                    lastLocalMoveMs = SystemClock.uptimeMillis()
                     bridge.onMouseMove(nx, ny)
                 }
-            }
-            override fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float) {
-                bridge.applyLocalPinchPan(centroid, prevCentroid, span, prevSpan, true)
-            }
-            override fun sendWheel(delta: Int, horizontal: Boolean) {
-                bridge.onWheel(delta, horizontal)
-            }
-            override fun onTwoFingerScrollFling(vxUnitsPerSec: Float, vyUnitsPerSec: Float) {
-                bridge.onStartScrollFling(vxUnitsPerSec, vyUnitsPerSec)
-            }
-            override fun onTapDragArmedHaptic() {
-                bridge.haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            }
-            override fun onLongPressRightBuzz() {
-                bridge.onCancelLongPressRing()
-                bridge.holdBuzz()
-            }
-            override fun onRightClickHaptic() {
-                bridge.haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-            }
-            override fun onThreeFingerHaptic() {
-                bridge.haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            }
-            override fun onRippleAtCursor(isRight: Boolean) {
-                val rPos = bridge.liveStreamToScreen(bridge.cursorNormX(), bridge.cursorNormY()) ?: return
-                bridge.triggerRipple(rPos, isRight)
-            }
-            override fun onReleaseModifiers() {
-                bridge.onReleaseModifiers()
-            }
-            override fun onToggleKeyboard() {
-                bridge.onToggleKeyboard()
-            }
-            override fun schedulePendingTapFlush(token: Long, delayMs: Long) {
-                pendingTapJob?.cancel()
-                pendingTapJob = bridge.scope.launch {
-                    delay(delayMs)
-                    trackpadCtrl.onPendingTapTimeout(token)
+                override fun sendMouseButton(button: Int, down: Boolean) {
+                    bridge.onMouseButton(button, down)
                 }
-            }
-            override fun cancelPendingTapFlush() {
-                pendingTapJob?.cancel()
-                pendingTapJob = null
-            }
-        },
-    )
+                override fun applyTrackpadDelta(dx: Float, dy: Float, dtMs: Float, forceSend: Boolean) {
+                    bridge.applyVentoTrackpadDelta(dx, dy, dtMs) { nx, ny ->
+                        lastLocalMoveMs = SystemClock.uptimeMillis()
+                        bridge.onMouseMove(nx, ny)
+                    }
+                }
+                override fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float) {
+                    bridge.applyLocalPinchPan(centroid, prevCentroid, span, prevSpan, true)
+                }
+                override fun sendWheel(delta: Int, horizontal: Boolean) {
+                    bridge.onWheel(delta, horizontal)
+                }
+                override fun onTwoFingerScrollFling(vxUnitsPerSec: Float, vyUnitsPerSec: Float) {
+                    bridge.onStartScrollFling(vxUnitsPerSec, vyUnitsPerSec)
+                }
+                override fun onTapDragArmedHaptic() {
+                    bridge.haptic(false)
+                }
+                override fun onLongPressRightBuzz() {
+                    bridge.onCancelLongPressRing()
+                    bridge.haptic(true)
+                }
+                override fun onLongPressArmed() {
+                    bridge.onCancelLongPressRing()
+                    bridge.liveStreamToScreen(bridge.cursorNormX(), bridge.cursorNormY())?.let {
+                        bridge.onDirectHoldArmedPos(it)
+                    }
+                }
+                override fun onLongPressCleared() {
+                    bridge.onDirectHoldArmedPos(null)
+                }
+                override fun onRightClickHaptic() {
+                    bridge.haptic(true)
+                }
+                override fun onThreeFingerHaptic() {
+                    bridge.haptic(false)
+                }
+                override fun onRippleAtCursor(isRight: Boolean) {
+                    val rPos = bridge.liveStreamToScreen(bridge.cursorNormX(), bridge.cursorNormY()) ?: return
+                    bridge.triggerRipple(rPos, isRight)
+                }
+                override fun onReleaseModifiers() {
+                    bridge.onReleaseModifiers()
+                }
+                override fun onToggleKeyboard() {
+                    bridge.onToggleKeyboard()
+                }
+                override fun schedulePendingTapFlush(token: Long, delayMs: Long) {
+                    pendingTapJob?.cancel()
+                    pendingTapJob = bridge.scope.launch {
+                        delay(delayMs)
+                        trackpadCtrl.onPendingTapTimeout(token)
+                    }
+                }
+                override fun cancelPendingTapFlush() {
+                    pendingTapJob?.cancel()
+                    pendingTapJob = null
+                }
+            },
+        )
+        cancelPendingTapAction = { trackpadCtrl.cancelPendingTap() }
 
     val directCtrl = DirectGestureController(
         touchSlop = touchSlop,
@@ -295,7 +321,7 @@ internal fun Modifier.trackpadGestureInput(
                 bridge.onDirectHoldArmedPos(null)
             }
             override fun onDragHaptic() {
-                bridge.haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                bridge.haptic(false)
             }
             override fun onDragStarted(pos: Offset) {
                 directEdgeDragPos = pos
@@ -314,10 +340,10 @@ internal fun Modifier.trackpadGestureInput(
             }
             override fun onHoldBuzz() {
                 bridge.onCancelLongPressRing()
-                bridge.holdBuzz()
+                bridge.haptic(true)
             }
             override fun onThreeFingerHaptic() {
-                bridge.haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                bridge.haptic(false)
             }
             override fun onRipple(pos: Offset, isRight: Boolean) {
                 bridge.triggerRipple(pos, isRight)
@@ -394,7 +420,7 @@ internal fun Modifier.trackpadGestureInput(
 
             // 2. Direct Touch Mode (unified across all zoom levels):
             //    1-finger tap = immediate left-click, 1-finger swipe = pan canvas,
-            //    1-finger hold (250ms) -> lift (<18dp) = right-click, drag (>=18dp) = left-drag / text select.
+            //    1-finger hold (300ms) -> lift (<10dp) = right-click, drag (>=10dp) = left-drag / text select.
             val useDirect = allowDirectMultiTouch && st.touchMode == TouchMode.Direct
 
             if (useDirect) {
@@ -444,11 +470,15 @@ internal fun Modifier.trackpadGestureInput(
 
             // 3. Precision Trackpad Mode (laptop Precision Touchpad: deferred Tap 1 for tap-and-drag,
             //    no cursor fling, long-press / 2-finger tap = right-click, 2-finger pinch/pan canvas)
-            // The mouse at the computer may have moved the cursor: start from where it shows.
-            bridge.hostCursor.value.takeIf { it.visible }?.let {
-                bridge.setCursorNorm(it.normX, it.normY)
+            // The mouse at the computer may have moved the cursor: start from where it shows,
+            // unless we moved it locally within the last 300ms (avoids stale hostCursor snap-back).
+            val trackpadDownMs = SystemClock.uptimeMillis()
+            if (lastLocalMoveMs < 0L || trackpadDownMs - lastLocalMoveMs >= 300L) {
+                bridge.hostCursor.value.takeIf { it.visible }?.let {
+                    bridge.setCursorNorm(it.normX, it.normY)
+                }
             }
-            trackpadCtrl.onFirstDown(firstDown.position, SystemClock.uptimeMillis())
+            trackpadCtrl.onFirstDown(firstDown.position, trackpadDownMs)
             if (trackpadCtrl.mode == PadGesture.Pending) {
                 bridge.liveStreamToScreen(bridge.cursorNormX(), bridge.cursorNormY())?.let {
                     bridge.onStartLongPressRing(it, GESTURE_LONG_PRESS_MS)
@@ -488,12 +518,14 @@ internal fun Modifier.trackpadGestureInput(
             }
         }
     } finally {
+        cancelPendingTapAction = null
         bridge.onCancelLongPressRing()
         bridge.onCancelScrollFling()
         bridge.onDirectHoldArmedPos(null)
         bridge.onDirectDragPos(null)
         trackpadCtrl.cancelPendingTap()
     }
+}
 }
 
 internal data class AutoFocusViewport(

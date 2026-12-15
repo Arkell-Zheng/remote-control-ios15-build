@@ -99,16 +99,16 @@ internal object GuideCatalog {
             items = if (isEn) {
                 listOf(
                     GuideRowItem("Single tap", "Instant left-click; tap twice to double-click"),
-                    GuideRowItem("Single-finger drag", "Pans the zoomed canvas without accidental file drags"),
-                    GuideRowItem("Hold until buzz", "Release in place for right-click, or drag out to select text & drag"),
-                    GuideRowItem("Two fingers", "Tap to right-click, pinch to zoom, parallel swipe to scroll smoothly"),
+                    GuideRowItem("Single-finger swipe", "Pans the zoomed screen without accidental file drags"),
+                    GuideRowItem("Hold 0.3s", "Release in place for right-click, or drag out for left-drag & text selection"),
+                    GuideRowItem("Two fingers & scroll wheel", "2-finger tap for right-click, pinch to zoom; 2-finger swipe or bottom-right wheel to scroll"),
                 )
             } else {
                 listOf(
                     GuideRowItem("单指轻点", "即时左键单击，连点即原生双击"),
                     GuideRowItem("放大后单指滑", "平移画布，未放大时不会误拖文件"),
-                    GuideRowItem("单指按住震一下", "亮空心环后原地松手右键，拖走切蓝环左键划选或拖拽"),
-                    GuideRowItem("双指操作", "轻点右键、捏合缩放、平行滑带惯性滚轮"),
+                    GuideRowItem("按住 0.3 秒", "震动后原地松手右键，拖走切蓝环左键划选或拖拽"),
+                    GuideRowItem("双指与右下轮盘", "双指轻点右键、捏合缩放；双指平行滑或按右下轮盘均可滚动页面"),
                 )
             },
         )
@@ -119,16 +119,16 @@ internal object GuideCatalog {
             items = if (isEn) {
                 listOf(
                     GuideRowItem("Move & tap", "Slide to move cursor; single tap for left-click"),
-                    GuideRowItem("Double-tap & hold", "Buzzes to lock left button for dragging or text selection"),
-                    GuideRowItem("Long-press / 2-finger tap", "Opens the right-click menu"),
-                    GuideRowItem("Pinch / 2-finger swipe", "Zoom & pan canvas, or scroll smoothly with inertia"),
+                    GuideRowItem("Double-tap & drag", "Double-tap and hold to lock left button for dragging or text selection"),
+                    GuideRowItem("2-finger tap / hold", "2-finger tap or hold-and-release for right-click"),
+                    GuideRowItem("Zoom & scroll", "Pinch to zoom & pan; 2-finger swipe or bottom-right wheel to scroll"),
                 )
             } else {
                 listOf(
                     GuideRowItem("单指滑动 / 轻点", "移动远程光标，轻点即左键单击"),
-                    GuideRowItem("双击按住不放", "震动锁定左键，拖动窗口、文件或划选文字"),
-                    GuideRowItem("长按 / 双指轻点", "呼出右键菜单"),
-                    GuideRowItem("双指捏合 / 平行滑", "缩放平移画面，或平滑滚动页面"),
+                    GuideRowItem("双击并拖拽", "双击按住不放锁定左键，拖动窗口、文件或划选文字"),
+                    GuideRowItem("双指轻点 / 长按松手", "呼出右键菜单"),
+                    GuideRowItem("缩放与滚动", "双指捏合缩放平移；双指平行滑或按右下轮盘均可滚动页面"),
                 )
             },
         )
@@ -138,15 +138,17 @@ internal object GuideCatalog {
             items = if (isEn) {
                 listOf(
                     GuideRowItem("Fling window to display", "In Hub, long-press any window card and drag it into a top display to move it"),
-                    GuideRowItem("Floating capsule", "Switches Touch/Trackpad, Keyboard, Rotate, Control Center & Gamepad; drag to snap edges"),
+                    GuideRowItem("Floating capsule", "Switches Touch/Trackpad, Keyboard, Rotate & Control Center (⋯); drag to snap edges"),
                     GuideRowItem("Dual input & 6-dot grip", "Draft edits multiline text; Aa streams live; drag right 6-dot grip to move bar"),
+                    GuideRowItem("Modifier keys", "Tap once to arm, double-tap to lock, or hold with another key for a live combo"),
                     GuideRowItem("Custom keys & width", "Landscape bar defaults to 80% width; reorder keys & live-preview width in Control Center"),
                 )
             } else {
                 listOf(
                     GuideRowItem("甩卡片投屏", "导播台首页长按窗口卡片，直接拖进顶部显示器即可把窗口移过去"),
-                    GuideRowItem("悬浮胶囊", "切触控模式、开键盘、旋转、进控制中心与手柄；长按拖动可贴边停靠"),
+                    GuideRowItem("悬浮胶囊", "切触控模式、开键盘、旋转与进控制中心（⋯）；长按拖动可贴边停靠"),
                     GuideRowItem("双输入与 6 点把手", "草稿框多行编辑再发；Aa 实时直输；拖最右侧 6 点把手移动键盘条"),
+                    GuideRowItem("修饰键（Ctrl/Alt/Shift）", "单击待命一次，双击锁定连发，或按住搭配其他键实时组合"),
                     GuideRowItem("自定义键位与宽度", "横屏默认 80% 宽度，在控制中心可排快捷键并 1:1 实时预览宽度"),
                 )
             },
@@ -156,12 +158,12 @@ internal object GuideCatalog {
             icon = Icons.Rounded.SportsEsports,
             items = if (isEn) {
                 listOf(
-                    GuideRowItem("Quick toggle & exit", "Tap the rightmost capsule button to open; tap capsule or Back anytime to exit"),
+                    GuideRowItem("Open & exit", "Open via ⋯ → Gamepad (once enabled, a shortcut appears on the capsule); tap capsule or Back anytime to exit"),
                     GuideRowItem("Layout & Test mode", "Edit button positions, sizes & haptics in Control Center; tap Test to feel before saving"),
                 )
             } else {
                 listOf(
-                    GuideRowItem("一键开关与退出", "点胶囊最右侧手柄图标开启，点胶囊或系统返回键随时退出纯手柄模式"),
+                    GuideRowItem("开启与退出", "在 ⋯ → 虚拟手柄 中开启（开启后胶囊会显示快捷按钮），点胶囊或系统返回键随时退出纯手柄模式"),
                     GuideRowItem("自定义与试用", "在控制中心可调每个按键位置、大小与震动，编辑模式可先点「试用」测手感"),
                 )
             },
@@ -482,32 +484,32 @@ internal fun FullscreenGestureTutorialOverlay(
             if (isEn) {
                 listOf(
                     GestureDemoTile("Tap", "Instant left-click; tap twice to double-click", GestureAnimKind.Tap),
-                    GestureDemoTile("Drag", "Pans the zoomed canvas smoothly", GestureAnimKind.Pan),
-                    GestureDemoTile("Hold & Buzz", "Release for right-click, or drag out to select text", GestureAnimKind.HoldRightOrSelect),
-                    GestureDemoTile("Two Fingers", "Tap right-click · pinch zoom · swipe scroll", GestureAnimKind.TwoFinger),
+                    GestureDemoTile("1-Finger Swipe", "Pans the zoomed screen smoothly", GestureAnimKind.Pan),
+                    GestureDemoTile("Hold 0.3s", "Release for right-click; drag out for left-drag", GestureAnimKind.HoldRightOrSelect),
+                    GestureDemoTile("Zoom & Scroll", "2-finger tap/pinch/scroll, or bottom-right wheel", GestureAnimKind.TwoFinger),
                 )
             } else {
                 listOf(
                     GestureDemoTile("单指轻点", "零延迟左键单击，连点即双击", GestureAnimKind.Tap),
                     GestureDemoTile("放大后单指滑", "双指放大后平移画布，不误拖文件", GestureAnimKind.Pan),
-                    GestureDemoTile("按住震一下", "松手右键；拖走切蓝环划选或拖拽", GestureAnimKind.HoldRightOrSelect),
-                    GestureDemoTile("双指操作", "轻点右键 · 捏合缩放 · 平行滑滚轮", GestureAnimKind.TwoFinger),
+                    GestureDemoTile("按住 0.3 秒", "松手右键；拖走切蓝环划选或拖拽", GestureAnimKind.HoldRightOrSelect),
+                    GestureDemoTile("双指与轮盘", "双指右键/缩放/滚动，或按右下轮盘", GestureAnimKind.TwoFinger),
                 )
             }
         } else {
             if (isEn) {
                 listOf(
                     GestureDemoTile("Move & Tap", "Slide to move cursor; tap for left-click", GestureAnimKind.TrackpadMoveTap),
-                    GestureDemoTile("Double-Tap Hold", "Buzzes to lock left button & drag", GestureAnimKind.DoubleTapDrag),
-                    GestureDemoTile("Right-Click", "Long-press or two-finger tap", GestureAnimKind.TwoFingerRight),
-                    GestureDemoTile("Two Fingers", "Pinch to zoom · swipe to scroll", GestureAnimKind.TwoFinger),
+                    GestureDemoTile("Double-Tap Drag", "Double-tap & hold to lock left button & drag", GestureAnimKind.DoubleTapDrag),
+                    GestureDemoTile("Right-Click", "2-finger tap or hold-and-release", GestureAnimKind.TwoFingerRight),
+                    GestureDemoTile("Zoom & Scroll", "Pinch to zoom · 2-finger swipe or wheel to scroll", GestureAnimKind.TwoFinger),
                 )
             } else {
                 listOf(
                     GestureDemoTile("单指移光标", "滑动控指针，轻点左键单击", GestureAnimKind.TrackpadMoveTap),
-                    GestureDemoTile("双击按住拖", "震动锁定左键，拖拽或框选", GestureAnimKind.DoubleTapDrag),
-                    GestureDemoTile("呼出右键", "单指长按或双指轻点", GestureAnimKind.TwoFingerRight),
-                    GestureDemoTile("双指缩放滚动", "捏合缩放画布 · 平行滑滚轮", GestureAnimKind.TwoFinger),
+                    GestureDemoTile("双击并拖拽", "双击按住锁定左键，拖拽或框选", GestureAnimKind.DoubleTapDrag),
+                    GestureDemoTile("呼出右键", "双指轻点或长按后松手", GestureAnimKind.TwoFingerRight),
+                    GestureDemoTile("缩放与滚动", "双指捏合缩放 · 双指滑或右下轮盘滚动", GestureAnimKind.TwoFinger),
                 )
             }
         }
@@ -643,9 +645,9 @@ internal fun FullscreenGestureTutorialOverlay(
                 )
                 Text(
                     text = if (isEn) {
-                        "Top floating capsule switches Touch / Keyboard / Gamepad & Control Center (drag to snap edges)."
+                        "Top floating capsule switches Touch / Keyboard / Rotate & Control Center (⋯); drag to snap edges."
                     } else {
-                        "顶部悬浮胶囊可随时切触控模式、开键盘、开手柄与进控制中心（长按拖动可贴边）。"
+                        "顶部悬浮胶囊可随时切触控模式、开键盘、旋转与进控制中心（⋯）（长按拖动可贴边）。"
                     },
                     color = Color(0xCCEBEBF5),
                     fontSize = 11.sp,
@@ -888,6 +890,14 @@ internal fun MorphKeyboardTutorialOverlay(
                     "Hold & drag the 6-dot handle on the right edge to place the bar anywhere."
                 } else {
                     "按住最右侧 6 个点可直接拖到屏幕任意位置。"
+                },
+            )
+            TutorialBullet(
+                title = if (isEn) "Modifier Keys" else "修饰键用法",
+                body = if (isEn) {
+                    "Tap once to arm for the next key, double-tap to lock, or hold with another key for a live combo."
+                } else {
+                    "单击待命一次，双击锁定连发，或按住搭配其他键实时组合。"
                 },
             )
             TutorialBullet(

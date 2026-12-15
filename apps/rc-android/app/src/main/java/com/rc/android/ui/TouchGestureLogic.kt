@@ -3,16 +3,18 @@ package com.rc.android.ui
 import androidx.compose.ui.geometry.Offset
 import kotlin.math.abs
 
-internal const val GESTURE_LONG_PRESS_MS = 260L
-internal const val DIRECT_LONG_PRESS_MS = 250L
-internal const val DIRECT_HOLD_DRAG_SLOP_DP = 18f
+internal const val GESTURE_LONG_PRESS_MS = 380L
+internal const val DIRECT_LONG_PRESS_MS = 300L
+internal const val DIRECT_HOLD_DRAG_SLOP_DP = 10f
 internal const val DIRECT_DOUBLE_TAP_WINDOW_MS = 400L
 internal const val DIRECT_DOUBLE_TAP_MAX_DIST_DP = 44f
 internal const val GESTURE_LONG_PRESS_RING_DELAY_MS = 100L
-internal const val TRACKPAD_DOUBLE_TAP_WINDOW_MS = 135L
+internal const val TRACKPAD_DOUBLE_TAP_WINDOW_MS = 180L
 internal const val TRACKPAD_DOUBLE_TAP_LIFT_MAX_MS = 260L
 internal const val TWO_FINGER_TAP_MAX_MS = 270L
 internal const val THREE_FINGER_TAP_MAX_MS = 280L
+private const val SCROLL_FLING_MAX_IDLE_MS = 90L
+private const val SCROLL_FLING_STAGGERED_LIFT_MAX_MS = 120L
 
 internal enum class PadGesture {
     Pending,
@@ -49,6 +51,8 @@ internal interface TrackpadCallbacks {
     fun onTwoFingerScrollFling(vxUnitsPerSec: Float, vyUnitsPerSec: Float) {}
     fun onTapDragArmedHaptic()
     fun onLongPressRightBuzz()
+    fun onLongPressArmed() {}
+    fun onLongPressCleared() {}
     fun onRightClickHaptic()
     fun onThreeFingerHaptic()
     fun onRippleAtCursor(isRight: Boolean)
@@ -73,7 +77,7 @@ internal class TrackpadGestureController(
     private val touchSlop: Float,
     private val dragMicroSlopPx: Float,
     private val doubleTapMaxDistPx: Float,
-    @Suppress("UNUSED_PARAMETER") pinchSlopPx: Float,
+    private val pinchSlopPx: Float,
     private val callbacks: TrackpadCallbacks,
     private val densityScale: Float = 1f,
     private val longPressTimeoutMs: Long = GESTURE_LONG_PRESS_MS,
@@ -100,9 +104,11 @@ internal class TrackpadGestureController(
 
     private var startPos = Offset.Zero
     private var downTime = 0L
+    private var lastEventMs = 0L
     private var prevSinglePos = Offset.Zero
     private var prevMoveMs = 0L
 
+    private var twoFingerTapEligible = false
     private var multiDownMs = 0L
     private var multiStartCentroid = Offset.Zero
     private var multiStartSpan = 0f
@@ -123,6 +129,7 @@ internal class TrackpadGestureController(
         val tap = pendingTap ?: return
         pendingTap = null
         callbacks.cancelPendingTapFlush()
+        callbacks.onRippleAtCursor(isRight = false)
         callbacks.sendMouseMove(tap.cursorX, tap.cursorY)
         callbacks.sendMouseButton(0, true)
         callbacks.sendMouseButton(0, false)
@@ -145,9 +152,11 @@ internal class TrackpadGestureController(
     fun onFirstDown(pos: Offset, nowMs: Long) {
         startPos = pos
         downTime = nowMs
+        lastEventMs = nowMs
         prevSinglePos = pos
         prevMoveMs = nowMs
         leftButtonDown = false
+        twoFingerTapEligible = false
         prevCentroid = null
         prevPinchSpan = 0f
         prevScrollMs = nowMs
@@ -181,12 +190,7 @@ internal class TrackpadGestureController(
         if (mode != PadGesture.Pending) return
         mode = PadGesture.LongPressed
         callbacks.onLongPressRightBuzz()
-        callbacks.onRippleAtCursor(isRight = true)
-        val (cx, cy) = callbacks.currentCursor()
-        callbacks.sendMouseMove(cx, cy)
-        callbacks.sendMouseButton(1, true)
-        callbacks.sendMouseButton(1, false)
-        callbacks.onReleaseModifiers()
+        callbacks.onLongPressArmed()
     }
 
     /**
@@ -194,6 +198,8 @@ internal class TrackpadGestureController(
      * Returns `true` when the gesture has finished (all fingers lifted).
      */
     fun onPointerUpdate(pressed: List<Offset>, nowMs: Long): Boolean {
+        val eventDtMs = (nowMs - lastEventMs).coerceIn(4L, 32L)
+        lastEventMs = nowMs
         if (pressed.isEmpty()) {
             finishOnAllUp(nowMs)
             return true
@@ -201,6 +207,7 @@ internal class TrackpadGestureController(
 
         // 3+ fingers: quick 3-finger tap = toggle keyboard
         if (pressed.size >= 3) {
+            clearLongPressIfArmed()
             releaseLeftIfHeld()
             val centroid = centroidOf(pressed)
             if (mode != PadGesture.ThreePending && mode != PadGesture.Done) {
@@ -227,7 +234,10 @@ internal class TrackpadGestureController(
                 PadGesture.Pending,
                 PadGesture.TrackpadMove,
                 PadGesture.TapDragArmed,
-                PadGesture.Dragging -> {
+                PadGesture.Dragging,
+                PadGesture.LongPressed -> {
+                    clearLongPressIfArmed()
+                    twoFingerTapEligible = (mode == PadGesture.Pending) && (nowMs - downTime <= twoFingerTapMaxMs)
                     mode = PadGesture.TwoPending
                     multiDownMs = nowMs
                     multiStartCentroid = centroid
@@ -241,18 +251,18 @@ internal class TrackpadGestureController(
                     val moveDist = (centroid - multiStartCentroid).getDistance()
                     val twoDecisionSlop = maxOf(touchSlop, 12f * densityScale)
                     if (spanDiff > twoDecisionSlop || moveDist > twoDecisionSlop) {
-                        val isPinch = spanDiff >= moveDist * 0.65f && spanDiff > touchSlop
+                        val isPinch = spanDiff >= moveDist * 0.65f && spanDiff > pinchSlopPx
                         if (isPinch) {
                             mode = PadGesture.TwoPinchLocal
                             callbacks.onLocalPinchPan(centroid, prevCentroid, span, prevPinchSpan)
                         } else {
                             mode = PadGesture.TwoScroll
                             scrollEmitter.reset()
-                            val dtMs = (nowMs - multiDownMs).coerceAtLeast(1L)
                             scrollEmitter.feed(
                                 dx = centroid.x - multiStartCentroid.x,
                                 dy = centroid.y - multiStartCentroid.y,
-                                dtMs = dtMs,
+                                dtMs = eventDtMs,
+                                nowMs = nowMs,
                                 sendWheel = callbacks::sendWheel,
                             )
                             prevScrollMs = nowMs
@@ -274,6 +284,7 @@ internal class TrackpadGestureController(
                             dx = centroid.x - prev.x,
                             dy = centroid.y - prev.y,
                             dtMs = dtMs,
+                            nowMs = nowMs,
                             sendWheel = callbacks::sendWheel,
                         )
                     }
@@ -281,7 +292,7 @@ internal class TrackpadGestureController(
                     prevPinchSpan = span
                     prevScrollMs = nowMs
                 }
-                PadGesture.LongPressed, PadGesture.ThreePending, PadGesture.Done -> {}
+                PadGesture.ThreePending, PadGesture.Done -> {}
             }
             return false
         }
@@ -296,7 +307,7 @@ internal class TrackpadGestureController(
                 mode = PadGesture.Done
             }
             PadGesture.TwoScroll -> {
-                scrollEmitter.emitFling(nowMs - prevScrollMs, callbacks::onTwoFingerScrollFling)
+                scrollEmitter.markTwoFingerScrollEnded(nowMs)
                 mode = PadGesture.Done
             }
             PadGesture.Done -> {}
@@ -308,7 +319,7 @@ internal class TrackpadGestureController(
                     callbacks.applyTrackpadDelta(
                         dx = pos.x - startPos.x,
                         dy = pos.y - startPos.y,
-                        dtMs = (nowMs - downTime).coerceAtLeast(1L).toFloat(),
+                        dtMs = eventDtMs.toFloat(),
                         forceSend = false,
                     )
                 }
@@ -329,7 +340,7 @@ internal class TrackpadGestureController(
                     callbacks.applyTrackpadDelta(
                         dx = pos.x - startPos.x,
                         dy = pos.y - startPos.y,
-                        dtMs = (nowMs - downTime).coerceAtLeast(1L).toFloat(),
+                        dtMs = eventDtMs.toFloat(),
                         forceSend = true,
                     )
                 }
@@ -343,7 +354,18 @@ internal class TrackpadGestureController(
                 callbacks.applyTrackpadDelta(dx, dy, dt, forceSend = false)
             }
             PadGesture.LongPressed -> {
-                // Stay in LongPressed until lift (strictly right-click; never switches to drag).
+                if ((pos - startPos).getDistance() > touchSlop) {
+                    callbacks.onLongPressCleared()
+                    mode = PadGesture.TrackpadMove
+                    prevSinglePos = pos
+                    prevMoveMs = nowMs
+                    callbacks.applyTrackpadDelta(
+                        dx = pos.x - startPos.x,
+                        dy = pos.y - startPos.y,
+                        dtMs = eventDtMs.toFloat(),
+                        forceSend = false,
+                    )
+                }
             }
         }
         return false
@@ -355,7 +377,6 @@ internal class TrackpadGestureController(
                 val (cx, cy) = callbacks.currentCursor()
                 val token = ++nextTapToken
                 pendingTap = PendingTap(token, upMs, startPos, cx, cy)
-                callbacks.onRippleAtCursor(isRight = false)
                 callbacks.schedulePendingTapFlush(token, doubleTapWindowMs)
             }
             PadGesture.TrackpadMove -> {
@@ -386,10 +407,16 @@ internal class TrackpadGestureController(
                 }
             }
             PadGesture.LongPressed -> {
-                // Right-click already fired immediately on timeout; lift is a clean no-op.
+                callbacks.onLongPressCleared()
+                callbacks.onRippleAtCursor(isRight = true)
+                val (cx, cy) = callbacks.currentCursor()
+                callbacks.sendMouseMove(cx, cy)
+                callbacks.sendMouseButton(1, true)
+                callbacks.sendMouseButton(1, false)
+                callbacks.onReleaseModifiers()
             }
             PadGesture.TwoPending -> {
-                if (upMs - multiDownMs <= twoFingerTapMaxMs) {
+                if (twoFingerTapEligible && upMs - multiDownMs <= twoFingerTapMaxMs) {
                     callbacks.onRightClickHaptic()
                     callbacks.onRippleAtCursor(isRight = true)
                     val (cx, cy) = callbacks.currentCursor()
@@ -405,18 +432,26 @@ internal class TrackpadGestureController(
                     callbacks.onToggleKeyboard()
                 }
             }
-            PadGesture.TwoScroll -> {
-                scrollEmitter.emitFling(upMs - prevScrollMs, callbacks::onTwoFingerScrollFling)
+            PadGesture.TwoScroll, PadGesture.Done -> {
+                scrollEmitter.emitFling(upMs, callbacks::onTwoFingerScrollFling)
             }
-            PadGesture.TwoPinchLocal, PadGesture.Done -> {}
+            PadGesture.TwoPinchLocal -> {}
         }
         mode = PadGesture.Done
     }
 
     /** Called from `finally` if the gesture coroutine is cancelled mid-gesture. */
     fun onGestureFinally() {
+        clearLongPressIfArmed()
         releaseLeftIfHeld()
+        scrollEmitter.reset()
         mode = PadGesture.Done
+    }
+
+    private fun clearLongPressIfArmed() {
+        if (mode == PadGesture.LongPressed) {
+            callbacks.onLongPressCleared()
+        }
     }
 
     private fun releaseLeftIfHeld() {
@@ -452,9 +487,9 @@ internal interface DirectCallbacks {
  * - 1-finger tap: immediate left-click at finger position (0ms delay; rapid taps = native double-click).
  * - 1-finger direct swipe (move > touchSlop before hold): pans the local canvas (no accidental drags;
  *   at 1.0x zoom it is a no-op so it never mutates remote desktop items).
- * - 1-finger hold ([longPressTimeoutMs], 250ms) -> Armed (`Hold`):
- *   - Lift within [holdDragSlopPx] (18dp deadzone): right-click at press point.
- *   - Drag past [holdDragSlopPx] (18dp): left-button drag / text selection anchored at the original
+ * - 1-finger hold ([longPressTimeoutMs], 300ms) -> Armed (`Hold`):
+ *   - Lift within [holdDragSlopPx] (10dp deadzone): right-click at press point.
+ *   - Drag past [holdDragSlopPx] (10dp): left-button drag / text selection anchored at the original
  *     press point, with edge auto-pan and lift releasing left button.
  * - 2-finger tap: right-click at midpoint.
  * - 2-finger parallel drag: natural scroll (vertical & horizontal) with gentle fling inertia.
@@ -463,7 +498,7 @@ internal interface DirectCallbacks {
  */
 internal class DirectGestureController(
     private val touchSlop: Float,
-    @Suppress("UNUSED_PARAMETER") pinchSlopPx: Float,
+    private val pinchSlopPx: Float,
     private val callbacks: DirectCallbacks,
     private val densityScale: Float = 1f,
     private val holdDragSlopPx: Float = DIRECT_HOLD_DRAG_SLOP_DP * densityScale,
@@ -482,10 +517,12 @@ internal class DirectGestureController(
     private var tapTargetPos = Offset.Zero
     private var prevSinglePos = Offset.Zero
     private var downMs = 0L
+    private var lastEventMs = 0L
     private var lastDragPos = Offset.Zero
     private var lastTapAnchorPos: Offset? = null
     private var lastTapUpMs = 0L
     private var isMultiTapCandidate = false
+    private var twoFingerTapEligible = false
     private var multiDownMs = 0L
     private var multiStartCentroid = Offset.Zero
     private var multiStartSpan = 0f
@@ -503,8 +540,10 @@ internal class DirectGestureController(
         startPos = pos
         prevSinglePos = pos
         downMs = nowMs
+        lastEventMs = nowMs
         lastDragPos = pos
         leftButtonDown = false
+        twoFingerTapEligible = false
         prevCentroid = null
         prevSpan = 0f
         prevScrollMs = nowMs
@@ -536,6 +575,8 @@ internal class DirectGestureController(
     }
 
     fun onPointerUpdate(pressed: List<Offset>, nowMs: Long): Boolean {
+        val eventDtMs = (nowMs - lastEventMs).coerceIn(4L, 32L)
+        lastEventMs = nowMs
         if (pressed.isEmpty()) {
             finishOnAllUp(nowMs)
             return true
@@ -574,6 +615,7 @@ internal class DirectGestureController(
                 DirectGesture.Pan,
                 DirectGesture.Drag,
                 DirectGesture.Hold -> {
+                    twoFingerTapEligible = (mode == DirectGesture.Pending) && (nowMs - downMs <= twoFingerTapMaxMs)
                     mode = DirectGesture.TwoPending
                     multiDownMs = nowMs
                     multiStartCentroid = centroid
@@ -587,7 +629,7 @@ internal class DirectGestureController(
                     val moveDist = (centroid - multiStartCentroid).getDistance()
                     val twoDecisionSlop = maxOf(touchSlop, 12f * densityScale)
                     if (spanDiff > twoDecisionSlop || moveDist > twoDecisionSlop) {
-                        val isPinch = spanDiff >= moveDist * 0.65f && spanDiff > touchSlop
+                        val isPinch = spanDiff >= moveDist * 0.65f && spanDiff > pinchSlopPx
                         if (isPinch) {
                             mode = DirectGesture.TwoPinch
                             callbacks.onLocalPinchPan(centroid, prevCentroid, span, prevSpan)
@@ -595,11 +637,11 @@ internal class DirectGestureController(
                             mode = DirectGesture.TwoScroll
                             scrollEmitter.reset()
                             callbacks.onMouseTo(multiStartCentroid)
-                            val dtMs = (nowMs - multiDownMs).coerceAtLeast(1L)
                             scrollEmitter.feed(
                                 dx = centroid.x - multiStartCentroid.x,
                                 dy = centroid.y - multiStartCentroid.y,
-                                dtMs = dtMs,
+                                dtMs = eventDtMs,
+                                nowMs = nowMs,
                                 sendWheel = callbacks::sendWheel,
                             )
                             prevScrollMs = nowMs
@@ -621,6 +663,7 @@ internal class DirectGestureController(
                             dx = centroid.x - prev.x,
                             dy = centroid.y - prev.y,
                             dtMs = dtMs,
+                            nowMs = nowMs,
                             sendWheel = callbacks::sendWheel,
                         )
                     }
@@ -681,7 +724,7 @@ internal class DirectGestureController(
                 mode = DirectGesture.Done
             }
             DirectGesture.TwoScroll -> {
-                scrollEmitter.emitFling(nowMs - prevScrollMs, callbacks::onTwoFingerScrollFling)
+                scrollEmitter.markTwoFingerScrollEnded(nowMs)
                 mode = DirectGesture.Done
             }
             DirectGesture.Done -> {}
@@ -725,7 +768,7 @@ internal class DirectGestureController(
             }
             DirectGesture.TwoPending -> {
                 lastTapAnchorPos = null
-                if (upMs - multiDownMs <= twoFingerTapMaxMs) {
+                if (twoFingerTapEligible && upMs - multiDownMs <= twoFingerTapMaxMs) {
                     callbacks.onHoldBuzz()
                     callbacks.onRipple(multiStartCentroid, isRight = true)
                     callbacks.onMouseTo(multiStartCentroid)
@@ -741,11 +784,11 @@ internal class DirectGestureController(
                     callbacks.onToggleKeyboard()
                 }
             }
-            DirectGesture.TwoScroll -> {
+            DirectGesture.TwoScroll, DirectGesture.Done -> {
                 lastTapAnchorPos = null
-                scrollEmitter.emitFling(upMs - prevScrollMs, callbacks::onTwoFingerScrollFling)
+                scrollEmitter.emitFling(upMs, callbacks::onTwoFingerScrollFling)
             }
-            DirectGesture.TwoPinch, DirectGesture.Done -> {
+            DirectGesture.TwoPinch -> {
                 lastTapAnchorPos = null
             }
         }
@@ -757,6 +800,7 @@ internal class DirectGestureController(
         val aborted = mode != DirectGesture.Done
         clearHoldIfArmed()
         releaseDragIfHeld()
+        scrollEmitter.reset()
         isMultiTapCandidate = false
         if (aborted) {
             lastTapAnchorPos = null
@@ -784,20 +828,38 @@ private class TwoFingerScrollEmitter(
 ) {
     private var scrollAccumX = 0f
     private var scrollAccumY = 0f
+    private var lastMoveMs: Long? = null
+    private var scrollEndMs: Long? = null
     private var velX = 0f
     private var velY = 0f
 
     fun reset() {
         scrollAccumX = 0f
         scrollAccumY = 0f
+        lastMoveMs = null
+        scrollEndMs = null
         velX = 0f
         velY = 0f
+    }
+
+    /** Snapshots the end of two-finger contact when one finger lifts slightly before the other (`2 -> 1 -> 0`). */
+    fun markTwoFingerScrollEnded(nowMs: Long) {
+        val moveMs = lastMoveMs ?: return
+        if (nowMs - moveMs <= SCROLL_FLING_MAX_IDLE_MS) {
+            scrollEndMs = nowMs
+        } else {
+            velX = 0f
+            velY = 0f
+            lastMoveMs = null
+            scrollEndMs = null
+        }
     }
 
     fun feed(
         dx: Float,
         dy: Float,
         dtMs: Long = 16L,
+        nowMs: Long? = null,
         sendWheel: (delta: Int, horizontal: Boolean) -> Unit,
     ) {
         var effDx = dx
@@ -822,6 +884,10 @@ private class TwoFingerScrollEmitter(
             velX = 0f
             velY = 0f
         }
+        if (nowMs != null && (effDx != 0f || effDy != 0f)) {
+            lastMoveMs = nowMs
+            scrollEndMs = null
+        }
         if (abs(scrollAccumY) >= 20f) {
             val step = scrollAccumY.toInt()
             scrollAccumY -= step.toFloat()
@@ -834,12 +900,21 @@ private class TwoFingerScrollEmitter(
         }
     }
 
-    fun emitFling(idleMs: Long, onFling: (vxUnitsPerSec: Float, vyUnitsPerSec: Float) -> Unit) {
+    fun emitFling(upMs: Long, onFling: (vxUnitsPerSec: Float, vyUnitsPerSec: Float) -> Unit) {
         val vx = velX
         val vy = velY
+        val moveMs = lastMoveMs
+        val endMs = scrollEndMs
         velX = 0f
         velY = 0f
-        if (idleMs > 90L) return
+        lastMoveMs = null
+        scrollEndMs = null
+        if (moveMs == null) return
+        if (endMs != null) {
+            if (upMs - endMs > SCROLL_FLING_STAGGERED_LIFT_MAX_MS) return
+        } else {
+            if (upMs - moveMs > SCROLL_FLING_MAX_IDLE_MS) return
+        }
         if (abs(vx) >= 160f || abs(vy) >= 160f) {
             onFling(vx.coerceIn(-2600f, 2600f), vy.coerceIn(-2600f, 2600f))
         }
