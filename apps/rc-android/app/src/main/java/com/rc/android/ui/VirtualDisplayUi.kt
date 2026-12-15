@@ -78,12 +78,12 @@ private val P2ResPresets = listOf(
     P2ResPreset("手机竖", "Phone", 1080, 2340),
 )
 
-private val P2HzPresets = listOf(30, 60, 90, 120, 144)
+private val P2HzPresets = listOf(60, 90, 120, 144)
 
 private fun isP2VdisplaySpecValid(width: Int, height: Int, hz: Int): Boolean {
     val hi = maxOf(width, height)
     val lo = minOf(width, height)
-    return hi in 1280..3840 && lo in 720..2160 && hz in 30..240
+    return hi in 1280..3840 && lo in 720..2160 && hz in 60..240
 }
 
 @Composable
@@ -227,7 +227,7 @@ fun CreateVirtualDisplayOverlay(
             mutableStateOf(pref.customH.coerceIn(720, 3840).toString())
         }
         var hzText by remember(visible, pref.customHz) {
-            mutableStateOf(pref.customHz.coerceIn(30, 240).toString())
+            mutableStateOf(pref.customHz.coerceIn(60, 240).toString())
         }
         var hzCustomMode by remember(visible, pref.customHz) {
             mutableStateOf(pref.customHz !in P2HzPresets)
@@ -239,7 +239,7 @@ fun CreateVirtualDisplayOverlay(
                 autoMode = pref.autoMode
                 widthText = pref.customW.coerceIn(720, 3840).toString()
                 heightText = pref.customH.coerceIn(720, 3840).toString()
-                hzText = pref.customHz.coerceIn(30, 240).toString()
+                hzText = pref.customHz.coerceIn(60, 240).toString()
                 hzCustomMode = pref.customHz !in P2HzPresets
                 validationError = null
             }
@@ -495,7 +495,7 @@ fun CreateVirtualDisplayOverlay(
                                 )
                             }
 
-                            // Refresh rate segmented bar: 30 | 60 | 90 | 120 | 144 | 自定义
+                            // Refresh rate segmented bar: 60 | 90 | 120 | 144 | 自定义
                             P2ModalSectionLabel(if (s.isEn) "Refresh Rate (Hz)" else "刷新率 (Hz)")
                             P2LiquidSegmentedBar(
                                 labels = P2HzPresets.map { it.toString() } + (if (s.isEn) "Custom" else "自定义"),
@@ -513,7 +513,7 @@ fun CreateVirtualDisplayOverlay(
 
                             if (!isHzPreset) {
                                 P2PillNumericField(
-                                    label = if (s.isEn) "Custom Hz (30–240)" else "自定义刷新率 (30–240)",
+                                    label = if (s.isEn) "Custom Hz (60–240)" else "自定义刷新率 (60–240)",
                                     value = hzText,
                                     trailingUnit = "Hz",
                                     onValueChange = {
@@ -526,9 +526,9 @@ fun CreateVirtualDisplayOverlay(
 
                             Text(
                                 text = if (s.isEn) {
-                                    "Long side 1280–3840 · Short side 720–2160 (landscape or portrait) · 30–240 Hz"
+                                    "Long side 1280–3840 · Short side 720–2160 (landscape or portrait) · 60–240 Hz"
                                 } else {
-                                    "长边 1280–3840 · 短边 720–2160（横竖皆可）· 30–240 Hz"
+                                    "长边 1280–3840 · 短边 720–2160（横竖皆可）· 60–240 Hz"
                                 },
                                 color = Color(0x7AEBEBF5),
                                 fontSize = 11.sp,
@@ -539,9 +539,9 @@ fun CreateVirtualDisplayOverlay(
 
                         val errText = validationError ?: if (!autoMode && !customValid) {
                             if (s.isEn) {
-                                "Long side must be 1280–3840, short side 720–2160, refresh rate 30–240 Hz"
+                                "Long side must be 1280–3840, short side 720–2160, refresh rate 60–240 Hz"
                             } else {
-                                "长边需 1280–3840，短边需 720–2160，刷新率需 30–240 Hz"
+                                "长边需 1280–3840，短边需 720–2160，刷新率需 60–240 Hz"
                             }
                         } else {
                             null
@@ -585,13 +585,13 @@ fun CreateVirtualDisplayOverlay(
                                     } else if (customValid && parsedW != null && parsedH != null && parsedHz != null) {
                                         val w = (parsedW.coerceIn(720, 3840)) and 1.inv()
                                         val h = (parsedH.coerceIn(720, 3840)) and 1.inv()
-                                        val hz = parsedHz.coerceIn(30, 240)
+                                        val hz = parsedHz.coerceIn(60, 240)
                                         onCreate(false, w, h, hz)
                                     } else {
                                         validationError = if (s.isEn) {
-                                            "Long side must be 1280–3840, short side 720–2160, refresh rate 30–240 Hz"
+                                            "Long side must be 1280–3840, short side 720–2160, refresh rate 60–240 Hz"
                                         } else {
-                                            "长边需 1280–3840，短边需 720–2160，刷新率需 30–240 Hz"
+                                            "长边需 1280–3840，短边需 720–2160，刷新率需 60–240 Hz"
                                         }
                                     }
                                 },

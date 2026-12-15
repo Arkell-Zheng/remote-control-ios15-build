@@ -480,6 +480,9 @@ class MainActivity : ComponentActivity() {
                                     onSetTouchMode = { vm.setTouchMode(it) },
                                     onNativeMultiTouchChange = vm::setNativeMultiTouch,
                                     onTouchFrame = vm::sendTouchFrame,
+                                    clipboardAuto = vm.clipboardAuto.collectAsState().value,
+                                    onClipboardAuto = vm::setClipboardAuto,
+                                    onSendClipboard = vm::sendLocalClipboard,
                                     onUpdateQuality = { vm.setQuality(it) },
                                     onToggleAudioEnabled = { vm.toggleAudioEnabled() },
                                     onSetAudioVolume = { vol, commit -> vm.setAudioVolume(vol, commit) },
@@ -728,11 +731,13 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // Also scans the LAN; computers waiting out a redial backoff are tried now.
         vm.onForeground(this)
+        vm.clipboardFocus(hasWindowFocus())
         vm.updater(this).onResume()
         applySystemBars(vm.ui.value.layer, isEffectiveDark())
     }
 
     override fun onPause() {
+        vm.clipboardFocus(false)
         gameMouse.releaseByUser()
         super.onPause()
         if (!isChangingConfigurations) vm.onGamepadPause()
@@ -747,6 +752,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        vm.clipboardFocus(hasFocus && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
         if (hasFocus) {
             // Don't acquire from an old (or background-delivered) host hint just by alt-tabbing back.
             if (lostWindowFocus) gameMouse.releaseByUser()

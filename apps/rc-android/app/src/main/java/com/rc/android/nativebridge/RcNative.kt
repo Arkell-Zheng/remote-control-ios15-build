@@ -2,6 +2,7 @@ package com.rc.android.nativebridge
 
 interface NativeCallback {
     fun onDevicesUpdated(devicesJson: String)
+    fun onClipboard(sessionToken: Long, format: Int, data: ByteArray) {}
     fun onFilePending(json: String) {}
     fun onFileTransfersUpdated(json: String) {}
     fun onSessionState(sessionToken: Long, state: String, message: String)
@@ -146,6 +147,7 @@ object RcNative {
     )
     external fun nativeSendWheel(delta: Int, horizontal: Boolean)
     external fun nativeSendKey(scan: Int, down: Boolean)
+    external fun nativeSendClipboard(format: Int, data: ByteArray)
     external fun nativeSendText(text: String)
     external fun nativeReleaseAll()
     external fun nativeRememberDevice(idHex: String)

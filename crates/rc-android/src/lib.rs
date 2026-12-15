@@ -448,6 +448,17 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_clipboard(&self, token: u64, format: u8, data: &[u8]) {
+        if !android_clipboard_size(format, data.len()) { return; }
+        self.with_env(|env, obj| {
+            if let Ok(bytes) = env.byte_array_from_slice(data) {
+                let _ = env.call_method(obj, "onClipboard", "(JI[B)V", &[
+                    JValue::Long(token as jlong), JValue::Int(i32::from(format)), JValue::Object(&bytes),
+                ]);
+            }
+        });
+    }
+
     fn on_audio_pcm(&self, token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]) {
         self.with_env(|env, obj| {
             if let Ok(arr) = env.byte_array_from_slice(pcm16) {
@@ -984,6 +995,26 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendText(
         && let Some(eng) = get_engine()
     {
         eng.send_text(&s);
+    }
+}
+
+// Match ClipboardPayload's tighter Android Binder/bitmap budget before allocating JNI arrays.
+fn android_clipboard_size(format: u8, len: usize) -> bool {
+    match format {
+        rc_mobile::clipboard::FORMAT_TEXT => (1..=256 << 10).contains(&len),
+        rc_mobile::clipboard::FORMAT_PNG => (1..=16 << 20).contains(&len),
+        _ => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendClipboard(
+    env: JNIEnv<'_>, _cls: JClass<'_>, format: jint, data: jni::objects::JByteArray<'_>,
+) {
+    let (Ok(format), Ok(len)) = (u8::try_from(format), env.get_array_length(&data)) else { return };
+    if !android_clipboard_size(format, len as usize) { return; }
+    if let (Some(eng), Ok(bytes)) = (get_engine(), env.convert_byte_array(data)) {
+        eng.send_clipboard(format, bytes);
     }
 }
 

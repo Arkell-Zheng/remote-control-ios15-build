@@ -138,6 +138,9 @@ internal fun FullscreenControlCenterPopover(
     onToggleRememberMonitorDpi: () -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
+    clipboardAuto: Boolean,
+    onClipboardAuto: (Boolean) -> Unit,
+    onSendClipboard: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
     onToggleHostAudioMute: () -> Unit,
     onSetHostAudioVolume: (Int, Boolean) -> Unit,
@@ -215,6 +218,9 @@ internal fun FullscreenControlCenterPopover(
                         onSelectMonitor = onSelectMonitor,
                         onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                         onToggleAudioEnabled = onToggleAudioEnabled,
+                        clipboardAuto = clipboardAuto,
+                        onClipboardAuto = onClipboardAuto,
+                        onSendClipboard = onSendClipboard,
                         onSetAudioVolume = onSetAudioVolume,
                         onToggleHostAudioMute = onToggleHostAudioMute,
                         onSetHostAudioVolume = onSetHostAudioVolume,
@@ -311,6 +317,9 @@ private fun ControlCenterRootPage(
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onToggleAudioEnabled: () -> Unit,
+    clipboardAuto: Boolean,
+    onClipboardAuto: (Boolean) -> Unit,
+    onSendClipboard: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
     onToggleHostAudioMute: () -> Unit,
     onSetHostAudioVolume: (Int, Boolean) -> Unit,
@@ -451,6 +460,18 @@ private fun ControlCenterRootPage(
             onSetVolume = onSetAudioVolume,
         )
 
+        P2MenuSep()
+
+        P2ToggleRow(
+            title = s.fsClipboardAuto,
+            checked = clipboardAuto,
+            onCheckedChange = onClipboardAuto,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        P2ActionRow(
+            title = s.fsClipboardSend,
+            onClick = onSendClipboard,
+        )
         P2MenuSep()
 
         // 4 navigation rows

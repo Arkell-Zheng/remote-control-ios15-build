@@ -302,6 +302,30 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val pendingLiveVolume = AtomicInteger(-1)
     private val pendingLiveHostVolume = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
+    private var clipboardSync: ClipboardSyncManager? = null
+    private val _clipboardAuto = MutableStateFlow(true)
+    val clipboardAuto = _clipboardAuto.asStateFlow()
+
+    private fun canSendClipboard(token: Long) =
+        sessionGen.get() == token && appInForeground && _ui.value.sessionPhase == SessionPhase.Connected
+
+    fun clipboardFocus(focused: Boolean) { clipboardSync?.focus(focused) }
+
+    fun setClipboardAuto(enabled: Boolean) {
+        _clipboardAuto.value = enabled
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)?.edit()
+            ?.putBoolean("clipboard_auto", enabled)?.apply()
+        clipboardSync?.enabled(enabled)
+    }
+
+    fun sendLocalClipboard() { clipboardSync?.sendNow() }
+
+    override fun onClipboard(sessionToken: Long, format: Int, data: ByteArray) {
+        if (sessionGen.get() != sessionToken || !_clipboardAuto.value) return
+        mainHandler.post {
+            if (sessionGen.get() == sessionToken) clipboardSync?.remote(sessionToken, format, data)
+        }
+    }
 
     @Volatile
     private var appInForeground = true
@@ -704,6 +728,16 @@ class RcViewModel : ViewModel(), NativeCallback {
         val savedShowStatsHud = loadShowStatsHud(appCtx)
         val modelName = buildDeviceName()
         val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+        _clipboardAuto.value = sp.getBoolean("clipboard_auto", true)
+        clipboardSync = ClipboardSyncManager(appCtx, viewModelScope, ::canSendClipboard, { token, payload, manual ->
+            sessionCtrlExecutor.execute {
+                if (canSendClipboard(token) && (manual || _clipboardAuto.value)) {
+                    RcNative.nativeSendClipboard(payload.format, payload.bytes)
+                }
+            }
+        }, {
+            showToast(com.rc.android.ui.resolveRcStrings(_ui.value.appLanguage).fsClipboardUnavailable)
+        }).also { it.enabled(_clipboardAuto.value) }
         val customName = sp.getString("device_name", "").orEmpty()
         val themeMode = ThemeMode.fromPref(sp.getString("theme_mode", null))
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
@@ -1924,6 +1958,14 @@ class RcViewModel : ViewModel(), NativeCallback {
                 ),
             )
         }
+        mainHandler.post {
+            if (sessionGen.get() == sessionToken) {
+                clipboardSync?.session(sessionToken.takeIf {
+                    phase == SessionPhase.Connected || phase == SessionPhase.Paused
+                })
+                if (phase == SessionPhase.Connected) clipboardSync?.resume()
+            }
+        }
         if (leave) {
             decoder.setActiveLayer(AppLayer.Hub.ordinal)
         }
@@ -2389,6 +2431,8 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onCleared() {
         super.onCleared()
+        clipboardSync?.close()
+        clipboardSync = null
         // The activity is gone for good, but a session in the background goes on until the
         // engine ends it (3 minutes) or 断开 in the notification does: both then stop the
         // service without this view model. With no session left the service stops now
