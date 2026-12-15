@@ -3330,8 +3330,8 @@ const I18N_A = {
     scanOkDef: '识别成功 · 正在添加…', scanBadDef: '这不是 Remote Control 连接码',
     scanBadCam: '这不是 Remote Control 连接码，请重新对准', scanBadImg: '图片中不是有效的 Remote Control 二维码',
     // Settings
-    secThisDevice: '本机', devName: '设备名称', savedTick: '✓ 已保存',
-    devNameFoot: '电脑上看到的这台手机的名称，留空则使用手机型号',
+    secThisDevice: '本机', devName: '设备名称', devId: '设备 ID', copyBtn: '复制', copiedTick: '✓ 已复制', savedTick: '✓ 已保存',
+    devNameFoot: '电脑上看到的这台手机的名称，留空则使用手机型号；设备 ID 可用于批量部署免确认授权',
     secAppearance: '外观与语言', themeTitle: '外观主题', themeSystem: '跟随系统', themeLight: '浅色', themeDark: '深色',
     langTitle: '语言', langSystem: '跟随系统',
     secRelay: '首选中转', relayAuto: '不设首选（自动）',
@@ -3347,9 +3347,9 @@ const I18N_A = {
     netReach: ms => `可达 · ${ms} ms`,
     secAbout: '关于',
     updIdle: '手动检查，不会主动打扰', updCheck: '正在检查更新…', updLatest: '已是最新版本',
-    updFound: '发现新版本 v1.3.3', updDl: (p, mb) => `正在下载 v1.3.3 · ${p}%（${mb} / 7.4 MB）`, updReady: 'v1.3.3 已下载',
-    updCheckBtn: '检查更新', updCheckingBtn: '检查中…', updRecheckBtn: '再次检查', updNowBtn: '立即更新', updUpdatingBtn: '更新中…', updInstallBtn: '安装',
-    updDemoToast: '演示：这里会打开系统的安装界面',
+    updFound: '发现新版本 v1.3.3', updDl: (p, mb) => `正在下载 v1.3.3 · ${p}%（${mb} / 7.4 MB）`, updReady: 'v1.3.3 已下载', updFail: '下载失败，请检查网络',
+    updCheckBtn: '检查更新', updCheckingBtn: '检查中…', updRecheckBtn: '再次检查', updNowBtn: '立即更新', updUpdatingBtn: '更新中…', updCancellingBtn: '取消中…', updInstallBtn: '安装',
+    updDemoToast: '演示：这里会打开系统的安装界面', updNotesToast: '已查看 v1.3.3 更新日志',
     // Hub & Fullscreen
     back: '返回', rotate: '切换横竖屏',
     stConn: '连接中…', stConsent: '等待电脑允许…', stPaused: '等待直连恢复…', stDown: '已断开', stWaitDirect: '等待直连',
@@ -3375,7 +3375,7 @@ const I18N_A = {
     // VD Modal & Menu
     vdDrvBusy: '正在对方电脑上安装虚拟屏驱动…', vdDrvBusySub: '安装需要管理员权限，请稍候',
     vdDrvFail: '安装失败：需要管理员权限', vdDrvMissing: '对方尚未安装虚拟屏驱动，是否远程安装？',
-    vdNoDispTitle: '对方没有显示器', vdNoDispSub: '新建一块虚拟屏即可开始控制',
+    vdNoDispTitle: '对方没有可用显示器', vdNoDispSub: '新建一块虚拟屏即可开始控制',
     vdTitle: '新建虚拟屏', vdModeAuto: '自动适配手机', vdModeCustom: '自定义',
     vdAutoDesc: '按本机横屏规格自动匹配<b>2400 × 1080 · 120 Hz</b>',
     vdResLab: '分辨率', vdHzLab: '刷新率 (Hz)', vdCreate: '创建',
@@ -3436,8 +3436,8 @@ const I18N_A = {
     scanSimBtn: '▶ Simulate Scanning Desktop QR', scanAlbum: 'Photos', scanPaste: 'Paste Code',
     scanOkDef: 'Recognized · adding…', scanBadDef: 'Not a Remote Control QR code',
     scanBadCam: 'Not a Remote Control QR code — realign', scanBadImg: 'No valid Remote Control QR code found in image',
-    secThisDevice: 'This Device', devName: 'Device Name', savedTick: '✓ Saved',
-    devNameFoot: 'Name shown on computers; leave blank to use phone model',
+    secThisDevice: 'This Device', devName: 'Device Name', devId: 'Device ID', copyBtn: 'Copy', copiedTick: '✓ Copied', savedTick: '✓ Saved',
+    devNameFoot: 'Name shown on computers (blank uses phone model); Device ID can be used with `set allow`',
     secAppearance: 'Appearance & Language', themeTitle: 'Theme', themeSystem: 'Auto', themeLight: 'Light', themeDark: 'Dark',
     langTitle: 'Language', langSystem: 'Auto',
     secRelay: 'Primary Relay', relayAuto: 'Auto (Fastest)',
@@ -3453,9 +3453,9 @@ const I18N_A = {
     netReach: ms => `OK · ${ms} ms`,
     secAbout: 'About',
     updIdle: 'Manual check only', updCheck: 'Checking for updates…', updLatest: 'Up to date',
-    updFound: 'Update available v1.3.3', updDl: (p, mb) => `Downloading v1.3.3 · ${p}% (${mb} / 7.4 MB)`, updReady: 'v1.3.3 ready',
-    updCheckBtn: 'Check Update', updCheckingBtn: 'Checking…', updRecheckBtn: 'Check Again', updNowBtn: 'Update Now', updUpdatingBtn: 'Updating…', updInstallBtn: 'Install',
-    updDemoToast: 'Demo: this opens the system package installer',
+    updFound: 'Update available v1.3.3', updDl: (p, mb) => `Downloading v1.3.3 · ${p}% (${mb} / 7.4 MB)`, updReady: 'v1.3.3 ready', updFail: 'Download failed — check network',
+    updCheckBtn: 'Check Update', updCheckingBtn: 'Checking…', updRecheckBtn: 'Check Again', updNowBtn: 'Update Now', updUpdatingBtn: 'Updating…', updCancellingBtn: 'Cancelling…', updInstallBtn: 'Install',
+    updDemoToast: 'Demo: this opens the system package installer', updNotesToast: 'Viewing v1.3.3 release notes',
     back: 'Back', rotate: 'Rotate',
     stConn: 'Connecting…', stConsent: 'Waiting for desktop approval…', stPaused: 'Reconnecting direct…', stDown: 'Disconnected', stWaitDirect: 'Trying direct',
     monMain: 'Primary 1', monSub: 'Display 2', monUltra: 'Display 3', monVirt: n => `Virtual ${n}`,
@@ -3479,7 +3479,7 @@ const I18N_A = {
     kDraftPh: 'Type text to send…', kSend: 'Send', kSendEnter: 'Send + Enter',
     vdDrvBusy: 'Installing virtual display driver on host…', vdDrvBusySub: 'Administrator rights required; please wait',
     vdDrvFail: 'Install failed: admin rights required', vdDrvMissing: 'Virtual display driver not installed on host. Install remotely?',
-    vdNoDispTitle: 'No display on host', vdNoDispSub: 'Create a virtual display to start controlling',
+    vdNoDispTitle: 'No display available on host', vdNoDispSub: 'Create a virtual display to start controlling',
     vdTitle: 'New Virtual Display', vdModeAuto: 'Match Phone', vdModeCustom: 'Custom',
     vdAutoDesc: 'Matches phone landscape spec: <b>2400 × 1080 · 120 Hz</b>',
     vdResLab: 'Resolution', vdHzLab: 'Refresh Rate (Hz)', vdCreate: 'Create',
@@ -3706,21 +3706,34 @@ function scannerHtml() {
 /* ============ 设置页（对齐 Android SettingsScreen.kt，含「外观与语言」） ============ */
 function settingsHtml() {
   const S = A.set, N = S.net, U = S.upd;
+  const rawDevId = S.deviceId || '7f3a9c2e8b4d10f6a5e2c9d8b3f14a2c';
+  const shortDevId = rawDevId.length > 16 ? `${rawDevId.slice(0, 8)}…${rawDevId.slice(-8)}` : rawDevId;
   const netDesc = N.st === 'run' ? t('netRun') : N.st === 'done' ? t('netDone') : N.st === 'fail' ? t('netFail') : t('netIdle');
   const netBtn = N.st === 'run' ? `<button class="pill xs tint" disabled>${spin()}${t('netBusy')}</button>`
-    : N.st === 'done' ? `<button class="pill xs lp" onclick="netToggle()">${N.open ? t('netCollapse') : t('netExpand')}</button><button class="pill xs tint lp" onclick="netRun()">${t('netRetest')}</button>`
-    : `<button class="pill xs tint lp" onclick="netRun()">${t('netStart')}</button>`;
+    : N.st === 'done' ? `<button class="pill xs lp" onclick="event.stopPropagation();netToggle()">${N.open ? t('netCollapse') : t('netExpand')}</button><button class="pill xs tint lp" onclick="event.stopPropagation();netRun()">${t('netRetest')}</button>`
+    : N.st === 'fail' ? `<button class="pill xs tint lp" onclick="event.stopPropagation();netRun()">${t('retry')}</button>`
+    : `<button class="pill xs tint lp" onclick="event.stopPropagation();netRun()">${t('netStart')}</button>`;
   const chk = [...t('netChk'), ...A.relays.map((r, i) => [r, t('netReach', [42, 68][i] || 55)])];
-  const updDesc = { idle: t('updIdle'), check: t('updCheck'), latest: t('updLatest'), found: t('updFound'), dl: t('updDl', U.pct, (U.pct * .074).toFixed(1)), ready: t('updReady') }[U.st];
-  const updBtn = { idle: `<button class="pill xs tint lp" onclick="updRun()">${t('updCheckBtn')}</button>`, check: `<button class="pill xs tint" disabled>${spin()}${t('updCheckingBtn')}</button>`, latest: `<button class="pill xs lp" onclick="updRun()">${t('updRecheckBtn')}</button>`,
-    found: `<button class="pill xs acc lp" onclick="updDl()">${t('updNowBtn')}</button>`, dl: `<button class="pill xs tint" disabled>${spin()}${t('updUpdatingBtn')}</button>`, ready: `<button class="pill xs acc lp" onclick="updInstall()">${t('updInstallBtn')}</button>` }[U.st];
+  const updDesc = { idle: t('updIdle'), check: t('updCheck'), latest: t('updLatest'), found: t('updFound'), dl: t('updDl', U.pct, (U.pct * .074).toFixed(1)), ready: t('updReady'), fail: t('updFail') }[U.st] || t('updIdle');
+  const updBtn = {
+    idle: `<button class="pill xs tint lp" onclick="event.stopPropagation();updRun()">${t('updCheckBtn')}</button>`,
+    check: `<button class="pill xs tint" disabled>${spin()}${t('updCheckingBtn')}</button>`,
+    latest: `<button class="pill xs lp" onclick="event.stopPropagation();updRun()">${t('updRecheckBtn')}</button>`,
+    found: `<button class="pill xs acc lp" onclick="event.stopPropagation();updDl()">${t('updNowBtn')}</button>`,
+    dl: U.cancelling ? `<button class="pill xs" disabled>${t('updCancellingBtn')}</button>` : `<button class="pill xs lp" onclick="event.stopPropagation();updCancel()">${t('cancel')}</button>`,
+    ready: `<button class="pill xs acc lp" onclick="event.stopPropagation();updInstall()">${t('updInstallBtn')}</button>`,
+    fail: `<button class="pill xs tint lp" onclick="event.stopPropagation();updDl()">${t('retry')}</button>`,
+  }[U.st] || '';
   const thOpts = [['system', t('themeSystem')], ['light', t('themeLight')], ['dark', t('themeDark')]];
   const lgOpts = [['system', t('langSystem')], ['zh', '中文'], ['en', 'English']];
   return `<div class="settings safe" data-k="settings" id="settings">
     <div class="stop"><div class="ib nav lp ic" onclick="closeSettings()">${ic('back')}</div><b>${t('settingsTitle')}</b></div>
     <div class="scroll" data-sk="set"><div class="list">
       <div class="sh">${t('secThisDevice')}</div>
-      <div class="group flat"><div class="srow"><div class="tx">${t('devName')}</div>${S.saved ? `<span class="ok" data-k="saved-${S.saved}">${t('savedTick')}</span>` : ''}<input class="nmin" id="nm-in" placeholder="Pixel 9 Pro" value="${esc(S.name)}" onkeydown="if(event.key==='Enter')this.blur()" onchange="saveName(this.value)" spellcheck="false"></div></div>
+      <div class="group flat">
+        <div class="srow"><div class="tx">${t('devName')}</div>${S.saved ? `<span class="ok" data-k="saved-${S.saved}">${t('savedTick')}</span>` : ''}<input class="nmin" id="nm-in" placeholder="Pixel 9 Pro" value="${esc(S.name)}" onkeydown="if(event.key==='Enter')this.blur()" onchange="saveName(this.value)" spellcheck="false"></div>
+        <div class="srow" style="cursor:pointer" onclick="copyDeviceId()"><div class="tx">${t('devId')}<small style="font-family:var(--mono);letter-spacing:.2px">${esc(shortDevId)}</small></div><button class="pill xs ${S.idCopied ? 'tint' : ''} lp" onclick="event.stopPropagation();copyDeviceId()">${S.idCopied ? t('copiedTick') : t('copyBtn')}</button></div>
+      </div>
       <div class="sfoot">${t('devNameFoot')}</div>
       <div class="sh">${t('secAppearance')}</div>
       <div class="group flat">
@@ -3731,14 +3744,12 @@ function settingsHtml() {
       <div class="group flat">${['', ...A.relays].map(r => `<div class="srow sel" onclick="pickRelay('${r}')"><div class="tx">${r || t('relayAuto')}</div>${S.relay === r ? `<span class="tick">${ic('check')}</span>` : ''}</div>`).join('')}</div>
       <div class="sfoot">${S.relay ? t('relayFootPri') : t('relayFootAuto')}</div>` : ''}
       <div class="sh">${t('secNet')}</div>
-      <div class="group flat"><div class="srow"><div class="tx">${t('netTitle')}<small>${netDesc}</small></div><div style="display:flex;gap:6px">${netBtn}</div></div>
-        ${N.st === 'run' ? `<div class="chk"><div class="prog"><i style="width:${N.pct}%"></i></div></div>` : ''}
-        ${N.st === 'done' && N.open ? `<div class="chk" data-k="chk">${chk.map(([a, b]) => `<div>${ic('check')}${a}<b>${b}</b></div>`).join('')}<button class="pill xs lp" onclick="toast(t('netCopied'))">${t('netCopy')}</button></div>` : ''}
+      <div class="group flat"><div class="srow" style="${N.st === 'done' ? 'cursor:pointer' : ''}" onclick="if(A.set.net.st==='done')netToggle()"><div class="tx">${t('netTitle')}<small>${netDesc}</small></div><div style="display:flex;gap:6px">${netBtn}</div></div>
+        ${N.st === 'done' && N.open ? `<div class="chk" data-k="chk">${chk.map(([a, b]) => `<div><span style="width:7px;height:7px;border-radius:50%;background:var(--green,#30d158);flex:none;display:inline-block"></span>${a}<b>${b}</b></div>`).join('')}<button class="pill xs lp" onclick="toast(t('netCopied'))">${t('netCopy')}</button></div>` : ''}
       </div>
       <div class="sfoot">${t('netFoot')}</div>
       <div class="sh">${t('secAbout')}</div>
-      <div class="group flat"><div class="srow"><div class="tx">Remote Control v1.3.3<small>${updDesc}</small></div>${updBtn}</div>
-        ${U.st === 'dl' ? `<div class="chk"><div class="prog"><i style="width:${U.pct}%"></i></div></div>` : ''}</div>
+      <div class="group flat"><div class="srow"><div class="tx" style="cursor:pointer" onclick="toast(t('updNotesToast'))">Remote Control v1.3.3<small style="${U.st === 'fail' ? 'color:var(--red,#ff453a)' : ''}">${updDesc}</small></div>${updBtn}</div></div>
     </div></div>
   </div>`;
 }
@@ -3947,14 +3958,21 @@ function fullFit() {
   const [W, H] = scrSize(), [PW, PH] = C && C.mons.length ? pcDim(C.cur) : [1280, 720], s = Math.min(W / PW, H / PH);
   return { W, H, PW, PH, s, ox: (W - PW * s) / 2, oy: (H - PH * s) / 2 };
 }
-function capSt() { return A.full.capPos[A.form] || A.full.capPos.portrait; }
+function capSt() {
+  if (!A.full.capPos[A.form]) {
+    A.full.capPos[A.form] = { nx: 0.5, ny: A.form === 'portrait' ? 0.085 : (A.form === 'landscape' ? 0.08 : 0.06), orient: 'h', shape: 'bar', peek: null };
+  }
+  return A.full.capPos[A.form];
+}
 function fullHtml(anim) {
-  const f = A.full, ff = fullFit(), c = C, zoomed = f.zoom > 1.05, cs = capSt();
+  const f = A.full, ff = fullFit(), c = C, zoomed = f.zoom > 1.02, cs = capSt();
   const capCls = [
     'cap glass dk',
     f.idle ? 'idle' : '',
-    cs.peek ? ('v2-peek peek-' + cs.peek) : (cs.shape === 'orb' ? 'v2-orb' : (cs.orient === 'v' ? 'v2-vert' : '')),
+    cs.peek ? ('v2-peek peek-' + cs.peek) : (cs.orient === 'v' ? 'v2-vert' : ''),
   ].filter(Boolean).join(' ');
+  const showCapGp = !!(f.gamepad && !isMacHost());
+  const capGpBtn = `<div class="b lp ic ${f.menu && f.menuPage === 'gp' ? 'on' : ''}" data-cap-act="gp" title="${esc(L('虚拟手柄与键位', 'Gamepad & layout'))}" onclick="capClick(toggleCapGp)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="6"/><path d="M7 12h4M9 10v4"/><circle cx="15.5" cy="11" r=".8" fill="currentColor"/><circle cx="17.5" cy="13" r=".8" fill="currentColor"/></svg></div>`;
   const wp = f.wheelPos ? `left:${f.wheelPos.x}px;top:${f.wheelPos.y}px;right:auto;bottom:auto;` : '';
   return `<div class="layer ${anim}" data-k="L-full"><div class="fullv" id="fullv">
     <div class="v2-snap l" id="snap-l"></div><div class="v2-snap r" id="snap-r"></div><div class="v2-snap t" id="snap-t"></div><div class="v2-snap b" id="snap-b"></div>
@@ -3965,15 +3983,16 @@ function fullHtml(anim) {
     </div>
     ${f.hud || f.privacy ? `<div class="hud" id="hud" data-k="hud">${f.hud ? '<span class="hud-fps">60 fps · 8 ms</span>' : ''}${f.privacy ? `<span class="hud-priv">${L('隐私屏', 'Privacy')}</span>` : ''}</div>` : ''}
     <div class="${capCls}" data-k="cap" id="cap">
-      <div class="cap-orb" id="capOrb" title="${esc(L('点击展开 / 拖动', 'Tap to expand / drag'))}"><span class="dot g"></span></div>
-      <div class="cap-grip" id="capGrip" title="${esc(L('拖动任意定位 · 双击切横/竖/圆球', 'Drag to position · Double-tap to switch layout'))}"><svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor"><circle cx="3" cy="3" r="1.1"/><circle cx="7" cy="3" r="1.1"/><circle cx="3" cy="7" r="1.1"/><circle cx="7" cy="7" r="1.1"/><circle cx="3" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/></svg></div>
+      ${showCapGp && cs.orient === 'v' ? `${capGpBtn}<span class="dv"></span>` : ''}
+      <div class="cap-grip" id="capGrip" title="${esc(L('拖动任意定位 · 双击切横/竖排', 'Drag to position · Double-tap to switch orientation'))}"><svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor"><circle cx="3" cy="3" r="1.1"/><circle cx="7" cy="3" r="1.1"/><circle cx="3" cy="7" r="1.1"/><circle cx="7" cy="7" r="1.1"/><circle cx="3" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/></svg></div>
       <div class="b lp ic" title="${esc(t('back'))}" onclick="capClick(goHub)">${ic('back')}</div><span class="dv"></span>
-      <div class="b wide lp" onclick="capClick(toggleMode)">${f.mode === 'pad' ? ic('mouse') + `<span class="cap-t">${t('trackpad')}</span>` : ic('touch') + `<span class="cap-t">${t('directTouch')}</span>`}</div>
+      <div class="b lp ic" data-cap-act="mode" title="${esc(f.mode === 'pad' ? t('trackpad') : t('directTouch'))}" onclick="capClick(toggleMode)">${f.mode === 'pad' ? ic('mouse') : ic('touch')}</div>
       ${zoomed ? `<div class="zc lp" data-k="zc" onclick="capClick(resetZoom)">${f.zoom.toFixed(1)}×</div>` : ''}<span class="dv"></span>
       <div class="b lp ic ${f.kb ? 'on' : ''}" title="${esc(t('keyboard'))}" onclick="capClick(toggleKb)">${ic('kbd')}</div>
       <div class="b lp ic" data-cap-act="rotate" title="${esc(t('rotate'))}" onclick="capClick(rotate)">${ic('rotate')}</div>
       <div class="b lp ic" data-cap-act="peek" title="${esc(L('贴边半藏', 'Dock to edge'))}" onclick="capClick(togglePeek)"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="20" y1="4" x2="20" y2="20"/><polyline points="11 8 15 12 11 16"/><line x1="4" y1="12" x2="15" y2="12"/></svg></div>
       <div class="b lp ic ${f.menu ? 'on' : ''}" title="${esc(t('more'))}" onclick="capClick(toggleMenu)">${ic('more')}</div>
+      ${showCapGp && cs.orient !== 'v' ? `<span class="dv"></span>${capGpBtn}` : ''}
     </div>
     ${f.menu ? `<div class="menu-mask-v2" data-k="menu-mask" onclick="toggleMenu()"></div>${menuHtml()}` : ''}${f.kb ? kbarHtml() : ''}
     ${!f.menu && !f.kb && (zoomed || f.showJoy) && f.showJoy ? `<div class="joy glass dk" data-k="joy" id="joy"><div class="k" id="joyk"></div></div>` : ''}
@@ -4260,8 +4279,8 @@ function initState() {
     form: A ? A.form : 'portrait', qrEntry: A ? A.qrEntry : 'sheet', layer: 'devices', anim: 'in-fwd', sheet: null, scanner: null, settings: false, toast: null, prompt: null, vd: null, pop: null,
     scanning: false, devStuck: false, sweepKey: 0,
     relays: ['relay-sg.example.com', 'relay-hk.example.com'], devices: DEVICES0(), hubBackAt: 0, selfName: '',
-    set: { name: '', saved: 0, relay: '', net: { st: 'idle', pct: 0, open: false }, upd: { st: 'idle', pct: 0 } },
-    full: { mode: 'pad', zoom: 1, px: 0, py: 0, menu: false, kb: false, pckb: false, ime: false, idle: false, hud: false, cx: 640, cy: 360, inputMode: 'direct', extTab: 'nav', menuTab: 'disp', privacy: false, showWheel: false, showJoy: false, pip: false, sens: 1.4, wheelPos: null, capEdgeHide: false, nativeMultiTouch: false, rememberDpi: false, rememberVd: false, gameMouse: false, capPos: { portrait: { nx: 0.5, ny: 0.085, orient: 'h', shape: 'bar', peek: null }, landscape: { nx: 0.5, ny: 0.08, orient: 'h', shape: 'bar', peek: null }, fold: { nx: 0.5, ny: 0.06, orient: 'h', shape: 'bar', peek: null }, tablet: { nx: 0.5, ny: 0.06, orient: 'h', shape: 'bar', peek: null } } },
+    set: { name: '', deviceId: '7f3a9c2e8b4d10f6a5e2c9d8b3f14a2c', idCopied: false, saved: 0, relay: '', net: { st: 'idle', pct: 0, open: false }, upd: { st: 'idle', pct: 0, cancelling: false } },
+    full: { mode: 'pad', zoom: 1, px: 0, py: 0, menu: false, kb: false, pckb: false, ime: false, idle: false, hud: false, cx: 640, cy: 360, inputMode: 'direct', extTab: 'nav', menuTab: 'disp', privacy: false, showWheel: false, showJoy: false, pip: false, sens: 1.4, wheelPos: null, capEdgeHide: false, nativeMultiTouch: false, rememberDpi: false, gameMouse: false, capPos: { portrait: { nx: 0.5, ny: 0.085, orient: 'h', shape: 'bar', peek: null }, landscape: { nx: 0.5, ny: 0.08, orient: 'h', shape: 'bar', peek: null }, fold: { nx: 0.5, ny: 0.06, orient: 'h', shape: 'bar', peek: null }, 'fold-l': { nx: 0.5, ny: 0.06, orient: 'h', shape: 'bar', peek: null }, tablet: { nx: 0.5, ny: 0.06, orient: 'h', shape: 'bar', peek: null }, 'tablet-p': { nx: 0.5, ny: 0.06, orient: 'h', shape: 'bar', peek: null } } },
     q: { res: 'auto', fps: 'auto', br: 'auto', aq: 'std', ch: 'stereo', relayOnly: false, back: 100, spkr: 100, backOff: false, spkrOff: false, backNz: 100, spkrNz: 100 },
     mods: { Shift: 0, Ctrl: 0, Alt: 0, Win: 0 }, caps: false, draft: '', ctx: null, scroll: { code: 0 },
   };
@@ -4287,10 +4306,18 @@ function _canMatch(a, b) {
 }
 function _syncAttrs(oldEl, newEl) {
   const isThumb = oldEl.classList.contains('thumb');
+  const isCap = oldEl.id === 'cap';
+  const isP3mBar = oldEl.id === 'p3mBar';
   const oldNames = oldEl.getAttributeNames();
   for (const name of oldNames) {
     if (!newEl.hasAttribute(name)) {
       if (isThumb && name === 'style') continue;
+      if (isCap && (name === 'data-x' || name === 'data-y')) continue;
+      if (isCap && name === 'style') {
+        oldEl.style.display = '';
+        continue;
+      }
+      if (isP3mBar && name === 'style') continue;
       if (name === 'style' && oldEl.style.animationDelay) {
         oldEl.setAttribute('style', `animation-delay:${oldEl.style.animationDelay}`);
         continue;
@@ -4304,8 +4331,10 @@ function _syncAttrs(oldEl, newEl) {
       if (curStyle !== attr.value) {
         if (isThumb && !attr.value) continue;
         const savedDelay = oldEl.style.animationDelay;
+        const savedCapTf = isCap ? oldEl.style.transform : '';
         oldEl.setAttribute('style', attr.value);
         if (savedDelay && !oldEl.style.animationDelay) oldEl.style.animationDelay = savedDelay;
+        if (savedCapTf && !oldEl.style.transform) oldEl.style.transform = savedCapTf;
       }
     } else if (oldEl.getAttribute(attr.name) !== attr.value) {
       oldEl.setAttribute(attr.name, attr.value);
@@ -4567,14 +4596,41 @@ function addCode() {
 function openSettings() { A.settings = true; render(); }
 function closeSettings() { closeOut('settings', 'out', 270, () => { A.settings = false; render(); }); }
 function saveName(v) { A.set.name = v.trim(); A.selfName = A.set.name; A.set.saved = Date.now(); render(); later(1800, () => { A.set.saved = 0; render(); }); }
+function copyDeviceId() {
+  const id = A.set.deviceId || '7f3a9c2e8b4d10f6a5e2c9d8b3f14a2c';
+  try { navigator.clipboard?.writeText?.(id); } catch {}
+  A.set.idCopied = true;
+  render();
+  later(1500, () => { A.set.idCopied = false; render(); });
+}
 function pickRelay(r) { A.set.relay = r; render(); }
 function netRun() {
   const N = A.set.net; N.st = 'run'; N.pct = 0; N.open = false; render();
   const iv = setInterval(() => { N.pct += 4; if (N.pct >= 100) { clearInterval(iv); N.st = 'done'; N.open = true; } if (A.settings) render(); }, 128);
 }
 function netToggle() { A.set.net.open = !A.set.net.open; render(); }
-function updRun() { const U = A.set.upd; const first = U.st === 'idle'; U.st = 'check'; render(); later(1200, () => { U.st = first ? 'found' : 'latest'; render(); }); }
-function updDl() { const U = A.set.upd; U.st = 'dl'; U.pct = 0; render(); const iv = setInterval(() => { U.pct = Math.min(100, U.pct + 7); if (U.pct >= 100) { clearInterval(iv); U.st = 'ready'; } if (A.settings) render(); }, 160); }
+function updRun() { const U = A.set.upd; const first = U.st === 'idle'; U.st = 'check'; U.cancelling = false; render(); later(1200, () => { U.st = first ? 'found' : 'latest'; render(); }); }
+let _updDlIv = 0;
+function updDl() {
+  const U = A.set.upd;
+  if (_updDlIv) { clearInterval(_updDlIv); _updDlIv = 0; }
+  U.st = 'dl'; U.pct = 0; U.cancelling = false; render();
+  _updDlIv = setInterval(() => {
+    U.pct = Math.min(100, U.pct + 7);
+    if (U.pct >= 100) { clearInterval(_updDlIv); _updDlIv = 0; U.st = 'ready'; }
+    if (A.settings) render();
+  }, 160);
+}
+function updCancel() {
+  const U = A.set.upd;
+  if (U.st !== 'dl' || U.cancelling) return;
+  U.cancelling = true; render();
+  later(260, () => {
+    if (_updDlIv) { clearInterval(_updDlIv); _updDlIv = 0; }
+    U.cancelling = false; U.st = 'found'; U.pct = 0;
+    render();
+  });
+}
 function updInstall() { toast(t('updDemoToast')); }
 
 function makeConn(d) {
@@ -4790,7 +4846,7 @@ function sysBack() {
   toast(t('tAtRoot'));
 }
 
-function openVd() { if (C.mons.filter(m => m.virt).length >= 4) return toast(t('vdLimit')); A.vd = { mode: 'auto', w: 2560, h: 1440, hz: 120, err: '' }; render(); }
+function openVd() { if (C.mons.filter(m => m.virt).length >= 4) return toast(t('vdLimit')); A.vd = { mode: 'auto', w: 1920, h: 1080, hz: 60, err: '' }; render(); }
 function closeVd() { A.vd = null; render(); }
 function vdRes(r) { const [w, h] = r.split('×'); A.vd.w = +w; A.vd.h = +h; A.vd.err = ''; render(); }
 function installDriver() {
@@ -4806,7 +4862,7 @@ function createVd() {
   const n = Math.max(0, ...C.mons.filter(m => m.virt).map(m => m.n)) + 1;
   const tagKey = auto ? 'tagAuto' : 'tagTemp';
   const short = lo === 2160 ? '4K' : lo + 'p';
-  C.mons.push({ title: `虚拟屏 ${n}`, n, tagKey, w, h, hz, short, virt: true });
+  C.mons.push({ title: `虚拟屏 ${n}`, n, tagKey, w, h, hz, short, virt: true, kind: 'temp' });
   C.cur = C.mons.length - 1; C.sel = null; A.vd = null; A.sweepKey = Date.now();
   toast(t('vdCreated', n, w, h, hz));
 }
@@ -4853,6 +4909,7 @@ function positionCapsule() {
   if (!cap || !fv) return;
   const cs = capSt(), sw = fv.clientWidth || 390, sh = fv.clientHeight || 812;
   const cw = cap.offsetWidth, ch = cap.offsetHeight;
+  if (!cw || !ch) return;
   const pad = cs.peek ? 0 : 10, topPad = cs.peek ? 0 : (A.form === 'portrait' ? 42 : 10);
   let x, y;
   if (cs.peek === 'l') { x = 0; y = Math.max(48, Math.min(sh - ch - 48, cs.ny * sh - ch / 2)); }
@@ -4865,6 +4922,12 @@ function positionCapsule() {
   }
   cap.dataset.x = Math.round(x); cap.dataset.y = Math.round(y);
   cap.style.transform = `translate3d(${Math.round(x)}px,${Math.round(y)}px,0)`;
+}
+function toggleCapGp() {
+  const f = A.full;
+  if (f.menu && f.menuPage === 'gp') { f.menu = false; }
+  else { f.menu = true; f.menuPage = 'gp'; f.kb = false; f.gpEdit = false; }
+  render();
 }
 function toggleMenu() { const f = A.full; f.menu = !f.menu; f.kb = false; render(); }
 function toggleIme() { const f = A.full; f.ime = !f.ime; f.pckb = false; render(); if (f.ime) document.getElementById('draft')?.focus(); else document.activeElement?.blur(); }
@@ -5272,8 +5335,11 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       const cs = capSt();
       if (cs.peek) { cs.peek = null; render(); return; }
       const fv = document.getElementById('fullv'); if (!fv) return;
-      const fr = fv.getBoundingClientRect(), scale = fr.width / fv.offsetWidth;
-      CAPD = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: +(cap.dataset.x || 0), oy: +(cap.dataset.y || 0), scale, moved: false };
+      const fr = fv.getBoundingClientRect(), scale = (fv.offsetWidth ? fr.width / fv.offsetWidth : 1) || 1;
+      const cr = cap.getBoundingClientRect();
+      const ox = cap.dataset.x !== undefined ? +cap.dataset.x : Math.round((cr.left - fr.left) / scale);
+      const oy = cap.dataset.y !== undefined ? +cap.dataset.y : Math.round((cr.top - fr.top) / scale);
+      CAPD = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox, oy, scale, moved: false };
       return;
     }
     const wd = e.target.closest('#wdrag');
@@ -5385,20 +5451,26 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
 
   document.addEventListener('dblclick', e => {
     if (!e.target.closest('#capGrip')) return;
-    const cs = capSt(); cs.peek = null;
-    if (cs.shape === 'bar' && cs.orient === 'h') { cs.orient = 'v'; toast(lang === 'en' ? 'Pill: Vertical' : '胶囊：竖排'); }
-    else if (cs.shape === 'bar' && cs.orient === 'v') { cs.shape = 'orb'; toast(lang === 'en' ? 'Pill: Orb' : '胶囊：极简圆球'); }
-    else { cs.shape = 'bar'; cs.orient = 'h'; toast(lang === 'en' ? 'Pill: Horizontal' : '胶囊：横排'); }
+    const cs = capSt(); cs.peek = null; cs.shape = 'bar';
+    if (cs.orient === 'h') { cs.orient = 'v'; toast(lang === 'en' ? 'Pill: Vertical' : '胶囊：竖排'); }
+    else { cs.orient = 'h'; toast(lang === 'en' ? 'Pill: Horizontal' : '胶囊：横排'); }
     render();
   });
 
-  document.addEventListener('click', e => {
-    if (e.target.closest('#capOrb') && !capJustDragged) {
-      capSt().shape = 'bar'; render();
-    }
-  });
-
-  window.addEventListener('resize', () => { if (A.layer === 'full') requestAnimationFrame(positionCapsule); });
+  const syncCapOnResize = () => {
+    if (A.layer === 'full' && !(CAPD && CAPD.moved)) positionCapsule();
+  };
+  window.addEventListener('resize', () => requestAnimationFrame(syncCapOnResize));
+  const scrEl = document.getElementById('screen');
+  if (scrEl && typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => syncCapOnResize()).observe(scrEl);
+  }
+  const devEl = document.getElementById('device');
+  if (devEl) {
+    devEl.addEventListener('transitionend', e => {
+      if (e.propertyName === 'width' || e.propertyName === 'height') syncCapOnResize();
+    });
+  }
 })();
 
 
@@ -5420,7 +5492,6 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     if (A.full.lockOnDisc === undefined) A.full.lockOnDisc = true;
     if (A.full.nativeMultiTouch === undefined) A.full.nativeMultiTouch = false;
     if (A.full.rememberDpi === undefined) A.full.rememberDpi = false;
-    if (A.full.rememberVd === undefined) A.full.rememberVd = false;
     if (A.full.gameMouse === undefined) A.full.gameMouse = false;
     if (A.full.gamepad === undefined) A.full.gamepad = false;
     if (A.full.gpEdit === undefined) A.full.gpEdit = false;
@@ -5459,8 +5530,10 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     const f = A.full;
     f.mode = f.mode === 'pad' ? 'direct' : 'pad';
     toast(f.mode === 'pad'
-      ? L('触控板模式（相对移动）', 'Trackpad mode (relative cursor)')
-      : L('直触模式（指哪点哪）', 'Direct touch mode (tap to click)'));
+      ? L('触控板：单指移光标，双指缩放/滚动，也可按右下轮盘滚动', 'Trackpad: 1-finger cursor, 2-finger zoom/scroll, or bottom-right wheel')
+      : (f.nativeMultiTouch && !isMacHost()
+        ? L('原生触控：多指直接操作 Windows', 'Native touch: fingers control Windows directly')
+        : L('直触：点哪按哪，双指缩放/滚动，也可按右下轮盘滚动', 'Touch: tap directly, 2-finger zoom/scroll, or bottom-right wheel')));
     render();
   };
 
@@ -5489,14 +5562,6 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     toast(dpi === 0
       ? L(`已还原「${name}」默认缩放`, `Restored default scale for "${name}"`)
       : L(`已将「${name}」缩放设为 ${dpi}%`, `Set "${name}" scale to ${dpi}%`));
-    render();
-  };
-  window.p2ToggleRememberVd = function() {
-    ensureP2State();
-    A.full.rememberVd = !A.full.rememberVd;
-    toast(A.full.rememberVd
-      ? L('将记住此电脑的虚拟屏配置（重连自动恢复）', 'Virtual display config will auto-restore for this PC')
-      : L('已关闭自动恢复虚拟屏', 'Virtual display auto-restore disabled'));
     render();
   };
   window.p2ToggleGameMouse = function() {
@@ -5591,7 +5656,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
   function gpOverlayHtml() {
     ensureP2State();
     const f = A.full;
-    if (!f.gamepad) return '';
+    if (!f.gamepad || f._gp22Managed) return '';
     const L_ = f.gpLayout, ed = f.gpEdit, op = (f.gpOpacity / 100).toFixed(2);
     const grp = (k, inner) => {
       const g = L_[k];
@@ -5653,8 +5718,6 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
 
     const mac = isMacHost();
     if (pg === 'root') {
-      const cs = capSt();
-      const capShapeLabel = cs.shape === 'orb' ? L('圆球', 'Orb') : (cs.orient === 'v' ? L('竖排', 'Vertical') : L('横排', 'Horizontal'));
       const monSeg = `<div class="mseg" data-glide="p2-mon"><i class="thumb"></i>${c.mons.map((m, i) => `<span class="${c.cur === i ? 'on' : ''}" onclick="pickMon(${i})">${esc(monTitle(m))}</span>`).join('')}</div>`;
       return `<div class="menu glass dk p2-menu" data-k="menu" data-sk="menu" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
         <div class="p2-mhd">
@@ -5663,26 +5726,20 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         </div>
         <div class="p2-subhd"><span>${L('当前显示器', 'Display')}</span><span class="p2-link" onclick="A.full.menuPage='disp';render()">${L('管理', 'Manage')} ${P2IC.chev}</span></div>
         <div class="p2-mon-row">${monSeg}${mac ? '' : `<div class="p2-add-ico" title="${esc(t('newVd'))}" onclick="openVd()">${P2IC.plus}</div>`}</div>
+        ${mac ? '' : `<div class="p2-sep"></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${L('原生多点触控', 'Native multi-touch')}</div><div class="p2-row-s">${L('直触时用双指缩放远程内容，而不是本地画面', 'In Direct mode, pinch the remote content instead of the local picture')}</div></div><span class="p2-sw ${f.nativeMultiTouch ? 'on' : ''}" onclick="p2ToggleNativeMultiTouch()"></span></div>`}
         <div class="p2-sep"></div>
-        <div class="p2-subhd"><span>${L('声音', 'Audio')}</span><span class="p2-link" id="audsum" onclick="A.full.menuPage='aud';render()">${esc(audSummary())} ${P2IC.chev}</span></div>
+        <div class="p2-subhd"><span>${L('声音', 'Audio')}</span><span class="p2-link" onclick="A.full.menuPage='aud';render()"><span id="audsum">${esc(audSummary())}</span> ${P2IC.chev}</span></div>
         ${vol('spkr', L('对方扬声器', 'Host speaker'))}
         ${vol('back', L('传回手机', 'Stream to phone'))}
         <div class="p2-sep"></div>
-        <div class="p2-nav" onclick="A.full.menuPage='disp';render()">
-          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.disp}</span><div><div class="p2-nav-t">${mac ? L('显示器', 'Displays') : L('显示器与虚拟屏', 'Displays & Virtual')}</div><div class="p2-nav-s">${mac ? L('切屏 · 显示缩放', 'Switch · display scale') : L('切屏 · 缩放 · 新建或移除虚拟屏', 'Switch · DPI scale · virtual screens')}</div></div></div>
-          <div class="p2-nav-r"><span>${L(`${c.mons.length} 屏`, `${c.mons.length}`)}</span>${P2IC.chev}</div>
-        </div>
         <div class="p2-nav" onclick="A.full.menuPage='qual';render()">
           <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.qual}</span><div><div class="p2-nav-t">${L('画面与连接方式', 'Quality & Route')}</div><div class="p2-nav-s">${L('分辨率 · 帧率 · 码率 · 文字清晰', 'Resolution · FPS · Bitrate · Chroma')}</div></div></div>
           <div class="p2-nav-r"><span>${esc(qSum)}</span>${P2IC.chev}</div>
         </div>
-        <div class="p2-nav" onclick="A.full.menuPage='ctl';render()">
-          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.ctl}</span><div><div class="p2-nav-t">${L('悬浮胶囊与操控', 'Pill & Controls')}</div><div class="p2-nav-s">${L('胶囊形态 · 触控灵敏度 · 滚轮与摇杆', 'Pill style · sensitivity · wheel & joystick')}</div></div></div>
-          <div class="p2-nav-r"><span>${capShapeLabel}</span>${P2IC.chev}</div>
-        </div>
-        <div class="p2-nav" onclick="openFtSheet()">
-          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.ft}</span><div><div class="p2-nav-t">${L('文件与文本互传', 'File & Text Transfer')}</div><div class="p2-nav-s">${L('双向传文件 · 剪贴板快速同步', 'Send & receive files · clipboard sync')}</div></div></div>
-          <div class="p2-nav-r"><span>${L('打开', 'Open')}</span>${P2IC.chev}</div>
+        <div class="p2-nav" onclick="A.full.menuPage='sec';render()">
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.sec}</span><div><div class="p2-nav-t">${L('安全与隐私', 'Privacy & Security')}</div><div class="p2-nav-s">${L('隐私屏 · 自动锁屏 · 系统控制', 'Privacy screen · auto-lock · system')}</div></div></div>
+          <div class="p2-nav-r"><span>${f.privacy ? L('隐私屏开', 'Privacy On') : L('系统控制', 'System')}</span>${P2IC.chev}</div>
         </div>
         <div class="p2-nav" onclick="p2ToggleGameMouse()">
           <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.mouse}</span><div><div class="p2-nav-t">${L('游戏鼠标', 'Game mouse')}</div><div class="p2-nav-s">${L('捕获外接鼠标 · 按 Esc 或返回即可释放', 'Capture external mouse · Esc or Back releases')}</div></div></div>
@@ -5692,20 +5749,14 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
           <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.gp}</span><div><div class="p2-nav-t">${L('虚拟手柄与键位', 'Virtual Gamepad')}</div><div class="p2-nav-s">${L('Xbox 叠加层 · 自定义按键布局', 'Xbox overlay · custom layout')}</div></div></div>
           <div class="p2-nav-r"><span>${f.gamepad ? L('已开启', 'On') : L('已关闭', 'Off')}</span>${P2IC.chev}</div>
         </div>`}
-        <div class="p2-nav" onclick="A.full.menuPage='sec';render()">
-          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.sec}</span><div><div class="p2-nav-t">${L('安全与隐私', 'Privacy & Security')}</div><div class="p2-nav-s">${L('隐私屏 · 自动锁屏 · 系统控制', 'Privacy screen · auto-lock · system')}</div></div></div>
-          <div class="p2-nav-r"><span>${f.privacy ? L('隐私屏开', 'Privacy On') : L('系统控制', 'System')}</span>${P2IC.chev}</div>
-        </div>
+        <div class="p2-sep"></div>
         <div class="p2-nav" onclick="A.full.menuPage='kbsc';render()">
-          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.disp}</span><div><div class="p2-nav-t">${L('自定义键盘快捷键', 'Keyboard Shortcuts')}</div><div class="p2-nav-s">${L('拖拽排序 · 增删按键 · 宽度预览', 'Drag to reorder · add or remove keys')}</div></div></div>
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.disp}</span><div><div class="p2-nav-t">${L('自定义键盘快捷键', 'Keyboard Shortcuts')}</div><div class="p2-nav-s">${L('拖拽排序 · 增删按键', 'Drag to reorder · add or remove keys')}</div></div></div>
           <div class="p2-nav-r"><span>${L(`${(f.scOrder || []).length || 7} 键`, `${(f.scOrder || []).length || 7} keys`)}</span>${P2IC.chev}</div>
         </div>
-        <div class="p2-sep"></div>
         <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${L('胶囊贴边缩为光条', 'Edge Pill Auto-Hide')}</div><div class="p2-row-s">${L('拖到屏幕边缘自动藏成光条，轻触弹回', 'Fold into a light bar at screen edges; tap to expand')}</div></div><span class="p2-sw ${f.capEdgeHide === true ? 'on' : ''}" onclick="p24ToggleEdgeHide()"></span></div>
-        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${L('原生多点触控', 'Native multi-touch')}</div><div class="p2-row-s">${L('直触时用双指缩放远程内容，而不是本地画面', 'In Direct mode, pinch the remote content instead of the local picture')}</div></div><span class="p2-sw ${f.nativeMultiTouch ? 'on' : ''}" onclick="p2ToggleNativeMultiTouch()"></span></div>
-        <div class="p2-sep"></div>
         <div class="p2-nav" onclick="A.full.menuPage='guide';render()">
-          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.qual}</span><div><div class="p2-nav-t">${L('操作指南', 'Gesture & UI Guide')}</div><div class="p2-nav-s">${L('手势说明 · 键盘自定义 · 手柄', 'Touch gestures · keyboard · gamepad')}</div></div></div>
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.qual}</span><div><div class="p2-nav-t">${L('操作指南', 'Gesture & UI Guide')}</div><div class="p2-nav-s">${mac ? L('手势说明 · 键盘自定义 · Mac 按键', 'Touch gestures · keyboard · Mac keys') : L('手势说明 · 键盘自定义 · 手柄', 'Touch gestures · keyboard · gamepad')}</div></div></div>
           <div class="p2-nav-r"><span>${f.mode === 'direct' ? L('直触', 'Direct') : L('触控板', 'Trackpad')}</span>${P2IC.chev}</div>
         </div>
       </div>`;
@@ -5721,7 +5772,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       const monRows = c.mons.map((m, i) => `<div class="p2-row">
         <div class="p2-row-l" style="cursor:pointer" onclick="pickMon(${i})">
           <div class="p2-row-t">${esc(monTitle(m))} ${c.cur === i ? `<span style="font-size:11px;color:#30d158;margin-left:4px">● ${L('当前', 'Current')}</span>` : ''}</div>
-          <div class="p2-row-s">${m.w}×${m.h} · ${m.hz || 60} Hz${m.dpi ? ` · ${m.dpi}%` : ''}${m.virt ? ` · ${L('虚拟屏', 'Virtual')}` : ''}</div>
+          <div class="p2-row-s">${m.w}×${m.h} · ${m.hz || 60} Hz${m.dpi ? ` · ${m.dpi}%` : ''}${m.virt ? ` · ${L('虚拟屏', 'Virtual')} (${m.kind === 'persistent' ? L('常驻', 'Persistent') : L('临时', 'Temporary')})` : ''}</div>
         </div>
         ${m.virt ? `<button class="p2-pill-btn dng" onclick="closeMon(${i})">${L('移除', 'Remove')}</button>` : `<button class="p2-pill-btn ${c.cur === i ? 'pri' : ''}" onclick="pickMon(${i})">${c.cur === i ? L('使用中', 'In use') : L('切换', 'Switch')}</button>`}
       </div>`).join('');
@@ -5756,7 +5807,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         <div class="mlab">${t('brLab')}</div>${mseg('br')}
         <div class="p2-sep"></div>
         <div class="p2-row" data-p22-text><div class="p2-row-l"><div class="p2-row-t">${L('文字清晰模式', 'Sharp Text Mode')}</div><div class="p2-row-s">${L('看代码/文档优先锐利度', 'Prioritize sharpness for code & docs')}</div></div><span class="p2-sw ${A.q.text ? 'on' : ''}" onclick="toggleQ('text')"></span></div>
-        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${L('只走中转节点', 'Relay Only')}</div><div class="p2-row-s">${L('弱网或校园网直连失败时开启', 'Force relay when direct P2P fails')}</div></div><span class="p2-sw ${A.q.relayOnly ? 'on' : ''}" onclick="toggleQ('relayOnly')"></span></div>
+        ${A.relays.length ? `<div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${L('只走中转节点', 'Relay Only')}</div><div class="p2-row-s">${L('弱网或校园网直连失败时开启', 'Force relay when direct P2P fails')} · ${L('当前：' + (A.q.relayOnly ? '中转' : '直连'), 'Now: ' + (A.q.relayOnly ? 'Relay' : 'Direct'))}</div></div><span class="p2-sw ${A.q.relayOnly ? 'on' : ''}" onclick="toggleQ('relayOnly')"></span></div>` : ''}
         <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${L('左上角显示帧率与延迟', 'Show FPS & Latency Overlay')}</div></div><span class="p2-sw ${f.hud ? 'on' : ''}" onclick="toggleHud()"></span></div>
       </div>`;
     }
@@ -5781,28 +5832,6 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       </div>`;
     }
 
-    if (pg === 'ctl') {
-      const cs = capSt();
-      return `<div class="menu glass dk p2-menu" data-k="menu" data-sk="menu" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
-        ${subHd(L('悬浮胶囊与操控', 'Pill & Controls'))}
-        <div class="mlab">${L('流体胶囊形态（横竖屏独立记忆）', 'Pill Layout (per orientation)')}</div>
-        <div class="mseg" data-glide="p2-capshape"><i class="thumb"></i>
-          <span class="${cs.shape==='bar'&&cs.orient==='h'?'on':''}" onclick="setCapShape('bar','h')">${L('横排', 'Horizontal')}</span>
-          <span class="${cs.shape==='bar'&&cs.orient==='v'?'on':''}" onclick="setCapShape('bar','v')">${L('竖排', 'Vertical')}</span>
-          <span class="${cs.shape==='orb'?'on':''}" onclick="setCapShape('orb','h')">${L('极简圆球', 'Orb')}</span>
-        </div>
-        <div class="p2-row" style="margin-top:8px"><div class="p2-row-l"><div class="p2-row-t">${L('胶囊贴边缩为光条', 'Edge Pill Auto-Hide')}</div><div class="p2-row-s">${L('拖到屏幕边缘自动藏成光条，轻触弹回', 'Fold into a light bar at screen edges; tap to expand')}</div></div><span class="p2-sw ${f.capEdgeHide === true ? 'on' : ''}" onclick="p24ToggleEdgeHide()"></span></div>
-        <div class="p2-sep"></div>
-        <div class="aud"><div class="mlab">${L('触控板指针灵敏度', 'Trackpad Sensitivity')}</div><div class="vol"><input type="range" min="0.6" max="2.6" step="0.1" value="${f.sens}" style="--p:${Math.round((f.sens-0.6)/2*100)}" oninput="A.full.sens=+this.value;render()"><span class="pct">${f.sens.toFixed(1)}×</span></div></div>
-        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${L('辅助滚轮', 'Scroll Wheel')}</div><div class="p2-row-s">${L('右下角悬浮滚轮，单指顺滑滚动', 'Floating wheel for smooth one-finger scrolling')}</div></div><span class="p2-sw ${f.showWheel ? 'on' : ''}" onclick="toggleWheelWidget()"></span></div>
-        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${L('平移摇杆', 'Pan Joystick')}</div><div class="p2-row-s">${L('左下角悬浮摇杆，放大时平移画面', 'Floating stick to pan when zoomed in')}</div></div><span class="p2-sw ${f.showJoy ? 'on' : ''}" onclick="toggleJoyWidget()"></span></div>
-        <div class="p2-sep"></div>
-        <button class="p2-action-row" onclick="togglePip()"><span>${L('进入画中画模式', 'Enter Picture-in-Picture')}</span><span style="opacity:.55">${L('小窗悬浮', 'Floating')}</span></button>
-        <button class="p2-action-row" onclick="A.full.menuPage='kbsc';render()"><span>${L('自定义键盘快捷键', 'Keyboard Shortcuts')}</span><span style="opacity:.55">${L('拖拽排序 · 增删按键 ›', 'Reorder · customize ›')}</span></button>
-        <button class="p2-action-row" onclick="resetCapPos()"><span>${L('重置悬浮胶囊位置', 'Reset Pill Position')}</span><span style="opacity:.55">${L('顶部中央', 'Top center')}</span></button>
-      </div>`;
-    }
-
     if (pg === 'sec') {
       const lockForced = f.privacy;
       return `<div class="menu glass dk p2-menu" data-k="menu" data-sk="menu" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
@@ -5812,26 +5841,24 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         <div class="p2-row ${lockForced ? 'locked' : ''}"><div class="p2-row-l"><div class="p2-row-t">${mac ? L('断开后自动锁屏', 'Lock Mac on Disconnect') : L('断开后自动锁屏', 'Lock PC on Disconnect')} ${lockForced ? `<span class="p2-lock-badge">${P2IC.lock} ${L('已锁定', 'Locked')}</span>` : ''}</div><div class="p2-row-s">${lockForced ? L('隐私屏开启时强制锁定，防止断开泄露', 'Enforced while Privacy screen is on') : (mac ? L('断开远程会话时自动锁定 macOS', 'Automatically lock macOS when session ends') : L('断开远程会话时自动锁定 Windows', 'Automatically lock Windows when session ends'))}</div></div><span class="p2-sw ${f.lockOnDisc || lockForced ? 'on' : ''} ${lockForced ? 'disabled' : ''}" onclick="p2ToggleLockOnDisc()"></span></div>
         <div class="p2-sep"></div>
         ${mac
-          ? `<button class="p2-action-row" onclick="toast(lang==='en'?'Sent ⌃⌘Q (Lock Screen)':'已发送 ⌃⌘Q（锁定屏幕）')"><span>${L('锁定 Mac 屏幕 (⌃⌘Q)', 'Lock Mac Screen (⌃⌘Q)')}</span><span style="opacity:.55">macOS</span></button>
-             <button class="p2-action-row" onclick="toast(lang==='en'?'Opened Terminal (zsh) on Mac':'已在 Mac 打开终端 (zsh)')"><span>${L('打开远程终端 (zsh)', 'Open Remote Terminal (zsh)')}</span><span style="opacity:.55">Shell</span></button>`
-          : `<button class="p2-action-row" onclick="toast(lang==='en'?'Sent Ctrl + Alt + Del':'已发送 Ctrl + Alt + Del')"><span>${L('发送 Ctrl + Alt + Del', 'Send Ctrl + Alt + Del')}</span><span style="opacity:.55">${L('安全界面', 'Security screen')}</span></button>
-             <button class="p2-action-row" onclick="toast(lang==='en'?'Opened PowerShell on host':'已在主机打开 PowerShell 终端')"><span>${L('打开远程终端 (PowerShell)', 'Open Remote PowerShell')}</span><span style="opacity:.55">${L('管理员', 'Admin')}</span></button>`}
+          ? `<button class="p2-action-row" onclick="toast(lang==='en'?'Sent ⌥⌘Esc (Force Quit)':'已发送 ⌥⌘Esc（强制退出应用）')"><span>${L('强制退出应用', 'Force Quit')}</span><span style="opacity:.55">⌥⌘Esc</span></button>`
+          : `<button class="p2-action-row" onclick="toast(lang==='en'?'Sent Ctrl + Alt + Del':'已发送 Ctrl + Alt + Del')"><span>${L('发送 Ctrl + Alt + Del', 'Send Ctrl + Alt + Del')}</span><span style="opacity:.55">${L('安全界面', 'Security screen')}</span></button>`}
         <button class="p2-action-row dng" onclick="toggleMenu();disconnect();toast(lang==='en'?'Disconnected':'已断开连接')"><span>${L('断开远程连接', 'Disconnect')}</span><span>⏻</span></button>
       </div>`;
     }
     return '';
   };
 
-  // 10. Override vdHtml & createVd (30|60|90|120|144|自定义, per-host remember, Apple Liquid Glass)
+  // 10. Override vdHtml & createVd (60|90|120|144|自定义, Apple Liquid Glass)
   const P2_VD_RES = [['720p','720p',1280,720],['1080p','1080p',1920,1080],['2K','2K',2560,1440],['4K','4K',3840,2160],['手机竖','Phone',1080,2340]];
-  const P2_VD_HZ = [30, 60, 90, 120, 144];
+  const P2_VD_HZ = [60, 90, 120, 144];
   window.p2VdPickRes = function(w, h) { A.vd.w = w; A.vd.h = h; A.vd.err = ''; render(); };
   window.p2VdPickHz = function(z) { A.vd.hz = z; A.vd.hzCustom = false; A.vd.err = ''; render(); };
   window.p2VdCustomHz = function() { A.vd.hzCustom = true; A.vd.err = ''; render(); setTimeout(() => document.getElementById('vd-hz')?.focus(), 30); };
 
   window.vdHtml = function() {
     ensureP2State();
-    const v = A.vd, c = C, f = A.full, nod = !c.mons.length, drv = c.dev.driver;
+    const v = A.vd, c = C, nod = !c.mons.length, drv = c.dev.driver;
     let drvBlock = '';
     if (drv === 'installing') drvBlock = `<div class="auto" style="display:flex;gap:10px;align-items:center">${spin()}<div>${t('vdDrvBusy')}<small style="display:block;opacity:.6;font-size:11.5px">${t('vdDrvBusySub')}</small></div></div>`;
     else if (drv === 'failed') drvBlock = `<div class="auto">${t('vdDrvFail')}<div style="margin-top:8px"><button class="p2-pill-btn pri" onclick="installDriver()">${t('drvRetry')}</button></div></div>`;
@@ -5848,8 +5875,8 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       </div>
       <div class="mlab">${L('刷新率 (Hz)', 'Refresh Rate (Hz)')}</div>
       <div class="mseg" data-glide="vd-hz"><i class="thumb"></i>${P2_VD_HZ.map(z => `<span class="${isHzPreset && +v.hz === z ? 'on' : ''}" onclick="p2VdPickHz(${z})">${z}</span>`).join('')}<span class="${!isHzPreset ? 'on' : ''}" onclick="p2VdCustomHz()">${L('自定义', 'Custom')}</span></div>
-      ${!isHzPreset ? `<div class="p2-vd-wh"><label class="p2-pill-inp"><span>${L('自定义刷新率 (30–240)', 'Custom Hz (30–240)')}</span><input id="vd-hz" inputmode="numeric" value="${v.hz}" oninput="A.vd.hz=this.value"><span>Hz</span></label></div>` : ''}
-      <div style="font-size:11px;color:rgba(235,235,245,.48);margin:2px 2px 10px;line-height:1.45">${L('长边 1280–3840 · 短边 720–2160（横竖皆可）· 30–240 Hz', 'Long side 1280–3840 · Short side 720–2160 (landscape or portrait) · 30–240 Hz')}</div>`;
+      ${!isHzPreset ? `<div class="p2-vd-wh"><label class="p2-pill-inp"><span>${L('自定义刷新率 (60–240)', 'Custom Hz (60–240)')}</span><input id="vd-hz" inputmode="numeric" value="${v.hz}" oninput="A.vd.hz=this.value"><span>Hz</span></label></div>` : ''}
+      <div style="font-size:11px;color:rgba(235,235,245,.48);margin:2px 2px 10px;line-height:1.45">${L('长边 1280–3840 · 短边 720–2160（横竖皆可）· 60–240 Hz', 'Long side 1280–3840 · Short side 720–2160 (landscape or portrait) · 60–240 Hz')}</div>`;
 
     return `<div class="vdo" data-k="vdo" onclick="if(event.target===this)closeVd()"><div class="vdc glass p2-vdc" data-k="vdc">
       <div class="p2-mhd">
@@ -5859,10 +5886,9 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       ${drv === 'ok' ? `
         <div class="mlab">${L('规格', 'Specification')}</div>
         <div class="mseg" data-glide="vd-mode"><i class="thumb"></i><span class="${v.mode === 'auto' ? 'on' : ''}" onclick="A.vd.mode='auto';A.vd.err='';render()">${L('自动（按本机）', 'Auto (Match Device)')}</span><span class="${v.mode === 'custom' ? 'on' : ''}" onclick="A.vd.mode='custom';render()">${L('自定义', 'Custom')}</span></div>
-        ${v.mode === 'auto' ? `<div style="font-size:12px;color:rgba(235,235,245,.66);padding:6px 4px 12px;line-height:1.5">${L('自动按当前设备屏幕比例与刷新率创建虚拟显示器（2400×1080 · 120 Hz）。', 'Automatically creates a virtual display matching this device (2400×1080 · 120 Hz).')}</div>` : customBlock}
-        <div class="p2-row" style="margin-bottom:8px"><div class="p2-row-l"><div class="p2-row-t">${L('记住虚拟屏配置', 'Remember for this PC')}</div><div class="p2-row-s">${L('下次连接此电脑时自动恢复', 'Auto-restore virtual screen on reconnect')}</div></div><span class="p2-sw ${f.rememberVd ? 'on' : ''}" onclick="p2ToggleRememberVd()"></span></div>
+        ${v.mode === 'auto' ? `<div style="font-size:12px;color:rgba(235,235,245,.66);padding:6px 4px 12px;line-height:1.5">${L('自动按当前设备屏幕比例与刷新率创建虚拟显示器（2400×1080 · 120 Hz）。', "Automatically creates a virtual display matching this device's aspect ratio and refresh rate (2400×1080 · 120 Hz).")}</div>` : customBlock}
         ${v.err ? `<div class="err" style="color:#ff6961;font-size:11.5px;margin-bottom:8px">${esc(v.err)}</div>` : ''}
-        <button class="p2-vd-cta" onclick="createVd()">${L('创建虚拟屏', 'Create Virtual Display')}</button>
+        <button class="p2-vd-cta" onclick="createVd()">${L('创建虚拟屏', 'Create')}</button>
         <div class="p2-vd-drv">
           <div><div style="font-size:12.5px;font-weight:500">${L('虚拟屏驱动', 'Virtual Display Driver')}</div><div style="font-size:11px;color:rgba(235,235,245,.5)">${L('已就绪，可随时新建（最多 4 块）', 'Ready to create anytime (max 4)')}</div></div>
           <span class="p2-vd-badge">${L('已就绪', 'Ready')}</span>
@@ -5873,16 +5899,17 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
 
   window.createVd = function() {
     const v = A.vd, auto = v.mode === 'auto';
-    const w = auto ? 2400 : +v.w, h = auto ? 1080 : +v.h, hz = auto ? 120 : +v.hz;
+    const rawW = auto ? 2400 : Math.floor(+v.w), rawH = auto ? 1080 : Math.floor(+v.h), hz = auto ? 120 : Math.floor(+v.hz);
+    const w = auto ? rawW : (rawW & ~1), h = auto ? rawH : (rawH & ~1);
     const lo = Math.min(w, h), hi = Math.max(w, h);
-    if (!(hi >= 1280 && hi <= 3840 && lo >= 720 && lo <= 2160 && hz >= 30 && hz <= 240)) {
-      v.err = L('长边需 1280–3840，短边需 720–2160，刷新率需 30–240 Hz', 'Long side must be 1280–3840, short side 720–2160, refresh rate 30–240 Hz');
+    if (!(hi >= 1280 && hi <= 3840 && lo >= 720 && lo <= 2160 && hz >= 60 && hz <= 240)) {
+      v.err = L('长边需 1280–3840，短边需 720–2160，刷新率需 60–240 Hz', 'Long side must be 1280–3840, short side 720–2160, refresh rate 60–240 Hz');
       return render();
     }
     const n = Math.max(0, ...C.mons.filter(m => m.virt).map(m => m.n)) + 1;
     const tagKey = auto ? 'tagAuto' : 'tagTemp';
     const short = lo === 2160 ? '4K' : lo + 'p';
-    C.mons.push({ title: `虚拟屏 ${n}`, n, tagKey, w, h, hz, short, virt: true, dpiSteps: [100, 125, 150, 175], dpi: 0 });
+    C.mons.push({ title: `虚拟屏 ${n}`, n, tagKey, w, h, hz, short, virt: true, kind: 'temp', dpiSteps: [100, 125, 150, 175], dpi: 0 });
     C.cur = C.mons.length - 1; C.sel = null; A.vd = null; A.sweepKey = Date.now();
     toast(t('vdCreated', n, w, h, hz));
     render();
@@ -6164,10 +6191,8 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
   const _prevFullHtml = window.fullHtml;
   window.fullHtml = function(anim) {
     ensureGp22();
-    const savedGp = A.full.gamepad;
-    A.full.gamepad = false;
+    A.full._gp22Managed = true;
     let h = _prevFullHtml(anim);
-    A.full.gamepad = savedGp;
 
     if (A.full.gamepad) {
       const cfg = A.full.gpCfg, ctrls = curGpControls(), ed = A.full.gpEdit, testing = !!(ed && A.full.gpTest);
@@ -6279,6 +6304,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     const grp = e.target.closest('.p2-gp-layer.editing .p2-gp-grp[data-gp22]');
     if (!grp) return;
     e.stopPropagation();
+    if (document.activeElement && document.activeElement.closest('#p2GpPanel')) document.activeElement.blur();
     const k = grp.dataset.gp22, layer = document.getElementById('p2Gp22Layer');
     if (!layer) return;
     A.full.gpCfg.sel = k;
@@ -6377,6 +6403,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     { id: 'space', lb: 'Space', def: false, act: () => pcKey('Space') },
     { id: 'cut', lb: 'Cut', def: false, act: () => toast(L('已发送 Ctrl+X', 'Sent Ctrl+X')) },
     { id: 'redo', lb: 'Redo', def: false, act: () => toast(L('已发送 Ctrl+Y', 'Sent Ctrl+Y')) },
+    { id: 'redo_shift', lb: 'Ctrl+⇧+Z', def: false, act: () => toast(L('已发送 Ctrl+Shift+Z', 'Sent Ctrl+Shift+Z')) },
     { id: 'save', lb: 'Save', def: false, act: () => toast(L('已发送 Ctrl+S', 'Sent Ctrl+S')) },
     { id: 'find', lb: 'Find', def: false, act: () => toast(L('已发送 Ctrl+F', 'Sent Ctrl+F')) },
     { id: 'replace', lb: 'Replace', def: false, act: () => toast(L('已发送 Ctrl+H', 'Sent Ctrl+H')) },
@@ -6401,9 +6428,11 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     { id: 'win_r', lb: 'Win+R', def: false, act: () => toast(L('已发送 Win+R', 'Sent Win+R')) },
     { id: 'win_i', lb: 'Win+I', def: false, act: () => toast(L('已发送 Win+I', 'Sent Win+I')) },
     { id: 'win_x', lb: 'Win+X', def: false, act: () => toast(L('已发送 Win+X', 'Sent Win+X')) },
+    { id: 'win_space', lb: 'Win+Space', def: false, act: () => toast(L('已发送 Win+Space', 'Sent Win+Space')) },
     { id: 'taskview', lb: 'Win+Tab', def: false, act: () => toast(L('已发送 Win+Tab', 'Sent Win+Tab')) },
     { id: 'win_left', lb: 'Win+←', def: false, act: () => toast(L('已发送 Win+←', 'Sent Win+←')) },
     { id: 'win_right', lb: 'Win+→', def: false, act: () => toast(L('已发送 Win+→', 'Sent Win+→')) },
+    { id: 'win_up', lb: 'Win+↑', def: false, act: () => toast(L('已发送 Win+↑', 'Sent Win+↑')) },
     { id: 'minwin', lb: 'Win+↓', def: false, act: () => toast(L('已发送 Win+↓', 'Sent Win+↓')) },
     { id: 'shot', lb: 'Win+Shift+S', def: false, act: () => toast(L('已发送 Win+Shift+S', 'Sent Win+Shift+S')) },
     { id: 'lock', lb: 'Win+L', def: false, act: () => toast(L('已发送 Win+L', 'Sent Win+L')) },
@@ -6411,21 +6440,55 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     // 浏览器 / 功能键 / 系统
     { id: 'newtab', lb: 'Ctrl+T', def: false, act: () => toast(L('已发送 Ctrl+T', 'Sent Ctrl+T')) },
     { id: 'clstab', lb: 'Ctrl+W', def: false, act: () => toast(isMacHost() ? L('已发送 ⌘W', 'Sent ⌘W') : L('已发送 Ctrl+W', 'Sent Ctrl+W')) },
+    { id: 'ctrl_tab', lb: 'Ctrl+Tab', def: false, act: () => toast(L('已发送 Ctrl+Tab', 'Sent Ctrl+Tab')) },
     { id: 'reopen_tab', lb: 'Ctrl+Shift+T', def: false, act: () => toast(L('已发送 Ctrl+Shift+T', 'Sent Ctrl+Shift+T')) },
     { id: 'refresh', lb: 'F5', def: false, act: () => toast(L('已发送 F5', 'Sent F5')) },
     { id: 'rename', lb: 'F2', def: false, act: () => pcKey('F2') },
     { id: 'f11', lb: 'F11', def: false, act: () => pcKey('F11') },
     { id: 'f12', lb: 'F12', def: false, act: () => pcKey('F12') },
     { id: 'task', lb: 'Ctrl+Shift+Esc', def: false, act: () => toast(L('已发送 Ctrl+Shift+Esc', 'Sent Ctrl+Shift+Esc')) },
-    { id: 'mac_space', lb: '⌘Space', def: false, act: () => toast(L('已发送 ⌘Space (聚焦搜索)', 'Sent ⌘Space (Spotlight)')) },
     { id: 'close', lb: 'Alt+F4', def: false, dng: true, act: () => toast(isMacHost() ? L('已发送 ⌘Q', 'Sent ⌘Q') : L('已发送 Alt+F4', 'Sent Alt+F4')) },
     { id: 'cad', lb: 'Ctrl+Alt+Del', def: false, dng: true, act: () => toast(L('已发送 Ctrl+Alt+Del', 'Sent Ctrl+Alt+Del')) },
+  ];
+  const MAC_KEYS = [
+    { id: 'copy', lb: '⌘C', def: true, act: () => chord('Copy') },
+    { id: 'paste', lb: '⌘V', def: true, act: () => chord('Paste') },
+    { id: 'undo', lb: '⌘Z', def: true, act: () => chord('Undo') },
+    { id: 'redo_shift', lb: '⇧⌘Z', def: false, act: () => toast(L('已发送 ⇧⌘Z', 'Sent ⇧⌘Z')) },
+    { id: 'all', lb: '⌘A', def: true, act: () => chord('All') },
+    { id: 'cut', lb: '⌘X', def: false, act: () => toast(L('已发送 ⌘X', 'Sent ⌘X')) },
+    { id: 'save', lb: '⌘S', def: false, act: () => toast(L('已发送 ⌘S', 'Sent ⌘S')) },
+    { id: 'find', lb: '⌘F', def: false, act: () => toast(L('已发送 ⌘F', 'Sent ⌘F')) },
+    { id: 'esc', lb: 'Esc', def: true, act: () => pcKey('Esc') },
+    { id: 'tab', lb: 'Tab', def: true, act: () => pcKey('Tab') },
+    { id: 'bksp', lb: '⌫', isBksp: true, def: true, act: () => { backspace(); render(); toast(L('已发送 ⌫', 'Sent Delete')); } },
+    { id: 'del', lb: '⌦', def: true, act: () => pcKey('Del') },
+    { id: 'enter', lb: '↩', def: true, act: () => { pressEnter(); render(); } },
+    { id: 'space', lb: 'Space', def: false, act: () => pcKey('Space') },
+    { id: 'mac_space', lb: '⌘Space', def: true, act: () => toast(L('已发送 ⌘Space (聚焦搜索)', 'Sent ⌘Space (Spotlight)')) },
+    { id: 'wintab', lb: '⌘Tab', def: true, act: () => toast(L('已发送 ⌘Tab', 'Sent ⌘Tab')) },
+    { id: 'win', lb: '⌘', def: false, mod: 'Win' },
+    { id: 'shift', lb: '⇧', def: false, mod: 'Shift' },
+    { id: 'alt', lb: '⌥', def: false, mod: 'Alt' },
+    { id: 'ctrl', lb: '⌃', def: false, mod: 'Ctrl' },
+    { id: 'left', lb: '←', def: false, act: () => pcKey('←') },
+    { id: 'up', lb: '↑', def: false, act: () => pcKey('↑') },
+    { id: 'down', lb: '↓', def: false, act: () => pcKey('↓') },
+    { id: 'right', lb: '→', def: false, act: () => pcKey('→') },
+    { id: 'newtab', lb: '⌘T', def: false, act: () => toast(L('已发送 ⌘T', 'Sent ⌘T')) },
+    { id: 'clstab', lb: '⌘W', def: true, act: () => toast(L('已发送 ⌘W', 'Sent ⌘W')) },
+    { id: 'reopen_tab', lb: '⇧⌘T', def: false, act: () => toast(L('已发送 ⇧⌘T', 'Sent ⇧⌘T')) },
+    { id: 'refresh', lb: '⌘R', def: false, act: () => toast(L('已发送 ⌘R', 'Sent ⌘R')) },
+    { id: 'mac_shot', lb: '⇧⌘4', def: false, act: () => toast(L('已发送 ⇧⌘4 (截屏)', 'Sent ⇧⌘4 (Screenshot)')) },
+    { id: 'mac_lock', lb: '⌃⌘Q', def: false, act: () => toast(L('已发送 ⌃⌘Q (锁屏)', 'Sent ⌃⌘Q (Lock Screen)')) },
+    { id: 'close', lb: '⌘Q', def: true, dng: true, act: () => toast(L('已发送 ⌘Q', 'Sent ⌘Q')) },
+    { id: 'mac_force', lb: '⌥⌘Esc', def: false, dng: true, act: () => toast(L('已发送 ⌥⌘Esc (强制退出)', 'Sent ⌥⌘Esc (Force Quit)')) },
   ];
   const DEF_ORDER = ['copy', 'paste', 'enter', 'bksp', 'all', 'del', 'undo'];
   const MAC_DEF_ORDER = ['copy', 'paste', 'mac_space', 'wintab', 'close', 'clstab', 'enter', 'bksp'];
   const MAC_KEY_LABELS = {
     copy: '⌘C', paste: '⌘V', undo: '⌘Z', all: '⌘A', cut: '⌘X', save: '⌘S', find: '⌘F',
-    wintab: '⌘Tab', win: '⌘', alt: '⌥', ctrl: '⌃', close: '⌘Q', clstab: '⌘W', newtab: '⌘T',
+    wintab: '⌘Tab', win: '⌘', alt: '⌥', ctrl: '⌃', shift: '⇧', close: '⌘Q', clstab: '⌘W', newtab: '⌘T',
     mac_space: '⌘Space',
   };
   const CUSTOM_KEY_POOL = [
@@ -6433,10 +6496,21 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     ...'0123456789'.split(''),
     ...Array.from({ length: 12 }, (_, i) => 'F' + (i + 1)),
     'Tab', 'Enter', 'Space', 'Esc', 'Bksp', 'DEL', '←', '↑', '↓', '→', 'Home', 'End', 'PgUp', 'PgDn', 'PrtSc', 'Ins',
+    ',', '.', '/', ';', "'", '[', ']', '\\', '`', '-', '=',
   ];
+  const MAC_CUSTOM_KEY_DISP = { Enter: '↩', Bksp: '⌫', DEL: '⌦' };
+  const formatCustomComboLabel = (mods, key, mac) => {
+    if (mac) {
+      const macMap = { Ctrl: '⌃', Alt: '⌥', Shift: '⇧', Win: '⌘' };
+      const prefix = ['Ctrl', 'Alt', 'Shift', 'Win'].filter(m => mods.includes(m)).map(m => macMap[m]).join('');
+      return prefix + (MAC_CUSTOM_KEY_DISP[key] || key);
+    }
+    const winMods = ['Ctrl', 'Shift', 'Alt', 'Win'].filter(m => mods.includes(m));
+    return winMods.concat(key).join('+');
+  };
 
   function allKeysWithCustom() {
-    return ALL_KEYS.concat(A.full.customKeys || []);
+    return (isMacHost() ? MAC_KEYS : ALL_KEYS).concat(A.full.customKeys || []);
   }
   function keyContentHtml(k) {
     if (k.isBksp) return IC_BKSP;
@@ -6477,8 +6551,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
   window.p3mAddCustomKey = function() {
     ensureP3();
     const f = A.full;
-    const modOrder = ['Ctrl', 'Shift', 'Alt', 'Win'].filter(m => f.customMods.includes(m));
-    const autoLb = modOrder.concat(f.customKey).join('+');
+    const autoLb = formatCustomComboLabel(f.customMods, f.customKey, isMacHost());
     const lb = (f.customName || '').trim() || autoLb;
     const id = 'custom_' + Date.now();
     f.customKeys.push({ id, lb, isCustom: true, act: () => toast(L('已发送 ', 'Sent ') + autoLb) });
@@ -6966,12 +7039,12 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     const icBolt = '<svg viewBox="0 0 24 24" style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>';
     const grabDots = `<div class="p3m-grab-dots" id="p3mGrab" title="${L('按住 6 点把手拖动位置', 'Drag 6-dot handle to move')}"><i></i><i></i><i></i><i></i><i></i><i></i></div>`;
     const inpWrap = `<div class="p3m-inp-wrap ${!isPreview && f.ime && f.imeMode === 'draft' ? 'focused' : ''}" onclick="p3mFocusInput()">
-      <textarea id="draft" class="p3m-inp" rows="1" placeholder="${wideTakeover ? L('输入文字，超长自动换行可上下滑改…', 'Type text, wraps automatically…') : L('点此打字…', 'Tap to type…')}" onpointerdown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onfocus="p3mFocusInput()" oninput="p3mOnDraftInput(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendDraft(false);}" spellcheck="false" autocomplete="off">${esc(A.draft || '')}</textarea>
+      <textarea id="draft" class="p3m-inp" rows="1" placeholder="${wideTakeover ? L('输入文字，超长自动换行可上下滑改…', 'Type here, auto-wraps & scrolls…') : (isWide ? L('点此打字…', 'Type here…') : L('点此打字（支持多行长文本）…', 'Tap to type (multi-line)…'))}" onpointerdown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onfocus="p3mFocusInput()" oninput="p3mOnDraftInput(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendDraft(false);}" spellcheck="false" autocomplete="off">${esc(A.draft || '')}</textarea>
       <button id="p3mClear" class="p3m-clear" style="display:${A.draft ? 'grid' : 'none'}" onclick="p3mClearDraft(event)" title="${L('清空草稿', 'Clear draft')}">×</button>
       <button id="p3mSend" class="p3m-send ${A.draft ? '' : 'dis'}" onclick="event.stopPropagation();sendDraft(false)">${L('发送', 'Send')}</button>
     </div>`;
 
-    const directImeBtn = `<button class="p3m-act ${!isPreview && f.ime ? 'on' : ''}" onclick="p3mToggleDirectIme(event)" title="${f.ime ? L('关闭系统输入法', 'Hide system IME') : L('开启系统输入法', 'Show system IME')}">Aa${isWide ? '<span>IME</span>' : ''}</button>`;
+    const directImeBtn = `<button class="p3m-act ${!isPreview && f.ime ? 'on' : ''}" onclick="p3mToggleDirectIme(event)" title="${f.ime ? L('关闭系统输入法', 'Hide system IME') : L('开启系统输入法', 'Show system IME')}">Aa${isWide ? `<span>${L('输入法', 'IME')}</span>` : ''}</button>`;
     const body = wideTakeover
       ? `<button class="p3m-back" onclick="p3mBackToShortcuts(event)" title="${L('切回快捷键栏（保留草稿）', 'Back to shortcuts (keep draft)')}">${icBolt}</button>
          ${inpWrap}
@@ -6983,7 +7056,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
            <span class="p3m-div"></span>
            ${inpWrap}
            ${directImeBtn}
-           <button class="p3m-act ${!isPreview && f.pckb ? 'on' : ''}" onclick="p3mTogglePc(event)" title="${L('展开/收起电脑全键盘', 'Toggle full PC keyboard')}">${icPc}</button>
+           <button class="p3m-act ${!isPreview && f.pckb ? 'on' : ''}" onclick="p3mTogglePc(event)" title="${L('展开/收起电脑全键盘', 'Toggle full PC keyboard')}">${icPc}<span>${L('全键盘', 'PC')}</span></button>
            ${grabDots}`
         : `<div class="p3m-row">
              <button class="p3m-back" onclick="p3mClose(event)" title="${L('变回主胶囊', 'Back to capsule')}">‹</button>
@@ -7009,13 +7082,13 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     const tiles = dm ? [
       { t: L('单指轻点', 'Single-finger tap'), d: L('零延迟左键单击，连点即双击', 'Zero-latency left click; double-tap for double click'), a: '<div class="v122-ring"></div><div class="v122-dot"></div>' },
       { t: L('放大后单指滑', '1-finger pan when zoomed'), d: L('双指放大后平移画布，不误拖文件', 'Pan zoomed view without dragging files by mistake'), a: '<div class="v122-pan"></div>' },
-      { t: L('按住震一下', 'Hold until buzz'), d: L('松手右键；拖走切蓝环划选或拖拽', 'Release for right-click; drag for blue-ring box select'), a: '<div class="v122-hold"></div>' },
-      { t: L('双指操作', 'Two-finger gestures'), d: L('轻点右键 · 捏合缩放 · 平行滑滚轮', 'Tap for right-click · Pinch zoom · 2-finger scroll'), a: '<div class="v122-pinch"><i></i><i></i></div>' },
+      { t: L('按住 0.3 秒', 'Hold 0.3s'), d: L('原地松手右键；拖走切蓝环划选或拖拽', 'Release for right-click; drag for blue-ring box select'), a: '<div class="v122-hold"></div>' },
+      { t: L('双指与轮盘', 'Two fingers & wheel'), d: L('轻点右键 · 捏合缩放 · 平行滑或右下轮盘滚轮', 'Tap right-click · Pinch zoom · 2-finger or bottom-right wheel'), a: '<div class="v122-pinch"><i></i><i></i></div>' },
     ] : [
       { t: L('单指移光标', '1-finger cursor'), d: L('滑动控指针，轻点左键单击', 'Slide to move pointer, tap for left click'), a: '<div class="v122-pan"></div>' },
       { t: L('双击按住拖', 'Double-tap & hold'), d: L('震动锁定左键，拖拽或框选', 'Buzz locks left button for drag or box select'), a: '<div class="v122-hold"></div>' },
       { t: L('呼出右键', 'Right click'), d: L('单指长按或双指轻点', 'Long-press 1 finger or tap 2 fingers'), a: '<div class="v122-ring"></div><div class="v122-dot"></div>' },
-      { t: L('双指缩放滚动', 'Pinch & scroll'), d: L('捏合缩放画布 · 平行滑滚轮', 'Pinch to zoom · Two-finger parallel scroll'), a: '<div class="v122-pinch"><i></i><i></i></div>' },
+      { t: L('缩放与滚动', 'Zoom & scroll'), d: L('捏合缩放画布 · 平行滑或右下轮盘滚轮', 'Pinch to zoom · 2-finger or bottom-right wheel scroll'), a: '<div class="v122-pinch"><i></i><i></i></div>' },
     ];
     return `<div class="v122-guide-ov" data-k="v122-guide-ov" onpointerdown="event.stopPropagation()" onclick="A.full.touchDemoOpen=false;render()">
       <div class="v122-guide-card" data-k="v122-guide-card" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
@@ -7033,7 +7106,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
           ${tiles.map(x => `<div class="v122-gtile"><div class="v122-ganim">${x.a}</div><b style="font-size:12px">${x.t}</b><span style="font-size:10.5px;color:rgba(235,235,245,.68);line-height:1.35">${x.d}</span></div>`).join('')}
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;background:rgba(255,255,255,.07);border-radius:14px;padding:8px 10px">
-          <span style="font-size:11px;color:rgba(235,235,245,.8)">${L('顶部悬浮胶囊可随时切触控模式、开键盘、开手柄与进控制中心。', 'Use the top floating capsule anytime for touch mode, keyboard, gamepad, and Control Center.')}</span>
+          <span style="font-size:11px;color:rgba(235,235,245,.8)">${L('顶部悬浮胶囊可随时切触控模式、开键盘、旋转与进控制中心（⋯）（长按拖动可贴边）。', 'Use the floating capsule anytime for touch mode, keyboard, rotate, and Control Center (⋯) — long-press and drag to snap to an edge.')}</span>
           <button style="flex:none;height:32px;padding:0 15px;border:0;border-radius:999px;background:#f5f5f7;color:#141519;font-size:12px;font-weight:650;cursor:pointer" onclick="A.full.touchDemoOpen=false;render()">${L('开始使用', 'Get started')}</button>
         </div>
       </div>
@@ -7053,14 +7126,15 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       const wp = Math.max(50, Math.min(100, f.morphWidthPct || 80));
       const wFrac = Math.round(((wp - 50) / 50) * 100);
       const presets = [[50, L('紧凑', 'Compact')], [65, L('适中', 'Medium')], [80, L('标准', 'Standard')], [100, L('满宽', 'Full')]];
-      const modOrder = ['Ctrl', 'Shift', 'Alt', 'Win'].filter(m => f.customMods.includes(m));
-      const autoLb = modOrder.concat(f.customKey).join('+');
+      const mac = isMacHost();
+      const autoLb = formatCustomComboLabel(f.customMods, f.customKey, mac);
+      const builderMods = mac ? [['Win', '⌘'], ['Shift', '⇧'], ['Alt', '⌥'], ['Ctrl', '⌃']] : [['Ctrl', 'Ctrl'], ['Shift', 'Shift'], ['Alt', 'Alt'], ['Win', 'Win']];
       const builderHtml = f.customBuilderOpen ? `<div class="p3m-cbuilder">
         <div class="p3m-cmods">
-          ${['Ctrl', 'Shift', 'Alt', 'Win'].map(m => `<button class="p3m-cmod ${f.customMods.includes(m) ? 'on' : ''}" onclick="p3mToggleCustomMod('${m}')">${m}</button>`).join('')}
+          ${builderMods.map(([m, lb]) => `<button class="p3m-cmod ${f.customMods.includes(m) ? 'on' : ''}" onclick="p3mToggleCustomMod('${m}')">${lb}</button>`).join('')}
         </div>
         <div class="p3m-ckeys" data-sk="p3m-ckeys">
-          ${CUSTOM_KEY_POOL.map(k => `<button class="p3m-ckey ${f.customKey === k ? 'on' : ''}" onclick="A.full.customKey='${k}';render()">${esc(k)}</button>`).join('')}
+          ${CUSTOM_KEY_POOL.map(k => `<button class="p3m-ckey ${f.customKey === k ? 'on' : ''}" onclick="A.full.customKey=${JSON.stringify(k).replace(/"/g, '&quot;')};render()">${esc(mac ? (MAC_CUSTOM_KEY_DISP[k] || k) : k)}</button>`).join('')}
         </div>
         <div class="p3m-cname-row">
           <input class="p3m-cname-inp" maxlength="16" value="${esc(f.customName || '')}" placeholder="${esc(autoLb)} ${L('（可留空直接用）', '(optional label)')}" oninput="A.full.customName=this.value">
@@ -7099,7 +7173,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       </div>`;
     }
     if (pg === 'guide') {
-      const dm = f.mode === 'direct';
+      const dm = f.mode === 'direct', mac = isMacHost();
       return `<div class="menu glass dk p2-menu" data-k="menu" data-sk="menu" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
         <div class="p2-mhd">
           <div class="p2-mhd-l"><span class="p2-back" onclick="A.full.menuPage='root';render()">${L('‹ 返回', '‹ Back')}</span><span class="p2-mhd-title">${L('操作指南', 'User guide')}</span></div>
@@ -7108,22 +7182,30 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         <div class="p3m-wcard">
           <div class="p3m-wrow"><span>${L('直触模式', 'Direct mode')}</span>${dm ? `<span style="background:#f5f5f7;color:#141519;padding:1px 6px;border-radius:999px;font-size:9.5px">${L('当前', 'Active')}</span>` : ''}</div>
           <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
-            ${L('• <b>单指轻点</b>：即时左键单击，连点即原生双击<br>• <b>放大后单指滑</b>：平移画布，未放大时不会误拖文件<br>• <b>单指按住震一下</b>：原地松手右键，拖走切蓝环划选或拖拽<br>• <b>双指操作</b>：轻点右键 · 捏合缩放 · 平行滑惯性滚轮', '• <b>1-finger tap</b>: instant left click; double-tap for double click<br>• <b>1-finger pan when zoomed</b>: pan view without dragging files<br>• <b>1-finger hold till buzz</b>: release for right-click; drag for box select<br>• <b>Two fingers</b>: tap right-click · pinch zoom · parallel scroll')}
+            ${L('• <b>单指轻点</b>：即时左键单击，连点即原生双击<br>• <b>放大后单指滑</b>：平移画布，未放大时不会误拖文件<br>• <b>单指按住 0.3 秒</b>：原地松手右键，拖走切蓝环划选或拖拽<br>• <b>双指与轮盘</b>：轻点右键 · 捏合缩放 · 平行滑或右下轮盘滚轮', '• <b>1-finger tap</b>: instant left click; double-tap for double click<br>• <b>1-finger pan when zoomed</b>: pan view without dragging files<br>• <b>1-finger hold 0.3s</b>: release for right-click; drag for box select<br>• <b>Two fingers & wheel</b>: tap right-click · pinch zoom · parallel or bottom-right wheel')}
           </div>
         </div>
         <div class="p3m-wcard">
           <div class="p3m-wrow"><span>${L('触控板模式', 'Trackpad mode')}</span>${!dm ? `<span style="background:#f5f5f7;color:#141519;padding:1px 6px;border-radius:999px;font-size:9.5px">${L('当前', 'Active')}</span>` : ''}</div>
           <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
-            ${L('• <b>单指滑动 / 轻点</b>：移动远程光标、轻点左键<br>• <b>双击按住不放</b>：震动锁定左键，拖拽或框选<br>• <b>长按 / 双指轻点</b>：呼出右键菜单', '• <b>1-finger slide / tap</b>: move remote cursor, tap to left-click<br>• <b>Double-tap & hold</b>: buzz locks left button for drag/select<br>• <b>Long-press / 2-finger tap</b>: open context menu')}
+            ${L('• <b>单指滑动 / 轻点</b>：移动远程光标、轻点左键<br>• <b>双击按住不放</b>：震动锁定左键，拖拽或框选<br>• <b>长按 / 双指轻点</b>：呼出右键菜单<br>• <b>缩放与滚动</b>：双指捏合缩放 · 平行滑或右下轮盘滚动', '• <b>1-finger slide / tap</b>: move remote cursor, tap to left-click<br>• <b>Double-tap & hold</b>: buzz locks left button for drag/select<br>• <b>Long-press / 2-finger tap</b>: open context menu<br>• <b>Zoom & scroll</b>: pinch zoom · 2-finger or bottom-right wheel')}
           </div>
         </div>
         <div class="p3m-wcard">
-          <div class="p3m-wrow"><span>${L('导播台、键盘与手柄', 'Hub, keyboard & gamepad')}</span></div>
+          <div class="p3m-wrow"><span>${mac ? L('导播台、胶囊与 Mac 键盘', 'Hub, capsule & Mac keyboard') : L('导播台、胶囊与键盘条', 'Hub, capsule & keyboard bar')}</span></div>
           <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
-            ${L('• <b>甩卡片投屏</b>：导播台长按窗口卡片拖进顶部显示器<br>• <b>键盘条</b>：拖最右 6 点把手移位，控制中心自定义键位与宽度<br>• <b>虚拟手柄</b>：编辑模式可先点「试用」测手感与震动', '• <b>Fling cards</b>: long-press a window card in Hub and drop onto a display<br>• <b>Keyboard bar</b>: drag 6-dot handle to move; customize keys & width in Control Center<br>• <b>Virtual gamepad</b>: use Test mode in layout editor to preview haptics')}
+            ${mac
+              ? L('• <b>甩卡片投屏</b>：导播台长按窗口卡片拖进顶部显示器<br>• <b>悬浮胶囊</b>：长按拖动可贴边竖排，点旋转按钮随时切横竖屏<br>• <b>Mac 键盘条</b>：自动映射 ⌘/⌥/⌃/⇧ 快捷键与 ⌘Space 聚焦搜索，横屏默认 80% 宽度可自定义', '• <b>Fling cards</b>: long-press a window card in Hub and drop onto a display<br>• <b>Floating capsule</b>: long-press and drag to snap vertically; tap Rotate anytime<br>• <b>Mac keyboard bar</b>: auto-maps ⌘/⌥/⌃/⇧ shortcuts & ⌘Space Spotlight; landscape 80% width customizable')
+              : L('• <b>甩卡片投屏</b>：导播台长按窗口卡片拖进顶部显示器<br>• <b>悬浮胶囊</b>：长按拖动可贴边竖排，点旋转按钮随时切横竖屏<br>• <b>键盘条</b>：拖最右 6 点把手移位，支持粘滞修饰键，横屏默认 80% 宽度可自定义', '• <b>Fling cards</b>: long-press a window card in Hub and drop onto a display<br>• <b>Floating capsule</b>: long-press and drag to snap vertically; tap Rotate anytime<br>• <b>Keyboard bar</b>: drag 6-dot handle to move; sticky modifiers & customizable 80% landscape width')}
           </div>
         </div>
-        <button class="p2-action-row" style="justify-content:center" onclick="toast('${L('已重置全部教学提示', 'All onboarding hints reset')}')"><span>${L('重置全部教学提示', 'Reset all hints')}</span></button>
+        ${mac ? '' : `<div class="p3m-wcard">
+          <div class="p3m-wrow"><span>${L('虚拟手柄与游戏鼠标', 'Virtual gamepad & game mouse')}</span></div>
+          <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
+            ${L('• <b>虚拟手柄</b>：9 组可调键位横竖屏独立保存，编辑模式可先点「试用」测手感与震动<br>• <b>游戏鼠标</b>：外接鼠标时在控制中心捕获相对移动，按 Esc 或返回释放', '• <b>Virtual gamepad</b>: 9 adjustable groups saved per orientation; preview haptics in Test mode<br>• <b>Game mouse</b>: capture external mouse in Control Center; press Esc or Back to release')}
+          </div>
+        </div>`}
+        <button class="p2-action-row" style="justify-content:center" onclick="try{localStorage.removeItem('rc-tour-done');}catch{}A.full.touchDemoSeen=false;toast('${L('已重置全部教学提示', 'All onboarding hints reset')}')"><span>${L('重置全部教学提示', 'Reset all hints')}</span></button>
       </div>`;
     }
     return _p3PrevMenuHtml();
@@ -7164,7 +7246,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         const flex = k === 'Space' ? 'flex:5' : ['Bksp', 'Tab', 'Caps', 'Enter', 'Shift'].includes(k) ? 'flex:1.6' : '';
         return `<div class="kc ${cls}" style="${flex}" data-key="${esc(k)}">${esc(macKeyDisp(k))}</div>`;
       }).join('')}</div>`).join('')}</div>`;
-      return `<div class="kbar-v2 p3m-bottom" id="p3mBottom" data-k="p3m-pc" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()"><div class="v2-ext">${pk}</div></div>`;
+      return `<div class="kbar-v2 p3m-bottom" id="p3mBottom" data-k="p3m-pc" onclick="event.stopPropagation()"><div class="v2-ext">${pk}</div></div>`;
     }
     if (f.ime) {
       return `<div class="kbar-v2 p3m-bottom" id="p3mBottom" data-k="p3m-ime" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
@@ -7303,7 +7385,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     {
       id: 'android-full-mode',
       gesture: 'tap',
-      selector: '#cap .b.wide',
+      selector: '#cap .b[data-cap-act="mode"]',
       zh_title: '切换触控模式',
       zh_hint: '点胶囊按钮在触控板与直触间切换',
       en_title: 'Switch Mode',
@@ -7320,7 +7402,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         toggleMode();
       },
       matchUser(e) {
-        return !!e.target.closest('#cap .b.wide');
+        return !!e.target.closest('#cap .b[data-cap-act="mode"]');
       },
       afterUserDelay: 650
     },

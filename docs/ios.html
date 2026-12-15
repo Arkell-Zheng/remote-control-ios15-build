@@ -1296,10 +1296,11 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
   }
 
   function updateDynamicIsland() {
-    const di = $('dynamicIsland'), dev = getActiveDevice(), showLive = state.connected && !!dev;
+    const di = $('dynamicIsland'), diWrap = $('diWrap'), dev = getActiveDevice(), showLive = state.connected && !!dev;
     di.classList.toggle('live', showLive);
-    if (!showLive) { state.diExpanded = false; di.classList.remove('expanded'); return; }
+    if (!showLive) { state.diExpanded = false; di.classList.remove('expanded'); diWrap.classList.remove('expanded'); return; }
     di.classList.toggle('expanded', state.diExpanded);
+    diWrap.classList.toggle('expanded', state.diExpanded);
     const name = getDevDisplayName(dev);
     const pathTxt = dev.path === 'lan' ? t('pathLan') : dev.path === 'relay' ? t('pathRelay') : t('pathDirect');
     const mon = dev.monitors.find(m => m.id === state.activeMonitorId) || dev.monitors[0];
@@ -1615,7 +1616,7 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     const r5 = ['z','x','c','v','b','n','m', sh ? '<' : ',', sh ? '>' : '.', sh ? '?' : '/'];
     const cap = ch => sh ? ch.toUpperCase() : ch;
     const rows = [
-      [{ l: isMac ? 'esc' : 'Esc', f: 1.2 }, ...Array.from({ length: 12 }, (_, i) => ({ l: `F${i + 1}`, f: 1 })), { l: isMac ? '⌦' : 'Del', f: 1.2, a: 'del' }],
+      [{ l: isMac ? 'esc' : 'Esc', f: 1.2, a: 'esc' }, ...Array.from({ length: 12 }, (_, i) => ({ l: `F${i + 1}`, f: 1, a: `F${i + 1}` })), { l: isMac ? '⌦' : 'Del', f: 1.2, a: 'del' }],
       [...numRow.map(c => ({ l: c, f: 1, ch: c })), { l: isMac ? 'delete' : 'Bksp', f: 1.6, a: 'bksp' }],
       [{ l: isMac ? 'tab' : 'Tab', f: 1.4, ch: '\t' }, ...r3.map(c => ({ l: cap(c), f: 1, ch: cap(c) }))],
       [{ l: isMac ? 'caps' : 'Caps', f: 1.7, m: 'shift' }, ...r4.map(c => ({ l: cap(c), f: 1, ch: cap(c) })), { l: isMac ? 'return' : 'Enter', f: 1.9, a: 'enter' }],
@@ -1950,7 +1951,7 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     let dragWin = null, track = null, longPressTimer = null;
 
     vp.addEventListener('pointerdown', e => {
-      if (state.pencilMode || e.target.closest('.remote-ctx')) return;
+      if (state.pencilMode || e.target.closest('.remote-ctx, .win-start-flyout, #btnWinStart')) return;
       $('remoteCtx').classList.remove('open');
       $('winStartFlyout').classList.remove('open');
       wakeToolbar();

@@ -5652,11 +5652,13 @@ function simPhoneScanQr() {
 }
 function renderQrPop() {
   const layer = document.querySelector('#win .qr-layer');
-  if (!layer) return;
-  if (!qrPop || S.page !== 'devices') { layer.innerHTML = ''; return; }
+  const syncQrBtn = () => document.querySelector('#code-split-bar .split-qr')?.classList.toggle('open', Boolean(qrPop && S.page === 'devices'));
+  if (!layer) { syncQrBtn(); return; }
+  if (!qrPop || S.page !== 'devices') { layer.innerHTML = ''; syncQrBtn(); return; }
   if (!qrPop.scannedBy && !S.codes.some(c => c.n === qrPop.codeObj.n)) {
-    qrPop = null; layer.innerHTML = ''; return;
+    qrPop = null; layer.innerHTML = ''; syncQrBtn(); return;
   }
+  syncQrBtn();
   const hadPop = !!layer.querySelector('.qr-pop');
   const zh = lang === 'zh';
   const code = qrPop.codeObj.str;
@@ -5805,7 +5807,7 @@ function retry(id) {
 function toggle(key, el) {
   if ((key === 'boot' || key === 'lock' || key === 'awake') && S.set.svc !== 'run') return;
   S.set[key] = !S.set[key];
-  if (el) {
+  if (el && !(key === 'lan' && ui.net)) {
     el.classList.toggle('on', S.set[key]);
     return;
   }
@@ -6844,7 +6846,11 @@ function vdOpenCreate() {
   remote.draft = vdDefaultDraft(h, 'menu');
   renderViewerMenus();
 }
-function vdSetMode(m) { remote.draft.mode = m; renderViewerMenus(); }
+function vdSetMode(m) {
+  remote.draft.mode = m;
+  if (remote.noDisplay) syncRdScreen();
+  renderViewerMenus();
+}
 function vdCreateRemote() {
   const h = vdHost(remote.id), d = remote.draft;
   if (vdSpecError(d)) return;
@@ -7229,7 +7235,7 @@ function rdPopHtml() {
   } else {
     const a = remote.au;
     const slider = (k, lb, v) => `<div class="vd-row ${v ? '' : 'zero'} ${k === 'hvol' && !v ? 'muted' : ''}"><span class="vd-lb">${lb}</span><input type="range" name="rd-${k}" min="0" max="100" value="${v}"
-          oninput="rdVol('${k}',+this.value,this)" onchange="syncRdToolbar()"><span class="vol">${v}%</span></div>`;
+          oninput="rdVol('${k}',+this.value,this)" onchange="syncRdToolbar();renderViewerMenus()"><span class="vol">${v}%</span></div>`;
     body = row(t('aRemote'), chips({ on: String(!!a.on) }, 'rdA', 'on', [['true', t('aOn')], ['false', t('aMutedChip')]]))
       + slider('vol', t('aVol'), a.on ? a.vol : 0)
       + slider('hvol', t('aSpk'), a.hvol)

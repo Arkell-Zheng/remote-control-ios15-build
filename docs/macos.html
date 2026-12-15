@@ -4185,7 +4185,7 @@ document.addEventListener('pointerdown', e => {
   }
   if (e.button !== 0) return;
   const pillBar = e.target.closest?.('.rd-win.full .rd-bar');
-  if (pillBar && !e.target.closest('button, input, .rd-badge')) {
+  if (pillBar && !e.target.closest('button, input, .rd-badge, .mac-hevc-badge')) {
     const rw = pillBar.closest('.rd-win.full');
     const br = pillBar.getBoundingClientRect(), rr = rw.getBoundingClientRect();
     const curLeft = br.left - rr.left;
@@ -4195,7 +4195,7 @@ document.addEventListener('pointerdown', e => {
     return;
   }
   const h = e.target.closest?.('[data-drag]');
-  if (h && !e.target.closest('button, input, .caps span, .mac-tl-dot, .mac-tl-grp, .rd-tools, .rd-badge')) {
+  if (h && !e.target.closest('button, input, .caps span, .mac-tl-dot, .mac-tl-grp, .rd-tools, .rd-badge, .mac-hevc-badge')) {
     const el = h.closest('#win, .rd-win, .term-win, .mac-local-win');
     if (el && !el.classList.contains('full') && !el.classList.contains('maxed') && !el.classList.contains('max')) {
       drag = { kind: 'desk', id: h.dataset.drag, el, ew: el.offsetWidth, sx: e.clientX, sy: e.clientY, ox: el.offsetLeft, oy: el.offsetTop };
@@ -5505,7 +5505,7 @@ function applyLangChrome() {
   if (btnAsk) btnAsk.textContent = lang === 'zh' ? '模拟请求记住' : 'Simulate Remember Request';
   const btnDrop = document.getElementById('btn-drop');
   if (btnDrop) btnDrop.textContent = lang === 'zh' ? '模拟断线' : 'Simulate Drop';
-  document.querySelectorAll('#demo-seg [data-d]').forEach(x => x.textContent = x.dataset.d === 'pc' ? (lang === 'zh' ? '电脑' : 'Desktop') : (lang === 'zh' ? '手机' : 'Android'));
+  document.querySelectorAll('#demo-seg [data-d]').forEach(x => x.textContent = x.dataset.d === 'mac' ? 'macOS' : x.dataset.d === 'pc' ? 'Windows' : (lang === 'zh' ? '手机' : 'Android'));
   const btnRst = document.getElementById('btn-reset');
   if (btnRst) btnRst.textContent = lang === 'zh' ? '重置' : 'Reset';
   renderScMenu();
@@ -6652,6 +6652,7 @@ function toggle(key, el) {
   S.set[key] = !S.set[key];
   if (el) {
     el.classList.toggle('on', S.set[key]);
+    if (key === 'lan' && ui.net?.phase === 'done' && ui.net.open) render();
     return;
   }
   render();
@@ -7009,6 +7010,7 @@ function rowHtml(d) {
 }
 
 function openMacPermWizard(simulateMissing = false) {
+  closeMacSheet();
   if (!S.macPerm) S.macPerm = { acc: true, scr: true, showWizard: false, asked: false, details: false, confirmReset: false, skipped: false };
   if (simulateMissing) { S.macPerm.acc = false; S.macPerm.scr = false; S.macPerm.asked = false; S.macPerm.details = false; S.macPerm.confirmReset = false; }
   S.macPerm.showWizard = true;
@@ -8171,18 +8173,18 @@ function rdPopHtml() {
         ? `<div class="vd-it" onclick="shell.cmdAsCtrl=!shell.cmdAsCtrl;renderViewerMenus();vdRdToast(shell.cmdAsCtrl?(lang==='zh'?'已启用：⌘ 当作 Ctrl（Mac 习惯）':'Enabled: ⌘ Acts as Ctrl'):(lang==='zh'?'已关闭：按原键位透传':'Disabled: Raw modifier passthrough'),1500,true)"><span style="color:${shell.cmdAsCtrl ? 'var(--accent-text)' : 'var(--text-2)'};display:flex">${ic('cad')}</span><span class="nm2">${lang === 'zh' ? '⌘ 当作 Ctrl（Mac 习惯）' : '⌘ Acts as Ctrl (Mac Habits)'}</span><span class="pv-chk ${shell.cmdAsCtrl ? 'on' : ''}"></span></div>`
         : '')
       + `<div class="vd-it" onclick="remote.pop=null;vdToggleGameMouse()"><span style="color:${remote.gameMouse ? 'var(--accent-text)' : 'var(--text-2)'};display:flex">${ic('mouse')}</span><span class="nm2">${esc(t('moreGameMouse'))}</span><span class="more-hint">${remote.gameMouse ? esc(t('moreGameMouseHint')) : ''}</span></div>`
-      + `<div class="vd-it" onclick="remote.pop=null;rdToggleRelease()"><span style="color:var(--text-2);display:flex">${ic('lock')}</span><span class="nm2">${esc(t('rdReleaseTitle'))}</span><span class="more-hint">${esc(hkCap)}</span></div>`
+      + `<div class="vd-it" onclick="remote.pop=null;renderViewerMenus();rdToggleRelease()"><span style="color:var(--text-2);display:flex">${ic('lock')}</span><span class="nm2">${esc(t('rdReleaseTitle'))}</span><span class="more-hint">${esc(hkCap)}</span></div>`
       + `<div class="sep"></div>`
       + (isMacHost
         ? `<div class="vd-it" onclick="remote.pop=null;vdRdToast(lang==='zh'?'已发送 ⌘+Space 聚焦搜索':'Sent ⌘+Space Spotlight',1400,true);renderViewerMenus()"><span style="color:var(--text-2);display:flex">${ic('cad')}</span><span class="nm2">${lang === 'zh' ? '发送 Spotlight 聚焦' : 'Send Spotlight'}</span><span class="more-hint">⌘+Space</span></div>
            <div class="vd-it" onclick="remote.pop=null;vdRdToast(lang==='zh'?'已发送 macOS 锁屏快捷键':'Sent macOS Lock Screen',1400,true);renderViewerMenus()"><span style="color:var(--text-2);display:flex">${ic('lock')}</span><span class="nm2">${lang === 'zh' ? '锁定 macOS 屏幕' : 'Lock macOS Screen'}</span><span class="more-hint">⌃+⌘+Q</span></div>
            <div class="vd-it" onclick="remote.pop=null;vdRdToast(lang==='zh'?'已发送调度中心 (Mission Control)':'Sent Mission Control (⌃↑)',1400,true);renderViewerMenus()"><span style="color:var(--text-2);display:flex">${ic('monitor')}</span><span class="nm2">${lang === 'zh' ? '调度中心 (Mission Control)' : 'Mission Control'}</span><span class="more-hint">⌃+↑</span></div>`
-        : `<div class="vd-it" onclick="remote.pop=null;rdFlash('cad')"><span style="color:var(--text-2);display:flex">${ic('cad')}</span><span class="nm2">${esc(t('moreSendSas'))}</span><span class="more-hint">⌃+⌘+⌫</span></div>`)
+        : `<div class="vd-it" onclick="remote.pop=null;renderViewerMenus();rdFlash('cad')"><span style="color:var(--text-2);display:flex">${ic('cad')}</span><span class="nm2">${esc(t('moreSendSas'))}</span><span class="more-hint">⌃+⌘+⌫</span></div>`)
       + `<div class="vd-it" onclick="remote.pop=null;openTerm('${remote.id}')"><span style="color:var(--text-2);display:flex">${ic('term')}</span><span class="nm2">${esc(t('moreTerm'))}</span><span class="more-hint">${isMacHost ? 'zsh' : 'PowerShell'}</span></div>`;
   } else {
     const a = remote.au;
     const slider = (k, lb, v) => `<div class="vd-row ${v ? '' : 'zero'} ${k === 'hvol' && !v ? 'muted' : ''}"><span class="vd-lb">${lb}</span><input type="range" name="rd-${k}" min="0" max="100" value="${v}"
-          oninput="rdVol('${k}',+this.value,this)" onchange="syncRdToolbar()"><span class="vol">${v}%</span></div>`;
+          oninput="rdVol('${k}',+this.value,this)" onchange="syncRdToolbar();renderViewerMenus()"><span class="vol">${v}%</span></div>`;
     body = row(t('aRemote'), chips({ on: String(!!a.on) }, 'rdA', 'on', [['true', t('aOn')], ['false', t('aMutedChip')]]))
       + slider('vol', t('aVol'), a.on ? a.vol : 0)
       + slider('hvol', t('aSpk'), a.hvol)
