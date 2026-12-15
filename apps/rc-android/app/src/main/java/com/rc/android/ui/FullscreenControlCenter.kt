@@ -94,6 +94,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rc.android.input.KbmBlankTapMode
+import com.rc.android.input.KbmCameraMode
+import com.rc.android.input.KbmGyroMode
+import com.rc.android.input.KbmImportResult
+import com.rc.android.input.KbmProfile
 import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.input.VirtualGamepadLayoutConfig
 import com.rc.android.model.AudioState
@@ -116,6 +121,8 @@ internal enum class ControlCenterPage {
     Quality,
     Audio,
     Gamepad,
+    KeyboardMouse,
+    KeyboardMouseProfiles,
     Security,
     KeyboardShortcuts,
     Guide,
@@ -126,7 +133,8 @@ internal fun FullscreenControlCenterPopover(
     state: RcUiState,
     liveStats: State<LiveStats>,
     menuPage: ControlCenterPage,
-    onCaptureMouse: (() -> Unit)?,
+    gameMouseArmed: Boolean = false,
+    onCaptureMouse: ((Boolean) -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
     gamepadLayout: VirtualGamepadLayoutConfig,
     onGamepadLayoutChange: (VirtualGamepadLayoutConfig) -> Unit,
@@ -145,6 +153,26 @@ internal fun FullscreenControlCenterPopover(
     onToggleVirtualGamepad: (Boolean) -> Unit,
     onStartEditGamepadLayout: () -> Unit,
     onInstallGamepadDriver: () -> Unit,
+    activeKbmProfile: KbmProfile,
+    kbmProfiles: List<KbmProfile>,
+    deletedKbmProfileName: String?,
+    onToggleVirtualKbm: (Boolean) -> Unit,
+    onSelectKbmProfile: (String) -> Unit,
+    onSetKbmCameraMode: (KbmCameraMode) -> Unit,
+    onSetKbmBlankTapMode: (KbmBlankTapMode) -> Unit,
+    onSetKbmSensitivity: (Float) -> Unit,
+    onSetKbmOpacity: (Float) -> Unit,
+    hasGyroscope: Boolean = true,
+    onSetKbmGyroMode: (KbmGyroMode) -> Unit = {},
+    onSetKbmGyroSensitivity: (Float) -> Unit = {},
+    onStartEditKbmLayout: () -> Unit,
+    onCreateKbmProfile: () -> Unit,
+    onRenameKbmProfile: (String, String) -> Unit,
+    onDuplicateKbmProfile: (String) -> Unit,
+    onDeleteKbmProfile: (String) -> Unit,
+    onUndoDeleteKbmProfile: () -> Unit,
+    onExportKbmShareCode: (KbmProfile) -> String,
+    onImportKbmShareCode: (String) -> KbmImportResult,
     onTogglePrivacyScreen: () -> Unit,
     onToggleAutoPrivacy: () -> Unit,
     onToggleLockOnDisconnect: () -> Unit,
@@ -195,7 +223,8 @@ internal fun FullscreenControlCenterPopover(
             AnimatedContent(
                 targetState = menuPage,
                 transitionSpec = {
-                    val goingForward = targetState != ControlCenterPage.Root && initialState == ControlCenterPage.Root
+                    val goingForward = (targetState != ControlCenterPage.Root && initialState == ControlCenterPage.Root) ||
+                        (initialState == ControlCenterPage.KeyboardMouse && targetState == ControlCenterPage.KeyboardMouseProfiles)
                     if (goingForward) {
                         (fadeIn(tween(150)) + slideInHorizontally(tween(170)) { it / 5 }) togetherWith
                             (fadeOut(tween(110)) + slideOutHorizontally(tween(150)) { -it / 6 })
@@ -221,6 +250,7 @@ internal fun FullscreenControlCenterPopover(
                         onToggleEdgeAutoHide = onToggleEdgeAutoHide,
                         onNativeMultiTouchChange = onNativeMultiTouchChange,
                         morphOrderCount = morphOrder.size,
+                        gameMouseArmed = gameMouseArmed,
                         onCaptureMouse = onCaptureMouse,
                         onNavigate = onNavigate,
                     )
@@ -260,6 +290,42 @@ internal fun FullscreenControlCenterPopover(
                         onStartEditLayout = onStartEditGamepadLayout,
                         onLayoutChange = onGamepadLayoutChange,
                         onInstallDriver = onInstallGamepadDriver,
+                    )
+
+                    ControlCenterPage.KeyboardMouse -> ControlCenterKbmPage(
+                        enabled = state.virtualKbmOpen,
+                        activeProfile = activeKbmProfile,
+                        profiles = kbmProfiles,
+                        strings = s.kbmStrings,
+                        onBack = { onNavigate(ControlCenterPage.Root) },
+                        onToggleEnabled = onToggleVirtualKbm,
+                        onSelectProfile = onSelectKbmProfile,
+                        onOpenManageProfiles = { onNavigate(ControlCenterPage.KeyboardMouseProfiles) },
+                        onSetCameraMode = onSetKbmCameraMode,
+                        onSetBlankTapMode = onSetKbmBlankTapMode,
+                        onSetSensitivity = onSetKbmSensitivity,
+                        onSetOpacity = onSetKbmOpacity,
+                        onOpenEditLayout = onStartEditKbmLayout,
+                        hasGyroscope = hasGyroscope,
+                        onSetGyroMode = onSetKbmGyroMode,
+                        onSetGyroSensitivity = onSetKbmGyroSensitivity,
+                    )
+
+                    ControlCenterPage.KeyboardMouseProfiles -> ControlCenterKbmProfilesPage(
+                        activeProfileId = activeKbmProfile.id,
+                        profiles = kbmProfiles,
+                        isPortrait = cfg.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT,
+                        strings = s.kbmStrings,
+                        onBack = { onNavigate(ControlCenterPage.KeyboardMouse) },
+                        onSelectProfile = onSelectKbmProfile,
+                        onCreateProfile = onCreateKbmProfile,
+                        onRenameProfile = onRenameKbmProfile,
+                        onDuplicateProfile = onDuplicateKbmProfile,
+                        onDeleteProfile = onDeleteKbmProfile,
+                        deletedProfileName = deletedKbmProfileName,
+                        onUndoDelete = onUndoDeleteKbmProfile,
+                        onExportShareCode = onExportKbmShareCode,
+                        onImportShareCode = onImportKbmShareCode,
                     )
 
                     ControlCenterPage.Security -> ControlCenterSecurityPage(
@@ -317,7 +383,8 @@ private fun ControlCenterRootPage(
     onToggleEdgeAutoHide: (Boolean) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
     morphOrderCount: Int,
-    onCaptureMouse: (() -> Unit)?,
+    gameMouseArmed: Boolean,
+    onCaptureMouse: ((Boolean) -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
 ) {
     val s = RcL10n.current
@@ -429,8 +496,8 @@ private fun ControlCenterRootPage(
                 title = if (s.isEn) "Native multi-touch" else "原生多点触控",
                 subtitle = if (!state.hostSupportsMultiTouch) {
                     if (s.isEn) "Requires a supported Windows host and input permission" else "需要支持此功能的 Windows 被控端和输入权限"
-                } else if (s.isEn) "In Direct mode, pinch the remote content instead of the local picture"
-                else "直触时用双指缩放远程内容，而不是本地画面",
+                } else if (s.isEn) "Pass multi-touch · best with scaling"
+                else "多指直传远程，建议配合缩放",
                 checked = state.nativeMultiTouch,
                 enabled = state.hostSupportsMultiTouch,
                 onCheckedChange = onNativeMultiTouchChange,
@@ -480,19 +547,19 @@ private fun ControlCenterRootPage(
             summary = if (state.privacyScreen) s.fsPrivacyOnShort else s.fsSystemControlShort,
             onClick = { onNavigate(ControlCenterPage.Security) },
         )
-        if (onCaptureMouse != null) P2NavRow(
-            icon = Icons.Rounded.Mouse,
-            title = if (s.isEn) "Game mouse" else "游戏鼠标",
-            subtitle = if (s.isEn) "Capture external mouse · Esc or Back releases" else "捕获外接鼠标 · 按 Esc 或返回即可释放",
-            summary = if (s.isEn) "Capture" else "启用",
-            onClick = onCaptureMouse,
-        )
         if (!state.hostMac) P2NavRow(
             icon = Icons.Rounded.SportsEsports,
             title = s.fsNavGamepadTitle,
             subtitle = s.fsNavGamepadSub,
             summary = if (state.virtualGamepadOpen) s.fsStateOn else s.fsStateOff,
             onClick = { onNavigate(ControlCenterPage.Gamepad) },
+        )
+        P2NavRow(
+            icon = VirtualKbmIcon,
+            title = s.kbmStrings.title,
+            subtitle = s.kbmStrings.subtitle,
+            summary = if (state.virtualKbmOpen) s.kbmStrings.stateOn else s.kbmStrings.stateOff,
+            onClick = { onNavigate(ControlCenterPage.KeyboardMouse) },
         )
 
         P2MenuSep()
@@ -504,6 +571,12 @@ private fun ControlCenterRootPage(
             subtitle = if (s.isEn) "Drag to reorder · add or remove keys" else "拖拽排序 · 增删按键",
             summary = if (s.isEn) "$morphOrderCount keys" else "$morphOrderCount 键",
             onClick = { onNavigate(ControlCenterPage.KeyboardShortcuts) },
+        )
+        if (onCaptureMouse != null) P2ToggleRow(
+            title = if (s.isEn) "Game mouse" else "游戏鼠标",
+            subtitle = if (s.isEn) "Capture external mouse · Esc or Back releases" else "捕获外接鼠标 · 按 Esc 或返回即可释放",
+            checked = gameMouseArmed,
+            onCheckedChange = onCaptureMouse,
         )
         P2ToggleRow(
             title = if (s.isEn) "Edge Pill Auto-Hide" else "胶囊贴边缩为光条",
@@ -1080,7 +1153,7 @@ private fun ControlCenterSecurityPage(
 }
 
 @Composable
-private fun P2SubHeader(
+internal fun P2SubHeader(
     title: String,
     onBack: () -> Unit,
 ) {
@@ -1132,7 +1205,7 @@ private fun P2SubHeader(
 }
 
 @Composable
-private fun P2SubHeaderLinkRow(
+internal fun P2SubHeaderLinkRow(
     left: String,
     right: String,
     onRightClick: () -> Unit,
@@ -1185,7 +1258,7 @@ private fun P2SubHeaderLinkRow(
 }
 
 @Composable
-private fun P2SectionLabel(text: String) {
+internal fun P2SectionLabel(text: String) {
     Text(
         text = text,
         color = Color(0x8FEBEBF5),
@@ -1198,7 +1271,7 @@ private fun P2SectionLabel(text: String) {
 }
 
 @Composable
-private fun P2MenuSep(verticalPadding: Dp = 6.dp) {
+internal fun P2MenuSep(verticalPadding: Dp = 6.dp) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1280,7 +1353,7 @@ private fun P2NavRow(
 }
 
 @Composable
-private fun P2ToggleRow(
+internal fun P2ToggleRow(
     title: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
@@ -1370,7 +1443,7 @@ private fun P2ToggleRow(
 }
 
 @Composable
-private fun P2ActionRow(
+internal fun P2ActionRow(
     title: String,
     trailingText: String? = null,
     trailingIcon: ImageVector? = null,
@@ -1421,7 +1494,7 @@ private fun P2ActionRow(
 }
 
 @Composable
-private fun P2PillButton(
+internal fun P2PillButton(
     label: String,
     primary: Boolean = false,
     danger: Boolean = false,
@@ -1463,7 +1536,7 @@ private fun P2PillButton(
 }
 
 @Composable
-private fun P2StatusBadge(
+internal fun P2StatusBadge(
     text: String,
     accentGreen: Boolean,
 ) {
@@ -1553,7 +1626,7 @@ private fun P2Switch(
 }
 
 @Composable
-private fun P2SegmentedBar(
+internal fun P2SegmentedBar(
     options: List<Pair<Int, String>>,
     selectedValue: Int,
     onSelect: (Int) -> Unit,
@@ -1727,7 +1800,7 @@ private fun P2AudioSliderRow(
 }
 
 @Composable
-private fun P2GamepadSliderRow(
+internal fun P2GamepadSliderRow(
     label: String,
     valueText: String,
     fraction: Float,

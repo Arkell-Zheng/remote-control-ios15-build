@@ -465,6 +465,9 @@ class MainActivity : ComponentActivity() {
 
                             AppLayer.Fullscreen -> {
                                 val hostCursor = vm.hostCursor.collectAsState()
+                                val virtualKbmProfiles by vm.virtualKbmProfiles.collectAsState()
+                                val virtualKbmPillPositions by vm.virtualKbmPillPositions.collectAsState()
+                                val deletedKbmProfileName by vm.deletedKbmProfileName.collectAsState()
                                 FullscreenScreen(
                                     state = state,
                                     liveStats = liveStats,
@@ -498,6 +501,8 @@ class MainActivity : ComponentActivity() {
                                     onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
+                                    onMouseDelta = { dx, dy -> vm.sendMouseDelta(dx, dy) },
+                                    onReleaseAllInput = { vm.releaseAllInput() },
                                     externalMouseState = vm.externalMouseState,
                                     gameMouse = gameMouse,
                                     onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },
@@ -513,6 +518,28 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onInstallGamepadDriver = { vm.installGamepadDriver() },
                                     onDismissGamepadDriverBanner = { vm.dismissGamepadDriverBanner() },
+                                    virtualKbmProfiles = virtualKbmProfiles,
+                                    kbmPillPositions = virtualKbmPillPositions,
+                                    deletedKbmProfileName = deletedKbmProfileName,
+                                    onToggleVirtualKbm = { vm.setVirtualKbmOpen(it) },
+                                    onAcknowledgeKbmRiskNotice = vm::acknowledgeVirtualKbmRiskNotice,
+                                    onSelectKbmProfile = { vm.selectKbmProfile(it) },
+                                    onSetKbmCameraMode = { vm.setKbmCameraMode(it) },
+                                    onSetKbmBlankTapMode = { vm.setVirtualKbmBlankTapMode(it) },
+                                    onSetKbmSensitivity = { vm.setKbmSensitivity(it) },
+                                    onSetKbmOpacity = { vm.setKbmOpacity(it) },
+                                    onSetKbmGyroMode = { vm.setKbmGyroMode(it) },
+                                    onSetKbmGyroSensitivity = { vm.setKbmGyroSensitivity(it) },
+                                    onSaveKbmPillPos = { portrait, pos -> vm.saveVirtualKbmPillPos(portrait, pos) },
+                                    onSaveKbmLayout = { portrait, controls -> vm.saveKbmLayout(portrait, controls) },
+                                    onCreateKbmProfile = { vm.createKbmProfile() },
+                                    onRenameKbmProfile = { id, name -> vm.renameKbmProfile(id, name) },
+                                    onDuplicateKbmProfile = { vm.duplicateKbmProfile(it) },
+                                    onDeleteKbmProfile = { vm.deleteKbmProfile(it) },
+                                    onUndoDeleteKbmProfile = { vm.undoDeleteKbmProfile() },
+                                    onExportKbmShareCode = { vm.exportKbmShareCode(it) },
+                                    onImportKbmShareCode = { vm.importKbmShareCode(it) },
+                                    onRegisterKbmReleaseHook = { vm.registerKbmReleaseHook(it) },
                                     onSurfaceReady = { vm.attachSurface(AppLayer.Fullscreen, it) },
                                     onSurfaceDestroyed = { vm.detachSurface(AppLayer.Fullscreen, it) },
                                 )
@@ -737,7 +764,18 @@ class MainActivity : ComponentActivity() {
         vm.clipboardFocus(false)
         gameMouse.releaseByUser()
         super.onPause()
-        if (!isChangingConfigurations) vm.onGamepadPause()
+        if (!isChangingConfigurations) {
+            vm.onGamepadPause()
+            vm.releaseVirtualKbm()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) vm.releaseVirtualKbm()
     }
 
     override fun onStop() {

@@ -13,9 +13,13 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.isBackPressed
 import androidx.compose.ui.input.pointer.isForwardPressed
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -30,7 +34,6 @@ import com.rc.android.input.GameMouseCapture
 import com.rc.android.model.HostCursor
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.RcUiState
-import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -166,6 +169,7 @@ internal fun Modifier.externalMousePointerInput(
 @OptIn(ExperimentalComposeUiApi::class)
 internal fun Modifier.trackpadGestureInput(
     allowDirectMultiTouch: Boolean,
+    nativeInteractive: Boolean,
     bridge: FullscreenGestureBridge,
     cancelTapSignal: Int = 0,
 ): Modifier = composed {
@@ -177,7 +181,7 @@ internal fun Modifier.trackpadGestureInput(
             cancelPendingTapAction?.invoke()
         }
     }
-    this.pointerInput(allowDirectMultiTouch) {
+    this.pointerInput(allowDirectMultiTouch, nativeInteractive) {
         val touchSlop = viewConfiguration.touchSlop
         val dragMicroSlopPx = with(bridge.density) { 6.dp.toPx() }
         var pendingTapJob: Job? = null
@@ -354,14 +358,9 @@ internal fun Modifier.trackpadGestureInput(
     )
 
     try {
-        awaitEachGesture {
-            val firstDown = awaitFirstDown(requireUnconsumed = false)
+        suspend fun AwaitPointerEventScope.handleGesture(firstDown: PointerInputChange) {
+            if (firstDown.type == PointerType.Mouse || (nativeInteractive && firstDown.type == PointerType.Touch)) return
             val st = bridge.currentState()
-            if (firstDown.type == PointerType.Mouse || (allowDirectMultiTouch && firstDown.type == PointerType.Touch &&
-                st.nativeMultiTouch && st.hostSupportsMultiTouch && st.touchMode == TouchMode.Direct &&
-                st.sessionPhase == SessionPhase.Connected && !bridge.currentMenuExpanded())) {
-                return@awaitEachGesture
-            }
             firstDown.consume()
             bridge.onCancelScrollFling()
             bridge.onCancelLongPressRing()
@@ -380,7 +379,7 @@ internal fun Modifier.trackpadGestureInput(
                     val ev = awaitPointerEvent()
                     ev.changes.forEach { it.consume() }
                 } while (ev.changes.any { it.pressed })
-                return@awaitEachGesture
+                return
             }
 
             // 1. Hardware Stylus / Pen path (PT_PEN with pressure in BOTH modes)
@@ -415,7 +414,24 @@ internal fun Modifier.trackpadGestureInput(
                 } finally {
                     // Nothing lingering
                 }
-                return@awaitEachGesture
+                return
+            }
+
+            // Only a fresh, unconsumed DOWN joins this gesture. A stationary KBM stick
+            // may not consume every frame; conversely, MMO can claim our drag mid-stream.
+            val blankIds = if (st.virtualKbmOpen) mutableSetOf(firstDown.id) else null
+            fun PointerEvent.consumeGesturePositions(): List<Offset>? {
+                val pressed = ArrayList<Offset>(changes.size)
+                for (change in changes) {
+                    if (blankIds != null && change.id !in blankIds) {
+                        if (change.type == PointerType.Mouse || !change.changedToDown()) continue
+                        blankIds.add(change.id)
+                    }
+                    if (change.isConsumed) return null // Cancel, never turn a claimed drag into a tap.
+                    change.consume()
+                    if (change.pressed) pressed.add(change.position) else blankIds?.remove(change.id)
+                }
+                return pressed
             }
 
             // 2. Direct Touch Mode (unified across all zoom levels):
@@ -447,8 +463,7 @@ internal fun Modifier.trackpadGestureInput(
                             bridge.onCancelLongPressRing()
                             continue
                         }
-                        event.changes.forEach { it.consume() }
-                        val pressed = event.changes.filter { it.pressed }.map { it.position }
+                        val pressed = event.consumeGesturePositions() ?: break
                         val done = directCtrl.onPointerUpdate(pressed, SystemClock.uptimeMillis())
                         if (directCtrl.mode != DirectGesture.Pending) {
                             bridge.onCancelLongPressRing()
@@ -465,7 +480,7 @@ internal fun Modifier.trackpadGestureInput(
                     bridge.onDirectDragPos(null)
                     directCtrl.onGestureFinally()
                 }
-                return@awaitEachGesture
+                return
             }
 
             // 3. Precision Trackpad Mode (laptop Precision Touchpad: deferred Tap 1 for tap-and-drag,
@@ -502,8 +517,7 @@ internal fun Modifier.trackpadGestureInput(
                         bridge.onCancelLongPressRing()
                         continue
                     }
-                    event.changes.forEach { it.consume() }
-                    val pressed = event.changes.filter { it.pressed }.map { it.position }
+                    val pressed = event.consumeGesturePositions() ?: break
                     val done = trackpadCtrl.onPointerUpdate(pressed, SystemClock.uptimeMillis())
                     if (trackpadCtrl.mode != PadGesture.Pending) {
                         bridge.onCancelLongPressRing()
@@ -515,6 +529,17 @@ internal fun Modifier.trackpadGestureInput(
             } finally {
                 bridge.onCancelLongPressRing()
                 trackpadCtrl.onGestureFinally()
+            }
+        }
+        awaitEachGesture {
+            val first = awaitFirstDown(requireUnconsumed = false)
+            if (!first.isConsumed) handleGesture(first)
+
+            // awaitEachGesture normally waits for *all* fingers up. Allow repeated
+            // blank-area gestures while another finger keeps a KBM control held.
+            while (bridge.currentState().virtualKbmOpen && currentEvent.changes.any { it.pressed }) {
+                val next = awaitPointerEvent().changes.firstOrNull { it.changedToDown() } ?: continue
+                handleGesture(next)
             }
         }
     } finally {
