@@ -192,11 +192,27 @@ impl PrivacyController {
             }),
         };
         if let Some(vd) = &ctrl.inner.vdisplay { vd.bind_display_gate(Arc::downgrade(&ctrl.inner)); }
-        if !cfg!(test) && let Err(e) = ctrl.recover_from_marker(false, true) {
-            ctrl.mark_restore_pending(None, None, true);
-            log!("privacy: retained recovery file {}: {e:#}", ctrl.inner.recovery_file.display());
+        if !cfg!(test) {
+            if ctrl.inner.recovery_file.exists() {
+                *ctrl.inner.recovery.lock().unwrap() = Some(PendingRestore {
+                    owner: None,
+                    target: None,
+                    lock_first: true,
+                    keep_extra: None,
+                });
+            }
+            let bg = ctrl.clone();
+            let _ = std::thread::Builder::new().name("rc-privacy-init".into()).spawn(move || {
+                let _op = bg.inner.op_lock.lock().unwrap();
+                if bg.inner.state.lock().unwrap().is_none() && bg.inner.recovery_file.exists() {
+                    if let Err(e) = bg.recover_from_marker(false, true) {
+                        bg.mark_restore_pending(None, None, true);
+                        log!("privacy: retained recovery file {}: {e:#}", bg.inner.recovery_file.display());
+                    }
+                }
+                bg.restore_dpi_if_idle();
+            });
         }
-        if !cfg!(test) { ctrl.restore_dpi_if_idle(); }
         ctrl
     }
 

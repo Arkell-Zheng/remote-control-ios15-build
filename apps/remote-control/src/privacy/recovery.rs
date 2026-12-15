@@ -344,9 +344,9 @@ impl PrivacyController {
                 same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) ||
                     same_luid(p.targetInfo.adapterId, q.sourceInfo.adapterId)
             })) {
-            // Missing legacy keys do not establish a disconnection or a new boot.
-            self.lock_for_recovery(lock_first)?;
-            self.verify_current_layout(temporary, /* same_boot */ true, /* require_physical */ true, false)?;
+            let headless = confirmed_headless_now(&before, &all, &managed);
+            if headless { lock_headless()?; } else { self.lock_for_recovery(lock_first)?; }
+            self.verify_current_layout(temporary, /* same_boot */ true, /* require_physical */ !headless, false)?;
             return self.finish_marker_recovery(recovered_icons);
         }
         let (paths, modes) = self.remap_snapshot(&physical, &raw_modes, &device_paths, &all)?;

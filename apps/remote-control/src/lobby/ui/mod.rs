@@ -127,7 +127,7 @@ enum UpdatePhase {
         done: u64,
         total: Option<u64>,
     },
-    ReadyToApply(std::path::PathBuf, String),
+    ReadyToApply(std::path::PathBuf, String, String),
     Error(String),
 }
 
@@ -141,10 +141,10 @@ impl SelfUpdate {
         self.state.lock().unwrap().clone()
     }
 
-    fn take_ready(&self) -> Option<(std::path::PathBuf, String)> {
+    fn take_ready(&self) -> Option<(std::path::PathBuf, String, String)> {
         let mut s = self.state.lock().unwrap();
-        if let UpdatePhase::ReadyToApply(path, ver) = &*s {
-            let out = (path.clone(), ver.clone());
+        if let UpdatePhase::ReadyToApply(path, ver, sha) = &*s {
+            let out = (path.clone(), ver.clone(), sha.clone());
             *s = UpdatePhase::Idle;
             Some(out)
         } else {
@@ -220,7 +220,7 @@ impl SelfUpdate {
                         worker_ctx.request_repaint();
                     }
                 })) {
-                    Ok(path) => UpdatePhase::ReadyToApply(path, version.clone()),
+                    Ok(path) => UpdatePhase::ReadyToApply(path, version.clone(), manifest.sha256.clone()),
                     Err(e) => UpdatePhase::Error(format!("{e:#}")),
                 },
                 Err(e) => UpdatePhase::Error(format!("{e:#}")),
@@ -624,7 +624,7 @@ impl host::LobbyApp for App {
                 }
             }
         }
-        if let Some((stage, expected_ver)) = self.self_update.take_ready() {
+        if let Some((stage, expected_ver, expected_sha)) = self.self_update.take_ready() {
             let controlling_others = !self.b.sessions().is_empty();
             let being_controlled = snap.hosting.is_some();
             if controlling_others {
@@ -639,7 +639,9 @@ impl host::LobbyApp for App {
                     let msg = format!("{e:#}");
                     self.self_update.fail(msg.clone());
                     self.toast(Tone::Warn, msg);
-                } else if let Err(e) = crate::update::spawn_apply_for_attempt(&stage, svc, true, Some(&expected_ver), None, None) {
+                } else if let Err(e) = crate::update::spawn_apply_for_attempt(
+                    &stage, svc, true, Some(&expected_ver), Some(&expected_sha), None, None,
+                ) {
                     let msg = format!("{e:#}");
                     self.self_update.fail(msg.clone());
                     self.toast(Tone::Err, msg);

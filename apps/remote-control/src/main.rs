@@ -263,6 +263,8 @@ enum DesktopCmd {
     },
     /// Show whether the service is installed and running, and its device id.
     ServiceStatus,
+    /// Restart the installed background service.
+    RestartService,
     /// Manage the SudoVDA virtual display driver and local virtual displays.
     Vdisplay(cli::VdisplayArgs),
     /// Check for a newer release and optionally download and install it.
@@ -699,6 +701,7 @@ fn run_desktop(cmd: DesktopCmd) -> Result<()> {
             install::uninstall(from_lobby.as_deref(), lobby_pid)
         }
         DesktopCmd::ServiceStatus => install::status(),
+        DesktopCmd::RestartService => install::restart_service(),
         DesktopCmd::Vdisplay(a) => cli::vdisplay(a),
         DesktopCmd::Update(a) => update::run_cli(a),
         DesktopCmd::Deploy(a) => deploy::run_cli(a),

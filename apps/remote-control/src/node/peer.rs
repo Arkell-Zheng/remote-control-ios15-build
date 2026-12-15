@@ -440,11 +440,13 @@ async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
     loop {
         match meet::next_hi(&conn).await {
             Ok(Some((Msg::AdminReq { kind, payload }, send))) => {
-                let reply = sh.handle_admin(from, kind, payload).await;
-                if let Err(e) = meet::answer(send, &reply).await {
-                    log!("outgoing admin answer to {}: {e:#}", from.fmt_short());
-                    break;
-                }
+                let sh = sh.clone();
+                tokio::spawn(async move {
+                    let reply = sh.handle_admin(from, kind, payload).await;
+                    if let Err(e) = meet::answer(send, &reply).await {
+                        log!("outgoing admin answer to {}: {e:#}", from.fmt_short());
+                    }
+                });
             }
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => break,
@@ -747,11 +749,13 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 }
             }
             Ok(Some((Msg::AdminReq { kind, payload }, send))) => {
-                let reply = sh.handle_admin(from, kind, payload).await;
-                if let Err(e) = meet::answer(send, &reply).await {
-                    log!("admin answer to {}: {e:#}", from.fmt_short());
-                    break;
-                }
+                let sh = sh.clone();
+                tokio::spawn(async move {
+                    let reply = sh.handle_admin(from, kind, payload).await;
+                    if let Err(e) = meet::answer(send, &reply).await {
+                        log!("admin answer to {}: {e:#}", from.fmt_short());
+                    }
+                });
             }
             Ok(_) => break,
             Err(e) => {

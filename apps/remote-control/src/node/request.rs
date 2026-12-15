@@ -734,7 +734,13 @@ impl Shared {
             let st = self.st.lock().unwrap();
             self.ensure_update_idle(&st, from)?;
             crate::update::spawn_apply_for_attempt(
-                &stage, svc, !svc || self.lobby_open(&st), Some(next_ver), self.opts.key.parent(), Some(&attempt),
+                &stage,
+                svc,
+                !svc || self.lobby_open(&st),
+                Some(next_ver),
+                Some(&manifest.sha256),
+                self.opts.key.parent(),
+                Some(&attempt),
             )?;
             // Admission sees CLOSE_HANDOFF immediately, before the reply grace period.
             self.pending_update.close();

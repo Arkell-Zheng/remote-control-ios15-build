@@ -225,6 +225,15 @@ pub fn service_exe() -> Option<PathBuf> {
     Some(exe_of(&svc.query_config().ok()?.executable_path.to_string_lossy()))
 }
 
+/// The data directory inferred from the installed service's `--key` argument (`None`: no service or no `--key`).
+pub fn service_data_dir() -> Option<PathBuf> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let svc = mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG).ok()?;
+    let cmd = svc.query_config().ok()?.executable_path;
+    let key = service_key_of(cmd.as_os_str()).ok()??;
+    key.parent().map(Path::to_path_buf)
+}
+
 pub fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -685,6 +694,14 @@ pub fn stop_service_now() -> Result<()> {
         svc.stop()?;
         wait_stopped(&svc)?;
     }
+    Ok(())
+}
+
+/// Restarts the installed Windows service from CLI.
+pub fn restart_service() -> Result<()> {
+    stop_service_and_wait_exit().context("stop service")?;
+    let pid = start_service_fresh().context("start service")?;
+    println!("Service restarted (pid {pid}).");
     Ok(())
 }
 
