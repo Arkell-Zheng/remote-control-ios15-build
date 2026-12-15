@@ -208,8 +208,16 @@ internal class MouseDeltas(private val send: (Int, Int) -> Unit) {
 
 internal enum class GameMouseCursor { SESSION, NATIVE, HIDDEN }
 
-internal fun gameMouseCursor(armed: Boolean, relative: Boolean, absoluteFallback: Boolean, shapeVisible: Boolean) = when {
+internal fun gameMouseCursor(
+    armed: Boolean,
+    relative: Boolean,
+    absoluteFallback: Boolean,
+    shapeVisible: Boolean,
+    touchTrackpad: Boolean = false,
+    trackpadMoved: Boolean = false,
+) = when {
     armed -> GameMouseCursor.HIDDEN
+    touchTrackpad -> if (shapeVisible || trackpadMoved) GameMouseCursor.SESSION else GameMouseCursor.HIDDEN
     relative && absoluteFallback -> GameMouseCursor.NATIVE
     relative || !shapeVisible -> GameMouseCursor.HIDDEN
     else -> GameMouseCursor.SESSION

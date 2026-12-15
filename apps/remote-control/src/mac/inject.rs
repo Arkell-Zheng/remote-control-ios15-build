@@ -8,7 +8,8 @@
 #![allow(dead_code)]
 
 use std::{
-    ffi::c_void,
+    ffi::{c_char, c_int, c_void},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -74,11 +75,75 @@ unsafe extern "C" {
     fn CGEventSetDoubleValueField(e: CGEventRef, field: u32, v: f64);
     fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
     fn CGEventPost(tap: u32, e: CGEventRef);
+    fn CGCursorIsVisible() -> u32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: *const c_void;
+    fn CFStringCreateWithCString(alloc: *const c_void, c_str: *const c_char, encoding: u32) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+}
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+const RTLD_LAZY: c_int = 0x1;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+struct SkyLightCursor {
+    cid: c_int,
+    force_show: unsafe extern "C" fn(c_int) -> c_int,
+}
+
+/// Synthetic `CGEvent` mouse moves do not clear macOS's typing-obscured cursor
+/// state (`NSCursor.setHiddenUntilMouseMoves`). Setting `SetsCursorInBackground`
+/// on our WindowServer connection and calling `SLSForceShowCursor` restores
+/// `CGCursorIsVisible()` so both the Mac desktop and remote viewers show the
+/// pointer again as soon as the user moves it after typing.
+fn skylight_cursor() -> Option<&'static SkyLightCursor> {
+    static SL: OnceLock<Option<SkyLightCursor>> = OnceLock::new();
+    SL.get_or_init(|| unsafe {
+        let handle = dlopen(c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight".as_ptr(), RTLD_LAZY);
+        if handle.is_null() {
+            return None;
+        }
+        let lookup = |primary: &std::ffi::CStr, fallback: &std::ffi::CStr| -> *mut c_void {
+            let p = dlsym(handle, primary.as_ptr());
+            if !p.is_null() { p } else { dlsym(handle, fallback.as_ptr()) }
+        };
+        let main_cid_ptr = lookup(c"SLSMainConnectionID", c"CGSMainConnectionID");
+        let set_prop_ptr = lookup(c"SLSSetConnectionProperty", c"CGSSetConnectionProperty");
+        let force_show_ptr = lookup(c"SLSForceShowCursor", c"CGSForceShowCursor");
+        if main_cid_ptr.is_null() || set_prop_ptr.is_null() || force_show_ptr.is_null() {
+            return None;
+        }
+        let main_cid: unsafe extern "C" fn() -> c_int = std::mem::transmute(main_cid_ptr);
+        let set_prop: unsafe extern "C" fn(c_int, c_int, *const c_void, *const c_void) -> c_int =
+            std::mem::transmute(set_prop_ptr);
+        let force_show: unsafe extern "C" fn(c_int) -> c_int = std::mem::transmute(force_show_ptr);
+        let cid = main_cid();
+        let key = CFStringCreateWithCString(std::ptr::null(), c"SetsCursorInBackground".as_ptr(), K_CF_STRING_ENCODING_UTF8);
+        if !key.is_null() {
+            set_prop(cid, cid, key, kCFBooleanTrue);
+            CFRelease(key);
+        }
+        Some(SkyLightCursor { cid, force_show })
+    })
+    .as_ref()
+}
+
+fn reveal_cursor_if_hidden() {
+    if unsafe { CGCursorIsVisible() } != 0 {
+        return;
+    }
+    if let Some(sl) = skylight_cursor() {
+        unsafe {
+            (sl.force_show)(sl.cid);
+        }
+    }
 }
 
 fn post(e: CGEventRef) {
@@ -375,6 +440,9 @@ impl Injector {
     }
 
     fn move_abs(&mut self, pos: (f64, f64), delta: Option<(i16, i16)>) {
+        if delta.is_some_and(|(dx, dy)| dx != 0 || dy != 0) {
+            reveal_cursor_if_hidden();
+        }
         let (kind, button) = self.move_kind();
         let e = self.mouse_event(kind, button, pos);
         if !e.is_null()
@@ -391,7 +459,21 @@ impl Injector {
 
     pub fn move_to(&mut self, x: u16, y: u16) {
         let p = self.stream_to_desktop(x, y);
-        self.move_abs(p, None);
+        // Absolute events also need motion deltas for cursors hidden while typing.
+        // Rust's float-to-integer cast saturates at the i16 bounds.
+        let (cx, cy) = cursor_location();
+        let raw_dx = p.0 - cx;
+        let raw_dy = p.1 - cy;
+        let mut dx = raw_dx.round() as i16;
+        let mut dy = raw_dy.round() as i16;
+        if dx == 0 && raw_dx.abs() > 1e-3 {
+            dx = raw_dx.signum() as i16;
+        }
+        if dy == 0 && raw_dy.abs() > 1e-3 {
+            dy = raw_dy.signum() as i16;
+        }
+        let delta = (dx, dy);
+        self.move_abs(p, (delta != (0, 0)).then_some(delta));
     }
 
     pub fn move_delta(&mut self, dx: i16, dy: i16) {
@@ -461,6 +543,9 @@ impl Injector {
         let p = self.stream_to_desktop(x, y);
         match phase {
             0 | 2 => {
+                if (p.0 - self.pos.0).abs() > 1e-3 || (p.1 - self.pos.1).abs() > 1e-3 {
+                    reveal_cursor_if_hidden();
+                }
                 let (kind, button) = self.move_kind();
                 let e = self.mouse_event(kind, button, p);
                 if !e.is_null() && self.pen_down {
@@ -639,5 +724,26 @@ mod tests {
         assert_eq!(flags_of(&[0x36, 0x3E]), FLAG_COMMAND | 0x10 | FLAG_CONTROL | 0x2000);
         assert_eq!(flags_of(&[0x35, 0x0C]), 0);
         assert_eq!(flags_of(&held) & !MODIFIER_FLAGS, 0);
+    }
+
+    #[test]
+    #[ignore = "requires unlocked macOS Aqua session with a foreground text field"]
+    fn typing_obscured_cursor_recovers_on_move_to() {
+        let disp = crate::macsys::display_bounds(unsafe { crate::macsys::CGMainDisplayID() });
+        let mut inj = Injector::new(disp);
+        // Ensure cursor starts visible before typing.
+        inj.move_to(20000, 20000);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_ne!(unsafe { CGCursorIsVisible() }, 0, "cursor should start visible");
+
+        // Typing into a focused text field causes macOS to obscure the cursor.
+        inj.text("x");
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(unsafe { CGCursorIsVisible() }, 0, "typing should obscure cursor");
+
+        // Remote pointer move must restore CGCursorIsVisible() to non-zero.
+        inj.move_to(35000, 35000);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_ne!(unsafe { CGCursorIsVisible() }, 0, "move_to must reveal typing-obscured cursor");
     }
 }

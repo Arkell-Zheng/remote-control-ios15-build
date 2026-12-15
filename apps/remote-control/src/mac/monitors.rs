@@ -182,15 +182,29 @@ fn describe(d: CGDirectDisplayID) -> MonitorDesc {
     }
 }
 
-/// The active displays, left to right (then top to bottom), as on Windows.
+/// Keep active displays; if every online display is asleep, keep sleeping non-mirror displays.
 fn enumerate() -> Vec<(CGDirectDisplayID, MonitorDesc)> {
-    let mut v: Vec<(CGDirectDisplayID, MonitorDesc)> = macsys::active_displays()
+    let online = macsys::online_displays();
+    let any_active = online.iter().any(|&d| unsafe { macsys::CGDisplayIsActive(d) != 0 });
+    let mut v: Vec<(CGDirectDisplayID, MonitorDesc)> = online
         .into_iter()
-        .filter(|&d| unsafe { macsys::CGDisplayIsAsleep(d) } == 0 || macsys::active_displays().len() == 1)
+        .filter(|&d| unsafe {
+            if any_active {
+                macsys::CGDisplayIsActive(d) != 0
+            } else {
+                macsys::CGDisplayIsAsleep(d) != 0 && macsys::CGDisplayMirrorsDisplay(d) == 0
+            }
+        })
         .map(|d| (d, describe(d)))
         .collect();
     v.sort_by_key(|(_, m)| (m.x, m.y));
     v
+}
+
+pub(crate) fn has_active_display() -> bool {
+    macsys::online_displays()
+        .into_iter()
+        .any(|d| unsafe { macsys::CGDisplayIsActive(d) != 0 })
 }
 
 fn choose(list: &[MonitorDesc], wanted_id: Option<&str>) -> Option<(usize, bool)> {

@@ -119,6 +119,7 @@ import com.rc.android.model.LiveStats
 import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
+import com.rc.android.model.StreamMeta
 import com.rc.android.model.TouchMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -127,6 +128,27 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private typealias ModState = KeyBarModState
+
+internal fun offscreenCursorCenter(
+    host: HostCursor,
+    localX: Float,
+    localY: Float,
+    size: IntSize,
+    stream: StreamMeta,
+    scale: Float,
+    panX: Float,
+    panY: Float,
+): Pair<Float, Float>? {
+    val cw = size.width.toFloat()
+    val ch = size.height.toFloat()
+    val pos = mapStreamToScreen(
+        if (host.visible) host.normX else localX,
+        if (host.visible) host.normY else localY,
+        cw, ch, stream.width, stream.height, scale, panX, panY,
+    ) ?: return null
+    if (pos.x >= 0f && pos.x < cw && pos.y >= 0f && pos.y < ch) return null
+    return mapScreenToStream(Offset(cw / 2, ch / 2), cw, ch, stream.width, stream.height, scale, panX, panY)
+}
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
@@ -587,17 +609,17 @@ fun FullscreenScreen(
 
     fun applyInitialWindowFocus(size: IntSize) {
         if (nativeMode || size.width <= 0 || size.height <= 0) return
-        val win = state.activeWindow
-        if (win == null) {
-            if (!userAdjustedViewport) {
-                zoomScale = 1f
-                panX = 0f
-                panY = 0f
-            }
+        if (userAdjustedViewport) {
+            val (x, y) = clampPanOffset(
+                panX, panY, zoomScale, size.width.toFloat(), size.height.toFloat(),
+                state.streamMeta.width, state.streamMeta.height,
+            )
+            panX = x
+            panY = y
             return
         }
-        if (userAdjustedViewport) return
-        if (!win.hasBounds || win.monitor != state.currentMonitorIndex) {
+        val win = state.activeWindow
+        if (win == null || !win.hasBounds || win.monitor != state.currentMonitorIndex) {
             zoomScale = 1f
             panX = 0f
             panY = 0f
@@ -789,8 +811,16 @@ fun FullscreenScreen(
     val hostCursorVisible by remember(hostCursor) { derivedStateOf { hostCursor.value.visible } }
     val currentMenuExpanded by rememberUpdatedState(menuExpanded)
     val currentOnMenuExpandedChange by rememberUpdatedState(onMenuExpandedChange)
+    val touchTrackpad = state.touchMode == TouchMode.Trackpad && !externalMouseActive
+    // Absolute moves also come from hardware mice, so only override Hidden on genuine touch trackpad motion.
+    var trackpadMoved by remember(state.cursorVisible, state.cursorHiddenSeq, touchTrackpad, gameMouse?.armed) {
+        mutableStateOf(false)
+    }
+    var heldMouseButtons by remember { mutableStateOf(0) }
     val currentOnMouseMove by rememberUpdatedState(onMouseMove)
     val currentOnMouseButton by rememberUpdatedState { btn: Int, down: Boolean ->
+        val bit = 1 shl (btn.coerceIn(0, 4))
+        heldMouseButtons = if (down) heldMouseButtons or bit else heldMouseButtons and bit.inv()
         if (down) modMachine.promoteHeldModifiersForChord()
         onMouseButton(btn, down)
     }
@@ -893,8 +923,35 @@ fun FullscreenScreen(
         val nextY = (cursorNormY + dy * step / sh).coerceIn(0f, 1f)
         cursorNormX = nextX
         cursorNormY = nextY
+        if (st.touchMode == TouchMode.Trackpad && !externalMouseActive && !st.cursorVisible && gameMouse?.armed != true) {
+            trackpadMoved = true
+        }
         liveAutoPanForCursor(nextX, nextY)
         sendNow(nextX, nextY)
+    }
+
+    fun recoverTrackpadCursor() {
+        val st = currentState
+        if (st.touchMode != TouchMode.Trackpad || externalMouseActive || gameMouse?.armed == true || heldMouseButtons != 0) return
+        val (x, y) = offscreenCursorCenter(
+            hostCursor.value, cursorNormX, cursorNormY, videoContainerSize, st.streamMeta,
+            zoomScale, panX, liveEffectivePanY(),
+        ) ?: return
+        cursorNormX = x
+        cursorNormY = y
+        currentOnMouseMove(x, y)
+    }
+
+    val liftSettled by remember { derivedStateOf { imeLiftY == 0f } }
+    LaunchedEffect(
+        videoContainerSize,
+        state.streamMeta.width,
+        state.streamMeta.height,
+        state.touchMode,
+        liftSettled,
+        heldMouseButtons,
+    ) {
+        if (liftSettled && heldMouseButtons == 0) recoverTrackpadCursor()
     }
 
     fun applyLocalPinchPan(
@@ -923,18 +980,7 @@ fun FullscreenScreen(
             zoomScale = newScale
             panX = cxPan
             panY = cyPan
-            if (!recenterCursor) return
-            // If pinch/pan moved the old cursor off-screen, bring it into the visible center
-            // so the next trackpad touch never snaps the viewport back to the previous corner.
-            val curPos = liveStreamToScreen(cursorNormX, cursorNormY)
-            if (curPos == null || curPos.x < 0f || curPos.x > cw || curPos.y < 0f || curPos.y > ch) {
-                val centerNorm = liveMapToStream(Offset(cw * 0.5f, ch * 0.5f))
-                if (centerNorm != null) {
-                    cursorNormX = centerNorm.first
-                    cursorNormY = centerNorm.second
-                    currentOnMouseMove(centerNorm.first, centerNorm.second)
-                }
-            }
+            if (recenterCursor) recoverTrackpadCursor()
         }
     }
 
@@ -1091,6 +1137,8 @@ fun FullscreenScreen(
         state.remoteRelativeMouse,
         gameMouse?.absoluteFallback == true,
         state.cursorVisible,
+        touchTrackpad,
+        trackpadMoved,
     )
     val hiddenMousePointerIcon = remember(context) {
         val nativeIcon = runCatching {

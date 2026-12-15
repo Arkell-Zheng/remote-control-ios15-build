@@ -482,6 +482,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     let _wlan = crate::wlan::LowLatency::enter();
     let _display_awake = crate::power::DisplayAwakeGuard::enter();
     let mut last_err = String::new();
+    let mut next_retry_wake = Instant::now();
     let mut quirks = Quirks::default();
     let mut auto = AutoSize::default();
     while !sh.stop.load(Ordering::Relaxed) {
@@ -491,8 +492,20 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             Ok(()) => last_err.clear(),
             Err(e) => {
                 let s = format!("{e:#}");
-                let no_disp = s.contains(crate::monitors::NO_DISPLAY) || crate::monitors::probe(&sh.monitors).is_empty();
+                let no_disp = s.contains(crate::monitors::NO_DISPLAY)
+                    || !crate::monitors::has_active_display()
+                    || crate::monitors::probe(&sh.monitors).is_empty();
                 sh.no_display.store(no_disp, Ordering::Relaxed);
+                // Only nudge display wake when there is no active drawable display (detached or sleeping).
+                if no_disp
+                    && Instant::now() >= next_retry_wake
+                    && !sh.stop.load(Ordering::Relaxed)
+                    && !sh.viewer_away.load(Ordering::Relaxed)
+                    && !tx.is_paused()
+                {
+                    crate::power::wake_screen();
+                    next_retry_wake = Instant::now() + Duration::from_millis(2500);
+                }
                 if s != last_err {
                     log!("capture: {s} (retrying)");
                     last_err = s;
@@ -557,7 +570,9 @@ fn run_once(
         return Ok(());
     }
     let (display, rect, msg) = crate::monitors::open(&sh.monitors)?;
-    sh.no_display.store(false, Ordering::Relaxed);
+    if unsafe { macsys::CGDisplayIsActive(display) != 0 } {
+        sh.no_display.store(false, Ordering::Relaxed);
+    }
     *sh.display.lock().unwrap() = rect;
     let _ = info.send(msg);
     sh.target_window_changed.store(false, Ordering::Release);
@@ -656,6 +671,7 @@ fn stream(
             *cap_slot = Some(Capture::start(t, want)?);
         }
     }
+    sh.no_display.store(false, Ordering::Relaxed);
     let cap = cap_slot.as_mut().expect("capture started above");
     log!(
         "capturing {cw}x{ch} at {refresh} Hz with ScreenCaptureKit, encoding {w}x{h} at up to {fps} fps and {:.1} Mbps with {} ({quality:?}; setup {} ms)",

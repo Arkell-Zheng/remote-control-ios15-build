@@ -214,6 +214,20 @@ class ExternalMouseControllerTest {
     }
 
     @Test
+    fun touchTrackpadIgnoresRelativeAndRestoresHiddenOnlyAfterMotion() {
+        fun cursor(shape: Boolean, moved: Boolean, armed: Boolean = false, touch: Boolean = true) =
+            gameMouseCursor(armed, true, true, shape, touch, moved)
+
+        assertEquals(GameMouseCursor.SESSION, cursor(shape = true, moved = false))
+        assertEquals(GameMouseCursor.HIDDEN, cursor(shape = false, moved = false))
+        assertEquals(GameMouseCursor.SESSION, cursor(shape = false, moved = true))
+        assertEquals(GameMouseCursor.HIDDEN, cursor(shape = true, moved = true, armed = true))
+        assertEquals(GameMouseCursor.NATIVE, cursor(shape = false, moved = true, touch = false))
+        assertEquals(GameMouseCursor.SESSION, gameMouseCursor(false, false, false, false, true, true))
+        assertEquals(GameMouseCursor.HIDDEN, gameMouseCursor(false, false, false, false, false, true))
+    }
+
+    @Test
     fun deniedCaptureReturnsToVisibleAbsoluteInputUntilTheNextHostLock() {
         val policy = AutoGameMousePolicy()
         fun sync(lock: Boolean) = policy.sync(lock, externalMouseActive = true, available = true, armed = false)

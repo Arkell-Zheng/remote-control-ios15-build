@@ -1,11 +1,53 @@
 package com.rc.android.ui
 
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.IntSize
+import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.HostCursor
+import com.rc.android.model.SessionPhase
+import com.rc.android.model.StreamMeta
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class CoordinateMappingTest {
+
+    @Test
+    fun zoomChecksTheDrawnCursorAndRechecksAfterImeLiftEnds() {
+        fun center(host: HostCursor, localY: Float, lift: Float = 0f) =
+            offscreenCursorCenter(host, 0.5f, localY, IntSize(1600, 900), StreamMeta(), 2f, 0f, lift)
+
+        assertNull(center(HostCursor(visible = true), 0.9f))
+        assertEquals(0.5f to 0.5f, center(HostCursor(visible = true, normY = 0.9f), 0.5f))
+        assertNull(center(HostCursor(), 0.85f, -220f))
+        assertEquals(0.5f to 0.5f, center(HostCursor(), 0.85f))
+        // Right/bottom container boundary (pos.x == cw or pos.y == ch) is treated as offscreen.
+        assertEquals(0.5f to 0.5f, offscreenCursorCenter(HostCursor(), 0.75f, 0.5f, IntSize(1600, 900), StreamMeta(), 2f, 0f, 0f))
+        assertEquals(0.5f to 0.5f, offscreenCursorCenter(HostCursor(), 0.5f, 0.75f, IntSize(1600, 900), StreamMeta(), 2f, 0f, 0f))
+    }
+
+    @Test
+    fun portraitResizeReclampsLandscapePanAndCentersOffscreenPointer() {
+        val (x, y) = clampPanOffset(1450f, 700f, 3f, 960f, 1600f, 1920, 1080)
+        assertEquals(960f, x, 0.01f)
+        assertEquals(10f, y, 0.01f)
+        val center = offscreenCursorCenter(
+            HostCursor(), 0.9f, 0.5f, IntSize(960, 1600), StreamMeta(), 3f, x, y,
+        )!!
+        val point = mapStreamToScreen(center.first, center.second, 960f, 1600f, 1920, 1080, 3f, x, y)!!
+        assertEquals(480f, point.x, 0.01f)
+        assertEquals(800f, point.y, 0.01f)
+    }
+
+    @Test
+    fun noDisplayOverridesWaitingButNotATerminalSession() {
+        for (phase in SessionPhase.entries) {
+            val active = phase in listOf(SessionPhase.Connecting, SessionPhase.WaitingConsent, SessionPhase.Connected)
+            assertEquals(active, showHubNoDisplay(phase, HINT_NO_DISPLAY))
+            assertEquals(false, showHubNoDisplay(phase, 0))
+        }
+    }
 
     @Test
     fun landscapeZoomAndPanMatchesGlVideoSurfaceRect() {

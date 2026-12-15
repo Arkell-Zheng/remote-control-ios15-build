@@ -160,6 +160,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
     let mut shapes_sent = 0u64;
     let mut repeats = 0u64;
     let mut was_hidden = false;
+    let mut hidden_while_shown = false;
     let mut previous = sh.output.generation();
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(if sh.viewer_away.load(Ordering::Relaxed) { Duration::from_millis(250) } else { POLL });
@@ -179,10 +180,29 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
             shown = false;
             last_norm = None;
             was_hidden = false;
+            hidden_while_shown = false;
         }
         let (x, y) = crate::inject::cursor_location();
         let moved = last_pos.is_some_and(|p| p != (x, y));
         last_pos = Some((x, y));
+        let visible = unsafe { CGCursorIsVisible() } != 0;
+        if !visible {
+            if !was_hidden {
+                was_hidden = true;
+                hidden_while_shown = shown;
+                shown = false;
+                last_norm = None;
+                last_key = None;
+                last_meta = None;
+                if out.send((generation, Msg::CursorHidden)).is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
+        let restore_pos = was_hidden && hidden_while_shown;
+        was_hidden = false;
+        hidden_while_shown = false;
         let disp = *sh.display.lock().unwrap();
         let inside = disp.width() > 0
             && (x as i32) >= disp.left
@@ -192,7 +212,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
         // The host's own pointer, while someone moves it on the Mac.
         let send_pos = if sh.ms_since_pointer_inject() < 150 {
             shown.then_some(None)
-        } else if moved && inside {
+        } else if (moved || restore_pos) && inside {
             let p = crate::inject::desktop_to_stream(&disp, x, y);
             (!shown || last_norm != Some(p)).then_some(Some(p))
         } else if shown && !inside {
@@ -208,25 +228,18 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
                 break;
             }
         }
-        let visible = unsafe { CGCursorIsVisible() } != 0;
-        if !visible {
-            if !was_hidden {
-                was_hidden = true;
-                last_key = None;
-                if out.send((generation, Msg::CursorHidden)).is_err() {
-                    break;
-                }
-            }
-            continue;
-        }
-        was_hidden = false;
         let scale = scale_at(x, y);
         known(scale, &mut kinds);
         let img = autoreleasepool(|_| {
             // We send the system-wide cursor separately, not composited into ScreenCaptureKit frames.
             #[allow(deprecated)]
-            let cursor = NSCursor::currentSystemCursor()?;
-            render(&cursor, scale)
+            let img = NSCursor::currentSystemCursor().and_then(|cursor| render(&cursor, scale));
+            img.or_else(|| {
+                // AppKit can return nil without an NSApplication, even for the arrow.
+                let arrow: Option<objc2::rc::Retained<NSCursor>> =
+                    unsafe { objc2::msg_send![NSCursor::class(), performSelector: objc2::sel!(arrowCursor)] };
+                arrow.and_then(|cursor| render(&cursor, scale))
+            })
         });
         let Some(img) = img else { continue };
         let hash = digest(&img);

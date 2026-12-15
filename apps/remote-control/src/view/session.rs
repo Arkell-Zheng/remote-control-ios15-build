@@ -378,6 +378,7 @@ pub(super) fn run_connected(
         let mut got: Option<(u32, u32, String, AbortHandle, tokio::task::JoinHandle<()>, AbortHandle)> = None;
         if let Some((send, recv)) = streams {
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
+            window::set_no_display(false);
             sh.waiting.store(false, Ordering::SeqCst);
             sh.paused.store(false, Ordering::SeqCst);
             window::set_privacy_screen(false, String::new(), true);
@@ -814,6 +815,7 @@ pub(super) fn run_connected(
                     }
 
                     sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
+                    window::set_no_display(false);
                     sh.waiting.store(false, Ordering::SeqCst);
                     sh.paused.store(false, Ordering::SeqCst);
                     window::set_privacy_screen(false, String::new(), true);

@@ -689,16 +689,23 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     // starting a new one (another display: about 0.2 s sooner).
     let mut parked: Option<crate::wgc::Agent> = None;
     let mut result = Ok(());
+    const MAX_DISPLAY_WAKE_ATTEMPTS: u8 = 4;
     let mut previous = sh.output.generation();
+    let mut next_display_wake = Instant::now();
+    let mut display_wake_attempts = 0u8;
     while !sh.stop.load(Ordering::Relaxed) {
         let generation = sh.output.generation();
         if generation != previous {
             parked = None;
             recovery = Recovery::default();
+            display_wake_attempts = 0;
             previous = generation;
         }
         let Err(e) = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu,
-            &mut previous_desktop, &mut parked, generation, &mut recovery) else { continue };
+            &mut previous_desktop, &mut parked, generation, &mut recovery) else {
+            display_wake_attempts = 0;
+            continue;
+        };
         if !sh.output.permits(generation) || sh.stop.load(Ordering::Relaxed) { continue; }
         parked = None;
         let now = Instant::now();
@@ -715,6 +722,14 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             if no_display && !sh.no_display.swap(true, Ordering::Relaxed) {
                 log!("capture: no display attached; waiting for an output");
                 let _ = info.send(crate::monitors::message(&sh.monitors));
+            }
+            if no_display && display_wake_attempts < MAX_DISPLAY_WAKE_ATTEMPTS && now >= next_display_wake {
+                next_display_wake = now + Duration::from_millis(2500);
+                // The RDP wait above only checks restricted captures, not NoDisplay.
+                if !crate::desktop::active_rdp_session() {
+                    display_wake_attempts += 1;
+                    crate::power::wake_screen();
+                }
             }
             // Deliberate waits are not failed capture attempts. A denied desktop
             // must still be revalidated on the same backend when RDP releases it.

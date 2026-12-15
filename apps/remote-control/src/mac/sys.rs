@@ -71,6 +71,8 @@ pub type CGDisplayModeRef = *const c_void;
 unsafe extern "C" {
     pub fn CGMainDisplayID() -> CGDirectDisplayID;
     pub fn CGGetActiveDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
+    fn CGGetOnlineDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
+    pub(crate) fn CGDisplayIsActive(display: CGDirectDisplayID) -> u32;
     pub fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     pub fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     pub fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
@@ -78,6 +80,7 @@ unsafe extern "C" {
     pub fn CGDisplayIsBuiltin(display: CGDirectDisplayID) -> u32;
     pub fn CGDisplayIsMain(display: CGDirectDisplayID) -> u32;
     pub fn CGDisplayIsAsleep(display: CGDirectDisplayID) -> u32;
+    pub(crate) fn CGDisplayMirrorsDisplay(display: CGDirectDisplayID) -> CGDirectDisplayID;
     pub fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
     pub fn CGDisplayModeGetRefreshRate(mode: CGDisplayModeRef) -> f64;
     pub fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
@@ -127,6 +130,18 @@ pub fn active_displays() -> Vec<CGDirectDisplayID> {
     let main = unsafe { CGMainDisplayID() };
     v.sort_by_key(|&d| d != main);
     v
+}
+
+/// Unlike active displays, online displays include sleeping screens and hardware mirrors.
+pub(crate) fn online_displays() -> Vec<CGDirectDisplayID> {
+    let mut ids = [0u32; 32];
+    let mut n = 0u32;
+    let err = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) };
+    if err != 0 {
+        crate::log!("CGGetOnlineDisplayList failed: {err}");
+        return Vec::new();
+    }
+    ids[..n as usize].to_vec()
 }
 
 /// Bounds in points on the global desktop.

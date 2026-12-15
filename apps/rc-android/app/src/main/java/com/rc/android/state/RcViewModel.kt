@@ -2171,7 +2171,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     override fun onCursorHidden(sessionToken: Long) {
         if (sessionGen.get() != sessionToken) return
         _hostCursor.value = _hostCursor.value.copy(visible = false)
-        _ui.update { it.copy(cursorVisible = false, cursorMetaKind = 0) }
+        _ui.update { it.copy(cursorVisible = false, cursorHiddenSeq = it.cursorHiddenSeq + 1L, cursorMetaKind = 0) }
     }
 
     override fun onCursorMeta(sessionToken: Long, kind: Int) {

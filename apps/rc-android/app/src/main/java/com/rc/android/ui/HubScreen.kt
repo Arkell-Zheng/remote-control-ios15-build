@@ -59,6 +59,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -1345,6 +1346,10 @@ private fun computeHubStage(
     return stage to (showPc && stage.tray && !noDisplay)
 }
 
+internal fun showHubNoDisplay(phase: SessionPhase, hintCode: Int): Boolean =
+    hintCode == HINT_NO_DISPLAY && (phase == SessionPhase.Connecting ||
+        phase == SessionPhase.WaitingConsent || phase == SessionPhase.Connected)
+
 @Composable
 private fun HubLiveDesktop(
     state: RcUiState,
@@ -1650,10 +1655,12 @@ private fun HubLiveDesktop(
 
             // Theme-aware frosted overlay (`.tv-over` in android.html: light bright frost / dark obsidian frost)
             val showOverlay = !isLive || !state.hasFirstFrame || state.hintCode != 0
-            val overBg = if (c.isDark) Color(0xD10C0D12) else Color(0xDBF4F6FB)
-            val overInk = if (c.isDark) Color.White else Color(0xFF1D1D1F)
-            val overPillBg = if (c.isDark) Color(0x24FFFFFF) else Color(0xE0FFFFFF)
-            val overPillBorder = if (c.isDark) Color(0x3DFFFFFF) else Color(0x10000000)
+            val showNoDisplay = showHubNoDisplay(state.sessionPhase, state.hintCode)
+            val darkOverlay = c.isDark || showNoDisplay // Both no-display panels draw white text.
+            val overBg = if (darkOverlay) Color(0xD10C0D12) else Color(0xDBF4F6FB)
+            val overInk = if (darkOverlay) Color.White else Color(0xFF1D1D1F)
+            val overPillBg = if (darkOverlay) Color(0x24FFFFFF) else Color(0xE0FFFFFF)
+            val overPillBorder = if (darkOverlay) Color(0x3DFFFFFF) else Color(0x10000000)
 
             AnimatedVisibility(
                 visible = showOverlay,
@@ -1670,9 +1677,22 @@ private fun HubLiveDesktop(
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.padding(horizontal = 24.dp),
+                        modifier = Modifier.padding(horizontal = 24.dp)
+                            .then(if (showNoDisplay) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                     ) {
-                        when (state.sessionPhase) {
+                        if (showNoDisplay) {
+                            if (state.hostMac) {
+                                MacNoDisplayHintContent(compact = true)
+                            } else {
+                                NoDisplayHintContent(
+                                    vdriverStatus = state.vdriverStatus,
+                                    vdriverError = state.vdriverError,
+                                    compact = true,
+                                    onInstallDriver = onInstallVirtualDisplayDriver,
+                                    onOpenCreate = onOpenCreateVirtualDisplay,
+                                )
+                            }
+                        } else when (state.sessionPhase) {
                             SessionPhase.Connecting, SessionPhase.WaitingConsent -> {
                                 SubtleGlassRing(size = 58.dp, lightSurface = !c.isDark) {
                                     Icon(
@@ -1697,17 +1717,7 @@ private fun HubLiveDesktop(
                             }
 
                             SessionPhase.Connected -> {
-                                if (state.hintCode == HINT_NO_DISPLAY && state.hostMac) {
-                                    MacNoDisplayHintContent(compact = true)
-                                } else if (state.hintCode == HINT_NO_DISPLAY) {
-                                    NoDisplayHintContent(
-                                        vdriverStatus = state.vdriverStatus,
-                                        vdriverError = state.vdriverError,
-                                        compact = true,
-                                        onInstallDriver = onInstallVirtualDisplayDriver,
-                                        onOpenCreate = onOpenCreateVirtualDisplay,
-                                    )
-                                } else if (state.hintCode != 0) {
+                                if (state.hintCode != 0) {
                                     Text(
                                         text = state.hintMessage,
                                         color = c.warnText,
@@ -1741,39 +1751,41 @@ private fun HubLiveDesktop(
                                     fontSize = 13.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
-                                Row(
-                                    modifier = Modifier
-                                        .shadow(
-                                            elevation = 6.dp,
-                                            shape = RoundedCornerShape(999.dp),
-                                            ambientColor = Color(0x2E141E3C),
-                                            spotColor = Color(0x2E141E3C),
-                                        )
-                                        .height(32.dp)
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(overPillBg)
-                                        .border(0.75.dp, overPillBorder, RoundedCornerShape(999.dp))
-                                        .liquidPress(pressedScale = 0.93f, onClick = onReconnect)
-                                        .padding(horizontal = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Refresh,
-                                        contentDescription = null,
-                                        tint = overInk,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Text(
-                                        text = s.hubReconnect,
-                                        color = overInk,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
                             }
 
                             SessionPhase.Idle -> {}
+                        }
+                        if (showNoDisplay || state.sessionPhase == SessionPhase.Disconnected || state.sessionPhase == SessionPhase.Error) {
+                            Row(
+                                modifier = Modifier
+                                    .shadow(
+                                        elevation = 6.dp,
+                                        shape = RoundedCornerShape(999.dp),
+                                        ambientColor = Color(0x2E141E3C),
+                                        spotColor = Color(0x2E141E3C),
+                                    )
+                                    .height(32.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(overPillBg)
+                                    .border(0.75.dp, overPillBorder, RoundedCornerShape(999.dp))
+                                    .liquidPress(pressedScale = 0.93f, onClick = onReconnect)
+                                    .padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    tint = overInk,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = s.hubReconnect,
+                                    color = overInk,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
                 }

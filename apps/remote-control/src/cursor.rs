@@ -528,8 +528,13 @@ fn decide_host_cursor(
     hcursor_raw: isize,
     mouse_present: bool,
     ever_showed: bool,
+    on_display: bool,
     clipped_on_display: bool,
 ) -> CursorDecision {
+    // GetCursorInfo describes the whole desktop, including apps on other monitors.
+    if !on_display {
+        return CursorDecision::FallbackArrow;
+    }
     let has_handle = hcursor_raw != 0;
     let flag_showing = flags & CURSOR_SHOWING.0 != 0;
     let flag_suppressed = flags & CURSOR_SUPPRESSED.0 != 0;
@@ -741,6 +746,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             ci.hCursor.0 as isize,
             mouse_present,
             ever_showed,
+            on_display,
             clipped_on_display,
         );
         let resolved_cursor = match decision {
@@ -771,7 +777,8 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
         let (sys_metric, mon_metric, key) = match resolved_cursor {
             None => (0, 0, (false, 0, 0, 0)),
             Some(h) => {
-                let (sm, mm) = cursor_dpi_metrics(ci.ptScreenPos);
+                let dpi_pt = cursor_dpi_point(ci.ptScreenPos, disp, has_disp, on_display);
+                let (sm, mm) = cursor_dpi_metrics(dpi_pt);
                 (sm, mm, (true, h.0 as isize, mm, base_size))
             }
         };
@@ -779,7 +786,8 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             continue;
         }
         let (msg, meta_kind) = match resolved_cursor {
-            None => (Msg::CursorHidden, 0u8),
+            None if decision == CursorDecision::Hidden => (Msg::CursorHidden, 0u8),
+            None => continue,
             Some(h) => {
                 let (cursor_h, mut img) = match read(h) {
                     Some(img) => (h, img),
@@ -846,6 +854,18 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
         }
     }
     log!("cursor watch stopped: {shapes_sent} shapes sent, {repeats} repeats sent as ids");
+}
+
+#[cfg(windows)]
+fn cursor_dpi_point(pt: POINT, disp: windows::Win32::Foundation::RECT, has_disp: bool, on_display: bool) -> POINT {
+    if !on_display && has_disp {
+        POINT {
+            x: disp.left + (disp.right - disp.left) / 2,
+            y: disp.top + (disp.bottom - disp.top) / 2,
+        }
+    } else {
+        pt
+    }
 }
 
 #[cfg(test)]
@@ -926,6 +946,23 @@ mod tests {
         assert_eq!(compute_host_physical_cursor_size(64, 64, 32, 32, 48), (64, 64));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn off_display_cursor_uses_streamed_display_dpi_point() {
+        let disp = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let other_pt = POINT { x: 2500, y: 300 };
+        let inside_pt = POINT { x: 500, y: 400 };
+
+        let off = cursor_dpi_point(other_pt, disp, true, false);
+        assert_eq!((off.x, off.y), (960, 540));
+
+        let on = cursor_dpi_point(inside_pt, disp, true, true);
+        assert_eq!((on.x, on.y), (500, 400));
+
+        let no_rect = cursor_dpi_point(other_pt, disp, false, false);
+        assert_eq!((no_rect.x, no_rect.y), (2500, 300));
+    }
+
     #[test]
     fn scale_image_preserves_validity_hotspot_and_alpha() {
         let mut color = vec![0u8; 32 * 32 * 4];
@@ -983,28 +1020,31 @@ mod tests {
         let showing = CURSOR_SHOWING.0;
         let suppressed = CURSOR_SUPPRESSED.0;
         // Normal visible cursor on host with mouse.
-        assert_eq!(decide_host_cursor(showing, 0x10003, true, true, false), CursorDecision::Handle(0x10003));
-        assert_eq!(decide_host_cursor(showing, 0x10003, true, true, true), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(showing, 0x10003, true, true, true, false), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(showing, 0x10003, true, true, true, true), CursorDecision::Handle(0x10003));
         // Headless mini PC without physical mouse (unclipped): never emit CursorHidden.
-        assert_eq!(decide_host_cursor(0, 0, false, false, false), CursorDecision::FallbackArrow);
-        assert_eq!(decide_host_cursor(0, 0x10003, false, false, false), CursorDecision::Handle(0x10003));
-        assert_eq!(decide_host_cursor(0, 0, false, true, false), CursorDecision::FallbackArrow);
+        assert_eq!(decide_host_cursor(0, 0, false, false, true, false), CursorDecision::FallbackArrow);
+        assert_eq!(decide_host_cursor(0, 0x10003, false, false, true, false), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(0, 0, false, true, true, false), CursorDecision::FallbackArrow);
         // Touch/pen cursor suppression (CURSOR_SUPPRESSED, unclipped): never emit CursorHidden.
-        assert_eq!(decide_host_cursor(suppressed, 0x10003, true, true, false), CursorDecision::Handle(0x10003));
-        assert_eq!(decide_host_cursor(suppressed, 0, true, true, false), CursorDecision::FallbackArrow);
+        assert_eq!(decide_host_cursor(suppressed, 0x10003, true, true, true, false), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(suppressed, 0, true, true, true, false), CursorDecision::FallbackArrow);
         // Host with phantom mouse driver whose pointer never showed yet (unclipped): stay visible on connect.
-        assert_eq!(decide_host_cursor(0, 0, true, false, false), CursorDecision::FallbackArrow);
-        assert_eq!(decide_host_cursor(0, 0x10003, true, false, false), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(0, 0, true, false, true, false), CursorDecision::FallbackArrow);
+        assert_eq!(decide_host_cursor(0, 0x10003, true, false, true, false), CursorDecision::Handle(0x10003));
         // Active pointer lock / sub-screen clip overrides !ever_showed, CURSOR_SUPPRESSED, and !mouse_present.
-        assert_eq!(decide_host_cursor(0, 0x10003, true, false, true), CursorDecision::Hidden);
-        assert_eq!(decide_host_cursor(suppressed, 0x10003, true, true, true), CursorDecision::Hidden);
-        assert_eq!(decide_host_cursor(0, 0x10003, false, false, true), CursorDecision::Hidden);
-        assert_eq!(decide_host_cursor(showing, 0, false, false, true), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(0, 0x10003, true, false, true, true), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(suppressed, 0x10003, true, true, true, true), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(0, 0x10003, false, false, true, true), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(showing, 0, false, false, true, true), CursorDecision::Hidden);
         // Normal host with physical mouse where an app explicitly hides cursor (ShowCursor(FALSE) or SetCursor(NULL)).
-        assert_eq!(decide_host_cursor(0, 0x10003, true, true, false), CursorDecision::Hidden);
-        assert_eq!(decide_host_cursor(0, 0, true, true, false), CursorDecision::Hidden);
-        assert_eq!(decide_host_cursor(showing, 0, true, true, false), CursorDecision::Hidden);
-        assert_eq!(decide_host_cursor(showing, 0, true, false, false), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(0, 0x10003, true, true, true, false), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(0, 0, true, true, true, false), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(showing, 0, true, true, true, false), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(showing, 0, true, false, true, false), CursorDecision::Hidden);
+        // ShowCursor(FALSE) and SetCursor(NULL) on another display must not hide our cursor.
+        assert_eq!(decide_host_cursor(0, 0x10003, true, true, false, false), CursorDecision::FallbackArrow);
+        assert_eq!(decide_host_cursor(showing, 0, true, true, false, false), CursorDecision::FallbackArrow);
     }
 
     #[test]

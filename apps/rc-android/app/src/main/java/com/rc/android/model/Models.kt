@@ -441,6 +441,7 @@ data class RcUiState(
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
+    val cursorHiddenSeq: Long = 0L,
     val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
     val remoteRelativeMouse: Boolean = false,
     val toastMessage: String? = null,

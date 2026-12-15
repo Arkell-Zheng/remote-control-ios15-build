@@ -1406,6 +1406,7 @@ async fn run_session(
                 cb.on_relative_mouse(token, false);
                 cb.on_touch_capability(token, false);
                 tasks.abort_all();
+                reset_takeover_ui(cb.as_ref(), token, &mut hint);
                 conn.close(0u32.into(), b"route");
                 // Closed first: a 只走中转 line's next endpoint has the same key.
                 line.close().await;
@@ -1735,6 +1736,9 @@ async fn run_session(
                     Rejoin::Lost => "连接中断，重连中…",
                 },
             );
+            // Clear stale hints/host cursor after emitting "connecting" so iOS redial detection
+            // still sees the previous state while Android doesn't mask the redial progress.
+            reset_takeover_ui(cb.as_ref(), token, &mut hint);
             let rejoined = rejoin(&peer, &mut line, why, since + REJOIN_FOR, &cancel, &ep_slot, &net_change, &cb, token).await;
             match rejoined {
                 Ok(parts) => {
@@ -1757,6 +1761,7 @@ async fn run_session(
 
         // A new connection (redialed or another line).
         let Some((new_conn, new_send, new_recv)) = fresh else { continue };
+        reset_takeover_ui(cb.as_ref(), token, &mut hint);
         conn = new_conn;
         *conn_slot.lock().unwrap() = Some(conn.clone());
         *ep_slot.lock().unwrap() = line.own_ep();
@@ -1772,7 +1777,6 @@ async fn run_session(
         live = false;
         consent = false;
         paused = false;
-        hint = HINT_NONE;
         silence.as_mut().reset(last_heard + silence_limit(live, consent));
         // `Info` on the new connection says "connected" again (the host may
         // ask its user first).
@@ -1788,6 +1792,16 @@ async fn run_session(
         cb.on_session_state(token, "disconnected", &reason);
     }
     line.close().await;
+}
+
+// The UI keeps the same session token. A healthy new host may never send a clear hint
+// or another cursor position, so discard the previous link's state before accepting frames.
+fn reset_takeover_ui(cb: &dyn Callback, token: u64, hint: &mut u8) {
+    if *hint != HINT_NONE {
+        *hint = HINT_NONE;
+        cb.on_hint(token, HINT_NONE as i32, "");
+    }
+    cb.on_cursor_pos(token, false, 0, 0);
 }
 
 /// Throttle messages in the mobile command queue wake the writer; their
@@ -2285,6 +2299,8 @@ mod tests {
     #[tokio::test]
     async fn takeover_filters_stale_input_and_resyncs_config() {
         struct RecordingCb {
+            hints: Mutex<Vec<(u64, i32, String)>>,
+            positions: Mutex<Vec<(u64, bool, i32, i32)>>,
             errors: Mutex<Vec<(u64, String)>>,
             driver_statuses: Mutex<Vec<(u64, i32, String)>>,
         }
@@ -2297,13 +2313,17 @@ mod tests {
             fn on_app_icon(&self, _: u64, _: &str, _: &[u8]) {}
             fn on_window_thumb(&self, _: u64, _: u64, _: &[u8]) {}
             fn on_stats(&self, _: u64, _: i32, _: i32, _: i32, _: &str) {}
-            fn on_hint(&self, _: u64, _: i32, _: &str) {}
+            fn on_hint(&self, token: u64, code: i32, message: &str) {
+                self.hints.lock().unwrap().push((token, code, message.to_string()));
+            }
             fn on_notice(&self, _: u64, _: &str) {}
             fn on_cursor_shape(&self, _: u64, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: &[u8]) {}
             fn on_cursor_use(&self, _: u64, _: i32) {}
             fn on_cursor_hidden(&self, _: u64) {}
             fn on_cursor_meta(&self, _: u64, _: i32) {}
-            fn on_cursor_pos(&self, _: u64, _: bool, _: i32, _: i32) {}
+            fn on_cursor_pos(&self, token: u64, visible: bool, x: i32, y: i32) {
+                self.positions.lock().unwrap().push((token, visible, x, y));
+            }
             fn on_vdriver_status(&self, t: u64, s: i32, e: &str) {
                 self.driver_statuses.lock().unwrap().push((t, s, e.to_string()));
             }
@@ -2365,10 +2385,22 @@ mod tests {
         ctrl_tx.send(Msg::WatchWindows { mode: 1 }).unwrap();
 
         let rec = Arc::new(RecordingCb {
+            hints: Mutex::new(Vec::new()),
+            positions: Mutex::new(Vec::new()),
             errors: Mutex::new(Vec::new()),
             driver_statuses: Mutex::new(Vec::new()),
         });
         let cb: Arc<dyn Callback> = rec.clone();
+        let mut hint = HINT_NO_DISPLAY;
+        reset_takeover_ui(cb.as_ref(), 99, &mut hint);
+        assert_eq!(hint, HINT_NONE);
+        assert_eq!(rec.hints.lock().unwrap().as_slice(), &[(99, HINT_NONE as i32, String::new())]);
+        assert_eq!(rec.positions.lock().unwrap().as_slice(), &[(99, false, 0, 0)]);
+        // A second takeover has no stale hint but must still clear the host cursor.
+        reset_takeover_ui(cb.as_ref(), 99, &mut hint);
+        assert_eq!(rec.hints.lock().unwrap().len(), 1);
+        assert_eq!(rec.positions.lock().unwrap().as_slice(), &[(99, false, 0, 0); 2]);
+
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
 
         let mut sent = Vec::new();
