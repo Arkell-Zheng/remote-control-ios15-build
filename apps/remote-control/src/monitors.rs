@@ -670,75 +670,133 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
     }
 }
 
-type DpiOriginals = BTreeMap<String, u16>;
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct DpiRestoreState {
+    originals: BTreeMap<String, u16>,
+    #[serde(default)]
+    icon_snap: Option<crate::desktop_icons::Snapshot>,
+}
 
-fn read_dpi_originals(file: &Path) -> Result<DpiOriginals> {
+fn read_dpi_restore(file: &Path) -> Result<DpiRestoreState> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum RestoreRecord {
+        Current(DpiRestoreState),
+        Legacy(BTreeMap<String, u16>),
+    }
     match std::fs::read(file) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Ok(bytes) => Ok(match serde_json::from_slice(&bytes)? {
+            RestoreRecord::Current(state) => state,
+            RestoreRecord::Legacy(originals) => DpiRestoreState { originals, icon_snap: None },
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DpiRestoreState::default()),
         Err(e) => Err(e.into()),
     }
 }
 
-fn save_dpi_originals(file: &Path, originals: &DpiOriginals) -> Result<()> {
-    if originals.is_empty() {
+fn save_dpi_restore(file: &Path, state: &DpiRestoreState) -> Result<()> {
+    if state.originals.is_empty() {
         match std::fs::remove_file(file) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
     } else {
-        crate::store::write_atomic(file, &serde_json::to_vec(originals)?)
+        crate::store::write_atomic(file, &serde_json::to_vec(state)?)
     }
 }
 
 // Called under the privacy and virtual-display operation locks.
-pub(crate) fn change_dpi(m: &MonitorDesc, percent: u16, file: &Path, vd: &VirtualDisplayManager) -> Result<()> {
+pub(crate) fn needs_dpi_icon_snapshot(file: &Path) -> Result<bool> {
+    Ok(read_dpi_restore(file)?.originals.is_empty())
+}
+
+pub(crate) fn change_dpi(m: &MonitorDesc, percent: u16, file: &Path, vd: &VirtualDisplayManager,
+    pre_icons: Option<crate::desktop_icons::Snapshot>,
+) -> Result<Option<crate::desktop_icons::Snapshot>> {
     let paths = vdisplay::list_active_paths();
     let path = ActivePath::unique(&paths, &m.name).context("Display is absent or cloned")?;
-    if m.is_virtual { return vd.set_virtual_dpi(&m.id, path, percent); }
+    if m.is_virtual { return vd.set_virtual_dpi(&m.id, path, percent).map(|_| None); }
     if path.physical_id().as_deref() != Some(m.id.as_str()) { bail!("Physical display changed"); }
     let (current, min, max) = path.dpi().context("Windows scaling unavailable")?;
     if percent != 0 && (!(min..=max).contains(&percent) || !crate::proto::DPI_SCALE_STEPS.contains(&percent)) {
         bail!("Unsupported Windows scaling: {percent}%");
     }
-    change_physical_dpi(file, &m.id, current, percent, |target| path.apply_dpi(target, current, Some(&m.id)))
+    change_physical_dpi(
+        file,
+        &m.id,
+        current,
+        percent,
+        || pre_icons,
+        |target| path.apply_dpi(target, current, Some(&m.id)),
+        Some(&file.with_file_name("pending-icons.json")),
+    )
 }
 
-fn change_physical_dpi(file: &Path, id: &str, current: u16, percent: u16, apply: impl FnOnce(u16) -> Result<()>) -> Result<()> {
-    let mut originals = read_dpi_originals(file)?;
-    if percent == 0 {
-        if let Some(original) = originals.remove(id) {
-            apply(original)?;
-            save_dpi_originals(file, &originals)?;
+fn change_physical_dpi(
+    file: &Path,
+    id: &str,
+    current: u16,
+    percent: u16,
+    capture_icons: impl FnOnce() -> Option<crate::desktop_icons::Snapshot>,
+    apply: impl FnOnce(u16) -> Result<()>,
+    pending_file: Option<&Path>,
+) -> Result<Option<crate::desktop_icons::Snapshot>> {
+    let mut state = read_dpi_restore(file)?;
+    let original = state.originals.get(id).copied();
+    if percent == 0 || original == Some(percent) {
+        if let Some(target) = original {
+            if current != target { apply(target)?; }
+            state.originals.remove(id);
+            return save_dpi_progress(file, state, pending_file);
         }
     } else if percent != current {
-        if let std::collections::btree_map::Entry::Vacant(e) = originals.entry(id.to_owned()) {
+        let first = state.originals.is_empty();
+        if first && state.icon_snap.is_none() {
+            state.icon_snap = capture_icons();
+        }
+        if let std::collections::btree_map::Entry::Vacant(e) = state.originals.entry(id.to_owned()) {
             e.insert(current);
-            save_dpi_originals(file, &originals)?;
+            save_dpi_restore(file, &state)?;
+            if first && let (Some(path), Some(snap)) = (pending_file, &state.icon_snap) {
+                crate::desktop_icons::retire_handed_off_snapshot(path, snap);
+            }
         }
         apply(percent)?;
     }
-    Ok(())
+    Ok(None)
 }
 
-pub(crate) fn restore_all_physical_dpi(file: &Path) -> Result<()> {
-    let mut originals = read_dpi_originals(file)?;
-    if originals.is_empty() { return Ok(()); }
+fn save_dpi_progress(file: &Path, mut state: DpiRestoreState, pending_file: Option<&Path>)
+    -> Result<Option<crate::desktop_icons::Snapshot>>
+{
+    let snap = state.originals.is_empty().then(|| state.icon_snap.take()).flatten();
+    if let (Some(path), Some(snap)) = (pending_file, &snap) {
+        crate::desktop_icons::persist_pending(path, snap)?;
+    }
+    save_dpi_restore(file, &state)?;
+    Ok(snap)
+}
+
+pub(crate) fn restore_all_physical_dpi(file: &Path) -> Result<Option<crate::desktop_icons::Snapshot>> {
+    let mut state = read_dpi_restore(file)?;
+    if state.originals.is_empty() { return Ok(None); }
     let paths = vdisplay::list_active_paths();
-    let before = originals.len();
+    let before = state.originals.len();
     for path in &paths {
         if ActivePath::unique(&paths, &path.device_name).is_none() { continue; }
-        if let Some(id) = path.physical_id() && let Some(original) = originals.get(&id)
+        if let Some(id) = path.physical_id() && let Some(original) = state.originals.get(&id)
             && let Some((current, _, _)) = path.dpi() {
             match path.apply_dpi(*original, current, Some(&id)) {
-                Ok(()) => { originals.remove(&id); }
+                Ok(()) => { state.originals.remove(&id); }
                 Err(e) => log!("dpi: retaining original scale for {}: {e:#}", path.device_name),
             }
         }
     }
-    if originals.len() != before { save_dpi_originals(file, &originals)?; }
-    Ok(())
+    if state.originals.len() != before {
+        return save_dpi_progress(file, state, Some(&file.with_file_name("pending-icons.json")));
+    }
+    Ok(None)
 }
 
 /// The list for the viewer, with the streamed display index.
@@ -844,18 +902,62 @@ mod tests {
     use crate::proto::VDISP_KIND_TEMP;
 
     #[test]
-    fn physical_dpi_keeps_first_scale_until_restoration_is_confirmed() {
+    fn legacy_dpi_marker_preserves_original_values() {
+        let file = std::env::temp_dir().join(format!("rc-legacy-dpi-{}.json", iroh::SecretKey::generate().public()));
+        std::fs::write(&file, br#"{"monitor-a":125,"monitor-b":150}"#).unwrap();
+        let state = read_dpi_restore(&file).unwrap();
+        assert_eq!(state.originals, BTreeMap::from([("monitor-a".into(), 125), ("monitor-b".into(), 150)]));
+        assert!(state.icon_snap.is_none());
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn physical_dpi_keeps_first_scale_and_icons_until_restoration_is_confirmed() {
         let file = std::env::temp_dir().join(format!("rc-dpi-{}-{}.json", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let orig_icons = vec![("desktop-item".to_string(), 100, 200)];
+        let mut captures = 0usize;
         for (current, selected) in [(125, 150), (150, 200)] {
-            change_physical_dpi(&file, "screen", current, selected, |target| {
-                assert_eq!(target, selected);
-                assert_eq!(read_dpi_originals(&file)?["screen"], 125);
-                Ok(())
-            }).unwrap();
+            change_physical_dpi(
+                &file,
+                "screen",
+                current,
+                selected,
+                || {
+                    captures += 1;
+                    Some(orig_icons.clone())
+                },
+                |target| {
+                    assert_eq!(target, selected);
+                    let saved = read_dpi_restore(&file)?;
+                    assert_eq!(saved.originals["screen"], 125);
+                    assert_eq!(saved.icon_snap.as_ref(), Some(&orig_icons));
+                    Ok(())
+                },
+                None,
+            ).unwrap();
         }
-        assert!(change_physical_dpi(&file, "screen", 200, 0, |_| bail!("disconnected")).is_err());
-        change_physical_dpi(&file, "screen", 200, 0, |target| { assert_eq!(target, 125); Ok(()) }).unwrap();
+        assert_eq!(captures, 1);
+        assert!(change_physical_dpi(&file, "screen", 200, 0, || None, |_| bail!("disconnected"), None).is_err());
+        let restored = change_physical_dpi(
+            &file, "screen", 200, 0, || None,
+            |target| { assert_eq!(target, 125); Ok(()) }, None,
+        ).unwrap();
+        assert_eq!(restored, Some(orig_icons.clone()));
+        assert!(!file.exists());
+
+        // Selecting the original DPI explicitly also restores icons and clears the file.
+        change_physical_dpi(&file, "screen", 125, 150, || Some(orig_icons.clone()), |_| Ok(()), None).unwrap();
+        let restored = change_physical_dpi(&file, "screen", 150, 125, || None,
+            |target| { assert_eq!(target, 125); Ok(()) }, None).unwrap();
+        assert_eq!(restored, Some(orig_icons.clone()));
+        assert!(!file.exists());
+
+        change_physical_dpi(&file, "screen", 125, 150, || Some(orig_icons.clone()), |_| Ok(()), None).unwrap();
+        let restored = change_physical_dpi(
+            &file, "screen", 125, 125, || None, |_| panic!("already at original DPI"), None,
+        ).unwrap();
+        assert_eq!(restored, Some(orig_icons));
         assert!(!file.exists());
     }
 

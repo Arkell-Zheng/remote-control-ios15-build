@@ -46,10 +46,12 @@ use crate::{
     log, vdisplay_driver,
 };
 
+pub(super) type ClosingDisplay = (GUID, Option<Arc<CloseLayout>>, Option<crate::desktop_icons::Snapshot>);
+
 pub(super) struct State {
     pub(super) displays: Vec<VirtualDisplayInfo>,
     // Driver acknowledged removal; keep the slot reserved pending Windows' topology update.
-    pub(super) closing: Vec<(GUID, Option<Arc<CloseLayout>>)>,
+    pub(super) closing: Vec<ClosingDisplay>,
     // Number of in-flight virtual display attach operations not yet committed to `displays`.
     pub(super) attaching_count: usize,
     // CCD target keys already created by SudoVDA during in-flight attach operations.
@@ -873,13 +875,12 @@ impl VirtualDisplayManager {
         private: bool,
     ) -> Result<Option<VirtualDisplayInfo>> {
         let _ = crate::desktop::follow();
-        let mut icons = None;
-        let Some(removed) = close_live_display_if_present(
+        let Some((removed, icons)) = close_live_display_if_present(
             &self.inner.state,
             &self.inner.config_path,
             id,
             |item| {
-                icons = pre_icons.unwrap_or_else(capture_icons_if_user_desktop);
+                let icons = pre_icons.unwrap_or_else(capture_icons_if_user_desktop);
                 let managed = self.list();
                 let guard = CloseLayout::prepare(item, &managed, private)?;
                 if let Err(e) = sudo_remove_display(item.guid) {
@@ -894,15 +895,7 @@ impl VirtualDisplayManager {
                     }
                     return Err(e.context("驱动未能关闭虚拟屏 / Driver could not close display"));
                 }
-                if let Some(guard) = guard {
-                    self.inner
-                        .state
-                        .lock()
-                        .unwrap()
-                        .closing
-                        .push((item.guid, Some(Arc::new(guard))));
-                }
-                Ok(())
+                Ok((guard.map(Arc::new), icons))
             },
             |item| {
                 let guard = self

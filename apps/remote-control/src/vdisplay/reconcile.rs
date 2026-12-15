@@ -4,7 +4,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use windows::core::GUID;
 
 use super::{
     config::{
@@ -180,7 +179,7 @@ pub(super) fn plan_reconcile(
     displays: &[VirtualDisplayInfo],
     saved: &[SavedPersistentDisplay],
     active_paths: &[ActivePath],
-    closing: &[(GUID, Option<Arc<CloseLayout>>)],
+    closing: &[super::manager::ClosingDisplay],
 ) -> ReconcilePlan {
     let mut plan = ReconcilePlan::default();
     let mut live_slots: Vec<u8> = Vec::new();
@@ -306,7 +305,11 @@ pub(super) fn close_live_display(
     remove: impl FnOnce(&VirtualDisplayInfo) -> Result<()>,
     confirm: impl FnOnce(&VirtualDisplayInfo) -> Result<()>, notify: impl FnOnce(),
 ) -> Result<VirtualDisplayInfo> {
-    close_live_display_if_present(state, path, id, remove, confirm, notify)?
+    close_live_display_if_present(state, path, id, |item| {
+        remove(item)?;
+        Ok((None, None))
+    }, confirm, notify)?
+        .map(|(item, _)| item)
         .with_context(|| format!("虚拟屏不存在: {id}"))
 }
 
@@ -314,9 +317,9 @@ pub(super) fn close_live_display(
 /// Caller holds op_lock; never hold the state mutex across the driver call or notification.
 pub(super) fn close_live_display_if_present(
     state: &Mutex<State>, path: &Path, id: &str,
-    remove: impl FnOnce(&VirtualDisplayInfo) -> Result<()>,
+    remove: impl FnOnce(&VirtualDisplayInfo) -> Result<(Option<Arc<CloseLayout>>, Option<crate::desktop_icons::Snapshot>)>,
     confirm: impl FnOnce(&VirtualDisplayInfo) -> Result<()>, notify: impl FnOnce(),
-) -> Result<Option<VirtualDisplayInfo>> {
+) -> Result<Option<(VirtualDisplayInfo, Option<crate::desktop_icons::Snapshot>)>> {
     let (item, accepted) = {
         let st = state.lock().unwrap();
         let Some(d) = st.displays.iter().find(|d| d.id.eq_ignore_ascii_case(id)) else {
@@ -325,9 +328,8 @@ pub(super) fn close_live_display_if_present(
         (d.clone(), st.closing.iter().any(|c| c.0 == d.guid))
     };
     if !accepted {
-        remove(&item)?;
-        let mut st = state.lock().unwrap();
-        if !st.closing.iter().any(|c| c.0 == item.guid) { st.closing.push((item.guid, None)); }
+        let (layout, icons) = remove(&item)?;
+        state.lock().unwrap().closing.push((item.guid, layout, icons));
     }
     // Do not resurrect an acknowledged removal on restart. The live record is separate:
     // even after a successful driver call, it is retained until CCD proves absence.
@@ -341,13 +343,14 @@ pub(super) fn close_live_display_if_present(
         notify();
         return Err(e.context("虚拟屏已关闭，但未能保存配置 / Display closed, but saving failed"));
     }
-    {
+    let icons = {
         let mut st = state.lock().unwrap();
         st.displays.retain(|d| d.id != item.id);
-        st.closing.retain(|c| c.0 != item.guid);
-    }
+        st.closing.iter().position(|c| c.0 == item.guid)
+            .and_then(|i| st.closing.swap_remove(i).2)
+    };
     notify();
-    Ok(Some(item))
+    Ok(Some((item, icons)))
 }
 
 pub(super) fn remove_persistent_config(st: &mut State, slot: u8, path: &Path) -> Result<Option<SavedPersistentDisplay>> {

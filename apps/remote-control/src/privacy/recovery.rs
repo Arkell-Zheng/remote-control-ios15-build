@@ -472,6 +472,8 @@ impl PrivacyController {
     }
 
     pub(super) fn finish_marker_recovery(&self, recovered_icons: Option<desktop_icons::Snapshot>) -> Result<()> {
+        let pending_icons = self.pending_icons_file();
+        if let Some(snap) = &recovered_icons { desktop_icons::persist_pending(&pending_icons, snap)?; }
         self.clear_recovery_file()?;
         let failed = {
             let mut state = self.inner.state.lock().unwrap();
@@ -481,8 +483,8 @@ impl PrivacyController {
         *self.inner.recovery.lock().unwrap() = None;
         self.inner.recovery_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(vd) = &self.inner.vdisplay { vd.resume_idle_expiry(); }
-        self.restore_idle_dpi_locked();
-        desktop_icons::schedule_restore_when_unlocked(recovered_icons, true);
+        let icons = self.restore_idle_dpi_locked().or(recovered_icons);
+        desktop_icons::schedule_restore_when_unlocked_persisted(icons, true, Some(pending_icons));
         Ok(())
     }
 

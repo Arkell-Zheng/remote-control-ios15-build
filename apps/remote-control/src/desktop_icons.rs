@@ -9,6 +9,7 @@
 use std::{
     collections::HashMap,
     io::{Read, Write},
+    path::{Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -56,6 +57,7 @@ const DRIFT_THRESHOLD_PX: i32 = 24;
 const RECENT_SNAP_TTL: Duration = Duration::from_secs(3);
 
 static RESTORE_GEN: AtomicU64 = AtomicU64::new(0);
+static PENDING_RESTORE: Mutex<Option<(u64, Snapshot)>> = Mutex::new(None);
 static AUTO_GUARD_PAUSED: AtomicUsize = AtomicUsize::new(0);
 static RECENT_SNAP: Mutex<Option<(Instant, Snapshot)>> = Mutex::new(None);
 
@@ -76,7 +78,10 @@ impl Drop for AutoGuardPause {
 /// guard is dropped.
 pub fn pause_auto_guard() -> AutoGuardPause {
     AUTO_GUARD_PAUSED.fetch_add(1, Ordering::AcqRel);
-    RESTORE_GEN.fetch_add(1, Ordering::AcqRel);
+    {
+        let _pending = PENDING_RESTORE.lock().unwrap();
+        RESTORE_GEN.fetch_add(1, Ordering::AcqRel);
+    }
     *RECENT_SNAP.lock().unwrap() = None;
     AutoGuardPause
 }
@@ -122,7 +127,7 @@ pub fn schedule_restore(snap: Option<Snapshot>) {
     if AUTO_GUARD_PAUSED.load(Ordering::Acquire) > 0 {
         return;
     }
-    schedule_restore_inner(snap, &[450u64, 750], false);
+    schedule_restore_inner(snap, &[450u64, 750], false, None);
 }
 
 /// Authoritative restore used by privacy screen turn-off / crash recovery.
@@ -130,18 +135,107 @@ pub fn schedule_restore(snap: Option<Snapshot>) {
 /// `wait_for_unlock` is true waits until the user desktop (`Default`) is shown
 /// again before running multiple settle passes.
 pub fn schedule_restore_when_unlocked(snap: Option<Snapshot>, wait_for_unlock: bool) {
-    *RECENT_SNAP.lock().unwrap() = None;
-    schedule_restore_inner(snap, &[500u64, 900, 1500], wait_for_unlock);
+    schedule_restore_when_unlocked_persisted(snap, wait_for_unlock, None);
 }
 
-fn schedule_restore_inner(snap: Option<Snapshot>, delays_ms: &'static [u64], wait_for_unlock: bool) {
-    let Some(snap) = snap.filter(|s| !s.is_empty()) else {
-        return;
+fn read_pending(path: &Path) -> Result<Option<Snapshot>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Persist the destination journal before retiring a DPI or privacy source journal.
+pub(crate) fn persist_pending(path: &Path, snap: &Snapshot) -> Result<()> {
+    let mut pending = PENDING_RESTORE.lock().unwrap();
+    persist_pending_locked(path, snap)?;
+    RESTORE_GEN.fetch_add(1, Ordering::AcqRel);
+    *pending = None;
+    Ok(())
+}
+
+fn persist_pending_locked(path: &Path, snap: &Snapshot) -> Result<()> {
+    crate::store::write_atomic(path, &serde_json::to_vec(snap)?)
+}
+
+pub(crate) fn take_pending_or_capture(path: Option<&Path>) -> Option<Snapshot> {
+    {
+        let mut pending = PENDING_RESTORE.lock().unwrap();
+        RESTORE_GEN.fetch_add(1, Ordering::AcqRel);
+        if let Some((_, snap)) = pending.take() {
+            if let Some(path) = path && let Err(e) = persist_pending_locked(path, &snap) {
+                log!("desktop-icons: could not preserve pending snapshot: {e:#}");
+            }
+            return Some(snap);
+        }
+        if let Some(path) = path {
+            match read_pending(path) {
+                Ok(Some(snap)) if !snap.is_empty() => return Some(snap),
+                Ok(_) => {}
+                Err(e) => log!("desktop-icons: could not read pending snapshot: {e:#}"),
+            }
+        }
+    }
+    capture_now()
+}
+
+// A newly durable DPI journal now owns this same original snapshot.
+pub(crate) fn retire_handed_off_snapshot(path: &Path, snap: &Snapshot) {
+    let _pending = PENDING_RESTORE.lock().unwrap();
+    match read_pending(path) {
+        Ok(Some(old)) if old == *snap => {
+            if let Err(e) = std::fs::remove_file(path) && e.kind() != std::io::ErrorKind::NotFound {
+                log!("desktop-icons: could not retire handed-off snapshot: {e:#}");
+            }
+        }
+        Err(e) => log!("desktop-icons: could not verify handed-off snapshot: {e:#}"),
+        _ => {}
+    }
+}
+
+pub(crate) fn resume_pending_from_disk(path: &Path) {
+    let snap = {
+        let pending = PENDING_RESTORE.lock().unwrap();
+        if pending.as_ref().is_some_and(|(seq, _)| RESTORE_GEN.load(Ordering::Acquire) == *seq) {
+            return;
+        }
+        match read_pending(path) {
+            Ok(snap) => snap,
+            Err(e) => {
+                log!("desktop-icons: could not read pending restore: {e:#}");
+                return;
+            }
+        }
     };
-    let seq = RESTORE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    let _ = thread::Builder::new()
+    schedule_restore_when_unlocked_persisted(snap, true, Some(path.to_owned()));
+}
+
+pub(crate) fn schedule_restore_when_unlocked_persisted(
+    snap: Option<Snapshot>, wait_for_unlock: bool, path: Option<PathBuf>,
+) {
+    *RECENT_SNAP.lock().unwrap() = None;
+    schedule_restore_inner(snap, &[500u64, 900, 1500], wait_for_unlock, path);
+}
+
+fn schedule_restore_inner(
+    snap: Option<Snapshot>, delays_ms: &'static [u64], wait_for_unlock: bool, path: Option<PathBuf>,
+) {
+    let Some(snap) = snap.filter(|s| !s.is_empty()) else { return; };
+    let seq = {
+        let mut pending = PENDING_RESTORE.lock().unwrap();
+        if let Some(path) = &path && let Err(e) = persist_pending_locked(path, &snap) {
+            log!("desktop-icons: could not persist restore: {e:#}");
+            return;
+        }
+        let seq = RESTORE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        *pending = Some((seq, snap.clone()));
+        seq
+    };
+    if let Err(e) = thread::Builder::new()
         .name("desktop-icons-restore".into())
         .spawn(move || {
+            let mut completed = true;
             if wait_for_unlock {
                 while !crate::desktop::user_desktop_shown() {
                     if RESTORE_GEN.load(Ordering::Acquire) != seq {
@@ -167,16 +261,35 @@ fn schedule_restore_inner(snap: Option<Snapshot>, delays_ms: &'static [u64], wai
                         return;
                     }
                 }
-                let moved = if crate::desktop::enabled() {
+                let result = if crate::desktop::enabled() {
                     restore_via_user_child(&snap)
                 } else {
-                    restore_local(&snap).unwrap_or(0)
+                    restore_local(&snap)
                 };
-                if moved > 0 {
-                    log!("vdisplay: restored {moved} desktop icon position(s)");
+                match result {
+                    Ok(moved) if moved > 0 => log!("vdisplay: restored {moved} desktop icon position(s)"),
+                    Ok(_) => {}
+                    Err(e) => {
+                        completed = false;
+                        log!("desktop-icons: restore pass failed: {e:#}");
+                    }
                 }
             }
-        });
+            let mut pending = PENDING_RESTORE.lock().unwrap();
+            if RESTORE_GEN.load(Ordering::Acquire) != seq { return; }
+            *pending = None;
+            if completed && let Some(path) = path
+                && let Err(e) = std::fs::remove_file(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                log!("desktop-icons: could not clear completed restore: {e:#}");
+            }
+        })
+    {
+        let mut pending = PENDING_RESTORE.lock().unwrap();
+        if pending.as_ref().is_some_and(|(current, _)| *current == seq) { *pending = None; }
+        log!("desktop-icons: could not start restore: {e:#}");
+    }
 }
 
 /// Hidden CLI entry point (`remote-control desktop-icons <snapshot|restore>`)
@@ -240,27 +353,27 @@ fn capture_via_user_child() -> Option<Snapshot> {
     }
 }
 
-fn restore_via_user_child(snap: &[(String, i32, i32)]) -> usize {
-    let Ok(crate::term_proc::Exec { proc, mut stdin, mut stdout, stderr, .. }) =
-        crate::term_proc::self_piped("desktop-icons restore")
-    else {
-        return 0;
-    };
+fn restore_via_user_child(snap: &[(String, i32, i32)]) -> Result<usize> {
+    let crate::term_proc::Exec { proc, mut stdin, mut stdout, stderr, .. } =
+        crate::term_proc::self_piped("desktop-icons restore")?;
     drop(stderr);
     let payload = serialize(snap);
-    let _ = stdin.write_all(payload.as_bytes());
-    drop(stdin);
     let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout.read_to_string(&mut buf);
-        let _ = tx.send(buf);
-    });
+    thread::Builder::new().name("desktop-icons-pipe".into()).spawn(move || {
+        let result = (|| -> Result<usize> {
+            stdin.write_all(payload.as_bytes()).context("write desktop icon restore input")?;
+            drop(stdin);
+            let mut buf = String::new();
+            stdout.read_to_string(&mut buf).context("read desktop icon restore output")?;
+            Ok(buf.trim().parse().context("invalid desktop icon restore count")?)
+        })();
+        let _ = tx.send(result);
+    })?;
     match rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(out) => out.trim().parse().unwrap_or(0),
-        Err(_) => {
+        Ok(result) => result,
+        Err(e) => {
             proc.kill();
-            0
+            Err(e).context("desktop icon restore child did not finish")
         }
     }
 }
@@ -443,6 +556,25 @@ fn restore_local(saved: &[(String, i32, i32)]) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_snapshot_hands_off_and_survives_disk_reopen() {
+        let dir = std::env::temp_dir().join(iroh::SecretKey::generate().public().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("pending-icons.json");
+        let original = vec![("original".to_owned(), -50, 80)];
+        {
+            let mut pending = PENDING_RESTORE.lock().unwrap();
+            let seq = RESTORE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            *pending = Some((seq, original.clone()));
+        }
+        assert_eq!(take_pending_or_capture(Some(&path)), Some(original.clone()));
+        assert_eq!(read_pending(&path).unwrap(), Some(original.clone()));
+        assert_eq!(take_pending_or_capture(Some(&path)), Some(original.clone()));
+        retire_handed_off_snapshot(&path, &original);
+        assert!(read_pending(&path).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn snapshot_round_trips_names_with_spaces_and_unicode() {

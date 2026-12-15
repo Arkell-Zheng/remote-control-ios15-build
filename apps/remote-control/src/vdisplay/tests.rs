@@ -479,14 +479,15 @@ fn acknowledged_close_retries_confirmation_without_removing_or_restoring_again()
     upsert_persistent_config(&mut state.lock().unwrap(), &info, &path);
     assert_eq!(PersistentConfig::load(&path).displays.len(), 1);
     let calls = std::cell::Cell::new(0);
+    let original = vec![("pre-close".to_owned(), 11, 22)];
     for query_failed in [false, true] {
-        let result = close_live_display(
+        let result = close_live_display_if_present(
             &state,
             &path,
             "P3",
             |_| {
                 calls.set(calls.get() + 1);
-                Ok(())
+                Ok((None, Some(original.clone())))
             },
             |_| {
                 wait_path_removed(Duration::ZERO, || {
@@ -502,6 +503,7 @@ fn acknowledged_close_retries_confirmation_without_removing_or_restoring_again()
         assert!(result.is_err());
         let st = state.lock().unwrap();
         assert_eq!(st.displays.len(), 1);
+        assert_eq!(st.closing[0].2.as_ref(), Some(&original));
         assert_eq!(
             st.closing.iter().map(|c| c.0).collect::<Vec<_>>(),
             [info.guid]
@@ -509,7 +511,7 @@ fn acknowledged_close_retries_confirmation_without_removing_or_restoring_again()
         assert!(plan_reconcile(&st.displays, &st.config.displays, &[], &st.closing).is_empty());
         assert!(PersistentConfig::load(&path).displays.is_empty()); // no restore on restart
     }
-    let done = close_live_display(
+    let done = close_live_display_if_present(
         &state,
         &path,
         "p3",
@@ -517,8 +519,9 @@ fn acknowledged_close_retries_confirmation_without_removing_or_restoring_again()
         |_| Ok(()),
         || assert!(state.try_lock().unwrap().displays.is_empty()),
     )
-    .unwrap();
-    assert_eq!(done.guid, info.guid);
+    .unwrap().unwrap();
+    assert_eq!(done.0.guid, info.guid);
+    assert_eq!(done.1, Some(original));
     assert!(state.lock().unwrap().closing.is_empty());
     assert_eq!(calls.get(), 1);
     std::fs::remove_file(path).unwrap();
@@ -1123,13 +1126,13 @@ fn close_live_display_if_present_is_idempotent_after_completed_removal() {
         "v2",
         |_| {
             remove_calls.set(remove_calls.get() + 1);
-            Ok(())
+            Ok((None, None))
         },
         |_| Ok(()),
         || {},
     )
     .unwrap();
-    assert_eq!(first.as_ref().map(|d| d.id.as_str()), Some("v2"));
+    assert_eq!(first.as_ref().map(|(d, _)| d.id.as_str()), Some("v2"));
     assert_eq!(remove_calls.get(), 1);
     assert!(state.lock().unwrap().displays.is_empty());
 

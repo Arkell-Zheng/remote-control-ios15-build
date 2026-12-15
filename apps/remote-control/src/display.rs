@@ -39,26 +39,48 @@ impl PrivacyController {
             if name != m.name { return Err(crate::monitors::DisplayUnavailable.into()); }
         }
         let _ = crate::desktop::follow();
-        crate::host::with_dpi_session(Some(session_id), || crate::monitors::change_dpi(
-            m, percent, &self.inner.recovery_file.with_file_name("dpi-restore.json"), vd))
+        let dpi_file = self.inner.recovery_file.with_file_name("dpi-restore.json");
+        let pending_file = self.pending_icons_file();
+        let capture = !m.is_virtual && percent != 0 && crate::monitors::needs_dpi_icon_snapshot(&dpi_file)?;
+        // COM/child-process work must not hold the global session registry.
+        let pre_icons = if capture { desktop_icons::take_pending_or_capture(Some(&pending_file)) } else { None };
+        let mut restored = None;
+        let result = crate::host::with_dpi_session(Some(session_id), || {
+            restored = crate::monitors::change_dpi(m, percent, &dpi_file, vd, pre_icons)?;
+            Ok(())
+        });
+        if restored.is_some() {
+            desktop_icons::schedule_restore_when_unlocked_persisted(restored, true, Some(pending_file));
+        } else if capture && !dpi_file.exists() {
+            // No mutation took ownership, for example after local revocation.
+            desktop_icons::resume_pending_from_disk(&pending_file);
+        }
+        result
+    }
+
+    pub(super) fn pending_icons_file(&self) -> std::path::PathBuf {
+        self.inner.recovery_file.with_file_name("pending-icons.json")
     }
 
     pub(crate) fn restore_dpi_if_idle(&self) {
         let _op = self.inner.op_lock.lock().unwrap();
-        self.restore_idle_dpi_locked();
+        desktop_icons::schedule_restore_when_unlocked_persisted(
+            self.restore_idle_dpi_locked(), true, Some(self.pending_icons_file()));
     }
 
-    pub(super) fn restore_idle_dpi_locked(&self) {
-        if self.is_active() { return; }
+    pub(super) fn restore_idle_dpi_locked(&self) -> Option<desktop_icons::Snapshot> {
+        if self.is_active() { return None; }
         let file = self.inner.recovery_file.with_file_name("dpi-restore.json");
         let _topology = self.inner.vdisplay.as_ref().map(|vd| vd.lock_for_dpi());
+        let mut icons = None;
         if let Err(e) = crate::host::with_dpi_session(None, || {
             if file.try_exists()? {
                 let _ = crate::desktop::follow();
-                crate::monitors::restore_all_physical_dpi(&file)?;
+                icons = crate::monitors::restore_all_physical_dpi(&file)?;
             }
             Ok(())
         }) { log!("dpi: restore pending: {e:#}"); }
+        icons
     }
 
     fn check_display_close(&self, vd: &VirtualDisplayManager, id: &str) -> Result<()> {

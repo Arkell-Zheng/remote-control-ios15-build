@@ -220,7 +220,12 @@ impl PrivacyController {
                 log!("privacy: retained recovery file {}: {e:#}", self.inner.recovery_file.display());
             }
         }
-        self.restore_idle_dpi_locked();
+        let file = self.pending_icons_file();
+        if let Some(icons) = self.restore_idle_dpi_locked() {
+            desktop_icons::schedule_restore_when_unlocked_persisted(Some(icons), true, Some(file));
+        } else if !self.is_active() {
+            desktop_icons::resume_pending_from_disk(&file);
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -752,12 +757,14 @@ impl PrivacyController {
             return Err(anyhow!("{}: {e:#}", restore_incomplete()));
         }
 
+        let pending_icons = self.pending_icons_file();
+        if let Some(snap) = &active.icon_snap { desktop_icons::persist_pending(&pending_icons, snap)?; }
         self.clear_recovery_file()?;
         *self.inner.recovery.lock().unwrap() = None;
         self.inner.recovery_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(vd) = &self.inner.vdisplay { vd.resume_idle_expiry(); }
-        self.restore_idle_dpi_locked();
-        desktop_icons::schedule_restore_when_unlocked(active.icon_snap.take(), true);
+        let icons = self.restore_idle_dpi_locked().or_else(|| active.icon_snap.take());
+        desktop_icons::schedule_restore_when_unlocked_persisted(icons, true, Some(pending_icons));
 
         log!("privacy: disabled and displays restored");
         Ok(())
