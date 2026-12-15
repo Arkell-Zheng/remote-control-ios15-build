@@ -41,6 +41,7 @@ use crate::{
     log, theme,
 };
 
+#[cfg_attr(test, derive(Default))]
 pub struct Bar {
     hwnd: Arc<AtomicIsize>,
     gone: Arc<AtomicBool>,

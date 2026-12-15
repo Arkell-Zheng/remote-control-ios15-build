@@ -5,7 +5,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -512,6 +512,7 @@ pub async fn session(
     let id = conn.stable_id();
     let private_child = hello.private_grant.is_some();
     let mut disconnect_grace = crate::privacy::RECONNECT_GRACE;
+    let mut cancelled_prepare = None;
     let r = stream(
         &conn,
         send,
@@ -526,12 +527,21 @@ pub async fn session(
         allow_privacy,
         floor,
         &mut disconnect_grace,
+        &mut cancelled_prepare,
     )
     .await;
-    untrack(&conn, &privacy).await;
+    let idle = if cancelled_prepare.is_some() {
+        crate::sessions::remove(&conn)
+    } else {
+        untrack(&conn, &privacy).await;
+        false
+    };
     if private_child { return r; }
     let disconnect = PEER_SESSIONS.lock().unwrap().unregister(id, &peer_id);
-    if let Some(lock_on_disconnect) = disconnect {
+    let cleanup = move || {
+        if idle { privacy.restore_dpi_if_idle(); }
+        let Some(lock_on_disconnect) = disconnect else { return };
+        if peer_has_desktop(&peer_id) { return; }
         if privacy.is_active() {
             privacy.on_peer_disconnected(&peer_id, disconnect_grace);
         } else if allow_privacy && lock_on_disconnect {
@@ -540,6 +550,22 @@ pub async fn session(
         if let Some(vd) = &vdisplay {
             vd.on_peer_disconnected(&peer_id, &privacy.restore_targets(vd));
         }
+    };
+    if let Some(task) = cancelled_prepare {
+        // A running prepare can still cancel disconnect grace. Drain it before cleanup,
+        // but never hold the hosting slot waiting for it or the same DPI operation lock.
+        tokio::spawn(async move {
+            match task.await {
+                Ok(Err(e)) => log!("privacy: cancelled preparation failed: {e:#}"),
+                Err(e) if !e.is_cancelled() => log!("privacy: preparation task failed: {e}"),
+                _ => {}
+            }
+            if let Err(e) = tokio::task::spawn_blocking(cleanup).await {
+                log!("privacy: disconnect cleanup failed: {e}");
+            }
+        });
+    } else {
+        cleanup();
     }
     r
 }
@@ -642,12 +668,12 @@ async fn stream(
     allow_privacy: bool,
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
+    cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
 ) -> Result<()> {
     if conn.close_reason().is_some() { anyhow::bail!("desktop session closed before setup"); }
     // The session is already authenticated. A detached role only removes
     // device-wide services; it never grants admission or elevates permissions.
     let shared_services = hello.caps & crate::proto::CAN_DETACHED_DISPLAY == 0;
-    let parent = shared_services.then(|| ParentLease(&privacy, conn.stable_id()));
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
     let vdisp_hello = hello.vdisplay;
@@ -681,7 +707,17 @@ async fn stream(
 
     let active_for_peer = if shared_services {
         let (p, peer) = (privacy.clone(), peer_id.clone());
-        let prepared = tokio::task::spawn_blocking(move || p.prepare_primary(&peer, allow_privacy)).await;
+        let mut task = tokio::task::spawn_blocking(move || p.prepare_primary(&peer, allow_privacy));
+        let prepared = tokio::select! {
+            biased;
+            reason = conn.closed() => {
+                task.abort();
+                *cancelled_prepare = Some(task);
+                *disconnect_grace = disconnect_grace_for(Some(&reason));
+                return Ok(());
+            }
+            result = &mut task => result,
+        };
         match prepared {
             Ok(Ok(active)) => active,
             Ok(Err(e)) => return refuse_private_start(conn, &mut send, format!("{e:#}"), allow_privacy, true).await,
@@ -704,7 +740,14 @@ async fn stream(
     let needs_private_target = auto_privacy || active_for_peer || private_grant.is_some();
     let preferred_spec = crate::privacy::preferred_spec(&vdisp_hello);
 
-    let rdp_active = tokio::task::spawn_blocking(crate::desktop::active_rdp_session).await?;
+    let rdp_active = tokio::select! {
+        biased;
+        reason = conn.closed() => {
+            *disconnect_grace = disconnect_grace_for(Some(&reason));
+            return Ok(());
+        }
+        result = tokio::task::spawn_blocking(crate::desktop::active_rdp_session) => result?,
+    };
     if rdp_active {
         log!("vdisplay: active Windows RDP session detected; skipping auto virtual display creation");
     }
@@ -921,6 +964,7 @@ async fn stream(
         error: if needs_private_target { privacy.lock_error() } else { String::new() },
         allowed: allow_privacy,
     });
+    let parent = shared_services.then(|| ParentLease(&privacy, conn.stable_id()));
     let eligible_parent = (shared_services && allow_privacy && hello.caps & crate::proto::CAN_PRIVATE_POPOUT != 0).then_some(conn);
     if needs_private_target && let Some(c) = eligible_parent && let Some(grant) = privacy.popout_grant(&peer_id, c) {
         let _ = wtx.send(grant);
@@ -1335,8 +1379,8 @@ enum InjectCmd {
     Move { display: DisplayRect, x: u16, y: u16 },
     MouseDelta { display: DisplayRect, dx: i16, dy: i16 },
     Button { display: DisplayRect, button: u8, down: bool },
-    Touch { display: DisplayRect, frame: crate::proto::TouchFrame },
-    CancelTouch,
+    Touch { display: DisplayRect, frame: crate::proto::TouchFrame, rejection: Option<&'static str> },
+    CancelTouch(&'static str),
     Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
     Wheel { display: DisplayRect, delta: i16, horizontal: bool },
     Key { display: DisplayRect, scan: u16, down: bool },
@@ -1357,7 +1401,7 @@ enum InjectCmd {
         monitors: Vec<crate::proto::MonitorDesc>,
         reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
     },
-    ReleaseAll { display: DisplayRect },
+    ReleaseAll { display: DisplayRect, reason: &'static str },
     Gamepad(crate::proto::GamepadState),
     GamepadResetNotice,
     Cursor { display: DisplayRect, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
@@ -1372,6 +1416,12 @@ fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool
         Msg::Ping { .. } | Msg::RequestKeyframe | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         _ => !read_only,
     }
+}
+
+const TOUCH_PEER_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn touch_wait(now: Instant, poll_at: Instant, flush_at: Option<Instant>, peer_deadline: Instant) -> Duration {
+    flush_at.unwrap_or(poll_at).min(poll_at).min(peer_deadline).saturating_duration_since(now)
 }
 
 /// Applies the viewer's input until the control stream ends.
@@ -1404,6 +1454,9 @@ async fn control_loop(
     let session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
+    let inj_tx = Arc::new(inj_tx);
+    let touch_peer_deadline = Arc::new(Mutex::new(Instant::now() + TOUCH_PEER_TIMEOUT));
+    let peer_deadline = touch_peer_deadline.clone();
     let wtx_gamepad = wtx.clone();
     let touch_output = sh.clone();
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
@@ -1411,47 +1464,56 @@ async fn control_loop(
         let mut gamepad_host = (shared_services && !read_only).then(|| crate::gamepad::GamepadHost::new(wtx_gamepad));
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
-        let touch_ready = |display| !touch_output.stop.load(Ordering::Relaxed)
-            && !touch_output.viewer_away.load(Ordering::Relaxed) && !touch_output.no_display.load(Ordering::Relaxed)
-            && display == *touch_output.display.lock().unwrap()
-            && touch_output.monitors.touch_output_ready(display, touch_output.target_window.load(Ordering::Acquire) != 0);
+        let touch_not_ready = |display| {
+            if touch_output.stop.load(Ordering::Relaxed) { Some("shutdown") }
+            else if touch_output.viewer_away.load(Ordering::Relaxed) { Some("viewer_away") }
+            else if touch_output.no_display.load(Ordering::Relaxed) { Some("no_display") }
+            else if display != *touch_output.display.lock().unwrap() { Some("display_changed") }
+            else if !touch_output.monitors.touch_output_ready(display, touch_output.target_window.load(Ordering::Acquire) != 0) { Some("touch_not_ready") }
+            else if Instant::now() >= *peer_deadline.lock().unwrap() { Some("peer_timeout") }
+            else { None }
+        };
         let mut last_touch_check = Instant::now();
         loop {
             // While fingers are held Windows may switch desktops with no more packets from the tablet.
             // Outside an active gesture the input thread remains fully asleep.
+            if inj.touching() && *peer_deadline.lock().unwrap() <= Instant::now() {
+                inj.cancel_touch("peer_timeout");
+            }
             let cmd = if inj.touching() {
                 let poll = Duration::from_millis(100);
                 if last_touch_check.elapsed() >= poll {
                     let display = *touch_output.display.lock().unwrap();
                     inj.set_display(display);
-                    if !touch_ready(display) || !crate::desktop::user_desktop_shown() {
-                        inj.cancel_touch();
+                    if let Some(reason) = touch_not_ready(display)
+                        .or_else(|| (!crate::desktop::user_desktop_shown()).then_some("desktop_not_shown"))
+                    {
+                        inj.cancel_touch(reason);
                     }
                     last_touch_check = Instant::now();
                 }
-                let now = Instant::now();
-                if inj.touch_flush_deadline().is_some_and(|at| now >= at) {
-                    inj.flush_touch_update(&touch_ready);
+                if inj.touch_flush_deadline().is_some_and(|at| Instant::now() >= at) {
+                    inj.flush_touch_update(&touch_not_ready);
                 }
-                let mut wait = poll.saturating_sub(last_touch_check.elapsed());
-                if let Some(at) = inj.touch_flush_deadline() {
-                    wait = wait.min(at.saturating_duration_since(now));
-                }
-                match inj_rx.recv_timeout(wait) {
-                    Ok(cmd) => cmd,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                }
+                if inj.touching() {
+                    let deadline = *peer_deadline.lock().unwrap();
+                    let wait = touch_wait(Instant::now(), last_touch_check + poll, inj.touch_flush_deadline(), deadline);
+                    match inj_rx.recv_timeout(wait) {
+                        Ok(cmd) => cmd,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    }
+                } else if let Ok(cmd) = inj_rx.recv() { cmd } else { break }
             } else if let Ok(cmd) = inj_rx.recv() { cmd } else { break };
             match cmd {
-                InjectCmd::CancelTouch => inj.cancel_touch(),
-                InjectCmd::Touch { display, frame } => {
-                    if !touch_ready(display) {
-                        inj.cancel_touch();
+                InjectCmd::CancelTouch(reason) => inj.cancel_touch(reason),
+                InjectCmd::Touch { display, frame, rejection } => {
+                    if let Some(reason) = rejection.or_else(|| touch_not_ready(display)) {
+                        inj.cancel_touch(reason);
                         continue;
                     }
                     inj.set_display(display);
-                    inj.touch(&frame, &touch_ready);
+                    inj.touch(&frame, &touch_not_ready);
                 }
                 InjectCmd::Move { display, x, y } => {
                     inj.set_display(display);
@@ -1505,9 +1567,9 @@ async fn control_loop(
                     let _ = crate::winlist::move_window_to_monitor(hwnd, monitor, &monitors);
                     let _ = reply.send(crate::winlist::enumerate(&monitors));
                 }
-                InjectCmd::ReleaseAll { display } => {
+                InjectCmd::ReleaseAll { display, reason } => {
                     inj.set_display(display);
-                    inj.release_all();
+                    inj.release_all(reason);
                     if let Some(gp) = &mut gamepad_host { gp.release_all(); }
                 }
                 InjectCmd::Gamepad(g) => {
@@ -1522,7 +1584,7 @@ async fn control_loop(
                 }
             }
         }
-        inj.release_all();
+        inj.release_all("shutdown");
         if let Some(gp) = &mut gamepad_host { gp.release_all(); }
     })?;
     let guard_epoch = Instant::now();
@@ -1533,6 +1595,8 @@ async fn control_loop(
             Ok(m) => m,
             Err(e) => break Err(e),
         };
+        // Only a received peer message renews touch liveness, not a local UPDATE.
+        *touch_peer_deadline.lock().unwrap() = Instant::now() + TOUCH_PEER_TIMEOUT;
         if !host_message_allowed(&msg, read_only, allow_privacy) {
             let error = crate::i18n::tr(
                 "仅「我的设备」的非只读连接可以更改系统设置",
@@ -1570,18 +1634,18 @@ async fn control_loop(
                 batch_verdict = input_guard.check(ms, recv_ms);
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Drop { release_all: true }) {
                     log!("stale input (>2 s late): dropping buffered events and releasing held keys");
-                    let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
+                    let _ = inj_tx.send(InjectCmd::ReleaseAll { display, reason: "stale_input" });
                 }
             }
             Msg::TouchFrame(frame) if !read_only => {
-                if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept)
-                    && !sh.viewer_away.load(Ordering::Relaxed) && !frame.contacts().is_empty()
-                {
+                let reason = if !matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) { Some("stale_input") }
+                    else if sh.viewer_away.load(Ordering::Relaxed) { Some("viewer_away") }
+                    else if frame.contacts().is_empty() { Some("empty_frame") }
+                    else { None };
+                if reason.is_none() {
                     sh.mark_pointer_inject();
-                    let _ = inj_tx.send(InjectCmd::Touch { display, frame });
-                } else {
-                    let _ = inj_tx.send(InjectCmd::CancelTouch);
                 }
+                let _ = inj_tx.send(InjectCmd::Touch { display, frame, rejection: reason });
             }
             Msg::MouseMove { x, y } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
@@ -1651,11 +1715,14 @@ async fn control_loop(
                         error: String::new(),
                     });
                     let wtx_clone = wtx.clone();
-                    let inj_tx_clone = inj_tx.clone();
+                    // Installation may outlive this session; it must not keep the injector alive.
+                    let inj_tx_weak = Arc::downgrade(&inj_tx);
                     tokio::spawn(async move {
                         match crate::gamepad::install_driver().await {
                             Ok(()) => {
-                                let _ = inj_tx_clone.send(InjectCmd::GamepadResetNotice);
+                                if let Some(inj_tx) = inj_tx_weak.upgrade() {
+                                    let _ = inj_tx.send(InjectCmd::GamepadResetNotice);
+                                }
                                 let _ = wtx_clone.send(Msg::GamepadDriverStatus {
                                     status: crate::proto::GDRIVER_INSTALLED,
                                     error: String::new(),
@@ -1672,7 +1739,7 @@ async fn control_loop(
                 }
             }
             Msg::FocusWindow { hwnd } if shared_services => {
-                let _ = inj_tx.send(InjectCmd::CancelTouch);
+                let _ = inj_tx.send(InjectCmd::CancelTouch("focus_changed"));
                 if hwnd == 0 {
                     if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                         log!("viewer exited single-window mode: returning to full display");
@@ -1775,7 +1842,7 @@ async fn control_loop(
                 };
                 let closing_primary = allow_privacy && sh.monitors.requires_exact_output()
                     && sh.monitors.active_id().as_deref() == Some(&id);
-                if closing_primary { let _ = inj_tx.send(InjectCmd::CancelTouch); }
+                if closing_primary { let _ = inj_tx.send(InjectCmd::CancelTouch("private_display_closing")); }
                 let closed_id = id.clone();
                 let (conn, p, peer, state) = (conn.clone(), privacy.clone(), peer_id.to_owned(), sh.clone());
                 let res = tokio::task::spawn_blocking(move || {
@@ -1968,10 +2035,10 @@ async fn control_loop(
                 }
             }
             Msg::ReleaseAll => {
-                let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
+                let _ = inj_tx.send(InjectCmd::ReleaseAll { display, reason: "viewer_release_all" });
             }
             Msg::Throttle { fps } if fps == crate::proto::THROTTLE_AWAY => {
-                let _ = inj_tx.send(InjectCmd::CancelTouch);
+                let _ = inj_tx.send(InjectCmd::CancelTouch("viewer_away"));
                 if !sh.viewer_away.swap(true, Ordering::Relaxed) {
                     log!("viewer went to the background: picture paused");
                 }
@@ -2029,7 +2096,7 @@ async fn control_loop(
                 }
             }
             Msg::SelectMonitor { index } => {
-                let _ = inj_tx.send(InjectCmd::CancelTouch);
+                let _ = inj_tx.send(InjectCmd::CancelTouch("monitor_selected"));
                 if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                     sh.target_window_changed.store(true, Ordering::Release);
                 }
@@ -2120,6 +2187,21 @@ async fn control_loop(
 #[cfg(test)]
 mod tests {
     use super::{Msg, SessionConn, host_message_allowed, replace_session};
+
+    #[test]
+    fn touch_wait_does_not_schedule_a_heartbeat_past_peer_expiry() {
+        use super::{Duration, Instant, TOUCH_PEER_TIMEOUT, touch_wait};
+
+        let start = Instant::now();
+        let now = start + Duration::from_millis(980);
+        let heartbeat = now + Duration::from_millis(50);
+        let poll = now + Duration::from_millis(100);
+        let deadline = start + TOUCH_PEER_TIMEOUT;
+        assert_eq!(touch_wait(now, poll, Some(heartbeat), deadline), Duration::from_millis(20));
+        assert_eq!(touch_wait(deadline, poll, Some(heartbeat), deadline), Duration::ZERO);
+        // A current ping permits the next stationary heartbeat without a touch packet.
+        assert_eq!(touch_wait(now, poll, Some(heartbeat), now + TOUCH_PEER_TIMEOUT), Duration::from_millis(50));
+    }
 
     #[test]
     fn view_only_blocks_input_and_maintenance_requires_host_grant() {

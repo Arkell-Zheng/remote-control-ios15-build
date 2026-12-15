@@ -3,13 +3,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use anyhow::{Result, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use tokio::sync::mpsc::Sender;
+use tokio::sync::{mpsc::Sender, oneshot};
 
 #[cfg(win_mac_desktop)]
 use super::protocol::DATA;
@@ -38,44 +38,102 @@ fn writer(mut send: SendStream) -> Sender<Frame> {
     tx
 }
 
-/// Copies a pipe to frames of `kind` on a thread; ends at the pipe's end.
-/// When `cancel` is set (or the receiver closes), drops `out` so the writer
-/// task exits and continues draining `from` to EOF so `ClosePseudoConsole` never deadlocks.
-fn pump(mut from: std::fs::File, kind: u8, out: Sender<Frame>, cancel: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+/// Never keep the writer alive across a blocking pipe read. After cancellation
+/// keep draining to EOF so `ClosePseudoConsole` cannot deadlock.
+fn pump(
+    mut from: impl Read + Send + 'static,
+    kind: u8,
+    out: &Sender<Frame>,
+    cancel: Arc<AtomicBool>,
+    sent: Arc<AtomicU64>,
+) -> oneshot::Receiver<()> {
+    let out = out.downgrade();
+    let (done, rx) = oneshot::channel();
     std::thread::spawn(move || {
-        let mut out = Some(out);
         let mut buf = vec![0u8; CHUNK];
         while let Ok(n) = from.read(&mut buf) {
             if n == 0 {
                 break;
             }
             if cancel.load(Ordering::Relaxed) {
-                out = None;
                 continue;
             }
-            if let Some(tx) = out.as_ref() {
-                let mut frame = Some((kind, buf[..n].to_vec()));
-                loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        out = None;
+            let Some(tx) = out.upgrade() else { continue };
+            let mut frame = (kind, buf[..n].to_vec());
+            while !cancel.load(Ordering::Relaxed) {
+                match tx.try_send(frame) {
+                    Ok(()) => {
+                        sent.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
-                    let f = frame.take().unwrap();
-                    match tx.try_send(f) {
-                        Ok(()) => break,
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                            out = None;
-                            break;
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(f)) => {
-                            frame = Some(f);
-                            std::thread::sleep(std::time::Duration::from_millis(5));
-                        }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(f)) => {
+                        frame = f;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
                     }
                 }
             }
         }
-    })
+        let _ = done.send(());
+    });
+    rx
+}
+
+/// A process outside the job can keep the output pipes open forever. Its EOF
+/// must never hold the stream, and with it the host's hosting slot. Output
+/// still flowing, or waiting for a slow client (`out` full), is not cut.
+const PUMP_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn join_pumps(pumps: [oneshot::Receiver<()>; 2], cancel: &AtomicBool, sent: &AtomicU64, out: Option<&Sender<Frame>>) {
+    let join = async move {
+        for pump in pumps {
+            if pump.await.is_err() {
+                crate::log!("exec: output pump panicked");
+            }
+        }
+    };
+    tokio::pin!(join);
+    let mut last = sent.load(Ordering::Relaxed);
+    while tokio::time::timeout(PUMP_DRAIN, &mut join).await.is_err() {
+        let now = sent.load(Ordering::Relaxed);
+        if now != last || out.is_some_and(|o| o.capacity() == 0) {
+            last = now;
+            continue;
+        }
+        cancel.store(true, Ordering::Relaxed);
+        crate::log!("exec: output idle but still open {} s after the command ended; returning without waiting", PUMP_DRAIN.as_secs());
+        return;
+    }
+}
+
+#[test]
+fn idle_open_pipes_release_writer_and_blocking_pool() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().max_blocking_threads(1).build().unwrap();
+    rt.block_on(async {
+        let (out, mut rx) = tokio::sync::mpsc::channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(AtomicU64::new(0));
+        let (stdout, _stdout_open) = std::io::pipe().unwrap();
+        let (stderr, _stderr_open) = std::io::pipe().unwrap();
+        let pumps = [
+            pump(stdout, OUTPUT, &out, cancel.clone(), sent.clone()),
+            pump(stderr, STDERR, &out, cancel.clone(), sent.clone()),
+        ];
+        let grace = Duration::from_secs(2);
+        let start = std::time::Instant::now();
+        timeout(PUMP_DRAIN + grace, join_pumps(pumps, &cancel, &sent, Some(&out))).await.unwrap();
+        assert!(start.elapsed() >= PUMP_DRAIN);
+        assert!(cancel.load(Ordering::Relaxed));
+        drop(out);
+        assert_eq!(timeout(grace, rx.recv()).await.unwrap(), None);
+        timeout(grace, tokio::task::spawn_blocking(|| ())).await.unwrap().unwrap();
+    });
 }
 
 /// Outcome of `serve()` for audit logging.
@@ -168,7 +226,7 @@ async fn serve_shell(open: Open, conn: Connection, out: Sender<Frame>, mut recv:
     let (pty, io) = tokio::task::spawn_blocking(move || Pty::spawn(service, open.cols, open.rows)).await??;
     let pty = Arc::new(pty);
     let cancel = Arc::new(AtomicBool::new(false));
-    let reader = pump(io.output, OUTPUT, out.clone(), cancel.clone());
+    let reader = pump(io.output, OUTPUT, &out, cancel.clone(), Arc::default());
     let (keys, keys_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let mut input = io.input;
     std::thread::spawn(move || {
@@ -185,7 +243,7 @@ async fn serve_shell(open: Open, conn: Connection, out: Sender<Frame>, mut recv:
     loop {
         tokio::select! {
             code = &mut waiter => {
-                let _ = tokio::task::spawn_blocking(move || reader.join()).await;
+                reader.await?;
                 out.send(exit_frame(code.unwrap_or(1))).await?;
                 return Ok(());
             }
@@ -194,7 +252,7 @@ async fn serve_shell(open: Open, conn: Connection, out: Sender<Frame>, mut recv:
                 drop(out);
                 pty.kill();
                 let _ = waiter.await;
-                let _ = tokio::task::spawn_blocking(move || reader.join()).await;
+                reader.await?;
                 return Ok(());
             }
             f = read_frame(&mut recv) => match f {
@@ -213,7 +271,7 @@ async fn serve_shell(open: Open, conn: Connection, out: Sender<Frame>, mut recv:
                     drop(out);
                     pty.kill();
                     let _ = waiter.await;
-                    let _ = tokio::task::spawn_blocking(move || reader.join()).await;
+                    reader.await?;
                     return Ok(());
                 }
             }
@@ -276,7 +334,11 @@ async fn serve_exec(
     let e = tokio::task::spawn_blocking(move || term_proc::exec_with(service, &text, &opts)).await??;
     let proc = Arc::new(e.proc);
     let cancel = Arc::new(AtomicBool::new(false));
-    let pumps = [pump(e.stdout, OUTPUT, out.clone(), cancel.clone()), pump(e.stderr, STDERR, out.clone(), cancel.clone())];
+    let sent = Arc::new(AtomicU64::new(0));
+    let pumps = [
+        pump(e.stdout, OUTPUT, &out, cancel.clone(), sent.clone()),
+        pump(e.stderr, STDERR, &out, cancel.clone(), sent.clone()),
+    ];
     let (keys, keys_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let mut stdin = e.stdin;
     std::thread::spawn(move || {
@@ -302,14 +364,18 @@ async fn serve_exec(
         tokio::select! {
             code = &mut waiter => {
                 let code = code.unwrap_or(1);
-                let _ = tokio::task::spawn_blocking(move || pumps.map(|p| p.join())).await;
+                // An attached descendant can inherit the output pipes. Close
+                // the kill-on-close job before waiting for their EOF.
+                #[cfg(windows)]
+                drop(proc);
+                join_pumps(pumps, &cancel, &sent, Some(&out)).await;
                 out.send(exit_frame(code)).await?;
                 return Ok(ServeOutcome { exit_code: Some(code), timed_out: false });
             }
             _ = &mut timeout_sleep, if has_timeout => {
                 proc.kill();
                 let _ = waiter.await;
-                let _ = tokio::task::spawn_blocking(move || pumps.map(|p| p.join())).await;
+                join_pumps(pumps, &cancel, &sent, Some(&out)).await;
                 let _ = out.send((TIMEOUT, Vec::new())).await;
                 let _ = out.send(exit_frame(EXIT_TIMEOUT as u32)).await;
                 return Ok(ServeOutcome { exit_code: Some(EXIT_TIMEOUT as u32), timed_out: true });
@@ -319,7 +385,7 @@ async fn serve_exec(
                 drop(out);
                 proc.kill();
                 let _ = waiter.await;
-                let _ = tokio::task::spawn_blocking(move || pumps.map(|p| p.join())).await;
+                join_pumps(pumps, &cancel, &sent, None).await;
                 return Ok(ServeOutcome::default());
             }
             f = read_frame(&mut recv), if !client_done => match f {
@@ -330,13 +396,16 @@ async fn serve_exec(
                 }
                 Ok(Some((INPUT_END, _))) => keys = None,
                 Ok(Some(_)) => {}
-                Ok(None) => client_done = true,
+                Ok(None) => {
+                    keys = None;
+                    client_done = true;
+                }
                 Err(_) => {
                     cancel.store(true, Ordering::Relaxed);
                     drop(out);
                     proc.kill();
                     let _ = waiter.await;
-                    let _ = tokio::task::spawn_blocking(move || pumps.map(|p| p.join())).await;
+                    join_pumps(pumps, &cancel, &sent, None).await;
                     return Ok(ServeOutcome::default());
                 }
             }

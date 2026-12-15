@@ -249,19 +249,7 @@ impl Node {
                 Ok(String::new())
             }
             "disconnect" => {
-                self.sh.files.disconnect(None);
-                if let Some(h) = &self.sh.st.lock().unwrap().hosting {
-                    h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                host::close_sessions(net::CLOSE_DISCONNECTED);
-                #[cfg(win_mac_desktop)]
-                let privacy = self.sh.privacy.clone();
-                #[cfg(win_mac_desktop)]
-                if privacy.is_active() {
-                    let _ = std::thread::Builder::new()
-                        .name("privacy-disconnect".into())
-                        .spawn(move || privacy.on_host_disconnect());
-                }
+                self.sh.disconnect_hosting(self.sh.st.lock().unwrap(), None);
                 Ok(String::new())
             }
             "dismiss" => {

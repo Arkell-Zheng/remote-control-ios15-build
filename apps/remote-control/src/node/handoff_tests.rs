@@ -27,7 +27,7 @@ fn id(n: u8) -> EndpointId {
     SecretKey::from_bytes(&[n; 32]).public()
 }
 
-fn temp_dir(name: &str) -> PathBuf {
+pub(super) fn temp_dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("rc-handoff-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -1153,25 +1153,26 @@ fn revoke_between_admission_and_registration_cuts_only_the_current_device() -> R
     {
         let _rt = rt.enter();
         for downgrade in [true, false] {
+            let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
             {
                 let mut st = node.sh.st.lock().unwrap();
                 st.store.add(peer).auto_accept = true;
                 st.peers.entry(peer).or_insert_with(Peer::new).running = true;
                 st.hosting = Some(Hosting {
-                    id: peer, name: String::new(), uses: 1, idle_since: None, cut: Default::default(),
+                    id: peer, name: String::new(), uses: 1, idle_since: None, cut: token.clone(),
                 });
-                assert!(can_register(&st, peer));
-                assert!(!can_register(&st, other));
+                assert!(can_register(&st, peer, &token));
+                assert!(!can_register(&st, other, &token));
             }
             node.sh.drop_guest(other, "unrelated")?;
-            assert!(can_register(&node.sh.st.lock().unwrap(), peer));
+            assert!(can_register(&node.sh.st.lock().unwrap(), peer, &token));
             if downgrade {
                 node.set_auto(peer, false)?;
             } else {
                 node.sh.drop_guest(peer, "kicked on relay")?;
             }
             let mut st = node.sh.st.lock().unwrap();
-            assert!(!can_register(&st, peer));
+            assert!(!can_register(&st, peer, &token));
             assert_eq!(st.store.get(&peer).is_some(), downgrade);
             st.hosting = None;
         }

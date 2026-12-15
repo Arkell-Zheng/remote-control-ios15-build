@@ -372,8 +372,7 @@ impl gui::App for Lobby {
                     format!("{n} active remote session(s)"),
                 );
                 if ui.button("Disconnect all sessions").clicked() {
-                    self.node.disconnect_files();
-                    crate::sessions::close_sessions(crate::net::CLOSE_DISCONNECTED);
+                    let _ = self.node.request("disconnect");
                 }
             });
         }

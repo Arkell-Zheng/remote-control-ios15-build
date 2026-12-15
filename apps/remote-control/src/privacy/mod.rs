@@ -157,6 +157,8 @@ pub(crate) struct Inner {
     state: Mutex<Option<ActivePrivacy>>,
     recovery: Mutex<Option<PendingRestore>>,
     pending_lock_peer: Mutex<Option<String>>,
+    // Distinct from timers: arming a grace period must not cancel an explicit disconnect.
+    session_gen: AtomicU64,
     grace_gen: AtomicU64,
     recovery_gen: AtomicU64,
 }
@@ -187,6 +189,7 @@ impl PrivacyController {
                 state: Mutex::new(None),
                 recovery: Mutex::new(None),
                 pending_lock_peer: Mutex::new(None),
+                session_gen: AtomicU64::new(0),
                 grace_gen: AtomicU64::new(0),
                 recovery_gen: AtomicU64::new(0),
             }),
@@ -202,18 +205,22 @@ impl PrivacyController {
                 });
             }
             let bg = ctrl.clone();
-            let _ = std::thread::Builder::new().name("rc-privacy-init".into()).spawn(move || {
-                let _op = bg.inner.op_lock.lock().unwrap();
-                if bg.inner.state.lock().unwrap().is_none() && bg.inner.recovery_file.exists() {
-                    if let Err(e) = bg.recover_from_marker(false, true) {
-                        bg.mark_restore_pending(None, None, true);
-                        log!("privacy: retained recovery file {}: {e:#}", bg.inner.recovery_file.display());
-                    }
-                }
-                bg.restore_dpi_if_idle();
-            });
+            if let Err(e) = thread::Builder::new().name("rc-privacy-init".into()).spawn(move || bg.initialize()) {
+                log!("privacy: could not start recovery: {e:#}");
+            }
         }
         ctrl
+    }
+
+    fn initialize(&self) {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if self.inner.state.lock().unwrap().is_none() && self.inner.recovery_file.exists() {
+            if let Err(e) = self.recover_from_marker(false, true) {
+                self.mark_restore_pending(None, None, true);
+                log!("privacy: retained recovery file {}: {e:#}", self.inner.recovery_file.display());
+            }
+        }
+        self.restore_idle_dpi_locked();
     }
 
     pub fn is_active(&self) -> bool {
@@ -234,6 +241,7 @@ impl PrivacyController {
     }
 
     fn mark_restore_pending(&self, owner: Option<String>, target: Option<String>, lock_first: bool) {
+        self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
         *self.inner.recovery.lock().unwrap() = Some(PendingRestore { owner, target, lock_first, keep_extra: None });
         crate::host::stop_desktops_for_recovery();
         if lock_first { self.watch_recovery_on_unlock(); }
@@ -254,16 +262,21 @@ impl PrivacyController {
         if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer) {
             bail!("{}", tr("另一台设备正在使用隐私屏", "Privacy screen belongs to a different controller"));
         }
+        // Do not supersede a queued disconnect until handoff has succeeded.
+        let prepared = |active| {
+            self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
+            Ok(active)
+        };
         if !self.on_peer_connected(peer) {
-            return Ok(false);
+            return prepared(false);
         }
         let Some(vd) = self.inner.vdisplay.clone() else {
-            return Ok(true);
+            return prepared(true);
         };
         let (target_id, had_physical, old_created_id, saved_paths, saved_modes, icon_snap) = {
             let state = self.inner.state.lock().unwrap();
             let Some(a) = state.as_ref() else {
-                return Ok(false);
+                return prepared(false);
             };
             (
                 a.target_vdisp_id.clone(),
@@ -275,12 +288,12 @@ impl PrivacyController {
             )
         };
         if confirmed_private_source(&vd, &target_id).is_ok() {
-            return Ok(true);
+            return prepared(true);
         }
         log!("privacy: active virtual display {target_id} missing on reconnect; reconciling");
         let _ = vd.reconcile_displays_now(false);
         if confirmed_private_source(&vd, &target_id).is_ok() {
-            return Ok(true);
+            return prepared(true);
         }
         if vd.driver_state(true) == DriverState::Installed
             && self.try_self_heal_active_privacy(
@@ -294,7 +307,7 @@ impl PrivacyController {
                 &icon_snap,
             )
         {
-            return Ok(true);
+            return prepared(true);
         }
         log!("privacy: could not recover virtual display {target_id} on reconnect; disabling privacy screen");
         self.disable_locked(true)?;
@@ -423,6 +436,10 @@ impl PrivacyController {
             }
         };
         if let Some((target_id, had_physical, old_created_id, saved_paths, saved_modes, icon_snap)) = existing_active {
+            let reenabled = |id| {
+                self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(id))
+            };
             // Cancel any pending grace timer if re-enabled.
             self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
             if let Some(vd) = &self.inner.vdisplay
@@ -431,7 +448,7 @@ impl PrivacyController {
                 log!("privacy: active virtual display {target_id} missing on enable; reconciling");
                 let _ = vd.reconcile_displays_now(false);
                 if confirmed_private_source(vd, &target_id).is_ok() {
-                    return Ok(Some(target_id));
+                    return reenabled(target_id);
                 }
                 if vd.driver_state(true) == DriverState::Installed
                     && self.try_self_heal_active_privacy(
@@ -449,7 +466,7 @@ impl PrivacyController {
                         .as_ref()
                         .map(|a| a.target_vdisp_id.clone())
                         .unwrap_or(target_id);
-                    return Ok(Some(healed_id));
+                    return reenabled(healed_id);
                 }
                 log!("privacy: could not recover virtual display {target_id} on enable; disabling privacy screen");
                 self.disable_locked(true)?;
@@ -461,7 +478,7 @@ impl PrivacyController {
                     )
                 );
             }
-            return Ok(Some(target_id));
+            return reenabled(target_id);
         }
 
         // A previous failed restore owns its snapshot until it succeeds. Never
@@ -617,6 +634,7 @@ impl PrivacyController {
         let blocker = InputBlocker::start();
         self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
         let target_id = target_vd.id.clone();
+        self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
         *self.inner.state.lock().unwrap() = Some(ActivePrivacy {
             popout_parent: None,
             owner_peer_id: peer_id.to_string(),
@@ -654,6 +672,10 @@ impl PrivacyController {
 
     pub fn disable_from_peer(&self, peer: &str, lock_first: bool) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
+        self.disable_from_peer_locked(peer, lock_first)
+    }
+
+    fn disable_from_peer_locked(&self, peer: &str, lock_first: bool) -> Result<()> {
         if lock_first && !self.is_active() { return Ok(()); }
         if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer)
             || self.inner.recovery.lock().unwrap().as_ref().is_some_and(|p| p.owner.as_deref() != Some(peer)) {
@@ -713,6 +735,8 @@ impl PrivacyController {
             let _ = crate::desktop::follow();
         }
 
+        // Failed lock attempts leave the original active session in place.
+        self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
         // Stop local physical input blocking before restoring displays.
         drop(active.input_blocker.take());
 
@@ -897,10 +921,25 @@ impl PrivacyController {
         }
     }
 
+    // Snapshot under the node lock without waiting for a display operation.
+    pub(crate) fn session_generation(&self) -> u64 {
+        self.inner.session_gen.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn disconnect_generation(&self, generation: u64, peer: Option<&str>) -> Result<()> {
+        // Check after acquiring the same lock as prepare_primary and enable.
+        let _op = self.inner.op_lock.lock().unwrap();
+        if self.session_generation() != generation || !self.is_active() { return Ok(()); }
+        match peer {
+            Some(id) => self.disable_from_peer_locked(id, true),
+            None => self.disable_locked(true),
+        }
+    }
+
     /// Called when the host explicitly disconnects or revokes the active controller.
     pub fn on_host_disconnect(&self) {
-        if self.is_active() {
-            let _ = self.disable(true);
+        if self.is_active() && let Err(e) = self.disable(true) {
+            log!("privacy: disconnect restore failed: {e:#}");
         }
     }
 
@@ -917,4 +956,46 @@ impl PrivacyController {
             Ok(())
         }
     }
+}
+
+#[test]
+fn privacy_init_releases_operation_lock_before_first_primary() {
+    let key = std::env::temp_dir().join(iroh::SecretKey::generate().public().to_string()).join("device.key");
+    let p = PrivacyController::new(key, false, None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let init = thread::spawn(move || {
+        p.initialize();
+        tx.send(p.prepare_primary("first", true)).unwrap();
+    });
+    assert!(!rx.recv_timeout(Duration::from_secs(5)).expect("privacy initialization stalled").unwrap());
+    init.join().unwrap();
+}
+
+#[test]
+fn privacy_host_disconnect_cannot_revoke_replacement_recovery() {
+    let key = std::env::temp_dir().join(iroh::SecretKey::generate().public().to_string()).join("device.key");
+    let p = PrivacyController::new(key, false, None);
+    *p.inner.state.lock().unwrap() = Some(ActivePrivacy {
+        owner_peer_id: "owner".into(), target_vdisp_id: "v1".into(), had_physical: true,
+        popout_parent: None, handoff: None, created_vdisp_id: None, saved_paths: vec![],
+        saved_modes: vec![], icon_snap: None, auto_guard_pause: None, input_blocker: None, lock_failed: false,
+    });
+    let old = p.session_generation();
+    assert!(p.prepare_primary("other", true).is_err());
+    assert_eq!(old, p.session_generation());
+    assert!(p.prepare_primary("owner", true).unwrap());
+    assert_ne!(old, p.session_generation());
+    p.inner.state.lock().unwrap().take();
+    *p.inner.recovery.lock().unwrap() = Some(PendingRestore {
+        owner: Some("owner".into()), target: None, lock_first: false, keep_extra: None,
+    });
+    // A missing marker is deliberate: no native lock/display work can run.
+    p.disconnect_generation(old, None).unwrap();
+    p.disconnect_generation(old, Some("owner")).unwrap();
+    assert!(!p.inner.recovery.lock().unwrap().as_ref().unwrap().lock_first);
+    let current = p.session_generation();
+    assert!(p.disconnect_generation(current, Some("other")).is_err());
+    assert!(!p.inner.recovery.lock().unwrap().as_ref().unwrap().lock_first);
+    assert!(p.disconnect_generation(current, Some("owner")).is_err());
+    assert!(p.inner.recovery.lock().unwrap().as_ref().unwrap().lock_first);
 }

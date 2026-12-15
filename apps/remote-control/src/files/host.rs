@@ -425,12 +425,15 @@ impl Host {
     }
 
     pub(crate) fn disconnect(&self, peer: Option<EndpointId>) {
-        for (device, conn) in self.connections.lock().unwrap().values() {
+        // One cutoff for both registries, including file-only disconnects.
+        let connections = self.connections.lock().unwrap();
+        let mut peers = self.peers.lock().unwrap();
+        for (device, conn) in connections.values() {
             if peer.is_none_or(|id| id == *device) {
                 conn.close(crate::net::CLOSE_STOPPED.into(), b"file transfer stopped");
             }
         }
-        self.peers.lock().unwrap().retain(|id, state| {
+        peers.retain(|id, state| {
             if peer.is_some_and(|p| p != *id) { return true; }
             state.cancel_all();
             false
@@ -446,6 +449,9 @@ impl Host {
         let scope = tokio::task::spawn_blocking(move || Scope::load(service, configured.as_deref(), allow_public)).await??;
         let peer = {
             let mut peers = self.peers.lock().unwrap();
+            // A disconnect may have closed this upload while Scope::load was
+            // running. It must not replace a reconnected peer's newer scope.
+            if conn.close_reason().is_some() { return Ok(()); }
             ensure!(peers.len() < 16 || peers.contains_key(&id), "too many file sessions");
             if let Some(state) = peers.get(&id) && (state.scope.home != scope.home || state.scope.dest != scope.dest) {
                 state.cancel_all();
@@ -842,10 +848,23 @@ mod tests {
             async { b.accept().await.unwrap().await.unwrap() },
         );
         let host = Host::default();
-        host.connections.lock().unwrap().insert(server.stable_id(), (a.id(), server));
+        host.connections.lock().unwrap().insert(server.stable_id(), (a.id(), server.clone()));
         host.disconnect(None);
         assert!(matches!(timeout(Duration::from_secs(5), client?.closed()).await?,
             ConnectionError::ApplicationClosed(c) if c.error_code.into_inner() == u64::from(crate::net::CLOSE_STOPPED)));
+
+        // A delayed old upload must not invalidate a newer same-device scope.
+        let replacement = Arc::new(Peer {
+            scope: Scope { service: false, home: None, dest: PathBuf::new() },
+            #[cfg(windows)]
+            receiving: Arc::downgrade(&host.receiving),
+            slots: Semaphore::new(2), revoked: AtomicBool::new(false), jobs: Mutex::default(),
+        });
+        host.peers.lock().unwrap().insert(a.id(), replacement.clone());
+        let dest = std::env::temp_dir().to_string_lossy().into_owned();
+        host.serve(&server, a.id(), false, Some(dest), async || Some(true)).await?;
+        assert!(!replacement.revoked.load(Ordering::Acquire));
+        assert!(Arc::ptr_eq(&host.peers.lock().unwrap()[&a.id()], &replacement));
         Ok(())
     }
 

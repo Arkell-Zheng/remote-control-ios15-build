@@ -581,11 +581,18 @@ fn main() -> Result<()> {
             let opts = a.node_options(false);
             // macOS: the main thread serves AppKit's requests (the other
             // side's files when Finder pastes them) while the node runs.
+            let run = move || {
+                let rt = runtime()?;
+                let r = rt.block_on(node::run_headless(opts));
+                let r = leave_after_goodbye(r);
+                drop(rt);
+                r
+            };
             #[cfg(target_os = "macos")]
-            let r = macsys::with_main_run_loop(move || runtime()?.block_on(node::run_headless(opts)));
+            let r = macsys::with_main_run_loop(run);
             #[cfg(not(target_os = "macos"))]
-            let r = runtime()?.block_on(node::run_headless(opts));
-            leave_after_goodbye(r)
+            let r = run();
+            r
         }
         #[cfg(feature = "desktop")]
         Cmd::View(a) => {
@@ -723,11 +730,14 @@ fn run_desktop(cmd: DesktopCmd) -> Result<()> {
             goaway::install(true);
             power::stay_awake_on_mains();
             a.key = Some(a.key.unwrap_or_else(service::key_path));
-            let r = runtime()?.block_on(node::run_headless(a.node_options(true)));
+            let rt = runtime()?;
+            let r = rt.block_on(node::run_headless(a.node_options(true)));
             if let Err(e) = &r {
                 log!("helper: {e:#}");
             }
-            leave_after_goodbye(r)
+            let r = leave_after_goodbye(r);
+            drop(rt);
+            r
         }
         #[cfg(windows)]
         DesktopCmd::CaptureAgent { device } => wgc::serve(&device),
