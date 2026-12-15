@@ -1,16 +1,44 @@
 # Linux package baseline
 
-Use the Linux packages workflow for native amd64/arm64 artifacts, or from the root of a trusted local checkout run:
+The Release workflow builds each flavor natively on amd64 and arm64. Choose one:
+
+| Artifact | Published format | Build | Host support |
+| --- | --- | --- | --- |
+| `headless` | `.tar.gz` | manylinux_2_28, `--no-default-features` | CLI, terminal and file transfer; no GUI or media libraries |
+| `desktop-legacy` | `.deb` | manylinux_2_28, `--no-default-features --features desktop` | Desktop client and X11 host. For Wayland hosting, install the modern build or log into X11. |
+| `desktop` | `.deb` | Ubuntu 24.04, default features | X11 and Wayland host (PipeWire and a compatible desktop portal) |
+
+The first two target glibc 2.28. Packaging rejects newer glibc requirements and GLIBCXX references for these builds. The modern desktop does not promise this baseline. All builds must be stripped native glibc ELF executables, with no direct FFmpeg or ALSA dependency.
+
+## Install or run
+
+Desktop flavors are published as `.deb` packages: use `sudo apt install ./remote-control-desktop_1.3.3_amd64-legacy.deb` with your actual filename. Both desktop flavors install the same Debian package, `remote-control-desktop`, which conflicts with `remote-control-headless`. The legacy suffix distinguishes files, not installed package names. The packages use xz compression for older dpkg versions.
+
+Headless builds are published as portable `.tar.gz` archives:
 
 ```sh
-bash .github/scripts/package-linux.sh path/to/remote-control desktop amd64 1.3.0 dist
+tar -xzf remote-control-headless_1.3.3_amd64.tar.gz
+cd remote-control-headless_1.3.3_amd64
+ldd ./remote-control
+./remote-control --version
+./remote-control --help
 ```
 
-Pick `headless` for a `--no-default-features` build. Use the version reported by the binary, not a Git tag with a `v` prefix. The script checks the Linux ELF interpreter, ELF architecture, version, command set and, on desktop, the system media ABIs before creating `.deb` and `.tar.gz`. Headless and desktop Debian packages conflict because they install the same executable name. An amd64 headless release is built on Ubuntu 22.04; desktop builds use Ubuntu 24.04. Files produced by the workflow are build artifacts, not published releases.
+Tarballs are not static builds (they link glibc and `libgcc_s`).
+
+## Build and verify
+
+From a trusted checkout, run the packaging script on the matching native Debian/Ubuntu host, using the binary's version without a leading `v`. For example:
+
+```sh
+bash .github/scripts/package-linux.sh path/to/remote-control desktop amd64 1.3.3 dist --max-glibc 2.28 --suffix -legacy
+```
+
+For headless use `headless` and omit the suffix. For modern desktop omit both flags. Each local invocation produces both a `.deb` and a `.tar.gz`; the Release workflow publishes `.tar.gz` for `headless` and `.deb` for `desktop` / `desktop-legacy` (6 Linux artifacts total across amd64 and arm64). Release CI checks the `headless` tarballs on AlmaLinux 8, Debian 11/12, and Ubuntu 20.04/22.04/24.04, installs `desktop-legacy` `.deb` packages on Debian 11/12 and Ubuntu 20.04/22.04/24.04, and installs modern `desktop` `.deb` packages on Ubuntu 24.04 (running `selftest-codec` for all desktop packages). These checks do not exercise a live display session.
 
 ## System FFmpeg
 
-The Ubuntu 24.04 verification sysroot used FFmpeg `6.1.1-3ubuntu5`, with `libavcodec` 60.31.102, `libavutil` 58.29.100 and `libswscale` 7.5.100. The libraries report `GPL version 2 or later`; the distro configuration includes `--enable-gpl`, `--enable-libx264`, and `--enable-shared`. Re-check versions, configuration and encoder availability against the release image for each build; the fixed SONAME check prevents accidentally building the package against a different FFmpeg major.
+Desktop loads one matching set of system FFmpeg libraries at runtime. Supported majors (`libavcodec` / `libavutil` / `libswscale`) are 58/56/5 for FFmpeg 4.x, 59/57/6 for 5.x, 60/58/7 for 6.x, and 61/59/8 for 7.x. Do not mix ABI sets or symlink incompatible majors. If H.264 encoding is unavailable on a minimal Debian-family install, check the distro's matching `libavcodec-extra*` variant for encoder support where available. Run the codec self-test again after installation.
 
 Packages depend on the distribution's shared libraries and do not bundle them. The project is `AGPL-3.0-only`; dynamic linking by itself does not decide redistribution obligations or H.264 patent coverage. Do not label this build LGPL-only or publish it without reviewing the exact system-library build and applicable distribution obligations. See [FFmpeg's licensing checklist](https://ffmpeg.org/legal.html) and [Ubuntu Noble libavcodec60](https://packages.ubuntu.com/noble/libavcodec60).
 

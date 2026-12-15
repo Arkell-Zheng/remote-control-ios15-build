@@ -315,60 +315,116 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: [amd64, arm64]
+        flavor: [headless, desktop-legacy, desktop]
         include:
-          - { runner: ubuntu-22.04, base: '22.04', arch: amd64, flavor: headless }
-          - { runner: ubuntu-24.04, base: '24.04', arch: amd64, flavor: desktop }
-          - { runner: ubuntu-24.04-arm, base: '24.04', arch: arm64, flavor: headless }
-          - { runner: ubuntu-24.04-arm, base: '24.04', arch: arm64, flavor: desktop }
-    runs-on: '${{ matrix.runner }}'
-    container: 'ubuntu:${{ matrix.base }}'
-    defaults:
-      run:
-        shell: bash
+          - { arch: amd64, runner: ubuntu-24.04, baseline: quay.io/pypa/manylinux_2_28_x86_64 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, baseline: quay.io/pypa/manylinux_2_28_aarch64 }
+    runs-on: ${{ matrix.runner }}
     env:
-      RC_BUILD_VERSION: '${{ needs.plan.outputs.version || ''0.0.0'' }}'
-      FLAVOR: '${{ matrix.flavor }}'
-      ARCH: '${{ matrix.arch }}'
+      RC_BUILD_VERSION: ${{ needs.plan.outputs.version || '0.0.0' }}
+      FLAVOR: ${{ matrix.flavor }}
+      ARCH: ${{ matrix.arch }}
     steps:
-      - name: Install target release dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            binutils build-essential ca-certificates cmake curl dpkg-dev git pkg-config
-          if [[ $FLAVOR == desktop ]]; then
-            apt-get install -y --no-install-recommends \
-              libclang-dev libpipewire-0.3-dev libspa-0.2-dev libavcodec-dev libavutil-dev libswscale-dev \
-              libxkbcommon-dev libx11-dev libwayland-dev libegl-dev libasound2-dev libvulkan-dev libpulse-dev
-          fi
-
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build remote-control (Linux ${{ matrix.flavor }} ${{ matrix.arch }})
+      - name: Build in the target userspace
+        env:
+          IMAGE: ${{ matrix.flavor == 'desktop' && 'ubuntu:24.04' || matrix.baseline }}
         run: |
           dpkg --validate-version "$RC_BUILD_VERSION"
+          docker run --rm -i -v "$PWD:/src" -w /src -v "$(rustc --print sysroot):/rust:ro" \
+            -e RC_BUILD_VERSION -e FLAVOR "$IMAGE" bash -euo pipefail <<'BUILD'
+          export PATH="/rust/bin:$PATH"
           args=()
-          if [[ $FLAVOR == headless ]]; then args+=(--no-default-features); fi
+          if [[ $FLAVOR == desktop ]]; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              binutils build-essential ca-certificates cmake git pkg-config libclang-dev \
+              libpipewire-0.3-dev libspa-0.2-dev libxkbcommon-dev libx11-dev \
+              libwayland-dev libegl-dev libvulkan-dev libpulse-dev
+          else
+            dnf install -y cmake pkgconf-pkg-config
+            args+=(--no-default-features)
+            if [[ $FLAVOR == desktop-legacy ]]; then
+              dnf install -y pulseaudio-libs-devel
+              args+=(--features desktop)
+            fi
+          fi
           cargo build --locked --release -p remote-control --bin remote-control "${args[@]}"
-
-      - name: Validate and package the Linux artifact
-        run: |
           strip --strip-all target/release/remote-control
-          bash .github/scripts/package-linux.sh target/release/remote-control "$FLAVOR" "$ARCH" "$RC_BUILD_VERSION" dist
+          BUILD
+
+      - name: Validate and package on the native Ubuntu runner
+        run: |
+          opts=()
+          if [[ $FLAVOR != desktop ]]; then opts+=(--max-glibc 2.28); fi
+          if [[ $FLAVOR == desktop-legacy ]]; then opts+=(--suffix -legacy); fi
+          if [[ $FLAVOR != headless ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libpulse0 libpipewire-0.3-0t64
+          fi
+          bash .github/scripts/package-linux.sh target/release/remote-control "${FLAVOR%-legacy}" \
+            "$ARCH" "$RC_BUILD_VERSION" dist "${opts[@]}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: 'remote-control-linux-${{ matrix.flavor }}-${{ matrix.arch }}'
-          path: |
-            dist/*.deb
-            dist/*.tar.gz
+          name: remote-control-linux-${{ matrix.flavor }}-${{ matrix.arch }}
+          path: ${{ matrix.flavor == 'headless' && 'dist/*.tar.gz' || 'dist/*.deb' }}
           if-no-files-found: error
 
+  linux-smoke:
+    needs: linux
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        flavor: [headless, desktop-legacy]
+        image: ['almalinux:8', 'debian:11', 'debian:12', 'ubuntu:20.04', 'ubuntu:22.04', 'ubuntu:24.04']
+        exclude:
+          - { flavor: desktop-legacy, image: 'almalinux:8' }
+        include:
+          - { arch: amd64, flavor: desktop, image: 'ubuntu:24.04' }
+          - { arch: arm64, flavor: desktop, image: 'ubuntu:24.04' }
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote-control-linux-${{ matrix.flavor }}-${{ matrix.arch }}
+          path: dist
+      - name: Smoke the published package format
+        env:
+          IMAGE: ${{ matrix.image }}
+          FLAVOR: ${{ matrix.flavor }}
+        run: |
+          docker run --rm -i -v "$PWD/dist:/dist:ro" -e FLAVOR -e IMAGE "$IMAGE" bash -euo pipefail <<'SMOKE'
+          if [[ $FLAVOR == headless ]]; then
+            if [[ $IMAGE == almalinux:8 ]]; then
+              dnf install -y tar gzip libgcc
+            fi
+            tar -xzf /dist/*.tar.gz -C /tmp --strip-components=1
+            bin=/tmp/remote-control
+          else
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /dist/*.deb
+            bin=/usr/bin/remote-control
+          fi
+          libs=$(ldd "$bin")
+          echo "$libs"
+          [[ $libs != *"not found"* ]]
+          "$bin" --version
+          "$bin" --help
+          if [[ $FLAVOR != headless ]]; then
+            "$bin" selftest-codec
+          fi
+          SMOKE
+
   publish:
-    needs: [plan, windows, android, macos, linux]
+    needs: [plan, windows, android, macos, linux, linux-smoke]
     if: >-
       always()
       && needs.plan.outputs.tag != ''
@@ -376,7 +432,7 @@ jobs:
       && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
       && (needs.android.result == 'success' || needs.android.result == 'skipped')
       && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
-      && (needs.linux.result == 'success' || needs.linux.result == 'skipped')
+      && (needs.plan.outputs.build_linux != 'true' || (needs.linux.result == 'success' && needs.linux-smoke.result == 'success'))
       && (needs.windows.result == 'success' || needs.android.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success')
     runs-on: ubuntu-latest
     steps:
@@ -415,6 +471,12 @@ jobs:
       - uses: actions/download-artifact@v4
         if: needs.plan.outputs.build_linux == 'true'
         with:
+          name: remote-control-linux-desktop-legacy-amd64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
           name: remote-control-linux-desktop-amd64
           path: release-dist
 
@@ -422,6 +484,12 @@ jobs:
         if: needs.plan.outputs.build_linux == 'true'
         with:
           name: remote-control-linux-headless-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-desktop-legacy-arm64
           path: release-dist
 
       - uses: actions/download-artifact@v4

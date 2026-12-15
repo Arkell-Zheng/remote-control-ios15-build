@@ -78,6 +78,70 @@ struct Host {
     gpu: Gpu,
 }
 
+const CJK_FONTS: &[&str] = &[
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/source-han-sans/SourceHanSansCN-Regular.otf",
+    "/usr/share/fonts/opentype/adobe/SourceHanSansCN-Regular.otf",
+    "/usr/share/fonts/adobe-source-han-sans-cn/SourceHanSansCN-Regular.otf",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+    "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/truetype/droid/DroidSansFallback.ttf",
+];
+
+fn is_sfnt_font(data: &[u8]) -> bool {
+    matches!(data.get(..4), Some(b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"ttcf"))
+        && data.len() >= 12
+}
+
+fn fc_match_path(output: &[u8]) -> Option<&std::path::Path> {
+    let path = std::path::Path::new(std::str::from_utf8(output).ok()?.trim());
+    path.is_absolute().then_some(path)
+}
+
+fn run_fc_match() -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("fc-match")
+        .args(["-f", "%{file}", ":lang=zh"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut out = Vec::new();
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn cjk_font() -> Option<Vec<u8>> {
+    if let Some(font) = CJK_FONTS.iter().find_map(|file| std::fs::read(file).ok().filter(|data| is_sfnt_font(data))) {
+        return Some(font);
+    }
+    // fontconfig is optional, including on minimal desktop images.
+    let stdout = run_fc_match()?;
+    std::fs::read(fc_match_path(&stdout)?).ok().filter(|data| is_sfnt_font(data))
+}
+
 impl Shell {
     fn init(&self, el: &ActiveEventLoop) -> Result<Host> {
         let window = Arc::new(
@@ -88,25 +152,19 @@ impl Shell {
                     .with_min_inner_size(LogicalSize::new(480., 320.)),
             )?,
         );
-        let gpu = Gpu::new(window.clone())?;
+        let gpu = Gpu::new(el.owned_display_handle(), window.clone())?;
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
         // Linux's default egui fonts omit CJK. Use system fonts if installed.
-        for file in [
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        ] {
-            if let Ok(data) = std::fs::read(file) {
-                let mut fonts = egui::FontDefinitions::default();
-                fonts
-                    .font_data
-                    .insert("CJK".into(), Arc::new(egui::FontData::from_owned(data)));
-                for names in fonts.families.values_mut() {
-                    names.push("CJK".into());
-                }
-                ctx.set_fonts(fonts);
-                break;
+        if let Some(data) = cjk_font() {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("CJK".into(), Arc::new(egui::FontData::from_owned(data)));
+            for names in fonts.families.values_mut() {
+                names.push("CJK".into());
             }
+            ctx.set_fonts(fonts);
         }
         let proxy = self.proxy.clone();
         ctx.set_request_repaint_callback(move |r| {
@@ -244,20 +302,49 @@ struct Gpu {
     planes: Option<Planes>,
 }
 
+fn gpu_candidates(requested: Option<wgpu::Backends>) -> Vec<(wgpu::Backends, bool)> {
+    use wgpu::Backends as B;
+    match requested.filter(|b| !b.is_empty()) {
+        Some(backends) => vec![(backends, false)],
+        None => vec![(B::VULKAN, false), (B::GL, false), (B::VULKAN | B::GL, true)],
+    }
+}
+
+fn surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    // Prefer gamma-space blending for egui, but accept sRGB-only GLES surfaces.
+    formats.iter().copied().find(|f| !f.is_srgb()).or_else(|| formats.first().copied())
+}
+
 impl Gpu {
-    fn new(window: Arc<Window>) -> Result<Gpu> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+    fn new(display: winit::event_loop::OwnedDisplayHandle, window: Arc<Window>) -> Result<Gpu> {
+        let mut failures = Vec::new();
+        for (backends, fallback) in gpu_candidates(wgpu::Backends::from_env()) {
+            match Self::try_new(display.clone(), &window, backends, fallback) {
+                Ok(gpu) => return Ok(gpu),
+                Err(e) => failures.push(format!("{backends:?} fallback={fallback}: {e:#}")),
+            }
+        }
+        Err(anyhow!("GPU initialization failed: {}", failures.join("; ")))
+    }
+
+    fn try_new(
+        display: winit::event_loop::OwnedDisplayHandle,
+        window: &Arc<Window>,
+        backends: wgpu::Backends,
+        fallback: bool,
+    ) -> Result<Gpu> {
+        let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+        desc.backends = backends;
         let instance = wgpu::Instance::new(desc);
         let surface = instance
             .create_surface(window.clone())
             .context("create_surface")?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
-            force_fallback_adapter: false,
+            force_fallback_adapter: fallback,
             compatible_surface: Some(&surface),
         }))
-        .context("no Vulkan or OpenGL adapter")?;
+        .context("request_adapter")?;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .context("request_device")?;
@@ -265,19 +352,27 @@ impl Gpu {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| anyhow!("the window's surface is not supported"))?;
-        // egui blends in gamma space: draw to a plain (non-sRGB) target.
-        let caps = surface.get_capabilities(&adapter);
-        if let Some(f) = caps.formats.iter().copied().find(|f| !f.is_srgb()) {
-            config.format = f;
-        }
+        config.format = surface_format(&surface.get_capabilities(&adapter).formats)
+            .context("surface has no supported formats")?;
         config.present_mode = wgpu::PresentMode::AutoVsync;
         config.desired_maximum_frame_latency = 1;
+        // configure returns (), reporting failures through the device error scopes.
+        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         surface.configure(&device, &config);
+        for scope in [validation, internal, oom] {
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                return Err(anyhow!("surface configuration failed: {error}"));
+            }
+        }
         let renderer = egui_wgpu::Renderer::new(
             &device,
             config.format,
             egui_wgpu::RendererOptions::default(),
         );
+        let info = adapter.get_info();
+        crate::log!("Linux GPU: {} ({:?}, fallback={fallback})", info.name, info.backend);
         Ok(Gpu {
             surface,
             device,
@@ -558,6 +653,47 @@ impl Planes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backend_order_respects_explicit_override() {
+        use super::{gpu_candidates, wgpu::Backends as B};
+        let fallback = [(B::VULKAN, false), (B::GL, false), (B::VULKAN | B::GL, true)];
+        assert_eq!(gpu_candidates(None), fallback);
+        assert_eq!(gpu_candidates(Some(B::empty())), fallback);
+        for backends in [B::GL, B::VULKAN, B::VULKAN | B::GL] {
+            assert_eq!(gpu_candidates(Some(backends)), [(backends, false)]);
+        }
+    }
+
+    #[test]
+    fn prefer_plain_surface_but_accept_srgb_only() {
+        use super::{surface_format, wgpu::TextureFormat::*};
+        assert_eq!(surface_format(&[]), None);
+        assert_eq!(surface_format(&[Bgra8UnormSrgb, Rgba8UnormSrgb]), Some(Bgra8UnormSrgb));
+        assert_eq!(surface_format(&[Bgra8UnormSrgb, Rgba8Unorm, Bgra8Unorm]), Some(Rgba8Unorm));
+    }
+
+    #[test]
+    fn cjk_font_paths_and_fc_match_output() {
+        use super::{CJK_FONTS, fc_match_path, is_sfnt_font};
+        use std::path::Path;
+        for family in ["NotoSansCJK", "SourceHanSansCN", "wqy-microhei", "wqy-zenhei", "DroidSansFallback"] {
+            assert!(CJK_FONTS.iter().any(|p| Path::new(p).is_absolute() && p.contains(family)));
+        }
+        assert_eq!(fc_match_path(b"/usr/share/fonts/a b.ttc\n"), Some(Path::new("/usr/share/fonts/a b.ttc")));
+        assert_eq!(fc_match_path(b" \n"), None);
+        assert_eq!(fc_match_path(b""), None);
+        assert_eq!(fc_match_path(b"relative.otf"), None);
+        assert_eq!(fc_match_path(b"\xff"), None);
+        for magic in [b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf"] {
+            let mut buf = magic.to_vec();
+            buf.resize(12, 0);
+            assert!(is_sfnt_font(&buf));
+        }
+        assert!(!is_sfnt_font(b"OTTO"));
+        assert!(!is_sfnt_font(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00"));
+        assert!(!is_sfnt_font(b"STARTFONT 2.1\n"));
+    }
+
     #[test]
     #[ignore = "requires a Vulkan or OpenGL adapter (software Vulkan is sufficient)"]
     fn i420_pipeline_accepts_both_ranges() {

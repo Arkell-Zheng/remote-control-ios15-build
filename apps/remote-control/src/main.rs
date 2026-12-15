@@ -115,6 +115,9 @@ enum Cmd {
     #[cfg(not(win_mac_desktop))]
     /// Self-update is unavailable on this build.
     Update,
+    #[cfg(linux_desktop)]
+    #[command(hide = true)]
+    SelftestCodec,
     /// Open an interactive shell on a remote device in this terminal.
     Shell {
         /// Device name (exact or partial match from the lobby) or device id.
@@ -600,6 +603,8 @@ fn main() -> Result<()> {
             trace::init("view");
             view::run(a)
         }
+        #[cfg(linux_desktop)]
+        Cmd::SelftestCodec => codec::selftest(),
         #[cfg(win_mac_desktop)]
         Cmd::Devices(a) => cli::devices(a),
         Cmd::Shell { device } => exit_with(term::shell(&device)),

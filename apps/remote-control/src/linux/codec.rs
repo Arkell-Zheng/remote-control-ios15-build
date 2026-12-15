@@ -7,7 +7,7 @@ use std::{
     slice,
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 
 use crate::host::Frame;
 
@@ -23,15 +23,16 @@ unsafe extern "C" {
         c: *mut c_void, bytes: *const u8, len: i32, w: *mut i32, h: *mut i32, full: *mut i32,
     ) -> c_int;
     fn rc_codec_copy(c: *mut c_void, y: *mut u8, u: *mut u8, v: *mut u8);
-    fn av_strerror(error: c_int, message: *mut c_char, len: usize) -> c_int;
+    fn rc_codec_has_x264() -> c_int;
+    fn rc_codec_strerror(error: c_int, message: *mut c_char, len: usize) -> c_int;
 }
 
 fn check(operation: &str, status: i32) -> Result<i32> {
     if status < 0 {
         let mut message = [0; 128];
-        // av_strerror writes a terminated string, including for unknown errors.
+        // rc_codec_strerror writes a terminated string, including for unknown errors.
         let text = unsafe {
-            av_strerror(status, message.as_mut_ptr(), message.len());
+            rc_codec_strerror(status, message.as_mut_ptr(), message.len());
             CStr::from_ptr(message.as_ptr()).to_string_lossy()
         };
         bail!("FFmpeg {operation}: {text} ({status})");
@@ -106,16 +107,20 @@ impl Encoder {
         dimensions(*width, *height)?;
         let row = *width as usize * 4;
         ensure!(*stride >= row && *stride <= i32::MAX as usize, "invalid BGRA stride");
-        let end = (*height as usize - 1) * stride + row;
+        let end = (*height as usize - 1)
+            .checked_mul(*stride)
+            .and_then(|v| v.checked_add(row))
+            .ok_or_else(|| anyhow!("BGRA frame dimensions overflow"))?;
+        let padded_len = end.checked_add(16).ok_or_else(|| anyhow!("BGRA frame size overflow"))?;
         ensure!(end <= bgra.len(), "truncated BGRA frame");
         // swscale may read 16 bytes past the final row. Normal capture supplies
         // this padding; a tightly allocated input must never be read out of bounds.
-        let pixels = if bgra.len() >= end + 16 {
+        let pixels = if bgra.len() >= padded_len {
             bgra.as_ptr()
         } else {
             self.padded.clear();
             self.padded.extend_from_slice(&bgra[..end]);
-            self.padded.resize(end + 16, 0);
+            self.padded.resize(padded_len, 0);
             self.padded.as_ptr()
         };
         let mut bytes = ptr::null();
@@ -172,6 +177,28 @@ impl Decoder {
         unsafe { rc_codec_copy(codec, y.as_mut_ptr(), u.as_mut_ptr(), v.as_mut_ptr()) };
         Ok(Some(Picture { width, height, y, u, v, full_range: full != 0 }))
     }
+}
+
+/// A decoder-only distribution is usable as a viewer. An installed libx264
+/// that cannot open or round-trip a keyframe is an error, not a skip.
+pub(crate) fn selftest() -> Result<()> {
+    let mut decoder = Decoder::new()?;
+    if unsafe { rc_codec_has_x264() } == 0 {
+        return Ok(());
+    }
+    let mut encoder = Encoder::new(64, 64, 30, 300_000)?;
+    let frame = Frame { width: 64, height: 64, stride: 256, bgra: [0, 0, 255, 255].repeat(64 * 64) };
+    let packet = encoder.encode(&frame)?;
+    let picture = decoder.decode(&packet.data)?
+        .ok_or_else(|| anyhow!("H.264 selftest: missing first picture"))?;
+    ensure!(
+        (picture.width, picture.height) == (64, 64)
+            && !picture.full_range
+            && [(&picture.y, 63), (&picture.u, 102), (&picture.v, 240)]
+                .iter().all(|(plane, expected)| plane.iter().all(|value| value.abs_diff(*expected) <= 5)),
+        "H.264 selftest: expected 64x64 limited-range BT.709 red"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

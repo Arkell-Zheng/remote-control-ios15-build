@@ -1,20 +1,25 @@
 //! Wayland worker. A trusted connection and local consent are prerequisites,
 //! not substitutes for an active login session and a live desktop portal grant.
-use std::{
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
-    time::Duration,
-};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
-use tokio::{sync::mpsc, time::{sleep, timeout}};
+use tokio::time::{sleep, timeout};
 
+#[cfg(feature = "wayland-host")]
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+#[cfg(feature = "wayland-host")]
+use tokio::sync::mpsc;
+#[cfg(feature = "wayland-host")]
 use crate::host::{Frame, Input, InputGate, ReadSelection};
 
+#[cfg(feature = "wayland-host")]
 #[path = "capture.rs"]
 mod capture;
+#[cfg(feature = "wayland-host")]
 #[path = "portal.rs"]
 mod portal;
+#[cfg(feature = "wayland-host")]
 #[path = "portal_clipboard.rs"]
 mod clipboard;
 
@@ -30,6 +35,7 @@ fn desktop_is(name: &str) -> bool {
 
 /// wlroots and unknown desktops are deliberately view-only. Even on the
 /// supported desktops, the actual grants are checked again after Start.
+#[cfg(feature = "wayland-host")]
 pub(crate) async fn can_control() -> bool {
     use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
     if !desktop_is("GNOME") && !desktop_is("KDE") { return false; }
@@ -41,6 +47,7 @@ pub(crate) async fn can_control() -> bool {
     }).await, Ok(Some(true)))
 }
 
+#[cfg(feature = "wayland-host")]
 pub(crate) async fn clipboard_supported() -> bool {
     matches!(timeout(Duration::from_secs(2), async {
         let bus = zbus::Connection::session().await.ok()?;
@@ -48,6 +55,12 @@ pub(crate) async fn clipboard_supported() -> bool {
         Some(portal.version() >= 1)
     }).await, Ok(Some(true)))
 }
+
+#[cfg(not(feature = "wayland-host"))]
+pub(crate) async fn can_control() -> bool { false }
+
+#[cfg(not(feature = "wayland-host"))]
+pub(crate) async fn clipboard_supported() -> bool { false }
 
 impl Login {
     pub(crate) async fn connect() -> Result<Self> {
@@ -134,6 +147,7 @@ pub(crate) async fn unlocked() -> Result<bool> {
     timeout(Duration::from_secs(2), async { Login::connect().await?.active().await }).await?
 }
 
+#[cfg(feature = "wayland-host")]
 struct Job {
     gate: InputGate,
     frames: mpsc::Sender<Frame>,
@@ -143,6 +157,7 @@ struct Job {
     stopped: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "wayland-host")]
 impl Job {
     // Called before the first frame and before constructing any input controller.
     // No key can be held yet. Block the producer first, then drain stale events.
@@ -164,6 +179,7 @@ impl Job {
     }
 }
 
+#[cfg(feature = "wayland-host")]
 pub(crate) fn run(
     control: bool,
     frames: mpsc::Sender<Frame>,
@@ -187,7 +203,7 @@ pub(crate) fn run(
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "wayland-host"))]
 mod tests {
     use super::*;
 

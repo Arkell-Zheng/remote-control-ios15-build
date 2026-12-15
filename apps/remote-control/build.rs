@@ -1,19 +1,24 @@
-// Only the Linux desktop binary needs the system FFmpeg headers and shared libraries.
+// Compile one private shim per FFmpeg ABI; the desktop loads a complete triplet at runtime.
 fn linux_ffmpeg() {
     println!("cargo:rerun-if-changed=src/linux/ffmpeg.c");
-    let mut build = cc::Build::new();
-    for name in ["libavcodec", "libswscale", "libavutil"] {
-        let lib = pkg_config::Config::new().statik(false).cargo_metadata(false)
-            .probe(name).unwrap_or_else(|e| panic!("Ubuntu 24.04 desktop needs {name}-dev: {e}"));
-        build.includes(lib.include_paths);
-        for path in lib.link_paths {
-            println!("cargo:rustc-link-search=native={}", path.display());
-        }
+    println!("cargo:rerun-if-changed=src/linux/ffmpeg_dispatch.c");
+    println!("cargo:rerun-if-changed=vendor/ffmpeg-headers");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut archive = cc::Build::new();
+    for (major, version) in [(58, "4.1"), (59, "5.1"), (60, "6.0"), (61, "7.0")] {
+        let prefix = format!("rc_ff{major}_");
+        let objects = cc::Build::new()
+            .flag("-isystem").flag(format!("vendor/ffmpeg-headers/{version}"))
+            .define("RC_FF_PREFIX", prefix.as_str())
+            .file("src/linux/ffmpeg.c")
+            .compile_intermediates();
+        // cc derives the object name from the source path, identical on all four passes.
+        let object = out.join(format!("rc_ff{major}.o"));
+        std::fs::rename(&objects[0], &object).expect("saving FFmpeg ABI object");
+        archive.object(object);
     }
-    build.file("src/linux/ffmpeg.c").compile("rc_ffmpeg");
-    for name in ["avcodec", "swscale", "avutil"] {
-        println!("cargo:rustc-link-lib=dylib={name}");
-    }
+    archive.file("src/linux/ffmpeg_dispatch.c").compile("rc_ffmpeg");
+    println!("cargo:rustc-link-lib=dl");
 }
 
 fn main() {

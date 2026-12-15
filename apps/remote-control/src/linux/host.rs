@@ -161,6 +161,12 @@ pub async fn session(
         bail!("a saved device and a non-private primary display are required");
     }
     let display = Display::current()?;
+    #[cfg(not(feature = "wayland-host"))]
+    if matches!(display, Display::Wayland) {
+        let reason = "Wayland hosting is unavailable in this build. Switch to an X11 session or install the modern Wayland-enabled package.";
+        conn.close(net::CLOSE_DENIED.into(), reason.as_bytes());
+        bail!(reason);
+    }
     let can_control = matches!(display, Display::X11) || crate::wayland::can_control().await;
     let control = !hello.vdisplay.read_only && can_control;
     send.write_all(&Msg::Waiting.encode()).await?;
@@ -236,6 +242,7 @@ impl InputGate {
         self.control.load(Ordering::Acquire)
     }
 
+    #[cfg(any(feature = "wayland-host", test))]
     pub fn view_only(&self) {
         if self.control.swap(false, Ordering::AcqRel) {
             self.reject("View only: the portal did not grant keyboard and pointer control.".into());
@@ -310,6 +317,9 @@ async fn stream(
     let stopped = lease.stopped.clone();
     let send_clip = access.clipboard.then_some(clipboard);
     let capture = tokio::task::spawn_blocking(move || match access.display {
+        #[cfg(not(feature = "wayland-host"))]
+        Display::Wayland => unreachable!("Wayland hosting rejected before consent"),
+        #[cfg(feature = "wayland-host")]
         Display::Wayland => crate::wayland::run(
             access.control,
             frame_tx,
