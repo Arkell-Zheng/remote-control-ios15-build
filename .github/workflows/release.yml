@@ -8,10 +8,11 @@ on:
       - "android-v*"
       - "macos-v*"
       - "linux-v*"
+      - "ios-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag to publish (e.g. v1.3.1, pc-v1.3.1, android-v1.3.1, macos-v1.3.1, linux-v1.3.1); leave empty to build only"
+        description: "Optional release tag to publish (e.g. v1.3.1, pc-v1.3.1, android-v1.3.1, macos-v1.3.1, linux-v1.3.1, ios-v1.3.1); leave empty to build only"
         required: false
         default: ""
       target:
@@ -26,6 +27,7 @@ on:
           - android
           - macos
           - linux
+          - ios
 
 permissions:
   contents: write
@@ -41,6 +43,7 @@ jobs:
       build_android: ${{ steps.detect.outputs.build_android }}
       build_macos: ${{ steps.detect.outputs.build_macos }}
       build_linux: ${{ steps.detect.outputs.build_linux }}
+      build_ios: ${{ steps.detect.outputs.build_ios }}
     steps:
       - id: detect
         shell: bash
@@ -52,11 +55,12 @@ jobs:
             TAG="${{ inputs.tag }}"
           fi
 
-          # Strip pc- / android- / macos- / linux- / v prefix so build scripts receive pure semver
+          # Strip pc- / android- / macos- / linux- / ios- / v prefix so build scripts receive pure semver
           VERSION="${TAG#pc-}"
           VERSION="${VERSION#android-}"
           VERSION="${VERSION#macos-}"
           VERSION="${VERSION#linux-}"
+          VERSION="${VERSION#ios-}"
           VERSION="${VERSION#v}"
 
           TARGET="${{ inputs.target || 'auto' }}"
@@ -69,6 +73,8 @@ jobs:
               TARGET="macos"
             elif [[ "$TAG" == linux-v* ]]; then
               TARGET="linux"
+            elif [[ "$TAG" == ios-v* ]]; then
+              TARGET="ios"
             else
               TARGET="all"
             fi
@@ -78,12 +84,14 @@ jobs:
           BUILD_ANDROID="false"
           BUILD_MACOS="false"
           BUILD_LINUX="false"
+          BUILD_IOS="false"
           case "$TARGET" in
             all)
               BUILD_WINDOWS="true"
               BUILD_ANDROID="true"
               BUILD_MACOS="true"
               BUILD_LINUX="true"
+              BUILD_IOS="true"
               ;;
             pc)
               BUILD_WINDOWS="true"
@@ -97,6 +105,9 @@ jobs:
             linux)
               BUILD_LINUX="true"
               ;;
+            ios)
+              BUILD_IOS="true"
+              ;;
           esac
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -105,7 +116,8 @@ jobs:
           echo "build_android=${BUILD_ANDROID}" >> "$GITHUB_OUTPUT"
           echo "build_macos=${BUILD_MACOS}" >> "$GITHUB_OUTPUT"
           echo "build_linux=${BUILD_LINUX}" >> "$GITHUB_OUTPUT"
-          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID} macos=${BUILD_MACOS} linux=${BUILD_LINUX}"
+          echo "build_ios=${BUILD_IOS}" >> "$GITHUB_OUTPUT"
+          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID} macos=${BUILD_MACOS} linux=${BUILD_LINUX} ios=${BUILD_IOS}"
 
   windows:
     needs: [plan]
@@ -426,8 +438,106 @@ jobs:
           fi
           SMOKE
 
+  ios:
+    needs: [plan]
+    if: needs.plan.outputs.build_ios == 'true'
+    runs-on: macos-26-intel
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      XCODEGEN_VERSION: 2.42.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest installed Xcode
+        run: |
+          developer=$(python3 - <<'PY'
+          from pathlib import Path
+          import plistlib, re
+
+          installs = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              contents = app.resolve() / "Contents"
+              if not (contents / "Developer/usr/bin/xcodebuild").is_file():
+                  continue
+              with (contents / "version.plist").open("rb") as f:
+                  info = plistlib.load(f)
+              version = tuple(map(int, re.findall(r"\d+", info["CFBundleShortVersionString"])))
+              build = re.split(r"(\d+)", info.get("ProductBuildVersion", ""))
+              installs.append((version, tuple(int(s) if s.isdigit() else s for s in build), contents))
+          if not installs:
+              raise SystemExit("No Xcode installation found in /Applications")
+          print(max(installs)[2] / "Developer")
+          PY
+          )
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          echo "Using $developer"
+
+      - name: Check Rust, C and Swift bridge surfaces
+        run: python3 -I apps/rc-ios/scripts/check-bridge.py
+
+      - name: Type-check iOS Swift sources
+        working-directory: apps/rc-ios
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+          sources = sorted(str(p) for p in Path("RemoteControl").rglob("*.swift"))
+          subprocess.run(["xcrun", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5",
+                          "-target", "arm64-apple-ios16.0", "-sdk", sdk, "-I", "RcCore/include", *sources], check=True)
+          PY
+
+      - name: Install pinned Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+
+      - name: Test rc-ios crate
+        run: cargo test --locked -p rc-ios
+
+      - name: Generate Xcode project
+        run: |
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          cd apps/rc-ios
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+
+      - name: Build RcCore.xcframework
+        run: bash apps/rc-ios/scripts/build-core.sh
+
+      - name: Build unsigned IPA
+        shell: bash
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          cd apps/rc-ios
+          VERSION="$RC_BUILD_VERSION"
+          if [[ -z "$VERSION" ]]; then
+            VERSION=$(ruby -ryaml -e 'puts YAML.load_file("project.yml").fetch("settings").fetch("base").fetch("MARKETING_VERSION")')
+          fi
+          xcodebuild build -project RemoteControl.xcodeproj -scheme RemoteControl \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" -quiet
+          APP=build/dd/Build/Products/Release-iphoneos/RemoteControl.app
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          (cd build/ipa && zip -qry ../remote-control-ios-unsigned.ipa Payload)
+          python3 -I scripts/verify-ipa.py build/remote-control-ios-unsigned.ipa "$VERSION" "$GITHUB_RUN_NUMBER" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-ios-unsigned
+          path: apps/rc-ios/build/remote-control-ios-unsigned.ipa
+          if-no-files-found: error
+
   publish:
-    needs: [plan, windows, android, macos, linux, linux-smoke]
+    needs: [plan, windows, android, macos, linux, linux-smoke, ios]
     if: >-
       always()
       && needs.plan.outputs.tag != ''
@@ -435,8 +545,9 @@ jobs:
       && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
       && (needs.android.result == 'success' || needs.android.result == 'skipped')
       && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+      && (needs.ios.result == 'success' || needs.ios.result == 'skipped')
       && (needs.plan.outputs.build_linux != 'true' || (needs.linux.result == 'success' && needs.linux-smoke.result == 'success'))
-      && (needs.windows.result == 'success' || needs.android.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success')
+      && (needs.windows.result == 'success' || needs.android.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success' || needs.ios.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -501,6 +612,12 @@ jobs:
           name: remote-control-linux-desktop-arm64
           path: release-dist
 
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_ios == 'true'
+        with:
+          name: remote-control-ios-unsigned
+          path: release-dist
+
       - name: Generate and sign latest.json
         if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
         env:
@@ -515,22 +632,41 @@ jobs:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: node .github/scripts/publish-release.mjs --manifest
 
+      - name: Prepare release notes header
+        id: notes
+        shell: bash
+        run: |
+          {
+            echo "body<<EOF"
+            if [[ "${{ needs.plan.outputs.build_macos }}" == "true" ]]; then
+              echo '> **macOS 测试版说明**：下载对应架构的 `.zip`（Apple Silicon 选 `arm64`，Intel 选 `x86_64`），解压后将 `Remote Control.app` 拖入「应用程序」。未签名公证，首次打开如被拦截请在「系统设置 → 隐私与安全性」点击「仍要打开」；若提示「已损坏」，在终端执行 `xattr -cr "/Applications/Remote Control.app"` 后再打开。'
+            fi
+            if [[ "${{ needs.plan.outputs.build_ios }}" == "true" ]]; then
+              if [[ "${{ needs.plan.outputs.build_macos }}" == "true" ]]; then
+                echo ""
+              fi
+              echo '> **iOS 测试版说明**：提供未签名安装包 `remote-control-ios-unsigned.ipa`，需使用 AltStore、SideStore、TrollStore 等工具自签安装。'
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan.outputs.tag }}
           files: release-dist/*
-          body: ${{ needs.plan.outputs.build_macos == 'true' && '> **macOS 测试版说明**：下载对应架构的 `.zip`（Apple Silicon 选 `arm64`，Intel 选 `x86_64`），解压后将 `Remote Control.app` 拖入「应用程序」。未签名公证，首次打开如被拦截请在「系统设置 → 隐私与安全性」点击「仍要打开」；若提示「已损坏」，在终端执行 `xattr -cr "/Applications/Remote Control.app"` 后再打开。' || '' }}
+          body: ${{ steps.notes.outputs.body }}
           generate_release_notes: true
           make_latest: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'true' || 'false' }}
 
       - name: Sync release to CNB
-        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
+        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_ios == 'true'
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
           APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
-          OUT_MANIFEST: release-dist/latest.json
+          IPA_PATH: ${{ needs.plan.outputs.build_ios == 'true' && 'release-dist/remote-control-ios-unsigned.ipa' || '' }}
+          OUT_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'release-dist/latest.json' || '' }}
           CNB_REPO: peteroooooooo/remote-control
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: node .github/scripts/publish-release.mjs --sync-cnb

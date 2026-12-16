@@ -6,7 +6,8 @@ const args = new Set(process.argv.slice(2));
 const tag = process.env.TAG || '';
 const exePath = process.env.EXE_PATH || '';
 const apkPath = (process.env.APK_PATH || '').trim();
-const manifestOut = process.env.OUT_MANIFEST || 'latest.json';
+const ipaPath = (process.env.IPA_PATH || '').trim();
+const manifestOut = process.env.OUT_MANIFEST !== undefined ? process.env.OUT_MANIFEST.trim() : 'latest.json';
 const githubRepo = process.env.GITHUB_REPO || '';
 const cnbRepo = (process.env.CNB_REPO || '').trim();
 const signingKeyHex = (process.env.UPDATE_SIGNING_KEY || '').trim();
@@ -17,7 +18,7 @@ const inheritPc = process.env.INHERIT_PC === '1';
 const prevManifestUrl = (process.env.PREV_MANIFEST_URL || '').trim();
 
 function stripTagPrefix(rawTag) {
-  return rawTag.replace(/^(?:pc-|android-|relay-)?v/, '');
+  return rawTag.replace(/^(?:pc-|android-|macos-|linux-|ios-|relay-)?v/, '');
 }
 
 function resolveReleaseNotes(rawTag, version) {
@@ -251,13 +252,16 @@ async function syncCnb() {
   requireEnv('TAG', tag);
 
   const branch = await defaultBranch();
-  const rel = await ensureRelease(tag, tag, branch, true);
+  const hasManifest = Boolean(manifestOut && fs.existsSync(manifestOut));
+  const rel = await ensureRelease(tag, tag, branch, Boolean(exePath || apkPath));
   if (exePath) await uploadAsset(rel.id, exePath, path.basename(exePath));
   if (apkPath) await uploadAsset(rel.id, apkPath, path.basename(apkPath));
-  await uploadAsset(rel.id, manifestOut, 'latest.json');
-
-  const latestRel = await ensureRelease('latest', 'latest', branch, false);
-  await uploadAsset(latestRel.id, manifestOut, 'latest.json');
+  if (ipaPath) await uploadAsset(rel.id, ipaPath, path.basename(ipaPath));
+  if (hasManifest) {
+    await uploadAsset(rel.id, manifestOut, 'latest.json');
+    const latestRel = await ensureRelease('latest', 'latest', branch, false);
+    await uploadAsset(latestRel.id, manifestOut, 'latest.json');
+  }
 }
 
 if (args.has('--manifest')) await buildManifest();

@@ -1,9 +1,6 @@
 name: iOS
 
 on:
-  push:
-    tags:
-      - "ios-v*"
   workflow_dispatch:
     inputs:
       runner:
