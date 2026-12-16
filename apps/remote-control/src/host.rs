@@ -73,7 +73,7 @@ pub struct HostArgs {
     /// BBR, which slows to a crawl after a still screen (for comparison).
     #[arg(long, default_value_t = 4.0)]
     pub floor_pacing: f64,
-    /// Device key file (default: %APPDATA%\remote-control\device.key).
+    /// Device key file (default: device.key in the current user's app data directory).
     #[arg(long)]
     pub key: Option<PathBuf>,
     /// Do not answer LAN discovery (other lobbies on the network will not list this computer).
@@ -678,7 +678,38 @@ async fn stream(
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
     let vdisp_hello = hello.vdisplay;
     let private_grant = hello.private_grant.as_deref();
+    let read_only = vdisp_hello.read_only;
+    let allow_privacy = shared_services && allow_privacy && !read_only;
     let sh = Arc::new(PipeShared {
+        #[cfg(windows)]
+        recover_private: if allow_privacy {
+            let (p, peer, c) = (privacy.clone(), peer_id.clone(), conn.clone());
+            Some(Box::new(move |sh, id, blocked, deadline, may_write| {
+                let session = p.session_generation();
+                let current = || sh.output.generation() == blocked && !sh.stop.load(Ordering::Acquire)
+                    && c.close_reason().is_none() && unique_primary(&peer, c.stable_id())
+                    && p.session_generation() == session;
+                let wrote = p.try_resuppress_bounced_physical(&peer, id, deadline, may_write, current)?;
+                // Selection must not be held across the topology write. Confirm both
+                // the new DXGI roster and the CCD source before releasing our fence.
+                let mut live = crate::monitors::observe_now(&sh.monitors);
+                // DXGI can lag a successful CCD readback. Retry observation only,
+                // under the original deadline and without releasing the fence.
+                if crate::monitors::private_index(&live, id).is_err() && current()
+                    && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(180) {
+                    std::thread::sleep(Duration::from_millis(180));
+                    live = crate::monitors::observe_now(&sh.monitors);
+                }
+                let i = crate::monitors::private_index(&live, id)?;
+                sh.monitors.verify_private_sibling_output(&live[i].name)?;
+                let verified = sh.monitors.private_primary().as_deref() == Some(id)
+                    && !p.is_recovering() && current() && Instant::now() < deadline;
+                if !sh.output.resume_verified(blocked, verified) {
+                    return Err(crate::monitors::DisplayUnavailable.into());
+                }
+                Ok(wrote)
+            }))
+        } else { None },
         monitors: if shared_services {
             Default::default()
         } else {
@@ -702,9 +733,6 @@ async fn stream(
         }
     } else { None };
     *sh.quality.lock().unwrap() = hello.quality;
-    let read_only = vdisp_hello.read_only;
-    let allow_privacy = shared_services && allow_privacy && !read_only;
-
     let active_for_peer = if shared_services {
         let (p, peer) = (privacy.clone(), peer_id.clone());
         let mut task = tokio::task::spawn_blocking(move || p.prepare_primary(&peer, allow_privacy));
@@ -1290,7 +1318,8 @@ async fn watch_path(
     while conn.close_reason().is_none() {
         tick.tick().await;
         let (kind, addr, _) = net::selected_path(&conn);
-        let public = kind == net::PathKind::Public;
+        // Losing path selection while paused is not a recovery or a new grace period.
+        let public = kind == net::PathKind::Public || (since.is_some() && kind == net::PathKind::None);
         let away = sh.viewer_away.load(Ordering::Relaxed);
         // Nothing is shown while the viewer is away: the limit runs once it is back.
         if away && since.is_some() {
@@ -1472,7 +1501,7 @@ async fn control_loop(
 ) -> Result<()> {
     let session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
-    let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
+    let (inj_tx, inj_rx) = std::sync::mpsc::channel::<(u64, InjectCmd)>();
     let inj_tx = Arc::new(inj_tx);
     let touch_peer_deadline = Arc::new(Mutex::new(Instant::now() + TOUCH_PEER_TIMEOUT));
     let peer_deadline = touch_peer_deadline.clone();
@@ -1485,6 +1514,7 @@ async fn control_loop(
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
         let touch_not_ready = |display| {
             if touch_output.stop.load(Ordering::Relaxed) { Some("shutdown") }
+            else if cfg!(windows) && touch_output.output.generation() & 1 != 0 { Some("display_blocked") }
             else if touch_output.viewer_away.load(Ordering::Relaxed) { Some("viewer_away") }
             else if touch_output.no_display.load(Ordering::Relaxed) { Some("no_display") }
             else if display != *touch_output.display.lock().unwrap() { Some("display_changed") }
@@ -1493,13 +1523,15 @@ async fn control_loop(
             else { None }
         };
         let mut last_touch_check = Instant::now();
+        #[cfg(windows)]
+        let mut input_generation = touch_output.output.generation();
         loop {
             // While fingers are held Windows may switch desktops with no more packets from the tablet.
             // Outside an active gesture the input thread remains fully asleep.
             if inj.touching() && *peer_deadline.lock().unwrap() <= Instant::now() {
                 inj.cancel_touch("peer_timeout");
             }
-            let cmd = if inj.touching() {
+            let (generation, cmd) = if inj.touching() {
                 let poll = Duration::from_millis(100);
                 if last_touch_check.elapsed() >= poll {
                     let display = *touch_output.display.lock().unwrap();
@@ -1524,6 +1556,18 @@ async fn control_loop(
                     }
                 } else if let Ok(cmd) = inj_rx.recv() { cmd } else { break }
             } else if let Ok(cmd) = inj_rx.recv() { cmd } else { break };
+            #[cfg(windows)]
+            {
+                let current = touch_output.output.generation();
+                if input_generation != current {
+                    inj.release_all("display_changed");
+                    if let Some(gp) = &mut gamepad_host { gp.release_all(); }
+                    input_generation = current;
+                }
+                if current & 1 != 0 || generation != current { continue; }
+            }
+            #[cfg(not(windows))]
+            let _ = generation;
             match cmd {
                 InjectCmd::CancelTouch(reason) => inj.cancel_touch(reason),
                 InjectCmd::Touch { display, frame, rejection } => {
@@ -1647,13 +1691,22 @@ async fn control_loop(
         }
         let generation = sh.output.generation();
         let display = *sh.display.lock().unwrap();
+        // A queued input command cannot cross a privacy fence, even if the
+        // injector wakes only after the display is visible again.
+        let send_input = |cmd| inj_tx.send((generation, cmd));
+        #[cfg(windows)]
+        if generation & 1 != 0 && matches!(msg, Msg::VirtualDisplayCreate { .. }
+            | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. }
+            | Msg::SetPrivacyScreen { .. } | Msg::SelectMonitor { .. } | Msg::SendSas) {
+            break Err(crate::monitors::DisplayUnavailable.into());
+        }
         match msg {
             Msg::InputTick { ms } => {
                 let recv_ms = guard_epoch.elapsed().as_millis() as u64;
                 batch_verdict = input_guard.check(ms, recv_ms);
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Drop { release_all: true }) {
                     log!("stale input (>2 s late): dropping buffered events and releasing held keys");
-                    let _ = inj_tx.send(InjectCmd::ReleaseAll { display, reason: "stale_input" });
+                    let _ = send_input(InjectCmd::ReleaseAll { display, reason: "stale_input" });
                 }
             }
             Msg::TouchFrame(frame) if !read_only => {
@@ -1664,61 +1717,61 @@ async fn control_loop(
                 if reason.is_none() {
                     sh.mark_pointer_inject();
                 }
-                let _ = inj_tx.send(InjectCmd::Touch { display, frame, rejection: reason });
+                let _ = send_input(InjectCmd::Touch { display, frame, rejection: reason });
             }
             Msg::MouseMove { x, y } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
-                    let _ = inj_tx.send(InjectCmd::Move { display, x, y });
+                    let _ = send_input(InjectCmd::Move { display, x, y });
                 }
             }
             Msg::MouseDelta { dx, dy } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
-                    let _ = inj_tx.send(InjectCmd::MouseDelta { display, dx, dy });
+                    let _ = send_input(InjectCmd::MouseDelta { display, dx, dy });
                 }
             }
             Msg::MouseButton { button, down } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
-                    let _ = inj_tx.send(InjectCmd::Button { display, button, down });
+                    let _ = send_input(InjectCmd::Button { display, button, down });
                 }
             }
             Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
-                    let _ = inj_tx.send(InjectCmd::Pen { display, phase, x, y, pressure, tilt_x, tilt_y, flags });
+                    let _ = send_input(InjectCmd::Pen { display, phase, x, y, pressure, tilt_x, tilt_y, flags });
                 }
             }
             Msg::Wheel { delta, horizontal } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
-                    let _ = inj_tx.send(InjectCmd::Wheel { display, delta, horizontal });
+                    let _ = send_input(InjectCmd::Wheel { display, delta, horizontal });
                 }
             }
             Msg::LockKeys { mask } if lock_keys && mask & !7 == 0 => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
-                    let _ = inj_tx.send(InjectCmd::LockKeys(mask));
+                    let _ = send_input(InjectCmd::LockKeys(mask));
                 }
             }
             Msg::Key { scan, down } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
-                    let _ = inj_tx.send(InjectCmd::Key { display, scan, down });
+                    let _ = send_input(InjectCmd::Key { display, scan, down });
                 }
             }
             Msg::TextInput { text } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) && !text.is_empty() {
-                    let _ = inj_tx.send(InjectCmd::Text { display, text });
+                    let _ = send_input(InjectCmd::Text { display, text });
                 }
             }
             Msg::GamepadState(g) => {
                 if shared_services && !read_only && matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
-                    let _ = inj_tx.send(InjectCmd::Gamepad(g));
+                    let _ = send_input(InjectCmd::Gamepad(g));
                 }
             }
             Msg::GamepadDriverInstall if shared_services => {
                 if crate::gamepad::driver_installed() {
-                    let _ = inj_tx.send(InjectCmd::GamepadResetNotice);
+                    let _ = send_input(InjectCmd::GamepadResetNotice);
                     let _ = wtx.send(Msg::GamepadDriverStatus {
                         status: crate::proto::GDRIVER_INSTALLED,
                         error: String::new(),
@@ -1740,7 +1793,7 @@ async fn control_loop(
                         match crate::gamepad::install_driver().await {
                             Ok(()) => {
                                 if let Some(inj_tx) = inj_tx_weak.upgrade() {
-                                    let _ = inj_tx.send(InjectCmd::GamepadResetNotice);
+                                    let _ = inj_tx.send((generation, InjectCmd::GamepadResetNotice));
                                 }
                                 let _ = wtx_clone.send(Msg::GamepadDriverStatus {
                                     status: crate::proto::GDRIVER_INSTALLED,
@@ -1758,7 +1811,7 @@ async fn control_loop(
                 }
             }
             Msg::FocusWindow { hwnd } if shared_services => {
-                let _ = inj_tx.send(InjectCmd::CancelTouch("focus_changed"));
+                let _ = send_input(InjectCmd::CancelTouch("focus_changed"));
                 if hwnd == 0 {
                     if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                         log!("viewer exited single-window mode: returning to full display");
@@ -1767,8 +1820,7 @@ async fn control_loop(
                 } else {
                     let monitors = crate::monitors::snapshot(&sh.monitors);
                     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                    if inj_tx
-                        .send(InjectCmd::FocusWindow { hwnd, monitors, reply: reply_tx })
+                    if send_input(InjectCmd::FocusWindow { hwnd, monitors, reply: reply_tx })
                         .is_ok()
                         && let Ok(Some((mon_idx, list))) = reply_rx.await
                     {
@@ -1861,7 +1913,7 @@ async fn control_loop(
                 };
                 let closing_primary = allow_privacy && sh.monitors.requires_exact_output()
                     && sh.monitors.active_id().as_deref() == Some(&id);
-                if closing_primary { let _ = inj_tx.send(InjectCmd::CancelTouch("private_display_closing")); }
+                if closing_primary { let _ = send_input(InjectCmd::CancelTouch("private_display_closing")); }
                 let closed_id = id.clone();
                 let (conn, p, peer, state) = (conn.clone(), privacy.clone(), peer_id.to_owned(), sh.clone());
                 let res = tokio::task::spawn_blocking(move || {
@@ -2054,10 +2106,10 @@ async fn control_loop(
                 }
             }
             Msg::ReleaseAll => {
-                let _ = inj_tx.send(InjectCmd::ReleaseAll { display, reason: "viewer_release_all" });
+                let _ = send_input(InjectCmd::ReleaseAll { display, reason: "viewer_release_all" });
             }
             Msg::Throttle { fps } if fps == crate::proto::THROTTLE_AWAY => {
-                let _ = inj_tx.send(InjectCmd::CancelTouch("viewer_away"));
+                let _ = send_input(InjectCmd::CancelTouch("viewer_away"));
                 if !sh.viewer_away.swap(true, Ordering::Relaxed) {
                     log!("viewer went to the background: picture paused");
                 }
@@ -2084,7 +2136,7 @@ async fn control_loop(
                 if !want_windows && mode >= crate::proto::WIN_WATCH_LIST {
                     let monitors = crate::monitors::snapshot(&sh.monitors);
                     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                    if inj_tx.send(InjectCmd::ListWindows { monitors, reply: reply_tx }).is_ok()
+                    if send_input(InjectCmd::ListWindows { monitors, reply: reply_tx }).is_ok()
                         && let Ok(list) = reply_rx.await
                     {
                         let _ = sampled.send((generation, Msg::Windows { list }));
@@ -2095,8 +2147,7 @@ async fn control_loop(
                 if !read_only && hwnd != 0 {
                     let monitors = crate::monitors::snapshot(&sh.monitors);
                     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                    if inj_tx
-                        .send(InjectCmd::MoveWindowToMonitor { hwnd, monitor, monitors, reply: reply_tx })
+                    if send_input(InjectCmd::MoveWindowToMonitor { hwnd, monitor, monitors, reply: reply_tx })
                         .is_ok()
                         && let Ok(list) = reply_rx.await
                     {
@@ -2115,7 +2166,7 @@ async fn control_loop(
                 }
             }
             Msg::SelectMonitor { index } => {
-                let _ = inj_tx.send(InjectCmd::CancelTouch("monitor_selected"));
+                let _ = send_input(InjectCmd::CancelTouch("monitor_selected"));
                 if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                     sh.target_window_changed.store(true, Ordering::Release);
                 }
@@ -2152,7 +2203,7 @@ async fn control_loop(
             Msg::SendSas => {
                 if !read_only {
                     for (scan, down) in [(0x38, true), (0x1D, true), (0x01, true), (0x01, false), (0x1D, false), (0x38, false)] {
-                        let _ = inj_tx.send(InjectCmd::Key { display, scan, down });
+                        let _ = send_input(InjectCmd::Key { display, scan, down });
                     }
                 }
             }
@@ -2173,11 +2224,11 @@ async fn control_loop(
                 let _ = wtx.send(Msg::Pong { t_us });
             }
             Msg::Probe { x, y } => {
-                let _ = inj_tx.send(InjectCmd::Move { display, x, y });
+                let _ = send_input(InjectCmd::Move { display, x, y });
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                 let cur_display = *sh.display.lock().unwrap();
-                if inj_tx.send(InjectCmd::Cursor { display: cur_display, reply: reply_tx }).is_ok()
+                if send_input(InjectCmd::Cursor { display: cur_display, reply: reply_tx }).is_ok()
                     && let Ok((cx, cy)) = reply_rx.await
                 {
                     let _ = sampled.send((generation, Msg::ProbeReply { x: cx, y: cy }));

@@ -68,7 +68,15 @@ pub fn doctor_dns_targets(urls: &[RelayUrl]) -> impl Iterator<Item = (&str, u16)
 /// The number of a public relay, if `url` is one.
 pub fn public_index(url: &RelayUrl) -> Option<u8> {
     let host = url.host_str()?.trim_end_matches('.');
-    PUBLIC_RELAYS.iter().position(|p| p.contains(&format!("//{host}."))).map(|i| i as u8)
+    PUBLIC_RELAYS
+        .iter()
+        .position(|p| {
+            p.strip_prefix("https://")
+                .and_then(|s| s.strip_suffix('/'))
+                .map(|h| h.trim_end_matches('.'))
+                .is_some_and(|h| h.eq_ignore_ascii_case(host))
+        })
+        .map(|i| i as u8)
 }
 
 pub fn public_relay(n: u8) -> Option<RelayUrl> {
@@ -332,7 +340,7 @@ pub struct DialFunnel {
 /// Outcome of [`connect_with_fallback`].
 pub struct DialOutcome {
     pub result: DialResult,
-    /// An active handshake abort followed by a successful alternate dial.
+    /// Active handshake abort, then success on a distinct, confirmed alternate path.
     pub poisoned_addrs: bool,
     pub funnel: DialFunnel,
 }
@@ -351,8 +359,28 @@ fn retry_or_cleanup_budget(limit: Duration, has_addrs: bool, alternate: bool) ->
 }
 
 impl DialFallbackReason {
-    fn confirms_stale_addrs(self, outcome: &DialResult) -> bool {
-        self == Self::HandshakeAbort && matches!(outcome, DialResult::Connected(_))
+    fn for_cleanup(result: &DialResult) -> Option<Self> {
+        match result {
+            DialResult::TimedOut => Some(Self::Timeout),
+            DialResult::Failed(err) if is_connect_timeout(err) => Some(Self::Timeout),
+            DialResult::Failed(err) if is_handshake_abort(err) => Some(Self::HandshakeAbort),
+            _ => None,
+        }
+    }
+
+    fn confirms_stale_addrs(self, outcome: &DialResult, addrs: &[SocketAddr], fallback: &[SocketAddr]) -> bool {
+        let (Self::HandshakeAbort, DialResult::Connected(conn)) = (self, outcome) else { return false };
+        // clear_ip_addrs preserves live paths on shared endpoints. A successful
+        // second dial can still be using the very addresses we'd purge.
+        let paths = conn.paths();
+        if paths.iter().any(|p| matches!(p.remote_addr(), TransportAddr::Ip(ip) if addrs.contains(ip))) {
+            return false;
+        }
+        paths.iter().any(|p| p.is_selected() && match p.remote_addr() {
+            TransportAddr::Relay(_) => true,
+            TransportAddr::Ip(ip) => fallback.contains(ip),
+            _ => false,
+        })
     }
 }
 
@@ -422,12 +450,7 @@ pub async fn connect_with_fallback(
     }
     let mut result = dial_once(ep, id, addrs, relays, alpn, make_opts(), primary_deadline, &mut funnel).await;
     funnel.primary_elapsed_ms = start.elapsed().as_millis();
-    let reason = match &result {
-        DialResult::TimedOut => Some(DialFallbackReason::Timeout),
-        DialResult::Failed(err) if is_connect_timeout(err) => Some(DialFallbackReason::Timeout),
-        DialResult::Failed(err) if alternate && is_handshake_abort(err) => Some(DialFallbackReason::HandshakeAbort),
-        _ => None,
-    };
+    let reason = DialFallbackReason::for_cleanup(&result);
     let mut poisoned_addrs = false;
     if let Some(reason) = reason && !addrs.is_empty() {
         let now = tokio::time::Instant::now();
@@ -442,10 +465,45 @@ pub async fn connect_with_fallback(
         if alternate && tokio::time::Instant::now() < deadline {
             funnel.fallback_reason = Some(reason);
             result = dial_once(ep, id, fallback_addrs, relays, alpn, make_opts(), deadline, &mut funnel).await;
-            poisoned_addrs = reason.confirms_stale_addrs(&result);
+            poisoned_addrs = reason.confirms_stale_addrs(&result, addrs, fallback_addrs);
         }
     }
     funnel.total_elapsed_ms = start.elapsed().as_millis();
+    let outcome = match &result {
+        DialResult::Connected(_) => "connected",
+        DialResult::TimedOut => "timed_out",
+        DialResult::Failed(_) => "failed",
+    };
+    if funnel.fallback_reason.is_some() || !matches!(result, DialResult::Connected(_)) {
+        tracing::info!(
+            outcome,
+            lan_v4 = funnel.lan_v4,
+            overlay_v4 = funnel.overlay_v4,
+            wan_v4 = funnel.wan_v4,
+            ipv6 = funnel.ipv6,
+            relays = funnel.relay_count,
+            warmup_ms = funnel.warmup_wait_ms,
+            primary_ms = funnel.primary_elapsed_ms,
+            total_ms = funnel.total_elapsed_ms,
+            fallback = ?funnel.fallback_reason,
+            clear_timeout = funnel.clear_ip_addrs_timed_out,
+            poisoned_addrs,
+            "dial funnel"
+        );
+    } else {
+        tracing::debug!(
+            outcome,
+            lan_v4 = funnel.lan_v4,
+            overlay_v4 = funnel.overlay_v4,
+            wan_v4 = funnel.wan_v4,
+            ipv6 = funnel.ipv6,
+            relays = funnel.relay_count,
+            warmup_ms = funnel.warmup_wait_ms,
+            primary_ms = funnel.primary_elapsed_ms,
+            total_ms = funnel.total_elapsed_ms,
+            "dial funnel"
+        );
+    }
     DialOutcome { result, poisoned_addrs, funnel }
 }
 
@@ -676,6 +734,9 @@ mod tests {
         let u = |s: &str| s.parse::<RelayUrl>().unwrap();
         assert_eq!(public_index(&u("https://euc1-1.relay.n0.iroh.link./")), Some(2));
         assert_eq!(public_index(&u("https://euc1-1.relay.n0.iroh.link/")), Some(2));
+        assert_eq!(public_index(&u("https://EUC1-1.relay.n0.iroh.link/")), Some(2));
+        assert_eq!(public_index(&u("https://use1-1:7843/")), None);
+        assert_eq!(public_index(&u("https://use1-1.relay:7843/")), None);
         assert_eq!(public_index(&u("https://relay.example.com/")), None);
         assert_eq!(public_relay(3).as_ref().and_then(public_index), Some(3));
     }
@@ -833,9 +894,10 @@ mod tests {
     #[test]
     fn handshake_abort_with_failed_fallback_does_not_poison_saved_addrs() {
         let reason = DialFallbackReason::HandshakeAbort;
-        assert!(!reason.confirms_stale_addrs(&DialResult::TimedOut));
-        assert!(!reason.confirms_stale_addrs(&DialResult::Failed(ConnectionError::LocallyClosed.into())));
-        assert!(!reason.confirms_stale_addrs(&DialResult::Failed(ConnectionError::TimedOut.into())));
+        assert_eq!(DialFallbackReason::for_cleanup(&DialResult::Failed(ConnectionError::Reset.into())), Some(reason));
+        assert!(!reason.confirms_stale_addrs(&DialResult::TimedOut, &[], &[]));
+        assert!(!reason.confirms_stale_addrs(&DialResult::Failed(ConnectionError::LocallyClosed.into()), &[], &[]));
+        assert!(!reason.confirms_stale_addrs(&DialResult::Failed(ConnectionError::TimedOut.into()), &[], &[]));
     }
 
     #[test]
@@ -859,6 +921,10 @@ mod tests {
                 .await.unwrap();
             assert!(matches!(out.result, DialResult::Connected(_)));
             assert!(!out.poisoned_addrs);
+            let abort = DialFallbackReason::HandshakeAbort;
+            assert!(!abort.confirms_stale_addrs(&out.result, &[target], &[]));
+            assert!(!abort.confirms_stale_addrs(&out.result, &[stale], &[]));
+            assert!(abort.confirms_stale_addrs(&out.result, &[stale], &[target]));
             assert_eq!(out.funnel.lan_v4, 0); // Loopback is in the existing WAN v4 storage bucket.
             assert_eq!(out.funnel.wan_v4, 1);
             assert_eq!(out.funnel.relay_count, 0);

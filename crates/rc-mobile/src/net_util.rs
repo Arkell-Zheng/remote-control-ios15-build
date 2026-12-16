@@ -55,23 +55,23 @@ pub fn build_session_relay_map(
     token: &str,
 ) -> RelayMap {
     rc_relay::tls::learn_all(own.iter().chain(extra));
-    let cfg = |u: &RelayUrl| RelayConfig::from(u.clone()).with_auth_token(token.to_string());
-    let mut configs: Vec<RelayConfig> = Vec::new();
+    let add = |configs: &mut Vec<RelayConfig>, u: &RelayUrl| {
+        if !configs.iter().any(|c| same_relay(&c.url, u)) {
+            configs.push(RelayConfig::from(u.clone()).with_auth_token(token.to_string()));
+        }
+    };
+    let mut configs = Vec::new();
     if relay_only {
         for u in self_hosted_relays(own, extra) {
-            configs.push(cfg(&u));
+            add(&mut configs, &u);
         }
     }
     if configs.is_empty() {
-        if !own.is_empty() {
-            configs.extend(own.iter().map(cfg));
-        } else {
+        if own.is_empty() {
             configs.extend(public_relays().into_iter().map(RelayConfig::from));
         }
-        for u in extra {
-            if public_index(u).is_none() && !own.contains(u) {
-                configs.push(cfg(u));
-            }
+        for u in own.iter().chain(extra.iter().filter(|u| public_index(u).is_none())) {
+            add(&mut configs, u);
         }
     }
     if configs.is_empty() {
@@ -89,8 +89,8 @@ fn source_toward(probe: &str, bind: &str) -> Option<IpAddr> {
 }
 
 fn is_private_v4(ip: &Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_private() || ip.is_link_local() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+    // 100.64/10 is a separate overlay bucket: split tunnels need not share a LAN prefix.
+    ip.is_private() || ip.is_link_local()
 }
 
 /// Whether `ip` is a local LAN address (RFC1918, IPv4 link-local, or IPv6 ULA / link-local).
@@ -378,6 +378,22 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn session_relays_keep_first_url_per_host_and_port() {
+        let own = super::parse_relay_urls("https://RELAY.example:443/own https://relay.example/alias");
+        let extra = super::parse_relay_urls(
+            "https://relay.example/peer https://relay.example:8443/first https://relay.example:8443/other",
+        );
+        assert_ne!(own[0], own[1]); // Distinct URL keys, but the same relay.
+        for relay_only in [false, true] {
+            let map = super::build_session_relay_map(&own, &extra, relay_only, "session");
+            assert_eq!(map.len(), 2);
+            for url in [&own[0], &extra[1]] {
+                assert_eq!(map.get(url).unwrap().auth_token.as_deref(), Some("session"));
+            }
+        }
+    }
+
+    #[test]
     fn lan_iface_name_accepts_hotspot_and_rejects_cellular_vpn() {
         for ok in ["wlan0", "wlan1", "ap0", "swlan0", "softap0", "rndis0", "ncm0", "eth0", "bt-pan"] {
             assert!(is_lan_iface_name(ok), "{ok} should be treated as LAN/hotspot");
@@ -399,6 +415,16 @@ mod tests {
         );
         assert_eq!(v4_broadcast("192.168.43.1".parse().unwrap(), 0), None);
         assert_eq!(v4_broadcast("192.168.43.1".parse().unwrap(), 32), None);
+    }
+
+    #[test]
+    fn overlay_v4_does_not_require_a_matching_lan() {
+        let overlay = ["100.64.0.1:1000", "100.90.1.8:2000", "100.127.255.254:3000"]
+            .map(|s| s.parse().unwrap());
+        assert_eq!(super::usable_here(overlay.to_vec()), overlay);
+        for addr in overlay {
+            assert!(!super::is_lan_ip(addr.ip()));
+        }
     }
 
     #[test]

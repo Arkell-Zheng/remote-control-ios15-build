@@ -51,23 +51,23 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
             vec![
                 row(
                     tr("原因", "Reason"),
-                    tr("笔记本合上了盖子，又没接显示器", "Laptop lid is closed with no external monitor"),
+                    tr("屏幕未开启、显示器未连接或笔记本合上了盖子", "Display is off/disconnected, or laptop lid is closed"),
                 ),
                 row(
                     tr("画面", "Display"),
-                    tr("打开盖子或接上显示器后自动回来", "Will return automatically when lid opens or monitor connects"),
+                    tr("唤醒屏幕、接上显示器或打开盖子后自动回来", "Will return automatically when a display becomes active"),
                 ),
             ],
         ),
         HINT_UAC => (
             tr(
-                "对方屏幕上有管理员确认，请对方在自己电脑上点“是”",
-                "UAC prompt on remote PC — ask them to click Yes",
+                "对方屏幕上有管理员确认，请对方在自己电脑上核对并操作",
+                "UAC prompt on remote PC — ask them to review and respond on their screen",
             ),
             vec![
                 row(
                     tr("画面", "Display"),
-                    tr("对方点完后自动回来", "Will return automatically once confirmed"),
+                    tr("对方处理完后自动回来", "Will return automatically once handled"),
                 ),
                 row(
                     tr("以后", "Tip"),
@@ -88,8 +88,8 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
                 row(
                     tr("以后", "Tip"),
                     tr(
-                        "对方装上后台服务，锁屏时也能远程解锁",
-                        "Install the background service on remote PC to unlock remotely",
+                        "Windows 端安装后台服务后，锁屏时也能远程解锁",
+                        "On Windows, install the background service to unlock remotely",
                     ),
                 ),
             ],
@@ -99,8 +99,8 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
             vec![row(
                 tr("原因", "Reason"),
                 tr(
-                    "对方没装后台服务；装上后才能远程按 Ctrl+Alt+Del",
-                    "Background service is not installed on remote PC",
+                    "对方未安装或未运行 Windows 后台服务，无法远程发送 Ctrl+Alt+Del",
+                    "Windows background service is not installed or not running on the remote PC",
                 ),
             )],
         ),

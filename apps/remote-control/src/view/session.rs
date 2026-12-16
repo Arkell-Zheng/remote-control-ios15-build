@@ -306,7 +306,7 @@ pub(super) fn run_connected(
         silent: AtomicBool::new(false),
         shot: Mutex::default(),
         waiting: AtomicBool::new(false),
-        paused: AtomicBool::new(false),
+        paused: PauseStatus::default(),
         hint: Default::default(),
         no_sas: Mutex::default(),
         gamepad: Mutex::default(),
@@ -368,13 +368,13 @@ pub(super) fn run_connected(
                 }) {
                     Ok(()) => Some((send, recv)),
                     Err(e) => {
-                        open_err = Some(format!("send hello: {e:#}"));
+                        open_err = Some(format!("{}: {e:#}", crate::i18n::tr("发送连接请求失败", "Failed to send connection request")));
                         None
                     }
                 }
             }
             Err(e) => {
-                open_err = Some(format!("open control stream: {e:#}"));
+                open_err = Some(format!("{}: {e:#}", crate::i18n::tr("打开控制通道失败", "Failed to open control channel")));
                 None
             }
         };
@@ -384,7 +384,6 @@ pub(super) fn run_connected(
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
             window::set_no_display(false);
             sh.waiting.store(false, Ordering::SeqCst);
-            sh.paused.store(false, Ordering::SeqCst);
             window::set_privacy_screen(false, String::new(), true);
             let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
             let clip = if !primary { None } else {
@@ -503,7 +502,7 @@ pub(super) fn run_connected(
     };
 
     log!("stream {sw}x{sh_}, host encoder {encoder}");
-    status("connected");
+    sh.paused.report_connected(status);
     let wstate = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
     if primary && !a.view_only {
         *sh.gamepad.lock().unwrap() = Some(Arc::new(crate::gamepad::GamepadViewer::start(
@@ -606,7 +605,7 @@ pub(super) fn run_connected(
                         HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
-                        status("connecting");
+                        sh.paused.begin_reconnect(status);
                         crate::toolbar::update(
                             crate::toolbar::Tone::Fair,
                             tr("正在切换线路…", "Switching route…").into(),
@@ -683,7 +682,7 @@ pub(super) fn run_connected(
                         HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
-                        status("connecting");
+                        sh.paused.begin_reconnect(status);
                         crate::toolbar::update(crate::toolbar::Tone::Fair, text.into(), vec![], true);
                         let _ = writer_tx.send(None);
                         read_handle.abort();
@@ -821,7 +820,6 @@ pub(super) fn run_connected(
                     sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
                     window::set_no_display(false);
                     sh.waiting.store(false, Ordering::SeqCst);
-                    sh.paused.store(false, Ordering::SeqCst);
                     window::set_privacy_screen(false, String::new(), true);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
                     let new_clip = if !primary { None } else { match ClipSync::start_clip(&new_conn, plain_tx.clone(), false, false) {
@@ -939,13 +937,15 @@ pub(super) fn run_connected(
                 *sh.last_heard.lock().unwrap() = Instant::now();
                 sh.silent.store(false, Ordering::SeqCst);
                 sh.reconnecting.store(false, Ordering::SeqCst);
-                status("connected");
-                let done = match (handoff_wait, route.relay_only) {
-                    (true, _) => tr("已重连", "Reconnected"),
-                    (false, true) => tr("已切到只走中转", "Now relay only"),
-                    (false, false) => tr("已切到自动线路", "Now on Auto route"),
-                };
-                crate::toolbar::update(crate::toolbar::Tone::Good, done.into(), vec![], false);
+                sh.paused.report_connected(|line| {
+                    status(line);
+                    let done = match (handoff_wait, route.relay_only) {
+                        (true, _) => tr("已重连", "Reconnected"),
+                        (false, true) => tr("已切到只走中转", "Now relay only"),
+                        (false, false) => tr("已切到自动线路", "Now on Auto route"),
+                    };
+                    crate::toolbar::update(crate::toolbar::Tone::Good, done.into(), vec![], false);
+                });
                 let new_watchdog = spawn_watchdog(&rt_handle, sh.clone(), new_conn.clone(), first_video);
 
                 conn = new_conn;
@@ -1032,6 +1032,61 @@ fn refusal(reason: ConnectionError, privacy_error: Option<&str>) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_connect_keeps_an_early_pause_until_resume() {
+        let paused = PauseStatus::default();
+        let reader = paused.begin_reader();
+        let mut lines = Vec::new();
+        paused.set(reader, true, |line| {
+            assert!(paused.load(Ordering::SeqCst));
+            assert!(paused.reader.try_lock().is_err());
+            lines.push(line);
+        });
+        paused.report_connected(|line| lines.push(line));
+        paused.set(reader, false, |line| {
+            assert!(!paused.load(Ordering::SeqCst));
+            assert!(paused.reader.try_lock().is_err());
+            lines.push(line);
+        });
+        assert_eq!(lines, ["paused", "resumed"]);
+    }
+
+    #[test]
+    fn initial_connect_before_pause_reports_both_in_order() {
+        let paused = PauseStatus::default();
+        let reader = paused.begin_reader();
+        let mut lines = Vec::new();
+        paused.report_connected(|line| {
+            assert!(paused.reader.try_lock().is_err());
+            lines.push(line);
+        });
+        paused.set(reader, true, |line| lines.push(line));
+        assert_eq!(lines, ["connected", "paused"]);
+    }
+
+    #[test]
+    fn reconnect_only_reports_success_and_shows_banner_when_unpaused() {
+        for on in [true, false] {
+            let paused = PauseStatus::default();
+            let old = paused.begin_reader();
+            paused.set(old, true, |_| {});
+            let reader = paused.begin_reader();
+            let mut lines = Vec::new();
+            if on {
+                paused.set(reader, true, |line| lines.push(line));
+            }
+            // An aborted reader must not undo the new reader's pause or reset.
+            paused.set(old, !on, |line| lines.push(line));
+            let mut banner = false;
+            paused.report_connected(|line| {
+                lines.push(line);
+                banner = true;
+            });
+            assert_eq!(lines, [if on { "paused" } else { "connected" }]);
+            assert_eq!(banner, !on);
+        }
+    }
 
     fn app_close(code: u32) -> ConnectionError {
         ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {

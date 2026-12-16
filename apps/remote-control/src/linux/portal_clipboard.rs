@@ -1,5 +1,5 @@
-//! Only explicit, individually approved UTF-8 transfers. Never mirror changes,
-//! paste, or open the user's selection in the background.
+//! Text only, within the approved RemoteDesktop clipboard grant. Never read
+//! the pre-existing selection or a change belonging to another session.
 use std::{
     fs::File,
     io::{Read, Write},
@@ -13,12 +13,12 @@ use ashpd::desktop::{
     Session, clipboard::{Clipboard, SetSelectionOptions}, remote_desktop::RemoteDesktop,
 };
 use futures_util::StreamExt;
-use tokio::{io::{Interest, unix::AsyncFd}, sync::mpsc::Receiver, time::timeout};
+use tokio::{io::{Interest, unix::AsyncFd}, sync::mpsc::{Receiver, Sender}, time::timeout};
 
-use super::ReadSelection;
+use super::ClipboardWrite;
 
 const TEXT: &[&str] = &["text/plain;charset=utf-8", "text/plain"];
-const LIMIT: usize = 64 * 1024;
+const LIMIT: usize = 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(3);
 
 fn pipe(fd: OwnedFd, interest: Interest) -> Result<AsyncFd<File>> {
@@ -65,7 +65,7 @@ async fn read(fd: OwnedFd) -> Result<String> {
 
 pub(super) async fn run(
     session: &Session<RemoteDesktop>, api: &Clipboard,
-    mut rx: Receiver<String>, mut requests: Receiver<ReadSelection>, stopped: &AtomicBool,
+    mut rx: Receiver<ClipboardWrite>, mut local_clip_tx: Sender<String>, stopped: &AtomicBool,
 ) -> Result<()> {
     let transfers = api.receive_selection_transfer::<RemoteDesktop>().await?;
     let changes = api.receive_selection_owner_changed::<RemoteDesktop>().await?;
@@ -73,33 +73,45 @@ pub(super) async fn run(
     // Session serialization is the D-Bus object path. Never answer another session.
     let path = serde_json::to_value(session)?;
     let mut selection = String::new();
-    let mut mime = Some(TEXT[0]);
-    loop {
+    let mut pending = None;
+    let fetch = |kind: String| Box::pin(timeout(WAIT, async move {
+        let fd = api.selection_read(session, &kind).await?;
+        read(fd.into()).await
+    }));
+    let mut reading = None;
+    while !stopped.load(Ordering::Acquire) {
         tokio::select! {
             change = changes.next() => {
                 let Some((owner, info)) = change else { bail!("clipboard portal disconnected") };
                 if serde_json::to_value(owner)? != path { continue; }
-                if info.session_is_owner() != Some(true) {
-                    selection.clear();
-                    // Metadata only. SelectionRead is restricted to the explicit request below.
-                    mime = TEXT.iter().copied().find(|t| info.mime_types().iter().any(|m| m == t));
+                // A newer owner supersedes even a blocked pipe or a queued local copy.
+                pending = None;
+                reading = None;
+                if info.session_is_owner() != Some(false) { continue; }
+                selection.clear();
+                reading = TEXT.iter()
+                    .find_map(|t| info.mime_types().iter().find(|m| m.eq_ignore_ascii_case(t)))
+                    .cloned().map(fetch);
+            }
+            result = async { reading.as_mut().unwrap().await }, if reading.is_some() => {
+                reading = None;
+                match result {
+                    Ok(Ok(text)) => pending = Some(text),
+                    Ok(Err(e)) => crate::log!("portal clipboard read failed: {e:#}"),
+                    Err(_) => crate::log!("portal clipboard read timed out"),
                 }
             }
-            Some(reply) = requests.recv() => {
-                if reply.is_closed() || stopped.load(Ordering::Acquire) { continue; }
-                let answer = timeout(WAIT, async {
-                    ensure!(selection.is_empty(), "selection is already shared");
-                    let kind = mime.ok_or_else(|| anyhow::anyhow!("no plain text in this selection"))?;
-                    let fd = api.selection_read(session, kind).await?;
-                    read(fd.into()).await
-                }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("clipboard read timed out")));
-                if !stopped.load(Ordering::Acquire) { let _ = reply.send(answer); }
-            }
-            Some(text) = rx.recv() => {
+            slot = local_clip_tx.clone().reserve_owned(), if pending.is_some() => {
                 if stopped.load(Ordering::Acquire) { break; }
-                ensure!(!text.is_empty() && text.len() <= LIMIT && !text.contains('\0'), "invalid clipboard text");
-                api.set_selection(session, SetSelectionOptions::default().set_mime_types(TEXT)).await?;
-                selection = text;
+                slot?.send(pending.take().unwrap());
+            }
+            Some(copy) = rx.recv() => {
+                if stopped.load(Ordering::Acquire) || copy.applied.is_closed() { break; }
+                ensure!(!copy.text.is_empty() && copy.text.len() <= LIMIT && !copy.text.contains('\0'), "invalid clipboard text");
+                timeout(WAIT, api.set_selection(session, SetSelectionOptions::default().set_mime_types(TEXT))).await??;
+                reading = None;
+                pending = None;
+                selection = copy.confirm(&mut local_clip_tx);
             }
             item = transfers.next() => {
                 let Some((owner, mime, serial)) = item else { bail!("clipboard portal disconnected") };

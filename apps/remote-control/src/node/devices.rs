@@ -14,9 +14,8 @@ fn code_addrs(ep: &Endpoint) -> Vec<SocketAddr> {
         if !i.is_up() || i.is_loopback() {
             continue;
         }
-        let label = format!("{} {} {}", i.name, i.friendly_name.clone().unwrap_or_default(), i.description.clone().unwrap_or_default())
-            .to_lowercase();
-        if ["vethernet", "wsl", "hyper-v", "vmware", "virtualbox", "docker"].iter().any(|k| label.contains(k)) {
+        let label = format!("{} {} {}", i.name, i.friendly_name.as_deref().unwrap_or_default(), i.description.as_deref().unwrap_or_default());
+        if discovery::is_virtual_adapter_label(&label) {
             continue;
         }
         if let Some(p) = port6 {
@@ -29,13 +28,21 @@ fn code_addrs(ep: &Endpoint) -> Vec<SocketAddr> {
             }
         }
         if let Some(p) = port4
-            && let Some(n) = i.ipv4.iter().find(|n| !n.addr().is_link_local() && !n.addr().is_loopback())
+            && let Some(n) = i.ipv4.iter().find(|n| discovery::usable_ipv4(n.addr()))
         {
             let a = SocketAddr::new(IpAddr::V4(n.addr()), p);
             if i.gateway.is_some() { gw4.push(a) } else { other4.push(a) }
         }
     }
     v6.into_iter().chain(gw4).chain(other4).take(rc_ident::conn_code::MAX_ADDRS).collect()
+}
+
+fn code_find(mut home: Vec<RelayUrl>) -> Find {
+    if let Some(n) = home.first().and_then(net::public_index) {
+        return Find::Public(n);
+    }
+    home.retain(|u| net::public_index(u).is_none() && u.as_str().len() <= 255);
+    if home.is_empty() { Find::Nowhere } else { Find::Relay(home) }
 }
 
 impl Node {
@@ -51,15 +58,7 @@ impl Node {
             }
             let mut token = [0u8; 8];
             getrandom::fill(&mut token).map_err(|e| anyhow!("random: {e}"))?;
-            let home = net::home_relay(&self.sh.ep());
-            // Every own relay (the primary first, it is first in the list):
-            // the computer is on all of them, the receiver tries all at once.
-            let own: Vec<RelayUrl> = st.settings.relays.iter().flatten().cloned().collect();
-            let find = match home {
-                _ if !own.is_empty() => Find::Relay(own),
-                Some(h) => net::public_index(&h).map_or_else(|| Find::Relay(vec![h.clone()]), Find::Public),
-                None => Find::Nowhere,
-            };
+            let find = code_find(self.sh.home_list(&st));
             let code = ConnCode { device: self.sh.me, token, find, addrs: code_addrs(&self.sh.ep()) };
             let text = code.encode();
             log!("issued a connection code ({} addresses, {:?})", code.addrs.len(), code.find);
@@ -90,15 +89,7 @@ impl Node {
             getrandom::fill(&mut fresh).map_err(|e| anyhow!("random: {e}"))?;
             fresh
         };
-        let home = net::home_relay(&self.sh.ep());
-        let own: Vec<RelayUrl> = st.settings.relays.iter().flatten().cloned().collect();
-        let find = match home {
-            _ if !own.is_empty() => Find::Relay(own),
-            Some(h) if st.settings.public_relays || net::public_index(&h).is_none() => {
-                net::public_index(&h).map_or_else(|| Find::Relay(vec![h.clone()]), Find::Public)
-            }
-            _ => Find::Nowhere,
-        };
+        let find = code_find(self.sh.home_list(&st));
         let code = BatchCode {
             controller: self.sh.me,
             token,
@@ -156,15 +147,27 @@ impl Node {
     pub(super) fn paste(&self, text: &str) -> Result<String> {
         let Some((code, _)) = ConnCode::find(text) else {
             if BatchCode::find(text).is_some() || text.contains("rcb1") {
+                #[cfg(win_mac_desktop)]
                 return Err(anyhow!("{}", crate::i18n::tr(
                     "这是批量注册码，请通过 `remote-control set allow <注册码>` 或 deploy.toml 使用",
                     "This is a batch enrollment code; use `remote-control set allow <code>` or deploy.toml",
                 )));
+                #[cfg(not(win_mac_desktop))]
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "此处仅支持 rc1 连接码，当前版本大厅不支持此类型",
+                    "Paste an rc1 connection code here; this code type isn't supported in this lobby",
+                )));
             }
             if RelayCode::find(text).is_some() {
+                #[cfg(win_mac_desktop)]
                 return Err(anyhow!("{}", crate::i18n::tr(
                     "这是中转码，请贴到「设置 → 自建中转」里",
-                    "This is a relay code; paste it under Settings → Private Relay",
+                    "This is a relay code; paste it under Settings → Private Relays",
+                )));
+                #[cfg(not(win_mac_desktop))]
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "此处仅支持 rc1 连接码，当前版本大厅不支持此类型",
+                    "Paste an rc1 connection code here; this code type isn't supported in this lobby",
                 )));
             }
             return Err(anyhow!("{}", if text.contains("rc1") {
@@ -465,13 +468,11 @@ impl Node {
         String::new()
     }
 
-    /// Clears stale cached direct addresses for `id` (both on disk and in the
-    /// running endpoint's remote state) when a viewer/terminal detects an active
-    /// QUIC handshake abort from a poisoned IP.
+    /// Explicit local clear. Failed dials must only invalidate the attempted addresses.
     pub(super) fn clear_addrs(&self, id: EndpointId) -> String {
         let purged = {
             let mut st = self.sh.st.lock().unwrap();
-            self.sh.purge_cached_addrs(&mut st, &id)
+            self.sh.purge_cached_addrs(&mut st, &id, None)
         };
         let ep = self.sh.ep();
         self.sh.rt.spawn(async move {
@@ -487,21 +488,7 @@ impl Node {
     /// computer's own relay, whether public relays are on.
     pub(super) fn dial(&self, id: EndpointId) -> String {
         let st = self.sh.st.lock().unwrap();
-        let (mut addrs, mut relays) = self.sh.dial_plan(&st, &id, 0);
-        // Prefer the lobby's live direct path and fresh LAN address first, while
-        // keeping distinct saved buckets (OverlayV4, IPv6, LAN) so a session
-        // window on a fresh ephemeral UDP port still has fallback routes if a
-        // restricted WAN NAT pinhole does not accept packets from the new port.
-        let live = st
-            .peers
-            .get(&id)
-            .and_then(|p| p.conn.as_ref())
-            .filter(|c| c.close_reason().is_none())
-            .and_then(net::direct_addr);
-        let lan = st.peers.get(&id).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
-        if live.is_some() || lan.is_some() {
-            addrs = net::merge_live_addrs(live, lan, &addrs);
-        }
+        let (mut addrs, relays) = self.sh.session_plan(&st, &id);
         // Only seed an otherwise cold viewer. Never displace or mix a socket-specific
         // NAT mapping with addresses that the node itself has reached.
         if addrs.is_empty() && st.store.get(&id).is_some_and(|d| !d.tell)
@@ -510,30 +497,18 @@ impl Node {
             addrs.extend(peer.view_hints.iter().filter(|(_, t)| t.elapsed() < VIEW_HINT_TTL).map(|(a, _)| *a));
         }
         let list = |v: Vec<String>| v.join(",");
-        // Video never goes through a public relay: when the other side is at
-        // a self-hosted relay, a session has no use for them.
-        let home = st.peers.get(&id).map(|p| p.home.clone()).filter(|h| !h.is_empty());
-        let home = home.or_else(|| st.store.get(&id).map(|d| d.relays.clone())).unwrap_or_default();
-        if home.iter().any(|r| net::public_index(r).is_none()) {
-            relays.retain(|r| net::public_index(r).is_none());
-        } else if st.settings.public_relays {
-            // Peer has no self-hosted relay: keep its reported public home first
-            // and include the remaining public relays so a cold session window
-            // does not time out if the peer switched public home relays.
-            for u in net::public_relays() {
-                if !relays.iter().any(|r| rc_net::select::same_relay(r, &u)) {
-                    relays.push(u);
-                }
-            }
-        }
-        let own_relays: Vec<String> =
-            own_map(&st.settings.relays, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect();
+        let lan_only = super::peer::is_lan_temp(&st, &id);
+        let own_relays = if lan_only {
+            Vec::new()
+        } else {
+            own_map(&st.settings.relays, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect()
+        };
         format!(
             "{}\t{}\t{}\t{}\t{}",
             list(addrs.iter().map(|a| a.to_string()).collect()),
             list(relays.iter().map(|r| r.to_string()).collect()),
             list(own_relays),
-            st.settings.public_relays as u8,
+            (!lan_only && st.settings.public_relays) as u8,
             self.sh.shown_name(&st, &id),
         )
     }

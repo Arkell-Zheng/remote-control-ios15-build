@@ -704,16 +704,14 @@ mod tests {
     ) -> (Result<ServerConfirmsAuth>, Result<(PublicKey, Mechanism)>) {
         let (client, server) = tokio::io::duplex(1024);
 
-        let mut client_io = Framed::new(client, LengthDelimitedCodec::new())
-            .map_ok(BytesMut::freeze)
-            .map_err(AnyError::from_std)
-            .sink_map_err(AnyError::from_std)
-            .with_shared_secret(client_shared_secret);
-        let mut server_io = Framed::new(server, LengthDelimitedCodec::new())
-            .map_ok(BytesMut::freeze)
-            .map_err(AnyError::from_std)
-            .sink_map_err(AnyError::from_std)
-            .with_shared_secret(server_shared_secret);
+        let framed = |io| {
+            let stream = Framed::new(io, LengthDelimitedCodec::new())
+                .map_ok(BytesMut::freeze)
+                .map_err(AnyError::from_std);
+            SinkExt::<bytes::Bytes>::sink_map_err(stream, AnyError::from_std)
+        };
+        let mut client_io = framed(client).with_shared_secret(client_shared_secret);
+        let mut server_io = framed(server).with_shared_secret(server_shared_secret);
 
         let client_auth_header = KeyMaterialClientAuth::new(secret_key, &client_io)
             .map(KeyMaterialClientAuth::into_header_value);

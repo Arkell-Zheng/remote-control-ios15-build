@@ -84,7 +84,7 @@
 
 > [!TIP]
 > **Recommended order for complex networks: Built-in P2P → [EasyTier](https://github.com/EasyTier/EasyTier) → Self-hosted Relay**
-> Public nodes only exchange addresses for hole-punching and never relay video or input. If direct connection fails, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if still blocked, deploy a self-hosted `rc-relay`.
+> Public nodes only assist with discovery, lobby signaling, and hole-punching—never free desktop relaying (video, audio, and input never pass through them). If direct connection fails, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if still blocked, deploy a self-hosted `rc-relay`.
 
 Desktop nodes prefer UDP port `47820` so paired devices can reconnect at a stable LAN or VPN address. If the port is unavailable, the OS assigns a free port. This does not fix the router's public NAT port.
 

@@ -37,10 +37,7 @@ use n0_future::{
 use n0_watcher::{self, Watchable, Watcher};
 use netwatch::netmon;
 #[cfg(not(wasm_browser))]
-use netwatch::{
-    interfaces::{IpNet, Ipv6AddrFlags},
-    ip::LocalAddresses,
-};
+use netwatch::{interfaces::IpNet, ip::LocalAddresses};
 use noq::{
     NetworkChangeHint, TokenStore,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
@@ -843,17 +840,12 @@ impl DirectAddrUpdateState {
     /// Schedules a new run, either starting it immediately if none is running or
     /// scheduling it for later.
     fn schedule_run(&mut self, why: UpdateReason, if_state: IfStateDetails) {
-        match self.net_reporter.clone().try_lock_owned() {
-            Ok(net_reporter) => {
-                self.run(why, if_state, net_reporter);
-            }
-            Err(_) => {
-                // A queued full probe must not be downgraded by a periodic tick.
-                if !self.want_update.is_some_and(UpdateReason::is_major) {
-                    self.want_update = Some(why);
-                }
-            }
+        // Merge before trying the lock: a port mapping event may arrive between
+        // the previous probe releasing the lock and its completion notification.
+        if !self.want_update.is_some_and(UpdateReason::is_major) {
+            self.want_update = Some(why);
         }
+        self.try_run(if_state);
     }
 
     /// If another run is needed, triggers this run, otherwise does nothing.
@@ -923,7 +915,8 @@ impl DirectAddrUpdateState {
                     }
                 }
 
-                // mark run as finished
+                // A woken actor must be able to acquire the reporter immediately.
+                drop(net_reporter);
                 debug!("direct addr update done ({:?})", why);
                 run_done.send(()).await.ok();
             }
@@ -1346,6 +1339,10 @@ impl EndpointInner {
         self.runtime.abort();
 
         self.actor_task.lock().expect("poisoned").take();
+        #[cfg(not(wasm_browser))]
+        for socket in &self.preferred_sockets {
+            socket.close_now();
+        }
 
         self.sock.shutdown.closed.store(true, Ordering::SeqCst);
         trace!("socket closed");
@@ -1964,6 +1961,10 @@ impl Actor {
     }
 
     fn handle_relay_map_change(&mut self) {
+        if self.sock.relay_map.is_empty() {
+            // No net report will run to revoke the old home.
+            self.transports_network_change.on_network_change(&Report::default());
+        }
         self.re_stun(UpdateReason::RelayMapChange);
     }
 
@@ -2043,8 +2044,7 @@ impl Actor {
         // We only want to have one DirectAddr for each SocketAddr we have.  So we store
         // this as a map of SocketAddr -> DirectAddrType.  At the end we will construct a
         // DirectAddr from each entry.
-        let mut addrs: BTreeMap<SocketAddr, (DirectAddrType, Option<Ipv6AddrFlags>)> =
-            BTreeMap::new();
+        let mut addrs = BTreeMap::new();
 
         // First add PortMapper provided addresses.
         let portmap_watcher = self
@@ -2053,9 +2053,7 @@ impl Actor {
             .watch_external_address();
         let maybe_port_mapped = *portmap_watcher.borrow();
         if let Some(portmap_ext) = maybe_port_mapped.map(SocketAddr::V4) {
-            addrs
-                .entry(portmap_ext)
-                .or_insert((DirectAddrType::Portmapped, None));
+            addrs.entry(portmap_ext).or_insert(DirectAddrType::Portmapped);
         }
 
         // Next add STUN/QAD addresses from the net_report report, preserving the last valid
@@ -2082,9 +2080,7 @@ impl Actor {
         );
 
         if let Some((global_v4, varies)) = effective_qad_v4 {
-            addrs
-                .entry(global_v4.into())
-                .or_insert((DirectAddrType::Qad, None));
+            addrs.entry(global_v4.into()).or_insert(DirectAddrType::Qad);
 
             // If they're behind a hard NAT and are using a fixed
             // port locally, assume they might've added a static
@@ -2101,9 +2097,7 @@ impl Actor {
             if let Some(port) = port && varies == Some(true) {
                 let mut addr = global_v4;
                 addr.set_port(port);
-                addrs
-                    .entry(addr.into())
-                    .or_insert((DirectAddrType::Qad4LocalPort, None));
+                addrs.entry(addr.into()).or_insert(DirectAddrType::Qad4LocalPort);
             }
         }
 
@@ -2115,29 +2109,22 @@ impl Actor {
         );
 
         if let Some(global_v6) = effective_qad_v6 {
-            addrs
-                .entry(global_v6.into())
-                .or_insert((DirectAddrType::Qad, None));
+            addrs.entry(global_v6.into()).or_insert(DirectAddrType::Qad);
         }
 
-        self.collect_local_addresses(&mut addrs);
+        self.collect_local_addresses(&mut addrs, netmon_state.local_addresses);
 
         // Add configured external addresses.
         for addr in self.sock.configured_addrs.read().expect("poisoned").iter() {
-            addrs.entry(*addr).or_insert((DirectAddrType::Config, None));
+            addrs.entry(*addr).or_insert(DirectAddrType::Config);
         }
 
-        // Finally create and store store all these direct addresses
+        // Filter after merging: a stale QAD entry can mask a local address.
+        let prefixes = netmon_state.interfaces.values().flat_map(|i| i.addrs());
+        filter_ipv6_candidates(&mut addrs, prefixes);
         let stored_addrs: BTreeSet<DirectAddr> = addrs
             .into_iter()
-            .filter_map(|(addr, (typ, flags))| {
-                // Filter out deprecated IPs
-                let is_deprecated = flags.map(|f| f.deprecated).unwrap_or(false);
-                if is_deprecated {
-                    return None;
-                }
-                Some(DirectAddr { addr, typ })
-            })
+            .map(|(addr, typ)| DirectAddr { addr, typ })
             .collect();
         if tracing::enabled!(tracing::Level::DEBUG) {
             let mut counts = BTreeMap::new();
@@ -2151,11 +2138,10 @@ impl Actor {
 
     #[cfg(not(wasm_browser))]
     fn collect_local_addresses(
-        &mut self,
-        addrs: &mut BTreeMap<SocketAddr, (DirectAddrType, Option<Ipv6AddrFlags>)>,
+        &self,
+        addrs: &mut BTreeMap<SocketAddr, DirectAddrType>,
+        addresses: LocalAddresses,
     ) {
-        let netmon_state = self.local_interfaces_watcher.get();
-
         // Matches the addresses that have been bound vs the requested ones.
         let local_addrs: Vec<(SocketAddr, SocketAddr)> = self
             .sock
@@ -2191,7 +2177,7 @@ impl Actor {
             let LocalAddresses {
                 regular: mut ips,
                 loopback,
-            } = self.local_interfaces_watcher.get().local_addresses;
+            } = addresses;
             if ips.is_empty() && addrs.is_empty() {
                 // Include loopback addresses only if there are no other interfaces
                 // or public addresses, this allows testing offline.
@@ -2205,8 +2191,7 @@ impl Actor {
                 };
                 if let Some(port) = port_if_unspecified {
                     let addr = SocketAddr::new(ip, port);
-                    let flags = find_flags(&netmon_state, ip);
-                    addrs.entry(addr).or_insert((DirectAddrType::Local, flags));
+                    addrs.entry(addr).or_insert(DirectAddrType::Local);
                 }
             }
         }
@@ -2214,8 +2199,7 @@ impl Actor {
         // If a socket is bound to a specific address, add it.
         for (bound, local) in local_addrs {
             if !bound.ip().is_unspecified() {
-                let flags = find_flags(&netmon_state, local.ip());
-                addrs.entry(local).or_insert((DirectAddrType::Local, flags));
+                addrs.entry(local).or_insert(DirectAddrType::Local);
             }
         }
     }
@@ -2242,24 +2226,17 @@ impl Actor {
 }
 
 #[cfg(not(wasm_browser))]
-fn find_flags(state: &netmon::State, ip: IpAddr) -> Option<Ipv6AddrFlags> {
-    if ip.is_ipv6() {
-        state
-            .interfaces
-            .values()
-            .flat_map(|i| i.addrs())
-            .find_map(|addr| match addr {
-                IpNet::V4(_) => None,
-                IpNet::V6 { net, flags, .. } => {
-                    if net.addr() == ip {
-                        Some(flags)
-                    } else {
-                        None
-                    }
-                }
-            })
-    } else {
-        None
+fn filter_ipv6_candidates(
+    addrs: &mut BTreeMap<SocketAddr, DirectAddrType>,
+    prefixes: impl IntoIterator<Item = IpNet>,
+) {
+    for prefix in prefixes {
+        let IpNet::V6 { net, flags, .. } = prefix else { continue };
+        if flags.duplicated {
+            addrs.retain(|addr, _| addr.ip() != net.addr());
+        } else if flags.deprecated {
+            addrs.retain(|addr, typ| *typ != DirectAddrType::Local || addr.ip() != net.addr());
+        }
     }
 }
 
@@ -2795,6 +2772,74 @@ mod tests {
             assert!(sock2.is_closed());
         }
         Ok(())
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn abort_releases_preferred_port_while_references_survive() {
+        let mut opts = default_options(&mut rand::rng());
+        let TransportConfig::Ip { preferred_port, .. } = &mut opts.transports[0] else {
+            unreachable!()
+        };
+        *preferred_port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        let sock = EndpointInner::bind(opts).await.unwrap();
+        let retained = sock.preferred_sockets[0].clone();
+        let addr = retained.local_addr().unwrap();
+        sock.abort();
+        assert!(retained.is_closed());
+        let _bound_again = std::net::UdpSocket::bind(addr).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removing_last_relay_withdraws_home() {
+        let (relay_map, url, _server) = crate::test_utils::run_relay_server().await.unwrap();
+        let mut opts = default_options(&mut rand::rng());
+        opts.tls_config = CaTlsConfig::insecure_skip_verify().client_config(default_provider()).unwrap();
+        opts.transports.push(TransportConfig::Relay { relay_map, is_user_defined: true });
+        let sock = EndpointInner::bind(opts).await.unwrap();
+        let mut home = sock.home_relay();
+        time::timeout(Duration::from_secs(10), async {
+            while !home.get().contains(&url) {
+                home.updated().await.unwrap();
+            }
+            assert!(sock.remove_relay(&url).await.is_some());
+            while !home.get().is_empty() {
+                home.updated().await.unwrap();
+            }
+        }).await.expect("home relay should be published, then withdrawn");
+        assert!(sock.home_relay_status().get().is_empty());
+        sock.abort();
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn direct_candidates_reject_dad_failures_even_when_qad_matches() {
+        use std::collections::BTreeMap;
+
+        use netwatch::interfaces::Ipv6AddrFlags;
+
+        use super::{DirectAddrType, IpNet, filter_ipv6_candidates};
+
+        let addr = "[2001:db8::1]:1234".parse().unwrap();
+        let other = "[2001:db8::2]:1234".parse().unwrap();
+        let prefix = |flags| IpNet::V6 {
+            net: "2001:db8::1/64".parse().unwrap(),
+            scope_id: 0,
+            flags,
+        };
+        let duplicate = prefix(Ipv6AddrFlags { duplicated: true, ..Default::default() });
+        let temporary = prefix(Ipv6AddrFlags { temporary: true, ..Default::default() });
+        let deprecated = prefix(Ipv6AddrFlags { deprecated: true, ..Default::default() });
+        for typ in [DirectAddrType::Local, DirectAddrType::Qad, DirectAddrType::Config] {
+            let mut addrs = BTreeMap::from([(addr, typ), (other, typ)]);
+            filter_ipv6_candidates(&mut addrs, [temporary.clone()]);
+            assert_eq!(addrs.len(), 2);
+            filter_ipv6_candidates(&mut addrs, [temporary.clone(), duplicate.clone()]);
+            assert_eq!(addrs, BTreeMap::from([(other, typ)]));
+        }
+        let mut local = BTreeMap::from([(addr, DirectAddrType::Local)]);
+        filter_ipv6_candidates(&mut local, [deprecated]);
+        assert!(local.is_empty());
     }
 
     #[tokio::test]

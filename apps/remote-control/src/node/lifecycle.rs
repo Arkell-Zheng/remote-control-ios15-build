@@ -223,7 +223,8 @@ impl Node {
         let handoff = load_handoff(&handoff_path(&opts.key));
         let detoured = net::ipv6_detour().is_some();
         net::set_primary(rc_node::peer_book::primary_of(&settings.relays, settings.primary).cloned().unwrap_or_default());
-        let ep = net::node_endpoint(secret.clone(), &relays_of(&settings, &BTreeMap::new())).await?;
+        let relays = relays_of(&settings, &BTreeMap::new());
+        let ep = net::node_endpoint(secret.clone(), &relays).await?;
         let me = ep.id();
         log!("node: device id {me}{}", if opts.service { " (service)" } else { "" });
         for a in ep.bound_sockets() {
@@ -291,6 +292,7 @@ impl Node {
             suggest,
             relay_ok: BTreeMap::new(),
             relay_up: BTreeMap::new(),
+            fallback: false,
             relay_active: BTreeMap::new(),
             handoff_host,
         };
@@ -325,7 +327,7 @@ impl Node {
             guests_wake: Notify::new(),
             resync: Mutex::default(),
             watching: Mutex::default(),
-            fallback: Default::default(),
+            applied_relays: tokio::sync::Mutex::new(super::relay::map_urls(&relays)),
             fallback_wake: Notify::new(),
             #[cfg(win_mac_desktop)]
             vdisplay,
@@ -543,6 +545,8 @@ pub(super) fn on_addr_change(sh: &Shared, ips_changed: bool) {
         for p in st.peers.values_mut() {
             if ips_changed {
                 p.lan = None;
+                p.wan_hints = None;
+                p.view_hints.clear();
             }
             // Another network: a relay that did not answer may answer now.
             p.keep_after = None;
@@ -622,11 +626,7 @@ async fn v6_loop(sh: Arc<Shared>) {
         if now == sh.detoured.load(SeqCst) {
             continue;
         }
-        let busy = {
-            let st = sh.st.lock().unwrap();
-            st.hosting.is_some() || st.asking.is_some() || host::session_count() > 0
-        };
-        if busy {
+        if renewal_busy(&sh, &sh.st.lock().unwrap()) {
             continue;
         }
         log!("IPv6 {}: a new endpoint", if now { "now goes through a gateway in between: no longer used" } else { "of this computer's own now: used from now on" });
@@ -660,6 +660,7 @@ async fn resume_loop(sh: Arc<Shared>) {
             for p in st.peers.values_mut() {
                 p.lan = None;
                 p.wan_hints = None;
+                p.view_hints.clear();
                 p.keep_after = None;
                 p.keep_wait = KEEP_WAIT;
                 // Abort any stale in-flight dial on offline peers so they retry
@@ -700,41 +701,56 @@ async fn resume_loop(sh: Arc<Shared>) {
     }
 }
 
+fn renewal_busy(sh: &Shared, st: &St) -> bool {
+    st.hosting.is_some() || st.asking.is_some() || host::session_count() > 0
+        || !sh.files.connections.lock().unwrap().is_empty()
+}
+
 pub(super) async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     use std::sync::atomic::Ordering::SeqCst;
-    let relays = {
-        let st = sh.st.lock().unwrap();
-        relays_of(&st.settings, &st.relay_active)
-    };
-    // First, so the relay never sees two endpoints with this id. Meet
-    // connections end with it; both sides dial again (this one at the
-    // addresses it last reached the others at, `Peer::reached_at`).
-    let old = sh.ep();
-    let _ = tokio::time::timeout(Duration::from_millis(1500), old.close()).await;
-    let ep = net::node_endpoint(sh.secret.clone(), &relays).await?;
-    if sh.fallback.load(SeqCst) {
-        for u in net::public_relays() {
-            ep.insert_relay(u.clone(), Arc::new(RelayConfig::from(u))).await;
+    let mut applied = sh.applied_relays.lock().await;
+    let stopping = || sh.is_stopped() || sh.leaving.load(SeqCst);
+    if stopping() {
+        return Ok(());
+    }
+
+    // Bind before retiring the working listener, but do not log the same identity
+    // into a relay twice. Install the latest map only after the old endpoint closes.
+    let ep = net::node_endpoint(sh.secret.clone(), &net::Relays::default()).await?;
+    let replaced = {
+        let mut st = sh.st.lock().unwrap();
+        let mut current = sh.ep.write().unwrap();
+        if stopping() || renewal_busy(sh, &st) {
+            None
+        } else {
+            for p in st.peers.values_mut() {
+                p.view_hints.clear();
+                p.wan_hints = None;
+                p.redial = p.redial.wrapping_add(1);
+                p.keep_after = None;
+                p.keep_wait = KEEP_WAIT;
+            }
+            sh.detoured.store(detoured, SeqCst);
+            Some(std::mem::replace(&mut *current, ep.clone()))
         }
+    };
+    let Some(old) = replaced else {
+        ep.close().await;
+        return Ok(());
+    };
+    applied.clear();
+    // iroh bounds the drain itself. Cancelling close mid-drain leaves the
+    // endpoint in "closing": all subsequent close calls then return early.
+    old.close().await;
+    sh.apply_relays(&mut applied).await;
+    if stopping() {
+        ep.close().await;
+        return Ok(());
     }
     for a in ep.bound_sockets() {
         log!("node: listening on {a}");
     }
-    *sh.ep.write().unwrap() = ep.clone();
-    sh.detoured.store(detoured, SeqCst);
     serve_endpoint(sh, &ep);
-    {
-        let mut st = sh.st.lock().unwrap();
-        for p in st.peers.values_mut() {
-            // A viewer's old NAT mapping is not evidence on the replacement network.
-            p.view_hints.clear();
-            // Bump `redial` so any dial still in flight on the closed old
-            // endpoint aborts immediately instead of waiting out its timeout.
-            p.redial = p.redial.wrapping_add(1);
-            p.keep_after = None;
-            p.keep_wait = KEEP_WAIT;
-        }
-    }
     wake_all(sh);
     sh.changed();
     Ok(())

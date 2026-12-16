@@ -20,6 +20,7 @@ use iroh::{EndpointId, SecretKey, endpoint::{Connection, ConnectionError, RecvSt
 use rc_proto::files::{
     EntryKind, FILES_ALPN, FilePath, Frame, Kind, MAX_CHUNK, Offer, Reply, Request, path_parts, validate_text,
 };
+use rc_proto::i18n::{is_english, tr, tr_for};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque}, io::ErrorKind, path::{Path, PathBuf},
@@ -89,6 +90,23 @@ impl PeerState {
     }
 }
 
+fn file_unavailable_for(operation: Operation, offline: bool, en: bool) -> &'static str {
+    match operation {
+        Operation::PullFiles => tr_for(en, "当前连不上来源电脑，请重试", "Can't reach the source computer. Try again."),
+        Operation::SendFiles | Operation::SendText if offline => tr_for(
+            en, "目标电脑未在线，请开机后再发", "This computer is offline. Turn it on before sending.",
+        ),
+        Operation::SendFiles | Operation::SendText => tr_for(
+            en, "当前未连上目标电脑，请稍后重试", "Not connected to this computer yet. Try again.",
+        ),
+        _ => unreachable!(),
+    }
+}
+
+fn file_expired_for(en: bool) -> &'static str {
+    tr_for(en, "文件已失效", "The file is no longer available.")
+}
+
 impl Engine {
     pub fn file_operation(&self, operation: Operation, json: &str) -> Result<()> {
         let mut value: Value = serde_json::from_str(json)?;
@@ -131,8 +149,8 @@ impl Engine {
         if matches!(operation, Operation::SendFiles | Operation::SendText | Operation::PullFiles)
             && (!matches!(p.status, PeerStatus::Online { .. }) || p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()))
         {
-            tracing::warn!(?operation, peer = %peer.fmt_short(), "file_operation: peer offline");
-            bail!("目标电脑未在线，请开机后再发");
+            tracing::warn!(?operation, peer = %peer.fmt_short(), status = ?p.status, "file_operation: peer not ready");
+            bail!(file_unavailable_for(operation, matches!(p.status, PeerStatus::Offline), is_english()));
         }
         p.file_queue(&self.inner, peer, self.rt.handle()).send(command).map_err(|_| {
             tracing::warn!(?operation, peer = %peer.fmt_short(), "file_operation: queue stopped");
@@ -152,7 +170,7 @@ struct Transport;
 
 impl std::fmt::Display for Transport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("file stream interrupted")
+        f.write_str(tr("文件传输已中断", "file stream interrupted"))
     }
 }
 
@@ -173,7 +191,7 @@ impl Client {
         if let Some(c) = cached.as_ref().filter(|c| c.close_reason().is_none()) {
             return Ok(c.clone());
         }
-        let endpoint = self.inner.endpoint.lock().unwrap().clone().context("network not ready")?;
+        let endpoint = self.inner.endpoint.lock().unwrap().clone().context(tr("网络尚未就绪", "network not ready"))?;
         let mut routes = own_map_urls(&self.inner);
         if attempt > 0 { routes.extend(net_util::public_relays()); }
         let (addrs, relays, lan) = {
@@ -196,10 +214,10 @@ impl Client {
             }
             DialResult::TimedOut => {
                 tracing::warn!(peer = %self.peer.fmt_short(), attempt, "file dial timed out");
-                return Err(anyhow!("file connection timed out").context(Transport));
+                return Err(anyhow!(tr("文件传输连接超时", "file connection timed out")).context(Transport));
             }
         };
-        ensure!(conn.remote_id() == self.peer, "file peer mismatch");
+        ensure!(conn.remote_id() == self.peer, tr("设备身份不符", "file peer mismatch"));
         net_util::send_file_identity(&conn, proof).await.inspect_err(|e| {
             tracing::warn!(peer = %self.peer.fmt_short(), attempt, "file identity send failed: {e}");
         }).context(Transport)?;
@@ -254,7 +272,7 @@ impl Stream {
         let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
         input.resize(4 + len, 0);
         network(self.recv.read_exact(&mut input[5..])).await?;
-        Frame::decode(&mut input)?.context("incomplete file frame")
+        Frame::decode(&mut input)?.context(tr("文件数据帧不完整", "incomplete file frame"))
     }
 
     async fn reply(&mut self) -> Result<Reply> {
@@ -297,7 +315,11 @@ impl Job {
         if let Some(e) = &self.error {
             value["error"] = json!(e);
         } else if self.output.skipped != 0 {
-            value["error"] = json!(format!("Skipped {} inaccessible items", self.output.skipped));
+            value["error"] = json!(if is_english() {
+                format!("Skipped {} inaccessible items", self.output.skipped)
+            } else {
+                format!("跳过 {} 个无法访问的项目", self.output.skipped)
+            });
         }
         value
     }
@@ -430,7 +452,7 @@ async fn queue(
             Command::Pull(id, batch, dest) => {
                 if inbox.batch != batch || !inbox.offers.iter().any(|o| dest.is_some() || o.kind == EntryKind::Text) {
                     client.inner.cb.on_file_transfers_updated(&json!({
-                        "peer":client.peer.to_string(), "jobs":[{"id":format!("{id:032x}"),"state":"failed","error":"文件已失效"}],
+                        "peer":client.peer.to_string(), "jobs":[{"id":format!("{id:032x}"),"state":"failed","error":file_expired_for(is_english())}],
                     }).to_string());
                     continue;
                 }
@@ -561,7 +583,7 @@ struct Item {
 }
 
 fn child(dir: &FilePath, name: &str) -> Result<FilePath> {
-    ensure!(path_parts(name)?.count() == 1, "invalid file name");
+    ensure!(path_parts(name)?.count() == 1, tr("文件名无效", "invalid file name"));
     let relative = if dir.relative.is_empty() { name.into() } else { format!("{}/{name}", dir.relative) };
     Ok(FilePath { relative })
 }
@@ -581,7 +603,7 @@ async fn uploads(inputs: Vec<PathBuf>, dir: FilePath, out: &mut Output) -> Resul
             Err(e) if e.kind() == ErrorKind::PermissionDenied => { out.skipped += 1; continue; }
             Err(e) => return Err(e.into()),
         };
-        let remote = child(&parent, local.file_name().and_then(|s| s.to_str()).context("invalid source name")?)?;
+        let remote = child(&parent, local.file_name().and_then(|s| s.to_str()).context(tr("源文件名无效", "invalid source name"))?)?;
         let (len, modified_ms) = identity(&meta)?;
         if meta.is_dir() {
             let mut list = match fs::read_dir(&local).await {
@@ -603,7 +625,7 @@ struct RemoteFailure(u16);
 
 impl std::fmt::Display for RemoteFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "file request failed ({})", self.0)
+        write!(f, "{} ({})", tr("文件请求失败", "file request failed"), self.0)
     }
 }
 
@@ -622,7 +644,7 @@ fn check_space(dir: &Path, total: u64) -> Result<()> {
         }
         let stats = unsafe { stats.assume_init() };
         let free = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
-        ensure!(free >= total, "not enough free space locally");
+        ensure!(free >= total, tr("本机剩余空间不足", "not enough free space locally"));
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let _ = (dir, total);
@@ -630,8 +652,8 @@ fn check_space(dir: &Path, total: u64) -> Result<()> {
 }
 
 fn check_parent(path: &Path) -> Result<()> {
-    let parent = path.parent().context("missing file parent")?;
-    ensure!(parent.canonicalize()? == parent, "unsafe destination directory");
+    let parent = path.parent().context(tr("缺少上级目录", "missing file parent"))?;
+    ensure!(parent.canonicalize()? == parent, tr("目标目录不安全", "unsafe destination directory"));
     Ok(())
 }
 
@@ -650,7 +672,7 @@ impl Drop for Part {
 impl Part {
     fn publish(&self, path: &Path, id: u128, out: &mut Output) -> Result<()> {
         check_parent(path)?;
-        let stem = path.file_stem().and_then(|s| s.to_str()).context("invalid file name")?;
+        let stem = path.file_stem().and_then(|s| s.to_str()).context(tr("文件名无效", "invalid file name"))?;
         let ext = path.extension().map(|ext| format!(".{}", ext.to_string_lossy())).unwrap_or_default();
         let mut candidate = path.to_owned();
         for n in 1..=10_000 {
@@ -679,7 +701,7 @@ impl Part {
                 Err(e) => return Err(e.into()),
             }
         }
-        bail!("too many file name collisions")
+        bail!(tr("同名文件过多", "too many file name collisions"))
     }
 }
 
@@ -703,23 +725,23 @@ impl Work {
             }
             Transfer::Text(text) => {
                 let reply = self.client.query(Request::PutText { id: self.id, text }).await?;
-                ensure!(reply == Reply::Done, "text not accepted");
+                ensure!(reply == Reply::Done, tr("对方未接受文字", "text not accepted"));
                 return Ok(());
             }
             Transfer::Pull(offers, dest) => {
                 let (texts, files): (Vec<_>, Vec<_>) = offers.into_iter().partition(|o| o.kind == EntryKind::Text);
                 for offer in texts {
                     let Reply::Text(text) = self.client.query(Request::GetInit { id: offer.id, offset: 0 }).await?
-                        else { bail!("text not available") };
-                    ensure!(text.len() as u64 == offer.len && text.starts_with(&offer.name), "text source changed");
+                        else { bail!(tr("文字已失效", "text not available")) };
+                    ensure!(text.len() as u64 == offer.len && text.starts_with(&offer.name), tr("来源文字已更改", "text source changed"));
                     out.texts.push((offer.id, text));
                 }
                 if files.is_empty() { return Ok(()); }
-                ensure!(files.iter().all(|o| o.kind == EntryKind::File), "unsupported pending directory");
-                let dest = dest.context("missing destination")?;
+                ensure!(files.iter().all(|o| o.kind == EntryKind::File), tr("不支持接收待传目录", "unsupported pending directory"));
+                let dest = dest.context(tr("缺少接收目录", "missing destination"))?;
                 fs::create_dir_all(&dest).await?;
                 let dir = fs::canonicalize(&dest).await?;
-                let total = files.iter().try_fold(0u64, |n, o| n.checked_add(o.len)).context("transfer too large")?;
+                let total = files.iter().try_fold(0u64, |n, o| n.checked_add(o.len)).context(tr("传输内容过大", "transfer too large"))?;
                 check_space(&dir, total)?;
                 files.into_iter().map(|offer| Item {
                     local: dir.join(&offer.name),
@@ -739,8 +761,8 @@ impl Work {
             }
             self.active = None;
         }
-        ensure!(!expired, "文件已失效");
-        ensure!(completed > 0, "no accessible files");
+        ensure!(!expired, file_expired_for(is_english()));
+        ensure!(completed > 0, tr("没有可访问的文件", "no accessible files"));
         Ok(())
     }
 
@@ -749,7 +771,7 @@ impl Work {
         let mut partial = None;
         if item.offer.is_some() {
             check_parent(&item.local)?;
-            ensure!(!item.remote.relative.to_ascii_lowercase().ends_with(".rcpart"), "reserved file name");
+            ensure!(!item.remote.relative.to_ascii_lowercase().ends_with(".rcpart"), tr("文件名为系统保留名称", "reserved file name"));
             let path = item.local.with_file_name(format!(".{:032x}.rcpart", new_id()));
             let file = std::fs::File::create_new(&path)?;
             partial = Some((Part(path), fs::File::from_std(file)));
@@ -797,27 +819,27 @@ impl Work {
             kind: if item.directory { EntryKind::Directory } else { EntryKind::File },
         }).await?;
         let Reply::Ready { len, resume_offset, .. } = stream.reply().await?
-            else { bail!("upload not accepted") };
-        ensure!(len == item.len, "upload length mismatch");
+            else { bail!(tr("对方未接受上传", "upload not accepted")) };
+        ensure!(len == item.len, tr("上传长度不符", "upload length mismatch"));
         if !item.directory {
-            ensure!(fs::symlink_metadata(&item.local).await?.is_file(), "source is no longer a regular file");
+            ensure!(fs::symlink_metadata(&item.local).await?.is_file(), tr("源文件已不是普通文件", "source is no longer a regular file"));
             let mut file = fs::File::open(&item.local).await?;
             let expected = (item.len, item.modified_ms);
-            ensure!(identity(&file.metadata().await?)? == expected, "source changed");
+            ensure!(identity(&file.metadata().await?)? == expected, tr("源文件已更改", "source changed"));
             file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
             let mut offset = resume_offset;
             let mut buf = vec![0u8; MAX_CHUNK];
             while offset < len {
                 let n = file.read(&mut buf[..(len - offset).min(MAX_CHUNK as u64) as usize]).await?;
-                ensure!(n > 0, "source truncated");
+                ensure!(n > 0, tr("源文件已截短", "source truncated"));
                 stream.write(Frame { kind: Kind::Data, payload: Bytes::copy_from_slice(&buf[..n]) }).await?;
                 offset += n as u64;
             }
-            ensure!(identity(&file.metadata().await?)? == expected, "source changed during upload");
+            ensure!(identity(&file.metadata().await?)? == expected, tr("上传时源文件已更改", "source changed during upload"));
         }
         stream.write(Frame { kind: Kind::Finish, payload: Bytes::new() }).await?;
         stream.send.finish().context(Transport)?;
-        let Reply::Stored { .. } = stream.reply().await? else { bail!("upload not confirmed") };
+        let Reply::Stored { .. } = stream.reply().await? else { bail!(tr("对方未确认上传", "upload not confirmed")) };
         Ok(())
     }
 
@@ -827,15 +849,15 @@ impl Work {
         let offset = file.stream_position().await?;
         let mut stream = Stream::open(conn, Request::GetInit { id, offset }).await?;
         let Reply::Ready { len, modified_ms, resume_offset } = stream.reply().await?
-            else { bail!("download not accepted") };
-        ensure!((len, modified_ms, resume_offset) == (item.len, item.modified_ms, offset), "download source changed");
+            else { bail!(tr("对方未接受下载", "download not accepted")) };
+        ensure!((len, modified_ms, resume_offset) == (item.len, item.modified_ms, offset), tr("下载源文件已更改", "download source changed"));
         let mut pos = offset;
         loop {
             let frame = stream.read().await?;
             match frame.kind {
                 Kind::Data => {
                     let n = frame.payload.len() as u64;
-                    ensure!(n > 0 && n <= len - pos, "invalid file chunk");
+                    ensure!(n > 0 && n <= len - pos, tr("文件分块无效", "invalid file chunk"));
                     file.write_all(&frame.payload).await?;
                     pos += n;
                 }
@@ -844,9 +866,9 @@ impl Work {
                     if let Reply::Error { code, message } = Reply::decode(frame)? {
                         return Err(anyhow!(message).context(RemoteFailure(code)));
                     }
-                    bail!("invalid error frame");
+                    bail!(tr("错误数据帧无效", "invalid error frame"));
                 }
-                _ => bail!("incomplete download"),
+                _ => bail!(tr("下载未完成", "incomplete download")),
             }
         }
         file.flush().await?;
@@ -871,6 +893,21 @@ mod tests {
             iroh::endpoint::TransportErrorCode::crypto(120), "no_application_protocol".into(),
         );
         assert!(terminal_close(&ConnectionError::TransportError(alpn)));
+    }
+
+    #[test]
+    fn file_errors_follow_the_selected_language() {
+        for (en, offline, pending, pull, expired) in [
+            (false, "目标电脑未在线", "当前未连上", "来源电脑", "文件已失效"),
+            (true, "offline", "Not connected", "source computer", "no longer available"),
+        ] {
+            for op in [Operation::SendFiles, Operation::SendText] {
+                assert!(file_unavailable_for(op, true, en).contains(offline));
+                assert!(file_unavailable_for(op, false, en).contains(pending));
+            }
+            assert!(file_unavailable_for(Operation::PullFiles, true, en).contains(pull));
+            assert!(file_expired_for(en).contains(expired));
+        }
     }
 
     #[test]

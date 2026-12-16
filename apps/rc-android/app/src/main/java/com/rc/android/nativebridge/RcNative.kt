@@ -56,6 +56,7 @@ object RcNative {
     /** [csv]: the current network's IPv4 addresses as "a.b.c.d/prefix" (which LAN addresses are reachable). */
     external fun nativeSetLocalSubnets(csv: String)
     external fun nativeSetDeviceName(name: String)
+    external fun nativeSetLanguage(lang: String)
     external fun nativeSendFiles(json: String): Boolean
     external fun nativeSendFileText(json: String): Boolean
     external fun nativePullFiles(json: String): Boolean

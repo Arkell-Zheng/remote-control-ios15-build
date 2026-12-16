@@ -154,6 +154,7 @@ final class RcBridge {
     func setLanTargets(_ csv: String) { rc_set_broadcasts(csv) }
     func setLocalSubnets(_ csv: String) { rc_set_local_subnets(csv) }
     func setDeviceName(_ name: String) { rc_set_device_name(name) }
+    func setLanguage(_ lang: String) { rc_set_language(lang) }
     func acceptFiles(_ json: String) -> Bool { rc_accept_files(json) }
     func declineFiles(_ json: String) -> Bool { rc_decline_files(json) }
     func sendFiles(_ json: String) -> Bool { rc_send_files(json) }

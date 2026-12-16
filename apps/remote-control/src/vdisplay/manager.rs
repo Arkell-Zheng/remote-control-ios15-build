@@ -26,7 +26,7 @@ use super::{
         guid_to_string, validate_spec,
     },
     driver::{
-        AttachGuard, attach_sudo_display, capture_icons_if_user_desktop, sudo_ping,
+        AttachGuard, AttachTopology, attach_sudo_display, capture_icons_if_user_desktop, sudo_ping,
         sudo_remove_display,
     },
     reconcile::{
@@ -476,7 +476,7 @@ impl VirtualDisplayManager {
                 saved.dpi_percent,
                 guid,
                 explicit_attach,
-                persist_topology,
+                AttachTopology::for_add(persist_topology),
                 None,
                 Some(&mut attach_guard),
             ) {
@@ -537,6 +537,10 @@ impl VirtualDisplayManager {
             self.notify();
         }
         Ok(report)
+    }
+
+    pub(crate) fn check_driver_alive(&self) -> Result<()> {
+        sudo_ping().context("Virtual display driver did not respond")
     }
 
     pub(crate) fn with_stable_topology<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -630,7 +634,7 @@ impl VirtualDisplayManager {
             dpi_percent,
             guid,
             true,
-            persist_topology,
+            AttachTopology::for_add(persist_topology),
             None,
             Some(&mut attach_guard),
         )?;
@@ -686,7 +690,14 @@ impl VirtualDisplayManager {
         hz: u16,
         dpi_percent: u16,
     ) -> Result<VirtualDisplayInfo> {
-        self.add_remote_with_options(peer_id, peer_name, kind, width, height, hz, dpi_percent, true)
+        self.add_remote_inner(peer_id, peer_name, kind, width, height, hz, dpi_percent, AttachTopology::Persist)
+    }
+
+    pub(crate) fn prepare_private_display(&self, peer: &str, name: &str, spec: crate::proto::VdisplaySpec)
+        -> Result<VirtualDisplayInfo>
+    {
+        self.add_remote_inner(peer, name, DisplayKind::Temporary, spec.width, spec.height, spec.hz,
+            spec.dpi_percent, AttachTopology::PreparePrivacy)
     }
 
     pub fn add_remote_with_options(
@@ -699,6 +710,15 @@ impl VirtualDisplayManager {
         hz: u16,
         dpi_percent: u16,
         persist_topology: bool,
+    ) -> Result<VirtualDisplayInfo> {
+        if persist_topology {
+            return self.add_remote(peer_id, peer_name, kind, width, height, hz, dpi_percent);
+        }
+        self.add_remote_inner(peer_id, peer_name, kind, width, height, hz, dpi_percent, AttachTopology::Private)
+    }
+
+    fn add_remote_inner(&self, peer_id: &str, peer_name: &str, kind: DisplayKind,
+        width: u16, height: u16, hz: u16, dpi_percent: u16, topology: AttachTopology,
     ) -> Result<VirtualDisplayInfo> {
         let (w, h, hz) = validate_spec(width, height, hz)?;
         let icon_snap = capture_icons_if_user_desktop();
@@ -727,7 +747,7 @@ impl VirtualDisplayManager {
             dpi_percent,
             guid,
             true,
-            persist_topology,
+            topology,
             Some(icon_snap),
             Some(&mut attach_guard),
         )?;

@@ -5,6 +5,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LanInterfaceFilterTest {
+    @Test fun rejectsVpnEvenOnLanNamedInterfaces() {
+        assertTrue(isActiveLan("wlan0", vpn = false, cellularOnly = false))
+        assertFalse(isActiveLan("wlan0", vpn = true, cellularOnly = false))
+        assertFalse(isActiveLan("tun0", vpn = false, cellularOnly = false))
+        assertFalse(isActiveLan("eth0", vpn = false, cellularOnly = true))
+        assertFalse(isActiveLan(null, vpn = false, cellularOnly = false))
+    }
+
     @Test fun acceptsWifiHotspotAndUsbTetherInterfaces() {
         for (name in listOf("wlan0", "wlan1", "ap0", "swlan0", "softap0", "rndis0", "ncm0", "eth0", "bt-pan")) {
             assertTrue("$name should be accepted as LAN/hotspot", isLanInterfaceName(name))

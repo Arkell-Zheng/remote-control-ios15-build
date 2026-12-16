@@ -456,6 +456,19 @@ pub unsafe extern "C" fn rc_set_device_name(name: *const c_char) {
     })
 }
 
+/// # Safety
+/// `lang` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_language(lang: *const c_char) {
+    ffi(|| (), || {
+        let lang = unsafe { rstr(lang) };
+        rc_mobile::i18n::set_lang(&lang);
+        if let Some(eng) = get_engine() {
+            eng.set_language(&lang);
+        }
+    })
+}
+
 unsafe fn file_operation(json: *const c_char, op: rc_mobile::files::Operation) -> bool {
     ffi(|| false, || {
         let json = unsafe { rstr(json) };
@@ -605,11 +618,15 @@ fn retitle_report(mut report: DoctorReport, platform: &str) -> DoctorReport {
                 continue;
             }
         }
-        if index == 1 && line.starts_with("设备: ") {
+        if index == 1 && (line.starts_with("设备: ") || line.starts_with("Device: ")) {
             if let Some((device, version)) = line.rsplit_once(" · Android ") {
                 text.push_str(&format!("{device} · {platform} {version}"));
                 continue;
             }
+        }
+        if let Some(rest) = line.strip_prefix("app=Remote Control Android ") {
+            text.push_str(&format!("app=Remote Control {platform} {rest}"));
+            continue;
         }
         text.push_str(line);
     }
@@ -639,14 +656,21 @@ pub unsafe extern "C" fn rc_diagnose_network(net_info_json: *const c_char, platf
             None => DoctorReport {
                 ok: false,
                 level: Level::Error,
-                summary: "引擎尚未初始化".into(),
+                summary: rc_mobile::i18n::tr("引擎尚未初始化", "Engine not initialized").into(),
                 elapsed_ms: 0,
                 checks: Vec::new(),
-                plain_text: format!("Remote Control {platform} 网络检测失败：引擎尚未初始化\n"),
+                plain_text: if rc_mobile::i18n::is_english() {
+                    format!("Remote Control {platform} network check failed: engine not initialized\n")
+                } else {
+                    format!("Remote Control {platform} 网络检测失败：引擎尚未初始化\n")
+                },
             },
         };
         out(&serde_json::to_string(&report).unwrap_or_else(|_| {
-            r#"{"ok":false,"level":"error","summary":"序列化失败","elapsed_ms":0,"checks":[],"plain_text":""}"#.into()
+            format!(
+                r#"{{"ok":false,"level":"error","summary":"{}","elapsed_ms":0,"checks":[],"plain_text":""}}"#,
+                rc_mobile::i18n::tr("序列化失败", "Serialization failed")
+            )
         }))
     })
 }
@@ -665,7 +689,7 @@ pub unsafe extern "C" fn rc_paste_code(text: *const c_char) -> *mut c_char {
             None => PasteResult {
                 ok: false,
                 kind: "none".into(),
-                message: "引擎尚未初始化".into(),
+                message: rc_mobile::i18n::tr("引擎尚未初始化", "Engine not initialized").into(),
                 device_id: None,
             },
         };
@@ -700,7 +724,7 @@ pub unsafe extern "C" fn rc_connect(
                 &id, u16c(fit_w), u16c(fit_h), fps.clamp(0, 120) as u8, relay_only,
                 u16c(screen_w), u16c(screen_h), u16c(screen_hz), watch_windows, session_token, display,
             ),
-            None => Err(anyhow::anyhow!("引擎尚未初始化")),
+            None => Err(anyhow::anyhow!("{}", rc_mobile::i18n::tr("引擎尚未初始化", "Engine not initialized"))),
         };
         match res {
             Ok(()) => out(""),

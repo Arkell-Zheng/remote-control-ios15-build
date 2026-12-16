@@ -16,13 +16,23 @@ use crate::{
 fn ask(req: &str) -> Result<String> {
     #[cfg(not(win_mac_desktop))]
     let a = node::call(req).map_err(|e| anyhow!("cannot contact the local node (start remote-control host): {e:#}"))?;
-    #[cfg(win_mac_desktop)]
+    #[cfg(windows)]
     let a = node::call(req).map_err(|_| {
         anyhow!(
             "{}",
             tr(
                 "remote-control 没在运行：先打开大厅窗口（或装后台服务）",
                 "remote-control is not running: open the lobby window first (or install the background service)",
+            )
+        )
+    })?;
+    #[cfg(target_os = "macos")]
+    let a = node::call(req).map_err(|_| {
+        anyhow!(
+            "{}",
+            tr(
+                "remote-control 没在运行：先打开大厅窗口",
+                "remote-control is not running: open the lobby window first",
             )
         )
     })?;
@@ -317,9 +327,8 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
     }
     rc_relay::tls::learn_all(&via);
     let outcome = net::connect_with_fallback(&ep, id, &addrs, &via, &[], ALPN, Duration::from_secs(15), || None).await;
-    if outcome.poisoned_addrs {
-        let _ = ask(&format!("clear-addrs\t{id}"));
-    }
+    // This is a separate endpoint. An id-only clear could erase newer node
+    // routes. connect_with_fallback already invalidated this socket's stale IPs.
     let conn = match outcome.result {
         net::DialResult::Connected(c) => c,
         net::DialResult::Failed(e) if format!("{e:#}").contains("no application protocol") || format!("{e:#}").contains("ALPN") => {

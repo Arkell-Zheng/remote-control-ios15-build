@@ -45,6 +45,7 @@ impl Peer {
             status: Status::Checking,
             rtt_filter: MeetRtt::default(),
             since: None,
+            public_since: None,
             conn: None,
             wake: Arc::new(Notify::new()),
             running: false,
@@ -166,6 +167,34 @@ impl Shared {
         relays.retain(|r| seen.insert(r.to_string()));
         (addrs, relays)
     }
+
+    /// Session endpoints use a fresh socket. Prefer the live path but keep
+    /// distinct saved routes and the peer's advertised public fallback.
+    pub(super) fn session_plan(&self, st: &St, id: &EndpointId) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
+        let (mut addrs, mut relays) = self.dial_plan(st, id, 0);
+        if is_lan_temp(st, id) {
+            return (addrs, relays);
+        }
+        let peer = st.peers.get(id);
+        let live = peer.and_then(|p| p.conn.as_ref())
+            .filter(|c| c.close_reason().is_none()).and_then(net::direct_addr);
+        let lan = peer.and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        if live.is_some() || lan.is_some() {
+            addrs = net::merge_live_addrs(live, lan, &addrs);
+        }
+        let home = peer.and_then(|p| p.home.first())
+            .or_else(|| st.store.get(id).and_then(|d| d.relays.first()));
+        if home.is_some_and(|u| net::public_index(u).is_none()) {
+            relays.retain(|u| net::public_index(u).is_none());
+        } else if st.settings.public_relays {
+            for u in net::public_relays() {
+                if !relays.iter().any(|r| rc_net::select::same_relay(r, &u)) {
+                    relays.push(u);
+                }
+            }
+        }
+        (addrs, relays)
+    }
 }
 
 /// Only a listed, idle peer may use this fallback. A new paste changes redial.
@@ -236,7 +265,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
     // Failed tries in a row (`redial_wait`); any wake-up starts over.
     let mut round = 0u32;
     let mut last_refresh = None;
-    loop {
+    'dial: loop {
         let (addrs, relays, lan_fallback, invite, redial) = {
             let mut st = sh.st.lock().unwrap();
             if !sh.wanted(&st, &id) {
@@ -313,14 +342,23 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
             &outcome, last_refresh, Instant::now()) {
             let ips = sh.saved_port_targets(&id, redial);
             if !ips.is_empty() {
-                last_refresh = Some(Instant::now());
-                tokio::select! {
-                    biased;
-                    _ = wake.notified() => { round = 0; continue; }
-                    refreshed = dial_saved_port(&sh, id, redial, &ips, &addrs) => {
-                        if let Some(c) = refreshed {
-                            log!("{}: authenticated meet dial after saved port refresh", id.fmt_short());
-                            outcome.result = net::DialResult::Connected(c);
+                let mut refresh = std::pin::pin!(dial_saved_port(&sh, id, redial, &ips, &addrs));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = wake.notified() => {
+                            if sh.saved_port_targets(&id, redial) != ips {
+                                round = 0;
+                                continue 'dial;
+                            }
+                        }
+                        refreshed = &mut refresh => {
+                            last_refresh = Some(Instant::now());
+                            if let Some(c) = refreshed {
+                                log!("{}: authenticated meet dial after saved port refresh", id.fmt_short());
+                                outcome.result = net::DialResult::Connected(c);
+                            }
+                            break;
                         }
                     }
                 }
@@ -328,7 +366,9 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         }
         if outcome.poisoned_addrs {
             let mut st = sh.st.lock().unwrap();
-            if sh.purge_cached_addrs(&mut st, &id) {
+            if st.peers.get(&id).is_some_and(|p| p.redial == redial)
+                && sh.purge_cached_addrs(&mut st, &id, Some(&addrs))
+            {
                 log!(
                     "{}: purged stale cached direct addresses after handshake abort (falling back without cached IPs)",
                     id.fmt_short()
@@ -396,7 +436,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         };
         round = 0;
         sh.track(&conn);
-        let refused = talk(&sh, id, &conn, &wake).await;
+        let refused = talk(&sh, id, &conn, &wake, redial).await;
         let gone = departed(&conn);
         let forgotten = !sh.wanted(&sh.st.lock().unwrap(), &id);
         conn.close(0u32.into(), if forgotten { b"forgotten" } else { b"bye" });
@@ -411,7 +451,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                         p.status = Status::Offline;
                     }
                 }
-                if gone && !listed {
+                if gone && !listed && p.redial == redial {
                     p.lan = None;
                     p.met = None;
                 }
@@ -457,7 +497,7 @@ async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
 /// Says hello on `conn` (again whenever woken, and every `HELLO_AGAIN`
 /// status rounds, or `LAN_HELLO_AGAIN` for LAN-only temporary peers), keeping
 /// the status fresh, until the connection ends. Returns whether the other side refused.
-async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify) -> bool {
+async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify, redial: u64) -> bool {
     let admin_task = tokio::spawn(serve_admin_on_outgoing(sh.clone(), conn.clone()));
     struct AbortOnDrop(tokio::task::JoinHandle<()>);
     impl Drop for AbortOnDrop {
@@ -476,7 +516,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
         }
         let (hi, sent, lan_temp, probe) = {
             let st = sh.st.lock().unwrap();
-            if !sh.wanted(&st, &id) {
+            if !sh.wanted(&st, &id) || st.peers.get(&id).is_none_or(|p| p.redial != redial) {
                 return false;
             }
             let (hi, sent) = sh.hello(&st, &id);
@@ -504,6 +544,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                 let (first, done) = {
                     let mut st = sh.st.lock().unwrap();
                     if lan_temp && (conn.close_reason().is_some() || !sh.lan_open(&st)) { return false; }
+                    if st.peers.get(&id).is_none_or(|p| p.redial != redial) { return false; }
                     if st.pending_enrolls.get(&id) != batch_token { return false; } // a replaced or cancelled request
                     if batch_token.is_some() {
                         if event != meet::EVENT_NONE || conn.remote_id() != id { return false; }
@@ -535,6 +576,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             Ok(Msg::MeetRefuse { reason }) => {
                 let mut st = sh.st.lock().unwrap();
                 if lan_temp && (conn.close_reason().is_some() || !sh.lan_open(&st)) { return false; }
+                if st.peers.get(&id).is_none_or(|p| p.redial != redial) { return false; }
                 if st.pending_enrolls.get(&id) != batch_token { return false; }
                 if batch_token.is_some() {
                     if !matches!(reason, meet::REFUSE_BATCH_EXPIRED | meet::REFUSE_BATCH_FULL | meet::REFUSE_BATCH_INVALID) { return false; }
@@ -552,6 +594,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                     return false;
                 }
                 let mut st = sh.st.lock().unwrap();
+                if st.peers.get(&id).is_none_or(|p| p.redial != redial) { return false; }
                 let rival = sh.rival(&id, conn);
                 match (rival, st.peers.get_mut(&id)) {
                     (Some(r), Some(p)) => {
@@ -559,6 +602,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                         if p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id()) {
                             p.conn = Some(r);
                             p.rtt_filter.reset();
+                            p.public_since = None;
                             p.since = Some(Instant::now());
                         }
                     }
@@ -596,7 +640,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                         .get(&id)
                         .is_some_and(|p| their_relay(p, st.store.get(&id)).is_some());
                     let upgrade_relay = st.peers.get_mut(&id).is_some_and(|p| {
-                        let elapsed = p.since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                        let elapsed = p.public_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
                         let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
                         if should_upgrade_public_relay(kind, net::has_direct_path(conn), elapsed, peer_has_self_hosted, cooldown_ok) {
                             p.last_relay_upgrade = Some(Instant::now());
@@ -816,6 +860,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                 if conn.close_reason().is_none() && p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
                     p.conn = Some(conn.clone());
                     p.rtt_filter.reset();
+                    p.public_since = None;
                     p.since = Some(Instant::now());
                     path_logged = false;
                 }
@@ -844,7 +889,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                         .get(&from)
                         .is_some_and(|p| their_relay(p, st.store.get(&from)).is_some());
                     if let Some(p) = st.peers.get_mut(&from) {
-                        let elapsed = p.since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                        let elapsed = p.public_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
                         let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
                         if should_upgrade_public_relay(kind, net::has_direct_path(&conn), elapsed, peer_has_self_hosted, cooldown_ok) {
                             p.last_relay_upgrade = Some(Instant::now());

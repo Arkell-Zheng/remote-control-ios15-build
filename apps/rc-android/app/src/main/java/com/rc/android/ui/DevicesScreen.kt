@@ -158,7 +158,7 @@ fun DevicesScreen(
     }
     val sendFiles: (DeviceItem) -> Unit = { device ->
         if (!device.isOnline) {
-            fileVm.showToast(s.fileTargetOffline)
+            fileVm.showToast(s.fileTargetUnavailable(device.status))
         } else if (pendingSendPeerId.value == null) {
             pendingSendPeerId.value = device.id
             filePicker.launch(arrayOf("*/*"))
@@ -166,7 +166,7 @@ fun DevicesScreen(
     }
     var textPeer by remember { mutableStateOf<String?>(null) }
     val sendText: (DeviceItem) -> Unit = { device ->
-        if (device.isOnline) textPeer = device.id else fileVm.showToast(s.fileTargetOffline)
+        if (device.isOnline) textPeer = device.id else fileVm.showToast(s.fileTargetUnavailable(device.status))
     }
     val incomingTexts by RcViewModel.receivedTexts.collectAsState()
     val pendingFiles by fileVm.pendingFiles.collectAsState()
@@ -455,7 +455,7 @@ fun DevicesScreen(
                                     onSendText = sendText,
                                 )
                             }
-                        } else if (state.devices.isEmpty()) {
+                        } else if (state.devices.isEmpty() && state.initError == null) {
                             item(key = "empty_scanning") {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
@@ -804,7 +804,7 @@ fun DevicesScreen(
                                 )
                             }
                             Text(
-                                text = fb.message,
+                                text = s.localizeNativeMessage(fb.message),
                                 color = if (fb.ok) c.greenText else c.redText,
                                 fontSize = 12.5.sp,
                             )
@@ -1223,7 +1223,7 @@ private fun DeviceRow(
                 askOut -> s.statusSentRemember
                 device.status == "checking" -> s.statusChecking
                 device.status == "unreachable" -> s.statusUnreachable
-                device.status == "refused" -> device.error.ifEmpty { s.statusRefused }
+                device.status == "refused" -> if (device.error.isEmpty()) s.statusRefused else s.localizeNativeMessage(device.error)
                 isOffline -> s.statusOffline
                 device.isOnline && device.path == "public" -> s.statusTryingDirect
                 device.isOnline -> buildString {

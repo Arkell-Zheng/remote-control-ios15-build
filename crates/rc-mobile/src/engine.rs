@@ -21,6 +21,7 @@ use rc_ident::{
 use rc_audio::{SAMPLE_RATE, normalize_lossless_rate};
 use rc_net::{discovery, net::selected_path_sample, read_msg};
 use rc_node::peer_book::{Ask, KEEP_WAIT, KeeperState, MeetRtt, Remember, keep_wanted, keeper_state, relay_switch};
+use rc_proto::i18n::{is_english, tr, tr_for};
 use rc_proto::proto::{
     AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, FORM_PHONE,
     FORM_TABLET, FORM_UNKNOWN, GamepadState, HOST_VOL_UNCHANGED, MEET_ALPN, Msg,
@@ -103,7 +104,7 @@ enum PeerStatus {
     Online { rtt_ms: i32, path: PathKind },
     Unreachable,
     Offline,
-    Refused(String),
+    Refused(u8),
 }
 
 struct PeerState {
@@ -135,6 +136,8 @@ struct PeerState {
     last_lan_upgrade: Option<Instant>,
     /// Invalidates asynchronous dial and hello results when the code or network changes.
     redial_gen: u64,
+    /// Unlike a dial, a pending paste survives network and relay refreshes.
+    pairing_gen: u64,
     wake: Arc<Notify>,
     running: bool,
     /// Failed dials in a row; sets the redial wait (`rc_node::peer_book::redial_wait`).
@@ -191,6 +194,7 @@ impl PeerState {
             last_relay_upgrade: None,
             last_lan_upgrade: None,
             redial_gen: 0,
+            pairing_gen: 0,
             wake: Arc::new(Notify::new()),
             running: false,
             fails: 0,
@@ -217,7 +221,34 @@ impl PeerState {
         self.redial_gen == key.1 && Arc::ptr_eq(&self.wake, &key.0)
     }
 
+    fn pairing_key(&self) -> (Arc<Notify>, u64) {
+        (self.wake.clone(), self.pairing_gen)
+    }
+
+    fn paste_superseded(current: Option<&Self>, previous: Option<(Arc<Notify>, u64)>) -> bool {
+        match previous {
+            Some((wake, generation)) => current.is_none_or(|p| {
+                !Arc::ptr_eq(&p.wake, &wake) || p.pairing_gen != generation
+            }),
+            // A new LAN discovery alone doesn't supersede an in-flight paste.
+            None => current.is_some_and(|p| p.pairing_gen != 0),
+        }
+    }
+
+    fn record_direct(&mut self, addr: SocketAddr) {
+        self.reached_at = Some(addr);
+        // A confirmed port supersedes the one supplied by the code for this IP.
+        self.code_addrs.retain(|a| a.ip() != addr.ip());
+        rc_net::net::remember_direct_addr(&mut self.saved_addrs, addr);
+    }
+
     fn replace_code(&mut self, token: [u8; 8], addrs: Vec<SocketAddr>, invite: Vec<RelayUrl>, home: &[RelayUrl]) -> Arc<Notify> {
+        self.pairing_gen = self.pairing_gen.wrapping_add(1);
+        if let Some(&first) = addrs.first() {
+            // Store::upsert_device keeps the first address from a connection code.
+            rc_net::net::remember_direct_addr(&mut self.saved_addrs, first);
+            self.reached_at = None;
+        }
         self.code_addrs = addrs;
         self.token = Some(token);
         self.met_lan = false;
@@ -353,6 +384,30 @@ pub struct PasteResult {
     pub kind: String,
     pub message: String,
     pub device_id: Option<String>,
+}
+
+fn paste_input_error_for(empty: bool, en: bool) -> PasteResult {
+    let (kind, message) = if empty {
+        ("none", tr_for(en, "请先粘贴连接码或自建中转码", "Please paste a connection code or relay code first."))
+    } else {
+        ("unknown", tr_for(
+            en, "未识别到有效的连接码（rc1...）或自建中转码（rcr1...）",
+            "No valid connection code (rc1...) or self-hosted relay code (rcr1...) found.",
+        ))
+    };
+    PasteResult { ok: false, kind: kind.into(), message: message.into(), device_id: None }
+}
+
+fn relay_timeout_for(en: bool) -> &'static str {
+    tr_for(en, "连接自建中转服务器超时", "Timed out connecting to the self-hosted relay.")
+}
+
+fn remembered_text_for(name: &str, en: bool) -> String {
+    if en { format!("You and “{name}” now remember each other.") } else { format!("已和「{name}」互相记住") }
+}
+
+fn forgotten_text_for(name: &str, en: bool) -> String {
+    if en { format!("“{name}” removed this device.") } else { format!("「{name}」把这台手机删除了") }
 }
 
 #[derive(Serialize)]
@@ -523,6 +578,7 @@ struct Inner {
     fallback: AtomicBool,
     endpoint: Mutex<Option<Endpoint>>,
     rebuild_lock: tokio::sync::Mutex<()>,
+    network_gen: AtomicU64,
     peers: Mutex<BTreeMap<EndpointId, PeerState>>,
     broadcasts: Mutex<Vec<Ipv4Addr>>,
     last_lan_ifaces: Mutex<Option<Vec<(Ipv4Addr, u8)>>>,
@@ -550,6 +606,19 @@ struct Inner {
 impl Inner {
     fn is_background(&self) -> bool {
         *self.bg_tx.borrow()
+    }
+
+    // Serialize invalidation with scan commits and endpoint swaps under the peers lock.
+    fn invalidate_lan(&self) {
+        let mut peers = self.peers.lock().unwrap();
+        self.network_gen.fetch_add(1, Ordering::SeqCst);
+        for p in peers.values_mut() {
+            p.lan = None;
+        }
+    }
+
+    fn current_network(&self, generation: u64) -> bool {
+        !self.is_background() && self.network_gen.load(Ordering::SeqCst) == generation
     }
 }
 
@@ -708,6 +777,7 @@ impl Engine {
             rebuild_lock: tokio::sync::Mutex::new(()),
             peers: Mutex::new(initial_peers),
             broadcasts: Mutex::new(Vec::new()),
+            network_gen: AtomicU64::new(0),
             last_lan_ifaces: Mutex::new(None),
             session: Mutex::new(None),
             session_gen: AtomicU64::new(0),
@@ -800,10 +870,11 @@ impl Engine {
         let group = {
             let mut st = self.inner.store.lock().unwrap();
             st.set_primary((!url.is_empty()).then_some(url));
-            st.primary_group()
+            let group = st.primary_group().unwrap_or_default();
+            rc_net::select::set_primary(group.clone());
+            group
         };
-        tracing::info!("primary relay: {}", group.as_ref().and_then(|g| g.first()).map_or_else(|| "none (best relay per connection)".to_string(), ToString::to_string));
-        rc_net::select::set_primary(group.unwrap_or_default());
+        tracing::info!("primary relay: {}", group.first().map_or_else(|| "none (best relay per connection)".to_string(), ToString::to_string));
         redial_all(&self.inner);
         emit_devices(&self.inner);
     }
@@ -814,15 +885,13 @@ impl Engine {
         if trimmed.is_empty() {
             return;
         }
-        let (removed, primary_group) = {
+        {
             let mut st = self.inner.store.lock().unwrap();
-            let removed = st.remove_own_relay(trimmed);
-            (removed, st.primary_group())
-        };
-        if !removed {
-            return;
+            if !st.remove_own_relay(trimmed) {
+                return;
+            }
+            rc_net::select::set_primary(st.primary_group().unwrap_or_default());
         }
-        rc_net::select::set_primary(primary_group.unwrap_or_default());
         emit_devices(&self.inner);
         let inner = self.inner.clone();
         self.rt.spawn(async move {
@@ -838,35 +907,10 @@ impl Engine {
     /// new addresses). Android gives native code no such signal, so the app
     /// calls this from a `ConnectivityManager` callback.
     pub fn network_changed(&self) {
-        let inner = self.inner.clone();
-        self.rt.spawn(async move {
-            // Clear stale LAN addresses from the previous network (matching Windows `on_addr_change`).
-            {
-                let mut peers = inner.peers.lock().unwrap();
-                for p in peers.values_mut() {
-                    p.lan = None;
-                }
-            }
-            // The session may be redialing, or on 只走中转 with an endpoint of its own.
-            if let Some(s) = inner.session.lock().unwrap().as_ref() {
-                s.network_change();
-            }
-            if !recheck_v6(&inner).await {
-                // Same endpoint: let iroh rebind, re-check relays and addresses.
-                let ep = inner.endpoint.lock().unwrap().clone();
-                if let Some(ep) = ep {
-                    ep.network_change().await;
-                }
-                if inner.is_background() {
-                    return;
-                }
-                redial_all(&inner);
-            } else if inner.is_background() {
-                return;
-            }
-            inner.guests_wake.notify_one();
-            scan_once(&inner).await;
-        });
+        self.inner.invalidate_lan();
+        if !self.inner.is_background() {
+            self.rt.spawn(refresh_network(self.inner.clone(), false));
+        }
     }
 
     /// The app came back to the foreground: redial now instead of waiting out
@@ -874,31 +918,18 @@ impl Engine {
     /// service), so the relays have been failing and backing off up to 16 s;
     /// they retry at once too, and the DNS resolver forgets its timeouts.
     pub fn on_foreground(&self) {
-        // Called on a Java thread; `check_relays` spawns for a 只走中转 line's own endpoint.
-        let _guard = self.rt.enter();
+        if self.inner.is_background() {
+            // A network switch while suspended need not have delivered a callback.
+            self.inner.invalidate_lan();
+        }
         let was_background = self.inner.bg_tx.send_replace(false);
         self.inner.background_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.audio_runtime.set_away(false);
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            if was_background {
-                // The picture goes on, starting with a key frame.
-                s.send(Msg::Throttle { fps: 0 });
-                s.send(Msg::RequestKeyframe);
-            }
-            s.check_relays();
+        if was_background && let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::Throttle { fps: 0 });
+            s.send(Msg::RequestKeyframe);
         }
-        let inner = self.inner.clone();
-        self.rt.spawn(async move {
-            if !recheck_v6(&inner).await {
-                let ep = inner.endpoint.lock().unwrap().clone();
-                if let Some(ep) = ep {
-                    ep.check_relays().await;
-                }
-                redial_all(&inner);
-            }
-            inner.guests_wake.notify_one();
-            scan_once(&inner).await;
-        });
+        self.rt.spawn(refresh_network(self.inner.clone(), true));
     }
 
     /// The app left the screen (or the screen went off): the host pauses the
@@ -929,8 +960,7 @@ impl Engine {
                 sess.close();
                 inner
                     .cb
-                    .on_session_state(token, "disconnected", "手机在后台超过 3 分钟，已断开连接");
-                recheck_v6(&inner).await;
+                    .on_session_state(token, "disconnected", tr("手机在后台超过 3 分钟，已断开连接", "Disconnected after the app was in the background for 3 minutes."));
             }
         });
     }
@@ -938,12 +968,7 @@ impl Engine {
     pub fn paste_code(&self, text: &str) -> PasteResult {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return PasteResult {
-                ok: false,
-                kind: "none".into(),
-                message: "请先粘贴连接码或自建中转码".into(),
-                device_id: None,
-            };
+            return paste_input_error_for(true, is_english());
         }
 
         // 1. Self-hosted relay code (`rcr1...`)
@@ -961,10 +986,11 @@ impl Engine {
                     ),
                 )
                 .await
-                .map_err(|_| anyhow!("连接自建中转服务器超时"))??;
+                .map_err(|_| anyhow!(relay_timeout_for(is_english())))??;
                 {
                     let mut st = inner.store.lock().unwrap();
                     st.add_own_relay(&urls);
+                    rc_net::select::set_primary(st.primary_group().unwrap_or_default());
                 }
                 rebuild_endpoint(&inner).await?;
                 inner.guests_wake.notify_one();
@@ -975,13 +1001,13 @@ impl Engine {
                 Ok(_) => PasteResult {
                     ok: true,
                     kind: "relay".into(),
-                    message: "已加入自建中转服务器".into(),
+                    message: tr("已加入自建中转服务器", "Joined the self-hosted relay.").into(),
                     device_id: None,
                 },
                 Err(e) => PasteResult {
                     ok: false,
                     kind: "relay".into(),
-                    message: format!("加入自建中转失败: {e:#}"),
+                    message: format!("{}: {e:#}", tr("加入自建中转失败", "Could not join the self-hosted relay")),
                     device_id: None,
                 },
             };
@@ -993,14 +1019,14 @@ impl Engine {
                 return PasteResult {
                     ok: false,
                     kind: "conn".into(),
-                    message: "这是当前手机自己的连接码".into(),
+                    message: tr("这是当前手机自己的连接码", "This is your own device's connection code.").into(),
                     device_id: None,
                 };
             }
             let inner = self.inner.clone();
             let target = cc.device;
             let my_name = inner.device_name.lock().unwrap().clone();
-            let previous = inner.peers.lock().unwrap().get(&target).map(PeerState::dial_key);
+            let previous = inner.peers.lock().unwrap().get(&target).map(PeerState::pairing_key);
             let res = self.rt.block_on(async move {
                 let mut invite_relays = Vec::new();
                 let mut home_relays = Vec::new();
@@ -1040,13 +1066,8 @@ impl Engine {
                 let wake = {
                     let mut st = inner.store.lock().unwrap();
                     let mut peers = inner.peers.lock().unwrap();
-                    let current = peers.get(&target);
-                    let stale = match previous {
-                        Some(ref key) => current.is_none_or(|p| !p.matches_dial(key)),
-                        None => current.is_some_and(|p| p.redial_gen != 0),
-                    };
-                    if stale {
-                        return Err(anyhow!("设备状态已更新，请重新粘贴连接码"));
+                    if PeerState::paste_superseded(peers.get(&target), previous) {
+                        return Err(anyhow!(tr("设备状态已更新，请重新粘贴连接码", "The device status changed. Paste the code again.")));
                     }
                     st.upsert_device(
                         &target,
@@ -1083,12 +1104,7 @@ impl Engine {
             };
         }
 
-        PasteResult {
-            ok: false,
-            kind: "unknown".into(),
-            message: "未识别到有效的连接码（rc1...）或自建中转码（rcr1...）".into(),
-            device_id: None,
-        }
+        paste_input_error_for(false, is_english())
     }
 
     pub fn diagnose_network(&self, env: crate::doctor::AndroidNetInfo) -> crate::doctor::DoctorReport {
@@ -1170,9 +1186,9 @@ impl Engine {
         let target: EndpointId = id_hex
             .trim()
             .parse()
-            .map_err(|_| anyhow!("无效的设备 ID"))?;
+            .map_err(|_| anyhow!(tr("无效的设备 ID", "Invalid device ID.")))?;
         if display_override.as_ref().is_some_and(|id| id.is_empty() || session_token == 0) {
-            return Err(anyhow!("An explicit display requires a nonempty ID and a nonzero session token"));
+            return Err(anyhow!(tr("指定显示器时必须提供有效的显示器 ID 和非零会话标识", "An explicit display requires a nonempty ID and a nonzero session token")));
         }
         let generation = self.inner.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
         // Replacing a session must not schedule the idle-only IPv6 endpoint rebuild.
@@ -1470,7 +1486,7 @@ impl Engine {
             let mut slot = self.inner.session.lock().unwrap();
             if self.inner.session_gen.load(Ordering::SeqCst) != generation {
                 sess.close();
-                return Err(anyhow!("The connection was superseded"));
+                return Err(anyhow!(tr("已发起新的连接", "The connection was superseded")));
             }
             let away = self.inner.is_background();
             sess.send(Msg::Throttle { fps: if away { THROTTLE_AWAY } else { 0 } });
@@ -2074,7 +2090,7 @@ impl Engine {
         match act {
             Act::Both => {
                 let name = shown_name(&self.inner, &target);
-                self.inner.cb.on_notice(0, &format!("已和「{name}」互相记住"));
+                self.inner.cb.on_notice(0, &remembered_text_for(&name, is_english()));
                 emit_devices(&self.inner);
             }
             Act::Asked(wake) => {
@@ -2096,7 +2112,7 @@ impl Engine {
             befriend(&mut st, p, target, true, &self.inner.guests_wake);
         }
         let name = shown_name(&self.inner, &target);
-        self.inner.cb.on_notice(0, &format!("已和「{name}」互相记住"));
+        self.inner.cb.on_notice(0, &remembered_text_for(&name, is_english()));
         emit_devices(&self.inner);
     }
 
@@ -2160,6 +2176,12 @@ impl Engine {
             w.notify_one();
             emit_devices(&self.inner);
         }
+    }
+
+    pub fn set_language(&self, lang: &str) {
+        rc_proto::i18n::set_lang(lang);
+        // Refresh fallback device names and refusals without repeating the handshake.
+        emit_devices(&self.inner);
     }
 
     /// Rename this phone. Computers learn names during the meet handshake, so every
@@ -2249,6 +2271,7 @@ impl Engine {
             }
             if was_remembered {
                 peers.get_mut(&target).map(|p| {
+                    p.pairing_gen = p.pairing_gen.wrapping_add(1);
                     p.remembered = false;
                     p.tell_remember = false;
                     p.ask = Ask::None;
@@ -2294,41 +2317,52 @@ fn own_map_urls(inner: &Inner) -> Vec<RelayUrl> {
 
 async fn rebuild_endpoint(inner: &Arc<Inner>) -> Result<()> {
     let _rebuild_guard = inner.rebuild_lock.lock().await;
-    rebuild_endpoint_locked(inner).await
+    rebuild_endpoint_locked(inner, inner.detoured.load(Ordering::SeqCst), None).await?;
+    Ok(())
 }
 
-async fn rebuild_endpoint_locked(inner: &Arc<Inner>) -> Result<()> {
-    // Close the old endpoint BEFORE binding the new one (matching Windows `renew`)
-    // so the relay never sees two endpoints with the same device key at once.
-    let old = inner.endpoint.lock().unwrap().take();
-    if let Some(ep) = old {
-        let _ = tokio::time::timeout(Duration::from_millis(1500), ep.close()).await;
-    }
+async fn rebuild_endpoint_locked(
+    inner: &Arc<Inner>,
+    detoured: bool,
+    sample_gen: Option<u64>,
+) -> Result<bool> {
+    // A bind error must leave the old endpoint, its peers and its fallback state intact.
     let own = own_map_urls(inner);
-    let detoured = inner.detoured.load(Ordering::SeqCst);
-    // The new endpoint starts without the public relays `fallback_loop` may have added.
-    inner.fallback.store(false, Ordering::SeqCst);
     let new_ep = net_util::create_endpoint(inner.secret.clone(), &own, detoured).await?;
-    let ep_for_loops = new_ep.clone();
-    *inner.endpoint.lock().unwrap() = Some(new_ep);
-    spawn_endpoint_loops_current(inner.clone(), ep_for_loops);
-    let wakes: Vec<Arc<Notify>> = inner
-        .peers
-        .lock()
-        .unwrap()
-        .values_mut()
-        .map(|p| {
-            // Connections and keepers ran on the old endpoint.
-            p.conn = None;
-            p.conn_since = None;
-            p.keeper = None;
-            p.redial()
-        })
-        .collect();
+    let committed = {
+        let mut peers = inner.peers.lock().unwrap();
+        if sample_gen.is_some_and(|g| !inner.current_network(g)) {
+            None
+        } else {
+            let old = inner.endpoint.lock().unwrap().replace(new_ep.clone());
+            inner.detoured.store(detoured, Ordering::SeqCst);
+            inner.fallback.store(false, Ordering::SeqCst);
+            let wakes: Vec<_> = peers.values_mut().map(|p| {
+                p.conn = None;
+                p.conn_since = None;
+                p.keeper = None;
+                p.redial()
+            }).collect();
+            Some((old, wakes))
+        }
+    };
+    let Some((old, wakes)) = committed else {
+        if tokio::time::timeout(Duration::from_millis(1500), new_ep.close()).await.is_err() {
+            tracing::warn!("discarded lobby endpoint close timed out");
+        }
+        return Ok(false);
+    };
+    // Retire the old registration promptly: both use the same device key.
+    if let Some(ep) = old
+        && tokio::time::timeout(Duration::from_millis(1500), ep.close()).await.is_err()
+    {
+        tracing::warn!("old lobby endpoint close timed out");
+    }
+    spawn_endpoint_loops_current(inner.clone(), new_ep);
     for w in wakes {
         w.notify_one();
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Every computer is tried again now instead of after its backoff, and so is
@@ -2347,30 +2381,56 @@ fn redial_all(inner: &Arc<Inner>) {
     }
 }
 
-/// The lobby endpoint takes part in IPv6 or not from its start
-/// (`net_util::ipv6_detour`). When the answer changed (a VPN came or went, a
-/// router handing out ULA), a new endpoint, once no session runs: the cards go
-/// offline for a moment and come back. True if it rebuilt.
+async fn refresh_network(inner: Arc<Inner>, foreground: bool) {
+    let generation = inner.network_gen.load(Ordering::SeqCst);
+    let rebuilt = recheck_v6(&inner).await;
+    if !inner.current_network(generation) {
+        return;
+    }
+    // Wake the redial only once the shared endpoint can use the new network.
+    if let Some(s) = inner.session.lock().unwrap().as_ref() {
+        s.network_change();
+        if foreground {
+            s.check_relays();
+        }
+    }
+    if !rebuilt {
+        let ep = inner.endpoint.lock().unwrap().clone();
+        if let Some(ep) = ep {
+            ep.network_change().await;
+            if foreground {
+                ep.check_relays().await;
+            }
+        }
+        if !inner.current_network(generation) {
+            return;
+        }
+        redial_all(&inner);
+    }
+    inner.guests_wake.notify_one();
+    scan_once(&inner).await;
+}
+
 async fn recheck_v6(inner: &Arc<Inner>) -> bool {
-    let now = net_util::ipv6_detour().is_some();
-    if now == inner.detoured.load(Ordering::SeqCst) {
-        return false;
-    }
+    let generation = inner.network_gen.load(Ordering::SeqCst);
     let _rebuild_guard = inner.rebuild_lock.lock().await;
-    if now == inner.detoured.load(Ordering::SeqCst) || inner.session.lock().unwrap().is_some() {
+    if !inner.current_network(generation) {
         return false;
     }
-    if inner
-        .detoured
-        .compare_exchange(!now, now, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
+    // Sample after queueing. A switch during bind also invalidates the sample at commit.
+    let now = net_util::ipv6_detour().is_some();
+    let missing = inner.endpoint.lock().unwrap().as_ref().is_none_or(Endpoint::is_closed);
+    // Defer only a downgrade. An automatic session redials on this same endpoint,
+    // and network_change alone cannot restore its missing IPv6 transport.
+    if !missing && (now == inner.detoured.load(Ordering::SeqCst)
+        || (now && inner.session.lock().unwrap().is_some()))
     {
         return false;
     }
-    match rebuild_endpoint_locked(inner).await {
-        Ok(()) => true,
-        Err(_) => {
-            inner.detoured.store(!now, Ordering::SeqCst);
+    match rebuild_endpoint_locked(inner, now, Some(generation)).await {
+        Ok(rebuilt) => rebuilt,
+        Err(err) => {
+            tracing::warn!("rebuild lobby endpoint after network change failed: {err:#}");
             false
         }
     }
@@ -2572,7 +2632,12 @@ async fn sync_own_relay_guests(inner: &Arc<Inner>) -> bool {
                 if peers.get(&id).is_none_or(|p| !p.matches_dial(&key)) { continue; }
                 forget_peer_local(&mut st, &mut peers, &id, &inner.guests_wake);
             }
-            inner.cb.on_notice(0, &format!("中转服务器已移除了「{name}」"));
+            let notice = if is_english() {
+                format!("The relay removed “{name}”.")
+            } else {
+                format!("中转服务器已移除了「{name}」")
+            };
+            inner.cb.on_notice(0, &notice);
         }
         emit_devices(inner);
     }
@@ -2598,6 +2663,47 @@ async fn guests_loop(inner: Arc<Inner>) {
             }
         }
     }
+}
+
+/// The first working relay address and whether the current one actually failed.
+async fn probe_relay_group(g: Vec<RelayUrl>, cur: &RelayUrl) -> (Option<RelayUrl>, bool) {
+    // A working /ping says nothing about /relay. Race upgrades per address
+    // so a fast, broken reverse proxy cannot hide a working alternative.
+    let mut attempts = tokio::task::JoinSet::new();
+    for url in g {
+        attempts.spawn(async move {
+            let probe = rc_node::doctor::probe_ws_upgrade(
+                std::slice::from_ref(&url), rc_relay::tls::ca(),
+            );
+            let result = tokio::time::timeout(Duration::from_secs(3), probe).await;
+            let up = matches!(result, Ok(Ok(())));
+            if !up {
+                tracing::debug!("relay upgrade probe failed: {result:?}");
+            }
+            (url, up)
+        });
+    }
+    let mut winner = None;
+    let mut current = None;
+    while let Some(attempt) = attempts.join_next().await {
+        let (url, up) = match attempt {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::warn!("relay probe task failed: {err}");
+                continue;
+            }
+        };
+        if &url == cur {
+            current = Some(up);
+        }
+        if up && winner.is_none() {
+            winner = Some(url);
+        }
+        if winner.is_some() && current.is_some() {
+            break;
+        }
+    }
+    (winner, current == Some(false))
 }
 
 /// Temporarily adds public relays to the lobby endpoint when all own relays
@@ -2645,23 +2751,18 @@ async fn fallback_loop(inner: Arc<Inner>) {
             pending.clear();
             continue;
         }
-        let ca = rc_relay::tls::ca();
         let active = inner.relay_active.lock().unwrap().clone();
         let mut probes = tokio::task::JoinSet::new();
         let background_gen = inner.background_gen.load(Ordering::SeqCst);
+        let network_gen = inner.network_gen.load(Ordering::SeqCst);
         for g in groups.iter().cloned() {
-            let ca = ca.clone();
             let cur = rc_node::peer_book::active_url(&g, &active).unwrap();
             probes.spawn(async move {
-                let result = rc_relay::client::ping_rtt_url(&g, &ca, Duration::from_secs(3)).await;
-                let up = result.is_ok();
-                let alternative = if let Ok((winner, _)) = result && winner != cur {
-                    let dead = rc_relay::client::ping_rtt(std::slice::from_ref(&cur), &ca, Duration::from_secs(2)).await.is_err();
-                    Some((cur, winner, dead))
-                } else {
-                    None
-                };
-                (g[0].to_string(), up, alternative)
+                let key = g[0].to_string();
+                let (winner, dead) = probe_relay_group(g, &cur).await;
+                let up = winner.is_some();
+                let alternative = winner.filter(|url| url != &cur).map(|url| (cur, url, dead));
+                (key, up, alternative)
             });
         }
         let mut any_up = false;
@@ -2678,7 +2779,7 @@ async fn fallback_loop(inner: Arc<Inner>) {
             }
         }
         let _rebuild = inner.rebuild_lock.lock().await;
-        if inner.is_background() || background_gen != inner.background_gen.load(Ordering::SeqCst)
+        if !inner.current_network(network_gen) || background_gen != inner.background_gen.load(Ordering::SeqCst)
             || ep.is_closed() || groups != inner.store.lock().unwrap().own_relay_groups()
         {
             down_since = None;
@@ -2747,10 +2848,17 @@ async fn lan_discovery_loop(inner: Arc<Inner>) {
 }
 
 async fn scan_once(inner: &Arc<Inner>) {
+    let generation = inner.network_gen.load(Ordering::SeqCst);
+    if inner.is_background() {
+        return;
+    }
     let live_ifaces = net_util::local_lan_v4_ifaces();
     let iface_key: Vec<(Ipv4Addr, u8)> = live_ifaces.iter().map(|&(ip, p, _)| (ip, p)).collect();
     let ifaces_changed = {
         let mut last = inner.last_lan_ifaces.lock().unwrap();
+        if !inner.current_network(generation) {
+            return;
+        }
         let changed = last.as_ref().is_some_and(|prev| prev != &iface_key);
         *last = Some(iface_key);
         changed
@@ -2780,6 +2888,9 @@ async fn scan_once(inner: &Arc<Inner>) {
     {
         let mut st = inner.store.lock().unwrap();
         let mut peers = inner.peers.lock().unwrap();
+        if !inner.current_network(generation) {
+            return;
+        }
         for f in found {
             if matches!(f.form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET) {
                 continue;
@@ -2863,12 +2974,12 @@ async fn scan_once(inner: &Arc<Inner>) {
             }
             !gone
         });
-    }
-    if !try_direct.is_empty()
-        && let Some(ep) = inner.endpoint.lock().unwrap().clone()
-    {
-        for (id, addr) in try_direct {
-            ep.try_direct_addr(id, addr);
+        if !try_direct.is_empty()
+            && let Some(ep) = inner.endpoint.lock().unwrap().as_ref()
+        {
+            for (id, addr) in try_direct {
+                ep.try_direct_addr(id, addr);
+            }
         }
     }
     for (id, wake) in new_ids {
@@ -3070,6 +3181,7 @@ fn purge_cached_addrs(inner: &Inner, id: &EndpointId, key: &(Arc<Notify>, u64)) 
 }
 
 fn reset_peer_for_lan(p: &mut PeerState) {
+    p.pairing_gen = p.pairing_gen.wrapping_add(1);
     if let Some(tx) = p.files.take() { let _ = tx.send(files::Command::Stop); }
     p.remembered = false;
     p.tell_remember = false;
@@ -3125,14 +3237,20 @@ fn heard(
             let name = name();
             befriend(st, p, from, event == EVENT_ASK, guests);
             return Some(if event == EVENT_ASK {
-                format!("已和「{name}」互相记住")
+                remembered_text_for(&name, is_english())
+            } else if is_english() {
+                format!("“{name}” accepted. Both devices now remember each other.")
             } else {
                 format!("「{name}」同意了，已互相记住")
             });
         }
         Remember::Prompt => {
             p.ask = Ask::In;
-            return Some(format!("「{}」想记住这台手机", name()));
+            return Some(if is_english() {
+                format!("“{}” wants to remember this device.", name())
+            } else {
+                format!("「{}」想记住这台手机", name())
+            });
         }
         Remember::Declined => {
             p.ask = Ask::None;
@@ -3143,13 +3261,17 @@ fn heard(
                 guests.notify_one();
             }
             if ask == Ask::Out || listed {
-                return Some(format!("「{}」没有同意", name()));
+                return Some(if is_english() {
+                    format!("“{}” declined the request.", name())
+                } else {
+                    format!("「{}」没有同意", name())
+                });
             }
         }
         Remember::Forget => {
             let name = name();
             forget_peer_local(st, peers, &from, guests);
-            return Some(format!("「{name}」把这台手机删除了"));
+            return Some(forgotten_text_for(&name, is_english()));
         }
         Remember::Ignore => {}
     }
@@ -3181,7 +3303,7 @@ fn on_hi(
             had
         };
         if notify {
-            inner.cb.on_notice(0, &format!("「{shown}」把这台手机删除了"));
+            inner.cb.on_notice(0, &forgotten_text_for(&shown, is_english()));
         }
         return Msg::MeetWelcome {
             name: inner.device_name.lock().unwrap().clone(),
@@ -3244,8 +3366,8 @@ fn on_hi(
         if !parsed_home.is_empty() {
             p.home_relays = parsed_home.clone();
         }
-        if direct.is_some() {
-            p.reached_at = direct;
+        if let Some(a) = direct {
+            p.record_direct(a);
         }
         p.fails = 0;
         if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
@@ -3320,15 +3442,14 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
     // connections it accepted, so one it dialed in (`on_hi`) shows the card
     // but is never used for a hello.
     let mut own: Option<usize> = None;
+    let mut bg_rx = inner.bg_tx.subscribe();
 
     loop {
-        let Some(ep) = inner.endpoint.lock().unwrap().clone() else {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        };
-
+        if wait_foreground(&mut bg_rx).await.is_none() {
+            return;
+        }
         let own_relays = own_map_urls(&inner);
-        let (addrs, relays, lan_fallback, token, existing_conn, key, event) = {
+        let (ep, addrs, relays, lan_fallback, token, existing_conn, key, event) = {
             let st = inner.store.lock().unwrap();
             let peers = inner.peers.lock().unwrap();
             // Gone, or deleted and added again (that entry has its own loop).
@@ -3340,6 +3461,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                 Vec::new()
             };
             (
+                inner.endpoint.lock().unwrap().clone(),
                 p.candidate_addrs(),
                 relays,
                 lan_fallback,
@@ -3353,6 +3475,10 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
             )
         };
 
+        let Some(ep) = ep else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
         let conn = match existing_conn {
             Some(c) => c,
             None => {
@@ -3364,26 +3490,16 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     }
                     continue;
                 }
-                if inner.is_background() {
-                    // The network is blocked in the background: no dial (and no
-                    // backoff growing) until the app is back (`redial_all`).
-                    wake.notified().await;
-                    continue;
-                }
                 // The peer's relays may be pinned self-signed ones (`?rc-cert=`).
                 rc_relay::tls::learn_all(&relays);
                 tracing::info!("dialing {} ({} addresses, {} relays)", id.fmt_short(), addrs.len(), relays.len());
-                let outcome = rc_net::net::connect_with_fallback(
-                    &ep,
-                    id,
-                    &addrs,
-                    &relays,
-                    &lan_fallback,
-                    MEET_ALPN,
-                    MEET_TIMEOUT,
-                    || None,
-                )
-                .await;
+                let outcome = tokio::select! {
+                    biased;
+                    _ = bg_rx.wait_for(|&bg| bg) => continue,
+                    outcome = rc_net::net::connect_with_fallback(
+                        &ep, id, &addrs, &relays, &lan_fallback, MEET_ALPN, MEET_TIMEOUT, || None,
+                    ) => outcome,
+                };
                 if outcome.poisoned_addrs && purge_cached_addrs(&inner, &id, &key) {
                     tracing::info!(
                         "{}: purged stale cached direct addresses after handshake abort",
@@ -3429,6 +3545,9 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
             }
         };
 
+        if inner.is_background() {
+            continue;
+        }
         let home_str = home_str_for(&inner, Some(&ep));
 
         let hi = Msg::MeetHi {
@@ -3491,8 +3610,8 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     if !parsed_home.is_empty() {
                         p.home_relays = parsed_home.clone();
                     }
-                    if direct.is_some() {
-                        p.reached_at = direct;
+                    if let Some(a) = direct {
+                        p.record_direct(a);
                     }
                     p.token = None;
                     p.invite_relays.clear();
@@ -3564,6 +3683,8 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                         Duration::from_secs(2)
                     };
                     tokio::select! {
+                        biased;
+                        _ = bg_rx.wait_for(|&bg| bg) => break,
                         reason = conn.closed() => {
                             tracing::info!("meet connection to {} closed: {reason}", id.fmt_short());
                             {
@@ -3608,7 +3729,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                                 if let Some(a) = direct_now
                                     && p.reached_at != Some(a)
                                 {
-                                    p.reached_at = Some(a);
+                                    p.record_direct(a);
                                     if p.remembered {
                                         st.upsert_device(&id, None, Some(a), &[], None, FORM_UNKNOWN);
                                     }
@@ -3687,7 +3808,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     if event == EVENT_FORGET || reason == REFUSE_FORGOTTEN {
                         if event != EVENT_FORGET && st.is_remembered(&id) {
                             let name = st.alias_for(&id.to_string()).unwrap_or(&p.name);
-                            notice = Some(format!("「{name}」把这台手机删除了"));
+                            notice = Some(forgotten_text_for(name, is_english()));
                         }
                         p.status = PeerStatus::Checking;
                         forget_peer_local(&mut st, &mut peers, &id, &inner.guests_wake);
@@ -3695,7 +3816,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     } else {
                         p.token = None;
                         p.ask = Ask::None;
-                        p.status = PeerStatus::Refused(rc_node::peer_book::refusal_text(reason).into());
+                        p.status = PeerStatus::Refused(reason);
                         p.fails = p.fails.saturating_add(1);
                         Some(rc_node::peer_book::redial_wait(p.fails).max(Duration::from_secs(8)))
                     }
@@ -3782,14 +3903,16 @@ fn emit_devices(inner: &Arc<Inner>) {
                 }
                 PeerStatus::Unreachable => ("unreachable".into(), 0, "none".into(), String::new()),
                 PeerStatus::Offline => ("offline".into(), 0, "none".into(), String::new()),
-                PeerStatus::Refused(e) => ("refused".into(), 0, "none".into(), e.clone()),
+                PeerStatus::Refused(reason) => (
+                    "refused".into(), 0, "none".into(), rc_node::peer_book::refusal_text(*reason).into(),
+                ),
             };
             let id_str = id.to_string();
             let short_id = id_str.chars().take(8).collect::<String>();
             let display_name = if let Some(alias) = st.alias_for(&id_str) {
                 alias.to_string()
             } else if p.name.is_empty() {
-                format!("电脑 {short_id}")
+                format!("{} {short_id}", tr("电脑", "Computer"))
             } else {
                 p.name.clone()
             };
@@ -3919,6 +4042,28 @@ mod keep_tests {
         s.parse().unwrap()
     }
 
+    #[test]
+    fn paste_and_timeout_errors_follow_the_selected_language() {
+        for (en, paste, invalid, timeout) in [
+            (false, "请先粘贴", "未识别到有效", "连接自建中转服务器超时"),
+            (true, "Please paste", "No valid", "Timed out connecting to the self-hosted relay."),
+        ] {
+            for (empty, kind, prefix) in [(true, "none", paste), (false, "unknown", invalid)] {
+                let error = paste_input_error_for(empty, en);
+                assert!(!error.ok);
+                assert!(error.device_id.is_none());
+                assert_eq!(error.kind, kind);
+                assert!(error.message.starts_with(prefix));
+                if !empty {
+                    assert!(error.message.contains("rc1...") && error.message.contains("rcr1..."));
+                }
+            }
+            assert_eq!(relay_timeout_for(en), timeout);
+            assert!(remembered_text_for("Test", en).contains(if en { "“Test”" } else { "「Test」" }));
+            assert!(forgotten_text_for("Test", en).contains(if en { "removed" } else { "删除" }));
+        }
+    }
+
     #[tokio::test]
     async fn pairing_with_an_unreachable_relay_needs_a_direct_candidate() {
         // 只完成 TCP 建连，不应答 TLS；验证真实 HTTP 超时经过 race 之后仍可分类。
@@ -3963,6 +4108,107 @@ mod keep_tests {
         st.mark_forgotten(&id);
         assert!(guest_roster(&st).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn confirmed_ports_replace_code_and_saved_candidates_across_buckets() {
+        let mut p = PeerState::new();
+        let old: SocketAddr = "203.0.113.4:1111".parse().unwrap();
+        let code: SocketAddr = "203.0.113.4:2222".parse().unwrap();
+        let fresh: SocketAddr = "203.0.113.4:3333".parse().unwrap();
+        let overlay: SocketAddr = "100.90.1.2:4444".parse().unwrap();
+        p.record_direct(old);
+        p.replace_code([1; 8], vec![code, overlay], Vec::new(), &[]);
+        assert_eq!(p.candidate_addrs(), [code, overlay]);
+        p.record_direct(fresh);
+        assert_eq!(p.candidate_addrs(), [fresh, overlay]);
+        p.record_direct(overlay);
+        assert_eq!(p.saved_addrs, [overlay, fresh]);
+        assert_eq!(p.candidate_addrs(), [overlay, fresh]);
+    }
+
+    #[test]
+    fn paste_survives_redial_but_not_replacement_or_deletion() {
+        let mut p = PeerState::new();
+        let before = p.pairing_key();
+        p.redial();
+        assert!(!PeerState::paste_superseded(Some(&p), None));
+        assert!(!PeerState::paste_superseded(Some(&p), Some(before.clone())));
+        p.replace_code([1; 8], Vec::new(), Vec::new(), &[]);
+        assert!(PeerState::paste_superseded(Some(&p), None));
+        assert!(PeerState::paste_superseded(Some(&p), Some(before)));
+        let before = p.pairing_key();
+        reset_peer_for_lan(&mut p);
+        assert!(PeerState::paste_superseded(Some(&p), Some(before.clone())));
+        assert!(PeerState::paste_superseded(None, Some(before.clone())));
+        assert!(PeerState::paste_superseded(Some(&PeerState::new()), Some(before)));
+    }
+
+    #[tokio::test]
+    async fn recheck_recovers_missing_endpoint_and_rejects_old_network() {
+        let dir = std::env::temp_dir().join(format!("rc-recheck-{}", SecretKey::generate().public()));
+        let inner = offline_inner(&dir);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = url(&format!("https://{}/", listener.local_addr().unwrap()));
+        inner.store.lock().unwrap().add_own_relay(&[relay]);
+        inner.bg_tx.send_replace(true);
+        assert!(!recheck_v6(&inner).await);
+        assert!(inner.endpoint.lock().unwrap().is_none());
+        inner.bg_tx.send_replace(false);
+        let detoured = net_util::ipv6_detour().is_some();
+        inner.detoured.store(detoured, Ordering::SeqCst);
+        assert!(recheck_v6(&inner).await);
+        let live = inner.endpoint.lock().unwrap().clone().unwrap();
+        let generation = inner.network_gen.load(Ordering::SeqCst);
+        let id = SecretKey::generate().public();
+        let mut peer = PeerState::new();
+        peer.lan = Some(("192.168.1.2:47820".parse().unwrap(), Instant::now()));
+        inner.peers.lock().unwrap().insert(id, peer);
+        inner.invalidate_lan();
+        assert!(inner.peers.lock().unwrap()[&id].lan.is_none());
+        assert!(!inner.current_network(generation));
+        let _guard = inner.rebuild_lock.lock().await;
+        inner.fallback.store(true, Ordering::SeqCst);
+        assert!(!rebuild_endpoint_locked(&inner, !detoured, Some(generation)).await.unwrap());
+        assert!(inner.fallback.load(Ordering::SeqCst));
+        assert_eq!(inner.detoured.load(Ordering::SeqCst), detoured);
+        assert!(!live.is_closed());
+        assert_eq!(inner.endpoint.lock().unwrap().as_ref().unwrap().bound_sockets(), live.bound_sockets());
+        let current = inner.network_gen.load(Ordering::SeqCst);
+        assert!(rebuild_endpoint_locked(&inner, !detoured, Some(current)).await.unwrap());
+        assert!(live.is_closed());
+        assert!(!inner.fallback.load(Ordering::SeqCst));
+        assert_eq!(inner.detoured.load(Ordering::SeqCst), !detoured);
+        let latest = inner.endpoint.lock().unwrap().take().unwrap();
+        latest.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_health_requires_upgrade_not_http_success() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = url(&format!("http://{}/", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            for reply in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+                }
+                assert!(request.starts_with("GET /relay HTTP/1.1"));
+                assert!(request.to_ascii_lowercase().contains("upgrade: websocket"));
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        assert_eq!(probe_relay_group(vec![relay.clone()], &relay).await, (None, true));
+        assert_eq!(probe_relay_group(vec![relay.clone()], &relay).await, (Some(relay), false));
+        tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
     }
 
     #[test]
@@ -4289,6 +4535,7 @@ mod keep_tests {
             me: secret.public(),
             device_name: Mutex::new("iPad".into()),
             self_form: AtomicU8::new(FORM_TABLET),
+            network_gen: AtomicU64::new(0),
             last_lan_ifaces: Mutex::new(None),
             store: Mutex::new(store),
             relay_active: Mutex::new(BTreeMap::new()),
@@ -4445,6 +4692,7 @@ mod keep_tests {
             me: secret.public(),
             device_name: Mutex::new("Tablet".into()),
             self_form: AtomicU8::new(FORM_TABLET),
+            network_gen: AtomicU64::new(0),
             last_lan_ifaces: Mutex::new(None),
             store: Mutex::new(store),
             relay_active: Mutex::new(BTreeMap::new()),

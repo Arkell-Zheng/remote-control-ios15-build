@@ -1,11 +1,11 @@
 use super::*;
 
 #[cfg(windows)]
-const LOCAL_PLATFORM: u8 = proto::PLATFORM_WINDOWS;
+pub(super) const LOCAL_PLATFORM: u8 = proto::PLATFORM_WINDOWS;
 #[cfg(target_os = "macos")]
-const LOCAL_PLATFORM: u8 = proto::PLATFORM_MACOS;
+pub(super) const LOCAL_PLATFORM: u8 = proto::PLATFORM_MACOS;
 #[cfg(target_os = "linux")]
-const LOCAL_PLATFORM: u8 = proto::PLATFORM_LINUX;
+pub(super) const LOCAL_PLATFORM: u8 = proto::PLATFORM_LINUX;
 #[cfg(win_mac_desktop)]
 use super::hosting::{lan_consent_expired, lan_visibility_changed, should_prompt_remember_popup};
 #[cfg(win_mac_desktop)]
@@ -392,14 +392,27 @@ impl Shared {
         )
     }
 
+    fn save_peer_details(&self, st: &mut St, id: &EndpointId, name: String, home: Vec<RelayUrl>) {
+        let Some(d) = st.store.get_mut(id) else { return };
+        // A non-empty local name may be a user-assigned alias.
+        let set_name = d.name.is_empty() && !name.is_empty();
+        let set_home = !home.is_empty() && d.relays != home;
+        if set_name { d.name = name; }
+        if set_home { d.relays = home; }
+        if set_name || set_home { self.save(st); }
+    }
+
     /// Status of a connected device from its connection's selected path.
     pub(super) fn path_status(&self, st: &mut St, id: &EndpointId) {
         let Some(p) = st.peers.get_mut(id) else { return };
         let Some(conn) = &p.conn else { return };
         let (kind, shown_rtt) = p.rtt_filter.sample(net::selected_path_sample(conn));
-        let stuck = kind == PathKind::Public
-            && !net::has_direct_path(conn)
-            && p.since.is_some_and(|t| t.elapsed() > UNREACHABLE_AFTER);
+        let stuck = if kind == PathKind::Public && !net::has_direct_path(conn) {
+            p.public_since.get_or_insert_with(Instant::now).elapsed() > UNREACHABLE_AFTER
+        } else {
+            p.public_since = None;
+            false
+        };
         p.status = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: shown_rtt, path: kind } };
         let direct = net::direct_addr(conn);
         if direct.is_some() {
@@ -418,27 +431,24 @@ impl Shared {
     /// Drops stale cached direct addresses for `id` after an active QUIC
     /// handshake abort (e.g. `CRYPTO_ERROR 120` from an unrelated QUIC service
     /// on an expired IP) while preserving any fresh live LAN discovery address.
-    pub(super) fn purge_cached_addrs(&self, st: &mut St, id: &EndpointId) -> bool {
-        let mut changed = false;
-        if let Some(d) = st.store.get_mut(id)
-            && !d.addrs.is_empty()
-        {
-            d.addrs.clear();
-            changed = true;
+    pub(super) fn purge_cached_addrs(&self, st: &mut St, id: &EndpointId, tried: Option<&[SocketAddr]>) -> bool {
+        let live = st.peers.get(id).and_then(|p| p.conn.as_ref()).and_then(net::direct_addr);
+        let keep = |a: &SocketAddr| tried.is_some_and(|old| Some(*a) == live || !old.contains(a));
+        let mut dirty = false;
+        if let Some(d) = st.store.get_mut(id) {
+            let count = d.addrs.len();
+            d.addrs.retain(keep);
+            dirty = count != d.addrs.len();
         }
+        let mut changed = dirty;
         if let Some(p) = st.peers.get_mut(id) {
-            p.view_hints.clear();
-            if p.reached_at.take().is_some() {
-                changed = true;
-            }
-            if !p.code_addrs.is_empty() {
-                p.code_addrs.clear();
-                changed = true;
-            }
+            let count = p.view_hints.len() + p.code_addrs.len();
+            p.view_hints.retain(|(a, _)| keep(a));
+            p.code_addrs.retain(keep);
+            changed |= count != p.view_hints.len() + p.code_addrs.len();
+            changed |= p.reached_at.take_if(|a| !keep(a)).is_some();
         }
-        if changed {
-            self.save(st);
-        }
+        if dirty { self.save(st); }
         changed
     }
 
@@ -483,6 +493,7 @@ impl Shared {
             if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) {
                 p.conn = Some(conn.clone());
                 p.rtt_filter.reset();
+                p.public_since = None;
                 p.since = Some(Instant::now());
             }
         }
@@ -501,20 +512,7 @@ impl Shared {
             _ => {}
         }
         self.heard(st, *id, event);
-        if let Some(d) = st.store.get_mut(id) {
-            let mut dirty = false;
-            if d.name.is_empty() && !name.is_empty() {
-                d.name = name;
-                dirty = true;
-            }
-            if !home.is_empty() && d.relays != home {
-                d.relays = home;
-                dirty = true;
-            }
-            if dirty {
-                self.save(st);
-            }
-        }
+        self.save_peer_details(st, id, name, home);
         self.path_status(st, id);
     }
 
@@ -689,14 +687,14 @@ impl Shared {
                 p.lan = Some((a, Instant::now()));
             }
         }
+        let home = relay_urls(&home);
         {
             let p = st.peers.entry(from).or_insert_with(Peer::new);
             if !name.is_empty() {
-                p.name = name;
+                p.name.clone_from(&name);
             }
-            let h = relay_urls(&home);
-            if !h.is_empty() {
-                p.home = h;
+            if !home.is_empty() {
+                p.home.clone_from(&home);
             }
             if !version.is_empty() {
                 p.version = version;
@@ -704,6 +702,7 @@ impl Shared {
         }
         self.said_platform(&mut st, &from, platform, form);
         self.heard(&mut st, from, event);
+        self.save_peer_details(&mut st, &from, name, home);
         // Waking a connected peer task here would make the two sides' hellos wake
         // each other forever; only an idle one (not connected) needs it.
         if st.peers.get(&from).is_none_or(|p| !p.running || p.conn.is_none()) {

@@ -22,7 +22,7 @@ use iroh_relay::server::{
     http_server::{BytesBody, Established, HyperHandler, HyperResult},
 };
 use rc_ident::{proof::unix_now, relay_code::RelayCode};
-use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::{runtime::{Handle, RuntimeFlavor}, sync::oneshot};
 use tracing::{info, warn};
 
 use crate::{
@@ -260,7 +260,8 @@ fn route(sh: &Arc<Shared>, f: fn(&Shared, &str) -> Result<String, Refusal>) -> H
 pub struct Relay {
     server: relay::Server,
     shared: Arc<Shared>,
-    _watch: tokio::task::JoinHandle<()>,
+    stop_watch: oneshot::Sender<()>,
+    watch: tokio::task::JoinHandle<()>,
 }
 
 impl Relay {
@@ -268,6 +269,8 @@ impl Relay {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let store = Store::new(&cfg.state_dir);
         store.upgrade()?;
+        // Sample before loading: a change during startup must be seen by the poller.
+        let stamps = roster_stamps(&store)?;
         let owners: Vec<(EndpointId, u32)> = store.owners()?.iter().map(|o| (o.id, o.code)).collect();
         let guests = guest_ids(store.guests()?);
         let kicked = store.kicked()?.into_iter().map(|k| (k.owner, k.guest));
@@ -297,8 +300,15 @@ impl Relay {
         sc.relay = Some(rc);
         sc.quic = cfg.enable_quic_addr_discovery.then(|| QuicConfig::new(cfg.quic_bind_addr()));
         let server = relay::Server::spawn(sc).await.map_err(|e| anyhow!("start the relay: {e:#}"))?;
-        let watch = tokio::spawn(watch_owners(shared.clone(), unix_now()));
-        Ok(Relay { server, shared, _watch: watch })
+        if let Err(err) = cfg.save_urls(&shared.urls) {
+            if let Err(stop) = server.shutdown().await {
+                warn!("shutdown after failing to save relay URLs: {stop:#}");
+            }
+            return Err(err);
+        }
+        let (stop_watch, stop) = oneshot::channel();
+        let watch = tokio::spawn(watch_owners(shared.clone(), unix_now(), stamps, stop));
+        Ok(Relay { server, shared, stop_watch, watch })
     }
 
     pub fn https_addr(&self) -> Option<std::net::SocketAddr> {
@@ -324,6 +334,9 @@ impl Relay {
     }
 
     pub async fn shutdown(self) -> Result<()> {
+        // Let any in-flight blocking status write finish before another relay starts.
+        drop(self.stop_watch);
+        self.watch.await?;
         self.server.shutdown().await.map_err(|e| anyhow!("{e:#}"))
     }
 
@@ -345,52 +358,51 @@ fn write_status(store: &Store, started: u64, now: u64, online: Vec<EndpointId>, 
     store.set_status(&Status { started, written: now, online, seen, meets })
 }
 
+type RosterStamps = [Option<SystemTime>; 3];
+
+fn roster_stamps(store: &Store) -> std::io::Result<RosterStamps> {
+    let stamp = |path| match std::fs::metadata(path) {
+        Ok(m) => m.modified().map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    Ok([stamp(store.owners_path())?, stamp(store.kicked_path())?, stamp(store.guests_path())?])
+}
+
 /// Picks up changes other processes make to `owners.txt`, `kicked.txt` and
 /// `guests.txt` within a quarter second (a kick on the management screen reaches
 /// the owner's watch at once), and writes `status.txt` (connected devices and
 /// temporary guests) when they change, looked at every 2 s.
 /// All filesystem metadata polls, reloads, and `sync_all()` writes run on
 /// Tokio's blocking pool so async relay packet forwarding never stalls.
-async fn watch_owners(sh: Arc<Shared>, started: u64) {
-    let op = sh.store.owners_path();
-    let kp = sh.store.kicked_path();
-    let gp = sh.store.guests_path();
-    let read_stamps = |op: &std::path::Path, kp: &std::path::Path, gp: &std::path::Path| {
-        (
-            std::fs::metadata(op).and_then(|m| m.modified()).ok(),
-            std::fs::metadata(kp).and_then(|m| m.modified()).ok(),
-            std::fs::metadata(gp).and_then(|m| m.modified()).ok(),
-        )
-    };
-    let mut last: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>) = {
-        let (op_c, kp_c, gp_c) = (op.clone(), kp.clone(), gp.clone());
-        tokio::task::spawn_blocking(move || read_stamps(&op_c, &kp_c, &gp_c))
-            .await
-            .unwrap_or((None, None, None))
-    };
+async fn watch_owners(sh: Arc<Shared>, started: u64, mut last: RosterStamps, mut stop: oneshot::Receiver<()>) {
     let mut shown: Option<(Vec<EndpointId>, Vec<ActiveMeet>)> = None;
     let mut written = 0;
     let mut tick = 0u32;
     loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::select! {
+            _ = &mut stop => return,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
         tick = tick.wrapping_add(1);
-        let (op_c, kp_c, gp_c) = (op.clone(), kp.clone(), gp.clone());
         let sh_bg = sh.clone();
-        let prev = last;
-        if let Ok((now, reloaded)) = tokio::task::spawn_blocking(move || {
-            let now = read_stamps(&op_c, &kp_c, &gp_c);
-            let reloaded = (now != prev).then(|| sh_bg.reload());
-            (now, reloaded)
+        match tokio::task::spawn_blocking(move || -> Result<_> {
+            let now = roster_stamps(&sh_bg.store)?;
+            if now != last {
+                let _guard = sh_bg.writing.lock().unwrap();
+                sh_bg.reload()?;
+            }
+            Ok(now)
         })
         .await
         {
-            last = now;
-            if let Some(res) = reloaded {
-                match res {
-                    Ok(()) => info!("roster changed: {} owner(s)", sh.policy.owner_count()),
-                    Err(e) => warn!("roster reload: {e:#}; keeping the previous list"),
-                }
+            Ok(Ok(now)) if now != last => {
+                last = now;
+                info!("roster changed: {} owner(s)", sh.policy.owner_count());
             }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => warn!("roster reload: {e:#}; keeping the previous list"),
+            Err(e) => warn!("roster poll task failed: {e}"),
         }
         if !tick.is_multiple_of(8) {
             continue;
@@ -436,7 +448,7 @@ pub async fn run(cfg: Config, public: &[String]) -> Result<()> {
     let mut relay = Relay::spawn(&cfg, resolved).await?;
     println!("rc-relay started  {}", hosts.join(" · "));
     match relay.first_code()? {
-        Some(code) => println!("Relay code (paste this on each of your computers under Settings -> Self-hosted Relay):\n{code}"),
+        Some(code) => println!("Relay code (paste this on each of your computers under Settings -> Private Relays):\n{code}"),
         None => println!("No relay codes available: run `rc-relay` in the container console and press n to create one"),
     }
     println!("Manage devices, groups, and kicks: run `rc-relay` in the container console");
@@ -450,6 +462,86 @@ pub async fn run(cfg: Config, public: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_roster_read_retries_the_same_timestamp() {
+        let dir = std::env::temp_dir().join(format!("rc-relay-reload-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let sh = Arc::new(Shared {
+            store: Store::new(&dir),
+            policy: Arc::new(Policy::new([], BTreeMap::new(), [])),
+            urls: Vec::new(),
+            seen: Mutex::default(),
+            writing: Mutex::default(),
+            roster: tokio::sync::watch::Sender::new(()),
+        });
+        let initial = roster_stamps(&sh.store).unwrap();
+        let id = iroh_base::SecretKey::from_bytes(&[42; 32]).public();
+        sh.store.join(id, 1, "laptop").unwrap();
+        // Status writes read owners and guests, but not the kick list.
+        let path = sh.store.kicked_path();
+        std::fs::write(&path, [0xff]).unwrap();
+        let failed = roster_stamps(&sh.store).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut updates = sh.roster.subscribe();
+        let (stop_watch, stop) = oneshot::channel();
+        let task = tokio::spawn(watch_owners(sh.clone(), unix_now(), initial, stop));
+        // The first status write is a barrier after eight real polling ticks.
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !dir.join("status.txt").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert!(!updates.has_changed().unwrap());
+        assert!(!sh.policy.is_owner(&id));
+        std::fs::write(&path, "").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        assert_eq!(roster_stamps(&sh.store).unwrap(), failed);
+        tokio::time::timeout(Duration::from_secs(3), updates.changed()).await.unwrap().unwrap();
+        assert!(sh.policy.is_owner(&id));
+        drop(stop_watch);
+        task.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_roster_watcher() {
+        let dir = std::env::temp_dir().join(format!("rc-relay-stop-{}", std::process::id()));
+        let mut cfg = Config {
+            state_dir: dir.clone(),
+            http_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_quic_addr_discovery: false,
+            ..Config::default()
+        };
+        cfg.tls.https_bind_addr = "127.0.0.1:0".parse().unwrap();
+        let resolved = cfg.resolve(&["127.0.0.1".into()]).await.unwrap();
+        let relay = Relay::spawn(&cfg, resolved).await.unwrap();
+        let watcher = relay.watch.abort_handle();
+        assert!(!watcher.is_finished());
+        tokio::time::timeout(Duration::from_secs(5), relay.shutdown()).await.unwrap().unwrap();
+        assert!(watcher.is_finished());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_bind_preserves_saved_urls() {
+        let dir = std::env::temp_dir().join(format!("rc-relay-bind-{}", std::process::id()));
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config {
+            state_dir: dir.clone(),
+            http_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_quic_addr_discovery: false,
+            ..Config::default()
+        };
+        cfg.tls.https_bind_addr = busy.local_addr().unwrap();
+        let old = cfg.resolve(&["127.0.0.1".into()]).await.unwrap();
+        cfg.save_urls(&old.urls).unwrap();
+        let new = cfg.resolve(&["127.0.0.2".into()]).await.unwrap();
+        assert_ne!(new.urls, old.urls);
+        assert!(Relay::spawn(&cfg, new).await.is_err());
+        assert_eq!(cfg.saved_urls().unwrap(), old.urls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn unreadable_status_is_not_replaced_and_recovery_keeps_history() {

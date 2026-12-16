@@ -253,7 +253,7 @@ pub(super) struct PathState {
 ///
 /// Only prunes if the number of non-relay paths is above [`MAX_NON_RELAY_PATHS`].
 ///
-/// Keeps paths that are open or of unknown status.
+/// Keeps open paths and fills spare slots with the most recently seen unknown paths.
 ///
 /// Always prunes paths that have unsuccessfully holepunched.
 ///
@@ -285,6 +285,8 @@ fn prune_non_relay_paths(paths: &mut FxHashMap<transports::Addr, PathState>) {
     let mut inactive = Vec::with_capacity(primary_paths.len());
     // paths where we attempted hole punching but it not successful
     let mut failed = Vec::with_capacity(primary_paths.len());
+    let mut unknown = Vec::new();
+    let mut open = 0;
 
     for (addr, state) in primary_paths {
         match state.status {
@@ -296,8 +298,9 @@ fn prune_non_relay_paths(paths: &mut FxHashMap<transports::Addr, PathState>) {
                 // paths where holepunching has been attempted and failed.
                 failed.push(addr.clone());
             }
-            _ => {
-                // ignore paths that are open or the status is unknown
+            PathStatus::Open => open += 1,
+            PathStatus::Unknown => {
+                unknown.push((addr.clone(), state.sources.values().copied().max()));
             }
         }
     }
@@ -313,14 +316,17 @@ fn prune_non_relay_paths(paths: &mut FxHashMap<transports::Addr, PathState>) {
     // sort the potentially prunable from most recently closed to least recently closed
     inactive.sort_by_key(|b| std::cmp::Reverse(b.1));
 
-    // Prune the "oldest" closed paths.
-    let old_inactive =
-        inactive.split_off(inactive.len().saturating_sub(MAX_INACTIVE_NON_RELAY_PATHS));
+    let free = MAX_NON_RELAY_PATHS.saturating_sub(open);
+    let keep_inactive = inactive.len().min(MAX_INACTIVE_NON_RELAY_PATHS).min(free);
+    let keep_unknown = free - keep_inactive;
+    if unknown.len() > keep_unknown {
+        unknown.sort_by_key(|b| std::cmp::Reverse(b.1));
+    }
 
-    // collect all the paths that should be pruned
     let must_prune: HashSet<_> = failed
         .into_iter()
-        .chain(old_inactive.into_iter().map(|(addr, _)| addr))
+        .chain(inactive.into_iter().skip(keep_inactive).map(|(addr, _)| addr))
+        .chain(unknown.into_iter().skip(keep_unknown).map(|(addr, _)| addr))
         .collect();
 
     paths.retain(|addr, _| !must_prune.contains(addr));
@@ -481,8 +487,11 @@ mod tests {
         prune_non_relay_paths(&mut paths);
 
         // Remove all failed paths -> down to 30
-        // Keep MAX_INACTIVE_NON_RELAY_PATHS, eg remove 5 usable but abandoned paths -> down to 20
-        assert_eq!(20, paths.len());
+        // Keep 15 unknown paths and the 10 newest of 15 inactive paths.
+        assert_eq!(25, paths.len());
+        for i in 20..25 {
+            assert!(!paths.contains_key(&ip_addr(i)));
+        }
 
         // Active paths should remain
         for i in 0..15 {
@@ -494,9 +503,29 @@ mod tests {
             assert!(!paths.contains_key(&ip_addr(i)));
         }
 
-        // Most recently abandoned (ports 30-34) should remain
-        for i in 30..35 {
+        // Most recently abandoned (ports 25-34) should remain
+        for i in 25..35 {
             assert!(paths.contains_key(&ip_addr(i)), "port {} should be kept", i);
+        }
+    }
+
+    #[test]
+    fn prune_bounds_unknown_without_losing_open_or_recently_closed() {
+        let mut paths = FxHashMap::default();
+        let now = Instant::now();
+        paths.insert(ip_addr(0), PathState { status: PathStatus::Open, ..Default::default() });
+        paths.insert(ip_addr(1), path_state_inactive(now));
+        for port in 2..52 {
+            let mut state = PathState::default();
+            state.sources.insert(Source::App, now + Duration::from_secs(port as u64));
+            paths.insert(ip_addr(port), state);
+            prune_non_relay_paths(&mut paths);
+        }
+        assert_eq!(paths.len(), MAX_NON_RELAY_PATHS);
+        assert!(paths.contains_key(&ip_addr(0)));
+        assert!(paths.contains_key(&ip_addr(1)));
+        for port in 24..52 {
+            assert!(paths.contains_key(&ip_addr(port)));
         }
     }
 

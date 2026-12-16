@@ -1,6 +1,6 @@
 use super::*;
 use super::hosting::hosting_over;
-use super::relay::{apply_relays, map_urls, relays_of};
+use super::relay::{map_urls, relays_of};
 
 const DISCOVERY_EVERY: Duration = Duration::from_secs(2);
 /// Cooldown before LAN discovery wakes `peer_loop` again to upgrade a
@@ -133,6 +133,8 @@ impl Shared {
     /// Closes the endpoint, waiting at most `wait`: after the connections
     /// have said goodbye, iroh closes its relay connections.
     pub(super) async fn close_endpoint(&self, wait: Duration) {
+        // Do not release the identity lock while a replacement is still binding.
+        let _gate = self.applied_relays.lock().await;
         let t = Instant::now();
         let ep = self.ep();
         match tokio::time::timeout(wait, ep.close()).await {
@@ -184,7 +186,7 @@ impl Shared {
     /// device hears of it, and the endpoint uses the relays now in them.
     /// Another relay in use voids the connection codes not used yet: they
     /// point at where this computer no longer is.
-    pub(super) fn settings_changed(&self, st: &mut St, before: net::Relays) {
+    pub(super) fn settings_changed(self: &Arc<Self>, st: &mut St, before: net::Relays) {
         let visible = self.lan_open(st);
         let toggled = self.lan_visibility.send_if_modified(|old| {
             if *old == visible { return false; }
@@ -220,8 +222,11 @@ impl Shared {
             }
         }
         if before != after {
-            let ep = self.ep();
-            tokio::spawn(async move { apply_relays(&ep, &before, &after).await });
+            if !after.public || after.own.is_empty() {
+                st.fallback = false;
+            }
+            let sh = self.clone();
+            self.rt.spawn(async move { sh.sync_relays().await });
             self.fallback_wake.notify_one();
         }
     }

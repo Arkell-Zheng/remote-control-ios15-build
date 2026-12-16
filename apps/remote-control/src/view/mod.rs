@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use clap::Args;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 pub use rc_viewer::control::StampedMsg;
@@ -86,7 +86,7 @@ pub struct ViewArgs {
     /// device's choice (for tests; not saved).
     #[arg(long)]
     fps: Option<u8>,
-    /// Device key file (default: %APPDATA%\remote-control\device.key); the
+    /// Device key file (default: device.key in the current user's app data directory); the
     /// session signs its proof with it, unless --proof-stdin.
     #[arg(long)]
     key: Option<PathBuf>,
@@ -188,6 +188,48 @@ impl CtrlTx {
     }
 }
 
+/// Keep pause reads lock-free, but serialize changes with the lobby line and
+/// reconnect banner. An aborted reader may still be finishing a message.
+#[derive(Default)]
+struct PauseStatus {
+    on: AtomicBool,
+    reader: Mutex<u64>,
+}
+
+impl PauseStatus {
+    fn load(&self, order: Ordering) -> bool {
+        self.on.load(order)
+    }
+
+    fn begin_reader(&self) -> u64 {
+        let mut reader = self.reader.lock().unwrap();
+        *reader += 1;
+        self.on.store(false, Ordering::SeqCst);
+        *reader
+    }
+
+    fn begin_reconnect(&self, emit: impl FnOnce(&'static str)) {
+        let mut reader = self.reader.lock().unwrap();
+        *reader += 1;
+        self.on.store(false, Ordering::SeqCst);
+        emit("connecting");
+    }
+
+    fn set(&self, reader: u64, on: bool, emit: impl FnOnce(&'static str)) {
+        let current = self.reader.lock().unwrap();
+        if *current != reader { return; }
+        self.on.store(on, Ordering::SeqCst);
+        emit(if on { "paused" } else { "resumed" });
+    }
+
+    fn report_connected(&self, emit: impl FnOnce(&'static str)) {
+        let _guard = self.reader.lock().unwrap();
+        if !self.load(Ordering::SeqCst) {
+            emit("connected");
+        }
+    }
+}
+
 struct Shared {
     ctrl: CtrlTx,
     caps: watch::Sender<u8>,
@@ -211,7 +253,7 @@ struct Shared {
     /// The host asks its user first (`Msg::Waiting`).
     waiting: AtomicBool,
     /// The host paused the picture: only a public relay between us.
-    paused: AtomicBool,
+    paused: PauseStatus,
     /// Why the host sends no picture now (`proto::HINT_*`).
     hint: std::sync::atomic::AtomicU8,
     /// When the host said Ctrl+Alt+Del did not go through.

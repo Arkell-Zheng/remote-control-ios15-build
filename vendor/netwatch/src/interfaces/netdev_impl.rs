@@ -199,9 +199,8 @@ const fn is_loopback(interface: &netdev::Interface) -> bool {
 
 /// Builds the machine's [`LocalAddresses`] from a raw `netdev` interface list.
 ///
-/// If there are no regular addresses it falls back to IPv4 link-local or IPv6
-/// unique-local addresses, because we know of environments where these are used
-/// with NAT to provide connectivity.
+/// Retain IPv6 ULAs alongside other addresses for LAN/VPN peers.
+/// IPv4 link-local is a fallback for environments using it with NAT.
 fn local_addresses(ifaces: &[netdev::Interface]) -> LocalAddresses {
     let mut loopback = Vec::new();
     let mut regular4 = Vec::new();
@@ -219,7 +218,13 @@ fn local_addresses(ifaces: &[netdev::Interface]) -> LocalAddresses {
             .ipv4
             .iter()
             .map(|a| IpAddr::V4(a.addr()))
-            .chain(iface.ipv6.iter().map(|a| IpAddr::V6(a.addr())));
+            // A DAD-only change must also change LocalAddresses: Interface equality
+            // ignores prefixes and would otherwise suppress the monitor update.
+            .chain(
+                iface.ipv6.iter().zip(&iface.ipv6_addr_flags)
+                    .filter(|(_, flags)| !flags.duplicated)
+                    .map(|(a, _)| IpAddr::V6(a.addr())),
+            );
 
         for ip in addrs {
             let ip = ip.to_canonical();
@@ -253,10 +258,9 @@ fn local_addresses(ifaces: &[netdev::Interface]) -> LocalAddresses {
         // if we have no usable IP addresses then be willing to accept
         // addresses we otherwise wouldn't, like:
         //   + 169.254.x.x (AWS Lambda uses NAT with these)
-        //   + IPv6 ULA (Google Cloud Run uses these with address translation)
         regular4 = linklocal4;
-        regular6 = ula6;
     }
+    regular6.extend(ula6);
     let mut regular = regular4;
     regular.extend(regular6);
 
@@ -269,9 +273,8 @@ fn local_addresses(ifaces: &[netdev::Interface]) -> LocalAddresses {
 impl LocalAddresses {
     /// Returns the machine's IP addresses.
     ///
-    /// If there are no regular addresses it will return any IPv4 link-local or
-    /// IPv6 unique-local addresses, because we know of environments where these
-    /// are used with NAT to provide connectivity.
+    /// Includes IPv6 unique-local addresses even on dual-stack networks.
+    /// IPv4 link-local addresses are only a fallback.
     pub fn new() -> Self {
         local_addresses(&snapshot())
     }
@@ -289,6 +292,33 @@ mod tests {
         dbg!(&addrs);
         assert!(!addrs.loopback.is_empty());
         assert!(!addrs.regular.is_empty());
+    }
+
+    #[test]
+    fn dual_stack_retains_ula() {
+        let mut iface = netdev::Interface::dummy();
+        iface.flags = IFF_UP;
+        iface.ipv4 = vec!["192.168.1.2/24".parse().unwrap()];
+        iface.ipv6 = vec!["fd00::2/64".parse().unwrap(), "fe80::2/64".parse().unwrap()];
+        iface.ipv6_addr_flags = vec![Default::default(); iface.ipv6.len()];
+        let ips = local_addresses(&[iface]).regular;
+        assert_eq!(ips, ["192.168.1.2", "fd00::2"].map(|ip| ip.parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn dad_failure_changes_local_addresses_without_removing_the_prefix() {
+        let mut iface = netdev::Interface::dummy();
+        iface.flags = IFF_UP;
+        iface.ipv6 = vec!["2001:db8::1/64".parse().unwrap(), "fd00::2/64".parse().unwrap()];
+        iface.ipv6_addr_flags = vec![Default::default(); 2];
+        iface.ipv6_addr_flags[1].temporary = true;
+        let before = local_addresses(std::slice::from_ref(&iface));
+        assert_eq!(before.regular.len(), 2);
+        iface.ipv6_addr_flags[0].duplicated = true;
+        let after = local_addresses(std::slice::from_ref(&iface));
+        assert_eq!(after.regular, ["fd00::2".parse::<IpAddr>().unwrap()]);
+        iface.ipv6_addr_flags[0].duplicated = false;
+        assert_eq!(local_addresses(&[iface]), before);
     }
 
     #[test]

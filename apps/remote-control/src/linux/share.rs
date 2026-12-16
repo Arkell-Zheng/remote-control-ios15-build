@@ -1,92 +1,41 @@
-//! An optional, one-shot transfer requires both a live backend grant and
-//! approval by the local user. No automatic clipboard monitoring or pasting.
+//! Automatic bidirectional text clipboard and system audio sharing for an
+//! approved desktop session.
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use iroh::endpoint::{Connection, RecvStream};
 use rc_proto::clipboard::{ClipOrder, encode_stream_header};
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     time::timeout,
 };
 
-use super::{Channels, Input, ReadSelection, consent::approved};
+use super::{Channels, ClipboardWrite};
 use crate::proto::{AudioCfg, Msg, STREAM_CLIPBOARD};
 
-async fn pause(input: &mpsc::Sender<Input>) -> Result<()> {
-    let (reply, released) = oneshot::channel();
-    input.send(Input::Pause(reply)).await?;
+pub(super) const CLIP_LIMIT: usize = 1024 * 1024;
+
+#[cfg(test)]
+async fn pause(input: &mpsc::Sender<super::Input>) -> Result<()> {
+    let (reply, released) = tokio::sync::oneshot::channel();
+    input.send(super::Input::Pause(reply)).await?;
     released.await?;
     Ok(())
-}
-
-impl Channels {
-    /// Stop admitting input before sending the barrier. The backend must
-    /// release all held keys/buttons and confirm the release before the
-    /// approval dialog can appear. A failed barrier ends the session.
-    async fn confirm(&self, conn: &Connection, peer: &str, purpose: &'static str) -> Result<bool> {
-        let _one_prompt = self.prompt.lock().await;
-        self.output.block();
-        if self.gate.enabled() {
-            // A full queue is transient. The deadline covers both admission
-            // and the backend's confirmation; on failure leave the gate shut.
-            timeout(Duration::from_secs(2), pause(&self.input)).await??;
-        }
-        let grant = crate::wayland::unlocked().await? && approved(conn, peer, purpose).await;
-        // Leave the gate closed while the window manager dismisses the dialog.
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        ensure!(
-            conn.close_reason().is_none() && crate::wayland::unlocked().await?,
-            "desktop session ended"
-        );
-        self.key.store(true, Ordering::Release);
-        self.output.resume();
-        Ok(grant)
-    }
-}
-
-struct Local {
-    click: mpsc::Sender<()>,
-    backend: mpsc::Sender<ReadSelection>,
-    ready: Arc<AtomicBool>,
-    gate: super::InputGate,
-}
-
-static LOCAL: Mutex<Option<Local>> = Mutex::new(None);
-
-pub fn can_share_text() -> bool {
-    LOCAL.lock().unwrap().as_ref().is_some_and(|s| {
-        s.gate.enabled() && s.ready.load(Ordering::Acquire) && !s.backend.is_closed()
-    })
-}
-
-pub fn share_text_once() -> bool {
-    LOCAL.lock().unwrap().as_ref().is_some_and(|s| {
-        s.gate.enabled()
-            && s.ready.load(Ordering::Acquire)
-            && !s.backend.is_closed()
-            && s.click.try_send(()).is_ok()
-    })
-}
-
-struct Registration;
-impl Drop for Registration {
-    fn drop(&mut self) {
-        LOCAL.lock().unwrap().take();
-    }
 }
 
 pub(super) type Offer = (u32, u32, u8, usize);
 
 pub(super) fn supported(offer: Offer) -> bool {
-    offer.0 != 0 && offer.2 == rc_viewer::clipboard::FORMAT_TEXT && (1..=65536).contains(&offer.3)
+    offer.0 != 0
+        && offer.2 == rc_viewer::clipboard::FORMAT_TEXT
+        && (1..=CLIP_LIMIT).contains(&offer.3)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +102,7 @@ async fn read_clip(
     })
 }
 
-/// The accept loop remains live during local consent, even with clipboard
+/// The accept loop remains live during the session, even with clipboard
 /// disabled. Bounded readers, per-stream deadlines and a single completed
 /// transfer keep the memory budget independent of the number of offers.
 pub(super) async fn incoming(
@@ -169,20 +118,19 @@ pub(super) async fn incoming(
             biased;
             Some(done) = readers.join_next(), if !readers.is_empty() => { done?; }
             next = conn.accept_uni(), if readers.len() < 4 => {
-                let mut stream=next?;
+                let mut stream = next?;
                 if !enabled || !gate.enabled() {
-                    let _=stream.stop(0u32.into());
+                    let _ = stream.stop(0u32.into());
                     continue;
                 }
-                let decisions=decisions.clone();
+                let decisions = decisions.clone();
                 let tx = sink.clone();
-                let report = gate.clone();
                 readers.spawn(async move {
                     match timeout(Duration::from_secs(5), read_clip(&mut stream, decisions)).await {
                         Ok(Some(copy)) => {
-                            if tx.try_send(copy).is_err() {
-                                report.reject("Clipboard busy. Please retry this transfer.".into());
-                            }
+                            // A newer decision already invalidated older queued transfers.
+                            // Wait for a slot rather than dropping the only current one.
+                            let _ = tx.send(copy).await;
                         }
                         _ => { let _ = stream.stop(0u32.into()); }
                     }
@@ -192,83 +140,77 @@ pub(super) async fn incoming(
     }
 }
 
-async fn send_once(
+async fn send_text(
     conn: &Connection,
     ch: &Channels,
-    backend: &mpsc::Sender<ReadSelection>,
+    text: &str,
     order: &mut ClipOrder,
 ) -> Result<()> {
-    let (request, answer) = oneshot::channel();
-    backend.try_send(request)?;
-    let text = answer.await??;
     ensure!(
-        (1..=65536).contains(&text.len()) && !text.contains('\0'),
-        "expected 1-65536 bytes of UTF-8 text"
-    );
-    ensure!(
-        crate::wayland::unlocked().await? && !backend.is_closed(),
-        "clipboard permission ended"
+        (1..=CLIP_LIMIT).contains(&text.len()) && !text.contains('\0'),
+        "expected 1-{CLIP_LIMIT} bytes of UTF-8 text"
     );
     let (seq, seen) = order.local_copy();
     let bytes = text.len() as u32;
     let format = rc_viewer::clipboard::FORMAT_TEXT;
-    let mut stream = conn.open_uni().await?;
-    ch.response
-        .send(Msg::ClipOffer {
-            seq,
-            seen,
-            format,
-            bytes,
-        })
-        .await?;
-    stream
-        .write_all(&encode_stream_header(seq, seen, format, bytes))
-        .await?;
-    stream.write_all(text.as_bytes()).await?;
-    stream.finish()?;
-    Ok(())
+    let result = timeout(Duration::from_secs(6), async {
+        let mut stream = conn.open_uni().await?;
+        ch.response.send(Msg::ClipOffer { seq, seen, format, bytes }).await?;
+        stream.write_all(&encode_stream_header(seq, seen, format, bytes)).await?;
+        stream.write_all(text.as_bytes()).await?;
+        stream.finish()?;
+        Ok::<(), anyhow::Error>(())
+    }).await.context("clipboard send timed out").and_then(|sent| sent);
+    if result.is_err() {
+        order.unsent();
+    }
+    result
 }
 
 pub(super) async fn clipboard(
     conn: &Connection,
-    peer: &str,
     ch: &Channels,
     mut transfers: mpsc::Receiver<Transfer>,
-    output: mpsc::Sender<String>,
-    backend: mpsc::Sender<ReadSelection>,
+    output: mpsc::Sender<ClipboardWrite>,
+    mut local_clips: mpsc::Receiver<String>,
 ) -> Result<()> {
-    let (click, mut actions) = mpsc::channel(1);
-    *LOCAL.lock().unwrap() = Some(Local {
-        click,
-        backend: backend.clone(),
-        ready: ch.ready.clone(),
-        gate: ch.gate.clone(),
-    });
-    let _registration = Registration;
     let mut order = ClipOrder::new(true);
     loop {
         tokio::select! {
-            Some(()) = actions.recv() => {
-                if !ch.gate.enabled() || backend.is_closed() || !ch.confirm(conn, peer, "Send the current text on your clipboard to this device once?").await? {
-                    continue;
+            Some(text) = local_clips.recv() => {
+                // A route pause may start while recv() waits. Retain the copy
+                // until the first frame and a usable path, never past revocation.
+                while ch.gate.enabled() && !local_clips.is_closed()
+                    && (!ch.ready.load(Ordering::Acquire) || !ch.output.permits(ch.output.generation()))
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                let result = timeout(Duration::from_secs(6), send_once(conn, ch, &backend, &mut order)).await;
-                if !matches!(result, Ok(Ok(()))) {
-                    crate::log!("clipboard transfer rejected, unavailable or timed out");
+                if ch.gate.enabled() && !local_clips.is_closed()
+                    && let Err(e) = send_text(conn, ch, &text, &mut order).await
+                {
+                    crate::log!("outbound clipboard sync failed: {e:#}");
                 }
             }
-            Some(Transfer{decision,text}) = transfers.recv() => {
-                let offer=decision.offer;
-                if ch.permitted(decision.generation) && *ch.clips.borrow()==Some(decision)
-                    && !output.is_closed() && order.apply(offer.0, offer.1)
-                    && ch.confirm(conn, peer, "Replace your clipboard with the text offered by this device?").await?
-                    && ch.gate.enabled() && output.try_send(text).is_ok()
+            Some(Transfer { decision, text }) = transfers.recv() => {
+                let offer = decision.offer;
+                if !ch.permitted(decision.generation) || *ch.clips.borrow() != Some(decision)
+                    || output.is_closed()
                 {
                     continue;
                 }
-                ch.response.send(Msg::VirtualDisplayError {
-                    message: "Clipboard access was denied or the text could not be transferred.".into(),
-                }).await?;
+                order.heard(offer.0);
+                let mut next = order.clone();
+                if next.apply(offer.0, offer.1) {
+                    let (applied, ack) = tokio::sync::oneshot::channel();
+                    if output.send(ClipboardWrite { text, applied }).await.is_ok()
+                        && let Ok(fresh) = ack.await
+                    {
+                        local_clips = fresh;
+                        order = next;
+                    } else {
+                        crate::log!("clipboard write was not confirmed");
+                    }
+                }
             }
         }
     }
@@ -294,26 +236,16 @@ impl Drop for AudioStop {
 
 pub(super) async fn audio(
     conn: &Connection,
-    peer: &str,
     ch: &Channels,
     mut enabled: watch::Receiver<bool>,
     red: Arc<AtomicU8>,
 ) -> Result<()> {
-    loop {
+    'listen: loop {
         enabled.wait_for(|on| *on).await?;
-        while !ch.ready.load(Ordering::Acquire) && *enabled.borrow() {
+        while (!ch.ready.load(Ordering::Acquire) || !ch.output.permits(ch.output.generation())) && *enabled.borrow() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if *enabled.borrow_and_update()
-            && ch
-                .confirm(
-                    conn,
-                    peer,
-                    "Share the sound playing on this computer for this session?",
-                )
-                .await?
-            && *enabled.borrow_and_update()
-        {
+        if *enabled.borrow_and_update() {
             let mut audio = AudioStop {
                 stop: Arc::default(),
                 worker: None,
@@ -323,9 +255,10 @@ pub(super) async fn audio(
                     audio.worker = Some(worker);
                     loop {
                         tokio::select! {
-                            result=enabled.wait_for(|on| !*on)=>{result?;break;}
-                            _=tokio::time::sleep(Duration::from_millis(100))=>{
-                                if audio.worker.as_ref().is_none_or(|w|w.is_finished()){break;}
+                            result = enabled.wait_for(|on| !*on) => { result?; break; }
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                                if !ch.output.permits(ch.output.generation()) { continue 'listen; }
+                                if audio.worker.as_ref().is_none_or(|w| w.is_finished()) { break; }
                             }
                         }
                     }
@@ -334,8 +267,6 @@ pub(super) async fn audio(
             }
         }
         if *enabled.borrow_and_update() {
-            // Reset the request as well as the viewer switch so retrying
-            // always requires another explicit local grant.
             ch.audio.send_replace(false);
             ch.response
                 .send(Msg::Audio(AudioCfg {
@@ -344,7 +275,7 @@ pub(super) async fn audio(
                 }))
                 .await?;
             ch.gate
-                .reject("Audio sharing was declined or the system monitor is unavailable.".into());
+                .reject("Audio sharing is unavailable on this computer.".into());
         }
     }
 }
@@ -352,6 +283,51 @@ pub(super) async fn audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_write_discards_only_pre_write_observations() {
+        let (mut tx, mut stale) = mpsc::channel(2);
+        tx.try_send("old".into()).unwrap();
+        let (applied, mut ack) = tokio::sync::oneshot::channel();
+        let copy = ClipboardWrite { text: "remote".into(), applied };
+        assert_eq!(copy.confirm(&mut tx), "remote");
+        tx.try_send("new".into()).unwrap();
+        let mut local = ack.try_recv().unwrap();
+        assert_eq!(local.try_recv().unwrap(), "new");
+        assert!(local.is_empty());
+        assert_eq!(stale.try_recv().unwrap(), "old");
+        assert!(stale.is_closed());
+    }
+
+    #[tokio::test]
+    async fn outbound_failure_rolls_back_before_the_next_inbound_copy() -> Result<()> {
+        use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets::Minimal};
+        let bind = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0").unwrap();
+        let alpn = b"test/clip";
+        let host = bind().alpns(vec![alpn.to_vec()]).bind().await?;
+        let peer = bind().bind().await?;
+        let addr = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (remote, local) = tokio::join!(peer.connect(addr, alpn), async {
+            host.accept().await.unwrap().await
+        });
+        let (_remote, local) = (remote?, local?);
+        let (mut ch, _input) = super::super::tests::test_channels();
+        // The control receiver was dropped: open_uni succeeds but no offer can be sent.
+        let mut order = ClipOrder::new(true);
+        assert!(send_text(&local, &ch, "fixture", &mut order).await.is_err());
+        assert!(order.apply(1, 0));
+        let (full, _rx) = mpsc::channel(1);
+        full.try_send(Msg::Waiting)?;
+        ch.response = full;
+        let err = send_text(&local, &ch, "fixture", &mut order).await.unwrap_err();
+        assert_eq!(err.to_string(), "clipboard send timed out");
+        assert!(order.apply(2, 0));
+        local.close(0u32.into(), b"test");
+        assert!(send_text(&local, &ch, "fixture", &mut order).await.is_err());
+        assert!(order.apply(3, 0));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rejection_does_not_shift_the_next_transfer() {
@@ -373,8 +349,8 @@ mod tests {
         tokio::pin!(waiting);
         tokio::select! {
             biased;
-            _=&mut waiting=>panic!("authorized too early"),
-            _=tokio::task::yield_now()=>{}
+            _ = &mut waiting => panic!("authorized too early"),
+            _ = tokio::task::yield_now() => {}
         }
         tx.send_replace(Some(accepted));
         assert_eq!(waiting.await, Some(accepted));
@@ -384,7 +360,7 @@ mod tests {
             (2, 0, 1, 33),
             (2, 0, 2, 32),
             (2, 0, 1, 0),
-            (2, 0, 1, 65537),
+            (2, 0, 1, CLIP_LIMIT + 1),
         ] {
             assert_eq!(permission(rx.clone(), other).await, None);
         }
@@ -394,18 +370,21 @@ mod tests {
     #[tokio::test]
     async fn pause_waits_for_both_queue_space_and_backend_release() {
         let (tx, mut rx) = mpsc::channel(1);
-        assert!(tx.try_send(Input::Event(Msg::ReleaseAll)).is_ok());
+        assert!(tx.try_send(super::super::Input::Event(Msg::ReleaseAll)).is_ok());
         let barrier = pause(&tx);
         tokio::pin!(barrier);
         tokio::select! {
             biased;
-            _=&mut barrier=>panic!("a full queue must not cancel a grant"),
-            _=tokio::task::yield_now()=>{}
+            _ = &mut barrier => panic!("a full queue must not cancel a grant"),
+            _ = tokio::task::yield_now() => {}
         }
         let _ = rx.recv().await;
         let ack = tokio::select! {
-            _=&mut barrier=>panic!("must wait for release"),
-            event=rx.recv()=>match event{Some(Input::Pause(ack))=>ack,_=>panic!("missing barrier")}
+            _ = &mut barrier => panic!("must wait for release"),
+            event = rx.recv() => match event {
+                Some(super::super::Input::Pause(ack)) => ack,
+                _ => panic!("missing barrier"),
+            }
         };
         ack.send(()).unwrap();
         barrier.await.unwrap();

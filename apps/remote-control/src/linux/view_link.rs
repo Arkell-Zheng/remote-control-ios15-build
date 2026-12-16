@@ -3,6 +3,7 @@
 use super::{ViewArgs, gui::Wake};
 use crate::{
     codec::Picture,
+    i18n::tr,
     net,
     proto::{self, Msg, Quality, read_msg},
 };
@@ -160,18 +161,20 @@ pub(super) async fn connect(
     let device = net::load_key(&args.key.unwrap_or_else(net::default_key_path))?;
     let session = SecretKey::generate();
     let proof = crate::ident::issue(&device, session.public());
+    let mut own = args.relay;
     let mut via = args.via;
+    if args.no_public {
+        own.retain(|u| net::public_index(u).is_none());
+        via.retain(|u| net::public_index(u).is_none());
+    }
     if via.is_empty() {
-        via = args.relay.clone();
+        via = own.clone();
         if !args.no_public && via.is_empty() {
             via = net::public_relays();
         }
     }
-    if args.no_public {
-        via.retain(|u| net::public_index(u).is_none());
-    }
     let relays = net::Relays {
-        own: args.relay,
+        own,
         public: !args.no_public,
         theirs: via.clone(),
         token: Some(proof.clone()),
@@ -190,7 +193,7 @@ pub(super) async fn connect(
             result
         }
         Some(net::DialResult::Failed(e)) => Err(e.into()),
-        Some(net::DialResult::TimedOut) => Err(anyhow::anyhow!("Connection timed out")),
+        Some(net::DialResult::TimedOut) => Err(anyhow::anyhow!("{}", tr("连接超时", "Connection timed out"))),
         None => Ok(()),
     };
     ep.close().await;
@@ -288,7 +291,7 @@ async fn stream(
         r=read(rx,ui.clone(),ctrl.clone(),clip.clone(),offer)=>r,
         r=write(tx,control,actions,clip.clone(),ui.clone())=>r,
         r=receive(conn.clone(),ui.clone(),offers)=>r,
-        _=video=>Err(anyhow::anyhow!("Video stream ended")),
+        _=video=>Err(anyhow::anyhow!("{}", tr("视频流已结束", "Video stream ended"))),
         reason=conn.closed()=>Err(reason.into()),
     }
 }
@@ -361,8 +364,8 @@ async fn read(
                 s.current = current as usize;
                 s.displays = list.into_iter().map(|m| m.name).collect();
             }),
-            Msg::Waiting => ui.status("Waiting for permission on the host"),
-            Msg::Paused { on } => ui.status(if on { "Paused" } else { "Connected" }),
+            Msg::Waiting => ui.status(tr("等待对方允许", "Waiting for permission on the host")),
+            Msg::Paused { on } => ui.status(if on { tr("已暂停", "Paused") } else { tr("已连接", "Connected") }),
             Msg::VirtualDisplayError { message } => {
                 // Older hosts use this notice rather than a separate permissions
                 // message. It can only revoke privileges, never restore them.
@@ -381,14 +384,12 @@ async fn read(
                 ui.sound.set(false);
                 let _ = ui.proxy.send_event(Wake::Repaint);
             }
-            Msg::Hint { what } => ui.update(|s| {
-                s.hint = match what {
-                    proto::HINT_NONE => None,
-                    proto::HINT_LOCKED => Some("Host locked"),
-                    proto::HINT_NO_DISPLAY => Some("No display"),
-                    proto::HINT_ELEVATED => Some("Elevated window — install host service"),
-                    _ => Some("Host display unavailable"),
-                };
+            Msg::Hint { what } => ui.status(match what {
+                proto::HINT_NONE => tr("已连接", "Connected"),
+                proto::HINT_LOCKED => tr("对方已锁屏", "Host locked"),
+                proto::HINT_NO_DISPLAY => tr("无可用显示器", "No display"),
+                proto::HINT_ELEVATED => tr("当前焦点为管理员窗口，请安装后台服务", "Elevated window — install host service"),
+                _ => tr("对方画面暂不可用", "Host display unavailable"),
             }),
             Msg::Ping { t_us } => {
                 let _ = ctrl.send(Msg::Pong { t_us });

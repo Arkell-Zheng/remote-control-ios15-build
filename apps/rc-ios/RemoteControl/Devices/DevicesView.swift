@@ -108,7 +108,14 @@ struct DevicesView: View {
 
     private var emptyHint: String {
         let extra = model.ownRelayCount > 0 ? " · 已配置 \(model.ownRelayCount) 个自建中转" : ""
-        return "同一局域网的电脑会自动出现；远程连接请点右上角 +\(extra)"
+        switch emptyState {
+        case .scanning, .nothingOnline:
+            return "同一局域网的电脑会自动出现；远程连接请点右上角 +\(extra)"
+        case .lanDenied:
+            return "请在「设置 › 隐私与安全性 › 本地网络」中允许本地网络权限；远程连接请点右上角 +\(extra)"
+        case .noLan, .engineDown:
+            return "远程连接请点右上角 +\(extra)"
+        }
     }
 
     /// For example "2 台在线 · 本机 ab12cd34ef" (iOS 26 and later only).

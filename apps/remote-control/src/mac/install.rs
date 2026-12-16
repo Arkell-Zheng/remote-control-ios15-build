@@ -118,7 +118,7 @@ pub fn report_to_lobby(_user_key: Option<&Path>) -> Result<()> {
 
 pub fn install(_allow: &[EndpointId], _user_key: Option<&Path>, _lobby: Option<u32>) -> Result<()> {
     bail!(
-        "the background service is Windows only; on a Mac, `remote-control set autostart on` (or the lobby's settings) starts the lobby at login"
+        "the background service is Windows only; on a Mac, `remote-control set boot on` (or the lobby's settings) starts the lobby at login"
     )
 }
 

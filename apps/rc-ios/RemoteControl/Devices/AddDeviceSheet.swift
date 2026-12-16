@@ -31,7 +31,10 @@ struct AddDeviceSheet: View {
                     }
                     .labelStyle(.titleAndIcon)
                 } footer: {
-                    Text("扫描电脑显示的二维码，或粘贴电脑复制的连接码，再点「添加」。自建中转码添加后，同一中转下的电脑都能连。")
+                    Text(model.tr(
+                        "扫描电脑二维码或粘贴连接码（rc1…）添加电脑；中转码（rcr1…）仅添加中转线路，连接电脑仍需其连接码。",
+                        "Scan a computer's QR code or paste its connection code (rc1…) to add it. Relay codes (rcr1…) only add a relay route; you still need the computer's connection code."
+                    ))
                 }
                 if let feedback = model.pasteFeedback {
                     Section {

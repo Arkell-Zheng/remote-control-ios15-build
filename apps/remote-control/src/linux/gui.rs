@@ -5,6 +5,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use egui::{ViewportId, epaint};
 use egui_wgpu::wgpu;
 use std::{
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -79,12 +80,12 @@ struct Host {
 }
 
 const CJK_FONTS: &[&str] = &[
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/source-han-sans/SourceHanSansCN-Regular.otf",
     "/usr/share/fonts/opentype/adobe/SourceHanSansCN-Regular.otf",
     "/usr/share/fonts/adobe-source-han-sans-cn/SourceHanSansCN-Regular.otf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
@@ -98,16 +99,21 @@ fn is_sfnt_font(data: &[u8]) -> bool {
         && data.len() >= 12
 }
 
-fn fc_match_path(output: &[u8]) -> Option<&std::path::Path> {
-    let path = std::path::Path::new(std::str::from_utf8(output).ok()?.trim());
-    path.is_absolute().then_some(path)
+fn fc_match_face(output: &[u8]) -> Option<(PathBuf, u32)> {
+    let (file, index) = std::str::from_utf8(output)
+        .ok()?
+        .trim_end_matches(['\r', '\n'])
+        .split_once('\t')?;
+    let path = PathBuf::from(file);
+    path.is_absolute().then_some((path, index.parse().ok()?))
 }
 
-fn run_fc_match() -> Option<Vec<u8>> {
+fn run_fc_match() -> Option<(PathBuf, u32)> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = Command::new("fc-match")
-        .args(["-f", "%{file}", ":lang=zh"])
+        // Bare "zh" can match a Latin font or the Japanese face of Noto CJK.
+        .args(["-f", "%{file}\t%{index}", ":lang=zh-cn"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -130,16 +136,33 @@ fn run_fc_match() -> Option<Vec<u8>> {
     }
     let mut out = Vec::new();
     child.stdout.take()?.read_to_end(&mut out).ok()?;
-    Some(out)
+    fc_match_face(&out)
 }
 
-fn cjk_font() -> Option<Vec<u8>> {
-    if let Some(font) = CJK_FONTS.iter().find_map(|file| std::fs::read(file).ok().filter(|data| is_sfnt_font(data))) {
-        return Some(font);
+fn font_face(data: Vec<u8>, index: u32) -> Option<egui::FontData> {
+    if !is_sfnt_font(&data) {
+        return None;
     }
-    // fontconfig is optional, including on minimal desktop images.
-    let stdout = run_fc_match()?;
-    std::fs::read(fc_match_path(&stdout)?).ok().filter(|data| is_sfnt_font(data))
+    // egui panics on an out-of-range face, e.g. after a font cache goes stale.
+    let faces = if data.starts_with(b"ttcf") {
+        u32::from_be_bytes(data[8..12].try_into().unwrap())
+    } else {
+        1
+    };
+    if index >= faces {
+        return None;
+    }
+    let mut font_data = egui::FontData::from_owned(data);
+    font_data.index = index;
+    Some(font_data)
+}
+
+fn cjk_font() -> Option<egui::FontData> {
+    // A fixed path alone cannot select a locale-specific face in a collection.
+    run_fc_match()
+        .into_iter()
+        .chain(CJK_FONTS.iter().map(|file| (PathBuf::from(file), 0)))
+        .find_map(|(file, index)| font_face(std::fs::read(file).ok()?, index))
 }
 
 impl Shell {
@@ -156,11 +179,9 @@ impl Shell {
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
         // Linux's default egui fonts omit CJK. Use system fonts if installed.
-        if let Some(data) = cjk_font() {
+        if let Some(font) = cjk_font() {
             let mut fonts = egui::FontDefinitions::default();
-            fonts
-                .font_data
-                .insert("CJK".into(), Arc::new(egui::FontData::from_owned(data)));
+            fonts.font_data.insert("CJK".into(), Arc::new(font));
             for names in fonts.families.values_mut() {
                 names.push("CJK".into());
             }
@@ -674,16 +695,26 @@ mod tests {
 
     #[test]
     fn cjk_font_paths_and_fc_match_output() {
-        use super::{CJK_FONTS, fc_match_path, is_sfnt_font};
+        use super::{CJK_FONTS, fc_match_face, is_sfnt_font};
         use std::path::Path;
         for family in ["NotoSansCJK", "SourceHanSansCN", "wqy-microhei", "wqy-zenhei", "DroidSansFallback"] {
             assert!(CJK_FONTS.iter().any(|p| Path::new(p).is_absolute() && p.contains(family)));
         }
-        assert_eq!(fc_match_path(b"/usr/share/fonts/a b.ttc\n"), Some(Path::new("/usr/share/fonts/a b.ttc")));
-        assert_eq!(fc_match_path(b" \n"), None);
-        assert_eq!(fc_match_path(b""), None);
-        assert_eq!(fc_match_path(b"relative.otf"), None);
-        assert_eq!(fc_match_path(b"\xff"), None);
+        assert_eq!(
+            fc_match_face(b"/usr/share/fonts/a b.ttc\t2\n"),
+            Some(("/usr/share/fonts/a b.ttc".into(), 2))
+        );
+        assert_eq!(fc_match_face(b"/a.otf\t0"), Some(("/a.otf".into(), 0)));
+        assert_eq!(fc_match_face(b" \n"), None);
+        assert_eq!(fc_match_face(b""), None);
+        assert_eq!(fc_match_face(b"relative.otf"), None);
+        assert_eq!(fc_match_face(b"relative.otf\t0"), None);
+        assert_eq!(fc_match_face(b"\xff"), None);
+        assert_eq!(fc_match_face(b"/\xff\t2"), None);
+        assert_eq!(fc_match_face(b"/a.ttc"), None);
+        assert_eq!(fc_match_face(b"/a.ttc\t"), None);
+        assert_eq!(fc_match_face(b"/a.ttc\t-1"), None);
+        assert_eq!(fc_match_face(b"/a.ttc\t4294967296"), None);
         for magic in [b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf"] {
             let mut buf = magic.to_vec();
             buf.resize(12, 0);
@@ -692,6 +723,15 @@ mod tests {
         assert!(!is_sfnt_font(b"OTTO"));
         assert!(!is_sfnt_font(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00"));
         assert!(!is_sfnt_font(b"STARTFONT 2.1\n"));
+    }
+
+    #[test]
+    fn font_data_uses_the_selected_collection_face() {
+        use super::font_face;
+        let ttc = b"ttcf\0\x01\0\0\0\0\0\x03";
+        assert_eq!(font_face(ttc.to_vec(), 2).unwrap().index, 2);
+        assert!(font_face(ttc.to_vec(), 3).is_none());
+        assert!(font_face(b"OTTO\0\0\0\0\0\0\0\0".to_vec(), 1).is_none());
     }
 
     #[test]

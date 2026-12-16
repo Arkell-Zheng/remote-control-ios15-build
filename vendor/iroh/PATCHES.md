@@ -36,3 +36,9 @@
 | `src/socket.rs` | QAD 暂时缺失时，按地址族和绑定端口保留最近有效候选，最长 5 分钟；缺值和本地刷新不续期，沿用已有周期检查。重大网络切换清空缓存并拒绝旧探测结果。 | 避免一次探测未取得公网映射就撤掉直连候选，也避免换网后继续广播旧映射。本地回归覆盖换网、迟到报告、持续缺值到期；不等同于真实 WAN 连通性验收。 |
 | `src/net_report.rs`、`src/net_report/report.rs`、`src/socket.rs` | 解耦 QAD 观测时间戳并在 5 分钟 `RecentQad` 到期前 4 分钟主动重探；`mapping_varies_by_dest` 改为 `Option<bool>` 区分“未知”与“已确认不变化”；补充 QAD 观测与重探调试日志（2026-12-14） | 避免 5 分钟缓存刚好过期瞬间丢掉公网映射导致打洞窗口掉空，同时避免单目标探测未完成时把 NAT 类型误判为确定状态 |
 | `src/socket/remote_map/remote_state.rs` | ① 按 `ConnId` 独立退避处理 `NotEnoughAddresses` / `Multipath` 错误，跳过已关闭的 client 连接并按连接重试；② 触发 `abandoned_path` 前检查同对端是否仍有其他存活连接使用该路径（2026-12-14） | 单条连接路径不足或异常关闭不再全局拖死同对端其他连接；多连接并存时关闭一条不再误杀另一条的已连通直连路径 |
+| `src/socket.rs`、`src/net_report.rs` | 全量请求先合并再尝试获取锁，释放锁后才通知完成；重大变化清历史 RTT，双栈全量 QAD 提前结束要求至少两份 IPv4 观测 | 端口映射更新不复用旧网的 QAD，IPv6 的第二份回报不能代替 IPv4 |
+| `src/socket/remote_map/remote_state.rs`、`remote_state/path_state.rs` | 选路排除关闭中路径；成功轮次共享节流，失败按连接独立退避并继续选其他发起方；保留开放路径、最近至多 10 条关闭路径，未验证地址按最新来源填剩余名额 | 防止误选、兄弟连接饥饿和 LAN 候选无界积累 |
+| `src/socket.rs`、`src/socket/transports/relay/actor.rs` | abort 同步释放首选端口；最后一台中转移除时清除 home、撤销旧 actor 常连身份，过期报告不能恢复已移除的 URL | 防止端口泄漏和继续通告已移除的中转 |
+| `src/socket/transports/relay/actor.rs` | TCP 退避仍可用 UDP，换令牌或 rebind 时重建 socket、清空观测并重新探测；开探时退出 idle；连接态公平轮询，暂存 TCP 数据优先占用空位 | 取代早期复用旧 socket 和固定 UDP 接收优先的策略，切网后不能沿用旧路径或饿死 TCP 控制帧 |
+| `src/net_report.rs` | IPv4 和 IPv6 的 QAD 地址观察任务跟随端点关闭和保留连接的生命周期；提前收齐报告只取消其余探测 | 避免已保留的连接停止跟踪公网映射变化 |
+| `src/socket.rs` | 依据同一份网卡快照过滤 DAD 失败的 IPv6 直连候选，包括显式绑定和同 IP 的缓存 QAD；保留可用的临时 IPv6 | 避免发布已冲突的地址、占用直连候选名额 |

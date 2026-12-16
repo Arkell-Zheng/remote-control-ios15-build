@@ -229,6 +229,78 @@ fn issue31_restore_compares_original_target_and_geometry_not_count() {
     assert!(same_saved_layout(&[p], &[m,sig], &[q], &[m,sig]));
 }
 
+fn issue68_dual_layout() -> ([DISPLAYCONFIG_PATH_INFO; 2], [DISPLAYCONFIG_MODE_INFO; 4]) {
+    let adapter = LUID { HighPart: 7, LowPart: 31 };
+    let mut paths = [DISPLAYCONFIG_PATH_INFO::default(); 2];
+    let mut modes = [DISPLAYCONFIG_MODE_INFO::default(); 4];
+    for (i, (x, height, hz)) in [(-2560, 1600, 300), (0, 1440, 60)].into_iter().enumerate() {
+        let path = &mut paths[i];
+        path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        path.sourceInfo.adapterId = adapter;
+        path.sourceInfo.id = i as u32;
+        path.sourceInfo.Anonymous.modeInfoIdx = i as u32;
+        path.targetInfo.adapterId = adapter;
+        path.targetInfo.id = 8448 + i as u32;
+        path.targetInfo.targetAvailable = true.into();
+        path.targetInfo.Anonymous.modeInfoIdx = 2 + i as u32;
+        path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL { Numerator: hz, Denominator: 1 };
+        modes[i] = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+            adapterId: adapter, id: path.sourceInfo.id, ..Default::default() };
+        modes[i].Anonymous.sourceMode.width = 2560;
+        modes[i].Anonymous.sourceMode.height = height;
+        modes[i].Anonymous.sourceMode.position.x = x;
+        let mut signal = fixture_signal(adapter, path.targetInfo.id);
+        signal.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cx = 2560;
+        signal.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cy = height;
+        signal.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq = path.targetInfo.refreshRate;
+        modes[2 + i] = signal;
+    }
+    (paths, modes)
+}
+
+#[test]
+fn issue68_rejects_300_to_240_hz_on_path_or_signal() {
+    let (saved, modes) = issue68_dual_layout();
+    assert!(same_saved_layout(&saved, &modes, &saved, &modes));
+    for (path_hz, signal_hz, field) in [(240, 300, "refresh rate"), (300, 240, "signal refresh rate"), (240, 240, "refresh rate")] {
+        let (mut active, mut live) = (saved, modes);
+        active[0].targetInfo.refreshRate.Numerator = path_hz;
+        live[2].Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq.Numerator = signal_hz;
+        let err = check_saved_layout(&saved, &modes, &active, &live, &[]).unwrap_err();
+        assert!(err.to_string().contains(&format!("differs: {field}: expected 300/1, got 240/1")));
+        let detail = recovery::recovery_outputs(&active, &live, &[], Some(&active));
+        assert!(detail.contains(&format!("target=7:31:8448 src=(-2560,0) 2560x1600 path={path_hz}/1 signal=2560x1600@{signal_hz}/1")));
+        assert!(detail.contains("target=7:31:8449 src=(0,0) 2560x1440 path=60/1 signal=2560x1440@60/1"));
+    }
+}
+
+#[test]
+fn issue68_swapped_primary_blocks_passive_restore_and_explains_local_recovery_without_writes() {
+    use super::recovery::check_saved_layout_with_all;
+    let (paths, modes) = issue68_dual_layout();
+    // Both targets remain available. Neither re-anchoring the left screen
+    // nor actually exchanging the screens' positions is a valid restore.
+    for right_x in [2560, -2560] {
+        let mut swapped = modes;
+        swapped[0].Anonymous.sourceMode.position.x = 0;
+        swapped[1].Anonymous.sourceMode.position.x = right_x;
+        let validate = || check_saved_layout_with_all(&paths, &modes, &paths, &swapped, &[], Some(&paths));
+        assert!(validate().unwrap_err().to_string().contains("position: expected (-2560,0), got (0,0)"));
+        for temp in [false, true] {
+            let mut samples = 0;
+            let err = recover_visible_layout(validate().is_ok(), temp, false,
+                |_| panic!("passive mismatch must not write, retire a temporary output or roll back"),
+                |rollback| { assert!(!rollback); samples += 1; Some(validate().is_ok()) }, || {}).unwrap_err();
+            assert_eq!(samples, if temp { 0 } else { 20 });
+            let msg = err.to_string();
+            assert!(msg.contains("被控机大厅") && msg.contains("设置 → 虚拟屏"));
+            let (_, after_restore) = msg.split_once("「恢复显示布局」").unwrap();
+            assert!(after_restore.contains("若仍失败，请核对所有屏幕，确认布局正常后再点击「接受当前布局」"));
+            assert!(msg.contains("Restore display layout") && msg.contains("Accept current layout"));
+        }
+    }
+}
+
 #[test]
 fn issue43_visible_recovery_does_not_write_on_reconnect_and_rolls_back_a_failed_apply() {
     use std::cell::Cell;
@@ -500,6 +572,9 @@ fn same_saved_layout_allows_extra_managed_virtual_but_rejects_extra_physical() {
     // 1. Original physical restored + extra managed virtual display -> allowed
     let live_with_vextra = [make_path(gpu, 0, 10, 0), make_path(vda, 1, 262, 1)];
     let live_modes = [make_mode(gpu, 0, 0, 1920, 1080), make_mode(vda, 1, 1920, 1920, 1080), sig];
+    let detail = recovery::recovery_outputs(&live_with_vextra, &live_modes, &[v_extra.clone()], Some(&live_with_vextra));
+    assert!(detail.contains("target=0:2:262") && detail.contains("signal=? managed_virtual"));
+    assert!(!detail.contains(&v_extra.device_name) && !detail.contains(&v_extra.id));
     assert!(same_saved_layout_with_managed(
         &saved_paths, &saved_modes, &live_with_vextra, &live_modes, &[v_extra.clone()]
     ));

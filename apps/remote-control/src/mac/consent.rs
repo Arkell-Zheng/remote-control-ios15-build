@@ -78,7 +78,10 @@ pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -
         (_, false) => format!("{name} 请求控制本机"),
     };
     let what = match kind {
-        Kind::Trusted => tr("信任设备", "Trusted device"),
+        Kind::Trusted => tr(
+            "信任设备（「始终允许」将设为我的设备，免确认远控及远程管理）",
+            "Trusted device (\"Always Allow\" adds to My Devices for unattended control & management)",
+        ),
         Kind::New { via_code: true } => tr("临时设备 · 经连接码", "Temporary device · via code"),
         Kind::New { via_code: false } => tr("临时设备 · 来自局域网", "Temporary device · on LAN"),
         Kind::Remember => tr("同意后仅互相可见，控制仍需确认", "Visible after agreeing; control still asks"),

@@ -34,6 +34,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::Deserialize;
 use tracing::{info, warn};
 
+// RelayCode::encode stores each URL length in one byte and permits up to four URLs.
+const MAX_PUBLIC_URLS: usize = 4;
+const MAX_RELAY_URL_LEN: usize = 255;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -136,8 +140,8 @@ impl Config {
     }
 
     fn check(&self) -> Result<()> {
-        if self.public_urls.len() > 4 {
-            bail!("public_urls: give at most 4 URLs clients reach this relay at");
+        if self.public_urls.len() > MAX_PUBLIC_URLS {
+            bail!("public_urls: give at most {MAX_PUBLIC_URLS} URLs clients reach this relay at");
         }
         if self.tls.cert_mode != CertMode::SelfSigned {
             if self.tls.manual_cert_path.is_none() || self.tls.manual_key_path.is_none() {
@@ -147,7 +151,7 @@ impl Config {
                 bail!("public_urls: a certificate file is for a name; give the URLs it is for");
             }
         }
-        self.configured_urls().map(|_| ())
+        check_url_lengths(&self.configured_urls()?)
     }
 
     fn configured_urls(&self) -> Result<Vec<RelayUrl>> {
@@ -180,21 +184,40 @@ impl Config {
     /// The addresses and the TLS setup. `public`: hosts or IPs to use instead
     /// of the ones found (`serve --public`).
     pub async fn resolve(&self, public: &[String]) -> Result<Resolved> {
+        if public.len() > MAX_PUBLIC_URLS {
+            bail!("--public / RC_RELAY_PUBLIC: give at most {MAX_PUBLIC_URLS} addresses");
+        }
+        if self.public_urls.len() > MAX_PUBLIC_URLS {
+            bail!("relay codes support at most {MAX_PUBLIC_URLS} public URLs");
+        }
         let provider = iroh_relay::tls::default_provider();
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .expect("protocols supported by ring")
             .with_no_client_auth();
         let port = self.tls.https_bind_addr.port();
+        let mut pending_tls: Option<(PathBuf, String, String)> = None;
         let (urls, server_tls) = match self.tls.cert_mode {
             CertMode::SelfSigned => {
-                let (cert, key) = self_signed(&self.state_dir.join("tls"))?;
-                let mut urls = self.configured_urls()?;
-                if urls.is_empty() {
+                let mut raw_urls = self.configured_urls()?;
+                if raw_urls.is_empty() {
                     let hosts = if public.is_empty() { public_ips().await? } else { public.to_vec() };
-                    urls = hosts.iter().map(|h| host_url(h, port)).collect::<Result<_>>()?;
+                    raw_urls = hosts.iter().map(|h| host_url(h, port)).collect::<Result<_>>()?;
                 }
-                let urls = urls.iter().map(|u| crate::tls::pinned_url(u, &cert)).collect();
+                if raw_urls.is_empty() {
+                    bail!("no address for this relay: give one with --public <IP>");
+                }
+                if raw_urls.len() > MAX_PUBLIC_URLS {
+                    bail!("relay codes support at most {MAX_PUBLIC_URLS} public URLs");
+                }
+                check_url_lengths(&raw_urls)?;
+                let tls_dir = self.state_dir.join("tls");
+                let (cert, key, generated) = prepare_self_signed(&tls_dir)?;
+                let urls: Vec<RelayUrl> = raw_urls.iter().map(|u| crate::tls::pinned_url(u, &cert)).collect();
+                check_url_lengths(&urls)?;
+                if let Some((cert_pem, key_pem)) = generated {
+                    pending_tls = Some((tls_dir, cert_pem, key_pem));
+                }
                 let tls = builder.with_single_cert(vec![cert], key).context("certificate and key")?;
                 (urls, tls)
             }
@@ -204,6 +227,13 @@ impl Config {
                 if !public.is_empty() {
                     urls = public.iter().map(|h| host_url(h, port)).collect::<Result<_>>()?;
                 }
+                if urls.is_empty() {
+                    bail!("no address for this relay: give one with --public <IP>");
+                }
+                if urls.len() > MAX_PUBLIC_URLS {
+                    bail!("relay codes support at most {MAX_PUBLIC_URLS} public URLs");
+                }
+                check_url_lengths(&urls)?;
                 let tls = if mode == CertMode::Manual {
                     let certs = CertificateDer::pem_file_iter(&cert)
                         .with_context(|| format!("open {}", cert.display()))?
@@ -225,14 +255,31 @@ impl Config {
                 (urls, tls)
             }
         };
-        if urls.is_empty() {
-            bail!("no address for this relay: give one with --public <IP>");
+        if let Some((tls_dir, cert_pem, key_pem)) = pending_tls {
+            std::fs::create_dir_all(&tls_dir).with_context(|| format!("create {}", tls_dir.display()))?;
+            let (cp, kp) = (tls_dir.join("cert.pem"), tls_dir.join("key.pem"));
+            std::fs::write(&kp, key_pem).with_context(|| format!("write {}", kp.display()))?;
+            std::fs::write(&cp, cert_pem).with_context(|| format!("write {}", cp.display()))?;
+            info!("made a certificate: {}", cp.display());
         }
-        std::fs::create_dir_all(&self.state_dir).with_context(|| format!("create {}", self.state_dir.display()))?;
-        let text: String = urls.iter().map(|u: &RelayUrl| format!("{u}\n")).collect();
-        std::fs::write(self.urls_file(), text).with_context(|| format!("write {}", self.urls_file().display()))?;
         Ok(Resolved { urls, server_tls })
     }
+
+    pub(crate) fn save_urls(&self, urls: &[RelayUrl]) -> Result<()> {
+        std::fs::create_dir_all(&self.state_dir).with_context(|| format!("create {}", self.state_dir.display()))?;
+        let text: String = urls.iter().map(|u| format!("{u}\n")).collect();
+        std::fs::write(self.urls_file(), text).with_context(|| format!("write {}", self.urls_file().display()))
+    }
+}
+
+fn check_url_lengths(urls: &[RelayUrl]) -> Result<()> {
+    for (i, url) in urls.iter().enumerate() {
+        let len = url.as_str().len();
+        if len > MAX_RELAY_URL_LEN {
+            bail!("public URL {} is {len} bytes; relay codes allow at most {MAX_RELAY_URL_LEN} bytes per URL", i + 1);
+        }
+    }
+    Ok(())
 }
 
 /// `https://<host>:<port>` (an IPv6 address in brackets), or `host` itself if it is a URL.
@@ -250,20 +297,21 @@ fn host_url(host: &str, port: u16) -> Result<RelayUrl> {
     s.parse().map_err(|e| anyhow!("{host}: {e}"))
 }
 
-/// The relay's own certificate: made once, then kept (its fingerprint is in
-/// the addresses the owners have).
-fn self_signed(dir: &Path) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
+/// Loads an existing self-signed certificate or generates one in memory so callers
+/// can validate pinned URLs before creating `dir` on disk.
+fn prepare_self_signed(dir: &Path) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>, Option<(String, String)>)> {
     let (cp, kp) = (dir.join("cert.pem"), dir.join("key.pem"));
-    if !cp.exists() || !kp.exists() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let ck = rcgen::generate_simple_self_signed(vec!["rc-relay".to_string()]).context("make a certificate")?;
-        std::fs::write(&kp, ck.signing_key.serialize_pem()).with_context(|| format!("write {}", kp.display()))?;
-        std::fs::write(&cp, ck.cert.pem()).with_context(|| format!("write {}", cp.display()))?;
-        info!("made a certificate: {}", cp.display());
+    if cp.exists() && kp.exists() {
+        let cert = CertificateDer::from_pem_file(&cp).with_context(|| format!("read {}", cp.display()))?;
+        let key = PrivateKeyDer::from_pem_file(&kp).with_context(|| format!("read {}", kp.display()))?;
+        return Ok((cert, key, None));
     }
-    let cert = CertificateDer::from_pem_file(&cp).with_context(|| format!("read {}", cp.display()))?;
-    let key = PrivateKeyDer::from_pem_file(&kp).with_context(|| format!("read {}", kp.display()))?;
-    Ok((cert, key))
+    let ck = rcgen::generate_simple_self_signed(vec!["rc-relay".to_string()]).context("make a certificate")?;
+    let cert_pem = ck.cert.pem();
+    let key_pem = ck.signing_key.serialize_pem();
+    let cert = CertificateDer::from_pem_slice(cert_pem.as_bytes()).context("parse generated certificate")?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("parse generated key")?;
+    Ok((cert, key, Some((cert_pem, key_pem))))
 }
 
 /// Whether `a` is a globally routable public IPv4 address (excluding private,
@@ -291,6 +339,13 @@ fn parse_public_ipv4(text: &str) -> Option<std::net::Ipv4Addr> {
     is_public_ipv4(ip).then_some(ip)
 }
 
+fn public_ipv6(iface: &netdev::Interface) -> Option<std::net::Ipv6Addr> {
+    iface.ipv6.iter().zip(&iface.ipv6_addr_flags)
+        .filter(|(_, f)| !f.temporary && !f.deprecated && !f.duplicated)
+        .map(|(net, _)| net.addr())
+        .find(|a| (a.segments()[0] & 0xe000) == 0x2000)
+}
+
 /// This server's public IPs: an IPv6 and an IPv4 address on its network
 /// interfaces; when no interface has a public IPv4 (behind 1:1 NAT, as on
 /// Alibaba Cloud / Tencent Cloud / AWS, or in a container), probes cloud
@@ -304,7 +359,7 @@ pub async fn public_ips() -> Result<Vec<String>> {
             continue;
         }
         if v6.is_none() {
-            v6 = i.ipv6.iter().map(|n| n.addr()).find(|a| (a.segments()[0] & 0xe000) == 0x2000);
+            v6 = public_ipv6(&i);
         }
         if v4.is_none() {
             v4 = i.ipv4.iter().map(|n| n.addr()).find(|a| is_public_ipv4(*a));
@@ -473,6 +528,21 @@ mod tests {
     }
 
     #[test]
+    fn public_ipv6_skips_unstable_and_duplicate_addresses() {
+        let mut iface = netdev::Interface::dummy();
+        iface.ipv6 = ["fd00::1/64", "2001:db8::2/64", "2001:db8::3/64", "2001:db8::4/64"]
+            .map(|s| s.parse().unwrap()).to_vec();
+        iface.ipv6_addr_flags = vec![Default::default(); iface.ipv6.len()];
+        iface.ipv6_addr_flags[1].temporary = true;
+        iface.ipv6_addr_flags[2].deprecated = true;
+        iface.ipv6_addr_flags[3].duplicated = true;
+        assert_eq!(public_ipv6(&iface), None);
+        iface.ipv6.push("2001:db8::5/64".parse().unwrap());
+        iface.ipv6_addr_flags.push(Default::default());
+        assert_eq!(public_ipv6(&iface), Some("2001:db8::5".parse().unwrap()));
+    }
+
+    #[test]
     fn parse_public_ipv4_accepts_public_and_rejects_private_or_garbage() {
         assert_eq!(parse_public_ipv4(" 47.113.10.20 \n").map(|ip| ip.to_string()).as_deref(), Some("47.113.10.20"));
         assert!(parse_public_ipv4("127.0.0.1").is_none());
@@ -535,6 +605,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn too_many_public_addresses_fail_before_tls_or_state_creation() {
+        let dir = std::env::temp_dir().join(format!("rc-relay-public-count-{}", std::process::id()));
+        let mut c = Config { state_dir: dir.clone(), ..Config::default() };
+        let public: Vec<_> = (1..=5).map(|n| format!("203.0.113.{n}")).collect();
+        for mode in [CertMode::SelfSigned, CertMode::Manual] {
+            c.tls.cert_mode = mode;
+            if mode == CertMode::Manual {
+                c.public_urls = vec!["https://relay.example.com".into()];
+                c.tls.manual_cert_path = Some(dir.join("cert.pem"));
+                c.tls.manual_key_path = Some(dir.join("key.pem"));
+            }
+            c.check().unwrap();
+            let err = c.resolve(&public).await.err().expect("five addresses must fail");
+            assert!(err.to_string().contains("at most 4"), "{err}");
+            assert!(!dir.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_urls_must_fit_relay_codes() {
+        let dir = std::env::temp_dir().join(format!("rc-relay-config-limits-{}", std::process::id()));
+        let mut c = Config { state_dir: dir, public_urls: vec!["https://relay.example.com".into(); 5], ..Config::default() };
+        assert!(c.check().unwrap_err().to_string().contains("at most 4"));
+        let err = c.resolve(&[]).await.err().expect("five resolved URLs must fail");
+        assert!(err.to_string().contains("at most 4"), "{err}");
+        assert!(!c.urls_file().exists());
+        assert!(!c.state_dir.exists());
+        c.public_urls = vec![format!("https://relay.example.com/{}", "a".repeat(255))];
+        assert!(c.check().unwrap_err().to_string().contains("255 bytes"));
+        assert!(c.resolve(&[]).await.is_err());
+        assert!(!c.state_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn four_urls_fit_until_the_pinned_url_exceeds_255_bytes() {
+        use rc_ident::relay_code::RelayCode;
+
+        let dir = std::env::temp_dir().join(format!("rc-relay-pin-length-{}", std::process::id()));
+        let c = Config { state_dir: dir, ..Config::default() };
+        // Measure the actual pin: the Base58 length varies with the certificate.
+        let mut public: Vec<_> = (1..=4).map(|n| format!("https://203.0.113.{n}/")).collect();
+        let first = c.resolve(&public).await.unwrap();
+        public[3].push_str(&"a".repeat(255 - first.urls[3].as_str().len()));
+        let urls = c.resolve(&public).await.unwrap().urls;
+        assert_eq!(urls.len(), 4);
+        assert_eq!(urls[3].as_str().len(), 255);
+        assert!(!c.urls_file().exists());
+        c.save_urls(&urls).unwrap();
+        assert_eq!(c.saved_urls().unwrap(), urls);
+        let code = RelayCode { urls, claim_key: [0; 16] };
+        assert_eq!(RelayCode::decode(&code.encode()).unwrap(), code);
+
+        public[3].push('a');
+        let err = c.resolve(&public).await.err().expect("256-byte pinned URL must fail");
+        assert!(err.to_string().contains("256 bytes"), "{err}");
+        assert_eq!(c.saved_urls().unwrap(), code.urls);
+        std::fs::remove_dir_all(&c.state_dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn self_signed_urls_carry_the_pin() {
         let dir = std::env::temp_dir().join(format!("rc-relay-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -546,6 +676,10 @@ mod tests {
         // The certificate is kept: the same pin next time.
         let again = c.resolve(&["203.0.113.7".into()]).await.unwrap();
         assert_eq!(crate::tls::pin_of(&again.urls[0]), Some(pin));
+        assert!(!c.urls_file().exists());
+        c.save_urls(&again.urls).unwrap();
+        assert_eq!(c.saved_urls().unwrap(), again.urls);
+        c.resolve(&["203.0.113.8".into()]).await.unwrap();
         assert_eq!(c.saved_urls().unwrap(), again.urls);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -116,6 +116,25 @@ fn linux_rejects_updater_ipc_without_stopping_the_node() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn concurrent_renew_cannot_revive_a_handed_off_node() {
+    let dir = temp_dir("renew-handoff");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await.unwrap();
+    let before = node.sh.ep();
+    let (renewed, ()) = tokio::join!(biased; super::lifecycle::renew(&node.sh, false), node.stop_for_handoff());
+    renewed.unwrap();
+    assert!(before.is_closed());
+    assert!(node.sh.ep().is_closed());
+    super::lifecycle::renew(&node.sh, false).await.unwrap();
+    assert!(node.sh.ep().is_closed());
+    assert!(node.sh.lock.lock().unwrap().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn cli_code_requires_open_lobby_but_standalone_host_can_issue() {
     let dir = temp_dir("cli-code-lobby");
@@ -413,6 +432,21 @@ fn view_direct_seen_hint_does_not_override_verified_route() {
     assert_eq!(routes(), [verified]);
     assert_eq!(store::Store::load(&dir.join("devices.txt")).unwrap().get(&peer).unwrap().addrs, [verified]);
 
+    // A fallback result for an old socket must not clear a fresh route.
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.store.get_mut(&peer).unwrap().addrs.push(other);
+        let p = st.peers.get_mut(&peer).unwrap();
+        p.code_addrs = vec![wan, verified];
+        p.reached_at = Some(verified);
+        assert!(node.sh.purge_cached_addrs(&mut st, &peer, Some(&[other, wan])));
+        assert_eq!(st.store.get(&peer).unwrap().addrs, [verified]);
+        assert_eq!(st.peers[&peer].code_addrs, [verified]);
+        assert_eq!(st.peers[&peer].reached_at, Some(verified));
+        assert!(st.peers[&peer].view_hints.is_empty());
+    }
+    assert_eq!(routes(), [verified]);
+    assert_eq!(store::Store::load(&dir.join("devices.txt")).unwrap().get(&peer).unwrap().addrs, [verified]);
     let _ = node.request(&format!("clear-addrs\t{peer}"));
     assert!(routes().is_empty());
     rt.block_on(node.stop());
@@ -440,6 +474,13 @@ fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
                 async { peer.accept().await.unwrap().await.unwrap() })
         }).await.expect("local Meet");
         let conn = client.unwrap();
+        // File-only sessions are not reflected in st.hosting. A file admitted
+        // during bind must still veto the replacement at publication time.
+        node.sh.files.connections.lock().unwrap().insert(conn.stable_id(), (id, conn.clone()));
+        super::lifecycle::renew(&node.sh, false).await.unwrap();
+        assert!(!ep.is_closed(), "renew closed an active file endpoint");
+        assert!(conn.close_reason().is_none());
+        node.sh.files.connections.lock().unwrap().remove(&conn.stable_id());
         let old = "8.8.8.8:40001".parse::<SocketAddr>().unwrap();
         let new = "8.8.8.8:40003".parse::<SocketAddr>().unwrap();
         let unrelated = "9.9.9.9:40003".parse::<SocketAddr>().unwrap();
@@ -467,6 +508,14 @@ fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
             let mut st = node.sh.st.lock().unwrap();
             st.peers.get_mut(&id).unwrap().wan_hints.as_mut().unwrap().received -= MEET_WAN_HINT_TTL;
             assert!(fresh_wan_hints(&st, &id).is_none(), "expired");
+            node.sh.receive_meet_wan(&mut st, &conn, vec![new]);
+            st.peers.get_mut(&id).unwrap().view_hints.push((new, Instant::now()));
+        }
+        on_addr_change(&node.sh, true);
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            assert!(st.peers[&id].wan_hints.is_none());
+            assert!(st.peers[&id].view_hints.is_empty());
             node.sh.receive_meet_wan(&mut st, &conn, vec![new]);
             st.store.forget(&id);
             assert!(fresh_wan_hints(&st, &id).is_none(), "tombstoned");
@@ -517,6 +566,19 @@ fn dial_preserves_other_buckets_and_falls_back_to_all_public_relays() {
     assert!(addrs.contains(&v6.to_string().as_str()));
     assert_eq!(relays[0], pub0.to_string());
     assert_eq!(relays.len(), net::public_relays().len());
+
+    // The advertised public home is usable even if dead own relays follow it.
+    node.sh.st.lock().unwrap().peers.get_mut(&peer).unwrap().home = vec![pub0.clone(), own_r.clone()];
+    let fallback = node.request(&format!("dial\t{peer}"));
+    let via = fallback.split('\t').nth(2).unwrap().split(',').collect::<Vec<_>>();
+    assert_eq!(via[0], pub0.to_string());
+    assert!(via.contains(&own_r.to_string().as_str()));
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.settings.public_relays = false;
+        assert_eq!(node.sh.session_plan(&st, &peer).1, [own_r.clone()]);
+        st.settings.public_relays = true;
+    }
 
     // Self-hosted peer: public relays must still be stripped.
     {
@@ -720,6 +782,18 @@ fn lan_temp_peer_stays_strictly_on_lan_and_never_uses_relays() {
 
         st.peers.get_mut(&peer).unwrap().lan = Some(("192.168.1.50:5555".parse().unwrap(), Instant::now()));
     }
+
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.settings.relays = vec![vec!["https://127.0.0.1:3456/".parse().unwrap()]];
+        let (addrs, via) = node.sh.session_plan(&st, &peer);
+        assert!(via.is_empty());
+        assert_eq!(addrs, ["192.168.1.50:5555".parse::<SocketAddr>().unwrap()]);
+    }
+    let plan = node.dial(peer);
+    let fields: Vec<_> = plan.split('\t').collect();
+    assert_eq!(&fields[1..4], &["", "", "0"], "no relay injection by viewer or CLI");
+    node.sh.st.lock().unwrap().settings.relays.clear();
 
     // Relay-only address change keeps `lan`; IP change clears `lan` for all peers.
     on_addr_change(&node.sh, false);

@@ -537,15 +537,17 @@ pub(crate) mod hub {
                 None => true,
             };
 
-            if needs_ep_update && clients.is_active_connection(endpoint_id, connection_id) {
-                self.0.by_endpoint.insert(
-                    endpoint_id,
-                    ActiveUdp {
-                        connection_id,
-                        peer_addr: src_addr,
-                        last_seen: now,
-                    },
-                );
+            if needs_ep_update {
+                clients.with_active_connection(endpoint_id, connection_id, || {
+                    self.0.by_endpoint.insert(
+                        endpoint_id,
+                        ActiveUdp {
+                            connection_id,
+                            peer_addr: src_addr,
+                            last_seen: now,
+                        },
+                    );
+                });
             }
 
             Some((endpoint_id, connection_id))

@@ -130,7 +130,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     }
     #[cfg(linux_desktop)]
     let r = host::session(
-        conn.clone(), send, recv, hello, format!("{name} ({device})"), paired, floor,
+        conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept, floor,
     ).await;
     #[cfg(win_mac_desktop)]
     let r = host::session(
@@ -153,14 +153,20 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         Ok(()) => log!("{name} left"),
         Err(e) => log!("session with {name} ended: {e:#}"),
     }
-    // Only "My devices" may reserve a reconnect slot. A local approval
-    // for a trusted or temporary peer ends with its current session.
-    let lost = auto_accept && transport_lost(conn.close_reason().as_ref());
-    if lost {
+    if end_desktop_use(&mut sh.st.lock().unwrap(), device, &token, conn.close_reason().as_ref()) {
         log!("the connection to {name} was lost: reserving its slot for {} s", LINGER.as_secs());
     }
-    end_use(&mut sh.st.lock().unwrap(), &token, lost);
     sh.changed();
+}
+
+#[cfg(feature = "desktop")]
+fn end_desktop_use(
+    st: &mut St, device: EndpointId, token: &HostingToken, reason: Option<&iroh::endpoint::ConnectionError>,
+) -> bool {
+    // Linux may have promoted this peer to "My devices" in the session prompt.
+    let lost = st.store.get(&device).is_some_and(|d| d.auto_accept) && transport_lost(reason);
+    end_use(st, token, lost);
+    lost
 }
 
 /// Whether a session's connection ended without a close from either side
@@ -298,8 +304,33 @@ pub(super) fn has_file_offers(sh: &Shared, st: &St, peer: EndpointId) -> bool {
     outbound_file_access(sh, st, peer).is_ok_and(|grant| sh.files.has_offers(peer, grant == FileAccess::Own))
 }
 
+#[cfg(linux_desktop)]
+async fn file_desktop_unlocked() -> bool {
+    host::file_approval_available() && crate::wayland::unlocked().await.unwrap_or_else(|e| {
+        log!("file access: cannot verify desktop lock: {e:#}");
+        false
+    })
+}
+
+// Query login1 outside the state lock. Keep the final grant and the settings
+// used to register or start a transfer under the same lock.
+async fn file_access(sh: &Shared, peer: EndpointId) -> Result<(FileAccess, std::sync::MutexGuard<'_, St>), u32> {
+    #[cfg(linux_desktop)]
+    let unlocked = {
+        let allow_locked = {
+            let st = sh.st.lock().unwrap();
+            st.settings.lock_control && st.store.get(&peer).is_some_and(|d| d.auto_accept)
+        };
+        // Skipping the probe must not count as unlocked if the grant changes.
+        !allow_locked && file_desktop_unlocked().await
+    };
+    let st = sh.st.lock().unwrap();
+    let grant = file_grant(sh, &st, peer, #[cfg(linux_desktop)] unlocked)?;
+    Ok((grant, st))
+}
+
 #[cfg(not(feature = "desktop"))]
-fn file_access(sh: &Shared, st: &St, peer: EndpointId) -> Result<FileAccess, u32> {
+fn file_grant(sh: &Shared, st: &St, peer: EndpointId) -> Result<FileAccess, u32> {
     if peer == sh.me || sh.is_stopped() || st.store.is_forgotten(&peer) {
         return Err(net::CLOSE_NOT_MET);
     }
@@ -311,7 +342,7 @@ fn file_access(sh: &Shared, st: &St, peer: EndpointId) -> Result<FileAccess, u32
 }
 
 #[cfg(feature = "desktop")]
-fn file_access(sh: &Shared, st: &St, peer: EndpointId) -> Result<FileAccess, u32> {
+fn file_grant(sh: &Shared, st: &St, peer: EndpointId, #[cfg(linux_desktop)] unlocked: bool) -> Result<FileAccess, u32> {
     if peer == sh.me || sh.is_stopped() || st.store.is_forgotten(&peer) {
         return Err(net::CLOSE_NOT_MET);
     }
@@ -321,8 +352,6 @@ fn file_access(sh: &Shared, st: &St, peer: EndpointId) -> Result<FileAccess, u32
     let unlocked = desktop::session_locked(sh.opts.service) == Some(false) && desktop::user_desktop_shown();
     #[cfg(target_os = "macos")]
     let unlocked = desktop::user_desktop_shown();
-    #[cfg(linux_desktop)]
-    let unlocked = host::file_approval_available();
     let sessions = sh.files.desktops.lock().unwrap();
     let active = st.hosting.as_ref().filter(|h| h.id == peer);
     if active.is_some_and(|h| h.cut.load(std::sync::atomic::Ordering::SeqCst)) {
@@ -375,6 +404,7 @@ fn file_outbound_grants_ignore_receive_only_guards() {
     store.get_mut(&peer).unwrap().auto_accept = false;
     let ask = outbound_grant(me, false, &store, peer, false);
     assert_eq!(ask, Ok(FileAccess::Ask));
+    assert_eq!(inbound_desktop_grant(ask, false, true, false, false), Err(net::CLOSE_LOCKED));
     assert_eq!(inbound_desktop_grant(ask, true, false, true, false), Err(net::CLOSE_LOCKED));
     assert_eq!(inbound_desktop_grant(ask, true, false, false, true), Err(net::CLOSE_BUSY));
     assert_eq!(inbound_desktop_grant(ask, true, false, false, false), ask);
@@ -384,6 +414,46 @@ fn file_outbound_grants_ignore_receive_only_guards() {
     assert_eq!(outbound_grant(me, false, &store, me, true), Err(net::CLOSE_NOT_MET));
     assert!(store.forget(&peer));
     assert_eq!(outbound_grant(me, false, &store, peer, true), Err(net::CLOSE_NOT_MET));
+}
+
+#[cfg(all(test, linux_desktop))]
+#[tokio::test]
+async fn always_allow_applies_to_the_current_slot_and_locked_files() -> Result<()> {
+    use iroh::endpoint::ConnectionError;
+    let dir = super::handoff_tests::temp_dir("always-allow");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await?;
+    let peer = SecretKey::generate().public();
+    let token = {
+        let mut st = node.sh.st.lock().unwrap();
+        st.store.add(peer).auto_accept = false;
+        st.settings.lock_control = true;
+        assert_eq!(file_grant(&node.sh, &st, peer, false), Err(net::CLOSE_LOCKED));
+        let once = start_hosting(&node.sh, &mut st, peer, "peer", Access::Desktop);
+        assert!(!end_desktop_use(&mut st, peer, &once, Some(&ConnectionError::TimedOut)));
+        assert!(st.hosting.is_none());
+        start_hosting(&node.sh, &mut st, peer, "peer", Access::Desktop)
+    };
+    assert!(node.request(&format!("auto\t{peer}\t1")).starts_with("ok\t"));
+    assert!(matches!(file_access(&node.sh, peer).await, Ok((FileAccess::Own, _))));
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        assert_eq!(file_grant(&node.sh, &st, peer, false), Ok(FileAccess::Own));
+        st.settings.lock_control = false;
+        assert_eq!(file_grant(&node.sh, &st, peer, false), Err(net::CLOSE_LOCKED));
+        assert!(end_desktop_use(&mut st, peer, &token, Some(&ConnectionError::TimedOut)));
+        let slot = st.hosting.as_mut().unwrap();
+        assert_eq!(slot.uses, 0);
+        assert!(slot.idle_since.is_some());
+        slot.idle_since = Some(Instant::now() - LINGER);
+        assert!(hosting_over(&mut st));
+    }
+    node.stop().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 #[cfg(win_mac_desktop)]
@@ -398,7 +468,7 @@ async fn ask_files(sh: &Shared, conn: &Connection, peer: EndpointId, name: &str,
         _ = conn.closed() => { dialog.cancel(); Answer::Cancelled }
         _ = tokio::time::sleep(timeout) => { dialog.cancel(); Answer::NoAnswer }
         _ = async {
-            while text_access(sh).is_ok() && file_access(sh, &sh.st.lock().unwrap(), peer) == Ok(FileAccess::Ask) {
+            while text_access(sh).is_ok() && file_grant(sh, &sh.st.lock().unwrap(), peer) == Ok(FileAccess::Ask) {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
         }, if preview.is_some() => { dialog.cancel(); Answer::Cancelled }
@@ -413,15 +483,20 @@ async fn ask_files(sh: &Shared, conn: &Connection, peer: EndpointId, name: &str,
 
 #[cfg(linux_desktop)]
 async fn ask_files(_sh: &Shared, conn: &Connection, _peer: EndpointId, name: &str, preview: Option<&str>) -> Result<(), u32> {
-    host::approve_files(conn, name, preview).await.then_some(()).ok_or(net::CLOSE_DENIED)
+    if host::approve_files(conn, name, preview).await {
+        Ok(())
+    } else if file_desktop_unlocked().await {
+        Err(net::CLOSE_DENIED)
+    } else {
+        Err(net::CLOSE_LOCKED)
+    }
 }
 
 // A file-only approval must never grant a terminal or desktop via st.hosting.
 #[cfg(feature = "desktop")]
 async fn admit_files(sh: &Shared, conn: &Connection, peer: EndpointId, preview: Option<&str>) -> Result<(FileAccess, String), u32> {
     let name = {
-        let mut st = sh.st.lock().unwrap();
-        let access = file_access(sh, &st, peer)?;
+        let (access, mut st) = file_access(sh, peer).await?;
         let name = sh.shown_name(&st, &peer);
         if access != FileAccess::Ask { return Ok((access, name)); }
         if st.asking.is_some() { return Err(net::CLOSE_BUSY); }
@@ -438,7 +513,7 @@ async fn admit_files(sh: &Shared, conn: &Connection, peer: EndpointId, preview: 
 
 #[cfg(not(feature = "desktop"))]
 async fn admit_files(sh: &Shared, _conn: &Connection, peer: EndpointId, _preview: Option<&str>) -> Result<(FileAccess, String), u32> {
-    let access = file_access(sh, &sh.st.lock().unwrap(), peer)?;
+    let access = file_grant(sh, &sh.st.lock().unwrap(), peer)?;
     Ok((access, String::new()))
 }
 
@@ -457,28 +532,16 @@ pub(super) fn receive_offers(sh: &Arc<Shared>, peer: EndpointId) {
 #[cfg(feature = "desktop")]
 async fn receive_pending(sh: &Arc<Shared>, peer: EndpointId) -> Result<()> {
     let (save, allow_public, from) = {
-        let st = sh.st.lock().unwrap();
-        if file_access(sh, &st, peer) != Ok(FileAccess::Own) { return Ok(()); }
+        let Ok((FileAccess::Own, st)) = file_access(sh, peer).await else { return Ok(()); };
         (st.settings.file_save_dir.clone(), sh.opts.service && st.settings.lock_control, sh.shown_name(&st, &peer))
     };
-    #[cfg(linux_desktop)]
-    if !crate::wayland::unlocked().await? { return Ok(()); }
     let conn = dial_fresh(sh, peer, rc_proto::files::FILES_ALPN).await?;
     net::send_file_identity(&conn, "pending:").await?;
     let service = sh.opts.service;
     let node = sh.clone();
     let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let valid = async || {
-            if file_access(&node, &node.st.lock().unwrap(), peer) != Ok(FileAccess::Own) {
-                return false;
-            }
-            #[cfg(linux_desktop)]
-            if !crate::wayland::unlocked().await.unwrap_or(false) {
-                return false;
-            }
-            true
-        };
+        let valid = async || matches!(file_access(&node, peer).await, Ok((FileAccess::Own, _)));
         let result = crate::term_proc::as_file_user(service, |home| {
             rt.block_on(crate::files::client::collect(
                 &conn, &node.files.unacked, || crate::files::default_download_dir(home, save.as_deref(), true), &valid,
@@ -489,7 +552,7 @@ async fn receive_pending(sh: &Arc<Shared>, peer: EndpointId) -> Result<()> {
         if allow_public && result.as_ref().is_err_and(|e| e.is::<crate::term_proc::NoFileUser>()) {
             let public_valid = async || {
                 let st = node.st.lock().unwrap();
-                st.settings.lock_control && file_access(&node, &st, peer) == Ok(FileAccess::Own)
+                st.settings.lock_control && file_grant(&node, &st, peer) == Ok(FileAccess::Own)
             };
             return rt.block_on(crate::files::client::collect(&conn, &node.files.unacked, crate::files::public_download_dir, public_valid, async || false, |_| false));
         }
@@ -535,14 +598,16 @@ fn text_refuses_session_zero_lock_and_privacy_even_for_own() {
     assert!(check_text_session(true, true, Some(true), false).is_ok());
 }
 
-async fn text_available(_sh: &Shared) -> Result<(), u16> {
+async fn text_available(_sh: &Shared) -> Result<(), u32> {
     #[cfg(not(feature = "desktop"))]
-    { Err(403) }
+    { Err(net::CLOSE_DENIED) }
     #[cfg(win_mac_desktop)]
-    { text_access(_sh) }
+    { text_access(_sh).map_err(|_| net::CLOSE_DENIED) }
     #[cfg(linux_desktop)]
     {
-        if host::lobby_active() && host::file_approval_available() && crate::wayland::unlocked().await.unwrap_or(false) { Ok(()) } else { Err(403) }
+        // Text is displayed locally, even when locked file delivery is allowed.
+        if !file_desktop_unlocked().await { return Err(net::CLOSE_LOCKED); }
+        if host::lobby_active() { Ok(()) } else { Err(net::CLOSE_DENIED) }
     }
 }
 
@@ -556,11 +621,13 @@ fn publish_text(sh: &Shared, from: String, text: String) -> Result<(), u16> {
 
 #[cfg(feature = "desktop")]
 async fn accept_text(sh: &Shared, conn: &Connection, peer: EndpointId, text: String) -> Result<(), u16> {
-    text_available(sh).await?;
+    text_available(sh).await.map_err(|_| 403u16)?;
     let preview: String = text.chars().take(120).map(|c| if c.is_control() { ' ' } else { c }).collect();
     let (grant, from) = admit_files(sh, conn, peer, Some(&preview)).await.map_err(|_| 403u16)?;
-    text_available(sh).await?;
-    if conn.close_reason().is_some() || file_access(sh, &sh.st.lock().unwrap(), peer) != Ok(grant) {
+    text_available(sh).await.map_err(|_| 403u16)?;
+    // text_available just checked the live Linux session, including for Own.
+    let st = sh.st.lock().unwrap();
+    if conn.close_reason().is_some() || file_grant(sh, &st, peer, #[cfg(linux_desktop)] true) != Ok(grant) {
         return Err(403);
     }
     publish_text(sh, from, text)
@@ -597,10 +664,10 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     };
     if intent == FileIntent::Text {
         {
-            let st = sh.st.lock().unwrap();
-            if let Err(code) = file_access(&sh, &st, peer) {
-                return reject(peer, code, "text permission refused");
-            }
+            let _st = match file_access(&sh, peer).await {
+                Ok((_, st)) => st,
+                Err(code) => return reject(peer, code, "text permission refused"),
+            };
             #[cfg(windows)]
             if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
@@ -614,8 +681,8 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
             }
         }
         let _tracked = TextConnection(&sh, conn.stable_id());
-        if text_available(&sh).await.is_err() {
-            return reject(peer, net::CLOSE_DENIED, "text unavailable");
+        if let Err(code) = text_available(&sh).await {
+            return reject(peer, code, "text unavailable");
         }
         sh.changed();
         if let Err(e) = crate::files::receive_text(&conn, async |text| accept_text(&sh, &conn, peer, text).await).await {
@@ -649,14 +716,8 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     };
     let node = sh.clone();
     let access = async move || {
-        let allow_locked = {
-            let st = node.st.lock().unwrap();
-            if file_access(&node, &st, peer) != Ok(grant) { return None; }
-            grant == FileAccess::Own && st.settings.lock_control
-        };
-        #[cfg(linux_desktop)]
-        if !allow_locked && !crate::wayland::unlocked().await.unwrap_or(false) { return None; }
-        Some(allow_locked)
+        let (access, st) = file_access(&node, peer).await.ok()?;
+        (access == grant).then_some(grant == FileAccess::Own && st.settings.lock_control)
     };
     let configured = {
         let st = sh.st.lock().unwrap();
@@ -711,46 +772,23 @@ async fn file_identity_keeps_direct_peers_and_checks_service_delegation() -> Res
 
 /// Dial over this node's already-warm, authenticated endpoint.
 async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result<Connection> {
-    let (addrs, relays) = {
+    let ((addrs, relays), redial) = {
         let st = sh.st.lock().unwrap();
-        let (mut addrs, mut relays) = sh.dial_plan(&st, &target, 0);
-        let live = st
-            .peers
-            .get(&target)
-            .and_then(|p| p.conn.as_ref())
-            .filter(|c| c.close_reason().is_none())
-            .and_then(net::direct_addr);
-        let lan = st.peers.get(&target).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
-        if live.is_some() || lan.is_some() {
-            addrs = net::merge_live_addrs(live, lan, &addrs);
-        }
-        let home = st.peers.get(&target).map(|p| p.home.clone()).filter(|h| !h.is_empty());
-        let home = home.or_else(|| st.store.get(&target).map(|d| d.relays.clone())).unwrap_or_default();
-        if home.iter().any(|r| net::public_index(r).is_none()) {
-            relays.retain(|r| net::public_index(r).is_none());
-        } else if st.settings.public_relays {
-            for u in net::public_relays() {
-                if !relays.iter().any(|r| rc_net::select::same_relay(r, &u)) {
-                    relays.push(u);
-                }
-            }
-        }
-        if relays.is_empty() {
-            relays = own_map(&st.settings.relays, &st.relay_active).unwrap_or_default();
-            if st.settings.public_relays && relays.is_empty() {
-                relays.extend(net::public_relays());
-            }
-        }
-        (addrs, relays)
+        (sh.session_plan(&st, &target), st.peers.get(&target).map(|p| p.redial))
     };
     rc_relay::tls::learn_all(&relays);
     let ep = sh.ep();
     let outcome = net::connect_with_fallback(&ep, target, &addrs, &relays, &[], alpn, Duration::from_secs(15), || None).await;
     if outcome.poisoned_addrs {
-        let mut st = sh.st.lock().unwrap();
-        if let Some(d) = st.store.get_mut(&target) {
-            d.addrs.clear();
-            let _ = st.store.save();
+        let current = {
+            let mut st = sh.st.lock().unwrap();
+            st.peers.get(&target).map(|p| p.redial) == redial
+                && sh.purge_cached_addrs(&mut st, &target, Some(&addrs))
+        };
+        // connect_with_fallback clears inactive IPs before its retry. Finish a
+        // timed-out clear on that endpoint only, never on a renewed listener.
+        if current && outcome.funnel.clear_ip_addrs_timed_out {
+            ep.clear_ip_addrs(target).await;
         }
     }
     match outcome.result {
@@ -778,6 +816,13 @@ async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result
     }
 }
 
+async fn evict_term(sh: &Shared, target: EndpointId, failed: &Connection) {
+    let mut pool = sh.term_pool.lock().await;
+    if pool.get(&target).is_some_and(|(c, _)| c.stable_id() == failed.stable_id()) {
+        pool.remove(&target);
+    }
+}
+
 /// Acquires a pooled `term::ALPN` connection to `target` and opens a bi-stream; if the
 /// cached connection was closed (e.g. older v1 host that closes after 1 stream), redials once.
 async fn open_pooled_term_stream(
@@ -799,8 +844,7 @@ async fn open_pooled_term_stream(
         if let Ok((send, recv)) = conn.open_bi().await {
             return Ok((conn, send, recv));
         }
-        let mut pool = sh.term_pool.lock().await;
-        pool.remove(&target);
+        evict_term(sh, target, &conn).await;
     }
     let conn = dial_fresh(sh, target, term::ALPN).await?;
     let (send, recv) = conn.open_bi().await.context("open pooled term stream")?;
@@ -836,27 +880,28 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     // Connected from this node's own device key: empty proof authenticates directly as `sh.me`.
     open.proof.clear();
 
-    let (conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target).await {
+    let (mut conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target).await {
         Ok(x) => x,
         Err(e) => {
             let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
             return Ok(());
         }
     };
-    if let Err(e) = term::write_frame(&mut q_send, term::OPEN, &open.encode()).await {
+    if term::write_frame(&mut q_send, term::OPEN, &open.encode()).await.is_err() {
         // Stale pooled connection: evict and retry once on a fresh connection.
-        sh.term_pool.lock().await.remove(&target);
+        evict_term(&sh, target, &conn).await;
         match open_pooled_term_stream(&sh, target).await {
             Ok((c2, mut s2, r2)) => {
                 if let Err(e2) = term::write_frame(&mut s2, term::OPEN, &open.encode()).await {
+                    evict_term(&sh, target, &c2).await;
                     let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e2:#}").as_bytes()).await;
                     return Ok(());
                 }
                 q_send = s2;
                 q_recv = r2;
-                let _ = c2;
+                conn = c2;
             }
-            Err(_) => {
+            Err(e) => {
                 let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
                 return Ok(());
             }
@@ -882,13 +927,15 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     let _ = down.await;
     up.abort();
     // Refresh last-used timestamp if still alive.
-    if conn.close_reason().is_none() {
-        let mut pool = sh.term_pool.lock().await;
-        if let Some((_, last)) = pool.get_mut(&target) {
+    let mut pool = sh.term_pool.lock().await;
+    if let Some((current, last)) = pool.get_mut(&target)
+        && current.stable_id() == conn.stable_id()
+    {
+        if conn.close_reason().is_none() {
             *last = Instant::now();
+        } else {
+            pool.remove(&target);
         }
-    } else {
-        sh.term_pool.lock().await.remove(&target);
     }
     Ok(())
 }

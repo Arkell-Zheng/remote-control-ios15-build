@@ -39,7 +39,7 @@ struct DeviceStatus {
     var isTryingDirect: Bool { device.isOnline && device.path == "public" }
 
     /// Listed under "可用电脑" (otherwise under "离线").
-    var isAvailable: Bool { device.isOnline || isChecking || askIn }
+    var isAvailable: Bool { device.status != "offline" || askIn }
 
     /// Online or still being checked: a tap starts a session.
     var isConnectable: Bool { device.isOnline || isChecking }
@@ -77,7 +77,7 @@ struct DeviceStatus {
 
     /// The line under the device name. Path, latency and "已记住" have their own chips.
     var subtitle: String {
-        if askIn { return "想记住这台设备 · 同意后可随时连接" }
+        if askIn { return "想记住这台设备 · 同意后可长期保存" }
         if askOut { return "已发送记住请求 · 等待电脑端同意" }
         if isTryingDirect { return "正在尝试直连" }
         if device.isOnline { return "在线" }

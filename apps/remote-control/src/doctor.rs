@@ -82,7 +82,10 @@ pub enum FixAction {
         fix_registry: bool,
     },
     AllowFirewall,
-    SetPrivateNetwork,
+    SetPrivateNetwork {
+        network_id: String,
+        network_name: String,
+    },
     /// External / guided actions.
     CopyText {
         label_zh: &'static str,
@@ -107,7 +110,7 @@ impl FixAction {
             FixAction::EnableLanDiscovery => tr("开启局域网发现", "Enable LAN Discovery"),
             FixAction::EnableIpv6 { .. } => tr("一键开启 IPv6", "Enable IPv6"),
             FixAction::AllowFirewall => tr("一键放行防火墙", "Allow in Firewall"),
-            FixAction::SetPrivateNetwork => tr("一键切为专用网络", "Switch to Private Network"),
+            FixAction::SetPrivateNetwork { .. } => tr("一键切为专用网络", "Switch to Private Network"),
             FixAction::CopyText { label_zh, label_en, .. } => tr(label_zh, label_en),
             FixAction::OpenUrl { label_zh, label_en, .. } => tr(label_zh, label_en),
             FixAction::OpenNetworkAdapters => tr("打开网络连接", "Open Network Adapters"),
@@ -119,7 +122,7 @@ impl FixAction {
     pub fn needs_admin(&self) -> bool {
         matches!(
             self,
-            FixAction::EnableIpv6 { .. } | FixAction::AllowFirewall | FixAction::SetPrivateNetwork
+            FixAction::EnableIpv6 { .. } | FixAction::AllowFirewall | FixAction::SetPrivateNetwork { .. }
         )
     }
 }
@@ -179,15 +182,15 @@ impl DoctorReport {
                 out.push_str(&format!("       {}\n", item.detail));
             }
             if !item.guidance.is_empty() {
-                out.push_str(&format!("       {} {}\n", tr("建议:", "Fix:"), item.guidance));
+                out.push_str(&format!("       {} {}\n", tr("建议:", "Tip:"), item.guidance));
             }
         }
         if !self.raw_lines.is_empty() {
             out.push_str(&format!(
                 "\n--- {} ---\n",
                 tr(
-                    "AI 诊断上下文（直接复制发给 AI 即可精准定位）",
-                    "AI Diagnostic Context (paste directly to any AI for tailored help)"
+                    "诊断技术上下文",
+                    "Technical Diagnostic Context"
                 )
             ));
             for line in &self.raw_lines {
@@ -198,8 +201,8 @@ impl DoctorReport {
         out.push_str(&format!(
             "\n{}\n",
             tr(
-                "提示：如看不懂以上结果，直接把整段报告复制发给任意 AI，即可获得针对你当前网络的一步步修复方法。",
-                "Tip: Copy this entire report to any AI assistant for step-by-step troubleshooting tailored to your network."
+                "提示：如需借助 AI 排查，可复制本报告作为参考；报告包含网卡、网关、IP 及中转域名等信息，对外分享前请留意并按需脱敏。",
+                "Tip: You can share this report with an AI assistant for troubleshooting; review and redact any internal IPs, gateway, or private relay hostnames before sharing."
             )
         ));
         out
@@ -221,6 +224,8 @@ pub struct FixNetArgs {
     /// File path to write status/error output for the lobby.
     #[arg(long)]
     pub report: Option<PathBuf>,
+    #[arg(long, value_parser = ["en", "zh"])]
+    pub lang: Option<String>,
     #[command(subcommand)]
     pub action: FixNetCmd,
 }
@@ -235,7 +240,10 @@ pub enum FixNetCmd {
         #[arg(long)]
         fix_registry: bool,
     },
-    SetPrivateNetwork,
+    SetPrivateNetwork {
+        #[arg(long)]
+        network_id: String,
+    },
 }
 
 /// Runs `remote-control doctor` from CLI and prints the bilingual report.
@@ -264,12 +272,17 @@ pub fn run_cli(args: DoctorArgs) -> Result<()> {
 /// Executes a whitelisted elevated system fix (`remote-control fix-net ...`).
 #[cfg(win_mac_desktop)]
 pub fn run_fix_net(args: FixNetArgs) -> Result<()> {
+    if let Some(lang) = args.lang.as_deref() {
+        crate::i18n::set_pref(crate::i18n::LangPref::parse(lang));
+    } else {
+        crate::i18n::init_from_key(&net::default_key_path());
+    }
     let res = match args.action {
         FixNetCmd::AllowFirewall => fix_allow_firewall(),
         FixNetCmd::EnableIpv6 { adapter, fix_registry } => {
             fix_enable_ipv6(adapter.as_deref(), fix_registry)
         }
-        FixNetCmd::SetPrivateNetwork => fix_set_private_network(),
+        FixNetCmd::SetPrivateNetwork { network_id } => fix_set_private_network(&network_id),
     };
     if let Some(path) = args.report {
         let text = match &res {
@@ -301,7 +314,9 @@ pub fn run_fix_elevated(action: &FixAction) -> Result<String> {
 
     let sub = match action {
         FixAction::AllowFirewall => "allow-firewall".to_string(),
-        FixAction::SetPrivateNetwork => "set-private-network".to_string(),
+        FixAction::SetPrivateNetwork { network_id, .. } => {
+            format!("set-private-network --network-id {network_id}")
+        }
         FixAction::EnableIpv6 { adapter_name, fix_registry } => {
             let mut s = "enable-ipv6".to_string();
             if let Some(name) = adapter_name {
@@ -315,7 +330,8 @@ pub fn run_fix_elevated(action: &FixAction) -> Result<String> {
         }
         _ => return Err(anyhow!("not an elevated fix")),
     };
-    let params = format!("fix-net --report \"{}\" {sub}", report.display());
+    let lang = if is_en() { "en" } else { "zh" };
+    let params = format!("fix-net --report \"{}\" --lang {lang} {sub}", report.display());
     let (file_h, params_h) = (HSTRING::from(exe.as_os_str()), HSTRING::from(params));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -443,6 +459,14 @@ enum NetProfileState {
     Unknown,
 }
 
+#[derive(Clone, Debug)]
+struct PublicNetwork {
+    id: String,
+    name: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    internet: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 struct LocalEnv {
     egress_v4: Option<Ipv4Addr>,
@@ -463,6 +487,7 @@ struct LocalEnv {
     system_proxy: Option<String>,
     firewall: FirewallState,
     net_profile: NetProfileState,
+    public_networks: Vec<PublicNetwork>,
     router_url: Option<String>,
 }
 
@@ -808,10 +833,10 @@ async fn probe_system_clock_skew_mins() -> Option<u64> {
 
 fn probe_error(error: ProbeError) -> String {
     match error {
-        ProbeError::Timeout => tr("连接超时（检查服务器 7843/TCP 防火墙或网络）", "Timed out (check server 7843/TCP firewall or network)").into(),
+        ProbeError::Timeout => tr("连接超时（检查服务器中转端口，默认 7843/TCP，防火墙或网络）", "Timed out (check server relay port, default 7843/TCP, firewall or network)").into(),
         ProbeError::Dns => tr("域名无法解析（检查 DNS 或域名记录）", "DNS lookup failed (check DNS or domain record)").into(),
-        ProbeError::Tls => tr("TLS 证书校验失败（中转码可能已过期，建议重新复制粘贴）", "TLS certificate mismatch (relay code may be outdated)").into(),
-        ProbeError::Refused => tr("端口拒绝连接（检查 rc-relay 容器是否在运行及 7843/TCP 端口）", "Connection refused (check rc-relay container & port 7843/TCP)").into(),
+        ProbeError::Tls => tr("TLS 握手或证书校验失败（中转码可能已过期，可尝试重新复制粘贴）", "TLS handshake or certificate check failed (relay code may be outdated — try re-pasting it)").into(),
+        ProbeError::Refused => tr("端口拒绝连接（检查 rc-relay 容器是否在运行及中转端口，默认 7843/TCP）", "Connection refused (check rc-relay container & relay port, default 7843/TCP)").into(),
         ProbeError::Unreachable => tr("网络不可达（检查本机网络连接或路由）", "Network unreachable (check local connection or route)").into(),
         ProbeError::Http(status) => format!("HTTP {status}"),
         ProbeError::Upgrade(status) if is_en() => {
@@ -1007,6 +1032,11 @@ fn inspect_local_env() -> LocalEnv {
         (None, None)
     };
 
+    // Never offer a one-click change based on an incomplete network list.
+    let (net_profile, public_networks) = check_network_profile_state().unwrap_or_else(|e| {
+        crate::log!("doctor: network profile check failed: {e:#}");
+        (NetProfileState::Unknown, Vec::new())
+    });
     LocalEnv {
         egress_v4,
         egress_adapter,
@@ -1021,7 +1051,8 @@ fn inspect_local_env() -> LocalEnv {
         ipv6_detour_tun,
         system_proxy: read_system_proxy(),
         firewall: check_firewall_state(),
-        net_profile: check_network_profile_state(),
+        net_profile,
+        public_networks,
         router_url: None,
     }
 }
@@ -1411,69 +1442,73 @@ fn check_firewall_state() -> FirewallState {
 }
 
 #[cfg(windows)]
-fn check_network_profile_state() -> NetProfileState {
+fn connected_networks() -> Result<Vec<windows::Win32::Networking::NetworkListManager::INetwork>> {
     use windows::Win32::{
-        Networking::NetworkListManager::{
-            INetworkListManager, NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY_PUBLIC,
-            NetworkListManager,
-        },
+        Networking::NetworkListManager::{INetworkListManager, NLM_ENUM_NETWORK_CONNECTED, NetworkListManager},
         System::Com::{CLSCTX_ALL, CoCreateInstance},
     };
-    let _com = ComGuard::init();
     unsafe {
-        let Ok(mgr): Result<INetworkListManager, _> =
-            CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)
-        else {
-            return NetProfileState::Unknown;
-        };
-        let Ok(nets) = mgr.GetNetworks(NLM_ENUM_NETWORK_CONNECTED) else {
-            return NetProfileState::Unknown;
-        };
-        let mut saw_private_or_domain = false;
-        let mut saw_public = false;
-        let mut saw_public_internet = false;
+        let mgr: INetworkListManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)
+            .context("open NetworkListManager")?;
+        let nets = mgr
+            .GetNetworks(NLM_ENUM_NETWORK_CONNECTED)
+            .context("enumerate connected networks")?;
+        let mut connected = Vec::new();
         loop {
             let mut arr = [None];
             let mut fetched = 0u32;
-            let hr = nets.Next(&mut arr, Some(&mut fetched));
+            nets.Next(&mut arr, Some(&mut fetched))?;
             if fetched == 0 {
                 break;
             }
-            if let Some(net) = arr[0].take()
-                && let Ok(cat) = net.GetCategory()
-            {
-                let name = net
-                    .GetName()
-                    .map(|b| b.to_string().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let is_unidentified_virtual = name.contains("unidentified")
-                    || name.contains("未识别")
-                    || is_vm_adapter(&name)
-                    || is_virtual_lan_adapter(&name);
-                let internet = net.IsConnectedToInternet().is_ok_and(|v| v.as_bool());
-                if cat == NLM_NETWORK_CATEGORY_PUBLIC {
-                    if !is_unidentified_virtual {
-                        saw_public = true;
-                        if internet {
-                            saw_public_internet = true;
-                        }
-                    }
-                } else {
-                    saw_private_or_domain = true;
-                }
-            }
-            if hr.is_err() {
-                break;
-            }
+            connected.push(arr[0].take().context("missing connected network")?);
         }
-        if saw_public_internet || (saw_public && !saw_private_or_domain) {
-            NetProfileState::Public
-        } else if saw_private_or_domain {
-            NetProfileState::PrivateOrDomain
-        } else {
-            NetProfileState::Unknown
+        Ok(connected)
+    }
+}
+
+#[cfg(windows)]
+fn is_unidentified_or_virtual_network(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.trim().is_empty()
+        || name.contains("unidentified")
+        || name.contains("未识别")
+        || is_vm_adapter(&name)
+        || is_virtual_lan_adapter(&name)
+}
+
+#[cfg(windows)]
+fn check_network_profile_state() -> Result<(NetProfileState, Vec<PublicNetwork>)> {
+    use windows::Win32::Networking::NetworkListManager::NLM_NETWORK_CATEGORY_PUBLIC;
+    let _com = ComGuard::init();
+    let mut saw_private_or_domain = false;
+    let mut public_networks = Vec::new();
+    for net in connected_networks()? {
+        unsafe {
+            if net.GetCategory()? != NLM_NETWORK_CATEGORY_PUBLIC {
+                saw_private_or_domain = true;
+                continue;
+            }
+            let name = net.GetName()?.to_string();
+            if !is_unidentified_or_virtual_network(&name) {
+                public_networks.push(PublicNetwork {
+                    id: format!("{:?}", net.GetNetworkId()?),
+                    name,
+                    internet: net.IsConnectedToInternet()?.as_bool(),
+                });
+            }
         }
     }
+    let state = if public_networks.iter().any(|n| n.internet)
+        || (!public_networks.is_empty() && !saw_private_or_domain)
+    {
+        NetProfileState::Public
+    } else if saw_private_or_domain {
+        NetProfileState::PrivateOrDomain
+    } else {
+        NetProfileState::Unknown
+    };
+    Ok((state, public_networks))
 }
 
 // ---------------------------------------------------------------------------
@@ -1674,63 +1709,30 @@ fn fix_enable_ipv6(adapter: Option<&str>, fix_registry: bool) -> Result<String> 
 }
 
 #[cfg(windows)]
-fn fix_set_private_network() -> Result<String> {
-    use windows::Win32::{
-        Networking::NetworkListManager::{
-            INetworkListManager, NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY_PRIVATE,
-            NLM_NETWORK_CATEGORY_PUBLIC, NetworkListManager,
-        },
-        System::Com::{CLSCTX_ALL, CoCreateInstance},
+fn fix_set_private_network(network_id: &str) -> Result<String> {
+    use windows::Win32::Networking::NetworkListManager::{
+        NLM_NETWORK_CATEGORY_PRIVATE, NLM_NETWORK_CATEGORY_PUBLIC,
     };
     let _com = ComGuard::init();
-    let mut changed = 0usize;
-    let mut last_err: Option<anyhow::Error> = None;
-    unsafe {
-        let mgr: INetworkListManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)
-            .context("open NetworkListManager")?;
-        let nets = mgr
-            .GetNetworks(NLM_ENUM_NETWORK_CONNECTED)
-            .context("enumerate connected networks")?;
-        loop {
-            let mut arr = [None];
-            let mut fetched = 0u32;
-            let hr = nets.Next(&mut arr, Some(&mut fetched));
-            if fetched == 0 {
-                break;
+    for net in connected_networks()? {
+        unsafe {
+            if !format!("{:?}", net.GetNetworkId()?).eq_ignore_ascii_case(network_id) {
+                continue;
             }
-            if let Some(net) = arr[0].take()
-                && net.GetCategory().is_ok_and(|c| c == NLM_NETWORK_CATEGORY_PUBLIC)
+            if net.GetCategory()? != NLM_NETWORK_CATEGORY_PUBLIC
+                || is_unidentified_or_virtual_network(&net.GetName()?.to_string())
             {
-                let name = net
-                    .GetName()
-                    .map(|b| b.to_string().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let is_unidentified_virtual = name.contains("unidentified")
-                    || name.contains("未识别")
-                    || is_vm_adapter(&name)
-                    || is_virtual_lan_adapter(&name);
-                if !is_unidentified_virtual {
-                    match net.SetCategory(NLM_NETWORK_CATEGORY_PRIVATE) {
-                        Ok(()) => changed += 1,
-                        Err(e) => last_err = Some(anyhow::Error::from(e).context("set network category to Private")),
-                    }
-                }
-            }
-            if hr.is_err() {
                 break;
             }
+            net.SetCategory(NLM_NETWORK_CATEGORY_PRIVATE)
+                .context(tr("无法切换为专用网络", "Failed to switch network profile to Private"))?;
+            return Ok(tr("已切换为专用网络", "Switched network profile to Private").into());
         }
     }
-    if changed == 0 {
-        if let Some(e) = last_err {
-            return Err(e);
-        }
-        return Err(anyhow!(
-            "{}",
-            tr("未找到需要切换的公用网络", "No Public network found to switch")
-        ));
-    }
-    Ok(tr("已切换为专用网络", "Switched network profile to Private").into())
+    Err(anyhow!("{}", tr(
+        "未找到指定的已连接公用网络，请重新检测",
+        "The selected connected Public network was not found. Run the check again.",
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -1809,8 +1811,8 @@ fn check_firewall_state() -> FirewallState {
 }
 
 #[cfg(not(windows))]
-fn check_network_profile_state() -> NetProfileState {
-    NetProfileState::Unknown
+fn check_network_profile_state() -> Result<(NetProfileState, Vec<PublicNetwork>)> {
+    Ok((NetProfileState::Unknown, Vec::new()))
 }
 
 #[cfg(target_os = "macos")]
@@ -1824,7 +1826,7 @@ fn fix_enable_ipv6(_adapter: Option<&str>, _fix_registry: bool) -> Result<String
 }
 
 #[cfg(target_os = "macos")]
-fn fix_set_private_network() -> Result<String> {
+fn fix_set_private_network(_network_id: &str) -> Result<String> {
     Err(anyhow!("not available on this system"))
 }
 
@@ -1855,7 +1857,7 @@ fn build_report(
     let mut items: Vec<CheckItem> = Vec::new();
     let router_url = local.router_url.clone();
     let remote_configured = input.public_relays || !own_probes.is_empty();
-    let has_working_own_relay = own_probes.iter().any(|p| p.https_ms.is_some());
+    let has_working_own_relay = own_probes.iter().any(|p| p.https_ms.is_some() && p.ws_upgrade_err.is_none());
     let has_working_pub_relay = pub_https_best.is_some() || pub_qad_best.is_some();
     let udp_v4 = net_report.is_some_and(|r| r.udp_v4);
     let udp_v6 = net_report.is_some_and(|r| r.udp_v6);
@@ -1863,7 +1865,15 @@ fn build_report(
     let global_v6 = net_report.and_then(|r| r.global_v6);
     let mapping_varies_v4 = net_report.and_then(|r| r.mapping_varies_by_dest_ipv4);
     let mapping_varies_v6 = net_report.and_then(|r| r.mapping_varies_by_dest_ipv6);
-    let has_public_v4 = global_v4.is_some_and(|g| local.all_local_v4.contains(g.ip()));
+    let has_public_v4 = global_v4.is_some_and(|g| {
+        let ip = *g.ip();
+        !ip.is_private()
+            && !ip.is_loopback()
+            && !ip.is_link_local()
+            && !is_cgnat_v4(ip)
+            && !is_fake_ip(ip)
+            && local.all_local_v4.contains(&ip)
+    });
     let has_direct_local_v6 = global_v6.is_some_and(|g| local.all_global_v6.contains(g.ip()));
     let ipv6_direct_ready = udp_v6 && mapping_varies_v6 != Some(true);
 
@@ -1961,11 +1971,11 @@ fn build_report(
             let label = sys_brand_label.as_deref().unwrap_or("");
             if is_en() {
                 format!(
-                    "Both System Proxy ({label}) and TUN mode are ON at the same time — simply turn OFF TUN mode and keep System Proxy only. Remote Control bypasses system proxies automatically, so your browser proxy and remote control won't interfere."
+                    "Both System Proxy ({label}) and a TUN/VPN adapter are active. For personal proxy apps, turning OFF TUN mode and keeping System Proxy is easiest (Remote Control bypasses system proxies). For corporate VPNs, follow IT policy or ignore if checks below pass."
                 )
             } else {
                 format!(
-                    "检测到你同时开启了系统代理（{label}）和 TUN 模式：最简单做法是直接关掉代理软件里的「TUN 模式 / 虚拟网卡」开关，只保留系统代理——浏览器翻墙不受影响，本软件会自动绕过系统代理。"
+                    "检测到同时开启了系统代理（{label}）与 TUN/VPN 虚拟网卡：若为个人代理软件，可关闭「TUN 模式」仅保留系统代理（本程序会自动绕过系统代理）；若为企业 VPN，请按 IT 规范处理，下方检测正常可忽略。"
                 )
             }
         } else if fake_ip.is_some() {
@@ -1976,8 +1986,8 @@ fn build_report(
             .into()
         } else {
             tr(
-                "最简单通用解法（无需写任何规则）：在代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请将 Remote Control 设为进程直连；若已配好直连且下方检测正常可忽略。",
-                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in your proxy app and keep System Proxy only — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude Remote Control (ignore this if process bypass is already set and checks below pass).",
+                "若为个人代理软件，最简单做法是关闭「TUN 模式 / 虚拟网卡」仅保留「系统代理」（本程序自动绕过系统代理）；若必须开 TUN，请将 Remote Control 设为进程直连。若为企业 VPN，请按 IT 规范处理，下方检测正常可忽略。",
+                "For personal proxy apps, turning OFF TUN / Virtual NIC mode and keeping System Proxy is easiest (Remote Control bypasses system proxies). If you must keep TUN on, exclude Remote Control. For corporate VPNs, follow IT policy or ignore if checks below pass.",
             )
             .into()
         };
@@ -2162,18 +2172,18 @@ fn build_report(
             id: "nat",
             level: Level::Err,
             title: tr(
-                "无法跨网连接（未启用公网辅助且无自建中转）",
-                "Cross-network unavailable (public assist off & no private relay)",
+                "跨网连接受限（未开启公网辅助且无自建中转）",
+                "Cross-network discovery limited (public assist off & no private relay)",
             )
             .into(),
             detail: tr(
-                "当前设置下仅能连接同一局域网内的设备",
-                "With current settings, only devices on the same LAN can connect",
+                "未开启公网辅助且未配置自建中转，通常仅同局域网或已有可达直连地址/对端中转时可连通",
+                "Without Public Assist or a private relay, cross-network discovery and hole-punching are unavailable unless a direct address or peer relay works",
             )
             .into(),
             guidance: tr(
-                "跨网使用请开启「公网辅助连接」（仅交换地址不传画面），或配置自建中转。",
-                "Enable Public Relay Assist (address exchange only) or add a Private Relay.",
+                "跨网使用请开启「公网辅助连接」（仅辅助交换地址与打洞，不提供免费画面中转），或配置自建中转。",
+                "Enable Public Relay Assist (address exchange and hole-punching only — no free video relay) or add a Private Relay.",
             )
             .into(),
             actions: vec![FixAction::EnablePublicRelays, FixAction::JumpRelays],
@@ -2211,18 +2221,18 @@ fn build_report(
         };
         let guidance = if has_working_own_relay {
             tr(
-                "只要对端也具备可用 IPv6，即可尝试 IPv6 直连；若对端仅支持 IPv4 或直连失败，当前已配置可用的自建中转，程序会自动通过该中转（含 TCP 7843）连接。",
-                "Peers with reachable IPv6 can try direct IPv6. For IPv4-only peers or when direct fails, your private relay is ready (including TCP 7843 fallback).",
+                "只要对端也具备可用 IPv6，即可尝试 IPv6 直连；若对端仅支持 IPv4 或直连失败，当前已配置可用的自建中转，程序会自动通过该中转（含 TCP 中转，默认 7843 端口）连接。",
+                "Peers with reachable IPv6 can try direct IPv6. For IPv4-only peers or when direct fails, your private relay is ready (including TCP relay fallback, default port 7843).",
             )
         } else if !ipv6_direct_ready {
             tr(
-                "IPv4 UDP 超时且 IPv6 处于对称 NAT66，跨网直连成功率较低。建议在路由器关闭 NAT66 改用原生 IPv6，或配置自建中转（自动走 TCP 7843）。",
-                "IPv4 UDP timed out and IPv6 is behind Symmetric NAT66. Disable NAT66 for native IPv6 on your router, or deploy a private relay (TCP 7843).",
+                "IPv4 UDP 超时且 IPv6 处于对称 NAT66，跨网直连成功率较低。建议在路由器关闭 NAT66 改用原生 IPv6，或配置自建中转（自动走 TCP 中转，默认 7843 端口）。",
+                "IPv4 UDP timed out and IPv6 is behind Symmetric NAT66. Disable NAT66 for native IPv6 on your router, or deploy a private relay (TCP relay, default 7843).",
             )
         } else {
             tr(
-                "常见于运营商或校园网限制了跨境/部分 IPv4 UDP，并不影响国内 IPv6 直连。只要对端（如手机流量、带 IPv6 的宽带）也具备 IPv6，通常可直接建立 P2P 直连；若对端只有纯 IPv4，建议配置自建中转（自动走 TCP 7843）。",
-                "Common when cross-border or IPv4 UDP is filtered while IPv6 remains open. Peers with IPv6 (e.g., mobile data or IPv6 broadband) can still connect directly; deploy a private relay (TCP 7843) for IPv4-only peers.",
+                "常见于运营商或校园网限制了跨境/部分 IPv4 UDP，并不影响国内 IPv6 直连。只要对端（如手机流量、带 IPv6 的宽带）也具备 IPv6，通常可直接建立 P2P 直连；若对端只有纯 IPv4，建议配置自建中转（自动走 TCP 中转，默认 7843 端口）。",
+                "Common when cross-border or IPv4 UDP is filtered while IPv6 remains open. Peers with IPv6 (e.g., mobile data or IPv6 broadband) can still connect directly; deploy a private relay (TCP relay, default 7843) for IPv4-only peers.",
             )
         };
         items.push(CheckItem {
@@ -2230,8 +2240,8 @@ fn build_report(
             level: Level::Warn,
             title: title.into(),
             detail: tr(
-                "HTTPS 节点与 IPv6 UDP 均已连通，仅 IPv4 UDP 探测超时",
-                "HTTPS and IPv6 UDP probes succeeded, while IPv4 UDP timed out",
+                "IPv6 UDP 探测已连通，但未收到 IPv4 UDP 探测响应",
+                "IPv6 UDP probe succeeded, while no IPv4 UDP probe reply was received",
             )
             .into(),
             guidance: guidance.into(),
@@ -2253,8 +2263,8 @@ fn build_report(
                 )
             } else {
                 tr(
-                    "出站 UDP 被拦截，无法建立 P2P 直连",
-                    "Outbound UDP is blocked — P2P hole-punching unavailable",
+                    "出站 UDP 探测无响应，P2P 直连可能受阻",
+                    "No outbound UDP reply — P2P direct may fail",
                 )
             };
             let detail = if let Some((_, ms)) = &pub_https_best
@@ -2274,18 +2284,18 @@ fn build_report(
             };
             let guidance = if has_working_own_relay {
                 tr(
-                    "此为运营商或企业防火墙对 UDP 的硬性限制，调整本机设置通常无效。当前已配置可用的自建中转，程序将自动通过 TCP 7843 端口进行中转连接。",
-                    "Your network firewall blocks UDP — local PC tweaks cannot bypass it. Your private relay is reachable and will automatically relay over TCP 7843.",
+                    "可能是网络防火墙限制了 UDP 或探测节点未响应，调整本机设置通常无效。当前已配置可用的自建中转，程序可自动通过 TCP 中转（默认 7843 端口）连接。",
+                    "Your network firewall may restrict UDP (or probes did not reply) — local PC tweaks rarely bypass it. Your private relay is reachable and can relay over TCP (default port 7843).",
                 )
             } else if slow_pub_only {
                 tr(
-                    "可能是企业/校园网防火墙拦截了 UDP，也可能是当前到海外公共节点的跨境 UDP 丢包限速（若属后者，国内两端 P2P 仍可能直连）。建议部署国内或近地自建中转：既可准确探测本地网络，又可在 UDP 受阻时自动走 TCP 7843 中转。",
-                    "Either your firewall blocks UDP, or cross-border UDP to the overseas public relays suffered heavy packet loss (domestic P2P may still work). Deploying a nearby private relay gives accurate diagnostics and automatic TCP 7843 fallback.",
+                    "可能是企业/校园网防火墙拦截了 UDP，也可能是当前到海外公共节点的跨境 UDP 丢包限速（若属后者，国内两端 P2P 仍可能直连）。建议部署国内或近地自建中转：既可准确探测本地网络，又可在 UDP 受阻时自动走 TCP 中转（默认 7843 端口）。",
+                    "Either your firewall blocks UDP, or cross-border UDP to the overseas public relays suffered heavy packet loss (domestic P2P may still work). Deploying a nearby private relay gives accurate diagnostics and automatic TCP fallback (default port 7843).",
                 )
             } else {
                 tr(
-                    "此为运营商或企业防火墙对 UDP 的硬性限制，P2P 直连在此网络下无法生效。建议部署自建中转（程序将自动通过 TCP 7843 端口连接）。",
-                    "Your network firewall blocks all UDP, so P2P cannot work here. Deploy a private relay (automatically uses TCP 7843).",
+                    "可能是运营商或企业防火墙限制了 UDP，P2P 直连可能无法生效。建议部署自建中转（可自动通过 TCP 中转，默认 7843 端口）。",
+                    "Your network firewall may restrict UDP, so P2P direct may not work here. Deploy a private relay (supports automatic TCP fallback, default port 7843).",
                 )
             };
             items.push(CheckItem {
@@ -2365,8 +2375,8 @@ fn build_report(
                     )
                 } else {
                     tr(
-                        "此为路由器或运营商 NAT 策略限制，本地软件无法修改。家庭宽带可在路由器开启 IPv6 或将光猫改为桥接模式；企业或校园网通常无法调整策略，建议在对端启用 IPv6、使用虚拟局域网（Tailscale/EasyTier）或配置自建中转。",
-                        "Controlled by your router/ISP NAT — local tweaks cannot change it. On home broadband, enable IPv6 or router bridge mode; on corporate/campus networks, use IPv6 on both ends, Tailscale/EasyTier, or a private relay.",
+                        "此为路由器或运营商 NAT 策略限制，本地软件无法修改。家庭宽带可在路由器开启 IPv6 或将光猫/路由器改为桥接模式；企业或校园网通常无法调整策略，双方网络都支持 IPv6 时可尝试 IPv6 直连，否则建议使用虚拟局域网（Tailscale/EasyTier）或自建中转。",
+                        "Controlled by your router/ISP NAT — local tweaks cannot change it. On home broadband, enable IPv6 or modem/router bridge mode; on corporate/campus networks, try IPv6 when both ends support it, or use Tailscale/EasyTier or a private relay.",
                     )
                 };
                 let cgnat_tag = if cgnat_detected {
@@ -2409,8 +2419,8 @@ fn build_report(
                             .map(|g| if is_en() { format!("Mapped external address: {g}") } else { format!("外网映射：{g}") })
                             .unwrap_or_default(),
                         guidance: tr(
-                            "判断圆锥/对称 NAT 需要对比至少 2 个不同服务器；当前仅配置了 1 个自建中转且已关闭「公网辅助连接」，程序不会未经允许访问公网节点。如需检测 NAT 类型，可临时开启公网辅助或添加第 2 个中转后重试。",
-                            "Detecting Cone vs Symmetric NAT requires comparing at least 2 distinct servers. With only 1 private relay and Public Assist turned off, no public server is contacted. Enable Public Assist temporarily or add a 2nd relay to test NAT type.",
+                            "判断圆锥/对称 NAT 需要对比至少 2 个不同探测主机；当前可用节点不足且已关闭「公网辅助连接」，程序不会未经允许访问公网节点。如需检测 NAT 类型，可开启公网辅助（测完可在设置中关闭）或添加第 2 个自建中转后重试。",
+                            "Detecting Cone vs Symmetric NAT requires comparing at least 2 distinct probe hosts. With fewer available and Public Assist off, no public server is contacted. Enable Public Assist (you can turn it off in Settings afterward) or add a 2nd private relay to test NAT type.",
                         )
                         .into(),
                         actions: vec![FixAction::EnablePublicRelays],
@@ -2420,7 +2430,7 @@ fn build_report(
                         id: "nat",
                         level: Level::Warn,
                         title: tr(
-                            "仅 1 个节点收到 UDP 响应，未能判断 NAT 类型",
+                            "仅收到 1 个节点的 UDP 响应，暂无法判断 NAT 类型",
                             "Only 1 server replied over UDP — NAT type undetermined",
                         )
                         .into(),
@@ -2465,9 +2475,9 @@ fn build_report(
             .into(),
             (false, Some(n)) => {
                 if is_en() {
-                    format!("Adapter \"{n}\" has no fe80:: link-local IPv6 — \"Internet Protocol Version 6 (TCP/IPv6)\" is unchecked")
+                    format!("Adapter \"{n}\" has no fe80:: link-local address — \"Internet Protocol Version 6 (TCP/IPv6)\" may be unchecked")
                 } else {
-                    format!("网卡「{n}」未启用 Internet 协议版本 6 (TCP/IPv6)（未分配 fe80:: 本地地址）")
+                    format!("网卡「{n}」未检测到 fe80:: 本地地址，可能未勾选 Internet 协议版本 6 (TCP/IPv6)")
                 }
             }
             (false, None) => String::new(),
@@ -2482,8 +2492,8 @@ fn build_report(
             .into(),
             detail,
             guidance: tr(
-                "多数家庭宽带、校园网及手机热点均提供公网 IPv6；开启后两端具备 IPv6 即可绕过 IPv4 NAT 直接连接。点击下方一键开启（也可在「网络连接 → 网卡属性」中手动勾选）。",
-                "Most home broadband, campus Wi-Fi, and mobile hotspots provide public IPv6. Enabling it lets peers bypass IPv4 NAT directly.",
+                "多数家庭宽带、校园网及手机热点提供公网 IPv6；开启后双方均具备 IPv6 时可绕过 IPv4 NAT 直连。可一键开启，或在「网络连接 → 网卡属性」中手动勾选。",
+                "Most home broadband, campus Wi-Fi, and mobile hotspots provide public IPv6. When both ends have IPv6, connections can bypass IPv4 NAT. Use Enable IPv6 or enable TCP/IPv6 in Network Adapters → Properties.",
             )
             .into(),
             actions: vec![
@@ -2510,8 +2520,8 @@ fn build_report(
                     format!("出网 IPv6 经过虚拟网卡 {tun_name}（{src}），非本机公网地址")
                 },
                 guidance: tr(
-                    "最简单通用解法：在代理软件中关闭「TUN 模式」只留「系统代理」（本程序自动绕过系统代理）。若需保留 TUN，请在 TUN 设置中关闭 IPv6，或为 Remote Control 添加直连规则。",
-                    "Simplest fix: turn OFF TUN mode and keep System Proxy only (Remote Control bypasses system proxies). To keep TUN on, disable IPv6 in TUN settings or exclude Remote Control.",
+                    "若为个人代理软件，可关闭「TUN 模式」仅保留「系统代理」（本程序自动绕过系统代理）；如需保留 TUN，请在 TUN 设置中关闭 IPv6 或为 Remote Control 添加直连规则。若为企业 VPN，请按 IT 规范处理。",
+                    "For personal proxy apps, turn OFF TUN mode and keep System Proxy only (Remote Control bypasses system proxies); to keep TUN on, disable IPv6 in TUN settings or exclude Remote Control. For corporate VPNs, follow IT policy.",
                 )
                 .into(),
                 actions: vec![FixAction::CopyText {
@@ -2525,8 +2535,8 @@ fn build_report(
                 id: "ipv6",
                 level: Level::Warn,
                 title: tr(
-                    "IPv6 经旁路由绕行，已自动停用 IPv6 直连",
-                    "IPv6 routed through a side router — IPv6 direct disabled",
+                    "IPv6 路由异常（疑似旁路由接管），已自动停用 IPv6 直连",
+                    "IPv6 routed via non-public address (possible side router) — IPv6 direct disabled",
                 )
                 .into(),
                 detail: if is_en() {
@@ -2671,33 +2681,21 @@ fn build_report(
             actions: Vec::new(),
         });
     } else {
-        let mut actions = Vec::new();
-        if let Some(url) = &router_url {
-            actions.push(FixAction::OpenUrl {
-                label_zh: "打开路由器后台",
-                label_en: "Open Router Admin",
-                url: url.clone(),
-            });
-        }
         items.push(CheckItem {
             id: "ipv6",
             level: Level::Info,
             title: tr(
-                "上游网络未分配公网 IPv6",
-                "No public IPv6 assigned by router/ISP",
+                "未检测到公网 IPv6",
+                "No public IPv6 detected",
             )
             .into(),
             detail: tr(
-                "本机网卡 IPv6 协议已正常开启，但路由器或宽带未下发公网 IPv6 地址",
-                "IPv6 is enabled on this PC, but the router/ISP did not assign a public IPv6 address",
+                "可选；不影响尝试 IPv4 直连或自建中转",
+                "Optional — you can still use IPv4 P2P or a private relay",
             )
             .into(),
-            guidance: tr(
-                "本机网络配置无需修改。家庭宽带可在路由器后台开启 IPv6（原生/DHCPv6）或将光猫改为桥接模式；企业内网通常未启用 IPv6，属正常现象，仍可通过 IPv4 P2P 直连或自建中转正常使用。",
-                "Your PC is fine. On home Wi-Fi, enable IPv6 in your router; corporate networks rarely offer IPv6 — IPv4 P2P or a private relay works just fine.",
-            )
-            .into(),
-            actions,
+            guidance: String::new(),
+            actions: Vec::new(),
         });
     }
 
@@ -2718,8 +2716,8 @@ fn build_report(
                 )
                 .into(),
                 guidance: tr(
-                    "点击下方一键修复，自动清理阻止规则并添加放行规则。",
-                    "Click below to remove the block rules and allow inbound connections.",
+                    "可使用一键放行防火墙（将清理本程序的阻止规则，并在所有网络配置文件中添加入站与出站放行规则；受管设备请先确认管理员策略）。",
+                    "Use Allow in Firewall to remove block rules for this app and add inbound & outbound allow rules across network profiles (check with IT on managed PCs).",
                 )
                 .into(),
                 actions: vec![FixAction::AllowFirewall],
@@ -2740,8 +2738,8 @@ fn build_report(
                 )
                 .into(),
                 guidance: tr(
-                    "点击下方一键修复，自动为本程序添加入站与出站放行规则。",
-                    "Click below to add both inbound and outbound allow rules for this executable.",
+                    "可使用一键放行防火墙（将清理本程序的阻止规则，并在所有网络配置文件中添加入站与出站放行规则；受管设备请先确认管理员策略）。",
+                    "Use Allow in Firewall to remove block rules for this app and add inbound & outbound allow rules across network profiles (check with IT on managed PCs).",
                 )
                 .into(),
                 actions: vec![FixAction::AllowFirewall],
@@ -2762,8 +2760,8 @@ fn build_report(
                 )
                 .into(),
                 guidance: tr(
-                    "点击下方一键添加防火墙放行规则（支持专用与公用网络）。",
-                    "Click below to add a Windows Firewall inbound allow rule for this executable.",
+                    "可使用一键放行防火墙（将清理本程序的阻止规则，并在所有网络配置文件中添加入站与出站放行规则；受管设备请先确认管理员策略）。",
+                    "Use Allow in Firewall to remove block rules for this app and add inbound & outbound allow rules across network profiles (check with IT on managed PCs).",
                 )
                 .into(),
                 actions: vec![FixAction::AllowFirewall],
@@ -2833,9 +2831,9 @@ fn build_report(
                 id: "relay-own",
                 level: Level::Err,
                 title: if is_en() {
-                    format!("Private relay reverse proxy blocks WebSocket upgrade: {}", p.display_host)
+                    format!("Private relay WebSocket upgrade failed: {}", p.display_host)
                 } else {
-                    format!("自建中转反代未放行 WebSocket 升级：{}", p.display_host)
+                    format!("自建中转 WebSocket 升级失败：{}", p.display_host)
                 },
                 detail: if is_en() {
                     format!("HTTPS /ping OK ({} ms), but {ws_err}", p.https_ms.unwrap_or(0))
@@ -2912,9 +2910,9 @@ fn build_report(
                         format!("自建中转 TCP 可通（纯 IPv6）：{}", p.display_host)
                     },
                     detail: if is_en() {
-                        format!("HTTPS {h} ms · IPv6 UDP skipped due to side-router IPv6 detour")
+                        format!("HTTPS {h} ms · IPv6 UDP skipped (IPv6 route intercepted)")
                     } else {
-                        format!("HTTPS {h} ms · 因本机 IPv6 经旁路由绕行，未测 IPv6 UDP")
+                        format!("HTTPS {h} ms · 因本机 IPv6 路由被接管，未测 IPv6 UDP")
                     },
                     guidance: String::new(),
                     actions: Vec::new(),
@@ -2935,27 +2933,39 @@ fn build_report(
                         format!("HTTPS 延迟 {h} ms，UDP 7842 无响应")
                     },
                     guidance: tr(
-                        "当前仅支持通过 TCP 中转，且无法借助该节点协助 UDP 穿透。请在云服务器安全组和系统防火墙放行 7842/UDP（若服务端主动设置了 enable_quic_addr_discovery = false 则属正常，可忽略）。",
-                        "TCP relay works, but UDP hole-punching assist via this relay does not. Open 7842/UDP in your server firewall & cloud security group (ignore if enable_quic_addr_discovery = false on purpose).",
+                        "无法借助该节点进行 UDP 地址发现（不影响中转连接）。请在云服务器安全组和系统防火墙放行 7842/UDP（若服务端主动设置了 enable_quic_addr_discovery = false 则属正常，可忽略）。",
+                        "UDP address discovery via this relay timed out (relaying still works). Open 7842/UDP in your server firewall & cloud security group (ignore if enable_quic_addr_discovery = false on purpose).",
                     )
                     .into(),
                     actions: Vec::new(),
                 });
             }
-            (None, _) => {
-                let err = p
+            (None, qad) => {
+                let mut err = p
                     .https_err
                     .clone()
                     .unwrap_or_else(|| tr("连接超时或不可达", "Timed out or unreachable").into());
+                if let Some(q) = qad {
+                    if is_en() {
+                        err.push_str(&format!(" (UDP 7842 OK: {q} ms)"));
+                    } else {
+                        err.push_str(&format!("（UDP 7842 可通 {q} ms）"));
+                    }
+                }
                 let guidance = if p.v6_only_no_local_v6 {
                     tr(
                         "当前网络只有 IPv4，无法访问纯 IPv6 自建中转（如家宽 IPv6 中转）。如需在纯 IPv4 环境下使用，请为中转配置公网 IPv4（如云服务器），或切换到带 IPv6 的网络（如手机热点）。",
                         "This network is IPv4-only and cannot reach an IPv6-only private relay. Add a public IPv4 relay (e.g. a VPS) or switch to an IPv6-capable network.",
                     )
+                } else if qad.is_some() {
+                    tr(
+                        "请核对服务器中转端口（默认 7843/TCP）防火墙、容器运行状态，或重新复制最新中转码粘贴到「设置 → 自建中转」。",
+                        "Verify the relay HTTPS port (default 7843/TCP), container status, or re-paste a fresh relay code in Settings → Private Relays.",
+                    )
                 } else {
                     tr(
-                        "请核对服务器防火墙 7843/TCP 与 7842/UDP、容器运行状态，或重新复制最新中转码粘贴到「设置 → 自建中转」。",
-                        "Verify ports 7843/TCP & 7842/UDP, container status, or re-paste a fresh relay code in Settings → Private Relays.",
+                        "请核对服务器防火墙中转端口（默认 7843/TCP）与 7842/UDP、容器运行状态，或重新复制最新中转码粘贴到「设置 → 自建中转」。",
+                        "Verify the relay port (default 7843/TCP) & 7842/UDP, container status, or re-paste a fresh relay code in Settings → Private Relays.",
                     )
                 };
                 items.push(CheckItem {
@@ -2977,7 +2987,8 @@ fn build_report(
     if input.public_relays {
         if let Some((host, ms)) = &pub_https_best {
             let udp_note = match pub_qad_best {
-                Some(q) => format!(" · UDP {q} ms"),
+                Some(q) if is_en() => format!(" · fastest UDP {q} ms"),
+                Some(q) => format!(" · 最快 UDP {q} ms"),
                 None => String::new(),
             };
             let slow_note = if *ms >= 500 {
@@ -2990,9 +3001,9 @@ fn build_report(
                 level: Level::Ok,
                 title: tr("公网辅助节点已连通", "Public assist relay reachable").into(),
                 detail: if is_en() {
-                    format!("Fastest: {host} ({ms} ms{udp_note}{slow_note})")
+                    format!("Fastest: {host} (HTTPS {ms} ms{slow_note}){udp_note}")
                 } else {
-                    format!("最快节点：{host}（{ms} ms{udp_note}{slow_note}）")
+                    format!("最快节点：{host}（HTTPS {ms} ms{slow_note}）{udp_note}")
                 },
                 guidance: String::new(),
                 actions: Vec::new(),
@@ -3052,7 +3063,16 @@ fn build_report(
             .into(),
             actions: vec![FixAction::EnableLanDiscovery],
         });
-    } else if local.net_profile == NetProfileState::Public {
+    } else if local.net_profile == NetProfileState::Public || local.public_networks.len() > 1 {
+        let names = local.public_networks.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(tr("、", ", "));
+        let mut actions = Vec::new();
+        if let [network] = local.public_networks.as_slice() {
+            actions.push(FixAction::SetPrivateNetwork {
+                network_id: network.id.clone(),
+                network_name: network.name.clone(),
+            });
+        }
+        actions.push(FixAction::OpenNetworkSettings);
         items.push(CheckItem {
             id: "lan",
             level: Level::Warn,
@@ -3061,17 +3081,17 @@ fn build_report(
                 "Windows network profile is set to Public",
             )
             .into(),
-            detail: tr(
-                "公用网络模式下 Windows 会限制局域网发现和部分入站连接",
-                "Public profile restricts LAN discovery and some inbound connections",
-            )
-            .into(),
+            detail: if is_en() {
+                format!("Public networks: {names}. Windows restricts LAN discovery and some inbound connections on these networks.")
+            } else {
+                format!("公用网络：{names}。Windows 会限制这些网络上的局域网发现和部分入站连接。")
+            },
             guidance: tr(
                 "若当前处于家庭或可信办公网络，建议切换为「专用网络」；若连接的是咖啡厅、酒店等公共 Wi-Fi，请保持「公用网络」切勿切换。",
                 "Switch to Private on trusted home/office networks; keep Public on cafe/hotel Wi-Fi.",
             )
             .into(),
-            actions: vec![FixAction::SetPrivateNetwork, FixAction::OpenNetworkSettings],
+            actions,
         });
     } else if local.net_profile == NetProfileState::PrivateOrDomain {
         items.push(CheckItem {
@@ -3116,7 +3136,7 @@ fn build_report(
                     | FixAction::EnableLanDiscovery
                     | FixAction::EnableIpv6 { .. }
                     | FixAction::AllowFirewall
-                    | FixAction::SetPrivateNetwork
+                    | FixAction::SetPrivateNetwork { .. }
             )
         };
     let fixable_err_count = items
@@ -3188,7 +3208,12 @@ fn build_report(
             summary_parts.push(tr("IPv6 可直连", "IPv6 Direct").to_string());
         }
     }
-    if let Some(best_own_ms) = own_probes.iter().filter_map(|p| p.https_ms).min() {
+    if let Some(best_own_ms) = own_probes
+        .iter()
+        .filter(|p| p.ws_upgrade_err.is_none())
+        .filter_map(|p| p.https_ms)
+        .min()
+    {
         summary_parts.push(format!("{} {best_own_ms} ms", tr("自建中转", "Relay")));
     } else if let Some((_, ms)) = pub_https_best {
         summary_parts.push(format!("{} {ms} ms", tr("公网辅助", "Public assist")));
@@ -3404,6 +3429,7 @@ mod tests {
             system_proxy: None,
             firewall: FirewallState::Allowed,
             net_profile: NetProfileState::PrivateOrDomain,
+            public_networks: vec![],
             router_url: None,
         };
         let mut nr = NetReport::default();
@@ -3449,6 +3475,93 @@ mod tests {
         assert_eq!(ritem.level, Level::Ok);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn single_public_network_targets_its_guid_and_keeps_settings() {
+        let input = DoctorInput { public_relays: true, lan_visible: true, own_relays: vec![] };
+        let id = windows::core::GUID::from_u128(0xaabbccdd_1234_5678_9abc_def012345678);
+        let local = LocalEnv {
+            net_profile: NetProfileState::Public,
+            public_networks: vec![PublicNetwork {
+                id: format!("{id:?}"),
+                name: "Home Wi-Fi".into(),
+                internet: false,
+            }],
+            ..LocalEnv::default()
+        };
+        let report = build_report(&input, &local, None, None, 0, &[], None, None, 0);
+        let lan = report.items.iter().find(|i| i.id == "lan").unwrap();
+        assert!(lan.detail.contains("Home Wi-Fi"));
+        assert!(matches!(lan.actions.as_slice(), [
+            FixAction::SetPrivateNetwork { network_id, network_name },
+            FixAction::OpenNetworkSettings,
+        ] if network_id.eq_ignore_ascii_case("aabbccdd-1234-5678-9abc-def012345678")
+            && network_name == "Home Wi-Fi"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn multiple_public_networks_list_names_and_only_offer_settings() {
+        let input = DoctorInput { public_relays: true, lan_visible: true, own_relays: vec![] };
+        let local = LocalEnv {
+            net_profile: NetProfileState::Public,
+            public_networks: vec![
+                PublicNetwork {
+                    id: "aabbccdd-1234-5678-9abc-def012345678".into(),
+                    name: "Cafe Wi-Fi".into(),
+                    internet: true,
+                },
+                PublicNetwork {
+                    id: "aabbccdd-1234-5678-9abc-def012345679".into(),
+                    name: "Office LAN".into(),
+                    internet: false,
+                },
+            ],
+            ..LocalEnv::default()
+        };
+        let report = build_report(&input, &local, None, None, 0, &[], None, None, 0);
+        let lan = report.items.iter().find(|i| i.id == "lan").unwrap();
+        assert!(lan.detail.contains("Cafe Wi-Fi") && lan.detail.contains("Office LAN"));
+        assert_eq!(lan.actions, [FixAction::OpenNetworkSettings]);
+
+        // A simultaneous Private network wins the aggregate profile when both Public LANs are offline.
+        let mut mixed = local;
+        mixed.net_profile = NetProfileState::PrivateOrDomain;
+        mixed.public_networks[0].internet = false;
+        let report = build_report(&input, &mixed, None, None, 0, &[], None, None, 0);
+        let lan = report.items.iter().find(|i| i.id == "lan").unwrap();
+        assert!(lan.detail.contains("Cafe Wi-Fi") && lan.detail.contains("Office LAN"));
+        assert_eq!(lan.actions, [FixAction::OpenNetworkSettings]);
+    }
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn fix_net_parses_lobby_language_report_and_required_network_id() {
+        use clap::Parser;
+
+        let id = "aabbccdd-1234-5678-9abc-def012345678";
+        for lang in ["en", "zh"] {
+            let cli = crate::Cli::try_parse_from([
+                "remote-control", "fix-net", "--report", "fix log.txt", "--lang", lang,
+                "set-private-network", "--network-id", id,
+            ]).unwrap();
+            let Some(crate::Cmd::Desktop(crate::DesktopCmd::FixNet(args))) = cli.cmd else {
+                panic!("expected fix-net");
+            };
+            assert_eq!(args.lang.as_deref(), Some(lang));
+            assert_eq!(args.report, Some(PathBuf::from("fix log.txt")));
+            assert!(matches!(args.action, FixNetCmd::SetPrivateNetwork { network_id } if network_id == id));
+        }
+        for action in ["allow-firewall", "enable-ipv6"] {
+            crate::Cli::try_parse_from([
+                "remote-control", "fix-net", "--lang", "zh", "--report", "fix.txt", action,
+            ]).unwrap();
+        }
+        let missing = crate::Cli::try_parse_from(["remote-control", "fix-net", "set-private-network"]);
+        assert!(matches!(missing, Err(e) if e.kind() == clap::error::ErrorKind::MissingRequiredArgument));
+        assert!(crate::Cli::try_parse_from(["remote-control", "fix-net", "allow-firewall"]).is_ok());
+    }
+
     #[test]
     fn disabled_ipv6_and_tun_and_blocked_firewall_produce_actionable_fixes() {
         let local = LocalEnv {
@@ -3476,6 +3589,11 @@ mod tests {
             system_proxy: None,
             firewall: FirewallState::Blocked,
             net_profile: NetProfileState::Public,
+            public_networks: vec![PublicNetwork {
+                id: "aabbccdd-1234-5678-9abc-def012345678".into(),
+                name: "Home Wi-Fi".into(),
+                internet: true,
+            }],
             router_url: None,
         };
         let input = DoctorInput {
@@ -3522,7 +3640,10 @@ mod tests {
 
         let lan = rep.items.iter().find(|i| i.id == "lan").unwrap();
         assert_eq!(lan.level, Level::Warn);
-        assert!(lan.actions.contains(&FixAction::SetPrivateNetwork));
+        assert!(lan.actions.contains(&FixAction::SetPrivateNetwork {
+            network_id: "aabbccdd-1234-5678-9abc-def012345678".into(),
+            network_name: "Home Wi-Fi".into(),
+        }));
     }
 
     #[test]
@@ -3568,6 +3689,7 @@ mod tests {
             system_proxy: None,
             firewall: FirewallState::Allowed,
             net_profile: NetProfileState::PrivateOrDomain,
+            public_networks: vec![],
             router_url: None,
         };
         let input = DoctorInput {
@@ -3628,6 +3750,7 @@ mod tests {
             system_proxy: None,
             firewall: FirewallState::Allowed,
             net_profile: NetProfileState::PrivateOrDomain,
+            public_networks: vec![],
             router_url: None,
         };
         let input = DoctorInput {
@@ -3774,6 +3897,7 @@ mod tests {
             system_proxy: None,
             firewall: FirewallState::OutboundBlocked,
             net_profile: NetProfileState::PrivateOrDomain,
+            public_networks: vec![],
             router_url: None,
         };
         let input = DoctorInput {
@@ -3843,6 +3967,7 @@ mod tests {
             system_proxy: None,
             firewall: FirewallState::Allowed,
             net_profile: NetProfileState::PrivateOrDomain,
+            public_networks: vec![],
             router_url: None,
         };
         let input = DoctorInput {
@@ -3916,6 +4041,7 @@ mod tests {
             system_proxy: Some("127.0.0.1:7897".into()),
             firewall: FirewallState::Allowed,
             net_profile: NetProfileState::PrivateOrDomain,
+            public_networks: vec![],
             router_url: None,
         };
         let input = DoctorInput {

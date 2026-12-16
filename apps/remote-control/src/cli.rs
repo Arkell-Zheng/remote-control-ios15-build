@@ -21,7 +21,7 @@ use crate::{
 
 #[derive(Args)]
 pub struct DevicesArgs {
-    /// Device key file (default: %APPDATA%\remote-control\device.key).
+    /// Device key file (default: device.key in the current user's app data directory).
     #[arg(long)]
     key: Option<PathBuf>,
     /// Also look for devices on the LAN for this many seconds, printing each
@@ -124,7 +124,7 @@ async fn scan(total: Duration, s: &Store, me: &iroh::EndpointId) -> Result<()> {
 
 #[derive(Args)]
 pub struct CodeArgs {
-    /// Issue a reusable `rcb1…` batch enrollment code instead of a one-time `rc1…` code.
+    /// Issue a reusable `rcb1…` batch enrollment code (replaces any previous batch code) instead of a one-time `rc1…` code.
     #[arg(long)]
     batch: bool,
     /// Batch code lifetime in hours (1..=720, default 24; requires --batch).
@@ -277,14 +277,14 @@ pub fn ctl(a: CtlArgs) -> Result<()> {
 
 pub const SET_HELP: &str = "\
 Settings (as on the Settings page; the ones not given stay as they are):
-  relay <rcr1…>        join a private relay with its relay code (repeatable: the first is the chosen one)
+  relay <rcr1…>        join a private relay with its relay code (repeatable; choose primary in Settings)
   allow <id|rc1…|rcb1…> allow a controller without confirmation (\"My PC\"); accepts 64-char hex device ID, rc1… code, or rcb1… batch code (repeatable)
   revoke <id|rc1…>     remove an authorized controller from the device list (repeatable)
   public on|off        public relay assist
   lan on|off           LAN discovery
   name <name>          this computer's name (\"\" for the computer name)
   language auto|zh|en
-  boot on|off          start with Windows (background service)
+  boot on|off          start with Windows (service) or at login (macOS)
   lock on|off          lock screen control (background service)
   awake on|off         keep awake on AC power (background service)
   host-only on|off     only be controlled: the lobby leaves out every way of controlling others
@@ -292,8 +292,7 @@ Settings (as on the Settings page; the ones not given stay as they are):
   ai-admin on|off      allow remote AI / CLI `exec --admin` elevation in service mode (on by default)
 
 The running lobby or background service takes them at once; with neither
-running they are saved for the next start. Settings belong to the Windows
-user who runs this.
+running they are saved for the next start. Settings belong to the current user.
 
 Example:
   remote-control set relay rcr1… public off host-only on allow <controller-id-or-rc1-code>";
@@ -301,7 +300,7 @@ Example:
 #[derive(Args)]
 pub struct SetArgs {
     /// Change the settings next to this device key file, not the running
-    /// lobby's or service's (default: this user's, %APPDATA%\remote-control).
+    /// lobby's or service's (default: device.key in the current user's app data directory).
     #[arg(long)]
     key: Option<PathBuf>,
     /// Settings and their values, in pairs.
@@ -462,7 +461,7 @@ fn submit_set_requests(requests: &[(String, String)], mut request: impl FnMut(&s
 
 #[derive(Args)]
 pub struct VdisplayArgs {
-    /// Device key file (default: %APPDATA%\remote-control\device.key); used when no node is running.
+    /// Device key file (default: device.key in the current user's app data directory); used when no node is running.
     #[arg(long)]
     key: Option<PathBuf>,
     #[command(subcommand)]

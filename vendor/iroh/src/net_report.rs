@@ -343,6 +343,10 @@ impl Client {
         {
             do_full = true;
         }
+        if is_major {
+            // RTT minima from the previous network must not rank current relays.
+            self.reports.prev.clear();
+        }
         if do_full {
             self.reports.last = None; // causes ProbePlan::new below to do a full (initial) plan
             self.reports.next_full = false;
@@ -546,13 +550,14 @@ impl Client {
                 let dns_resolver = self.socket_state.dns_resolver.clone();
                 let quic_client = quic_client.clone();
                 let relay_url = relay.url.clone();
-                let inner_token = cancel_v4.child_token();
+                // A retained observer must outlive early cancellation of the probe batch.
+                let observer_token = shutdown_token.child_token();
                 v4_buf.spawn(
                     cancel_v4
                         .child_token()
                         .run_until_cancelled_owned(time::timeout(
                             PROBES_TIMEOUT,
-                            run_probe_v4(relay, quic_client, dns_resolver, inner_token),
+                            run_probe_v4(relay, quic_client, dns_resolver, observer_token),
                         ))
                         .instrument(info_span!("QADv4", %relay_url)),
                 );
@@ -563,13 +568,13 @@ impl Client {
                 let dns_resolver = self.socket_state.dns_resolver.clone();
                 let quic_client = quic_client.clone();
                 let relay_url = relay.url.clone();
-                let inner_token = cancel_v6.child_token();
+                let observer_token = shutdown_token.child_token();
                 v6_buf.spawn(
                     cancel_v6
                         .child_token()
                         .run_until_cancelled_owned(time::timeout(
                             PROBES_TIMEOUT,
-                            run_probe_v6(relay, quic_client, dns_resolver, inner_token),
+                            run_probe_v6(relay, quic_client, dns_resolver, observer_token),
                         ))
                         .instrument(info_span!("QADv6", %relay_url)),
                 );
@@ -743,8 +748,8 @@ impl Client {
             // Full report, require more probes
             match (state.have_v4, state.have_v6) {
                 (true, true) => {
-                    // Both IPv4 and IPv6 are expected to be available
-                    if num_ipv4 >= 2 && num_ipv6 >= 1 || num_ipv6 >= 2 && num_ipv4 >= 1 {
+                    // A second IPv6 reply cannot establish IPv4 mapping stability.
+                    if num_ipv4 >= 2 && num_ipv6 >= 1 {
                         return true;
                     }
                 }
@@ -1145,9 +1150,7 @@ mod tests {
         assert_eq!(report.qad_v6_observed_at, Some(second));
     }
 
-    #[tokio::test]
-    async fn qad_incremental_reprobes_warm_connection_before_expiry() -> Result<()> {
-        let (server, relay) = test_utils::relay().await;
+    fn qad_v4_client(relays: RelayMap) -> Result<(Client, noq::Endpoint)> {
         let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
         let config = QuicConfig {
             ep: ep.clone(),
@@ -1157,12 +1160,39 @@ mod tests {
         };
         let tls = CaTlsConfig::insecure_skip_verify()
             .client_config(default_provider()).expect("infallible");
-        let mut client = Client::new(
+        let client = Client::new(
             DnsResolver::new(),
-            RelayMap::from(relay),
+            relays,
             Options::new(tls).quic_config(Some(config)),
             Default::default(),
         );
+        Ok((client, ep))
+    }
+
+    #[tokio::test]
+    async fn qad_early_completion_keeps_winning_observer_until_shutdown() -> Result<()> {
+        let (servers, relays) = test_utils::relay_map(ENOUGH_ENDPOINTS + 1).await;
+        let (mut client, ep) = qad_v4_client(relays)?;
+        let state = IfStateDetails { have_v4: true, have_v6: false };
+        let stop = CancellationToken::new();
+        let reports = client.spawn_qad_probes(&state, ENOUGH_ENDPOINTS, true, stop.child_token()).await;
+        assert_eq!(reports.len(), ENOUGH_ENDPOINTS);
+        let observer = &mut client.qad_conns.v4.as_mut().unwrap().1._handle;
+        assert!(time::timeout(Duration::from_millis(50), &mut *observer).await.is_err());
+        stop.cancel();
+        assert!(time::timeout(Duration::from_secs(2), observer).await.unwrap().unwrap().is_none());
+        drop(client);
+        ep.wait_idle().await;
+        for server in servers {
+            server.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn qad_incremental_reprobes_warm_connection_before_expiry() -> Result<()> {
+        let (server, relay) = test_utils::relay().await;
+        let (mut client, ep) = qad_v4_client(RelayMap::from(relay))?;
         let state = IfStateDetails { have_v4: true, have_v6: false };
         let stop = CancellationToken::new();
         let first = client.spawn_qad_probes(&state, 1, true, stop.child_token()).await;
@@ -1346,6 +1376,26 @@ mod tests {
         server.shutdown().await?;
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_dual_stack_report_needs_two_ipv4_observations() {
+        let tls = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let client = Client::new(DnsResolver::new(), RelayMap::empty(), Options::new(tls), Default::default());
+        let state = IfStateDetails { have_v4: true, have_v6: true };
+        let mut report = Report::default();
+        let a: RelayUrl = "https://one.example.test".parse().unwrap();
+        let b: RelayUrl = "https://two.example.test".parse().unwrap();
+        let rtt = Duration::from_millis(20);
+        report.relay_latency.update_relay(a.clone(), rtt, Probe::QadIpv6);
+        report.relay_latency.update_relay(b.clone(), rtt, Probe::QadIpv6);
+        report.relay_latency.update_relay(a, rtt, Probe::QadIpv4);
+        assert!(!client.have_enough_reports(&state, true, 2, &report));
+        assert!(client.have_enough_reports(&state, false, 2, &report));
+        report.relay_latency.update_relay(b, rtt, Probe::QadIpv4);
+        assert!(client.have_enough_reports(&state, true, 2, &report));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

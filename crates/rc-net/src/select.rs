@@ -59,16 +59,21 @@ pub const PRIMARY_BACK_AFTER: Duration = Duration::from_secs(30);
 /// History of a path not seen for this long is dropped.
 const FORGET_AFTER: Duration = Duration::from_secs(60);
 
-static PRIMARY: RwLock<Vec<RelayUrl>> = RwLock::new(Vec::new());
+// The generation invalidates each endpoint selector's history, even on A -> B -> A.
+static PRIMARY: RwLock<(u64, Vec<RelayUrl>)> = RwLock::new((0, Vec::new()));
 
 /// The primary relay (its addresses), or empty for none: then every
 /// connection takes the best relay.
 pub fn set_primary(relay: Vec<RelayUrl>) {
-    *PRIMARY.write().unwrap_or_else(|e| e.into_inner()) = relay;
+    let mut current = PRIMARY.write().unwrap_or_else(|e| e.into_inner());
+    if current.1 != relay {
+        current.0 += 1;
+        current.1 = relay;
+    }
 }
 
 pub fn primary() -> Vec<RelayUrl> {
-    PRIMARY.read().unwrap_or_else(|e| e.into_inner()).clone()
+    PRIMARY.read().unwrap_or_else(|e| e.into_inner()).1.clone()
 }
 
 /// Whether two relay URLs name the same relay (host and port; the
@@ -156,6 +161,9 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
         pool = pick_from(&|x| x.way != Way::PublicRelay);
     }
     if pool.is_empty() {
+        pool = pick_from(&|x| !x.stale);
+    }
+    if pool.is_empty() {
         pool = (0..c.len()).collect();
     }
     // When a healthy, settled (or current) primary relay is available, only it
@@ -171,6 +179,10 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
     if pool.iter().copied().any(is_usable_primary) {
         pool.retain(|&i| c[i].way != Way::OwnRelay || is_usable_primary(i));
     }
+    // An ineligible relay must not hide a faster direct path.
+    if let Some(cur) = pool.iter().copied().find(|&i| c[i].current && c[i].way == Way::Direct) {
+        pool.retain(|&i| c[i].way == Way::Direct || relay_beats_direct(c[i].score, c[cur].score));
+    }
     let lowest = |ix: &mut dyn Iterator<Item = usize>| ix.min_by(|&a, &b| c[a].score.total_cmp(&c[b].score));
     let mut pick = lowest(&mut pool.iter().copied())?;
     if c[pick].way != Way::Direct
@@ -181,12 +193,7 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
     }
     if let Some(cur) = pool.iter().copied().find(|&i| c[i].current) {
         let to_direct = c[pick].way == Way::Direct && c[cur].way != Way::Direct && !clearly_better(c[cur].score, c[pick].score);
-        let better = if c[cur].way == Way::Direct && c[pick].way != Way::Direct {
-            relay_beats_direct(c[pick].score, c[cur].score)
-        } else {
-            clearly_better(c[pick].score, c[cur].score)
-        };
-        if !better && !to_direct {
+        if !clearly_better(c[pick].score, c[cur].score) && !to_direct {
             pick = cur;
         }
     }
@@ -231,7 +238,8 @@ impl Track {
         }
         let (_, sent0, lost0) = *self.samples.front().expect("just pushed");
         let d_sent = sent.saturating_sub(sent0);
-        let d_lost = lost.saturating_sub(lost0);
+        // Loss notifications can refer to packets sent before this window.
+        let d_lost = lost.saturating_sub(lost0).min(d_sent);
         let loss = if d_sent >= WINDOW_SAMPLE {
             let measured = d_lost as f64 / d_sent as f64;
             self.last_loss = measured;
@@ -287,17 +295,19 @@ fn merge_duplicate(
     (win, fast, sent)
 }
 
+#[derive(Debug, Default)]
+struct PrimaryHistory {
+    seen: Option<Instant>,
+    bad_at: Option<Instant>,
+}
+
 /// The path selector set on every endpoint; see the module docs.
 #[derive(Debug)]
 pub struct Prefer {
     is_public: fn(&RelayUrl) -> bool,
     tracks: Mutex<HashMap<u64, Track>>,
-    /// When the primary relay was last seen failing.
-    primary_bad_at: Mutex<Option<Instant>>,
-    /// When each remote was last seen with a path through the primary relay:
-    /// one that had it and lost it counts as the primary failing (the dead path
-    /// is closed, see `vendor/iroh` `close_dead_paths`).
-    primary_seen: Mutex<HashMap<EndpointId, Instant>>,
+    /// Failure is local to a remote and a particular primary configuration.
+    primary_history: Mutex<HashMap<(u64, EndpointId), PrimaryHistory>>,
     /// When each remote last switched between two own relays, for cooldown.
     last_relay_switch: Mutex<HashMap<EndpointId, Instant>>,
 }
@@ -308,9 +318,28 @@ impl Prefer {
         Prefer {
             is_public,
             tracks: Mutex::new(HashMap::new()),
-            primary_bad_at: Mutex::new(None),
-            primary_seen: Mutex::new(HashMap::new()),
+            primary_history: Mutex::new(HashMap::new()),
             last_relay_switch: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn primary_settled(&self, generation: u64, remote: EndpointId, paths: &[Candidate], now: Instant) -> bool {
+        let mut history = self.primary_history.lock().unwrap_or_else(|e| e.into_inner());
+        history.retain(|_, h| h.seen.or(h.bad_at).is_some_and(|at| now.duration_since(at) < FORGET_AFTER));
+        let key = (generation, remote);
+        if paths.iter().any(|p| p.primary) {
+            let h = history.entry(key).or_default();
+            h.seen = Some(now);
+            if paths.iter().any(|p| p.primary && !p.healthy) {
+                h.bad_at = Some(now);
+            }
+            h.bad_at.is_none_or(|at| now.duration_since(at) >= PRIMARY_BACK_AFTER)
+        } else {
+            // A disappearing path is one failure, not a new one on every tick.
+            if let Some(h) = history.get_mut(&key) && h.seen.take().is_some() {
+                h.bad_at = Some(now);
+            }
+            true // No primary to rate.
         }
     }
 }
@@ -319,7 +348,7 @@ impl PathSelector for Prefer {
     fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
         let now = Instant::now();
         let current = ctx.current();
-        let primary = primary();
+        let (generation, primary) = PRIMARY.read().unwrap_or_else(|e| e.into_inner()).clone();
         let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
         let mut paths = Vec::new();
         let mut cands: Vec<Candidate> = Vec::new();
@@ -374,24 +403,7 @@ impl PathSelector for Prefer {
         }
         tracks.retain(|_, t| now.duration_since(t.seen) < FORGET_AFTER);
         drop(tracks);
-        // The primary failing anywhere (on any connection) holds it back for a while.
-        let mut bad_at = self.primary_bad_at.lock().unwrap_or_else(|e| e.into_inner());
-        let mut seen = self.primary_seen.lock().unwrap_or_else(|e| e.into_inner());
-        let lost_primary = match remote {
-            Some(r) if cands.iter().any(|c| c.primary) => {
-                seen.insert(r, now);
-                false
-            }
-            Some(r) => !primary.is_empty() && seen.get(&r).is_some_and(|t| now.duration_since(*t) < FORGET_AFTER),
-            None => false,
-        };
-        seen.retain(|_, t| now.duration_since(*t) < FORGET_AFTER);
-        drop(seen);
-        if lost_primary || cands.iter().any(|c| c.primary && !c.healthy) {
-            *bad_at = Some(now);
-        }
-        let settled = bad_at.is_none_or(|t| now.duration_since(t) >= PRIMARY_BACK_AFTER);
-        drop(bad_at);
+        let settled = remote.is_none_or(|r| self.primary_settled(generation, r, &cands, now));
         for c in cands.iter_mut().filter(|c| c.primary) {
             c.settled = settled;
         }
@@ -428,6 +440,45 @@ mod tests {
 
     fn p(ms: f64, current: bool, healthy: bool, settled: bool) -> Candidate {
         Candidate { primary: true, healthy, settled, ..c(Way::OwnRelay, ms, current) }
+    }
+
+    #[test]
+    fn primary_failure_is_per_peer_per_generation_and_disappearance_is_one_shot() {
+        use super::{Instant, PRIMARY_BACK_AFTER, Prefer};
+        let selector = Prefer::new(|_| false);
+        let a = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let b = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        let now = Instant::now();
+        let up = [p(60.0, false, true, true)];
+        assert!(selector.primary_settled(0, a, &up, now));
+        selector.primary_settled(0, a, &[], now);
+        let later = now + PRIMARY_BACK_AFTER / 2;
+        selector.primary_settled(0, a, &[], later);
+        assert!(selector.primary_settled(0, b, &up, later));
+        assert!(selector.primary_settled(1, a, &up, later));
+        assert!(!selector.primary_settled(0, a, &up, later));
+        assert!(selector.primary_settled(0, a, &up, now + PRIMARY_BACK_AFTER));
+        assert!(!selector.primary_settled(2, a, &[p(60.0, false, false, true)], now));
+        assert!(selector.primary_settled(2, b, &up, now));
+    }
+
+    #[test]
+    fn late_losses_are_bounded_even_with_sparse_traffic() {
+        let now = super::Instant::now();
+        let mut t = super::Track::new(now, 0);
+        t.record(now, 0, 0, 0);
+        assert_eq!(t.record(now, 4, 9, 0), (1.0, 4));
+        assert_eq!(t.record(now, 20, 40, 0), (1.0, 20));
+        assert_eq!(t.last_loss, 1.0);
+    }
+
+    #[test]
+    fn live_public_and_eligible_direct_are_not_shadowed() {
+        let dead = Candidate { stale: true, ..c(Way::PublicRelay, 20.0, true) };
+        assert_eq!(choose(&[dead, c(Way::PublicRelay, 80.0, false)]), Some(1));
+        assert_eq!(choose(&[dead]), Some(0));
+        let paths = [c(Way::Direct, 50.0, true), c(Way::Direct, 35.0, false), c(Way::OwnRelay, 25.0, false)];
+        assert_eq!(choose(&paths), Some(1));
     }
 
     #[test]

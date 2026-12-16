@@ -390,7 +390,8 @@ pub(super) fn confirmed_private_path<'a>(paths: &'a [DISPLAYCONFIG_PATH_INFO], d
 
 /// Never classify an unknown/forced target as safe to stream. If any non-managed
 /// output is active, suppress it temporarily and verify a fresh CCD snapshot.
-pub(super) fn ensure_private_output(vd: &VirtualDisplayManager, id: &str, can_restore_outputs: bool) -> Result<()> {
+pub(super) fn ensure_private_output(vd: &VirtualDisplayManager, id: &str, can_restore_outputs: bool,
+    saved: &[(DISPLAYCONFIG_PATH_INFO, Option<String>)]) -> Result<()> {
     let can_suppress = can_restore_outputs || query_active_config().is_ok_and(|(paths, _)| {
         let displays = vd.list();
         paths.iter().all(|p| is_headless_placeholder_path(p) || virtual_output(p, &displays))
@@ -407,7 +408,16 @@ pub(super) fn ensure_private_output(vd: &VirtualDisplayManager, id: &str, can_re
         let displays = vd.list();
         let target = displays.iter().find(|v| v.id.eq_ignore_ascii_case(id))
             .ok_or_else(|| anyhow!("未找到目标虚拟屏 / Privacy target not found"))?;
-        disable_physical_keep_virtual(target, &displays)
+        let config = query_active_config()?;
+        for p in &config.0 {
+            if !is_headless_placeholder_path(p) && !virtual_output(p, &displays) {
+                let device = ccd::target_device_path(p.targetInfo.adapterId, p.targetInfo.id);
+                if !saved_physical_target(p, device.as_deref(), saved) {
+                    bail!("physical display changed; refusing to suppress it");
+                }
+            }
+        }
+        disable_physical_keep_virtual(target, &displays, config)
     })
 }
 
@@ -422,14 +432,86 @@ pub(super) fn confirm_or_suppress(can_restore: bool, mut confirmed: impl FnMut()
     Ok(())
 }
 
+#[test]
+fn issue68_rejects_unknown_replaced_and_forced_physical_targets() {
+    let mut original = DISPLAYCONFIG_PATH_INFO::default();
+    original.targetInfo.targetAvailable = true.into();
+    original.targetInfo.id = 7;
+    let saved = [(original, Some("panel".to_owned()))];
+    assert!(saved_physical_target(&original, Some("panel"), &saved));
+    assert!(!saved_physical_target(&original, None, &saved));
+    assert!(!saved_physical_target(&original, Some("other"), &saved));
+    assert!(!saved_physical_target(&original, Some("panel"), &[]));
+    assert!(!saved_physical_target(&original, Some("panel"), &[(original, None)]));
+    let mut other = original;
+    other.targetInfo.id += 1;
+    assert!(!saved_physical_target(&other, Some("panel"), &saved));
+    other = original;
+    other.targetInfo.adapterId.LowPart += 1;
+    assert!(!saved_physical_target(&other, Some("panel"), &saved));
+    other = original;
+    other.targetInfo.targetAvailable = false.into();
+    assert!(!saved_physical_target(&other, Some("panel"), &saved));
+    other.targetInfo.targetAvailable = true.into();
+    other.targetInfo.statusFlags = DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK;
+    assert!(!saved_physical_target(&other, Some("panel"), &saved));
+}
+
+fn saved_physical_target(path: &DISPLAYCONFIG_PATH_INFO, current: Option<&str>,
+    saved: &[(DISPLAYCONFIG_PATH_INFO, Option<String>)]) -> bool {
+    let Some(current) = current.filter(|s| !s.is_empty()) else { return false; };
+    !is_headless_placeholder_path(path) && saved.iter().any(|(old, device)|
+        !is_headless_placeholder_path(old)
+        && old.targetInfo.id == path.targetInfo.id
+        && same_luid(old.targetInfo.adapterId, path.targetInfo.adapterId)
+        && old.targetInfo.outputTechnology == path.targetInfo.outputTechnology
+        && device.as_deref() == Some(current))
+}
+
+// Called only under privacy.op_lock and the virtual display mutation lock. The
+// checked paths and modes must be the very ones submitted, not another query.
+pub(super) fn resuppress_bounced_physical(vd: &VirtualDisplayManager, original: &VirtualDisplayInfo,
+    saved: &[(DISPLAYCONFIG_PATH_INFO, Option<String>)], may_write: bool, authorized: impl Fn() -> bool,
+) -> Result<bool> {
+    let displays = vd.list();
+    let target = displays.iter().find(|d| d.id == original.id && d.expires_at.is_none()
+        && same_luid(d.adapter_luid, original.adapter_luid) && d.target_id == original.target_id
+        && d.source == original.source).ok_or_else(|| anyhow!("privacy target changed"))?;
+    vd.check_driver_alive()?;
+    let (paths, modes) = query_active_config()?;
+    let selected = &paths[privacy_path_index(&paths, target)?];
+    if is_headless_placeholder_path(selected) || source_rect(selected, &modes).is_none()
+        || source_device_name(selected).is_none_or(|name| name.is_empty()) {
+        bail!("privacy target is unavailable");
+    }
+    if only_managed_virtual_outputs(&paths, &displays) { return Ok(false); }
+    if !may_write { bail!("privacy re-suppression budget exhausted"); }
+    for p in &paths {
+        if path_is_virtual(p, &displays) {
+            if !only_managed_virtual_outputs(std::slice::from_ref(p), &displays) {
+                bail!("ambiguous or unavailable managed output");
+            }
+            continue;
+        }
+        let device = ccd::target_device_path(p.targetInfo.adapterId, p.targetInfo.id);
+        if virtual_output(p, &displays) || !saved_physical_target(p, device.as_deref(), saved) {
+            bail!("unrecognized active output; refusing to suppress it");
+        }
+    }
+    if !authorized() { bail!("privacy capture authorization expired"); }
+    disable_physical_keep_virtual(target, &displays, (paths, modes))?;
+    confirmed_private_source(vd, &target.id)?;
+    Ok(true)
+}
+
 /// Applies a CCD display topology containing ONLY virtual display path(s), with
 /// `target_vd` positioned at `(0, 0)` as the primary desktop, WITHOUT saving to
 /// Windows' persistent display database.
 fn disable_physical_keep_virtual(
     target_vd: &VirtualDisplayInfo,
     all_vdisps: &[VirtualDisplayInfo],
+    (paths, mut modes): (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>),
 ) -> Result<()> {
-    let (paths, mut modes) = query_active_config()?;
     let mut virt_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
         .into_iter()
         .filter(|p| path_is_virtual(p, all_vdisps))
