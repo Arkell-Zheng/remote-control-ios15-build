@@ -754,10 +754,6 @@ html[data-theme="glass-light"] .dock .t.all .ap { background: linear-gradient(16
 .cap.v2-vert .dv { width: 16px; height: 1px; margin: 3px 0; }
 .cap.v2-vert .cap-grip { width: 28px; height: 16px; }
 .cap.v2-vert .zc { margin: 3px 0; padding: 0 5px; font-size: 10.5px; }
-.cap.v2-orb { width: 42px !important; height: 42px !important; padding: 0 !important; justify-content: center; border-radius: 50% !important; }
-.cap.v2-orb > *:not(.cap-orb) { display: none !important; }
-.cap-orb { display: none; width: 100%; height: 100%; place-items: center; cursor: grab; }
-.cap.v2-orb .cap-orb { display: grid; }
 .cap.v2-peek { padding: 0 !important; opacity: .66 !important; background: rgba(255,255,255,.3) !important; border-color: rgba(255,255,255,.45) !important; cursor: pointer; }
 .cap.v2-peek > * { display: none !important; }
 .cap.v2-peek.peek-l { width: 7px !important; height: 54px !important; border-radius: 0 7px 7px 0 !important; }
@@ -2391,7 +2387,7 @@ html[data-theme="glass-dark"] .scan-hero {
 }
 html.embed #rc-tour-fab, #rc-tour-fab.hide { display: none; }
 
-/* ================= v1.3.3 POLISH: macOS DESKTOP, LONG-PRESS RING & FILE TRANSFER ================= */
+/* ================= v1.3.4 POLISH: macOS DESKTOP, LONG-PRESS RING & FILE TRANSFER ================= */
 /* Refined Windows 11 desktop & window polish */
 .pc .wnd {
   border-radius: 10px;
@@ -2567,6 +2563,255 @@ html.embed #rc-tour-fab, #rc-tour-fab.hide { display: none; }
 .rc-ft-meta small { display: block; font-size: 11px; opacity: .62; }
 .rc-ft-bar { height: 3px; border-radius: 2px; background: rgba(127,127,127,.22); margin-top: 5px; overflow: hidden; }
 .rc-ft-bar i { display: block; height: 100%; background: #30d158; transition: width .22s ease; }
+
+/* ================= v1.3.4 VIRTUAL KBM v2 (CONTROL CENTER, OVERLAY & EDITOR) ================= */
+.kbm-pills-row {
+  display: flex; gap: 6px; overflow-x: auto; padding: 2px 0 6px; scrollbar-width: none;
+}
+.kbm-pills-row::-webkit-scrollbar { display: none; }
+.kbm-pill {
+  flex: none; height: 28px; padding: 0 11px; border-radius: 999px;
+  border: .5px solid rgba(255,255,255,.16); background: rgba(255,255,255,.08);
+  color: #f5f5f7; font-size: 11.5px; font-weight: 560; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+}
+.kbm-pill.pri { background: #f5f5f7; color: #141519; border-color: #f5f5f7; font-weight: 650; }
+.kbm-pill.danger { color: #ff6961; border-color: rgba(255,69,58,.36); background: rgba(255,69,58,.12); }
+.kbm-pill.sm { height: 24px; padding: 0 9px; font-size: 11px; }
+.kbm-dimmed { opacity: .45; pointer-events: none; }
+.kbm-muted-hint { font-size: 11.5px; color: rgba(255,255,255,.45); padding: 4px 2px 8px; }
+.kbm-prof-card {
+  padding: 8px 10px; border-radius: 12px; background: rgba(255,255,255,.05);
+  border: .5px solid rgba(255,255,255,.1); margin-bottom: 6px;
+}
+.kbm-prof-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.kbm-prof-name {
+  font-size: 12.5px; font-weight: 620; color: #f5f5f7; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1;
+}
+.kbm-badge {
+  font-size: 10px; font-weight: 650; padding: 2px 7px; border-radius: 999px;
+  background: rgba(255,255,255,.12); color: rgba(235,235,245,.82); flex: none;
+}
+.kbm-badge.on { background: rgba(48,209,88,.22); color: #30d158; }
+.kbm-rename-row { display: flex; align-items: center; gap: 5px; }
+.kbm-rename-row input {
+  flex: 1; min-width: 0; height: 28px; border-radius: 8px; padding: 0 8px;
+  border: 1px solid rgba(161,244,255,.5); background: rgba(0,0,0,.35);
+  color: #fff; font-size: 12px; outline: none;
+}
+.kbm-notice {
+  font-size: 11px; color: #30d158; background: rgba(48,209,88,.14);
+  border: .5px solid rgba(48,209,88,.35); border-radius: 9px; padding: 5px 9px; margin-top: 6px;
+}
+.kbm-undo-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; border-radius: 10px; margin-bottom: 7px;
+  background: rgba(255,179,64,.14); border: .5px solid rgba(255,179,64,.38);
+  font-size: 11.5px; color: #ffd48a;
+}
+
+/* Virtual KBM Live Overlay */
+.kbm-layer {
+  position: absolute; inset: 0; z-index: 22; pointer-events: none;
+  transition: opacity .14s ease;
+}
+.kbm-layer.unlocked { opacity: 0 !important; pointer-events: none !important; }
+.kbm-ctrl {
+  position: absolute; transform: translate(-50%, -50%);
+  border-radius: 50%; pointer-events: auto; user-select: none; touch-action: none;
+  background: rgba(22, 24, 30, .42); border: .75px solid rgba(255, 255, 255, .22);
+  color: #fff; display: flex; align-items: center; justify-content: center;
+  font-weight: 620; cursor: pointer; box-sizing: border-box;
+  transition: transform .06s ease, background .08s ease, border-color .1s ease;
+}
+.kbm-ctrl.pressed { transform: translate(-50%, -50%) scale(.94); background: rgba(96, 102, 117, .67); }
+.kbm-ctrl.tog-on { border: 1.5px solid #fff; }
+.kbm-ctrl.turbo { border: .75px solid rgba(255, 179, 64, .55); }
+.kbm-ctrl.turbo.pressed { border-color: rgba(255, 179, 64, .92); }
+.kbm-dot {
+  position: absolute; top: 3px; left: 50%; transform: translateX(-50%);
+  border-radius: 50%; pointer-events: none;
+}
+.kbm-dot.tog { width: 6px; height: 6px; background: #30d158; }
+.kbm-dot.turbo { width: 5px; height: 5px; background: #ffb340; }
+.kbm-stick-ring {
+  position: absolute; width: 62.7%; height: 62.7%; border-radius: 50%;
+  border: .75px solid rgba(255,255,255,.22); pointer-events: none;
+}
+.kbm-stick-dir {
+  position: absolute; font-size: 11px; font-weight: 700; color: rgba(255,255,255,.72);
+  pointer-events: none; line-height: 1;
+}
+.kbm-stick-dir.w { top: 8%; left: 50%; transform: translateX(-50%); }
+.kbm-stick-dir.s { bottom: 8%; left: 50%; transform: translateX(-50%); }
+.kbm-stick-dir.a { left: 9%; top: 50%; transform: translateY(-50%); }
+.kbm-stick-dir.d { right: 9%; top: 50%; transform: translateY(-50%); }
+.kbm-stick-dir.lit { color: #a1f4ff; }
+.kbm-stick-knob {
+  width: 37.3%; height: 37.3%; border-radius: 50%;
+  background: rgba(255,255,255,.58); border: .75px solid rgba(255,255,255,.88);
+  pointer-events: none; transition: transform .04s linear, background .08s ease;
+}
+.kbm-ctrl.pressed .kbm-stick-knob { background: rgba(255,255,255,.87); }
+.kbm-key-lbl {
+  pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  max-width: 88%; text-align: center; line-height: 1.1;
+}
+
+/* 6-Sector Expanded Wheel */
+.kbm-wheel-exp {
+  position: absolute; transform: translate(-50%, -50%); z-index: 28;
+  pointer-events: auto; user-select: none; touch-action: none;
+}
+.kbm-wheel-exp svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.kbm-wheel-sec { cursor: pointer; transition: fill .08s ease; }
+
+/* Cursor Unlock Pill */
+.kbm-unlock-pill {
+  position: absolute; z-index: 27; height: 30px; padding: 0 12px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  font-size: 11.5px; font-weight: 620; cursor: pointer; user-select: none; touch-action: none;
+  background: rgba(22, 24, 30, .72); color: #fff;
+  border: .75px solid rgba(255,255,255,.22); backdrop-filter: blur(12px);
+  box-shadow: 0 4px 14px rgba(0,0,0,.35); white-space: nowrap;
+  transition: background .14s ease, color .14s ease, opacity .25s ease, transform .1s ease;
+}
+.kbm-unlock-pill.unlocked {
+  background: #ffffff; color: #16181e; border-color: #ffffff; opacity: 1 !important;
+}
+.kbm-unlock-pill.dragging { transform: scale(1.06); }
+.kbm-unlock-pill.ed-pill {
+  border: 1.25px dashed #a1f4ff; background: rgba(22, 24, 30, .78); color: #e8fcff;
+}
+
+/* Virtual KBM Editor */
+.kbm-ed-layer {
+  position: absolute; inset: 0; z-index: 30; touch-action: none; user-select: none;
+  background-image:
+    linear-gradient(to right, rgba(255,255,255,.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255,255,255,.045) 1px, transparent 1px);
+  background-size: 4% 4%;
+  background-color: rgba(8, 10, 14, .28);
+}
+.kbm-ed-ctrl {
+  position: absolute; transform: translate(-50%, -50%);
+  border-radius: 50%; background: rgba(22, 24, 30, .6);
+  border: 1px solid rgba(255,255,255,.55); color: #fff;
+  display: flex; align-items: center; justify-content: center;
+  font-weight: 650; font-size: 12px; cursor: grab; box-sizing: border-box;
+  touch-action: none; user-select: none;
+}
+.kbm-ed-ctrl:active { cursor: grabbing; }
+.kbm-ed-ctrl.sel {
+  border: 2px solid #a1f4ff; z-index: 2;
+  box-shadow: 0 0 0 3px rgba(161,244,255,.18);
+}
+.kbm-guide-x, .kbm-guide-y {
+  position: absolute; pointer-events: none; z-index: 1; background: #a1f4ff; opacity: .82;
+}
+.kbm-guide-x { top: 0; bottom: 0; width: 1px; }
+.kbm-guide-y { left: 0; right: 0; height: 1px; }
+
+/* Top-center Floating Dock */
+.kbm-dock {
+  position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 35;
+  background: rgba(26, 29, 38, .93); border: .75px solid rgba(255,255,255,.16);
+  backdrop-filter: blur(18px); color: #f5f5f7;
+  box-shadow: 0 12px 32px rgba(0,0,0,.52);
+  max-width: calc(100% - 20px); box-sizing: border-box;
+  transition: opacity .12s ease;
+}
+.kbm-dock.pill-mode {
+  border-radius: 999px; padding: 4px 6px;
+  display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none;
+}
+.kbm-dock.pill-mode::-webkit-scrollbar { display: none; }
+.kbm-dock.panel-mode {
+  border-radius: 18px; padding: 7px 10px; width: min(360px, calc(100% - 20px));
+  display: flex; flex-direction: column; gap: 6px;
+}
+.kbm-dock.dragging-dim { opacity: .15; pointer-events: none; }
+.kbm-dock-row { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.kbm-dock-row::-webkit-scrollbar { display: none; }
+.kbm-dbtn {
+  flex: none; height: 30px; padding: 0 10px; border-radius: 999px;
+  border: .5px solid rgba(255,255,255,.12); background: rgba(255,255,255,.08);
+  color: #f5f5f7; font-size: 11.5px; font-weight: 580; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px; white-space: nowrap;
+}
+.kbm-dbtn.sm { height: 26px; padding: 0 8px; font-size: 11px; }
+.kbm-dbtn.cyan { background: rgba(161,244,255,.22); color: #a1f4ff; border-color: rgba(161,244,255,.55); font-weight: 660; }
+.kbm-dbtn.danger { color: #ff6961; border-color: rgba(255,69,58,.32); background: rgba(255,69,58,.12); }
+.kbm-dbtn:disabled { opacity: .35; cursor: default; }
+.kbm-dock-lbl { font-size: 11px; color: rgba(235,235,245,.66); flex: none; margin-right: 2px; }
+.kbm-turbo-warn { font-size: 10.5px; color: #ffb340; line-height: 1.35; padding: 2px 2px 0; }
+.kbm-add-pal {
+  position: absolute; top: 56px; left: 50%; transform: translateX(-50%); z-index: 36;
+  background: rgba(26, 29, 38, .95); border: .75px solid rgba(255,255,255,.16);
+  border-radius: 16px; padding: 8px; backdrop-filter: blur(18px);
+  display: flex; flex-wrap: wrap; gap: 6px; justify-content: center;
+  max-width: min(350px, calc(100% - 24px)); box-shadow: 0 12px 30px rgba(0,0,0,.5);
+}
+.kbm-test-pill {
+  position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 35;
+  height: 34px; padding: 0 14px; border-radius: 999px;
+  background: rgba(161,244,255,.22); color: #a1f4ff; border: 1px solid rgba(161,244,255,.65);
+  backdrop-filter: blur(14px); font-size: 12px; font-weight: 660; cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0,0,0,.42);
+}
+
+/* Binding Sheet */
+.kbm-bind-sheet {
+  position: absolute; z-index: 38; background: rgba(22, 24, 32, .96);
+  border: .75px solid rgba(255,255,255,.16); backdrop-filter: blur(22px);
+  color: #f5f5f7; display: flex; flex-direction: column; gap: 7px; padding: 10px;
+  box-shadow: 0 16px 40px rgba(0,0,0,.62); box-sizing: border-box;
+}
+.kbm-bind-sheet.side-r { top: 8px; right: 8px; bottom: 8px; width: min(320px, 46%); border-radius: 16px; }
+.kbm-bind-sheet.side-l { top: 8px; left: 8px; bottom: 8px; width: min(320px, 46%); border-radius: 16px; }
+.kbm-bind-sheet.bottom { left: 8px; right: 8px; bottom: 8px; max-height: 58%; border-radius: 18px; }
+.kbm-bs-hd { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.kbm-bs-prev { font-size: 13px; font-weight: 700; color: #a1f4ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.kbm-bs-scroll { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 2px; }
+.kbm-bs-sec { font-size: 10.5px; color: rgba(235,235,245,.56); font-weight: 600; margin-bottom: 3px; }
+.kbm-bs-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+.kbm-bs-key {
+  min-width: 34px; height: 28px; padding: 0 7px; border-radius: 7px;
+  border: .5px solid rgba(255,255,255,.14); background: rgba(255,255,255,.08);
+  color: #f5f5f7; font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.kbm-bs-key.on { background: #a1f4ff; color: #141519; border-color: #a1f4ff; }
+.kbm-bs-inp {
+  width: 100%; height: 28px; border-radius: 8px; padding: 0 8px; box-sizing: border-box;
+  border: .5px solid rgba(255,255,255,.22); background: rgba(0,0,0,.32); color: #fff; font-size: 11.5px; outline: none;
+}
+
+/* Modals (Risk Notice, Discard Confirm, Import Share Code) */
+.kbm-modal-ov {
+  position: absolute; inset: 0; z-index: 45; background: rgba(0,0,0,.58);
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+}
+.kbm-modal {
+  width: min(340px, 100%); background: rgba(28, 30, 38, .97); color: #f5f5f7;
+  border: .75px solid rgba(255,255,255,.16); border-radius: 18px; padding: 15px 16px;
+  box-shadow: 0 20px 50px rgba(0,0,0,.62); backdrop-filter: blur(22px);
+}
+.kbm-modal h4 { margin: 0 0 8px; font-size: 14.5px; font-weight: 700; }
+.kbm-modal p { margin: 0 0 12px; font-size: 12px; line-height: 1.55; color: rgba(235,235,245,.82); white-space: pre-line; }
+.kbm-modal textarea {
+  width: 100%; min-height: 92px; border-radius: 10px; padding: 8px; box-sizing: border-box;
+  border: .75px solid rgba(255,255,255,.2); background: rgba(0,0,0,.35); color: #f5f5f7;
+  font: 11px/1.4 var(--mono, monospace); resize: vertical; outline: none; margin-bottom: 6px;
+}
+.kbm-err { font-size: 11.5px; color: #ff6961; margin-bottom: 8px; }
+.kbm-modal-acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.kbm-mbtn {
+  height: 32px; padding: 0 13px; border-radius: 999px; border: 0; cursor: pointer;
+  font-size: 12px; font-weight: 620; background: rgba(255,255,255,.12); color: #f5f5f7;
+}
+.kbm-mbtn.pri { background: #f5f5f7; color: #141519; }
+.kbm-mbtn.danger { background: #ff453a; color: #fff; }
 
 </style>
 </head>
@@ -3347,9 +3592,9 @@ const I18N_A = {
     netReach: ms => `可达 · ${ms} ms`,
     secAbout: '关于',
     updIdle: '手动检查，不会主动打扰', updCheck: '正在检查更新…', updLatest: '已是最新版本',
-    updFound: '发现新版本 v1.3.3', updDl: (p, mb) => `正在下载 v1.3.3 · ${p}%（${mb} / 7.4 MB）`, updReady: 'v1.3.3 已下载', updFail: '下载失败，请检查网络',
+    updFound: '发现新版本 v1.3.4', updDl: (p, mb) => `正在下载 v1.3.4 · ${p}%（${mb} / 7.4 MB）`, updReady: 'v1.3.4 已下载', updFail: '下载失败，请检查网络',
     updCheckBtn: '检查更新', updCheckingBtn: '检查中…', updRecheckBtn: '再次检查', updNowBtn: '立即更新', updUpdatingBtn: '更新中…', updCancellingBtn: '取消中…', updInstallBtn: '安装',
-    updDemoToast: '演示：这里会打开系统的安装界面', updNotesToast: '已查看 v1.3.3 更新日志',
+    updDemoToast: '演示：这里会打开系统的安装界面', updNotesToast: '已查看 v1.3.4 更新日志',
     // Hub & Fullscreen
     back: '返回', rotate: '切换横竖屏',
     stConn: '连接中…', stConsent: '等待电脑允许…', stPaused: '等待直连恢复…', stDown: '已断开', stWaitDirect: '等待直连',
@@ -3453,9 +3698,9 @@ const I18N_A = {
     netReach: ms => `OK · ${ms} ms`,
     secAbout: 'About',
     updIdle: 'Manual check only', updCheck: 'Checking for updates…', updLatest: 'Up to date',
-    updFound: 'Update available v1.3.3', updDl: (p, mb) => `Downloading v1.3.3 · ${p}% (${mb} / 7.4 MB)`, updReady: 'v1.3.3 ready', updFail: 'Download failed — check network',
+    updFound: 'Update available v1.3.4', updDl: (p, mb) => `Downloading v1.3.4 · ${p}% (${mb} / 7.4 MB)`, updReady: 'v1.3.4 ready', updFail: 'Download failed — check network',
     updCheckBtn: 'Check Update', updCheckingBtn: 'Checking…', updRecheckBtn: 'Check Again', updNowBtn: 'Update Now', updUpdatingBtn: 'Updating…', updCancellingBtn: 'Cancelling…', updInstallBtn: 'Install',
-    updDemoToast: 'Demo: this opens the system package installer', updNotesToast: 'Viewing v1.3.3 release notes',
+    updDemoToast: 'Demo: this opens the system package installer', updNotesToast: 'Viewing v1.3.4 release notes',
     back: 'Back', rotate: 'Rotate',
     stConn: 'Connecting…', stConsent: 'Waiting for desktop approval…', stPaused: 'Reconnecting direct…', stDown: 'Disconnected', stWaitDirect: 'Trying direct',
     monMain: 'Primary 1', monSub: 'Display 2', monUltra: 'Display 3', monVirt: n => `Virtual ${n}`,
@@ -3749,7 +3994,7 @@ function settingsHtml() {
       </div>
       <div class="sfoot">${t('netFoot')}</div>
       <div class="sh">${t('secAbout')}</div>
-      <div class="group flat"><div class="srow"><div class="tx" style="cursor:pointer" onclick="toast(t('updNotesToast'))">Remote Control v1.3.3<small style="${U.st === 'fail' ? 'color:var(--red,#ff453a)' : ''}">${updDesc}</small></div>${updBtn}</div></div>
+      <div class="group flat"><div class="srow"><div class="tx" style="cursor:pointer" onclick="toast(t('updNotesToast'))">Remote Control v1.3.4<small style="${U.st === 'fail' ? 'color:var(--red,#ff453a)' : ''}">${updDesc}</small></div>${updBtn}</div></div>
     </div></div>
   </div>`;
 }
@@ -3972,7 +4217,12 @@ function fullHtml(anim) {
     cs.peek ? ('v2-peek peek-' + cs.peek) : (cs.orient === 'v' ? 'v2-vert' : ''),
   ].filter(Boolean).join(' ');
   const showCapGp = !!(f.gamepad && !isMacHost());
+  const showCapKbm = !showCapGp && !!(f.kbm && f.kbm.enabled);
   const capGpBtn = `<div class="b lp ic ${f.menu && f.menuPage === 'gp' ? 'on' : ''}" data-cap-act="gp" title="${esc(L('虚拟手柄与键位', 'Gamepad & layout'))}" onclick="capClick(toggleCapGp)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="6"/><path d="M7 12h4M9 10v4"/><circle cx="15.5" cy="11" r=".8" fill="currentColor"/><circle cx="17.5" cy="13" r=".8" fill="currentColor"/></svg></div>`;
+  const kbmActive = !!(f.menu && (f.menuPage === 'kbm' || f.menuPage === 'kbm_profiles'));
+  const capKbmBtn = `<div class="b lp ic ${kbmActive ? 'on' : ''}" data-cap-act="kbm" title="${esc(L('虚拟键鼠设置', 'Virtual KBM settings'))}" onclick="capClick(toggleCapKbm)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 16H4.2A2.2 2.2 0 0 1 2 13.8V6.2A2.2 2.2 0 0 1 4.2 4h11.6A2.2 2.2 0 0 1 18 6.2v2.1"/><circle cx="5.6" cy="7.6" r=".8" fill="currentColor" stroke="none"/><circle cx="8.6" cy="7.6" r=".8" fill="currentColor" stroke="none"/><circle cx="11.6" cy="7.6" r=".8" fill="currentColor" stroke="none"/><circle cx="14.4" cy="7.6" r=".8" fill="currentColor" stroke="none"/><line x1="6" y1="12.2" x2="11.5" y2="12.2"/><rect x="14.2" y="9.8" width="7.6" height="11.2" rx="3.8"/><line x1="18" y1="12.2" x2="18" y2="14.6"/></svg></div>`;
+  const capQuickBtn = showCapGp ? capGpBtn : (showCapKbm ? capKbmBtn : '');
+  const mainMenuActive = !!(f.menu && !['gp', 'kbm', 'kbm_profiles'].includes(f.menuPage));
   const wp = f.wheelPos ? `left:${f.wheelPos.x}px;top:${f.wheelPos.y}px;right:auto;bottom:auto;` : '';
   return `<div class="layer ${anim}" data-k="L-full"><div class="fullv" id="fullv">
     <div class="v2-snap l" id="snap-l"></div><div class="v2-snap r" id="snap-r"></div><div class="v2-snap t" id="snap-t"></div><div class="v2-snap b" id="snap-b"></div>
@@ -3983,7 +4233,7 @@ function fullHtml(anim) {
     </div>
     ${f.hud || f.privacy ? `<div class="hud" id="hud" data-k="hud">${f.hud ? '<span class="hud-fps">60 fps · 8 ms</span>' : ''}${f.privacy ? `<span class="hud-priv">${L('隐私屏', 'Privacy')}</span>` : ''}</div>` : ''}
     <div class="${capCls}" data-k="cap" id="cap">
-      ${showCapGp && cs.orient === 'v' ? `${capGpBtn}<span class="dv"></span>` : ''}
+      ${capQuickBtn && cs.orient === 'v' ? `${capQuickBtn}<span class="dv"></span>` : ''}
       <div class="cap-grip" id="capGrip" title="${esc(L('拖动任意定位 · 双击切横/竖排', 'Drag to position · Double-tap to switch orientation'))}"><svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor"><circle cx="3" cy="3" r="1.1"/><circle cx="7" cy="3" r="1.1"/><circle cx="3" cy="7" r="1.1"/><circle cx="7" cy="7" r="1.1"/><circle cx="3" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/></svg></div>
       <div class="b lp ic" title="${esc(t('back'))}" onclick="capClick(goHub)">${ic('back')}</div><span class="dv"></span>
       <div class="b lp ic" data-cap-act="mode" title="${esc(f.mode === 'pad' ? t('trackpad') : t('directTouch'))}" onclick="capClick(toggleMode)">${f.mode === 'pad' ? ic('mouse') : ic('touch')}</div>
@@ -3991,8 +4241,8 @@ function fullHtml(anim) {
       <div class="b lp ic ${f.kb ? 'on' : ''}" title="${esc(t('keyboard'))}" onclick="capClick(toggleKb)">${ic('kbd')}</div>
       <div class="b lp ic" data-cap-act="rotate" title="${esc(t('rotate'))}" onclick="capClick(rotate)">${ic('rotate')}</div>
       <div class="b lp ic" data-cap-act="peek" title="${esc(L('贴边半藏', 'Dock to edge'))}" onclick="capClick(togglePeek)"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="20" y1="4" x2="20" y2="20"/><polyline points="11 8 15 12 11 16"/><line x1="4" y1="12" x2="15" y2="12"/></svg></div>
-      <div class="b lp ic ${f.menu ? 'on' : ''}" title="${esc(t('more'))}" onclick="capClick(toggleMenu)">${ic('more')}</div>
-      ${showCapGp && cs.orient !== 'v' ? `<span class="dv"></span>${capGpBtn}` : ''}
+      <div class="b lp ic ${mainMenuActive ? 'on' : ''}" title="${esc(t('more'))}" onclick="capClick(toggleMenu)">${ic('more')}</div>
+      ${capQuickBtn && cs.orient !== 'v' ? `<span class="dv"></span>${capQuickBtn}` : ''}
     </div>
     ${f.menu ? `<div class="menu-mask-v2" data-k="menu-mask" onclick="toggleMenu()"></div>${menuHtml()}` : ''}${f.kb ? kbarHtml() : ''}
     ${!f.menu && !f.kb && (zoomed || f.showJoy) && f.showJoy ? `<div class="joy glass dk" data-k="joy" id="joy"><div class="k" id="joyk"></div></div>` : ''}
@@ -4712,7 +4962,7 @@ function ensureFtState() {
       draft: '',
       items: [
         { id: 'ft1', dir: 'send', kind: 'IMG', name: 'IMG_4821.HEIC', size: '3.8 MB', pct: 100, time: '14:18' },
-        { id: 'ft2', dir: 'recv', kind: 'PDF', name: 'remote-control-v1.3.3.pdf', size: '2.1 MB', pct: 100, time: '14:12' },
+        { id: 'ft2', dir: 'recv', kind: 'PDF', name: 'remote-control-v1.3.4.pdf', size: '2.1 MB', pct: 100, time: '14:12' },
         { id: 'ft3', dir: 'recv', kind: 'TXT', name: 'cargo-build-log.txt', size: '48 KB', pct: 100, time: '13:55' },
       ],
       clips: [
@@ -4748,7 +4998,7 @@ function ftSendSampleFile() {
   const id = 'ft' + Date.now();
   const samples = [
     ['IMG', 'Screenshot_20261215.png', '1.9 MB'],
-    ['ZIP', 'logs-android-v1.3.3.zip', '4.6 MB'],
+    ['ZIP', 'logs-android-v1.3.4.zip', '4.6 MB'],
     ['DOC', 'meeting-notes.md', '24 KB'],
   ];
   const [kind, name, size] = samples[ft.items.length % samples.length];
@@ -4767,7 +5017,7 @@ function ftSendSampleFile() {
 function ftPullSampleFile() {
   const ft = ensureFtState();
   const id = 'ft' + Date.now();
-  const name = isMacHost() ? 'Archive_M4_Release.dmg' : 'rc-release-v1.3.3.zip';
+  const name = isMacHost() ? 'Archive_M4_Release.dmg' : 'rc-release-v1.3.4.zip';
   const item = { id, dir: 'recv', kind: isMacHost() ? 'DMG' : 'ZIP', name, size: '12.4 MB', pct: 15, time: clock() };
   ft.items.unshift(item);
   render();
@@ -4835,8 +5085,15 @@ function sysBack() {
   if (A.settings) return closeSettings();
   if (A.layer === 'full') {
     const f = A.full;
+    if (f.kbm && f.kbm.riskPending) { f.kbm.riskPending = null; return render(); }
+    if (f.kbm && f.kbm.importModal) { f.kbm.importModal = null; return render(); }
+    if (f.kbm && f.kbm.editing && typeof window.kbmHandleBack === 'function') return window.kbmHandleBack();
     if (f.kb) { if (f.pckb) f.pckb = false; else f.kb = false; return render(); }
-    if (f.menu) { f.menu = false; return render(); }
+    if (f.menu) {
+      if (f.menuPage === 'kbm_profiles') { f.menuPage = 'kbm'; return render(); }
+      if (f.menuPage && f.menuPage !== 'root') { f.menuPage = 'root'; return render(); }
+      f.menu = false; return render();
+    }
     return goHub();
   }
   if (A.layer === 'hub') {
@@ -5040,7 +5297,7 @@ function applyZoom() {
   f.px = Math.max(-mx, Math.min(mx, f.px)); f.py = Math.max(-my, Math.min(my, f.py));
   const z = document.getElementById('zoomer'); if (z) z.style.transform = `translate(${f.px}px,${f.py}px) scale(${f.zoom})`;
 }
-const FULLV_OVERLAY_SEL = '.cap, .menu, .menu-mask-v2, .kbar, .kbar-v2, #p3mBottom, #p3mBar, .p3m-bar, .p3m-bottom, .p3m-kb, .kb-panel, .gp-layer, .p2-gp-layer, .p2-gp-panel, .p2-gp-edit-pill, .p2-gp-edbar, .p2-gp-pure-bg, .gp-ed, .modal, .sheet, .veil, .scrim, .v122-guide-ov, .rc-tour-layer, .rc-ft-sheet, .rc-ft-backdrop, .prompt, .wheel, .pip-bg';
+const FULLV_OVERLAY_SEL = '.cap, .menu, .menu-mask-v2, .kbar, .kbar-v2, #p3mBottom, #p3mBar, .p3m-bar, .p3m-bottom, .p3m-kb, .kb-panel, .gp-layer, .p2-gp-layer, .p2-gp-panel, .p2-gp-edit-pill, .p2-gp-edbar, .p2-gp-pure-bg, .gp-ed, .kbm-layer, .kbm-ctrl, .kbm-wheel-exp, .kbm-unlock-pill, .kbm-ed-layer, .kbm-dock, .kbm-add-pal, .kbm-test-pill, .kbm-bind-sheet, .kbm-modal-ov, .kbm-modal, .modal, .sheet, .veil, .scrim, .v122-guide-ov, .rc-tour-layer, .rc-ft-sheet, .rc-ft-backdrop, .prompt, .wheel, .pip-bg';
 let G = null, J = null, WH = null, KR = null, PTR = null, ptrDragged = false;
 function cancelGestures() {
   if (PTR) {
@@ -5074,6 +5331,7 @@ document.addEventListener('pointerdown', e => {
   if (wa) { e.preventDefault(); const d = wa.dataset.dir; wa.parentElement.classList.add('act'); wheelStep(d); WH = setTimeout(function rep() { wheelStep(d); WH = setTimeout(rep, 110); }, 320); return; }
   if (e.target.closest(FULLV_OVERLAY_SEL)) return;
   if (A.full.gamepad && A.full.gpCfg && (A.full.gpCfg.lockTouch || A.full.gpCfg.pureGamepadMode)) return;
+  if (A.full.kbm && ((A.full.kbm.editing && !A.full.kbm.testing) || (A.full.kbm.enabled && !A.full.kbm.cursorUnlocked && typeof window._kbmCurCamMode === 'function' && window._kbmCurCamMode() !== 'passthrough'))) return;
   if (e.button === 2) return;
   G = { id: e.pointerId, x: e.clientX, y: e.clientY, sx: A.full.cx, sy: A.full.cy, moved: false, long: false, ring: null };
   if (A.full.mode === 'direct') moveTo(e.clientX, e.clientY);
@@ -5200,7 +5458,9 @@ function renderScMenu() {
   if (!scMenuOpen) return;
   const emptyOn = savedDevsForEmpty !== null;
   const macOn = isMacHost();
+  const kbmOn = !!(A && A.full && A.full.kbm && A.full.kbm.enabled);
   pop.innerHTML = [
+    `<button onclick="scMenuOpen=false;renderScMenu();demoVirtualKbm()"><span>${zh ? '虚拟键鼠 (v1.3.4)' : 'Virtual KBM (v1.3.4)'}</span><span>${kbmOn ? '✓' : ''}</span></button>`,
     `<button onclick="scMenuOpen=false;renderScMenu();demoMacHost()"><span>${zh ? '切换 Mac 主机 (M4)' : 'Mac Host (macOS)'}</span><span>${macOn ? '✓' : ''}</span></button>`,
     `<button onclick="scMenuOpen=false;renderScMenu();openFtSheet()"><span>${zh ? '文件与文本互传' : 'File & Text Transfer'}</span></button>`,
     `<div class="sc-sep"></div>`,
@@ -5299,6 +5559,7 @@ if (EMBED) {
     if (m.rc === 'action') {
       if (m.action === 'ask') demoAsk();
       else if (m.action === 'drop') demoDrop();
+      else if (m.action === 'virtual-kbm') { if (typeof demoVirtualKbm === 'function') demoVirtualKbm(); }
       else if (m.action === 'mac-host') demoMacHost();
       else if (m.action === 'file-transfer') openFtSheet();
       else if (m.action === 'empty') toggleEmptyMode();
@@ -5706,7 +5967,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     return h;
   };
 
-  // 9. Override menuHtml with Apple Control Center 1+4 architecture (synced to v1.3.3)
+  // 9. Override menuHtml with Apple Control Center 1+4 architecture (synced to v1.3.4)
   window.menuHtml = function() {
     ensureP2State();
     const c = C, f = A.full, pg = f.menuPage || 'root';
@@ -5741,22 +6002,23 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
           <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.sec}</span><div><div class="p2-nav-t">${L('安全与隐私', 'Privacy & Security')}</div><div class="p2-nav-s">${L('隐私屏 · 自动锁屏 · 系统控制', 'Privacy screen · auto-lock · system')}</div></div></div>
           <div class="p2-nav-r"><span>${f.privacy ? L('隐私屏开', 'Privacy On') : L('系统控制', 'System')}</span>${P2IC.chev}</div>
         </div>
-        <div class="p2-nav" onclick="p2ToggleGameMouse()">
-          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.mouse}</span><div><div class="p2-nav-t">${L('游戏鼠标', 'Game mouse')}</div><div class="p2-nav-s">${L('捕获外接鼠标 · 按 Esc 或返回即可释放', 'Capture external mouse · Esc or Back releases')}</div></div></div>
-          <div class="p2-nav-r"><span>${f.gameMouse ? L('已捕获', 'Captured') : L('启用', 'Capture')}</span>${P2IC.chev}</div>
-        </div>
         ${mac ? '' : `<div class="p2-nav" onclick="A.full.menuPage='gp';render()">
           <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.gp}</span><div><div class="p2-nav-t">${L('虚拟手柄与键位', 'Virtual Gamepad')}</div><div class="p2-nav-s">${L('Xbox 叠加层 · 自定义按键布局', 'Xbox overlay · custom layout')}</div></div></div>
           <div class="p2-nav-r"><span>${f.gamepad ? L('已开启', 'On') : L('已关闭', 'Off')}</span>${P2IC.chev}</div>
         </div>`}
+        <div class="p2-nav" onclick="A.full.menuPage='kbm';render()">
+          <div class="p2-nav-l"><span class="p2-nav-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 16H4.2A2.2 2.2 0 0 1 2 13.8V6.2A2.2 2.2 0 0 1 4.2 4h11.6A2.2 2.2 0 0 1 18 6.2v2.1"/><circle cx="5.6" cy="7.6" r=".8" fill="currentColor" stroke="none"/><circle cx="8.6" cy="7.6" r=".8" fill="currentColor" stroke="none"/><circle cx="11.6" cy="7.6" r=".8" fill="currentColor" stroke="none"/><circle cx="14.4" cy="7.6" r=".8" fill="currentColor" stroke="none"/><line x1="6" y1="12.2" x2="11.5" y2="12.2"/><rect x="14.2" y="9.8" width="7.6" height="11.2" rx="3.8"/><line x1="18" y1="12.2" x2="18" y2="14.6"/></svg></span><div><div class="p2-nav-t">${L('虚拟键鼠', 'Virtual KBM')}</div><div class="p2-nav-s">${L('WASD · 镜头 · 轮盘 · 自定义方案', 'WASD · Look · Wheel · Custom Profiles')}</div></div></div>
+          <div class="p2-nav-r"><span>${f.kbm && f.kbm.enabled ? L('已开启', 'On') : L('已关闭', 'Off')}</span>${P2IC.chev}</div>
+        </div>
         <div class="p2-sep"></div>
         <div class="p2-nav" onclick="A.full.menuPage='kbsc';render()">
           <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.disp}</span><div><div class="p2-nav-t">${L('自定义键盘快捷键', 'Keyboard Shortcuts')}</div><div class="p2-nav-s">${L('拖拽排序 · 增删按键', 'Drag to reorder · add or remove keys')}</div></div></div>
           <div class="p2-nav-r"><span>${L(`${(f.scOrder || []).length || 7} 键`, `${(f.scOrder || []).length || 7} keys`)}</span>${P2IC.chev}</div>
         </div>
+        ${!f.gamepad && !(f.kbm && f.kbm.enabled) && !(f.kbm && f.kbm.editing) ? `<div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${L('游戏鼠标', 'Game mouse')}</div><div class="p2-row-s">${L('捕获外接鼠标 · 按 Esc 或返回即可释放', 'Capture external mouse · Esc or Back releases')}</div></div><span class="p2-sw ${f.gameMouse ? 'on' : ''}" onclick="p2ToggleGameMouse()"></span></div>` : ''}
         <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${L('胶囊贴边缩为光条', 'Edge Pill Auto-Hide')}</div><div class="p2-row-s">${L('拖到屏幕边缘自动藏成光条，轻触弹回', 'Fold into a light bar at screen edges; tap to expand')}</div></div><span class="p2-sw ${f.capEdgeHide === true ? 'on' : ''}" onclick="p24ToggleEdgeHide()"></span></div>
         <div class="p2-nav" onclick="A.full.menuPage='guide';render()">
-          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.qual}</span><div><div class="p2-nav-t">${L('操作指南', 'Gesture & UI Guide')}</div><div class="p2-nav-s">${mac ? L('手势说明 · 键盘自定义 · Mac 按键', 'Touch gestures · keyboard · Mac keys') : L('手势说明 · 键盘自定义 · 手柄', 'Touch gestures · keyboard · gamepad')}</div></div></div>
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.qual}</span><div><div class="p2-nav-t">${L('操作指南', 'Gesture & UI Guide')}</div><div class="p2-nav-s">${mac ? L('手势说明 · 键盘 · 虚拟键鼠', 'Touch gestures · keyboard · Virtual KBM') : L('手势说明 · 键盘 · 手柄 · 键鼠', 'Touch gestures · keyboard · gamepad · KBM')}</div></div></div>
           <div class="p2-nav-r"><span>${f.mode === 'direct' ? L('直触', 'Direct') : L('触控板', 'Trackpad')}</span>${P2IC.chev}</div>
         </div>
       </div>`;
@@ -7199,12 +7461,14 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
               : L('• <b>甩卡片投屏</b>：导播台长按窗口卡片拖进顶部显示器<br>• <b>悬浮胶囊</b>：长按拖动可贴边竖排，点旋转按钮随时切横竖屏<br>• <b>键盘条</b>：拖最右 6 点把手移位，支持粘滞修饰键，横屏默认 80% 宽度可自定义', '• <b>Fling cards</b>: long-press a window card in Hub and drop onto a display<br>• <b>Floating capsule</b>: long-press and drag to snap vertically; tap Rotate anytime<br>• <b>Keyboard bar</b>: drag 6-dot handle to move; sticky modifiers & customizable 80% landscape width')}
           </div>
         </div>
-        ${mac ? '' : `<div class="p3m-wcard">
-          <div class="p3m-wrow"><span>${L('虚拟手柄与游戏鼠标', 'Virtual gamepad & game mouse')}</span></div>
+        <div class="p3m-wcard">
+          <div class="p3m-wrow"><span>${mac ? L('虚拟键鼠与游戏鼠标', 'Virtual KBM & game mouse') : L('虚拟键鼠、虚拟手柄与游戏鼠标', 'Virtual KBM, gamepad & game mouse')}</span></div>
           <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
-            ${L('• <b>虚拟手柄</b>：9 组可调键位横竖屏独立保存，编辑模式可先点「试用」测手感与震动<br>• <b>游戏鼠标</b>：外接鼠标时在控制中心捕获相对移动，按 Esc 或返回释放', '• <b>Virtual gamepad</b>: 9 adjustable groups saved per orientation; preview haptics in Test mode<br>• <b>Game mouse</b>: capture external mouse in Control Center; press Esc or Back to release')}
+            ${mac
+              ? L('• <b>虚拟键鼠</b>：WASD 摇杆、开火瞄准、6 格轮盘与陀螺仪，支持横竖屏独立布局与分享码导入导出<br>• <b>游戏鼠标</b>：外接鼠标时在控制中心捕获相对移动，按 Esc 或返回释放', '• <b>Virtual KBM</b>: WASD stick, Fire+Aim, 6-sector wheel & gyro, with per-orientation layouts and share codes<br>• <b>Game mouse</b>: capture external mouse in Control Center; press Esc or Back to release')
+              : L('• <b>虚拟键鼠</b>：WASD 摇杆、开火瞄准、6 格轮盘与陀螺仪，支持横竖屏独立布局与分享码导入导出<br>• <b>虚拟手柄</b>：9 组可调键位横竖屏独立保存，编辑模式可先点「试用」测手感与震动<br>• <b>游戏鼠标</b>：外接鼠标时在控制中心捕获相对移动，按 Esc 或返回释放', '• <b>Virtual KBM</b>: WASD stick, Fire+Aim, 6-sector wheel & gyro, with per-orientation layouts and share codes<br>• <b>Virtual gamepad</b>: 9 adjustable groups saved per orientation; preview haptics in Test mode<br>• <b>Game mouse</b>: capture external mouse in Control Center; press Esc or Back to release')}
           </div>
-        </div>`}
+        </div>
         <button class="p2-action-row" style="justify-content:center" onclick="try{localStorage.removeItem('rc-tour-done');}catch{}A.full.touchDemoSeen=false;toast('${L('已重置全部教学提示', 'All onboarding hints reset')}')"><span>${L('重置全部教学提示', 'Reset all hints')}</span></button>
       </div>`;
     }
@@ -7259,6 +7523,1453 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       </div>`;
     }
     return '';
+  };
+
+  render();
+})();
+
+/* ================= v1.3.4 VIRTUAL KBM v2 (MODELS, CONTROL CENTER, OVERLAY, EDITOR) ================= */
+(function initV134Kbm() {
+  const L = (zh, en) => (typeof lang !== 'undefined' && lang === 'en' ? en : zh);
+  const KBM_MAX_CONTROLS = 24;
+  const KBM_MAX_SHARE_BYTES = 32 * 1024;
+  const KBM_MODS = ['Ctrl', 'Shift', 'Alt', 'Win'];
+  const KBM_MOUSE_ACTS = ['LMB', 'RMB', 'MMB', 'WheelUp', 'WheelDown'];
+  const KBM_MOUSE_SHORT = { LMB: 'LMB', RMB: 'RMB', MMB: 'MMB', WheelUp: 'Whl+', WheelDown: 'Whl-' };
+  const KBM_BASE_DIAM = { key: 48, fire_aim: 64, look_orb: 64, stick: 118, wheel: 48 };
+  const KBM_GAME_KEYS = [
+    'W','A','S','D','Space','Shift','Ctrl','Alt',
+    'E','F','R','Q','G','V','C','X',
+    '1','2','3','4','5','6','Tab','Esc',
+    'Z','B','M','I','T','Enter','Bksp','F1'
+  ];
+  const KBM_COMMON_COMBOS = [
+    { label: 'Ctrl+C', keyIds: ['Ctrl', 'C'] },
+    { label: 'Ctrl+V', keyIds: ['Ctrl', 'V'] },
+    { label: 'Alt+Tab', keyIds: ['Alt', 'Tab'] },
+    { label: 'Ctrl+Z', keyIds: ['Ctrl', 'Z'] },
+    { label: 'Shift+Tab', keyIds: ['Shift', 'Tab'] },
+    { label: 'Alt+F4', keyIds: ['Alt', 'F4'] },
+  ];
+  const KBM_FULL_ROWS = [
+    ['Esc','F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12'],
+    ['Grave','1','2','3','4','5','6','7','8','9','0','-','=','Bksp'],
+    ['Tab','Q','W','E','R','T','Y','U','I','O','P','[',']','Backslash'],
+    ['Caps','A','S','D','F','G','H','J','K','L',';',"'",'Enter'],
+    ['Z','X','C','V','B','N','M',',','.','/','Up'],
+    ['Space','Ins','Del','Home','End','PgUp','PgDn','Left','Down','Right']
+  ];
+  const KBM_VALID_KEYS = new Set([...KBM_MODS, ...KBM_GAME_KEYS, ...KBM_FULL_ROWS.flat()]);
+
+  const KS = (k) => {
+    const zh = {
+      title: '虚拟键鼠', subtitle: 'WASD · 镜头 · 轮盘 · 自定义方案', back: '返回',
+      showToggleTitle: '显示虚拟键鼠', showToggleSub: '支持横竖屏独立布局，与虚拟手柄互斥',
+      stateOn: '已开启', stateOff: '已关闭', currentProfile: '当前方案', manageProfiles: '管理方案',
+      cameraModeLabel: '空白区视角模式', cameraFps: 'FPS 镜头', cameraMmoRmb: 'MMO 右键拖', cameraPassthrough: '透传触控',
+      sensitivityLabel: '镜头灵敏度', opacityLabel: '按键不透明度',
+      editLayoutTitle: '编辑按键布局', editLayoutHint: '拖动 · 改键 · 缩放 · 测试',
+      profilesTitle: '方案管理', newProfile: '新建方案', customSection: '自定义方案', templatesSection: '内置模板',
+      emptyCustomHint: '暂无自定义方案，点击右上角新建或直接编辑内置模板',
+      rename: '重命名', duplicate: '复制', delete: '删除', undo: '撤销', redo: '重做', deletedToast: '已删除',
+      copyShareCode: '复制当前方案分享码', importShareCode: '导入方案分享码',
+      importDialogTitle: '导入虚拟键鼠方案', importDialogPlaceholder: '粘贴 JSON 分享码',
+      confirm: '确定', cancel: '取消', shareCopied: '已复制方案分享码', importSuccess: '已导入为新方案', importFailed: '导入失败',
+      unlockCursor: '解锁指针', restoreKbm: '恢复键鼠', addControl: '添加控件', testMode: '测试', backToEdit: '返回编辑', done: '完成',
+      typeKey: '按键 / 鼠标键', typeFireAim: '开火瞄准', typeLookOrb: '右键视角球', typeStick: 'WASD 摇杆', typeWheel: '6 格快捷轮盘',
+      propBind: '改键', propSectors: '轮盘改键', propMode: '模式', propSize: '大小', propClone: '复制', propFixed: '固定',
+      triggerTap: '点按', triggerHold: '按住', triggerToggle: '切换', triggerTurbo: '连发',
+      stickFixed: '固定摇杆', stickFree: '自由摇杆',
+      pickerTabCommon: '常用', pickerTabFull: '全键盘', pickerMouseSection: '鼠标操作', pickerGameKeysSection: '常用游戏键',
+      pickerCombosSection: '常用组合键', pickerModifiersHint: '组合修饰键', pickerLabelPlaceholder: '自定义简称',
+      pickerClear: '清空', pickerNoKey: '未绑定',
+      templateFpsName: 'FPS 射击', templateMmoName: 'MMO / ARPG', customSuffix: '自定义',
+      blankTapTitle: '空白区点击左键', blankTapSubtitle: '轻点发左键 · 长按持续按住左键',
+      editorTestingBadge: '试玩中 · 返回编辑', editorSizeLabel: '大小', editorResetLabel: '重置',
+      editorDiscardTitle: '放弃未保存的布局改动？', editorKeepEditing: '继续编辑', editorDiscardAction: '放弃修改',
+      gyroModeLabel: '陀螺仪辅助瞄准', gyroOff: '关闭', gyroAlways: '始终开启', gyroAimOrFire: '开镜 / 开火时',
+      gyroSensitivityLabel: '陀螺仪灵敏度', gyroUnavailableHint: '当前设备无陀螺仪传感器',
+      turboRateLabel: '频率', turboRateUnit: 'Hz',
+      turboAntiCheatHint: '连发为模拟输入，请勿在强反作弊联机游戏中使用，以免触发封号风险',
+      riskNoticeTitle: '虚拟键鼠使用风险提示',
+      riskNoticeBody: '虚拟键鼠通过模拟键盘和鼠标输入工作，适合单机、PVE 与日常桌面操作。\n\n请勿在启用强反作弊系统（如 ACE、Vanguard、EAC、BattlEye 等）的联机竞技游戏中使用。模拟输入、组合键或连发功能可能触发反作弊检测，导致账号被封禁。',
+      riskNoticeConfirm: '我知道了，继续使用', riskNoticeCancel: '取消',
+      hapticOff: '关', hapticLight: '轻', hapticMedium: '中', hapticStrong: '强', editorHapticLabel: '震动',
+      errTooLarge: '分享码超过 32 KiB', errInvalidJson: '分享码不完整或 JSON 格式有误',
+      errUnsupportedVer: '不支持此版本的分享码', errInvalidSchema: '方案格式有误',
+      errTooMany: '每个布局最多允许 24 个控件', errInvalidBind: '按键绑定无效',
+      errInvalidNum: '方案中包含无效数值', errCopyFail: '无法复制分享码，请重试',
+    };
+    const en = {
+      title: 'Virtual KBM', subtitle: 'WASD · Look · Wheel · Custom Profiles', back: 'Back',
+      showToggleTitle: 'Show Virtual KBM', showToggleSub: 'Per-orientation layouts; mutually exclusive with Gamepad',
+      stateOn: 'On', stateOff: 'Off', currentProfile: 'Active Profile', manageProfiles: 'Manage',
+      cameraModeLabel: 'Blank-Area Camera', cameraFps: 'FPS Look', cameraMmoRmb: 'MMO RMB Drag', cameraPassthrough: 'Passthrough',
+      sensitivityLabel: 'Look Sensitivity', opacityLabel: 'Control Opacity',
+      editLayoutTitle: 'Edit Layout', editLayoutHint: 'Drag · Rebind · Scale · Test',
+      profilesTitle: 'Manage Profiles', newProfile: 'New Profile', customSection: 'Custom Profiles', templatesSection: 'Built-in Templates',
+      emptyCustomHint: 'No custom profiles yet. Create one or edit any template.',
+      rename: 'Rename', duplicate: 'Duplicate', delete: 'Delete', undo: 'Undo', redo: 'Redo', deletedToast: 'Deleted',
+      copyShareCode: 'Copy Share Code', importShareCode: 'Import Share Code',
+      importDialogTitle: 'Import Virtual KBM Profile', importDialogPlaceholder: 'Paste JSON share code',
+      confirm: 'Confirm', cancel: 'Cancel', shareCopied: 'Share code copied', importSuccess: 'Imported as new profile', importFailed: 'Import failed',
+      unlockCursor: 'Unlock Cursor', restoreKbm: 'Restore KBM', addControl: 'Add', testMode: 'Test', backToEdit: 'Back to Edit', done: 'Done',
+      typeKey: 'Key / Mouse', typeFireAim: 'Fire + Aim', typeLookOrb: 'RMB Look Orb', typeStick: 'WASD Stick', typeWheel: '6-Sector Wheel',
+      propBind: 'Bind', propSectors: 'Sectors', propMode: 'Mode', propSize: 'Size', propClone: 'Clone', propFixed: 'Fixed',
+      triggerTap: 'Tap', triggerHold: 'Hold', triggerToggle: 'Toggle', triggerTurbo: 'Turbo',
+      stickFixed: 'Fixed Stick', stickFree: 'Free Stick',
+      pickerTabCommon: 'Common', pickerTabFull: 'Full Keys', pickerMouseSection: 'Mouse Actions', pickerGameKeysSection: 'Common Game Keys',
+      pickerCombosSection: 'Common Combos', pickerModifiersHint: 'Modifiers', pickerLabelPlaceholder: 'Custom Label',
+      pickerClear: 'Clear', pickerNoKey: 'Unbound',
+      templateFpsName: 'FPS Shooter', templateMmoName: 'MMO / ARPG', customSuffix: 'Custom',
+      blankTapTitle: 'Blank-area left click', blankTapSubtitle: 'Tap left click · Hold for continuous left click',
+      editorTestingBadge: 'Testing · Back to Edit', editorSizeLabel: 'Size', editorResetLabel: 'Reset',
+      editorDiscardTitle: 'Discard unsaved layout changes?', editorKeepEditing: 'Keep editing', editorDiscardAction: 'Discard',
+      gyroModeLabel: 'Gyro Aiming', gyroOff: 'Off', gyroAlways: 'Always', gyroAimOrFire: 'Aim / Fire',
+      gyroSensitivityLabel: 'Gyro Sensitivity', gyroUnavailableHint: 'Gyroscope not available on this device',
+      turboRateLabel: 'Rate', turboRateUnit: 'Hz',
+      turboAntiCheatHint: 'Turbo uses simulated input. Do not use in competitive games with strict anti-cheat to avoid bans.',
+      riskNoticeTitle: 'Virtual KBM Anti-Cheat Notice',
+      riskNoticeBody: 'Virtual KBM works via simulated keyboard and mouse input and is intended for single-player, PVE, and desktop use.\n\nDo not use it in online competitive games with strict anti-cheat (such as ACE, Vanguard, EAC, or BattlEye). Simulated input, key combos, or Turbo may trigger anti-cheat and result in account bans.',
+      riskNoticeConfirm: 'I Understand, Continue', riskNoticeCancel: 'Cancel',
+      hapticOff: 'Off', hapticLight: 'Light', hapticMedium: 'Med', hapticStrong: 'Strong', editorHapticLabel: 'Haptic',
+      errTooLarge: 'Share code exceeds 32 KiB', errInvalidJson: 'Invalid or incomplete JSON',
+      errUnsupportedVer: 'Unsupported share code version', errInvalidSchema: 'Invalid profile format',
+      errTooMany: 'Limit: 24 controls per layout', errInvalidBind: 'Invalid key binding',
+      errInvalidNum: 'Invalid numeric value', errCopyFail: 'Could not copy the share code. Try again.',
+    };
+    return (typeof lang !== 'undefined' && lang === 'en' ? en : zh)[k] || k;
+  };
+
+  function deepClone(v) { return JSON.parse(JSON.stringify(v)); }
+  function mkKey(id, x, y, keyIds, extra = {}) {
+    return Object.assign({ id, type: 'key', x, y, scale: 1.0, triggerMode: 'hold', turboRateHz: 8, binding: { keyIds: keyIds.slice(), mouseAction: null, label: '' }, haptic: 'medium' }, extra);
+  }
+  function mkSectors(keys) {
+    return keys.map((k, i) => ({ index: i, binding: k ? { keyIds: [k], mouseAction: null, label: '' } : null }));
+  }
+
+  function makeFpsTemplate() {
+    const land = [
+      { id: 'wasd', type: 'stick', x: 15, y: 73, scale: 1.0, stickMode: 'fixed', haptic: 'light' },
+      { id: 'fire', type: 'fire_aim', x: 85, y: 67, scale: 1.35, triggerMode: 'hold', turboRateHz: 8, binding: { keyIds: [], mouseAction: 'LMB', label: '' }, haptic: 'strong' },
+      { id: 'aim', type: 'key', x: 91, y: 39, scale: 1.0, triggerMode: 'hold', turboRateHz: 8, binding: { keyIds: [], mouseAction: 'RMB', label: '' }, haptic: 'medium' },
+      mkKey('Space', 74, 86, ['Space']),
+      mkKey('Ctrl', 65, 86, ['Ctrl']),
+      mkKey('R', 74, 56, ['R']),
+      mkKey('Shift', 15, 41, ['Shift'], { triggerMode: 'toggle' }),
+      { id: 'wheel', type: 'wheel', x: 29, y: 47, scale: 1.0, haptic: 'medium', sectors: mkSectors(['1','2','3','4','5','6']) },
+    ];
+    const portPos = { wasd: [23,73], fire: [78,67], aim: [87,50], Space: [81,86], Ctrl: [60,86], R: [62,52], Shift: [15,52], wheel: [24,36] };
+    const port = land.map(c => Object.assign(deepClone(c), { x: portPos[c.id][0], y: portPos[c.id][1] }));
+    return {
+      id: 'fps', builtin: true, name: 'FPS', cameraMode: 'fps_look',
+      sensitivity: 1.0, opacity: 0.75, blankTapMode: 'off', gyroMode: 'off', gyroSensitivity: 1.0,
+      layouts: { landscape: land, portrait: port },
+    };
+  }
+
+  function makeMmoTemplate() {
+    const land = [
+      { id: 'wasd', type: 'stick', x: 15, y: 75, scale: 1.0, stickMode: 'free', haptic: 'light' },
+      { id: 'look', type: 'look_orb', x: 88, y: 74, scale: 1.0, haptic: 'light' },
+      mkKey('1', 68, 81, ['1']),
+      mkKey('2', 70, 68, ['2']),
+      mkKey('3', 76, 56, ['3']),
+      mkKey('4', 84, 45, ['4']),
+      mkKey('F', 93, 42, ['F']),
+      mkKey('Space', 77, 84, ['Space']),
+      mkKey('Z', 14, 42, ['Z'], { triggerMode: 'toggle' }),
+      { id: 'wheel', type: 'wheel', x: 29, y: 47, scale: 1.0, haptic: 'medium', sectors: mkSectors(['5','6','7','8','Q','E']) },
+    ];
+    const portPos = { wasd: [23,75], look: [80,74], '1': [54,81], '2': [51,68], '3': [59,56], '4': [77,51], F: [87,40], Space: [79,89], Z: [14,52], wheel: [25,36] };
+    const port = land.map(c => Object.assign(deepClone(c), { x: portPos[c.id][0], y: portPos[c.id][1] }));
+    return {
+      id: 'mmo', builtin: true, name: 'MMO', cameraMode: 'passthrough',
+      sensitivity: 1.0, opacity: 0.75, blankTapMode: 'off', gyroMode: 'off', gyroSensitivity: 1.0,
+      layouts: { landscape: land, portrait: port },
+    };
+  }
+
+  function curOri() {
+    return (A.form === 'portrait' || A.form === 'tablet-p') ? 'portrait' : 'landscape';
+  }
+  function pillOri() { return curOri() === 'portrait' ? 'port' : 'land'; }
+
+  function ensureKbm() {
+    if (!A.full.kbm) {
+      A.full.kbm = {
+        enabled: false,
+        editing: false,
+        testing: false,
+        riskAck: false,
+        riskPending: null,
+        cursorUnlocked: false,
+        pillPos: { land: null, port: null },
+        activeId: 'fps',
+        builtins: { fps: makeFpsTemplate(), mmo: makeMmoTemplate() },
+        customs: [],
+        undoDelete: null,
+        renamingId: null,
+        renameDraft: '',
+        shareNotice: '',
+        importModal: null,
+        toggleStates: {},
+        openWheelId: null,
+        wheelHoverSec: -1,
+        editor: {
+          draft: null, dirty: false, selId: null, addOpen: false, sizing: false,
+          bindSheet: null, undoStack: [], redoStack: [], discardPrompt: false,
+        },
+      };
+    }
+    return A.full.kbm;
+  }
+
+  function getAllProfiles() {
+    const k = ensureKbm();
+    return [...k.customs, k.builtins.fps, k.builtins.mmo];
+  }
+  function getActiveProfile() {
+    const k = ensureKbm();
+    return getAllProfiles().find(p => p.id === k.activeId) || k.builtins.fps;
+  }
+  function profileDisplayName(p) {
+    if (!p) return '';
+    if (p.id === 'fps') return KS('templateFpsName');
+    if (p.id === 'mmo') return KS('templateMmoName');
+    return p.name;
+  }
+  function canAdjustLookSens(p) {
+    if (!p) return true;
+    if (p.cameraMode !== 'passthrough') return true;
+    const all = [...(p.layouts.landscape || []), ...(p.layouts.portrait || [])];
+    return all.some(c => c.type === 'look_orb');
+  }
+  function compactBindingText(b) {
+    if (!b) return '';
+    if (b.label && b.label.trim()) return b.label.trim().slice(0, 12);
+    const parts = [];
+    if (Array.isArray(b.keyIds)) {
+      b.keyIds.forEach(k => parts.push(k === 'Space' ? 'Spc' : k === 'Backslash' ? '\\' : k === 'Grave' ? '`' : k));
+    }
+    if (b.mouseAction) parts.push(KBM_MOUSE_SHORT[b.mouseAction] || b.mouseAction);
+    return parts.join('+');
+  }
+  function bindingKeyFontSize(txt, scale) {
+    const n = (txt || '').length;
+    const base = n <= 1 ? 16 : n <= 2 ? 12.5 : n <= 3 ? 10.5 : n <= 5 ? 9 : 8;
+    return +(base * (scale || 1)).toFixed(1);
+  }
+  function fireHaptic(level) {
+    if (!level || level === 'off') return;
+    const ms = level === 'light' ? 8 : level === 'strong' ? 28 : 15;
+    try { if (navigator.vibrate) navigator.vibrate(ms); } catch {}
+  }
+
+  window._kbmCurCamMode = function() {
+    const p = getActiveProfile();
+    return p ? p.cameraMode : 'fps_look';
+  };
+
+  function deactivateKbm() {
+    const k = ensureKbm();
+    k.enabled = false;
+    k.editing = false;
+    k.testing = false;
+    k.openWheelId = null;
+    k.toggleStates = {};
+  }
+
+  function activateKbmInternal(openEditor) {
+    const k = ensureKbm();
+    k.enabled = true;
+    k.cursorUnlocked = false;
+    k.openWheelId = null;
+    A.full.gamepad = false;
+    A.full.gpEdit = false;
+    A.full.kb = false;
+    A.full.ime = false;
+    A.full.pckb = false;
+    A.full.gameMouse = false;
+    A.full.nativeMultiTouch = false;
+    if (openEditor) {
+      const p = getActiveProfile();
+      k.editing = true;
+      k.testing = false;
+      A.full.menu = false;
+      k.editor = {
+        draft: deepClone(p.layouts),
+        dirty: false,
+        selId: null,
+        addOpen: false,
+        sizing: false,
+        bindSheet: null,
+        undoStack: [],
+        redoStack: [],
+        discardPrompt: false,
+      };
+    }
+    render();
+  }
+
+  // Mutual exclusion wrappers
+  const _kbmPrevToggleGp = window.p2ToggleGamepad;
+  window.p2ToggleGamepad = function() {
+    if (!A.full.gamepad) deactivateKbm();
+    if (_kbmPrevToggleGp) _kbmPrevToggleGp();
+  };
+  const _kbmPrevStartGpEdit = window.p2StartGpEdit;
+  window.p2StartGpEdit = function() {
+    deactivateKbm();
+    if (_kbmPrevStartGpEdit) _kbmPrevStartGpEdit();
+  };
+  const _kbmPrevToggleKb = window.toggleKb;
+  window.toggleKb = function() {
+    if (!A.full.kb) deactivateKbm();
+    if (_kbmPrevToggleKb) _kbmPrevToggleKb();
+  };
+  const _kbmPrevToggleMenu = window.toggleMenu;
+  window.toggleMenu = function() {
+    const k = ensureKbm();
+    if (k.editing) { k.editing = false; k.testing = false; }
+    if (_kbmPrevToggleMenu) _kbmPrevToggleMenu();
+  };
+
+  window.toggleCapKbm = function() {
+    ensureKbm();
+    const f = A.full;
+    if (f.menu && (f.menuPage === 'kbm' || f.menuPage === 'kbm_profiles')) {
+      f.menu = false;
+    } else {
+      f.menu = true;
+      f.menuPage = 'kbm';
+      f.kb = false;
+      f.gpEdit = false;
+    }
+    render();
+  };
+
+  window.kbmToggleEnabled = function() {
+    const k = ensureKbm();
+    if (k.enabled) {
+      deactivateKbm();
+      toast(L('虚拟键鼠已关闭', 'Virtual KBM off'));
+      render();
+      return;
+    }
+    if (!k.riskAck) {
+      k.riskPending = 'enable';
+      render();
+      return;
+    }
+    activateKbmInternal(false);
+    toast(L('虚拟键鼠已开启', 'Virtual KBM enabled'));
+  };
+
+  window.kbmStartEdit = function() {
+    const k = ensureKbm();
+    if (!k.riskAck) {
+      k.riskPending = 'edit';
+      render();
+      return;
+    }
+    activateKbmInternal(true);
+  };
+
+  window.kbmConfirmRisk = function() {
+    const k = ensureKbm();
+    const pending = k.riskPending;
+    k.riskAck = true;
+    k.riskPending = null;
+    if (pending === 'edit') activateKbmInternal(true);
+    else { activateKbmInternal(false); toast(L('虚拟键鼠已开启', 'Virtual KBM enabled')); }
+  };
+  window.kbmCancelRisk = function() {
+    const k = ensureKbm();
+    k.riskPending = null;
+    render();
+  };
+
+  window.kbmSelectProfile = function(id) {
+    const k = ensureKbm();
+    if (getAllProfiles().some(p => p.id === id)) {
+      k.activeId = id;
+      k.openWheelId = null;
+      k.toggleStates = {};
+      render();
+    }
+  };
+  window.kbmSetProp = function(prop, val) {
+    const p = getActiveProfile();
+    if (!p) return;
+    p[prop] = val;
+    render();
+  };
+
+  // Profile Management & Share Code
+  let _undoTimer = null, _noticeTimer = null;
+  window.kbmCreateProfile = function() {
+    const k = ensureKbm();
+    const base = getActiveProfile();
+    const idx = k.customs.length + 1;
+    const np = deepClone(base);
+    np.id = 'custom_' + Date.now();
+    np.builtin = false;
+    np.name = `${L('自定义方案', 'Custom Profile')} ${idx}`;
+    k.customs.unshift(np);
+    k.activeId = np.id;
+    toast(L(`已新建「${np.name}」`, `Created "${np.name}"`));
+    render();
+  };
+  window.kbmDuplicateProfile = function(id) {
+    const k = ensureKbm();
+    const src = getAllProfiles().find(p => p.id === id);
+    if (!src) return;
+    const np = deepClone(src);
+    np.id = 'custom_' + Date.now();
+    np.builtin = false;
+    np.name = `${profileDisplayName(src)} ${KS('customSuffix')}`.slice(0, 32);
+    k.customs.unshift(np);
+    k.activeId = np.id;
+    toast(L(`已复制为「${np.name}」`, `Duplicated as "${np.name}"`));
+    render();
+  };
+  window.kbmStartRename = function(id) {
+    const k = ensureKbm();
+    const p = k.customs.find(x => x.id === id);
+    if (!p) return;
+    k.renamingId = id;
+    k.renameDraft = p.name;
+    render();
+  };
+  window.kbmCommitRename = function() {
+    const k = ensureKbm();
+    const p = k.customs.find(x => x.id === k.renamingId);
+    const cleaned = (k.renameDraft || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32);
+    if (p && cleaned) p.name = cleaned;
+    k.renamingId = null;
+    k.renameDraft = '';
+    render();
+  };
+  window.kbmCancelRename = function() {
+    const k = ensureKbm();
+    k.renamingId = null;
+    k.renameDraft = '';
+    render();
+  };
+  window.kbmDeleteProfile = function(id) {
+    const k = ensureKbm();
+    const idx = k.customs.findIndex(x => x.id === id);
+    if (idx === -1) return;
+    const removed = k.customs.splice(idx, 1)[0];
+    if (k.activeId === id) k.activeId = 'fps';
+    k.undoDelete = { profile: removed, idx };
+    if (_undoTimer) clearTimeout(_undoTimer);
+    _undoTimer = setTimeout(() => { k.undoDelete = null; render(); }, 3000);
+    render();
+  };
+  window.kbmUndoDelete = function() {
+    const k = ensureKbm();
+    if (!k.undoDelete) return;
+    if (_undoTimer) { clearTimeout(_undoTimer); _undoTimer = null; }
+    const { profile, idx } = k.undoDelete;
+    k.customs.splice(Math.min(idx, k.customs.length), 0, profile);
+    k.activeId = profile.id;
+    k.undoDelete = null;
+    render();
+  };
+
+  function encodeShareCode(p) {
+    const payload = {
+      v: 2,
+      name: p.builtin ? profileDisplayName(p) : p.name,
+      cameraMode: p.cameraMode,
+      sensitivity: +p.sensitivity.toFixed(2),
+      opacity: +p.opacity.toFixed(2),
+      blankTapMode: p.blankTapMode || 'off',
+      gyroMode: p.gyroMode || 'off',
+      gyroSensitivity: +(p.gyroSensitivity || 1.0).toFixed(2),
+      layouts: p.layouts,
+    };
+    const json = JSON.stringify(payload);
+    const bytes = new TextEncoder().encode(json).length;
+    if (bytes > KBM_MAX_SHARE_BYTES) return { error: 'errTooLarge' };
+    return { json };
+  }
+
+  function decodeShareCode(raw) {
+    const txt = (raw || '').trim();
+    if (!txt) return { error: 'errInvalidJson' };
+    if (new TextEncoder().encode(txt).length > KBM_MAX_SHARE_BYTES) return { error: 'errTooLarge' };
+    let obj;
+    try { obj = JSON.parse(txt); } catch { return { error: 'errInvalidJson' }; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { error: 'errInvalidSchema' };
+    if (obj.v !== 2) return { error: typeof obj.v === 'number' ? 'errUnsupportedVer' : 'errInvalidSchema' };
+    if (!obj.layouts || typeof obj.layouts !== 'object') return { error: 'errInvalidSchema' };
+    const validTypes = new Set(['key', 'fire_aim', 'look_orb', 'stick', 'wheel']);
+    const validCam = new Set(['fps_look', 'mmo_blank_rmb', 'passthrough']);
+    const validGyro = new Set(['off', 'always', 'aim_or_fire']);
+    const validHaptic = new Set(['off', 'light', 'medium', 'strong', 'follow']);
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const checkNum = (v) => typeof v === 'number' && Number.isFinite(v);
+    if (obj.sensitivity !== undefined && !checkNum(obj.sensitivity)) return { error: 'errInvalidNum' };
+    if (obj.opacity !== undefined && !checkNum(obj.opacity)) return { error: 'errInvalidNum' };
+    if (obj.gyroSensitivity !== undefined && !checkNum(obj.gyroSensitivity)) return { error: 'errInvalidNum' };
+
+    const outLayouts = { landscape: [], portrait: [] };
+    for (const ori of ['landscape', 'portrait']) {
+      const arr = obj.layouts[ori];
+      if (!Array.isArray(arr)) return { error: 'errInvalidSchema' };
+      if (arr.length > KBM_MAX_CONTROLS) return { error: 'errTooMany' };
+      const seen = new Set();
+      for (const c of arr) {
+        if (!c || typeof c !== 'object' || !c.id || typeof c.id !== 'string' || seen.has(c.id)) return { error: 'errInvalidSchema' };
+        seen.add(c.id);
+        if (!validTypes.has(c.type)) return { error: 'errInvalidSchema' };
+        if (!checkNum(c.x) || !checkNum(c.y) || (c.scale !== undefined && !checkNum(c.scale))) return { error: 'errInvalidNum' };
+        if (c.binding && typeof c.binding === 'object') {
+          if (c.binding.keyIds && (!Array.isArray(c.binding.keyIds) || c.binding.keyIds.length > 4)) return { error: 'errInvalidBind' };
+          if (c.binding.mouseAction && !KBM_MOUSE_ACTS.includes(c.binding.mouseAction)) return { error: 'errInvalidBind' };
+        }
+        const hap = validHaptic.has(c.haptic) ? (c.haptic === 'follow' ? 'medium' : c.haptic) : 'medium';
+        outLayouts[ori].push({
+          id: c.id,
+          type: c.type,
+          x: clamp(c.x, 4, 96),
+          y: clamp(c.y, 6, 94),
+          scale: clamp(c.scale ?? 1.0, 0.65, 1.5),
+          triggerMode: ['tap', 'hold', 'toggle', 'turbo'].includes(c.triggerMode) ? c.triggerMode : 'hold',
+          turboRateHz: clamp(Math.round(c.turboRateHz ?? 8), 4, 12),
+          stickMode: c.stickMode === 'free' ? 'free' : 'fixed',
+          binding: c.binding ? {
+            keyIds: Array.isArray(c.binding.keyIds) ? c.binding.keyIds.slice(0, 4) : [],
+            mouseAction: c.binding.mouseAction || null,
+            label: typeof c.binding.label === 'string' ? c.binding.label.slice(0, 12) : '',
+          } : null,
+          sectors: c.type === 'wheel' ? Array.from({ length: 6 }, (_, i) => {
+            const s = Array.isArray(c.sectors) ? c.sectors.find(x => x && x.index === i) : null;
+            return { index: i, binding: s && s.binding ? s.binding : null };
+          }) : undefined,
+          haptic: hap,
+        });
+      }
+    }
+    const cleanName = typeof obj.name === 'string' ? obj.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32) : '';
+    return {
+      profile: {
+        id: 'custom_' + Date.now(),
+        builtin: false,
+        name: cleanName || 'Imported',
+        cameraMode: validCam.has(obj.cameraMode) ? obj.cameraMode : 'fps_look',
+        sensitivity: clamp(obj.sensitivity ?? 1.0, 0.3, 3.0),
+        opacity: clamp(obj.opacity ?? 0.75, 0.2, 1.0),
+        blankTapMode: obj.blankTapMode === 'left' ? 'left' : 'off',
+        gyroMode: validGyro.has(obj.gyroMode) ? obj.gyroMode : 'off',
+        gyroSensitivity: clamp(obj.gyroSensitivity ?? 1.0, 0.2, 3.0),
+        layouts: outLayouts,
+      },
+    };
+  }
+
+  window.kbmCopyShareCode = function() {
+    const k = ensureKbm();
+    const res = encodeShareCode(getActiveProfile());
+    if (res.error) { k.shareNotice = KS(res.error); render(); return; }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(res.json);
+    } catch {}
+    k.shareNotice = KS('shareCopied');
+    toast(KS('shareCopied'));
+    if (_noticeTimer) clearTimeout(_noticeTimer);
+    _noticeTimer = setTimeout(() => { k.shareNotice = ''; render(); }, 2000);
+    render();
+  };
+  window.kbmOpenImport = function() {
+    const k = ensureKbm();
+    k.importModal = { text: '', err: '' };
+    render();
+  };
+  window.kbmConfirmImport = function() {
+    const k = ensureKbm();
+    if (!k.importModal) return;
+    const res = decodeShareCode(k.importModal.text);
+    if (res.error) {
+      k.importModal.err = KS(res.error);
+      render();
+      return;
+    }
+    k.customs.unshift(res.profile);
+    k.activeId = res.profile.id;
+    k.importModal = null;
+    toast(KS('importSuccess'));
+    render();
+  };
+
+  // Editor state helpers
+  function edList() {
+    const k = ensureKbm();
+    const ori = curOri();
+    if (!k.editor.draft) k.editor.draft = deepClone(getActiveProfile().layouts);
+    return k.editor.draft[ori];
+  }
+  function pushUndo() {
+    const ed = ensureKbm().editor;
+    ed.undoStack.push(deepClone(ed.draft));
+    if (ed.undoStack.length > 10) ed.undoStack.shift();
+    ed.redoStack = [];
+    ed.dirty = true;
+  }
+  function findEmptySlot(list) {
+    const isFree = (x, y) => list.every(c => Math.hypot(c.x - x, c.y - y) >= 11);
+    if (isFree(50, 50)) return [50, 50];
+    for (let r = 12; r <= 42; r += 10) {
+      for (let a = 0; a < 360; a += 45) {
+        const rad = a * Math.PI / 180;
+        const x = Math.max(10, Math.min(90, +(50 + Math.cos(rad) * r).toFixed(1)));
+        const y = Math.max(14, Math.min(86, +(50 + Math.sin(rad) * r).toFixed(1)));
+        if (isFree(x, y)) return [x, y];
+      }
+    }
+    return [50, 50];
+  }
+
+  window.kbmEdAdd = function(type) {
+    const ed = ensureKbm().editor;
+    const list = edList();
+    if (list.length >= KBM_MAX_CONTROLS) return toast(KS('errTooMany'));
+    pushUndo();
+    const [x, y] = findEmptySlot(list);
+    const id = type + '_' + Date.now().toString(36);
+    let ctrl;
+    if (type === 'stick') ctrl = { id, type, x, y, scale: 1.0, stickMode: 'fixed', haptic: 'light' };
+    else if (type === 'look_orb') ctrl = { id, type, x, y, scale: 1.0, haptic: 'light' };
+    else if (type === 'fire_aim') ctrl = { id, type, x, y, scale: 1.0, triggerMode: 'hold', turboRateHz: 8, binding: { keyIds: [], mouseAction: 'LMB', label: '' }, haptic: 'strong' };
+    else if (type === 'wheel') ctrl = { id, type, x, y, scale: 1.0, haptic: 'medium', sectors: mkSectors(['1','2','3','4','5','6']) };
+    else ctrl = mkKey(id, x, y, ['E']);
+    list.push(ctrl);
+    ed.selId = id;
+    ed.addOpen = false;
+    ed.sizing = false;
+    render();
+  };
+  window.kbmEdUndo = function() {
+    const ed = ensureKbm().editor;
+    if (!ed.undoStack.length) return;
+    ed.redoStack.push(deepClone(ed.draft));
+    ed.draft = ed.undoStack.pop();
+    ed.dirty = ed.undoStack.length > 0;
+    ed.selId = null;
+    render();
+  };
+  window.kbmEdRedo = function() {
+    const ed = ensureKbm().editor;
+    if (!ed.redoStack.length) return;
+    ed.undoStack.push(deepClone(ed.draft));
+    ed.draft = ed.redoStack.pop();
+    ed.dirty = true;
+    ed.selId = null;
+    render();
+  };
+  window.kbmEdToggleTest = function() {
+    const k = ensureKbm();
+    k.testing = !k.testing;
+    k.openWheelId = null;
+    k.editor.addOpen = false;
+    k.editor.bindSheet = null;
+    render();
+  };
+  window.kbmEdCancel = function() {
+    const k = ensureKbm();
+    if (k.editor.dirty) { k.editor.discardPrompt = true; render(); return; }
+    k.editing = false;
+    k.testing = false;
+    render();
+  };
+  window.kbmEdDiscardConfirm = function() {
+    const k = ensureKbm();
+    k.editor.discardPrompt = false;
+    k.editing = false;
+    k.testing = false;
+    render();
+  };
+  window.kbmEdSave = function() {
+    const k = ensureKbm();
+    const cur = getActiveProfile();
+    if (cur.builtin) {
+      const forked = deepClone(cur);
+      forked.id = 'custom_' + Date.now();
+      forked.builtin = false;
+      forked.name = `${profileDisplayName(cur)} ${KS('customSuffix')}`.slice(0, 32);
+      forked.layouts = deepClone(k.editor.draft);
+      k.customs.unshift(forked);
+      k.activeId = forked.id;
+      toast(L(`已另存为「${forked.name}」`, `Saved as "${forked.name}"`));
+    } else {
+      cur.layouts = deepClone(k.editor.draft);
+      toast(L('按键布局已保存', 'Layout saved'));
+    }
+    k.editing = false;
+    k.testing = false;
+    render();
+  };
+  window.kbmHandleBack = function() {
+    const k = ensureKbm();
+    if (k.editor.discardPrompt) { k.editor.discardPrompt = false; return render(); }
+    if (k.editor.bindSheet) { k.editor.bindSheet = null; return render(); }
+    if (k.testing) { k.testing = false; return render(); }
+    if (k.editor.selId) { k.editor.selId = null; k.editor.sizing = false; return render(); }
+    window.kbmEdCancel();
+  };
+  window.kbmEdCycleMode = function() {
+    const ed = ensureKbm().editor;
+    const c = edList().find(x => x.id === ed.selId);
+    if (!c) return;
+    pushUndo();
+    if (c.type === 'stick') {
+      c.stickMode = c.stickMode === 'free' ? 'fixed' : 'free';
+    } else if (c.type === 'key' || c.type === 'fire_aim') {
+      const isWheelAct = c.binding && (c.binding.mouseAction === 'WheelUp' || c.binding.mouseAction === 'WheelDown');
+      const seq = isWheelAct ? ['tap', 'hold', 'turbo'] : ['tap', 'hold', 'toggle', 'turbo'];
+      const i = seq.indexOf(c.triggerMode || 'hold');
+      c.triggerMode = seq[(i + 1) % seq.length];
+    }
+    render();
+  };
+  window.kbmEdSetScale = function(val, commit) {
+    const ed = ensureKbm().editor;
+    const c = edList().find(x => x.id === ed.selId);
+    if (!c) return;
+    if (commit) pushUndo();
+    c.scale = Math.max(0.65, Math.min(1.5, +val));
+    render();
+  };
+  window.kbmEdSetHaptic = function(lvl) {
+    const ed = ensureKbm().editor;
+    const c = edList().find(x => x.id === ed.selId);
+    if (!c) return;
+    pushUndo();
+    c.haptic = lvl;
+    fireHaptic(lvl);
+    render();
+  };
+  window.kbmEdSetTurbo = function(hz) {
+    const ed = ensureKbm().editor;
+    const c = edList().find(x => x.id === ed.selId);
+    if (!c) return;
+    pushUndo();
+    c.turboRateHz = Math.max(4, Math.min(12, Math.round(+hz)));
+    render();
+  };
+  window.kbmEdClone = function() {
+    const ed = ensureKbm().editor;
+    const list = edList();
+    if (list.length >= KBM_MAX_CONTROLS) return toast(KS('errTooMany'));
+    const c = list.find(x => x.id === ed.selId);
+    if (!c) return;
+    pushUndo();
+    const nc = deepClone(c);
+    nc.id = c.type + '_' + Date.now().toString(36);
+    nc.x = c.x + 8 <= 92 ? +(c.x + 8).toFixed(1) : +(c.x - 8).toFixed(1);
+    list.push(nc);
+    ed.selId = nc.id;
+    render();
+  };
+  window.kbmEdDelete = function() {
+    const ed = ensureKbm().editor;
+    const list = edList();
+    const idx = list.findIndex(x => x.id === ed.selId);
+    if (idx === -1) return;
+    pushUndo();
+    list.splice(idx, 1);
+    ed.selId = null;
+    ed.sizing = false;
+    render();
+  };
+
+  // Binding Sheet
+  window.kbmOpenBindSheet = function() {
+    const ed = ensureKbm().editor;
+    const c = edList().find(x => x.id === ed.selId);
+    if (!c || (c.type !== 'key' && c.type !== 'fire_aim' && c.type !== 'wheel')) return;
+    ed.sizing = false;
+    const secIdx = 0;
+    const b = c.type === 'wheel' ? ((c.sectors && c.sectors[secIdx] && c.sectors[secIdx].binding) || null) : c.binding;
+    ed.bindSheet = {
+      ctrlId: c.id,
+      isWheel: c.type === 'wheel',
+      sector: secIdx,
+      tab: 'common',
+      draft: b ? deepClone(b) : { keyIds: [], mouseAction: null, label: '' },
+    };
+    render();
+  };
+  function saveBindDraftToCtrl() {
+    const ed = ensureKbm().editor;
+    const bs = ed.bindSheet;
+    if (!bs) return;
+    const c = edList().find(x => x.id === bs.ctrlId);
+    if (!c) return;
+    const hasBind = (bs.draft.keyIds && bs.draft.keyIds.length) || bs.draft.mouseAction;
+    const clean = hasBind ? {
+      keyIds: (bs.draft.keyIds || []).slice(0, 4),
+      mouseAction: bs.draft.mouseAction || null,
+      label: (bs.draft.label || '').slice(0, 12),
+    } : null;
+    pushUndo();
+    if (bs.isWheel) {
+      if (!c.sectors) c.sectors = mkSectors(['','','','','','']);
+      c.sectors[bs.sector] = { index: bs.sector, binding: clean };
+    } else {
+      c.binding = clean;
+    }
+  }
+  window.kbmBsSelectSector = function(idx) {
+    const ed = ensureKbm().editor;
+    const bs = ed.bindSheet;
+    if (!bs || !bs.isWheel) return;
+    saveBindDraftToCtrl();
+    bs.sector = idx;
+    const c = edList().find(x => x.id === bs.ctrlId);
+    const b = c && c.sectors && c.sectors[idx] ? c.sectors[idx].binding : null;
+    bs.draft = b ? deepClone(b) : { keyIds: [], mouseAction: null, label: '' };
+    render();
+  };
+  window.kbmBsToggleMod = function(m) {
+    const bs = ensureKbm().editor.bindSheet;
+    if (!bs) return;
+    const mods = (bs.draft.keyIds || []).filter(x => KBM_MODS.includes(x));
+    const nonMods = (bs.draft.keyIds || []).filter(x => !KBM_MODS.includes(x));
+    const idx = mods.indexOf(m);
+    if (idx !== -1) mods.splice(idx, 1);
+    else if (mods.length < 3) mods.push(m);
+    bs.draft.keyIds = [...mods, ...nonMods].slice(0, 4);
+    render();
+  };
+  window.kbmBsPickKey = function(k) {
+    const bs = ensureKbm().editor.bindSheet;
+    if (!bs) return;
+    const mods = (bs.draft.keyIds || []).filter(x => KBM_MODS.includes(x));
+    bs.draft.mouseAction = null;
+    bs.draft.keyIds = KBM_MODS.includes(k) ? [k] : [...mods.slice(0, 3), k];
+    render();
+  };
+  window.kbmBsPickMouse = function(act) {
+    const bs = ensureKbm().editor.bindSheet;
+    if (!bs) return;
+    const mods = (bs.draft.keyIds || []).filter(x => KBM_MODS.includes(x)).slice(0, 3);
+    bs.draft.keyIds = mods;
+    bs.draft.mouseAction = act;
+    render();
+  };
+  window.kbmBsPickCombo = function(idx) {
+    const bs = ensureKbm().editor.bindSheet;
+    const cb = KBM_COMMON_COMBOS[idx];
+    if (!bs || !cb) return;
+    bs.draft.keyIds = cb.keyIds.slice();
+    bs.draft.mouseAction = null;
+    render();
+  };
+  window.kbmBsClear = function() {
+    const bs = ensureKbm().editor.bindSheet;
+    if (!bs) return;
+    bs.draft = { keyIds: [], mouseAction: null, label: '' };
+    render();
+  };
+  window.kbmBsConfirm = function() {
+    saveBindDraftToCtrl();
+    ensureKbm().editor.bindSheet = null;
+    render();
+  };
+
+  // Control Center Subpage Renderers (wrap window.menuHtml)
+  const _kbmPrevMenuHtml = window.menuHtml;
+  window.menuHtml = function() {
+    const f = A.full, pg = f.menuPage || 'root';
+    if (pg === 'kbm') {
+      const k = ensureKbm(), p = getActiveProfile(), all = getAllProfiles();
+      const canSens = canAdjustLookSens(p);
+      const sensPct = Math.round(((p.sensitivity - 0.3) / 2.7) * 100);
+      const opPct = Math.round(p.opacity * 100);
+      const opFill = Math.round(((opPct - 20) / 80) * 100);
+      const gyroPct = Math.round(((p.gyroSensitivity - 0.2) / 2.8) * 100);
+      const camModes = [['fps_look', KS('cameraFps')], ['mmo_blank_rmb', KS('cameraMmoRmb')], ['passthrough', KS('cameraPassthrough')]];
+      const gyroModes = [['off', KS('gyroOff')], ['aim_or_fire', KS('gyroAimOrFire')], ['always', KS('gyroAlways')]];
+      return `<div class="menu glass dk p2-menu" data-k="menu" data-sk="menu" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
+        <div class="p2-mhd">
+          <div class="p2-mhd-l"><span class="p2-back" onclick="A.full.menuPage='root';render()">‹ ${KS('back')}</span><span class="p2-mhd-title">${KS('title')}</span></div>
+        </div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">${KS('showToggleTitle')}</div><div class="p2-row-s">${KS('showToggleSub')}</div></div><span class="p2-sw ${k.enabled ? 'on' : ''}" onclick="kbmToggleEnabled()"></span></div>
+        <div class="p2-sep"></div>
+        <div class="p2-subhd"><span>${KS('currentProfile')}</span><span class="p2-link" onclick="A.full.menuPage='kbm_profiles';render()">${KS('manageProfiles')} ›</span></div>
+        <div class="kbm-pills-row">
+          ${all.map(pr => `<button class="kbm-pill ${pr.id === p.id ? 'pri' : ''}" onclick="kbmSelectProfile('${esc(pr.id)}')">${esc(profileDisplayName(pr))}</button>`).join('')}
+        </div>
+        <div class="mlab" style="margin-top:4px">${KS('cameraModeLabel')}</div>
+        <div class="mseg" data-glide="kbm-cam"><i class="thumb"></i>${camModes.map(([v, lb]) => `<span class="${p.cameraMode === v ? 'on' : ''}" onclick="kbmSetProp('cameraMode','${v}')">${lb}</span>`).join('')}</div>
+        ${p.cameraMode === 'fps_look' ? `<div class="p2-row" style="margin-top:4px"><div class="p2-row-l"><div class="p2-row-t">${KS('blankTapTitle')}</div><div class="p2-row-s">${KS('blankTapSubtitle')}</div></div><span class="p2-sw ${p.blankTapMode === 'left' ? 'on' : ''}" onclick="kbmSetProp('blankTapMode','${p.blankTapMode === 'left' ? 'off' : 'left'}')"></span></div>` : ''}
+        <div class="aud ${canSens ? '' : 'kbm-dimmed'}"><div class="mlab">${KS('sensitivityLabel')}</div><div class="vol"><input type="range" min="0.3" max="3.0" step="0.1" value="${p.sensitivity.toFixed(1)}" style="--p:${sensPct}" oninput="kbmSetProp('sensitivity',+this.value)"><span class="pct">${p.sensitivity.toFixed(1)}×</span></div></div>
+        <div class="aud"><div class="mlab">${KS('opacityLabel')}</div><div class="vol"><input type="range" min="20" max="100" step="5" value="${opPct}" style="--p:${opFill}" oninput="kbmSetProp('opacity',this.value/100)"><span class="pct">${opPct}%</span></div></div>
+        <div class="mlab" style="margin-top:4px">${KS('gyroModeLabel')}</div>
+        <div class="mseg" data-glide="kbm-gyro"><i class="thumb"></i>${gyroModes.map(([v, lb]) => `<span class="${p.gyroMode === v ? 'on' : ''}" onclick="kbmSetProp('gyroMode','${v}')">${lb}</span>`).join('')}</div>
+        ${p.gyroMode !== 'off' ? `<div class="aud"><div class="mlab">${KS('gyroSensitivityLabel')}</div><div class="vol"><input type="range" min="0.2" max="3.0" step="0.1" value="${p.gyroSensitivity.toFixed(1)}" style="--p:${gyroPct}" oninput="kbmSetProp('gyroSensitivity',+this.value)"><span class="pct">${p.gyroSensitivity.toFixed(1)}×</span></div></div>` : ''}
+        <div style="margin:8px 0 2px"><button class="p2-action-row" onclick="kbmStartEdit()"><span>${KS('editLayoutTitle')}</span><span style="opacity:.6;font-size:11px">${KS('editLayoutHint')} ›</span></button></div>
+      </div>`;
+    }
+    if (pg === 'kbm_profiles') {
+      const k = ensureKbm(), cur = getActiveProfile(), ori = curOri();
+      const customHtml = k.customs.length ? k.customs.map(pr => {
+        const isAct = pr.id === cur.id;
+        const cnt = (pr.layouts[ori] || []).length;
+        if (k.renamingId === pr.id) {
+          return `<div class="kbm-prof-card"><div class="kbm-rename-row">
+            <input type="text" maxlength="32" value="${esc(k.renameDraft)}" oninput="A.full.kbm.renameDraft=this.value" onkeydown="if(event.key==='Enter')kbmCommitRename()">
+            <button class="kbm-pill sm" onclick="kbmCancelRename()">${KS('cancel')}</button>
+            <button class="kbm-pill sm pri" onclick="kbmCommitRename()">${KS('confirm')}</button>
+          </div></div>`;
+        }
+        return `<div class="kbm-prof-card">
+          <div class="kbm-prof-top">
+            <div class="kbm-prof-name" onclick="kbmSelectProfile('${esc(pr.id)}')">${isAct ? '✓ ' : ''}${esc(pr.name)}</div>
+            <span class="kbm-badge ${isAct ? 'on' : ''}">${cnt}</span>
+          </div>
+          <div class="kbm-pills-row" style="padding:0">
+            <button class="kbm-pill sm" onclick="kbmStartRename('${esc(pr.id)}')">${KS('rename')}</button>
+            <button class="kbm-pill sm" onclick="kbmDuplicateProfile('${esc(pr.id)}')">${KS('duplicate')}</button>
+            <button class="kbm-pill sm danger" onclick="kbmDeleteProfile('${esc(pr.id)}')">${KS('delete')}</button>
+          </div>
+        </div>`;
+      }).join('') : `<div class="kbm-muted-hint">${KS('emptyCustomHint')}</div>`;
+
+      const builtinRows = [k.builtins.fps, k.builtins.mmo].map(pr => {
+        const isAct = pr.id === cur.id;
+        return `<button class="p2-action-row" style="margin-bottom:5px" onclick="kbmSelectProfile('${pr.id}')"><span>${esc(profileDisplayName(pr))}</span><span style="color:#30d158;font-weight:700">${isAct ? '✓' : ''}</span></button>`;
+      }).join('');
+
+      return `<div class="menu glass dk p2-menu" data-k="menu" data-sk="menu" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
+        <div class="p2-mhd">
+          <div class="p2-mhd-l"><span class="p2-back" onclick="A.full.menuPage='kbm';render()">‹ ${KS('back')}</span><span class="p2-mhd-title">${KS('profilesTitle')}</span></div>
+        </div>
+        <div class="p2-subhd"><span>${KS('customSection')}</span><span class="p2-link" onclick="kbmCreateProfile()">+ ${KS('newProfile')}</span></div>
+        ${k.undoDelete ? `<div class="kbm-undo-bar"><span>${KS('deletedToast')} · ${esc(k.undoDelete.profile.name)}</span><button class="kbm-pill sm pri" onclick="kbmUndoDelete()">${KS('undo')}</button></div>` : ''}
+        ${customHtml}
+        <div class="p2-sep"></div>
+        <div class="mlab">${KS('templatesSection')}</div>
+        ${builtinRows}
+        <div class="p2-sep"></div>
+        <button class="p2-action-row" style="margin-bottom:5px" onclick="kbmCopyShareCode()"><span>${KS('copyShareCode')}</span><span style="opacity:.6">JSON</span></button>
+        <button class="p2-action-row" onclick="kbmOpenImport()"><span>${KS('importShareCode')}</span><span style="opacity:.6">›</span></button>
+        ${k.shareNotice ? `<div class="kbm-notice">${esc(k.shareNotice)}</div>` : ''}
+      </div>`;
+    }
+    return _kbmPrevMenuHtml();
+  };
+
+  // Overlay & Editor HTML builders
+  const SVG_FIRE_AIM = `<svg width="62%" height="62%" viewBox="0 0 36 36" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><circle cx="18" cy="18" r="14" stroke-opacity=".85"/><circle cx="18" cy="18" r="5.5"/><circle cx="18" cy="18" r="1.4" fill="#fff" stroke="none"/><line x1="18" y1="2" x2="18" y2="8"/><line x1="18" y1="28" x2="18" y2="34"/><line x1="2" y1="18" x2="8" y2="18"/><line x1="28" y1="18" x2="34" y2="18"/></svg>`;
+  const SVG_LOOK_ORB = `<svg width="58%" height="58%" viewBox="0 0 36 36" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 14A10 10 0 0 1 25.5 11"/><polyline points="22 8.5 26 11.2 23.5 15"/><path d="M26.5 22A10 10 0 0 1 10.5 25"/><polyline points="14 27.5 10 24.8 12.5 21"/></svg>`;
+
+  function buildWheelExpandedHtml(c) {
+    const k = ensureKbm();
+    const r = Math.round(90 * (c.scale || 1));
+    const size = r * 2;
+    const cx = r, cy = r, ir = 18;
+    const secs = (c.sectors || mkSectors(['1','2','3','4','5','6'])).map((s, i) => {
+      const a0 = (-90 + i * 60 + 1) * Math.PI / 180;
+      const a1 = (-90 + (i + 1) * 60 - 1) * Math.PI / 180;
+      const am = (-90 + (i + 0.5) * 60) * Math.PI / 180;
+      const x1 = cx + r * Math.cos(a0), y1 = cy + r * Math.sin(a0);
+      const x2 = cx + r * Math.cos(a1), y2 = cy + r * Math.sin(a1);
+      const x3 = cx + ir * Math.cos(a1), y3 = cy + ir * Math.sin(a1);
+      const x4 = cx + ir * Math.cos(a0), y4 = cy + ir * Math.sin(a0);
+      const d = `M${x1.toFixed(1)},${y1.toFixed(1)} A${r},${r} 0 0,1 ${x2.toFixed(1)},${y2.toFixed(1)} L${x3.toFixed(1)},${y3.toFixed(1)} A${ir},${ir} 0 0,0 ${x4.toFixed(1)},${y4.toFixed(1)} Z`;
+      const lx = cx + (r * 0.62) * Math.cos(am), ly = cy + (r * 0.62) * Math.sin(am);
+      const lbl = compactBindingText(s.binding) || '·';
+      const fill = k.wheelHoverSec === i ? 'rgba(10,132,255,.93)' : 'rgba(22,24,30,.86)';
+      return `<path class="kbm-wheel-sec" data-kbm-sec="${i}" d="${d}" fill="${fill}" stroke="rgba(255,255,255,.22)" stroke-width=".75"/>
+        <text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" fill="#fff" font-size="${Math.round(12 * (c.scale || 1))}" font-weight="650" text-anchor="middle" dominant-baseline="central" pointer-events="none">${esc(lbl)}</text>`;
+    }).join('');
+    return `<div class="kbm-wheel-exp" data-kbm-wheel-exp="${esc(c.id)}" style="left:${c.x}%;top:${c.y}%;width:${size}px;height:${size}px">
+      <svg viewBox="0 0 ${size} ${size}">
+        ${secs}
+        <circle cx="${cx}" cy="${cy}" r="${r - 0.5}" fill="none" stroke="rgba(255,255,255,.24)" stroke-width=".75" pointer-events="none"/>
+        <circle data-kbm-sec="-1" cx="${cx}" cy="${cy}" r="${ir - 2}" fill="rgba(22,24,30,.92)" stroke="rgba(255,255,255,.32)" stroke-width=".75" style="cursor:pointer"/>
+        <text x="${cx}" y="${cy}" fill="#fff" font-size="13" font-weight="700" text-anchor="middle" dominant-baseline="central" pointer-events="none">×</text>
+      </svg>
+    </div>`;
+  }
+
+  function pillStyleFor(k, isEd) {
+    const pos = k.pillPos[pillOri()];
+    if (pos) return `left:${pos.x}px;top:${pos.y}px;`;
+    if (curOri() === 'portrait') {
+      const top = isEd ? 56 : 86;
+      return `left:50%;top:${top}px;transform:translateX(-50%);`;
+    }
+    return `right:12px;top:${isEd ? 54 : 8}px;`;
+  }
+
+  function overlayHtml() {
+    const k = ensureKbm();
+    const p = getActiveProfile();
+    const list = k.testing && k.editor.draft ? k.editor.draft[curOri()] : p.layouts[curOri()];
+    const unlocked = k.cursorUnlocked && !k.testing;
+    const ctrls = list.map(c => {
+      const diam = Math.round((KBM_BASE_DIAM[c.type] || 48) * (c.scale || 1));
+      const isTog = c.triggerMode === 'toggle' && k.toggleStates[c.id];
+      const isTurbo = (c.type === 'key' || c.type === 'fire_aim') && c.triggerMode === 'turbo';
+      const cls = ['kbm-ctrl', isTog ? 'tog-on' : '', isTurbo ? 'turbo' : ''].filter(Boolean).join(' ');
+      let inner = '';
+      if (c.type === 'stick') {
+        inner = `<span class="kbm-stick-ring"></span>
+          <span class="kbm-stick-dir w">W</span><span class="kbm-stick-dir d">D</span><span class="kbm-stick-dir s">S</span><span class="kbm-stick-dir a">A</span>
+          <span class="kbm-stick-knob"></span>`;
+      } else if (c.type === 'fire_aim') {
+        inner = SVG_FIRE_AIM;
+      } else if (c.type === 'look_orb') {
+        inner = SVG_LOOK_ORB;
+      } else if (c.type === 'wheel') {
+        inner = `<span style="font-size:${Math.round(20 * (c.scale || 1))}px;line-height:1;pointer-events:none">★</span>`;
+      } else {
+        const lbl = compactBindingText(c.binding) || '·';
+        inner = `<span class="kbm-key-lbl" style="font-size:${bindingKeyFontSize(lbl, c.scale)}px">${esc(lbl)}</span>`;
+      }
+      const dot = isTog ? `<i class="kbm-dot tog"></i>` : (isTurbo ? `<i class="kbm-dot turbo"></i>` : '');
+      return `<div class="${cls}" data-kbm-ctrl="${esc(c.id)}" data-kbm-type="${c.type}" style="left:${c.x}%;top:${c.y}%;width:${diam}px;height:${diam}px">${dot}${inner}</div>`;
+    }).join('');
+
+    const openWheel = k.openWheelId ? list.find(c => c.id === k.openWheelId && c.type === 'wheel') : null;
+    const unlockPill = (!k.editing && p.cameraMode !== 'passthrough')
+      ? `<div class="kbm-unlock-pill ${unlocked ? 'unlocked' : ''}" id="kbmUnlockPill" data-k="kbm-pill" style="${pillStyleFor(k, false)}">${unlocked ? KS('restoreKbm') : KS('unlockCursor')}</div>` : '';
+    const testPill = k.testing
+      ? `<button class="kbm-test-pill" onclick="kbmEdToggleTest()">${KS('editorTestingBadge')}</button>` : '';
+    return `<div class="kbm-layer ${unlocked ? 'unlocked' : ''}" id="kbmLayer" data-k="kbm-layer" style="opacity:${p.opacity.toFixed(2)}">${ctrls}${openWheel ? buildWheelExpandedHtml(openWheel) : ''}</div>${unlockPill}${testPill}`;
+  }
+
+  function bindSheetHtml() {
+    const ed = ensureKbm().editor;
+    const bs = ed.bindSheet;
+    if (!bs) return '';
+    const c = edList().find(x => x.id === bs.ctrlId);
+    const isLand = curOri() === 'landscape';
+    const posCls = isLand ? ((c && c.x < 50) ? 'side-r' : 'side-l') : 'bottom';
+    const prevTxt = compactBindingText(bs.draft) || KS('pickerNoKey');
+    const mods = (bs.draft.keyIds || []).filter(x => KBM_MODS.includes(x));
+    const secStrip = bs.isWheel && c && c.sectors ? `<div class="kbm-pills-row" style="padding:0">${c.sectors.map((s, i) => `<button class="kbm-pill sm ${bs.sector === i ? 'pri' : ''}" onclick="kbmBsSelectSector(${i})">${i + 1} · ${esc(compactBindingText(s.binding) || '·')}</button>`).join('')}</div>` : '';
+    const body = bs.tab === 'common'
+      ? `<div><div class="kbm-bs-sec">${KS('pickerMouseSection')}</div><div class="kbm-bs-grid">${KBM_MOUSE_ACTS.map(a => `<button class="kbm-bs-key ${bs.draft.mouseAction === a ? 'on' : ''}" onclick="kbmBsPickMouse('${a}')">${KBM_MOUSE_SHORT[a]}</button>`).join('')}</div></div>
+         <div><div class="kbm-bs-sec">${KS('pickerGameKeysSection')}</div><div class="kbm-bs-grid">${KBM_GAME_KEYS.map(k => `<button class="kbm-bs-key ${(bs.draft.keyIds || []).includes(k) ? 'on' : ''}" onclick="kbmBsPickKey('${k}')">${k}</button>`).join('')}</div></div>
+         <div><div class="kbm-bs-sec">${KS('pickerCombosSection')}</div><div class="kbm-bs-grid">${KBM_COMMON_COMBOS.map((cb, i) => `<button class="kbm-bs-key" onclick="kbmBsPickCombo(${i})">${cb.label}</button>`).join('')}</div></div>`
+      : KBM_FULL_ROWS.map(row => `<div class="kbm-bs-grid">${row.map(k => `<button class="kbm-bs-key ${(bs.draft.keyIds || []).includes(k) ? 'on' : ''}" onclick="kbmBsPickKey('${k}')">${k === 'Backslash' ? '\\' : k === 'Grave' ? '`' : k}</button>`).join('')}</div>`).join('');
+
+    return `<div class="kbm-bind-sheet ${posCls}" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
+      <div class="kbm-bs-hd">
+        <span class="kbm-bs-prev">${esc(prevTxt)}</span>
+        <button class="kbm-dbtn sm" onclick="kbmBsClear()">${KS('pickerClear')}</button>
+        <button class="kbm-dbtn sm cyan" onclick="kbmBsConfirm()">${KS('confirm')}</button>
+      </div>
+      ${secStrip}
+      <div class="kbm-dock-row">
+        <span class="kbm-dock-lbl">${KS('pickerModifiersHint')}</span>
+        ${KBM_MODS.map(m => `<button class="kbm-bs-key ${mods.includes(m) ? 'on' : ''}" onclick="kbmBsToggleMod('${m}')">${m}</button>`).join('')}
+      </div>
+      <input class="kbm-bs-inp" type="text" maxlength="12" placeholder="${esc(KS('pickerLabelPlaceholder'))}" value="${esc(bs.draft.label || '')}" oninput="A.full.kbm.editor.bindSheet.draft.label=this.value">
+      <div class="mseg"><span class="${bs.tab === 'common' ? 'on' : ''}" onclick="A.full.kbm.editor.bindSheet.tab='common';render()">${KS('pickerTabCommon')}</span><span class="${bs.tab === 'full' ? 'on' : ''}" onclick="A.full.kbm.editor.bindSheet.tab='full';render()">${KS('pickerTabFull')}</span></div>
+      <div class="kbm-bs-scroll">${body}</div>
+    </div>`;
+  }
+
+  function editorHtml() {
+    const k = ensureKbm(), ed = k.editor, p = getActiveProfile(), list = edList();
+    const sel = ed.selId ? list.find(c => c.id === ed.selId) : null;
+    const ctrls = list.map(c => {
+      const diam = Math.round((KBM_BASE_DIAM[c.type] || 48) * (c.scale || 1));
+      const isTurbo = (c.type === 'key' || c.type === 'fire_aim') && c.triggerMode === 'turbo';
+      const lbl = c.type === 'stick' ? 'WASD' : c.type === 'wheel' ? '✦' : c.type === 'look_orb' ? '↻' : (compactBindingText(c.binding) || '+');
+      return `<div class="kbm-ed-ctrl ${sel && sel.id === c.id ? 'sel' : ''}" data-kbm-ed="${esc(c.id)}" style="left:${c.x}%;top:${c.y}%;width:${diam}px;height:${diam}px">${isTurbo ? '<i class="kbm-dot turbo"></i>' : ''}<span style="pointer-events:none">${esc(lbl)}</span></div>`;
+    }).join('');
+
+    let dockHtml = '';
+    if (!sel) {
+      dockHtml = `<div class="kbm-dock pill-mode" id="kbmDock" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
+        <button class="kbm-dbtn" ${list.length >= KBM_MAX_CONTROLS ? 'disabled' : ''} onclick="A.full.kbm.editor.addOpen=!A.full.kbm.editor.addOpen;render()">+ ${KS('addControl')}</button>
+        <button class="kbm-dbtn" onclick="kbmEdToggleTest()">${KS('testMode')}</button>
+        <button class="kbm-dbtn" ${ed.undoStack.length ? '' : 'disabled'} onclick="kbmEdUndo()">${KS('undo')}</button>
+        ${ed.redoStack.length ? `<button class="kbm-dbtn" onclick="kbmEdRedo()">${KS('redo')}</button>` : ''}
+        <button class="kbm-dbtn" onclick="kbmEdCancel()">${KS('cancel')}</button>
+        <button class="kbm-dbtn cyan" onclick="kbmEdSave()">${KS('done')}</button>
+      </div>`;
+    } else if (ed.sizing) {
+      const pct = Math.round((sel.scale || 1) * 100);
+      dockHtml = `<div class="kbm-dock pill-mode" id="kbmDock" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
+        <button class="kbm-dbtn sm" onclick="A.full.kbm.editor.sizing=false;render()">←</button>
+        <span class="kbm-dock-lbl">${KS('editorSizeLabel')} ${pct}%</span>
+        <input type="range" min="0.65" max="1.50" step="0.05" value="${(sel.scale || 1).toFixed(2)}" style="width:120px" oninput="kbmEdSetScale(this.value,false)" onchange="kbmEdSetScale(this.value,true)">
+        <button class="kbm-dbtn sm" ${pct === 100 ? 'disabled' : ''} onclick="kbmEdSetScale(1.0,true)">${KS('editorResetLabel')}</button>
+      </div>`;
+    } else {
+      const canBind = sel.type === 'key' || sel.type === 'fire_aim' || sel.type === 'wheel';
+      const canMode = sel.type === 'key' || sel.type === 'fire_aim' || sel.type === 'stick';
+      const modeLbl = sel.type === 'stick'
+        ? (sel.stickMode === 'free' ? KS('stickFree') : KS('stickFixed'))
+        : ({ tap: KS('triggerTap'), hold: KS('triggerHold'), toggle: KS('triggerToggle'), turbo: KS('triggerTurbo') }[sel.triggerMode || 'hold']);
+      const isTurbo = (sel.type === 'key' || sel.type === 'fire_aim') && sel.triggerMode === 'turbo';
+      const pct = Math.round((sel.scale || 1) * 100);
+      const haps = [['off', KS('hapticOff')], ['light', KS('hapticLight')], ['medium', KS('hapticMedium')], ['strong', KS('hapticStrong')]];
+      dockHtml = `<div class="kbm-dock panel-mode" id="kbmDock" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
+        <div class="kbm-dock-row">
+          <button class="kbm-dbtn sm" onclick="A.full.kbm.editor.selId=null;render()">←</button>
+          ${canBind ? `<button class="kbm-dbtn sm" onclick="kbmOpenBindSheet()">${sel.type === 'wheel' ? KS('propSectors') : KS('propBind')}</button>` : ''}
+          ${canMode ? `<button class="kbm-dbtn sm ${isTurbo ? 'cyan' : ''}" onclick="kbmEdCycleMode()">${modeLbl}</button>` : ''}
+          <button class="kbm-dbtn sm" onclick="A.full.kbm.editor.sizing=true;render()">${KS('propSize')} ${pct}%</button>
+          <button class="kbm-dbtn sm" ${list.length >= KBM_MAX_CONTROLS ? 'disabled' : ''} onclick="kbmEdClone()">${KS('propClone')}</button>
+          <button class="kbm-dbtn sm danger" onclick="kbmEdDelete()">${KS('delete')}</button>
+        </div>
+        <div class="kbm-dock-row">
+          <span class="kbm-dock-lbl">${KS('editorHapticLabel')}</span>
+          ${haps.map(([v, lb]) => `<button class="kbm-dbtn sm ${(sel.haptic || 'medium') === v ? 'cyan' : ''}" onclick="kbmEdSetHaptic('${v}')">${lb}</button>`).join('')}
+        </div>
+        ${isTurbo ? `<div class="kbm-dock-row">
+          <span class="kbm-dock-lbl">${KS('turboRateLabel')}</span>
+          <button class="kbm-dbtn sm" onclick="kbmEdSetTurbo(${(sel.turboRateHz || 8) - 1})">−</button>
+          <input type="range" min="4" max="12" step="1" value="${sel.turboRateHz || 8}" style="flex:1;min-width:80px" oninput="kbmEdSetTurbo(this.value)">
+          <button class="kbm-dbtn sm" onclick="kbmEdSetTurbo(${(sel.turboRateHz || 8) + 1})">+</button>
+          <span class="kbm-dock-lbl">${sel.turboRateHz || 8} ${KS('turboRateUnit')}</span>
+        </div><div class="kbm-turbo-warn">${KS('turboAntiCheatHint')}</div>` : ''}
+      </div>`;
+    }
+
+    const addPal = (!sel && ed.addOpen) ? `<div class="kbm-add-pal" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
+      <button class="kbm-dbtn" onclick="kbmEdAdd('stick')">${KS('typeStick')}</button>
+      <button class="kbm-dbtn" onclick="kbmEdAdd('look_orb')">${KS('typeLookOrb')}</button>
+      <button class="kbm-dbtn" onclick="kbmEdAdd('fire_aim')">${KS('typeFireAim')}</button>
+      <button class="kbm-dbtn" onclick="kbmEdAdd('key')">${KS('typeKey')}</button>
+      <button class="kbm-dbtn" onclick="kbmEdAdd('wheel')">${KS('typeWheel')}</button>
+    </div>` : '';
+
+    const edPill = p.cameraMode !== 'passthrough'
+      ? `<div class="kbm-unlock-pill ed-pill" id="kbmEdPill" style="${pillStyleFor(k, true)}">${KS('unlockCursor')}</div>` : '';
+
+    return `<div class="kbm-ed-layer" id="kbmEdLayer" data-k="kbm-ed">
+      <div class="kbm-guide-x" id="kbmGx" style="display:none"></div>
+      <div class="kbm-guide-y" id="kbmGy" style="display:none"></div>
+      ${ctrls}${edPill}${dockHtml}${addPal}${bindSheetHtml()}
+    </div>`;
+  }
+
+  function modalsHtml() {
+    const k = ensureKbm();
+    if (k.riskPending) {
+      return `<div class="kbm-modal-ov" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()"><div class="kbm-modal">
+        <h4>${KS('riskNoticeTitle')}</h4>
+        <p>${esc(KS('riskNoticeBody'))}</p>
+        <div class="kbm-modal-acts">
+          <button class="kbm-mbtn" onclick="kbmCancelRisk()">${KS('riskNoticeCancel')}</button>
+          <button class="kbm-mbtn pri" onclick="kbmConfirmRisk()">${KS('riskNoticeConfirm')}</button>
+        </div>
+      </div></div>`;
+    }
+    if (k.importModal) {
+      return `<div class="kbm-modal-ov" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()"><div class="kbm-modal">
+        <h4>${KS('importDialogTitle')}</h4>
+        <textarea placeholder="${esc(KS('importDialogPlaceholder'))}" oninput="A.full.kbm.importModal.text=this.value;A.full.kbm.importModal.err=''">${esc(k.importModal.text)}</textarea>
+        ${k.importModal.err ? `<div class="kbm-err">${esc(k.importModal.err)}</div>` : ''}
+        <div class="kbm-modal-acts">
+          <button class="kbm-mbtn" onclick="A.full.kbm.importModal=null;render()">${KS('cancel')}</button>
+          <button class="kbm-mbtn pri" onclick="kbmConfirmImport()">${KS('confirm')}</button>
+        </div>
+      </div></div>`;
+    }
+    if (k.editing && k.editor.discardPrompt) {
+      return `<div class="kbm-modal-ov" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()"><div class="kbm-modal">
+        <h4>${KS('editorDiscardTitle')}</h4>
+        <div class="kbm-modal-acts">
+          <button class="kbm-mbtn" onclick="A.full.kbm.editor.discardPrompt=false;render()">${KS('editorKeepEditing')}</button>
+          <button class="kbm-mbtn danger" onclick="kbmEdDiscardConfirm()">${KS('editorDiscardAction')}</button>
+        </div>
+      </div></div>`;
+    }
+    return '';
+  }
+
+  // Wrap window.fullHtml to inject overlay, editor, modals, and hide #cap/#hud during editing
+  const _kbmPrevFullHtml = window.fullHtml;
+  window.fullHtml = function(anim) {
+    const k = ensureKbm();
+    let h = _kbmPrevFullHtml(anim);
+    if (k.editing) {
+      h = h.replace(/id="cap"/, 'id="cap" style="display:none"');
+      h = h.replace(/id="hud"/, 'id="hud" style="display:none"');
+    }
+    let extra = '';
+    if (k.editing && !k.testing) {
+      extra += editorHtml();
+    } else if (k.enabled && !A.full.kb && !A.full.pip) {
+      extra += overlayHtml();
+    }
+    extra += modalsHtml();
+    if (extra) {
+      const idx = h.lastIndexOf('</div>' + promptHtml(true));
+      if (idx !== -1) h = h.slice(0, idx) + extra + h.slice(idx);
+    }
+    return h;
+  };
+
+  // Interactive pointer handling for Overlay (stick, key, fire_aim, look_orb, wheel, unlock pill) & Editor (drag + snap)
+  let _edDrag = null, _liveDrag = null, _pillDrag = null, _turboIv = null;
+
+  document.addEventListener('pointerdown', e => {
+    if (A.layer !== 'full') return;
+    const k = ensureKbm();
+    const fv = document.getElementById('fullv');
+    if (!fv) return;
+
+    // 1. Editor drag & selection
+    if (k.editing && !k.testing) {
+      const edPill = e.target.closest('#kbmEdPill');
+      if (edPill) {
+        e.preventDefault(); e.stopPropagation();
+        const r = edPill.getBoundingClientRect(), fr = fv.getBoundingClientRect();
+        _pillDrag = { id: e.pointerId, el: edPill, isEd: true, ox: e.clientX - r.left, oy: e.clientY - r.top, sx: e.clientX, sy: e.clientY, fr, moved: false };
+        document.getElementById('kbmDock')?.classList.add('dragging-dim');
+        return;
+      }
+      const edCtrl = e.target.closest('.kbm-ed-ctrl[data-kbm-ed]');
+      if (edCtrl) {
+        e.preventDefault(); e.stopPropagation();
+        const cid = edCtrl.dataset.kbmEd;
+        const list = edList();
+        const ctrl = list.find(c => c.id === cid);
+        if (!ctrl) return;
+        k.editor.selId = cid;
+        k.editor.addOpen = false;
+        const fr = fv.getBoundingClientRect();
+        _edDrag = { id: e.pointerId, cid, ctrl, el: edCtrl, fr, sx: e.clientX, sy: e.clientY, ox: ctrl.x, oy: ctrl.y, moved: false };
+        return;
+      }
+      if (e.target.id === 'kbmEdLayer') {
+        if (k.editor.selId || k.editor.addOpen || k.editor.sizing || k.editor.bindSheet) {
+          k.editor.selId = null; k.editor.addOpen = false; k.editor.sizing = false; k.editor.bindSheet = null;
+          render();
+        }
+      }
+      return;
+    }
+
+    // 2. Live overlay interactions
+    if (!k.enabled) return;
+
+    // Unlock pill tap or long-press drag
+    const pill = e.target.closest('#kbmUnlockPill');
+    if (pill) {
+      e.preventDefault(); e.stopPropagation();
+      const r = pill.getBoundingClientRect(), fr = fv.getBoundingClientRect();
+      _pillDrag = { id: e.pointerId, el: pill, isEd: false, ox: e.clientX - r.left, oy: e.clientY - r.top, sx: e.clientX, sy: e.clientY, fr, moved: false, t0: Date.now() };
+      return;
+    }
+
+    // Expanded wheel sector click
+    const wSec = e.target.closest('[data-kbm-sec]');
+    if (wSec) {
+      e.preventDefault(); e.stopPropagation();
+      const idx = +wSec.dataset.kbmSec;
+      const p = getActiveProfile();
+      const list = k.testing && k.editor.draft ? k.editor.draft[curOri()] : p.layouts[curOri()];
+      const wc = list.find(c => c.id === k.openWheelId);
+      if (idx >= 0 && wc && wc.sectors && wc.sectors[idx] && wc.sectors[idx].binding) {
+        fireHaptic(wc.haptic);
+        toast(L(`已触发 ${compactBindingText(wc.sectors[idx].binding)}`, `Triggered ${compactBindingText(wc.sectors[idx].binding)}`));
+      }
+      k.openWheelId = null;
+      k.wheelHoverSec = -1;
+      render();
+      return;
+    }
+    if (k.openWheelId && !e.target.closest('.kbm-wheel-exp')) {
+      k.openWheelId = null;
+      k.wheelHoverSec = -1;
+      render();
+    }
+
+    // Control hit
+    const el = e.target.closest('.kbm-ctrl[data-kbm-ctrl]');
+    if (el) {
+      e.preventDefault(); e.stopPropagation();
+      const cid = el.dataset.kbmCtrl;
+      const p = getActiveProfile();
+      const list = k.testing && k.editor.draft ? k.editor.draft[curOri()] : p.layouts[curOri()];
+      const ctrl = list.find(c => c.id === cid);
+      if (!ctrl) return;
+      fireHaptic(ctrl.haptic);
+      if (ctrl.type === 'wheel') {
+        k.openWheelId = k.openWheelId === cid ? null : cid;
+        k.wheelHoverSec = -1;
+        render();
+        return;
+      }
+      if (ctrl.type === 'key' && ctrl.triggerMode === 'toggle') {
+        k.toggleStates[cid] = !k.toggleStates[cid];
+        const lbl = compactBindingText(ctrl.binding);
+        if (lbl) toast(k.toggleStates[cid] ? L(`已锁定 ${lbl}`, `Toggled ${lbl} ON`) : L(`已松开 ${lbl}`, `Toggled ${lbl} OFF`));
+        render();
+        return;
+      }
+      el.classList.add('pressed');
+      if (ctrl.triggerMode === 'turbo') {
+        const ms = Math.round(1000 / (ctrl.turboRateHz || 8));
+        if (_turboIv) clearInterval(_turboIv);
+        _turboIv = setInterval(() => { el.classList.toggle('pressed'); }, Math.max(60, ms));
+      }
+      const r = el.getBoundingClientRect();
+      _liveDrag = { id: e.pointerId, el, ctrl, cx: r.left + r.width / 2, cy: r.top + r.height / 2, maxR: r.width * 0.34, lx: e.clientX, ly: e.clientY };
+    }
+  }, true);
+
+  document.addEventListener('pointermove', e => {
+    // Hover highlight on expanded wheel
+    const k = ensureKbm();
+    if (k.openWheelId) {
+      const sec = e.target && e.target.closest ? e.target.closest('[data-kbm-sec]') : null;
+      const idx = sec ? +sec.dataset.kbmSec : -1;
+      if (idx !== k.wheelHoverSec) {
+        k.wheelHoverSec = idx;
+        document.querySelectorAll('.kbm-wheel-sec').forEach(p => {
+          p.setAttribute('fill', +p.dataset.kbmSec === idx ? 'rgba(10,132,255,.93)' : 'rgba(22,24,30,.86)');
+        });
+      }
+    }
+
+    if (_pillDrag && e.pointerId === _pillDrag.id) {
+      if (Math.hypot(e.clientX - _pillDrag.sx, e.clientY - _pillDrag.sy) > 8) {
+        _pillDrag.moved = true;
+        _pillDrag.el.classList.add('dragging');
+      }
+      if (_pillDrag.moved) {
+        const x = Math.max(8, Math.min(_pillDrag.fr.width - _pillDrag.el.offsetWidth - 8, e.clientX - _pillDrag.fr.left - _pillDrag.ox));
+        const y = Math.max(8, Math.min(_pillDrag.fr.height - _pillDrag.el.offsetHeight - 8, e.clientY - _pillDrag.fr.top - _pillDrag.oy));
+        _pillDrag.el.style.left = Math.round(x) + 'px';
+        _pillDrag.el.style.top = Math.round(y) + 'px';
+        _pillDrag.el.style.right = 'auto';
+        _pillDrag.el.style.transform = '';
+      }
+      return;
+    }
+
+    if (_edDrag && e.pointerId === _edDrag.id) {
+      if (!_edDrag.moved && Math.hypot(e.clientX - _edDrag.sx, e.clientY - _edDrag.sy) > 4) {
+        _edDrag.moved = true;
+        pushUndo();
+        document.getElementById('kbmDock')?.classList.add('dragging-dim');
+      }
+      if (!_edDrag.moved) return;
+      const fr = _edDrag.fr;
+      let nx = Math.max(4, Math.min(96, ((e.clientX - fr.left) / fr.width) * 100));
+      let ny = Math.max(6, Math.min(94, ((e.clientY - fr.top) / fr.height) * 100));
+      // Magnetic snap to 50% center and peer controls (<= 6px)
+      const peers = edList().filter(c => c.id !== _edDrag.cid);
+      const gx = document.getElementById('kbmGx'), gy = document.getElementById('kbmGy');
+      let snapX = null, snapY = null;
+      const xCands = [50, ...peers.map(c => c.x)];
+      for (const tx of xCands) {
+        if (Math.abs(nx - tx) * fr.width / 100 <= 6) { nx = tx; snapX = tx; break; }
+      }
+      const yCands = [50, ...peers.map(c => c.y)];
+      for (const ty of yCands) {
+        if (Math.abs(ny - ty) * fr.height / 100 <= 6) { ny = ty; snapY = ty; break; }
+      }
+      if (gx) { gx.style.display = snapX !== null ? 'block' : 'none'; if (snapX !== null) gx.style.left = snapX + '%'; }
+      if (gy) { gy.style.display = snapY !== null ? 'block' : 'none'; if (snapY !== null) gy.style.top = snapY + '%'; }
+      _edDrag.ctrl.x = +nx.toFixed(1);
+      _edDrag.ctrl.y = +ny.toFixed(1);
+      _edDrag.el.style.left = _edDrag.ctrl.x + '%';
+      _edDrag.el.style.top = _edDrag.ctrl.y + '%';
+      return;
+    }
+
+    if (_liveDrag && e.pointerId === _liveDrag.id) {
+      const c = _liveDrag.ctrl;
+      if (c.type === 'stick') {
+        let dx = e.clientX - _liveDrag.cx, dy = e.clientY - _liveDrag.cy;
+        const dist = Math.hypot(dx, dy);
+        if (dist > _liveDrag.maxR) { dx = dx / dist * _liveDrag.maxR; dy = dy / dist * _liveDrag.maxR; }
+        const knob = _liveDrag.el.querySelector('.kbm-stick-knob');
+        if (knob) knob.style.transform = `translate(${dx.toFixed(1)}px,${dy.toFixed(1)}px)`;
+        _liveDrag.el.querySelector('.kbm-stick-dir.w')?.classList.toggle('lit', dy < -10);
+        _liveDrag.el.querySelector('.kbm-stick-dir.s')?.classList.toggle('lit', dy > 10);
+        _liveDrag.el.querySelector('.kbm-stick-dir.a')?.classList.toggle('lit', dx < -10);
+        _liveDrag.el.querySelector('.kbm-stick-dir.d')?.classList.toggle('lit', dx > 10);
+      } else if (c.type === 'fire_aim' || c.type === 'look_orb') {
+        const dx = (e.clientX - _liveDrag.lx) * 2.2, dy = (e.clientY - _liveDrag.ly) * 2.2;
+        _liveDrag.lx = e.clientX; _liveDrag.ly = e.clientY;
+        A.full.cx = Math.max(10, Math.min(1270, A.full.cx + dx));
+        A.full.cy = Math.max(10, Math.min(710, A.full.cy + dy));
+        const cw = document.getElementById('curwrap');
+        if (cw) { cw.style.left = A.full.cx + 'px'; cw.style.top = A.full.cy + 'px'; }
+      }
+    }
+  });
+
+  function endKbmPointer(e) {
+    const k = ensureKbm();
+    if (_pillDrag && (!e || e.pointerId === _pillDrag.id)) {
+      const pd = _pillDrag; _pillDrag = null;
+      pd.el.classList.remove('dragging');
+      document.getElementById('kbmDock')?.classList.remove('dragging-dim');
+      if (pd.moved) {
+        let x = parseFloat(pd.el.style.left) || 12;
+        let y = parseFloat(pd.el.style.top) || 12;
+        if (x < 18) x = 14;
+        else if (x > pd.fr.width - pd.el.offsetWidth - 18) x = pd.fr.width - pd.el.offsetWidth - 14;
+        k.pillPos[pillOri()] = { x: Math.round(x), y: Math.round(y) };
+        render();
+      } else if (!pd.isEd) {
+        k.cursorUnlocked = !k.cursorUnlocked;
+        toast(k.cursorUnlocked ? L('已解锁指针，可直接操作桌面', 'Cursor unlocked for desktop touch') : L('已恢复虚拟键鼠', 'Virtual KBM restored'));
+        render();
+      }
+    }
+    if (_edDrag && (!e || e.pointerId === _edDrag.id)) {
+      _edDrag = null;
+      document.getElementById('kbmDock')?.classList.remove('dragging-dim');
+      const gx = document.getElementById('kbmGx'), gy = document.getElementById('kbmGy');
+      if (gx) gx.style.display = 'none';
+      if (gy) gy.style.display = 'none';
+      render();
+    }
+    if (_liveDrag && (!e || e.pointerId === _liveDrag.id)) {
+      if (_turboIv) { clearInterval(_turboIv); _turboIv = null; }
+      _liveDrag.el.classList.remove('pressed');
+      if (_liveDrag.ctrl.type === 'stick') {
+        const knob = _liveDrag.el.querySelector('.kbm-stick-knob');
+        if (knob) knob.style.transform = '';
+        _liveDrag.el.querySelectorAll('.kbm-stick-dir').forEach(d => d.classList.remove('lit'));
+      }
+      _liveDrag = null;
+    }
+  }
+  document.addEventListener('pointerup', endKbmPointer);
+  document.addEventListener('pointercancel', endKbmPointer);
+
+  // Scenario hook: demoVirtualKbm()
+  window.demoVirtualKbm = function() {
+    if (savedDevsForEmpty !== null) { A.devices = savedDevsForEmpty; savedDevsForEmpty = null; }
+    if (!C || C.phase !== 'ok') {
+      const d = dev('study') || A.devices[0];
+      if (!d) return;
+      d.state = 'online'; d.remembered = true;
+      C = makeConn(d); C.phase = 'ok'; C.t0 = Date.now();
+    }
+    A.prompt = null; A.vd = null; A.ftSheet = null; A.settings = false;
+    A.full.menu = false; A.full.kb = false; A.full.gamepad = false; A.full.gpEdit = false;
+    const k = ensureKbm();
+    k.riskAck = true;
+    k.editing = false;
+    k.testing = false;
+    k.cursorUnlocked = false;
+    go('full');
+    activateKbmInternal(false);
+    notifyHostState();
+    toast(L('已开启虚拟键鼠（FPS 射击模板）· 点击胶囊图标调整方案', 'Virtual KBM enabled (FPS Shooter) · tap capsule icon for settings'));
   };
 
   render();
