@@ -7,6 +7,7 @@ const tag = process.env.TAG || '';
 const exePath = process.env.EXE_PATH || '';
 const apkPath = (process.env.APK_PATH || '').trim();
 const ipaPath = (process.env.IPA_PATH || '').trim();
+const assetsDir = (process.env.ASSETS_DIR || '').trim();
 const manifestOut = process.env.OUT_MANIFEST !== undefined ? process.env.OUT_MANIFEST.trim() : 'latest.json';
 const githubRepo = process.env.GITHUB_REPO || '';
 const cnbRepo = (process.env.CNB_REPO || '').trim();
@@ -253,10 +254,20 @@ async function syncCnb() {
 
   const branch = await defaultBranch();
   const hasManifest = Boolean(manifestOut && fs.existsSync(manifestOut));
-  const rel = await ensureRelease(tag, tag, branch, Boolean(exePath || apkPath));
-  if (exePath) await uploadAsset(rel.id, exePath, path.basename(exePath));
-  if (apkPath) await uploadAsset(rel.id, apkPath, path.basename(apkPath));
-  if (ipaPath) await uploadAsset(rel.id, ipaPath, path.basename(ipaPath));
+  const assets = new Map();
+  if (assetsDir && fs.existsSync(assetsDir)) {
+    for (const entry of fs.readdirSync(assetsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.isFile() || entry.name === 'latest.json') continue;
+      assets.set(entry.name, path.join(assetsDir, entry.name));
+    }
+  }
+  for (const p of [exePath, apkPath, ipaPath]) {
+    if (p) assets.set(path.basename(p), p);
+  }
+  const rel = await ensureRelease(tag, tag, branch, Boolean(hasManifest || exePath || apkPath));
+  for (const [assetName, filePath] of assets) {
+    await uploadAsset(rel.id, filePath, assetName);
+  }
   if (hasManifest) {
     await uploadAsset(rel.id, manifestOut, 'latest.json');
     const latestRel = await ensureRelease('latest', 'latest', branch, false);
