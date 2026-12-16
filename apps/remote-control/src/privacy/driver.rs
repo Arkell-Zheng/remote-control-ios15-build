@@ -322,7 +322,8 @@ fn private_primary_source(vd: &VirtualDisplayManager, id: &str, handoff: bool,
         return Err(crate::monitors::DisplayUnavailable.into());
     }
     source_device_name(p).filter(|s| !s.is_empty()).ok_or_else(|| {
-        if handoff { crate::monitors::DisplayUnavailable.into() }
+        if original.is_some() { anyhow::Error::msg(crate::monitors::DisplayPending) }
+        else if handoff { crate::monitors::DisplayUnavailable.into() }
         else { anyhow!("无法确认隐私屏采集源 / Privacy capture source unavailable") }
     })
 }

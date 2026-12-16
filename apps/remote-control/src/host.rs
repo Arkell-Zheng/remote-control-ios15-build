@@ -641,7 +641,7 @@ fn private_target_ready(target: Option<&str>, monitors: &[crate::proto::MonitorD
 
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecoveryFailure { StaleSession, Deadline, VerifySource, CcdLost, FenceCas }
+enum RecoveryFailure { StaleSession, Deadline, VerifySource, CcdLost, FenceCas, TransientWait }
 
 #[cfg(windows)]
 impl RecoveryFailure {
@@ -652,6 +652,7 @@ impl RecoveryFailure {
             Self::VerifySource => "verify_source",
             Self::CcdLost => "ccd_lost",
             Self::FenceCas => "fence_cas",
+            Self::TransientWait => "transient_wait",
         }
     }
 }
@@ -698,12 +699,15 @@ fn settle_private(seq: u64, deadline: Instant, current: impl Fn() -> bool,
         }
         if !current() { return Err(RecoveryFailure::StaleSession); }
         let name = match &observation { RecoveryObservation::Ready(name) => Some(name.as_str()), _ => None };
-        if let Err(failure) = verify(name) {
-            // Selection and both topology guards are gone before lock-first restore.
-            if failure == RecoveryFailure::CcdLost && current() { stop(); }
-            return Err(failure);
+        match verify(name) {
+            Ok(()) => if name.is_some() { return Ok(()); },
+            Err(RecoveryFailure::TransientWait) => {}
+            Err(failure) => {
+                // Selection and both topology guards are gone before lock-first restore.
+                if failure == RecoveryFailure::CcdLost && current() { stop(); }
+                return Err(failure);
+            }
         }
-        if name.is_some() { return Ok(()); }
         check_private_poll(deadline, &current)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         std::thread::sleep(Duration::from_millis(120).min(remaining));
@@ -796,10 +800,13 @@ async fn stream(
                                 finish_private_poll(name, source, deadline, current, &sh.output, blocked)
                             })
                         }).ok_or(RecoveryFailure::StaleSession)?
-                            .map_err(|e| if !e.is::<crate::privacy::LayoutNotReady>() && current() {
-                                RecoveryFailure::CcdLost
-                            } else {
+                            .map_err(|e| if !current() {
                                 RecoveryFailure::StaleSession
+                            } else if e.is::<crate::privacy::LayoutNotReady>()
+                                || e.is::<crate::monitors::DisplayPending>() {
+                                RecoveryFailure::TransientWait
+                            } else {
+                                RecoveryFailure::CcdLost
                             })?
                     },
                     || {

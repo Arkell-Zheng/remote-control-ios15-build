@@ -828,6 +828,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
         let missing = e.is::<crate::monitors::DisplayUnavailable>();
         if missing && sh.monitors.is_detached() { result = Err(e); break; }
         if missing && let Some(id) = sh.monitors.private_primary() {
+            if crate::monitors::switch_pending(&sh.monitors) { continue; }
             // Revoke queued video, cursor and thumbnails before debouncing.
             let Some(blocked) = sh.output.block_generation(generation) else { continue; };
             sh.wake_win_watch();
@@ -921,6 +922,11 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 recovery.retry = Some(next);
                 continue;
             }
+        }
+        if crate::monitors::switch_pending(&sh.monitors)
+            || sh.target_window_changed.load(Ordering::Acquire) {
+            recovery.discard_wgc();
+            continue;
         }
         log!("capture stopped: {e:#}");
         result = Err(recovery.failure(exact, e));
