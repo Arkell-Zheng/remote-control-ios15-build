@@ -55,12 +55,16 @@ pub fn stay_awake_on_mains() {
     }
 }
 
-/// A viewer connected: a dark screen comes on (Windows takes input, even a
-/// one-pixel move there and back, as someone at the computer).
-pub fn wake_screen() {
+/// Refresh the display power request without generating input.
+pub(crate) fn request_display() {
     unsafe {
         SetThreadExecutionState(ES_DISPLAY_REQUIRED);
     }
+}
+
+/// Only for an interactive desktop; viewers without control use power requests alone.
+pub fn wake_screen() {
+    request_display();
     crate::inject::nudge();
 }
 

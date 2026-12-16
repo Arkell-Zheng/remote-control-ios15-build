@@ -688,6 +688,8 @@ async fn stream(
     let allow_privacy = shared_services && allow_privacy && !read_only;
     let sh = Arc::new(PipeShared {
         #[cfg(windows)]
+        read_only,
+        #[cfg(windows)]
         recover_private: if allow_privacy {
             let (p, peer, c) = (privacy.clone(), peer_id.clone(), conn.clone());
             Some(Box::new(move |sh, id, blocked, deadline, may_write| {

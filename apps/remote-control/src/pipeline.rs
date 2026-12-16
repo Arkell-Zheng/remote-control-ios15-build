@@ -79,6 +79,7 @@ pub struct PipeConfig {
 }
 
 pub struct PipeShared {
+    pub(crate) read_only: bool,
     pub output: Arc<crate::video_tx::OutputFence>,
     /// Only installed by the authorized, writable primary session.
     pub(crate) recover_private: Option<Box<dyn Fn(&PipeShared, &str, u64, Instant, bool) -> Result<bool> + Send + Sync>>,
@@ -116,6 +117,7 @@ pub struct PipeShared {
 impl Default for PipeShared {
     fn default() -> Self {
         Self {
+            read_only: true,
             output: Default::default(),
             recover_private: None,
             want_key: Arc::new(AtomicBool::new(false)),
@@ -523,6 +525,10 @@ impl Drop for StreamingBoost {
     }
 }
 
+fn first_frame_nudge_allowed(backend: Backend, read_only: bool) -> bool {
+    backend == Backend::Dxgi && !read_only
+}
+
 /// Sends a benign 1-pixel round-trip relative mouse move as two separate
 /// `SendInput` calls separated by a short pause so Windows does not collapse
 /// the `(+1, -1)` delta in a single batch (zero net cursor displacement).
@@ -802,7 +808,11 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 // The RDP wait above only checks restricted captures, not NoDisplay.
                 if !crate::desktop::active_rdp_session() {
                     display_wake_attempts += 1;
-                    crate::power::wake_screen();
+                    if sh.read_only {
+                        crate::power::request_display();
+                    } else {
+                        crate::power::wake_screen();
+                    }
                 }
             }
             // Deliberate waits are not failed capture attempts. A denied desktop
@@ -1655,7 +1665,7 @@ fn stream(
     let mut no_output_since: Option<Instant> = None;
     let mut inflight: Option<InFlightFrame> = None;
     let mut frames = 0u64;
-    let mut nudge_count = 0u8;
+    let mut wake_stage = 0u8;
     let mut desktop_checked = Instant::now();
     let mut verify_on_resume = true;
     while !sh.stop.load(Ordering::Relaxed) {
@@ -1773,28 +1783,37 @@ fn stream(
             Grab::Timeout => {
                 if frames == 0 && !have_image {
                     let elapsed = opened.elapsed();
-                    if nudge_count == 0 && elapsed >= Duration::from_millis(500) {
-                        nudge_count = 1;
+                    if elapsed >= Duration::from_millis(2300) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no initial frame")).context(backend);
+                    }
+                    let due = if wake_stage == 0 && elapsed >= Duration::from_millis(500) {
+                        wake_stage = 1;
                         let diag_note = cap.dxgi_diag().map_or_else(String::new, |d| {
                             format!(
                                 " (dxgi timeouts={}, zero_present={}, mouse_only={}, zero_accum={})",
                                 d.wait_timeouts, d.zero_present_ok, d.mouse_only_updates, d.zero_accumulated
                             )
                         });
-                        log!("no initial frame after 0.5 s{diag_note}; waking display to prompt desktop composition");
-                        crate::power::wake_screen();
-                        let (s1, s2, err) = nudge_desktop_composition();
-                        if s1 == 0 || s2 == 0 {
-                            log!("nudge SendInput partial/failed: sent=({s1}, {s2}), last_err={err}");
+                        log!("no initial frame after 0.5 s{diag_note}; refreshing display power request");
+                        crate::power::request_display();
+                        true
+                    } else if wake_stage == 1 && elapsed >= Duration::from_millis(1500) {
+                        wake_stage = 2;
+                        true
+                    } else {
+                        false
+                    };
+                    if due && first_frame_nudge_allowed(backend, sh.read_only) {
+                        match crate::desktop::follow() {
+                            Ok(current) if current.as_deref() == desktop => {
+                                let (s1, s2, err) = nudge_desktop_composition();
+                                if s1 == 0 || s2 == 0 {
+                                    log!("nudge SendInput partial/failed: sent=({s1}, {s2}), last_err={err}");
+                                }
+                            }
+                            Ok(_) => return Ok(Next::Capture),
+                            Err(e) => log!("skipping first-frame nudge: input desktop unavailable: {e:#}"),
                         }
-                    } else if nudge_count == 1 && elapsed >= Duration::from_millis(1500) {
-                        nudge_count = 2;
-                        let (s1, s2, err) = nudge_desktop_composition();
-                        if s1 == 0 || s2 == 0 {
-                            log!("nudge SendInput retry partial/failed: sent=({s1}, {s2}), last_err={err}");
-                        }
-                    } else if elapsed >= Duration::from_millis(2300) {
-                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no initial frame")).context(backend);
                     }
                 }
             }
@@ -2171,6 +2190,16 @@ fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_frame_nudge_is_only_for_interactive_dxgi() {
+        assert!(PipeShared::default().read_only);
+        for backend in [Backend::Dxgi, Backend::Wgc, Backend::Window, Backend::Gdi] {
+            assert!(!first_frame_nudge_allowed(backend, true));
+            assert_eq!(first_frame_nudge_allowed(backend, false), backend == Backend::Dxgi);
+        }
+    }
+
     fn assert_four_corners(
         gpu: &Gpu, enc: &mut Encoder, bridge: &mut EncodeBridge, (w, h): (u32, u32), padded: (u32, u32),
     ) -> Result<()> {

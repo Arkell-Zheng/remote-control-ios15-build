@@ -187,6 +187,9 @@ pub(super) fn run_connected(
                         // land on a brand-new host InputGuard with no baseline yet,
                         // while preserving non-input control messages (Throttle,
                         // ClipOffer, Quality, RequestKeyframe, etc.).
+                        #[cfg(windows)]
+                        window::reset_pointer_and_drain(|| drain_stale_inputs_for_reconnect(&mut ctrl_rx, &mut batch));
+                        #[cfg(not(windows))]
                         drain_stale_inputs_for_reconnect(&mut ctrl_rx, &mut batch);
                         if !batch.is_empty() {
                             wire.clear();

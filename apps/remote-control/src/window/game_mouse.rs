@@ -513,10 +513,9 @@ fn end_capture(release_buttons: bool, reason: &'static str) {
         s.on_stop();
         a.set(s);
     });
+    // Focus, capture, popup and session resets also end ordinary absolute ownership.
+    invalidate_absolute_position();
     let Some(ours) = LOCK.take() else { return };
-    if let Some(s) = STATE.get() {
-        s.invalidate_absolute_position();
-    }
     set_active(false);
     LOCK_NOTICE_SHOWN.set(false);
     super::notice::hide();

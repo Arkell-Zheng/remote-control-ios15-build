@@ -27,8 +27,8 @@ use crate::{
 };
 
 use super::{
-    STATE, WM_APP_GAME_MOUSE, WM_APP_LOCK_KEYS, close, fullscreen, game_mouse, hand_off,
-    hands_off_to, hwnd, invalidate_caption, pick_monitor, picture, refresh_cursor, send, set_host_cursor,
+    LastPos, STATE, WM_APP_GAME_MOUSE, WM_APP_LOCK_KEYS, close, fullscreen, game_mouse, hand_off,
+    hands_off_to, hwnd, invalidate_caption, pick_monitor, picture, refresh_cursor, send,
     show_title, sibling_foreground_state,
 };
 
@@ -203,6 +203,7 @@ pub(super) fn remove_hook() {
 pub(super) fn capture() {
     let pic = picture();
     if let Some(s) = STATE.get() {
+        s.invalidate_absolute_position();
         s.captured.store(true, Ordering::Relaxed);
     }
     if unsafe { GetFocus() } == pic {
@@ -485,10 +486,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     }
 }
 
-pub(super) fn mouse_move(hwnd: HWND, lparam: LPARAM) {
-    if game_mouse::active() || !active() || crate::toolbar::has_popup() {
-        return;
-    }
+pub(super) fn mouse_move(hwnd: HWND, lparam: LPARAM) -> LastPos {
     let (x, y, outside) = to_stream(hwnd, lparam);
     let mut p = POINT::default();
     unsafe {
@@ -501,19 +499,13 @@ pub(super) fn mouse_move(hwnd: HWND, lparam: LPARAM) {
     // of freezing it wherever another application happens to lie.
     let mine = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let (sx, sy) = (p.x, p.y);
-    let away = outside || hands_off_to(sx, sy, mine);
-    if STATE.get().is_some_and(|s| !s.absolute_position_changed((x, y, sx, sy))) {
-        return;
-    }
-    set_host_cursor(None);
-    if away {
-        // The windows on this desktop are not laid out the way the displays
-        // are: the display under the mouse takes the pointer at the point the
-        // mouse is over, so nothing is carried over from the gap between the
-        // two windows.
+    if outside || hands_off_to(sx, sy, mine) {
+        // The receiver is chosen asynchronously. The same point may have a
+        // different window under it now, or no window may have accepted it.
         hand_off(sx, sy);
+        LastPos::Away
     } else {
-        send(Msg::MouseMove { x, y });
+        LastPos::Stream(x, y)
     }
 }
 
@@ -565,7 +557,6 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         }
     }
     if !was_captured { return; }
-    mouse_move(pic, lparam);
     unsafe {
         if pressed {
             SetCapture(pic);
@@ -574,7 +565,9 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
             release_mouse_capture();
         }
     }
-    send(Msg::MouseButton { button: b, down: pressed });
+    if let Some(s) = STATE.get() {
+        s.queue_pointer(mouse_move(pic, lparam), Some(Msg::MouseButton { button: b, down: pressed }));
+    }
 }
 
 fn event_scan(vk: u32, raw: u32, extended: bool) -> u16 {
@@ -714,16 +707,123 @@ mod tests {
 
     #[test]
     fn relative_exit_invalidates_absolute_position_even_at_the_same_point() {
-        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctrl = crate::view::CtrlTx::new(tx, std::time::Instant::now());
         let state = super::super::WindowState::new(ctrl, (800, 600), true, false);
-        let anchor = (0, 0, 0, 0);
-        assert!(state.absolute_position_changed(anchor));
-        assert!(!state.absolute_position_changed(anchor));
+        let anchor = super::LastPos::Stream(0, 0);
+        assert!(state.queue_pointer(anchor, None));
+        assert!(!state.queue_pointer(anchor, None));
         state.invalidate_absolute_position();
         assert!(state.last_pos.lock().unwrap().is_none());
-        assert!(state.absolute_position_changed(anchor));
-        assert!(!state.absolute_position_changed(anchor));
+        assert!(state.queue_pointer(anchor, None));
+        assert!(!state.queue_pointer(anchor, None));
+    }
+
+    #[test]
+    fn stationary_and_fast_clicks_keep_button_order_across_handoffs() {
+        use super::LastPos::{Away, Stream};
+        use crate::proto::Msg::{MouseButton, MouseMove};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctrl = crate::view::CtrlTx::new(tx, std::time::Instant::now());
+        let s = super::super::WindowState::new(ctrl, (800, 600), true, false);
+        let button = |down| MouseButton { button: 0, down };
+        let point = Stream(0, u16::MAX);
+        s.queue_pointer(point, None);
+        s.queue_pointer(point, Some(button(true)));
+        s.queue_pointer(point, Some(button(false)));
+        s.queue_pointer(Stream(1, 2), Some(button(true)));
+        s.queue_pointer(Away, None);
+        s.queue_pointer(Away, None);
+        s.queue_pointer(Stream(1, 2), Some(button(false)));
+        for expected in [
+            MouseMove { x: 0, y: u16::MAX }, button(true), button(false),
+            MouseMove { x: 1, y: 2 }, button(true), MouseMove { x: 1, y: 2 }, button(false),
+        ] {
+            assert_eq!(rx.try_recv().unwrap().msg, expected);
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn ordinary_pointer_boundaries_restore_the_next_click() {
+        use crate::{proto::MonitorDesc, window};
+        // A viewer owns one process-wide WindowState. Isolate it from the other tests.
+        const CHILD: &str = "RC_TEST_POINTER_BOUNDARIES";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("ordinary_pointer_boundaries_restore_the_next_click").env(CHILD, "1")
+                .output().unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "child test: {result:?}");
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctrl = crate::view::CtrlTx::new(tx, std::time::Instant::now());
+        let s = window::WindowState::new(ctrl, (800, 600), true, false);
+        assert!(window::STATE.set(s.clone()).is_ok());
+        let point = super::LastPos::Stream(27, 43);
+        let reanchor = || {
+            assert!(s.queue_pointer(point, None));
+            assert!(!s.queue_pointer(point, None));
+        };
+        reanchor();
+        window::game_mouse::reset("session/display reset");
+        reanchor();
+        window::release_on_focus_loss();
+        reanchor();
+        window::release_remote_keys();
+        reanchor();
+        window::set_no_display(true);
+        reanchor();
+        window::set_no_display(false);
+        reanchor();
+        window::set_privacy_screen(true, String::new(), true);
+        reanchor();
+        window::set_privacy_screen(false, String::new(), true);
+        reanchor();
+        let mut display = MonitorDesc { id: "a".into(), width: 800, height: 600, ..Default::default() };
+        window::set_monitors(0, std::slice::from_ref(&display));
+        reanchor();
+        window::set_monitors(0, std::slice::from_ref(&display));
+        assert!(!s.queue_pointer(point, None));
+        display.x = -800;
+        window::set_monitors(0, std::slice::from_ref(&display));
+        reanchor();
+        display.id = "b".into();
+        window::set_monitors(0, &[display]);
+        reanchor();
+        window::set_stream((1600, 900));
+        reanchor();
+        // Hidden, private test HWND. No system cursor movement or real button events.
+        unsafe {
+            use windows::{core::w, Win32::{Foundation::{LPARAM, WPARAM}, UI::WindowsAndMessaging::*}};
+            use std::sync::atomic::Ordering;
+            let pic = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), None, WS_POPUP,
+                0, 0, 800, 600, None, None, None, None).unwrap();
+            window::WINDOW.store(pic.0 as isize, Ordering::Relaxed);
+            window::picture_proc(pic, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+            reanchor();
+            let inside = LPARAM(300 << 16 | 400);
+            assert!(s.queue_pointer(super::mouse_move(pic, inside), None));
+            assert!(!s.queue_pointer(super::mouse_move(pic, inside), None));
+            for _ in 0..2 {
+                s.queue_pointer(super::mouse_move(pic, LPARAM(800)), None);
+                let mut msg = MSG::default();
+                assert!(PeekMessageW(&mut msg, Some(pic), window::WM_APP_POINT, window::WM_APP_POINT, PM_REMOVE).as_bool());
+            }
+            assert!(s.queue_pointer(super::mouse_move(pic, inside), None));
+            window::WINDOW.store(0, Ordering::Relaxed);
+            DestroyWindow(pic).unwrap();
+        }
+        window::reset_pointer_and_drain(|| {
+            assert!(s.last_pos.try_lock().is_err());
+            while rx.try_recv().is_ok() {}
+        });
+        let down = crate::proto::Msg::MouseButton { button: 0, down: true };
+        s.queue_pointer(point, Some(down.clone()));
+        assert_eq!(rx.try_recv().unwrap().msg, crate::proto::Msg::MouseMove { x: 27, y: 43 });
+        assert_eq!(rx.try_recv().unwrap().msg, down);
+        assert!(rx.is_empty());
     }
 
     #[test]

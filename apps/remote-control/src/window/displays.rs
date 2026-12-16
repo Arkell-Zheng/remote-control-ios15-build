@@ -224,6 +224,7 @@ pub fn toggle_remember_vdisplays() -> bool {
 
 pub fn set_no_display(on: bool) {
     if DISPLAYS.no_display.swap(on, Ordering::SeqCst) != on {
+        super::invalidate_absolute_position();
         if on {
             game_mouse::request_stop();
         }
@@ -239,7 +240,9 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
     *PRIVACY.request.lock().unwrap() = None;
     {
         let mut monitors = DISPLAYS.monitors.lock().unwrap();
-        PRIVACY.active.store(on, Ordering::SeqCst);
+        if PRIVACY.active.swap(on, Ordering::SeqCst) != on {
+            super::invalidate_absolute_position();
+        }
         if !crate::monitors::roster_allowed(on && !crate::quality::host_mac(), &monitors.1) {
             *monitors = (0, Vec::new());
         }
@@ -282,6 +285,7 @@ pub fn request_privacy_screen(on: bool) {
     clear_privacy_error();
     let mut request = PRIVACY.request.lock().unwrap();
     if STATE.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on }).is_ok()) {
+        super::invalidate_absolute_position();
         *request = Some((on, Instant::now()));
     }
 }
@@ -364,10 +368,13 @@ fn game_mouse_display_changed(old: Option<&str>, new: Option<&str>) -> bool {
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     let changed = {
         let mut previous = DISPLAYS.monitors.lock().unwrap();
-        let changed = game_mouse_display_changed(
-            previous.1.get(previous.0).map(|m| m.id.as_str()),
-            list.get(current).map(|m| m.id.as_str()),
-        );
+        let old = previous.1.get(previous.0);
+        let new = list.get(current);
+        // The same display ID can move on the host desktop or change size/rotation.
+        if previous.0 != current || old != new {
+            super::invalidate_absolute_position();
+        }
+        let changed = game_mouse_display_changed(old.map(|m| m.id.as_str()), new.map(|m| m.id.as_str()));
         *previous = (current, list.to_vec());
         changed
     };
@@ -542,6 +549,7 @@ pub fn set_stream(size: (u32, u32)) {
         return;
     };
     *s.stream.lock().unwrap() = size;
+    s.invalidate_absolute_position();
     let h = PICTURE.load(Ordering::Relaxed);
     if h != 0 {
         unsafe {

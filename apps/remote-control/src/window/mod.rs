@@ -97,6 +97,12 @@ use placement::{
 };
 use proc::{invalidate_caption, picture_proc, wndproc};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastPos {
+    Stream(u16, u16),
+    Away,
+}
+
 pub struct WindowState {
     pub ctrl: CtrlTx,
     /// Size of the streamed picture, for mapping the pointer.
@@ -110,7 +116,7 @@ pub struct WindowState {
     /// The keyboard hook also takes injected events marked `HOOK_TEST_MARK`, and logs (for tests).
     hook_test: bool,
     title: Mutex<String>,
-    last_pos: Mutex<Option<(u16, u16, i32, i32)>>,
+    last_pos: Mutex<Option<LastPos>>,
 }
 
 impl WindowState {
@@ -128,8 +134,29 @@ impl WindowState {
         })
     }
 
-    fn absolute_position_changed(&self, pos: (u16, u16, i32, i32)) -> bool {
-        self.last_pos.lock().unwrap().replace(pos) != Some(pos)
+    // A reconnect must never drain a move while leaving its coordinate-less button behind.
+    fn queue_pointer(&self, pos: LastPos, button: Option<Msg>) -> bool {
+        let mut last = self.last_pos.lock().unwrap();
+        let changed = *last != Some(pos);
+        if changed && let LastPos::Stream(x, y) = pos
+            && self.ctrl.send(Msg::MouseMove { x, y }).is_err()
+        {
+            *last = None;
+            return false;
+        }
+        *last = Some(pos);
+        if let Some(msg) = button {
+            game_mouse::record_sent(&msg);
+            if self.ctrl.send(msg).is_err() {
+                *last = None;
+                return false;
+            }
+        }
+        drop(last);
+        if changed {
+            set_host_cursor(None);
+        }
+        changed
     }
 
     fn invalidate_absolute_position(&self) {
@@ -138,6 +165,21 @@ impl WindowState {
 }
 
 static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
+
+pub(crate) fn invalidate_absolute_position() {
+    if let Some(s) = STATE.get() {
+        s.invalidate_absolute_position();
+    }
+}
+
+pub(crate) fn reset_pointer_and_drain(drain: impl FnOnce()) {
+    let mut position = STATE.get().map(|s| s.last_pos.lock().unwrap());
+    if let Some(last) = &mut position {
+        **last = None;
+    }
+    drain();
+}
+
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// The picture: a child window below the title bar (all of the window in full screen).
 static PICTURE: AtomicIsize = AtomicIsize::new(0);
@@ -254,6 +296,7 @@ fn sync_boss_window(hwnd: HWND, hidden: bool) {
     if BOSS_HIDDEN.swap(hidden, Ordering::Relaxed) == hidden {
         return;
     }
+    invalidate_absolute_position();
     set_boss_window_prop(hwnd, hidden);
     if hidden {
         if unsafe { IsWindowVisible(hwnd).as_bool() } {

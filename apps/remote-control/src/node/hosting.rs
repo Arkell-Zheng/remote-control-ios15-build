@@ -63,6 +63,20 @@ pub(super) fn admitted_desktop(hello: host::Hello, auto_accept: bool) -> (host::
     (hello, auto_accept)
 }
 
+#[cfg(win_mac_desktop)]
+fn wake_on_admission(new_slot: bool, read_only: bool, caps: u8) -> bool {
+    new_slot && !read_only && caps & proto::CAN_DETACHED_DISPLAY == 0
+}
+
+#[cfg(all(test, win_mac_desktop))]
+#[test]
+fn wake_on_admission_is_only_for_a_new_interactive_primary() {
+    assert!(wake_on_admission(true, false, 0));
+    assert!(!wake_on_admission(false, false, 0));
+    assert!(!wake_on_admission(true, true, 0));
+    assert!(!wake_on_admission(true, false, proto::CAN_DETACHED_DISPLAY));
+}
+
 #[cfg(feature = "desktop")]
 /// A desktop session request: who it is (its proof), whether it may, then the session.
 pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floor) {
@@ -91,7 +105,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             return;
         }
     };
-    let (name, auto_accept, token) = match admit_inner(&sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop).await {
+    let (name, auto_accept, token, new_slot) = match admit_inner(&sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop).await {
         Ok(a) => a,
         Err(code) => {
             log!("refused a session from {} (close code {code})", device.fmt_short());
@@ -101,7 +115,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     };
     let (hello, allow_privacy) = admitted_desktop(hello.0, auto_accept);
     #[cfg(linux_desktop)]
-    let _ = allow_privacy;
+    let _ = (allow_privacy, new_slot);
     #[cfg(linux_desktop)]
     let paired;
     #[cfg(win_mac_desktop)]
@@ -124,6 +138,12 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         }
         #[cfg(win_mac_desktop)]
         host::register_desktop(&conn, &hello, &peer_id);
+    }
+    // Only an admitted desktop may wake a new slot. Registration (including
+    // the revocation recheck) is complete and the node lock is released.
+    #[cfg(win_mac_desktop)]
+    if wake_on_admission(new_slot, hello.vdisplay.read_only, hello.caps) {
+        crate::power::wake_screen();
     }
     log!("desktop request from {name} ({})", device.fmt_short());
     sh.changed();
@@ -1025,7 +1045,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
         }
     };
     let access = Access::terminal(open.what);
-    let (name, _, token) =
+    let (name, _, token, _) =
         match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access).await {
             Ok(a) => a,
             Err(code) => {
@@ -1107,7 +1127,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         if let Some(open2) = open2 {
                             // A pooled transport is not a grant. Re-read this host's
                             // saved permissions and lock policy for every new stream.
-                            let (name, _, token) = match admit_inner(
+                            let (name, _, token, _) = match admit_inner(
                                 &sh, device, &conn, &mut s2, &term::frame(term::WAITING, &[]),
                                 Access::terminal(open2.what),
                             ).await {
@@ -1214,7 +1234,7 @@ async fn admit_inner(
     send: &mut iroh::endpoint::SendStream,
     waiting: &[u8],
     access: Access,
-) -> Result<(String, bool, HostingToken), u32> {
+) -> Result<(String, bool, HostingToken, bool), u32> {
     #[cfg(win_mac_desktop)]
     let prompt;
     let desktop_shown = unlock_check(sh, access).await;
@@ -1246,16 +1266,17 @@ async fn admit_inner(
             Some(h) if h.cut.load(std::sync::atomic::Ordering::SeqCst) => return Err(net::CLOSE_BUSY),
             _ => {}
         }
+        let new_slot = st.hosting.is_none();
         if auto_accept && st.handoff_host.as_ref().is_some_and(|(hid, _, deadline)| *hid == device && Instant::now() < *deadline) {
             let (_, hname, _) = st.handoff_host.take().unwrap();
             let shown = if hname.is_empty() { name } else { hname };
             let token = start_hosting(sh, &mut st, device, &shown, access);
             log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
-            return Ok((shown, auto_accept, token));
+            return Ok((shown, auto_accept, token, new_slot));
         }
         if auto_accept {
             let token = start_hosting(sh, &mut st, device, &name, access);
-            return Ok((name, true, token));
+            return Ok((name, true, token, new_slot));
         }
         // Linux paired devices reach the local approval UI, not an implicit
         // grant. This branch is unreachable for a non-auto terminal.
@@ -1265,7 +1286,7 @@ async fn admit_inner(
             #[cfg(linux_desktop)]
             if access == Access::Desktop && listed.is_some() {
                 let token = start_hosting(sh, &mut st, device, &name, access);
-                return Ok((name, auto_accept, token));
+                return Ok((name, auto_accept, token, new_slot));
             }
             return Err(net::CLOSE_LOCKED);
         }
@@ -1349,8 +1370,9 @@ async fn admit_inner(
             return Err(net::CLOSE_BUSY);
         }
         let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
+        let new_slot = st.hosting.is_none();
         let token = start_hosting(sh, &mut st, device, &name, access);
-        Ok((name, auto_accept, token))
+        Ok((name, auto_accept, token, new_slot))
     }
 }
 
@@ -1389,8 +1411,6 @@ fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str, acc
         h.idle_since = None;
         return h.cut.clone();
     }
-    #[cfg(win_mac_desktop)]
-    crate::power::wake_screen();
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(win_mac_desktop)]
     let bar = {

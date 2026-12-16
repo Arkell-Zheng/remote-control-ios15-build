@@ -126,7 +126,11 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
             }
             // A menu, window move or off-picture pointer may have deferred the host hint.
             game_mouse::sync_auto();
-            mouse_move(hwnd, lparam);
+            if !game_mouse::active() && active() && !crate::toolbar::has_popup()
+                && !crate::toolbar::has_modal_popup() && let Some(s) = STATE.get()
+            {
+                s.queue_pointer(mouse_move(hwnd, lparam), None);
+            }
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
         | WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -137,6 +141,7 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
             }
             if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
                 if crate::toolbar::dismiss() {
+                    super::invalidate_absolute_position();
                     let bit = match msg {
                         WM_LBUTTONDOWN => 1u8 << 0,
                         WM_RBUTTONDOWN => 1u8 << 1,
@@ -182,6 +187,7 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
             }
             if crate::toolbar::has_popup() {
                 if msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE.0 as usize {
+                    super::invalidate_absolute_position();
                     crate::toolbar::dismiss();
                     refresh_cursor(hwnd);
                     return LRESULT(0);
@@ -360,6 +366,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             }
             if crate::toolbar::has_popup() {
                 if msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE.0 as usize {
+                    super::invalidate_absolute_position();
                     crate::toolbar::dismiss();
                     refresh_cursor(picture());
                     return LRESULT(0);
@@ -428,6 +435,10 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                 super::refresh_boss_available();
                 super::sync_boss_window(hwnd, wparam.0 != 0);
             }
+        }
+        WM_SHOWWINDOW => {
+            super::invalidate_absolute_position();
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_WINDOWPOSCHANGING if super::boss_hidden() => unsafe {
             if let Some(pos) = (lparam.0 as *mut WINDOWPOS).as_mut() {

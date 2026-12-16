@@ -72,6 +72,13 @@ pub(super) fn spawn_ctrl_read(
         let mut missing_pin = None;
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
+            // A reopened capture can have the same size on another desktop.
+            // Only visible host-local positions are moves; hiding the overlay
+            // in response to our own input must not defeat click deduplication.
+            #[cfg(windows)]
+            if matches!(m, Msg::Info { .. } | Msg::Desktop { .. } | Msg::CursorPos { visible: true, .. }) {
+                window::invalidate_absolute_position();
+            }
             match m {
                 Msg::LockKeysReady => ack.store(true, Ordering::Release),
                 Msg::Info { width, height, encoder, streaming: s } => {
@@ -132,6 +139,8 @@ pub(super) fn spawn_ctrl_read(
                     log!("host displays: {} (streaming {})", names.join("; "), current as u32 + 1);
                     match window::pinned_display() {
                         Some(pin) if !still_there(&list, &pin) => {
+                            #[cfg(windows)]
+                            window::invalidate_absolute_position();
                             // Only the host can distinguish a temporary topology change from deletion.
                             if missing_pin.is_none() && POPOUT_PICTURE_EPOCH.load(Ordering::Acquire) & 1 == 0 {
                                 popout_picture_wait(true);
@@ -146,6 +155,8 @@ pub(super) fn spawn_ctrl_read(
                                 && !sh.reconnecting.load(Ordering::Acquire)
                                 && missing_pin.take() == Some(POPOUT_PICTURE_EPOCH.load(Ordering::Acquire))
                             {
+                                #[cfg(windows)]
+                                window::invalidate_absolute_position();
                                 popout_picture_wait(false);
                             }
                             reader_dpi.lock().unwrap().observe(&list, &sh.ctrl);
