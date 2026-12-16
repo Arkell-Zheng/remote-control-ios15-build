@@ -25,6 +25,41 @@ pub fn lock_keys() -> u8 {
         .fold(0, |mask, &(bit, vk, _)| mask | if unsafe { GetKeyState(i32::from(vk.0)) } & 1 != 0 { bit } else { 0 })
 }
 
+/// Local dwExtraInfo marker only, not authentication. Hash the controller's
+/// stable device and per-viewer endpoint separately so either can stop a loop.
+#[cfg(any(windows, test))]
+pub fn inject_tag(device_id: &str, session_id: &[u8; 32]) -> usize {
+    #[cfg(target_pointer_width = "64")]
+    let (basis, prime) = (0xcbf2_9ce4_8422_2325usize, 0x0000_0100_0000_01b3usize);
+    #[cfg(not(target_pointer_width = "64"))]
+    let (basis, prime) = (0x811c_9dc5usize, 0x0100_0193usize);
+    let fnv1a = |bytes: &[u8]| {
+        bytes.iter().fold(basis, |h, &b| (h ^ usize::from(b)).wrapping_mul(prime))
+    };
+    let device = fnv1a(device_id.as_bytes());
+    let session = fnv1a(session_id);
+    #[cfg(target_pointer_width = "64")]
+    {
+        (0x52usize << 56) | ((device & 0x0FFF_FFFF) << 28) | (session & 0x0FFF_FFFF)
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        0x8000_0000usize | ((device & 0xFFFF) << 15) | (session & 0x7FFF)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub fn is_self_loop_inject(extra_info: usize, guard_tag: usize) -> bool {
+    #[cfg(target_pointer_width = "64")]
+    let (tagged, device, session) = (extra_info >> 56 == 0x52, 0x0FFF_FFFFusize << 28, 0x0FFF_FFFF);
+    #[cfg(not(target_pointer_width = "64"))]
+    let (tagged, device, session) = (extra_info & 0x8000_0000 != 0, 0xFFFFusize << 15, 0x7FFF);
+    // Same device: reciprocal connection. Same endpoint: local replay, even
+    // when the host and viewer on this computer use different device keys.
+    let diff = extra_info ^ guard_tag;
+    guard_tag != 0 && tagged && (diff & device == 0 || diff & session == 0)
+}
+
 const CTRL: [u16; 2] = [0x1D, 0xE01D];
 const ALT: [u16; 2] = [0x38, 0xE038];
 const SHIFT: [u16; 2] = [0x2A, 0x36];
@@ -172,6 +207,27 @@ impl KeyRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inject_tag_and_loop_guard_matrix() {
+        let from_a = inject_tag("A", &[1; 32]);
+        assert_eq!(from_a, inject_tag("A", &[1; 32]));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(from_a, 0x5260_222E_C4EF_B1C5);
+        #[cfg(not(target_pointer_width = "64"))]
+        assert_eq!(from_a, 0xFB66_1E65);
+        assert_ne!(from_a, 0);
+        assert_ne!(from_a, 0x5243_4B54);
+        assert!(!is_self_loop_inject(from_a, inject_tag("C", &[2; 32])));
+        assert!(is_self_loop_inject(from_a, inject_tag("A", &[2; 32])));
+        assert!(is_self_loop_inject(from_a, inject_tag("B", &[1; 32])));
+        assert!(is_self_loop_inject(from_a, from_a));
+        assert!(!is_self_loop_inject(0, from_a));
+        assert!(!is_self_loop_inject(0x5243_4B54, from_a));
+        assert!(!is_self_loop_inject(0xDEAD_BEEF, from_a));
+        assert!(!is_self_loop_inject(from_a ^ (1 << (usize::BITS - 1)), from_a));
+        assert!(!is_self_loop_inject(from_a, 0));
+    }
 
     const VK_Q: u32 = b'Q' as u32;
     const VK_Z: u32 = b'Z' as u32;

@@ -1507,7 +1507,12 @@ async fn control_loop(
     let peer_deadline = touch_peer_deadline.clone();
     let wtx_gamepad = wtx.clone();
     let touch_output = sh.clone();
+    #[cfg(windows)]
+    let inject_tag = crate::keys::inject_tag(peer_id, conn.remote_id().as_bytes());
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
+        #[cfg(windows)]
+        let mut inj = Injector::new(init_display).with_extra_info(inject_tag);
+        #[cfg(not(windows))]
         let mut inj = Injector::new(init_display);
         let mut gamepad_host = (shared_services && !read_only).then(|| crate::gamepad::GamepadHost::new(wtx_gamepad));
         let mut last_move_pos: Option<(u16, u16)> = None;

@@ -49,6 +49,7 @@ pub struct Injector {
     virt: RECT,
     virt_at: Instant,
     keys: HashSet<u16>,
+    extra_info: usize,
     buttons: [bool; 5],
     pen_device: Option<Option<HSYNTHETICPOINTERDEVICE>>,
     touch_device: Option<HSYNTHETICPOINTERDEVICE>,
@@ -102,14 +103,14 @@ fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn keyboard(scan: u16, vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+fn keyboard(scan: u16, vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS, extra_info: usize) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: extra_info } },
     }
 }
 
-fn lock_key_input(vk: VIRTUAL_KEY, scan: u16, down: bool) -> INPUT {
+fn lock_key_input(vk: VIRTUAL_KEY, scan: u16, down: bool, extra_info: usize) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS::default();
     if vk == VK_NUMLOCK {
         flags |= KEYEVENTF_EXTENDEDKEY;
@@ -117,14 +118,14 @@ fn lock_key_input(vk: VIRTUAL_KEY, scan: u16, down: bool) -> INPUT {
     if !down {
         flags |= KEYEVENTF_KEYUP;
     }
-    keyboard(scan & 0xff, vk, flags)
+    keyboard(scan & 0xff, vk, flags, extra_info)
 }
 
-fn scan_key_input(scan: u16, down: bool) -> INPUT {
+fn scan_key_input(scan: u16, down: bool, extra_info: usize) -> INPUT {
     if scan == 0xE045 {
         // Older viewers already send this identifier. Use a virtual Num
         // Lock key instead of asking Windows to replay the extended scan.
-        return lock_key_input(VK_NUMLOCK, scan, down);
+        return lock_key_input(VK_NUMLOCK, scan, down, extra_info);
     }
     let mut flags = KEYEVENTF_SCANCODE;
     if scan & 0xFF00 == 0xE000 {
@@ -133,7 +134,14 @@ fn scan_key_input(scan: u16, down: bool) -> INPUT {
     if !down {
         flags |= KEYEVENTF_KEYUP;
     }
-    keyboard(scan & 0xFF, VIRTUAL_KEY::default(), flags)
+    keyboard(scan & 0xFF, VIRTUAL_KEY::default(), flags, extra_info)
+}
+
+fn unicode_key_inputs(unit: u16, extra_info: usize) -> [INPUT; 2] {
+    [
+        keyboard(unit, VIRTUAL_KEY::default(), KEYEVENTF_UNICODE, extra_info),
+        keyboard(unit, VIRTUAL_KEY::default(), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, extra_info),
+    ]
 }
 
 /// Moves the mouse one pixel and back: input, without a visible change.
@@ -234,6 +242,7 @@ impl Injector {
             virt: query_virtual_desktop(),
             virt_at: Instant::now(),
             keys: HashSet::new(),
+            extra_info: 0,
             buttons: [false; 5],
             pen_device: None,
             touch_device: None,
@@ -244,6 +253,11 @@ impl Injector {
             pen_down: false,
             pen_last_pos: (0, 0),
         }
+    }
+
+    pub fn with_extra_info(mut self, extra_info: usize) -> Self {
+        self.extra_info = extra_info;
+        self
     }
 
     pub fn touching(&self) -> bool {
@@ -704,7 +718,7 @@ impl Injector {
         } else {
             self.keys.remove(&scan);
         }
-        send(&[scan_key_input(scan, down)]);
+        send(&[scan_key_input(scan, down, self.extra_info)]);
     }
 
     pub fn sync_lock_keys(&mut self, target: u8) {
@@ -721,7 +735,10 @@ impl Injector {
             if changed & bit == 0 || self.keys.contains(&scan) || unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0 {
                 continue;
             }
-            inputs.extend([lock_key_input(vk, scan, true), lock_key_input(vk, scan, false)]);
+            inputs.extend([
+                lock_key_input(vk, scan, true, self.extra_info),
+                lock_key_input(vk, scan, false, self.extra_info),
+            ]);
         }
         if !inputs.is_empty() {
             send(&inputs);
@@ -752,30 +769,7 @@ impl Injector {
             }
             let mut u16buf = [0u16; 2];
             for unit in ch.encode_utf16(&mut u16buf).iter().copied() {
-                batch.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: Default::default(),
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                });
-                batch.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: Default::default(),
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                });
+                batch.extend(unicode_key_inputs(unit, self.extra_info));
                 if batch.len() >= 64 {
                     flush(&mut batch);
                 }
@@ -1086,18 +1080,44 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_inputs_carry_configured_extra_info() {
+        let tag = crate::keys::inject_tag("A", &[1; 32]);
+        for (inj, expected) in [
+            (Injector::new(RECT::default()), 0),
+            (Injector::new(RECT::default()).with_extra_info(tag), tag),
+        ] {
+            for down in [true, false] {
+                for input in [
+                    scan_key_input(0x1E, down, inj.extra_info),
+                    scan_key_input(0xE045, down, inj.extra_info),
+                    lock_key_input(VK_NUMLOCK, 0xE045, down, inj.extra_info),
+                ] {
+                    assert_eq!(unsafe { input.Anonymous.ki.dwExtraInfo }, expected);
+                }
+            }
+            for (i, input) in unicode_key_inputs(0x4E2D, inj.extra_info).into_iter().enumerate() {
+                let key = unsafe { input.Anonymous.ki };
+                assert_eq!(key.wScan, 0x4E2D);
+                assert!(key.dwFlags.contains(KEYEVENTF_UNICODE));
+                assert_eq!(key.dwFlags.contains(KEYEVENTF_KEYUP), i == 1);
+                assert_eq!(key.dwExtraInfo, expected);
+            }
+        }
+    }
+
+    #[test]
     fn num_lock_injection_uses_virtual_key_without_rewriting_other_scans() {
         for down in [true, false] {
-            let num = unsafe { scan_key_input(0xE045, down).Anonymous.ki };
+            let num = unsafe { scan_key_input(0xE045, down, 0).Anonymous.ki };
             assert_eq!(num.wVk, VK_NUMLOCK);
             assert_eq!(num.wScan, 0x45);
             assert!(!num.dwFlags.contains(KEYEVENTF_SCANCODE));
             assert!(num.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
             assert_eq!(num.dwFlags.contains(KEYEVENTF_KEYUP), !down);
-            let pause = unsafe { scan_key_input(0x0045, down).Anonymous.ki };
+            let pause = unsafe { scan_key_input(0x0045, down, 0).Anonymous.ki };
             assert!(pause.dwFlags.contains(KEYEVENTF_SCANCODE));
             assert!(!pause.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
-            let arrow = unsafe { scan_key_input(0xE04B, down).Anonymous.ki };
+            let arrow = unsafe { scan_key_input(0xE04B, down, 0).Anonymous.ki };
             assert!(arrow.dwFlags.contains(KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
         }
     }

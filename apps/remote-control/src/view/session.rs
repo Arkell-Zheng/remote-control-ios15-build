@@ -512,6 +512,8 @@ pub(super) fn run_connected(
         )));
     }
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
+    #[cfg(windows)]
+    window::set_inject_loop_guard(crate::keys::inject_tag(&id, route.ep.id().as_bytes()));
     let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
     #[cfg(windows)]
     let hwnd_raw = hwnd.0 as isize;

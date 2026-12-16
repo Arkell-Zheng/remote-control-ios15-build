@@ -74,6 +74,7 @@ pub use displays::{
 pub use input::{
     HOOK_TEST_MARK, captured, disconnect, enable_lock_keys, gamepad_focus_state, lock_keys_enabled,
     release_mouse_capture, release_remote_keys, request_game_mouse, send_chord, send_sas,
+    set_inject_loop_guard,
 };
 pub use placement::{fullscreen, initial_client_size, toggle_fullscreen};
 

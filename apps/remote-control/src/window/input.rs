@@ -1,7 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
 use windows::Win32::{
@@ -12,7 +12,7 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
             SetCapture, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON,
-            VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RBUTTON, VK_RWIN, VK_SCROLL, VK_SHIFT,
+            VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_RBUTTON, VK_RWIN, VK_SCROLL, VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
@@ -45,11 +45,17 @@ const MOUSE_BUTTONS_MASK: usize = 0x73;
 // 0: old/disconnected host; 1: needs initial snapshot; 2: snapshot queued.
 static LOCK_KEYS: AtomicU8 = AtomicU8::new(0);
 static GAMEPAD_RESYNC_EPOCH: AtomicU64 = AtomicU64::new(0);
+static INJECT_LOOP_GUARD: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_inject_loop_guard(tag: usize) {
+    INJECT_LOOP_GUARD.store(tag, Ordering::Relaxed);
+}
 
 #[derive(Default)]
 struct UiInputState {
     hook: Option<HHOOK>,
     router: KeyRouter,
+    pending_surrogate: Option<u16>,
     ordinary_shortcuts: HashSet<u32>,
     /// Suppresses WM_CAPTURECHANGED when we call ReleaseCapture ourselves.
     releasing_capture: bool,
@@ -107,7 +113,10 @@ pub fn request_game_mouse() {
 }
 
 pub(super) fn clear_router() {
-    UI_INPUT.with_borrow_mut(|ui| ui.router.clear());
+    UI_INPUT.with_borrow_mut(|ui| {
+        ui.router.clear();
+        ui.pending_surrogate = None;
+    });
 }
 
 /// Ctrl+Alt+Del on the host (needs its service).
@@ -181,6 +190,7 @@ pub(super) fn install_hook() {
 pub(super) fn remove_hook() {
     if let Some(h) = UI_INPUT.with_borrow_mut(|ui| {
         ui.router.reset_shortcuts();
+        ui.pending_surrogate = None;
         ui.hook.take()
     }) {
         unsafe {
@@ -362,19 +372,62 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+fn should_skip_hook_event(flags: u32, extra_info: usize, guard_tag: usize, hook_test: bool) -> bool {
+    if flags & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) == 0 {
+        return false;
+    }
+    if hook_test && extra_info == HOOK_TEST_MARK {
+        return false;
+    }
+    keys::is_self_loop_inject(extra_info, guard_tag)
+}
+
+// KEYEVENTF_UNICODE emits one down/up pair per UTF-16 code unit, not a scan code.
+fn decode_vk_packet(pending_surrogate: &mut Option<u16>, scan_code: u32, down: bool) -> Option<String> {
+    if !down {
+        return None;
+    }
+    let Ok(unit) = u16::try_from(scan_code) else {
+        *pending_surrogate = None;
+        return None;
+    };
+    match unit {
+        0xD800..=0xDBFF => {
+            *pending_surrogate = Some(unit);
+            None
+        }
+        0xDC00..=0xDFFF => {
+            let hi = pending_surrogate.take()?;
+            char::decode_utf16([hi, unit]).next()?.ok().map(|c| c.to_string())
+        }
+        _ => {
+            *pending_surrogate = None;
+            char::from_u32(u32::from(unit)).map(|c| c.to_string())
+        }
+    }
+}
+
 /// True to keep the event from the local system.
 fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
-    let hwnd = hwnd();
     if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() {
         return false;
     }
-    let test = STATE.get().is_some_and(|s| s.hook_test) && kb.dwExtraInfo == HOOK_TEST_MARK;
-    // Injected events include a host on this same computer replaying our own
-    // keys; sending them again would loop.
-    if (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0 && !test) || !active() {
+    let hook_test = STATE.get().is_some_and(|s| s.hook_test);
+    if should_skip_hook_event(kb.flags.0, kb.dwExtraInfo, INJECT_LOOP_GUARD.load(Ordering::Relaxed), hook_test)
+        || !active()
+    {
         return false;
     }
     let down = kb.flags.0 & LLKHF_UP.0 == 0;
+    if kb.vkCode == u32::from(VK_PACKET.0) {
+        let text = UI_INPUT.with_borrow_mut(|ui| decode_vk_packet(&mut ui.pending_surrogate, kb.scanCode, down));
+        if let Some(text) = text {
+            send(Msg::TextInput { text });
+        }
+        return true;
+    }
+    UI_INPUT.with_borrow_mut(|ui| ui.pending_surrogate = None);
+    let hwnd = hwnd();
     // Esc still goes to the host; held long enough, it also ends game mouse.
     if kb.vkCode == u32::from(VK_ESCAPE.0) && game_mouse::esc_held(down, kb.time) {
         unsafe {
@@ -393,7 +446,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
         bindings = bindings.with(Action::Boss, None).unwrap_or(bindings);
     }
     let route = UI_INPUT.with_borrow_mut(|ui| ui.router.route(kb.vkCode, scan, down, local, bindings));
-    if STATE.get().is_some_and(|s| s.hook_test) {
+    if hook_test {
         log!(
             "hook: vk {:#04x} scan {scan:#06x} {} -> {route:?}",
             kb.vkCode,
@@ -555,6 +608,13 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if hook_on() {
         return true;
     }
+    if vk == u32::from(VK_PACKET.0) {
+        return false;
+    }
+    let extra = unsafe { GetMessageExtraInfo().0 as usize };
+    if keys::is_self_loop_inject(extra, INJECT_LOOP_GUARD.load(Ordering::Relaxed)) {
+        return false;
+    }
     let mods = Mods {
         ctrl: down(VK_CONTROL), alt: down(VK_MENU), shift: down(VK_SHIFT),
         win: down(VK_LWIN) || down(VK_RWIN),
@@ -607,9 +667,50 @@ pub(super) fn run_shortcut(action: Action) {
 
 #[cfg(test)]
 mod tests {
-    use super::{outside, should_install_hook, should_release_mouse_capture};
+    use super::{
+        HOOK_TEST_MARK, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLKHF_UP, decode_vk_packet, outside,
+        set_inject_loop_guard, should_install_hook, should_release_mouse_capture, should_skip_hook_event,
+    };
+    use crate::keys::inject_tag;
     use crate::window::cursor_state::should_hide_cursor;
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn should_skip_hook_event_matrix() {
+        let guard = inject_tag("C", &[2; 32]);
+        assert!(!should_skip_hook_event(0, guard, guard, false));
+        assert!(!should_skip_hook_event(LLKHF_UP.0, guard, guard, false));
+        for flags in [LLKHF_INJECTED.0, LLKHF_LOWER_IL_INJECTED.0, LLKHF_INJECTED.0 | LLKHF_UP.0] {
+            assert!(!should_skip_hook_event(flags, 0, guard, false));
+            assert!(!should_skip_hook_event(flags, HOOK_TEST_MARK, guard, true));
+            assert!(!should_skip_hook_event(flags, inject_tag("A", &[1; 32]), guard, false));
+            assert!(should_skip_hook_event(flags, inject_tag("C", &[1; 32]), guard, false));
+            assert!(should_skip_hook_event(flags, inject_tag("B", &[2; 32]), guard, false));
+            assert!(should_skip_hook_event(flags, guard, guard, true));
+            assert!(!should_skip_hook_event(flags, guard, 0, false));
+        }
+    }
+
+    #[test]
+    fn decode_vk_packet_handles_bmp_surrogates_and_ups() {
+        let mut pending = None;
+        assert_eq!(decode_vk_packet(&mut pending, 0x41, true).as_deref(), Some("A"));
+        assert_eq!(decode_vk_packet(&mut pending, 0x41, false), None);
+        assert_eq!(decode_vk_packet(&mut pending, 0xDC4B, true), None);
+        assert_eq!(decode_vk_packet(&mut pending, 0xD800, true), None);
+        assert_eq!(decode_vk_packet(&mut pending, 0xD83D, true), None);
+        assert_eq!(decode_vk_packet(&mut pending, 0xD83D, false), None);
+        assert_eq!(pending, Some(0xD83D));
+        assert_eq!(decode_vk_packet(&mut pending, 0xDC4B, true).as_deref(), Some("👋"));
+        assert_eq!(decode_vk_packet(&mut pending, 0xDC4B, false), None);
+        assert_eq!(pending, None);
+        assert_eq!(decode_vk_packet(&mut pending, 0xD83D, true), None);
+        assert_eq!(decode_vk_packet(&mut pending, 0x4E2D, true).as_deref(), Some("中"));
+        assert_eq!(pending, None);
+        assert_eq!(decode_vk_packet(&mut pending, 0xD83D, true), None);
+        assert_eq!(decode_vk_packet(&mut pending, 0x1DC4B, true), None);
+        assert_eq!(pending, None);
+    }
 
     #[test]
     fn relative_exit_invalidates_absolute_position_even_at_the_same_point() {
@@ -655,5 +756,129 @@ mod tests {
             assert!(!should_release_mouse_capture(true, bit), "button bit {bit:#x} must keep capture");
             assert!(!should_release_mouse_capture(true, bit | 0x0C));
         }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop (sends real SendInput to a focused viewer window)"]
+    fn nested_send_input_reaches_viewer_without_self_loop() {
+        use crate::{inject::Injector, proto::Msg};
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctrl = crate::view::CtrlTx::new(tx, Instant::now());
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        // B's viewer connects to C using endpoint 2.
+        set_inject_loop_guard(inject_tag("C", &[2; 32]));
+        let ui = std::thread::spawn(move || {
+            let state = super::super::WindowState::new(ctrl, (320, 240), true, false);
+            match super::super::create(state, "issue-70-repro", (320, 240)) {
+                Ok(_) => {
+                    let _ = ready_tx.send(Ok(()));
+                    super::super::run_loop();
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("{e:#}")));
+                }
+            }
+        });
+
+        ready_rx.recv().expect("ui thread exited").expect("window::create failed");
+
+        let viewer = super::super::hwnd();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            unsafe {
+                let _ = SetForegroundWindow(viewer);
+            }
+            let focused = super::STATE
+                .get()
+                .is_some_and(|s| s.focused.load(std::sync::atomic::Ordering::Acquire));
+            if unsafe { GetForegroundWindow() } == viewer && focused {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            unsafe { GetForegroundWindow() },
+            viewer,
+            "viewer window failed to become foreground on interactive desktop"
+        );
+        assert!(
+            super::STATE
+                .get()
+                .is_some_and(|s| s.focused.load(std::sync::atomic::Ordering::Acquire)),
+            "viewer picture window did not process WM_SETFOCUS and install hook"
+        );
+
+        // Drain any startup messages (e.g. LockKeys)
+        while rx.try_recv().is_ok() {}
+
+        let display = RECT { left: 0, top: 0, right: 320, bottom: 240 };
+        let tap = |inj: &mut Injector, scan| {
+            assert!(super::active(), "viewer lost foreground or capture before key {scan:#x}");
+            inj.key(scan, true);
+            std::thread::sleep(Duration::from_millis(15));
+            inj.key(scan, false);
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let mut untagged = Injector::new(display);
+        for scan in [0x1Eu16, 0x3B, 0x3C] {
+            tap(&mut untagged, scan);
+        }
+        let mut nested = Injector::new(display).with_extra_info(inject_tag("A", &[1; 32]));
+        tap(&mut nested, 0x30); // A -> B -> C
+        let mut reciprocal = Injector::new(display).with_extra_info(inject_tag("C", &[3; 32]));
+        tap(&mut reciprocal, 0x2E); // C -> B -> C: same device
+        let mut local = Injector::new(display).with_extra_info(inject_tag("B", &[2; 32]));
+        tap(&mut local, 0x20); // local replay: different device, same endpoint
+        assert!(super::active(), "viewer lost foreground or capture before text");
+        nested.text("A中👋");
+
+        let mut received = Vec::new();
+        let mut text = String::new();
+        let drain = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::view::StampedMsg>,
+                     received: &mut Vec<(u16, bool)>,
+                     text: &mut String| {
+            while let Ok(stamped) = rx.try_recv() {
+                match stamped.msg {
+                    Msg::Key { scan, down } => received.push((scan, down)),
+                    Msg::TextInput { text: part } => text.push_str(&part),
+                    _ => {}
+                }
+            }
+        };
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            drain(&mut rx, &mut received, &mut text);
+            if received.len() >= 8 && text == "A中👋" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Brief settle to catch any unexpected extra events before closing.
+        std::thread::sleep(Duration::from_millis(50));
+
+        super::super::close();
+        ui.join().expect("viewer thread failed");
+        set_inject_loop_guard(0);
+        drain(&mut rx, &mut received, &mut text);
+        eprintln!("received Msg::Key events: {received:?}, Msg::TextInput: {text:?}");
+        assert_eq!(
+            received,
+            vec![
+                (0x1E, true),
+                (0x1E, false),
+                (0x3B, true),
+                (0x3B, false),
+                (0x3C, true),
+                (0x3C, false),
+                (0x30, true),
+                (0x30, false),
+            ],
+            "only A, F1, F2 and nested B should reach CtrlTx as keys, never C, D or VK_PACKET"
+        );
+        assert_eq!(text, "A中👋");
     }
 }
