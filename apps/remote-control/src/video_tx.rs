@@ -58,6 +58,12 @@ impl OutputFence {
     pub fn generation(&self) -> u64 { self.0.load(Ordering::Acquire) }
     pub fn permits(&self, generation: u64) -> bool { generation & 1 == 0 && self.generation() == generation }
     pub fn block(&self) -> bool { self.0.fetch_or(1, Ordering::AcqRel) & 1 == 0 }
+    pub fn block_generation(&self, generation: u64) -> Option<u64> {
+        let blocked = generation.wrapping_add(1);
+        (generation & 1 == 0 && self.0.compare_exchange(
+            generation, blocked, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok()).then_some(blocked)
+    }
     pub fn resume(&self) { self.0.fetch_add(1, Ordering::Release); }
     pub fn resume_verified(&self, blocked: u64, verified: bool) -> bool {
         verified && blocked & 1 != 0 && self.0.compare_exchange(

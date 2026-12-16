@@ -958,32 +958,48 @@ pub fn switch_pending(sel: &Selection) -> bool {
     sel.0.lock().unwrap().switch
 }
 
-/// Called often by the capture loop: true when it should reopen, because the
-/// viewer picked another display or the displays changed.
-pub fn should_reopen(sel: &Selection) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReopenCheck {
+    None,
+    Changed,
+    PrivateSourceLost,
+}
+
+/// Called often by the capture loop: reports whether it should reopen because
+/// the viewer picked another display, displays changed, or private CCD
+/// isolation failed.
+pub fn should_reopen(sel: &Selection) -> ReopenCheck {
     let (vdisp, verify_source) = {
         let mut s = sel.0.lock().unwrap();
-        if s.switch { return true; }
-        if s.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) { return false; }
+        if s.switch { return ReopenCheck::Changed; }
+        if s.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) { return ReopenCheck::None; }
         s.checked = Some(Instant::now());
-        if s.warp_factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool()) { return true; }
+        if s.warp_factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool()) {
+            return ReopenCheck::Changed;
+        }
         let verify = if s.private_id.is_some() {
             Some(s.list.get(s.current).map(|m| m.name.clone()).unwrap_or_default())
         } else { None };
         (s.vdisp.clone(), verify)
     };
     // A clone can change CCD topology while leaving DXGI's display list unchanged.
-    if let Some(name) = &verify_source && sel.verify_private_sibling_output(name).is_err() { return true; }
-    if vdisp.as_ref().is_some_and(|m| m.is_attaching()) {
-        return false;
+    if let Some(name) = &verify_source && sel.verify_private_sibling_output(name).is_err() {
+        return ReopenCheck::PrivateSourceLost;
     }
-    let Ok((found, _)) = enumerate(vdisp.as_ref()) else { return verify_source.is_some() };
+    if vdisp.as_ref().is_some_and(|m| m.is_attaching()) {
+        return ReopenCheck::None;
+    }
+    let Ok((found, _)) = enumerate(vdisp.as_ref()) else {
+        return if verify_source.is_some() { ReopenCheck::Changed } else { ReopenCheck::None };
+    };
     let s = sel.0.lock().unwrap();
     let changed = found.len() != s.list.len() || found.iter().zip(&s.list).any(|(f, m)| f.desc != *m);
     if changed {
         log!("displays changed ({} now)", found.len());
+        ReopenCheck::Changed
+    } else {
+        ReopenCheck::None
     }
-    changed
 }
 
 /// Index of the display to ask for: `step` -1 / +1 cycles from `current`
@@ -1310,7 +1326,7 @@ mod tests {
         assert!(select(&sel, 2).is_err());
         assert!(!sel.0.lock().unwrap().switch);
         assert!(select(&sel, 1).unwrap());
-        assert!(should_reopen(&sel));
+        assert_eq!(should_reopen(&sel), ReopenCheck::Changed);
         assert_eq!(sel.0.lock().unwrap().wanted_id.as_deref(), Some("B"));
     }
 
@@ -1328,7 +1344,7 @@ mod tests {
         let msg = apply_refreshed_list(&sel, &[], vec![mon("A", 0, true)]);
         assert!(matches!(msg, Msg::Monitors { ref list, current: 0 } if list.len() == 1));
         assert!(switch_pending(&sel));
-        assert!(should_reopen(&sel));
+        assert_eq!(should_reopen(&sel), ReopenCheck::Changed);
         assert_eq!(sel.0.lock().unwrap().wanted_id.as_deref(), Some("A"));
 
         // Identical list with no selection change should not trigger a spurious reopen.

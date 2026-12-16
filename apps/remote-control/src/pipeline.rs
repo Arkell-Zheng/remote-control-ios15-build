@@ -829,8 +829,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
         if missing && sh.monitors.is_detached() { result = Err(e); break; }
         if missing && let Some(id) = sh.monitors.private_primary() {
             // Revoke queued video, cursor and thumbnails before debouncing.
-            if !sh.output.block() { continue; }
-            let blocked = generation.wrapping_add(1);
+            let Some(blocked) = sh.output.block_generation(generation) else { continue; };
             sh.wake_win_watch();
             let deadline = recovery.begin(now);
             let may_write = recovery.may_resuppress(remaining_suppressions);
@@ -1774,8 +1773,16 @@ fn stream(
         // switch (the Winlogon desktop is often still); look every 200 ms.
         if desktop_checked.elapsed() >= Duration::from_millis(200) {
             desktop_checked = Instant::now();
-            if crate::desktop::switched() || crate::monitors::should_reopen(&sh.monitors) {
+            if crate::desktop::switched() {
                 return Ok(Next::Capture);
+            }
+            match crate::monitors::should_reopen(&sh.monitors) {
+                crate::monitors::ReopenCheck::None => {}
+                crate::monitors::ReopenCheck::Changed => return Ok(Next::Capture),
+                crate::monitors::ReopenCheck::PrivateSourceLost => {
+                    if crate::monitors::switch_pending(&sh.monitors) { return Ok(Next::Capture); }
+                    return Err(crate::monitors::DisplayUnavailable.into());
+                }
             }
             let target_hwnd = sh.target_window.load(Ordering::Acquire);
             if target_hwnd != 0 {
