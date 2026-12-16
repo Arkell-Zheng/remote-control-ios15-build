@@ -11,6 +11,7 @@ use iroh::{
     unstable_net_report::{NetReport as IrohNetReport, Probe},
 };
 use rc_node::doctor::{self as probes, DnsAnomaly, ProbeError, RelayTimings, is_cgnat_v4};
+use rc_proto::i18n::tr_for as tr;
 use serde::{Deserialize, Serialize};
 
 use crate::net_util;
@@ -39,6 +40,17 @@ pub struct AndroidNetInfo {
     pub android_version: String,
     #[serde(default)]
     pub app_version: String,
+    /// Optional UI language (`"zh"` or `"en"`). Uses the app language when empty.
+    #[serde(default)]
+    pub lang: String,
+}
+
+fn is_en(env: &AndroidNetInfo) -> bool {
+    if env.lang.trim().is_empty() {
+        rc_proto::i18n::is_english()
+    } else {
+        rc_proto::i18n::lang_is_english(&env.lang)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -51,12 +63,12 @@ pub enum Level {
 }
 
 impl Level {
-    fn tag(self) -> &'static str {
+    fn tag(self, en: bool) -> &'static str {
         match self {
-            Level::Ok => "正常",
-            Level::Info => "信息",
-            Level::Warn => "注意",
-            Level::Error => "异常",
+            Level::Ok => tr(en, "正常", "OK"),
+            Level::Info => tr(en, "信息", "Info"),
+            Level::Warn => tr(en, "注意", "Warn"),
+            Level::Error => tr(en, "异常", "Error"),
         }
     }
 }
@@ -101,6 +113,7 @@ struct PublicRelaySummary {
 /// Runs network diagnostics for the Android controller.
 pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> DoctorReport {
     let started = Instant::now();
+    let en = is_en(&env);
 
     // Fast path when Android reports no active internet-capable default network
     // (either offline or mid-switch while Wi-Fi/cellular is still CONNECTING).
@@ -112,6 +125,7 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
             None,
             &[],
             &PublicRelaySummary::default(),
+            false,
             elapsed_ms,
         );
     }
@@ -124,10 +138,11 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
         Vec::new()
     };
     let all_probe_urls = probes::probe_urls(&own_relays, &pub_urls);
+    let v6_detoured = net_util::ipv6_detour().is_some();
 
     let (dns_anomaly, net_report) = tokio::join!(
         probes::check_dns_anomaly(&all_probe_urls),
-        probes::net_report(&all_probe_urls, rc_relay::tls::ca(), false),
+        probes::net_report(&all_probe_urls, rc_relay::tls::ca(), v6_detoured),
     );
 
     // Per-own-relay concurrent follow-up: HTTPS `/ping` if missed, plus dedicated QAD
@@ -161,10 +176,15 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
                     Err(e) => {
                         if !has_ipv4 && has_ipv6 && !local_has_v6 {
                             https_err = Some(
-                                "该中转域名仅解析到 IPv6，但手机当前网络无公网 IPv6".into(),
+                                tr(
+                                    en,
+                                    "该中转域名仅解析到 IPv6，但手机当前网络无公网 IPv6",
+                                    "This relay only resolves to IPv6, and this device has no public IPv6",
+                                )
+                                .into(),
                             );
                         } else {
-                            https_err = Some(probe_error(e));
+                            https_err = Some(probe_error(e, en));
                         }
                     }
                 }
@@ -174,7 +194,7 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
                 && need_qad_recheck
                 && !is_lan_relay
                 && all_probe_urls_len > group_owned.len()
-                && let Some(sub_rep) = probes::net_report(&group_owned, rc_relay::tls::ca(), false).await
+                && let Some(sub_rep) = probes::net_report(&group_owned, rc_relay::tls::ca(), v6_detoured).await
             {
                 timings.observe(&sub_rep, &group_owned);
             }
@@ -183,7 +203,7 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
                 probes::probe_ws_upgrade(&group_owned, rc_relay::tls::ca())
                     .await
                     .err()
-                    .map(probe_error)
+                    .map(|e| probe_error(e, en))
             } else {
                 None
             };
@@ -239,18 +259,22 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
         net_report.as_ref(),
         &own_probes,
         &pub_summary,
+        v6_detoured,
         elapsed_ms,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_report(
     env: &AndroidNetInfo,
     dns_anomaly: Option<&DnsAnomaly>,
     net_report: Option<&IrohNetReport>,
     own_probes: &[OwnRelayProbe],
     pub_summary: &PublicRelaySummary,
+    v6_detoured: bool,
     elapsed_ms: u64,
 ) -> DoctorReport {
+    let en = is_en(env);
     let fake_ip = match dns_anomaly {
         Some(DnsAnomaly::FakeIp { host, ip }) => Some((host.clone(), *ip)),
         _ => None,
@@ -262,29 +286,42 @@ fn build_report(
     let mut checks = Vec::new();
     let transport_label = match env.transport.as_str() {
         "wifi" => "Wi-Fi",
-        "cellular" => "蜂窝数据",
-        "ethernet" => "有线网络",
-        "none" => "未联网",
-        _ => "当前网络",
+        "cellular" => tr(en, "蜂窝数据", "Cellular"),
+        "ethernet" => tr(en, "有线网络", "Ethernet"),
+        "none" => tr(en, "未联网", "Offline"),
+        _ => tr(en, "当前网络", "Network"),
     };
 
     // 1. Network transport & VPN / Fake-IP
     if !env.has_internet || env.transport == "none" {
         let (value, detail) = if env.transport != "none" && !env.has_internet {
             (
-                format!("{transport_label} · 正在连接"),
-                format!("{transport_label}正在建立连接或尚未连通，请等待几秒网络稳定后重测"),
+                if en {
+                    format!("{transport_label} · Connecting")
+                } else {
+                    format!("{transport_label} · 正在连接")
+                },
+                if en {
+                    format!("{transport_label} is still connecting; wait a few seconds and retry")
+                } else {
+                    format!("{transport_label}正在建立连接或尚未连通，请等待几秒网络稳定后重测")
+                },
             )
         } else {
             (
-                "未联网".into(),
-                "未检测到可用网络连接，请检查 Wi-Fi 或移动数据开关（刚切换网络时请稍等几秒重测）".into(),
+                tr(en, "未联网", "Offline").into(),
+                tr(
+                    en,
+                    "未检测到可用网络连接，请检查 Wi-Fi 或移动数据开关（刚切换网络时请稍等几秒重测）",
+                    "No active internet connection detected. Check Wi-Fi or cellular data and retry.",
+                )
+                .into(),
             )
         };
         checks.push(CheckItem {
             id: "network".into(),
             level: Level::Error,
-            title: "当前网络".into(),
+            title: tr(en, "当前网络", "Network").into(),
             value,
             detail,
         });
@@ -292,39 +329,75 @@ fn build_report(
         checks.push(CheckItem {
             id: "network".into(),
             level: Level::Warn,
-            title: "当前网络".into(),
-            value: format!("{transport_label} · 代理/VPN"),
-            detail: format!(
-                "检测到代理 Fake-IP（{host} → {ip}），VPN 可能接管 UDP 导致打洞失败；最简单零规则解法：在 Clash / v2rayNG / NekoBox 的「分应用代理」里把本应用设为绕过代理"
-            ),
+            title: tr(en, "当前网络", "Network").into(),
+            value: if en {
+                format!("{transport_label} · Proxy/VPN")
+            } else {
+                format!("{transport_label} · 代理/VPN")
+            },
+            detail: if en {
+                format!(
+                    "Proxy Fake-IP detected ({host} -> {ip}); VPN may intercept UDP and break hole-punching. Bypass this app in your proxy app's split-tunneling settings."
+                )
+            } else {
+                format!(
+                    "检测到代理 Fake-IP（{host} → {ip}），VPN 可能接管 UDP 导致打洞失败；最简单零规则解法：在 Clash / v2rayNG / NekoBox 的「分应用代理」里把本应用设为绕过代理"
+                )
+            },
         });
     } else if env.has_vpn && env.vpn_default_route == Some(false) {
         checks.push(CheckItem {
             id: "network".into(),
             level: Level::Ok,
-            title: "当前网络".into(),
-            value: format!("{transport_label} · 虚拟局域网"),
-            detail: "检测到分网段 VPN（如 EasyTier / Tailscale 虚拟局域网），未接管默认外网路由，同组设备可直接直连".into(),
+            title: tr(en, "当前网络", "Network").into(),
+            value: if en {
+                format!("{transport_label} · Virtual LAN")
+            } else {
+                format!("{transport_label} · 虚拟局域网")
+            },
+            detail: tr(
+                en,
+                "检测到分网段 VPN（如 EasyTier / Tailscale 虚拟局域网），未接管默认外网路由，同组设备可直接直连",
+                "Subnet-only VPN detected (e.g. EasyTier / Tailscale); default internet route is unaffected and peers on the same virtual LAN can connect directly.",
+            )
+            .into(),
         });
     } else if env.has_vpn {
         checks.push(CheckItem {
             id: "network".into(),
             level: Level::Warn,
-            title: "当前网络".into(),
-            value: format!("{transport_label} · VPN 已开启"),
-            detail: "检测到系统 VPN 正在运行，可能接管 UDP 流量或增加延迟；最简单零规则解法：在代理 App 的「分应用代理」里把本应用加入绕过列表".into(),
+            title: tr(en, "当前网络", "Network").into(),
+            value: if en {
+                format!("{transport_label} · VPN On")
+            } else {
+                format!("{transport_label} · VPN 已开启")
+            },
+            detail: tr(
+                en,
+                "检测到系统 VPN 正在运行，可能接管 UDP 流量或增加延迟；最简单零规则解法：在代理 App 的「分应用代理」里把本应用加入绕过列表",
+                "System VPN is active and may intercept UDP or add latency. Bypass this app in your proxy app's split-tunneling list.",
+            )
+            .into(),
         });
     } else {
         let ip_hint = match (env.local_v4.first(), !env.local_v6.is_empty()) {
-            (Some(v4), true) => format!("本地 IPv4 {v4} · 已获取公网 IPv6"),
-            (Some(v4), false) => format!("本地 IPv4 {v4} · 无公网 IPv6"),
-            (None, true) => "纯 IPv6 网络环境".into(),
-            (None, false) => "网络已连接".into(),
+            (Some(v4), true) => if en {
+                format!("Local IPv4 {v4} · Public IPv6")
+            } else {
+                format!("本地 IPv4 {v4} · 已获取公网 IPv6")
+            },
+            (Some(v4), false) => if en {
+                format!("Local IPv4 {v4} · No public IPv6")
+            } else {
+                format!("本地 IPv4 {v4} · 无公网 IPv6")
+            },
+            (None, true) => tr(en, "纯 IPv6 网络环境", "IPv6-only network").into(),
+            (None, false) => tr(en, "网络已连接", "Connected").into(),
         };
         checks.push(CheckItem {
             id: "network".into(),
             level: Level::Ok,
-            title: "当前网络".into(),
+            title: tr(en, "当前网络", "Network").into(),
             value: transport_label.into(),
             detail: ip_hint,
         });
@@ -335,6 +408,7 @@ fn build_report(
         return finalize_report(env, dns_anomaly, net_report, own_probes, pub_summary, checks, elapsed_ms);
     }
 
+    let any_own_ok = own_probes.iter().any(|p| p.https_ms.is_some() && p.ws_upgrade_err.is_none());
     let any_https_ok = pub_summary.best_https.is_some()
         || own_probes.iter().any(|p| p.https_ms.is_some());
 
@@ -344,11 +418,17 @@ fn build_report(
         checks.push(CheckItem {
             id: "dns-sinkhole".into(),
             level: Level::Error,
-            title: "DNS 解析".into(),
-            value: "疑似被拦截".into(),
-            detail: format!(
-                "中转域名 {host} 被解析到无效地址 {ip}，常见于 AdGuard / 路由器去广告插件拦截；请放行该域名或关闭私人 DNS 拦截"
-            ),
+            title: tr(en, "DNS 解析", "DNS").into(),
+            value: tr(en, "疑似被拦截", "Blocked").into(),
+            detail: if en {
+                format!(
+                    "Relay host {host} resolved to {ip}, often caused by AdGuard or router ad-blockers; allow this domain or disable Private DNS filtering."
+                )
+            } else {
+                format!(
+                    "中转域名 {host} 被解析到无效地址 {ip}，常见于 AdGuard / 路由器去广告插件拦截；请放行该域名或关闭私人 DNS 拦截"
+                )
+            },
         });
     }
 
@@ -357,43 +437,82 @@ fn build_report(
     let vpn_active = (env.has_vpn && !is_virtual_lan_vpn) || fake_ip.is_some();
     let udp_v4 = net_report.is_some_and(|r| r.udp_v4);
     let udp_v6 = net_report.is_some_and(|r| r.udp_v6);
+    let nat66 = net_report.and_then(|r| r.mapping_varies_by_dest_ipv6) == Some(true);
 
     // 2. IPv6
-    if udp_v6 {
-        let nat66 = net_report.and_then(|r| r.mapping_varies_by_dest_ipv6) == Some(true);
+    if v6_detoured {
+        checks.push(CheckItem {
+            id: "ipv6".into(),
+            level: Level::Warn,
+            title: "IPv6".into(),
+            value: tr(en, "已自动停用", "Disabled").into(),
+            detail: tr(
+                en,
+                "检测到代理/VPN 接管了 IPv6，实际连接已自动停用 IPv6 直连",
+                "Proxy/VPN is intercepting IPv6; IPv6 direct is automatically disabled.",
+            )
+            .into(),
+        });
+    } else if udp_v6 {
         if nat66 {
             checks.push(CheckItem {
                 id: "ipv6".into(),
                 level: Level::Warn,
                 title: "IPv6".into(),
-                value: "受限 (NAT66)".into(),
-                detail: "公网 IPv6 经过了路由器地址转换（NAT66），跨网直连打洞可能受限".into(),
+                value: tr(en, "受限 (NAT66)", "Limited (NAT66)").into(),
+                detail: tr(
+                    en,
+                    "公网 IPv6 经过了路由器地址转换（NAT66），跨网直连打洞可能受限",
+                    "Public IPv6 is behind NAT66; remote IPv6 hole-punching may be limited.",
+                )
+                .into(),
             });
         } else {
             let detail = if env.has_vpn && !has_local_v6 {
-                "当前经由 VPN 出口提供 IPv6，跨网可尝试 IPv6 直连".into()
+                tr(
+                    en,
+                    "当前经由 VPN 出口提供 IPv6，跨网可尝试 IPv6 直连",
+                    "IPv6 provided via VPN; can try IPv6 direct.",
+                )
             } else {
-                "公网 IPv6 畅通，对方也有 IPv6 时可直接走 IPv6 直连".into()
+                tr(
+                    en,
+                    "公网 IPv6 可用，双方都有 IPv6 时可尝试直连",
+                    "Public IPv6 available; can try IPv6 direct when both sides have it.",
+                )
             };
             checks.push(CheckItem {
                 id: "ipv6".into(),
                 level: Level::Ok,
                 title: "IPv6".into(),
-                value: "可用".into(),
-                detail,
+                value: tr(en, "可用", "Available").into(),
+                detail: detail.into(),
             });
         }
     } else if has_local_v6 {
-        let detail = if vpn_active {
-            "手机拿到了公网 IPv6 地址，但发出去的直连包没收到回音（可能是当前 VPN 拦截或路由器挡了 IPv6），会自动回退到 IPv4".into()
+        let mut detail = if vpn_active {
+            tr(
+                en,
+                "本机有公网 IPv6，但 IPv6 探测未收到响应（可能被当前 VPN 或路由器拦截）",
+                "Public IPv6 detected, but IPv6 probes got no response (likely blocked by VPN or router)",
+            )
+            .to_string()
         } else {
-            "手机拿到了公网 IPv6 地址，但发出去的直连包没收到回音（旁路由接管或路由器防火墙拦截时常见），会自动回退到 IPv4".into()
+            tr(
+                en,
+                "本机有公网 IPv6，但 IPv6 探测未收到响应（常见于旁路由接管或路由器防火墙拦截）",
+                "Public IPv6 detected, but IPv6 probes got no response (common with sidecar routers or strict firewalls)",
+            )
+            .to_string()
         };
+        if udp_v4 {
+            detail.push_str(tr(en, "，仍可尝试 IPv4 连接", "; IPv4 is still available."));
+        }
         checks.push(CheckItem {
             id: "ipv6".into(),
             level: Level::Warn,
             title: "IPv6".into(),
-            value: "不通".into(),
+            value: tr(en, "不通", "Unreachable").into(),
             detail,
         });
     } else {
@@ -401,70 +520,124 @@ fn build_report(
             id: "ipv6".into(),
             level: Level::Info,
             title: "IPv6".into(),
-            value: "未分配".into(),
-            detail: "当前网络未分配公网 IPv6，将使用 IPv4 打洞或中转".into(),
+            value: tr(en, "未分配", "Not Assigned").into(),
+            detail: tr(
+                en,
+                "当前网络未分配公网 IPv6，将优先尝试 IPv4 直连",
+                "No public IPv6 on this network; will try IPv4 direct.",
+            )
+            .into(),
         });
     }
 
     // 3. Direct UDP hole-punching & NAT
+    let nat_title = tr(en, "直连打洞", "Direct P2P");
     let captive = net_report.and_then(|r| r.captive_portal) == Some(true);
-    if !udp_v4 && !udp_v6 {
+    if net_report.is_none() {
+        checks.push(CheckItem {
+            id: "nat".into(),
+            level: if any_own_ok { Level::Warn } else { Level::Error },
+            title: nat_title.into(),
+            value: tr(en, "探测未完成", "Incomplete").into(),
+            detail: tr(en, "网络探测未完成，请稍后重试", "Network probe did not complete; try again.").into(),
+        });
+    } else if !udp_v4 && !udp_v6 {
         if captive {
             checks.push(CheckItem {
                 id: "nat".into(),
                 level: Level::Error,
-                title: "直连打洞".into(),
-                value: "需网页认证".into(),
-                detail: "当前 Wi-Fi 疑似处于网页认证状态（如校园网/酒店 Wi-Fi），请先打开浏览器完成登录".into(),
+                title: nat_title.into(),
+                value: tr(en, "需网页认证", "Captive Portal").into(),
+                detail: tr(
+                    en,
+                    "当前 Wi-Fi 疑似处于网页认证状态（如校园网/酒店 Wi-Fi），请先打开浏览器完成登录",
+                    "Wi-Fi may require captive portal sign-in. Open a browser to complete login.",
+                )
+                .into(),
             });
         } else if any_https_ok {
             let detail = if vpn_active {
-                "HTTPS 可通但 UDP 全部无响应，大概率是当前 VPN/代理未开启或拦截了 UDP 转发；建议将本应用加入代理分应用白名单".into()
+                tr(
+                    en,
+                    "HTTPS 可通但 UDP 全部无响应，大概率是当前 VPN/代理未开启或拦截了 UDP 转发；建议将本应用加入代理分应用白名单",
+                    "HTTPS works but UDP got no response; your VPN/proxy may not forward UDP. Bypass this app in split-tunneling.",
+                )
             } else {
-                "HTTPS 可通但 UDP 全部被拦截，无法 P2P 直连，只能走中转".into()
+                tr(
+                    en,
+                    "HTTPS 可通但 UDP 探测全部超时（可能被拦截或跨境丢包），跨网直连可能受影响；可换网络重试或使用自建中转",
+                    "HTTPS works but all UDP probes timed out (blocked or cross-border loss); remote direct may fail. Try another network or a private relay.",
+                )
             };
             checks.push(CheckItem {
                 id: "nat".into(),
-                level: Level::Error,
-                title: "直连打洞".into(),
-                value: "UDP 受阻".into(),
-                detail,
+                level: if any_own_ok { Level::Warn } else { Level::Error },
+                title: nat_title.into(),
+                value: tr(en, "UDP 超时", "UDP Timed Out").into(),
+                detail: detail.into(),
             });
         } else {
             let detail = if vpn_active {
-                "未能连上任何探测节点，请检查当前 VPN 节点是否正常，或将本应用加入分应用白名单后重试".into()
+                tr(
+                    en,
+                    "未能连上任何探测节点，请检查当前 VPN 节点是否正常，或将本应用加入分应用白名单后重试",
+                    "Could not reach any probe node. Check your VPN or bypass this app in split-tunneling and retry.",
+                )
             } else {
-                "UDP 与 HTTPS 探测均未收到响应，请检查网络连接".into()
+                tr(
+                    en,
+                    "UDP 与 HTTPS 探测均未收到响应，请检查网络连接",
+                    "Both UDP and HTTPS probes got no response. Check your network connection.",
+                )
             };
             checks.push(CheckItem {
                 id: "nat".into(),
                 level: Level::Error,
-                title: "直连打洞".into(),
-                value: "探测失败".into(),
-                detail,
+                title: nat_title.into(),
+                value: tr(en, "探测失败", "Probe Failed").into(),
+                detail: detail.into(),
             });
         }
     } else if !udp_v4 && udp_v6 {
         let detail = if vpn_active {
-            "大概率是当前 VPN 拦截了 IPv4 UDP（仅放行了 IPv6）；将本应用加入代理分应用白名单后通常可恢复 IPv4 直连".into()
+            tr(
+                en,
+                "IPv4 UDP 探测无响应，可能是当前 VPN 仅放行了 IPv6；在代理 App 的「分应用代理」里绕过本应用后通常可恢复",
+                "No IPv4 UDP response (VPN may only pass IPv6); bypassing this app in split-tunneling usually restores IPv4.",
+            )
+        } else if nat66 {
+            tr(
+                en,
+                "IPv4 UDP 探测无响应，且当前 IPv6 存在 NAT66 限制，跨网直连可能受阻，建议使用自建中转",
+                "No IPv4 UDP response and IPv6 is behind NAT66; remote direct may fail—consider a private relay.",
+            )
         } else {
-            "IPv4 直连包未收到回音；电脑端也有 IPv6 时可走 IPv6 直连，否则走中转".into()
+            tr(
+                en,
+                "IPv4 UDP 探测无响应；双方都有公网 IPv6 时可尝试 IPv6 直连，或使用自建中转",
+                "No IPv4 UDP response; try IPv6 direct if both sides have public IPv6, or use a private relay.",
+            )
         };
         checks.push(CheckItem {
             id: "nat".into(),
             level: Level::Warn,
-            title: "直连打洞".into(),
-            value: "IPv4 受阻".into(),
-            detail,
+            title: nat_title.into(),
+            value: tr(en, "IPv4 受阻", "IPv4 Blocked").into(),
+            detail: detail.into(),
         });
     } else {
         match net_report.and_then(|r| r.mapping_varies_by_dest_ipv4) {
             Some(false) => checks.push(CheckItem {
                 id: "nat".into(),
                 level: Level::Ok,
-                title: "直连打洞".into(),
-                value: "锥形 NAT".into(),
-                detail: "IPv4 UDP 畅通，P2P 直连打洞成功率高".into(),
+                title: nat_title.into(),
+                value: tr(en, "锥形 NAT", "Cone NAT").into(),
+                detail: tr(
+                    en,
+                    "IPv4 UDP 畅通，P2P 直连打洞成功率高",
+                    "IPv4 UDP is open with high P2P hole-punching success.",
+                )
+                .into(),
             }),
             Some(true) => {
                 let cgnat = !is_virtual_lan_vpn
@@ -477,31 +650,52 @@ fn build_report(
                             .and_then(|r| r.global_v4)
                             .is_some_and(|g| is_cgnat_v4(*g.ip())));
                 let detail = if cgnat {
-                    "检测到运营商 CGNAT（100.64.0.0/10）叠加对称 NAT；若电脑端也是严格 NAT 将走中转，建议优先走 IPv6 或自建中转"
+                    tr(
+                        en,
+                        "检测到运营商 CGNAT（100.64.0.0/10）叠加对称 NAT；若电脑端也是严格 NAT，IPv4 直连容易失败，建议使用双方可用的 IPv6、虚拟局域网或自建中转",
+                        "Carrier CGNAT (100.64.0.0/10) with symmetric NAT; IPv4 direct may fail if the computer is also behind strict NAT. Use IPv6 on both ends, a virtual LAN, or a private relay.",
+                    )
                 } else {
-                    "蜂窝网络或部分路由器常见；若电脑端也是对称型 NAT 将走中转，建议开启 IPv6 或使用自建中转"
+                    tr(
+                        en,
+                        "蜂窝网络或部分路由器常见；若电脑端也是对称型 NAT，IPv4 直连可能失败，建议双方开启 IPv6、使用虚拟局域网或自建中转",
+                        "Common on cellular or some routers; IPv4 direct may fail if the computer also uses symmetric NAT. Use IPv6 on both ends, a virtual LAN, or a private relay.",
+                    )
                 };
                 checks.push(CheckItem {
                     id: "nat".into(),
                     level: Level::Warn,
-                    title: "直连打洞".into(),
-                    value: if cgnat { "对称 NAT · CGNAT" } else { "对称型 NAT" }.into(),
+                    title: nat_title.into(),
+                    value: if cgnat {
+                        tr(en, "对称 NAT · CGNAT", "Symmetric NAT · CGNAT")
+                    } else {
+                        tr(en, "对称型 NAT", "Symmetric NAT")
+                    }
+                    .into(),
                     detail: detail.into(),
                 });
             }
             None => {
                 let high_latency = pub_summary.max_qad_ms.is_some_and(|ms| ms >= 400);
                 let detail = if high_latency {
-                    "IPv4 UDP 可通，但探测节点延迟较高（≥400 ms），未能判定 NAT 类型".into()
+                    tr(
+                        en,
+                        "IPv4 UDP 可通，但探测节点延迟较高（≥400 ms），未能判定 NAT 类型",
+                        "IPv4 UDP works, but high probe latency (>=400 ms) prevented NAT type detection.",
+                    )
                 } else {
-                    "IPv4 UDP 可通，但响应节点数不足，未能判定 NAT 类型".into()
+                    tr(
+                        en,
+                        "IPv4 UDP 可通，但响应节点数不足，未能判定 NAT 类型",
+                        "IPv4 UDP works, but too few probe nodes replied to determine NAT type.",
+                    )
                 };
                 checks.push(CheckItem {
                     id: "nat".into(),
                     level: Level::Info,
-                    title: "直连打洞".into(),
-                    value: "UDP 可用".into(),
-                    detail,
+                    title: nat_title.into(),
+                    value: tr(en, "UDP 可用", "UDP Available").into(),
+                    detail: detail.into(),
                 });
             }
         }
@@ -510,7 +704,9 @@ fn build_report(
     // 4a. Self-hosted relays (one row per configured relay group)
     for (idx, p) in own_probes.iter().enumerate() {
         let title = if p.label.is_empty() {
-            format!("自建中转 #{}", idx + 1)
+            if en { format!("Private Relay #{}", idx + 1) } else { format!("自建中转 #{}", idx + 1) }
+        } else if en {
+            format!("Private Relay · {}", p.label)
         } else {
             format!("自建中转 · {}", p.label)
         };
@@ -523,15 +719,21 @@ fn build_report(
         if let Some(ws_err) = &p.ws_upgrade_err
             && p.https_ms.is_some()
         {
+            let rtt = format_rtt(p.https_ms.unwrap_or(0));
             checks.push(CheckItem {
                 id: format!("relay-own-{idx}"),
                 level: Level::Error,
                 title,
-                value: "反代异常".into(),
-                detail: format!(
-                    "HTTPS /ping 正常（{}），但 {ws_err}；请检查反代（Nginx/Caddy/宝塔）是否放行 /relay 的 WebSocket Upgrade 头",
-                    format_rtt(p.https_ms.unwrap_or(0))
-                ),
+                value: tr(en, "WebSocket 异常", "WebSocket Error").into(),
+                detail: if en {
+                    format!(
+                        "HTTPS /ping OK ({rtt}), but {ws_err}. If behind a reverse proxy (Nginx/Caddy), check that WebSocket Upgrade headers for /relay are forwarded."
+                    )
+                } else {
+                    format!(
+                        "HTTPS /ping 正常（{rtt}），但 {ws_err}；如使用反代（Nginx/Caddy/宝塔），请检查是否放行 /relay 的 WebSocket Upgrade 头"
+                    )
+                },
             });
             continue;
         }
@@ -541,22 +743,42 @@ fn build_report(
                     id: format!("relay-own-{idx}"),
                     level: Level::Warn,
                     title,
-                    value: format!("UDP 偏慢 {}", format_rtt(u)),
-                    detail: format!(
-                        "HTTPS {} · UDP {}，UDP 显著慢于 TCP（疑似运营商 UDP QoS 限速或 VPN/旁路由绕路）",
-                        format_rtt(h),
-                        format_rtt(u)
-                    ),
+                    value: if en {
+                        format!("Slow UDP {}", format_rtt(u))
+                    } else {
+                        format!("UDP 偏慢 {}", format_rtt(u))
+                    },
+                    detail: if en {
+                        format!(
+                            "HTTPS {} · UDP {} — UDP is much slower than TCP (possible ISP UDP QoS or VPN/sidecar detour)",
+                            format_rtt(h),
+                            format_rtt(u)
+                        )
+                    } else {
+                        format!(
+                            "HTTPS {} · UDP {}，UDP 显著慢于 TCP（疑似运营商 UDP QoS 限速或 VPN/旁路由绕路）",
+                            format_rtt(h),
+                            format_rtt(u)
+                        )
+                    },
                 });
             }
             (Some(h), Some(u)) => {
-                let lan_note = if p.is_lan_relay { "（局域网）" } else { "" };
+                let lan_note = if p.is_lan_relay {
+                    tr(en, "（局域网）", " (LAN)")
+                } else {
+                    ""
+                };
                 checks.push(CheckItem {
                     id: format!("relay-own-{idx}"),
                     level: Level::Ok,
                     title,
                     value: format_rtt(h),
-                    detail: format!("HTTPS {} · UDP {}{lan_note}，中转与打洞均正常", format_rtt(h), format_rtt(u)),
+                    detail: if en {
+                        format!("HTTPS {} · UDP {}{lan_note} — relay and hole-punching OK", format_rtt(h), format_rtt(u))
+                    } else {
+                        format!("HTTPS {} · UDP {}{lan_note}，中转与打洞均正常", format_rtt(h), format_rtt(u))
+                    },
                 });
             }
             (Some(h), None) if p.is_lan_relay => {
@@ -565,30 +787,60 @@ fn build_report(
                     level: Level::Ok,
                     title,
                     value: format_rtt(h),
-                    detail: format!("局域网地址可达（HTTPS {}）", format_rtt(h)),
+                    detail: if en {
+                        format!("LAN address reachable (HTTPS {})", format_rtt(h))
+                    } else {
+                        format!("局域网地址可达（HTTPS {}）", format_rtt(h))
+                    },
                 });
             }
             (Some(h), None) => {
                 let detail = if vpn_active {
-                    "HTTPS 可通，但 UDP 探测（7842/UDP）未响应，可能是当前 VPN 拦截了 UDP；建议将本应用加入分应用白名单".into()
+                    tr(
+                        en,
+                        "HTTPS 可通，但 UDP 探测（7842/UDP）未响应，可能是当前 VPN 拦截了 UDP；建议将本应用加入分应用白名单",
+                        "HTTPS works, but UDP probe (7842/UDP) got no response; VPN may block UDP. Bypass this app in split-tunneling.",
+                    )
                 } else {
-                    "HTTPS 可通，但 UDP 探测（7842/UDP）未响应，可能影响经此中转打洞".into()
+                    tr(
+                        en,
+                        "HTTPS 可通，但 UDP 探测（7842/UDP）未响应，可能影响经此中转打洞",
+                        "HTTPS works, but UDP probe (7842/UDP) timed out; hole-punching via this relay may be affected.",
+                    )
                 };
                 checks.push(CheckItem {
                     id: format!("relay-own-{idx}"),
                     level: Level::Warn,
                     title,
-                    value: format!("仅 TCP {}", format_rtt(h)),
-                    detail,
+                    value: if en {
+                        format!("TCP Only {}", format_rtt(h))
+                    } else {
+                        format!("仅 TCP {}", format_rtt(h))
+                    },
+                    detail: detail.into(),
                 });
             }
-            (None, _) => {
-                let reason = p.https_err.as_deref().unwrap_or("连接超时或无法访问");
+            (None, Some(u)) => {
+                let reason = p.https_err.as_deref().unwrap_or(tr(en, "连接超时或无法访问", "Connection timed out or unreachable"));
                 checks.push(CheckItem {
                     id: format!("relay-own-{idx}"),
                     level: Level::Error,
                     title,
-                    value: "不可达".into(),
+                    value: tr(en, "HTTPS 不可达", "HTTPS Unreachable").into(),
+                    detail: if en {
+                        format!("UDP responded ({}), but HTTPS failed: {reason}", format_rtt(u))
+                    } else {
+                        format!("UDP 有响应（{}），但 HTTPS 失败：{reason}", format_rtt(u))
+                    },
+                });
+            }
+            (None, None) => {
+                let reason = p.https_err.as_deref().unwrap_or(tr(en, "连接超时或无法访问", "Connection timed out or unreachable"));
+                checks.push(CheckItem {
+                    id: format!("relay-own-{idx}"),
+                    level: Level::Error,
+                    title,
+                    value: tr(en, "不可达", "Unreachable").into(),
                     detail: reason.into(),
                 });
             }
@@ -596,33 +848,57 @@ fn build_report(
     }
 
     // 4b. Public assist relays
-    let any_own_ok = own_probes.iter().any(|p| p.https_ms.is_some());
+    let pub_title = tr(en, "公共寻址节点", "Public Assist Relays");
     match (&pub_summary.best_https, &pub_summary.best_qad) {
         (Some((node, h)), qad) => {
             let udp_part = qad
                 .as_ref()
-                .map(|(_, u)| format!(" · UDP {}", format_rtt(*u)))
+                .map(|(qad_node, u)| {
+                    if qad_node != node {
+                        if en {
+                            format!(" · UDP {} ({qad_node})", format_rtt(*u))
+                        } else {
+                            format!(" · UDP {}（{qad_node}）", format_rtt(*u))
+                        }
+                    } else {
+                        format!(" · UDP {}", format_rtt(*u))
+                    }
+                })
                 .unwrap_or_default();
             if *h >= 500 {
                 let detail = if vpn_active {
-                    format!("最近节点 {node}{udp_part}；当前开启了 VPN，延迟偏高大概率是代理绕路导致，建议将本应用加入分应用白名单")
+                    if en {
+                        format!("Nearest {node}{udp_part}; high latency with VPN active—try bypassing this app in split-tunneling.")
+                    } else {
+                        format!("最近节点 {node}{udp_part}；当前开启了 VPN，延迟偏高大概率是代理绕路导致，建议将本应用加入分应用白名单")
+                    }
+                } else if en {
+                    format!("Nearest {node}{udp_part} (addressing only); consider a private relay if slow.")
                 } else {
                     format!("最近节点 {node}{udp_part}，仅用于跨网寻址；延迟较高时建议部署自建中转")
                 };
                 checks.push(CheckItem {
                     id: "relay-pub".into(),
                     level: Level::Warn,
-                    title: "公共寻址节点".into(),
-                    value: format!("{}（偏慢）", format_rtt(*h)),
+                    title: pub_title.into(),
+                    value: if en {
+                        format!("{} (slow)", format_rtt(*h))
+                    } else {
+                        format!("{}（偏慢）", format_rtt(*h))
+                    },
                     detail,
                 });
             } else {
                 checks.push(CheckItem {
                     id: "relay-pub".into(),
                     level: Level::Ok,
-                    title: "公共寻址节点".into(),
+                    title: pub_title.into(),
                     value: format_rtt(*h),
-                    detail: format!("最近节点 {node}{udp_part}"),
+                    detail: if en {
+                        format!("Nearest {node}{udp_part}")
+                    } else {
+                        format!("最近节点 {node}{udp_part}")
+                    },
                 });
             }
         }
@@ -630,28 +906,40 @@ fn build_report(
             checks.push(CheckItem {
                 id: "relay-pub".into(),
                 level: Level::Warn,
-                title: "公共寻址节点".into(),
+                title: pub_title.into(),
                 value: format!("UDP {}", format_rtt(*u)),
-                detail: format!("节点 {node} UDP 可通但 HTTPS 未响应，可能受代理或网络波动影响"),
+                detail: if en {
+                    format!("Node {node} replied over UDP but HTTPS timed out; may be affected by proxy or network jitter.")
+                } else {
+                    format!("节点 {node} UDP 可通但 HTTPS 未响应，可能受代理或网络波动影响")
+                },
             });
         }
         (None, None) => {
             let (level, detail) = if any_own_ok {
                 (
                     Level::Warn,
-                    "无法访问公共寻址节点，但自建中转正常，已保存的电脑仍可连接",
+                    tr(
+                        en,
+                        "无法访问公共寻址节点，但本机可正常访问自建中转，已保存的电脑仍可尝试连接",
+                        "Public assist relays unreachable, but your private relay is reachable; saved computers can still connect.",
+                    ),
                 )
             } else {
                 (
                     Level::Error,
-                    "无法访问公共寻址节点，跨网连接可能不可用，请检查网络或代理设置",
+                    tr(
+                        en,
+                        "无法访问公共寻址节点，跨网连接可能不可用，请检查网络或代理设置",
+                        "Public assist relays unreachable; remote connections may fail. Check network or proxy settings.",
+                    ),
                 )
             };
             checks.push(CheckItem {
                 id: "relay-pub".into(),
                 level,
-                title: "公共寻址节点".into(),
-                value: "不可达".into(),
+                title: pub_title.into(),
+                value: tr(en, "不可达", "Unreachable").into(),
                 detail: detail.into(),
             });
         }
@@ -669,20 +957,35 @@ fn finalize_report(
     checks: Vec<CheckItem>,
     elapsed_ms: u64,
 ) -> DoctorReport {
+    let en = is_en(env);
     let errors = checks.iter().filter(|c| c.level == Level::Error).count();
     let warns = checks.iter().filter(|c| c.level == Level::Warn).count();
 
     let (level, summary) = if errors > 0 {
         let text = if warns > 0 {
-            format!("发现 {errors} 项异常，{warns} 项提示")
+            if en {
+                format!("{errors} error(s), {warns} warning(s)")
+            } else {
+                format!("发现 {errors} 项异常，{warns} 项提示")
+            }
+        } else if en {
+            format!("{errors} network error(s)")
         } else {
             format!("发现 {errors} 项网络异常")
         };
         (Level::Error, text)
     } else if warns > 0 {
-        (Level::Warn, format!("网络可用，有 {warns} 项提示"))
+        let text = if en {
+            format!("Network available ({warns} warning(s))")
+        } else {
+            format!("网络可用，有 {warns} 项提示")
+        };
+        (Level::Warn, text)
     } else {
-        (Level::Ok, "网络状态良好，适合直连".into())
+        (
+            Level::Ok,
+            tr(en, "网络状态良好，适合直连", "Network looks good for direct connection").into(),
+        )
     };
 
     let plain_text = format_plain_text(
@@ -717,32 +1020,46 @@ fn format_plain_text(
     elapsed_ms: u64,
     checks: &[CheckItem],
 ) -> String {
+    let en = is_en(env);
     let mut out = String::new();
     let ver = if env.app_version.is_empty() {
         env!("CARGO_PKG_VERSION")
     } else {
         env.app_version.as_str()
     };
-    out.push_str(&format!("Remote Control Android 网络检测报告 (v{ver})\n"));
+    if en {
+        out.push_str(&format!("Remote Control Android Network Report (v{ver})\n"));
+    } else {
+        out.push_str(&format!("Remote Control Android 网络检测报告 (v{ver})\n"));
+    }
     if !env.device_model.is_empty() || !env.android_version.is_empty() {
         out.push_str(&format!(
-            "设备: {} · Android {}\n",
+            "{}: {} · Android {}\n",
+            tr(en, "设备", "Device"),
             env.device_model.trim(),
             env.android_version.trim()
         ));
     }
-    out.push_str(&format!("结论: {summary}（耗时 {elapsed_ms} ms）\n"));
+    if en {
+        out.push_str(&format!("Summary: {summary} ({elapsed_ms} ms)\n"));
+    } else {
+        out.push_str(&format!("结论: {summary}（耗时 {elapsed_ms} ms）\n"));
+    }
     out.push_str("---\n");
     for c in checks {
         out.push_str(&format!(
             "[{}] {}: {}\n    {}\n",
-            c.level.tag(),
+            c.level.tag(en),
             c.title,
             c.value,
             c.detail
         ));
     }
-    out.push_str("\n--- AI 诊断上下文（直接复制发给 AI 即可精准定位） ---\n");
+    out.push_str(tr(
+        en,
+        "\n--- 诊断上下文（含本机网络与中转信息，分享前可按需脱敏） ---\n",
+        "\n--- Diagnostic Context (contains device, IP & relay info; redact before sharing if needed) ---\n",
+    ));
     out.push_str(&format!(
         "app=Remote Control Android v{ver} (controller; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)\n"
     ));
@@ -755,15 +1072,19 @@ fn format_plain_text(
         env.local_v4.join(", "),
         env.local_v6.join(", "),
     ));
-    match dns_anomaly {
-        Some(DnsAnomaly::FakeIp { host, ip }) => {
-            out.push_str(&format!("dns=fake_ip:{host}->{ip}\n"));
-        }
-        Some(DnsAnomaly::Sinkhole { host, ip }) => {
-            out.push_str(&format!("dns=sinkhole:{host}->{ip}\n"));
-        }
-        None => {
-            out.push_str("dns=ok\n");
+    if !env.has_internet || env.transport == "none" {
+        out.push_str("dns=skipped\n");
+    } else {
+        match dns_anomaly {
+            Some(DnsAnomaly::FakeIp { host, ip }) => {
+                out.push_str(&format!("dns=fake_ip:{host}->{ip}\n"));
+            }
+            Some(DnsAnomaly::Sinkhole { host, ip }) => {
+                out.push_str(&format!("dns=sinkhole:{host}->{ip}\n"));
+            }
+            None => {
+                out.push_str("dns=ok\n");
+            }
         }
     }
     if let Some(rep) = net_report {
@@ -793,19 +1114,52 @@ fn format_plain_text(
         "public_relay=best_https:{:?} best_qad:{:?}\n",
         pub_summary.best_https, pub_summary.best_qad
     ));
-    out.push_str("\n提示：如看不懂以上结果，直接把整段报告复制发给任意 AI，即可获得针对你当前网络的一步步修复方法。\n");
+    out.push_str(tr(
+        en,
+        "\n提示：本报告含设备与网络地址，发给他人或 AI 排查前可按需遮盖敏感信息。\n",
+        "\nTip: This report contains device and IP/relay info. Redact sensitive details before sharing.\n",
+    ));
     out
 }
 
-fn probe_error(error: ProbeError) -> String {
+fn probe_error(error: ProbeError, en: bool) -> String {
     match error {
-        ProbeError::Timeout => "连接超时（检查服务器 7843/TCP 防火墙或网络）".into(),
-        ProbeError::Dns => "域名无法解析（检查 DNS 或域名记录）".into(),
-        ProbeError::Tls => "TLS 证书校验失败（中转码可能已过期，建议重新粘贴）".into(),
-        ProbeError::Refused => "端口拒绝连接（检查 rc-relay 服务与 7843/TCP 端口）".into(),
-        ProbeError::Unreachable => "网络不可达（检查网络连接或路由）".into(),
+        ProbeError::Timeout => tr(
+            en,
+            "连接超时（检查服务器中转 HTTPS 端口，默认 7843/TCP，或网络）",
+            "Connection timed out (check relay HTTPS port, default 7843/TCP, or network)",
+        )
+        .into(),
+        ProbeError::Dns => tr(
+            en,
+            "域名无法解析（检查 DNS 或域名记录）",
+            "DNS lookup failed (check DNS or domain records)",
+        )
+        .into(),
+        ProbeError::Tls => tr(
+            en,
+            "TLS 证书校验失败（中转码可能已过期，建议重新粘贴）",
+            "TLS certificate check failed (relay code may be outdated; try re-pasting)",
+        )
+        .into(),
+        ProbeError::Refused => tr(
+            en,
+            "端口拒绝连接（检查 rc-relay 服务与中转 HTTPS 端口，默认 7843/TCP）",
+            "Connection refused (check rc-relay service and HTTPS port, default 7843/TCP)",
+        )
+        .into(),
+        ProbeError::Unreachable => tr(
+            en,
+            "网络不可达（检查网络连接或路由）",
+            "Network unreachable (check network connection or routing)",
+        )
+        .into(),
         ProbeError::Http(status) => format!("HTTP {status}"),
-        ProbeError::Upgrade(status) => format!("/relay 返回 HTTP {status}（期望 101 WebSocket 升级）"),
+        ProbeError::Upgrade(status) => if en {
+            format!("/relay returned HTTP {status} (expected 101 WebSocket upgrade)")
+        } else {
+            format!("/relay 返回 HTTP {status}（期望 101 WebSocket 升级）")
+        },
         ProbeError::Other(message) => message,
     }
 }
@@ -855,6 +1209,7 @@ mod tests {
             device_model: "OPPO Find X5".into(),
             android_version: "14".into(),
             app_version: "0.9.5".into(),
+            lang: String::new(),
         }
     }
 
@@ -880,7 +1235,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 175)),
             max_qad_ms: Some(175),
         };
-        let rep = build_report(&env, None, Some(&nr), &own, &pub_sum, 1420);
+        let rep = build_report(&env, None, Some(&nr), &own, &pub_sum, false, 1420);
         assert!(rep.ok);
         assert_eq!(rep.level, Level::Ok);
         assert_eq!(rep.checks.len(), 5);
@@ -901,7 +1256,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 200)),
             max_qad_ms: Some(200),
         };
-        let rep = build_report(&env, None, Some(&nr), &[], &pub_sum, 1600);
+        let rep = build_report(&env, None, Some(&nr), &[], &pub_sum, false, 1600);
         assert!(rep.ok);
         assert_eq!(rep.level, Level::Warn);
         let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
@@ -925,7 +1280,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 145)),
             max_qad_ms: Some(145),
         };
-        let rep = build_report(&env, Some(&fake), Some(&nr), &[], &pub_sum, 1500);
+        let rep = build_report(&env, Some(&fake), Some(&nr), &[], &pub_sum, false, 1500);
         let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
         assert_eq!(net.level, Level::Warn);
         assert!(net.detail.contains("198.18.0.12"));
@@ -936,7 +1291,7 @@ mod tests {
         let env = sample_env("wifi");
         let mut nr = IrohNetReport::default();
         nr.captive_portal = Some(true);
-        let rep = build_report(&env, None, Some(&nr), &[], &PublicRelaySummary::default(), 2000);
+        let rep = build_report(&env, None, Some(&nr), &[], &PublicRelaySummary::default(), false, 2000);
         assert!(!rep.ok);
         assert_eq!(rep.level, Level::Error);
         let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
@@ -956,7 +1311,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 210)),
             max_qad_ms: Some(210),
         };
-        let rep = build_report(&env, None, Some(&nr), &[], &pub_sum, 1800);
+        let rep = build_report(&env, None, Some(&nr), &[], &pub_sum, false, 1800);
         assert!(rep.ok);
         assert_eq!(rep.level, Level::Warn);
         let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
@@ -971,11 +1326,12 @@ mod tests {
     #[test]
     fn offline_fast_path_reports_error() {
         let env = sample_env("none");
-        let rep = build_report(&env, None, None, &[], &PublicRelaySummary::default(), 5);
+        let rep = build_report(&env, None, None, &[], &PublicRelaySummary::default(), false, 5);
         assert!(!rep.ok);
         assert_eq!(rep.level, Level::Error);
         assert_eq!(rep.checks.len(), 1);
         assert_eq!(rep.checks[0].value, "未联网");
+        assert!(rep.plain_text.contains("dns=skipped"));
     }
 
     #[test]
@@ -984,7 +1340,7 @@ mod tests {
         env.has_internet = false;
         env.local_v4.clear();
         env.local_v6.clear();
-        let rep = build_report(&env, None, None, &[], &PublicRelaySummary::default(), 5);
+        let rep = build_report(&env, None, None, &[], &PublicRelaySummary::default(), false, 5);
         assert!(!rep.ok);
         assert_eq!(rep.level, Level::Error);
         assert_eq!(rep.checks.len(), 1);
@@ -1007,7 +1363,7 @@ mod tests {
             .unwrap();
         let err = rt
             .block_on(probes::probe_https(&[url], rc_relay::tls::ca()))
-            .map_err(probe_error)
+            .map_err(|e| probe_error(e, false))
             .expect_err("closed port must fail");
         assert!(
             err.contains("端口拒绝连接"),
@@ -1032,7 +1388,7 @@ mod tests {
             ws_upgrade_err: Some("/relay 返回 HTTP 502（期望 101 WebSocket 升级）".into()),
             is_lan_relay: false,
         }];
-        let rep = build_report(&env, None, Some(&nr), &own, &PublicRelaySummary::default(), 300);
+        let rep = build_report(&env, None, Some(&nr), &own, &PublicRelaySummary::default(), false, 300);
         let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
         assert_eq!(net.level, Level::Ok);
         assert!(net.value.contains("虚拟局域网"));
@@ -1061,7 +1417,7 @@ mod tests {
             host: "sg.example.com".into(),
             ip: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
         };
-        let rep = build_report(&env, Some(&sink), Some(&nr), &own, &PublicRelaySummary::default(), 400);
+        let rep = build_report(&env, Some(&sink), Some(&nr), &own, &PublicRelaySummary::default(), false, 400);
         let dns = rep.checks.iter().find(|c| c.id == "dns-sinkhole").expect("sinkhole check");
         assert_eq!(dns.level, Level::Error);
         assert!(dns.detail.contains("0.0.0.0"));

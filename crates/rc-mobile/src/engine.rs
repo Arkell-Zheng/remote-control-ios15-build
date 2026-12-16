@@ -21,6 +21,7 @@ use rc_ident::{
 use rc_audio::{SAMPLE_RATE, normalize_lossless_rate};
 use rc_net::{discovery, net::selected_path_sample, read_msg};
 use rc_node::peer_book::{Ask, KEEP_WAIT, KeeperState, MeetRtt, Remember, keep_wanted, keeper_state, relay_switch};
+use rc_proto::i18n::{is_english, tr, tr_for};
 use rc_proto::proto::{
     AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, FORM_PHONE,
     FORM_TABLET, FORM_UNKNOWN, GamepadState, HOST_VOL_UNCHANGED, MEET_ALPN, Msg,
@@ -103,7 +104,7 @@ enum PeerStatus {
     Online { rtt_ms: i32, path: PathKind },
     Unreachable,
     Offline,
-    Refused(String),
+    Refused(u8),
 }
 
 struct PeerState {
@@ -353,6 +354,30 @@ pub struct PasteResult {
     pub kind: String,
     pub message: String,
     pub device_id: Option<String>,
+}
+
+fn paste_input_error_for(empty: bool, en: bool) -> PasteResult {
+    let (kind, message) = if empty {
+        ("none", tr_for(en, "请先粘贴连接码或自建中转码", "Please paste a connection code or relay code first."))
+    } else {
+        ("unknown", tr_for(
+            en, "未识别到有效的连接码（rc1...）或自建中转码（rcr1...）",
+            "No valid connection code (rc1...) or self-hosted relay code (rcr1...) found.",
+        ))
+    };
+    PasteResult { ok: false, kind: kind.into(), message: message.into(), device_id: None }
+}
+
+fn relay_timeout_for(en: bool) -> &'static str {
+    tr_for(en, "连接自建中转服务器超时", "Timed out connecting to the self-hosted relay.")
+}
+
+fn remembered_text_for(name: &str, en: bool) -> String {
+    if en { format!("You and “{name}” now remember each other.") } else { format!("已和「{name}」互相记住") }
+}
+
+fn forgotten_text_for(name: &str, en: bool) -> String {
+    if en { format!("“{name}” removed this device.") } else { format!("「{name}」把这台手机删除了") }
 }
 
 #[derive(Serialize)]
@@ -929,7 +954,7 @@ impl Engine {
                 sess.close();
                 inner
                     .cb
-                    .on_session_state(token, "disconnected", "手机在后台超过 3 分钟，已断开连接");
+                    .on_session_state(token, "disconnected", tr("手机在后台超过 3 分钟，已断开连接", "Disconnected after the app was in the background for 3 minutes."));
                 recheck_v6(&inner).await;
             }
         });
@@ -938,12 +963,7 @@ impl Engine {
     pub fn paste_code(&self, text: &str) -> PasteResult {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return PasteResult {
-                ok: false,
-                kind: "none".into(),
-                message: "请先粘贴连接码或自建中转码".into(),
-                device_id: None,
-            };
+            return paste_input_error_for(true, is_english());
         }
 
         // 1. Self-hosted relay code (`rcr1...`)
@@ -961,7 +981,7 @@ impl Engine {
                     ),
                 )
                 .await
-                .map_err(|_| anyhow!("连接自建中转服务器超时"))??;
+                .map_err(|_| anyhow!(relay_timeout_for(is_english())))??;
                 {
                     let mut st = inner.store.lock().unwrap();
                     st.add_own_relay(&urls);
@@ -975,13 +995,13 @@ impl Engine {
                 Ok(_) => PasteResult {
                     ok: true,
                     kind: "relay".into(),
-                    message: "已加入自建中转服务器".into(),
+                    message: tr("已加入自建中转服务器", "Joined the self-hosted relay.").into(),
                     device_id: None,
                 },
                 Err(e) => PasteResult {
                     ok: false,
                     kind: "relay".into(),
-                    message: format!("加入自建中转失败: {e:#}"),
+                    message: format!("{}: {e:#}", tr("加入自建中转失败", "Could not join the self-hosted relay")),
                     device_id: None,
                 },
             };
@@ -993,7 +1013,7 @@ impl Engine {
                 return PasteResult {
                     ok: false,
                     kind: "conn".into(),
-                    message: "这是当前手机自己的连接码".into(),
+                    message: tr("这是当前手机自己的连接码", "This is your own device's connection code.").into(),
                     device_id: None,
                 };
             }
@@ -1046,7 +1066,7 @@ impl Engine {
                         None => current.is_some_and(|p| p.redial_gen != 0),
                     };
                     if stale {
-                        return Err(anyhow!("设备状态已更新，请重新粘贴连接码"));
+                        return Err(anyhow!(tr("设备状态已更新，请重新粘贴连接码", "The device status changed. Paste the code again.")));
                     }
                     st.upsert_device(
                         &target,
@@ -1083,12 +1103,7 @@ impl Engine {
             };
         }
 
-        PasteResult {
-            ok: false,
-            kind: "unknown".into(),
-            message: "未识别到有效的连接码（rc1...）或自建中转码（rcr1...）".into(),
-            device_id: None,
-        }
+        paste_input_error_for(false, is_english())
     }
 
     pub fn diagnose_network(&self, env: crate::doctor::AndroidNetInfo) -> crate::doctor::DoctorReport {
@@ -1170,9 +1185,9 @@ impl Engine {
         let target: EndpointId = id_hex
             .trim()
             .parse()
-            .map_err(|_| anyhow!("无效的设备 ID"))?;
+            .map_err(|_| anyhow!(tr("无效的设备 ID", "Invalid device ID.")))?;
         if display_override.as_ref().is_some_and(|id| id.is_empty() || session_token == 0) {
-            return Err(anyhow!("An explicit display requires a nonempty ID and a nonzero session token"));
+            return Err(anyhow!(tr("指定显示器时必须提供有效的显示器 ID 和非零会话标识", "An explicit display requires a nonempty ID and a nonzero session token")));
         }
         let generation = self.inner.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
         // Replacing a session must not schedule the idle-only IPv6 endpoint rebuild.
@@ -1470,7 +1485,7 @@ impl Engine {
             let mut slot = self.inner.session.lock().unwrap();
             if self.inner.session_gen.load(Ordering::SeqCst) != generation {
                 sess.close();
-                return Err(anyhow!("The connection was superseded"));
+                return Err(anyhow!(tr("已发起新的连接", "The connection was superseded")));
             }
             let away = self.inner.is_background();
             sess.send(Msg::Throttle { fps: if away { THROTTLE_AWAY } else { 0 } });
@@ -2074,7 +2089,7 @@ impl Engine {
         match act {
             Act::Both => {
                 let name = shown_name(&self.inner, &target);
-                self.inner.cb.on_notice(0, &format!("已和「{name}」互相记住"));
+                self.inner.cb.on_notice(0, &remembered_text_for(&name, is_english()));
                 emit_devices(&self.inner);
             }
             Act::Asked(wake) => {
@@ -2096,7 +2111,7 @@ impl Engine {
             befriend(&mut st, p, target, true, &self.inner.guests_wake);
         }
         let name = shown_name(&self.inner, &target);
-        self.inner.cb.on_notice(0, &format!("已和「{name}」互相记住"));
+        self.inner.cb.on_notice(0, &remembered_text_for(&name, is_english()));
         emit_devices(&self.inner);
     }
 
@@ -2160,6 +2175,12 @@ impl Engine {
             w.notify_one();
             emit_devices(&self.inner);
         }
+    }
+
+    pub fn set_language(&self, lang: &str) {
+        rc_proto::i18n::set_lang(lang);
+        // Refresh fallback device names and refusals without repeating the handshake.
+        emit_devices(&self.inner);
     }
 
     /// Rename this phone. Computers learn names during the meet handshake, so every
@@ -2572,7 +2593,12 @@ async fn sync_own_relay_guests(inner: &Arc<Inner>) -> bool {
                 if peers.get(&id).is_none_or(|p| !p.matches_dial(&key)) { continue; }
                 forget_peer_local(&mut st, &mut peers, &id, &inner.guests_wake);
             }
-            inner.cb.on_notice(0, &format!("中转服务器已移除了「{name}」"));
+            let notice = if is_english() {
+                format!("The relay removed “{name}”.")
+            } else {
+                format!("中转服务器已移除了「{name}」")
+            };
+            inner.cb.on_notice(0, &notice);
         }
         emit_devices(inner);
     }
@@ -3125,14 +3151,20 @@ fn heard(
             let name = name();
             befriend(st, p, from, event == EVENT_ASK, guests);
             return Some(if event == EVENT_ASK {
-                format!("已和「{name}」互相记住")
+                remembered_text_for(&name, is_english())
+            } else if is_english() {
+                format!("“{name}” accepted. Both devices now remember each other.")
             } else {
                 format!("「{name}」同意了，已互相记住")
             });
         }
         Remember::Prompt => {
             p.ask = Ask::In;
-            return Some(format!("「{}」想记住这台手机", name()));
+            return Some(if is_english() {
+                format!("“{}” wants to remember this device.", name())
+            } else {
+                format!("「{}」想记住这台手机", name())
+            });
         }
         Remember::Declined => {
             p.ask = Ask::None;
@@ -3143,13 +3175,17 @@ fn heard(
                 guests.notify_one();
             }
             if ask == Ask::Out || listed {
-                return Some(format!("「{}」没有同意", name()));
+                return Some(if is_english() {
+                    format!("“{}” declined the request.", name())
+                } else {
+                    format!("「{}」没有同意", name())
+                });
             }
         }
         Remember::Forget => {
             let name = name();
             forget_peer_local(st, peers, &from, guests);
-            return Some(format!("「{name}」把这台手机删除了"));
+            return Some(forgotten_text_for(&name, is_english()));
         }
         Remember::Ignore => {}
     }
@@ -3181,7 +3217,7 @@ fn on_hi(
             had
         };
         if notify {
-            inner.cb.on_notice(0, &format!("「{shown}」把这台手机删除了"));
+            inner.cb.on_notice(0, &forgotten_text_for(&shown, is_english()));
         }
         return Msg::MeetWelcome {
             name: inner.device_name.lock().unwrap().clone(),
@@ -3687,7 +3723,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     if event == EVENT_FORGET || reason == REFUSE_FORGOTTEN {
                         if event != EVENT_FORGET && st.is_remembered(&id) {
                             let name = st.alias_for(&id.to_string()).unwrap_or(&p.name);
-                            notice = Some(format!("「{name}」把这台手机删除了"));
+                            notice = Some(forgotten_text_for(name, is_english()));
                         }
                         p.status = PeerStatus::Checking;
                         forget_peer_local(&mut st, &mut peers, &id, &inner.guests_wake);
@@ -3695,7 +3731,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     } else {
                         p.token = None;
                         p.ask = Ask::None;
-                        p.status = PeerStatus::Refused(rc_node::peer_book::refusal_text(reason).into());
+                        p.status = PeerStatus::Refused(reason);
                         p.fails = p.fails.saturating_add(1);
                         Some(rc_node::peer_book::redial_wait(p.fails).max(Duration::from_secs(8)))
                     }
@@ -3782,14 +3818,16 @@ fn emit_devices(inner: &Arc<Inner>) {
                 }
                 PeerStatus::Unreachable => ("unreachable".into(), 0, "none".into(), String::new()),
                 PeerStatus::Offline => ("offline".into(), 0, "none".into(), String::new()),
-                PeerStatus::Refused(e) => ("refused".into(), 0, "none".into(), e.clone()),
+                PeerStatus::Refused(reason) => (
+                    "refused".into(), 0, "none".into(), rc_node::peer_book::refusal_text(*reason).into(),
+                ),
             };
             let id_str = id.to_string();
             let short_id = id_str.chars().take(8).collect::<String>();
             let display_name = if let Some(alias) = st.alias_for(&id_str) {
                 alias.to_string()
             } else if p.name.is_empty() {
-                format!("电脑 {short_id}")
+                format!("{} {short_id}", tr("电脑", "Computer"))
             } else {
                 p.name.clone()
             };
@@ -3917,6 +3955,28 @@ mod keep_tests {
 
     fn url(s: &str) -> RelayUrl {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn paste_and_timeout_errors_follow_the_selected_language() {
+        for (en, paste, invalid, timeout) in [
+            (false, "请先粘贴", "未识别到有效", "连接自建中转服务器超时"),
+            (true, "Please paste", "No valid", "Timed out connecting to the self-hosted relay."),
+        ] {
+            for (empty, kind, prefix) in [(true, "none", paste), (false, "unknown", invalid)] {
+                let error = paste_input_error_for(empty, en);
+                assert!(!error.ok);
+                assert!(error.device_id.is_none());
+                assert_eq!(error.kind, kind);
+                assert!(error.message.starts_with(prefix));
+                if !empty {
+                    assert!(error.message.contains("rc1...") && error.message.contains("rcr1..."));
+                }
+            }
+            assert_eq!(relay_timeout_for(en), timeout);
+            assert!(remembered_text_for("Test", en).contains(if en { "“Test”" } else { "「Test」" }));
+            assert!(forgotten_text_for("Test", en).contains(if en { "removed" } else { "删除" }));
+        }
     }
 
     #[tokio::test]

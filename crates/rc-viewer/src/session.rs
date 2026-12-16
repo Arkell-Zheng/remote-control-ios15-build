@@ -21,6 +21,7 @@ use rc_net::net::{FastRtt, PathKind, has_self_hosted_relay, public_index, public
 use rc_net::read_msg;
 use rc_net::select::same_relay;
 use rc_proto::{
+    i18n::{is_english, tr, tr_for},
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
@@ -463,37 +464,66 @@ pub fn capture_failure_text(label: &str, reason: &[u8]) -> String {
 }
 
 fn close_reason_text(err: &ConnectionError) -> String {
-    if let ConnectionError::ApplicationClosed(ac) = err {
-        let code: u64 = ac.error_code.into_inner();
-        return match code as u32 {
-            0 => "已断开连接".into(),
-            CLOSE_NOT_MET => "对方还不认识这台手机，请先保持同一局域网或粘贴连接码".into(),
-            CLOSE_BUSY => "对方电脑正被其他设备控制，或正在等待确认".into(),
-            CLOSE_SHUTDOWN => "对方电脑正在关机或重启".into(),
-            CLOSE_STOPPED => "对方电脑的远控程序已关闭".into(),
-            CLOSE_DENIED => "对方拒绝了连接请求".into(),
-            CLOSE_NO_ANSWER => "对方 30 秒内未点击允许".into(),
-            CLOSE_LOCKED => "对方电脑已锁屏（仅设为「我的电脑」可锁屏直连）".into(),
-            CLOSE_NO_DIRECT => "未能建立直连或自建中转通道".into(),
-            CLOSE_DISCONNECTED => "对方已主动断开连接".into(),
-            CLOSE_DISPLAY_UNAVAILABLE => "目标显示器不可用".into(),
-            CLOSE_CAPTURE_FAILED => capture_failure_text("对方无法采集画面", &ac.reason),
-            CLOSE_HANDOFF => "对方服务正在切换，请重试".into(),
-            other => format!("连接已关闭 (code {other})"),
-        };
-    }
-    format!("连接已中断: {err}")
+    close_reason_text_for(err, is_english())
+}
+
+fn close_reason_text_for(err: &ConnectionError, en: bool) -> String {
+    let ConnectionError::ApplicationClosed(ac) = err else {
+        return format!("{}: {err}", tr_for(en, "连接已中断", "Connection interrupted"));
+    };
+    match ac.error_code.into_inner() as u32 {
+        0 => tr_for(en, "已断开连接", "Disconnected"),
+        CLOSE_NOT_MET => tr_for(
+            en, "对方还不认识这台手机，请先保持同一局域网或粘贴连接码",
+            "The computer doesn't recognize this device. Join the same local network or paste a connection code.",
+        ),
+        CLOSE_BUSY => tr_for(
+            en, "对方电脑正被其他设备控制，或正在等待确认",
+            "The computer is already being controlled or waiting for approval.",
+        ),
+        CLOSE_SHUTDOWN => tr_for(en, "对方电脑正在关机或重启", "The computer is shutting down or restarting."),
+        CLOSE_STOPPED => tr_for(en, "对方电脑的远控程序已关闭", "Remote Control is closed on the computer."),
+        CLOSE_DENIED => tr_for(en, "电脑端未允许此连接", "The computer denied this connection."),
+        CLOSE_NO_ANSWER => tr_for(en, "电脑端未确认连接请求", "The computer did not confirm the connection request."),
+        CLOSE_LOCKED => tr_for(
+            en,
+            "对方电脑已锁屏。如需锁屏连接，请在电脑端开启「允许锁屏控制」并将本设备设为「我的设备」",
+            "The computer is locked. To connect, enable control while locked on the computer and add this device to My Devices.",
+        ),
+        CLOSE_NO_DIRECT => tr_for(en, "未能建立直连或自建中转通道", "Couldn't connect directly or through a self-hosted relay."),
+        CLOSE_DISCONNECTED => tr_for(en, "对方已主动断开连接", "The computer ended the connection."),
+        CLOSE_DISPLAY_UNAVAILABLE => tr_for(en, "目标显示器不可用", "The requested display is unavailable."),
+        CLOSE_CAPTURE_FAILED => return capture_failure_text(
+            tr_for(en, "对方无法采集画面", "The computer couldn't capture the screen"), &ac.reason,
+        ),
+        CLOSE_HANDOFF => tr_for(en, "对方服务正在切换，请重试", "The computer is switching services. Try again."),
+        other => return format!("{} (code {other})", tr_for(en, "连接已关闭", "Connection closed")),
+    }.into()
 }
 
 fn hint_text(what: u8) -> &'static str {
+    hint_text_for(what, is_english())
+}
+
+fn hint_text_for(what: u8, en: bool) -> &'static str {
     match what {
         HINT_NONE => "",
-        HINT_NO_DISPLAY => "对方电脑当前没有可用显示器",
-        HINT_RDP => "对方正处于 Windows 远程桌面 (RDP) 会话中，断开 RDP 后画面会自动恢复",
-        HINT_UAC => "对方处于 UAC 权限弹窗界面（需在电脑上操作）",
-        HINT_LOCKED => "对方电脑已锁屏",
-        HINT_MAC_PERMISSION => "对方的 Mac 还没允许录制屏幕：请对方在 系统设置 › 隐私与安全性 › 录屏与系统录音（及辅助功能）里打开 Remote Control，再重新打开它",
-        _ => "对方暂时无法发送画面",
+        HINT_NO_DISPLAY => tr_for(en, "对方电脑当前没有可用显示器", "The computer has no available display."),
+        HINT_RDP => tr_for(
+            en, "对方正处于 Windows 远程桌面 (RDP) 会话中，断开 RDP 后画面会自动恢复",
+            "The computer is in a Windows Remote Desktop (RDP) session. Video will resume when RDP disconnects.",
+        ),
+        HINT_UAC => tr_for(
+            en, "对方处于 UAC 权限弹窗界面（需在电脑上操作）",
+            "Respond to the User Account Control (UAC) prompt on the computer.",
+        ),
+        HINT_LOCKED => tr_for(en, "对方电脑已锁屏", "The computer is locked."),
+        HINT_MAC_PERMISSION => tr_for(
+            en,
+            "对方的 Mac 还没允许录制屏幕：请对方在 系统设置 › 隐私与安全性 › 录屏与系统录音（及辅助功能）里打开 Remote Control，再重新打开它",
+            "On the Mac, open System Settings › Privacy & Security. Allow Remote Control under Screen & System Audio Recording and Accessibility, then reopen the app.",
+        ),
+        _ => tr_for(en, "对方暂时无法发送画面", "The computer can't send video right now."),
     }
 }
 
@@ -584,7 +614,7 @@ impl Peer {
             proof.clone(),
         )
         .await
-        .map_err(|e| format!("初始化线路失败: {e:#}"))?;
+        .map_err(|e| format!("{}: {e:#}", tr("初始化线路失败", "Could not initialize the route")))?;
         Ok(Line { ep, shared: false, proof, relay_only })
     }
 
@@ -668,12 +698,18 @@ impl Peer {
         }
         let conn = match outcome.result {
             rc_net::net::DialResult::Connected(c) => c,
-            rc_net::net::DialResult::Failed(e) => return Err(DialErr::Retry(format!("连接失败: {e:#}"))),
+            rc_net::net::DialResult::Failed(e) => return Err(DialErr::Retry(format!("{}: {e:#}", tr("连接失败", "Connection failed")))),
             rc_net::net::DialResult::TimedOut => {
                 return Err(DialErr::Retry(if line.relay_only {
-                    "自建中转连接超时，请确认电脑与手机已接入同一中转".into()
+                    tr(
+                        "自建中转连接超时，请确认电脑在线、双方可访问该中转且已获授权",
+                        "Relay connection timed out. Check that the computer is online and both devices can access and use this relay.",
+                    ).into()
                 } else {
-                    "连接超时，请确认电脑在线或已加入同一自建中转".into()
+                    tr(
+                        "连接超时，请确认电脑在线或双方有可用的直连/自建中转线路",
+                        "Connection timed out. Check that the computer is online and reachable directly or through a self-hosted relay.",
+                    ).into()
                 }));
             }
         };
@@ -688,11 +724,11 @@ impl Peer {
                 {
                     return Err(DialErr::Fatal(close_reason_text(r)));
                 }
-                return Err(DialErr::Retry(format!("打开控制通道失败: {e:#}")));
+                return Err(DialErr::Retry(format!("{}: {e:#}", tr("打开控制通道失败", "Could not open the control channel"))));
             }
             Err(_) => {
                 conn.close(0u32.into(), b"open_bi_timeout");
-                return Err(DialErr::Retry("打开控制通道超时".into()));
+                return Err(DialErr::Retry(tr("打开控制通道超时", "Timed out opening the control channel.").into()));
             }
         };
 
@@ -717,7 +753,7 @@ impl Peer {
             {
                 return Err(DialErr::Fatal(close_reason_text(r)));
             }
-            return Err(DialErr::Retry(format!("发送握手失败: {e:#}")));
+            return Err(DialErr::Retry(format!("{}: {e:#}", tr("发送握手失败", "Could not send the handshake"))));
         }
         if vs.watch_windows != WIN_WATCH_FULL {
             let _ = send
@@ -844,7 +880,7 @@ async fn rejoin(
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err("重连超时，连接已断开".into());
+            return Err(tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.").into());
         }
         if line.relay_only && !testing_relay() && started.elapsed() >= RELAY_TRY {
             tracing::info!("rejoin: relay only failed for {} s, going auto", RELAY_TRY.as_secs());
@@ -852,7 +888,7 @@ async fn rejoin(
             *line = peer.open(false).await?;
             *ep_slot.lock().unwrap() = line.own_ep();
             cb.on_route_changed(token, false);
-            cb.on_notice(token, "中转连不上，已改回自动线路");
+            cb.on_notice(token, tr("中转连不上，已改回自动线路", "Relay unreachable. Switched back to automatic routing."));
         }
         let wait = match why {
             Rejoin::Lost => rejoin_backoff(tries),
@@ -1177,7 +1213,7 @@ async fn run_session(
     cb: Arc<dyn Callback>,
     token: u64,
 ) {
-    cb.on_session_state(token, "connecting", "正在连接电脑…");
+    cb.on_session_state(token, "connecting", tr("正在连接电脑…", "Connecting to the computer…"));
 
     let (_, init_own, init_extra) = (peer.candidates)();
     let can_relay_only = has_self_hosted_relay(&init_own, &init_extra);
@@ -1197,7 +1233,7 @@ async fn run_session(
             // Just like Windows viewer (`RELAY_TRY`): if saved relay-only fails at initial connect,
             // fall back automatically to Auto route so the user is never locked out.
             cb.on_route_changed(token, false);
-            cb.on_notice(token, "中转连接失败，已自动切回自动线路");
+            cb.on_notice(token, tr("中转连接失败，已自动切回自动线路", "Relay connection failed. Switched back to automatic routing."));
             match peer.connect(false, display_override.as_deref()).await {
                 Ok(parts) => parts,
                 Err(err2) => {
@@ -1256,7 +1292,7 @@ async fn run_session(
         cb.on_session_state(
             token,
             "error",
-            &format!("Could not start video frame worker: {err}"),
+            &format!("{}: {err}", tr("无法启动视频帧处理线程", "Could not start video frame worker")),
         );
         return;
     }
@@ -1373,7 +1409,7 @@ async fn run_session(
                 } else if picture_due.is_some_and(|due| now >= due) && !tasks.first_video.received.load(Ordering::Relaxed) {
                     tasks.abort_all();
                     conn.close(0u32.into(), b"no first video frame");
-                    cb.on_session_state(token, "disconnected", "已连接，但 10 秒内未收到完整视频帧");
+                    cb.on_session_state(token, "disconnected", tr("已连接，但 10 秒内未收到完整视频帧", "Connected, but no complete video frame arrived within 10 seconds."));
                     line.close().await;
                     return;
                 } else {
@@ -1389,20 +1425,20 @@ async fn run_session(
                 }
                 if want && !can_relay_only {
                     cb.on_route_changed(token, false);
-                    cb.on_notice(token, "当前没有可用的自建中转服务器");
+                    cb.on_notice(token, tr("当前没有可用的自建中转服务器", "No self-hosted relay is available."));
                     continue;
                 }
                 if fail_pending_display(&initial_display) {
                     tasks.abort_all();
                     conn.close(0u32.into(), b"display switch interrupted");
-                    cb.on_session_state(token, "disconnected", "The route changed before the selected display was ready.");
+                    cb.on_session_state(token, "disconnected", tr("所选显示器就绪前线路已切换", "The route changed before the selected display was ready."));
                     line.close().await;
                     return;
                 }
                 cb.on_notice(token, if want {
-                    "正在切换到只走中转…"
+                    tr("正在切换到只走中转…", "Switching to relay only…")
                 } else {
-                    "正在切换到自动线路…"
+                    tr("正在切换到自动线路…", "Switching to automatic routing…")
                 });
 
                 // Manual route switches don't emit "connecting". Don't keep the previous
@@ -1419,9 +1455,9 @@ async fn run_session(
                     Ok(parts) => {
                         cb.on_route_changed(token, want);
                         cb.on_notice(token, if want {
-                            "已切到只走中转"
+                            tr("已切到只走中转", "Switched to relay only.")
                         } else {
-                            "已切到自动线路"
+                            tr("已切到自动线路", "Switched to automatic routing.")
                         });
                         Ok(parts)
                     }
@@ -1430,13 +1466,13 @@ async fn run_session(
                         // Primary relay + 只走中转 is an explicit test of that relay:
                         // never fall back to direct/auto (matching Windows `view.rs`).
                         cb.on_route_changed(token, true);
-                        cb.on_notice(token, "首选自建中转连接失败，未回退直连");
+                        cb.on_notice(token, tr("首选自建中转连接失败，未回退直连", "The preferred relay failed. No direct connection was attempted."));
                         Err(err1)
                     }
                     Err(_) => {
                         let fallback = !want;
                         cb.on_route_changed(token, fallback);
-                        cb.on_notice(token, "切换线路失败，正在恢复原线路…");
+                        cb.on_notice(token, tr("切换线路失败，正在恢复原线路…", "Route switch failed. Restoring the previous route…"));
                         peer.connect(fallback, None).await
                     }
                 };
@@ -1462,7 +1498,7 @@ async fn run_session(
                 if fail_pending_display(&initial_display) {
                     tasks.abort_all();
                     let reason = conn.close_reason().as_ref().map(close_reason_text)
-                        .unwrap_or_else(|| "The connection ended before the selected display was ready.".into());
+                        .unwrap_or_else(|| tr("所选显示器就绪前连接已中断", "The connection ended before the selected display was ready.").into());
                     conn.close(0u32.into(), b"display switch interrupted");
                     if !cancel.load(Ordering::Relaxed) {
                         cb.on_session_state(token, "disconnected", &reason);
@@ -1496,18 +1532,18 @@ async fn run_session(
                 Msg::Hint { what: HINT_NO_DISPLAY } if fail_pending_display(&initial_display) => {
                     tasks.abort_all();
                     conn.close(0u32.into(), b"display unavailable");
-                    cb.on_session_state(token, "disconnected", "The selected display is no longer available.");
+                    cb.on_session_state(token, "disconnected", tr("所选显示器已不可用", "The selected display is no longer available."));
                     line.close().await;
                     return;
                 }
                 Msg::Waiting => {
                     consent = true;
-                    cb.on_session_state(token, "waiting_consent", "等待对方在电脑上点击「允许」…");
+                    cb.on_session_state(token, "waiting_consent", tr("等待对方在电脑上点击「允许」…", "Waiting for someone to click Allow on the computer…"));
                 }
                 Msg::Paused { on } => {
                     paused = on;
                     if on {
-                        cb.on_session_state(token, "paused", "正在尝试建立直连，画面已暂停…");
+                        cb.on_session_state(token, "paused", tr("正在尝试建立直连，画面已暂停…", "Video paused while trying a direct connection…"));
                     } else if connected_notified {
                         cb.on_session_state(token, "connected", "");
                     }
@@ -1520,7 +1556,7 @@ async fn run_session(
                     live = true;
                     consent = false;
                     if rejoin_since.take().is_some() {
-                        cb.on_notice(token, "已重连");
+                        cb.on_notice(token, tr("已重连", "Reconnected."));
                     }
                     if !connected_notified {
                         connected_notified = true;
@@ -1541,7 +1577,7 @@ async fn run_session(
                     if display_failed {
                         tasks.abort_all();
                         conn.close(0u32.into(), b"display unavailable");
-                        cb.on_session_state(token, "disconnected", "The selected display is no longer available.");
+                        cb.on_session_state(token, "disconnected", tr("所选显示器已不可用", "The selected display is no longer available."));
                         line.close().await;
                         return;
                     }
@@ -1726,7 +1762,7 @@ async fn run_session(
             if fail_pending_display(&initial_display) {
                 conn.close(0u32.into(), b"display switch interrupted");
                 if !cancel.load(Ordering::Relaxed) {
-                    cb.on_session_state(token, "disconnected", "The connection was interrupted before the selected display was ready.");
+                    cb.on_session_state(token, "disconnected", tr("所选显示器就绪前连接已中断", "The connection ended before the selected display was ready."));
                 }
                 line.close().await;
                 return;
@@ -1736,8 +1772,8 @@ async fn run_session(
                 token,
                 "connecting",
                 match why {
-                    Rejoin::Handoff => "对方正在切换后台服务，重连中…",
-                    Rejoin::Lost => "连接中断，重连中…",
+                    Rejoin::Handoff => tr("对方正在切换后台服务，重连中…", "The computer is switching background services. Reconnecting…"),
+                    Rejoin::Lost => tr("连接中断，重连中…", "Connection interrupted. Reconnecting…"),
                 },
             );
             // Clear stale hints/host cursor after emitting "connecting" so iOS redial detection
@@ -1799,7 +1835,7 @@ async fn run_session(
     if !cancel.load(Ordering::Relaxed) {
         let reason = match conn.close_reason() {
             Some(err) => close_reason_text(&err),
-            None => "连接已断开".into(),
+            None => tr("连接已断开", "Disconnected.").into(),
         };
         cb.on_session_state(token, "disconnected", &reason);
     }
@@ -1877,14 +1913,15 @@ fn flush_takeover_ctrl(
     }
 
     if dropped_driver_install {
-        cb.on_vdriver_status(token, 3, "线路切换中，请重试安装驱动");
-        cb.on_vdisplay_error(token, "线路切换中，请重试安装驱动");
+        let message = tr("线路切换中，请重试安装驱动", "The route is changing. Retry the driver installation.");
+        cb.on_vdriver_status(token, 3, message);
+        cb.on_vdisplay_error(token, message);
     }
     if dropped_gamepad_driver_install {
-        cb.on_gamepad_driver_status(token, 3, "线路切换中，请重试安装手柄驱动");
+        cb.on_gamepad_driver_status(token, 3, tr("线路切换中，请重试安装手柄驱动", "The route is changing. Retry the gamepad driver installation."));
     }
     if dropped_vdisplay_op {
-        cb.on_vdisplay_error(token, "线路切换中，请重试显示操作");
+        cb.on_vdisplay_error(token, tr("线路切换中，请重试显示操作", "The route is changing. Retry the display operation."));
     }
     if resync_audio {
         let _ = out_tx.send(Msg::Audio((peer.audio.build_cfg)()));
@@ -2292,6 +2329,27 @@ mod tests {
         assert!(queue.inner.lock().unwrap().frames.is_empty());
         assert!(matches!(queue.push(frame(0, true)), FramePush::Queued));
         assert_eq!(queue.pop().unwrap().frame, 0);
+    }
+
+    #[test]
+    fn close_reasons_and_hints_follow_the_selected_language() {
+        let failed = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: CLOSE_CAPTURE_FAILED.into(),
+            reason: b"detail".as_slice().into(),
+        });
+        for (en, locked, capture, unknown) in [
+            (false, "已锁屏", "无法采集画面", "暂时无法发送画面"),
+            (true, "is locked", "capture the screen", "can't send video"),
+        ] {
+            assert!(close_reason_text_for(&app_close(CLOSE_LOCKED), en).contains(locked));
+            assert!(close_reason_text_for(&failed, en).contains(capture));
+            assert!(close_reason_text_for(&failed, en).ends_with(": detail"));
+            assert!(close_reason_text_for(&app_close(9999), en).contains("code 9999"));
+            assert_eq!(hint_text_for(HINT_NONE, en), "");
+            assert!(hint_text_for(HINT_LOCKED, en).contains(locked));
+            assert!(hint_text_for(HINT_RDP, en).contains("RDP"));
+            assert!(hint_text_for(255, en).contains(unknown));
+        }
     }
 
     #[test]

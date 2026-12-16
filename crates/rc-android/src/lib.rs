@@ -701,6 +701,19 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetDevice
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetLanguage(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    lang: JString<'_>,
+) {
+    let lang = jstr(&mut env, lang);
+    rc_proto::i18n::set_lang(&lang);
+    if let Some(eng) = get_engine() {
+        eng.set_language(&lang);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetSelfForm(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
@@ -792,7 +805,7 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativePasteCode
         None => engine::PasteResult {
             ok: false,
             kind: "none".into(),
-            message: "引擎尚未初始化".into(),
+            message: rc_proto::i18n::tr("引擎尚未初始化", "Engine not initialized").into(),
             device_id: None,
         },
     };
@@ -828,7 +841,7 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
             rc_proto::proto::WIN_WATCH_FULL,
             session_token as u64,
         ),
-        None => Err(anyhow::anyhow!("引擎尚未初始化")),
+        None => Err(anyhow::anyhow!("{}", rc_proto::i18n::tr("引擎尚未初始化", "Engine not initialized"))),
     };
     match res {
         Ok(()) => to_jstring(&mut env, ""),
@@ -1411,13 +1424,20 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDiagnoseN
         None => doctor::DoctorReport {
             ok: false,
             level: doctor::Level::Error,
-            summary: "引擎尚未初始化".into(),
+            summary: rc_proto::i18n::tr("引擎尚未初始化", "Engine not initialized").into(),
             elapsed_ms: 0,
             checks: Vec::new(),
-            plain_text: "Remote Control Android 网络检测失败：引擎尚未初始化\n".into(),
+            plain_text: rc_proto::i18n::tr(
+                "Remote Control Android 网络检测失败：引擎尚未初始化\n",
+                "Remote Control Android network check failed: engine not initialized\n",
+            ).into(),
         },
     };
-    let json = serde_json::to_string(&report)
-        .unwrap_or_else(|_| r#"{"ok":false,"level":"error","summary":"序列化失败","elapsed_ms":0,"checks":[],"plain_text":""}"#.into());
+    let json = serde_json::to_string(&report).unwrap_or_else(|_| {
+        format!(
+            r#"{{"ok":false,"level":"error","summary":"{}","elapsed_ms":0,"checks":[],"plain_text":""}}"#,
+            rc_proto::i18n::tr("序列化失败", "Serialization failed")
+        )
+    });
     to_jstring(&mut env, &json)
 }

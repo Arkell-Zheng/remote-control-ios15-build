@@ -73,6 +73,7 @@ void rc_set_broadcasts(const char *csv);
 /// Current LAN interface IPv4 addresses and prefix lengths, comma-separated (e.g. 192.168.1.10/24).
 void rc_set_local_subnets(const char *csv);
 void rc_set_device_name(const char *name);
+void rc_set_language(const char *lang);
 bool rc_accept_files(const char *json);
 bool rc_decline_files(const char *json);
 bool rc_send_files(const char *json);
