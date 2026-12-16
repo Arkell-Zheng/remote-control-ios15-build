@@ -88,6 +88,10 @@ struct SessionView: View {
                         .allowsHitTesting(false)
                 }
 
+                if !screen.capturingMouse {
+                    elevatedHintPill
+                }
+
                 if let req = model.incomingRememberRequest {
                     RememberRequestBanner(
                         device: req,
@@ -104,7 +108,16 @@ struct SessionView: View {
             .padding(.horizontal, Theme.Spacing.m)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .animation(Theme.Motion.quick, value: model.incomingRememberRequest?.id)
+            .animation(Theme.Motion.fade, value: model.hintCode == AppModel.elevatedHintCode)
             .onPreferenceChange(TopControlsBottomKey.self) { topControlsBottom = $0 }
+
+            if screen.capturingMouse {
+                elevatedHintPill
+                    .padding(.top, 60)
+                    .padding(.horizontal, Theme.Spacing.m)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .animation(Theme.Motion.fade, value: model.hintCode == AppModel.elevatedHintCode)
+            }
 
             if isStreaming && !screen.capturingMouse {
                 wheels
@@ -142,6 +155,29 @@ struct SessionView: View {
         .onChange(of: keyBarOpen) { _ in wakeToolbar() }
         .onChange(of: isStreaming) { streaming in
             if !streaming && keyBarOpen { closeKeyBar(restoreFocus: false) }
+        }
+    }
+
+    @ViewBuilder
+    private var elevatedHintPill: some View {
+        if model.hintCode == AppModel.elevatedHintCode && !model.hintMessage.isEmpty && isStreaming {
+            Text(model.hintMessage)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color(red: 1.0, green: 0.83, blue: 0.50))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(
+                    Capsule()
+                        .fill(Color(red: 0.10, green: 0.09, blue: 0.06).opacity(0.85))
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.40).opacity(0.5), lineWidth: 0.75)
+                        )
+                )
+                .frame(maxWidth: .infinity)
+                .allowsHitTesting(false)
+                .transition(.opacity)
         }
     }
 

@@ -7,7 +7,10 @@
 
 use std::{
     cell::RefCell,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -396,6 +399,122 @@ fn process_running(exe: &str) -> bool {
     found
 }
 
+/// Whether a Windows Mandatory Integrity Control RID is High IL (`0x3000`) or above.
+pub(crate) fn is_elevated_integrity_rid(rid: u32) -> bool {
+    rid >= 0x3000
+}
+
+/// Whether the foreground window belongs to a High-IL (or higher) process while
+/// this host runs unprivileged (non-service, Medium IL), meaning Windows UIPI
+/// will silently drop injected keyboard and mouse input to that window.
+pub fn foreground_elevated() -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, E_ACCESSDENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE},
+        Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+            TOKEN_QUERY, TokenIntegrityLevel,
+        },
+        System::Threading::{
+            GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+
+    static SELF_ELEVATED: OnceLock<bool> = OnceLock::new();
+    if enabled() || *SELF_ELEVATED.get_or_init(crate::vdisplay_driver::is_elevated) {
+        return false;
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return false;
+        }
+
+        let proc = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => HandleGuard(h),
+            Err(e) if e.code() == E_ACCESSDENIED => return true,
+            Err(_) => return false,
+        };
+
+        let mut tok = HANDLE::default();
+        match OpenProcessToken(proc.0, TOKEN_QUERY, &mut tok) {
+            Ok(()) => {}
+            Err(e) if e.code() == E_ACCESSDENIED => return true,
+            Err(_) => return false,
+        }
+        let tok = HandleGuard(tok);
+
+        let mut stack_buf = [0u64; 32];
+        let mut needed = 0u32;
+        let mut heap_buf: Vec<u64> = Vec::new();
+        let buf_ptr: *const u8 = match GetTokenInformation(
+            tok.0,
+            TokenIntegrityLevel,
+            Some(stack_buf.as_mut_ptr().cast()),
+            size_of_val(&stack_buf) as u32,
+            &mut needed,
+        ) {
+            Ok(()) => stack_buf.as_ptr().cast(),
+            Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && needed > 0 => {
+                let words = (needed as usize).div_ceil(size_of::<u64>());
+                heap_buf.resize(words, 0);
+                if GetTokenInformation(
+                    tok.0,
+                    TokenIntegrityLevel,
+                    Some(heap_buf.as_mut_ptr().cast()),
+                    (heap_buf.len() * size_of::<u64>()) as u32,
+                    &mut needed,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                heap_buf.as_ptr().cast()
+            }
+            Err(_) => return false,
+        };
+
+        if (needed as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+            return false;
+        }
+        let label = &*buf_ptr.cast::<TOKEN_MANDATORY_LABEL>();
+        let sid = label.Label.Sid;
+        if sid.0.is_null() {
+            return false;
+        }
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if count_ptr.is_null() {
+            return false;
+        }
+        let count = *count_ptr;
+        if count == 0 {
+            return false;
+        }
+        let rid_ptr = GetSidSubAuthority(sid, (count - 1) as u32);
+        if rid_ptr.is_null() {
+            return false;
+        }
+        is_elevated_integrity_rid(*rid_ptr)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -457,5 +576,21 @@ mod tests {
         assert!(allow_rdp_pipe_session(2, 4, true, true, Some("alice"), Some("admin")));
         // Non-RDP disconnected/other session -> rejected for non-admin.
         assert!(!allow_rdp_pipe_session(2, 4, false, false, None, Some("alice")));
+    }
+
+    #[test]
+    fn elevated_integrity_rid_threshold_matches_high_il() {
+        use super::is_elevated_integrity_rid;
+        assert!(!is_elevated_integrity_rid(0x1000)); // Low
+        assert!(!is_elevated_integrity_rid(0x2000)); // Medium
+        assert!(!is_elevated_integrity_rid(0x2100)); // Medium Plus
+        assert!(is_elevated_integrity_rid(0x3000)); // High
+        assert!(is_elevated_integrity_rid(0x4000)); // System
+        assert!(is_elevated_integrity_rid(0x5000)); // Protected Process
+    }
+
+    #[test]
+    fn foreground_elevated_smoke_does_not_panic() {
+        let _ = super::foreground_elevated();
     }
 }

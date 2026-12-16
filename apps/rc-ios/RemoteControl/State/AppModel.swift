@@ -178,7 +178,10 @@ final class AppModel: ObservableObject {
     static let uacHintCode = 2
     static let lockedHintCode = 3
     static let rdpHintCode = 4
+    static let elevatedHintCode = 6
     static let maxVirtualDisplays = 4
+    static func isBlockingHint(_ code: Int) -> Bool { code != 0 && code != Self.elevatedHintCode }
+    var hasBlockingHint: Bool { Self.isBlockingHint(hintCode) }
     /// The engine ends a session after this long in the background (BACKGROUND_LIMIT in engine.rs).
     static let backgroundLimit: TimeInterval = 180
 
@@ -231,13 +234,13 @@ final class AppModel: ObservableObject {
         }
         pictureInPicture.canRestore = { [weak self] in
             guard let self else { return false }
-            return self.inSession && self.phase == .connected && self.hasFirstFrame && self.hintCode == 0
+            return self.inSession && self.phase == .connected && self.hasFirstFrame && !self.hasBlockingHint
         }
         bridge.video.onFirstFrame = { [weak self] in
             guard let self, self.sessionIsAlive, !self.hasNoDisplay,
                   !(self.hasReportedMonitors && self.monitors.isEmpty) else { return }
             if self.monitorSwitch.isPending {
-                guard self.monitorSwitch.awaitsFreshPicture, self.hintCode == 0, self.backgroundSince == nil else { return }
+                guard self.monitorSwitch.awaitsFreshPicture, !self.hasBlockingHint, self.backgroundSince == nil else { return }
                 guard self.bridge.confirmInitialDisplay(sessionToken: self.sessionGeneration) else {
                     self.failMonitorSwitch("The selected display could no longer be confirmed.")
                     return
@@ -826,7 +829,7 @@ final class AppModel: ObservableObject {
         guard layer == .hub, phase == .connected else { return }
         let alreadyPreviewing = activeWindow?.hwnd == window.hwnd
         guard !monitorSwitch.isPending else { return }
-        if alreadyPreviewing, !previewNeedsFreshCapture, hasFirstFrame, hintCode == 0, window.monitor == currentMonitor {
+        if alreadyPreviewing, !previewNeedsFreshCapture, hasFirstFrame, !hasBlockingHint, window.monitor == currentMonitor {
             layer = .fullscreen
             io.async { self.bridge.setWatchWindows(WindowWatchMode.list.rawValue) }
             syncHostQuality()
@@ -841,7 +844,7 @@ final class AppModel: ObservableObject {
         activeWindow = window
         releaseAllInput()
         onPictureChange()
-        let liveDisplay = hasFirstFrame && hintCode == 0 && !previewNeedsFreshCapture
+        let liveDisplay = hasFirstFrame && !hasBlockingHint && !previewNeedsFreshCapture
             ? monitors.first(where: { $0.index == currentMonitor }) : nil
         monitorSwitch.requestFocus(target, liveDisplay: liveDisplay)
         if !monitorSwitch.keepsLivePreview {
@@ -1303,7 +1306,7 @@ final class AppModel: ObservableObject {
     // computer in the order they were made: a modifier release cannot land after the next click.
 
     /// Keyboard and pointer actions can only target a decoded frame for a live display.
-    var canSendSessionInput: Bool { backgroundSince == nil && layer == .fullscreen && phase == .connected && !previewNeedsFreshCapture && !monitorSwitch.isPending && hasFirstFrame && hintCode == 0 && !(hasReportedMonitors && monitors.isEmpty) }
+    var canSendSessionInput: Bool { backgroundSince == nil && layer == .fullscreen && phase == .connected && !previewNeedsFreshCapture && !monitorSwitch.isPending && hasFirstFrame && !hasBlockingHint && !(hasReportedMonitors && monitors.isEmpty) }
 
     func tapKey(_ scan: Int) {
         guard canSendSessionInput else { return }
@@ -1475,7 +1478,7 @@ final class AppModel: ObservableObject {
         phase = p
         if p == .connected && previous == .paused && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
             awaitNewPicture()
-        } else if p == .connected && previous == .connecting && !hasFirstFrame && hintCode == 0 && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
+        } else if p == .connected && previous == .connecting && !hasFirstFrame && !hasBlockingHint && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
             bridge.video.noteStreamInfo()
         }
         if monitorSwitch.isPending && monitorSwitch.step != .waitingForFocus && p != previous {
@@ -1533,7 +1536,7 @@ final class AppModel: ObservableObject {
 
     func onStreamInfo(width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
         guard sessionIsAlive else { return }
-        if !hasFirstFrame && hintCode == 0 && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
+        if !hasFirstFrame && !hasBlockingHint && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
             bridge.video.noteStreamInfo()
         }
         self.encoder = encoder
@@ -1558,7 +1561,7 @@ final class AppModel: ObservableObject {
         switch monitorSwitch.step {
         case .waitingForFocus:
             let wasLive = monitorSwitch.keepsLivePreview
-            switch monitorSwitch.focusReport(selected, captureChanged: captureChanged || !hasFirstFrame || hintCode != 0) {
+            switch monitorSwitch.focusReport(selected, captureChanged: captureChanged || !hasFirstFrame || hasBlockingHint) {
             case .keepStream:
                 let token = sessionGeneration
                 io.async { self.bridge.finishLivePreviewFocus(sessionToken: token) }
@@ -1716,10 +1719,12 @@ final class AppModel: ObservableObject {
 
     func onHint(code: Int, message: String) {
         guard sessionIsAlive else { return }
-        if code != 0 { pictureInPicture.cancel() }
+        let wasBlocking = hasBlockingHint
+        let isBlocking = Self.isBlockingHint(code)
+        if isBlocking { pictureInPicture.cancel() }
         let lostDisplay = hintCode != code && (code == Self.noDisplayHintCode || hintCode == Self.noDisplayHintCode)
-        let recoveredFromHint = hintCode != 0 && code == 0
-        if hintCode == 0 && code != 0 && canSendSessionInput && !lostDisplay {
+        let recoveredFromHint = wasBlocking && !isBlocking
+        if !wasBlocking && isBlocking && canSendSessionInput && !lostDisplay {
             releaseAllInput()
             onPictureChange()
         }

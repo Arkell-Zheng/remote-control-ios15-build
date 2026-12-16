@@ -777,27 +777,25 @@ impl App {
         }
 
         let retired = self.b.retired();
-        let suggest = !retired && snap.suggest.is_some() && snap.hosting.is_none();
+        let other = !retired && self.b.service_other() && !self.update_later;
+        let suggest = !retired && !other && snap.suggest.is_some() && snap.hosting.is_none();
         let idle = self.b.busy().is_none();
         dev_reveal(ui, Id::new("card-suggest"), suggest, GAP, |ui| {
             banner(
                 ui,
                 Tint::Blue,
                 Lead::Icon(ic::SERVICE),
-                tr("安装后台服务，可在锁屏界面接受控制", "Install the background service to allow control on the lock screen"),
+                tr("安装后台服务，支持操作管理员窗口、UAC 和锁屏界面", "Install the background service to control admin windows, UAC, and the lock screen"),
                 |ui| {
                     if Btn::new(tr("安装", "Install")).icon(ic::SHIELD).look(Look::Primary).enabled(idle).show(ui).clicked() {
-                        b.act("unsuggest");
                         b.service(true);
                     }
-                    if Btn::new(tr("以后", "Later")).look(Look::Ghost).show(ui).clicked() {
+                    if Btn::new(tr("以后", "Later")).look(Look::Ghost).enabled(idle).show(ui).clicked() {
                         b.act("unsuggest");
                     }
                 },
             )
         });
-
-        let other = !retired && self.b.service_other() && !self.update_later;
         let missing = self.b.service_missing();
         let mut later = false;
         dev_reveal(ui, Id::new("card-update"), other, GAP, |ui| {

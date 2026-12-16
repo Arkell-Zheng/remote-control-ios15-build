@@ -265,6 +265,13 @@ impl Node {
             BatchCode::decode(&b.code_text).is_ok_and(|c| c.controller == me && b.token_matches(&c.token))
         );
         let pending_enrolls = crate::batch::PendingEnrolls::load(&crate::batch::pending_path(&opts.key));
+        #[cfg(windows)]
+        let suggest = (!opts.service
+            && !settings.hide_service_tip
+            && crate::install::service_running() != Some(true))
+            .then(String::new);
+        #[cfg(not(windows))]
+        let suggest = None;
         let st = St {
             settings,
             store,
@@ -281,7 +288,7 @@ impl Node {
             lobby_was_open,
             notice: None,
             notice_seq: 0,
-            suggest: None,
+            suggest,
             relay_ok: BTreeMap::new(),
             relay_up: BTreeMap::new(),
             relay_active: BTreeMap::new(),

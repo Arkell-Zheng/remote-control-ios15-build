@@ -30,7 +30,7 @@ use crate::{
     net,
     pipeline::{self, PipeConfig, PipeShared},
     proto::{
-        CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, Msg, Quality,
+        CAN_HEVC, CAN_HEVC444, HINT_ELEVATED, HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, Msg, Quality,
         VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
         VdisplayHello, VdisplaySpec, read_msg,
     },
@@ -1087,7 +1087,7 @@ async fn stream(
         wtx.clone(),
     ));
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
-    tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active));
+    tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only));
     let result = control_loop(
         recv,
         &sh,
@@ -1330,7 +1330,13 @@ async fn watch_path(
 /// Tells the viewer why no picture comes (`Msg::Hint`), and when it comes
 /// again. The session stays: the capture loop keeps trying and the picture
 /// comes back by itself.
-async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedSender<Msg>, rdp_active: bool) {
+async fn watch_hint(
+    conn: Connection,
+    sh: Arc<PipeShared>,
+    wtx: mpsc::UnboundedSender<Msg>,
+    rdp_active: bool,
+    read_only: bool,
+) {
     let mut last = if rdp_active { HINT_RDP } else { HINT_NONE };
     if rdp_active { let _ = wtx.send(Msg::Hint { what: last }); }
     let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -1343,7 +1349,20 @@ async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedS
             } else if no_display {
                 HINT_NO_DISPLAY
             } else {
-                crate::desktop::secure_screen_hint()
+                let secure = crate::desktop::secure_screen_hint();
+                if secure != HINT_NONE {
+                    secure
+                } else {
+                    #[cfg(windows)]
+                    {
+                        if !read_only && crate::desktop::foreground_elevated() { HINT_ELEVATED } else { HINT_NONE }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = read_only;
+                        HINT_NONE
+                    }
+                }
             }
         }).await else { continue; };
         if hint != last {
@@ -1364,7 +1383,7 @@ fn apply_hint_change(sh: &PipeShared, last: u8, hint: u8) {
         sh.monitors.request_reopen();
         sh.notify_wake();
     }
-    if hint == HINT_NONE {
+    if matches!(hint, HINT_NONE | HINT_ELEVATED) && !matches!(last, HINT_NONE | HINT_ELEVATED) {
         sh.want_key.store(true, Ordering::Relaxed);
     }
 }
@@ -2254,6 +2273,25 @@ mod tests {
         apply_hint_change(&sh, HINT_RDP, HINT_NO_DISPLAY);
         assert!(crate::monitors::switch_pending(&sh.monitors));
         assert!(sh.monitors.requires_exact_output());
+    }
+
+    #[test]
+    fn clearing_elevated_hint_does_not_force_keyframe() {
+        use super::{HINT_ELEVATED, HINT_NO_DISPLAY, HINT_NONE, Ordering, PipeShared, apply_hint_change};
+        let sh = PipeShared::default();
+        sh.want_key.store(false, Ordering::Relaxed);
+        apply_hint_change(&sh, HINT_NONE, HINT_ELEVATED);
+        assert!(!sh.want_key.load(Ordering::Relaxed));
+
+        apply_hint_change(&sh, HINT_ELEVATED, HINT_NONE);
+        assert!(!sh.want_key.load(Ordering::Relaxed));
+
+        apply_hint_change(&sh, crate::proto::HINT_UAC, HINT_ELEVATED);
+        assert!(sh.want_key.load(Ordering::Relaxed));
+
+        sh.want_key.store(false, Ordering::Relaxed);
+        apply_hint_change(&sh, HINT_NO_DISPLAY, HINT_NONE);
+        assert!(sh.want_key.load(Ordering::Relaxed));
     }
 
     #[cfg(windows)]

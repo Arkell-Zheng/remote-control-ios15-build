@@ -168,6 +168,7 @@ data class GamepadState(
 const val HINT_NO_DISPLAY = 1
 const val HINT_RDP = 4
 const val HINT_MAC_PERMISSION = 5
+const val HINT_ELEVATED = 6
 const val MAX_VIRTUAL_DISPLAYS = 4
 
 data class MonitorInfo(

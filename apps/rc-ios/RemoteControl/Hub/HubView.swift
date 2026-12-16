@@ -424,13 +424,39 @@ struct HubDesktopTile: View {
                 .accessibilityHidden(true)
             }
         }
+        .overlay(alignment: .bottom) {
+            if isLive && model.hasFirstFrame && !showOverlay
+                && model.hintCode == AppModel.elevatedHintCode && !model.hintMessage.isEmpty
+            {
+                Text(model.hintMessage)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Color(red: 1.0, green: 0.83, blue: 0.50))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule()
+                            .fill(Color(red: 0.10, green: 0.09, blue: 0.06).opacity(0.85))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.40).opacity(0.5), lineWidth: 0.75)
+                            )
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
         .animation(Theme.Motion.fade, value: showOverlay)
+        .animation(Theme.Motion.fade, value: model.hintCode == AppModel.elevatedHintCode)
     }
 
     private var isLive: Bool { model.phase == .connected && !model.hasNoDisplay }
 
     private var showOverlay: Bool {
-        !isLive || !model.hasFirstFrame || model.hintCode != 0
+        !isLive || !model.hasFirstFrame || model.hasBlockingHint
     }
 
     private var overlay: some View {
@@ -463,7 +489,7 @@ struct HubDesktopTile: View {
             Button("取消", action: model.disconnect)
                 .glassButtonStyle()
         case .connected:
-            if model.hintCode != 0 {
+            if model.hasBlockingHint {
                 Text(model.hintMessage)
                     .font(.footnote)
                     .foregroundStyle(.orange)

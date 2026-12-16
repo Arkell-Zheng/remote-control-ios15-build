@@ -70,7 +70,7 @@ struct ConnectingOverlay: View {
             stateSymbol("exclamationmark.triangle.fill", color: .orange)
         case .waitingConsent:
             stateSymbol("hand.raised.fill", color: .yellow)
-        case .connected where model.hintCode != 0:
+        case .connected where model.hasBlockingHint:
             switch model.hintCode {
             case AppModel.rdpHintCode:
                 stateSymbol("display.trianglebadge.exclamationmark", color: .orange)
@@ -158,7 +158,7 @@ struct ConnectingOverlay: View {
             case AppModel.rdpHintCode: return "远程桌面 (RDP) 占用中"
             case AppModel.lockedHintCode: return "电脑已锁屏"
             case AppModel.uacHintCode: return "等待电脑端权限确认"
-            case 0: return "正在接收画面…"
+            case 0, AppModel.elevatedHintCode: return "正在接收画面…"
             default: return "画面暂时不可用"
             }
         case .paused: return "画面已暂停"
@@ -171,10 +171,10 @@ struct ConnectingOverlay: View {
     private var detail: String {
         switch model.phase {
         case .waitingConsent: return "请在电脑上点「允许」"
-        case .connecting: return model.hintMessage
+        case .connecting: return model.hasBlockingHint ? model.hintMessage : ""
         case .idle: return ""
         default:
-            if !model.hintMessage.isEmpty && model.phase == .connected { return model.hintMessage }
+            if model.hasBlockingHint && !model.hintMessage.isEmpty && model.phase == .connected { return model.hintMessage }
             return model.phase == .connected ? "" : model.sessionMessage
         }
     }

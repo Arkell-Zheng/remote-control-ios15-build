@@ -260,8 +260,22 @@ impl Node {
                 Ok(String::new())
             }
             "unsuggest" => {
-                self.sh.st.lock().unwrap().suggest = None;
-                Ok(String::new())
+                let mut st = self.sh.st.lock().unwrap();
+                if !st.settings.hide_service_tip {
+                    st.settings.hide_service_tip = true;
+                    if let Err(e) = st.settings.save(&store::settings_path(&self.sh.opts.key)) {
+                        st.settings.hide_service_tip = false;
+                        let prefix = crate::i18n::tr("设置保存失败：", "Failed to save settings: ");
+                        self.sh.notice(&mut st, format!("{prefix}{e:#}"));
+                        Err(e)
+                    } else {
+                        st.suggest = None;
+                        Ok(String::new())
+                    }
+                } else {
+                    st.suggest = None;
+                    Ok(String::new())
+                }
             }
             #[cfg(win_mac_desktop)]
             "vdisplay-status" => self.vdisplay_status(),

@@ -25,6 +25,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -131,6 +132,7 @@ import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
 import com.rc.android.model.GDRIVER_UNKNOWN
+import com.rc.android.model.HINT_ELEVATED
 import com.rc.android.model.HINT_MAC_PERMISSION
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HINT_RDP
@@ -1606,6 +1608,34 @@ fun FullscreenScreen(
                 onMenuExpandedChange = onMenuExpandedChange,
                 onOpenControlCenter = ::openControlCenter,
             )
+        }
+
+        // Non-blocking elevated-window warning pill (pointer-passthrough; video & input stay active)
+        AnimatedVisibility(
+            visible = state.hintCode == HINT_ELEVATED && state.hintMessage.isNotBlank() && !kbmEditing && !gamepadEditing && !menuExpanded && !inputBarOpen,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(130)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = popoverTopPadDpState.value, start = 16.dp, end = 16.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 460.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xD91A1610))
+                    .border(0.75.dp, Color(0x80FFC865), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    text = state.hintMessage,
+                    color = Color(0xFFFFD480),
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
 
         // Apple Control Center 1+4 Unified Popover Menu (dynamically clears the top capsule or live keyboard preview)

@@ -8,6 +8,10 @@ use super::control::{
 use super::decode::render_loop;
 use super::stats::{script_loop, stats_loop};
 
+fn is_blocking_hint(hint: u8) -> bool {
+    !matches!(hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED)
+}
+
 fn is_handoff_close(conn: &Connection) -> bool {
     matches!(
         conn.close_reason(),
@@ -406,7 +410,7 @@ pub(super) fn run_connected(
             let asked = Instant::now();
             let res = rt.block_on(async {
                 loop {
-                    if sh.paused.load(Ordering::SeqCst) || sh.hint.load(Ordering::SeqCst) != crate::proto::HINT_NONE {
+                    if sh.paused.load(Ordering::SeqCst) || is_blocking_hint(sh.hint.load(Ordering::SeqCst)) {
                         break Ok((1280, 720, String::new()));
                     }
                     let limit = if sh.waiting.load(Ordering::SeqCst) { 40 } else { 10 };
@@ -849,7 +853,7 @@ pub(super) fn run_connected(
                             new_conn.close(0u32.into(), b"bye");
                             return;
                         }
-                        if !rescope && (sh.paused.load(Ordering::SeqCst) || sh.hint.load(Ordering::SeqCst) != crate::proto::HINT_NONE) {
+                        if !rescope && (sh.paused.load(Ordering::SeqCst) || is_blocking_hint(sh.hint.load(Ordering::SeqCst))) {
                             break true;
                         }
                         let rem = info_deadline.saturating_duration_since(Instant::now());

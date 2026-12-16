@@ -145,6 +145,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.rc.android.model.HINT_ELEVATED
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
@@ -1653,8 +1654,31 @@ private fun HubLiveDesktop(
                 }
             }
 
+            if (state.hintCode == HINT_ELEVATED && isLive && state.hasFirstFrame && state.hintMessage.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xD91A1610))
+                        .border(0.75.dp, Color(0x80FFC865), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = state.hintMessage,
+                        color = Color(0xFFFFD480),
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
             // Theme-aware frosted overlay (`.tv-over` in android.html: light bright frost / dark obsidian frost)
-            val showOverlay = !isLive || !state.hasFirstFrame || state.hintCode != 0
+            val showBlockingHint = state.hintCode != 0 && state.hintCode != HINT_ELEVATED
+            val showOverlay = !isLive || !state.hasFirstFrame || showBlockingHint
             val showNoDisplay = showHubNoDisplay(state.sessionPhase, state.hintCode)
             val darkOverlay = c.isDark || showNoDisplay // Both no-display panels draw white text.
             val overBg = if (darkOverlay) Color(0xD10C0D12) else Color(0xDBF4F6FB)
@@ -1717,7 +1741,7 @@ private fun HubLiveDesktop(
                             }
 
                             SessionPhase.Connected -> {
-                                if (state.hintCode != 0) {
+                                if (showBlockingHint) {
                                     Text(
                                         text = state.hintMessage,
                                         color = c.warnText,

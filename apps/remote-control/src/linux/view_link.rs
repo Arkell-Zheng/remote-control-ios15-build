@@ -33,6 +33,7 @@ mod decode;
 #[derive(Default)]
 pub(super) struct State {
     pub status: String,
+    pub hint: Option<&'static str>,
     pub notice: Option<String>,
     pub ready: bool,
     pub view_only: bool,
@@ -380,11 +381,14 @@ async fn read(
                 ui.sound.set(false);
                 let _ = ui.proxy.send_event(Wake::Repaint);
             }
-            Msg::Hint { what } => ui.status(match what {
-                proto::HINT_NONE => "Connected",
-                proto::HINT_LOCKED => "Host locked",
-                proto::HINT_NO_DISPLAY => "No display",
-                _ => "Host display unavailable",
+            Msg::Hint { what } => ui.update(|s| {
+                s.hint = match what {
+                    proto::HINT_NONE => None,
+                    proto::HINT_LOCKED => Some("Host locked"),
+                    proto::HINT_NO_DISPLAY => Some("No display"),
+                    proto::HINT_ELEVATED => Some("Elevated window — install host service"),
+                    _ => Some("Host display unavailable"),
+                };
             }),
             Msg::Ping { t_us } => {
                 let _ = ctrl.send(Msg::Pong { t_us });

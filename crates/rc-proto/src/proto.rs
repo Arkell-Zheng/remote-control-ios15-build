@@ -697,6 +697,10 @@ pub const HINT_RDP: u8 = 4;
 /// Control in System Settings › Privacy & Security › Screen Recording (then
 /// reopen it). Older viewers show their generic "no picture" text.
 pub const HINT_MAC_PERMISSION: u8 = 5;
+/// No service / non-elevated Windows host: the foreground window is elevated
+/// (High IL / SYSTEM), so Windows UIPI blocks input while the picture still
+/// streams normally.
+pub const HINT_ELEVATED: u8 = 6;
 /// No service: Ctrl+Alt+Del cannot be sent.
 pub const HINT_NO_SAS: u8 = 10;
 
@@ -1677,6 +1681,7 @@ mod tests {
             Msg::BatchEnroll { name: "server-01".into(), home: "https://relay.example.com/".into(), token: [0xAB; 16], platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.2.3".into() },
             Msg::BatchEnroll { name: String::new(), home: String::new(), token: [0; 16], platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
             Msg::Hint { what: HINT_LOCKED },
+            Msg::Hint { what: HINT_ELEVATED },
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
                 list: vec![

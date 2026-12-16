@@ -382,7 +382,11 @@ impl Node {
             d.auto_accept = on;
             self.sh.save(&mut st);
             #[cfg(windows)]
-            if on && !self.sh.opts.service && crate::install::service_running().is_none() {
+            if on
+                && !self.sh.opts.service
+                && !st.settings.hide_service_tip
+                && crate::install::service_running() != Some(true)
+            {
                 st.suggest = Some(self.sh.shown_name(&st, &id));
             }
             self.sh.ensure(&mut st, id);

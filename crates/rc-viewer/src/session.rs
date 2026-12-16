@@ -24,8 +24,9 @@ use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CursorImage, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY,
-        HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX, STREAM_CLIPBOARD,
+        CLOSE_STOPPED, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
+        HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX,
+        STREAM_CLIPBOARD,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
     },
     reorder::Delivered,
@@ -493,6 +494,7 @@ fn hint_text(what: u8) -> &'static str {
         HINT_UAC => "对方处于 UAC 权限弹窗界面（需在电脑上操作）",
         HINT_LOCKED => "对方电脑已锁屏",
         HINT_MAC_PERMISSION => "对方的 Mac 还没允许录制屏幕：请对方在 系统设置 › 隐私与安全性 › 录屏与系统录音（及辅助功能）里打开 Remote Control，再重新打开它",
+        HINT_ELEVATED => "当前焦点为管理员窗口，无法远程操作；请在被控端安装后台服务或切换回普通窗口",
         _ => "对方暂时无法发送画面",
     }
 }
@@ -2317,6 +2319,16 @@ mod tests {
             assert!(!close_reason_text(&reason).contains("code"));
         }
         assert_eq!(capture_failure_text("capture", b"invalid\n@status connected"), "capture");
+    }
+
+    #[test]
+    fn elevated_hint_has_text_and_keeps_first_video_deadline() {
+        let text = hint_text(HINT_ELEVATED);
+        assert!(!text.is_empty());
+        assert_ne!(text, hint_text(255));
+        let t = tokio::time::Instant::now();
+        let mut video = FirstVideo::default();
+        assert_eq!(video.deadline(false, HINT_ELEVATED, t), Some(t + REJOIN_INFO_WAIT));
     }
 
     #[test]

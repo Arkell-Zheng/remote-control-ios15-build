@@ -412,6 +412,8 @@ pub struct Settings {
     pub host_only: bool,
     /// User dismissed the lobby banner suggesting enabling Windows transparency effects.
     pub hide_trans_tip: bool,
+    /// User dismissed the lobby banner suggesting installing the background service.
+    pub hide_service_tip: bool,
     /// Show fleet management & batch deployment UI in Settings and device menus (enabled via `set fleet on`).
     pub fleet_mode: bool,
     /// Allow remote AI / CLI `exec --admin` requests to elevate to Administrator in service mode.
@@ -440,6 +442,7 @@ impl Default for Settings {
             theme_axes: crate::theme::ThemeAxes::default(),
             host_only: false,
             hide_trans_tip: false,
+            hide_service_tip: false,
             fleet_mode: false,
             ai_admin: true,
             cmd_as_ctrl: false,
@@ -483,6 +486,7 @@ impl Settings {
                     }
                     Some(("host_only", v)) => s.host_only = v.trim() == "1",
                     Some(("hide_trans_tip", v)) => s.hide_trans_tip = v.trim() == "1",
+                    Some(("hide_service_tip", v)) => s.hide_service_tip = v.trim() == "1",
                     Some(("fleet_mode", v)) => s.fleet_mode = v.trim() == "1",
                     Some(("ai_admin", v)) => s.ai_admin = v.trim() != "0",
                     Some(("cmd_as_ctrl", v)) => s.cmd_as_ctrl = v.trim() == "1",
@@ -520,7 +524,7 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
@@ -531,6 +535,7 @@ impl Settings {
             self.theme_axes.as_str(),
             self.host_only as u8,
             self.hide_trans_tip as u8,
+            self.hide_service_tip as u8,
             self.fleet_mode as u8,
             self.ai_admin as u8,
             self.cmd_as_ctrl as u8,
@@ -808,6 +813,7 @@ mod tests {
         assert!(Settings::default().stay_awake);
         assert!(!Settings::default().host_only);
         assert!(!Settings::default().hide_trans_tip);
+        assert!(!Settings::default().hide_service_tip);
         // A phase 1 file, and switches that are gone.
         std::fs::write(&p, "name=客厅\nallow_control=1\naccept_new=0\nclipboard=0\n").unwrap();
         assert_eq!(Settings::load(&p), Settings { name: "客厅".into(), ..Settings::default() });
@@ -835,6 +841,7 @@ mod tests {
             },
             host_only: true,
             hide_trans_tip: true,
+            hide_service_tip: true,
             fleet_mode: true,
             ai_admin: false,
             cmd_as_ctrl: true,

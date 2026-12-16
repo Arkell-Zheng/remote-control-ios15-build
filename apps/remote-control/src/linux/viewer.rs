@@ -222,11 +222,12 @@ impl gui::App for Viewer {
         self.rect
     }
     fn ui(&mut self, ui: &mut egui::Ui, window: &Window) {
-        let (ready, status, displays, current, received, decoded, superseded, view_only) = {
+        let (ready, status, hint, displays, current, received, decoded, superseded, view_only) = {
             let s = self.shared.state.lock().unwrap();
             (
                 s.ready,
                 s.status.clone(),
+                s.hint,
                 s.displays.clone(),
                 s.current,
                 s.received.is_some(),
@@ -318,6 +319,11 @@ impl gui::App for Viewer {
                 ui.weak(format!("{decoded} decoded · {superseded} superseded"));
             }
         });
+        if let Some(text) = hint {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(255, 212, 128), text);
+            });
+        }
         let notice = self.shared.state.lock().unwrap().notice.clone();
         if let Some(text) = notice {
             ui.horizontal_wrapped(|ui| {

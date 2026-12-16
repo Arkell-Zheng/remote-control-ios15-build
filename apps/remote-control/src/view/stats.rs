@@ -6,7 +6,9 @@ const NO_SAS_SHOWN: Duration = Duration::from_secs(6);
 
 /// The badge and the lines under it for a hint from the host.
 pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>)> {
-    use crate::proto::{HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_RDP, HINT_UAC};
+    use crate::proto::{
+        HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_RDP, HINT_UAC,
+    };
     let row = |k: &str, v: &str| (k.to_string(), v.to_string());
     Some(match what {
         HINT_RDP => (
@@ -101,6 +103,25 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
                     "Background service is not installed on remote PC",
                 ),
             )],
+        ),
+        HINT_ELEVATED => (
+            tr("当前焦点为管理员窗口，无法远程操作", "Focused window requires administrator privileges"),
+            vec![
+                row(
+                    tr("原因", "Reason"),
+                    tr(
+                        "被控端未安装后台服务，Windows 拦截了向管理员窗口的键鼠输入",
+                        "Remote PC has no background service, so Windows blocks input to elevated windows",
+                    ),
+                ),
+                row(
+                    tr("解决", "Fix"),
+                    tr(
+                        "在被控端安装后台服务，或切换回普通窗口即可恢复控制",
+                        "Install the background service on the remote PC, or switch back to a normal window",
+                    ),
+                ),
+            ],
         ),
         _ => return None,
     })
@@ -259,7 +280,8 @@ pub(super) async fn stats_loop(
             (tr("跳帧", "Skipped frames").to_string(), format!("{skipped:.1}%")),
         ];
         let paused = sh.paused.load(Ordering::Relaxed);
-        let hint = hint_text(sh.hint.load(Ordering::Relaxed));
+        let raw_hint = sh.hint.load(Ordering::Relaxed);
+        let hint = hint_text(raw_hint);
         let no_sas = sh.no_sas.lock().unwrap().is_some_and(|t| t.elapsed() < NO_SAS_SHOWN);
         let (tone, badge) = match path {
             _ if paused => (toolbar::Tone::Bad, tr("正在找直连…", "Finding direct path…").to_string()),
@@ -267,7 +289,11 @@ pub(super) async fn stats_loop(
             net::PathKind::Relay => (toolbar::Tone::Fair, format!("{} · {path_rtt:.0} ms", tr("中转", "Relay"))),
             _ => (toolbar::Tone::Bad, path_ui.to_string()),
         };
-        let shown = hint.or_else(|| no_sas.then(|| hint_text(crate::proto::HINT_NO_SAS)).flatten());
+        let shown = if no_sas && matches!(raw_hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED) {
+            hint_text(crate::proto::HINT_NO_SAS)
+        } else {
+            hint
+        };
         match shown {
             Some((text, lines)) => toolbar::update(toolbar::Tone::Bad, text.to_string(), [lines, rows].concat(), true),
             None => toolbar::update(tone, badge, rows, paused),
