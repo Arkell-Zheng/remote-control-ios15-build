@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>Open-source, account-free cross-platform remote desktop, terminal &amp; AI Agent control tool</strong></p>
-  <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 144 fps / 4:4:4 · Two-Way File Transfer · Virtual &amp; Privacy Display · Xbox Gamepad · Self-hosted relay</p>
+  <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 4K / 144 fps / 4:4:4 · Two-Way File Transfer<br />Virtual &amp; Privacy Display · Xbox Gamepad &amp; Virtual KBM · Self-hosted relay</p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
