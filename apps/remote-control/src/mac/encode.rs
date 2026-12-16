@@ -92,7 +92,7 @@ pub struct Encoder {
     pub rekeys_on_rate_change: bool,
     pub width: u32,
     pub height: u32,
-    fps: u32,
+    pub fps: u32,
     start: Instant,
     last_pts: i64,
     force_key: bool,
@@ -277,6 +277,15 @@ fn check(st: OSStatus, what: &str) -> Result<()> {
     if st != 0 { Err(anyhow!("{what}: OSStatus {st}")) } else { Ok(()) }
 }
 
+/// VideoToolbox H.264 AutoLevel tops out at Level 5.2 (2,073,600 macroblocks/s).
+/// Setting `ExpectedFrameRate` above that passes `PrepareToEncodeFrames` but
+/// fails the first frame with `kVTParameterErr` (-12902).
+pub fn h264_max_fps(width: u32, height: u32) -> u32 {
+    const H264_L52_MAX_MBPS: u64 = 2_073_600;
+    let mbs = u64::from(width.max(1).div_ceil(16)) * u64::from(height.max(1).div_ceil(16));
+    (H264_L52_MAX_MBPS / mbs.max(1)).max(1) as u32
+}
+
 impl Encoder {
     /// An encoder for `width` x `height` NV12 pictures at up to `fps`; with
     /// `opts.yuv444`, BGRA pictures in, HEVC 4:4:4 out.
@@ -361,6 +370,12 @@ impl Encoder {
                 if low_latency { " (low latency)" } else { "" }
             );
         }
+        let fps = if codec == Codec::H264 {
+            fps.min(h264_max_fps(width, height))
+        } else {
+            fps
+        }
+        .max(1);
         let mut e = Encoder {
             session,
             sink,
@@ -371,7 +386,7 @@ impl Encoder {
             rekeys_on_rate_change: false,
             width,
             height,
-            fps: fps.max(1),
+            fps,
             start: Instant::now(),
             last_pts: -1,
             force_key: true,
@@ -601,5 +616,21 @@ impl PixelBuffer {
 impl Drop for PixelBuffer {
     fn drop(&mut self) {
         unsafe { CFRelease(self.0 as CFTypeRef) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::h264_max_fps;
+
+    #[test]
+    fn h264_level_52_fps_cap_matches_macroblock_budget() {
+        assert_eq!(h264_max_fps(2922, 1898), 95);
+        assert_eq!(h264_max_fps(3024, 1964), 89);
+        assert_eq!(h264_max_fps(3840, 2160), 64);
+        assert!(h264_max_fps(1920, 1080) >= 120);
+        assert!(h264_max_fps(2560, 1440) >= 120);
+        assert_eq!(h264_max_fps(0, 0), 2_073_600);
+        assert_eq!(h264_max_fps(u32::MAX, u32::MAX), 1);
     }
 }

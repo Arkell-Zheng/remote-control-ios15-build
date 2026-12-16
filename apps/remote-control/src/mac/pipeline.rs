@@ -842,11 +842,15 @@ fn stream(
     let refresh = source.refresh_hz();
     let full_fps = stream_fps(&quality, &cfg, refresh);
     let max_bps = stream_bps(&quality, &cfg, full.0, full.1, full_fps);
-    let ((w, h), fps) = auto.pick(quality, full, full_fps);
-    tx.configure(fps, max_bps as f64);
+    let ((w, h), requested_fps) = auto.pick(quality, full, full_fps);
+    tx.configure(requested_fps, max_bps as f64);
     let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
     let can444 = cfg.viewer444 && cfg.hevc && !quirks.no_hevc && !quirks.no_444 && can_encode_444();
-    let mut enc = new_encoder(w, h, fps, &cfg, quirks, start_bps, can444 && quality.yuv444)?;
+    let mut enc = new_encoder(w, h, requested_fps, &cfg, quirks, start_bps, can444 && quality.yuv444)?;
+    let fps = enc.fps;
+    if fps != requested_fps {
+        tx.configure(fps, max_bps as f64);
+    }
     let can444 = can444 && !quirks.no_444;
     let want = Config { width: w, height: h, fps, bgra: enc.yuv444 };
     let mut checked_444 = !enc.yuv444;
@@ -1048,14 +1052,9 @@ fn stream(
             Err(err) if enc.format == Codec::Hevc => {
                 log!("HEVC encoder failed ({err:#}); using H.264 from now on");
                 quirks.no_hevc = true;
-                if enc.yuv444 {
-                    // The capture hands over BGRA: start the picture again in 4:2:0.
-                    return Ok(Next::Picture);
-                }
-                enc = new_encoder(w, h, fps, &cfg, quirks, enc.bitrate, false)?;
-                sent_info = false;
-                pending = Some(shown_at);
-                continue;
+                // Restart the picture so H.264 picks up 4:2:0 capture and any
+                // Level 5.2 frame-rate clamp across tx, capture, info and pace.
+                return Ok(Next::Picture);
             }
             Err(err) => return Err(anyhow!(err)),
         };
