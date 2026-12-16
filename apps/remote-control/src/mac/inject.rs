@@ -644,7 +644,7 @@ impl Injector {
         }
     }
 
-    pub fn release_all(&mut self) {
+    pub fn release_all(&mut self, _reason: &str) {
         for k in std::mem::take(&mut self.keys).into_iter().rev() {
             let e = unsafe { CGEventCreateKeyboardEvent(self.src, k, false) };
             post(e);
@@ -673,11 +673,11 @@ impl Injector {
         None
     }
 
-    pub fn flush_touch_update(&mut self, _ready: &impl Fn(Rect) -> bool) {}
+    pub fn flush_touch_update(&mut self, _ready: &impl Fn(Rect) -> Option<&'static str>) {}
 
-    pub fn cancel_touch(&mut self) {}
+    pub fn cancel_touch(&mut self, _reason: &str) {}
 
-    pub fn touch(&mut self, _frame: &crate::proto::TouchFrame, _ready: &impl Fn(Rect) -> bool) {}
+    pub fn touch(&mut self, _frame: &crate::proto::TouchFrame, _ready: &impl Fn(Rect) -> Option<&'static str>) {}
 
     /// Caps Lock goes through as a key; the Mac has no Num or Scroll Lock to line up.
     pub fn sync_lock_keys(&mut self, _target: u8) {}
@@ -685,7 +685,7 @@ impl Injector {
 
 impl Drop for Injector {
     fn drop(&mut self) {
-        self.release_all();
+        self.release_all("drop");
         if !self.src.is_null() {
             unsafe { CFRelease(self.src) };
         }

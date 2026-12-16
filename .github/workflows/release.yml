@@ -409,6 +409,9 @@ jobs:
             tar -xzf /dist/*.tar.gz -C /tmp --strip-components=1
             bin=/tmp/remote-control
           else
+            if [[ $IMAGE == debian:11 ]]; then
+              sed -i 's|deb\.debian\.org|archive.debian.org|g; s|security\.debian\.org|archive.debian.org|g' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+            fi
             apt-get update
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /dist/*.deb
             bin=/usr/bin/remote-control
