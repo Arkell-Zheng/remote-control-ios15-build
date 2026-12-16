@@ -15,12 +15,12 @@ use windows::{
             Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey},
             Shell::{
                 NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
-                Shell_NotifyIconW,
+                NOTIFY_ICON_MESSAGE, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
-                AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+                AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
                 DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
-                IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
+                IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
                 PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
                 SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow,
                 ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
@@ -40,6 +40,8 @@ const CMD_OPEN: usize = 1;
 const CMD_QUIT: usize = 2;
 const CMD_RESTORE: usize = 3;
 const WM_BIND_BOSS: u32 = WM_APP + 3;
+const WM_TRAY_HINT: u32 = WM_APP + 4;
+const WM_TRAY_TEXT: u32 = WM_APP + 5;
 // Read by viewers spawned while the group is hidden.
 const BOSS_HIDDEN_PROP: PCWSTR = w!("remote-control.boss-hidden");
 use crate::hotkeys::{Action, Hotkey, Hotkeys, win};
@@ -99,9 +101,10 @@ fn set_boss_hidden(hidden: bool) {
                 crate::log!("tray: publish boss mode state: {e}");
                 return;
             }
-        } else {
-            let _ = unsafe { RemovePropW(icon, BOSS_HIDDEN_PROP) };
+        } else if boss.get().is_some() && let Err(e) = unsafe { RemovePropW(icon, BOSS_HIDDEN_PROP) } {
+            crate::log!("tray: clear boss mode state: {e}");
         }
+        let was_hidden = BOSS_HIDDEN.swap(hidden, Ordering::SeqCst);
         let msg = win::wm_boss_set();
         if msg != 0 {
             for hwnd in win::enum_session_windows(hash) {
@@ -119,6 +122,7 @@ fn set_boss_hidden(hidden: bool) {
         } else if boss.take() == Some(true) && let Some(h) = window() {
             let _ = unsafe { ShowWindowAsync(h, SW_SHOW) };
         }
+        update_icon(icon, !was_hidden);
     });
 }
 
@@ -131,6 +135,7 @@ static LOBBY: AtomicIsize = AtomicIsize::new(0);
 /// The icon's window, once it is up.
 static ICON: AtomicIsize = AtomicIsize::new(0);
 static TOLD: AtomicBool = AtomicBool::new(false);
+static BOSS_HIDDEN: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
 struct Handlers {
@@ -182,11 +187,8 @@ pub fn hide() {
             let _ = ShowWindow(h, SW_HIDE);
         }
     }
-    if !TOLD.swap(true, Ordering::SeqCst) {
-        notify(
-            crate::i18n::tr("Remote Control 还在运行", "Remote Control is still running"),
-            crate::i18n::tr("点这里的图标打开窗口，右键可以退出", "Click this icon to open the window, or right-click to quit"),
-        );
+    if !TOLD.load(Ordering::SeqCst) {
+        post_balloon(WM_TRAY_HINT);
     }
 }
 
@@ -194,13 +196,24 @@ pub fn notify_text() {
     if window().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) {
         return;
     }
-    notify("Remote Control", crate::i18n::tr("收到新文字，点击查看", "New text received. Click to view."));
+    post_balloon(WM_TRAY_TEXT);
 }
 
-fn notify(title: &str, message: &str) {
+fn tray_visible() -> bool {
+    !BOSS_HIDDEN.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst)
+}
+
+// Serialize balloon delivery with icon removal on the tray thread.
+fn post_balloon(msg: u32) {
     let icon = ICON.load(Ordering::SeqCst);
-    if icon == 0 { return; }
-    let mut nid = notify_data(HWND(icon as *mut _));
+    if icon == 0 || !tray_visible() { return; }
+    if let Err(e) = unsafe { PostMessageW(Some(HWND(icon as *mut _)), msg, WPARAM(0), LPARAM(0)) } {
+        crate::log!("tray: post notification: {e}");
+    }
+}
+
+fn notify(hwnd: HWND, title: &str, message: &str) {
+    let mut nid = notify_data(hwnd);
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
     for (dst, s) in [(&mut nid.szInfoTitle[..], title), (&mut nid.szInfo[..], message)] {
@@ -274,6 +287,23 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
+fn icon_change(present: bool, hidden: bool, quitting: bool) -> Option<NOTIFY_ICON_MESSAGE> {
+    match (present, hidden, quitting) {
+        (true, true, false) => Some(NIM_DELETE),
+        (false, false, false) => Some(NIM_ADD),
+        _ => None,
+    }
+}
+
+fn update_icon(hwnd: HWND, present: bool) {
+    let hidden = BOSS_HIDDEN.load(Ordering::SeqCst);
+    let Some(change) = icon_change(present, hidden, QUITTING.load(Ordering::SeqCst)) else { return };
+    let data = if change == NIM_ADD { icon_data(hwnd) } else { notify_data(hwnd) };
+    if !unsafe { Shell_NotifyIconW(change, &data) }.as_bool() {
+        crate::log!("tray: icon update failed: {change:?}");
+    }
+}
+
 fn menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
@@ -298,8 +328,16 @@ fn menu(hwnd: HWND) {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_TRAY_HINT if tray_visible() && !TOLD.swap(true, Ordering::SeqCst) => notify(
+            hwnd,
+            crate::i18n::tr("Remote Control 还在运行", "Remote Control is still running"),
+            crate::i18n::tr("点这里的图标打开窗口，右键可以退出", "Click this icon to open the window, or right-click to quit"),
+        ),
+        WM_TRAY_TEXT if tray_visible() => notify(
+            hwnd, "Remote Control", crate::i18n::tr("收到新文字，点击查看", "New text received. Click to view."),
+        ),
         WM_TRAY => match (lp.0 & 0xffff) as u32 {
-            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => show(),
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK if tray_visible() => show(),
             WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd),
             _ => {}
         },
@@ -356,9 +394,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             return LRESULT(0);
         }
         // Explorer restarted: the icon is gone from the new taskbar.
-        m if Some(&m) == TASKBAR_CREATED.get() => unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd));
-        },
+        m if Some(&m) == TASKBAR_CREATED.get() => update_icon(hwnd, false),
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -373,7 +409,8 @@ pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit: impl Fn
     std::thread::Builder::new()
         .name("tray".into())
         .spawn(move || unsafe {
-            let _ = TASKBAR_CREATED.set(RegisterWindowMessageW(&HSTRING::from("TaskbarCreated")));
+            let taskbar_created = RegisterWindowMessageW(&HSTRING::from("TaskbarCreated"));
+            let _ = TASKBAR_CREATED.set(taskbar_created);
             let Ok(module) = GetModuleHandleW(None) else { return };
             let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: module.into(), lpszClassName: CLASS, ..Default::default() };
             RegisterClassW(&class);
@@ -383,11 +420,21 @@ pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit: impl Fn
             else {
                 return;
             };
+            // Allow medium-integrity relaunch (WM_OPEN), viewers (boss toggle), and Explorer
+            // (TaskbarCreated) to reach the tray window even if the lobby runs elevated.
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_OPEN, MSGFLT_ALLOW, None);
+            let boss_toggle = win::wm_boss_toggle();
+            if boss_toggle != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, boss_toggle, MSGFLT_ALLOW, None);
+            }
+            if taskbar_created != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
+            }
             win::set_window_profile(hwnd, *PROFILE.get().unwrap());
             if let Err(e) = register_boss(hwnd, boss_key) {
                 crate::log!("tray: register startup boss key: {e}");
             }
-            let _ = Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd));
+            update_icon(hwnd, false);
             ICON.store(hwnd.0 as isize, Ordering::SeqCst);
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -396,4 +443,13 @@ pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit: impl Fn
             }
         })
         .expect("tray thread");
+}
+
+#[test]
+fn tray_icon_changes_only_on_visibility_edges() {
+    assert_eq!(icon_change(true, true, false), Some(NIM_DELETE));
+    assert_eq!(icon_change(false, false, false), Some(NIM_ADD));
+    assert_eq!(icon_change(true, false, false), None); // WM_OPEN while visible
+    assert_eq!(icon_change(false, true, false), None); // Explorer restarted while hidden
+    assert_eq!(icon_change(false, false, true), None); // CMD_QUIT clears boss mode
 }
