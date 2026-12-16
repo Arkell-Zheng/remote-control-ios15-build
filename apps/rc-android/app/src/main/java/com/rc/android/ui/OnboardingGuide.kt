@@ -16,8 +16,10 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -92,6 +94,16 @@ internal data class GuideSection(
 internal object GuideCatalog {
     fun guideSections(activeMode: TouchMode, isEn: Boolean): List<GuideSection> {
         val activeBadge = if (isEn) "Active" else "当前"
+        val scroll = if (isEn) {
+            GuideRowItem("Swipe two fingers together", "Scroll the remote page, or use the wheel at the bottom right")
+        } else {
+            GuideRowItem("双指同向滑", "滚动远端页面，也可用右下角轮盘")
+        }
+        val zoom = if (isEn) {
+            GuideRowItem("Pinch or spread", "Zoom the local view. Keep both fingers down and drag to pan")
+        } else {
+            GuideRowItem("双指张合", "缩放本地画面，捏住不松手可平移")
+        }
         val directSection = GuideSection(
             title = if (isEn) "Direct Touch" else "直触模式",
             icon = Icons.Rounded.TouchApp,
@@ -99,16 +111,20 @@ internal object GuideCatalog {
             items = if (isEn) {
                 listOf(
                     GuideRowItem("Single tap", "Instant left-click; tap twice to double-click"),
-                    GuideRowItem("Single-finger swipe", "Pans the zoomed screen without accidental file drags"),
+                    GuideRowItem("One-finger swipe", "After zooming in, drag to pan without moving files"),
                     GuideRowItem("Hold 0.3s", "Release in place for right-click, or drag out for left-drag & text selection"),
-                    GuideRowItem("Two fingers & scroll wheel", "2-finger tap for right-click, pinch to zoom; 2-finger swipe or bottom-right wheel to scroll"),
+                    GuideRowItem("Two-finger tap", "Right-click"),
+                    scroll,
+                    zoom,
                 )
             } else {
                 listOf(
                     GuideRowItem("单指轻点", "即时左键单击，连点即原生双击"),
-                    GuideRowItem("放大后单指滑", "平移画布，未放大时不会误拖文件"),
+                    GuideRowItem("单指滑动", "放大后可拖动画布，不会误拖文件"),
                     GuideRowItem("按住 0.3 秒", "震动后原地松手右键，拖走切蓝环左键划选或拖拽"),
-                    GuideRowItem("双指与右下轮盘", "双指轻点右键、捏合缩放；双指平行滑或按右下轮盘均可滚动页面"),
+                    GuideRowItem("双指轻点", "点击右键"),
+                    scroll,
+                    zoom,
                 )
             },
         )
@@ -121,14 +137,16 @@ internal object GuideCatalog {
                     GuideRowItem("Move & tap", "Slide to move cursor; single tap for left-click"),
                     GuideRowItem("Double-tap & drag", "Double-tap and hold to lock left button for dragging or text selection"),
                     GuideRowItem("2-finger tap / hold", "2-finger tap or hold-and-release for right-click"),
-                    GuideRowItem("Zoom & scroll", "Pinch to zoom & pan; 2-finger swipe or bottom-right wheel to scroll"),
+                    scroll,
+                    zoom,
                 )
             } else {
                 listOf(
                     GuideRowItem("单指滑动 / 轻点", "移动远程光标，轻点即左键单击"),
                     GuideRowItem("双击并拖拽", "双击按住不放锁定左键，拖动窗口、文件或划选文字"),
                     GuideRowItem("双指轻点 / 长按松手", "呼出右键菜单"),
-                    GuideRowItem("缩放与滚动", "双指捏合缩放平移；双指平行滑或按右下轮盘均可滚动页面"),
+                    scroll,
+                    zoom,
                 )
             },
         )
@@ -139,6 +157,7 @@ internal object GuideCatalog {
                 listOf(
                     GuideRowItem("Fling window to display", "In Hub, long-press any window card and drag it into a top display to move it"),
                     GuideRowItem("Floating capsule", "Switches Touch/Trackpad, Keyboard, Rotate & Control Center (⋯); drag to snap edges"),
+                    GuideRowItem("Control Center · Native multi-touch", "In Direct mode, this sends touches to Windows and locks the local view at 1:1"),
                     GuideRowItem("Dual input & 6-dot grip", "Draft edits multiline text; Aa streams live; drag right 6-dot grip to move bar"),
                     GuideRowItem("Modifier keys", "Tap once to arm, double-tap to lock, or hold with another key for a live combo"),
                     GuideRowItem("Custom keys & width", "Landscape bar defaults to 80% width; reorder keys & live-preview width in Control Center"),
@@ -147,6 +166,7 @@ internal object GuideCatalog {
                 listOf(
                     GuideRowItem("甩卡片投屏", "导播台首页长按窗口卡片，直接拖进顶部显示器即可把窗口移过去"),
                     GuideRowItem("悬浮胶囊", "切触控模式、开键盘、旋转与进控制中心（⋯）；长按拖动可贴边停靠"),
+                    GuideRowItem("控制中心 · 原生多点触控", "仅直触模式可用。开启后手势直传 Windows，本地画面锁定 1:1"),
                     GuideRowItem("双输入与 6 点把手", "草稿框多行编辑再发；Aa 实时直输；拖最右侧 6 点把手移动键盘条"),
                     GuideRowItem("修饰键（Ctrl/Alt/Shift）", "单击待命一次，双击锁定连发，或按住搭配其他键实时组合"),
                     GuideRowItem("自定义键位与宽度", "横屏默认 80% 宽度，在控制中心可排快捷键并 1:1 实时预览宽度"),
@@ -480,20 +500,26 @@ internal fun FullscreenGestureTutorialOverlay(
     )
 
     val tiles = remember(previewMode, isEn) {
+        val twoFinger = GestureDemoTile(
+            if (isEn) "Two Fingers" else "双指手势",
+            if (isEn) "Swipe together or use the wheel to scroll remotely. Pinch to zoom locally; drag while pinching to pan."
+            else "同向滑或用右下轮盘滚动远端页面。张合缩放本地画面，捏住可平移。",
+            GestureAnimKind.TwoFinger,
+        )
         if (previewMode == TouchMode.Direct) {
             if (isEn) {
                 listOf(
-                    GestureDemoTile("Tap", "Instant left-click; tap twice to double-click", GestureAnimKind.Tap),
-                    GestureDemoTile("1-Finger Swipe", "Pans the zoomed screen smoothly", GestureAnimKind.Pan),
+                    GestureDemoTile("Tap", "Tap to click, double-tap to double-click. Two-finger tap: right-click.", GestureAnimKind.Tap),
+                    GestureDemoTile("1-Finger Swipe", "Zoom in, then drag to pan the view", GestureAnimKind.Pan),
                     GestureDemoTile("Hold 0.3s", "Release for right-click; drag out for left-drag", GestureAnimKind.HoldRightOrSelect),
-                    GestureDemoTile("Zoom & Scroll", "2-finger tap/pinch/scroll, or bottom-right wheel", GestureAnimKind.TwoFinger),
+                    twoFinger,
                 )
             } else {
                 listOf(
-                    GestureDemoTile("单指轻点", "零延迟左键单击，连点即双击", GestureAnimKind.Tap),
-                    GestureDemoTile("放大后单指滑", "双指放大后平移画布，不误拖文件", GestureAnimKind.Pan),
+                    GestureDemoTile("轻点", "单指轻点左键，连点双击；双指轻点右键", GestureAnimKind.Tap),
+                    GestureDemoTile("单指滑动", "放大后可拖动画布", GestureAnimKind.Pan),
                     GestureDemoTile("按住 0.3 秒", "松手右键；拖走切蓝环划选或拖拽", GestureAnimKind.HoldRightOrSelect),
-                    GestureDemoTile("双指与轮盘", "双指右键/缩放/滚动，或按右下轮盘", GestureAnimKind.TwoFinger),
+                    twoFinger,
                 )
             }
         } else {
@@ -502,14 +528,14 @@ internal fun FullscreenGestureTutorialOverlay(
                     GestureDemoTile("Move & Tap", "Slide to move cursor; tap for left-click", GestureAnimKind.TrackpadMoveTap),
                     GestureDemoTile("Double-Tap Drag", "Double-tap & hold to lock left button & drag", GestureAnimKind.DoubleTapDrag),
                     GestureDemoTile("Right-Click", "2-finger tap or hold-and-release", GestureAnimKind.TwoFingerRight),
-                    GestureDemoTile("Zoom & Scroll", "Pinch to zoom · 2-finger swipe or wheel to scroll", GestureAnimKind.TwoFinger),
+                    twoFinger,
                 )
             } else {
                 listOf(
                     GestureDemoTile("单指移光标", "滑动控指针，轻点左键单击", GestureAnimKind.TrackpadMoveTap),
                     GestureDemoTile("双击并拖拽", "双击按住锁定左键，拖拽或框选", GestureAnimKind.DoubleTapDrag),
                     GestureDemoTile("呼出右键", "双指轻点或长按后松手", GestureAnimKind.TwoFingerRight),
-                    GestureDemoTile("缩放与滚动", "双指捏合缩放 · 双指滑或右下轮盘滚动", GestureAnimKind.TwoFinger),
+                    twoFinger,
                 )
             }
         }
@@ -610,7 +636,7 @@ internal fun FullscreenGestureTutorialOverlay(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (rowIdx in 0 until 2) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         for (colIdx in 0 until 2) {
@@ -619,7 +645,7 @@ internal fun FullscreenGestureTutorialOverlay(
                                 tile = tile,
                                 tick = tick,
                                 compact = isLandscape,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).fillMaxHeight(),
                             )
                         }
                     }
@@ -814,8 +840,6 @@ private fun GestureDemoCard(
             color = Color(0xADEBEBF5),
             fontSize = 10.5.sp,
             lineHeight = 14.sp,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
         )
     }
 }

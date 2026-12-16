@@ -491,15 +491,19 @@ private fun ControlCenterRootPage(
         }
 
         if (!state.hostMac) {
+            val direct = state.touchMode == TouchMode.Direct
+            val canUseNativeTouch = direct && state.hostSupportsMultiTouch
             P2MenuSep()
             P2ToggleRow(
                 title = if (s.isEn) "Native multi-touch" else "原生多点触控",
-                subtitle = if (!state.hostSupportsMultiTouch) {
-                    if (s.isEn) "Requires a supported Windows host and input permission" else "需要支持此功能的 Windows 被控端和输入权限"
-                } else if (s.isEn) "Pass multi-touch · best with scaling"
-                else "多指直传远程，建议配合缩放",
-                checked = state.nativeMultiTouch,
-                enabled = state.hostSupportsMultiTouch,
+                subtitle = when {
+                    !direct -> if (s.isEn) "Direct mode only" else "仅直触模式可用"
+                    !state.hostSupportsMultiTouch -> if (s.isEn) "Requires a supported Windows host and input permission" else "需要支持此功能的 Windows 被控端和输入权限"
+                    s.isEn -> "Pass multi-touch · locked at 1:1"
+                    else -> "多指直传远程，画面锁定 1:1"
+                },
+                checked = canUseNativeTouch && state.nativeMultiTouch,
+                enabled = canUseNativeTouch,
                 onCheckedChange = onNativeMultiTouchChange,
             )
         }
@@ -1603,6 +1607,7 @@ private fun P2Switch(
             .background(track)
             .border(0.75.dp, rim, CircleShape)
             .clickable(
+                enabled = enabled || onDisabledClick != null,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
             ) {

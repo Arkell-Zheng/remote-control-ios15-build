@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -67,6 +68,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -146,11 +149,34 @@ import com.rc.android.model.TouchMode
 import com.rc.android.state.RcViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private typealias ModState = KeyBarModState
+
+// Integrate v(t) = v0 * exp(-8t) analytically; each display refresh consumes just its time slice.
+private suspend fun decayMotion(speed: Float, stopSpeed: Float, move: (Float) -> Boolean) {
+    var previous = withFrameNanos { it }
+    var velocity = speed
+    while (abs(velocity) >= stopSpeed) {
+        val frame = withFrameNanos { it }
+        val decay = exp(-8f * ((frame - previous) / 1_000_000_000f))
+        previous = frame
+        if (!move(velocity * (1f - decay) / 8f)) break
+        velocity *= decay
+    }
+}
+
+// Restrict live zoom reads to the two existing overlays whose size/label depends on it.
+// Cursor positions still read the live transform during placement/drawing.
+@Composable
+private fun ViewportZoom(zoom: State<Float>, content: @Composable (Float) -> Unit) {
+    content(zoom.value)
+}
 
 internal fun offscreenCursorCenter(
     host: HostCursor,
@@ -275,6 +301,20 @@ fun FullscreenScreen(
     var lastCapsuleTouchMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var capsuleDimmed by remember { mutableStateOf(false) }
     var cancelTapSignal by remember { mutableIntStateOf(0) }
+    var motionJob by remember { mutableStateOf<Job?>(null) }
+    var snapJob by remember { mutableStateOf<Job?>(null) }
+    var snapFinalize by remember { mutableStateOf<(() -> Unit)?>(null) }
+    fun cancelScrollFling(): Boolean {
+        val braking = motionJob?.isActive == true
+        motionJob?.cancel()
+        motionJob = null
+        val snapping = snapJob?.isActive == true
+        snapJob?.cancel()
+        snapJob = null
+        if (snapping) snapFinalize?.invoke()
+        snapFinalize = null
+        return braking
+    }
     var inputBarOpen by remember { mutableStateOf(initialInputBarOpen) }
     var morphImeMode by remember { mutableStateOf(MorphImeMode.None) }
     var pcKeyboardOpen by remember { mutableStateOf(false) }
@@ -428,6 +468,7 @@ fun FullscreenScreen(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> gyroController.start()
                 Lifecycle.Event.ON_PAUSE -> {
+                    cancelScrollFling()
                     gyroController.stop()
                     if (kbmOpen) kbmEngine.releaseAll(true)
                 }
@@ -591,8 +632,18 @@ fun FullscreenScreen(
 
     fun releaseAllModifiers() = modMachine.releaseAll()
 
+    fun pressModifier(scan: Int): Long {
+        cancelScrollFling()
+        return modMachine.onModifierDown(scan)
+    }
+
+    fun releaseModifier(scan: Int, canceled: Boolean, gesture: Long) {
+        cancelScrollFling()
+        modMachine.onModifierUp(scan, canceled, gesture)
+    }
+
     fun toggleStickyModifier(scan: Int) {
-        modMachine.onModifierDown(scan)
+        pressModifier(scan)
         modMachine.onModifierUp(scan)
     }
 
@@ -601,6 +652,7 @@ fun FullscreenScreen(
         // in the focus event itself, not on a later composition after new input could arrive.
         val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
             if (!focused) {
+                cancelScrollFling()
                 externalMouseActive = false
                 nativeInput.cancel()
                 modMachine.resetAfterGlobalRelease()
@@ -653,9 +705,10 @@ fun FullscreenScreen(
     }
 
     var videoContainerSize by remember { mutableStateOf(IntSize.Zero) }
-    var zoomScale by remember { mutableFloatStateOf(1f) }
-    var panX by remember { mutableFloatStateOf(0f) }
-    var panY by remember { mutableFloatStateOf(0f) }
+    val viewport = remember { ViewportTransformState() }
+    var zoomScale by viewport.zoom
+    var panX by viewport.panX
+    var panY by viewport.panY
 
     var cursorNormX by remember { mutableFloatStateOf(0.5f) }
     var cursorNormY by remember { mutableFloatStateOf(0.5f) }
@@ -701,38 +754,38 @@ fun FullscreenScreen(
 
     var directHoldArmedPos by remember { mutableStateOf<Offset?>(null) }
     var directDragPos by remember { mutableStateOf<Offset?>(null) }
-    var scrollFlingJob by remember { mutableStateOf<Job?>(null) }
-    fun cancelScrollFling() {
-        scrollFlingJob?.cancel()
-        scrollFlingJob = null
-    }
     val flingOnWheel by rememberUpdatedState(onWheel)
-    fun startScrollFling(vxUnitsPerSec: Float, vyUnitsPerSec: Float) {
-        scrollFlingJob?.cancel()
-        scrollFlingJob = scope.launch {
-            var vx = vxUnitsPerSec
-            var vy = vyUnitsPerSec
-            var accumX = 0f
-            var accumY = 0f
-            val stepMs = 16L
-            val dtSec = stepMs / 1000f
-            while (kotlin.math.abs(vx) >= 40f || kotlin.math.abs(vy) >= 40f) {
-                delay(stepMs)
-                accumX += vx * dtSec
-                accumY += vy * dtSec
-                if (kotlin.math.abs(accumY) >= 20f) {
-                    val step = accumY.toInt()
-                    accumY -= step.toFloat()
-                    flingOnWheel(step, false)
-                }
-                if (kotlin.math.abs(accumX) >= 20f) {
-                    val step = accumX.toInt()
-                    accumX -= step.toFloat()
-                    flingOnWheel(step, true)
-                }
-                vx *= 0.88f
-                vy *= 0.88f
+    fun startScrollFling(velocity: Float, horizontal: Boolean, carry: WheelCarry) {
+        cancelScrollFling()
+        if (!hostComposeView.hasWindowFocus() || modMachine.hasActiveModifier()) return
+        motionJob = scope.launch {
+            decayMotion(velocity, 40f) { delta ->
+                val wheel = carry.add(delta)
+                if (wheel != 0) flingOnWheel(wheel, horizontal)
+                true
             }
+        }
+    }
+
+    fun onPinchEnded() {
+        if (zoomScale <= 1f || zoomScale > 1.04f) return
+        val start = AutoFocusViewport(zoomScale, panX, panY)
+        snapJob?.cancel()
+        snapFinalize = {
+            zoomScale = 1f
+            panX = 0f
+            panY = 0f
+        }
+        snapJob = scope.launch {
+            val startNanos = withFrameNanos { it }
+            do {
+                val t = withFrameNanos { ((it - startNanos) / 160_000_000f).coerceAtMost(1f) }
+                val remaining = (1f - t) * (1f - t) * (1f + 2f * t)
+                zoomScale = 1f + (start.zoomScale - 1f) * remaining
+                panX = start.panX * remaining
+                panY = start.panY * remaining
+            } while (t < 1f)
+            snapFinalize = null
         }
     }
 
@@ -799,6 +852,13 @@ fun FullscreenScreen(
     // (A plain state, not keyed, so gesture handlers that outlive a window switch still see it.)
     val nativeMode = state.nativeMultiTouch && state.hostSupportsMultiTouch && state.touchMode == TouchMode.Direct &&
         state.sessionPhase == SessionPhase.Connected
+    LaunchedEffect(
+        menuExpanded, state.touchMode, nativeMode, state.currentMonitorIndex, state.virtualGamepadOpen,
+        state.virtualKbmOpen, state.createDisplayOpen, state.sessionPhase, modStates.toMap(),
+        state.activeWindow?.hwnd, videoContainerSize,
+    ) {
+        cancelScrollFling()
+    }
     // Removing a surface, opening the controls or changing display must end the gesture on its old target.
     val nativeInteractive = nativeMode && !menuExpanded && !state.createDisplayOpen &&
         !state.virtualKbmOpen && !kbmEditing &&
@@ -970,7 +1030,7 @@ fun FullscreenScreen(
         if (pcKeyboardOpen) pcKbHeightPx else 0,
     )
     val topCoveredPx = if (inputBarOpen) morphBarHeightPx else 0
-    val rawImeLiftY by remember(
+    val rawImeLiftY = remember(
         coveredPx,
         topCoveredPx,
         liftMarginPx,
@@ -1008,11 +1068,12 @@ fun FullscreenScreen(
             }
         }
     }
-    val imeLiftY by animateFloatAsState(
-        targetValue = rawImeLiftY,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "imeLiftY",
-    )
+    val imeLift = remember { Animatable(0f) }
+    LaunchedEffect(rawImeLiftY) {
+        snapshotFlow { rawImeLiftY.value }.collectLatest { target ->
+            imeLift.animateTo(target, spring(stiffness = Spring.StiffnessMediumLow))
+        }
+    }
 
     val currentState by rememberUpdatedState(state)
     // Only a show/hide change recomposes; the position is read at placement / draw time.
@@ -1021,8 +1082,9 @@ fun FullscreenScreen(
     val currentOnMenuExpandedChange by rememberUpdatedState(onMenuExpandedChange)
     val touchTrackpad = state.touchMode == TouchMode.Trackpad && !externalMouseActive
     // Absolute moves also come from hardware mice, so only override Hidden on genuine touch trackpad motion.
-    var trackpadMoved by remember(state.cursorVisible, state.cursorHiddenSeq, touchTrackpad, gameMouse?.armed) {
-        mutableStateOf(false)
+    var trackpadMoved by remember { mutableStateOf(false) }
+    LaunchedEffect(state.cursorVisible, state.cursorHiddenSeq, touchTrackpad, gameMouse?.armed) {
+        trackpadMoved = false
     }
     var heldMouseButtons by remember { mutableStateOf(0) }
     val currentOnMouseMove by rememberUpdatedState(onMouseMove)
@@ -1040,10 +1102,9 @@ fun FullscreenScreen(
 
     // IMPORTANT: Always compute panY + imeLiftY inside a function reading Compose MutableState/State
     // directly rather than capturing a stale local `val` into `pointerInput` closures!
-    fun liveEffectivePanY(): Float = panY + imeLiftY
+    fun liveEffectivePanY(): Float = panY + imeLift.value
 
     val doubleTapMaxDistPx = with(density) { 44.dp.toPx() }
-    val pinchSlopPx = with(density) { 16.dp.toPx() }
     val autoPanMarginPx = with(density) { 28.dp.toPx() }
     val edgeMarginPx = with(density) { 48.dp.toPx() }
     val edgeMaxStepPx = with(density) { 14.dp.toPx() }
@@ -1138,7 +1199,7 @@ fun FullscreenScreen(
         sendNow(nextX, nextY)
     }
 
-    fun recoverTrackpadCursor() {
+    fun recoverTrackpadCursor(beforeWheel: Boolean) {
         val st = currentState
         if (st.touchMode != TouchMode.Trackpad || externalMouseActive || gameMouse?.armed == true || heldMouseButtons != 0) return
         val (x, y) = offscreenCursorCenter(
@@ -1147,57 +1208,51 @@ fun FullscreenScreen(
         ) ?: return
         cursorNormX = x
         cursorNormY = y
-        currentOnMouseMove(x, y)
-    }
-
-    val liftSettled by remember { derivedStateOf { imeLiftY == 0f } }
-    LaunchedEffect(
-        videoContainerSize,
-        state.streamMeta.width,
-        state.streamMeta.height,
-        state.touchMode,
-        liftSettled,
-        heldMouseButtons,
-    ) {
-        if (liftSettled && heldMouseButtons == 0) recoverTrackpadCursor()
+        // Moves and clicks send their own position. Never send a move while a deferred tap can still be cancelled.
+        if (beforeWheel) currentOnMouseMove(x, y)
     }
 
     fun applyLocalPinchPan(
         centroid: Offset,
-        prevCentroid: Offset?,
+        prevCentroid: Offset,
         span: Float,
         prevSpan: Float,
-        recenterCursor: Boolean = true,
+        recenterCursor: Boolean,
+        previousLift: Float,
     ) {
         userAdjustedViewport = true
-        val ratio = if (prevSpan > 1f) (span / prevSpan).coerceIn(0.75f, 1.35f) else 1f
-        val newScale = (zoomScale * ratio).coerceIn(1f, 6.0f)
-        val cw = videoContainerSize.width.toFloat().coerceAtLeast(1f)
-        val ch = videoContainerSize.height.toFloat().coerceAtLeast(1f)
-        val dx = if (prevCentroid != null) centroid.x - prevCentroid.x else 0f
-        val dy = if (prevCentroid != null) centroid.y - prevCentroid.y else 0f
-        val scaleFactor = if (zoomScale > 0f) newScale / zoomScale else 1f
-        val rawPanX = (panX - (centroid.x - cw * 0.5f)) * scaleFactor + (centroid.x - cw * 0.5f) + dx
-        val rawPanY = (panY - (centroid.y - ch * 0.5f)) * scaleFactor + (centroid.y - ch * 0.5f) + dy
-        if (newScale <= 1.02f) {
-            zoomScale = 1f
-            panX = 0f
-            panY = 0f
-        } else {
-            val (cxPan, cyPan) = liveClampPan(rawPanX, rawPanY, newScale)
-            zoomScale = newScale
-            panX = cxPan
-            panY = cyPan
-            if (recenterCursor) recoverTrackpadCursor()
-        }
+        val step = computePinchPanStep(
+            zoomScale, panX, panY, prevCentroid, centroid, prevSpan, span,
+            videoContainerSize.width.toFloat(), videoContainerSize.height.toFloat(),
+            currentState.streamMeta.width, currentState.streamMeta.height,
+            density.density, previousLift, imeLift.value,
+        )
+        zoomScale = step.zoomScale
+        panX = step.panX
+        panY = step.panY
+        if (recenterCursor) recoverTrackpadCursor(beforeWheel = true)
     }
 
     fun applyLocalPan(dx: Float, dy: Float) {
-        if (zoomScale <= 1.02f) return
+        if (zoomScale <= 1f) return
         userAdjustedViewport = true
         val (cxPan, cyPan) = liveClampPan(panX + dx, panY + dy, zoomScale)
         panX = cxPan
         panY = cyPan
+    }
+
+    fun startPanFling(velocity: Offset) {
+        cancelScrollFling()
+        val speed = velocity.getDistance()
+        val direction = velocity / speed
+        motionJob = scope.launch {
+            decayMotion(speed, 20f * density.density) { distance ->
+                val x = panX
+                val y = panY
+                applyLocalPan(direction.x * distance, direction.y * distance)
+                x != panX || y != panY
+            }
+        }
     }
 
     fun computeEdgeAutoPanTarget(pos: Offset): Pair<Float, Float>? {
@@ -1231,13 +1286,17 @@ fun FullscreenScreen(
     }
 
     val currentToggleKeyboard by rememberUpdatedState { toggleKeyboard() }
-    val gestureBridge = remember(scope, density, context, doubleTapMaxDistPx, pinchSlopPx, hostCursor) {
+    val gestureBridge = remember(scope, density, context, doubleTapMaxDistPx, hostCursor) {
         FullscreenGestureBridge(
             scope = scope,
             density = density,
             haptic = { heavy -> playTouchHaptic(context, heavy) },
             doubleTapMaxDistPx = doubleTapMaxDistPx,
-            pinchSlopPx = pinchSlopPx,
+            zoomScale = { zoomScale },
+            imeLiftY = { imeLift.value },
+            recoverTrackpadCursor = ::recoverTrackpadCursor,
+            onPinchEnded = ::onPinchEnded,
+            onPanFling = ::startPanFling,
             hostCursor = hostCursor,
             currentState = { currentState },
             currentMenuExpanded = { currentMenuExpanded },
@@ -1335,14 +1394,12 @@ fun FullscreenScreen(
                     applyInitialWindowFocus(newSize)
                 },
         ) {
-            VideoSurface(
+            ViewportVideoSurface(
                 streamWidth = state.streamMeta.width,
                 streamHeight = state.streamMeta.height,
                 onSurfaceReady = onSurfaceReady,
                 onSurfaceDestroyed = onSurfaceDestroyed,
-                zoomScale = zoomScale,
-                panX = panX,
-                panY = liveEffectivePanY(),
+                readViewport = { AutoFocusViewport(zoomScale, panX, liveEffectivePanY()) },
                 cornerRadius = 0.dp,
                 hideSystemPointer = true,
                 modifier = Modifier.fillMaxSize(),
@@ -1398,18 +1455,20 @@ fun FullscreenScreen(
                     )
                 }
             }
-            FullscreenCursorOverlay(
-                mouseCursor = mouseCursor,
-                state = state,
-                externalMouseActive = externalMouseActive,
-                hostCursor = hostCursor,
-                hostCursorVisible = hostCursorVisible,
-                videoContainerSize = videoContainerSize,
-                zoomScale = zoomScale,
-                cursorNormX = { cursorNormX },
-                cursorNormY = { cursorNormY },
-                liveStreamToScreen = ::liveStreamToScreen,
-            )
+            ViewportZoom(viewport.zoom) { scale ->
+                FullscreenCursorOverlay(
+                    mouseCursor = mouseCursor,
+                    state = state,
+                    externalMouseActive = externalMouseActive,
+                    hostCursor = hostCursor,
+                    hostCursorVisible = hostCursorVisible,
+                    videoContainerSize = videoContainerSize,
+                    zoomScale = scale,
+                    cursorNormX = { cursorNormX },
+                    cursorNormY = { cursorNormY },
+                    liveStreamToScreen = ::liveStreamToScreen,
+                )
+            }
             FullscreenTapRippleOverlay(
                 touchMode = state.touchMode,
                 tapPos = tapPos,
@@ -1563,51 +1622,56 @@ fun FullscreenScreen(
         val popoverTopPadDpState = remember { mutableStateOf(52.dp) }
 
         if (!kbmEditing) {
-            FullscreenCapsuleOverlay(
-                state = state,
-                screenW = screenW,
-                screenH = screenH,
-                edgePadPx = edgePadPx,
-                topSafePx = topSafePx,
-                bottomSafePx = bottomSafePx,
-                capsuleAlpha = capsuleAlpha,
-                capsuleGrow = capsuleGrow,
-                capsuleDimmed = capsuleDimmed,
-                edgeAutoHide = edgeAutoHide,
-                menuExpanded = menuExpanded,
-                menuPage = menuPage,
-                inputBarOpen = inputBarOpen,
-                previewMorphBar = previewMorphBar,
-                zoomScale = zoomScale,
-                hasUnsentDraft = kbDraftField.text.removePrefix(MORPH_DRAFT_SENTINEL).isNotEmpty(),
-                popoverTopPadDpState = popoverTopPadDpState,
-                capsuleAtTopCenterState = capsuleAtTopCenterState,
-                onTouchCapsule = {
-                    cancelTapSignal++
-                    lastCapsuleTouchMs = System.currentTimeMillis()
-                },
-                onUndimCapsule = {
-                    cancelTapSignal++
-                    lastCapsuleTouchMs = System.currentTimeMillis()
-                    capsuleDimmed = false
-                },
-                onReturnToHub = onReturnToHub,
-                onSetTouchMode = { mode ->
-                    cancelTapSignal++
-                    onSetTouchMode(mode)
-                },
-                onShowToast = onShowToast,
-                onResetZoom = {
-                    userAdjustedViewport = true
-                    zoomScale = 1f
-                    panX = 0f
-                    panY = 0f
-                },
-                onToggleKeyboard = ::toggleKeyboard,
-                onToggleOrientation = onToggleOrientation,
-                onMenuExpandedChange = onMenuExpandedChange,
-                onOpenControlCenter = ::openControlCenter,
-            )
+            ViewportZoom(viewport.badgeZoom) { scale ->
+                FullscreenCapsuleOverlay(
+                    state = state,
+                    screenW = screenW,
+                    screenH = screenH,
+                    edgePadPx = edgePadPx,
+                    topSafePx = topSafePx,
+                    bottomSafePx = bottomSafePx,
+                    capsuleAlpha = capsuleAlpha,
+                    capsuleGrow = capsuleGrow,
+                    capsuleDimmed = capsuleDimmed,
+                    edgeAutoHide = edgeAutoHide,
+                    menuExpanded = menuExpanded,
+                    menuPage = menuPage,
+                    inputBarOpen = inputBarOpen,
+                    previewMorphBar = previewMorphBar,
+                    zoomScale = scale,
+                    hasUnsentDraft = kbDraftField.text.removePrefix(MORPH_DRAFT_SENTINEL).isNotEmpty(),
+                    popoverTopPadDpState = popoverTopPadDpState,
+                    capsuleAtTopCenterState = capsuleAtTopCenterState,
+                    onTouchCapsule = {
+                        cancelScrollFling()
+                        cancelTapSignal++
+                        lastCapsuleTouchMs = System.currentTimeMillis()
+                    },
+                    onUndimCapsule = {
+                        cancelScrollFling()
+                        cancelTapSignal++
+                        lastCapsuleTouchMs = System.currentTimeMillis()
+                        capsuleDimmed = false
+                    },
+                    onReturnToHub = onReturnToHub,
+                    onSetTouchMode = { mode ->
+                        cancelScrollFling()
+                        cancelTapSignal++
+                        onSetTouchMode(mode)
+                    },
+                    onShowToast = onShowToast,
+                    onResetZoom = {
+                        userAdjustedViewport = true
+                        zoomScale = 1f
+                        panX = 0f
+                        panY = 0f
+                    },
+                    onToggleKeyboard = ::toggleKeyboard,
+                    onToggleOrientation = onToggleOrientation,
+                    onMenuExpandedChange = onMenuExpandedChange,
+                    onOpenControlCenter = ::openControlCenter,
+                )
+            }
         }
 
         // Non-blocking elevated-window warning pill (pointer-passthrough; video & input stay active)
@@ -1856,7 +1920,7 @@ fun FullscreenScreen(
         val wheelSidePad = if (isLandscape) 22.dp else 18.dp
         val wheelBottomPad = if (isLandscape) 26.dp else 32.dp
         AnimatedVisibility(
-            visible = zoomScale > 1.05f && state.touchMode == TouchMode.Trackpad && !menuExpanded && !state.virtualGamepadOpen && !state.virtualKbmOpen,
+            visible = viewport.isZoomed && state.touchMode == TouchMode.Trackpad && !menuExpanded && !state.virtualGamepadOpen && !state.virtualKbmOpen,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.82f,
                 animationSpec = spring(
@@ -1873,8 +1937,10 @@ fun FullscreenScreen(
         ) {
             var lastJoyMouseSyncMs by remember { mutableLongStateOf(0L) }
             VirtualPanJoystick(
+                modifier = Modifier.systemGestureExclusion(),
                 outerSizeDp = joySizeDp,
                 onPanVelocity = { nx, ny, dtSec ->
+                    cancelScrollFling()
                     val cw = videoContainerSize.width.toFloat().coerceAtLeast(1f)
                     val ch = videoContainerSize.height.toFloat().coerceAtLeast(1f)
                     val maxSpeed = maxOf(cw, ch) * 0.92f
@@ -1951,20 +2017,29 @@ fun FullscreenScreen(
                 .padding(end = wheelSidePad, bottom = wheelBottomPad),
         ) {
             VirtualScrollWheel(
+                // Even if dragged to the joystick's edge, the two exclusions total at most 200dp.
+                modifier = Modifier.systemGestureExclusion { coordinates ->
+                    val size = coordinates.size
+                    Rect(0f, 0f, size.width.toFloat(), minOf(size.height.toFloat(), 100f * density.density))
+                },
                 outerSizeDp = wheelSizeDp,
                 dragging = wheelDragging,
                 onScrollStart = {
+                    cancelScrollFling()
                     cancelTapSignal++
                     // In direct touch mode, align the remote cursor with the last tapped pane
                     // so Windows routes wheel events to that exact scrollable region.
                     if (currentState.touchMode == TouchMode.Direct) {
                         currentOnMouseMove(lastTapNormX, lastTapNormY)
+                    } else {
+                        recoverTrackpadCursor(beforeWheel = true)
                     }
                 },
                 onWheelStep = { delta, horizontal ->
                     currentOnWheel(delta, horizontal)
                 },
                 onCenterDragStart = { fingerRoot ->
+                    cancelScrollFling()
                     cancelTapSignal++
                     wheelDragStartFingerRoot = fingerRoot
                     wheelDragStartOffset = wheelOffsetPx
@@ -2246,8 +2321,8 @@ fun FullscreenScreen(
                     onTapKey(Scan.BACKSPACE)
                 },
                 onHitShortcut = { def -> hitMorphShortcut(def) },
-                onModifierDown = modMachine::onModifierDown,
-                onModifierUp = modMachine::onModifierUp,
+                onModifierDown = ::pressModifier,
+                onModifierUp = ::releaseModifier,
                 onTogglePcKeyboard = {
                     pcKeyboardOpen = !pcKeyboardOpen
                     if (pcKeyboardOpen) {
@@ -2411,8 +2486,8 @@ fun FullscreenScreen(
                 activeTab = KbTab.Pc,
                 suspendDirectIme = true,
                 onToggleModifier = { toggleStickyModifier(it) },
-                onModifierDown = modMachine::onModifierDown,
-                onModifierUp = modMachine::onModifierUp,
+                onModifierDown = ::pressModifier,
+                onModifierUp = ::releaseModifier,
                 onKey = { scan ->
                     modMachine.fireKey(scan)
                 },

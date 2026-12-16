@@ -13,8 +13,332 @@ internal const val TRACKPAD_DOUBLE_TAP_WINDOW_MS = 180L
 internal const val TRACKPAD_DOUBLE_TAP_LIFT_MAX_MS = 260L
 internal const val TWO_FINGER_TAP_MAX_MS = 270L
 internal const val THREE_FINGER_TAP_MAX_MS = 280L
-private const val SCROLL_FLING_MAX_IDLE_MS = 90L
-private const val SCROLL_FLING_STAGGERED_LIFT_MAX_MS = 120L
+
+internal data class TouchPoint(val id: Long, val pos: Offset, val uptimeMs: Long = 0L)
+
+internal data class TwoFingerPolicy(
+    val anchorCursorOnScrollStart: Boolean,
+    val recenterCursorOnPinch: Boolean,
+    val allowPinchToSinglePanHandoff: Boolean,
+    val rightClickAtCentroid: Boolean,
+) {
+    companion object {
+        val Trackpad = TwoFingerPolicy(false, false, false, false)
+        val Direct = TwoFingerPolicy(true, false, true, true)
+    }
+}
+
+internal interface TwoFingerCallbacks {
+    fun onCancelScrollFling(): Boolean = false
+    fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset, span: Float, prevSpan: Float, recenterCursor: Boolean)
+    fun onPinchEnded() {}
+    fun sendWheel(delta: Int, horizontal: Boolean)
+    fun onTwoFingerScrollFling(velocity: Float, horizontal: Boolean, carry: WheelCarry) {}
+    fun onScrollStart(anchor: Offset?)
+    fun onTwoFingerTap(anchor: Offset?)
+    fun onThreeFingerHaptic()
+    fun onToggleKeyboard()
+}
+
+// Finger-driven motion and its deceleration share the exact same fractional wheel debt.
+internal class WheelCarry {
+    private var units = 0f
+
+    fun add(delta: Float): Int {
+        units += delta
+        if (abs(units) < 12f) return 0
+        val step = units.toInt()
+        units -= step
+        return step
+    }
+}
+
+/** Velocity over the last 60 ms of hardware time, interpolating the oldest interval. */
+private class MotionWindow {
+    private data class Sample(val pos: Offset, val ms: Long)
+    private val samples = ArrayDeque<Sample>()
+
+    fun reset(pos: Offset, ms: Long) {
+        samples.clear()
+        samples.addLast(Sample(pos, ms))
+    }
+
+    fun sample(pos: Offset, ms: Long): Offset {
+        if (samples.last().ms == ms) samples.removeLast()
+        samples.addLast(Sample(pos, ms))
+        val cutoff = ms - 60L
+        while (samples.size > 1 && samples[1].ms <= cutoff) samples.removeFirst()
+        if (samples.size == 1) return Offset.Zero
+        val first = samples.first()
+        if (first.ms >= cutoff) return (pos - first.pos) * (1000f / (ms - first.ms))
+        val second = samples[1]
+        // A stationary contact may have no intervening events. Treat its last known position
+        // as the start of our window, not the full dwell or a synthetic 4 ms motion.
+        if (samples.size == 2) return (pos - first.pos) * (1000f / 60f)
+        val t = (cutoff - first.ms).toFloat() / (second.ms - first.ms)
+        val start = first.pos + (second.pos - first.pos) * t
+        return (pos - start) * (1000f / 60f)
+    }
+}
+
+private class TwoFingerScrollEmitter(
+    private val density: Float,
+    private val callbacks: TwoFingerCallbacks,
+) {
+    private var horizontal = false
+    private var crossTravel = 0f
+    private var carry = WheelCarry()
+    private var velocity = 0f
+    private var lastMoveMs: Long? = null
+    var emitted = 0
+        private set
+
+    fun lock(displacement: Offset) {
+        horizontal = abs(displacement.x) > 1.2f * abs(displacement.y)
+    }
+
+    fun stop() {
+        velocity = 0f
+        lastMoveMs = null
+        crossTravel = 0f
+        carry = WheelCarry()
+    }
+
+    fun feed(delta: Offset, speed: Offset, nowMs: Long) {
+        val along = if (horizontal) delta.x else delta.y
+        val cross = if (horizontal) delta.y else delta.x
+        if (abs(cross) > 2f * abs(along)) {
+            crossTravel = if (crossTravel * cross < 0f) cross else crossTravel + cross
+            if (abs(crossTravel) >= 28f * density) {
+                horizontal = !horizontal
+                stop()
+            }
+        } else if (along != 0f) {
+            crossTravel = 0f
+        }
+        val dp = (if (horizontal) -delta.x else delta.y) / density
+        if (dp == 0f) return
+        val dpPerSec = (if (horizontal) -speed.x else speed.y) / density
+        val t = ((abs(dpPerSec) - 120f) / 1080f).coerceIn(0f, 1f)
+        val gain = 3f + 6f * t * t * (3f - 2f * t)
+        velocity = dpPerSec * gain
+        lastMoveMs = nowMs
+        val step = carry.add(dp * gain)
+        if (step != 0) {
+            emitted += abs(step)
+            callbacks.sendWheel(step, horizontal)
+        }
+    }
+
+    fun fling(upMs: Long) {
+        val idle = upMs - (lastMoveMs ?: return)
+        val factor = ((120L - idle) / 75f).coerceIn(0f, 1f)
+        val speed = velocity.coerceIn(-2600f, 2600f) * factor
+        if (abs(speed) >= 160f) callbacks.onTwoFingerScrollFling(speed, horizontal, carry)
+    }
+}
+
+private enum class MultiPhase { Pending, Scroll, Pinch, Three, Suspended, Pan, Ended }
+
+/** One arbiter owns each multi-finger sequence, including staggered lifts and re-contact. */
+private class TwoFingerArbitrator(
+    private val policy: TwoFingerPolicy,
+    private val callbacks: TwoFingerCallbacks,
+    private val touchSlop: Float,
+    private val density: Float,
+    explicitPinchSlopPx: Float,
+    private val twoTapMs: Long,
+    private val threeTapMs: Long,
+    first: TouchPoint,
+    firstTravel: Float,
+    canTap: Boolean,
+    points: List<TouchPoint>,
+    private var remoteAllowed: Boolean = true,
+) {
+    private val downMs = points.first().uptimeMs
+    private val slop = if (downMs - first.uptimeMs <= 60L) 8f * density else touchSlop.coerceIn(8f * density, 10f * density)
+    private val pinchThreshold = maxOf(1.25f * slop, explicitPinchSlopPx)
+    private val motion = MotionWindow()
+    private val scroll = TwoFingerScrollEmitter(density, callbacks)
+    private val tapOrigins = mutableMapOf(first.id to first.pos)
+    private var tapEligible = canTap && firstTravel < slop && points.any { it.id == first.id }
+    private var tapDownMs = downMs
+    private var previousCount = points.size
+    private var a0 = points[0]
+    private var b0 = points[1]
+    private var span0 = 0f
+    private var startCenter = Offset.Zero
+    private var prevCenter = Offset.Zero
+    private var prevSpan = 0f
+    private var pinchCandidate = false
+    private var hadPinch = false
+    private var scrollStartMs = 0L
+    private var remaining: TouchPoint? = null
+    var phase = MultiPhase.Pending
+        private set
+    val visiblePhase: MultiPhase get() = if (remaining != null) MultiPhase.Suspended else phase
+
+    init {
+        for (p in points) {
+            tapOrigins.putIfAbsent(p.id, p.pos)
+            observe(p)
+        }
+        when {
+            points.size == 2 -> rebase(points)
+            points.size == 3 && tapEligible -> phase = MultiPhase.Three
+            else -> phase = MultiPhase.Ended
+        }
+    }
+
+    fun observe(point: TouchPoint) {
+        if (!tapEligible) return
+        val origin = tapOrigins[point.id]
+        if (origin == null || (point.pos - origin).getDistance() >= slop) tapEligible = false
+    }
+
+    private fun rebase(points: List<TouchPoint>) {
+        a0 = points[0]
+        b0 = points[1]
+        startCenter = (a0.pos + b0.pos) * 0.5f
+        span0 = (a0.pos - b0.pos).getDistance()
+        prevCenter = startCenter
+        prevSpan = span0
+        pinchCandidate = false
+        motion.reset(startCenter, a0.uptimeMs)
+        remaining = null
+    }
+
+    fun update(points: List<TouchPoint>, allowRemote: Boolean = true, zoom: Float = 1f) {
+        if (phase == MultiPhase.Ended) return
+        val now = points[0].uptimeMs
+        if (!allowRemote) remoteAllowed = false
+        val count = points.size
+        if (count > 3 || (count == 3 && phase != MultiPhase.Three)) {
+            if (count != 3 || phase != MultiPhase.Pending || remaining != null ||
+                now - downMs > threeTapMs ||
+                points.none { it.id == a0.id } || points.none { it.id == b0.id }
+            ) {
+                phase = MultiPhase.Ended
+                return
+            }
+            val third = points.first { it.id != a0.id && it.id != b0.id }
+            tapOrigins[third.id] = third.pos
+            phase = MultiPhase.Three
+        } else if (count > previousCount) {
+            tapEligible = false
+        }
+        previousCount = count
+        points.forEach(::observe)
+        if (phase == MultiPhase.Three) {
+            if (!tapEligible) phase = MultiPhase.Ended
+            return
+        }
+        val survivor = remaining
+        if (count == 1) {
+            val p = points.first()
+            if (survivor == null) {
+                remaining = p
+            } else if (survivor.id != p.id) {
+                phase = MultiPhase.Ended
+            } else if (phase == MultiPhase.Pinch && policy.allowPinchToSinglePanHandoff &&
+                zoom > 1.02f && (p.pos - survivor.pos).getDistance() > touchSlop
+            ) {
+                // Consume the dead zone. Future deltas start at the crossing, never at the old centroid.
+                phase = MultiPhase.Pan
+                remaining = null
+            }
+            return
+        }
+        if (phase == MultiPhase.Pan) {
+            // Direct retained one finger across a pinch. Adding a finger returns to the same
+            // pinch, not a fresh scroll candidate, even after local panning.
+            phase = MultiPhase.Pinch
+            hadPinch = true
+            rebase(points)
+            return
+        }
+        if (survivor != null) {
+            if (now - survivor.uptimeMs > 160L || points.none { it.id == survivor.id }) {
+                phase = MultiPhase.Ended
+                return
+            }
+            scroll.stop()
+            rebase(points)
+            return
+        }
+        val a = if (points[0].id == a0.id) points[0] else points[1]
+        val b = if (points[0].id == a0.id) points[1] else points[0]
+        if (a.id != a0.id || b.id != b0.id) {
+            tapEligible = false
+            scroll.stop()
+            rebase(points)
+            return
+        }
+        val center = (a.pos + b.pos) * 0.5f
+        val span = (a.pos - b.pos).getDistance()
+        val velocity = motion.sample(center, now)
+        val u = a.pos - a0.pos
+        val v = b.pos - b0.pos
+        val mid = (u + v) * 0.5f
+        val m = mid.getDistance()
+        val s = abs(span - span0)
+        val dot = u.x * v.x + u.y * v.y
+        if (phase == MultiPhase.Pending) {
+            val shared = if (m == 0f) 0f else minOf(u.x * mid.x + u.y * mid.y, v.x * mid.x + v.y * mid.y) / m
+            val pinch = s >= pinchThreshold && s >= 0.85f * m
+            when {
+                m >= slop && dot > 0f && shared >= 0.5f * slop && s < 1.25f * m -> {
+                    phase = MultiPhase.Scroll
+                    scrollStartMs = now
+                    scroll.lock(mid)
+                    if (remoteAllowed) callbacks.onScrollStart(if (policy.anchorCursorOnScrollStart) startCenter else null)
+                }
+                pinch && (pinchCandidate || minOf(u.getDistance(), v.getDistance()) >= 0.5f * slop || s >= 2f * slop) -> {
+                    phase = MultiPhase.Pinch
+                    hadPinch = true
+                }
+            }
+            pinchCandidate = pinch
+        } else if (phase == MultiPhase.Scroll && now - scrollStartMs <= 180L && scroll.emitted < 120 &&
+            dot < 0f && s >= maxOf(18f * density, pinchThreshold)
+        ) {
+            // dot < 0 has exactly the sign of cos(theta). Re-anchor without applying the spread twice.
+            scroll.stop()
+            phase = MultiPhase.Pinch
+            hadPinch = true
+            prevCenter = center
+            prevSpan = span
+            return
+        }
+        when (phase) {
+            MultiPhase.Scroll -> if (remoteAllowed) {
+                scroll.feed(center - prevCenter, velocity, now)
+            } else {
+                callbacks.onLocalPinchPan(center, prevCenter, span, span, false)
+            }
+            MultiPhase.Pinch -> callbacks.onLocalPinchPan(center, prevCenter, span, prevSpan, policy.recenterCursorOnPinch)
+            else -> Unit
+        }
+        prevCenter = center
+        prevSpan = span
+    }
+
+    fun finish(upMs: Long) {
+        when (phase) {
+            MultiPhase.Pending -> if (remoteAllowed && tapEligible && upMs - tapDownMs <= twoTapMs) {
+                callbacks.onTwoFingerTap(if (policy.rightClickAtCentroid) startCenter else null)
+            }
+            MultiPhase.Three -> if (remoteAllowed && tapEligible && upMs - tapDownMs <= threeTapMs) {
+                callbacks.onThreeFingerHaptic()
+                callbacks.onToggleKeyboard()
+            }
+            MultiPhase.Scroll -> if (remoteAllowed) scroll.fling(upMs)
+            MultiPhase.Pinch -> callbacks.onPinchEnded()
+            MultiPhase.Ended -> if (hadPinch) callbacks.onPinchEnded()
+            else -> Unit
+        }
+    }
+}
 
 internal enum class PadGesture {
     Pending,
@@ -41,25 +365,31 @@ internal enum class DirectGesture {
     Done,
 }
 
-internal interface TrackpadCallbacks {
+internal interface TrackpadCallbacks : TwoFingerCallbacks {
     fun currentCursor(): Pair<Float, Float>
     fun sendMouseMove(nx: Float, ny: Float)
     fun sendMouseButton(button: Int, down: Boolean)
     fun applyTrackpadDelta(dx: Float, dy: Float, dtMs: Float, forceSend: Boolean)
-    fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float)
-    fun sendWheel(delta: Int, horizontal: Boolean)
-    fun onTwoFingerScrollFling(vxUnitsPerSec: Float, vyUnitsPerSec: Float) {}
+    override fun onScrollStart(anchor: Offset?) {}
     fun onTapDragArmedHaptic()
     fun onLongPressRightBuzz()
     fun onLongPressArmed() {}
     fun onLongPressCleared() {}
     fun onRightClickHaptic()
-    fun onThreeFingerHaptic()
     fun onRippleAtCursor(isRight: Boolean)
     fun onReleaseModifiers()
-    fun onToggleKeyboard()
     fun schedulePendingTapFlush(token: Long, delayMs: Long)
     fun cancelPendingTapFlush()
+
+    override fun onTwoFingerTap(anchor: Offset?) {
+        onRightClickHaptic()
+        val (cx, cy) = currentCursor()
+        onRippleAtCursor(isRight = true)
+        sendMouseMove(cx, cy)
+        sendMouseButton(1, true)
+        sendMouseButton(1, false)
+        onReleaseModifiers()
+    }
 }
 
 /**
@@ -77,7 +407,7 @@ internal class TrackpadGestureController(
     private val touchSlop: Float,
     private val dragMicroSlopPx: Float,
     private val doubleTapMaxDistPx: Float,
-    private val pinchSlopPx: Float,
+    private val pinchSlopPx: Float = 0f,
     private val callbacks: TrackpadCallbacks,
     private val densityScale: Float = 1f,
     private val longPressTimeoutMs: Long = GESTURE_LONG_PRESS_MS,
@@ -108,14 +438,10 @@ internal class TrackpadGestureController(
     private var prevSinglePos = Offset.Zero
     private var prevMoveMs = 0L
 
-    private var twoFingerTapEligible = false
-    private var multiDownMs = 0L
-    private var multiStartCentroid = Offset.Zero
-    private var multiStartSpan = 0f
-    private var prevCentroid: Offset? = null
-    private var prevPinchSpan = 0f
-    private var prevScrollMs = 0L
-    private val scrollEmitter = TwoFingerScrollEmitter(densityScale)
+    private var firstId = 0L
+    private var firstTravel = 0f
+    private var suppressTap = false
+    private var multi: TwoFingerArbitrator? = null
 
     fun hasPendingTap(): Boolean = pendingTap != null
 
@@ -149,18 +475,18 @@ internal class TrackpadGestureController(
         }
     }
 
-    fun onFirstDown(pos: Offset, nowMs: Long) {
+    fun onFirstDown(pos: Offset, nowMs: Long, id: Long = 0L) {
         startPos = pos
         downTime = nowMs
         lastEventMs = nowMs
         prevSinglePos = pos
         prevMoveMs = nowMs
         leftButtonDown = false
-        twoFingerTapEligible = false
-        prevCentroid = null
-        prevPinchSpan = 0f
-        prevScrollMs = nowMs
-        scrollEmitter.reset()
+        firstId = id
+        firstTravel = 0f
+        multi = null
+        suppressTap = callbacks.onCancelScrollFling()
+        if (suppressTap) cancelPendingTap()
 
         val tap = pendingTap
         if (tap != null) {
@@ -193,124 +519,44 @@ internal class TrackpadGestureController(
         callbacks.onLongPressArmed()
     }
 
-    /**
-     * Handles a pointer event update with the list of currently pressed finger positions.
-     * Returns `true` when the gesture has finished (all fingers lifted).
-     */
-    fun onPointerUpdate(pressed: List<Offset>, nowMs: Long): Boolean {
+    fun onFingerLift(point: TouchPoint) {
+        multi?.observe(point)
+    }
+
+    fun onTouchPoints(pressed: List<TouchPoint>, nowMs: Long): Boolean {
         val eventDtMs = (nowMs - lastEventMs).coerceIn(4L, 32L)
         lastEventMs = nowMs
         if (pressed.isEmpty()) {
             finishOnAllUp(nowMs)
             return true
         }
-
-        // 3+ fingers: quick 3-finger tap = toggle keyboard
-        if (pressed.size >= 3) {
+        if (pressed.size > 1 || multi != null) {
             clearLongPressIfArmed()
             releaseLeftIfHeld()
-            val centroid = centroidOf(pressed)
-            if (mode != PadGesture.ThreePending && mode != PadGesture.Done) {
-                mode = PadGesture.ThreePending
-                multiDownMs = nowMs
-                multiStartCentroid = centroid
-            } else if (mode == PadGesture.ThreePending &&
-                (centroid - multiStartCentroid).getDistance() > touchSlop * 1.2f
-            ) {
-                mode = PadGesture.Done
+            val active = multi
+            val gesture = if (active == null) {
+                TwoFingerArbitrator(
+                    TwoFingerPolicy.Trackpad, callbacks, touchSlop, densityScale, pinchSlopPx,
+                    twoFingerTapMaxMs, threeFingerTapMaxMs, TouchPoint(firstId, startPos, downTime), firstTravel,
+                    !suppressTap && mode == PadGesture.Pending && nowMs - downTime <= twoFingerTapMaxMs, pressed,
+                ).also { multi = it }
+            } else {
+                active.update(pressed)
+                active
+            }
+            mode = when (gesture.visiblePhase) {
+                MultiPhase.Pending -> PadGesture.TwoPending
+                MultiPhase.Scroll -> PadGesture.TwoScroll
+                MultiPhase.Pinch -> PadGesture.TwoPinchLocal
+                MultiPhase.Three -> PadGesture.ThreePending
+                else -> PadGesture.Done
             }
             return false
         }
 
-        // 2 fingers: quick tap = right click; pinch = zoom & pan canvas; parallel drag = natural scroll
-        if (pressed.size == 2) {
-            releaseLeftIfHeld()
-            val centroid = Offset(
-                (pressed[0].x + pressed[1].x) * 0.5f,
-                (pressed[0].y + pressed[1].y) * 0.5f,
-            )
-            val span = (pressed[0] - pressed[1]).getDistance()
-            when (mode) {
-                PadGesture.Pending,
-                PadGesture.TrackpadMove,
-                PadGesture.TapDragArmed,
-                PadGesture.Dragging,
-                PadGesture.LongPressed -> {
-                    clearLongPressIfArmed()
-                    twoFingerTapEligible = (mode == PadGesture.Pending) && (nowMs - downTime <= twoFingerTapMaxMs)
-                    mode = PadGesture.TwoPending
-                    multiDownMs = nowMs
-                    multiStartCentroid = centroid
-                    multiStartSpan = span
-                    prevCentroid = centroid
-                    prevPinchSpan = span
-                    prevScrollMs = nowMs
-                }
-                PadGesture.TwoPending -> {
-                    val spanDiff = abs(span - multiStartSpan)
-                    val moveDist = (centroid - multiStartCentroid).getDistance()
-                    val twoDecisionSlop = maxOf(touchSlop, 12f * densityScale)
-                    if (spanDiff > twoDecisionSlop || moveDist > twoDecisionSlop) {
-                        val isPinch = spanDiff >= moveDist * 0.65f && spanDiff > pinchSlopPx
-                        if (isPinch) {
-                            mode = PadGesture.TwoPinchLocal
-                            callbacks.onLocalPinchPan(centroid, prevCentroid, span, prevPinchSpan)
-                        } else {
-                            mode = PadGesture.TwoScroll
-                            scrollEmitter.reset()
-                            scrollEmitter.feed(
-                                dx = centroid.x - multiStartCentroid.x,
-                                dy = centroid.y - multiStartCentroid.y,
-                                dtMs = eventDtMs,
-                                nowMs = nowMs,
-                                sendWheel = callbacks::sendWheel,
-                            )
-                            prevScrollMs = nowMs
-                        }
-                        prevCentroid = centroid
-                        prevPinchSpan = span
-                    }
-                }
-                PadGesture.TwoPinchLocal -> {
-                    callbacks.onLocalPinchPan(centroid, prevCentroid, span, prevPinchSpan)
-                    prevCentroid = centroid
-                    prevPinchSpan = span
-                }
-                PadGesture.TwoScroll -> {
-                    val prev = prevCentroid
-                    if (prev != null) {
-                        val dtMs = (nowMs - prevScrollMs).coerceAtLeast(1L)
-                        scrollEmitter.feed(
-                            dx = centroid.x - prev.x,
-                            dy = centroid.y - prev.y,
-                            dtMs = dtMs,
-                            nowMs = nowMs,
-                            sendWheel = callbacks::sendWheel,
-                        )
-                    }
-                    prevCentroid = centroid
-                    prevPinchSpan = span
-                    prevScrollMs = nowMs
-                }
-                PadGesture.ThreePending, PadGesture.Done -> {}
-            }
-            return false
-        }
-
-        // Single finger remaining
-        val pos = pressed[0]
+        val pos = pressed.first().pos
+        firstTravel = maxOf(firstTravel, (pos - startPos).getDistance())
         when (mode) {
-            PadGesture.TwoPending, PadGesture.ThreePending -> {
-                // Wait for the remaining finger to lift cleanly so tap-count completes.
-            }
-            PadGesture.TwoPinchLocal -> {
-                mode = PadGesture.Done
-            }
-            PadGesture.TwoScroll -> {
-                scrollEmitter.markTwoFingerScrollEnded(nowMs)
-                mode = PadGesture.Done
-            }
-            PadGesture.Done -> {}
             PadGesture.Pending -> {
                 if ((pos - startPos).getDistance() > touchSlop) {
                     mode = PadGesture.TrackpadMove
@@ -367,13 +613,16 @@ internal class TrackpadGestureController(
                     )
                 }
             }
+            else -> Unit
         }
         return false
     }
 
     private fun finishOnAllUp(upMs: Long) {
+        multi?.finish(upMs)
+        multi = null
         when (mode) {
-            PadGesture.Pending -> {
+            PadGesture.Pending -> if (!suppressTap) {
                 val (cx, cy) = callbacks.currentCursor()
                 val token = ++nextTapToken
                 pendingTap = PendingTap(token, upMs, startPos, cx, cy)
@@ -408,34 +657,14 @@ internal class TrackpadGestureController(
             }
             PadGesture.LongPressed -> {
                 callbacks.onLongPressCleared()
-                callbacks.onRippleAtCursor(isRight = true)
                 val (cx, cy) = callbacks.currentCursor()
+                callbacks.onRippleAtCursor(isRight = true)
                 callbacks.sendMouseMove(cx, cy)
                 callbacks.sendMouseButton(1, true)
                 callbacks.sendMouseButton(1, false)
                 callbacks.onReleaseModifiers()
             }
-            PadGesture.TwoPending -> {
-                if (twoFingerTapEligible && upMs - multiDownMs <= twoFingerTapMaxMs) {
-                    callbacks.onRightClickHaptic()
-                    callbacks.onRippleAtCursor(isRight = true)
-                    val (cx, cy) = callbacks.currentCursor()
-                    callbacks.sendMouseMove(cx, cy)
-                    callbacks.sendMouseButton(1, true)
-                    callbacks.sendMouseButton(1, false)
-                    callbacks.onReleaseModifiers()
-                }
-            }
-            PadGesture.ThreePending -> {
-                if (upMs - multiDownMs <= threeFingerTapMaxMs) {
-                    callbacks.onThreeFingerHaptic()
-                    callbacks.onToggleKeyboard()
-                }
-            }
-            PadGesture.TwoScroll, PadGesture.Done -> {
-                scrollEmitter.emitFling(upMs, callbacks::onTwoFingerScrollFling)
-            }
-            PadGesture.TwoPinchLocal -> {}
+            else -> Unit
         }
         mode = PadGesture.Done
     }
@@ -444,7 +673,7 @@ internal class TrackpadGestureController(
     fun onGestureFinally() {
         clearLongPressIfArmed()
         releaseLeftIfHeld()
-        scrollEmitter.reset()
+        multi = null
         mode = PadGesture.Done
     }
 
@@ -458,17 +687,17 @@ internal class TrackpadGestureController(
         if (leftButtonDown) {
             callbacks.sendMouseButton(0, false)
             leftButtonDown = false
+            callbacks.onReleaseModifiers()
         }
     }
 }
 
-internal interface DirectCallbacks {
+internal interface DirectCallbacks : TwoFingerCallbacks {
     fun onMouseTo(pos: Offset)
     fun sendMouseButton(button: Int, down: Boolean)
     fun onLocalPan(dx: Float, dy: Float) {}
-    fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float)
-    fun sendWheel(delta: Int, horizontal: Boolean)
-    fun onTwoFingerScrollFling(vxUnitsPerSec: Float, vyUnitsPerSec: Float) {}
+    fun zoomScale(): Float = 1f
+    fun onPanFling(velocity: Offset) {}
     fun onHoldArmed(pos: Offset) {}
     fun onHoldCleared() {}
     fun onDragHaptic() {}
@@ -476,10 +705,22 @@ internal interface DirectCallbacks {
     fun onDragMoved(pos: Offset)
     fun onDragEnded()
     fun onHoldBuzz()
-    fun onThreeFingerHaptic()
     fun onRipple(pos: Offset, isRight: Boolean)
     fun onReleaseModifiers()
-    fun onToggleKeyboard()
+
+    override fun onScrollStart(anchor: Offset?) {
+        onMouseTo(requireNotNull(anchor))
+    }
+
+    override fun onTwoFingerTap(anchor: Offset?) {
+        requireNotNull(anchor)
+        onHoldBuzz()
+        onRipple(anchor, isRight = true)
+        onMouseTo(anchor)
+        sendMouseButton(1, true)
+        sendMouseButton(1, false)
+        onReleaseModifiers()
+    }
 }
 
 /**
@@ -498,7 +739,7 @@ internal interface DirectCallbacks {
  */
 internal class DirectGestureController(
     private val touchSlop: Float,
-    private val pinchSlopPx: Float,
+    private val pinchSlopPx: Float = 0f,
     private val callbacks: DirectCallbacks,
     private val densityScale: Float = 1f,
     private val holdDragSlopPx: Float = DIRECT_HOLD_DRAG_SLOP_DP * densityScale,
@@ -517,37 +758,38 @@ internal class DirectGestureController(
     private var tapTargetPos = Offset.Zero
     private var prevSinglePos = Offset.Zero
     private var downMs = 0L
-    private var lastEventMs = 0L
     private var lastDragPos = Offset.Zero
     private var lastTapAnchorPos: Offset? = null
     private var lastTapUpMs = 0L
     private var isMultiTapCandidate = false
-    private var twoFingerTapEligible = false
-    private var multiDownMs = 0L
-    private var multiStartCentroid = Offset.Zero
-    private var multiStartSpan = 0f
-    private var prevCentroid: Offset? = null
-    private var prevSpan = 0f
-    private var prevScrollMs = 0L
-    private val scrollEmitter = TwoFingerScrollEmitter(densityScale)
+    private var firstId = 0L
+    private var firstTravel = 0f
+    private var multi: TwoFingerArbitrator? = null
+    private var remoteAllowed = true
+    private var suppressTap = false
+    private val panMotion = MotionWindow()
+    private var panVelocity = Offset.Zero
+    private var lastPanMs = 0L
 
     fun longPressRemainingMs(nowMs: Long): Long? {
-        if (mode != DirectGesture.Pending) return null
+        if (!remoteAllowed || mode != DirectGesture.Pending) return null
         return (longPressTimeoutMs - (nowMs - downMs)).coerceAtLeast(0L)
     }
 
-    fun onFirstDown(pos: Offset, nowMs: Long) {
+    fun onFirstDown(pos: Offset, nowMs: Long, id: Long = 0L, onVideo: Boolean = true) {
         startPos = pos
         prevSinglePos = pos
         downMs = nowMs
-        lastEventMs = nowMs
         lastDragPos = pos
         leftButtonDown = false
-        twoFingerTapEligible = false
-        prevCentroid = null
-        prevSpan = 0f
-        prevScrollMs = nowMs
-        scrollEmitter.reset()
+        firstId = id
+        firstTravel = 0f
+        multi = null
+        panMotion.reset(pos, nowMs)
+        panVelocity = Offset.Zero
+        remoteAllowed = onVideo
+        suppressTap = callbacks.onCancelScrollFling() || !onVideo
+        if (suppressTap) lastTapAnchorPos = null
 
         val anchor = lastTapAnchorPos
         if (anchor != null &&
@@ -566,7 +808,7 @@ internal class DirectGestureController(
     }
 
     fun onLongPressTimeout() {
-        if (mode != DirectGesture.Pending) return
+        if (!remoteAllowed || mode != DirectGesture.Pending) return
         mode = DirectGesture.Hold
         isMultiTapCandidate = false
         lastTapAnchorPos = null
@@ -574,110 +816,55 @@ internal class DirectGestureController(
         callbacks.onHoldArmed(startPos)
     }
 
-    fun onPointerUpdate(pressed: List<Offset>, nowMs: Long): Boolean {
-        val eventDtMs = (nowMs - lastEventMs).coerceIn(4L, 32L)
-        lastEventMs = nowMs
+    fun onFingerLift(point: TouchPoint) {
+        multi?.observe(point)
+    }
+
+    fun onTouchPoints(pressed: List<TouchPoint>, nowMs: Long, onVideo: Boolean = true): Boolean {
         if (pressed.isEmpty()) {
             finishOnAllUp(nowMs)
             return true
         }
 
-        if (pressed.size >= 3) {
+        if (!onVideo) remoteAllowed = false
+        if (pressed.size > 1 || (multi != null && mode != DirectGesture.Pan)) {
             clearHoldIfArmed()
             releaseDragIfHeld()
             isMultiTapCandidate = false
             lastTapAnchorPos = null
-            val centroid = centroidOf(pressed)
-            if (mode != DirectGesture.Three && mode != DirectGesture.Done) {
-                mode = DirectGesture.Three
-                multiDownMs = nowMs
-                multiStartCentroid = centroid
-            } else if (mode == DirectGesture.Three &&
-                (centroid - multiStartCentroid).getDistance() > touchSlop * 1.2f
-            ) {
-                mode = DirectGesture.Done
+            val active = multi
+            val gesture = if (active == null) {
+                TwoFingerArbitrator(
+                    TwoFingerPolicy.Direct, callbacks, touchSlop, densityScale, pinchSlopPx,
+                    twoFingerTapMaxMs, threeFingerTapMaxMs, TouchPoint(firstId, startPos, downMs), firstTravel,
+                    !suppressTap && mode == DirectGesture.Pending && nowMs - downMs <= twoFingerTapMaxMs, pressed, remoteAllowed,
+                ).also { multi = it }
+            } else {
+                active.update(pressed, remoteAllowed, callbacks.zoomScale())
+                active
+            }
+            mode = when (gesture.visiblePhase) {
+                MultiPhase.Pending -> DirectGesture.TwoPending
+                MultiPhase.Scroll -> DirectGesture.TwoScroll
+                MultiPhase.Pinch -> DirectGesture.TwoPinch
+                MultiPhase.Three -> DirectGesture.Three
+                MultiPhase.Pan -> {
+                    prevSinglePos = pressed.first().pos
+                    panMotion.reset(prevSinglePos, nowMs)
+                    panVelocity = Offset.Zero
+                    DirectGesture.Pan
+                }
+                else -> DirectGesture.Done
             }
             return false
         }
 
-        if (pressed.size == 2) {
-            clearHoldIfArmed()
-            releaseDragIfHeld()
-            isMultiTapCandidate = false
-            lastTapAnchorPos = null
-            val centroid = Offset(
-                (pressed[0].x + pressed[1].x) * 0.5f,
-                (pressed[0].y + pressed[1].y) * 0.5f,
-            )
-            val span = (pressed[0] - pressed[1]).getDistance()
-            when (mode) {
-                DirectGesture.Pending,
-                DirectGesture.Pan,
-                DirectGesture.Drag,
-                DirectGesture.Hold -> {
-                    twoFingerTapEligible = (mode == DirectGesture.Pending) && (nowMs - downMs <= twoFingerTapMaxMs)
-                    mode = DirectGesture.TwoPending
-                    multiDownMs = nowMs
-                    multiStartCentroid = centroid
-                    multiStartSpan = span
-                    prevCentroid = centroid
-                    prevSpan = span
-                    prevScrollMs = nowMs
-                }
-                DirectGesture.TwoPending -> {
-                    val spanDiff = abs(span - multiStartSpan)
-                    val moveDist = (centroid - multiStartCentroid).getDistance()
-                    val twoDecisionSlop = maxOf(touchSlop, 12f * densityScale)
-                    if (spanDiff > twoDecisionSlop || moveDist > twoDecisionSlop) {
-                        val isPinch = spanDiff >= moveDist * 0.65f && spanDiff > pinchSlopPx
-                        if (isPinch) {
-                            mode = DirectGesture.TwoPinch
-                            callbacks.onLocalPinchPan(centroid, prevCentroid, span, prevSpan)
-                        } else {
-                            mode = DirectGesture.TwoScroll
-                            scrollEmitter.reset()
-                            callbacks.onMouseTo(multiStartCentroid)
-                            scrollEmitter.feed(
-                                dx = centroid.x - multiStartCentroid.x,
-                                dy = centroid.y - multiStartCentroid.y,
-                                dtMs = eventDtMs,
-                                nowMs = nowMs,
-                                sendWheel = callbacks::sendWheel,
-                            )
-                            prevScrollMs = nowMs
-                        }
-                        prevCentroid = centroid
-                        prevSpan = span
-                    }
-                }
-                DirectGesture.TwoPinch -> {
-                    callbacks.onLocalPinchPan(centroid, prevCentroid, span, prevSpan)
-                    prevCentroid = centroid
-                    prevSpan = span
-                }
-                DirectGesture.TwoScroll -> {
-                    val prev = prevCentroid
-                    if (prev != null) {
-                        val dtMs = (nowMs - prevScrollMs).coerceAtLeast(1L)
-                        scrollEmitter.feed(
-                            dx = centroid.x - prev.x,
-                            dy = centroid.y - prev.y,
-                            dtMs = dtMs,
-                            nowMs = nowMs,
-                            sendWheel = callbacks::sendWheel,
-                        )
-                    }
-                    prevCentroid = centroid
-                    prevSpan = span
-                    prevScrollMs = nowMs
-                }
-                DirectGesture.Three, DirectGesture.Done -> {}
-            }
-            return false
+        val pos = pressed.first().pos
+        firstTravel = maxOf(firstTravel, (pos - startPos).getDistance())
+        if (mode == DirectGesture.Pending || mode == DirectGesture.Pan) {
+            panVelocity = panMotion.sample(pos, nowMs)
+            lastPanMs = nowMs
         }
-
-        // Single finger remaining
-        val pos = pressed[0]
         when (mode) {
             DirectGesture.Pending -> {
                 val effectiveSlop = if (isMultiTapCandidate) touchSlop * 1.75f else touchSlop
@@ -717,24 +904,17 @@ internal class DirectGestureController(
                     callbacks.onDragMoved(pos)
                 }
             }
-            DirectGesture.TwoPending, DirectGesture.Three -> {
-                // Wait for remaining finger to lift so tap gesture completes cleanly.
-            }
-            DirectGesture.TwoPinch -> {
-                mode = DirectGesture.Done
-            }
-            DirectGesture.TwoScroll -> {
-                scrollEmitter.markTwoFingerScrollEnded(nowMs)
-                mode = DirectGesture.Done
-            }
-            DirectGesture.Done -> {}
+            else -> Unit
         }
         return false
     }
 
     private fun finishOnAllUp(upMs: Long) {
+        val fromPinch = multi?.phase == MultiPhase.Pan
+        multi?.finish(upMs)
+        multi = null
         when (mode) {
-            DirectGesture.Pending -> {
+            DirectGesture.Pending -> if (!suppressTap) {
                 lastTapAnchorPos = tapTargetPos
                 lastTapUpMs = upMs
                 callbacks.onRipple(tapTargetPos, isRight = false)
@@ -745,7 +925,13 @@ internal class DirectGestureController(
             }
             DirectGesture.Pan -> {
                 lastTapAnchorPos = null
-                // Local canvas pan only; no remote click.
+                if (fromPinch && callbacks.zoomScale() <= 1.04f) {
+                    callbacks.onPinchEnded()
+                } else if (callbacks.zoomScale() > 1.02f && upMs - lastPanMs <= 60L &&
+                    panVelocity.getDistance() >= 100f * densityScale
+                ) {
+                    callbacks.onPanFling(panVelocity)
+                }
             }
             DirectGesture.Drag -> {
                 lastTapAnchorPos = null
@@ -766,31 +952,7 @@ internal class DirectGestureController(
                 callbacks.sendMouseButton(1, false)
                 callbacks.onReleaseModifiers()
             }
-            DirectGesture.TwoPending -> {
-                lastTapAnchorPos = null
-                if (twoFingerTapEligible && upMs - multiDownMs <= twoFingerTapMaxMs) {
-                    callbacks.onHoldBuzz()
-                    callbacks.onRipple(multiStartCentroid, isRight = true)
-                    callbacks.onMouseTo(multiStartCentroid)
-                    callbacks.sendMouseButton(1, true)
-                    callbacks.sendMouseButton(1, false)
-                    callbacks.onReleaseModifiers()
-                }
-            }
-            DirectGesture.Three -> {
-                lastTapAnchorPos = null
-                if (upMs - multiDownMs <= threeFingerTapMaxMs) {
-                    callbacks.onThreeFingerHaptic()
-                    callbacks.onToggleKeyboard()
-                }
-            }
-            DirectGesture.TwoScroll, DirectGesture.Done -> {
-                lastTapAnchorPos = null
-                scrollEmitter.emitFling(upMs, callbacks::onTwoFingerScrollFling)
-            }
-            DirectGesture.TwoPinch -> {
-                lastTapAnchorPos = null
-            }
+            else -> Unit
         }
         isMultiTapCandidate = false
         mode = DirectGesture.Done
@@ -800,7 +962,7 @@ internal class DirectGestureController(
         val aborted = mode != DirectGesture.Done
         clearHoldIfArmed()
         releaseDragIfHeld()
-        scrollEmitter.reset()
+        multi = null
         isMultiTapCandidate = false
         if (aborted) {
             lastTapAnchorPos = null
@@ -819,114 +981,7 @@ internal class DirectGestureController(
             callbacks.sendMouseButton(0, false)
             leftButtonDown = false
             callbacks.onDragEnded()
+            callbacks.onReleaseModifiers()
         }
     }
-}
-
-private class TwoFingerScrollEmitter(
-    private val densityScale: Float,
-) {
-    private var scrollAccumX = 0f
-    private var scrollAccumY = 0f
-    private var lastMoveMs: Long? = null
-    private var scrollEndMs: Long? = null
-    private var velX = 0f
-    private var velY = 0f
-
-    fun reset() {
-        scrollAccumX = 0f
-        scrollAccumY = 0f
-        lastMoveMs = null
-        scrollEndMs = null
-        velX = 0f
-        velY = 0f
-    }
-
-    /** Snapshots the end of two-finger contact when one finger lifts slightly before the other (`2 -> 1 -> 0`). */
-    fun markTwoFingerScrollEnded(nowMs: Long) {
-        val moveMs = lastMoveMs ?: return
-        if (nowMs - moveMs <= SCROLL_FLING_MAX_IDLE_MS) {
-            scrollEndMs = nowMs
-        } else {
-            velX = 0f
-            velY = 0f
-            lastMoveMs = null
-            scrollEndMs = null
-        }
-    }
-
-    fun feed(
-        dx: Float,
-        dy: Float,
-        dtMs: Long = 16L,
-        nowMs: Long? = null,
-        sendWheel: (delta: Int, horizontal: Boolean) -> Unit,
-    ) {
-        var effDx = dx
-        var effDy = dy
-        if (abs(effDy) >= abs(effDx) * 1.5f) {
-            effDx = 0f
-        } else if (abs(effDx) >= abs(effDy) * 1.5f) {
-            effDy = 0f
-        }
-        val scale = densityScale.coerceAtLeast(0.01f)
-        val unitsPerDp = 4.5f
-        val dUnitsY = (effDy / scale) * unitsPerDp
-        val dUnitsX = (-effDx / scale) * unitsPerDp
-        scrollAccumY += dUnitsY
-        scrollAccumX += dUnitsX
-        if (dtMs in 1L..120L) {
-            val instVx = dUnitsX * 1000f / dtMs.toFloat()
-            val instVy = dUnitsY * 1000f / dtMs.toFloat()
-            velX = velX * 0.45f + instVx * 0.55f
-            velY = velY * 0.45f + instVy * 0.55f
-        } else {
-            velX = 0f
-            velY = 0f
-        }
-        if (nowMs != null && (effDx != 0f || effDy != 0f)) {
-            lastMoveMs = nowMs
-            scrollEndMs = null
-        }
-        if (abs(scrollAccumY) >= 20f) {
-            val step = scrollAccumY.toInt()
-            scrollAccumY -= step.toFloat()
-            sendWheel(step, false)
-        }
-        if (abs(scrollAccumX) >= 20f) {
-            val step = scrollAccumX.toInt()
-            scrollAccumX -= step.toFloat()
-            sendWheel(step, true)
-        }
-    }
-
-    fun emitFling(upMs: Long, onFling: (vxUnitsPerSec: Float, vyUnitsPerSec: Float) -> Unit) {
-        val vx = velX
-        val vy = velY
-        val moveMs = lastMoveMs
-        val endMs = scrollEndMs
-        velX = 0f
-        velY = 0f
-        lastMoveMs = null
-        scrollEndMs = null
-        if (moveMs == null) return
-        if (endMs != null) {
-            if (upMs - endMs > SCROLL_FLING_STAGGERED_LIFT_MAX_MS) return
-        } else {
-            if (upMs - moveMs > SCROLL_FLING_MAX_IDLE_MS) return
-        }
-        if (abs(vx) >= 160f || abs(vy) >= 160f) {
-            onFling(vx.coerceIn(-2600f, 2600f), vy.coerceIn(-2600f, 2600f))
-        }
-    }
-}
-
-private fun centroidOf(points: List<Offset>): Offset {
-    var x = 0f
-    var y = 0f
-    for (p in points) {
-        x += p.x
-        y += p.y
-    }
-    return Offset(x / points.size, y / points.size)
 }

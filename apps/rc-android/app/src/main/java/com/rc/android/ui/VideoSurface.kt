@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -18,6 +20,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.rc.android.video.GlVideoSurfaceView
 import com.rc.android.video.GlVideoTextureView
+import kotlin.math.roundToInt
+
+internal class ViewportTransformState {
+    val zoom = mutableFloatStateOf(1f)
+    val panX = mutableFloatStateOf(0f)
+    val panY = mutableFloatStateOf(0f)
+    val isZoomed by derivedStateOf { zoom.floatValue > 1.05f }
+    // The capsule shows one decimal and its reset button appears above 1.02x.
+    val badgeZoom = derivedStateOf {
+        val scale = zoom.floatValue
+        if (scale <= 1.02f) 1f else maxOf(1.03f, (scale * 10f).roundToInt() / 10f)
+    }
+}
 
 /**
  * Tear-free GPU video canvas powered by MediaCodec -> SurfaceTexture -> GLES 2.0 -> SurfaceView.
@@ -39,6 +54,26 @@ fun VideoSurface(
     sampleColor: Boolean = false,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
     hideSystemPointer: Boolean = false,
+) {
+    ViewportVideoSurface(
+        streamWidth, streamHeight, onSurfaceReady, onSurfaceDestroyed,
+        modifier, cornerRadius, outsideColor, sampleColor, onDominantColor, hideSystemPointer,
+    ) { AutoFocusViewport(zoomScale, panX, panY) }
+}
+
+@Composable
+internal fun ViewportVideoSurface(
+    streamWidth: Int,
+    streamHeight: Int,
+    onSurfaceReady: (Surface) -> Unit,
+    onSurfaceDestroyed: (Surface) -> Unit,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 0.dp,
+    outsideColor: Color = Color.Black,
+    sampleColor: Boolean = false,
+    onDominantColor: ((Float, Float, Float) -> Unit)? = null,
+    hideSystemPointer: Boolean = false,
+    readViewport: () -> AutoFocusViewport,
 ) {
     val density = LocalDensity.current
     val cornerRadiusPx = with(density) { cornerRadius.toPx() }
@@ -72,22 +107,11 @@ fun VideoSurface(
                             android.view.PointerIcon.getSystemIcon(ctx, android.view.PointerIcon.TYPE_NULL)
                         }
                     }
-                    view.updateRenderParams(
-                        streamW = streamWidth,
-                        streamH = streamHeight,
-                        zoom = zoomScale,
-                        px = panX,
-                        py = panY,
-                        cornerRadius = cornerRadiusPx,
-                        outsideR = outsideColor.red,
-                        outsideG = outsideColor.green,
-                        outsideB = outsideColor.blue,
-                        sampleColor = sampleColor,
-                        dominantColorCallback = onDominantColor,
-                    )
                 }
             },
             update = { view ->
+                // AndroidView observes these snapshot reads independently of the screen composition.
+                val (zoomScale, panX, panY) = readViewport()
                 view.updateRenderParams(
                     streamW = streamWidth,
                     streamH = streamHeight,

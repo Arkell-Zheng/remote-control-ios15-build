@@ -1161,6 +1161,63 @@ async fn accept_uni_loop(
     }
 }
 
+/// Compact in place so the writer can reuse its receive buffer. Only a run of
+/// absolute moves or same-axis wheels can replace the previous event and its tick.
+fn coalesce_input_batch(mut batch: Vec<Msg>) -> Vec<Msg> {
+    if batch.len() < 2 {
+        return batch;
+    }
+    let mut written = 0;
+    let mut pending_tick = None;
+    for i in 0..batch.len() {
+        let (prefix, rest) = batch.split_at_mut(i);
+        match (prefix[..written].last(), &mut rest[0]) {
+            (_, Msg::InputTick { ms }) => {
+                pending_tick = Some(*ms);
+                continue;
+            }
+            (Some(Msg::MouseMove { .. }), Msg::MouseMove { .. }) => written -= 1,
+            (Some(Msg::Wheel { delta, horizontal }), Msg::Wheel { delta: next, horizontal: axis })
+                if horizontal == axis =>
+            {
+                // Keep a zero sum: it still separates moves and opposite-axis wheels.
+                *next = delta.saturating_add(*next);
+                written -= 1;
+            }
+            _ => {}
+        }
+        if let Some(ms) = pending_tick.take() {
+            // When the run was extended, replace its old tick with the latest.
+            if matches!(prefix[..written].last(), Some(Msg::InputTick { .. })) {
+                written -= 1;
+            }
+            prefix[written] = Msg::InputTick { ms };
+            written += 1;
+        }
+        batch.swap(written, i);
+        written += 1;
+    }
+    // recv_many can split a tick from the input at the start of the next batch.
+    if let Some(ms) = pending_tick {
+        batch[written] = Msg::InputTick { ms };
+        written += 1;
+    }
+    batch.truncate(written);
+
+    // Deduplicate only after the retained events have their final ticks. As in
+    // encode_stamped_batch, Throttle can reset the host's input guard.
+    let mut last_tick = None;
+    batch.retain(|msg| match msg {
+        Msg::InputTick { ms } => last_tick.replace(*ms) != Some(*ms),
+        Msg::Throttle { .. } => {
+            last_tick = None;
+            true
+        }
+        _ => true,
+    });
+    batch
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_conn_tasks(
     conn: &Connection,
@@ -1183,6 +1240,7 @@ fn spawn_conn_tasks(
         let mut wire = Vec::with_capacity(256);
         // Mobile already enqueues InputTick; batch only ready messages, without retiming them.
         while out_rx.recv_many(&mut batch, 16).await > 0 {
+            batch = coalesce_input_batch(batch);
             wire.clear();
             encode_stamped_batch(&mut wire, batch.drain(..).map(StampedMsg::plain));
             if send.write_all(&wire).await.is_err() {
@@ -2137,6 +2195,93 @@ fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesce_same_axis_wheels_under_the_latest_tick() {
+        use Msg::{InputTick, Wheel};
+        let batch = vec![
+            InputTick { ms: 1 }, Wheel { delta: 2, horizontal: false },
+            InputTick { ms: 2 }, Wheel { delta: -1, horizontal: false },
+            InputTick { ms: 3 }, Wheel { delta: 4, horizontal: false },
+        ];
+        assert_eq!(coalesce_input_batch(batch), vec![
+            InputTick { ms: 3 }, Wheel { delta: 5, horizontal: false },
+        ]);
+    }
+
+    #[test]
+    fn coalesce_preserves_axis_changes_and_cancelled_wheel_barriers() {
+        use Msg::{InputTick, Wheel};
+        let batch = vec![
+            Wheel { delta: 1, horizontal: false },
+            InputTick { ms: 2 }, Wheel { delta: 2, horizontal: true },
+            InputTick { ms: 3 }, Wheel { delta: -2, horizontal: true },
+            InputTick { ms: 4 }, Wheel { delta: 3, horizontal: false },
+        ];
+        assert_eq!(coalesce_input_batch(batch), vec![
+            Wheel { delta: 1, horizontal: false },
+            InputTick { ms: 3 }, Wheel { delta: 0, horizontal: true },
+            InputTick { ms: 4 }, Wheel { delta: 3, horizontal: false },
+        ]);
+    }
+
+    #[test]
+    fn coalesce_never_crosses_other_input_or_control_messages() {
+        use Msg::{InputTick, MouseMove, Wheel};
+        for barrier in [
+            Msg::MouseButton { button: 1, down: true }, Msg::Key { scan: 29, down: false },
+            Msg::MouseDelta { dx: 1, dy: 2 }, Msg::ReleaseAll, Msg::Ping { t_us: 4 },
+        ] {
+            for event in [Wheel { delta: 1, horizontal: false }, MouseMove { x: 8, y: 9 }] {
+                let batch = vec![
+                    InputTick { ms: 1 }, event.clone(),
+                    InputTick { ms: 2 }, barrier.clone(),
+                    InputTick { ms: 3 }, event,
+                ];
+                assert_eq!(coalesce_input_batch(batch.clone()), batch);
+            }
+        }
+    }
+
+    #[test]
+    fn coalesce_moves_keep_last_position_and_a_split_trailing_tick() {
+        use Msg::{InputTick, MouseMove, Wheel};
+        let batch = vec![
+            InputTick { ms: u32::MAX }, MouseMove { x: 1, y: 2 },
+            InputTick { ms: 0 }, MouseMove { x: 3, y: 4 },
+            Wheel { delta: 1, horizontal: true },
+            MouseMove { x: 5, y: 6 }, MouseMove { x: 7, y: 8 },
+            InputTick { ms: 1 },
+        ];
+        assert_eq!(coalesce_input_batch(batch), vec![
+            InputTick { ms: 0 }, MouseMove { x: 3, y: 4 },
+            Wheel { delta: 1, horizontal: true }, MouseMove { x: 7, y: 8 },
+            InputTick { ms: 1 },
+        ]);
+    }
+
+    #[test]
+    fn coalesce_deduplicates_ticks_until_throttle_resets_the_guard() {
+        use Msg::{InputTick, MouseButton, MouseMove, Throttle};
+        let batch = vec![
+            InputTick { ms: 7 }, InputTick { ms: 7 }, MouseMove { x: 1, y: 2 },
+            InputTick { ms: 7 }, MouseButton { button: 0, down: true },
+            Throttle { fps: 0 }, InputTick { ms: 7 }, MouseButton { button: 0, down: false },
+        ];
+        assert_eq!(coalesce_input_batch(batch), vec![
+            InputTick { ms: 7 }, MouseMove { x: 1, y: 2 }, MouseButton { button: 0, down: true },
+            Throttle { fps: 0 }, InputTick { ms: 7 }, MouseButton { button: 0, down: false },
+        ]);
+    }
+
+    #[test]
+    fn coalesce_wheels_saturate_in_arrival_order() {
+        let wheel = |delta| Msg::Wheel { delta, horizontal: true };
+        for (limit, step) in [(i16::MAX, 1), (i16::MIN, -1)] {
+            let batch = vec![wheel(limit), wheel(step), wheel(-step)];
+            assert_eq!(coalesce_input_batch(batch), vec![wheel(limit - step)]);
+        }
+    }
 
     fn test_net_hook() -> NetHook {
         NetHook {

@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 use std::{
+    cell::Cell,
     ffi::{c_char, c_int, c_void},
     sync::OnceLock,
     time::{Duration, Instant},
@@ -357,6 +358,32 @@ fn key_flags(mac_key: u16) -> u64 {
     }
 }
 
+/// One notch scrolls about three lines (40 pixels). Carry subpixel motion
+/// instead of rounding each fine-grained event up to a whole pixel.
+fn wheel_pixels(delta: i16, remainder: f64) -> (i32, f64) {
+    let exact = delta as f64 / 120.0 * 40.0 + remainder;
+    let px = exact.trunc() as i32;
+    (px, exact - px as f64)
+}
+
+#[derive(Default)]
+struct WheelAxis {
+    remainder: Cell<f64>,
+    last: Cell<Option<Instant>>,
+}
+
+impl WheelAxis {
+    fn pixels(&self, delta: i16, now: Instant) -> i32 {
+        let remainder = match self.last.replace(Some(now)) {
+            Some(last) if now.duration_since(last) <= Duration::from_millis(300) => self.remainder.get(),
+            _ => 0.0,
+        };
+        let (px, remainder) = wheel_pixels(delta, remainder);
+        self.remainder.set(remainder);
+        px
+    }
+}
+
 pub struct Injector {
     src: CGEventSourceRef,
     display: Rect,
@@ -370,6 +397,7 @@ pub struct Injector {
     pen_down: bool,
     /// When a modifier last went down or up (`MOD_SETTLE`).
     mod_changed: Option<Instant>,
+    wheel_axes: [WheelAxis; 2],
 }
 
 unsafe impl Send for Injector {}
@@ -397,6 +425,7 @@ impl Injector {
             last_click: None,
             pen_down: false,
             mod_changed: None,
+            wheel_axes: Default::default(),
         }
     }
 
@@ -571,9 +600,13 @@ impl Injector {
 
     /// Wheel in Windows units (120 a notch, positive = up / right).
     pub fn wheel(&self, delta: i16, horizontal: bool) {
-        // A notch scrolls about three lines (~40 pixels), as on Windows.
-        let px = (delta as f64 / 120.0 * 40.0).round() as i32;
-        let px = if px == 0 { delta.signum() as i32 } else { px };
+        if delta == 0 {
+            return;
+        }
+        let px = self.wheel_axes[horizontal as usize].pixels(delta, Instant::now());
+        if px == 0 {
+            return;
+        }
         let e = unsafe {
             if horizontal {
                 CGEventCreateScrollWheelEvent2(self.src, K_CG_SCROLL_EVENT_UNIT_PIXEL, 2, 0, -px, 0)
@@ -715,6 +748,41 @@ pub fn nudge() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fine_wheel_steps_preserve_notch_distance_in_both_directions() {
+        let now = Instant::now();
+        for sign in [-1, 1] {
+            let axis = WheelAxis::default();
+            assert_eq!(axis.pixels(sign, now), 0);
+            assert_eq!(axis.pixels(sign, now), 0);
+            assert_eq!(axis.pixels(sign, now), i32::from(sign));
+            let total: i32 = (0..120).map(|_| axis.pixels(sign, now)).sum();
+            assert_eq!(total, 40 * i32::from(sign));
+            assert_eq!(axis.pixels(120 * sign, now), total);
+        }
+    }
+
+    #[test]
+    fn wheel_fractions_cancel_without_rounding() {
+        let now = Instant::now();
+        let axis = WheelAxis::default();
+        for delta in [2, -2, -1, 1] {
+            assert_eq!(axis.pixels(delta, now), 0);
+        }
+        assert_eq!(axis.remainder.get(), 0.0);
+    }
+
+    #[test]
+    fn wheel_axes_expire_independently_only_after_300_ms() {
+        let [vertical, horizontal]: [WheelAxis; 2] = Default::default();
+        let start = Instant::now();
+        assert_eq!(vertical.pixels(2, start), 0);
+        assert_eq!(horizontal.pixels(-2, start), 0);
+        assert_eq!(vertical.pixels(1, start + Duration::from_millis(300)), 1);
+        assert_eq!(horizontal.pixels(-1, start + Duration::from_millis(301)), 0);
+        assert_eq!(horizontal.pixels(-2, start + Duration::from_millis(302)), -1);
+    }
 
     #[test]
     fn modifier_flags_say_which_side_as_a_keyboard_does() {
