@@ -29,13 +29,13 @@
 
 ## Key Highlights
 
-- **High-FPS Cross-Platform Desktop**: Windows, macOS (Beta), and Linux (Beta, X11 / Wayland & headless) can all host and control—up to 144 fps, 4:4:4 crisp text, lossless audio, two-way file clipboard, and cross-monitor window pulling. Windows hosts also support virtual screens, per-monitor scaling, pop-out windows, game mouse, and lock-screen control.
+- **High-FPS Cross-Platform Desktop**: Windows, macOS (Beta), and Linux (Beta, X11 / Wayland & headless) can all host and control—up to 144 fps, 4:4:4 crisp text, lossless audio (including muted-host capture on Windows/macOS), two-way file clipboard, custom hotkeys & boss key (quick hide), and cross-monitor window pulling. Windows hosts also support virtual displays (60–240Hz), per-monitor scaling, pop-out windows, game mouse, and lock-screen control.
 - **Two-Way File & Text Transfer**: Send files, folders, and text across Windows, macOS, Linux, Android, and iOS with resumable transfers, offline queued delivery, accept/decline prompts, custom save folders, and live lock-screen/permission revocation.
 - **Privacy Screen**: One click hides the remote screen and locks local input against onlookers, with optional auto-enable on connect and auto-lock on disconnect (Windows and macOS hosts).
-- **Mobile & Tablet PC Hub**: Both Android and iOS (Beta) control Windows, macOS, and Linux with a live desktop & window hub, Trackpad / Direct-Touch modes, floating keyboard, and external mouse/keyboard. Android adds native multitouch and virtual gamepads ([Android Guide](docs/guides/android.en.md)); iOS adds Picture-in-Picture and Apple Pencil ([iOS Guide](docs/guides/ios.en.md)).
+- **Mobile & Tablet PC Hub**: Both Android and iOS (Beta) control Windows, macOS, and Linux with a live desktop & window hub, Trackpad / Direct-Touch modes, floating keyboard, and external mouse/keyboard. Android adds two-way clipboard sync, virtual display refresh-rate selection, native multitouch, virtual gamepads, and Virtual KBM with FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, and share codes ([Android Guide](docs/guides/android.en.md)); iOS adds Picture-in-Picture and Apple Pencil ([iOS Guide](docs/guides/ios.en.md)).
 - **Xbox Gamepad**: Windows hosts support physical controller passthrough and Android on-screen virtual gamepads (up to 4 slots with rumble).
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex run commands, transfer files, capture screenshots, and drive desktop apps across devices.
-- **Lightweight & Account-Free**: One ~28 MB portable Windows exe, a native macOS app ([macOS Guide](docs/guides/macos.md)), and Linux desktop/headless `.deb` & `.tar.gz` packages—no sign-in required, with custom themes and QR pairing.
+- **Lightweight & Account-Free**: One ~24 MB portable Windows exe, a native macOS app ([macOS Guide (Chinese)](docs/guides/macos.md)), and Linux `desktop` / `desktop-legacy` (`.deb`) & `headless` (`.tar.gz`) packages—no sign-in required, with custom themes and QR pairing.
 - **Steady on Weak Networks**: End-to-end encrypted over QUIC with dynamic loss recovery; when direct connections fail, self-host `rc-relay` with automatic multi-relay failover and built-in Network Diagnostics.
 
 ---
@@ -49,7 +49,7 @@
 | **Connection** | Direct first · No free public relay (self-hostable) | Direct first · Free public relays or self-hosted | LAN / own VPN (no relay) | Built-in commercial relays | Built-in relays; Sunlogin adds wake hardware |
 | **Video & Audio** | Up to 144 fps · 4:4:4 · Lossless audio (no HDR / mic) | Up to 120 fps · 4:4:4 · AV1 | 120+ fps · 4:4:4 · AV1 & True HDR | Free: 30 fps (with mic); VIP: 4K 144 fps / HDR | Free: 1080p 30 fps; Paid: 4K 144 Hz / HDR |
 | **Displays & Privacy** | Privacy Screen + window pulling; virtual screens & scaling Win-only | Virtual display + Privacy Mode + multi-monitor | Apollo auto virtual displays (with HDR) | Free privacy screen; VIP virtual & secondary displays | Virtual display & privacy screen (mostly paid) |
-| **Mobile UX** | PC Hub + Trackpad/Touch + floating keyboard; Android adds virtual pad, iOS adds PiP & Pencil | Full-screen + trackpad | Full-screen; Artemis adds trackpad/touch | Full-screen + game overlay (VIP cloud keymaps) | Full-screen + trackpad / Bluetooth KB & mouse |
+| **Mobile UX** | PC Hub + Trackpad/Touch + floating keyboard; Android adds virtual pad & local custom Virtual KBM (presets, gyro, share codes), iOS adds PiP & Pencil | Full-screen + trackpad | Full-screen; Artemis adds trackpad/touch | Full-screen + game overlay (VIP cloud keymaps) | Full-screen + trackpad / Bluetooth KB & mouse |
 | **Gamepad** | Xbox 360 + rumble (Win host only) | No | Multi-gamepad (incl. PS gyro) + virtual pad | Free physical & virtual gamepad | Gamepad mapping (mostly paid) |
 | **AI / CLI** | Native CLI + remote GUI control, one-click Claude Code / Codex | No official CLI (third-party MCPs exist) | No | Free `uuyc-cli` (devices & shell, no GUI control) | No official CLI |
 
@@ -67,7 +67,7 @@
 
 - **Platforms & Beta**: No Windows ARM64 or web client yet; mobile devices can only control computers, not be controlled. macOS, Linux, and iOS are currently in Beta—macOS and Linux do not yet support virtual displays, gamepads, or auto-updates (Linux desktop also lacks Privacy Screen and relies on system FFmpeg / PipeWire or X11 libraries), and iOS requires sideloading.
 - **No free public relay**: Relies on direct connections and basic NAT hole-punching; on strict corporate or campus networks, try [EasyTier](https://github.com/EasyTier/EasyTier) first or self-host `rc-relay`.
-- **Video & peripherals**: No true HDR, AV1 encoding, or USB / printer redirection; gamepad support emulates Xbox 360 on Windows hosts only (no PS gyro or cloud KB/M game profiles).
+- **Video & peripherals**: No true HDR, AV1 encoding, or USB / printer redirection; gamepad support emulates Xbox 360 on Windows hosts only (no PS gyro and no official cloud game-keymap library; Android supports local custom Virtual KBM with share codes).
 - **Audio & sessions**: Audio streams one way from the remote computer (no mic passthrough); only one controller can connect at a time, and Wake-on-LAN is not supported.
 
 ---
@@ -98,17 +98,17 @@ Desktop nodes prefer UDP port `47820` so paired devices can reconnect at a stabl
 
 ### 1. Remote Desktop (Windows / macOS / Linux)
 
-- **Windows**: Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) and run it directly.
-- **macOS (Beta, macOS 13+)**: Download the `arm64` or `x86_64` `.zip` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) and move `Remote Control.app` to `/Applications`; for Gatekeeper bypass, permissions, and keymaps, see the [macOS Guide (Chinese)](docs/guides/macos.md).
-- **Linux (Beta, amd64 / arm64)**: Download `.deb` or `.tar.gz` packages from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) in either `desktop` (X11 / Wayland Portal GUI host & viewer, built on Ubuntu 24.04) or `headless` (terminal / `exec` / `cp` service only, built on Ubuntu 22.04/24.04) flavors.
+- **Windows**: Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) and run it directly. Double-clicking runs as a standard user; to control elevated/admin windows (Task Manager, installers, etc.), see UAC prompts, send `Ctrl+Alt+Del`, or unlock the lock screen, install the background service ([Section 3](#3-background-service--auto-start)).
+- **macOS (Beta, macOS 13+)**: Download the `arm64` or `x86_64` `.zip` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) and move `Remote Control.app` to `/Applications`; for Gatekeeper bypass, permissions, and keymaps, see the [macOS Guide (Chinese)](docs/guides/macos.md).
+- **Linux (Beta, amd64 / arm64)**: Download packages from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) in three variants: `desktop` (`.deb`, Ubuntu 24.04, X11 + Wayland Portal), `desktop-legacy` (`.deb`, glibc 2.28+, Debian 11/12 & Ubuntu 20.04+, X11), or `headless` (`.tar.gz`, glibc 2.28+, AlmaLinux 8 / Debian 11–12 / Ubuntu 20.04+, terminal / `exec` / `cp` only)—see [Linux Packaging Guide](apps/remote-control/src/linux/PACKAGING.md).
 
-Computers on the same LAN appear automatically—click **Control** to connect. Across networks, copy the host's connection code (or QR code) and press `Ctrl+V` / `⌘V` on the controller. Click **Remember** and mark frequent devices as **My Devices** for prompt-free access; virtual displays, per-monitor scaling, pop-out windows (Windows hosts only), window pulling, and Privacy Screen are all in the toolbar menus.
+Computers on the same LAN appear automatically—click **Control** to connect. Across networks, copy the host's connection code (or QR code) and press `Ctrl+V` / `⌘V` on the controller. Click **Remember** and mark frequent devices as **My Devices** for prompt-free access; virtual displays (60–240Hz), per-monitor scaling, pop-out windows (Windows hosts only), window pulling, muted-host audio capture (Windows/macOS), Privacy Screen, and custom hotkeys / boss key (quick hide) are available in the toolbar menus and Settings.
 
 ### 2. Control a Computer from Your Phone / Tablet (Android & iOS Beta)
 
 Both mobile apps control **Windows, macOS, and Linux** hosts (automatically switching to Mac keymaps and shortcuts on Mac hosts) and exchange files, photos, and text both ways:
 
-- **Android**: Install `remote-control.apk` (~7.4 MB, Android 10+, arm64) for LAN discovery, offline QR scan, PC Hub, Trackpad / Direct-Touch modes, external game mouse, and virtual gamepads—see the [Android Guide](docs/guides/android.en.md).
+- **Android**: Install `remote-control.apk` (~7.4 MB, Android 10+, arm64) for LAN discovery, offline QR scan, PC Hub, two-way clipboard sync, Trackpad / Direct-Touch modes, virtual display refresh-rate selector, external game mouse, virtual gamepads, and Virtual KBM (built-in FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, share-code import/export)—see the [Android Guide](docs/guides/android.en.md).
 - **iOS / iPadOS (Beta, iOS 16+)**: Sideload the unsigned IPA from GitHub Actions for PC Hub, live Picture-in-Picture (PiP), Apple Pencil, and iPad external keyboard & mouse—see the [iOS Guide](docs/guides/ios.en.md).
 
 <p align="center">
@@ -117,7 +117,7 @@ Both mobile apps control **Windows, macOS, and Linux** hosts (automatically swit
 
 ### 3. Background Service & Auto-Start
 
-- **Windows**: Enable in **Settings → Background Service → Install** (admin) for boot auto-start, background presence, and lock-screen / sign-in / UAC control (lock-screen applies to **My Devices** only). Config lives in `%APPDATA%\remote-control`.
+- **Windows**: Enable in **Settings → Background Service → Install** (admin) for boot auto-start, background presence, and elevated/admin windows, UAC, sign-in, and lock-screen control (lock-screen applies to **My Devices** only). Config lives in `%APPDATA%\remote-control`.
 - **macOS (Beta)**: No system daemon—enable **Start at Login** in Settings to install a per-user LaunchAgent that runs hidden in the menu bar. Data lives in `~/Library/Application Support/remote-control`; pre-login (FileVault), sign-out login window, and lock-screen capture are not supported.
 - **Linux (Beta)**: Supports windowless hosting via `remote-control host` or `systemd --user`; headless servers can install the `headless` package for remote shell and file transfers.
 
@@ -129,7 +129,7 @@ On Windows the exe is not added to PATH; pass its full path on the CLI (in Power
 
 ```powershell
 remote-control devices                                  # List online devices (supports --json)
-remote-control shell laptop                             # Interactive remote shell (Win: PowerShell / Mac: zsh)
+remote-control shell laptop                             # Interactive remote shell (Win: PowerShell / Mac: zsh / Linux: login shell)
 remote-control exec laptop "git status"                 # Run a command (--shell / --stdin / --detach / --timeout)
 remote-control cp .\src laptop:Desktop --exclude target # Copy files/folders (with excludes; reverse to download)
 remote-control windows laptop --filter Notepad --wait 5 # List windows or wait for one to appear
@@ -146,7 +146,7 @@ remote-control ui tree laptop --hwnd 12345              # Inspect UI tree and dr
 | `devices` | List devices and online status (`--json`) |
 | `view <device>` | Open a remote desktop session window directly |
 | `code` | Print a one-time connection code `rc1…` (`--json`); add `--batch` on a controller to issue a reusable batch enrollment code (`--ttl` / `--max-devices` / `--revoke`) |
-| `shell <device>` | Interactive remote shell (PowerShell on Windows, login shell / zsh on macOS) |
+| `shell <device>` | Interactive remote shell (PowerShell on Windows, zsh on macOS, login shell on Linux) |
 | `exec <device> "<command>"` | Run a remote command (`--shell`, `--stdin`, `-f`, `--timeout`, `--detach`; `--admin` Windows only) |
 | `cp <from> <to>` | Copy files/folders (`--exclude`, `--max-size`, `device:path` for remote side) |
 | `windows <device>` | List remote windows (`--filter`, `--wait`, `--json`) |
@@ -183,11 +183,11 @@ volumes:
 2. Copy the relay code `rcr1…` from `docker logs rc-relay` or `docker exec -it rc-relay ui` into **Settings → Private Relays** (or include it in `deploy.toml` / `set relay` for batch deployment).
 3. For Raspberry Pi / home broadband setups see [Home Broadband Relay Guide](docs/guides/home-relay.en.md); for custom domains & TLS see [apps/rc-relay/README.en.md](apps/rc-relay/README.en.md).
 
-   [docs/images/relay-tui.png]
+   <img src="docs/images/relay-tui.png" alt="Self-hosted Relay TUI" />
 
 ### 6. Command-Line Setup & Batch Deployment (Windows Hosts Only)
 
-Supports zero-prompt batch enrollment, remote config / relay updates, and one-click fleet upgrades for Windows hosts.
+Supports zero-prompt batch enrollment, remote config / relay updates, and one-click fleet upgrades for Windows hosts—see the [Batch Deployment & Fleet Ops Guide (Chinese)](docs/guides/remote-deploy.md).
 
 - **GUI (share to run on target PCs)**: Enable the Fleet panel on your controller with `remote-control set fleet on`, then export `deploy.toml` (or copy the PowerShell command) and run it on target PCs to install the service and auto-enroll with zero prompts on either side.
 - **CLI deployment**:

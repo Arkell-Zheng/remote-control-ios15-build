@@ -29,13 +29,13 @@
 
 ## 核心特性
 
-- **高刷高清、跨平台互控**：Windows、macOS（测试版）与 Linux（测试版，支持 X11 / Wayland 及无头服务端）均可互控，最高 144 fps、4:4:4 清晰文字和无损音质，支持双向文件剪贴板与跨屏拉窗；Windows 被控另支持无屏建虚拟屏、按屏独立缩放、多屏独立副窗、游戏鼠标与锁屏控制。
+- **高刷高清、跨平台互控**：Windows、macOS（测试版）与 Linux（测试版，支持 X11 / Wayland 及无头服务端）均可互控，最高 144 fps、4:4:4 清晰文字和无损音质（Windows / macOS 被控静音也能听声音），支持双向文件剪贴板、跨屏拉窗、自定义快捷键与一键隐藏（老板键）；Windows 被控另支持无屏建虚拟屏（60–240Hz 刷新率）、按屏独立缩放、多屏独立副窗、游戏鼠标与锁屏控制。
 - **双向文件与文本传输**：Windows / macOS / Linux / Android / iOS 全端支持直传文件、文件夹与文本，支持断点续传、离线队列投递、接收确认/拒收与自定义保存目录；锁屏或撤权时实时中断保护。
 - **隐私屏**：远控时一键遮住对方屏幕并锁住本地键鼠，防旁人偷看，支持连上自动开、断开自动锁屏（支持 Windows 与 macOS 被控）。
-- **手机 / 平板导播台**：Android 与 iOS（测试版）都能控 Windows、macOS 与 Linux，连上就能实时预览桌面与所有窗口；支持触控板 / 直触双模式、悬浮键盘和外接键鼠；Android 另有原生多点触控与虚拟手柄（[Android 指南](docs/guides/android.md)），iOS 另有画中画与 Apple Pencil（[iOS 指南](docs/guides/ios.md)）。
+- **手机 / 平板导播台**：Android 与 iOS（测试版）都能控 Windows、macOS 与 Linux，连上就能实时预览桌面与所有窗口；支持触控板 / 直触双模式、悬浮键盘和外接键鼠；Android 另有双向剪贴板同步、虚拟屏刷新率选择、原生多点触控、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准与分享码导入导出，见 [Android 指南](docs/guides/android.md)），iOS 另有画中画与 Apple Pencil（[iOS 指南](docs/guides/ios.md)）。
 - **Xbox 手柄**：Windows 被控支持实体手柄直通与 Android 屏幕虚拟手柄（最多 4 个、带震动）。
 - **原生 AI Agent 与命令行**：一键装 Skill，让 Claude Code、Codex 直接跨电脑跑命令、传文件、截屏并操作桌面软件。
-- **轻量免账号**：Windows 单个约 28 MB exe 双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），Linux 提供桌面版与无头服务版 `.deb` / `.tar.gz`，免注册登录，支持自定义主题与扫码连接。
+- **轻量免账号**：Windows 单个约 24 MB exe 双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），Linux 提供 `desktop` / `desktop-legacy`（`.deb`）与 `headless`（`.tar.gz`）三种变体，免注册登录，支持自定义主题与扫码连接。
 - **弱网稳定、可自建中转**：全程端到端加密，基于 QUIC 抗丢包，热点和跨境也稳；直连不通时可自建中转，支持多中转自动择优和一键网络诊断。
 
 ---
@@ -49,7 +49,7 @@
 | **连接方式** | 直连优先 · 无免费中转（可自建） | 直连优先 · 有免费公共中转，也可自建 | 局域网 / 自己组网（无中转） | 官方多线中转，开箱即用 | 官方中转，开箱即用；向日葵有开机硬件 |
 | **画质与声音** | 最高 144 fps · 4:4:4 · 无损音质（无 HDR / 麦克风） | 最高 120 fps · 4:4:4 · 支持 AV1 | 120+ fps · 4:4:4 · 支持 AV1 和真 HDR | 免费 30 fps（含麦克风）；VIP 支持 4K 144 fps / HDR | 免费 1080p 30 fps；付费支持 4K 144 Hz / HDR |
 | **多屏与隐私** | 隐私屏 + 跨屏拉窗；虚拟屏与逐屏缩放仅 Win | 虚拟屏 + 隐私屏 + 多屏切换 | Apollo 自动建虚拟屏（支持 HDR） | 免费有防窥屏；VIP 支持虚拟屏与副屏 | 支持虚拟屏、隐私屏（多需付费） |
-| **手机操控** | 导播台 + 触控板/直触 + 悬浮键盘；安卓有虚拟手柄，iOS 有画中画和 Pencil | 传统全屏 + 触控板 | 原版偏全屏；Artemis 支持触控板/直触 | 全屏 + 游戏键位（VIP 有云键位） | 全屏 + 触控板 / 蓝牙键鼠（部分付费） |
+| **手机操控** | 导播台 + 触控板/直触 + 悬浮键盘；安卓有虚拟手柄与虚拟键鼠（含自定义布局/轮盘/连发/陀螺仪/分享码），iOS 有画中画和 Pencil | 传统全屏 + 触控板 | 原版偏全屏；Artemis 支持触控板/直触 | 全屏 + 游戏键位（VIP 有云键位） | 全屏 + 触控板 / 蓝牙键鼠（部分付费） |
 | **手柄** | Xbox 360 手柄与震动（仅 Win 被控） | 不支持 | 原生多手柄（含 PS 陀螺仪）+ 虚拟手柄 | 免费支持实体与虚拟手柄 | 支持手柄映射（多为付费） |
 | **AI / 命令行** | 原生 CLI + 远程操作桌面，一键接 Claude Code / Codex | 无官方 CLI（社区有第三方 MCP） | 无 | 免费内置 `uuyc-cli`（管设备与终端，无桌面操控） | 无官方 CLI |
 
@@ -67,7 +67,7 @@
 
 - **平台与测试版**：暂不支持 Windows ARM64 和网页版；手机只能控电脑，不能被控。macOS、Linux 和 iOS 目前是测试版——macOS 与 Linux 暂不支持虚拟屏、手柄与自动更新（Linux 桌面端暂不支持隐私屏，且需系统 FFmpeg / PipeWire 或 X11 运行库），iOS 需要自己签名安装。
 - **没有免费公共中转**：默认靠直连和基础打洞；公司或校园网连不上时，建议先用 [EasyTier](https://github.com/EasyTier/EasyTier) 组网，或者自己搭一个 `rc-relay` 中转。
-- **画质与外设**：不支持真 HDR、AV1 编码，也没有 USB / 打印机转发；手柄只支持在 Windows 端模拟 Xbox 360，不含 PS 陀螺仪和网游云键位。
+- **画质与外设**：不支持真 HDR、AV1 编码，也没有 USB / 打印机转发；手柄只支持在 Windows 端模拟 Xbox 360，不含 PS 陀螺仪，无官方网游云键位（Android 端支持本地自定义与分享码虚拟键鼠）。
 - **声音与连接**：只能听对方电脑的声音，不能传本机麦克风；同一时间只允许一台设备控制，不支持远程开机。
 
 ---
@@ -98,17 +98,17 @@
 
 ### 1. 远程桌面（Windows / macOS / Linux）
 
-- **Windows**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `remote-control.exe` 直接运行。
-- **macOS（测试版，macOS 13+）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 下载 `arm64` 或 `x86_64` 压缩包，拖入「应用程序」运行；未公证放行、系统权限与键位说明见 [macOS 使用指南](docs/guides/macos.md)。
-- **Linux（测试版，amd64 / arm64）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 下载 `desktop`（含 X11 / Wayland Portal 图形桌面与查看器，基于 Ubuntu 24.04）或 `headless`（纯终端 / `exec` / `cp` 无头服务，基于 Ubuntu 22.04/24.04）的 `.deb` 或 `.tar.gz` 安装包。
+- **Windows**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `remote-control.exe` 直接运行。双击以普通用户权限运行；如需点击控制管理员窗口（任务管理器、安装程序等）、查看 UAC 弹窗、发送 `Ctrl+Alt+Del` 或锁屏解锁，请安装后台服务（见[第 3 节](#3-后台服务与常驻)）。
+- **macOS（测试版，macOS 13+）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 下载 `arm64` 或 `x86_64` 压缩包，拖入「应用程序」运行；未公证放行、系统权限与键位说明见 [macOS 使用指南](docs/guides/macos.md)。
+- **Linux（测试版，amd64 / arm64）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 下载 `desktop`（`.deb`，Ubuntu 24.04，X11 + Wayland Portal）、`desktop-legacy`（`.deb`，glibc 2.28+，Debian 11/12 & Ubuntu 20.04+，X11）或 `headless`（`.tar.gz`，glibc 2.28+，AlmaLinux 8 / Debian 11-12 / Ubuntu 20.04+，纯终端 / `exec` / `cp` 无头服务），详见 [Linux 打包与选型说明](apps/remote-control/src/linux/PACKAGING.md)。
 
-局域网内自动发现对方，点「控制」即连；跨网络复制连接码（或扫码），主控端直接 `Ctrl+V` / `⌘V` 粘贴。常用电脑点「记住」并设为「我的设备」后可免确认直连；虚拟屏、按屏缩放、独立副窗（仅 Windows 被控）、跨屏拉窗与隐私屏均在工具栏菜单一键开启。
+局域网内自动发现对方，点「控制」即连；跨网络复制连接码（或扫码），主控端直接 `Ctrl+V` / `⌘V` 粘贴。常用电脑点「记住」并设为「我的设备」后可免确认直连；虚拟屏（支持 60–240Hz 刷新率）、按屏缩放、独立副窗（仅 Windows 被控）、跨屏拉窗与隐私屏均在工具栏菜单一键开启，Windows / macOS 被控端静音时主控仍可正常听声音，并可在设置中自定义快捷键与一键隐藏（老板键）。
 
 ### 2. 手机 / 平板控制电脑（Android & iOS 测试版）
 
 双端均支持控制 **Windows、macOS 与 Linux**（连接 Mac 自动切换 Mac 键位与快捷键），并支持与电脑双向互传文件、相册图片与文本：
 
-- **Android**：下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、触控板 / 直触双模式、外接游戏鼠标与虚拟手柄，详见 [Android 使用指南](docs/guides/android.md)。
+- **Android**：下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、双向剪贴板同步、虚拟屏刷新率选择、触控板 / 直触双模式、外接游戏鼠标、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、分享码导入导出），详见 [Android 使用指南](docs/guides/android.md)。
 - **iOS / iPadOS（测试版，iOS 16+）**：从 GitHub Actions 获取未签名 IPA 自签安装，支持导播台、画中画（PiP）、Apple Pencil 与 iPad 外接键鼠，详见 [iOS 使用指南](docs/guides/ios.md)。
 
 <p align="center">
@@ -117,7 +117,7 @@
 
 ### 3. 后台服务与常驻
 
-- **Windows**：在 **「设置 → 后台服务 → 安装」** 启用（需管理员），支持开机自启、关窗后台常驻、锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效），配置保存在 `%APPDATA%\remote-control`。
+- **Windows**：在 **「设置 → 后台服务 → 安装」** 启用（需管理员），支持开机自启、关窗后台常驻，以及管理员窗口 / 锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效），配置保存在 `%APPDATA%\remote-control`。
 - **macOS（测试版）**：无系统服务，在设置开启 **「登录后自动上线」** 会写入用户级 LaunchAgent 并在菜单栏隐藏常驻，数据目录位于 `~/Library/Application Support/remote-control`；不支持开机首次登录前、注销登录界面以及锁屏画面采集。
 - **Linux（测试版）**：支持 `remote-control host` 无窗口常驻，也可通过 `systemd --user` 托管后台运行；无头服务器可直接安装 `headless` 包提供远程终端与文件传输。
 
@@ -129,7 +129,7 @@ Windows 程序默认不加入 PATH，命令行需写 exe 完整路径（PowerShe
 
 ```powershell
 remote-control devices                                  # 查看在线设备（支持 --json）
-remote-control shell laptop                             # 远程交互式终端（Win: PowerShell / Mac: zsh）
+remote-control shell laptop                             # 远程交互式终端（Win: PowerShell / Mac: zsh / Linux: 登录 shell）
 remote-control exec laptop "git status"                 # 跑命令（支持 --shell / --stdin / --detach / --timeout）
 remote-control cp .\src laptop:Desktop --exclude target # 传文件或目录（可排除目录，参数对调即下载）
 remote-control windows laptop --filter 记事本 --wait 5   # 查窗口或等待窗口出现
@@ -146,7 +146,7 @@ remote-control ui tree laptop --hwnd 12345              # 读界面控件树并�
 | `devices`                                 | 列出设备及在线状态（支持 `--json`）                                                                                              |
 | `view <设备>`                             | 直接打开指定设备的远程桌面会话窗口                                                                                                 |
 | `code`                                    | 生成一次性连接码 `rc1…`（`--json` 看详情）；主控加 `--batch` 生成批量装机码（`--ttl` / `--max-devices` / `--revoke`） |
-| `shell <设备>`                            | 进入远程交互式终端（Windows 为 PowerShell，macOS 为登录 shell / zsh）                                                              |
+| `shell <设备>`                            | 进入远程交互式终端（Windows 为 PowerShell，macOS 为 zsh，Linux 为登录 shell）                                                       |
 | `exec <设备> "<命令>"`                    | 远程执行命令（支持 `--shell`、`--stdin`、`-f`、`--timeout`、`--detach`；`--admin` 仅限 Windows）                      |
 | `cp <源> <目标>`                          | 传文件或文件夹（支持 `--exclude`、`--max-size`，远程侧写 `设备:路径`）                                                       |
 | `windows <设备>`                          | 列出远程窗口（支持 `--filter`、`--wait`、`--json`）                                                                          |
