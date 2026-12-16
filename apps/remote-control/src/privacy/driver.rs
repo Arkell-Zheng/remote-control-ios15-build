@@ -487,6 +487,55 @@ fn saved_physical_target(path: &DISPLAYCONFIG_PATH_INFO, current: Option<&str>,
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResuppressAction { AlreadyPrivate, AppliedVerified }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResuppressFailure {
+    TargetChanged,
+    DriverOrQuery,
+    TargetUnavailable,
+    UnrecognizedOutput,
+    Restricted,
+    BudgetExhausted,
+    AuthorizationExpired,
+    ApplyFailed,
+    PostVerifyFailed,
+}
+
+impl ResuppressFailure {
+    pub(crate) fn stage(self) -> &'static str {
+        match self {
+            Self::TargetChanged => "target_changed",
+            Self::DriverOrQuery => "driver_or_query",
+            Self::TargetUnavailable => "target_unavailable",
+            Self::UnrecognizedOutput => "unrecognized_output",
+            Self::Restricted => "restricted",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::AuthorizationExpired => "auth_expired",
+            Self::ApplyFailed => "apply_failed",
+            Self::PostVerifyFailed => "post_verify_failed",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ResuppressError {
+    pub kind: ResuppressFailure,
+    pub detail: anyhow::Error,
+}
+
+impl ResuppressError {
+    pub(super) fn new(kind: ResuppressFailure, detail: anyhow::Error) -> Self {
+        Self { kind, detail }
+    }
+}
+
+impl std::fmt::Display for ResuppressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.detail)
+    }
+}
+
+impl std::error::Error for ResuppressError {}
+
 pub(crate) struct Resuppression {
     pub action: ResuppressAction,
     pub elapsed: Duration,
@@ -509,16 +558,22 @@ pub(super) fn recovery_target<'a>(displays: &'a [VirtualDisplayInfo], original: 
 // checked paths and modes must be the very ones submitted, not another query.
 pub(super) fn resuppress_bounced_physical(vd: &VirtualDisplayManager, original: VirtualDisplayInfo,
     saved: &[(DISPLAYCONFIG_PATH_INFO, Option<String>)], may_write: bool, authorized: impl Fn() -> bool,
+    consume_budget: impl FnOnce() -> bool,
 ) -> Result<Resuppression> {
+    use ResuppressFailure::*;
     let start = Instant::now();
     let displays = vd.list();
-    let target = recovery_target(&displays, &original)?;
-    vd.check_driver_alive()?;
-    let (paths, modes) = query_active_config()?;
-    let selected = &paths[privacy_path_index(&paths, target)?];
+    let target = recovery_target(&displays, &original)
+        .map_err(|e| ResuppressError::new(TargetChanged, e))?;
+    vd.check_driver_alive()
+        .map_err(|e| ResuppressError::new(DriverOrQuery, e))?;
+    let (paths, modes) = query_active_config()
+        .map_err(|e| ResuppressError::new(DriverOrQuery, e))?;
+    let selected = &paths[privacy_path_index(&paths, target)
+        .map_err(|e| ResuppressError::new(TargetUnavailable, e))?];
     if is_headless_placeholder_path(selected) || source_rect(selected, &modes).is_none()
         || source_device_name(selected).is_none_or(|name| name.is_empty()) {
-        bail!("privacy target is unavailable");
+        return Err(ResuppressError::new(TargetUnavailable, anyhow!("privacy target is unavailable")).into());
     }
     let total = paths.len();
     let outcome = |action, physical| Resuppression {
@@ -527,24 +582,48 @@ pub(super) fn resuppress_bounced_physical(vd: &VirtualDisplayManager, original: 
     if only_managed_virtual_outputs(&paths, &displays) {
         return Ok(outcome(ResuppressAction::AlreadyPrivate, 0));
     }
-    if !may_write { bail!("privacy re-suppression budget exhausted"); }
     let mut physical = 0;
     for p in &paths {
         if path_is_virtual(p, &displays) {
             if !only_managed_virtual_outputs(std::slice::from_ref(p), &displays) {
-                bail!("ambiguous or unavailable managed output");
+                return Err(ResuppressError::new(
+                    UnrecognizedOutput,
+                    anyhow!("ambiguous or unavailable managed output"),
+                ).into());
             }
             continue;
         }
         let device = ccd::target_device_path(p.targetInfo.adapterId, p.targetInfo.id);
         if virtual_output(p, &displays) || !saved_physical_target(p, device.as_deref(), saved) {
-            bail!("unrecognized active output; refusing to suppress it");
+            return Err(ResuppressError::new(
+                UnrecognizedOutput,
+                anyhow!("unrecognized active output; refusing to suppress it"),
+            ).into());
         }
         physical += 1;
     }
-    if !authorized() { bail!("privacy capture authorization expired"); }
-    disable_physical_keep_virtual(target, &displays, (paths, modes))?;
-    confirmed_private_source(vd, &target.id)?;
+    if !may_write {
+        return Err(ResuppressError::new(
+            Restricted,
+            anyhow!("privacy re-suppression blocked while desktop access is restricted"),
+        ).into());
+    }
+    if !authorized() {
+        return Err(ResuppressError::new(
+            AuthorizationExpired,
+            anyhow!("privacy capture authorization expired"),
+        ).into());
+    }
+    if !consume_budget() {
+        return Err(ResuppressError::new(
+            BudgetExhausted,
+            anyhow!("privacy re-suppression budget exhausted"),
+        ).into());
+    }
+    disable_physical_keep_virtual(target, &displays, (paths, modes))
+        .map_err(|e| ResuppressError::new(ApplyFailed, e))?;
+    confirmed_private_source(vd, &target.id)
+        .map_err(|e| ResuppressError::new(PostVerifyFailed, e))?;
     Ok(outcome(ResuppressAction::AppliedVerified, physical))
 }
 

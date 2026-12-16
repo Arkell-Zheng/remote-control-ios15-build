@@ -295,7 +295,7 @@ impl PrivacyController {
         // Keep the existing input guard until Windows confirms a lock; a stale
         // headless snapshot is not proof that no physical display is visible now.
         if let Err(recovery) = self.restore_locked(true, true) {
-            bail!("{}: {e:#}; {recovery:#}", restore_incomplete());
+            return Err(e.context(format!("{}: {recovery:#}", restore_incomplete())));
         }
         Err(e.context("无法保持隐私，已停止远程画面 / Could not keep the desktop private; streaming stopped"))
     }

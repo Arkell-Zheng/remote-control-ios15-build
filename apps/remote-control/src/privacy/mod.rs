@@ -58,9 +58,9 @@ use windows::Win32::{
     Graphics::Gdi::DISPLAYCONFIG_PATH_ACTIVE,
 };
 pub(crate) use driver::{
-    ResuppressAction, Resuppression, choose_virtual_spec, confirmed_handoff_source, confirmed_headless, physical_output_ready,
-    confirmed_private_sibling, confirmed_private_source, is_headless_placeholder_path,
-    only_managed_virtual_outputs, pick_privacy_virtual_display,
+    ResuppressAction, ResuppressError, Resuppression, choose_virtual_spec, confirmed_handoff_source,
+    confirmed_headless, physical_output_ready, confirmed_private_sibling, confirmed_private_source,
+    is_headless_placeholder_path, only_managed_virtual_outputs, pick_privacy_virtual_display,
 };
 #[cfg(test)]
 use driver::{
@@ -113,6 +113,34 @@ pub(crate) fn preferred_spec(hello: &VdisplayHello) -> Option<VdisplaySpec> {
     }
 }
 
+const RESUPPRESS_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RESUPPRESSIONS_PER_WINDOW: usize = 3;
+
+#[derive(Default)]
+struct ResuppressBudget {
+    writes: Vec<Instant>,
+}
+
+impl ResuppressBudget {
+    fn prune(&mut self, now: Instant) {
+        self.writes.retain(|&t| now.saturating_duration_since(t) < RESUPPRESS_WINDOW);
+    }
+
+    fn remaining(&mut self, now: Instant) -> usize {
+        self.prune(now);
+        MAX_RESUPPRESSIONS_PER_WINDOW.saturating_sub(self.writes.len())
+    }
+
+    fn try_consume(&mut self, now: Instant) -> bool {
+        self.prune(now);
+        if self.writes.len() >= MAX_RESUPPRESSIONS_PER_WINDOW {
+            return false;
+        }
+        self.writes.push(now);
+        true
+    }
+}
+
 struct ActivePrivacy {
     /// Only this live primary connection can sponsor private secondary windows.
     popout_parent: Option<(iroh::endpoint::Connection, String)>,
@@ -128,6 +156,7 @@ struct ActivePrivacy {
     auto_guard_pause: Option<desktop_icons::AutoGuardPause>,
     input_blocker: Option<InputBlocker>,
     lock_failed: bool,
+    resuppress_budget: ResuppressBudget,
 }
 
 pub(crate) const RESTORE_INCOMPLETE: &[u8] = b"privacy display restore incomplete";
@@ -654,6 +683,7 @@ impl PrivacyController {
             auto_guard_pause: Some(auto_guard_pause),
             input_blocker: blocker,
             lock_failed: false,
+            resuppress_budget: ResuppressBudget::default(),
         });
         log!(
             "privacy: enabled (virtual={} {}, primary={}x{}@{}Hz dpi={}%, had_physical={had_physical})",
@@ -667,10 +697,17 @@ impl PrivacyController {
         Ok(Some(target_id))
     }
 
+    fn resuppress_budget_remaining(&self, peer: &str, id: &str) -> usize {
+        let mut state = self.inner.state.lock().unwrap();
+        state.as_mut()
+            .filter(|a| a.owner_peer_id == peer && a.target_vdisp_id == id)
+            .map_or(0, |a| a.resuppress_budget.remaining(Instant::now()))
+    }
+
     // Called by the primary capture thread while its output fence is held.
     // Never acquire Selection here: restore and primary handoff use the reverse order.
-    pub(crate) fn try_resuppress_bounced_physical(&self, peer: &str, id: &str, deadline: Instant,
-        may_write: bool, current: impl Fn() -> bool) -> Result<Resuppression> {
+    pub(crate) fn try_resuppress_bounced_physical(&self, seq: u64, peer: &str, id: &str,
+        deadline: Instant, may_write: bool, current: impl Fn() -> bool) -> Result<Resuppression> {
         // The caller checks its exact connection, privacy session generation and output fence.
         let vd = self.inner.vdisplay.as_ref().ok_or(LayoutNotReady)?;
         let original = vd.list().into_iter().find(|d| d.id == id && d.expires_at.is_none()
@@ -693,21 +730,50 @@ impl PrivacyController {
         };
         crate::host::rebind_private_popouts();
         let result = vd.with_stable_topology(|| {
-            let original = original.ok_or_else(|| anyhow!("privacy target no longer registered"))?;
-            crate::desktop::follow()?;
+            let original = original.ok_or_else(|| anyhow::Error::new(driver::ResuppressError::new(
+                driver::ResuppressFailure::TargetChanged,
+                anyhow!("privacy target no longer registered"),
+            )))?;
+            crate::desktop::follow().map_err(|e| anyhow::Error::new(driver::ResuppressError::new(
+                driver::ResuppressFailure::DriverOrQuery,
+                e,
+            )))?;
             if Instant::now() >= deadline {
                 // The debounce itself can consume the last of the original window.
                 // A safe timeout is not a reason to lock and restore the workstation.
                 driver::confirmed_recovery_source(vd, &original, false)?;
                 return Ok(None);
             }
-            driver::resuppress_bounced_physical(vd, original, &saved, may_write,
-                || current() && Instant::now() < deadline).map(Some)
+            driver::resuppress_bounced_physical(
+                vd,
+                original,
+                &saved,
+                may_write,
+                || current() && Instant::now() < deadline,
+                || {
+                    let mut state = self.inner.state.lock().unwrap();
+                    state.as_mut().is_some_and(|a| {
+                        a.owner_peer_id == peer && a.target_vdisp_id == id
+                            && !a.lock_failed && a.retiring_target().is_none()
+                            && a.resuppress_budget.try_consume(Instant::now())
+                    })
+                },
+            ).map(Some)
         });
         match result {
             Ok(Some(outcome)) => Ok(outcome),
             Ok(None) => Err(LayoutNotReady.into()),
-            Err(e) if current() => self.stop_for_lost_isolation(e),
+            Err(e) if current() => {
+                let reason = e.downcast_ref::<driver::ResuppressError>()
+                    .map(|r| r.kind.stage())
+                    .unwrap_or("ccd_lost");
+                let remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis();
+                let budget_remaining = self.resuppress_budget_remaining(peer, id);
+                log!(
+                    "privacy: recovery seq={seq} stage=abort reason={reason} remaining_ms={remaining_ms} budget_remaining={budget_remaining} detail={e:#}"
+                );
+                self.stop_for_lost_isolation(e)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1069,6 +1135,7 @@ fn privacy_host_disconnect_cannot_revoke_replacement_recovery() {
         owner_peer_id: "owner".into(), target_vdisp_id: "v1".into(), had_physical: true,
         popout_parent: None, handoff: None, created_vdisp_id: None, saved_paths: vec![],
         saved_modes: vec![], icon_snap: None, auto_guard_pause: None, input_blocker: None, lock_failed: false,
+        resuppress_budget: ResuppressBudget::default(),
     });
     let old = p.session_generation();
     assert!(p.prepare_primary("other", true).is_err());

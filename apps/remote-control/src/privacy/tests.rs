@@ -189,6 +189,7 @@ fn issue68_unconfirmed_lock_keeps_active_target_and_journal() {
             popout_parent: None, handoff: None, created_vdisp_id: Some("target".into()),
             saved_paths: vec![(Default::default(), Some("saved".into()))], saved_modes: vec![],
             icon_snap: None, auto_guard_pause: None, input_blocker: None, lock_failed: false,
+            resuppress_budget: ResuppressBudget::default(),
         };
         *p.inner.recovery.lock().unwrap() = Some(PendingRestore {
             owner: Some("owner".into()), target: Some("target".into()), lock_first: true, keep_extra: None,
@@ -246,7 +247,7 @@ fn waiting_disconnect_cannot_restore_across_owner_reconnect() {
         owner_peer_id: owner.into(), target_vdisp_id: "v1".into(), had_physical: true,
         popout_parent: None, handoff: None, created_vdisp_id: None,
         saved_paths: vec![], saved_modes: vec![], icon_snap: None, auto_guard_pause: None,
-        input_blocker: None, lock_failed: false,
+        input_blocker: None, lock_failed: false, resuppress_budget: ResuppressBudget::default(),
     });
     assert!(p.current_disconnect(0, owner).is_some());
     let held = p.inner.op_lock.lock().unwrap();
@@ -1040,4 +1041,29 @@ fn issue11_virtual_between_physical_monitors_preserves_positions() {
 
     assert!(super::recovery::check_saved_layout_with_all(&paths, &modes, &paths, &modes, &[], None).is_ok());
     assert!(super::recovery::check_saved_layout_with_all(&paths, &modes, &paths, &modes, &[], Some(&paths)).is_ok());
+}
+
+#[test]
+fn issue68_resuppress_budget_uses_monotonic_sliding_window() {
+    use super::{MAX_RESUPPRESSIONS_PER_WINDOW, RESUPPRESS_WINDOW, ResuppressBudget};
+
+    let t0 = Instant::now();
+    let mut budget = ResuppressBudget::default();
+    assert_eq!(budget.remaining(t0), MAX_RESUPPRESSIONS_PER_WINDOW);
+    assert!(budget.try_consume(t0));
+    assert!(budget.try_consume(t0 + Duration::from_secs(2)));
+    assert!(budget.try_consume(t0 + Duration::from_secs(5)));
+    assert_eq!(budget.remaining(t0 + Duration::from_secs(5)), 0);
+    assert!(!budget.try_consume(t0 + Duration::from_secs(10)));
+    assert!(!budget.try_consume(t0 + RESUPPRESS_WINDOW - Duration::from_millis(1)));
+
+    // Once the oldest write ages out of the 60s window, exactly one slot opens.
+    let t_open = t0 + RESUPPRESS_WINDOW;
+    assert_eq!(budget.remaining(t_open), 1);
+    assert!(budget.try_consume(t_open));
+    assert!(!budget.try_consume(t_open + Duration::from_secs(1)));
+
+    // After all prior writes expire, the full budget is available again.
+    let t_reset = t_open + RESUPPRESS_WINDOW;
+    assert_eq!(budget.remaining(t_reset), MAX_RESUPPRESSIONS_PER_WINDOW);
 }

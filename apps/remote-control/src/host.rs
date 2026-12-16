@@ -675,6 +675,48 @@ fn finish_private_poll(name: Option<&str>, source: &str, deadline: Instant, curr
     Ok(())
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryLoopError {
+    ResuppressFailed,
+    Settle(RecoveryFailure),
+}
+
+// Re-enter the outer write transaction if a known physical display bounces
+// again during DXGI settle, while keeping the original deadline and fence.
+#[cfg(windows)]
+fn recover_private_loop<T>(
+    seq: u64,
+    deadline: Instant,
+    may_write: bool,
+    current: impl Fn() -> bool,
+    mut resuppress: impl FnMut() -> Result<(T, bool), ()>,
+    mut settle: impl FnMut(&T) -> Result<(), RecoveryFailure>,
+    mut stop: impl FnMut(),
+) -> Result<bool, RecoveryLoopError> {
+    let mut wrote_any = false;
+    loop {
+        let (outcome, wrote) = resuppress().map_err(|()| RecoveryLoopError::ResuppressFailed)?;
+        wrote_any |= wrote;
+        match settle(&outcome) {
+            Ok(()) => return Ok(wrote_any),
+            Err(RecoveryFailure::CcdLost) if may_write && current() && Instant::now() < deadline => {
+                log!(
+                    "privacy: recovery seq={seq} stage=rebounce_during_settle remaining_ms={}",
+                    deadline.saturating_duration_since(Instant::now()).as_millis()
+                );
+                continue;
+            }
+            Err(failure) => {
+                if failure == RecoveryFailure::CcdLost && current() {
+                    stop();
+                }
+                return Err(RecoveryLoopError::Settle(failure));
+            }
+        }
+    }
+}
+
 // The write transaction is deliberately outside this loop. verify() must prove
 // CCD isolation even when DXGI failed or returned no usable target.
 #[cfg(windows)]
@@ -776,50 +818,72 @@ async fn stream(
                 let connected = || sh.output.generation() == blocked && !sh.stop.load(Ordering::Acquire)
                     && c.close_reason().is_none() && unique_primary(&peer, c.stable_id());
                 let current = || connected() && p.owns_recovery_target(&peer, id, session);
-                log!("privacy: recovery seq={seq} stage=enter remaining_ms={}", deadline.saturating_duration_since(start).as_millis());
-                let outcome = p.try_resuppress_bounced_physical(&peer, id, deadline, may_write, current)
-                    .map_err(|e| {
-                        let stage = if Instant::now() >= deadline { "deadline" }
-                            else if e.is::<crate::privacy::LayoutNotReady>() { "stale_session" } else { "ccd_lost" };
-                        log!("privacy: recovery seq={seq} resuppress=failed elapsed_ms={} failure={stage}", start.elapsed().as_millis());
-                        crate::monitors::DisplayUnavailable
-                    })?;
-                let action = match outcome.action {
-                    ResuppressAction::AlreadyPrivate => "already_private",
-                    ResuppressAction::AppliedVerified => "applied_verified",
-                };
-                log!("privacy: recovery seq={seq} resuppress={action} elapsed_ms={} driver_ms={} ccd_managed={} ccd_physical={}",
-                    start.elapsed().as_millis(), outcome.elapsed.as_millis(), outcome.managed, outcome.physical);
-                let settled = settle_private(seq, deadline, current,
-                    || crate::monitors::observe_for_private_recovery(&sh.monitors, id),
-                    |name| {
-                        // Selection -> privacy -> vd; verify the same primary/handoff
-                        // witness as verify_private_sibling_output, through the CAS.
-                        sh.monitors.with_private_recovery_pin(id, |handoff| {
-                            p.with_recovery_source(&outcome, handoff, current, |source| {
-                                finish_private_poll(name, source, deadline, current, &sh.output, blocked)
-                            })
-                        }).ok_or(RecoveryFailure::StaleSession)?
-                            .map_err(|e| if !current() {
-                                RecoveryFailure::StaleSession
-                            } else if e.is::<crate::privacy::LayoutNotReady>()
-                                || e.is::<crate::monitors::DisplayPending>() {
-                                RecoveryFailure::TransientWait
-                            } else {
-                                RecoveryFailure::CcdLost
-                            })?
+                log!("privacy: recovery seq={seq} stage=enter remaining_ms={} may_write={may_write}",
+                    deadline.saturating_duration_since(start).as_millis());
+                let settled = recover_private_loop(
+                    seq,
+                    deadline,
+                    may_write,
+                    current,
+                    || {
+                        let outcome = p.try_resuppress_bounced_physical(seq, &peer, id, deadline, may_write, current)
+                            .map_err(|e| {
+                                let stage = if let Some(err) = e.downcast_ref::<crate::privacy::ResuppressError>() {
+                                    err.kind.stage()
+                                } else if e.is::<crate::privacy::LayoutNotReady>() {
+                                    if Instant::now() >= deadline { "safe_timeout" } else { "stale_session" }
+                                } else {
+                                    "ccd_lost"
+                                };
+                                log!("privacy: recovery seq={seq} resuppress=failed elapsed_ms={} failure={stage}",
+                                    start.elapsed().as_millis());
+                            })?;
+                        let action = match outcome.action {
+                            ResuppressAction::AlreadyPrivate => "already_private",
+                            ResuppressAction::AppliedVerified => "applied_verified",
+                        };
+                        log!("privacy: recovery seq={seq} resuppress={action} elapsed_ms={} driver_ms={} ccd_managed={} ccd_physical={}",
+                            start.elapsed().as_millis(), outcome.elapsed.as_millis(), outcome.managed, outcome.physical);
+                        let wrote = outcome.action == ResuppressAction::AppliedVerified;
+                        Ok((outcome, wrote))
+                    },
+                    |outcome| {
+                        settle_private(seq, deadline, current,
+                            || crate::monitors::observe_for_private_recovery(&sh.monitors, id),
+                            |name| {
+                                // Selection -> privacy -> vd; verify the same primary/handoff
+                                // witness as verify_private_sibling_output, through the CAS.
+                                sh.monitors.with_private_recovery_pin(id, |handoff| {
+                                    p.with_recovery_source(outcome, handoff, current, |source| {
+                                        finish_private_poll(name, source, deadline, current, &sh.output, blocked)
+                                    })
+                                }).ok_or(RecoveryFailure::StaleSession)?
+                                    .map_err(|e| if !current() {
+                                        RecoveryFailure::StaleSession
+                                    } else if e.is::<crate::privacy::LayoutNotReady>()
+                                        || e.is::<crate::monitors::DisplayPending>() {
+                                        RecoveryFailure::TransientWait
+                                    } else {
+                                        RecoveryFailure::CcdLost
+                                    })?
+                            },
+                            || {})
                     },
                     || {
                         if let Err(e) = p.stop_for_recovery_isolation_loss(&peer, id, session, connected) {
                             log!("privacy: recovery seq={seq} stage=isolation_stop stale={} lock_unconfirmed={} restore_pending={}",
                                 e.is::<crate::privacy::LayoutNotReady>(), !p.lock_error().is_empty(), p.is_recovering());
                         }
-                    });
-                if let Err(failure) = settled {
-                    log!("privacy: recovery seq={seq} failure={} elapsed_ms={}", failure.stage(), start.elapsed().as_millis());
-                    return Err(crate::monitors::DisplayUnavailable.into());
+                    },
+                );
+                match settled {
+                    Ok(wrote) => Ok(wrote),
+                    Err(RecoveryLoopError::ResuppressFailed) => Err(crate::monitors::DisplayUnavailable.into()),
+                    Err(RecoveryLoopError::Settle(failure)) => {
+                        log!("privacy: recovery seq={seq} failure={} elapsed_ms={}", failure.stage(), start.elapsed().as_millis());
+                        Err(crate::monitors::DisplayUnavailable.into())
+                    }
                 }
-                Ok(outcome.action == ResuppressAction::AppliedVerified)
             }))
         } else { None },
         monitors: if shared_services {
@@ -2663,6 +2727,61 @@ mod tests {
         assert_eq!(finish_private_poll(Some("DISPLAY1"), "DISPLAY1", deadline, || false, &output, blocked), Err(StaleSession));
         assert_eq!(finish_private_poll(Some("DISPLAY1"), "DISPLAY1", deadline, current, &output, blocked + 2), Err(FenceCas));
         assert_eq!(output.generation(), blocked);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn issue68_rebounce_during_settle_reenters_write_transaction_without_extending_deadline() {
+        use super::{Duration, Instant, RecoveryFailure::*, RecoveryLoopError::*, recover_private_loop};
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut attempts = 0;
+        let mut stops = 0;
+        let wrote = recover_private_loop(
+            10,
+            deadline,
+            true,
+            || true,
+            || {
+                attempts += 1;
+                Ok((attempts, true))
+            },
+            |&attempt| if attempt == 1 { Err(CcdLost) } else { Ok(()) },
+            || stops += 1,
+        ).unwrap();
+        assert!(wrote);
+        assert_eq!((attempts, stops), (2, 0));
+
+        // When writes are restricted, CcdLost during settle stops immediately without retrying.
+        let mut restricted_attempts = 0;
+        let err = recover_private_loop(
+            11,
+            deadline,
+            false,
+            || true,
+            || {
+                restricted_attempts += 1;
+                Ok((restricted_attempts, false))
+            },
+            |_| Err(CcdLost),
+            || stops += 1,
+        ).unwrap_err();
+        assert_eq!(err, Settle(CcdLost));
+        assert_eq!((restricted_attempts, stops), (1, 1));
+
+        // When resuppress itself aborts (e.g. budget exhausted / unrecognized output),
+        // it already logged and stopped; the outer loop must not double-stop.
+        let err = recover_private_loop(
+            12,
+            deadline,
+            true,
+            || true,
+            || Err::<(usize, bool), ()>(()),
+            |_| panic!("settle must not run after resuppress failure"),
+            || stops += 1,
+        ).unwrap_err();
+        assert_eq!(err, ResuppressFailed);
+        assert_eq!(stops, 1);
     }
 
     #[test]

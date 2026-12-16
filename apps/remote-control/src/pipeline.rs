@@ -610,7 +610,6 @@ struct Recovery {
     retry: Option<Backend>,
     restricted: bool,
     wgc_retry_target: Option<WgcTarget>,
-    resuppressed: bool,
     // Survives retries and encoder restarts, not an output generation change.
     streamed: bool,
 }
@@ -654,14 +653,13 @@ impl Recovery {
         matches!(hr, E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED | DXGI_ERROR_SESSION_DISCONNECTED)
     }
 
-    fn may_resuppress(&self, remaining: u8) -> bool {
-        !self.restricted && !self.resuppressed && remaining != 0
+    fn may_resuppress(&self) -> bool {
+        !self.restricted
     }
 
-    fn revalidated(&mut self, wrote: bool) {
+    fn revalidated(&mut self) {
         // A new output generation invalidates the open attempt, not the
         // interruption, access restriction or original deadline.
-        self.resuppressed |= wrote;
         self.discard_wgc();
     }
 
@@ -800,8 +798,6 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     let mut parked: Option<crate::wgc::Agent> = None;
     let mut result = Ok(());
     const MAX_DISPLAY_WAKE_ATTEMPTS: u8 = 4;
-    // Unlike Recovery, this limit survives pictures, manual switches and reopens.
-    let mut remaining_suppressions = 3u8;
     let mut previous = sh.output.generation();
     let mut next_display_wake = Instant::now();
     let mut display_wake_attempts = 0u8;
@@ -833,13 +829,12 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             let Some(blocked) = sh.output.block_generation(generation) else { continue; };
             sh.wake_win_watch();
             let deadline = recovery.begin(now);
-            let may_write = recovery.may_resuppress(remaining_suppressions);
+            let may_write = recovery.may_resuppress();
             let Some(recover) = &sh.recover_private else { result = Err(e); break; };
             match recover(&sh, &id, blocked, deadline, may_write) {
                 Ok(wrote) => {
-                    recovery.revalidated(wrote);
+                    recovery.revalidated();
                     if wrote {
-                        remaining_suppressions -= 1;
                         log!("privacy: re-suppressed previously active physical outputs");
                     }
                     // Our own fence transition must not grant another eight seconds.
@@ -2735,24 +2730,23 @@ mod tests {
     }
 
     #[test]
-    fn issue68_fence_revalidation_preserves_the_deadline_and_suppression_budget() {
+    fn issue68_fence_revalidation_preserves_the_deadline_and_allows_rebounce_before_first_frame() {
         let now = Instant::now();
         let mut r = Recovery { streamed: true, wgc_retry_target: Some(WgcTarget::Private("a".into())),
             retry: Some(Backend::Wgc), ..Recovery::default() };
         let deadline = r.begin(now);
-        assert!(r.may_resuppress(1));
-        r.revalidated(true);
-        assert!(!r.may_resuppress(1));
-        r.revalidated(false);
-        assert!(!r.may_resuppress(1));
+        assert!(r.may_resuppress());
+        r.revalidated();
+        assert!(r.may_resuppress(), "a second bounce before the first accepted frame must remain eligible for session-scoped budget");
+        r.revalidated();
+        assert!(r.may_resuppress());
         assert!(r.streamed && r.retry.is_none() && r.wgc_retry_target.is_none());
         assert_eq!(r.begin(now + Duration::from_secs(7)), deadline);
         assert!(r.check(deadline).is_err());
         r.submitted(SubmitOutcome::Accepted(1));
-        assert!(r.may_resuppress(1));
-        assert!(!r.may_resuppress(0));
+        assert!(r.may_resuppress());
         r.restrict(now);
-        assert!(!r.may_resuppress(1));
+        assert!(!r.may_resuppress());
     }
 
     fn wgc_open_error(hr: windows::core::HRESULT, target: Option<WgcTarget>) -> anyhow::Error {
@@ -2929,7 +2923,7 @@ mod tests {
         assert!(r.recheck(now, &denied));
         r.before_open(&sh, false);
         r.prepare_wgc(None, "DISPLAY2").unwrap();
-        r.revalidated(false);
+        r.revalidated();
         assert!(r.restricted && r.retry == Some(Backend::Dxgi));
         assert_eq!(r.deadline, Some(now + Duration::from_secs(3)));
     }

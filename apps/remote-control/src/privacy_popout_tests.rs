@@ -43,6 +43,7 @@ async fn issue34_loopback_child_is_scoped_to_one_authenticated_parent() {
             popout_parent: None, owner_peer_id: owner.clone(), had_physical,
             target_vdisp_id: "A".into(), handoff: None, created_vdisp_id: None, saved_paths: vec![], saved_modes: vec![],
             icon_snap: None, auto_guard_pause: None, input_blocker: None, lock_failed: false,
+            resuppress_budget: ResuppressBudget::default(),
         });
         // A legacy controller speaks ordinary detached Hello. Reject it
         // without adding a lease, but distinguish it from a missing output.
