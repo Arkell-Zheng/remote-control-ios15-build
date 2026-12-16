@@ -4901,6 +4901,7 @@ dependencies = [
  "noq-proto",
  "rc-proto",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

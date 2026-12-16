@@ -218,7 +218,13 @@ fn local_addresses(ifaces: &[netdev::Interface]) -> LocalAddresses {
             .ipv4
             .iter()
             .map(|a| IpAddr::V4(a.addr()))
-            .chain(iface.ipv6.iter().map(|a| IpAddr::V6(a.addr())));
+            // A DAD-only change must also change LocalAddresses: Interface equality
+            // ignores prefixes and would otherwise suppress the monitor update.
+            .chain(
+                iface.ipv6.iter().zip(&iface.ipv6_addr_flags)
+                    .filter(|(_, flags)| !flags.duplicated)
+                    .map(|(a, _)| IpAddr::V6(a.addr())),
+            );
 
         for ip in addrs {
             let ip = ip.to_canonical();
@@ -294,8 +300,25 @@ mod tests {
         iface.flags = IFF_UP;
         iface.ipv4 = vec!["192.168.1.2/24".parse().unwrap()];
         iface.ipv6 = vec!["fd00::2/64".parse().unwrap(), "fe80::2/64".parse().unwrap()];
+        iface.ipv6_addr_flags = vec![Default::default(); iface.ipv6.len()];
         let ips = local_addresses(&[iface]).regular;
         assert_eq!(ips, ["192.168.1.2", "fd00::2"].map(|ip| ip.parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn dad_failure_changes_local_addresses_without_removing_the_prefix() {
+        let mut iface = netdev::Interface::dummy();
+        iface.flags = IFF_UP;
+        iface.ipv6 = vec!["2001:db8::1/64".parse().unwrap(), "fd00::2/64".parse().unwrap()];
+        iface.ipv6_addr_flags = vec![Default::default(); 2];
+        iface.ipv6_addr_flags[1].temporary = true;
+        let before = local_addresses(std::slice::from_ref(&iface));
+        assert_eq!(before.regular.len(), 2);
+        iface.ipv6_addr_flags[0].duplicated = true;
+        let after = local_addresses(std::slice::from_ref(&iface));
+        assert_eq!(after.regular, ["fd00::2".parse::<IpAddr>().unwrap()]);
+        iface.ipv6_addr_flags[0].duplicated = false;
+        assert_eq!(local_addresses(&[iface]), before);
     }
 
     #[test]

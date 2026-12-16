@@ -68,7 +68,15 @@ pub fn doctor_dns_targets(urls: &[RelayUrl]) -> impl Iterator<Item = (&str, u16)
 /// The number of a public relay, if `url` is one.
 pub fn public_index(url: &RelayUrl) -> Option<u8> {
     let host = url.host_str()?.trim_end_matches('.');
-    PUBLIC_RELAYS.iter().position(|p| p.contains(&format!("//{host}."))).map(|i| i as u8)
+    PUBLIC_RELAYS
+        .iter()
+        .position(|p| {
+            p.strip_prefix("https://")
+                .and_then(|s| s.strip_suffix('/'))
+                .map(|h| h.trim_end_matches('.'))
+                .is_some_and(|h| h.eq_ignore_ascii_case(host))
+        })
+        .map(|i| i as u8)
 }
 
 pub fn public_relay(n: u8) -> Option<RelayUrl> {
@@ -461,6 +469,41 @@ pub async fn connect_with_fallback(
         }
     }
     funnel.total_elapsed_ms = start.elapsed().as_millis();
+    let outcome = match &result {
+        DialResult::Connected(_) => "connected",
+        DialResult::TimedOut => "timed_out",
+        DialResult::Failed(_) => "failed",
+    };
+    if funnel.fallback_reason.is_some() || !matches!(result, DialResult::Connected(_)) {
+        tracing::info!(
+            outcome,
+            lan_v4 = funnel.lan_v4,
+            overlay_v4 = funnel.overlay_v4,
+            wan_v4 = funnel.wan_v4,
+            ipv6 = funnel.ipv6,
+            relays = funnel.relay_count,
+            warmup_ms = funnel.warmup_wait_ms,
+            primary_ms = funnel.primary_elapsed_ms,
+            total_ms = funnel.total_elapsed_ms,
+            fallback = ?funnel.fallback_reason,
+            clear_timeout = funnel.clear_ip_addrs_timed_out,
+            poisoned_addrs,
+            "dial funnel"
+        );
+    } else {
+        tracing::debug!(
+            outcome,
+            lan_v4 = funnel.lan_v4,
+            overlay_v4 = funnel.overlay_v4,
+            wan_v4 = funnel.wan_v4,
+            ipv6 = funnel.ipv6,
+            relays = funnel.relay_count,
+            warmup_ms = funnel.warmup_wait_ms,
+            primary_ms = funnel.primary_elapsed_ms,
+            total_ms = funnel.total_elapsed_ms,
+            "dial funnel"
+        );
+    }
     DialOutcome { result, poisoned_addrs, funnel }
 }
 
@@ -691,6 +734,9 @@ mod tests {
         let u = |s: &str| s.parse::<RelayUrl>().unwrap();
         assert_eq!(public_index(&u("https://euc1-1.relay.n0.iroh.link./")), Some(2));
         assert_eq!(public_index(&u("https://euc1-1.relay.n0.iroh.link/")), Some(2));
+        assert_eq!(public_index(&u("https://EUC1-1.relay.n0.iroh.link/")), Some(2));
+        assert_eq!(public_index(&u("https://use1-1:7843/")), None);
+        assert_eq!(public_index(&u("https://use1-1.relay:7843/")), None);
         assert_eq!(public_index(&u("https://relay.example.com/")), None);
         assert_eq!(public_relay(3).as_ref().and_then(public_index), Some(3));
     }

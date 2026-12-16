@@ -55,23 +55,23 @@ pub fn build_session_relay_map(
     token: &str,
 ) -> RelayMap {
     rc_relay::tls::learn_all(own.iter().chain(extra));
-    let cfg = |u: &RelayUrl| RelayConfig::from(u.clone()).with_auth_token(token.to_string());
-    let mut configs: Vec<RelayConfig> = Vec::new();
+    let add = |configs: &mut Vec<RelayConfig>, u: &RelayUrl| {
+        if !configs.iter().any(|c| same_relay(&c.url, u)) {
+            configs.push(RelayConfig::from(u.clone()).with_auth_token(token.to_string()));
+        }
+    };
+    let mut configs = Vec::new();
     if relay_only {
         for u in self_hosted_relays(own, extra) {
-            configs.push(cfg(&u));
+            add(&mut configs, &u);
         }
     }
     if configs.is_empty() {
-        if !own.is_empty() {
-            configs.extend(own.iter().map(cfg));
-        } else {
+        if own.is_empty() {
             configs.extend(public_relays().into_iter().map(RelayConfig::from));
         }
-        for u in extra {
-            if public_index(u).is_none() && !own.contains(u) {
-                configs.push(cfg(u));
-            }
+        for u in own.iter().chain(extra.iter().filter(|u| public_index(u).is_none())) {
+            add(&mut configs, u);
         }
     }
     if configs.is_empty() {
@@ -376,6 +376,22 @@ mod tests {
     use rc_node::peer_book::redial_wait;
     use std::net::Ipv4Addr;
     use std::time::Duration;
+
+    #[test]
+    fn session_relays_keep_first_url_per_host_and_port() {
+        let own = super::parse_relay_urls("https://RELAY.example:443/own https://relay.example/alias");
+        let extra = super::parse_relay_urls(
+            "https://relay.example/peer https://relay.example:8443/first https://relay.example:8443/other",
+        );
+        assert_ne!(own[0], own[1]); // Distinct URL keys, but the same relay.
+        for relay_only in [false, true] {
+            let map = super::build_session_relay_map(&own, &extra, relay_only, "session");
+            assert_eq!(map.len(), 2);
+            for url in [&own[0], &extra[1]] {
+                assert_eq!(map.get(url).unwrap().auth_token.as_deref(), Some("session"));
+            }
+        }
+    }
 
     #[test]
     fn lan_iface_name_accepts_hotspot_and_rejects_cellular_vpn() {

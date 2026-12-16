@@ -294,6 +294,13 @@ fn parse_public_ipv4(text: &str) -> Option<std::net::Ipv4Addr> {
     is_public_ipv4(ip).then_some(ip)
 }
 
+fn public_ipv6(iface: &netdev::Interface) -> Option<std::net::Ipv6Addr> {
+    iface.ipv6.iter().zip(&iface.ipv6_addr_flags)
+        .filter(|(_, f)| !f.temporary && !f.deprecated && !f.duplicated)
+        .map(|(net, _)| net.addr())
+        .find(|a| (a.segments()[0] & 0xe000) == 0x2000)
+}
+
 /// This server's public IPs: an IPv6 and an IPv4 address on its network
 /// interfaces; when no interface has a public IPv4 (behind 1:1 NAT, as on
 /// Alibaba Cloud / Tencent Cloud / AWS, or in a container), probes cloud
@@ -307,7 +314,7 @@ pub async fn public_ips() -> Result<Vec<String>> {
             continue;
         }
         if v6.is_none() {
-            v6 = i.ipv6.iter().map(|n| n.addr()).find(|a| (a.segments()[0] & 0xe000) == 0x2000);
+            v6 = public_ipv6(&i);
         }
         if v4.is_none() {
             v4 = i.ipv4.iter().map(|n| n.addr()).find(|a| is_public_ipv4(*a));
@@ -473,6 +480,21 @@ mod tests {
     #[test]
     fn probe_clients_build_without_default_rustls_provider() {
         build_probe_clients().expect("probe clients must not panic under rustls-no-provider");
+    }
+
+    #[test]
+    fn public_ipv6_skips_unstable_and_duplicate_addresses() {
+        let mut iface = netdev::Interface::dummy();
+        iface.ipv6 = ["fd00::1/64", "2001:db8::2/64", "2001:db8::3/64", "2001:db8::4/64"]
+            .map(|s| s.parse().unwrap()).to_vec();
+        iface.ipv6_addr_flags = vec![Default::default(); iface.ipv6.len()];
+        iface.ipv6_addr_flags[1].temporary = true;
+        iface.ipv6_addr_flags[2].deprecated = true;
+        iface.ipv6_addr_flags[3].duplicated = true;
+        assert_eq!(public_ipv6(&iface), None);
+        iface.ipv6.push("2001:db8::5/64".parse().unwrap());
+        iface.ipv6_addr_flags.push(Default::default());
+        assert_eq!(public_ipv6(&iface), Some("2001:db8::5".parse().unwrap()));
     }
 
     #[test]

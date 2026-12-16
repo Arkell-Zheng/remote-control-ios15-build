@@ -112,6 +112,28 @@ pub struct Store {
     pub data: StoreData,
 }
 
+// Callers serialize writes to a given name, including recovery of a stale temporary file.
+fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut file = match File::create_new(&tmp) {
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            fs::remove_file(&tmp)?;
+            File::create_new(&tmp)?
+        }
+        result => result?,
+    };
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = written.and_then(|_| fs::rename(&tmp, dir.join(name))) {
+        fs::remove_file(&tmp)
+            .with_context(|| format!("remove {} after write failure: {err}", tmp.display()))?;
+        return Err(err.into());
+    }
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 impl Store {
     #[cfg(test)]
     pub fn load(dir: &Path) -> Result<(SecretKey, Self)> {
@@ -121,6 +143,9 @@ impl Store {
     pub fn load_with_notice(dir: &Path, notice: impl FnOnce(&str)) -> Result<(SecretKey, Self)> {
         fs::create_dir_all(dir)
             .with_context(|| format!("create files dir {}", dir.display()))?;
+        // Engine startup runs before the store mutex exists.
+        static KEY_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = KEY_INIT.lock().unwrap();
         let key_path = dir.join("device.key");
         let key = match std::fs::read(&key_path) {
             Ok(bytes) => {
@@ -132,7 +157,7 @@ impl Store {
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let k = SecretKey::generate();
-                std::fs::write(&key_path, k.to_bytes())
+                write_file_atomic(dir, "device.key", &k.to_bytes())
                     .with_context(|| format!("write {}", key_path.display()))?;
                 k
             }
@@ -140,6 +165,7 @@ impl Store {
                 return Err(err).with_context(|| format!("read {}", key_path.display()));
             }
         };
+        drop(guard);
 
         let store_path = dir.join("store.json");
         let data = match fs::read(&store_path) {
@@ -181,16 +207,8 @@ impl Store {
 
     // The engine holds its store mutex through the write and rename.
     fn write_atomic(&self) -> Result<()> {
-        let tmp = self.dir.join("store.json.tmp");
         let bytes = serde_json::to_vec_pretty(&self.data)?;
-        let mut file = File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(tmp, self.dir.join("store.json"))?;
-        #[cfg(unix)]
-        File::open(&self.dir)?.sync_all()?;
-        Ok(())
+        write_file_atomic(&self.dir, "store.json", &bytes)
     }
 
     pub fn own_relay_urls(&self) -> Vec<RelayUrl> {
@@ -671,6 +689,34 @@ mod tests {
         let (_, reloaded) = Store::load(&dir).unwrap();
         assert!(reloaded.data.devices[0].addrs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_key_is_staged_before_publication_and_reused() {
+        let dir = std::env::temp_dir().join(format!("rc-key-{}", SecretKey::generate().public()));
+        let key_path = dir.join("device.key");
+        let tmp = dir.join("device.key.tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(Store::load(&dir).is_err());
+        assert!(!key_path.exists());
+
+        fs::remove_dir(&tmp).unwrap();
+        fs::write(&tmp, b"interrupted").unwrap();
+        let (key, _) = Store::load(&dir).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&key_path).unwrap(), key.to_bytes());
+        assert_eq!(Store::load(&dir).unwrap().0.public(), key.public());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_device_key_rename_cleans_up_tmp() {
+        let dir = std::env::temp_dir().join(format!("rc-key-{}", SecretKey::generate().public()));
+        fs::create_dir_all(dir.join("device.key")).unwrap();
+        assert!(write_file_atomic(&dir, "device.key", &[0; 32]).is_err());
+        assert!(!dir.join("device.key.tmp").exists());
+        assert!(dir.join("device.key").is_dir());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

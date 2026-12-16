@@ -56,6 +56,9 @@ pub fn parse_answer(b: &[u8], from: SocketAddr) -> Option<Found> {
     let id: [u8; 32] = rest.get(..32)?.try_into().ok()?;
     let id = PublicKey::from_bytes(&id).ok()?;
     let port = u16::from_be_bytes(rest.get(32..34)?.try_into().ok()?);
+    if port == 0 {
+        return None;
+    }
     let n = *rest.get(34)? as usize;
     let name = String::from_utf8_lossy(rest.get(35..35 + n)?).into_owned();
     let form = rest.get(35 + n).copied().unwrap_or(rc_proto::proto::FORM_UNKNOWN);
@@ -340,6 +343,7 @@ mod tests {
         assert_eq!(parse_query(&q[..5]), Some(None));
         assert_eq!(parse_query(&with_form), None);
         assert_eq!(parse_answer(&q, from), None);
+        assert_eq!(parse_answer(&answer_packet(&id, 0, "Zero", FORM_DESKTOP), from), None);
         assert_eq!(parse_answer(&answer_packet(&id, 12345, "Phone", FORM_PHONE), from).unwrap().form, FORM_PHONE);
     }
 

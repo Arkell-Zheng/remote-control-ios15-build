@@ -40,3 +40,5 @@
 | `src/socket/remote_map/remote_state.rs`、`remote_state/path_state.rs` | 选路排除关闭中路径；成功轮次共享节流，失败按连接独立退避并继续选其他发起方；保留开放路径、最近至多 10 条关闭路径，未验证地址按最新来源填剩余名额 | 防止误选、兄弟连接饥饿和 LAN 候选无界积累 |
 | `src/socket.rs`、`src/socket/transports/relay/actor.rs` | abort 同步释放首选端口；最后一台中转移除时清除 home、撤销旧 actor 常连身份，过期报告不能恢复已移除的 URL | 防止端口泄漏和继续通告已移除的中转 |
 | `src/socket/transports/relay/actor.rs` | TCP 退避仍可用 UDP，换令牌或 rebind 时重建 socket、清空观测并重新探测；开探时退出 idle；连接态公平轮询，暂存 TCP 数据优先占用空位 | 取代早期复用旧 socket 和固定 UDP 接收优先的策略，切网后不能沿用旧路径或饿死 TCP 控制帧 |
+| `src/net_report.rs` | IPv4 和 IPv6 的 QAD 地址观察任务跟随端点关闭和保留连接的生命周期；提前收齐报告只取消其余探测 | 避免已保留的连接停止跟踪公网映射变化 |
+| `src/socket.rs` | 依据同一份网卡快照过滤 DAD 失败的 IPv6 直连候选，包括显式绑定和同 IP 的缓存 QAD；保留可用的临时 IPv6 | 避免发布已冲突的地址、占用直连候选名额 |

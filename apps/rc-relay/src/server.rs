@@ -22,7 +22,7 @@ use iroh_relay::server::{
     http_server::{BytesBody, Established, HyperHandler, HyperResult},
 };
 use rc_ident::{proof::unix_now, relay_code::RelayCode};
-use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::{runtime::{Handle, RuntimeFlavor}, sync::oneshot};
 use tracing::{info, warn};
 
 use crate::{
@@ -260,7 +260,8 @@ fn route(sh: &Arc<Shared>, f: fn(&Shared, &str) -> Result<String, Refusal>) -> H
 pub struct Relay {
     server: relay::Server,
     shared: Arc<Shared>,
-    _watch: tokio::task::JoinHandle<()>,
+    stop_watch: oneshot::Sender<()>,
+    watch: tokio::task::JoinHandle<()>,
 }
 
 impl Relay {
@@ -305,8 +306,9 @@ impl Relay {
             }
             return Err(err);
         }
-        let watch = tokio::spawn(watch_owners(shared.clone(), unix_now(), stamps));
-        Ok(Relay { server, shared, _watch: watch })
+        let (stop_watch, stop) = oneshot::channel();
+        let watch = tokio::spawn(watch_owners(shared.clone(), unix_now(), stamps, stop));
+        Ok(Relay { server, shared, stop_watch, watch })
     }
 
     pub fn https_addr(&self) -> Option<std::net::SocketAddr> {
@@ -332,6 +334,9 @@ impl Relay {
     }
 
     pub async fn shutdown(self) -> Result<()> {
+        // Let any in-flight blocking status write finish before another relay starts.
+        drop(self.stop_watch);
+        self.watch.await?;
         self.server.shutdown().await.map_err(|e| anyhow!("{e:#}"))
     }
 
@@ -370,12 +375,15 @@ fn roster_stamps(store: &Store) -> std::io::Result<RosterStamps> {
 /// temporary guests) when they change, looked at every 2 s.
 /// All filesystem metadata polls, reloads, and `sync_all()` writes run on
 /// Tokio's blocking pool so async relay packet forwarding never stalls.
-async fn watch_owners(sh: Arc<Shared>, started: u64, mut last: RosterStamps) {
+async fn watch_owners(sh: Arc<Shared>, started: u64, mut last: RosterStamps, mut stop: oneshot::Receiver<()>) {
     let mut shown: Option<(Vec<EndpointId>, Vec<ActiveMeet>)> = None;
     let mut written = 0;
     let mut tick = 0u32;
     loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::select! {
+            _ = &mut stop => return,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
         tick = tick.wrapping_add(1);
         let sh_bg = sh.clone();
         match tokio::task::spawn_blocking(move || -> Result<_> {
@@ -476,7 +484,8 @@ mod tests {
         let failed = roster_stamps(&sh.store).unwrap();
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         let mut updates = sh.roster.subscribe();
-        let task = tokio::spawn(watch_owners(sh.clone(), unix_now(), initial));
+        let (stop_watch, stop) = oneshot::channel();
+        let task = tokio::spawn(watch_owners(sh.clone(), unix_now(), initial, stop));
         // The first status write is a barrier after eight real polling ticks.
         tokio::time::timeout(Duration::from_secs(6), async {
             while !dir.join("status.txt").exists() {
@@ -490,7 +499,27 @@ mod tests {
         assert_eq!(roster_stamps(&sh.store).unwrap(), failed);
         tokio::time::timeout(Duration::from_secs(3), updates.changed()).await.unwrap().unwrap();
         assert!(sh.policy.is_owner(&id));
-        task.abort();
+        drop(stop_watch);
+        task.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_roster_watcher() {
+        let dir = std::env::temp_dir().join(format!("rc-relay-stop-{}", std::process::id()));
+        let mut cfg = Config {
+            state_dir: dir.clone(),
+            http_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_quic_addr_discovery: false,
+            ..Config::default()
+        };
+        cfg.tls.https_bind_addr = "127.0.0.1:0".parse().unwrap();
+        let resolved = cfg.resolve(&["127.0.0.1".into()]).await.unwrap();
+        let relay = Relay::spawn(&cfg, resolved).await.unwrap();
+        let watcher = relay.watch.abort_handle();
+        assert!(!watcher.is_finished());
+        tokio::time::timeout(Duration::from_secs(5), relay.shutdown()).await.unwrap().unwrap();
+        assert!(watcher.is_finished());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
