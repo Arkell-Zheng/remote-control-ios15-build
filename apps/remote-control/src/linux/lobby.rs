@@ -43,7 +43,7 @@ impl ksni::Tray for Tray {
         "computer".into()
     }
     fn title(&self) -> String {
-        "Remote Control".into()
+        tr("远程控制", "Remote Control").into()
     }
     fn activate(&mut self, _: i32, _: i32) {
         let _ = self.0.send_event(Wake::Show);
@@ -52,7 +52,7 @@ impl ksni::Tray for Tray {
         use ksni::menu::StandardItem;
         vec![
             StandardItem {
-                label: "Open Remote Control".into(),
+                label: tr("打开远程控制", "Open Remote Control").into(),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.0.send_event(Wake::Show);
                 }),
@@ -60,7 +60,7 @@ impl ksni::Tray for Tray {
             }
             .into(),
             StandardItem {
-                label: "Quit lobby".into(),
+                label: tr("退出大厅", "Quit lobby").into(),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.0.send_event(Wake::Quit);
                 }),
@@ -72,6 +72,8 @@ impl ksni::Tray for Tray {
 }
 
 pub fn run(args: LobbyArgs) -> Result<()> {
+    let key = args.key.clone().unwrap_or_else(crate::net::default_key_path);
+    crate::i18n::init_from_key(&key);
     let runtime = crate::runtime()?;
     let node = runtime.block_on(crate::headless::start(
         args.key.clone(),
@@ -82,7 +84,7 @@ pub fn run(args: LobbyArgs) -> Result<()> {
         .seconds
         .and_then(|s| Instant::now().checked_add(Duration::from_secs(s)));
     let mut tray = None;
-    let result = gui::run("Remote Control".into(), [820., 580.], |proxy| {
+    let result = gui::run(tr("远程控制", "Remote Control").into(), [820., 580.], |proxy| {
         // GNOME may not have a StatusNotifier watcher. Never hide the only
         // available control surface on close when the tray is unavailable.
         tray = Tray(proxy.clone()).spawn().ok();
@@ -151,9 +153,30 @@ fn response(raw: &str) -> Result<&str> {
     Ok(text.trim_end_matches(['\r', '\n']))
 }
 
-fn file_controls_enabled(snapshot: &str) -> bool {
+fn host_only_field(snapshot: &str) -> Option<&str> {
     snapshot.lines().find_map(|line| line.strip_prefix("settings\t"))
-        .and_then(|settings| settings.split('\t').nth(8)) == Some("0")
+        .and_then(|settings| settings.split('\t').nth(8))
+}
+
+fn host_only_enabled(snapshot: &str) -> bool {
+    host_only_field(snapshot) == Some("1")
+}
+
+fn file_controls_enabled(snapshot: &str) -> bool {
+    host_only_field(snapshot) == Some("0")
+}
+
+fn active_code_token<'a>(snapshot: &'a str, code: &str) -> Option<&'a str> {
+    snapshot.strip_prefix("ok\t")?.lines().find_map(|line| {
+        let mut row = line.strip_prefix("code\t")?.split('\t');
+        let token = row.next()?;
+        (row.nth(1) == Some(code)).then_some(token)
+    })
+}
+
+fn lan_discovery_enabled(snapshot: &str) -> bool {
+    snapshot.lines().find_map(|line| line.strip_prefix("settings\t"))
+        .and_then(|settings| settings.split('\t').nth(3)) != Some("0")
 }
 
 fn text_target_online(snapshot: &str, id: EndpointId) -> Option<bool> {
@@ -165,6 +188,26 @@ fn text_target_online(snapshot: &str, id: EndpointId) -> Option<bool> {
     let auto = fields.next()? == "1";
     let online = fields.nth(1)? == "online"; // skip the "met" column
     (online || listed && auto).then_some(online)
+}
+
+#[cfg(test)]
+#[test]
+fn host_only_follows_linux_settings() {
+    let settings = |value| format!("settings\tPC\t-\t0\t0\t0\t0\t0\tzh\t{value}\tdark\n");
+    assert!(!host_only_enabled(&settings(0)));
+    assert!(host_only_enabled(&settings(1)));
+    assert!(!host_only_enabled("me\tPC\n"));
+    assert!(!file_controls_enabled("me\tPC\n"));
+}
+
+#[cfg(test)]
+#[test]
+fn active_code_matches_only_successful_linux_snapshots() {
+    let snapshot = "ok\tme\tPC\ncode\tfirst\t7\trc1other\ncode\tsecond\t1\trc1mine\n";
+    assert_eq!(active_code_token(snapshot, "rc1mine"), Some("second"));
+    assert_eq!(active_code_token(snapshot, "rc1expired"), None);
+    assert_eq!(active_code_token("ok\tme\tPC\n", "rc1mine"), None);
+    assert_eq!(active_code_token("err\tbusy\ncode\tsecond\t1\trc1mine\n", "rc1mine"), None);
 }
 
 #[cfg(test)]
@@ -212,7 +255,7 @@ impl Lobby {
     fn request(&mut self, command: &str) {
         let raw = self.node.request(command);
         self.message = match response(&raw) {
-            Ok(_) => "Request accepted by the local node".into(),
+            Ok(_) => tr("已更新", "Request accepted by the local node").into(),
             Err(e) => e.to_string(),
         };
         self.refresh = Instant::now();
@@ -289,6 +332,12 @@ impl gui::App for Lobby {
         if Instant::now() >= self.refresh {
             self.refresh = Instant::now() + Duration::from_millis(600);
             self.snapshot = self.node.request("snapshot");
+            if !self.code.is_empty()
+                && self.snapshot.starts_with("ok\t")
+                && active_code_token(&self.snapshot, &self.code).is_none()
+            {
+                self.code.clear();
+            }
             self.children
                 .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
             w.request_redraw();
@@ -296,23 +345,39 @@ impl gui::App for Lobby {
     }
     fn ui(&mut self, ui: &mut egui::Ui, w: &Window) {
         ui.add_space(10.);
-        ui.heading("Remote Control");
+        ui.heading(tr("远程控制", "Remote Control"));
         ui.add_space(8.);
         if let Some((r, since)) = &self.request {
-            ui.heading("Incoming request");
-            ui.label("Device");
+            ui.heading(tr("收到连接请求", "Incoming request"));
+            ui.label(tr("设备", "Device"));
             ui.monospace(&r.peer);
             ui.strong(&r.purpose);
-            ui.label("Allow only if you recognize this device and expected this request.");
+            ui.label(tr(
+                "仅在确认是你的设备且预期本次连接时允许。",
+                "Allow only if you recognize this device and expected this request.",
+            ));
             let enabled = since.elapsed() >= Duration::from_millis(800) && !r.reply.is_closed();
+            let peer_id = r.peer_id;
             ui.horizontal(|ui| {
-                if ui.button("Decline").clicked() {
+                if ui.button(tr("拒绝", "Decline")).clicked() {
                     self.answer(false);
                 }
                 if ui
-                    .add_enabled(enabled, egui::Button::new("Allow once"))
+                    .add_enabled(enabled, egui::Button::new(tr("允许一次", "Allow once")))
                     .clicked()
                 {
+                    self.answer(true);
+                }
+                if let Some(id) = peer_id
+                    && ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(tr("总是允许（我的设备）", "Always allow")),
+                        )
+                        .clicked()
+                {
+                    let _ = self.node.request(&format!("auto\t{id}\t1"));
+                    self.refresh = Instant::now();
                     self.answer(true);
                 }
             });
@@ -362,44 +427,38 @@ impl gui::App for Lobby {
             card_files::text_card(ui.ctx(), &mut self.incoming_text);
         }
         let n = crate::sessions::session_count();
-        if self.node.file_sessions_active() && ui.button("Stop file transfers").clicked() {
+        if self.node.file_sessions_active()
+            && ui.button(tr("停止文件传输", "Stop file transfers")).clicked()
+        {
             self.node.disconnect_files();
         }
         if n > 0 {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
                     egui::Color32::YELLOW,
-                    format!("{n} active remote session(s)"),
+                    if crate::i18n::is_en() {
+                        format!("{n} active remote session(s)")
+                    } else {
+                        format!("当前有 {n} 个远程连接")
+                    },
                 );
-                if ui.button("Disconnect all sessions").clicked() {
+                if ui.button(tr("断开全部连接", "Disconnect all sessions")).clicked() {
                     let _ = self.node.request("disconnect");
                 }
             });
-        }
-        if host::can_share_text()
-            && ui
-                .button("Share clipboard text once with the connected viewer…")
-                .clicked()
-        {
-            self.message = if host::share_text_once() {
-                "Confirm sharing on this computer."
-            } else {
-                "Clipboard sharing unavailable"
-            }
-            .into();
         }
         let snapshot = self.snapshot.clone();
         let body = snapshot.strip_prefix("ok\t").unwrap_or(&snapshot);
         if let Some(settings) = body.lines().find(|line| line.starts_with("settings\t")) {
             let dir = settings.split('\t').nth(14).unwrap_or("");
             ui.horizontal(|ui| {
-                if ui.button("Default download folder…").clicked() {
+                if ui.button(tr("默认下载目录…", "Default download folder…")).clicked() {
                     self.save_dir_edit = Some(dir.to_owned());
                 }
                 if let Some(draft) = &mut self.save_dir_edit {
                     ui.add(egui::TextEdit::singleline(draft).hint_text("~/Downloads/RemoteControl"));
-                    let apply = ui.button("Save").clicked();
-                    let reset = ui.button("Reset").clicked();
+                    let apply = ui.button(tr("保存", "Save")).clicked();
+                    let reset = ui.button(tr("重置", "Reset")).clicked();
                     if apply || reset {
                         let selected = if reset { "" } else { draft.as_str() };
                         let command = format!("set-file-save-dir\t{selected}");
@@ -414,9 +473,9 @@ impl gui::App for Lobby {
             .find_map(|line| line.strip_prefix("me\t").and_then(|s| s.split('\t').next()))
         {
             ui.horizontal_wrapped(|ui| {
-                ui.label("This device");
+                ui.label(tr("本机 ID", "This device"));
                 ui.monospace(me);
-                if ui.button("Copy ID").clicked() {
+                if ui.button(tr("复制 ID", "Copy ID")).clicked() {
                     ui.ctx().copy_text(me.into());
                 }
             });
@@ -425,7 +484,7 @@ impl gui::App for Lobby {
             if ui
                 .add_enabled(
                     self.code.is_empty(),
-                    egui::Button::new("Create connection code"),
+                    egui::Button::new(tr("生成连接码", "Create connection code")),
                 )
                 .clicked()
             {
@@ -433,37 +492,32 @@ impl gui::App for Lobby {
                 match response(&reply) {
                     Ok(s) => {
                         self.code = s.into();
-                        self.message = "Share only with the intended peer.".into();
+                        self.refresh = Instant::now();
+                        self.message = tr("仅分享给你要配对的设备。", "Share only with the intended peer.").into();
                     }
                     Err(e) => self.message = e.to_string(),
                 }
             }
             if !self.code.is_empty() {
-                if ui.button("Copy code").clicked() {
+                if ui.button(tr("复制连接码", "Copy code")).clicked() {
                     ui.ctx().copy_text(self.code.clone());
                 }
-                if ui.button("Revoke code").clicked() {
+                if ui.button(tr("作废连接码", "Revoke code")).clicked() {
                     let list = self.node.request("snapshot");
-                    let token = list.lines().find_map(|line| {
-                        let mut row = line.split('\t');
-                        if row.next() != Some("code") {
-                            return None;
-                        }
-                        let token = row.next()?;
-                        (row.nth(1) == Some(self.code.as_str())).then_some(token)
-                    });
-                    if let Some(token) = token {
+                    if let Err(e) = response(&list) {
+                        self.message = e.to_string();
+                    } else if let Some(token) = active_code_token(&list, &self.code) {
                         let reply = self.node.request(&format!("revoke\t{token}"));
                         match response(&reply) {
                             Ok(_) => {
                                 self.code.clear();
-                                self.message = "Code revoked".into();
+                                self.message = tr("连接码已作废", "Code revoked").into();
                             }
                             Err(e) => self.message = e.to_string(),
                         }
                     } else {
                         self.code.clear();
-                        self.message = "Code is no longer active".into();
+                        self.message = tr("连接码已失效", "Code is no longer active").into();
                     }
                 }
             }
@@ -471,21 +525,22 @@ impl gui::App for Lobby {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.incoming)
-                    .hint_text("Paste a connection code")
+                    .hint_text(tr("粘贴连接码", "Paste a connection code"))
                     .password(true),
             );
-            if ui.button("Add device").clicked() {
+            if ui.button(tr("添加设备", "Add device")).clicked() {
                 let input = std::mem::take(&mut self.incoming);
                 if !input.trim().contains(['\n', '\r', '\t']) {
                     self.request(&format!("paste\t{}", input.trim()));
                 } else {
-                    self.message = "Paste one code only".into();
+                    self.message = tr("每次只能粘贴一个连接码", "Paste one code only").into();
                 }
             }
         });
         ui.label(&self.message);
         ui.separator();
-        ui.heading("Devices");
+        ui.heading(tr("设备列表", "Devices"));
+        let host_only = host_only_enabled(body);
         let show_files = file_controls_enabled(body);
         let refresh = show_files && w.is_visible() != Some(false) && Instant::now() >= self.next_files;
         if refresh { self.next_files = Instant::now() + Duration::from_secs(5); }
@@ -512,24 +567,48 @@ impl gui::App for Lobby {
                 let card = ui.push_id(id.to_string(), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if online { ui.strong(fields[9]); } else { ui.weak(fields[9]); }
-                        ui.weak(fields[5]);
+                        let status_text = if online {
+                            tr("在线", "online")
+                        } else if fields[5] == "unreachable" {
+                            tr("无法连接", "Unreachable")
+                        } else if let Some(r) = fields[5].strip_prefix("refused:") {
+                            r.parse::<u8>()
+                                .map(crate::meet::refusal_text)
+                                .unwrap_or_else(|_| tr("对方拒绝了连接", "Connection refused"))
+                        } else {
+                            tr("离线", "offline")
+                        };
+                        ui.weak(status_text);
                         if fields[10] == "in" {
-                            if ui.button("Decline pairing").clicked() {
+                            if ui.button(tr("拒绝配对", "Decline pairing")).clicked() {
                                 self.request(&format!("refuse\t{id}"));
                             }
-                            if ui.button("Accept pairing").clicked() {
+                            if ui.button(tr("同意配对", "Accept pairing")).clicked() {
                                 self.request(&format!("agree\t{id}"));
                             }
                         } else if fields[2] != "1" {
-                            if ui.button("Request pairing").clicked() {
+                            if ui.button(tr("请求配对", "Request pairing")).clicked() {
                                 self.request(&format!("remember\t{id}"));
                             }
-                        } else if fields.get(11) != Some(&"1") {
-                            for (name, watch) in [("View only", true), ("Control", false)] {
-                                if ui.button(name).clicked()
-                                    && let Err(e) = self.launch(id, watch)
-                                {
-                                    self.message = e.to_string();
+                        } else {
+                            let auto_label = if own {
+                                tr("免确认 ✓", "Auto-accept ✓")
+                            } else {
+                                tr("设为免确认", "Auto-accept")
+                            };
+                            if ui.button(auto_label).clicked() {
+                                self.request(&format!("auto\t{id}\t{}", if own { "0" } else { "1" }));
+                            }
+                            if !host_only && !phone {
+                                for (name, watch) in [
+                                    (tr("仅查看", "View only"), true),
+                                    (tr("控制", "Control"), false),
+                                ] {
+                                    if ui.button(name).clicked()
+                                        && let Err(e) = self.launch(id, watch)
+                                    {
+                                        self.message = e.to_string();
+                                    }
                                 }
                             }
                         }
@@ -585,7 +664,17 @@ impl gui::App for Lobby {
                 }
             }
             if count == 0 {
-                ui.weak("No devices yet. Pair with a code or discover a nearby device.");
+                ui.weak(if lan_discovery_enabled(body) {
+                    tr(
+                        "暂无设备。粘贴连接码配对，或等待局域网发现附近设备。",
+                        "No devices yet. Pair with a code or discover a nearby device.",
+                    )
+                } else {
+                    tr(
+                        "局域网发现已关闭；请复制连接码发给对方，或贴到上方。",
+                        "LAN discovery is off; copy your connection code or paste one above.",
+                    )
+                });
             }
         });
     }

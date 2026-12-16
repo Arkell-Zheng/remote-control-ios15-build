@@ -9,11 +9,13 @@ use std::{
 };
 
 use anyhow::{Result, bail, ensure};
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::{EndpointId, endpoint::{Connection, RecvStream, SendStream}};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    cc, net,
+    cc,
+    i18n::tr,
+    net,
     proto::{self, Msg, Quality, VdisplayHello, VdisplaySpec, read_msg},
     sessions,
     video_tx::{OutputFence, VideoTx},
@@ -26,6 +28,7 @@ mod media;
 #[path = "share.rs"]
 mod share;
 
+use consent::Approval;
 pub use consent::{Request, lobby_active, lobby_visible, take_request};
 
 pub fn file_approval_available() -> bool {
@@ -33,7 +36,11 @@ pub fn file_approval_available() -> bool {
 }
 
 pub async fn approve_files(conn: &Connection, peer: &str, preview: Option<&str>) -> bool {
-    let purpose = if preview.is_some() { "Accept this text?" } else { "Accept files for this connection only?" };
+    let purpose = if preview.is_some() {
+        tr("接收这条文字吗？", "Accept this text?")
+    } else {
+        tr("允许本次连接接收文件吗？", "Accept files for this connection only?")
+    };
     let Ok(_exclusive) = ACTIVE.try_lock() else { return false };
     file_approval_available() && crate::wayland::unlocked().await.unwrap_or(false)
         && consent::approved_with_preview(conn, peer, purpose, preview).await
@@ -47,12 +54,26 @@ pub fn file_control_active(sid: usize) -> bool {
         *id == sid && gate.enabled() && ready.load(Ordering::Acquire)
     })
 }
-pub use share::{can_share_text, share_text_once};
 
-pub type ReadSelection = tokio::sync::oneshot::Sender<Result<String>>;
+// The platform writer switches to a fresh outgoing queue only after the OS
+// accepts the write. Queued observations of the old selection die with it.
+pub(crate) struct ClipboardWrite {
+    pub text: String,
+    pub applied: tokio::sync::oneshot::Sender<mpsc::Receiver<String>>,
+}
+
+impl ClipboardWrite {
+    pub fn confirm(self, local: &mut mpsc::Sender<String>) -> String {
+        let (next, rx) = mpsc::channel(local.max_capacity());
+        *local = next;
+        let _ = self.applied.send(rx);
+        self.text
+    }
+}
 
 pub enum Input {
     Event(Msg),
+    #[cfg_attr(not(test), allow(dead_code))]
     Pause(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -86,7 +107,9 @@ impl Drop for Lease {
         *FILE_CONTROL.lock().unwrap() = None;
         self.stopped.store(true, Ordering::Release);
         self.output.block();
-        self.conn.close(0u32.into(), b"desktop session ended");
+        if self.conn.close_reason().is_none() {
+            self.conn.close(0u32.into(), b"desktop session ended");
+        }
         sessions::remove(&self.conn);
     }
 }
@@ -116,15 +139,28 @@ impl Display {
 
     fn question(self, control: bool) -> &'static str {
         match (self, control) {
-            (Self::Wayland, false) => "Share the screen you select for viewing only?",
-            (Self::Wayland, true) => {
-                "Share the screen you select and allow keyboard and mouse control?"
-            }
-            (Self::X11, false) => "Share your entire X11 desktop (all monitors) for viewing only?",
-            (Self::X11, true) => {
-                "Share your entire X11 desktop (all monitors) and allow keyboard and mouse control?"
-            }
+            (Self::Wayland, false) => tr("允许对方仅查看你选择的屏幕吗？", "Share the screen you select for viewing only?"),
+            (Self::Wayland, true) => tr(
+                "允许对方查看并控制你选择的屏幕，并在授权后双向同步剪贴板文字吗？",
+                "Allow control of the selected screen and two-way text clipboard sync if granted?",
+            ),
+            (Self::X11, false) => tr("允许对方仅查看你的桌面吗？", "Share your entire X11 desktop (all monitors) for viewing only?"),
+            (Self::X11, true) => tr(
+                "允许对方查看并控制整个 X11 桌面（所有显示器），并双向同步剪贴板文字吗？",
+                "Allow control of your entire X11 desktop (all monitors) and two-way text clipboard sync?",
+            ),
         }
+    }
+}
+
+fn approval_rejection(approval: Approval) -> Option<(u32, &'static str)> {
+    match approval {
+        Approval::Allowed => None,
+        Approval::Denied => Some((net::CLOSE_DENIED, "local approval denied")),
+        Approval::NoAnswer => Some((net::CLOSE_NO_ANSWER, "no answer to local approval request")),
+        Approval::Busy => Some((net::CLOSE_BUSY, "another approval request is pending")),
+        Approval::Locked => Some((net::CLOSE_LOCKED, "desktop locked or inactive")),
+        Approval::Unavailable => Some((proto::CLOSE_CAPTURE_FAILED, "local approval requires the lobby or zenity")),
     }
 }
 
@@ -134,7 +170,9 @@ pub async fn session(
     recv: RecvStream,
     hello: Hello,
     peer: String,
+    device: EndpointId,
     trusted: bool,
+    auto_accept: bool,
     floor: cc::Floor,
 ) -> Result<()> {
     // The node registered this connection under its admission mutex. The
@@ -151,31 +189,51 @@ pub async fn session(
     };
     let conn = &lease.conn;
     ensure!(conn.close_reason().is_none(), "desktop session closed before setup");
-    if !trusted
-        || hello.private_grant.is_some()
+    if !trusted {
+        conn.close(net::CLOSE_NOT_MET.into(), b"device not paired");
+        bail!("device not paired");
+    }
+    if hello.private_grant.is_some()
         || hello.caps & proto::CAN_DETACHED_DISPLAY != 0
         || hello.vdisplay.auto_privacy
         || !hello.restore_vdisplays.is_empty()
     {
-        conn.close(net::CLOSE_DENIED.into(), b"desktop request not supported");
-        bail!("a saved device and a non-private primary display are required");
+        conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"desktop request not supported");
+        bail!("a non-private primary display is required");
     }
-    let display = Display::current()?;
+    let display = Display::current().inspect_err(|_| {
+        conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"desktop display unavailable");
+    })?;
     #[cfg(not(feature = "wayland-host"))]
     if matches!(display, Display::Wayland) {
         let reason = "Wayland hosting is unavailable in this build. Switch to an X11 session or install the modern Wayland-enabled package.";
-        conn.close(net::CLOSE_DENIED.into(), reason.as_bytes());
+        conn.close(proto::CLOSE_CAPTURE_FAILED.into(), reason.as_bytes());
         bail!(reason);
     }
     let can_control = matches!(display, Display::X11) || crate::wayland::can_control().await;
     let control = !hello.vdisplay.read_only && can_control;
-    send.write_all(&Msg::Waiting.encode()).await?;
-    if !crate::wayland::unlocked().await?
-        || !consent::approved(conn, &peer, display.question(control)).await
-        || !crate::wayland::unlocked().await?
-    {
-        conn.close(net::CLOSE_DENIED.into(), b"local approval required");
-        bail!("desktop not authorized");
+    if !crate::wayland::unlocked().await.unwrap_or(false) {
+        conn.close(net::CLOSE_LOCKED.into(), b"desktop locked or inactive");
+        bail!("desktop locked or inactive");
+    }
+    let setup_failed = |_: &_| {
+        if conn.close_reason().is_none() {
+            conn.close(proto::CLOSE_CAPTURE_FAILED.into(), b"desktop setup write failed");
+        }
+    };
+    if !auto_accept {
+        send.write_all(&Msg::Waiting.encode()).await.inspect_err(setup_failed)?;
+        let approval = consent::approved_for_device(conn, &peer, device, display.question(control)).await;
+        if let Some((code, reason)) = approval_rejection(approval) {
+            if conn.close_reason().is_none() {
+                conn.close(code.into(), reason.as_bytes());
+            }
+            bail!(reason);
+        }
+        if !crate::wayland::unlocked().await.unwrap_or(false) {
+            conn.close(net::CLOSE_LOCKED.into(), b"desktop locked or inactive");
+            bail!("desktop locked or inactive");
+        }
     }
     if !hello.vdisplay.read_only && !can_control {
         send.write_all(
@@ -185,38 +243,40 @@ pub async fn session(
             }
             .encode(),
         )
-        .await?;
+        .await.inspect_err(setup_failed)?;
     }
     let clipboard = control
-        && (matches!(display, Display::X11) || crate::wayland::clipboard_supported().await)
-        && consent::approved(
-            conn,
-            &peer,
-            "Allow text clipboard requests? You will approve each transfer separately.",
-        )
-        .await;
-    ensure!(
-        conn.close_reason().is_none() && crate::wayland::unlocked().await?,
-        "desktop no longer available"
-    );
-    stream(
+        && (matches!(display, Display::X11) || crate::wayland::clipboard_supported().await);
+    ensure!(conn.close_reason().is_none(), "desktop session closed before stream");
+    let result = stream(
         &lease,
         send,
         recv,
         hello.quality,
         floor,
         Access {
-            peer,
             display,
             control,
             clipboard,
         },
     )
-    .await
+    .await;
+    if let Err(ref e) = result
+        && conn.close_reason().is_none()
+    {
+        let msg = format!("{e:#}");
+        let end = msg.floor_char_boundary(msg.len().min(200));
+        let code = if e.is::<crate::wayland::Locked>() {
+            net::CLOSE_LOCKED
+        } else {
+            proto::CLOSE_CAPTURE_FAILED
+        };
+        conn.close(code.into(), msg[..end].as_bytes());
+    }
+    result
 }
 
 struct Access {
-    peer: String,
     display: Display,
     control: bool,
     clipboard: bool,
@@ -255,10 +315,10 @@ impl InputGate {
 }
 
 struct Channels {
+    away: AtomicBool,
     ready: Arc<AtomicBool>,
     input: mpsc::Sender<Input>,
     output: Arc<OutputFence>,
-    prompt: tokio::sync::Mutex<()>,
     gate: InputGate,
     response: mpsc::Sender<Msg>,
     quality: watch::Sender<Quality>,
@@ -276,16 +336,12 @@ async fn stream(
     access: Access,
 ) -> Result<()> {
     let conn = &lease.conn;
-    ensure!(
-        net::selected_path_kind_rtt(conn).0 != net::PathKind::Public,
-        "desktop requires a direct path or own relay"
-    );
     let (frame_tx, frames) = mpsc::channel(2);
     let (input, input_rx) = mpsc::channel(64);
-    let (clip_tx, clipboard) = mpsc::channel(1);
-    let (read, outbound) = mpsc::channel(1);
+    let (clip_tx, clipboard) = mpsc::channel(4);
+    let (local_clip_tx, local_clip_rx) = mpsc::channel(4);
     let (clips, decisions) = watch::channel(None);
-    let (incoming, transfers) = mpsc::channel(1);
+    let (incoming, transfers) = mpsc::channel(4);
     let (audio, listen) = watch::channel(false);
     let (response, messages) = mpsc::channel(32);
     let (settings, updates) = watch::channel(quality);
@@ -303,6 +359,7 @@ async fn stream(
     *FILE_CONTROL.lock().unwrap() = Some((conn.stable_id(), gate.clone(), ready.clone()));
     let report = response.clone();
     let channels = Channels {
+        away: AtomicBool::new(false),
         ready: ready.clone(),
         input,
         response: response.clone(),
@@ -311,10 +368,17 @@ async fn stream(
         audio,
         clips,
         output: lease.output.clone(),
-        prompt: Default::default(),
         gate: gate.clone(),
     };
+    // Fence the first frame before either worker can run on a public path.
+    let public_since = if net::selected_path_kind_rtt(conn).0 == net::PathKind::Public {
+        lease.output.block();
+        tx.paused.store(true, Ordering::Release);
+        response.try_send(Msg::Paused { on: true })?;
+        Some(tokio::time::Instant::now())
+    } else { None };
     let stopped = lease.stopped.clone();
+    let clip_ready = ready.clone();
     let send_clip = access.clipboard.then_some(clipboard);
     let capture = tokio::task::spawn_blocking(move || match access.display {
         #[cfg(not(feature = "wayland-host"))]
@@ -326,7 +390,7 @@ async fn stream(
             input_rx,
             stopped,
             send_clip,
-            outbound,
+            local_clip_tx,
             gate,
         ),
         Display::X11 => crate::x11::run(
@@ -335,7 +399,8 @@ async fn stream(
             input_rx,
             stopped,
             send_clip,
-            outbound,
+            local_clip_tx,
+            clip_ready,
             report,
         ),
     });
@@ -350,24 +415,72 @@ async fn stream(
     tokio::select! {
         biased;
         _ = conn.closed() => Ok(()),
-        result = capture => result?,
-        result = video => result?,
-        result = supervise(conn) => result,
+        result = media_workers(capture, video) => result,
+        result = supervise(conn, &channels, &tx, public_since) => result,
         result = receive(recv, &access, &channels, &tx) => result,
         result = transmit(send, messages, &tx) => result,
-        result = share::audio(conn, &access.peer, &channels, listen, tx.audio_red_level()) => result,
+        result = share::audio(conn, &channels, listen, tx.audio_red_level()) => result,
         result = share::incoming(conn, decisions, incoming, access.clipboard, &channels.gate) => result,
-        result = share::clipboard(conn, &access.peer, &channels, transfers, clip_tx, read), if access.clipboard => result,
+        result = share::clipboard(conn, &channels, transfers, clip_tx, local_clip_rx), if access.clipboard => result,
     }
 }
 
-async fn supervise(conn: &Connection) -> Result<()> {
+// Either worker can see channel EOF before the other worker's actual error
+// reaches its JoinHandle. Only an error is terminal on its own.
+async fn media_workers(
+    mut capture: tokio::task::JoinHandle<Result<()>>,
+    mut video: tokio::task::JoinHandle<Result<()>>,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        result = &mut video => { result??; capture.await? }
+        result = &mut capture => { result??; video.await? }
+    }
+}
+
+const PAUSE_LIMIT: Duration = Duration::from_secs(10);
+
+async fn supervise(
+    conn: &Connection,
+    ch: &Channels,
+    tx: &VideoTx,
+    mut since: Option<tokio::time::Instant>,
+) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut notice = None;
     loop {
         tick.tick().await;
-        if net::selected_path_kind_rtt(conn).0 == net::PathKind::Public {
-            conn.close(net::CLOSE_NO_DIRECT.into(), b"no direct path");
-            bail!("desktop cannot use a public relay");
+        let public = net::selected_path_kind_rtt(conn).0 == net::PathKind::Public;
+        let away = ch.away.load(Ordering::Acquire);
+        match (public, since) {
+            (true, None) => {
+                ch.output.block();
+                tx.paused.store(true, Ordering::Release);
+                since = Some(tokio::time::Instant::now());
+                notice = Some(true);
+            }
+            (true, Some(_)) if away => since = Some(tokio::time::Instant::now()),
+            (true, Some(start)) if start.elapsed() >= PAUSE_LIMIT => {
+                conn.close(net::CLOSE_NO_DIRECT.into(), b"no direct path");
+                bail!("no direct path after 10s");
+            }
+            (false, Some(_)) => {
+                since = None;
+                ch.key.store(true, Ordering::Release);
+                ch.output.resume();
+                tx.paused.store(away, Ordering::Release);
+                notice = Some(false);
+            }
+            _ => {}
+        }
+        // The control stream can stall longer than the public-path budget.
+        // Retry a full queue on the next tick without stopping the path watch.
+        if let Some(on) = notice {
+            match ch.response.try_send(Msg::Paused { on }) {
+                Ok(()) => notice = None,
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => bail!("control stream closed"),
+            }
         }
     }
 }
@@ -381,7 +494,7 @@ async fn transmit(mut send: SendStream, mut rx: mpsc::Receiver<Msg>, tx: &VideoT
             _ = stats.tick() => Msg::Stats(tx.take_stats()),
         };
         tx.notify_ctrl();
-        tokio::time::timeout(Duration::from_secs(5), send.write_all(&msg.encode())).await??;
+        tokio::time::timeout(Duration::from_secs(30), send.write_all(&msg.encode())).await??;
     }
 }
 
@@ -500,7 +613,8 @@ async fn handle(
         }
         Msg::Throttle { fps } => {
             let away = fps == proto::THROTTLE_AWAY;
-            tx.paused.store(away, Ordering::Release);
+            ch.away.store(away, Ordering::Release);
+            tx.paused.store(away || !ch.output.permits(generation), Ordering::Release);
             if away {
                 ch.audio.send_replace(false);
                 *pending = None;
@@ -529,7 +643,7 @@ async fn handle(
                 generation,
             }));
             if !allowed {
-                ch.gate.reject("Clipboard unavailable: only approved text transfers up to 64 KiB are accepted.".into());
+                ch.gate.reject("Clipboard unavailable: only UTF-8 text up to 1 MiB is accepted.".into());
             }
         }
         Msg::TextInput { ref text } if !printable(text) => {
@@ -559,6 +673,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_explicit_refusal_closes_as_denied() {
+        assert_eq!(approval_rejection(Approval::Allowed), None);
+        for (answer, expected) in [
+            (Approval::Denied, proto::CLOSE_DENIED),
+            (Approval::NoAnswer, proto::CLOSE_NO_ANSWER),
+            (Approval::Busy, proto::CLOSE_BUSY),
+            (Approval::Locked, proto::CLOSE_LOCKED),
+        ] {
+            assert_eq!(approval_rejection(answer).unwrap().0, expected);
+        }
+        assert_eq!(
+            approval_rejection(Approval::Unavailable),
+            Some((proto::CLOSE_CAPTURE_FAILED, "local approval requires the lobby or zenity")),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_channel_eof_cannot_hide_the_other_worker_failure() {
+        for video_fails in [true, false] {
+            let (done, eof) = tokio::sync::oneshot::channel();
+            let clean = tokio::spawn(async move {
+                done.send(()).unwrap();
+                Ok(())
+            });
+            let failed = tokio::spawn(async move {
+                eof.await?;
+                tokio::task::yield_now().await;
+                bail!(if video_fails { "encoder failed" } else { "capture revoked" })
+            });
+            let result = if video_fails {
+                media_workers(clean, failed).await
+            } else {
+                media_workers(failed, clean).await
+            };
+            assert_eq!(result.unwrap_err().to_string(), if video_fails { "encoder failed" } else { "capture revoked" });
+        }
+    }
+
+    #[test]
     fn text_is_validated_as_a_whole_before_delivery() {
         assert!(printable(" C++ @!~"));
         for mixed in ["ok中文", "user😀", "e\u{301}", "line\n", "x\0", "\u{7f}"] {
@@ -566,14 +719,14 @@ mod tests {
         }
     }
 
-    fn test_channels() -> (Channels, mpsc::Receiver<Input>) {
+    pub(super) fn test_channels() -> (Channels, mpsc::Receiver<Input>) {
         let (input, rx) = mpsc::channel(1);
         let (response, _) = mpsc::channel(2);
         let channels = Channels {
+            away: AtomicBool::new(false),
             ready: Arc::new(AtomicBool::new(true)),
             input,
             output: Default::default(),
-            prompt: Default::default(),
             gate: InputGate::new(true, response.clone()),
             response,
             quality: watch::channel(Quality::default()).0,

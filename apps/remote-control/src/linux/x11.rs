@@ -22,7 +22,7 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-use crate::{host::{Frame, Input, ReadSelection}, input, proto::Msg};
+use crate::{host::{ClipboardWrite, Frame, Input}, input, proto::Msg, wayland::Locked};
 
 fn native_display(session: &str, display: &str, wayland: bool) -> bool {
     let Some(number) = display.strip_prefix(':') else { return false };
@@ -44,7 +44,7 @@ fn local_session() -> Result<()> {
 fn screen_active(conn: &RustConnection, root: u32) -> Result<()> {
     let state = conn.screensaver_query_info(root)?.reply()?.state;
     ensure!(state == u8::from(screensaver::State::OFF) || state == u8::from(screensaver::State::DISABLED),
-        "X screen saver active");
+        Locked("X screen saver active"));
     Ok(())
 }
 
@@ -61,7 +61,13 @@ fn check_display(conn: &RustConnection) -> Result<()> {
         match event {
             XEvent::RandrNotify(_) | XEvent::RandrScreenChangeNotify(_) =>
                 bail!("Xorg monitor layout changed; authorize a new session"),
-            XEvent::ScreensaverNotify(_) => bail!("X screen saver changed; authorize a new session"),
+            XEvent::ScreensaverNotify(e) => {
+                if e.state != screensaver::State::OFF
+                    && e.state != screensaver::State::DISABLED
+                {
+                    bail!(Locked("X screen saver active"));
+                }
+            }
             XEvent::Error(e) => bail!("Xorg protocol error: {e:?}"),
             _ => {}
         }
@@ -93,24 +99,24 @@ pub fn run(
     frames: Sender<Frame>,
     mut input: Receiver<Input>,
     stopped: Arc<AtomicBool>,
-    clipboard: Option<Receiver<String>>,
-    outbound: Receiver<ReadSelection>,
+    clipboard: Option<Receiver<ClipboardWrite>>,
+    local_clips: Sender<String>,
+    ready: Arc<AtomicBool>,
     response: Sender<Msg>,
 ) -> Result<()> {
     local_session()?;
     ensure!(control || clipboard.is_none(), "clipboard requires an explicit control grant");
-    let mut clipboard = clipboard.map(|incoming| clipboard::Clipboard::new(incoming, outbound));
     // One D-Bus connection for the grant. Keep the lock watcher running even
     // while this worker is blocked in X11 or dispatching a long input packet.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let login = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             let login = crate::wayland::Login::connect().await?;
-            ensure!(login.active().await?, "login session locked or inactive");
+            ensure!(login.active().await?, Locked("login session locked or inactive"));
             Ok::<_, anyhow::Error>(login)
         }).await
     }).context("login session check timed out")??;
-    let revoked = runtime.spawn(async move { login.revoked().await });
+    let mut revoked = runtime.spawn(async move { login.revoked().await });
     let (conn, screen) = RustConnection::connect(None)?;
     let screen = &conn.setup().roots[screen];
     let root = screen.root;
@@ -118,21 +124,38 @@ pub fn run(
     watch_saver(&conn, root)?;
     let image = image::Image::new(&conn, screen)?;
     let mut controls = control.then(|| controls::Controls::new(&conn, root)).transpose()?;
+    if let Some(incoming) = clipboard {
+        clipboard::Clipboard::spawn(incoming, local_clips, ready, stopped.clone())?;
+    }
     let mut next_frame = Instant::now();
     let mut next_notice = next_frame;
+    let mut next_saver_check = next_frame;
     let step = Duration::from_nanos(1_000_000_000 / 60);
     while !stopped.load(Ordering::Acquire) && !frames.is_closed() && !input.is_closed() {
-        let guard = |input: &Receiver<Input>| {
+        let mut guard = |input: &Receiver<Input>| {
             ensure!(!stopped.load(Ordering::Acquire) && !frames.is_closed() && !input.is_closed(),
                 "Xorg session ended");
             // Drain subscribed events before every input without an extra X round trip.
             check_display(&conn)?;
-            ensure!(!revoked.is_finished() && !stopped.load(Ordering::Acquire)
-                && !input.is_closed() && !frames.is_closed() && !response.is_closed(), "desktop authorization ended");
+            if revoked.is_finished() {
+                stopped.store(true, Ordering::Release);
+                let result = runtime.block_on(&mut revoked).context("login monitor task failed")?;
+                if let Err(error) = result {
+                    crate::log!("X11 desktop authorization ended: {error:#}");
+                    return Err(error);
+                }
+                bail!("login monitor stopped");
+            }
+            ensure!(!stopped.load(Ordering::Acquire) && !input.is_closed()
+                && !frames.is_closed() && !response.is_closed(), "desktop authorization ended");
             Ok(())
         };
-        if Instant::now() >= next_frame {
-            screen_active(&conn, root)?;
+        let now = Instant::now();
+        if now >= next_frame {
+            if now >= next_saver_check {
+                screen_active(&conn, root)?;
+                next_saver_check = now + Duration::from_millis(500);
+            }
             guard(&input)?;
             next_frame += step;
             if next_frame <= Instant::now() {
@@ -147,12 +170,6 @@ pub fn run(
                 Err(TrySendError::Full(_)) => {} // Skip capture, never enqueue latency.
                 Err(TrySendError::Closed(_)) => break,
             }
-        }
-        if let Some(clipboard) = &mut clipboard {
-            clipboard.service(|| {
-                screen_active(&conn, root)?;
-                guard(&input)
-            })?;
         }
         match input.try_recv() {
             Ok(Input::Pause(ack)) => {
@@ -198,21 +215,63 @@ mod tests {
     }
 
     fn clipboard_roundtrip() -> Result<()> {
-        use tokio::sync::{mpsc, oneshot};
-        let (write, incoming) = mpsc::channel(1);
-        let (request, outgoing) = mpsc::channel(1);
-        let mut clip = clipboard::Clipboard::new(incoming, outgoing);
+        use tokio::sync::mpsc;
+        let (write, incoming) = mpsc::channel(2);
+        let (local_tx, _before_write) = mpsc::channel(1);
+        let ready = Arc::new(AtomicBool::new(false));
+        let mut clip = clipboard::Clipboard::new(incoming, local_tx, ready.clone())?;
         let fixture = "Xvfb • 你好";
-        write.try_send(fixture.to_owned())?;
-        clip.service(|| Ok(()))?;
-        write.try_send("not permitted".to_owned())?;
-        assert!(clip.service(|| bail!("revoked")).is_err());
-        let (reply, mut response) = oneshot::channel();
-        request.try_send(reply).map_err(|_| anyhow::anyhow!("clipboard queue unavailable"))?;
-        clip.service(|| Ok(()))?;
-        assert_eq!(response.try_recv()??, fixture);
-        write.try_send("x".repeat(65537))?;
-        assert!(clip.service(|| Ok(())).is_err());
+        let (applied, mut ack) = tokio::sync::oneshot::channel();
+        assert!(write.try_send(ClipboardWrite { text: fixture.to_owned(), applied }).is_ok());
+        clip.apply_incoming()?;
+        let mut local_rx = ack.try_recv()?;
+        // Self-written text must not echo back on poll.
+        clip.poll_local()?;
+        assert!(local_rx.try_recv().is_err());
+        // External copying before readiness, and later while the channel is full.
+        let mut other = arboard::Clipboard::new()?;
+        assert_eq!(other.get_text()?, fixture);
+        other.set_text("from-local-app")?;
+        clip.poll_local()?;
+        assert!(local_rx.try_recv().is_err());
+        ready.store(true, Ordering::Release);
+        clip.poll_local()?;
+        other.set_text("newer-copy")?;
+        clip.poll_local()?;
+        assert_eq!(local_rx.try_recv().ok().as_deref(), Some("from-local-app"));
+        clip.poll_local()?;
+        assert_eq!(local_rx.try_recv().ok().as_deref(), Some("newer-copy"));
+        clip.poll_local()?;
+        assert!(local_rx.try_recv().is_err());
+
+        // A real selection owner that never answers ConvertSelection.
+        use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+        let (stall, screen) = RustConnection::connect(None)?;
+        let window = stall.generate_id()?;
+        stall.create_window(0, window, stall.setup().roots[screen].root, 0, 0, 1, 1, 0,
+            WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new())?.check()?;
+        let atom = stall.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+        stall.set_selection_owner(window, atom, x11rb::CURRENT_TIME)?.check()?;
+        let start = Instant::now();
+        clip.poll_local()?;
+        assert!(start.elapsed() <= Duration::from_millis(500));
+        assert!(matches!(stall.poll_for_event()?, Some(XEvent::SelectionRequest(_))));
+        assert!(local_rx.is_empty());
+
+        stall.set_selection_owner(window, atom, x11rb::CURRENT_TIME)?.check()?;
+        let (applied, mut reply) = tokio::sync::oneshot::channel();
+        let start = Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(25));
+                assert!(write.try_send(ClipboardWrite { text: "interrupt".into(), applied }).is_ok());
+            });
+            clip.poll_local()
+        })?;
+        clip.apply_incoming()?;
+        assert!(reply.try_recv().is_ok());
+        assert!(start.elapsed() < Duration::from_millis(250));
+        assert_eq!(other.get_text()?, "interrupt");
         Ok(())
     }
 
@@ -285,7 +344,7 @@ mod tests {
         conn.force_screen_saver(ScreenSaver::ACTIVE)?.check()?;
         conn.force_screen_saver(ScreenSaver::RESET)?.check()?;
         screen_active(&conn, root)?;
-        assert!(check_display(&conn).is_err(), "missed screen saver transition");
+        assert!(check_display(&conn).unwrap_err().is::<Locked>(), "missed screen saver transition");
         Ok(())
     }
 }
