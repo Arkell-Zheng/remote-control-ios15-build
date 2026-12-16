@@ -85,6 +85,12 @@ impl Selection {
         self.0.lock().unwrap().private_id.clone()
     }
 
+    pub(crate) fn with_private_recovery_pin<T>(&self, id: &str, verify: impl FnOnce(bool) -> T) -> Option<T> {
+        let s = self.0.lock().unwrap();
+        if self.is_detached() || s.private_id.as_deref() != Some(id) || s.vdisp.is_none() { return None; }
+        Some(verify(s.bind_receipt.is_some()))
+    }
+
     pub fn protect(&self, id: String, trigger_switch: bool) {
         let mut s = self.0.lock().unwrap();
         // Never carry a pre-privacy menu (or its physical indices) across the pin.
@@ -344,6 +350,18 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<(Vec<Found>, Vec<A
         Err(_) => m.list(),
     }).unwrap_or_default();
     let attaching_names = vdisp.map(|m| m.attaching_device_names()).unwrap_or_default();
+    let active = paths.as_ref().map_or(&[][..], |(p, _)| p.as_slice());
+    let found = enumerate_outputs(&vlist, active, &attaching_names)?;
+    let paths = if found.is_empty() {
+        empty_dxgi_paths(paths, !attaching_names.is_empty())?
+    } else {
+        paths.unwrap_or_default().0
+    };
+    Ok((found, paths))
+}
+
+fn enumerate_outputs(vlist: &[crate::vdisplay::VirtualDisplayInfo], paths: &[ActivePath],
+    attaching_names: &[String]) -> Result<Vec<Found>> {
     let mut found = Vec::new();
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -372,12 +390,12 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<(Vec<Found>, Vec<A
                     let vd = vlist
                         .iter()
                         .find(|v| v.device_name.eq_ignore_ascii_case(&name));
-                    if is_attaching_unregistered_output(vd.is_some(), &name, &attaching_names) {
+                    if is_attaching_unregistered_output(vd.is_some(), &name, attaching_names) {
                         j += 1;
                         continue;
                     }
                     let queried_hz = query_refresh_hz(&name);
-                    let path = paths.as_ref().ok().and_then(|(p, _)| ActivePath::unique(p, &name));
+                    let path = ActivePath::unique(paths, &name);
                     let physical_id = if vd.is_none() { path.and_then(ActivePath::physical_id) } else { None };
                     let (dpi_percent, dpi_min_percent, dpi_max_percent) = path
                         .filter(|_| vd.is_some() || physical_id.is_some()).and_then(ActivePath::dpi).unwrap_or_default();
@@ -433,12 +451,7 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<(Vec<Found>, Vec<A
             f.desc.y,
         )
     });
-    let paths = if found.is_empty() {
-        empty_dxgi_paths(paths, !attaching_names.is_empty())?
-    } else {
-        paths.unwrap_or_default().0
-    };
-    Ok((found, paths))
+    Ok(found)
 }
 
 #[derive(Debug)]
@@ -534,6 +547,73 @@ pub fn refresh_after_change(sel: &Selection) -> Msg {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
     let (found, paths) = enumerate(vdisp.as_ref()).unwrap_or_default();
     apply_refreshed_list(sel, &paths, found.into_iter().map(|f| f.desc).collect())
+}
+
+#[derive(Debug)]
+pub(crate) enum RecoveryObservation {
+    Empty,
+    Mixed,
+    PinMissing,
+    EnumError(anyhow::Error),
+    StaleMapping,
+    Ready(String),
+}
+
+impl RecoveryObservation {
+    pub(crate) fn stage(&self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Mixed => "mixed",
+            Self::PinMissing => "pin_missing",
+            Self::EnumError(_) => "enum_error",
+            Self::StaleMapping => "stale_mapping",
+            Self::Ready(_) => "ready",
+        }
+    }
+}
+
+fn classify_recovery(list: Result<Vec<MonitorDesc>>, fresh: bool, id: &str) -> RecoveryObservation {
+    use RecoveryObservation::*;
+    let list = match list { Ok(list) => list, Err(e) => return EnumError(e) };
+    if !fresh { return StaleMapping; }
+    if list.is_empty() { return Empty; }
+    if !roster_allowed(true, &list) { return Mixed; }
+    let Ok(i) = private_index(&list, id) else { return PinMissing; };
+    Ready(list[i].name.clone())
+}
+
+/// Never authorize from cached device names, a retained menu, or an enumeration
+/// that filtered an attaching output. A separate CCD check still guards each poll.
+pub(crate) fn observe_for_private_recovery(sel: &Selection, id: &str) -> Result<RecoveryObservation, DisplayUnavailable> {
+    let vd = sel.0.lock().unwrap().vdisp.clone().ok_or(DisplayUnavailable)?;
+    // The menu's list_live_with_paths updates and logs cached device names.
+    // Resolve only this poll's local copies; stale names never label a DXGI output.
+    let mut live = Vec::new();
+    let mut fresh = false;
+    if let Ok((paths, _)) = crate::ccd::query_active_config() {
+        let managed = vd.list();
+        // An affirmative loss here is already terminal, even if a later CCD
+        // query would catch the desktop bouncing back to a private layout.
+        if !crate::privacy::only_managed_virtual_outputs(&paths, &managed) {
+            return Err(DisplayUnavailable);
+        }
+        fresh = true;
+        for p in paths {
+            let v = managed.iter().find(|v| v.target_id == p.targetInfo.id
+                && crate::ccd::same_luid(v.adapter_luid, p.targetInfo.adapterId)).ok_or(DisplayUnavailable)?;
+            let name = crate::ccd::source_device_name(&p).filter(|name| !name.is_empty());
+            if let Some(name) = name
+                && !live.iter().any(|d: &vdisplay::VirtualDisplayInfo| d.device_name.eq_ignore_ascii_case(&name)) {
+                live.push(vdisplay::VirtualDisplayInfo { device_name: name, ..v.clone() });
+            } else {
+                fresh = false;
+            }
+        }
+        if fresh && !live.iter().any(|d| d.id == id) { return Err(DisplayUnavailable); }
+    }
+    let list = enumerate_outputs(&live, &[], &[])
+        .map(|found| found.into_iter().map(|f| f.desc).collect());
+    Ok(classify_recovery(list, fresh, id))
 }
 
 /// Unfiltered live observation for the initial private capture eligibility check.
@@ -1014,6 +1094,19 @@ mod tests {
             kind: VDISP_KIND_TEMP,
             slot,
         }
+    }
+
+    #[test]
+    fn issue68_recovery_rejects_stale_mapping_and_distinguishes_pending_from_empty() {
+        use RecoveryObservation::*;
+        let target = vmon("DISPLAY1", "pinned", 1);
+        let classify = |result| classify_recovery(result, true, "pinned");
+        assert!(matches!(classify(Err(anyhow::anyhow!(DisplayPending))), EnumError(e) if e.is::<DisplayPending>()));
+        assert!(matches!(classify(Ok(vec![])), Empty));
+        assert!(matches!(classify(Ok(vec![target.clone(), mon("other", 0, false)])), Mixed));
+        assert!(matches!(classify(Ok(vec![vmon("DISPLAY1", "different", 1)])), PinMissing));
+        assert!(matches!(classify_recovery(Ok(vec![target.clone()]), false, "pinned"), StaleMapping));
+        assert!(matches!(classify(Ok(vec![target])), Ready(name) if name == "DISPLAY1"));
     }
 
     #[test]

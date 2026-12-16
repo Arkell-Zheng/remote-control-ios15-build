@@ -293,23 +293,38 @@ pub(super) fn privacy_path_index(paths: &[DISPLAYCONFIG_PATH_INFO], target: &Vir
 /// A capture boundary must not trust cached GDI names or infer that DXGI's single
 /// output means a physical clone is off. Inspect every active CCD target together.
 pub(crate) fn confirmed_private_source(vd: &VirtualDisplayManager, id: &str) -> Result<String> {
-    let displays = vd.list();
-    let (paths, _) = query_active_config()?;
-    let selected = confirmed_private_path(&paths, &displays, id)?;
-    source_device_name(selected).filter(|name| !name.is_empty())
-        .ok_or_else(|| anyhow!("无法确认隐私屏采集源 / Privacy capture source unavailable"))
+    private_primary_source(vd, id, false, None)
 }
 
 /// After the old display is retired it need not still exist; the new source
 /// must remain isolated and independently addressable on every subsequent reopen.
 pub(crate) fn confirmed_handoff_source(vd: &VirtualDisplayManager, id: &str) -> Result<String> {
+    private_primary_source(vd, id, true, None)
+}
+
+pub(super) fn confirmed_recovery_source(vd: &VirtualDisplayManager, original: &VirtualDisplayInfo,
+    handoff: bool) -> Result<String> {
+    private_primary_source(vd, &original.id, handoff, Some(original))
+}
+
+// Same CCD witness as Selection::verify_private_sibling_output, plus the
+// original registration and active source mode during bounded recovery.
+fn private_primary_source(vd: &VirtualDisplayManager, id: &str, handoff: bool,
+    original: Option<&VirtualDisplayInfo>) -> Result<String> {
     let displays = vd.list();
     let (paths, modes) = query_active_config()?;
     let p = confirmed_private_path(&paths, &displays, id)?;
-    if !independent_source(&paths, p) || (paths.len() > 1 && !distinct_desktops(&paths, &modes)) {
+    if let Some(original) = original {
+        recovery_target(&displays, original)?;
+        if source_rect(p, &modes).is_none() { bail!("privacy target is unavailable"); }
+    }
+    if handoff && (!independent_source(&paths, p) || (paths.len() > 1 && !distinct_desktops(&paths, &modes))) {
         return Err(crate::monitors::DisplayUnavailable.into());
     }
-    source_device_name(p).filter(|s| !s.is_empty()).ok_or_else(|| crate::monitors::DisplayUnavailable.into())
+    source_device_name(p).filter(|s| !s.is_empty()).ok_or_else(|| {
+        if handoff { crate::monitors::DisplayUnavailable.into() }
+        else { anyhow!("无法确认隐私屏采集源 / Privacy capture source unavailable") }
+    })
 }
 
 /// A sibling must be independently addressable: two virtual targets cloned
@@ -468,15 +483,35 @@ fn saved_physical_target(path: &DISPLAYCONFIG_PATH_INFO, current: Option<&str>,
         && device.as_deref() == Some(current))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResuppressAction { AlreadyPrivate, AppliedVerified }
+
+pub(crate) struct Resuppression {
+    pub action: ResuppressAction,
+    pub elapsed: Duration,
+    pub managed: usize,
+    pub physical: usize,
+    pub(super) original: VirtualDisplayInfo,
+}
+
+// Slot GUIDs and GDI names can be recycled. Retain the pre-debounce registration
+// through the very last read-only poll, including its ownership and expiry.
+pub(super) fn recovery_target<'a>(displays: &'a [VirtualDisplayInfo], original: &VirtualDisplayInfo)
+    -> Result<&'a VirtualDisplayInfo>
+{
+    displays.iter().find(|d| d.id == original.id && d.expires_at.is_none()
+        && same_luid(d.adapter_luid, original.adapter_luid) && d.target_id == original.target_id
+        && d.source == original.source).ok_or_else(|| anyhow!("privacy target changed"))
+}
+
 // Called only under privacy.op_lock and the virtual display mutation lock. The
 // checked paths and modes must be the very ones submitted, not another query.
-pub(super) fn resuppress_bounced_physical(vd: &VirtualDisplayManager, original: &VirtualDisplayInfo,
+pub(super) fn resuppress_bounced_physical(vd: &VirtualDisplayManager, original: VirtualDisplayInfo,
     saved: &[(DISPLAYCONFIG_PATH_INFO, Option<String>)], may_write: bool, authorized: impl Fn() -> bool,
-) -> Result<bool> {
+) -> Result<Resuppression> {
+    let start = Instant::now();
     let displays = vd.list();
-    let target = displays.iter().find(|d| d.id == original.id && d.expires_at.is_none()
-        && same_luid(d.adapter_luid, original.adapter_luid) && d.target_id == original.target_id
-        && d.source == original.source).ok_or_else(|| anyhow!("privacy target changed"))?;
+    let target = recovery_target(&displays, &original)?;
     vd.check_driver_alive()?;
     let (paths, modes) = query_active_config()?;
     let selected = &paths[privacy_path_index(&paths, target)?];
@@ -484,8 +519,15 @@ pub(super) fn resuppress_bounced_physical(vd: &VirtualDisplayManager, original: 
         || source_device_name(selected).is_none_or(|name| name.is_empty()) {
         bail!("privacy target is unavailable");
     }
-    if only_managed_virtual_outputs(&paths, &displays) { return Ok(false); }
+    let total = paths.len();
+    let outcome = |action, physical| Resuppression {
+        action, elapsed: start.elapsed(), managed: total - physical, physical, original,
+    };
+    if only_managed_virtual_outputs(&paths, &displays) {
+        return Ok(outcome(ResuppressAction::AlreadyPrivate, 0));
+    }
     if !may_write { bail!("privacy re-suppression budget exhausted"); }
+    let mut physical = 0;
     for p in &paths {
         if path_is_virtual(p, &displays) {
             if !only_managed_virtual_outputs(std::slice::from_ref(p), &displays) {
@@ -497,11 +539,12 @@ pub(super) fn resuppress_bounced_physical(vd: &VirtualDisplayManager, original: 
         if virtual_output(p, &displays) || !saved_physical_target(p, device.as_deref(), saved) {
             bail!("unrecognized active output; refusing to suppress it");
         }
+        physical += 1;
     }
     if !authorized() { bail!("privacy capture authorization expired"); }
     disable_physical_keep_virtual(target, &displays, (paths, modes))?;
     confirmed_private_source(vd, &target.id)?;
-    Ok(true)
+    Ok(outcome(ResuppressAction::AppliedVerified, physical))
 }
 
 /// Applies a CCD display topology containing ONLY virtual display path(s), with
@@ -569,103 +612,129 @@ pub(crate) fn is_headless_placeholder_path(p: &DISPLAYCONFIG_PATH_INFO) -> bool 
 }
 
 /// A secure desktop can also be a UAC prompt. Only WTS can confirm the session lock.
-fn session_locked(service: bool) -> bool {
-    use windows::Win32::System::RemoteDesktop::{
-        WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
-        WTSSessionInfoEx, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
-    };
-    let mut buf = windows::core::PWSTR::null();
-    let mut len = 0;
-    unsafe {
-        let session_id = if service {
-            let console = WTSGetActiveConsoleSessionId();
-            if console != u32::MAX { console } else { WTS_CURRENT_SESSION }
-        } else {
-            WTS_CURRENT_SESSION
-        };
-        if WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session_id,
-            WTSSessionInfoEx, &mut buf, &mut len).is_err() || buf.is_null() { return false; }
-        let locked = len as usize >= size_of::<WTSINFOEXW>() && {
-            let info = &*buf.0.cast::<WTSINFOEXW>();
-            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
-        };
-        WTSFreeMemory(buf.0.cast());
-        locked
+#[derive(Default, Clone, Copy)]
+pub(super) struct WtsLockSample {
+    pub error: Option<i32>,
+    pub len: u32,
+    pub level: Option<u32>,
+    pub flags: Option<i32>,
+}
+
+impl WtsLockSample {
+    pub(super) fn confirmed(self) -> bool {
+        use windows::Win32::System::RemoteDesktop::{WTSINFOEXW, WTS_SESSIONSTATE_LOCK};
+        self.error.is_none() && self.len as usize >= size_of::<WTSINFOEXW>()
+            && self.level == Some(1) && self.flags == Some(WTS_SESSIONSTATE_LOCK as i32)
     }
 }
 
-fn wait_for_session_lock(service: bool, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if session_locked(service) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(100));
+#[derive(Default)]
+struct LockProbe {
+    service: bool,
+    first_console: Option<u32>,
+    changed: bool,
+    fallback: bool,
+}
+
+impl LockProbe {
+    fn console(&mut self) -> u32 {
+        let id = unsafe { windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() };
+        self.changed |= *self.first_console.get_or_insert(id) != id;
+        self.fallback |= id == u32::MAX;
+        id
     }
-    session_locked(service)
+
+    fn sample(&mut self) -> WtsLockSample {
+        use windows::Win32::System::RemoteDesktop::{
+            WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+            WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+        };
+        let session = if self.service {
+            match self.console() { u32::MAX => WTS_CURRENT_SESSION, id => id }
+        } else { WTS_CURRENT_SESSION };
+        let mut buf = windows::core::PWSTR::null();
+        let mut sample = WtsLockSample::default();
+        unsafe {
+            if let Err(e) = WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session,
+                WTSSessionInfoEx, &mut buf, &mut sample.len) {
+                sample.error = Some(e.code().0);
+                return sample;
+            }
+            if !buf.is_null() {
+                if sample.len as usize >= size_of::<WTSINFOEXW>() {
+                    let info = &*buf.0.cast::<WTSINFOEXW>();
+                    sample.level = Some(info.Level);
+                    if info.Level == 1 { sample.flags = Some(info.Data.WTSInfoExLevel1.SessionFlags); }
+                }
+                WTSFreeMemory(buf.0.cast());
+            }
+        }
+        sample
+    }
+
+    fn confirm(&mut self, stage: &str, timeout: Duration) -> bool {
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let last = loop {
+            let final_probe = Instant::now() >= deadline;
+            let sample = self.sample();
+            if final_probe || sample.confirmed() { break sample; }
+            thread::sleep(Duration::from_millis(100));
+        };
+        log!("privacy: lock stage={stage} elapsed_ms={} console_changed={} console_fallback={} wts_locked={} flags={:?} error={:?} len={} level={:?}",
+            start.elapsed().as_millis(), self.changed, self.fallback, last.confirmed(),
+            last.flags, last.error, last.len, last.level);
+        last.confirmed()
+    }
 }
 
 pub(super) fn lock_workstation_and_wait(service: bool) -> bool {
-    if session_locked(service) {
-        return true;
-    }
+    let mut probe = LockProbe { service, ..Default::default() };
+    if probe.confirm("initial_wts", Duration::ZERO) { return true; }
+    let start = Instant::now();
     if service {
-        // In service mode (SYSTEM), spawning rundll32 in the interactive user's
-        // session is far more reliable than impersonated LockWorkStation.
-        match spawn_lock_as_user() {
-            Ok(()) => {
-                if wait_for_session_lock(true, Duration::from_millis(2500)) {
-                    log!("privacy: workstation locked via user helper before restoring physical displays");
-                    return true;
-                }
-            }
-            Err(e) => {
-                log!("privacy: spawn_lock_as_user failed: {e:#}; trying impersonated LockWorkStation");
-            }
-        }
-        match crate::term_proc::as_user(true, || unsafe { LockWorkStation() }) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => log!("privacy: impersonated LockWorkStation failed: {e}"),
-            Err(e) => log!("privacy: as_user(LockWorkStation) failed: {e:#}"),
-        }
-        if wait_for_session_lock(true, Duration::from_millis(1500)) {
-            log!("privacy: workstation locked via impersonation fallback");
-            return true;
-        }
-        return false;
+        // Launch success isn't lock confirmation. Keep the two WTS waits separate.
+        let spawned = spawn_lock_as_user(probe.console());
+        log!("privacy: lock stage=spawn elapsed_ms={} console_changed={} console_fallback={} issued={} error={}",
+            start.elapsed().as_millis(), probe.changed, probe.fallback, spawned.is_ok(), spawned.as_ref().err().map_or_else(|| "none".into(), |e| e.to_string()));
+        if spawned.is_ok() && probe.confirm("spawn_wts", Duration::from_millis(2500)) { return true; }
+
+        let start = Instant::now();
+        let (status, code) = match crate::term_proc::as_user(true, || unsafe { LockWorkStation() }) {
+            Ok(Ok(())) => ("issued", None),
+            Ok(Err(e)) => ("api_failed", Some(e.code().0)),
+            Err(_) => ("impersonation_failed", None),
+        };
+        log!("privacy: lock stage=impersonated_api elapsed_ms={} status={status} error={code:?}", start.elapsed().as_millis());
+        return probe.confirm("impersonated_wts", Duration::from_millis(1500));
     }
 
-    if let Err(e) = unsafe { LockWorkStation() } {
-        log!("privacy: LockWorkStation failed: {e}; waiting briefly for desktop transition");
-    }
-    if wait_for_session_lock(false, Duration::from_millis(4000)) {
-        log!("privacy: workstation locked before restoring physical displays");
-        return true;
-    }
-    false
+    let issued = unsafe { LockWorkStation() };
+    log!("privacy: lock stage=local_api elapsed_ms={} issued={} error={:?}",
+        start.elapsed().as_millis(), issued.is_ok(), issued.err().map(|e| e.code().0));
+    probe.confirm("local_wts", Duration::from_millis(4000))
 }
 
-fn spawn_lock_as_user() -> Result<()> {
+fn spawn_lock_as_user(session: u32) -> Result<()> {
     use windows::Win32::{
         Foundation::CloseHandle,
         Security::{DuplicateTokenEx, SecurityIdentification, TOKEN_ALL_ACCESS, TokenPrimary},
         System::{
-            RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
+            RemoteDesktop::WTSQueryUserToken,
             Threading::{CREATE_NO_WINDOW, CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW},
         },
     };
     use windows::core::{PCWSTR, PWSTR};
     unsafe {
-        let session = WTSGetActiveConsoleSessionId();
         if session == u32::MAX {
             bail!("no active console session");
         }
         let mut user_tok = windows::Win32::Foundation::HANDLE::default();
-        WTSQueryUserToken(session, &mut user_tok).map_err(|e| anyhow!("WTSQueryUserToken: {e}"))?;
+        WTSQueryUserToken(session, &mut user_tok).map_err(|e| anyhow!("WTSQueryUserToken: {}", e.code().0))?;
         let mut primary = windows::Win32::Foundation::HANDLE::default();
         let dup = DuplicateTokenEx(user_tok, TOKEN_ALL_ACCESS, None, SecurityIdentification, TokenPrimary, &mut primary);
         let _ = CloseHandle(user_tok);
-        dup.map_err(|e| anyhow!("DuplicateTokenEx: {e}"))?;
+        dup.map_err(|e| anyhow!("DuplicateTokenEx: {}", e.code().0))?;
 
         let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
         let cmd_str = format!("\"{sysroot}\\System32\\rundll32.exe\" user32.dll,LockWorkStation\0");
@@ -691,7 +760,7 @@ fn spawn_lock_as_user() -> Result<()> {
             &mut pi,
         );
         let _ = CloseHandle(primary);
-        res.map_err(|e| anyhow!("CreateProcessAsUserW(LockWorkStation): {e}"))?;
+        res.map_err(|e| anyhow!("CreateProcessAsUserW: {}", e.code().0))?;
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
         Ok(())

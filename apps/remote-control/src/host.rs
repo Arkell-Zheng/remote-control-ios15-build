@@ -639,6 +639,77 @@ fn private_target_ready(target: Option<&str>, monitors: &[crate::proto::MonitorD
     target.is_some_and(|id| crate::monitors::private_index(monitors, id).is_ok())
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryFailure { StaleSession, Deadline, VerifySource, CcdLost, FenceCas }
+
+#[cfg(windows)]
+impl RecoveryFailure {
+    fn stage(self) -> &'static str {
+        match self {
+            Self::StaleSession => "stale_session",
+            Self::Deadline => "deadline",
+            Self::VerifySource => "verify_source",
+            Self::CcdLost => "ccd_lost",
+            Self::FenceCas => "fence_cas",
+        }
+    }
+}
+
+#[cfg(windows)]
+fn check_private_poll(deadline: Instant, current: impl Fn() -> bool) -> Result<(), RecoveryFailure> {
+    if !current() { return Err(RecoveryFailure::StaleSession); }
+    if Instant::now() >= deadline { return Err(RecoveryFailure::Deadline); }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn finish_private_poll(name: Option<&str>, source: &str, deadline: Instant, current: impl Fn() -> bool,
+    output: &crate::video_tx::OutputFence, blocked: u64) -> Result<(), RecoveryFailure> {
+    let Some(name) = name else { return Ok(()); };
+    let verified = source.eq_ignore_ascii_case(name);
+    if !verified { return Err(RecoveryFailure::VerifySource); }
+    check_private_poll(deadline, current)?;
+    if !output.resume_verified(blocked, verified) { return Err(RecoveryFailure::FenceCas); }
+    Ok(())
+}
+
+// The write transaction is deliberately outside this loop. verify() must prove
+// CCD isolation even when DXGI failed or returned no usable target.
+#[cfg(windows)]
+fn settle_private(seq: u64, deadline: Instant, current: impl Fn() -> bool,
+    mut observe: impl FnMut() -> Result<crate::monitors::RecoveryObservation, crate::monitors::DisplayUnavailable>,
+    mut verify: impl FnMut(Option<&str>) -> Result<(), RecoveryFailure>,
+    stop: impl FnOnce()) -> Result<(), RecoveryFailure> {
+    use crate::monitors::RecoveryObservation;
+    let mut previous = None;
+    loop {
+        check_private_poll(deadline, &current)?;
+        let Ok(observation) = observe() else {
+            if !current() { return Err(RecoveryFailure::StaleSession); }
+            stop();
+            return Err(RecoveryFailure::CcdLost);
+        };
+        let state = observation.stage();
+        if previous != Some(state) {
+            let pending = matches!(&observation, RecoveryObservation::EnumError(e) if e.is::<crate::monitors::DisplayPending>());
+            log!("privacy: recovery seq={seq} stage=index dxgi={state} pending={pending}");
+            previous = Some(state);
+        }
+        if !current() { return Err(RecoveryFailure::StaleSession); }
+        let name = match &observation { RecoveryObservation::Ready(name) => Some(name.as_str()), _ => None };
+        if let Err(failure) = verify(name) {
+            // Selection and both topology guards are gone before lock-first restore.
+            if failure == RecoveryFailure::CcdLost && current() { stop(); }
+            return Err(failure);
+        }
+        if name.is_some() { return Ok(()); }
+        check_private_poll(deadline, &current)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(Duration::from_millis(120).min(remaining));
+    }
+}
+
 async fn refuse_private_start(conn: &Connection, send: &mut SendStream, reason: String, allowed: bool, restricted: bool) -> Result<()> {
     refuse_private_start_with_reason(conn, send, reason, allowed, restricted, b"privacy screen unavailable").await
 }
@@ -693,29 +764,55 @@ async fn stream(
         recover_private: if allow_privacy {
             let (p, peer, c) = (privacy.clone(), peer_id.clone(), conn.clone());
             Some(Box::new(move |sh, id, blocked, deadline, may_write| {
+                use crate::privacy::ResuppressAction;
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+                let start = Instant::now();
                 let session = p.session_generation();
-                let current = || sh.output.generation() == blocked && !sh.stop.load(Ordering::Acquire)
-                    && c.close_reason().is_none() && unique_primary(&peer, c.stable_id())
-                    && p.session_generation() == session;
-                let wrote = p.try_resuppress_bounced_physical(&peer, id, deadline, may_write, current)?;
-                // Selection must not be held across the topology write. Confirm both
-                // the new DXGI roster and the CCD source before releasing our fence.
-                let mut live = crate::monitors::observe_now(&sh.monitors);
-                // DXGI can lag a successful CCD readback. Retry observation only,
-                // under the original deadline and without releasing the fence.
-                if crate::monitors::private_index(&live, id).is_err() && current()
-                    && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(180) {
-                    std::thread::sleep(Duration::from_millis(180));
-                    live = crate::monitors::observe_now(&sh.monitors);
-                }
-                let i = crate::monitors::private_index(&live, id)?;
-                sh.monitors.verify_private_sibling_output(&live[i].name)?;
-                let verified = sh.monitors.private_primary().as_deref() == Some(id)
-                    && !p.is_recovering() && current() && Instant::now() < deadline;
-                if !sh.output.resume_verified(blocked, verified) {
+                let connected = || sh.output.generation() == blocked && !sh.stop.load(Ordering::Acquire)
+                    && c.close_reason().is_none() && unique_primary(&peer, c.stable_id());
+                let current = || connected() && p.owns_recovery_target(&peer, id, session);
+                log!("privacy: recovery seq={seq} stage=enter remaining_ms={}", deadline.saturating_duration_since(start).as_millis());
+                let outcome = p.try_resuppress_bounced_physical(&peer, id, deadline, may_write, current)
+                    .map_err(|e| {
+                        let stage = if Instant::now() >= deadline { "deadline" }
+                            else if e.is::<crate::privacy::LayoutNotReady>() { "stale_session" } else { "ccd_lost" };
+                        log!("privacy: recovery seq={seq} resuppress=failed elapsed_ms={} failure={stage}", start.elapsed().as_millis());
+                        crate::monitors::DisplayUnavailable
+                    })?;
+                let action = match outcome.action {
+                    ResuppressAction::AlreadyPrivate => "already_private",
+                    ResuppressAction::AppliedVerified => "applied_verified",
+                };
+                log!("privacy: recovery seq={seq} resuppress={action} elapsed_ms={} driver_ms={} ccd_managed={} ccd_physical={}",
+                    start.elapsed().as_millis(), outcome.elapsed.as_millis(), outcome.managed, outcome.physical);
+                let settled = settle_private(seq, deadline, current,
+                    || crate::monitors::observe_for_private_recovery(&sh.monitors, id),
+                    |name| {
+                        // Selection -> privacy -> vd; verify the same primary/handoff
+                        // witness as verify_private_sibling_output, through the CAS.
+                        sh.monitors.with_private_recovery_pin(id, |handoff| {
+                            p.with_recovery_source(&outcome, handoff, current, |source| {
+                                finish_private_poll(name, source, deadline, current, &sh.output, blocked)
+                            })
+                        }).ok_or(RecoveryFailure::StaleSession)?
+                            .map_err(|e| if !e.is::<crate::privacy::LayoutNotReady>() && current() {
+                                RecoveryFailure::CcdLost
+                            } else {
+                                RecoveryFailure::StaleSession
+                            })?
+                    },
+                    || {
+                        if let Err(e) = p.stop_for_recovery_isolation_loss(&peer, id, session, connected) {
+                            log!("privacy: recovery seq={seq} stage=isolation_stop stale={} lock_unconfirmed={} restore_pending={}",
+                                e.is::<crate::privacy::LayoutNotReady>(), !p.lock_error().is_empty(), p.is_recovering());
+                        }
+                    });
+                if let Err(failure) = settled {
+                    log!("privacy: recovery seq={seq} failure={} elapsed_ms={}", failure.stage(), start.elapsed().as_millis());
                     return Err(crate::monitors::DisplayUnavailable.into());
                 }
-                Ok(wrote)
+                Ok(outcome.action == ResuppressAction::AppliedVerified)
             }))
         } else { None },
         monitors: if shared_services {
@@ -2496,6 +2593,69 @@ mod tests {
                 assert!(!hints.reserve(false));
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn issue68_read_only_settle_resumes_once_after_late_dxgi_convergence() {
+        use super::{Duration, Instant, finish_private_poll, settle_private};
+        use crate::monitors::{DisplayPending, RecoveryObservation::*};
+
+        let output = crate::video_tx::OutputFence::default();
+        assert!(output.block());
+        let blocked = output.generation();
+        let current = || output.generation() == blocked;
+        let mut states = [Mixed, Empty, EnumError(anyhow::anyhow!(DisplayPending)), PinMissing,
+            StaleMapping, Ready("DISPLAY1".into())].into_iter();
+        let mut checks = 0;
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(8);
+        settle_private(1, deadline, current, || Ok(states.next().unwrap()), |name| {
+            assert!(current());
+            checks += 1;
+            finish_private_poll(name, "display1", deadline, current, &output, blocked)
+        }, || panic!("isolated")).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(600));
+        assert_eq!(checks, 6);
+        assert!(output.permits(blocked + 1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn issue68_isolation_loss_stops_without_retry_while_safe_timeout_stays_fenced() {
+        use super::{Duration, Instant, RecoveryFailure::*, finish_private_poll, settle_private};
+        use crate::monitors::RecoveryObservation::*;
+
+        let output = crate::video_tx::OutputFence::default();
+        assert!(output.block());
+        let blocked = output.generation();
+        let current = || output.generation() == blocked;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut polls = 0;
+        let mut stops = 0;
+        let mut sources = [Some("DISPLAY1"), None].into_iter();
+        let result = settle_private(2, deadline, current, || {
+            polls += 1;
+            assert!(polls <= 2, "must not retry after loss");
+            Ok(Mixed)
+        }, |name| finish_private_poll(name, sources.next().unwrap().ok_or(CcdLost)?,
+            deadline, current, &output, blocked), || stops += 1);
+        assert_eq!(result, Err(CcdLost));
+        assert_eq!((polls, stops, output.generation()), (2, 1, blocked));
+        let result = settle_private(3, deadline, current, || Err(crate::monitors::DisplayUnavailable),
+            |_| panic!("positive CCD loss must not be retried"), || stops += 1);
+        assert_eq!(result, Err(CcdLost));
+        assert_eq!((stops, output.generation()), (2, blocked));
+
+        let end = Instant::now() + Duration::from_millis(25);
+        let result = settle_private(4, end, current, || Ok(Empty), |name|
+            finish_private_poll(name, "DISPLAY1", end, current, &output, blocked), || panic!("isolated"));
+        assert_eq!(result, Err(Deadline));
+        assert_eq!(finish_private_poll(Some("DISPLAY1"), "DISPLAY1", end, current, &output, blocked), Err(Deadline));
+        assert_eq!(finish_private_poll(Some("DISPLAY1"), "DISPLAY2", deadline, current, &output, blocked), Err(VerifySource));
+        assert_eq!(finish_private_poll(Some("DISPLAY1"), "DISPLAY1", deadline, || false, &output, blocked), Err(StaleSession));
+        assert_eq!(finish_private_poll(Some("DISPLAY1"), "DISPLAY1", deadline, current, &output, blocked + 2), Err(FenceCas));
+        assert_eq!(output.generation(), blocked);
     }
 
     #[test]

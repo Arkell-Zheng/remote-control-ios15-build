@@ -586,8 +586,17 @@ impl std::fmt::Display for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?} capture") }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WgcTarget {
+    Private(String),
+    Normal { id: String, name: String },
+}
+
 #[derive(Debug)]
-struct WgcOpen(Option<String>);
+struct WgcOpen(Option<WgcTarget>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum WgcStep { Reselect, Retry, Fallback }
 
 impl std::fmt::Display for WgcOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("WGC open") }
@@ -600,7 +609,7 @@ struct Recovery {
     deadline: Option<Instant>,
     retry: Option<Backend>,
     restricted: bool,
-    wgc_retry_target: Option<String>,
+    wgc_retry_target: Option<WgcTarget>,
     resuppressed: bool,
     // Survives retries and encoder restarts, not an output generation change.
     streamed: bool,
@@ -636,6 +645,7 @@ impl Recovery {
     }
 
     fn restrict(&mut self, now: Instant) {
+        self.discard_wgc();
         self.restricted = true;
         self.deadline = Some(self.begin(now).min(now + Duration::from_secs(3)));
     }
@@ -652,27 +662,78 @@ impl Recovery {
         // A new output generation invalidates the open attempt, not the
         // interruption, access restriction or original deadline.
         self.resuppressed |= wrote;
+        self.discard_wgc();
+    }
+
+    fn discard_wgc(&mut self) {
         if self.wgc_retry_target.take().is_some() && !self.restricted { self.retry = None; }
     }
 
-    // The same HRESULT during grab, in a window or on an unpinned output
-    // is not evidence of a stale monitor at WGC creation.
-    fn retry_wgc_open(&mut self, now: Instant, e: &anyhow::Error, current: Option<&str>) -> Option<Backend> {
-        let WgcOpen(Some(id)) = e.downcast_ref::<WgcOpen>()? else { return None; };
-        if self.restricted || self.check(now).is_err() || current != Some(id.as_str())
+    fn after_output_wait(&mut self, now: Instant) {
+        self.deadline = None;
+        self.wgc_retry_target = None;
+        if self.restricted { self.restrict(now); } else { self.retry = None; }
+    }
+
+    fn before_open(&mut self, sh: &PipeShared, desktop_changed: bool) {
+        if sh.target_window_changed.swap(false, Ordering::AcqRel) || desktop_changed {
+            self.wgc_retry_target = None;
+            self.retry = None;
+        } else if self.wgc_retry_target.is_some() && crate::monitors::switch_pending(&sh.monitors) {
+            // open_with_gpu consumes this flag, even after A -> B -> A.
+            self.discard_wgc();
+        }
+    }
+
+    // An ordinary selection is not a privacy pin. Use the streamed index,
+    // never active_id(), which can already refer to the viewer's next choice.
+    fn wgc_target(&self, monitors: &crate::monitors::Selection, snapshot: &Msg, exact: bool,
+        target_hwnd: u64, users_desktop: bool) -> Option<WgcTarget> {
+        if self.restricted || !users_desktop || target_hwnd != 0 { return None; }
+        if let Some(id) = monitors.private_primary() { return Some(WgcTarget::Private(id)); }
+        if exact { return None; }
+        let Msg::Monitors { list, current } = snapshot else { return None; };
+        let m = list.get(usize::from(*current))?;
+        if m.id.is_empty() || m.name.is_empty() { return None; }
+        Some(WgcTarget::Normal { id: m.id.clone(), name: m.name.clone() })
+    }
+
+    // Check the actual output again before a queued backend can override
+    // selection. Adapter/output indices may have moved during enumeration.
+    fn prepare_wgc(&mut self, selected: Option<&WgcTarget>, display_name: &str) -> Result<()> {
+        if let Some(WgcTarget::Normal { name, .. }) = selected && name != display_name {
+            self.discard_wgc();
+            return Err(anyhow::Error::msg(crate::monitors::DisplayPending));
+        }
+        if self.wgc_retry_target.as_ref() != selected { self.discard_wgc(); }
+        Ok(())
+    }
+
+    fn retry_wgc_open(&mut self, now: Instant, e: &anyhow::Error, current: Option<&WgcTarget>,
+        sh: &PipeShared, generation: u64) -> Option<WgcStep> {
+        let WgcOpen(Some(opened)) = e.downcast_ref::<WgcOpen>()? else { return None; };
+        if self.restricted || self.check(now).is_err()
             || e.downcast_ref::<windows::core::Error>()?.code() != E_INVALIDARG {
             return None;
         }
-        let next = match self.wgc_retry_target.as_deref() {
+        if current != Some(opened) || crate::monitors::switch_pending(&sh.monitors)
+            || sh.target_window_changed.load(Ordering::Acquire)
+            || !sh.output.permits(generation) || sh.stop.load(Ordering::Relaxed) {
+            self.discard_wgc();
+            return Some(WgcStep::Reselect);
+        }
+        match self.wgc_retry_target.as_ref() {
             None => {
-                self.wgc_retry_target = Some(id.clone());
-                Backend::Wgc
+                self.wgc_retry_target = Some(opened.clone());
+                self.retry = Some(Backend::Wgc);
+                Some(WgcStep::Retry)
             }
-            Some(target) if target == id && self.retry == Some(Backend::Wgc) => Backend::Dxgi,
-            _ => return None,
-        };
-        self.retry = Some(next);
-        Some(next)
+            Some(target) if target == opened && self.retry == Some(Backend::Wgc) => {
+                self.retry = Some(Backend::Dxgi);
+                Some(WgcStep::Fallback)
+            }
+            _ => None,
+        }
     }
 
     fn recheck(&mut self, now: Instant, e: &anyhow::Error) -> bool {
@@ -822,21 +883,31 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 if !rdp || sh.stop.load(Ordering::Relaxed) || !sh.output.permits(generation)
                     || !crate::desktop::active_rdp_session() { break; }
             }
-            recovery.deadline = None;
-            if recovery.restricted { recovery.restrict(Instant::now()); } else { recovery.retry = None; }
+            recovery.after_output_wait(Instant::now());
             continue;
         }
         recovery.begin(now);
         if recovery.check(now).is_ok() && code != Some(E_OUTOFMEMORY) {
-            if code == Some(E_INVALIDARG) && matches!(e.downcast_ref::<WgcOpen>(), Some(WgcOpen(Some(_)))) {
-                if crate::monitors::switch_pending(&sh.monitors) { continue; }
-                if let Some(next) = recovery.retry_wgc_open(now, &e, sh.monitors.private_primary().as_deref()) {
-                    log!("capture: {e:#}; rechecking pinned output for {next}");
-                    if next == Backend::Wgc { std::thread::sleep(Duration::from_millis(180)); }
-                    continue;
+            if code == Some(E_INVALIDARG) && let Some(WgcOpen(Some(target))) = e.downcast_ref::<WgcOpen>() {
+                let current = recovery.wgc_target(&sh.monitors, &crate::monitors::message(&sh.monitors),
+                    exact, sh.target_window.load(Ordering::Acquire), crate::desktop::user_desktop_shown());
+                let kind = match target { WgcTarget::Private(_) => "private", WgcTarget::Normal { .. } => "normal" };
+                match recovery.retry_wgc_open(Instant::now(), &e, current.as_ref(), &sh, generation) {
+                    Some(WgcStep::Reselect) => continue,
+                    Some(WgcStep::Retry) => {
+                        log!("capture: {e:#}; retrying WGC on the same {kind} output in 180 ms");
+                        std::thread::sleep(Duration::from_millis(180));
+                        continue;
+                    }
+                    Some(WgcStep::Fallback) => {
+                        log!("capture: {e:#}; falling back to DXGI on the same {kind} output");
+                        continue;
+                    }
+                    None => {
+                        result = Err(recovery.failure(exact, e));
+                        break;
+                    }
                 }
-                result = Err(recovery.failure(exact, e));
-                break;
             }
             let lost = matches!(code, Some(DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET))
                 || cached_gpu.as_ref().is_some_and(|g| g.device_removed_reason().is_some());
@@ -1371,35 +1442,35 @@ fn run_once(
             return Ok(());
         }
     };
-    if *previous_desktop != desktop {
+    let desktop_changed = *previous_desktop != desktop;
+    if desktop_changed {
         if cached_gpu.as_ref().is_some_and(|g| g.is_warp) { *cached_gpu = None; }
         previous_desktop.clone_from(&desktop);
-        recovery.retry = None;
-        recovery.wgc_retry_target = None;
         *parked = None;
     }
-    let retry_target = recovery.retry.and_then(|_| sh.monitors.active_id());
+    recovery.before_open(sh, desktop_changed);
+    let other_retry = recovery.wgc_retry_target.is_none() && recovery.retry.is_some();
+    let retry_target = if other_retry { sh.monitors.active_id() } else { None };
     let (output, rect, bind_receipt) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
-    let private_target = sh.monitors.private_primary();
-    if recovery.retry.is_some() && retry_target != sh.monitors.active_id()
-        || recovery.wgc_retry_target.is_some() && recovery.wgc_retry_target != private_target {
+    if other_retry && retry_target != sh.monitors.active_id() {
         recovery.retry = None;
-        recovery.wgc_retry_target = None;
     }
-    if !sh.output.permits(generation) || crate::monitors::switch_pending(&sh.monitors) { return Ok(()); }
+    if !sh.output.permits(generation) || crate::monitors::switch_pending(&sh.monitors)
+        || sh.target_window_changed.load(Ordering::Acquire) { return Ok(()); }
     recovery.check(Instant::now())?;
     let gpu = cached_gpu.as_ref().expect("gpu initialized by open_with_gpu");
     let display_name = crate::capture::device_name(&output)?;
-    sh.no_display.store(false, Ordering::Relaxed);
-    *sh.display.lock().unwrap() = rect;
-    let _ = info.send(crate::monitors::message(&sh.monitors));
-    if sh.target_window_changed.swap(false, Ordering::AcqRel) {
-        recovery.retry = None;
-    }
+    let snapshot = crate::monitors::message(&sh.monitors);
     let target_hwnd = sh.target_window.load(Ordering::Acquire);
     let bound = sh.monitors.needs_output_bound_capture();
     let exact = sh.monitors.requires_exact_output() || bound;
     let users_desktop = desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default"));
+    let wgc_target = recovery.wgc_target(&sh.monitors, &snapshot, exact, target_hwnd,
+        users_desktop && (desktop.is_some() || crate::desktop::user_desktop_shown()));
+    recovery.prepare_wgc(wgc_target.as_ref(), &display_name)?;
+    sh.no_display.store(false, Ordering::Relaxed);
+    *sh.display.lock().unwrap() = rect;
+    let _ = info.send(snapshot);
     let backend = if !exact && target_hwnd != 0 && users_desktop {
         if !crate::winlist::is_window_capturable(target_hwnd) {
             if recovery.restricted { return Err(CaptureFailed("Window no longer accessible").into()); }
@@ -1423,7 +1494,7 @@ fn run_once(
             } else {
                 Capture::wgc(gpu, &output)
             };
-            open.context(WgcOpen(private_target))
+            open.context(WgcOpen(wgc_target))
         }
         Backend::Dxgi => {
             let key = (desktop.clone(), display_name.clone());
@@ -1457,7 +1528,8 @@ fn run_once(
             break;
         }
     }
-    if !recovery.restricted { recovery.retry = None; }
+    // A pre-frame DXGI format reopen must not bounce back to WGC.
+    if !recovery.restricted && recovery.wgc_retry_target.is_none() { recovery.retry = None; }
     *parked = if sh.output.permits(generation) { cap.into_agent() } else { None };
     Ok(())
 }
@@ -1674,7 +1746,7 @@ fn stream(
         if crate::monitors::switch_pending(&sh.monitors) {
             return Ok(Next::Capture);
         }
-        if sh.target_window_changed.swap(false, Ordering::AcqRel) {
+        if sh.target_window_changed.load(Ordering::Acquire) {
             log!("switching capture target (single-window / full-display)");
             return Ok(Next::Capture);
         }
@@ -2652,7 +2724,7 @@ mod tests {
     #[test]
     fn issue68_fence_revalidation_preserves_the_deadline_and_suppression_budget() {
         let now = Instant::now();
-        let mut r = Recovery { streamed: true, wgc_retry_target: Some("a".into()),
+        let mut r = Recovery { streamed: true, wgc_retry_target: Some(WgcTarget::Private("a".into())),
             retry: Some(Backend::Wgc), ..Recovery::default() };
         let deadline = r.begin(now);
         assert!(r.may_resuppress(1));
@@ -2670,33 +2742,183 @@ mod tests {
         assert!(!r.may_resuppress(1));
     }
 
+    fn wgc_open_error(hr: windows::core::HRESULT, target: Option<WgcTarget>) -> anyhow::Error {
+        anyhow::Error::new(windows::core::Error::from_hresult(hr))
+            .context(WgcOpen(target)).context(Backend::Wgc)
+    }
+
+    fn selected_monitor(id: &str, name: &str) -> Msg {
+        use crate::proto::MonitorDesc;
+        Msg::Monitors { current: 1, list: vec![MonitorDesc::default(),
+            MonitorDesc { id: id.into(), name: name.into(), ..Default::default() }] }
+    }
+
     #[test]
     fn issue68_wgc_open_rechecks_once_then_uses_only_the_same_exact_dxgi_output() {
         let now = Instant::now();
-        let open = |hr, target| anyhow::Error::new(windows::core::Error::from_hresult(hr))
-            .context(WgcOpen(target)).context(Backend::Wgc);
-        let error = open(E_INVALIDARG, Some("a".into()));
-        for streamed in [false, true] {
-            let mut r = Recovery { streamed, ..Recovery::default() };
-            let deadline = r.begin(now);
+        for private in [false, true] {
+            let sh = PipeShared::default();
+            if private { sh.monitors.protect("a".into(), false); }
+            let exact = sh.monitors.requires_exact_output();
+            let snapshot = selected_monitor("a", "DISPLAY2");
+            let selected = |r: &Recovery| r.wgc_target(&sh.monitors, &snapshot, exact, 0, true);
+            let target = selected(&Recovery::default()).unwrap();
+            assert_eq!(target, if private { WgcTarget::Private("a".into()) }
+                else { WgcTarget::Normal { id: "a".into(), name: "DISPLAY2".into() } });
+            let error = wgc_open_error(E_INVALIDARG, Some(target.clone()));
+            let oom = wgc_open_error(E_OUTOFMEMORY, Some(target.clone()));
             let grab = anyhow::Error::new(windows::core::Error::from_hresult(E_INVALIDARG)).context(Backend::Wgc);
-            assert_eq!(r.retry_wgc_open(now, &grab, Some("a")), None);
-            assert_eq!(r.retry_wgc_open(now, &open(E_OUTOFMEMORY, Some("a".into())), Some("a")), None);
-            assert_eq!(r.retry_wgc_open(now, &open(E_INVALIDARG, None), None), None);
-            assert_eq!(r.retry_wgc_open(now, &error, Some("b")), None);
-            assert_eq!(r.retry_wgc_open(now, &error, Some("a")), Some(Backend::Wgc));
-            assert_eq!(r.retry_wgc_open(deadline, &error, Some("a")), None);
-            assert_eq!(r.retry_wgc_open(now, &error, None), None);
-            assert_eq!(r.retry_wgc_open(now, &error, Some("a")), Some(Backend::Dxgi));
-            assert_eq!(r.retry_wgc_open(now, &error, Some("a")), None);
-            assert_eq!(r.deadline, Some(deadline));
-            assert_eq!(r.streamed, streamed);
-            assert_eq!(r.fallback(Backend::Dxgi, true, &error), None);
-            r.submitted(SubmitOutcome::Accepted(1));
-            assert!(r.wgc_retry_target.is_none());
-            r.restrict(now);
-            assert_eq!(r.retry_wgc_open(now, &error, Some("a")), None);
+            for streamed in [false, true] {
+                let mut r = Recovery { streamed, ..Recovery::default() };
+                let deadline = r.begin(now);
+                let current = Some(&target);
+                assert_eq!(r.retry_wgc_open(now, &grab, current, &sh, 0), None);
+                assert_eq!(r.retry_wgc_open(now, &oom, current, &sh, 0), None);
+                assert_eq!(r.retry_wgc_open(now, &wgc_open_error(E_INVALIDARG, None), None, &sh, 0), None);
+                let changed = if private { WgcTarget::Private("b".into()) }
+                    else { WgcTarget::Normal { id: "b".into(), name: "DISPLAY2".into() } };
+                assert_eq!(r.retry_wgc_open(now, &error, Some(&changed), &sh, 0), Some(WgcStep::Reselect));
+                assert_eq!(r.retry_wgc_open(now, &error, None, &sh, 0), Some(WgcStep::Reselect));
+                assert!(r.retry.is_none() && r.wgc_retry_target.is_none());
+                assert_eq!(capture_backend(r.retry, true, false, exact), Backend::Wgc);
+                for (step, backend) in [(WgcStep::Retry, Backend::Wgc), (WgcStep::Fallback, Backend::Dxgi)] {
+                    assert_eq!(r.retry_wgc_open(now, &error, current, &sh, 0), Some(step));
+                    assert_eq!(r.retry_wgc_open(deadline, &error, current, &sh, 0), None);
+                    r.before_open(&sh, false);
+                    r.prepare_wgc(selected(&r).as_ref(), "DISPLAY2").unwrap();
+                    assert_eq!(capture_backend(r.retry, true, false, exact), backend);
+                    assert_eq!(r.submitted(SubmitOutcome::Rejected), None);
+                    // A new picture (including a quality change) calls begin again.
+                    assert_eq!(r.begin(now + Duration::from_secs(7)), deadline);
+                    assert_eq!(r.streamed, streamed);
+                }
+                assert_eq!(r.retry_wgc_open(now, &error, current, &sh, 0), None);
+                assert_eq!(r.retry, Some(Backend::Dxgi));
+                assert_eq!(r.deadline, Some(deadline));
+                assert_eq!(r.fallback(Backend::Dxgi, exact, &error), None);
+                assert_eq!(r.submitted(SubmitOutcome::Accepted(1)), Some(1));
+                assert!(r.wgc_retry_target.is_none() && r.retry.is_none() && r.deadline.is_none());
+                r.begin(now);
+                assert_eq!(r.retry_wgc_open(now, &error, current, &sh, 0), Some(WgcStep::Retry));
+                assert_eq!(r.submitted(SubmitOutcome::Accepted(2)), Some(2));
+                assert!(r.wgc_retry_target.is_none() && r.retry.is_none() && r.deadline.is_none());
+                r.restrict(now);
+                assert_eq!(r.retry_wgc_open(now, &error, current, &sh, 0), None);
+            }
         }
+    }
+
+    #[test]
+    fn issue68_normal_target_requires_a_user_full_screen_and_an_identifiable_output() {
+        let mut r = Recovery::default();
+        let sel = crate::monitors::Selection::default();
+        let snapshot = selected_monitor("a", "DISPLAY2");
+        for (exact, hwnd, user) in [(true, 0, true), (false, 42, true), (false, 0, false)] {
+            assert_eq!(r.wgc_target(&sel, &snapshot, exact, hwnd, user), None);
+        }
+        for invalid in [selected_monitor("", "DISPLAY2"), selected_monitor("a", ""),
+            Msg::Monitors { current: 1, list: vec![] }] {
+            assert_eq!(r.wgc_target(&sel, &invalid, false, 0, true), None);
+        }
+        let detached = crate::monitors::Selection::detached("a".into());
+        assert_eq!(r.wgc_target(&detached, &snapshot, detached.requires_exact_output(), 0, true), None);
+        detached.protect_sibling("a", "primary", "owner", true);
+        assert!(detached.needs_output_bound_capture());
+        assert_eq!(r.wgc_target(&detached, &snapshot, detached.needs_output_bound_capture(), 0, true), None);
+        r.restrict(Instant::now());
+        assert_eq!(r.wgc_target(&sel, &snapshot, false, 0, true), None);
+    }
+
+    #[test]
+    fn issue68_obsolete_open_error_cannot_retry_or_end_the_new_capture() {
+        let now = Instant::now();
+        let target = WgcTarget::Normal { id: "a".into(), name: "DISPLAY2".into() };
+        let error = wgc_open_error(E_INVALIDARG, Some(target.clone()));
+        for case in ["switch", "window", "stop", "blocked", "resumed", "id", "name", "pin"] {
+            let sh = PipeShared::default();
+            let mut r = Recovery::default();
+            let deadline = r.begin(now);
+            assert_eq!(r.retry_wgc_open(now, &error, Some(&target), &sh, 0), Some(WgcStep::Retry));
+            let mut current = target.clone();
+            match case {
+                "switch" => sh.monitors.request_reopen(),
+                "window" => sh.target_window_changed.store(true, Ordering::Release),
+                "stop" => sh.stop.store(true, Ordering::Relaxed),
+                "blocked" => assert!(sh.output.block()),
+                "resumed" => { assert!(sh.output.block()); sh.output.resume(); }
+                "id" => current = WgcTarget::Normal { id: "b".into(), name: "DISPLAY2".into() },
+                "name" => current = WgcTarget::Normal { id: "a".into(), name: "DISPLAY3".into() },
+                "pin" => current = WgcTarget::Private("a".into()),
+                _ => unreachable!(),
+            }
+            assert_eq!(r.retry_wgc_open(now, &error, Some(&current), &sh, 0), Some(WgcStep::Reselect), "{case}");
+            assert!(r.wgc_retry_target.is_none() && r.retry.is_none(), "{case}");
+            assert_eq!(r.deadline, Some(deadline));
+        }
+    }
+
+    #[test]
+    fn issue68_reselection_discards_only_the_old_attempt_before_backend_choice() {
+        let now = Instant::now();
+        let target = WgcTarget::Normal { id: "a".into(), name: "DISPLAY2".into() };
+        for backend in [Backend::Wgc, Backend::Dxgi] {
+            let fresh = || Recovery { wgc_retry_target: Some(target.clone()), retry: Some(backend),
+                deadline: Some(now + Duration::from_secs(8)), ..Recovery::default() };
+            let sh = PipeShared::default();
+            let mut r = fresh();
+            r.before_open(&sh, true);
+            assert!(r.wgc_retry_target.is_none() && r.retry.is_none());
+            for hwnd in [42, 0] {
+                let mut r = fresh();
+                sh.target_window.store(hwnd, Ordering::Release);
+                sh.target_window_changed.store(true, Ordering::Release);
+                r.before_open(&sh, false);
+                assert!(r.wgc_retry_target.is_none() && r.retry.is_none());
+                assert_eq!(r.deadline, fresh().deadline);
+            }
+            let mut r = fresh();
+            sh.monitors.request_reopen();
+            r.before_open(&sh, false);
+            assert!(r.wgc_retry_target.is_none() && r.retry.is_none());
+            for snapshot in [selected_monitor("b", "DISPLAY2"), selected_monitor("a", "DISPLAY3")] {
+                let mut r = fresh();
+                let new = r.wgc_target(&sh.monitors, &snapshot, false, 0, true);
+                let Some(WgcTarget::Normal { name, .. }) = &new else { panic!("missing normal target"); };
+                r.prepare_wgc(new.as_ref(), name).unwrap();
+                assert!(r.wgc_retry_target.is_none() && r.retry.is_none());
+            }
+            let mut r = fresh();
+            assert!(r.prepare_wgc(Some(&target), "DISPLAY3").unwrap_err().is::<crate::monitors::DisplayPending>());
+            assert!(r.wgc_retry_target.is_none() && r.retry.is_none());
+            let mut r = fresh();
+            assert!(r.wait_for_output(false, &crate::monitors::NoDisplay.into(), false));
+            r.after_output_wait(now);
+            assert!(r.wgc_retry_target.is_none() && r.retry.is_none() && r.deadline.is_none());
+        }
+    }
+
+    #[test]
+    fn issue68_same_pin_after_a_b_a_must_not_inherit_dxgi_or_clear_denied_recovery() {
+        let sh = PipeShared::default();
+        sh.monitors.protect("a".into(), false);
+        let target = WgcTarget::Private("a".into());
+        let mut r = Recovery { retry: Some(Backend::Dxgi), wgc_retry_target: Some(target.clone()),
+            ..Recovery::default() };
+        let now = Instant::now();
+        let deadline = r.begin(now);
+        sh.monitors.protect("b".into(), true);
+        sh.monitors.protect("a".into(), true);
+        assert_eq!(r.wgc_target(&sh.monitors, &crate::monitors::message(&sh.monitors), true, 0, true), Some(target));
+        r.before_open(&sh, false);
+        assert!(r.wgc_retry_target.is_none() && r.retry.is_none());
+        assert_eq!(r.deadline, Some(deadline));
+        let denied = anyhow::Error::new(windows::core::Error::from_hresult(E_ACCESSDENIED)).context(Backend::Dxgi);
+        assert!(r.recheck(now, &denied));
+        r.before_open(&sh, false);
+        r.prepare_wgc(None, "DISPLAY2").unwrap();
+        r.revalidated(false);
+        assert!(r.restricted && r.retry == Some(Backend::Dxgi));
+        assert_eq!(r.deadline, Some(now + Duration::from_secs(3)));
     }
 
     #[test]

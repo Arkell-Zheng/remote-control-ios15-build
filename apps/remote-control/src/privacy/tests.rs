@@ -154,6 +154,89 @@ fn recovery_marker_structs_round_trip() {
 }
 
 #[test]
+fn issue68_only_full_level_one_locked_wts_reply_confirms_lock() {
+    use driver::WtsLockSample;
+    use windows::Win32::System::RemoteDesktop::{
+        WTSINFOEXW, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNKNOWN, WTS_SESSIONSTATE_UNLOCK,
+    };
+    let locked = WtsLockSample {
+        error: None, len: size_of::<WTSINFOEXW>() as u32, level: Some(1),
+        flags: Some(WTS_SESSIONSTATE_LOCK as i32),
+    };
+    assert!(locked.confirmed());
+    for invalid in [
+        WtsLockSample { flags: Some(WTS_SESSIONSTATE_UNLOCK as i32), ..locked },
+        WtsLockSample { flags: Some(WTS_SESSIONSTATE_UNKNOWN as i32), ..locked },
+        WtsLockSample { error: Some(-1), ..locked },
+        WtsLockSample { len: locked.len - 1, ..locked },
+        WtsLockSample { level: Some(2), ..locked },
+        WtsLockSample { flags: None, ..locked },
+        WtsLockSample::default(), // no WTS evidence, even if Winlogon is visible
+    ] {
+        assert!(!invalid.confirmed());
+    }
+}
+
+#[test]
+fn issue68_unconfirmed_lock_keeps_active_target_and_journal() {
+    let dir = std::env::temp_dir().join(format!("rc-privacy-lock-{}", iroh::SecretKey::generate().public()));
+    std::fs::create_dir(&dir).unwrap();
+    let p = PrivacyController::new(dir.join("device.key"), false, None);
+    std::fs::write(&p.inner.recovery_file, b"original journal").unwrap();
+    for (had_physical, isolation_unknown) in [(true, false), (false, true)] {
+        let active = ActivePrivacy {
+            owner_peer_id: "owner".into(), target_vdisp_id: "target".into(), had_physical,
+            popout_parent: None, handoff: None, created_vdisp_id: Some("target".into()),
+            saved_paths: vec![(Default::default(), Some("saved".into()))], saved_modes: vec![],
+            icon_snap: None, auto_guard_pause: None, input_blocker: None, lock_failed: false,
+        };
+        *p.inner.recovery.lock().unwrap() = Some(PendingRestore {
+            owner: Some("owner".into()), target: Some("target".into()), lock_first: true, keep_extra: None,
+        });
+        assert!(p.retain_if_unconfirmed(active, false, isolation_unknown).is_err());
+        assert!(p.is_active() && !p.is_recovering());
+        assert!(!p.lock_error().is_empty());
+        assert_eq!(p.protected_display().as_deref(), Some("target"));
+        assert_eq!(std::fs::read(&p.inner.recovery_file).unwrap(), b"original journal");
+        assert_eq!(p.session_generation(), 0);
+        let mut kept = p.inner.state.lock().unwrap().take().unwrap();
+        assert_eq!(kept.saved_paths[0].1.as_deref(), Some("saved"));
+        assert_eq!(kept.created_vdisp_id.as_deref(), Some("target"));
+        kept.lock_failed = false;
+        *p.inner.state.lock().unwrap() = Some(kept);
+        // A replaced session or pin must never be stopped by the previous owner.
+        assert!(p.owns_recovery_target("owner", "target", 0));
+        for (peer, id, generation) in [("other", "target", 0), ("owner", "new", 0), ("owner", "target", 1)] {
+            let e = p.stop_for_recovery_isolation_loss(peer, id, generation, || panic!("stale owner")).unwrap_err();
+            assert!(e.is::<LayoutNotReady>());
+        }
+        assert!(p.stop_for_recovery_isolation_loss("owner", "target", 0, || false).unwrap_err().is::<LayoutNotReady>());
+        *p.inner.state.lock().unwrap() = None;
+    }
+    std::fs::remove_file(&p.inner.recovery_file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn issue68_recovery_registration_rejects_replacement_or_expiry() {
+    use crate::vdisplay::DisplaySource;
+    let original = VirtualDisplayInfo {
+        slot: 1, id: "pinned".into(), guid: Default::default(), device_name: "DISPLAY1".into(),
+        adapter_luid: LUID::default(), target_id: 5, width: 1920, height: 1080, hz: 60,
+        dpi_percent: 100, kind: DisplayKind::Temporary, source: DisplaySource::Local,
+        peer_slot: 0, expires_at: None,
+    };
+    let valid = |d| driver::recovery_target(&[d], &original).is_ok();
+    assert!(valid(VirtualDisplayInfo { device_name: "DISPLAY2".into(), ..original.clone() }));
+    assert!(!valid(VirtualDisplayInfo { target_id: 6, ..original.clone() }));
+    assert!(!valid(VirtualDisplayInfo { adapter_luid: LUID { LowPart: 1, HighPart: 0 }, ..original.clone() }));
+    assert!(!valid(VirtualDisplayInfo { expires_at: Some(Instant::now()), ..original.clone() }));
+    assert!(!valid(VirtualDisplayInfo { source: DisplaySource::Remote {
+        peer_id: "other".into(), peer_name: String::new(),
+    }, ..original.clone() }));
+}
+
+#[test]
 fn waiting_disconnect_cannot_restore_across_owner_reconnect() {
     // No display, desktop or input API is called. Exercise the same transaction
     // guard used by the timer against a reconnect that holds the operation lock.

@@ -58,7 +58,7 @@ use windows::Win32::{
     Graphics::Gdi::DISPLAYCONFIG_PATH_ACTIVE,
 };
 pub(crate) use driver::{
-    choose_virtual_spec, confirmed_handoff_source, confirmed_headless, physical_output_ready,
+    ResuppressAction, Resuppression, choose_virtual_spec, confirmed_handoff_source, confirmed_headless, physical_output_ready,
     confirmed_private_sibling, confirmed_private_source, is_headless_placeholder_path,
     only_managed_virtual_outputs, pick_privacy_virtual_display,
 };
@@ -670,7 +670,7 @@ impl PrivacyController {
     // Called by the primary capture thread while its output fence is held.
     // Never acquire Selection here: restore and primary handoff use the reverse order.
     pub(crate) fn try_resuppress_bounced_physical(&self, peer: &str, id: &str, deadline: Instant,
-        may_write: bool, current: impl Fn() -> bool) -> Result<bool> {
+        may_write: bool, current: impl Fn() -> bool) -> Result<Resuppression> {
         // The caller checks its exact connection, privacy session generation and output fence.
         let vd = self.inner.vdisplay.as_ref().ok_or(LayoutNotReady)?;
         let original = vd.list().into_iter().find(|d| d.id == id && d.expires_at.is_none()
@@ -693,16 +693,54 @@ impl PrivacyController {
         };
         crate::host::rebind_private_popouts();
         let result = vd.with_stable_topology(|| {
-            let original = original.as_ref().ok_or_else(|| anyhow!("privacy target no longer registered"))?;
-            if Instant::now() >= deadline { bail!("privacy recovery deadline elapsed"); }
+            let original = original.ok_or_else(|| anyhow!("privacy target no longer registered"))?;
             crate::desktop::follow()?;
+            if Instant::now() >= deadline {
+                // The debounce itself can consume the last of the original window.
+                // A safe timeout is not a reason to lock and restore the workstation.
+                driver::confirmed_recovery_source(vd, &original, false)?;
+                return Ok(None);
+            }
             driver::resuppress_bounced_physical(vd, original, &saved, may_write,
-                || current() && Instant::now() < deadline)
+                || current() && Instant::now() < deadline).map(Some)
         });
         match result {
+            Ok(Some(outcome)) => Ok(outcome),
+            Ok(None) => Err(LayoutNotReady.into()),
             Err(e) if current() => self.stop_for_lost_isolation(e),
-            other => other,
+            Err(e) => Err(e),
         }
+    }
+
+    pub(crate) fn owns_recovery_target(&self, peer: &str, id: &str, session: u64) -> bool {
+        self.inner.state.lock().unwrap().as_ref().is_some_and(|a| {
+            a.owner_peer_id == peer && a.target_vdisp_id == id && !a.lock_failed
+                && a.retiring_target().is_none() && self.session_generation() == session
+        }) && !self.is_recovering()
+    }
+
+    // Caller holds the Selection pin. Keep both topology guards until the final
+    // source check and fence CAS, never across a wait or the lock-first stop.
+    pub(crate) fn with_recovery_source<T>(&self, outcome: &Resuppression, handoff: bool,
+        current: impl Fn() -> bool, check: impl FnOnce(&str) -> T) -> Result<T> {
+        let _op = self.inner.op_lock.try_lock().map_err(|_| LayoutNotReady)?;
+        if !current() { return Err(LayoutNotReady.into()); }
+        let vd = self.inner.vdisplay.as_ref().ok_or(LayoutNotReady)?;
+        vd.with_stable_topology(|| {
+            let source = driver::confirmed_recovery_source(vd, &outcome.original, handoff)?;
+            Ok(check(&source))
+        })
+    }
+
+    // A previous owner can lose the session while waiting for the operation lock.
+    // Re-check both the privacy generation and the exact connection/fence here.
+    pub(crate) fn stop_for_recovery_isolation_loss(&self, peer: &str, id: &str, session: u64,
+        current: impl Fn() -> bool) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if !self.owns_recovery_target(peer, id, session) || !current() {
+            return Err(LayoutNotReady.into());
+        }
+        self.stop_for_lost_isolation(crate::monitors::DisplayUnavailable.into())
     }
 
     /// Turns privacy screen OFF.
@@ -732,6 +770,24 @@ impl PrivacyController {
         self.restore_locked(lock_first, false)
     }
 
+    fn retain_if_unconfirmed(&self, mut active: ActivePrivacy, locked: bool,
+        isolation_unknown: bool) -> Result<ActivePrivacy> {
+        if !locked && (active.had_physical || isolation_unknown) {
+            log!("privacy: could not confirm workstation lock; not restoring the saved layout");
+            active.lock_failed = true;
+            *self.inner.state.lock().unwrap() = Some(active);
+            *self.inner.recovery.lock().unwrap() = None; // lock failed before touching the layout
+            bail!(
+                "{}",
+                tr(
+                    "未确认 Windows 已锁定，未恢复原显示布局",
+                    "Could not confirm the Windows lock; original layout was not restored",
+                )
+            );
+        }
+        Ok(active)
+    }
+
     fn restore_locked(&self, lock_first: bool, isolation_unknown: bool) -> Result<()> {
         if !lock_first && !isolation_unknown { crate::host::rebind_private_popouts(); }
         else { crate::host::close_private_popouts(); }
@@ -757,19 +813,7 @@ impl PrivacyController {
 
         if lock_first {
             let locked = lock_workstation_and_wait(self.inner.service);
-            if !locked && (active.had_physical || isolation_unknown) {
-                log!("privacy: could not confirm workstation lock; not restoring the saved layout");
-                active.lock_failed = true;
-                *self.inner.state.lock().unwrap() = Some(active);
-                *self.inner.recovery.lock().unwrap() = None; // lock failed before touching the layout
-                bail!(
-                    "{}",
-                    tr(
-                        "未确认 Windows 已锁定，未恢复原显示布局",
-                        "Could not confirm the Windows lock; original layout was not restored",
-                    )
-                );
-            }
+            active = self.retain_if_unconfirmed(active, locked, isolation_unknown)?;
             // In service mode (SYSTEM), attach this thread to the active input desktop
             // (Winlogon) so SetDisplayConfig succeeds directly on the lock screen.
             let _ = crate::desktop::follow();

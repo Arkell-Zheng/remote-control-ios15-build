@@ -837,8 +837,11 @@ mod tests {
 
     #[test]
     fn issue11_wgc_failure_preserves_hresult() {
-        use windows::Win32::{Foundation::E_ACCESSDENIED, Graphics::Dxgi::DXGI_ERROR_SESSION_DISCONNECTED};
-        for code in [E_ACCESSDENIED, DXGI_ERROR_SESSION_DISCONNECTED] {
+        use windows::Win32::{
+            Foundation::{E_ACCESSDENIED, E_INVALIDARG, E_OUTOFMEMORY},
+            Graphics::Dxgi::DXGI_ERROR_SESSION_DISCONNECTED,
+        };
+        for code in [E_ACCESSDENIED, DXGI_ERROR_SESSION_DISCONNECTED, E_INVALIDARG, E_OUTOFMEMORY] {
             let mut bytes = Vec::new();
             let e = anyhow::Error::new(windows::core::Error::from_hresult(code)).context("WGC");
             Msg::failed(&e).write(&mut bytes).unwrap();
