@@ -1,11 +1,11 @@
 use super::*;
 
 #[cfg(windows)]
-const LOCAL_PLATFORM: u8 = proto::PLATFORM_WINDOWS;
+pub(super) const LOCAL_PLATFORM: u8 = proto::PLATFORM_WINDOWS;
 #[cfg(target_os = "macos")]
-const LOCAL_PLATFORM: u8 = proto::PLATFORM_MACOS;
+pub(super) const LOCAL_PLATFORM: u8 = proto::PLATFORM_MACOS;
 #[cfg(target_os = "linux")]
-const LOCAL_PLATFORM: u8 = proto::PLATFORM_LINUX;
+pub(super) const LOCAL_PLATFORM: u8 = proto::PLATFORM_LINUX;
 #[cfg(win_mac_desktop)]
 use super::hosting::{lan_consent_expired, lan_visibility_changed, should_prompt_remember_popup};
 #[cfg(win_mac_desktop)]

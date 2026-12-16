@@ -98,16 +98,23 @@ struct DeviceCard: View {
         }
     }
 
+    private var notOnlineToast: String {
+        if device.status == "offline" {
+            return model.tr("目标电脑未在线，请开机后再发", "Computer offline. Turn it on before sending.")
+        }
+        return model.tr("当前未连上目标电脑，请稍后重试", "Not connected to this computer yet. Try again.")
+    }
+
     @ViewBuilder private var filesButton: some View {
         Button {
             if device.isOnline { importing = true }
-            else { model.showToast(model.tr("目标电脑未在线，请开机后再发", "Computer offline. Turn it on before sending.")) }
+            else { model.showToast(notOnlineToast) }
         } label: {
             Label(model.tr("发文件", "Send Files"), systemImage: "doc")
         }
         Button {
             if device.isOnline { composingText = true }
-            else { model.showToast(model.tr("目标电脑未在线，请开机后再发", "Computer offline. Turn it on before sending.")) }
+            else { model.showToast(notOnlineToast) }
         } label: {
             Label(model.tr("发文字", "Send Text"), systemImage: "textformat")
         }

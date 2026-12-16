@@ -21,7 +21,7 @@ use crate::net;
 
 #[derive(Args, Default)]
 pub struct LobbyArgs {
-    /// Device key file (default: %APPDATA%\remote-control\device.key).
+    /// Device key file (default: device.key in the current user's app data directory).
     #[arg(long)]
     key: Option<PathBuf>,
     /// Extra arguments for each session's `view` process (for tests).

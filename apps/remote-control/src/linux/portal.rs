@@ -153,7 +153,8 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
             let grant = cast.start(&session, None, Default::default()).await?.response()?;
             let stream = one(grant.streams())?;
             let fd = cast.open_pipe_wire_remote(&session, Default::default()).await?;
-            ensure!(login.active().await? && !job.stopped.load(Ordering::Acquire), "desktop session ended");
+            ensure!(login.active().await?, super::Locked("desktop locked or inactive"));
+            ensure!(!job.stopped.load(Ordering::Acquire), "desktop session ended");
             if cast.version() >= 4 { restore.replace(grant.restore_token())?; }
             capture::run(fd, stream.pipe_wire_node_id(), job.frames.clone(), Default::default()).await
         }).await;
@@ -184,7 +185,8 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
         let grant = desktop.start(&session, None, Default::default()).await?.response()?;
         let stream = one(grant.streams())?;
         let fd = cast.open_pipe_wire_remote(&session, Default::default()).await?;
-        ensure!(login.active().await? && !job.stopped.load(Ordering::Acquire), "desktop session ended");
+        ensure!(login.active().await?, super::Locked("desktop locked or inactive"));
+        ensure!(!job.stopped.load(Ordering::Acquire), "desktop session ended");
         let frames = job.frames.clone();
         if !granted(job, grant.devices()) {
             return capture::run(fd, stream.pipe_wire_node_id(), frames, Default::default()).await;
@@ -204,8 +206,8 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
             result = capture::run(fd, pointer.node, frames, geometry.clone()) => result,
             result = pointer.drive(job, geometry) => result,
             result = async {
-                if let (Some(portal), Some(receiver), Some(reads)) = (&clip, rx, outgoing)
-                    && let Err(error) = clipboard::run(&session, portal, receiver, reads, &stopped).await
+                if let (Some(portal), Some(receiver), Some(local_clip_tx)) = (&clip, rx, outgoing)
+                    && let Err(error) = clipboard::run(&session, portal, receiver, local_clip_tx, &stopped).await
                 {
                     crate::log!("Portal clipboard disabled: {error}");
                 }
@@ -366,7 +368,7 @@ mod tests {
             let gate = InputGate::new(true, response);
             let (tx, input) = mpsc::channel(2);
             let (clip, rx) = mpsc::channel(1);
-            let (out, outbound) = mpsc::channel(1);
+            let (outbound, out) = mpsc::channel(1);
             let (frames, _video) = mpsc::channel(1);
             let mut job = Job { gate, input, frames, stopped: Arc::default(), clipboard: Some(rx), outbound: Some(outbound) };
             let (pause, mut ack) = oneshot::channel();

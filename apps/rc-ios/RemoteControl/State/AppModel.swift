@@ -270,6 +270,8 @@ final class AppModel: ObservableObject {
         guard next != appLanguage else { return }
         appLanguage = next
         defaults.set(next.rawValue, forKey: AppLanguage.defaultsKey)
+        let lang = isEnglish ? "en" : "zh"
+        io.async { self.bridge.setLanguage(lang) }
     }
 
     var incomingRememberRequest: DeviceItem? {
@@ -337,10 +339,12 @@ final class AppModel: ObservableObject {
         networkMonitor.start()
         let dir = Self.filesDir()
         let name = deviceName
+        let lang = isEnglish ? "en" : "zh"
         let selfForm = UIDevice.current.userInterfaceIdiom == .pad ? 4 : 3
         let audioOptIn = audioEnabled
         let lan = refreshLanSnapshot()
         io.async {
+            self.bridge.setLanguage(lang)
             let error = self.bridge.start(filesDir: dir, deviceName: name)
             if error == nil {
                 self.bridge.setSelfForm(selfForm)
@@ -579,7 +583,7 @@ final class AppModel: ObservableObject {
     func runNetworkCheck() {
         if case .running = networkCheck { return }
         networkCheck = .running
-        let env = NetEnvCollector.collect(path: networkMonitor.lastPath, appVersion: Self.appVersion)
+        let env = NetEnvCollector.collect(path: networkMonitor.lastPath, appVersion: Self.appVersion, lang: isEnglish ? "en" : "zh")
         let platform = NetEnvCollector.platformName
         checkQueue.async {
             let json = (try? JSONEncoder().encode(env)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -599,18 +603,35 @@ final class AppModel: ObservableObject {
     /// The check is shared with Android: say 设备 instead of 手机, and replace the per-app
     /// VPN bypass advice, which iOS proxy apps cannot do, with rules they do support.
     static func adaptDoctorText(_ text: String) -> String {
-        let advice = "在代理 App 中为电脑地址和中转域名添加直连（DIRECT）规则，或暂时关闭 VPN 后重测"
-        let androidAdvice = [
+        let adviceZh = "在代理 App 中为电脑地址和中转域名添加直连（DIRECT）规则，或暂时关闭 VPN 后重测"
+        let adviceEn = "Add DIRECT rules for your computer and relay host in your proxy app, or temporarily turn off VPN and retest."
+        let androidAdviceZh = [
+            "最简单零规则解法：在 Clash / v2rayNG / NekoBox 的「分应用代理」里把本应用设为绕过代理",
+            "最简单零规则解法：在代理 App 的「分应用代理」里把本应用加入绕过列表",
+            "在代理 App 的「分应用代理」里绕过本应用后通常可恢复",
             "将本应用加入分应用白名单后重试",
             "将本应用加入代理分应用白名单后通常可恢复 IPv4 直连",
             "将本应用加入分应用白名单（绕过代理）",
             "将本应用加入代理分应用白名单",
             "将本应用加入分应用白名单",
         ]
+        let androidAdviceEn = [
+            "Bypass this app in your proxy app's split-tunneling settings.",
+            "Bypass this app in your proxy app's split-tunneling list.",
+            "bypassing this app in split-tunneling usually restores IPv4.",
+            "Bypass this app in split-tunneling.",
+            "bypass this app in split-tunneling and retry.",
+            "try bypassing this app in split-tunneling.",
+        ]
         var out = text
-        for phrase in androidAdvice {
-            out = out.replacingOccurrences(of: phrase, with: advice)
+        for phrase in androidAdviceZh {
+            out = out.replacingOccurrences(of: phrase, with: adviceZh)
         }
+        for phrase in androidAdviceEn {
+            out = out.replacingOccurrences(of: phrase, with: adviceEn)
+        }
+        out = out.replacingOccurrences(of: "检测到系统 VPN 正在运行", with: "检测到可能的系统 VPN 或隧道接口")
+        out = out.replacingOccurrences(of: "System VPN is active", with: "Possible system VPN or tunnel interface is active")
         return forThisDevice(out)
     }
 
@@ -630,7 +651,14 @@ final class AppModel: ObservableObject {
 
     func copyNetworkReport() {
         guard case .done(let report) = networkCheck, !report.plainText.isEmpty else { return }
-        UIPasteboard.general.string = report.plainText
+        var text = report.plainText
+        if localNetworkDenied {
+            text += tr(
+                "\n[注意] 本地网络权限: 未开启（请在「设置 › 隐私与安全性 › 本地网络」中打开 Remote Control）\n",
+                "\n[Warn] Local Network Permission: Off (enable Remote Control in Settings › Privacy & Security › Local Network)\n"
+            )
+        }
+        UIPasteboard.general.string = text
     }
 
     static var appVersion: String {

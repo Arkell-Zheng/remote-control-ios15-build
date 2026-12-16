@@ -816,11 +816,29 @@ pub(super) fn attaching_device_names_for(
     names
 }
 
+// Only connected-but-disabled panels can be attributed to a wake during
+// privacy preparation. A newly plugged device on the same port is not one.
+pub(super) fn dormant_panels() -> Result<Vec<(TargetKey, String)>> {
+    let (paths, _) = query_display_config_raw(QDC_ALL_PATHS)?;
+    let mut panels = Vec::new();
+    for p in &paths {
+        let key = path_key(p);
+        if !crate::privacy::is_headless_placeholder_path(p)
+            && p.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+            && !paths.iter().any(|q| path_key(q) == key && q.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+            && !panels.iter().any(|(k, _)| *k == key)
+            && let Some(device) = ccd::target_device_path(p.targetInfo.adapterId, p.targetInfo.id) {
+            panels.push((key, device));
+        }
+    }
+    Ok(panels)
+}
+
 /// Turns off the screens that came on with the new display (`keep_*`) but were
 /// off `before`: Windows gives a new monitor combination its default "extend
 /// all", which also lights up screens the user turned off (ROG's own panel).
 /// Preserves the pre-attach primary monitor and physical screen positions in the
-/// same `SetDisplayConfig` call and saves the clean layout to Windows' database.
+/// same call. Only an ordinary attach saves the clean layout to the Windows database.
 pub(crate) fn turn_off_woken_flags(persist_topology: bool) -> SET_DISPLAY_CONFIG_FLAGS {
     let base = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
     if persist_topology {
@@ -835,7 +853,8 @@ pub(super) fn turn_off_woken(
     keep_luid: LUID,
     keep_target: u32,
     persist_topology: bool,
-) -> bool {
+    dormant: Option<&[(TargetKey, String)]>,
+) -> Result<bool> {
     let find_before = |luid: LUID, id: u32| {
         before
             .iter()
@@ -846,8 +865,13 @@ pub(super) fn turn_off_woken(
         !(same_luid(luid, keep_luid) && id == keep_target) && !was_on(luid, id)
     };
     unsafe {
-        let Ok((mut paths, mut modes)) = crate::ccd::query_active_config() else {
-            return false;
+        let (mut paths, mut modes) = match crate::ccd::query_active_config() {
+            Ok(config) => config,
+            Err(e) if dormant.is_some() => return Err(e),
+            Err(e) => {
+                log!("vdisplay: could not check for woken displays: {e:#}");
+                return Ok(false);
+            }
         };
         // None of the screens from before is on (or there was none): the
         // screens changed some other way, leave them.
@@ -855,7 +879,7 @@ pub(super) fn turn_off_woken(
             .iter()
             .any(|p| was_on(p.targetInfo.adapterId, p.targetInfo.id))
         {
-            return false;
+            return Ok(false);
         }
         let names: Vec<String> = list_active_paths()
             .into_iter()
@@ -865,6 +889,12 @@ pub(super) fn turn_off_woken(
         let mut count = 0;
         for p in &mut paths {
             if woken(p.targetInfo.adapterId, p.targetInfo.id) {
+                if let Some(dormant) = dormant {
+                    let device = ccd::target_device_path(p.targetInfo.adapterId, p.targetInfo.id);
+                    if !dormant.iter().any(|(key, name)| *key == path_key(p) && Some(name) == device.as_ref()) {
+                        bail!("unrecognized output during privacy preparation; not disabling it");
+                    }
+                }
                 p.flags &= !DISPLAYCONFIG_PATH_ACTIVE;
                 p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                 p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
@@ -872,7 +902,7 @@ pub(super) fn turn_off_woken(
             }
         }
         if count == 0 {
-            return false;
+            return Ok(false);
         }
 
         // Restore pre-attach source positions (especially primary at (0, 0))
@@ -959,13 +989,15 @@ pub(super) fn turn_off_woken(
                 "vdisplay: turned {} back off ({count} screen(s) Windows switched on with the new display)",
                 names.join(", ")
             );
+        } else if dormant.is_some() {
+            bail!("could not restore dormant panels: SetDisplayConfig returned {rc}");
         } else {
             log!(
                 "vdisplay: turning {} back off failed: SetDisplayConfig returned {rc}",
                 names.join(", ")
             );
         }
-        true
+        Ok(true)
     }
 }
 

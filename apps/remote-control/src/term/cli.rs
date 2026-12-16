@@ -24,8 +24,8 @@ use crate::{
 pub const EXEC_HELP: &str = "\
 Runs a command on a remote device (Unix login shell or Windows PowerShell by default)
 with UTF-8 output. stdout and stderr are streamed separately, and the exit code matches the remote
-command (124 on timeout, 255 on local/connection error). A headless host requires a device with
-auto-accept enabled. Administrator elevation is only available on a Windows service host that
+command (124 on timeout, 255 on local/connection error). Remote exec requires auto-accept
+(My Devices) enabled on the host. Administrator elevation is only available on a Windows service host that
 allows it.
 
 Examples:
@@ -318,7 +318,7 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
                     if is_en() {
                         format!("remote-control: command timed out after {}s (exit 124)", opts.timeout_secs)
                     } else {
-                        format!("remote-control: 命令执行超时（{} 秒），已中止（退出码 124）", opts.timeout_secs)
+                        format!("remote-control: 命令执行超时（{} 秒，退出码 124）", opts.timeout_secs)
                     }
                 );
             }

@@ -456,7 +456,7 @@ impl App {
             f.render_widget(Block::new().style(style), row);
             let bar = if sel && focused { Span::styled("▌", Style::new().fg(ACCENT)) } else { Span::raw(" ") };
             let n = self.count(c);
-            let count = if n == 1 { "1 PC ".to_string() } else { format!("{n} PCs ") };
+            let count = if n == 1 { "1 device ".to_string() } else { format!("{n} devices ") };
             let name_w = (inner.width as usize).saturating_sub(count.len() + 3);
             let line = Line::from(vec![bar, Span::raw(" "), Span::raw(fit(&c.shown_name(), name_w))]).style(style);
             f.render_widget(line, row);
@@ -476,7 +476,7 @@ impl App {
             let p = Paragraph::new(vec![
                 Line::from(""),
                 Line::styled(" No devices have joined with this code yet.", Style::new().fg(DIM)),
-                Line::from(vec![Span::styled(" Press c to copy the code and paste it into ", Style::new().fg(DIM)), Span::styled("Settings -> Self-hosted Relay", Style::new().fg(FG))]),
+                Line::from(vec![Span::styled(" Press c to copy the code and paste it into ", Style::new().fg(DIM)), Span::styled("Settings -> Private Relays", Style::new().fg(FG))]),
                 Line::styled(" That device will appear here once connected.", Style::new().fg(DIM)),
             ])
             .wrap(Wrap { trim: false });
@@ -521,7 +521,7 @@ impl App {
                     let (tag, tag_fg) = match guest.kind {
                         Kind::Mine if guest.form == crate::api::FORM_TABLET => ("My Tablet", CYAN),
                         Kind::Mine if guest.form == crate::api::FORM_PHONE => ("My Phone", CYAN),
-                        Kind::Mine if guest.phone => ("My Android", CYAN),
+                        Kind::Mine if guest.phone => ("My Mobile", CYAN),
                         Kind::Mine if guest.form == crate::api::FORM_LAPTOP => ("My Laptop", CYAN),
                         Kind::Mine => ("My PC", CYAN),
                         Kind::Trusted => ("Trusted", GUEST_FG),
@@ -659,7 +659,7 @@ impl App {
                         Line::styled(if n > 0 { format!("Revokes code; {n} device(s) below will lose relay access.") } else { "This relay code will be revoked.".to_string() }, Style::new().fg(FG)),
                         Line::styled("Press u in the main view to undo.", Style::new().fg(DIM)),
                     ],
-                    vec![("y", "Delete"), ("n", "Cancel")],
+                    vec![("y/Enter", "Delete"), ("n", "Cancel")],
                 )
             }
             Modal::DeleteDevice => {
@@ -674,7 +674,7 @@ impl App {
                         Line::styled("The relay will immediately stop forwarding for it.", Style::new().fg(FG)),
                         Line::styled("It can rejoin with this group's code; press u to undo.", Style::new().fg(DIM)),
                     ],
-                    vec![("y", "Remove"), ("n", "Cancel")],
+                    vec![("y/Enter", "Remove"), ("n", "Cancel")],
                 )
             }
             Modal::KickGuest => {
@@ -690,7 +690,7 @@ impl App {
                         Line::styled("the owner to drop it so both devices unpair.", Style::new().fg(FG)),
                         Line::styled("Cannot be undone; send a new invite to reconnect.", Style::new().fg(DIM)),
                     ],
-                    vec![("y", "Remove"), ("n", "Cancel")],
+                    vec![("y/Enter", "Remove"), ("n", "Cancel")],
                 )
             }
         };

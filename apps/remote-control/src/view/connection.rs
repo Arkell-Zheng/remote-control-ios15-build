@@ -78,15 +78,21 @@ pub(super) struct Link {
 
 impl Link {
     fn new(a: &ViewArgs, secret: SecretKey, proof: String) -> Link {
-        let mut via = a.via.clone();
+        let mut own = a.relay.clone();
+        let mut theirs = a.via.clone();
+        if a.no_public {
+            own.retain(|u| net::public_index(u).is_none());
+            theirs.retain(|u| net::public_index(u).is_none());
+        }
+        let mut via = theirs.clone();
         // An empty lobby plan is authoritative (e.g. temporary LAN peers).
         if via.is_empty() && !a.proof_stdin {
-            via = a.relay.clone();
-            if !a.no_public && a.relay.is_empty() {
-                via.extend(net::public_relays());
+            via = own.clone();
+            if !a.no_public && via.is_empty() {
+                via = net::public_relays();
             }
         }
-        let relays = net::Relays { own: a.relay.clone(), public: !a.no_public, theirs: a.via.clone(), token: Some(proof), keep: false };
+        let relays = net::Relays { own, public: !a.no_public, theirs, token: Some(proof), keep: false };
         // 只走中转 with a primary relay set tests that relay alone (no rollover).
         let settings = crate::store::Settings::load(&crate::store::settings_path(&a.key.clone().unwrap_or_else(net::default_key_path)));
         if settings.primary {
@@ -553,6 +559,57 @@ mod tests {
         assert!(new_live_wan("ok\t8.8.8.8:1", &mut seen).is_empty());
         assert_eq!(new_live_wan("ok\t8.8.8.8:3,8.8.8.8:4,8.8.8.8:5,8.8.8.8:6,8.8.8.8:7", &mut seen).len(), 4);
         assert!(new_live_wan("ok\t8.8.8.8:8", &mut seen).is_empty());
+    }
+
+    fn cli_link(flags: &[&str]) -> Link {
+        use clap::Parser;
+        let id = SecretKey::from_bytes(&[9; 32]).public().to_string();
+        let cmd = ["remote-control", "view", &id, "--key", "test-no-public/device.key", "--addr", "192.168.1.5:1111"];
+        let cli = crate::Cli::try_parse_from(cmd.into_iter().chain(flags.iter().copied())).unwrap();
+        let Some(crate::Cmd::View(args)) = cli.cmd else { unreachable!() };
+        Link::new(&args, SecretKey::from_bytes(&[7; 32]), "proof".into())
+    }
+
+    #[test]
+    fn no_public_filters_explicit_relays_before_dial_and_bind() {
+        let public = net::PUBLIC_RELAYS[0];
+        let own = "https://own.example/";
+        let peer = "https://peer.example/";
+        let own_url: RelayUrl = own.parse().unwrap();
+        let peer_url: RelayUrl = peer.parse().unwrap();
+        let mixed = cli_link(&["--no-public", "--via", public, "--via", peer, "--relay", public, "--relay", own]);
+        assert_eq!(mixed.relays.own, [own_url.clone()]);
+        assert_eq!(mixed.relays.theirs, [peer_url.clone()]);
+
+        let fallback = cli_link(&["--no-public", "--via", public, "--relay", own]);
+        assert!(fallback.relays.theirs.is_empty());
+        assert_eq!(fallback.relays.own, [own_url.clone()]);
+
+        let blocked = cli_link(&["--no-public", "--relay-only", "--via", public, "--relay", public]);
+        assert!(blocked.relays.own.is_empty() && blocked.relays.theirs.is_empty());
+        assert!(blocked.relays.map().is_none());
+
+        for (link, expected) in [(mixed, vec![peer_url]), (fallback, vec![own_url]), (blocked, vec![])] {
+            assert!(!link.relays.public);
+            assert_eq!(link.via, expected);
+            for relay_only in [false, true] {
+                let (ips, via) = link.dial_parts_with_primary(relay_only, &[]);
+                assert_eq!(ips.is_empty(), relay_only);
+                assert_eq!(via, expected);
+                let target = link.dial_target_with_primary(relay_only, &[]);
+                assert_eq!(target.relay_urls().cloned().collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_public_relays_are_kept_without_no_public() {
+        let public = net::PUBLIC_RELAYS[0];
+        let link = cli_link(&["--via", public, "--relay", public]);
+        assert!(link.relays.public);
+        assert_eq!(link.via, [net::public_relays()[0].clone()]);
+        assert_eq!(link.relays.own, link.via);
+        assert_eq!(link.relays.theirs, link.via);
     }
 
     #[test]

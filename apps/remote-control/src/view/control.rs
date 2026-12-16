@@ -62,6 +62,7 @@ pub(super) fn spawn_ctrl_read(
     let lock_keys = Arc::new(AtomicBool::new(false));
     let ack = lock_keys.clone();
     let mouse_stream = window::game_mouse::begin_hint_stream();
+    let reader = sh.paused.begin_reader();
     let notify_pause = pause_route.map(|(ep, conn)| {
         let (tx, rx) = tokio::sync::watch::channel((false, 0));
         rt.spawn(watch_public_pause(ep, conn, rx));
@@ -100,9 +101,10 @@ pub(super) fn spawn_ctrl_read(
                             true
                         });
                     }
-                    sh.paused.store(on, Ordering::SeqCst);
-                    log!("picture {}", if on { "paused by the host: only a public relay between us" } else { "goes on" });
-                    status(if on { "paused" } else { "resumed" });
+                    sh.paused.set(reader, on, |line| {
+                        log!("picture {}", if on { "paused by the host: only a public relay between us" } else { "goes on" });
+                        status(line);
+                    });
                 }
                 Msg::Hint { what } if what == crate::proto::HINT_NO_SAS => {
                     log!("the host could not press Ctrl+Alt+Del (no service there)");

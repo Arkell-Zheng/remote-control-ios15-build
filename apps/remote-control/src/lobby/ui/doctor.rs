@@ -118,17 +118,21 @@ impl App {
     pub(super) fn handle_doctor_action(&mut self, ctx: &egui::Context, snap: &Snap, action: crate::doctor::FixAction) {
         use crate::doctor::FixAction;
         match action {
-            FixAction::EnablePublicRelays => {
-                self.b.act("set\tpublic\t1");
-                self.toast(Tone::Ok, tr("已开启公网辅助连接，正在重新检测…", "Enabled Public Assist, re-testing…"));
-                self.start_net_check(ctx, snap, Some(true), None);
-            }
-            FixAction::EnableLanDiscovery => {
-                self.b.act("set\tlan\t1");
-                self.toast(Tone::Ok, tr("已开启局域网发现，正在重新检测…", "Enabled LAN Discovery, re-testing…"));
-                self.start_net_check(ctx, snap, None, Some(true));
-            }
-            FixAction::EnableIpv6 { .. } | FixAction::AllowFirewall | FixAction::SetPrivateNetwork => {
+            FixAction::EnablePublicRelays => match self.b.request("set\tpublic\t1") {
+                Ok(_) => {
+                    self.toast(Tone::Ok, tr("已开启公网辅助连接，正在重新检测…", "Enabled Public Assist, re-testing…"));
+                    self.start_net_check(ctx, snap, Some(true), None);
+                }
+                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+            },
+            FixAction::EnableLanDiscovery => match self.b.request("set\tlan\t1") {
+                Ok(_) => {
+                    self.toast(Tone::Ok, tr("已开启局域网发现，正在重新检测…", "Enabled LAN Discovery, re-testing…"));
+                    self.start_net_check(ctx, snap, None, Some(true));
+                }
+                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+            },
+            FixAction::EnableIpv6 { .. } | FixAction::AllowFirewall | FixAction::SetPrivateNetwork { .. } => {
                 let label = action.label().to_string();
                 self.net_check.start_fix(ctx, action, label);
             }
@@ -196,7 +200,7 @@ impl App {
                 let mut acts = ui.new_child(
                     UiBuilder::new().max_rect(Rect::from_min_size(full.min, vec2(full.width(), 30.0))).layout(Layout::right_to_left(Align::Min)),
                 );
-                if Btn::new(tr("复制报告", "Copy Report")).icon(ic::COPY).look(Look::Ghost).height(30.0).show(&mut acts).clicked() {
+                if Btn::new(tr("复制报告", "Copy Report")).icon(ic::COPY).look(Look::Ghost).height(30.0).enabled(!busy).show(&mut acts).clicked() {
                     *copy_report = Some(rep.to_plain_text());
                 }
                 let text_x = full.left() + 19.0 + 10.0;
@@ -256,7 +260,7 @@ impl App {
                                     | FixAction::EnableLanDiscovery
                                     | FixAction::EnableIpv6 { .. }
                                     | FixAction::AllowFirewall
-                                    | FixAction::SetPrivateNetwork
+                                    | FixAction::SetPrivateNetwork { .. }
                             );
                             let mut btn = Btn::new(act.label()).height(30.0);
                             if is_direct_fix {

@@ -40,10 +40,13 @@ pub fn close_text(code: u32) -> &'static str {
         CLOSE_DENIED => tr("对方拒绝了", "Connection was denied"),
         CLOSE_NO_ANSWER => tr("对方没有确认", "No response on remote PC"),
         CLOSE_LOCKED => tr("对方锁屏了", "Remote PC is locked"),
-        CLOSE_NO_DIRECT => tr("找不到直连", "Could not establish direct connection"),
-        CLOSE_DISCONNECTED => tr("对方点了断开", "Disconnected by remote PC"),
+        CLOSE_NO_DIRECT => tr(
+            "无法直连，且公共节点不中转桌面音视频（可配置自建中转）",
+            "No direct path available; public nodes don't relay desktop video or audio (add a private relay)",
+        ),
+        CLOSE_DISCONNECTED => tr("对方已断开连接", "Disconnected by remote PC"),
         CLOSE_HANDOFF => tr("对方正在切换后台服务", "Remote PC is switching to background service"),
-        _ => tr("对方结束了会话", "Session ended by remote PC"),
+        _ => tr("连接已断开", "Session disconnected"),
     }
 }
 
@@ -87,7 +90,9 @@ impl Relays {
         };
         let mut v: Vec<RelayConfig> = Vec::new();
         if !self.own.is_empty() {
-            v.extend(self.own.iter().map(|u| if self.keep { config(u).keep_connected() } else { config(u) }));
+            v.extend(self.own.iter()
+                .filter(|u| self.public || public_index(u).is_none())
+                .map(|u| if self.keep { config(u).keep_connected() } else { config(u) }));
         } else if self.public {
             v.extend(public_relays().into_iter().map(RelayConfig::from));
         }
@@ -460,6 +465,22 @@ pub fn dial_addr(id: EndpointId, ips: &[SocketAddr], relays: &[RelayUrl]) -> End
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_map_filters_public_own_relays_when_disabled() {
+        let mut relays = Relays { own: public_relays(), public: false, keep: true, ..Default::default() };
+        assert!(relays.map().is_none());
+
+        let private: RelayUrl = "https://own.example/".parse().unwrap();
+        relays.own.push(private.clone());
+        let map = relays.map().unwrap();
+        assert_eq!(map.urls::<Vec<_>>(), [private.clone()]);
+        assert!(map.get(&private).unwrap().keep);
+
+        relays.public = true;
+        let map = relays.map().unwrap();
+        assert!(relays.own.iter().all(|u| map.contains(u)));
+    }
 
     /// A collision affects only its address family. Closing the old endpoint must
     /// release the socket even while another part of the app still holds a clone.

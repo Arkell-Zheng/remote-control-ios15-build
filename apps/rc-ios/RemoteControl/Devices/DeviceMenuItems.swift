@@ -11,7 +11,9 @@ struct DeviceMenuItems: View {
     }
 
     var body: some View {
-        Text(device.remembered ? "已互相记住 · 电脑关掉大厅也能直接连" : "未记住 · 需要双方同意后才能长期保存")
+        Text(device.remembered
+             ? model.tr("已互相记住 · 电脑后台运行服务时也能连", "Remembered · Can connect while the computer's background service is running")
+             : model.tr("未记住 · 需要双方同意后才能长期保存", "Not remembered · Both sides must agree to save"))
         if let onRename {
             Button(action: onRename) {
                 Label(model.tr("修改备注名", "Rename"), systemImage: "pencil")

@@ -188,15 +188,18 @@ struct SettingsSheet: View {
                 titleVisibility: .visible,
                 presenting: relayToRemove
             ) { relay in
-                Button("移除 \(relayDisplayName(relay))", role: .destructive) {
+                Button(model.tr("移除 \(relayDisplayName(relay))", "Remove \(relayDisplayName(relay))"), role: .destructive) {
                     model.removeOwnRelay(relay.url)
                     relayToRemove = nil
                 }
-                Button("取消", role: .cancel) {
+                Button(model.tr("取消", "Cancel"), role: .cancel) {
                     relayToRemove = nil
                 }
             } message: { _ in
-                Text("移除后将不再通过这台中转服务器连接，可随时重新粘贴中转码添加。")
+                Text(model.tr(
+                    "将从本机中转列表移除（电脑端提供的邀请线路仍可能使用它），可随时重新粘贴中转码添加。",
+                    "Removes this server from your relay list (peer-provided invite routes may still use it). You can add it again anytime."
+                ))
             }
         }
         // Swiping the sheet away or tapping outside it saves too, as Android commits on blur.
@@ -204,8 +207,16 @@ struct SettingsSheet: View {
     }
 
     private var connectionFooter: String {
-        let touch = "触控板：像笔记本触控板一样移动光标；直触：点哪按哪。"
-        return model.ownRelayCount > 0 ? "只走中转：跳过直连，只经自建中转连接。" + touch : touch
+        let touch = model.tr(
+            "触控板：像笔记本触控板一样移动光标；直触：点哪按哪。",
+            "Trackpad: move the cursor like a laptop trackpad; Direct: tap where you want to click."
+        )
+        return model.ownRelayCount > 0
+            ? model.tr(
+                "只走中转：优先经自建中转连接（未设首选且中转不可用时自动切回自动线路；设首选后可锁定测试）。",
+                "Relay Only: prefers private relays (falls back to Auto if unreachable unless a primary relay is set to lock it). "
+            ) + touch
+            : touch
     }
 
     /// Configured self-hosted relays: toggle primary, remove a relay, or add a new relay code.
@@ -218,10 +229,10 @@ struct SettingsSheet: View {
             Button {
                 showAddRelay = true
             } label: {
-                Label("添加中转服务器", systemImage: "plus")
+                Label(model.tr("添加中转服务器", "Add Relay Server"), systemImage: "plus")
             }
         } header: {
-            Text("自建中转")
+            Text(model.tr("自建中转", "Private Relays"))
         } footer: {
             Text(ownRelaysFooter(hasPrimary: hasPrimary))
         }
@@ -229,12 +240,21 @@ struct SettingsSheet: View {
 
     private func ownRelaysFooter(hasPrimary: Bool) -> String {
         if model.ownRelays.isEmpty {
-            return "直连受阻时走自建中转；粘贴 rcr1… 中转码即可添加"
+            return model.tr(
+                "直连受阻时走自建中转；粘贴 rcr1… 中转码即可添加",
+                "Used when direct connection fails; paste an rcr1… relay code to add one"
+            )
         }
         if hasPrimary {
-            return "走中转时固定走首选；它不可用时自动换到别的中转，恢复稳定后再换回。和「只走中转」一起用可锁定这台中转测试"
+            return model.tr(
+                "走中转时固定走首选；它不可用时自动换到别的中转，恢复稳定后再换回。和「只走中转」一起用可锁定这台中转测试",
+                "Uses the primary relay first; fails over if unreachable and switches back once stable. Pair with Relay Only to lock onto it for testing."
+            )
         }
-        return "直连受阻时走中转；未设首选时每次连接自动选最快的自建中转，线路变慢时中途切换"
+        return model.tr(
+            "直连受阻时走中转；未设首选时每次连接自动选最快的自建中转，线路变慢时中途切换",
+            "Used when direct connection fails; automatically picks the fastest private relay and switches if it slows down"
+        )
     }
 
     private func relayDisplayName(_ relay: OwnRelay) -> String {
@@ -250,17 +270,19 @@ struct SettingsSheet: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(relay.primary ? "首选" : "自动择优")
+                Text(relay.primary ? model.tr("首选", "Primary") : model.tr("自动择优", "Auto"))
                     .font(.footnote)
                     .foregroundStyle(relay.primary ? Color.accentColor : .secondary)
             }
             Spacer(minLength: Theme.Spacing.s)
-            Button(relay.primary ? "取消首选" : "设为首选") {
+            Button(relay.primary ? model.tr("取消首选", "Unset Primary") : model.tr("设为首选", "Set Primary")) {
                 model.setPrimaryRelay(relay.primary ? "" : relay.url)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .accessibilityLabel(relay.primary ? "取消首选 \(title)" : "将 \(title) 设为首选")
+            .accessibilityLabel(relay.primary
+                                ? model.tr("取消首选 \(title)", "Unset \(title) as primary")
+                                : model.tr("将 \(title) 设为首选", "Set \(title) as primary"))
 
             Button(role: .destructive) {
                 relayToRemove = relay
@@ -270,13 +292,13 @@ struct SettingsSheet: View {
             }
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
-            .accessibilityLabel("删除中转 \(title)")
+            .accessibilityLabel(model.tr("删除中转 \(title)", "Remove relay \(title)"))
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 relayToRemove = relay
             } label: {
-                Label("删除", systemImage: "trash")
+                Label(model.tr("删除", "Remove"), systemImage: "trash")
             }
         }
     }
@@ -320,7 +342,7 @@ struct NetworkCheckSection: View {
             HStack(spacing: Theme.Spacing.m) {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("网络检测")
+                        Text(model.tr("网络检测", "Network Diagnostics"))
                         Text(statusLine)
                             .font(.footnote)
                             .foregroundStyle(statusColor)
@@ -341,16 +363,19 @@ struct NetworkCheckSection: View {
                 if !report.plainText.isEmpty {
                     HStack {
                         Spacer()
-                        Button(copied ? "已复制" : "复制诊断报告", action: copyReport)
+                        Button(copied ? model.tr("已复制", "Copied") : model.tr("复制诊断报告", "Copy Report"), action: copyReport)
                             .buttonStyle(.bordered)
                             .disabled(copied)
                     }
                 }
             }
         } header: {
-            Text("网络")
+            Text(model.tr("网络", "Network"))
         } footer: {
-            Text("仅作只读检测，不会修改这台设备的网络设置；连不上或延迟高时可复制诊断报告排查")
+            Text(model.tr(
+                "仅作只读检测，不会修改这台设备的网络设置；连不上或延迟高时可复制诊断报告排查",
+                "Read-only diagnostics; never changes device network settings. Copy the report for troubleshooting if needed."
+            ))
         }
         .onChange(of: model.networkCheck) { phase in
             if case .running = phase {
@@ -373,7 +398,7 @@ struct NetworkCheckSection: View {
     private var actions: some View {
         switch model.networkCheck {
         case .idle:
-            Button("开始检测") { model.runNetworkCheck() }
+            Button(model.tr("开始检测", "Run Check")) { model.runNetworkCheck() }
                 .buttonStyle(.bordered)
         case .running:
             ProgressView()
@@ -384,29 +409,39 @@ struct NetworkCheckSection: View {
                     Button {
                         withAnimation(Theme.Motion.quick) { collapsed.toggle() }
                     } label: {
-                        Text(collapsed ? "展开" : "收起")
+                        Text(collapsed ? model.tr("展开", "Show") : model.tr("收起", "Hide"))
                     }
                     .buttonStyle(.bordered)
-                    .accessibilityLabel(collapsed ? "展开诊断详情" : "收起诊断详情")
+                    .accessibilityLabel(collapsed ? model.tr("展开诊断详情", "Show diagnostics") : model.tr("收起诊断详情", "Hide diagnostics"))
                 }
-                Button("重测") { model.runNetworkCheck() }
+                Button(model.tr("重测", "Retest")) { model.runNetworkCheck() }
                     .buttonStyle(.bordered)
-                    .accessibilityLabel("重新检测")
+                    .accessibilityLabel(model.tr("重新检测", "Run diagnostics again"))
             }
         case .failed:
-            Button("重试") { model.runNetworkCheck() }
+            Button(model.tr("重试", "Retry")) { model.runNetworkCheck() }
                 .buttonStyle(.bordered)
         }
     }
 
     private var statusLine: String {
         switch model.networkCheck {
-        case .idle: return "检测当前网络、IPv6、NAT 与中转连通性"
-        case .running: return "正在检测，约 3–5 秒…"
+        case .idle:
+            return model.tr("检测当前网络、IPv6、NAT 与中转连通性", "Check network, IPv6, NAT, and relay reachability")
+        case .running:
+            return model.tr("正在检测，约 3–5 秒…", "Running diagnostics (~3–5s)…")
         case .done(let report):
             let sec = String(format: "%.1f", Double(report.elapsedMs) / 1000)
-            return "\(report.summary) · \(sec) 秒"
-        case .failed(let message): return "检测失败：\(message)"
+            let base = if model.localNetworkDenied && report.level == .ok {
+                model.tr("本地网络权限未开启（局域网直连受限）", "Local Network permission is off (LAN limited)")
+            } else if model.localNetworkDenied {
+                "\(report.summary) · " + model.tr("本地网络权限未开启", "Local Network off")
+            } else {
+                report.summary
+            }
+            return "\(base) · \(sec) " + model.tr("秒", "s")
+        case .failed(let message):
+            return model.tr("检测失败：\(message)", "Failed: \(message)")
         }
     }
 
@@ -414,7 +449,7 @@ struct NetworkCheckSection: View {
     private func copyReport() {
         model.copyNetworkReport()
         copied = true
-        UIAccessibility.post(notification: .announcement, argument: "已复制诊断报告")
+        UIAccessibility.post(notification: .announcement, argument: model.tr("已复制诊断报告", "Diagnostic report copied"))
     }
 
     /// iOS-only check: Local Network access (the shared engine cannot see it).
@@ -424,22 +459,29 @@ struct NetworkCheckSection: View {
                 Image(systemName: Self.symbol(.warn))
                     .foregroundStyle(Self.color(.warn))
                     .accessibilityLabel(Self.levelName(.warn))
-                Text("本地网络权限")
+                Text(model.tr("本地网络权限", "Local Network Permission"))
                 Spacer(minLength: Theme.Spacing.s)
-                Text("未开启")
+                Text(model.tr("未开启", "Off"))
                     .foregroundStyle(.secondary)
             }
-            Text("局域网发现和同一网络下的直连都会失败。请在「设置 › 隐私与安全性 › 本地网络」中打开 Remote Control。")
+            Text(model.tr(
+                "局域网发现和同一网络下的直连都会失败。请在「设置 › 隐私与安全性 › 本地网络」中打开 Remote Control。",
+                "LAN discovery and same-network direct connections will fail. Enable Remote Control in Settings › Privacy & Security › Local Network."
+            ))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            Button("前往设置", action: model.openAppSettings)
+            Button(model.tr("前往设置", "Open Settings"), action: model.openAppSettings)
                 .buttonStyle(.bordered)
         }
     }
 
     private var statusColor: Color {
         switch model.networkCheck {
-        case .done(let report): return Self.color(report.level)
+        case .done(let report):
+            if model.localNetworkDenied && report.level == .ok {
+                return Self.color(.warn)
+            }
+            return Self.color(report.level)
         case .failed: return .red
         default: return .secondary
         }

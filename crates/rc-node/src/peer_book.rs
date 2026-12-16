@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use iroh_base::RelayUrl;
 use rc_net::net::{FastRtt, PathId, PathKind};
+use rc_proto::i18n::{is_english, tr_for};
 use rc_proto::proto::{
     EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER,
     REFUSE_BATCH_EXPIRED, REFUSE_BATCH_FULL, REFUSE_BATCH_INVALID, REFUSE_CODE_EXPIRED,
@@ -166,36 +167,70 @@ pub fn pairing_feedback(
     meet: Result<(), PairingMeetError>,
     has_direct: bool,
 ) -> anyhow::Result<&'static str> {
+    pairing_feedback_for(meet, has_direct, is_english())
+}
+
+fn pairing_feedback_for(
+    meet: Result<(), PairingMeetError>,
+    has_direct: bool,
+    en: bool,
+) -> anyhow::Result<&'static str> {
     match meet {
-        Ok(()) => Ok("连接码已识别，正在与对方握手…"),
-        Err(PairingMeetError::RelayUnreachable) => {
-            if has_direct {
-                Ok("连接码已识别。中转未响应，正在尝试直连电脑…")
-            } else {
-                Err(anyhow!(
-                    "连接码已识别，但中转未响应，也没有可用的直连地址。请让两台设备连同一 Wi-Fi，或检查中转网络后重试。"
-                ))
-            }
-        }
-        Err(PairingMeetError::UnknownInvite) => Err(anyhow!(
-            "中转未找到有效邀请，连接码可能已用过或过期。请在电脑上生成新码。"
+        Ok(()) => Ok(tr_for(en, "连接码已识别，正在与对方握手…", "Connection code recognized. Connecting…")),
+        Err(PairingMeetError::RelayUnreachable) if has_direct => Ok(tr_for(
+            en,
+            "连接码已识别。中转未响应，正在尝试直连电脑…",
+            "Connection code recognized. The relay didn't respond. Trying a direct connection…",
         )),
-        Err(PairingMeetError::Other(e)) => {
-            Err(anyhow!("连接码已识别，但中转握手失败：{e:#}"))
-        }
+        Err(PairingMeetError::RelayUnreachable) => Err(anyhow!(tr_for(
+            en,
+            "连接码已识别，但中转未响应，也没有可用的直连地址。请让两台设备连同一 Wi-Fi，或检查中转网络后重试。",
+            "The relay didn't respond and no direct address is available. Connect both devices to the same Wi-Fi or check the relay network and retry.",
+        ))),
+        Err(PairingMeetError::UnknownInvite) => Err(anyhow!(tr_for(
+            en,
+            "中转未接受该连接码（可能已用过、过期，或设备已从该中转移除）。请确认电脑仍在该中转中后重新生成连接码。",
+            "The relay rejected the code. It may have expired or been used, or the computer may have been removed. Check that the computer is still on this relay and generate a new code.",
+        ))),
+        Err(PairingMeetError::Other(e)) => Err(anyhow!(
+            "{}{e:#}",
+            tr_for(en, "连接码已识别，但中转握手失败：", "Connection code recognized, but the relay handshake failed: "),
+        )),
     }
 }
 
 pub fn refusal_text(reason: u8) -> &'static str {
+    refusal_text_for(reason, is_english())
+}
+
+fn refusal_text_for(reason: u8, en: bool) -> &'static str {
     match reason {
-        REFUSE_FORGOTTEN => "对方已把这台设备从设备列表中删除",
-        REFUSE_CODE_EXPIRED => "连接码已过期（超过 1 小时），请在对方重新复制",
-        REFUSE_CODE_USED => "连接码已被其他设备使用，请在对方重新复制",
-        REFUSE_CODE_UNKNOWN => "连接码无效或对方软件已重启，请重新复制",
-        REFUSE_BATCH_EXPIRED => "批量注册码已过期，请在控制端重新生成",
-        REFUSE_BATCH_FULL => "批量注册码已达到设备上限，请在控制端重新生成",
-        REFUSE_BATCH_INVALID => "批量注册码无效或已被撤销，请在控制端重新生成",
-        _ => "对方尚未认识这台设备",
+        REFUSE_FORGOTTEN => tr_for(en, "对方已把这台设备从设备列表中删除", "The other device removed this device from its list."),
+        REFUSE_CODE_EXPIRED => tr_for(
+            en, "连接码已过期（超过 1 小时），请在对方重新复制",
+            "The connection code expired after one hour. Copy a new one on the other device.",
+        ),
+        REFUSE_CODE_USED => tr_for(
+            en, "连接码已被其他设备使用，请在对方重新复制",
+            "Another device used this connection code. Copy a new one on the other device.",
+        ),
+        REFUSE_CODE_UNKNOWN => tr_for(
+            en, "连接码无效或对方软件已重启，请重新复制",
+            "The code is invalid or the remote app restarted. Copy a new code.",
+        ),
+        REFUSE_BATCH_EXPIRED => tr_for(
+            en, "批量注册码已过期，请在控制端重新生成",
+            "The batch registration code expired. Generate a new one on the controller.",
+        ),
+        REFUSE_BATCH_FULL => tr_for(
+            en, "批量注册码已达到设备上限，请在控制端重新生成",
+            "The batch registration code reached its device limit. Generate a new one on the controller.",
+        ),
+        REFUSE_BATCH_INVALID => tr_for(
+            en, "批量注册码无效或已被撤销，请在控制端重新生成",
+            "The batch registration code is invalid or revoked. Generate a new one on the controller.",
+        ),
+        _ => tr_for(en, "对方尚未认识这台设备", "The other device doesn't recognize this device yet."),
     }
 }
 
@@ -304,6 +339,28 @@ mod tests {
             seen.push(w.as_secs());
         }
         assert_eq!(seen, [15, 30, 60, 120, 240, 300, 300]);
+    }
+
+    #[test]
+    fn pairing_and_refusal_follow_the_selected_language() {
+        use PairingMeetError::*;
+        for (en, recognized, direct, rejected, expired) in [
+            (false, "连接码已识别", "尝试直连", "未接受", "过期"),
+            (true, "Connection code recognized", "direct connection", "rejected", "expired"),
+        ] {
+            assert!(pairing_feedback_for(Ok(()), false, en).unwrap().contains(recognized));
+            assert!(pairing_feedback_for(Err(RelayUnreachable), true, en).unwrap().contains(direct));
+            let offline = pairing_feedback_for(Err(RelayUnreachable), false, en).unwrap_err();
+            assert!(offline.to_string().contains(if en { "no direct address" } else { "没有可用的直连地址" }));
+            let invalid = pairing_feedback_for(Err(UnknownInvite), true, en).unwrap_err();
+            assert!(invalid.to_string().contains(rejected));
+            let other = pairing_feedback_for(Err(Other(anyhow!("detail"))), true, en).unwrap_err();
+            assert!(other.to_string().starts_with(recognized));
+            assert!(other.to_string().ends_with("detail"));
+            assert!(refusal_text_for(REFUSE_CODE_EXPIRED, en).contains(expired));
+            assert!(refusal_text_for(REFUSE_BATCH_EXPIRED, en).contains(expired));
+            assert!(refusal_text_for(255, en).contains(if en { "recognize" } else { "认识" }));
+        }
     }
 
     #[test]

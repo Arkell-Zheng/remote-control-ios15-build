@@ -30,7 +30,7 @@ pub struct DeployArgs {
     /// Path to deploy.toml (default: deploy.toml next to remote-control.exe).
     #[arg(short = 'c', long)]
     pub config: Option<PathBuf>,
-    /// Override device key path (default: %APPDATA%\remote-control\device.key).
+    /// Override device key path (default: device.key in the current user's app data directory).
     #[arg(long)]
     pub key: Option<PathBuf>,
     /// Skip installing the Windows background service even if install_service = true.
@@ -279,8 +279,12 @@ pub fn render_deploy_toml(cfg: &DeployConfig) -> String {
 
 /// The export belongs to the controller, not its next startup's bootstrap.
 pub fn export_config(cfg: &DeployConfig) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA").context("cannot locate the current user's local app data")?;
-    let path = PathBuf::from(base).join("remote-control").join("deploy-export").join("deploy.toml");
+    #[cfg(windows)]
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")
+        .context("cannot locate the current user's local app data")?).join("remote-control");
+    #[cfg(unix)]
+    let base = crate::service::user_data_dir();
+    let path = base.join("deploy-export").join("deploy.toml");
     let exe = crate::install::live_exe()?;
     if exe.parent().and_then(|p| p.canonicalize().ok()).zip(path.parent().and_then(|p| p.canonicalize().ok()))
         .is_some_and(|(a, b)| a == b)

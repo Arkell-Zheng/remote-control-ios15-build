@@ -44,7 +44,7 @@ use windows::{
                 DXGI_SHARED_RESOURCE_WRITE, IDXGIDevice, IDXGIFactory1, IDXGIKeyedMutex, IDXGIOutput1,
                 IDXGIResource1,
             },
-            Gdi::HMONITOR,
+            Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFOEXW},
         },
         System::{
             Performance::QueryPerformanceCounter,
@@ -130,12 +130,13 @@ impl Wgc {
     }
 
     fn start_item(gpu: &Gpu, item: GraphicsCaptureItem, want_fp16: bool) -> Result<Wgc> {
-        let size = item.Size()?;
+        let size = item.Size().context("item-size")?;
         if size.Width <= 0 || size.Height <= 0 {
             return Err(empty_item());
         }
-        let dxgi: IDXGIDevice = gpu.device.cast()?;
-        let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?.cast()?;
+        let dxgi: IDXGIDevice = gpu.device.cast().context("DXGI-device")?;
+        let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+            .context("D3D-device")?.cast().context("D3D-device")?;
         let (pool, fp16) = if want_fp16 {
             match Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &d3d,
@@ -144,14 +145,14 @@ impl Wgc {
                 size,
             ) {
                 Ok(p) => (p, true),
-                Err(e) if crate::capture::needs_recheck(e.code()) => return Err(e.into()),
+                Err(e) if crate::capture::needs_recheck(e.code()) => return Err(e).context("frame-pool-fp16"),
                 Err(_) => (
                     Direct3D11CaptureFramePool::CreateFreeThreaded(
                         &d3d,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
                         2,
                         size,
-                    )?,
+                    ).context("frame-pool-bgra")?,
                     false,
                 ),
             }
@@ -162,11 +163,11 @@ impl Wgc {
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
                     2,
                     size,
-                )?,
+                ).context("frame-pool-bgra")?,
                 false,
             )
         };
-        let session = pool.CreateCaptureSession(&item)?;
+        let session = pool.CreateCaptureSession(&item).context("CreateCaptureSession")?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIncludeSecondaryWindows(true);
@@ -180,7 +181,7 @@ impl Wgc {
                 let _ = SetEvent(a.0);
             }
             Ok(())
-        }))?;
+        })).context("FrameArrived")?;
         let closed = Arc::new(AtomicBool::new(false));
         let c = closed.clone();
         let a_closed = arrived.clone();
@@ -190,10 +191,10 @@ impl Wgc {
                 let _ = SetEvent(a_closed.0);
             }
             Ok(())
-        }))?;
+        })).context("Closed")?;
         if let Err(e) = session.StartCapture() {
             let _ = item.RemoveClosed(closed_token);
-            return Err(e.into());
+            return Err(e).context("StartCapture");
         }
         Ok(Wgc {
             item,
@@ -294,6 +295,14 @@ struct Msg {
     b: u64,
 }
 
+fn agent_failure(e: &anyhow::Error, start: Instant) -> Msg {
+    let msg = Msg::failed(e);
+    // Only our static stage, not a device name, HWND, command or error text.
+    let stage = e.downcast_ref::<&'static str>().copied().unwrap_or("capture");
+    eprintln!("stage={stage} HRESULT=0x{:08X} elapsed={}ms", msg.a, start.elapsed().as_millis());
+    msg
+}
+
 impl Msg {
     fn failed(e: &anyhow::Error) -> Self {
         let a = e.downcast_ref::<windows::core::Error>().map_or(0, |e| e.code().0 as u32 as u64);
@@ -335,6 +344,18 @@ fn acquire(km: &IDXGIKeyedMutex, key: u64, ms: u32) -> bool {
     unsafe { (Interface::vtable(km).AcquireSync)(Interface::as_raw(km), key, ms) == S_OK }
 }
 
+fn attached_monitor(output: &IDXGIOutput1, expected: &str) -> Result<HMONITOR> {
+    let desc = unsafe { output.GetDesc() }.context("output-desc")?;
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if !desc.AttachedToDesktop.as_bool() || desc.Monitor.is_invalid()
+        || !unsafe { GetMonitorInfoW(desc.Monitor, &mut info.monitorInfo) }.as_bool()
+        || !expected.encode_utf16().eq(info.szDevice.iter().copied().take_while(|&c| c != 0)) {
+        return Err(windows::core::Error::from_hresult(DXGI_ERROR_NOT_FOUND)).context("output-detached");
+    }
+    Ok(desc.Monitor)
+}
+
 /// The display named `device` (`\\.\DISPLAY1`). `gpu` is kept when it is
 /// already on that display's adapter, else replaced by a device on it.
 fn find_output(device: &str, gpu: &mut Option<Gpu>) -> Result<IDXGIOutput1> {
@@ -342,7 +363,7 @@ fn find_output(device: &str, gpu: &mut Option<Gpu>) -> Result<IDXGIOutput1> {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let mut i = 0;
         loop {
-            let adapter = factory.EnumAdapters1(i).with_context(|| format!("finding display {device}"))?;
+            let adapter = factory.EnumAdapters1(i).context("find-output")?;
             i += 1;
             let mut j = 0;
             loop {
@@ -352,7 +373,9 @@ fn find_output(device: &str, gpu: &mut Option<Gpu>) -> Result<IDXGIOutput1> {
                 };
                 j += 1;
                 let output: IDXGIOutput1 = output.cast()?;
-                if crate::capture::device_name(&output)? == device {
+                let desc = output.GetDesc().context("output-desc")?;
+                if desc.AttachedToDesktop.as_bool() && !desc.Monitor.is_invalid()
+                    && device.encode_utf16().eq(desc.DeviceName.iter().copied().take_while(|&c| c != 0)) {
                     let luid = adapter.GetDesc1()?.AdapterLuid;
                     let same = gpu.as_ref().is_some_and(|g| {
                         g.luid.LowPart == luid.LowPart
@@ -360,7 +383,7 @@ fn find_output(device: &str, gpu: &mut Option<Gpu>) -> Result<IDXGIOutput1> {
                             && g.device.GetDeviceRemovedReason().is_ok()
                     });
                     if !same {
-                        *gpu = Some(Gpu::new(adapter)?);
+                        *gpu = Some(Gpu::new(adapter).context("create-gpu")?);
                     }
                     return Ok(output);
                 }
@@ -379,7 +402,7 @@ fn open_target(target: &str, gpu: &mut Option<Gpu>) -> Result<Wgc> {
     } else {
         let output = find_output(target, gpu)?;
         let hdr_info = crate::hdr::query_display_hdr(target, &output);
-        let monitor = unsafe { output.GetDesc()? }.Monitor;
+        let monitor = attached_monitor(&output, target)?;
         Wgc::start(gpu.as_ref().expect("set by find_output"), monitor, hdr_info.hdr_enabled)
     }
 }
@@ -429,9 +452,10 @@ pub fn serve(first: &str) -> Result<()> {
     // stdout carries the frames.
     crate::stats::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
     let _boost = crate::pipeline::StreamingBoost::enter();
+    let start = Instant::now();
     if let Err(e) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
         let e = anyhow::Error::new(e).context("RoInitialize");
-        let _ = Msg::failed(&e).write(&mut std::io::stdout().lock());
+        let _ = agent_failure(&e, start).write(&mut std::io::stdout().lock());
         return Err(e);
     }
     let (cmd_tx, cmd_rx) = mpsc::channel::<AgentCmd>();
@@ -449,13 +473,14 @@ pub fn serve(first: &str) -> Result<()> {
     let mut gpu: Option<Gpu> = None;
     let mut target = first.to_string();
     loop {
+        let start = Instant::now();
         match open_target(&target, &mut gpu)
             .and_then(|w| serve_target(&target, &mut gpu, w, &mut out, &cmd_rx))
         {
             Ok(Some(next)) => target = next,
             Ok(None) => return Ok(()),
             Err(e) => {
-                let _ = Msg::failed(&e).write(&mut out);
+                let _ = agent_failure(&e, start).write(&mut out);
                 return Err(e);
             }
         }
@@ -493,16 +518,17 @@ fn serve_target(
         for slot in 0..RING {
             let misc = (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32;
             let t = if fp16 {
-                crate::capture::fp16_texture(g, w, h, misc)?
+                crate::capture::fp16_texture(g, w, h, misc).context("shared-texture-fp16")?
             } else {
-                crate::capture::bgra_texture(g, w, h, misc)?
+                crate::capture::bgra_texture(g, w, h, misc).context("shared-texture-bgra")?
             };
             let access = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
-            let shared_h = unsafe { t.cast::<IDXGIResource1>()?.CreateSharedHandle(None, access, PCWSTR::null())? };
+            let shared_h = unsafe { t.cast::<IDXGIResource1>().context("shared-resource")?
+                .CreateSharedHandle(None, access, PCWSTR::null()).context("CreateSharedHandle")? };
             let shared = SharedHandle(shared_h);
             let size = w as u64 | (h as u64) << 32;
             Msg { kind: TEXTURE, slot: slot as u32, a: shared.0.0 as u64, b: size }.write(out)?;
-            let km = t.cast::<IDXGIKeyedMutex>()?;
+            let km = t.cast::<IDXGIKeyedMutex>().context("shared-mutex")?;
             ring.push((t, km, shared));
         }
     }

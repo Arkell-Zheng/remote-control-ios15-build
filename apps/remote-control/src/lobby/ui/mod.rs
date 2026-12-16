@@ -579,27 +579,7 @@ impl host::LobbyApp for App {
                     if let Some(m) = self.remote_cfg.as_mut().filter(|m| m.id == id) {
                         m.loading = false;
                         match result {
-                            Ok(text) => {
-                                m.error = None;
-                                m.relays.clear();
-                                for line in text.lines() {
-                                    let Some((k, v)) = line.split_once('=') else { continue };
-                                    let v = v.trim();
-                                    match k.trim() {
-                                        "version" => m.version = v.to_string(),
-                                        "service" => m.service = v == "1",
-                                        "relay" if !v.is_empty() => m.relays.push(v.to_string()),
-                                        "relay_primary" => m.relay_primary = v == "1",
-                                        "public_relays" => m.public_relays = v != "0",
-                                        "lan_visible" => m.lan_visible = v != "0",
-                                        "boot_online" => m.boot_online = v != "0",
-                                        "lock_control" => m.lock_control = v != "0",
-                                        "stay_awake" => m.stay_awake = v != "0",
-                                        "host_only" => m.host_only = v == "1",
-                                        _ => {}
-                                    }
-                                }
-                            }
+                            Ok(text) => m.load_config(&text),
                             Err(err) => m.error = Some(err),
                         }
                     }

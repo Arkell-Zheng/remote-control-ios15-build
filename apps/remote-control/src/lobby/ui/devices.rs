@@ -22,8 +22,8 @@ pub(super) fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color3
     if d.ask == Ask::In {
         return (
             tr(
-                "请求添加为信任设备，同意后双方可随时连接",
-                "Requests to connect as a trusted device. Agree so both sides can connect anytime",
+                "请求添加为信任设备，同意后互相可见（控制仍需确认）",
+                "Requests to add as a trusted device (visible after agreeing; control still asks)",
             )
             .into(),
             pal().amber_text,
@@ -900,7 +900,7 @@ impl App {
             }
 
             let sessions = self.b.sessions();
-            let at_own_relay = snap.relays.iter().any(|r| r.state == "home");
+            let at_own_relay = snap.relays.iter().any(|r| matches!(r.state.as_str(), "home" | "on"));
             type Kind = (&'static str, &'static str, fn(&Dev) -> bool);
             let kinds: [Kind; 3] = [
                 (tr("我的设备", "My Devices"), tr("连入本机免确认", "Auto-accept connections"), |d| d.listed && d.auto),
@@ -923,7 +923,7 @@ impl App {
             let empty = !any && !snap.me.is_empty();
             dev_enter(ui.ctx(), Id::new("dev-empty"), empty, 0.5);
             if empty {
-                self.dev_empty(ui, snap.host_only);
+                self.dev_empty(ui, snap.host_only, snap.lan);
             }
         });
     }
@@ -1522,13 +1522,13 @@ impl App {
         let c = pal();
         let why = if at_own_relay {
             tr(
-                "对端无法连接至您的自建中转，也无法建立直连，可能是对端网络无法连接至中转服务器。",
-                "The remote device cannot reach your private relay or establish a direct connection. Its network may be blocking access to the relay.",
+                "暂未建立直连，也未通过自建中转连上对方。可检测网络、重试，或在设置中检查自建中转状态。",
+                "Could not connect directly or via your private relay. Run Network Check, retry, or check your private relay in Settings.",
             )
         } else {
             tr(
-                "两台设备之间无法直连，通常由网络限制所致。可尝试启用路由器 IPv6，或在设置中配置自建中转。",
-                "Cannot establish a direct connection, usually due to NAT/firewall restrictions. Try enabling IPv6 on your router or adding a private relay in Settings.",
+                "无法直连对方，且公共节点不提供桌面音视频中转。可先检测网络或换网重试，或在设置中配置自建中转。",
+                "Cannot connect directly, and public nodes don't relay desktop video or audio. Run Network Check, retry on another network, or add a private relay in Settings.",
             )
         };
         let g = ui.painter().layout(why.to_string(), font(13.0), c.text2, w - 32.0);
@@ -1576,21 +1576,28 @@ impl App {
     }
 
     /// `.empty`: no devices yet, rising into place (`rise .5s --ease-out`).
-    pub(super) fn dev_empty(&self, ui: &mut egui::Ui, host_only: bool) {
+    pub(super) fn dev_empty(&self, ui: &mut egui::Ui, host_only: bool, lan: bool) {
         let e = dev_ease_out(dev_enter(ui.ctx(), Id::new("dev-empty"), true, 0.5));
         let c = pal();
         let w = ui.available_width();
         let top = ui.cursor().min;
-        let hint = if host_only {
-            tr(
+        let hint = match (host_only, lan) {
+            (true, true) => tr(
                 "同一局域网会自动出现；跨网请复制连接码发给对方",
                 "Devices on the same LAN appear automatically; across networks, copy your code and send it",
-            )
-        } else {
-            tr(
+            ),
+            (true, false) => tr(
+                "局域网发现已关闭；请复制连接码发给对方",
+                "LAN discovery is off; copy your connection code and send it",
+            ),
+            (false, true) => tr(
                 "同一局域网会自动出现；跨网请复制连接码发给对方，或贴到上方",
                 "LAN devices appear automatically; across networks, copy your connection code or paste one above.",
-            )
+            ),
+            (false, false) => tr(
+                "局域网发现已关闭；请复制连接码发给对方，或贴到上方",
+                "LAN discovery is off; copy your connection code or paste one above.",
+            ),
         };
         let title = dev_text(ui, tr("还没有设备", "No devices yet"), 16.0, true, c.text);
         let desc = ui.painter().layout(hint.to_string(), font(12.5), c.text2, w - 40.0);
@@ -2074,7 +2081,7 @@ impl App {
                     let msg = if is_en() {
                         format!("\"{}\" is offline. Click it again once it's online.", d.name)
                     } else {
-                        format!("「{}」离线，上线后点一下就能控制", d.name)
+                        format!("「{}」离线，上线后再点击连接", d.name)
                     };
                     self.toast(Tone::Info, msg);
                 }
@@ -2192,7 +2199,7 @@ impl App {
                 && menu_item_enabled(ui, Some(ic::GEAR), tr("远程配置", "Remote Config"), None, false, false, online).clicked()
             {
                 ui.close();
-                self.open_remote_config(ui.ctx(), d.id, d.name.clone());
+                self.open_remote_config(ui.ctx(), d.id, d.name.clone(), d.platform);
             }
         }
         if d.listed {
@@ -2202,8 +2209,8 @@ impl App {
             }
             menu_sep(ui);
             let toggle_hint = tr(
-                "开启后为「我的设备」，远控与传文件免确认；关闭后为「信任设备」，每次需确认",
-                "My Device when on (auto-accept); Trusted Device when off (ask first)",
+                "开启后为「我的设备」，远控、传文件及远程命令/管理免确认；关闭后为「信任设备」，每次需确认",
+                "My Device when on (auto-accepts control, files, remote commands & management); Trusted Device when off (ask first)",
             );
             if menu_toggle(ui, ic::SHIELD, tr("连入免确认", "Auto-accept"), d.auto, true, toggle_hint).clicked() {
                 let auto = !d.auto;
@@ -2212,10 +2219,14 @@ impl App {
                 self.highlight_dev = Some((d.id, Instant::now()));
                 let msg = if auto {
                     if is_en() {
-                        format!(
-                            "\"{}\" can now connect without confirmation (set it on the other device too for two-way auto-accept)",
-                            d.name
-                        )
+                        if d.phone {
+                            format!("\"{}\" can now connect to this PC without confirmation", d.name)
+                        } else {
+                            format!(
+                                "\"{}\" can now connect without confirmation (set it on the other device too for two-way auto-accept)",
+                                d.name
+                            )
+                        }
                     } else if d.phone {
                         format!("「{}」以后连入本机免确认", d.name)
                     } else {

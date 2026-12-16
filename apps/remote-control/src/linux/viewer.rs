@@ -1,6 +1,7 @@
 //! A Linux session owns exactly one window and one authenticated device link.
 use crate::{
     codec::Picture,
+    i18n::tr,
     proto::{AudioCfg, Msg},
 };
 use anyhow::Result;
@@ -51,6 +52,8 @@ pub struct ViewArgs {
 }
 
 pub fn run(args: ViewArgs) -> Result<()> {
+    let key = args.key.clone().unwrap_or_else(crate::net::default_key_path);
+    crate::i18n::init_from_key(&key);
     let rt = crate::runtime()?;
     let view_only = args.view_only;
     let deadline = args
@@ -60,7 +63,7 @@ pub fn run(args: ViewArgs) -> Result<()> {
     let rx = tx.clone();
     let mut task = None;
     let result = gui::run(
-        format!("Remote Control · {}", args.id),
+        format!("{} · {}", tr("远程控制", "Remote Control"), args.id),
         [1120., 720.],
         |proxy| {
             let shared = Shared {
@@ -70,7 +73,7 @@ pub fn run(args: ViewArgs) -> Result<()> {
             };
             shared.update(|s| {
                 s.view_only = view_only;
-                s.status = "Connecting…".into();
+                s.status = tr("连接中…", "Connecting…").into();
             });
             let ui = shared.clone();
             task = Some(rt.spawn(async move {
@@ -81,8 +84,8 @@ pub fn run(args: ViewArgs) -> Result<()> {
                     s.received = None;
                     s.next = None;
                     s.status = match result {
-                        Ok(()) => "Disconnected".into(),
-                        Err(e) => format!("Disconnected: {e:#}"),
+                        Ok(()) => tr("已断开", "Disconnected").into(),
+                        Err(e) => format!("{}: {e:#}", tr("已断开", "Disconnected")),
                     };
                 });
             }));
@@ -180,7 +183,13 @@ impl Viewer {
         if !self.tx.send(Action::Control(stamp)) {
             self.active = false;
             self.shared.update(|s| {
-                s.notice = Some("Input paused: connection busy. Click the video to resume.".into());
+                s.notice = Some(
+                    tr(
+                        "连接繁忙，输入已暂停。点击画面继续控制。",
+                        "Input paused: connection busy. Click the video to resume.",
+                    )
+                    .into(),
+                );
             });
         }
     }
@@ -245,22 +254,24 @@ impl gui::App for Viewer {
         }
         ui.horizontal_wrapped(|ui| {
             ui.strong(if self.view_only {
-                "View only"
+                tr("仅查看", "View only")
             } else if self.relative {
-                "Relative · Esc to release"
+                tr("相对模式 · 按 Esc 释放", "Relative · Esc to release")
             } else if self.active {
-                "Control · Esc to release"
+                tr("控制中 · 按 Esc 释放", "Control · Esc to release")
+            } else if ready {
+                tr("点击画面开始控制", "Click video to control")
             } else {
-                "Click video to control"
+                tr("等待画面…", "Waiting for video…")
             });
-            if ui.button("Disconnect").clicked() {
+            if ui.button(tr("断开", "Disconnect")).clicked() {
                 self.release(window);
                 self.closed = true;
             }
             if !ready {
                 return;
             }
-            if ui.button("Request IDR").clicked() {
+            if ui.button(tr("请求关键帧", "Request IDR")).clicked() {
                 self.send(Msg::RequestKeyframe);
             }
             if displays.len() > 1 {
@@ -276,7 +287,7 @@ impl gui::App for Viewer {
                     });
             }
             let mut audio = self.shared.sound.ticket().is_some();
-            if ui.checkbox(&mut audio, "Audio").changed() {
+            if ui.checkbox(&mut audio, tr("音频", "Audio")).changed() {
                 self.shared.sound.set(audio);
                 self.send(Msg::Audio(AudioCfg {
                     enabled: audio,
@@ -286,7 +297,7 @@ impl gui::App for Viewer {
                 }));
             }
             if !self.view_only && self.size.is_some() {
-                if ui.button("Relative mouse").clicked() {
+                if ui.button(tr("相对鼠标", "Relative mouse")).clicked() {
                     self.release(window);
                     match grab_relative(window) {
                         Ok(()) => {
@@ -294,16 +305,17 @@ impl gui::App for Viewer {
                             self.relative = true;
                             window.set_cursor_visible(false);
                         }
-                        Err(_) => self
-                            .shared
-                            .status("Pointer lock is unavailable on this compositor"),
+                        Err(_) => self.shared.status(tr(
+                            "当前桌面环境无法锁定鼠标指针",
+                            "Pointer lock is unavailable on this compositor",
+                        )),
                     }
                 }
                 if ui
                     .button(if received {
-                        "Clipboard •"
+                        tr("剪贴板 •", "Clipboard •")
                     } else {
-                        "Clipboard"
+                        tr("剪贴板", "Clipboard")
                     })
                     .clicked()
                 {
@@ -315,42 +327,49 @@ impl gui::App for Viewer {
         ui.horizontal(|ui| {
             ui.label(status);
             if decoded > 0 {
-                ui.weak(format!("{decoded} decoded · {superseded} superseded"));
+                ui.weak(format!(
+                    "{decoded} {} · {superseded} {}",
+                    tr("帧已解码", "decoded"),
+                    tr("帧被新帧替代", "superseded"),
+                ));
             }
         });
         let notice = self.shared.state.lock().unwrap().notice.clone();
         if let Some(text) = notice {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(egui::Color32::YELLOW, text);
-                if ui.button("Dismiss").clicked() {
+                if ui.button(tr("关闭", "Dismiss")).clicked() {
                     self.shared.state.lock().unwrap().notice = None;
                 }
             });
         }
         if self.clipboard && ready && !self.view_only {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Paste text here to share (64 KiB max):");
+                ui.label(tr(
+                    "在此粘贴要发送的文本（最多 64 KiB）：",
+                    "Paste text here to share (64 KiB max):",
+                ));
                 ui.text_edit_singleline(&mut self.draft);
                 if ui
                     .add_enabled(
                         link::valid_text(&self.draft),
-                        egui::Button::new("Send text"),
+                        egui::Button::new(tr("发送文本", "Send text")),
                     )
                     .clicked()
                 {
                     if self.tx.send(Action::SendText(self.draft.clone())) {
                         self.draft.clear();
                     } else {
-                        self.shared.status("Connection busy: text not sent");
+                        self.shared.status(tr("连接繁忙，文本未发送", "Connection busy: text not sent"));
                     }
                 }
-                if received && ui.button("Copy received text locally").clicked() {
+                if received && ui.button(tr("复制到本机剪贴板", "Copy received text locally")).clicked() {
                     let mut state = self.shared.state.lock().unwrap();
                     if state.ready && !state.view_only && let Some(text) = state.received.take() {
                         ui.ctx().copy_text(text);
                     }
                 }
-                if received && ui.button("Discard").clicked() {
+                if received && ui.button(tr("丢弃", "Discard")).clicked() {
                     self.shared.state.lock().unwrap().received = None;
                 }
             });

@@ -147,15 +147,27 @@ impl Node {
     pub(super) fn paste(&self, text: &str) -> Result<String> {
         let Some((code, _)) = ConnCode::find(text) else {
             if BatchCode::find(text).is_some() || text.contains("rcb1") {
+                #[cfg(win_mac_desktop)]
                 return Err(anyhow!("{}", crate::i18n::tr(
                     "这是批量注册码，请通过 `remote-control set allow <注册码>` 或 deploy.toml 使用",
                     "This is a batch enrollment code; use `remote-control set allow <code>` or deploy.toml",
                 )));
+                #[cfg(not(win_mac_desktop))]
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "此处仅支持 rc1 连接码，当前版本大厅不支持此类型",
+                    "Paste an rc1 connection code here; this code type isn't supported in this lobby",
+                )));
             }
             if RelayCode::find(text).is_some() {
+                #[cfg(win_mac_desktop)]
                 return Err(anyhow!("{}", crate::i18n::tr(
                     "这是中转码，请贴到「设置 → 自建中转」里",
-                    "This is a relay code; paste it under Settings → Private Relay",
+                    "This is a relay code; paste it under Settings → Private Relays",
+                )));
+                #[cfg(not(win_mac_desktop))]
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "此处仅支持 rc1 连接码，当前版本大厅不支持此类型",
+                    "Paste an rc1 connection code here; this code type isn't supported in this lobby",
                 )));
             }
             return Err(anyhow!("{}", if text.contains("rc1") {

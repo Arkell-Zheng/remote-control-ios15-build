@@ -448,7 +448,7 @@ pub async fn run(cfg: Config, public: &[String]) -> Result<()> {
     let mut relay = Relay::spawn(&cfg, resolved).await?;
     println!("rc-relay started  {}", hosts.join(" · "));
     match relay.first_code()? {
-        Some(code) => println!("Relay code (paste this on each of your computers under Settings -> Self-hosted Relay):\n{code}"),
+        Some(code) => println!("Relay code (paste this on each of your computers under Settings -> Private Relays):\n{code}"),
         None => println!("No relay codes available: run `rc-relay` in the container console and press n to create one"),
     }
     println!("Manage devices, groups, and kicks: run `rc-relay` in the container console");

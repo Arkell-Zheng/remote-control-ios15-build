@@ -49,6 +49,8 @@ pub struct Snap {
     pub files_supported: bool,
     /// Own relays, tried in turn.
     pub relays: Vec<Relay>,
+    /// Configured preference, independent of probe/guest-list status.
+    pub relay_primary: bool,
     pub hosting: Option<String>,
     pub asking: Option<String>,
     pub notice: Option<(String, String)>,
@@ -241,6 +243,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
     let mut has_lang = false;
     let mut has_theme = false;
     let mut has_axes = false;
+    let mut relay_primary = None;
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let g = |i: usize| f.get(i).copied().unwrap_or("").to_string();
@@ -275,6 +278,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 }
                 s.fleet_mode = on(13);
                 s.file_save_dir = g(14);
+                relay_primary = f.get(15).map(|&v| v == "1");
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "files-active" => s.files_active = true,
@@ -353,6 +357,9 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
             _ => {}
         }
     }
+    s.relay_primary = relay_primary.unwrap_or_else(|| {
+        s.relays.first().is_some_and(|r| matches!(r.state.as_str(), "home" | "pdown"))
+    });
     (s, has_lang, has_theme, has_axes)
 }
 
@@ -1969,6 +1976,20 @@ mod tests {
         assert!(open_session_log(&latest).is_err());
         assert_eq!(std::fs::read(&latest).unwrap(), b"current");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parse_snap_relay_primary_uses_probe_state_only_when_field_is_absent() {
+        let row = "settings\tPC\t\t1\t1\t1\t1\t1\tauto\t0\tauto\t0\t\t1\tfolder";
+        for (field, state, expected) in [
+            ("\t1", "wait", true), ("\t1", "fail", true), ("\t0", "home", false),
+            ("\t0", "pdown", false), ("", "home", true), ("", "pdown", true), ("", "wait", false),
+        ] {
+            let s = parse(&format!("{row}{field}\nrelay\thttps://a.test/\t{state}\n"));
+            assert_eq!(s.file_save_dir, "folder");
+            assert_eq!(s.relay_primary, expected, "{field:?}/{state}");
+        }
+        assert!(!parse(row).relay_primary);
     }
 
     #[test]

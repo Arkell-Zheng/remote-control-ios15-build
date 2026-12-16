@@ -491,8 +491,9 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     internal fun sendText(peer: String, text: String): Boolean {
-        if (ui.value.devices.none { it.id == peer && it.isOnline }) {
-            showToast(fileStrings.fileTargetOffline)
+        val dev = ui.value.devices.firstOrNull { it.id == peer }
+        if (dev == null || !dev.isOnline) {
+            showToast(fileStrings.fileTargetUnavailable(dev?.status ?: "offline"))
             return false
         }
         startFiles(peer, textOnly = true) { _, _, request -> request.put("text", text) }
@@ -501,8 +502,9 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     internal fun sendFiles(peer: String, items: List<Uri>) {
         if (items.isEmpty()) return
-        if (ui.value.devices.none { it.id == peer && it.isOnline }) {
-            showToast(fileStrings.fileTargetOffline)
+        val dev = ui.value.devices.firstOrNull { it.id == peer }
+        if (dev == null || !dev.isOnline) {
+            showToast(fileStrings.fileTargetUnavailable(dev?.status ?: "offline"))
             return
         }
         startFiles(peer) { ctx, stage, request ->
@@ -777,6 +779,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val selfForm = if (appCtx.resources.configuration.smallestScreenWidthDp >= 600) 4 else 3
         acquireMulticastLock(appCtx)
         lifecycleExecutor.execute {
+            syncNativeLanguage()
             val initialKey = queryActiveNetwork(appCtx).key
             val err = RcNative.nativeInit(appCtx, appCtx.filesDir.absolutePath, deviceName, this)
             if (err.isNotEmpty()) {
@@ -979,7 +982,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun pasteCode(raw: String, showToastResult: Boolean = false) {
         val text = raw.trim()
         if (text.isEmpty()) {
-            _ui.update { it.copy(pasteFeedback = PasteFeedback(false, "请先粘贴连接码或自建中转码")) }
+            _ui.update { it.copy(pasteFeedback = PasteFeedback(false, fileStrings.pasteEmptyError)) }
             return
         }
         _ui.update { it.copy(pasteBusy = true, pasteFeedback = null) }
@@ -987,7 +990,8 @@ class RcViewModel : ViewModel(), NativeCallback {
             val json = RcNative.nativePasteCode(text)
             val parsed = runCatching { JSONObject(json) }.getOrNull()
             val ok = parsed?.optBoolean("ok", false) ?: false
-            val msg = parsed?.optString("message", "解析失败") ?: "解析失败"
+            val rawMsg = parsed?.optString("message", "").orEmpty()
+            val msg = if (rawMsg.isEmpty()) fileStrings.pasteParseError else fileStrings.localizeNativeMessage(rawMsg)
             _ui.update {
                 it.copy(
                     pasteBusy = false,
@@ -1029,6 +1033,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(appLanguage = lang) }
         appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
             ?.edit()?.putString("app_language", lang.prefValue)?.apply()
+        ioExecutor.execute { syncNativeLanguage() }
+    }
+
+    // Init and settings run on a cached pool. Always apply the latest choice in order.
+    @Synchronized
+    private fun syncNativeLanguage() {
+        val lang = _ui.value.appLanguage
+        RcNative.nativeSetLanguage(if (resolveRcStrings(lang).isEn) "en" else "zh")
     }
 
     fun rememberDevice(idHex: String) {
@@ -2761,6 +2773,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             put("device_model", buildDeviceName())
             put("android_version", Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString())
             put("app_version", appVersion)
+            put("lang", if (fileStrings.isEn) "en" else "zh")
         }.toString()
     }
 

@@ -422,8 +422,8 @@ impl App {
             let public_title = tr("公网辅助连接", "Public Relay Assist");
             Item::new(Lead::Icon(ic::GLOBE), public_title)
                 .desc(tr(
-                    "跨网直连时用于交换地址，不转发画面和数据",
-                    "Exchanges addresses for cross-network P2P; never forwards video or data",
+                    "跨网建连时协助发现和交换地址，不中转桌面音视频",
+                    "Helps devices find each other and exchange addresses for P2P; never relays desktop video or audio",
                 ))
                 .first(true)
                 .show(ui, |ui| {
@@ -460,7 +460,7 @@ impl App {
                 }
             } else {
                 tr(
-                    "检测 NAT 穿透条件、IPv6、代理/TUN 与防火墙状态，并提供修复建议",
+                    "检测 NAT 穿透条件、IPv6、代理/TUN、防火墙与中转状态，并提供修复建议",
                     "Check NAT P2P, IPv6, proxy/TUN, firewall & relays with guided fixes",
                 )
                 .into()
@@ -724,7 +724,11 @@ impl App {
             let windows: Vec<_> = online_pcs.iter().filter(|d| d.can_remote_update()).collect();
             set_head(
                 ui,
-                tr("远程运维与批量部署", "Fleet Management & Batch Deploy"),
+                if cfg!(windows) {
+                    tr("远程运维与批量部署", "Fleet Management & Batch Deploy")
+                } else {
+                    tr("远程运维", "Fleet Management")
+                },
                 Some(tr(
                     "仅对已设本机为「我的设备」（免确认）的在线电脑生效，升级均为手动触发",
                     "Applies only to online PCs that auto-accept this computer; updates are strictly manual",
@@ -775,16 +779,19 @@ impl App {
                             self.sync_relays_to_all(ui.ctx(), snap, targets);
                         }
                     });
+                #[cfg(windows)]
                 Item::new(Lead::Icon(ic::SHIELD), tr("批量部署：仅被控模式", "Batch Deploy: Host-Only"))
                     .desc(tr("部署后的电脑隐藏主控入口，只接受远控", "Provisioned PCs hide viewer UI and only accept control"))
                     .show(ui, |ui| {
                         switch(ui, &mut self.deploy_opts.host_only, true, "deploy-host-only");
                     });
+                #[cfg(windows)]
                 Item::new(Lead::Icon(ic::SERVICE), tr("批量部署：安装后台服务", "Batch Deploy: Install Service"))
                     .desc(tr("自动安装系统服务，支持开机上线与锁屏/UAC 远控", "Install Windows service for boot-online, lock screen & UAC"))
                     .show(ui, |ui| {
                         switch(ui, &mut self.deploy_opts.install_service, true, "deploy-install-svc");
                     });
+                #[cfg(windows)]
                 if let Some(batch) = &snap.batch {
                     let rem = if batch.remaining_secs == 0 {
                         tr("已过期", "expired").to_string()
@@ -819,7 +826,7 @@ impl App {
                             if batch.usable { "" } else { " — 已失效" }
                         )
                     };
-                    Item::new(Lead::Icon(ic::SHIELD), tr("当前批量注册码", "Active Batch Code"))
+                    Item::new(Lead::Icon(ic::SHIELD), tr("当前批量注册码", "Current Batch Code"))
                         .desc(&status_desc)
                         .show(ui, |ui| {
                             if Btn::new(tr("撤销注册码", "Revoke")).show(ui).clicked() {
@@ -836,6 +843,7 @@ impl App {
                             }
                         });
                 }
+                #[cfg(windows)]
                 Item::new(Lead::Icon(ic::COPY), tr("导出批量部署配置", "Export Batch Deploy Config"))
                     .desc(tr(
                         "生成含批量注册码与当前中转的 deploy.toml，放 exe 同目录双击或运行 deploy 命令即可",
@@ -855,7 +863,7 @@ impl App {
                             self.toast(Tone::Err, tr("未收到本机的有效批量注册码", "No valid batch code for this controller"));
                             return;
                         }
-                        let cfg = self.build_deploy_config(snap, code.to_owned());
+                        let cfg = self.deploy_opts.build_deploy_config(snap, code.to_owned());
                         if export {
                             match crate::deploy::export_config(&cfg) {
                                 Ok(path) => self.toast(Tone::Ok, format!("{} {}", tr("已导出至", "Saved to"), path.display())),
@@ -1006,7 +1014,7 @@ impl App {
             }
             self.b.clear_job();
         }
-        let relays: Vec<_> = snap.relays.iter().filter(|r| !self.hidden_relay(&r.url)).cloned().collect();
+        let relays: Vec<_> = snap.relays.iter().enumerate().filter(|(_, r)| !self.hidden_relay(&r.url)).collect();
         // The node probes the relays every few seconds; 重新测速 asks it to now.
         let probing = self.relay_probe_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
 
@@ -1045,19 +1053,19 @@ impl App {
         }
         let relay_hi = self.settings_highlight(ui.ctx(), SettingsTarget::Relays);
         let relay_resp = group_highlighted(ui, relay_hi, |ui| {
-            for (i, r) in relays.iter().enumerate() {
-                let primary = matches!(r.state.as_str(), "home" | "pdown");
+            for (row, &(i, r)) in relays.iter().enumerate() {
+                let primary = i == 0 && snap.relay_primary;
                 let via = host_of(&r.via);
                 let (state, color): (String, _) = match r.state.as_str() {
                     "home" => (tr("首选 · 已连接", "Primary · Connected").into(), pal().green),
                     "on" => (tr("已连接", "Connected").into(), pal().green),
                     "pdown" if !r.via.is_empty() => (
-                        if is_en() { format!("Primary unavailable, using {via} for now") } else { format!("首选不可用，临时走 {via}") },
+                        if is_en() { format!("Primary unavailable · fallback {via}") } else { format!("首选不可用，备选 {via}") },
                         pal().amber,
                     ),
                     "pdown" => (tr("首选不可用", "Primary unavailable").into(), pal().amber),
                     "down" => (tr("未连接", "Not connected").into(), pal().amber),
-                    "fail" => (tr("连接失败", "Connection failed").into(), pal().amber),
+                    "fail" => (tr("名单同步失败", "List sync failed").into(), pal().amber),
                     _ => (tr("正在连接…", "Connecting…").into(), pal().gone),
                 };
                 let desc_suffix = match r.rtt_ms {
@@ -1076,7 +1084,7 @@ impl App {
                     title_font: FontId::monospace(13.0),
                     desc: Some((&state, if color == pal().amber { pal().amber_text } else { pal().text2 })),
                     desc_suffix,
-                    ..Item::new(Lead::Dot(color), &host).first(i == 0)
+                    ..Item::new(Lead::Dot(color), &host).first(row == 0)
                 };
                 line.show(ui, |ui| {
                     let rem_acc = if is_en() { format!("Remove {host}") } else { format!("移除 {host}") };

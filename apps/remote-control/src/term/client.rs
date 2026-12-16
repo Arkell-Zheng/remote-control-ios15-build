@@ -16,13 +16,23 @@ use crate::{
 fn ask(req: &str) -> Result<String> {
     #[cfg(not(win_mac_desktop))]
     let a = node::call(req).map_err(|e| anyhow!("cannot contact the local node (start remote-control host): {e:#}"))?;
-    #[cfg(win_mac_desktop)]
+    #[cfg(windows)]
     let a = node::call(req).map_err(|_| {
         anyhow!(
             "{}",
             tr(
                 "remote-control 没在运行：先打开大厅窗口（或装后台服务）",
                 "remote-control is not running: open the lobby window first (or install the background service)",
+            )
+        )
+    })?;
+    #[cfg(target_os = "macos")]
+    let a = node::call(req).map_err(|_| {
+        anyhow!(
+            "{}",
+            tr(
+                "remote-control 没在运行：先打开大厅窗口",
+                "remote-control is not running: open the lobby window first",
             )
         )
     })?;

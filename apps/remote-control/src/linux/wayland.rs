@@ -11,7 +11,7 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 #[cfg(feature = "wayland-host")]
 use tokio::sync::mpsc;
 #[cfg(feature = "wayland-host")]
-use crate::host::{Frame, Input, InputGate, ReadSelection};
+use crate::host::{ClipboardWrite, Frame, Input, InputGate};
 
 #[cfg(feature = "wayland-host")]
 #[path = "capture.rs"]
@@ -23,8 +23,20 @@ mod portal;
 #[path = "portal_clipboard.rs"]
 mod clipboard;
 
+#[derive(Debug)]
+pub(crate) struct Locked(pub &'static str);
+
+impl std::fmt::Display for Locked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Locked {}
+
 pub(crate) struct Login {
     session: zbus::Proxy<'static>,
+    probe: zbus::Proxy<'static>,
     screensaver: Option<zbus::Proxy<'static>>,
 }
 
@@ -77,7 +89,14 @@ impl Login {
                 manager.call("GetSession", &(id,)).await?
             }
         };
-        let session = zbus::Proxy::new(&bus, SERVICE, path, "org.freedesktop.login1.Session").await?;
+        // Property change streams require the cached proxy. The health check
+        // must make actual Get calls even when its last values are cached.
+        const SESSION: &str = "org.freedesktop.login1.Session";
+        let probe = zbus::proxy::Builder::new(&bus)
+            .destination(SERVICE).path(path.clone()).interface(SESSION)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build().await?;
+        let session = zbus::Proxy::new(&bus, SERVICE, path, SESSION).await?;
         let (uid, _): (u32, zbus::wire::OwnedObjectPath) = session.get_property("User").await?;
         let kind: String = session.get_property("Type").await?;
         let remote: bool = session.get_property("Remote").await?;
@@ -95,12 +114,12 @@ impl Login {
             let client = zbus::Connection::session().await?;
             Some(zbus::Proxy::new(&client, service, path, service).await?)
         } else { None };
-        Ok(Self { session, screensaver })
+        Ok(Self { session, probe, screensaver })
     }
 
     pub(crate) async fn active(&self) -> Result<bool> {
-        let active: bool = self.session.get_property("Active").await?;
-        let locked: bool = self.session.get_property("LockedHint").await?;
+        let active: bool = self.probe.get_property("Active").await?;
+        let locked: bool = self.probe.get_property("LockedHint").await?;
         let saved: bool = match &self.screensaver {
             Some(saver) => saver.call("GetActive", &()).await?,
             None => false,
@@ -120,9 +139,23 @@ impl Login {
             None => None,
         };
         let health = async {
+            let mut failures = 0u8;
             loop {
-                ensure!(timeout(Duration::from_secs(2), self.active()).await??, "desktop locked or inactive");
-                sleep(Duration::from_secs(1)).await;
+                match timeout(Duration::from_secs(5), self.active()).await {
+                    Ok(Ok(true)) => failures = 0,
+                    Ok(Ok(false)) => bail!(Locked("desktop locked or inactive")),
+                    Ok(Err(e)) => {
+                        failures += 1;
+                        crate::log!("login1 active check error ({failures}/3): {e:#}");
+                        ensure!(failures < 3, "login1 active check failed: {e:#}");
+                    }
+                    Err(_) => {
+                        failures += 1;
+                        crate::log!("login1 active check timed out ({failures}/3)");
+                        ensure!(failures < 3, "login1 active check timed out");
+                    }
+                }
+                sleep(Duration::from_secs(3)).await;
             }
         };
         tokio::pin!(health);
@@ -130,11 +163,16 @@ impl Login {
             tokio::select! {
                 biased;
                 _ = owner.next() => bail!("login monitor disconnected"),
-                _ = locks.next() => bail!("login locked or session bus unavailable"),
-                msg = active.next() => ensure!(msg.context("login monitor closed")?.get().await?, "login inactive"),
-                msg = locked.next() => ensure!(!msg.context("lock monitor closed")?.get().await?, "login locked"),
-                _ = async { if let Some(stream) = &mut saver { stream.next().await; } }, if saver.is_some() => {
-                    bail!("screen saver changed; request a fresh session")
+                msg = locks.next() => {
+                    msg.context("login lock monitor disconnected")?;
+                    bail!(Locked("login locked"));
+                }
+                msg = active.next() => ensure!(msg.context("login monitor closed")?.get().await?, Locked("login inactive")),
+                msg = locked.next() => ensure!(!msg.context("lock monitor closed")?.get().await?, Locked("login locked")),
+                msg = async { saver.as_mut().unwrap().next().await }, if saver.is_some() => {
+                    let changed = msg.context("screen saver monitor disconnected")?;
+                    let on: bool = changed.body().deserialize()?;
+                    ensure!(!on, Locked("screen saver active"));
                 }
                 result = &mut health => return result,
             }
@@ -144,7 +182,7 @@ impl Login {
 
 /// The host checks the session before presenting a local consent dialog.
 pub(crate) async fn unlocked() -> Result<bool> {
-    timeout(Duration::from_secs(2), async { Login::connect().await?.active().await }).await?
+    timeout(Duration::from_secs(5), async { Login::connect().await?.active().await }).await?
 }
 
 #[cfg(feature = "wayland-host")]
@@ -152,8 +190,8 @@ struct Job {
     gate: InputGate,
     frames: mpsc::Sender<Frame>,
     input: mpsc::Receiver<Input>,
-    clipboard: Option<mpsc::Receiver<String>>,
-    outbound: Option<mpsc::Receiver<ReadSelection>>,
+    clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
+    outbound: Option<mpsc::Sender<String>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -185,18 +223,18 @@ pub(crate) fn run(
     frames: mpsc::Sender<Frame>,
     input: mpsc::Receiver<Input>,
     stopped: Arc<AtomicBool>,
-    clipboard: Option<mpsc::Receiver<String>>,
-    outbound: mpsc::Receiver<ReadSelection>,
+    clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
+    local_clip_tx: mpsc::Sender<String>,
     gate: InputGate,
 ) -> Result<()> {
-    let outbound = clipboard.is_some().then_some(outbound);
+    let outbound = clipboard.is_some().then_some(local_clip_tx);
     let mut job = Job { gate, frames, input, clipboard, outbound, stopped };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = rt.block_on(async {
         ensure!(!control || desktop_is("GNOME") || desktop_is("KDE"), "this Wayland desktop supports view-only sharing");
         ensure!(control || job.clipboard.is_none(), "clipboard requires explicit control permission");
-        let login = timeout(Duration::from_secs(3), Login::connect()).await??;
-        ensure!(timeout(Duration::from_secs(2), login.active()).await??, "desktop locked or inactive");
+        let login = timeout(Duration::from_secs(5), Login::connect()).await??;
+        ensure!(timeout(Duration::from_secs(5), login.active()).await??, Locked("desktop locked or inactive"));
         portal::share(&mut job, control, &login).await
     });
     job.revoke();
@@ -212,17 +250,18 @@ mod tests {
         let (frames, _) = mpsc::channel(1);
         let (tx, input) = mpsc::channel(1);
         let (clipboard, rx) = mpsc::channel(1);
-        let (outbound, requests) = mpsc::channel(1);
+        let (outbound, mut requests) = mpsc::channel(1);
         let gate = InputGate::new(true, mpsc::channel(1).0);
-        let mut job = Job { gate, frames, input, stopped: Arc::default(), clipboard: Some(rx), outbound: Some(requests) };
+        let mut job = Job { gate, frames, input, stopped: Arc::default(), clipboard: Some(rx), outbound: Some(outbound) };
         let (pause, mut ack) = tokio::sync::oneshot::channel();
-        let (read, mut reply) = tokio::sync::oneshot::channel();
+        let (applied, mut reply) = tokio::sync::oneshot::channel();
         assert!(tx.try_send(Input::Pause(pause)).is_ok());
-        clipboard.try_send("pending".into()).unwrap();
-        assert!(outbound.try_send(read).is_ok());
+        assert!(clipboard.try_send(ClipboardWrite { text: "pending".into(), applied }).is_ok());
+        assert!(job.outbound.as_ref().unwrap().try_send("pending".into()).is_ok());
         job.revoke();
         assert!(job.stopped.load(Ordering::Acquire));
-        assert!(tx.is_closed() && clipboard.is_closed() && outbound.is_closed());
+        assert!(tx.is_closed() && clipboard.is_closed() && requests.is_closed());
+        assert_eq!(requests.try_recv().unwrap(), "pending");
         assert!(job.input.is_empty());
         use tokio::sync::oneshot::error::TryRecvError;
         assert_eq!(ack.try_recv(), Err(TryRecvError::Closed));
