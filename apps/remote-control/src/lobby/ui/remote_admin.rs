@@ -1,4 +1,5 @@
 use super::*;
+use rc_proto::proto::{PLATFORM_LINUX, PLATFORM_MACOS, PLATFORM_WINDOWS};
 
 pub(super) enum RemoteUpdateReply<'a> {
     Updating(&'a str, &'a str),
@@ -173,18 +174,151 @@ pub(super) struct RemoteConfigModal {
     pub(super) name: String,
     pub(super) loading: bool,
     pub(super) saving: bool,
-    pub(super) version: String,
-    pub(super) service: bool,
-    pub(super) relays: Vec<String>,
-    pub(super) relay_primary: bool,
-    pub(super) public_relays: bool,
-    pub(super) lan_visible: bool,
-    pub(super) boot_online: bool,
-    pub(super) lock_control: bool,
-    pub(super) stay_awake: bool,
-    pub(super) host_only: bool,
-    pub(super) sync_local_relays: bool,
     pub(super) error: Option<String>,
+    platform: u8,
+    version: String,
+    service: Option<bool>,
+    relay_count: usize,
+    // None means the target doesn't advertise this switch; it must not be displayed or saved.
+    public_relays: Option<bool>,
+    lan_visible: Option<bool>,
+    boot_online: Option<bool>,
+    lock_control: Option<bool>,
+    stay_awake: Option<bool>,
+    host_only: Option<bool>,
+    sync_local_relays: Option<bool>,
+}
+
+impl RemoteConfigModal {
+    fn new(id: EndpointId, name: String, platform: u8) -> Self {
+        Self {
+            id, name, platform, loading: true, saving: false, error: None,
+            version: String::new(), service: None, relay_count: 0,
+            public_relays: None, lan_visible: None, boot_online: None, lock_control: None,
+            stay_awake: None, host_only: None, sync_local_relays: None,
+        }
+    }
+
+    pub(super) fn load_config(&mut self, text: &str) {
+        self.platform = parse_config_field(text, "platform").and_then(|v| v.parse().ok()).unwrap_or(self.platform);
+        self.version = parse_config_field(text, "version").unwrap_or_default().to_owned();
+        self.relay_count = text.lines().filter(|line| {
+            line.split_once('=').is_some_and(|(k, v)| k.trim() == "relay" && !v.trim().is_empty())
+        }).count();
+        let flag = |key| match parse_config_field(text, key) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        let win_mac = matches!(self.platform, PLATFORM_WINDOWS | PLATFORM_MACOS);
+        self.service = if self.platform == PLATFORM_WINDOWS { flag("service") } else { None };
+        self.public_relays = flag("public_relays");
+        self.lan_visible = flag("lan_visible");
+        self.boot_online = if win_mac { flag("boot_online") } else { None };
+        self.lock_control = if win_mac { flag("lock_control") } else { None };
+        self.stay_awake = if win_mac { flag("stay_awake") } else { None };
+        self.host_only = flag("host_only");
+        self.sync_local_relays = flag("relay_primary").map(|_| false);
+    }
+
+    fn platform_label(&self) -> &'static str {
+        match self.platform {
+            PLATFORM_WINDOWS => match self.service {
+                Some(true) => tr("Windows · 后台服务运行中", "Windows · Service running"),
+                Some(false) => tr("Windows · 普通模式", "Windows · User mode"),
+                None => "Windows",
+            },
+            PLATFORM_MACOS => "macOS",
+            PLATFORM_LINUX => "Linux",
+            _ => "PC",
+        }
+    }
+
+    fn save_payload(&self, snap: &Snap) -> String {
+        let mut lines = Vec::new();
+        for (key, value) in [
+            ("public_relays", self.public_relays), ("lan_visible", self.lan_visible),
+            ("boot_online", self.boot_online), ("lock_control", self.lock_control),
+            ("stay_awake", self.stay_awake), ("host_only", self.host_only),
+        ] {
+            if let Some(value) = value {
+                lines.push(format!("{key}={}", value as u8));
+            }
+        }
+        if self.sync_local_relays == Some(true) {
+            append_relay_config(&mut lines, snap);
+        }
+        lines.join("\\n")
+    }
+}
+
+fn append_relay_config(lines: &mut Vec<String>, snap: &Snap) {
+    lines.push("clear_relays=1".into());
+    lines.push(format!("relay_primary={}", snap.relay_primary as u8));
+    for r in &snap.relays {
+        if !r.url.is_empty() {
+            lines.push(format!("relay={}", r.url));
+        }
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    fn modal(platform: u8, text: &str) -> RemoteConfigModal {
+        let mut m = RemoteConfigModal::new(iroh::SecretKey::generate().public(), "PC".into(), platform);
+        m.load_config(text);
+        m
+    }
+
+    #[test]
+    fn desktop_and_headless_only_save_advertised_switches() {
+        let common = "public_relays=1\nlan_visible=0";
+        let desktop = "boot_online=0\nlock_control=1\nstay_awake=0\nhost_only=1";
+        let snap = Snap::default();
+        for platform in [PLATFORM_WINDOWS, PLATFORM_MACOS, PLATFORM_LINUX] {
+            let base = format!("platform={platform}\n{common}\nservice=1\nrelay_primary=0");
+            let m = modal(PLATFORM_WINDOWS, &format!("{base}\n{desktop}"));
+            assert_eq!(m.platform, platform);
+            assert_eq!(m.service, (platform == PLATFORM_WINDOWS).then_some(true));
+            assert_eq!(m.sync_local_relays, Some(false));
+            let expected = if platform == PLATFORM_LINUX {
+                assert_eq!(m.platform_label(), "Linux");
+                format!("{common}\nhost_only=1")
+            } else {
+                if platform == PLATFORM_MACOS { assert_eq!(m.platform_label(), "macOS"); }
+                format!("{common}\n{desktop}")
+            };
+            assert_eq!(m.save_payload(&snap), expected.replace('\n', "\\n"));
+            let headless = modal(platform, &base);
+            assert_eq!(headless.save_payload(&snap), common.replace('\n', "\\n"));
+        }
+    }
+
+    #[test]
+    fn missing_switches_are_not_enabled_by_the_platform_hint() {
+        let m = modal(PLATFORM_MACOS, "boot_online=1\nstay_awake=bad\nservice=0");
+        assert_eq!(m.platform_label(), "macOS");
+        assert_eq!(m.save_payload(&Snap::default()), "boot_online=1");
+        assert_eq!(m.sync_local_relays, None);
+    }
+
+    #[test]
+    fn deploy_and_sync_preserve_configured_primary_during_probe_or_failure() {
+        let mut m = modal(PLATFORM_WINDOWS, "service=0\nrelay_primary=0");
+        assert_eq!(m.service, Some(false));
+        m.sync_local_relays = Some(true);
+        for (state, primary) in [("wait", true), ("fail", true), ("home", false)] {
+            let mut snap = Snap { relay_primary: primary, ..Snap::default() };
+            snap.relays.push(backend::Relay {
+                url: "https://a.test/".into(), state: state.into(), via: String::new(), rtt_ms: None,
+            });
+            let cfg = DeployExportOpts::default().build_deploy_config(&snap, String::new());
+            assert_eq!(cfg.relay_primary, Some(primary));
+            assert_eq!(m.save_payload(&snap), format!("clear_relays=1\\nrelay_primary={}\\nrelay=https://a.test/", primary as u8));
+        }
+    }
 }
 
 pub(super) enum RemoteAdminEvent {
@@ -216,7 +350,7 @@ impl Default for DeployExportOpts {
 }
 
 
-impl App {
+impl DeployExportOpts {
     pub(super) fn build_deploy_config(&self, snap: &Snap, allow_entry: String) -> crate::deploy::DeployConfig {
         let mut relays = Vec::new();
         for r in &snap.relays {
@@ -224,23 +358,25 @@ impl App {
                 relays.push(r.url.clone());
             }
         }
-        let relay_primary = snap.relays.first().is_some_and(|r| r.state == "home" || r.state == "pdown");
         crate::deploy::DeployConfig {
             name: None,
             allow: if allow_entry.is_empty() { Vec::new() } else { vec![allow_entry] },
             relays,
-            relay_primary: if snap.relays.is_empty() { None } else { Some(relay_primary) },
+            relay_primary: (!snap.relays.is_empty()).then_some(snap.relay_primary),
             public_relays: Some(snap.public),
             lan_visible: Some(snap.lan),
             boot_online: Some(true),
             lock_control: Some(snap.lock),
             stay_awake: Some(snap.awake),
-            host_only: Some(self.deploy_opts.host_only),
+            host_only: Some(self.host_only),
             ai_admin: None,
-            install_service: self.deploy_opts.install_service,
-            open_lobby: self.deploy_opts.open_lobby,
+            install_service: self.install_service,
+            open_lobby: self.open_lobby,
         }
     }
+}
+
+impl App {
 
     pub(super) fn push_admin_event(events: &Arc<Mutex<Vec<RemoteAdminEvent>>>, ctx: &egui::Context, ev: RemoteAdminEvent) {
         if let Ok(mut q) = events.lock() {
@@ -393,17 +529,8 @@ impl App {
             self.b.preview_only();
             return;
         }
-        let mut lines = vec![
-            "clear_relays=1".to_string(),
-            format!("public_relays={}", snap.public as u8),
-        ];
-        let primary = snap.relays.first().is_some_and(|r| r.state == "home" || r.state == "pdown");
-        lines.push(format!("relay_primary={}", primary as u8));
-        for r in &snap.relays {
-            if !r.url.is_empty() {
-                lines.push(format!("relay={}", r.url));
-            }
-        }
+        let mut lines = vec![format!("public_relays={}", snap.public as u8)];
+        append_relay_config(&mut lines, snap);
         let encoded_payload = lines.join("\\n");
         let count = targets.len();
         let msg = if is_en() {
@@ -434,31 +561,14 @@ impl App {
         });
     }
 
-    pub(super) fn open_remote_config(&mut self, ctx: &egui::Context, id: EndpointId, name: String) {
+    pub(super) fn open_remote_config(&mut self, ctx: &egui::Context, id: EndpointId, name: String, platform: u8) {
         if super::backend::PREVIEW {
             self.b.preview_only();
             return;
         }
         self.remote_cfg_generation = self.remote_cfg_generation.wrapping_add(1);
         let generation = self.remote_cfg_generation;
-        self.remote_cfg = Some(RemoteConfigModal {
-            id,
-            name,
-            loading: true,
-            saving: false,
-            version: String::new(),
-            service: false,
-            relays: Vec::new(),
-            relay_primary: false,
-            public_relays: true,
-            lan_visible: true,
-            boot_online: true,
-            lock_control: true,
-            stay_awake: true,
-            host_only: false,
-            sync_local_relays: false,
-            error: None,
-        });
+        self.remote_cfg = Some(RemoteConfigModal::new(id, name, platform));
         let b = self.b.clone();
         let events = self.admin_events.clone();
         let ctx = ctx.clone();
@@ -506,9 +616,8 @@ impl App {
                     let meta = if m.loading {
                         tr("正在读取对方配置…", "Loading remote config…").to_string()
                     } else {
-                        let svc = if m.service { tr("后台服务运行中", "Service running") } else { tr("普通模式", "User mode") };
                         let ver = if m.version.is_empty() { "?" } else { m.version.as_str() };
-                        format!("v{ver} · {svc} · {} {}", m.relays.len(), tr("个自建中转", "private relay(s)"))
+                        format!("v{ver} · {} · {} {}", m.platform_label(), m.relay_count, tr("个自建中转", "private relay(s)"))
                     };
                     ui.add(egui::Label::new(RichText::new(meta).size(12.5).color(pal().text2)).wrap());
                     ui.add_space(12.0);
@@ -519,16 +628,22 @@ impl App {
                     }
 
                     if !m.loading && m.error.is_none() {
-                        let rows: [(&str, &str, &mut bool); 7] = [
+                        let boot_label = if m.platform == PLATFORM_MACOS {
+                            tr("登录后自动上线", "Start at Login")
+                        } else {
+                            tr("开机自启", "Start with Windows")
+                        };
+                        let rows = [
                             ("rc-pub", tr("公网中转辅助", "Public relay assist"), &mut m.public_relays),
                             ("rc-lan", tr("局域网发现", "LAN discovery"), &mut m.lan_visible),
-                            ("rc-boot", tr("开机自动上线", "Start with Windows"), &mut m.boot_online),
+                            ("rc-boot", boot_label, &mut m.boot_online),
                             ("rc-lock", tr("锁屏状态允许控制", "Control on lock screen"), &mut m.lock_control),
                             ("rc-awake", tr("插电时保持唤醒", "Keep awake on AC power"), &mut m.stay_awake),
                             ("rc-host", tr("仅被控模式（隐藏主控入口）", "Host-only mode"), &mut m.host_only),
                             ("rc-sync", tr("同时把本机中转列表同步过去", "Also sync this PC's relay list"), &mut m.sync_local_relays),
                         ];
                         for (id_tag, label, val) in rows {
+                            let Some(val) = val else { continue };
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(label).size(13.0).color(pal().text));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -561,25 +676,7 @@ impl App {
 
                     if do_save {
                         m.saving = true;
-                        let mut lines = vec![
-                            format!("public_relays={}", m.public_relays as u8),
-                            format!("lan_visible={}", m.lan_visible as u8),
-                            format!("boot_online={}", m.boot_online as u8),
-                            format!("lock_control={}", m.lock_control as u8),
-                            format!("stay_awake={}", m.stay_awake as u8),
-                            format!("host_only={}", m.host_only as u8),
-                        ];
-                        if m.sync_local_relays {
-                            lines.push("clear_relays=1".into());
-                            let primary = snap.relays.first().is_some_and(|r| r.state == "home" || r.state == "pdown");
-                            lines.push(format!("relay_primary={}", primary as u8));
-                            for r in &snap.relays {
-                                if !r.url.is_empty() {
-                                    lines.push(format!("relay={}", r.url));
-                                }
-                            }
-                        }
-                        save_payload = Some((m.id, lines.join("\\n")));
+                        save_payload = Some((m.id, m.save_payload(snap)));
                     }
                 });
                 let rect = frame.response.rect;
