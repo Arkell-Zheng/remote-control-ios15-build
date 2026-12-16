@@ -215,9 +215,9 @@ impl Node {
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
-            #[cfg(all(windows, win_mac_desktop))]
+            #[cfg(win_mac_desktop)]
             "hotkeys" if f.len() == 1 => Ok(self.sh.st.lock().unwrap().settings.hotkeys.ipc_fields()),
-            #[cfg(all(windows, win_mac_desktop))]
+            #[cfg(win_mac_desktop)]
             "set-hotkeys" => crate::hotkeys::Hotkeys::parse_fields(&f[1..])
                 .map_err(|err| anyhow!(err))
                 .and_then(|keys| self.sh.set_hotkeys(keys)),
@@ -263,7 +263,7 @@ impl Node {
                 let mut st = self.sh.st.lock().unwrap();
                 if !st.settings.hide_service_tip {
                     st.settings.hide_service_tip = true;
-                    if let Err(e) = st.settings.save(&store::settings_path(&self.sh.opts.key)) {
+                    if let Err(e) = st.settings.save_node(&store::settings_path(&self.sh.opts.key)) {
                         st.settings.hide_service_tip = false;
                         let prefix = crate::i18n::tr("设置保存失败：", "Failed to save settings: ");
                         self.sh.notice(&mut st, format!("{prefix}{e:#}"));
@@ -694,7 +694,6 @@ impl<'a> AdminConfig<'a> {
             s.primary = false;
         }
         for urls in self.relays {
-            rc_relay::tls::learn_all(&urls);
             if !urls.is_empty() && !s.relays.iter().flatten().any(|u| urls.contains(u)) {
                 s.relays.push(urls);
             }
@@ -806,7 +805,16 @@ impl Shared {
             let before = relays_of(&st.settings, &st.relay_active);
             #[cfg(win_mac_desktop)]
             let before_boot = st.settings.boot_online;
-            config.apply(&mut st.settings);
+            // Do not publish policy, TLS pins or relay changes until the profile is durable.
+            let mut next = st.settings.clone();
+            config.apply(&mut next);
+            if let Err(e) = next.save_node(&store::settings_path(&self.opts.key)) {
+                let prefix = crate::i18n::tr("设置保存失败：", "Failed to save settings: ");
+                self.notice(&mut st, format!("{prefix}{e:#}"));
+                bail!("{}", crate::i18n::tr("远程设置保存失败", "Failed to save remote settings"));
+            }
+            rc_relay::tls::learn_all(next.relays.iter().flatten());
+            st.settings = next;
             #[cfg(win_mac_desktop)]
             crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
             #[cfg(win_mac_desktop)]
@@ -816,7 +824,7 @@ impl Shared {
             {
                 log!("remote admin set_auto_start: {e:#}");
             }
-            self.settings_changed(&mut st, before);
+            self.publish_settings(&mut st, before);
         }
         Ok(self.admin_config_text())
     }
@@ -955,6 +963,20 @@ async fn relay_sync_replaces_groups_and_primary_regardless_of_line_order() {
     sh.sync_relays().await;
     assert!(sh.applied_relays.lock().await.is_empty());
     assert!(!sh.st.lock().unwrap().settings.primary);
+
+    // An unreadable profile cannot be merged. Reject the remote write without
+    // changing the live name, LAN visibility, relay routing or the file itself.
+    let profile = dir.join("settings.txt");
+    std::fs::write(&profile, [0xff]).unwrap();
+    let before = sh.st.lock().unwrap().settings.clone();
+    let request = format!("name=rejected\nlan_visible=1\nrelay={group}\nrelay_primary=1");
+    let reply = sh.handle_admin(from, proto::ADMIN_SET_CONFIG, request).await;
+    let Msg::AdminResp { ok: false, payload } = reply else { panic!("failed settings save must reject the request"); };
+    assert_eq!(payload, crate::i18n::tr("远程设置保存失败", "Failed to save remote settings"));
+    assert_eq!(sh.st.lock().unwrap().settings, before);
+    assert!(!*sh.lan_visibility.borrow());
+    assert!(sh.applied_relays.lock().await.is_empty());
+    assert_eq!(std::fs::read(&profile).unwrap(), [0xff]);
     node.stop().await;
     std::fs::remove_dir_all(dir).unwrap();
 }

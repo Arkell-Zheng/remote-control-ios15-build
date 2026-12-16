@@ -73,6 +73,7 @@ unsafe extern "C" {
     pub fn CGGetActiveDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
     fn CGGetOnlineDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
     pub(crate) fn CGDisplayIsActive(display: CGDirectDisplayID) -> u32;
+    pub(crate) fn CGDisplayMirrorsDisplay(display: CGDirectDisplayID) -> CGDirectDisplayID;
     pub fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     pub fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     pub fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
@@ -80,7 +81,6 @@ unsafe extern "C" {
     pub fn CGDisplayIsBuiltin(display: CGDirectDisplayID) -> u32;
     pub fn CGDisplayIsMain(display: CGDirectDisplayID) -> u32;
     pub fn CGDisplayIsAsleep(display: CGDirectDisplayID) -> u32;
-    pub(crate) fn CGDisplayMirrorsDisplay(display: CGDirectDisplayID) -> CGDirectDisplayID;
     pub fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
     pub fn CGDisplayModeGetRefreshRate(mode: CGDisplayModeRef) -> f64;
     pub fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
@@ -118,30 +118,55 @@ unsafe extern "C" {
     ) -> CFDictionaryRef;
 }
 
-/// The active displays, main display first, then in the order CoreGraphics
-/// lists them.
-pub fn active_displays() -> Vec<CGDirectDisplayID> {
-    let mut ids = [0u32; 32];
+/// Callers deciding whether a display exists must not turn a failed query
+/// or a potentially truncated list into an authoritative snapshot.
+pub(crate) fn try_active_displays() -> anyhow::Result<Vec<CGDirectDisplayID>> {
+    let mut ids = [0u32; 64];
     let mut n = 0u32;
-    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) } != 0 {
-        return Vec::new();
-    }
-    let mut v: Vec<u32> = ids[..n as usize].to_vec();
+    let status = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) };
+    let mut v = checked_displays(status, &ids, n as usize)
+        .map_err(|e| e.context("CGGetActiveDisplayList"))?;
     let main = unsafe { CGMainDisplayID() };
     v.sort_by_key(|&d| d != main);
-    v
+    Ok(v)
 }
 
-/// Unlike active displays, online displays include sleeping screens and hardware mirrors.
-pub(crate) fn online_displays() -> Vec<CGDirectDisplayID> {
-    let mut ids = [0u32; 32];
+/// Online displays also include sleeping screens and hardware mirrors.
+pub(crate) fn try_online_displays() -> anyhow::Result<Vec<CGDirectDisplayID>> {
+    let mut ids = [0u32; 64];
     let mut n = 0u32;
-    let err = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) };
-    if err != 0 {
-        crate::log!("CGGetOnlineDisplayList failed: {err}");
-        return Vec::new();
-    }
-    ids[..n as usize].to_vec()
+    let status = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) };
+    checked_displays(status, &ids, n as usize).map_err(|e| e.context("CGGetOnlineDisplayList"))
+}
+
+pub(crate) fn online_displays() -> Vec<CGDirectDisplayID> {
+    try_online_displays().unwrap_or_else(|e| {
+        crate::log!("display query failed: {e:#}");
+        Vec::new()
+    })
+}
+
+fn checked_displays(status: i32, ids: &[u32], count: usize) -> anyhow::Result<Vec<u32>> {
+    anyhow::ensure!(status == 0, "display query failed ({status})");
+    anyhow::ensure!(count < ids.len(), "incomplete display list");
+    let ids = &ids[..count];
+    anyhow::ensure!(ids.iter().enumerate().all(|(i, &id)| id != 0 && !ids[..i].contains(&id)),
+        "invalid display list");
+    Ok(ids.to_vec())
+}
+
+/// Best-effort compatibility for cursor and encoder diagnostics only.
+pub fn active_displays() -> Vec<CGDirectDisplayID> {
+    try_active_displays().unwrap_or_default()
+}
+
+#[test]
+fn only_successful_empty_queries_are_headless() {
+    assert!(checked_displays(0, &[0], 0).unwrap().is_empty());
+    assert!(checked_displays(1000, &[0], 0).is_err());
+    assert!(checked_displays(0, &[1, 1, 0], 2).is_err());
+    assert!(checked_displays(0, &[1, 2], 2).is_err());
+    assert_eq!(checked_displays(0, &[4, 2, 0], 2).unwrap(), [4, 2]);
 }
 
 /// Bounds in points on the global desktop.

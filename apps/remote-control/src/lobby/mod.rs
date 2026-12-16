@@ -10,6 +10,8 @@ mod host;
 mod qr;
 #[cfg_attr(target_os = "macos", path = "../mac/lobby_tray.rs")]
 mod tray;
+#[cfg(target_os = "macos")]
+pub(crate) use tray::{ViewerSocket, profile_id};
 mod ui;
 
 use std::path::PathBuf;
@@ -165,36 +167,45 @@ fn leave_own_console(log: &std::path::Path) -> bool {
     crate::service::redirect_to(log).is_ok()
 }
 
-/// macOS: one lobby per device key, held by a lock on `lobby.lock` next to
-/// it (released when the process ends). Started again, the lobby asks the
-/// running one to show its window instead and returns false.
-#[cfg(not(windows))]
-fn first_lobby(key: &std::path::Path) -> bool {
-    use std::{
-        os::fd::IntoRawFd,
-        time::{Duration, Instant},
-    };
-    let path = key.with_file_name("lobby.lock");
-    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else {
-        return true;
-    };
-    // Kept open (and locked) for the life of the process.
-    let fd = f.into_raw_fd();
+#[cfg(target_os = "macos")]
+/// One lobby per data directory. Keep the returned file locked until shutdown;
+/// a second launch asks only that directory's tray to show its window.
+fn first_lobby(key: &std::path::Path) -> Result<Option<std::fs::File>> {
+    use std::{fs::TryLockError, time::{Duration, Instant}};
+
+    let path = crate::store::data_dir(key).join("lobby.lock");
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return true;
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        if backend::PREVIEW || tray::open_running() {
-            unsafe { libc::close(fd) };
-            return false;
+        if backend::PREVIEW || tray::open_running(key) || Instant::now() >= deadline {
+            return Ok(None);
         }
-        if Instant::now() >= deadline {
-            unsafe { libc::close(fd) };
-            return false;
-        }
+        // A previous lobby might still be shutting down. Wait for its lock.
         std::thread::sleep(Duration::from_millis(80));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn lobby_lock_excludes_other_keys_only_in_the_same_directory() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("rc-lobby-lock-{}", std::process::id()));
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other)?;
+    assert!(first_lobby(&dir.join("missing/device.key")).is_err());
+    let first = first_lobby(&dir.join("custom.key"))?.unwrap();
+    let second = first_lobby(&other.join("custom.key"))?.unwrap();
+    let lock = std::fs::OpenOptions::new().write(true).open(dir.join("lobby.lock"))?;
+    assert!(matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    drop(first);
+    lock.try_lock()?;
+    drop((lock, second));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 /// The local time now, for the log's first line.
@@ -215,15 +226,18 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         (true, None) => std::env::temp_dir().join("rc-ui-preview").join("device.key"),
         (false, None) => net::default_key_path(),
     };
-    if let Some(dir) = key.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Some(dir) = key.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
     }
     crate::i18n::init_from_key(&key);
     crate::theme::init_from_key(&key);
     let log = key.with_file_name("lobby.log");
+    #[cfg(windows)]
     if !first_lobby(&key) {
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    let Some(_lobby_lock) = first_lobby(&key)? else { return Ok(()) };
     #[cfg(windows)]
     if leave_own_console(&log) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -271,10 +285,7 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     // tray's class. Closing the preview's window quits it.
     if !backend::PREVIEW {
         let (shown, quit) = (b.clone(), b.clone());
-        #[cfg(windows)]
         tray::spawn(&key, move || shown.set_visible(true), move || quit.quit());
-        #[cfg(not(windows))]
-        tray::spawn(move || shown.set_visible(true), move || quit.quit());
     }
     {
         // Closing the window (or Windows ending the session) ends the

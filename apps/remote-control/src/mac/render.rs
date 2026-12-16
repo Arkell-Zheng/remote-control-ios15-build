@@ -19,7 +19,7 @@ use crate::{
         CVPixelBufferLockBaseAddress, CVPixelBufferUnlockBaseAddress, Cf, VTIsHardwareDecodeSupported,
         kCMVideoCodecType_HEVC,
     },
-    macviewer::Handle,
+    macviewer::{Handle, ShowResult},
     proto::CAN_HEVC,
     video_rx::{Delivered, FrameQueue},
 };
@@ -81,17 +81,24 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
         }
         if let Some((pic, f)) = newest {
             let size = (f.header.width as u32, f.header.height as u32);
-            if crate::window::stream_size() != size {
-                log!("stream now {}x{}", size.0, size.1);
-                crate::window::set_stream(size);
+            let displayed = pic.0.clone();
+            let result = win.show(pic);
+            if result == ShowResult::Skipped {
+                continue;
             }
-            last_pic = Some(pic.0.clone());
-            win.show(pic);
+            crate::window::set_stream(size);
+            last_pic = Some(displayed);
+            if result != ShowResult::Presented {
+                continue;
+            }
             crate::trace::mark(f.frame, "shown", None);
             let mut rs = sh.render.lock().unwrap();
             rs.presented += 1;
             rs.local_ms.push(f.complete_at.elapsed().as_secs_f64() * 1000.0);
             rs.host_ms.push(f.header.host_us as f64 / 1000.0);
+            if win.take_gap_reset() {
+                last_shown = None;
+            }
             if let Some(t) = last_shown {
                 rs.max_gap_ms = rs.max_gap_ms.max(t.elapsed().as_secs_f64() * 1000.0);
             }

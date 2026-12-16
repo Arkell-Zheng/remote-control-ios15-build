@@ -42,6 +42,9 @@ use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 use crate::{
     i18n::tr,
     log,
+    hotkeys::{Action as Shortcut, Hotkeys},
+    keys::{self, KeyRouter, Mods, Route},
+    lobby::{ViewerSocket, profile_id},
     macdecode::Picture,
     proto::Msg,
     window::{self, WindowState},
@@ -64,25 +67,49 @@ unsafe extern "C" {
 /// Pictures the layer may still be showing (kept alive until replaced).
 static SHOWN: Mutex<VecDeque<Picture>> = Mutex::new(VecDeque::new());
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ShowResult {
+    Skipped,
+    CommittedHidden,
+    Presented,
+}
+
 impl Handle {
-    /// Shows a decoded picture (any thread).
-    pub fn show(&self, pic: Picture) {
-        if self.layer == 0 {
-            return;
+    // Separate from RESTORED: the UI and render loops both need this edge,
+    // even if no picture arrived while the window was minimized.
+    pub(crate) fn take_gap_reset(&self) -> bool {
+        RESET_GAP.swap(false, Ordering::AcqRel)
+    }
+
+    /// Successful submission to the live layer, not merely a successful decode.
+    pub fn show(&self, pic: Picture) -> ShowResult {
+        let pb = pic.pixel_buffer();
+        if self.layer == 0 || pb.is_null() || CLOSED.load(Ordering::Acquire) {
+            return ShowResult::Skipped;
         }
-        let surface = unsafe { CVPixelBufferGetIOSurface(pic.pixel_buffer()) };
+        let surface = unsafe { CVPixelBufferGetIOSurface(pb) };
         if surface.is_null() {
-            return;
+            return ShowResult::Skipped;
+        }
+        // Serialize the raw layer reference with teardown in run_loop.
+        let mut shown = SHOWN.lock().unwrap();
+        if self.layer != LAYER.load(Ordering::Acquire) || CLOSED.load(Ordering::Acquire) || CLOSE_REQ.load(Ordering::Acquire) {
+            return ShowResult::Skipped;
         }
         let layer = unsafe { &*(self.layer as *const CALayer) };
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         unsafe { layer.setContents(Some(&*(surface as *const AnyObject))) };
         CATransaction::commit();
-        let mut shown = SHOWN.lock().unwrap();
         shown.push_back(pic);
         while shown.len() > 3 {
             shown.pop_front();
+        }
+        // Still refresh the layer while minimized, but don't mark it as seen.
+        if MINIATURIZED.load(Ordering::Acquire) || CLOSED.load(Ordering::Acquire) {
+            ShowResult::CommittedHidden
+        } else {
+            ShowResult::Presented
         }
     }
 }
@@ -91,6 +118,10 @@ static CLOSE_REQ: AtomicBool = AtomicBool::new(false);
 static CLOSED: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN_REQ: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+static TRANSITION: AtomicBool = AtomicBool::new(false);
+static MINIATURIZED: AtomicBool = AtomicBool::new(false);
+static RESTORED: AtomicBool = AtomicBool::new(false);
+static RESET_GAP: AtomicBool = AtomicBool::new(false);
 static CHROME_DIRTY: AtomicBool = AtomicBool::new(true);
 static CURSOR_DIRTY: AtomicBool = AtomicBool::new(true);
 static LAYER: AtomicUsize = AtomicUsize::new(0);
@@ -100,6 +131,8 @@ struct Ui {
     window: Retained<NSWindow>,
     view: Retained<PictureView>,
     target: Retained<Target>,
+    viewer: Option<ViewerSocket>,
+    started_minimized: bool,
     /// What `menus` were last set up for (None: not yet).
     menus_mac: Option<bool>,
     cursor: Option<Retained<NSCursor>>,
@@ -170,28 +203,65 @@ fn modifier_bit(key: u16) -> Option<u64> {
     })
 }
 
-static HELD: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+// AppKit preflight and KeyRouter must both filter via keys::shortcut
+// before the router records a swallowed key-down.
+#[test]
+fn game_mouse_chord_is_forwarded_on_mac() {
+    assert!(!Shortcut::GameMouse.supported_on_current_platform());
+    let keys = Hotkeys::default();
+    let mods = Mods { ctrl: true, alt: true, shift: true, win: false };
+    let vk = u32::from(b'G');
+    assert_eq!(keys::shortcut(keys, vk, mods, true), None);
+    let mut router = KeyRouter::default();
+    for repeat in [false, true] {
+        assert_eq!(router.appkit_down(vk, 0x22, repeat, mods, keys), (None, Route::Remote { scan: 0x22, down: true }));
+    }
+    assert_eq!(router.route(vk, 0x22, false, mods, keys), Route::Remote { scan: 0x22, down: false });
+    let custom = keys.with(Shortcut::GameMouse, Some("Ctrl+Alt+Shift+K".parse().unwrap())).unwrap();
+    assert_eq!(keys::shortcut(custom, b'K'.into(), mods, true), None);
+    assert_eq!(keys::shortcut(custom, b'Q'.into(), mods, true), Some(Shortcut::Quit));
+}
+
+thread_local! {
+    static ROUTER: RefCell<KeyRouter> = RefCell::new(KeyRouter::default());
+    static HOTKEYS: Cell<Hotkeys> = Cell::new(Hotkeys::default());
+    static RESUME_CLICK: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+static PROFILE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static INPUT_RELEASED: AtomicBool = AtomicBool::new(false);
+static MINIMIZE_LOCAL: AtomicBool = AtomicBool::new(false);
 
 /// `Settings::cmd_as_ctrl`, and the settings file it is kept in.
 static CMD_AS_CTRL: AtomicBool = AtomicBool::new(false);
 static SETTINGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-/// Reads how ⌘ and ⌃ go to a PC (`Settings::cmd_as_ctrl`).
-pub fn init_keys(settings: std::path::PathBuf) {
-    CMD_AS_CTRL.store(crate::store::Settings::load(&settings).cmd_as_ctrl, Ordering::Relaxed);
-    let _ = SETTINGS.set(settings);
+/// Local shortcuts use physical modifiers regardless of the PC command-key preference.
+pub fn init_keys(key: &std::path::Path) {
+    let _ = PROFILE.set(profile_id(key));
+    let _ = SETTINGS.set(crate::store::settings_path(key));
+    reload_hotkeys();
 }
 
-fn set_cmd_as_ctrl(on: bool) {
+fn reload_hotkeys() {
+    let Some(path) = SETTINGS.get() else { return };
+    match crate::store::Settings::try_load(path) {
+        Ok(Some(settings)) => {
+            CMD_AS_CTRL.store(settings.cmd_as_ctrl, Ordering::Relaxed);
+            HOTKEYS.set(settings.hotkeys);
+        }
+        Ok(None) => {}
+        Err(e) => log!("settings: {e:#}"),
+    }
+}
+
+fn set_cmd_as_ctrl(on: bool) -> Result<()> {
+    if let Some(path) = SETTINGS.get() {
+        crate::store::Settings::save_cmd_as_ctrl(path, on)?;
+    }
     release_all();
     CMD_AS_CTRL.store(on, Ordering::Relaxed);
-    if let Some(path) = SETTINGS.get() {
-        let mut s = crate::store::Settings::load(path);
-        s.cmd_as_ctrl = on;
-        if let Err(e) = s.save(path) {
-            log!("settings: {e:#}");
-        }
-    }
+    Ok(())
 }
 
 /// The PC key a Mac key is sent as. `mac_to_scan` is the inverse of what a
@@ -213,39 +283,118 @@ fn key_scan(key: u16) -> Option<u16> {
     })
 }
 
-fn send_key(scan: u16, down: bool) {
-    {
-        let mut h = HELD.lock().unwrap();
-        if down {
-            if !h.contains(&scan) {
-                h.push(scan);
-            }
-        } else {
-            h.retain(|&s| s != scan);
-        }
-    }
-    window::send_input(Msg::Key { scan, down });
+fn reset_keys() {
+    ROUTER.with_borrow_mut(|router| {
+        router.clear();
+        router.reset_shortcuts();
+    });
 }
 
 fn release_all() {
-    HELD.lock().unwrap().clear();
+    reset_keys();
     window::send_input(Msg::ReleaseAll);
 }
 
-fn is_local_shortcut(ev: &NSEvent) -> bool {
-    let f = ev.modifierFlags();
-    f.contains(NSEventModifierFlags::Control) && f.contains(NSEventModifierFlags::Command)
+fn local_mods(ev: &NSEvent) -> Mods {
+    let flags = ev.modifierFlags();
+    Mods {
+        ctrl: flags.contains(NSEventModifierFlags::Control),
+        alt: flags.contains(NSEventModifierFlags::Option),
+        shift: flags.contains(NSEventModifierFlags::Shift),
+        win: flags.contains(NSEventModifierFlags::Command),
+    }
+}
+
+fn custom_shortcut(ev: &NSEvent) -> Option<Shortcut> {
+    let vk = crate::hotkeys::mac::vk(ev.keyCode())?;
+    keys::shortcut(HOTKEYS.get(), vk.into(), local_mods(ev), true)
+}
+
+fn set_released(released: bool) {
+    if released {
+        release_all();
+    }
+    INPUT_RELEASED.store(released, Ordering::Release);
+    if let Some(s) = window::STATE.get() {
+        s.focused.store(s.input && !released, Ordering::Relaxed);
+    }
+    cursor_changed();
+    refresh_chrome();
+}
+
+fn input_active() -> bool {
+    window::input() && !INPUT_RELEASED.load(Ordering::Acquire)
+}
+
+fn run_shortcut(action: Shortcut) {
+    if window::is_closed() { return; }
+    match action {
+        Shortcut::Boss => {
+            release_all();
+            // Do not block AppKit on the lobby's request/reply socket.
+            let result = std::thread::Builder::new().name("minimize-local".into()).spawn(|| {
+                if !PROFILE.get().is_some_and(|&id| ViewerSocket::toggle(id)) {
+                    MINIMIZE_LOCAL.store(true, Ordering::Release);
+                }
+            });
+            if result.is_err() { MINIMIZE_LOCAL.store(true, Ordering::Release); }
+        }
+        Shortcut::Fullscreen => toggle_fullscreen(),
+        Shortcut::Release if window::input() => set_released(true),
+        Shortcut::Sas if input_active() && !crate::quality::host_mac() => {
+            reset_keys();
+            window::send_sas();
+        }
+        Shortcut::Quit => window::disconnect(),
+        _ => {}
+    }
 }
 
 // ---- pointer
 
 /// Where the picture is in a view of `bounds` (the stream, fit and centred).
 fn picture_rect(bounds: NSSize) -> NSRect {
-    let (sw, sh) = window::stream_size();
-    let (sw, sh) = (sw.max(1) as f64, sh.max(1) as f64);
+    fit_picture(bounds, window::stream_size())
+}
+
+fn fit_picture(bounds: NSSize, (sw, sh): (u32, u32)) -> NSRect {
+    if sw == 0 || sh == 0 { return NSRect::default(); }
+    let (sw, sh) = (sw as f64, sh as f64);
     let scale = (bounds.width / sw).min(bounds.height / sh);
     let (w, h) = (sw * scale, sh * scale);
     NSRect::new(NSPoint::new((bounds.width - w) / 2.0, (bounds.height - h) / 2.0), NSSize::new(w, h))
+}
+
+// Only the layer's committed surface counts. The initial stream size can be
+// a placeholder, and set_stream runs just after the layer transaction.
+fn committed_size() -> Option<(u32, u32)> {
+    use crate::macmedia::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
+    let shown = SHOWN.try_lock().ok()?;
+    let pb = shown.back()?.pixel_buffer();
+    // SAFETY: show checked the buffer and SHOWN retains it under the lock.
+    Some(unsafe { (CVPixelBufferGetWidth(pb) as u32, CVPixelBufferGetHeight(pb) as u32) })
+}
+
+fn resume_hit(bounds: NSSize, committed: Option<(u32, u32)>, p: NSPoint) -> bool {
+    let Some(size) = committed else { return false };
+    let r = fit_picture(bounds, size);
+    (r.origin.x..r.origin.x + r.size.width).contains(&p.x)
+        && (r.origin.y..r.origin.y + r.size.height).contains(&p.y)
+}
+
+#[test]
+fn resume_hit_excludes_letterbox_and_empty_frames() {
+    let bounds = NSSize::new(1280.0, 720.0);
+    let center = NSPoint::new(640.0, 360.0);
+    assert!(!resume_hit(bounds, None, center));
+    assert!(!resume_hit(bounds, Some((0, 720)), center));
+    assert!(resume_hit(bounds, Some((1280, 720)), center));
+    let hit = |x, y| resume_hit(bounds, Some((960, 720)), NSPoint::new(x, y));
+    assert!(hit(160.0, 0.0));
+    assert!(hit(640.0, 360.0));
+    for (x, y) in [(159.0, 360.0), (1120.0, 360.0), (640.0, -1.0), (640.0, 720.0)] {
+        assert!(!hit(x, y));
+    }
 }
 
 /// A point in the view (flipped: y down) as a stream position.
@@ -297,8 +446,9 @@ define_class!(
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, ev: &NSEvent) -> bool {
-            if is_local_shortcut(ev) {
-                false
+            let mods = local_mods(ev);
+            if (mods.ctrl && mods.win || INPUT_RELEASED.load(Ordering::Acquire)) && custom_shortcut(ev).is_none() {
+                false // Leave AppKit menu equivalents available.
             } else {
                 // ⌘ shortcuts go to the host, not to the menus.
                 self.key(ev, true);
@@ -308,17 +458,22 @@ define_class!(
 
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, ev: &NSEvent) {
+            // AppKit may suppress a Command chord's keyUp. End the chord even if
+            // this shortcut released input; late repeats must stay local.
             let key = ev.keyCode();
+            let down = modifier_bit(key).map(|bit| (ev.modifierFlags().0 as u64) & bit != 0);
+            if down == Some(false) {
+                ROUTER.with_borrow_mut(KeyRouter::reset_shortcuts);
+            }
+            if INPUT_RELEASED.load(Ordering::Acquire) { return; }
             let Some(scan) = key_scan(key) else { return };
             if key == 0x39 {
                 // Caps Lock: one event per toggle.
-                send_key(scan, true);
-                send_key(scan, false);
-                return;
+                window::send_input(Msg::Key { scan, down: true });
+                window::send_input(Msg::Key { scan, down: false });
+            } else if let Some(down) = down {
+                window::send_input(Msg::Key { scan, down });
             }
-            let Some(bit) = modifier_bit(key) else { return };
-            let down = (ev.modifierFlags().0 as u64) & bit != 0;
-            send_key(scan, down);
         }
 
         #[unsafe(method(mouseMoved:))]
@@ -385,6 +540,7 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, ev: &NSEvent) {
+            if INPUT_RELEASED.load(Ordering::Acquire) { return; }
             // Windows units: 120 a notch (3 lines); content follows the
             // fingers as the Mac's own scrolling does.
             let k = if ev.hasPreciseScrollingDeltas() { 2.5 } else { 40.0 };
@@ -413,7 +569,7 @@ define_class!(
                 }
             });
             if let Some(c) = cursor {
-                self.addCursorRect_cursor(self.bounds(), &c);
+                self.addCursorRect_cursor(picture_rect(self.bounds().size), &c);
             }
         }
     }
@@ -427,19 +583,55 @@ impl PictureView {
 
     fn key(&self, ev: &NSEvent, down: bool) {
         let key = ev.keyCode();
-        match key_scan(key) {
-            Some(scan) => send_key(scan, down),
-            None => log!("input: no PC key for Mac key 0x{key:02x}"),
+        let Some(scan) = key_scan(key) else { return };
+        let vk = u32::from(crate::hotkeys::mac::vk(key).unwrap_or(0));
+        let mods = local_mods(ev);
+        let repeat = down && ev.isARepeat();
+        let (release, route) = ROUTER.with_borrow_mut(|r| {
+            if down {
+                r.appkit_down(vk, scan, repeat, mods, HOTKEYS.get())
+            } else {
+                (None, r.route(vk, scan, false, mods, HOTKEYS.get()))
+            }
+        });
+        if let Some(scan) = release && !INPUT_RELEASED.load(Ordering::Acquire) {
+            window::send_input(Msg::Key { scan, down: false });
+        }
+        match route {
+            Route::Shortcut(action) => run_shortcut(action),
+            Route::Monitor(m) if !window::is_closed() => {
+                release_all();
+                window::pick_monitor(m);
+            }
+            Route::Remote { scan, down } if !INPUT_RELEASED.load(Ordering::Acquire) => {
+                window::send_input(Msg::Key { scan, down });
+            }
+            _ => {}
         }
     }
 
     fn pointer(&self, ev: &NSEvent) {
+        if INPUT_RELEASED.load(Ordering::Acquire) { return; }
         let p = self.convertPoint_fromView(ev.locationInWindow(), None);
         let (x, y) = to_stream(self.bounds().size, p);
         window::send_input(Msg::MouseMove { x, y });
     }
 
     fn button(&self, ev: &NSEvent, button: u8, down: bool) {
+        if INPUT_RELEASED.load(Ordering::Acquire) {
+            if down && button == 0 && !TRANSITION.load(Ordering::Acquire) {
+                let p = self.convertPoint_fromView(ev.locationInWindow(), None);
+                if !resume_hit(self.bounds().size, committed_size(), p) { return; }
+                reset_keys();
+                RESUME_CLICK.set(Some(button));
+                set_released(false);
+            }
+            return;
+        }
+        if RESUME_CLICK.get() == Some(button) {
+            RESUME_CLICK.set(None);
+            if !down { return; }
+        }
         self.pointer(ev);
         window::send_input(Msg::MouseButton { button, down });
     }
@@ -482,6 +674,7 @@ struct TargetState {
     badge: RefCell<Option<Retained<NSToolbarItem>>>,
     watching: Cell<bool>,
     window_baseline: Cell<Option<u64>>,
+    guide: Cell<Option<Retained<NSWindow>>>,
 }
 
 fn privacy_status() -> session_menu::PrivacyStatus {
@@ -947,9 +1140,9 @@ define_class!(
                 item.setState(on(crate::quality::lock_on_disconnect()));
                 window::input() && window::privacy_allowed() && !window::privacy_screen()
             } else if action == Some(sel!(sendSas:)) {
-                window::input() && !crate::quality::host_mac()
+                input_active() && !crate::quality::host_mac()
             } else if action == Some(sel!(sendShortcut:)) {
-                window::input() && crate::quality::host_mac()
+                input_active() && crate::quality::host_mac()
             } else if action == Some(sel!(toggleSharp:)) {
                 item.setState(on(crate::quality::choice().sharp));
                 crate::quality::streaming().is_some_and(|(_, s)| s.can444)
@@ -984,6 +1177,7 @@ define_class!(
                 window::request_remote_windows(false);
             }
             release_all();
+            reset_local_cursor();
             CLOSED.store(true, Ordering::SeqCst);
             if let Some(s) = window::STATE.get() {
                 s.closed.store(true, Ordering::SeqCst);
@@ -993,27 +1187,79 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _n: &NSNotification) {
             if let Some(s) = window::STATE.get() {
-                s.focused.store(s.input, Ordering::Relaxed);
+                s.focused.store(s.input && !INPUT_RELEASED.load(Ordering::Acquire), Ordering::Relaxed);
             }
+            cursor_changed();
         }
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _n: &NSNotification) {
             // Keys held when the window loses the keyboard would stay down on the host.
             release_all();
+            RESUME_CLICK.set(None);
+            reset_local_cursor();
             if let Some(s) = window::STATE.get() {
                 s.focused.store(false, Ordering::Relaxed);
             }
         }
 
+        #[unsafe(method(windowDidMiniaturize:))]
+        fn window_did_miniaturize(&self, _n: &NSNotification) {
+            MINIATURIZED.store(true, Ordering::Release);
+            reset_local_cursor();
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn window_did_deminiaturize(&self, _n: &NSNotification) {
+            RESET_GAP.store(true, Ordering::Release);
+            MINIATURIZED.store(false, Ordering::Release);
+            RESTORED.store(true, Ordering::Release);
+            cursor_changed();
+        }
+
+        #[unsafe(method(windowDidEndSheet:))]
+        fn window_did_end_sheet(&self, _n: &NSNotification) {
+            self.ivars().guide.set(None);
+        }
+
+        #[unsafe(method(windowWillEnterFullScreen:))]
+        fn window_will_enter_full_screen(&self, _n: &NSNotification) {
+            TRANSITION.store(true, Ordering::Release);
+            release_all();
+            reset_local_cursor();
+        }
+
+        #[unsafe(method(windowWillExitFullScreen:))]
+        fn window_will_exit_full_screen(&self, _n: &NSNotification) {
+            TRANSITION.store(true, Ordering::Release);
+            release_all();
+            reset_local_cursor();
+        }
+
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn failed_to_enter(&self, _win: &NSWindow) {
+            TRANSITION.store(false, Ordering::Release);
+            cursor_changed();
+        }
+
+        #[unsafe(method(windowDidFailToExitFullScreen:))]
+        fn failed_to_exit(&self, _win: &NSWindow) {
+            TRANSITION.store(false, Ordering::Release);
+            cursor_changed();
+        }
+
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_full_screen(&self, _n: &NSNotification) {
             FULLSCREEN.store(true, Ordering::SeqCst);
+            TRANSITION.store(false, Ordering::Release);
+            cursor_changed();
         }
 
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_full_screen(&self, _n: &NSNotification) {
             FULLSCREEN.store(false, Ordering::SeqCst);
+            TRANSITION.store(false, Ordering::Release);
+            reset_local_cursor();
         }
 
         #[unsafe(method(windowDidResize:))]
@@ -1044,10 +1290,25 @@ define_class!(
             }
             let alert = NSAlert::new(self.mtm());
             alert.setMessageText(&NSString::from_str(tr("快捷键指南", "Keyboard Shortcuts")));
-            let shortcuts = tr(
-                "⌃⌘F 全屏 · ⌃⌘W 断开 · ⌃⌘Q 断开并退出",
-                "⌃⌘F full screen · ⌃⌘W disconnect · ⌃⌘Q disconnect and quit",
-            );
+            let bindings = HOTKEYS.get();
+            let mut shortcuts = String::new();
+            for action in Shortcut::ALL {
+                if !action.supported_on_current_platform() { continue; }
+                let title = match action {
+                    Shortcut::Boss => tr("最小化 / 恢复本机窗口", "Minimize / restore local windows"),
+                    Shortcut::Fullscreen => tr("进入 / 退出全屏", "Toggle fullscreen"),
+                    Shortcut::Release if window::input() => tr("释放键鼠，点击画面恢复", "Release input; click to resume"),
+                    Shortcut::Sas if window::input() && !crate::quality::host_mac() => tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
+                    Shortcut::Quit => tr("断开连接", "Disconnect"),
+                    _ => continue,
+                };
+                let key = bindings.get(action).map_or_else(|| tr("已禁用", "Disabled").to_owned(), |h| h.label());
+                shortcuts.push_str(&format!("{title}   {key}\n"));
+            }
+            shortcuts.push_str(tr(
+                "切换显示器   Ctrl+Option+Shift+← / → / 1–9\n菜单：⌃⌘F 全屏，⌃⌘W / ⌃⌘Q 断开",
+                "Switch display   Ctrl+Option+Shift+← / → / 1–9\nMenu: ⌃⌘F full screen, ⌃⌘W / ⌃⌘Q disconnect",
+            ));
             let keys = if crate::quality::host_mac() {
                 tr("⌘、⌃、⌥ 原样发送到另一台 Mac。", "⌘, ⌃ and ⌥ retain their meanings on the remote Mac.")
             } else if CMD_AS_CTRL.load(Ordering::Relaxed) {
@@ -1063,6 +1324,7 @@ define_class!(
             };
             alert.setInformativeText(&NSString::from_str(&format!("{shortcuts}\n\n{keys}")));
             alert.addButtonWithTitle(&NSString::from_str(tr("好", "OK")));
+            self.ivars().guide.set(Some(alert.window()));
             alert.beginSheetModalForWindow_completionHandler(&owner, None);
         }
 
@@ -1073,15 +1335,13 @@ define_class!(
 
         #[unsafe(method(sendSas:))]
         fn send_sas(&self, _sender: Option<&AnyObject>) {
-            if window::input() && !crate::quality::host_mac() {
-                window::send_sas();
-            }
+            run_shortcut(Shortcut::Sas);
         }
 
         /// A Mac host's shortcut (`mac_keys::SHORTCUTS[tag]`).
         #[unsafe(method(sendShortcut:))]
         fn send_shortcut(&self, sender: Option<&NSMenuItem>) {
-            if !window::input() || !crate::quality::host_mac() {
+            if !input_active() || !crate::quality::host_mac() {
                 return;
             }
             let Some(k) = sender.and_then(|it| crate::mac_keys::SHORTCUTS.get(it.tag().max(0) as usize)) else { return };
@@ -1149,8 +1409,9 @@ define_class!(
         #[unsafe(method(toggleCmdAsCtrl:))]
         fn toggle_cmd_as_ctrl(&self, sender: Option<&NSMenuItem>) {
             let on = !CMD_AS_CTRL.load(Ordering::Relaxed);
-            set_cmd_as_ctrl(on);
-            if let Some(item) = sender {
+            if let Err(e) = set_cmd_as_ctrl(on) {
+                log!("settings: {e:#}");
+            } else if let Some(item) = sender {
                 item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
             }
         }
@@ -1316,11 +1577,26 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     let Some(mtm) = MainThreadMarker::new() else {
         bail!("the session window must be made on the main thread");
     };
+    // Subscribe before asking the lobby: a viewer may have been connecting
+    // when the boss key was pressed. Keep this same socket through run_loop.
+    let (viewer, mut started_minimized) = if let Some(&profile) = PROFILE.get() {
+        let socket = ViewerSocket::open(profile)?;
+        (Some(socket), ViewerSocket::initial_minimized(profile)?)
+    } else {
+        (None, false)
+    };
     *state.title.lock().unwrap() = title.to_string();
     window::init_state(state)?;
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    // finishLaunching itself normally activates the app. Suppress that
+    // implicit activation until the final socket poll decides visibility.
+    if !app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited) {
+        bail!("cannot launch the viewer without activating it");
+    }
     app.finishLaunching();
+    if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+        bail!("cannot enable the session window");
+    }
     let target = Target::new(mtm);
     build_menus(mtm, &app, &target);
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(client.0 as f64, client.1 as f64));
@@ -1352,12 +1628,33 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     win.setToolbar(Some(&toolbar));
     win.setContentSize(rect.size);
     win.center();
-    win.makeKeyAndOrderFront(None);
+    if let Some(socket) = &viewer {
+        let (reload, latest) = socket.poll();
+        if reload {
+            reload_hotkeys();
+        }
+        if let Some(on) = latest {
+            started_minimized = on;
+        }
+    }
     win.makeFirstResponder(Some(&view));
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
+    if started_minimized {
+        MINIATURIZED.store(true, Ordering::Release);
+        // Put it on the screen list without making it key or flashing a
+        // frame. The Dock restore edge makes the window opaque again.
+        win.setAlphaValue(0.0);
+        win.orderBack(None);
+        win.miniaturize(None);
+    } else {
+        win.makeKeyAndOrderFront(None);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
     UI.with_borrow_mut(|ui| {
-        *ui = Some(Ui { app, window: win, view, target, menus_mac: None, cursor: None, cursor_gen: u64::MAX });
+        *ui = Some(Ui {
+            app, window: win, view, target, viewer, started_minimized,
+            menus_mac: None, cursor: None, cursor_gen: u64::MAX,
+        });
     });
     Ok(Handle { layer: layer_ptr })
 }
@@ -1406,6 +1703,8 @@ fn update_chrome(win: &NSWindow, target: &Target) {
     let mut title = window::name();
     if let Some(why) = &info.closed {
         title = format!("{title} — {why}");
+    } else if INPUT_RELEASED.load(Ordering::Acquire) {
+        title = format!("{title} — {}", tr("键鼠已释放，点击画面恢复", "Input released; click the picture to resume"));
     } else if !info.badge.is_empty() {
         title = format!("{title} — {}", info.badge);
     }
@@ -1417,68 +1716,153 @@ fn update_chrome(win: &NSWindow, target: &Target) {
     }
 }
 
-/// The host's cursor as an NSCursor at the size it has on the host's screen.
+fn reset_local_cursor() {
+    NSCursor::arrowCursor().set();
+    cursor_changed();
+}
+
+/// Snapshot the image before calling AppKit. A missing shape is not a hide request.
 fn build_cursor(view: &PictureView) -> Option<Retained<NSCursor>> {
-    let g = window::CURSORS.lock().unwrap();
-    let c = g.as_ref()?;
-    let img = if c.hidden { None } else { c.current.and_then(|id| c.shapes.get(&id)) };
-    let bounds = view.bounds().size;
-    let pic = picture_rect(bounds);
-    let Some(img) = img else {
-        // Hidden on the host: an empty cursor here.
-        let empty = NSImage::initWithSize(NSImage::alloc(), NSSize::new(1.0, 1.0));
-        return Some(NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &empty, NSPoint::new(0.0, 0.0)));
+    use window::CursorChoice;
+    if INPUT_RELEASED.load(Ordering::Acquire) {
+        return Some(NSCursor::arrowCursor());
+    }
+    let choice = window::CURSORS.lock().unwrap().as_ref().map(window::Cursors::choice);
+    let img = match choice {
+        None | Some(CursorChoice::Arrow) => return Some(NSCursor::arrowCursor()),
+        Some(CursorChoice::Hidden) => {
+            let clear = cg_image_bgra(&[0; 4], 1, 1)?;
+            let empty = NSImage::initWithCGImage_size(NSImage::alloc(), &clear, NSSize::new(1.0, 1.0));
+            return Some(NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &empty, NSPoint::new(0.0, 0.0)));
+        }
+        Some(CursorChoice::Image(img)) => img,
     };
+    let pic = picture_rect(view.bounds().size);
     let (current, list) = window::monitors_list();
     let host_w = list.get(current).map(|m| m.width).filter(|&w| w > 0).unwrap_or(window::stream_size().0).max(1) as f64;
     let scale = pic.size.width / host_w;
     let (dw, dh) = img.display_size();
     let size = NSSize::new((dw as f64 * scale).max(4.0), (dh as f64 * scale).max(4.0));
-    let bgra = crate::cursor::to_bgra(img);
+    let bgra = crate::cursor::to_bgra(&img);
     let (w, h) = (img.width as usize, img.height as usize);
-    let cg = unsafe { cg_image_bgra(&bgra, w, h)? };
+    let cg = cg_image_bgra(&bgra, w, h)?;
     let ns = NSImage::initWithCGImage_size(NSImage::alloc(), &cg, size);
     let hot = NSPoint::new(img.hot_x as f64 * size.width / w as f64, img.hot_y as f64 * size.height / h as f64);
     Some(NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &ns, hot))
 }
 
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
-    fn CGColorSpaceRelease(cs: *mut c_void);
-    fn CGDataProviderCreateWithData(info: *mut c_void, data: *const c_void, size: usize, release: *const c_void) -> *mut c_void;
-    fn CGDataProviderRelease(p: *mut c_void);
-    fn CGImageCreate(
-        width: usize,
-        height: usize,
-        bits_per_component: usize,
-        bits_per_pixel: usize,
-        bytes_per_row: usize,
-        space: *mut c_void,
-        info: u32,
-        provider: *mut c_void,
-        decode: *const f64,
-        interpolate: bool,
-        intent: i32,
-    ) -> *mut objc2_core_graphics::CGImage;
+/// CFData owns its copy; the provider and image keep it alive for exactly as
+/// long as needed. Retained references are released on every early return.
+fn cg_image_bgra(px: &[u8], w: usize, h: usize) -> Option<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>> {
+    use objc2_core_foundation::CFData;
+    use objc2_core_graphics::{
+        CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    };
+    let stride = w.checked_mul(4)?;
+    if px.is_empty() || stride.checked_mul(h)? != px.len() { return None; }
+    let data = CFData::from_bytes(px);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    let space = CGColorSpace::new_device_rgb()?;
+    let info = CGBitmapInfo(CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0);
+    // SAFETY: the owned data covers every row, and no decode array is supplied.
+    unsafe {
+        CGImage::new(w, h, 8, 32, stride, Some(&space), info, Some(&provider),
+                     std::ptr::null(), false, CGColorRenderingIntent::RenderingIntentDefault)
+    }
 }
 
-/// A CGImage from premultiplied BGRA (copied: the image may outlive `px`).
-unsafe fn cg_image_bgra(px: &[u8], w: usize, h: usize) -> Option<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>> {
-    unsafe {
-        let data = Box::leak(px.to_vec().into_boxed_slice());
-        let cs = CGColorSpaceCreateDeviceRGB();
-        let provider = CGDataProviderCreateWithData(std::ptr::null_mut(), data.as_ptr() as *const c_void, data.len(), std::ptr::null());
-        let img = CGImageCreate(w, h, 8, 32, w * 4, cs, 2 | (2 << 12), provider, std::ptr::null(), false, 0);
-        CGDataProviderRelease(provider);
-        CGColorSpaceRelease(cs);
-        std::ptr::NonNull::new(img).map(|p| objc2_core_foundation::CFRetained::from_raw(p))
+#[test]
+fn cursor_pixels_are_owned_and_validated() {
+    assert!(cg_image_bgra(&[0; 3], 1, 1).is_none());
+    use objc2_core_graphics::{CGDataProvider, CGImage};
+    let image = {
+        let mut pixels = vec![1, 2, 3, 255];
+        let cg = cg_image_bgra(&pixels, 1, 1).unwrap();
+        pixels.fill(0);
+        cg
+    };
+    let provider = CGImage::data_provider(Some(&image)).unwrap();
+    let data = CGDataProvider::data(Some(&provider)).unwrap();
+    assert_eq!(data.to_vec(), [1, 2, 3, 255]);
+}
+
+/// Only restore windows minimized by the user's group shortcut. Native
+/// fullscreen must finish exiting before AppKit can minimize the window.
+#[derive(Default)]
+struct GroupWindows {
+    requested: bool,
+    minimized: bool,
+    was_full: bool,
+}
+
+impl GroupWindows {
+    fn update(&mut self, win: &NSWindow, target: &Target, request: Option<bool>) {
+        // A manual Dock restore is an explicit local override, including
+        // when this viewer was started without a lobby.
+        if RESTORED.swap(false, Ordering::AcqRel) {
+            win.setAlphaValue(1.0);
+            // Programmatic restore clears requested before deminiaturize.
+            if self.requested && request.is_none() && let Some(&profile) = PROFILE.get() {
+                ViewerSocket::restored(profile);
+            }
+            self.requested = false;
+            self.minimized = false;
+        }
+        if let Some(on) = request {
+            self.requested = on;
+        }
+        if TRANSITION.load(Ordering::Acquire) { return; }
+        if self.requested && !self.minimized {
+            if let Some(sheet) = win.attachedSheet() {
+                // End only our own sheet, once. AppKit detaches it asynchronously;
+                // keep requested set and resume after the sheet is gone.
+                if let Some(guide) = target.ivars().guide.take() && std::ptr::eq(&*guide, &*sheet) {
+                    win.endSheet(&sheet);
+                }
+                return;
+            }
+            if win.isMiniaturized() || !win.isVisible() {
+                return;
+            }
+            release_all();
+            reset_local_cursor();
+            if fullscreen() {
+                if self.was_full {
+                    // AppKit declined the previous full screen exit.
+                    *self = Self::default();
+                    return;
+                }
+                self.was_full = true;
+                win.toggleFullScreen(None);
+            } else {
+                self.minimized = true;
+                win.miniaturize(None);
+            }
+        } else if !self.requested {
+            if std::mem::take(&mut self.minimized) && win.isMiniaturized() {
+                win.deminiaturize(None);
+            }
+            if self.was_full && !win.isMiniaturized() && !fullscreen() {
+                self.was_full = false;
+                win.toggleFullScreen(None);
+            }
+        }
     }
 }
 
 /// Runs the window's events until it is closed.
 pub fn run_loop() {
     let Some(mtm) = MainThreadMarker::new() else { return };
+    let (viewer, started_minimized) = UI.with_borrow_mut(|slot| {
+        let ui = slot.as_mut().expect("run_loop after create");
+        (ui.viewer.take(), ui.started_minimized)
+    });
+    reload_hotkeys();
+    let mut group = GroupWindows {
+        requested: started_minimized,
+        minimized: started_minimized,
+        was_full: false,
+    };
     loop {
         autoreleasepool(|_| {
             let app = NSApplication::sharedApplication(mtm);
@@ -1507,7 +1891,18 @@ pub fn run_loop() {
                 win.close();
                 return;
             }
-            if FULLSCREEN_REQ.swap(false, Ordering::SeqCst) {
+            let (reload, mut minimize) = viewer.as_ref().map(ViewerSocket::poll).unwrap_or_default();
+            if reload {
+                release_all();
+                reload_hotkeys();
+            }
+            if MINIMIZE_LOCAL.swap(false, Ordering::AcqRel) {
+                minimize = Some(true);
+            }
+            group.update(&win, &target, minimize);
+            if !TRANSITION.load(Ordering::Acquire) && FULLSCREEN_REQ.swap(false, Ordering::SeqCst)
+                && !win.isMiniaturized() && !group.requested
+            {
                 win.toggleFullScreen(None);
             }
             if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
@@ -1520,7 +1915,11 @@ pub fn run_loop() {
                 }
             }
             if cursor_changed {
-                let next = build_cursor(&view);
+                let next = if win.isKeyWindow() && !TRANSITION.load(Ordering::Acquire) {
+                    build_cursor(&view).or_else(|| Some(NSCursor::arrowCursor()))
+                } else {
+                    None
+                };
                 let old = UI.with_borrow_mut(|slot| slot.as_mut().and_then(|ui| std::mem::replace(&mut ui.cursor, next)));
                 drop(old);
                 win.invalidateCursorRectsForView(&view);
@@ -1532,4 +1931,12 @@ pub fn run_loop() {
     }
     let released = UI.with_borrow_mut(Option::take);
     drop(released);
+    let layer = {
+        let mut shown = SHOWN.lock().unwrap();
+        let raw = LAYER.swap(0, Ordering::AcqRel) as *mut CALayer;
+        shown.clear();
+        // SAFETY: take back the single retain from create after the last show.
+        unsafe { Retained::from_raw(raw) }
+    };
+    drop(layer);
 }

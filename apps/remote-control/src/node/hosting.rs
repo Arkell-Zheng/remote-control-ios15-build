@@ -22,6 +22,8 @@ impl Shared {
         self.files.disconnect(peer);
         #[cfg(all(windows, win_mac_desktop))]
         let generation = self.privacy.session_generation();
+        #[cfg(all(not(windows), win_mac_desktop))]
+        let mac_token = if peer.is_none() { self.privacy.prepare_host_disconnect() } else { None };
         drop(st);
         self.changed();
         #[cfg(win_mac_desktop)]
@@ -38,8 +40,8 @@ impl Shared {
                     if let Err(e) = privacy.disable_from_peer(&id.to_string(), true) {
                         log!("privacy: revoke failed: {e:#}");
                     }
-                } else {
-                    privacy.on_host_disconnect();
+                } else if let Some(token) = mac_token {
+                    privacy.on_host_disconnect_token(token);
                 }
             }) {
                 log!("privacy: could not start {name}: {e:#}");

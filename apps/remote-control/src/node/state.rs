@@ -175,18 +175,25 @@ impl Shared {
     }
 
     /// Local UI preference only; never announces a relay or changes host state.
-    #[cfg(all(windows, win_mac_desktop))]
+    #[cfg(win_mac_desktop)]
     pub(super) fn set_hotkeys(&self, keys: crate::hotkeys::Hotkeys) -> Result<String> {
         let mut st = self.st.lock().unwrap();
         st.settings.save_hotkeys(&store::settings_path(&self.opts.key), keys)?;
         Ok(st.settings.hotkeys.ipc_fields())
     }
 
-    /// Settings changed in `st` (the relays were `before`): saved, every
-    /// device hears of it, and the endpoint uses the relays now in them.
+    pub(super) fn settings_changed(self: &Arc<Self>, st: &mut St, before: net::Relays) {
+        if let Err(e) = st.settings.save_node(&store::settings_path(&self.opts.key)) {
+            let prefix = crate::i18n::tr("设置保存失败：", "Failed to save settings: ");
+            self.notice(st, format!("{prefix}{e:#}"));
+        }
+        self.publish_settings(st, before);
+    }
+
+    /// Update live LAN discovery and relay selection after a settings change.
     /// Another relay in use voids the connection codes not used yet: they
     /// point at where this computer no longer is.
-    pub(super) fn settings_changed(self: &Arc<Self>, st: &mut St, before: net::Relays) {
+    pub(super) fn publish_settings(self: &Arc<Self>, st: &mut St, before: net::Relays) {
         let visible = self.lan_open(st);
         let toggled = self.lan_visibility.send_if_modified(|old| {
             if *old == visible { return false; }
@@ -201,11 +208,6 @@ impl Shared {
                     conn.close(0u32.into(), b"lan discovery disabled");
                 }
             }
-        }
-        if let Err(e) = st.settings.save(&store::settings_path(&self.opts.key)) {
-            let prefix = crate::i18n::tr("设置保存失败：", "Failed to save settings: ");
-            let msg = format!("{prefix}{e:#}");
-            self.notice(st, msg);
         }
         for p in st.peers.values() {
             p.wake.notify_one();

@@ -352,6 +352,8 @@ pub fn on_host_audio_state(volume: u8, muted: bool) {
         let guard_active = s.host_vol_dragging
             || s.last_host_vol_cmd_at.is_some_and(|t| t.elapsed() < HOST_VOL_ECHO_GUARD);
         if guard_active {
+            // An echo may predate the final target. Do not replay it after the drag:
+            // macOS sends a fresh speaker snapshot on subsequent volume polls.
             return;
         }
         let state_changed = s.reported_host_vol != Some(vol) || s.reported_host_muted != Some(muted);
@@ -391,6 +393,10 @@ pub fn set_host_volume_live(vol: u8) {
         let prev_disp = HOST_DISPLAY_VOLUME.swap(vol, Ordering::Relaxed);
         let prev_muted = HOST_MUTED.swap(vol == 0, Ordering::Relaxed);
         let prev_hv = s.choice.host_volume;
+        // A new gesture may retry the same target before the next host snapshot.
+        if !s.host_vol_dragging {
+            s.last_host_vol_sent_val = None;
+        }
         s.host_vol_dragging = true;
         s.choice.host_volume = vol;
         s.reported_host_muted = None;
@@ -520,6 +526,32 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Msg::Audio(c)) if c.host_volume == 42));
         on_host_audio_state(68, true); // Stale echo while dragging.
         assert_eq!(choice().host_volume, 42);
+        {
+            let mut guard = STATE.lock().unwrap();
+            let s = guard.as_mut().unwrap();
+            s.host_vol_dragging = false;
+            s.last_host_vol_cmd_at = Some(Instant::now());
+        }
+        on_host_audio_state(68, true); // Still guarded after mouse-up.
+        assert_eq!(display_host_volume(), 42);
+        STATE.lock().unwrap().as_mut().unwrap().last_host_vol_cmd_at = Instant::now().checked_sub(HOST_VOL_ECHO_GUARD);
+        on_host_audio_state(68, true); // Same authoritative state, sampled after the guard.
+        assert_eq!(display_host_volume(), 0);
+        assert_eq!(choice().host_volume, HOST_VOL_UNCHANGED);
+        assert!(rx.try_recv().is_err());
+
+        // Repeating a value sends it again across gestures, not within one drag.
+        {
+            let mut guard = STATE.lock().unwrap();
+            let s = guard.as_mut().unwrap();
+            s.last_host_vol_sent_val = Some(42);
+            s.last_host_vol_sent = Instant::now().checked_sub(HOST_VOL_THROTTLE);
+        }
+        set_host_volume_live(42);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Audio(c)) if c.host_volume == 42));
+        STATE.lock().unwrap().as_mut().unwrap().last_host_vol_sent = Instant::now().checked_sub(HOST_VOL_THROTTLE);
+        set_host_volume_live(42);
+        assert!(rx.try_recv().is_err());
         *STATE.lock().unwrap() = previous;
         HOST_DISPLAY_VOLUME.store(old_display, Ordering::Relaxed);
         HOST_MUTED.store(old_mute, Ordering::Relaxed);

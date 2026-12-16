@@ -1,12 +1,25 @@
 use super::*;
+use crate::hotkeys::Action;
 
-#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(super) struct HotkeyRecording {
+    action: Action,
+    boss_was_registered: bool,
+}
+
+impl HotkeyRecording {
+    fn restore_boss(self) -> bool {
+        self.boss_was_registered || self.action == Action::Boss
+    }
+}
+
 impl App {
     pub(super) fn cancel_hotkey_recording(&mut self) {
-        if self.recording.take().is_some() {
+        if let Some(recording) = self.recording.take() {
             host::record_hotkey(false);
-            if let Some(keys) = self.hotkeys
-                && let Err(e) = super::super::tray::set_boss_key(keys.get(crate::hotkeys::Action::Boss))
+            if recording.restore_boss()
+                && let Some(keys) = self.hotkeys
+                && let Err(e) = super::super::tray::set_boss_key(keys.get(Action::Boss))
             {
                 self.toast(Tone::Err, format!("{e:#}"));
             }
@@ -14,7 +27,7 @@ impl App {
     }
 
     fn hotkey_settings(&mut self, ui: &mut egui::Ui) {
-        use crate::hotkeys::{Action, Hotkey, Hotkeys};
+        use crate::hotkeys::{Hotkey, Hotkeys};
         ui.add_space(22.0);
         set_head(ui, tr("快捷键", "Keyboard shortcuts"), None);
         if self.hotkeys.is_none()
@@ -30,7 +43,7 @@ impl App {
         }
         let Some(keys) = self.hotkeys else { return };
         let mut update = None;
-        if let Some(action) = self.recording
+        if let Some(HotkeyRecording { action, .. }) = self.recording
             && let Some((vk, mods)) = host::recorded_hotkey()
         {
             if (vk, mods) == (0x1b, 0) {
@@ -44,15 +57,18 @@ impl App {
                 }
             }
         }
-        let boss_summary = keys.get(Action::Boss).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.to_string());
-        let fs_summary = keys.get(Action::Fullscreen).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.to_string());
+        let boss_summary = keys.get(Action::Boss).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.label());
+        let fs_summary = keys.get(Action::Fullscreen).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.label());
+        #[cfg(target_os = "macos")]
+        let summary = format!("{} {boss_summary} · {} {fs_summary}", tr("最小化", "Minimize"), tr("全屏", "Fullscreen"));
+        #[cfg(windows)]
         let summary = if is_en() {
             format!("Boss {boss_summary} · Fullscreen {fs_summary}")
         } else {
             format!("老板键 {boss_summary} · 全屏 {fs_summary}")
         };
         let open = self.hotkeys_open;
-        let current_rec = self.recording;
+        let current_rec = self.recording.map(|r| r.action);
         let mut toggle_open = false;
         let mut start_record: Option<Action> = None;
         let mut cancel_record = false;
@@ -84,9 +100,17 @@ impl App {
                 ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, c.sep));
                 Frame::NONE.inner_margin(Margin { left: 48, right: 20, top: 6, bottom: 10 }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    for (i, action) in Action::ALL.into_iter().enumerate() {
+                    let actions = Action::ALL.into_iter().filter(|a| a.supported_on_current_platform());
+                    for (i, action) in actions.enumerate() {
                         let label = match action {
+                            #[cfg(windows)]
                             Action::Boss => tr("老板键（全局）", "Boss mode (global)"),
+                            #[cfg(target_os = "macos")]
+                            Action::Boss if current_rec.is_none() && keys.get(action).is_some()
+                                && !super::super::tray::boss_registered() =>
+                                tr("最小化窗口（全局键不可用）", "Minimize (global unavailable)"),
+                            #[cfg(target_os = "macos")]
+                            Action::Boss => tr("最小化 / 恢复本机窗口（全局）", "Minimize / restore local windows (global)"),
                             Action::Fullscreen => tr("进入 / 退出全屏", "Toggle fullscreen"),
                             Action::Release => tr("释放键鼠焦点", "Release input"),
                             Action::Sas => tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
@@ -121,7 +145,7 @@ impl App {
                                 } else {
                                     let text = binding.map_or_else(
                                         || tr("未设置", "Disabled").to_owned(),
-                                        |h| h.to_string(),
+                                        |h| h.label(),
                                     );
                                     let btn = if binding.is_some() {
                                         Btn::new(&text)
@@ -171,12 +195,24 @@ impl App {
         if cancel_record {
             self.cancel_hotkey_recording();
         } else if let Some(action) = start_record {
-            if self.recording.is_some() {
-                self.recording = Some(action);
+            if let Some(recording) = &mut self.recording {
+                recording.action = action;
             } else {
+                #[cfg(target_os = "macos")]
+                let boss_was_registered = super::super::tray::boss_registered();
+                // The Windows binding lives on the tray thread. Reapplying the
+                // current key is idempotent and detects a startup conflict.
+                #[cfg(windows)]
+                let boss_was_registered = keys.get(Action::Boss).is_some_and(|key| {
+                    if let Err(e) = super::super::tray::set_boss_key(Some(key)) {
+                        crate::log!("lobby: global shortcut unavailable before recording: {e:#}");
+                        return false;
+                    }
+                    true
+                });
                 match super::super::tray::set_boss_key(None) {
                     Ok(()) => {
-                        self.recording = Some(action);
+                        self.recording = Some(HotkeyRecording { action, boss_was_registered });
                         host::record_hotkey(true);
                     }
                     Err(e) => self.toast(Tone::Err, format!("{e:#}")),
@@ -184,13 +220,13 @@ impl App {
             }
         }
         if let Some(next) = update {
-            let was_recording = self.recording.take().is_some();
-            if was_recording { host::record_hotkey(false); }
+            let recording = self.recording.take();
+            if recording.is_some() { host::record_hotkey(false); }
             match self.b.set_hotkeys(keys, next) {
                 Ok(()) => self.hotkeys = Some(next),
                 Err(e) => {
                     self.toast(Tone::Err, format!("{e:#}"));
-                    if was_recording
+                    if recording.is_some_and(HotkeyRecording::restore_boss)
                         && let Err(e) = super::super::tray::set_boss_key(keys.get(Action::Boss))
                     {
                         self.toast(Tone::Err, format!("{e:#}"));
@@ -199,6 +235,18 @@ impl App {
             }
         }
     }
+}
+
+#[test]
+fn cancel_recording_restores_only_owned_or_edited_boss_key() {
+    let mut recording = HotkeyRecording { action: Action::Fullscreen, boss_was_registered: false };
+    assert!(!recording.restore_boss());
+    recording.action = Action::Boss;
+    assert!(recording.restore_boss());
+    recording.action = Action::Release;
+    assert!(!recording.restore_boss());
+    recording.boss_was_registered = true;
+    assert!(recording.restore_boss());
 }
 
 impl App {
@@ -407,7 +455,6 @@ impl App {
                     });
             });
         }
-        #[cfg(windows)]
         if !backend::PREVIEW { self.hotkey_settings(ui); }
         ui.add_space(22.0);
         set_head(ui, tr("网络与发现", "Network & Discovery"), None);

@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Result, bail};
@@ -252,19 +252,20 @@ fn pct_to_scalar(pct: u8) -> f32 {
 /// prior volume or mute state is not restored on disconnect.
 pub struct HostVolumeGuard {
     target: u8,
+    last_attempted: Option<(u32, u8)>,
     last_applied: Option<(u32, u8)>,
     last_reported: Option<(u8, bool)>,
-    apply_failed: bool,
 }
 
 impl HostVolumeGuard {
     pub fn new() -> Self {
-        Self { target: HOST_VOL_UNCHANGED, last_applied: None, last_reported: None, apply_failed: false }
+        Self { target: HOST_VOL_UNCHANGED, last_attempted: None, last_applied: None, last_reported: None }
     }
 
     pub fn invalidate_applied(&mut self) {
+        // Only a new command generation calls this. Polls must not retry a rejection.
+        self.last_attempted = None;
         self.last_applied = None;
-        self.apply_failed = false;
     }
 
     pub fn is_output_silenced(&self) -> bool {
@@ -273,45 +274,29 @@ impl HostVolumeGuard {
 
     pub fn set_target(&mut self, target: u8) -> Option<(u8, bool)> {
         let target = normalize_host_target(target);
-        let prev_target = self.target;
+        if self.target == target && (target == HOST_VOL_UNCHANGED || self.last_attempted.is_some()) {
+            return None;
+        }
         self.target = target;
-        if target == HOST_VOL_UNCHANGED {
-            self.apply_failed = false;
-            if prev_target == HOST_VOL_UNCHANGED && self.last_applied.is_none() {
-                return None;
-            }
-            self.last_applied = None;
-            return self.sample_state();
-        }
-        if self.last_applied.is_some_and(|(_, t)| t == target) {
-            return None;
-        }
-        if self.apply_failed && prev_target == target {
-            return None;
-        }
-        self.apply_target()
+        self.last_attempted = None;
+        self.last_applied = None;
+        self.sample_state(false)
     }
 
     pub fn poll(&mut self) -> Option<(u8, bool)> {
-        if self.target <= 100
-            && let Some(dev) = default_output_device()
-            && self.last_applied.map(|(d, _)| d) != Some(dev)
-        {
-            return self.apply_target();
-        }
-        self.sample_state()
+        self.sample_state(true)
     }
 
-    fn apply_target(&mut self) -> Option<(u8, bool)> {
-        let target = self.target;
-        if target > 100 {
-            return None;
+    fn apply_once(&mut self, dev: u32, write: impl FnOnce(u32, u8) -> bool) {
+        let key = (dev, self.target);
+        if self.target <= 100 && self.last_attempted != Some(key) {
+            self.last_attempted = Some(key);
+            self.last_applied = write(dev, self.target).then_some(key);
         }
-        let Some(dev) = default_output_device() else {
-            self.apply_failed = true;
-            return None;
-        };
-        let ok = if target == 0 {
+    }
+
+    fn write_target(dev: u32, target: u8) -> bool {
+        if target == 0 {
             write_mute(dev, true) || write_volume(dev, 0.0)
         } else {
             let v = write_volume(dev, pct_to_scalar(target));
@@ -322,18 +307,13 @@ impl HostVolumeGuard {
                 read_mute(dev) != Some(true)
             };
             (v || (can_mute && read_volume(dev).is_none())) && unmute_ok
-        };
-        if !ok {
-            self.apply_failed = true;
-            return None;
         }
-        self.apply_failed = false;
-        self.last_applied = Some((dev, target));
-        self.sample_state()
     }
 
-    fn sample_state(&mut self) -> Option<(u8, bool)> {
+    fn sample_state(&mut self, polling: bool) -> Option<(u8, bool)> {
         let dev = default_output_device()?;
+        self.apply_once(dev, Self::write_target);
+        // Sample the same device even when hardware rejected or quantized a write.
         let vol = read_volume(dev).map(scalar_to_pct);
         let mute = read_mute(dev);
         let state = match (vol, mute) {
@@ -341,11 +321,15 @@ impl HostVolumeGuard {
             (None, Some(m)) => (self.last_reported.map(|(v, _)| v).unwrap_or(100), m),
             (None, None) => return None,
         };
-        if self.last_reported == Some(state) {
-            return None;
-        }
-        self.last_reported = Some(state);
-        Some(state)
+        self.report(state, polling)
+    }
+
+    fn report(&mut self, state: (u8, bool), polling: bool) -> Option<(u8, bool)> {
+        let changed = self.last_reported.replace(state) != Some(state);
+        // There is no mouse-up on the wire. Even a delayed one-shot can land
+        // during a long drag. Use the existing 1 Hz poll while a volume target
+        // is active; command echoes and passive monitoring remain deduplicated.
+        (changed || (polling && self.target <= 100)).then_some(state)
     }
 }
 
@@ -424,6 +408,35 @@ fn should_use_tap(tap_disabled: bool, tap_verified: bool, host_silenced: bool) -
     !tap_disabled && (tap_verified || host_silenced)
 }
 
+// One budget spans format reopens. Starting an IOProc is not proof it delivered audio.
+#[derive(Default)]
+struct TapRecovery {
+    last_progress: Option<Instant>,
+    retries: u8,
+}
+
+impl TapRecovery {
+    const STALL: Duration = Duration::from_secs(3);
+
+    fn stalled(&mut self, now: Instant, progressed: bool) -> bool {
+        if progressed {
+            self.last_progress = Some(now);
+            self.retries = 0;
+        }
+        now.duration_since(*self.last_progress.get_or_insert(now)) >= Self::STALL
+    }
+
+    fn retry_delay(&mut self, now: Instant) -> Option<Duration> {
+        // An unsupported first start (e.g. macOS 13) still falls back immediately.
+        if now.duration_since(self.last_progress?) >= Self::STALL || self.retries >= 3 {
+            return None;
+        }
+        let delay = Duration::from_millis(100 << self.retries);
+        self.retries += 1;
+        Some(delay)
+    }
+}
+
 pub struct CaptureLoop;
 
 impl CaptureLoop {
@@ -453,6 +466,7 @@ impl CaptureLoop {
         let mut tap_disabled = false;
         let mut tap_verified = false;
         let mut tap_stops = 0u32;
+        let mut tap_recovery = TapRecovery::default();
 
         while !shared.stop.load(Ordering::Relaxed) {
             let cur_gen = shared.host_volume_gen.load(Ordering::Relaxed);
@@ -466,6 +480,7 @@ impl CaptureLoop {
                 return Ok(());
             }
             if !shared.enabled.load(Ordering::Relaxed) {
+                tap_recovery = TapRecovery::default();
                 std::thread::sleep(Duration::from_millis(50));
                 if last_idle_poll.elapsed() >= Duration::from_secs(1) {
                     last_idle_poll = Instant::now();
@@ -484,6 +499,7 @@ impl CaptureLoop {
             let (tx, rx) = mpsc::sync_channel::<crate::macsck::Sound>(64);
             let want_tap = should_use_tap(tap_disabled, tap_verified, vol_guard.is_output_silenced());
             let tap_attempt = if !want_tap {
+                tap_recovery = TapRecovery::default();
                 None
             } else {
                 let tx_tap = tx.clone();
@@ -491,7 +507,7 @@ impl CaptureLoop {
                     let _ = tx_tap.try_send(s);
                 })))
             };
-            let (cap, cap_rate, backend) = match tap_attempt {
+            let (mut cap, cap_rate, backend) = match tap_attempt {
                 Some(Ok(c)) => {
                     drop(tx);
                     tap_fallback_logged = false;
@@ -500,6 +516,11 @@ impl CaptureLoop {
                 }
                 tap_other => {
                     if let Some(Err(tap_err)) = tap_other {
+                        if let Some(delay) = tap_recovery.retry_delay(Instant::now()) {
+                            log!("audio capture: Core Audio Process Tap reopen failed ({tap_err:#}); retrying in {delay:?}");
+                            std::thread::sleep(delay);
+                            continue;
+                        }
                         tap_disabled = true;
                         if !tap_fallback_logged {
                             tap_fallback_logged = true;
@@ -530,9 +551,11 @@ impl CaptureLoop {
             log!("audio capture: {backend} {cap_rate} Hz -> {target_rate} Hz ({mode})");
 
             let mut last_ch = shared.channels.load(Ordering::Relaxed).clamp(1, 2);
-            let mut last_dev_check = Instant::now();
-            let mut last_tap_cb = cap.tap_callbacks().unwrap_or(0);
-            let mut last_tap_cb_at = Instant::now();
+            // Unlike Instant on macOS, wall time includes sleep. Recheck before
+            // emitting the first buffered packet after a wake or clock jump.
+            let mut last_dev_check = SystemTime::now();
+            // Count valid callbacks already delivered during AudioDeviceStart.
+            let mut last_tap_cb = 0;
             let frame_samples = if cur_lossless { (target_rate as usize / 100).max(1) } else { FRAME_SAMPLES };
             let hangover_frames = if cur_lossless { 50 } else { 25 };
             pcm_acc.clear();
@@ -584,12 +607,22 @@ impl CaptureLoop {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break 'reopen,
                 }
                 if let Some(cb) = cap.tap_callbacks() {
-                    if cb != last_tap_cb {
-                        last_tap_cb = cb;
-                        last_tap_cb_at = Instant::now();
-                    } else if last_tap_cb_at.elapsed() >= Duration::from_secs(3) {
+                    if tap_recovery.stalled(Instant::now(), cb != last_tap_cb) {
                         log!("audio capture: Core Audio Process Tap stalled (no callbacks for 3s); falling back to ScreenCaptureKit");
                         tap_disabled = true;
+                        break 'reopen;
+                    }
+                    last_tap_cb = cb;
+                }
+                if last_dev_check.elapsed().unwrap_or(Duration::MAX) >= Duration::from_secs(1) {
+                    last_dev_check = SystemTime::now();
+                    if let Some((volume, muted)) = vol_guard.poll()
+                        && !emit(CaptureEvent::HostState { volume, muted })
+                    {
+                        return Ok(());
+                    }
+                    if let CaptureGuard::Tap(tap) = &mut cap && tap.format_changed() {
+                        log!("audio capture: output device or tap format changed; reopening");
                         break 'reopen;
                     }
                 }
@@ -637,15 +670,6 @@ impl CaptureLoop {
                 }
                 if consumed > 0 {
                     pcm_acc.drain(..consumed);
-                }
-
-                if last_dev_check.elapsed() >= Duration::from_secs(1) {
-                    last_dev_check = Instant::now();
-                    if let Some((volume, muted)) = vol_guard.poll()
-                        && !emit(CaptureEvent::HostState { volume, muted })
-                    {
-                        return Ok(());
-                    }
                 }
             }
 
@@ -1266,6 +1290,82 @@ mod tests {
         assert!(!should_use_tap(true, false, true));
         assert!(!should_use_tap(true, true, false));
         assert!(!should_use_tap(true, true, true));
+    }
+
+    #[test]
+    fn tap_reopen_budget_resets_only_on_callback_progress() {
+        let mut recovery = TapRecovery::default();
+        let start = Instant::now();
+        assert_eq!(recovery.retry_delay(start), None); // Cold start.
+        assert!(!recovery.stalled(start, true));
+        for delay in [100, 200, 400] {
+            assert_eq!(recovery.retry_delay(start), Some(Duration::from_millis(delay)));
+            assert!(!recovery.stalled(start, false)); // Reopened, but no callback.
+        }
+        assert_eq!(recovery.retry_delay(start), None);
+        let resumed = start + Duration::from_secs(2);
+        assert!(!recovery.stalled(resumed, true));
+        assert_eq!(recovery.retry_delay(resumed), Some(Duration::from_millis(100)));
+        assert!(!recovery.stalled(start + TapRecovery::STALL, false));
+    }
+
+    #[test]
+    fn format_reopens_without_callbacks_cannot_restart_the_stall_timer() {
+        let mut recovery = TapRecovery::default();
+        let start = Instant::now();
+        for seconds in 0..3 {
+            assert!(!recovery.stalled(start + Duration::from_secs(seconds), false));
+        }
+        assert!(recovery.stalled(start + TapRecovery::STALL, false));
+        assert_eq!(recovery.retry_delay(start + TapRecovery::STALL), None);
+    }
+
+    #[test]
+    fn explicit_generation_retries_a_rejected_target_once() {
+        let mut g = HostVolumeGuard::new();
+        g.target = 42;
+        g.apply_once(7, |_, _| false);
+        assert_eq!(g.last_applied, None);
+        g.apply_once(7, |_, _| panic!("automatic retry"));
+        g.invalidate_applied(); // New generation with the same target.
+        g.apply_once(7, |_, _| true);
+        assert_eq!(g.last_applied, Some((7, 42)));
+        g.apply_once(7, |_, _| panic!("repeated write after retry"));
+        g.invalidate_applied();
+        g.apply_once(7, |_, _| false);
+        assert_eq!(g.last_applied, None);
+        g.apply_once(7, |_, _| panic!("repeated write after rejection"));
+    }
+
+    #[test]
+    fn rejected_volume_writes_wait_for_a_new_device_or_target() {
+        let mut g = HostVolumeGuard::new();
+        g.target = 42;
+        g.apply_once(7, |_, _| false);
+        assert_eq!(g.last_attempted, Some((7, 42)));
+        assert_eq!(g.last_applied, None);
+        g.apply_once(7, |_, _| panic!("repeated write"));
+        assert_eq!(g.report((68, false), true), Some((68, false)));
+        g.apply_once(8, |_, _| true);
+        assert_eq!(g.last_applied, Some((8, 42)));
+        g.target = 30;
+        g.apply_once(8, |_, _| false);
+        assert_eq!(g.last_attempted, Some((8, 30)));
+        g.apply_once(8, |_, _| panic!("repeated write after an earlier success"));
+    }
+
+    #[test]
+    fn volume_poll_resyncs_even_if_the_viewer_dropped_multiple_reports() {
+        let mut g = HostVolumeGuard::new();
+        let actual = (68, true);
+        assert_eq!(g.report(actual, true), Some(actual));
+        assert_eq!(g.report(actual, true), None); // Passive, no volume target.
+        g.target = 42;
+        assert_eq!(g.report(actual, false), None); // Unchanged command echo.
+        assert_eq!(g.report(actual, true), Some(actual)); // Still dragging.
+        assert_eq!(g.report(actual, true), Some(actual)); // Released since last poll.
+        assert_eq!(g.report((43, false), false), Some((43, false)));
+        assert_eq!(g.report((43, false), false), None);
     }
 
     #[test]

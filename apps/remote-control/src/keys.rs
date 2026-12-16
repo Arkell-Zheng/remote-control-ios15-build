@@ -113,6 +113,9 @@ pub enum Route {
 pub struct KeyRouter {
     remote: HashSet<u16>,
     shortcuts_down: HashSet<u16>,
+    /// Only fresh AppKit presses forwarded while Command was held.
+    #[cfg(target_os = "macos")]
+    command_down: HashSet<u16>,
 }
 
 /// Set-1 scan code from the hook's scan code and extended flag; 0 if the
@@ -148,17 +151,47 @@ impl Mods {
 
 pub(crate) fn shortcut(keys: Hotkeys, vk: u32, mods: Mods, boss: bool) -> Option<Action> {
     Action::ALL.into_iter().find(|&a| {
-        (a != Action::Boss || boss) && keys.get(a).is_some_and(|h| h.matches(vk, mods.bits()))
+        a.supported_on_current_platform() && (a != Action::Boss || boss)
+            && keys.get(a).is_some_and(|h| h.matches(vk, mods.bits()))
     })
 }
 
 impl KeyRouter {
+    /// Command chords can lose their key-up. Return the stale scan to release
+    /// before dispatching a fresh press; repeats never start a new chord.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn appkit_down(&mut self, vk: u32, scan: u16, repeat: bool, mods: Mods, keys: Hotkeys) -> (Option<u16>, Route) {
+        if repeat {
+            let route = if self.remote.contains(&scan) { Route::Remote { scan, down: true } } else { Route::Drop };
+            return (None, route);
+        }
+        let release = self.remote.remove(&scan).then_some(scan);
+        self.shortcuts_down.remove(&scan);
+        self.command_down.remove(&scan);
+        let route = self.route(vk, scan, true, mods, keys);
+        if mods.win && matches!(route, Route::Remote { .. }) {
+            self.command_down.insert(scan);
+        }
+        (release, route)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn release_command_keys(&mut self, mut send_up: impl FnMut(u16)) {
+        for scan in self.command_down.drain() {
+            if self.remote.remove(&scan) {
+                send_up(scan);
+            }
+        }
+    }
+
     /// Local modifiers include keys the hook did not see go down.
     pub fn route(&mut self, vk: u32, scan: u16, down: bool, local: Mods, keys: Hotkeys) -> Route {
         if scan == 0 {
             return Route::Drop;
         }
         if !down {
+            #[cfg(target_os = "macos")]
+            self.command_down.remove(&scan);
             if self.shortcuts_down.remove(&scan) {
                 return Route::Drop;
             }
@@ -190,17 +223,41 @@ impl KeyRouter {
     /// Takes and clears every scan code currently held on the host, so the
     /// viewer can release held keys without sending a device-wide `ReleaseAll`.
     pub fn drain_remote(&mut self) -> Vec<u16> {
+        #[cfg(target_os = "macos")]
+        self.command_down.clear();
         self.remote.drain().collect()
     }
 
     /// The host was told to let go of everything.
     pub fn clear(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.command_down.clear();
         self.remote.clear();
     }
 
-    /// Once the hook is removed, Windows owns the releases of swallowed keys.
+    /// Stop tracking swallowed chords when the hook or AppKit chord ends.
     pub fn reset_shortcuts(&mut self) {
         self.shortcuts_down.clear();
+        // flagsChanged calls this for *any* modifier-up, before forwarding it.
+        // Only the last Command-up ends AppKit's suppression of ordinary key-ups.
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType};
+            if !self.command_down.is_empty()
+                && let Some(mtm) = objc2::MainThreadMarker::new()
+                && let Some(ev) = NSApplication::sharedApplication(mtm).currentEvent()
+                && ev.r#type() == NSEventType::FlagsChanged
+                && matches!(ev.keyCode(), 0x36 | 0x37)
+                && !ev.modifierFlags().contains(NSEventModifierFlags::Command)
+            {
+                let focused = crate::window::STATE.get().is_some_and(|s| s.focused.load(std::sync::atomic::Ordering::Relaxed));
+                self.release_command_keys(|scan| {
+                    if focused {
+                        crate::window::send_input(crate::proto::Msg::Key { scan, down: false });
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -254,6 +311,79 @@ mod tests {
         assert_eq!(shortcut(keys, b'H'.into(), Mods { ctrl: true, alt: true, ..NONE }, false), None);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn command_up_releases_only_chord_keys_still_down() {
+        let mut r = KeyRouter::default();
+        let cmd = Mods { win: true, ..NONE };
+        let keys = Hotkeys::default();
+        // An unrelated A held before Command, even if it repeats during the chord.
+        for (repeat, mods) in [(false, NONE), (true, cmd)] {
+            assert_eq!(r.appkit_down(0x41, 0x1E, repeat, mods, keys), (None, Route::Remote { scan: 0x1E, down: true }));
+        }
+        for (vk, scan) in [(VK_Z, 0x2C), (VK_Q, 0x10)] {
+            assert_eq!(r.appkit_down(vk, scan, false, cmd, keys), (None, Route::Remote { scan, down: true }));
+        }
+        assert_eq!(r.route(VK_Q, 0x10, false, cmd, keys), Route::Remote { scan: 0x10, down: false });
+        let mut released = Vec::new();
+        r.release_command_keys(|scan| released.push(scan));
+        r.release_command_keys(|scan| released.push(scan));
+        assert_eq!(released, [0x2C]);
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, true, NONE, keys), (None, Route::Drop));
+        assert_eq!(r.route(VK_Z, 0x2C, false, NONE, keys), Route::Local);
+        assert_eq!(r.drain_remote(), [0x1E]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn command_shortcut_retriggers_after_missing_key_up_without_leaking_repeats() {
+        let mut r = KeyRouter::default();
+        let cmd = Mods { win: true, ..NONE };
+        let keys = Hotkeys::default().with(Action::Fullscreen, Some("Win+Z".parse().unwrap())).unwrap();
+        let hit = Route::Shortcut(Action::Fullscreen);
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, false, cmd, keys), (None, hit));
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, true, cmd, keys), (None, Route::Drop));
+        // No Z-up, Command still held: a second physical Z-down must work.
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, false, cmd, keys), (None, hit));
+        r.reset_shortcuts(); // Command released before Z
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, true, NONE, keys), (None, Route::Drop));
+        assert_eq!(r.route(VK_Z, 0x2C, false, NONE, keys), Route::Local);
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, false, cmd, keys), (None, hit));
+        assert_eq!(r.route(VK_Z, 0x2C, false, cmd, keys), Route::Drop);
+        assert!(r.drain_remote().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn forwarded_command_z_then(keys: Hotkeys, mods: Mods, action: Action) {
+        let mut r = KeyRouter::default();
+        let cmd = Mods { win: true, ..NONE };
+        let forwarded = (None, Route::Remote { scan: 0x2C, down: true });
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, false, cmd, keys), forwarded);
+        // Changing modifiers during the original press does not reroute a repeat.
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, true, mods, keys), forwarded);
+        if !mods.win {
+            r.reset_shortcuts(); // flagsChanged: Command up, no Z-up.
+        }
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, false, mods, keys), (Some(0x2C), Route::Shortcut(action)));
+        assert_eq!(r.appkit_down(VK_Z, 0x2C, true, mods, keys), (None, Route::Drop));
+        assert_eq!(r.route(VK_Z, 0x2C, false, mods, keys), Route::Drop);
+        assert!(r.drain_remote().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_command_z_up_before_shift_command_z() {
+        let keys = Hotkeys::default().with(Action::Fullscreen, Some("Shift+Win+Z".parse().unwrap())).unwrap();
+        forwarded_command_z_then(keys, Mods { shift: true, win: true, ..NONE }, Action::Fullscreen);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_command_z_up_before_default_release() {
+        let mods = Mods { ctrl: true, alt: true, shift: true, ..NONE };
+        forwarded_command_z_then(Hotkeys::default(), mods, Action::Release);
+    }
+
     #[test]
     fn keys_pressed_through_the_hook_are_released_on_the_host() {
         let mut r = KeyRouter::default();
@@ -270,9 +400,16 @@ mod tests {
         for (vk, s) in [(0xA2, 0x1D), (0xA4, 0x38), (0xA0, 0x2A)] {
             assert!(matches!(route(&mut r, vk, s, true, NONE), Route::Remote { .. }));
         }
-        assert_eq!(route(&mut r, b'G'.into(), 0x22, true, NONE), Route::Shortcut(Action::GameMouse));
-        assert_eq!(route(&mut r, b'G'.into(), 0x22, true, NONE), Route::Drop);
-        assert_eq!(route(&mut r, b'G'.into(), 0x22, false, NONE), Route::Drop);
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(route(&mut r, b'G'.into(), 0x22, true, NONE), Route::Shortcut(Action::GameMouse));
+            assert_eq!(route(&mut r, b'G'.into(), 0x22, true, NONE), Route::Drop);
+            assert_eq!(route(&mut r, b'G'.into(), 0x22, false, NONE), Route::Drop);
+        }
+        #[cfg(target_os = "macos")]
+        for down in [true, true, false] {
+            assert_eq!(route(&mut r, b'G'.into(), 0x22, down, NONE), Route::Remote { scan: 0x22, down });
+        }
         assert_eq!(route(&mut r, VK_Z, 0x2C, true, NONE), Route::Shortcut(Action::Release));
         r.clear();
         // Ctrl and Alt were held before the hook; Shift goes through it.
