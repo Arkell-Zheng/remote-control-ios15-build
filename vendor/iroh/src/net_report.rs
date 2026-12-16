@@ -343,6 +343,10 @@ impl Client {
         {
             do_full = true;
         }
+        if is_major {
+            // RTT minima from the previous network must not rank current relays.
+            self.reports.prev.clear();
+        }
         if do_full {
             self.reports.last = None; // causes ProbePlan::new below to do a full (initial) plan
             self.reports.next_full = false;
@@ -743,8 +747,8 @@ impl Client {
             // Full report, require more probes
             match (state.have_v4, state.have_v6) {
                 (true, true) => {
-                    // Both IPv4 and IPv6 are expected to be available
-                    if num_ipv4 >= 2 && num_ipv6 >= 1 || num_ipv6 >= 2 && num_ipv4 >= 1 {
+                    // A second IPv6 reply cannot establish IPv4 mapping stability.
+                    if num_ipv4 >= 2 && num_ipv6 >= 1 {
                         return true;
                     }
                 }
@@ -1346,6 +1350,26 @@ mod tests {
         server.shutdown().await?;
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_dual_stack_report_needs_two_ipv4_observations() {
+        let tls = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let client = Client::new(DnsResolver::new(), RelayMap::empty(), Options::new(tls), Default::default());
+        let state = IfStateDetails { have_v4: true, have_v6: true };
+        let mut report = Report::default();
+        let a: RelayUrl = "https://one.example.test".parse().unwrap();
+        let b: RelayUrl = "https://two.example.test".parse().unwrap();
+        let rtt = Duration::from_millis(20);
+        report.relay_latency.update_relay(a.clone(), rtt, Probe::QadIpv6);
+        report.relay_latency.update_relay(b.clone(), rtt, Probe::QadIpv6);
+        report.relay_latency.update_relay(a, rtt, Probe::QadIpv4);
+        assert!(!client.have_enough_reports(&state, true, 2, &report));
+        assert!(client.have_enough_reports(&state, false, 2, &report));
+        report.relay_latency.update_relay(b, rtt, Probe::QadIpv4);
+        assert!(client.have_enough_reports(&state, true, 2, &report));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

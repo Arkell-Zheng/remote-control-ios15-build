@@ -86,11 +86,34 @@ pub fn respond(ep: Endpoint, answer: Answerer) -> tokio::task::JoinHandle<()> {
 /// Whether an adapter label looks like a local host-only / VM virtual switch
 /// (WSL, Hyper-V, VMware, VirtualBox, Docker) that should never shadow a
 /// physical LAN reply from the same peer.
-fn is_virtual_adapter_label(label: &str) -> bool {
+pub(crate) fn is_virtual_adapter_label(label: &str) -> bool {
     let lower = label.to_lowercase();
+    let name = lower.split_whitespace().next().unwrap_or_default();
     ["vethernet", "wsl", "hyper-v", "vmware", "virtualbox", "docker"]
-        .iter()
-        .any(|k| lower.contains(k))
+        .iter().any(|k| lower.contains(k))
+        || ["veth", "virbr", "vmnet", "vboxnet", "br-", "lxcbr", "podman"]
+            .iter().any(|prefix| name.starts_with(prefix))
+        || name.strip_prefix("bridge").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(crate) fn usable_ipv4(addr: Ipv4Addr) -> bool {
+    !addr.is_loopback() && !addr.is_link_local() && !matches!(addr.octets(), [198, 18..=19, ..])
+}
+
+#[cfg(test)]
+#[test]
+fn local_bridges_and_fake_ip_ranges_do_not_fill_connection_codes() {
+    for label in ["vethffab", "virbr0", "br-2ed1", "VMnet8", "vboxnet0", "bridge100"] {
+        assert!(is_virtual_adapter_label(label), "{label}");
+    }
+    for label in ["wlan0", "utun2", "tailscale0", "Ethernet Wireless Bridge"] {
+        assert!(!is_virtual_adapter_label(label), "{label}");
+    }
+    for ip in ["198.18.0.1", "198.19.255.254", "169.254.2.4", "127.0.0.1"] {
+        assert!(!usable_ipv4(ip.parse().unwrap()), "{ip}");
+    }
+    assert!(usable_ipv4("198.20.0.1".parse().unwrap()));
+    assert!(usable_ipv4("100.64.1.3".parse().unwrap()));
 }
 
 /// This computer's IPv4 networks: `(own address, broadcast address, priority rank)`.
@@ -116,7 +139,7 @@ fn networks() -> Vec<(Ipv4Addr, Ipv4Addr, u8)> {
             1
         };
         for n in &i.ipv4 {
-            if n.prefix_len() < 32 && !n.addr().is_link_local() {
+            if n.prefix_len() < 32 && usable_ipv4(n.addr()) {
                 v.push((n.addr(), n.broadcast(), rank));
             }
         }

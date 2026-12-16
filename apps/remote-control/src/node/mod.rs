@@ -137,6 +137,8 @@ struct Peer {
     rtt_filter: MeetRtt,
     /// When the current meet connection came up.
     since: Option<Instant>,
+    /// The current uninterrupted public-only stretch, not the connection's age.
+    public_since: Option<Instant>,
     conn: Option<Connection>,
     wake: Arc<Notify>,
     running: bool,
@@ -247,6 +249,7 @@ struct St {
     /// (`relay_watch_loop`): its round trip in ms, None when it did not answer.
     /// Missing: not probed yet.
     relay_up: BTreeMap<String, Option<u32>>,
+    fallback: bool,
     /// Active reachable address for each multi-address own relay group (keyed
     /// by `g[0].to_string()`), so when `g[0]` (e.g. IPv6) fails we fail over to
     /// a working alternate address (e.g. `g[1]` IPv4) while keeping one
@@ -291,8 +294,9 @@ struct Shared {
     /// The own relays with a watch open: they say when to send the guest
     /// list; the others get it every `GUEST_SYNC_EVERY` to hear of kicks.
     watching: Mutex<BTreeSet<Vec<RelayUrl>>>,
-    /// No own relay answers: the public relays are in the endpoint's map.
-    fallback: std::sync::atomic::AtomicBool,
+    /// Serializes bind/swap/close and relay edits. The value tracks the installed map,
+    /// including public fallback, not the last settings request.
+    applied_relays: tokio::sync::Mutex<Vec<RelayUrl>>,
     /// Wakes `fallback_loop` to probe the relays now (re-test, relay list changed).
     fallback_wake: Notify,
     #[cfg(win_mac_desktop)]

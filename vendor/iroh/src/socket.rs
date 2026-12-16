@@ -843,17 +843,12 @@ impl DirectAddrUpdateState {
     /// Schedules a new run, either starting it immediately if none is running or
     /// scheduling it for later.
     fn schedule_run(&mut self, why: UpdateReason, if_state: IfStateDetails) {
-        match self.net_reporter.clone().try_lock_owned() {
-            Ok(net_reporter) => {
-                self.run(why, if_state, net_reporter);
-            }
-            Err(_) => {
-                // A queued full probe must not be downgraded by a periodic tick.
-                if !self.want_update.is_some_and(UpdateReason::is_major) {
-                    self.want_update = Some(why);
-                }
-            }
+        // Merge before trying the lock: a port mapping event may arrive between
+        // the previous probe releasing the lock and its completion notification.
+        if !self.want_update.is_some_and(UpdateReason::is_major) {
+            self.want_update = Some(why);
         }
+        self.try_run(if_state);
     }
 
     /// If another run is needed, triggers this run, otherwise does nothing.
@@ -923,7 +918,8 @@ impl DirectAddrUpdateState {
                     }
                 }
 
-                // mark run as finished
+                // A woken actor must be able to acquire the reporter immediately.
+                drop(net_reporter);
                 debug!("direct addr update done ({:?})", why);
                 run_done.send(()).await.ok();
             }
@@ -1346,6 +1342,10 @@ impl EndpointInner {
         self.runtime.abort();
 
         self.actor_task.lock().expect("poisoned").take();
+        #[cfg(not(wasm_browser))]
+        for socket in &self.preferred_sockets {
+            socket.close_now();
+        }
 
         self.sock.shutdown.closed.store(true, Ordering::SeqCst);
         trace!("socket closed");
@@ -1964,6 +1964,10 @@ impl Actor {
     }
 
     fn handle_relay_map_change(&mut self) {
+        if self.sock.relay_map.is_empty() {
+            // No net report will run to revoke the old home.
+            self.transports_network_change.on_network_change(&Report::default());
+        }
         self.re_stun(UpdateReason::RelayMapChange);
     }
 
@@ -2795,6 +2799,43 @@ mod tests {
             assert!(sock2.is_closed());
         }
         Ok(())
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn abort_releases_preferred_port_while_references_survive() {
+        let mut opts = default_options(&mut rand::rng());
+        let TransportConfig::Ip { preferred_port, .. } = &mut opts.transports[0] else {
+            unreachable!()
+        };
+        *preferred_port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        let sock = EndpointInner::bind(opts).await.unwrap();
+        let retained = sock.preferred_sockets[0].clone();
+        let addr = retained.local_addr().unwrap();
+        sock.abort();
+        assert!(retained.is_closed());
+        let _bound_again = std::net::UdpSocket::bind(addr).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removing_last_relay_withdraws_home() {
+        let (relay_map, url, _server) = crate::test_utils::run_relay_server().await.unwrap();
+        let mut opts = default_options(&mut rand::rng());
+        opts.tls_config = CaTlsConfig::insecure_skip_verify().client_config(default_provider()).unwrap();
+        opts.transports.push(TransportConfig::Relay { relay_map, is_user_defined: true });
+        let sock = EndpointInner::bind(opts).await.unwrap();
+        let mut home = sock.home_relay();
+        time::timeout(Duration::from_secs(10), async {
+            while !home.get().contains(&url) {
+                home.updated().await.unwrap();
+            }
+            assert!(sock.remove_relay(&url).await.is_some());
+            while !home.get().is_empty() {
+                home.updated().await.unwrap();
+            }
+        }).await.expect("home relay should be published, then withdrawn");
+        assert!(sock.home_relay_status().get().is_empty());
+        sock.abort();
     }
 
     #[tokio::test]

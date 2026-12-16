@@ -191,8 +191,9 @@ struct State {
     /// These paths might be entirely impossible to use, since they are added by Address Lookup
     /// mechanisms.  The are only potentially usable.
     paths: RemotePathState,
-    /// Information about the last holepunching attempt.
+    /// A successful round covers all connections; a failure only delays its initiator.
     last_holepunch: Option<HolepunchAttempt>,
+    holepunch_retries: FxHashMap<ConnId, HolepunchAttempt>,
 
     /// The path we currently consider the preferred path to the remote endpoint.
     ///
@@ -251,6 +252,7 @@ impl RemoteStateActor {
                 addr_events: Default::default(),
                 paths: RemotePathState::new(metrics),
                 last_holepunch: None,
+                holepunch_retries: Default::default(),
                 selected_path: Default::default(),
                 scheduled_holepunch: None,
                 direct_retries_left: 0,
@@ -691,13 +693,9 @@ impl RemoteStateActor {
             }
         }
 
-        let backing_off = self
-            .state
-            .last_holepunch
-            .as_ref()
-            .is_some_and(|attempt| !attempt.retry_delay.is_zero());
+        let backing_off = !self.state.holepunch_retries.is_empty();
         if backing_off {
-            self.state.last_holepunch = None;
+            self.state.holepunch_retries.clear();
             self.state.scheduled_holepunch = None;
         }
         if is_major && self.has_client_without_ip() {
@@ -762,16 +760,14 @@ impl RemoteStateActor {
             let remaining = self.connections.values().flat_map(|state| state.paths.values());
             abandon_closed_connection_paths(&mut self.state.paths, conn_state.paths.values(), remaining);
         }
+        let had_retry = self.state.holepunch_retries.remove(&conn_id).is_some();
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
             self.state.direct_retries_left = 0;
             self.state.last_holepunch = None;
             self.state.scheduled_holepunch = None;
-        } else if self.state.last_holepunch.as_ref().is_some_and(|attempt| {
-            attempt.conn_id == conn_id && !attempt.retry_delay.is_zero()
-        }) {
-            self.state.last_holepunch = None;
+        } else if had_retry {
             self.state.scheduled_holepunch = None;
             self.trigger_holepunching();
         }
@@ -793,8 +789,7 @@ impl RemoteStateActor {
     ///
     /// This will manage the entire process of holepunching with the remote endpoint.
     ///
-    /// - Holepunching happens on the Connection with the lowest [`ConnId`] which is a
-    ///   client.
+    /// - Prefer the oldest client with usable candidates that is ready to try.
     ///   - Both endpoints may initiate holepunching if both have a client connection.
     ///   - Any opened paths are opened on all other connections without holepunching.
     /// - If there are no changes in local or remote candidate addresses since the
@@ -826,24 +821,32 @@ impl RemoteStateActor {
                 }
             });
 
+        let mut earliest = None;
         for (conn_id, conn, remote_candidates) in initiators {
             let local_candidates = self.state.local_candidates();
-            let mut retry_delay = Duration::ZERO;
-            if let Some(last) = &self.state.last_holepunch
-                && let Some(next_hp) = last.next_attempt(conn_id, &local_candidates, &remote_candidates)
-            {
-                retry_delay = last.retry_delay;
-                if next_hp > Instant::now() {
-                    self.state.scheduled_holepunch = Some(next_hp);
-                    return;
-                }
+            let next = |last: &HolepunchAttempt| {
+                last.next_attempt(conn_id, &local_candidates, &remote_candidates)
+            };
+            let retry = self.state.holepunch_retries.get(&conn_id);
+            let retry_at = retry.and_then(next);
+            let next_hp = self.state.last_holepunch.as_ref().and_then(next).max(retry_at);
+            if let Some(at) = next_hp.filter(|at| *at > Instant::now()) {
+                earliest = Some(earliest.map_or(at, |t: Instant| t.min(at)));
+                continue;
             }
 
-            self.state.scheduled_holepunch = None;
+            let retry_delay = retry.filter(|_| retry_at.is_some()).map_or(Duration::ZERO, |r| r.retry_delay);
+            self.state.holepunch_retries.remove(&conn_id);
             match self.state.do_holepunching(conn_id, conn, local_candidates, remote_candidates, retry_delay) {
                 HolepunchOutcome::Closed => continue,
-                HolepunchOutcome::Skipped => return,
+                HolepunchOutcome::Skipped => {
+                    if let Some(r) = self.state.holepunch_retries.get(&conn_id) {
+                        let at = r.when + r.retry_delay;
+                        earliest = Some(earliest.map_or(at, |t| t.min(at)));
+                    }
+                }
                 HolepunchOutcome::Started(when) => {
+                    self.state.scheduled_holepunch = None;
                     let has_client_without_ip = self.has_client_without_ip();
                     schedule_next_direct_retry(
                         &mut self.state.direct_retries_left,
@@ -855,6 +858,7 @@ impl RemoteStateActor {
                 }
             }
         }
+        self.state.scheduled_holepunch = earliest;
     }
 
     #[instrument(skip(self))]
@@ -1323,8 +1327,7 @@ impl State {
                         let when = Instant::now();
                         let retry_delay = next_holepunch_retry_delay(retry_delay);
                         trace!(scheduled_in = ?retry_delay, "holepunching retry");
-                        self.scheduled_holepunch = Some(when + retry_delay);
-                        self.last_holepunch = Some(HolepunchAttempt {
+                        self.holepunch_retries.insert(conn_id, HolepunchAttempt {
                             conn_id,
                             when,
                             local_candidates,
@@ -1972,8 +1975,9 @@ impl<'a> PathSelectionContext<'a> {
                     .values()
                     .filter_map(|state| state.handle.upgrade().map(|conn| (state, conn)))
                     .flat_map(|(state, conn)| {
-                        state.paths.iter().map(move |(path_id, addr)| {
-                            PathSelectionData::live(addr, *path_id, conn.clone())
+                        state.paths.iter().filter_map(move |(path_id, addr)| {
+                            (!state.closing_paths.contains(path_id))
+                                .then(|| PathSelectionData::live(addr, *path_id, conn.clone()))
                         })
                     }),
             ),

@@ -68,7 +68,7 @@ final class NetworkMonitor {
         case "wifi", "ethernet": prefixes = ["en"]
         default: prefixes = ["en", "pdp_ip"]
         }
-        let addrs = LocalAddresses.read(prefixes: prefixes)
+        let addrs = LocalAddresses.read(prefixes: prefixes, includePrefix: true)
         return "\(path.status)|\(active)|\(vpn)|\(primary)|\(addrs.v4.sorted().joined(separator: ","))|\(addrs.v6.sorted().joined(separator: ","))"
     }
 }
@@ -76,7 +76,7 @@ final class NetworkMonitor {
 /// Global unicast addresses of this device, for the network check and change detection.
 enum LocalAddresses {
     /// `prefixes`: interface name prefixes to include (en* = Wi-Fi / wired, pdp_ip* = cellular).
-    static func read(prefixes: [String] = ["en", "pdp_ip"]) -> (v4: [String], v6: [String]) {
+    static func read(prefixes: [String] = ["en", "pdp_ip"], includePrefix: Bool = false) -> (v4: [String], v6: [String]) {
         var v4: [String] = []
         var v6: [String] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -94,7 +94,13 @@ enum LocalAddresses {
             if family == AF_INET {
                 let ip = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
                 if (ip >> 16) == 0xA9FE { continue } // 169.254/16 link-local
-                let s = Subnet.dotted(ip)
+                var s = Subnet.dotted(ip)
+                if includePrefix, let mask = ifa.pointee.ifa_netmask {
+                    let prefix = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                        $0.pointee.sin_addr.s_addr.nonzeroBitCount
+                    }
+                    s += "/\(prefix)"
+                }
                 if !v4.contains(s) { v4.append(s) }
             } else if family == AF_INET6 {
                 var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
@@ -105,7 +111,13 @@ enum LocalAddresses {
                 if (first & 0xFE) == 0xFC || first == 0xFF { continue }
                 var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
                 guard inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(buf.count)) != nil else { continue }
-                let s = String(cString: buf)
+                var s = String(cString: buf)
+                if includePrefix, let mask = ifa.pointee.ifa_netmask {
+                    let prefix = mask.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                        withUnsafeBytes(of: $0.pointee.sin6_addr) { $0.reduce(0) { $0 + $1.nonzeroBitCount } }
+                    }
+                    s += "/\(prefix)"
+                }
                 if !v6.contains(s) { v6.append(s) }
             }
         }

@@ -627,10 +627,27 @@ impl Shared {
     async fn apply_admin_config(self: &Arc<Self>, from: EndpointId, payload: &str) -> Result<String> {
         // Decode first, then authorize and commit the entire request under one lock.
         let mut relay_codes = Vec::new();
+        let mut clear_relays = false;
         for line in payload.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
-            if k.trim() != "relay_code" || v.trim().is_empty() { continue; }
-            let urls = RelayCode::decode(v.trim()).context("invalid relay code")?.urls;
+            let v = v.trim();
+            let urls = match k.trim() {
+                "clear_relays" => {
+                    clear_relays |= matches!(v, "1" | "true");
+                    continue;
+                }
+                "relay_code" if !v.is_empty() => RelayCode::decode(v).context("invalid relay code")?.urls,
+                "relay" => {
+                    // Validate without learning pins until the caller is authorized.
+                    let mut urls = Vec::new();
+                    for raw in v.split([',', ' ']).filter(|s| !s.is_empty()) {
+                        let url = raw.parse::<RelayUrl>().context("invalid relay URL")?;
+                        if !urls.contains(&url) { urls.push(url); }
+                    }
+                    urls
+                }
+                _ => continue,
+            };
             if urls.is_empty() { bail!("relay code has no valid URLs"); }
             relay_codes.push(urls);
         }
@@ -638,8 +655,11 @@ impl Shared {
         {
             let mut st = self.st.lock().unwrap();
             ensure_admin_write(&st, from, unlocked)?;
-            let mut clear_relays = false;
             let before = relays_of(&st.settings, &st.relay_active);
+            if clear_relays {
+                st.settings.relays.clear();
+                st.settings.primary = false;
+            }
             #[cfg(win_mac_desktop)]
             let before_boot = st.settings.boot_online;
             for line in payload.lines() {
@@ -654,19 +674,8 @@ impl Shared {
                     "stay_awake" => st.settings.stay_awake = v != "0" && v != "false",
                     "host_only" => st.settings.host_only = v == "1" || v == "true",
                     "relay_primary" => st.settings.primary = v == "1" || v == "true",
-                    "clear_relays" if v == "1" || v == "true" => clear_relays = true,
-                    "relay" => {
-                        let urls = relay_urls(v);
-                        if !urls.is_empty() && !st.settings.relays.iter().flatten().any(|u| urls.contains(u)) {
-                            st.settings.relays.push(urls);
-                        }
-                    }
                     _ => {}
                 }
-            }
-            if clear_relays {
-                st.settings.relays.clear();
-                st.settings.primary = false;
             }
             for urls in relay_codes {
                 rc_relay::tls::learn_all(&urls);
@@ -787,6 +796,43 @@ impl Shared {
             _ => Msg::AdminResp { ok: false, payload: format!("unknown admin kind {kind}") },
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn relay_sync_replaces_groups_and_primary_regardless_of_line_order() {
+    let dir = super::handoff_tests::temp_dir("admin-relay-sync");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await.unwrap();
+    let sh = &node.sh;
+    let from = SecretKey::generate().public();
+    let group = "https://127.0.0.1:17400/,https://127.0.0.1:17401/";
+    let replace = format!("clear_relays=1\nrelay_primary=1\nrelay={group}");
+    assert!(sh.apply_admin_config(from, &replace).await.is_err());
+    {
+        let mut st = sh.st.lock().unwrap();
+        st.store.add(from).auto_accept = true;
+        st.settings.lock_control = true;
+    }
+    for payload in [replace, format!("relay={group}\nrelay_primary=1\nclear_relays=1")] {
+        sh.apply_admin_config(from, "relay=https://127.0.0.1:17402/").await.unwrap();
+        let reply = sh.apply_admin_config(from, &payload).await.unwrap();
+        assert!(reply.contains("relay_primary=1\n"));
+        assert_eq!(reply.lines().filter_map(|s| s.strip_prefix("relay=")).collect::<Vec<_>>(), [group]);
+        assert!(sh.apply_admin_config(from, "clear_relays=1\nrelay=bad").await.is_err());
+        assert_eq!(sh.admin_config_text(), reply);
+    }
+    sh.sync_relays().await;
+    assert_eq!(*sh.applied_relays.lock().await, relay_urls("https://127.0.0.1:17400/"));
+    sh.apply_admin_config(from, "clear_relays=1\npublic_relays=0").await.unwrap();
+    sh.sync_relays().await;
+    assert!(sh.applied_relays.lock().await.is_empty());
+    assert!(!sh.st.lock().unwrap().settings.primary);
+    node.stop().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn ensure_admin_write(st: &St, from: EndpointId, unlocked: impl FnOnce() -> bool) -> Result<()> {

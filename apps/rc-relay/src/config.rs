@@ -228,10 +228,13 @@ impl Config {
         if urls.is_empty() {
             bail!("no address for this relay: give one with --public <IP>");
         }
-        std::fs::create_dir_all(&self.state_dir).with_context(|| format!("create {}", self.state_dir.display()))?;
-        let text: String = urls.iter().map(|u: &RelayUrl| format!("{u}\n")).collect();
-        std::fs::write(self.urls_file(), text).with_context(|| format!("write {}", self.urls_file().display()))?;
         Ok(Resolved { urls, server_tls })
+    }
+
+    pub(crate) fn save_urls(&self, urls: &[RelayUrl]) -> Result<()> {
+        std::fs::create_dir_all(&self.state_dir).with_context(|| format!("create {}", self.state_dir.display()))?;
+        let text: String = urls.iter().map(|u| format!("{u}\n")).collect();
+        std::fs::write(self.urls_file(), text).with_context(|| format!("write {}", self.urls_file().display()))
     }
 }
 
@@ -546,6 +549,10 @@ mod tests {
         // The certificate is kept: the same pin next time.
         let again = c.resolve(&["203.0.113.7".into()]).await.unwrap();
         assert_eq!(crate::tls::pin_of(&again.urls[0]), Some(pin));
+        assert!(!c.urls_file().exists());
+        c.save_urls(&again.urls).unwrap();
+        assert_eq!(c.saved_urls().unwrap(), again.urls);
+        c.resolve(&["203.0.113.8".into()]).await.unwrap();
         assert_eq!(c.saved_urls().unwrap(), again.urls);
         let _ = std::fs::remove_dir_all(&dir);
     }

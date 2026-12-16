@@ -711,46 +711,23 @@ async fn file_identity_keeps_direct_peers_and_checks_service_delegation() -> Res
 
 /// Dial over this node's already-warm, authenticated endpoint.
 async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result<Connection> {
-    let (addrs, relays) = {
+    let ((addrs, relays), redial) = {
         let st = sh.st.lock().unwrap();
-        let (mut addrs, mut relays) = sh.dial_plan(&st, &target, 0);
-        let live = st
-            .peers
-            .get(&target)
-            .and_then(|p| p.conn.as_ref())
-            .filter(|c| c.close_reason().is_none())
-            .and_then(net::direct_addr);
-        let lan = st.peers.get(&target).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
-        if live.is_some() || lan.is_some() {
-            addrs = net::merge_live_addrs(live, lan, &addrs);
-        }
-        let home = st.peers.get(&target).map(|p| p.home.clone()).filter(|h| !h.is_empty());
-        let home = home.or_else(|| st.store.get(&target).map(|d| d.relays.clone())).unwrap_or_default();
-        if home.iter().any(|r| net::public_index(r).is_none()) {
-            relays.retain(|r| net::public_index(r).is_none());
-        } else if st.settings.public_relays {
-            for u in net::public_relays() {
-                if !relays.iter().any(|r| rc_net::select::same_relay(r, &u)) {
-                    relays.push(u);
-                }
-            }
-        }
-        if relays.is_empty() {
-            relays = own_map(&st.settings.relays, &st.relay_active).unwrap_or_default();
-            if st.settings.public_relays && relays.is_empty() {
-                relays.extend(net::public_relays());
-            }
-        }
-        (addrs, relays)
+        (sh.session_plan(&st, &target), st.peers.get(&target).map(|p| p.redial))
     };
     rc_relay::tls::learn_all(&relays);
     let ep = sh.ep();
     let outcome = net::connect_with_fallback(&ep, target, &addrs, &relays, &[], alpn, Duration::from_secs(15), || None).await;
     if outcome.poisoned_addrs {
-        let mut st = sh.st.lock().unwrap();
-        if let Some(d) = st.store.get_mut(&target) {
-            d.addrs.clear();
-            let _ = st.store.save();
+        let current = {
+            let mut st = sh.st.lock().unwrap();
+            st.peers.get(&target).map(|p| p.redial) == redial
+                && sh.purge_cached_addrs(&mut st, &target, Some(&addrs))
+        };
+        // connect_with_fallback clears inactive IPs before its retry. Finish a
+        // timed-out clear on that endpoint only, never on a renewed listener.
+        if current && outcome.funnel.clear_ip_addrs_timed_out {
+            ep.clear_ip_addrs(target).await;
         }
     }
     match outcome.result {
@@ -778,6 +755,13 @@ async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result
     }
 }
 
+async fn evict_term(sh: &Shared, target: EndpointId, failed: &Connection) {
+    let mut pool = sh.term_pool.lock().await;
+    if pool.get(&target).is_some_and(|(c, _)| c.stable_id() == failed.stable_id()) {
+        pool.remove(&target);
+    }
+}
+
 /// Acquires a pooled `term::ALPN` connection to `target` and opens a bi-stream; if the
 /// cached connection was closed (e.g. older v1 host that closes after 1 stream), redials once.
 async fn open_pooled_term_stream(
@@ -799,8 +783,7 @@ async fn open_pooled_term_stream(
         if let Ok((send, recv)) = conn.open_bi().await {
             return Ok((conn, send, recv));
         }
-        let mut pool = sh.term_pool.lock().await;
-        pool.remove(&target);
+        evict_term(sh, target, &conn).await;
     }
     let conn = dial_fresh(sh, target, term::ALPN).await?;
     let (send, recv) = conn.open_bi().await.context("open pooled term stream")?;
@@ -836,27 +819,28 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     // Connected from this node's own device key: empty proof authenticates directly as `sh.me`.
     open.proof.clear();
 
-    let (conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target).await {
+    let (mut conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target).await {
         Ok(x) => x,
         Err(e) => {
             let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
             return Ok(());
         }
     };
-    if let Err(e) = term::write_frame(&mut q_send, term::OPEN, &open.encode()).await {
+    if term::write_frame(&mut q_send, term::OPEN, &open.encode()).await.is_err() {
         // Stale pooled connection: evict and retry once on a fresh connection.
-        sh.term_pool.lock().await.remove(&target);
+        evict_term(&sh, target, &conn).await;
         match open_pooled_term_stream(&sh, target).await {
             Ok((c2, mut s2, r2)) => {
                 if let Err(e2) = term::write_frame(&mut s2, term::OPEN, &open.encode()).await {
+                    evict_term(&sh, target, &c2).await;
                     let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e2:#}").as_bytes()).await;
                     return Ok(());
                 }
                 q_send = s2;
                 q_recv = r2;
-                let _ = c2;
+                conn = c2;
             }
-            Err(_) => {
+            Err(e) => {
                 let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
                 return Ok(());
             }
@@ -882,13 +866,15 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     let _ = down.await;
     up.abort();
     // Refresh last-used timestamp if still alive.
-    if conn.close_reason().is_none() {
-        let mut pool = sh.term_pool.lock().await;
-        if let Some((_, last)) = pool.get_mut(&target) {
+    let mut pool = sh.term_pool.lock().await;
+    if let Some((current, last)) = pool.get_mut(&target)
+        && current.stable_id() == conn.stable_id()
+    {
+        if conn.close_reason().is_none() {
             *last = Instant::now();
+        } else {
+            pool.remove(&target);
         }
-    } else {
-        sh.term_pool.lock().await.remove(&target);
     }
     Ok(())
 }

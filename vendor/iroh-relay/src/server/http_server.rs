@@ -1574,6 +1574,7 @@ mod tests {
                 MaybeTlsStream::Test(rw_a),
                 Request::new(()).into_parts().0,
                 Default::default(),
+                None,
             )
             .await
         });
@@ -1590,6 +1591,7 @@ mod tests {
                 MaybeTlsStream::Test(rw_b),
                 Request::new(()).into_parts().0,
                 Default::default(),
+                None,
             )
             .await
         });
@@ -1686,6 +1688,7 @@ mod tests {
                 MaybeTlsStream::Test(rw_a),
                 Request::new(()).into_parts().0,
                 Default::default(),
+                None,
             )
             .await
         });
@@ -1702,6 +1705,7 @@ mod tests {
                 MaybeTlsStream::Test(rw_b),
                 Request::new(()).into_parts().0,
                 Default::default(),
+                None,
             )
             .await
         });
@@ -1758,6 +1762,7 @@ mod tests {
                 MaybeTlsStream::Test(new_rw_b),
                 Request::new(()).into_parts().0,
                 Default::default(),
+                None,
             )
             .await
         });

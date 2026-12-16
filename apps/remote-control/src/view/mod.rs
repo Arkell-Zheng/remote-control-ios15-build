@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use clap::Args;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 pub use rc_viewer::control::StampedMsg;

@@ -79,7 +79,8 @@ pub(super) struct Link {
 impl Link {
     fn new(a: &ViewArgs, secret: SecretKey, proof: String) -> Link {
         let mut via = a.via.clone();
-        if via.is_empty() {
+        // An empty lobby plan is authoritative (e.g. temporary LAN peers).
+        if via.is_empty() && !a.proof_stdin {
             via = a.relay.clone();
             if !a.no_public && a.relay.is_empty() {
                 via.extend(net::public_relays());
@@ -183,9 +184,7 @@ impl Link {
                 new_own.push(u);
             }
         }
-        if !new_own.is_empty() {
-            self.relays.own = new_own;
-        }
+        self.relays.own = new_own;
 
         let mut new_via: Vec<RelayUrl> = Vec::new();
         for u in plan.via {
@@ -194,32 +193,8 @@ impl Link {
             }
             new_via.push(u);
         }
-        if !new_via.is_empty() {
-            // If the node temporarily lost the host's self-hosted relay and only
-            // returned public relays, keep previously known self-hosted relays so
-            // `relay_only` stays functional.
-            if !new_via.iter().any(|u| net::public_index(u).is_none()) {
-                for u in &self.via {
-                    if net::public_index(u).is_none() && !new_via.contains(u) {
-                        new_via.push(u.clone());
-                    }
-                }
-            }
-            self.via = new_via.clone();
-            self.relays.theirs = new_via;
-        } else {
-            if !allow_public {
-                self.via.retain(|u| net::public_index(u).is_none());
-                self.relays.theirs.retain(|u| net::public_index(u).is_none());
-            }
-            if self.via.is_empty() {
-                if !self.relays.own.is_empty() {
-                    self.via = self.relays.own.clone();
-                } else if allow_public {
-                    self.via = net::public_relays();
-                }
-            }
-        }
+        self.via = new_via.clone();
+        self.relays.theirs = new_via;
 
         let mut newly_discovered = Vec::new();
         for u in self.relays.own.iter().chain(&self.relays.theirs) {
@@ -230,12 +205,9 @@ impl Link {
         newly_discovered
     }
 
-    /// A new endpoint and the host's address. An endpoint with IP transports
-    /// always finds the direct paths and one without never does, so another
-    /// 线路 is another endpoint.
-    async fn open(&self, relay_only: bool) -> Result<(Endpoint, EndpointAddr)> {
+    fn endpoint_relays(&self, relay_only: bool) -> net::Relays {
         let own = self.own();
-        let relays = match (relay_only, own.is_empty()) {
+        match (relay_only, own.is_empty()) {
             (false, _) => self.relays.clone(),
             (true, true) if self.from_lobby || !self.relays.public => {
                 net::Relays { public: false, theirs: Vec::new(), ..self.relays.clone() }
@@ -243,7 +215,14 @@ impl Link {
             // --relay-only without a self-hosted relay (tests): the relays it has.
             (true, true) => self.relays.clone(),
             (true, false) => net::Relays { public: false, theirs: own, ..self.relays.clone() },
-        };
+        }
+    }
+
+    /// A new endpoint and the host's address. An endpoint with IP transports
+    /// always finds the direct paths and one without never does, so another
+    /// 线路 is another endpoint.
+    async fn open(&self, relay_only: bool) -> Result<(Endpoint, EndpointAddr)> {
+        let relays = self.endpoint_relays(relay_only);
         let ep = net::endpoint(self.secret.clone(), &relays, !relay_only).await?;
         Ok((ep, self.dial_target(relay_only)))
     }
@@ -258,24 +237,16 @@ pub(super) fn testing_relay() -> bool {
     !rc_net::select::primary().is_empty()
 }
 
-fn notify_clear_addrs(from_lobby: bool, id: EndpointId) {
-    if !from_lobby {
-        return;
-    }
-    let req = format!("clear-addrs\t{id}");
-    let _ = std::thread::Builder::new().name("clear-addrs".into()).spawn(move || {
-        let _ = crate::node::call_here_with_wait(&req, Duration::from_millis(250));
-    });
-}
 
 async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Duration) -> net::DialResult {
     let (addrs, relays) = link.dial_parts(relay_only);
     rc_relay::tls::learn_all(&relays);
     let outcome = net::connect_with_fallback(ep, link.id, &addrs, &relays, &[], crate::proto::ALPN, limit, || None).await;
     if outcome.poisoned_addrs {
-        log!("stale cached direct address caused handshake abort; switched to relay and cleared cached addresses");
+        // This viewer has its own UDP socket. The node's id-only clear would
+        // discard addresses learned by a newer Meet while our dial was in flight.
+        log!("stale direct address caused handshake abort; cleared this viewer's cached addresses");
         link.addrs.clear();
-        notify_clear_addrs(link.from_lobby, link.id);
     }
     outcome.result
 }
@@ -294,9 +265,8 @@ async fn local_node_reply(req: String) -> Option<String> {
     .ok()
 }
 
-/// Refresh direct candidates and register newly discovered self-hosted relays
-/// for the initial recovery retry and mid-session reconnect.
-async fn refresh_link_from_node(ep: &Endpoint, link: &mut Link) {
+/// Refresh the live map with the exact relay policy used when opening this route.
+async fn refresh_link_from_node(ep: &Endpoint, link: &mut Link, relay_only: bool) {
     if !link.from_lobby {
         return;
     }
@@ -304,18 +274,20 @@ async fn refresh_link_from_node(ep: &Endpoint, link: &mut Link) {
     let Some(plan) = parse_dial_reply(&raw) else { return };
     let old_addrs = link.addrs.clone();
     let old_via = link.via.clone();
+    let before = link.endpoint_relays(relay_only).map().unwrap_or_else(iroh::RelayMap::empty);
     let new_relays = link.merge_dial(plan);
-    if !new_relays.is_empty() {
-        rc_relay::tls::learn_all(&new_relays);
-        for url in &new_relays {
-            let mut cfg = RelayConfig::from(url.clone());
-            if let Some(ref token) = link.relays.token {
-                cfg = cfg.with_auth_token(token.clone());
-            }
-            ep.insert_relay(url.clone(), Arc::new(cfg)).await;
+    let after = link.endpoint_relays(relay_only).map().unwrap_or_else(iroh::RelayMap::empty);
+    for url in before.urls::<Vec<_>>() {
+        if !after.contains(&url) {
+            ep.remove_relay(&url).await;
         }
     }
-    if link.addrs != old_addrs || link.via != old_via || !new_relays.is_empty() {
+    for url in after.urls::<Vec<_>>() {
+        if !before.contains(&url) {
+            ep.insert_relay(url.clone(), after.get(&url).expect("URL from new relay map")).await;
+        }
+    }
+    if link.addrs != old_addrs || link.via != old_via || before != after {
         log!(
             "refreshed dial candidates from local node: {} direct, {} relay ({} new self-hosted)",
             link.addrs.len(),
@@ -405,7 +377,7 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         log!("initial dial did not connect; refreshing candidates from local node and retrying once");
         first = rt.block_on(async {
             ep.clear_ip_addrs(link.id).await;
-            refresh_link_from_node(&ep, &mut link).await;
+            refresh_link_from_node(&ep, &mut link, false).await;
             let (_, relays) = link.dial_parts(false);
             if !relays.is_empty() {
                 let _ = tokio::time::timeout(Duration::from_millis(1200), ep.online()).await;
@@ -470,7 +442,7 @@ pub(super) struct Route {
 impl Route {
     /// Manual CLI and an explicitly relay-only route must not initiate direct probes.
     pub(super) fn public_pause_route(&self, conn: &Connection) -> Option<(Endpoint, Connection)> {
-        (self.link.from_lobby && !self.relay_only && !self.link.no_public)
+        (self.link.from_lobby && !self.relay_only && self.link.relays.public)
             .then(|| (self.ep.clone(), conn.clone()))
     }
 
@@ -493,7 +465,7 @@ impl Route {
     /// reconnecting. No-op for manual CLI invocations (`!from_lobby`) and
     /// bounded so a stalled/absent pipe never blocks reconnect.
     pub(super) async fn refresh_from_node(&mut self) {
-        refresh_link_from_node(&self.ep, &mut self.link).await;
+        refresh_link_from_node(&self.ep, &mut self.link, self.relay_only).await;
         self.target = self.link.dial_target(self.relay_only);
     }
 }
@@ -651,5 +623,18 @@ mod tests {
         let _ = link_ro.merge_dial(empty_addrs);
         assert_eq!(link_ro.addrs, before_addrs);
         assert!(!link_ro.relays.public);
+        assert!(link_ro.relays.own.is_empty(), "deleted own relay must not survive");
+        assert_eq!(link_ro.via, vec![r1.clone()]);
+
+        let public_only = parse_dial_reply(&format!("ok\t\t{pub_relay}\t\t1")).unwrap();
+        assert!(link_ro.merge_dial(public_only).is_empty());
+        assert_eq!(link_ro.via, [pub_relay]);
+        assert_eq!(link_ro.endpoint_relays(false).map().unwrap().len(), net::public_relays().len());
+        assert!(link_ro.endpoint_relays(true).map().is_none());
+
+        let lan_only = parse_dial_reply("ok\t192.168.1.5:2222\t\t\t0").unwrap();
+        assert!(link_ro.merge_dial(lan_only).is_empty());
+        assert!(link_ro.via.is_empty() && link_ro.relays.theirs.is_empty());
+        assert!(link_ro.endpoint_relays(false).map().is_none());
     }
 }

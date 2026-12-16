@@ -44,13 +44,14 @@ struct Inner {
 
 #[derive(Debug)]
 struct ClientState {
-    active: Client,
+    // No forwarding while waiting for a standby to prove it can still respond.
+    active: Option<Client>,
     inactive: Vec<Client>,
 }
 
 impl ClientState {
     async fn shutdown_all(mut self) {
-        [self.active]
+        self.active
             .into_iter()
             .chain(self.inactive.drain(..))
             .map(Client::shutdown)
@@ -83,11 +84,16 @@ impl Clients {
         let endpoint_id = client_config.guard.endpoint_id;
         trace!(remote_endpoint = %endpoint_id.fmt_short(), "registering client");
 
+        // Hold the endpoint entry before spawning: even immediate EOF cannot
+        // unregister until this registration is visible.
+        let entry = self.0.clients.entry(endpoint_id);
         let client = Client::new(client_config, self, metrics.clone());
-        match self.0.clients.entry(endpoint_id) {
+        match entry {
             dashmap::Entry::Occupied(mut entry) => {
                 let state = entry.get_mut();
-                let old_client = std::mem::replace(&mut state.active, client);
+                let Some(old_client) = state.active.replace(client) else {
+                    return;
+                };
                 if let Some(hub) = self.0.udp_hub.get() {
                     hub.deactivate_endpoint(endpoint_id, old_client.connection_id());
                 }
@@ -95,15 +101,16 @@ impl Clients {
                     remote_endpoint = %endpoint_id.fmt_short(),
                     "multiple connections found, deactivating old connection",
                 );
-                old_client
-                    .try_send_health(Status::SameEndpointIdConnected)
-                    .ok();
+                if let Err(err) = old_client.try_send_health(Status::SameEndpointIdConnected) {
+                    debug!(?err, "unable to start standby probes; closing old connection");
+                    old_client.start_shutdown();
+                }
                 state.inactive.push(old_client);
                 metrics.clients_inactive_added.inc();
             }
             dashmap::Entry::Vacant(entry) => {
                 entry.insert(ClientState {
-                    active: client,
+                    active: Some(client),
                     inactive: Vec::new(),
                 });
             }
@@ -118,9 +125,6 @@ impl Clients {
     pub(super) fn unregister(&self, guard: OnDisconnectGuard, metrics: &Metrics) {
         let endpoint_id = guard.endpoint_id;
         let connection_id = guard.connection_id;
-        if let Some(hub) = self.0.udp_hub.get() {
-            hub.unregister_session(endpoint_id, connection_id);
-        }
         trace!(
             endpoint_id = %endpoint_id.fmt_short(),
             %connection_id, "unregistering client"
@@ -129,39 +133,35 @@ impl Clients {
         let mut notify_peers = None;
 
         self.0.clients.remove_if_mut(&endpoint_id, |_id, state| {
-            if state.active.connection_id() == connection_id {
-                // The unregistering client is the currently active client
-                if let Some(last_inactive_client) = state.inactive.pop() {
-                    metrics.clients_inactive_removed.inc();
-                    // There is an inactive client, promote to active again.
-                    state.active = last_inactive_client;
-                    // Inform the old client that it is healthy again.
-                    state.active.try_send_health(Status::Healthy).ok();
-                    // Don't remove the entry from client map.
-                    false
-                } else {
-                    // No inactive clients: collect sent_to set for peer-gone notifications.
-                    notify_peers = self.0.sent_to.remove(&endpoint_id).map(|(_, peers)| peers);
-                    // Remove entry from the client map.
-                    true
+            if state.active.as_ref().is_some_and(|c| c.connection_id() == connection_id) {
+                state.active = None;
+                if let Some(hub) = self.0.udp_hub.get() {
+                    hub.deactivate_endpoint(endpoint_id, connection_id);
                 }
-            } else {
-                // The unregistering client is already inactive. Remove from the list of inactive clients.
-                state
-                    .inactive
-                    .retain(|client| client.connection_id() != connection_id);
+                // The next validated standby PONG, not a TCP disconnect,
+                // selects a replacement.
+            } else if let Some(i) = state.inactive.iter().position(|c| c.connection_id() == connection_id) {
+                state.inactive.swap_remove(i);
                 metrics.clients_inactive_removed.inc();
-                // Active client is unmodified: keep entry in map.
-                false
             }
+            if state.active.is_none() && state.inactive.is_empty() {
+                notify_peers = self.0.sent_to.remove(&endpoint_id).map(|(_, peers)| peers);
+                return true;
+            }
+            false
         });
+        if let Some(hub) = self.0.udp_hub.get() {
+            hub.unregister_session(endpoint_id, connection_id);
+        }
 
         // Inform peers that this endpoint is gone.
         // Done outside the remove_if_mut closure to avoid DashMap deadlocks.
         if let Some(peers) = notify_peers {
             for peer_id in peers {
-                if let Some(peer) = self.0.clients.get(&peer_id) {
-                    match peer.active.try_send_peer_gone(endpoint_id) {
+                if let Some(peer) = self.0.clients.get(&peer_id)
+                    && let Some(active) = &peer.active
+                {
+                    match active.try_send_peer_gone(endpoint_id) {
                         Ok(_) => {}
                         Err(TrySendError::Full(_)) => {
                             debug!(
@@ -181,6 +181,27 @@ impl Clients {
         }
     }
 
+    /// Only called for a matching PONG to a short, post-demotion ping.
+    pub(super) fn standby_pong(&self, guard: &OnDisconnectGuard, metrics: &Metrics) {
+        let Some(mut state) = self.0.clients.get_mut(&guard.endpoint_id) else {
+            return;
+        };
+        if state.active.is_some() {
+            return;
+        }
+        let Some(i) = state.inactive.iter().position(|c| c.connection_id() == guard.connection_id) else {
+            return;
+        };
+        if let Err(err) = state.inactive[i].try_send_health(Status::Healthy) {
+            debug!(?err, "cannot notify standby; closing connection");
+            state.inactive[i].start_shutdown();
+            return;
+        }
+        let client = state.inactive.swap_remove(i);
+        state.active = Some(client);
+        metrics.clients_inactive_removed.inc();
+    }
+
     /// Disconnects connections registered for `endpoint_id`.
     ///
     /// With `Some(connection_id)`, disconnects only that connection (active or
@@ -194,7 +215,7 @@ impl Clients {
         let Some(state) = self.0.clients.get(&endpoint_id) else {
             return false;
         };
-        let mut clients = state.inactive.iter().chain([&state.active]);
+        let mut clients = state.inactive.iter().chain(state.active.iter());
         if let Some(id) = connection_id {
             let Some(client) = clients.find(|c| c.connection_id() == id) else {
                 return false;
@@ -220,19 +241,22 @@ impl Clients {
 
     /// Returns `true` if `endpoint_id` currently has an active connection.
     pub(crate) fn is_connected(&self, endpoint_id: &EndpointId) -> bool {
-        self.0.clients.contains_key(endpoint_id)
+        self.0.clients.get(endpoint_id).is_some_and(|state| state.active.is_some())
     }
 
-    /// Returns `true` if `connection_id` is currently the active connection for `endpoint_id`.
-    pub(crate) fn is_active_connection(
+    /// Keep the read guard through publication so replacement and unregister
+    /// cannot clear the UDP route between the active check and the insert.
+    pub(crate) fn with_active_connection(
         &self,
         endpoint_id: EndpointId,
         connection_id: ConnectionId,
-    ) -> bool {
-        self.0
-            .clients
-            .get(&endpoint_id)
-            .is_some_and(|s| s.active.connection_id() == connection_id)
+        publish: impl FnOnce(),
+    ) {
+        if let Some(state) = self.0.clients.get(&endpoint_id)
+            && state.active.as_ref().is_some_and(|c| c.connection_id() == connection_id)
+        {
+            publish();
+        }
     }
 
     /// Records that `src` has forwarded data to `dst` (for `EndpointGone` notifications).
@@ -286,7 +310,11 @@ impl Clients {
             metrics.send_packets_dropped.inc();
             return Ok(());
         };
-        match client.active.try_send_packet(src, data) {
+        let Some(active) = &client.active else {
+            metrics.send_packets_dropped.inc();
+            return Ok(());
+        };
+        match active.try_send_packet(src, data) {
             Ok(_) => {
                 self.record_sent_to(src, dst);
                 Ok(())
@@ -303,7 +331,7 @@ impl Clients {
                     dst = %dst.fmt_short(),
                     "can no longer write to client, dropping message and pruning connection"
                 );
-                client.active.start_shutdown();
+                active.start_shutdown();
                 Err(ForwardPacketError::new(SendError::Closed))
             }
         }
@@ -314,7 +342,7 @@ impl Clients {
         self.0
             .clients
             .get(&endpoint_id)
-            .map(|s| s.active.connection_id())
+            .and_then(|s| s.active.as_ref().map(Client::connection_id))
     }
 }
 
@@ -324,7 +352,7 @@ mod tests {
 
     use iroh_base::SecretKey;
     use n0_error::{Result, StdResultExt};
-    use n0_future::{Stream, StreamExt};
+    use n0_future::{SinkExt, Stream, StreamExt};
     use n0_tracing_test::traced_test;
     use rand::{RngExt, SeedableRng};
 
@@ -399,7 +427,7 @@ mod tests {
         {
             let client = clients.0.clients.get(&a_key).unwrap();
             // shutdown client a, this should trigger the removal from the clients list
-            client.active.start_shutdown();
+            client.active.as_ref().unwrap().start_shutdown();
         }
 
         // need to wait a moment for the removal to be processed
@@ -416,6 +444,29 @@ mod tests {
         .std_context("timeout")?;
         clients.shutdown().await;
 
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unresponsive_standby_never_recovers_active_status() -> Result {
+        let id = SecretKey::from_bytes(&[23; 32]).public();
+        let clients = Clients::default();
+        let metrics = Arc::new(Metrics::default());
+        let (old, mut standby) = test_client_builder(id);
+        clients.register(old, metrics.clone());
+        let (new, _active) = test_client_builder(id);
+        clients.register(new, metrics);
+        let active = clients.active_connection_id(id).unwrap();
+        recv_frame(FrameType::Status, &mut standby).await?;
+        assert!(clients.disconnect(id, Some(active)));
+        recv_frame(FrameType::Ping, &mut standby).await?;
+        assert!(!clients.is_connected(&id));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while clients.0.clients.contains_key(&id) {
+                assert!(!clients.is_connected(&id));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.std_context("unresponsive standby must expire")?;
         Ok(())
     }
 
@@ -472,13 +523,7 @@ mod tests {
         );
 
         // disconnect a2
-        clients
-            .0
-            .clients
-            .get(&a_key)
-            .unwrap()
-            .active
-            .start_shutdown();
+        assert!(clients.disconnect(a_key, Some(a2_conn_id)));
 
         // need to wait a moment for the removal to be processed
         tokio::time::timeout(Duration::from_secs(1), {
@@ -493,12 +538,19 @@ mod tests {
         .await
         .std_context("timeout")?;
 
-        // a1 should be marked active again now
-        assert_eq!(clients.active_connection_id(a_key), Some(a1_conn_id));
+        // Before (and during) the short probe no data can go to a half-open socket.
+        assert_eq!(clients.active_connection_id(a_key), None);
+        assert!(!clients.is_connected(&a_key));
+        let RelayToClientMsg::Ping(data_ping) = recv_frame(FrameType::Ping, &mut a1_rw).await? else {
+            unreachable!()
+        };
+        assert_eq!(clients.active_connection_id(a_key), None);
+        a1_rw.send(crate::protos::relay::ClientToRelayMsg::Pong(data_ping)).await?;
 
         // a1 is marked active again and should receive a health frame
         let frame = recv_frame(FrameType::Status, &mut a1_rw).await?;
         assert_eq!(frame, RelayToClientMsg::Status(Status::Healthy));
+        assert_eq!(clients.active_connection_id(a_key), Some(a1_conn_id));
 
         // a1 should receive packets
         clients.send_packet(a_key, Datagrams::from(&data[..]), b_key, &metrics)?;
@@ -512,13 +564,7 @@ mod tests {
         );
 
         // after shutting down the now-active client, there should no longer be an entry for that endpoint id
-        clients
-            .0
-            .clients
-            .get(&a_key)
-            .unwrap()
-            .active
-            .start_shutdown();
+        assert!(clients.disconnect(a_key, Some(a1_conn_id)));
 
         // need to wait a moment for the removal to be processed
         tokio::time::timeout(Duration::from_secs(1), {
@@ -571,7 +617,7 @@ mod tests {
         // Disconnect A
         {
             let client = clients.0.clients.get(&a_key).unwrap();
-            client.active.start_shutdown();
+            client.active.as_ref().unwrap().start_shutdown();
         }
 
         // Wait for A to unregister

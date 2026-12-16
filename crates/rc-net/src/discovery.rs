@@ -152,7 +152,7 @@ pub async fn scan_ifaces(
     extra_broadcasts: &[Ipv4Addr],
 ) -> Result<Vec<Found>> {
     let ranked: Vec<(Ipv4Addr, Ipv4Addr, u8)> = ifaces.iter().map(|&(ip, b)| (ip, b, 1)).collect();
-    scan_ranked_ifaces_port(wait, me, &ranked, extra_broadcasts, PORT).await
+    scan_ranked_ifaces(wait, me, &ranked, extra_broadcasts).await
 }
 
 /// Like [`scan_ifaces`], but attaches a lower-is-better priority `rank` to each
@@ -165,7 +165,7 @@ pub async fn scan_ranked_ifaces(
     ifaces: &[(Ipv4Addr, Ipv4Addr, u8)],
     extra_broadcasts: &[Ipv4Addr],
 ) -> Result<Vec<Found>> {
-    scan_ranked_ifaces_port(wait, me, ifaces, extra_broadcasts, PORT).await
+    scan_ranked_ifaces_port(wait, me, ifaces, extra_broadcasts, PORT, query_packet(me)).await
 }
 
 fn reply_rank(socket_rank: u8, from_ip: IpAddr) -> u8 {
@@ -196,8 +196,8 @@ async fn scan_ranked_ifaces_port(
     ifaces: &[(Ipv4Addr, Ipv4Addr, u8)],
     extra_broadcasts: &[Ipv4Addr],
     port: u16,
+    q: Vec<u8>,
 ) -> Result<Vec<Found>> {
-    let q = query_packet(me);
     let mut sockets: Vec<(UdpSocket, u8)> = Vec::with_capacity(ifaces.len() + 1);
     let mut mine: Vec<IpAddr> = Vec::with_capacity(ifaces.len());
     let mut covered_bcasts: Vec<Ipv4Addr> = Vec::with_capacity(ifaces.len());
@@ -214,26 +214,23 @@ async fn scan_ranked_ifaces_port(
         if !mine.contains(&local_ip) {
             mine.push(local_ip);
         }
-        match UdpSocket::bind((local, 0)).await {
-            Ok(s) if s.set_broadcast(true).is_ok() => {
-                let _ = s.send_to(&q, (bcast, port)).await;
-                if bcast != Ipv4Addr::BROADCAST {
-                    let _ = s.send_to(&q, (Ipv4Addr::BROADCAST, port)).await;
-                }
-                if !covered_bcasts.contains(&bcast) {
-                    covered_bcasts.push(bcast);
-                }
-                sockets.push((s, rank));
+        if let Ok(s) = UdpSocket::bind((local, 0)).await
+            && s.set_broadcast(true).is_ok()
+        {
+            let directed = s.send_to(&q, (bcast, port)).await.is_ok();
+            let limited = bcast != Ipv4Addr::BROADCAST
+                && s.send_to(&q, (Ipv4Addr::BROADCAST, port)).await.is_ok();
+            if directed && !covered_bcasts.contains(&bcast) {
+                covered_bcasts.push(bcast);
             }
-            _ => {
-                if !fallback_targets.contains(&bcast) {
-                    fallback_targets.push(bcast);
-                }
+            if directed || limited {
+                sockets.push((s, rank));
             }
         }
     }
 
-    for &b in extra_broadcasts {
+    // A successful limited broadcast does not cover a failed directed one.
+    for b in ifaces.iter().map(|&(_, b, _)| b).chain(extra_broadcasts.iter().copied()) {
         if !covered_bcasts.contains(&b) && !fallback_targets.contains(&b) {
             fallback_targets.push(b);
         }
@@ -244,11 +241,25 @@ async fn scan_ranked_ifaces_port(
 
     match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
         Ok(wild) => {
-            let _ = wild.set_broadcast(true);
-            for t in fallback_targets {
-                let _ = wild.send_to(&q, (t, port)).await;
+            if let Err(e) = wild.set_broadcast(true) {
+                if sockets.is_empty() {
+                    return Err(e.into());
+                }
+            } else {
+                let mut sent = false;
+                let mut last_error = None;
+                for t in fallback_targets {
+                    match wild.send_to(&q, (t, port)).await {
+                        Ok(_) => sent = true,
+                        Err(e) => last_error = Some(e),
+                    }
+                }
+                if sent {
+                    sockets.push((wild, 2));
+                } else if sockets.is_empty() {
+                    return Err(last_error.expect("limited broadcast always attempted").into());
+                }
             }
-            sockets.push((wild, 2));
         }
         Err(e) if sockets.is_empty() => return Err(e.into()),
         Err(_) => {}
@@ -330,6 +341,17 @@ mod tests {
         assert_eq!(parse_query(&with_form), None);
         assert_eq!(parse_answer(&q, from), None);
         assert_eq!(parse_answer(&answer_packet(&id, 12345, "Phone", FORM_PHONE), from).unwrap().form, FORM_PHONE);
+    }
+
+    #[test]
+    fn no_successful_datagram_is_not_an_empty_scan() {
+        let me = iroh_base::SecretKey::from_bytes(&[9; 32]).public();
+        let local = Ipv4Addr::LOCALHOST;
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            // Oversized IPv4 datagrams fail at send even though socket setup succeeds.
+            let scan = scan_ranked_ifaces_port(Duration::ZERO, &me, &[(local, local, 0)], &[local], PORT, vec![0; 65_536]).await;
+            assert!(scan.is_err());
+        });
     }
 
     #[test]

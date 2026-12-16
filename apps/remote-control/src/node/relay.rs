@@ -158,7 +158,9 @@ impl Shared {
                 log!("brought the connection code of {} to its relay {}", owner.fmt_short(), relay[0]);
                 true
             }
-            Err(e) if e.downcast_ref::<Refusal>().is_some() => {
+            // The issuer uploads asynchronously. UnknownInvite can race that
+            // upload, unlike a definitive refusal; retry with the next dial.
+            Err(e) if matches!(e.downcast_ref::<Refusal>(), Some(r) if !matches!(r, Refusal::UnknownInvite)) => {
                 log!("the connection code of {} at its relay {}: {e:#}", owner.fmt_short(), relay[0]);
                 true
             }
@@ -169,49 +171,65 @@ impl Shared {
                 false
             }
         };
-        if done && let Some(p) = self.st.lock().unwrap().peers.get_mut(&owner) {
+        if done && let Some(p) = self.st.lock().unwrap().peers.get_mut(&owner)
+            && p.token == Some(token) && p.invite.as_deref() == Some(relay)
+        {
             p.invite = None;
         }
     }
 
-    /// Where this computer is reachable now: its home relay, with the other
-    /// addresses of the same own relay.
-    /// Where others find this computer: every own relay (the one it is home
-    /// at first, then the rest in list order), else the home relay (public).
+    /// Meet and both code formats advertise the current home first. A removed
+    /// relay can still be reported by iroh while its removal is in flight.
     pub(super) fn home_list(&self, st: &St) -> Vec<RelayUrl> {
-        let home = net::home_relay(&self.ep());
-        let own = &st.settings.relays;
-        if own.is_empty() {
-            return home.into_iter().collect();
+        advertised_relays(&st.settings, &st.relay_active, net::home_relay(&self.ep()))
+    }
+
+    pub(super) async fn sync_relays(&self) {
+        let mut applied = self.applied_relays.lock().await;
+        self.apply_relays(&mut applied).await;
+    }
+
+    pub(super) async fn apply_relays(&self, applied: &mut Vec<RelayUrl>) {
+        if self.is_stopped() {
+            return;
         }
-        let at = home.as_ref().and_then(|h| own.iter().position(|g| g.contains(h)));
-        let mut v = Vec::new();
-        match (at, home.as_ref()) {
-            (Some(i), Some(h)) => v.extend(rc_node::peer_book::first_of(&own[i], h)),
-            // At a public relay while no own one answers (`fallback_loop`).
-            (None, Some(h)) => v.push(h.clone()),
-            _ => {}
+        let (settings, fallback) = {
+            let st = self.st.lock().unwrap();
+            (relays_of(&st.settings, &st.relay_active), st.fallback)
+        };
+        let mut desired = map_urls(&settings);
+        if fallback && settings.public && !settings.own.is_empty() {
+            desired.extend(net::public_relays());
         }
-        for (j, g) in own.iter().enumerate() {
-            if Some(j) != at {
-                v.extend(g.iter().cloned());
-            }
+        if desired == *applied {
+            return;
         }
-        v
+        let ep = self.ep();
+        for u in applied.iter().filter(|u| !desired.contains(u)) {
+            ep.remove_relay(u).await;
+        }
+        for u in desired.iter().filter(|u| !applied.contains(u)) {
+            let c = RelayConfig::from(u.clone());
+            let c = if settings.own.contains(u) { c.keep_connected() } else { c };
+            ep.insert_relay(u.clone(), Arc::new(c)).await;
+        }
+        log!("relays now: {}", url_list(&desired));
+        *applied = desired;
+        wake_all(self);
     }
 }
 
-pub(super) async fn apply_relays(ep: &Endpoint, before: &net::Relays, after: &net::Relays) {
-    let (old, new) = (map_urls(before), map_urls(after));
-    for u in old.iter().filter(|u| !new.contains(u)) {
-        ep.remove_relay(u).await;
+fn advertised_relays(s: &Settings, active: &BTreeMap<String, RelayUrl>, home: Option<RelayUrl>) -> Vec<RelayUrl> {
+    let mut urls: Vec<_> = home.into_iter().filter(|h| {
+        if net::public_index(h).is_some() { s.public_relays } else { s.relays.iter().any(|g| g.contains(h)) }
+    }).collect();
+    // One active candidate per group before secondary URLs: codes only fit eight.
+    for u in own_map(&s.relays, active).unwrap_or_default().iter().chain(s.relays.iter().flatten()) {
+        if (s.public_relays || net::public_index(u).is_none()) && !urls.contains(u) {
+            urls.push(u.clone());
+        }
     }
-    for u in new.iter().filter(|u| !old.contains(u)) {
-        let c = RelayConfig::from(u.clone());
-        let c = if after.keep && after.own.contains(u) { c.keep_connected() } else { c };
-        ep.insert_relay(u.clone(), Arc::new(c)).await;
-    }
-    log!("relays now: {}", new.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(", "));
+    urls
 }
 
 /// Whether `u` is an address of the relay at `urls`: the same certificate pin.
@@ -447,6 +465,69 @@ async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>) {
     }
 }
 
+/// Race complete paths, not just /ping: a fast reverse proxy may reject /relay.
+/// Keep the relay client's existing IPv6 head start and address ordering.
+async fn probe_group(urls: &[RelayUrl], wait: Duration) -> Option<(RelayUrl, Duration)> {
+    let probe = rc_relay::client::race(urls, |url| async move {
+        let urls = std::slice::from_ref(&url);
+        let rtt = rc_relay::client::ping_rtt(urls, &rc_relay::tls::ca(), wait).await?;
+        #[cfg(feature = "desktop")]
+        rc_node::doctor::probe_ws_upgrade(urls, rc_relay::tls::ca()).await
+            .map_err(|e| anyhow!("relay upgrade: {e:?}"))?;
+        Ok(Ok(rtt))
+    });
+    let (url, rtt) = tokio::time::timeout(wait, probe).await.ok()?.ok()?;
+    Some((url, rtt.ok()?))
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[tokio::test]
+async fn ping_only_proxy_does_not_count_as_a_working_relay() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url: RelayUrl = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+    let server = tokio::spawn(async move {
+        for expected in ["/ping", "/ping", "/relay"] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut io = BufReader::new(socket);
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(&format!("GET {expected} ")), "{line}");
+            loop {
+                line.clear();
+                assert!(io.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" { break; }
+            }
+            io.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        }
+    });
+    assert!(probe_group(&[url], RELAY_PROBE_WAIT).await.is_none());
+    tokio::time::timeout(RELAY_PROBE_WAIT, server).await.unwrap().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn advertised_home_survives_the_code_limit_and_respects_public_policy() {
+    let all: Vec<RelayUrl> = (1..=9).map(|n| format!("https://127.0.0.1:77{n:02}/").parse().unwrap()).collect();
+    let mut s = Settings { relays: all.chunks(3).map(|g| g.to_vec()).collect(), public_relays: true, ..Default::default() };
+    let active = BTreeMap::from([(all[3].to_string(), all[5].clone())]);
+    let urls = advertised_relays(&s, &active, Some(all[8].clone()));
+    assert_eq!(urls[0], all[8]);
+    assert_eq!(urls[2], all[5]);
+    assert_eq!(urls.len(), 9);
+    let code = ConnCode { device: SecretKey::generate().public(), token: [0; 8], find: Find::Relay(urls), addrs: vec![] };
+    let Find::Relay(decoded) = ConnCode::decode(&code.encode()).unwrap().find else { panic!("relay code expected") };
+    assert_eq!(decoded.len(), 8);
+    assert_eq!(decoded[0], all[8]);
+    let public = net::public_relays()[0].clone();
+    assert_eq!(advertised_relays(&s, &active, Some(public.clone()))[0], public);
+    s.public_relays = false;
+    assert!(!advertised_relays(&s, &active, Some(public.clone())).contains(&public));
+    s.relays.clear();
+    assert!(advertised_relays(&s, &active, Some(public)).is_empty());
+    assert!(advertised_relays(&s, &active, Some(all[8].clone())).is_empty());
+}
+
 /// The endpoint stays at every own relay. Every `RELAY_PROBE_EVERY` each one
 /// is asked for its round trip (shown in the lobby; the primary one not
 /// answering is shown as such, with the relay carrying the data meanwhile).
@@ -454,29 +535,25 @@ async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>) {
 /// allowed), so devices still meet and find a direct way; video stays off
 /// them as always. They leave again once an own relay answers.
 pub(super) async fn fallback_loop(sh: Arc<Shared>) {
-    use std::sync::atomic::Ordering::SeqCst;
     const FAIL_RESYNC_COOLDOWN: Duration = Duration::from_secs(15);
     let mut down_since: Option<Instant> = None;
+    let mut last_groups = Vec::new();
     let mut pending_switch: BTreeMap<String, RelayUrl> = BTreeMap::new();
     let mut last_fail_resync: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         if sh.is_stopped() {
             return;
         }
-        let (groups, public_ok, cur_active, prev_up) = {
+        let (groups, cur_active, prev_up) = {
             let st = sh.st.lock().unwrap();
-            (
-                st.settings.relays.clone(),
-                st.settings.public_relays,
-                st.relay_active.clone(),
-                st.relay_up.clone(),
-            )
+            (st.settings.relays.clone(), st.relay_active.clone(), st.relay_up.clone())
         };
-        if groups.is_empty() {
-            // No own relay: the public relays are the endpoint's own anyway (`apply_relays`).
-            sh.fallback.store(false, SeqCst);
+        if last_groups != groups {
             down_since = None;
             pending_switch.clear();
+            last_groups.clone_from(&groups);
+        }
+        if groups.is_empty() {
             tokio::select! {
                 _ = tokio::time::sleep(RELAY_PROBE_EVERY) => {}
                 _ = sh.fallback_wake.notified() => {}
@@ -489,15 +566,10 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             let cur = rc_node::peer_book::active_url(&g, &cur_active).unwrap_or_else(|| g[0].clone());
             let was_up = prev_up.get(&key).copied().flatten().is_some();
             probes.spawn(async move {
-                let res = rc_relay::client::ping_rtt_url(&g, &rc_relay::tls::ca(), RELAY_PROBE_WAIT).await.ok();
-                let switch = if g.len() > 1
-                    && let Some((winner, _)) = &res
-                    && *winner != cur
-                {
+                let res = probe_group(&g, RELAY_PROBE_WAIT).await;
+                let switch = if let Some((winner, _)) = &res && *winner != cur {
                     let cur_dead = !was_up
-                        || rc_relay::client::ping_rtt(&[cur.clone()], &rc_relay::tls::ca(), Duration::from_secs(2))
-                            .await
-                            .is_err();
+                        || probe_group(std::slice::from_ref(&cur), Duration::from_secs(2)).await.is_none();
                     Some((cur, winner.clone(), cur_dead))
                 } else {
                     None
@@ -509,18 +581,22 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
         let mut seen = BTreeMap::new();
         let mut switches = Vec::new();
         while let Some(r) = probes.join_next().await {
-            if let Ok((k, v, sw)) = r {
-                if let Some((cur, winner)) = relay_switch(&mut pending_switch, &k, sw) {
-                    switches.push((k.clone(), cur, winner));
-                }
-                seen.insert(k, v);
+            let (k, v, sw) = r.expect("relay group task failed");
+            if let Some((cur, winner)) = relay_switch(&mut pending_switch, &k, sw) {
+                switches.push((k.clone(), cur, winner));
             }
+            seen.insert(k, v);
         }
         pending_switch.retain(|k, _| seen.contains_key(k));
         let any_up = seen.values().any(Option::is_some);
         let mut resync_relays: Vec<Vec<RelayUrl>> = Vec::new();
-        let relay_swap = {
+        let map_changed = {
             let mut st = sh.st.lock().unwrap();
+            // An old probe must not publish health, change addresses, or override policy.
+            if st.settings.relays != groups || st.relay_active != cur_active {
+                pending_switch.clear();
+                continue;
+            }
             let was: Vec<bool> = st.relay_up.values().map(Option::is_some).collect();
             let primary = rc_node::peer_book::primary_of(&st.settings.relays, st.settings.primary).map(|g| g[0].to_string());
             if let Some(p) = &primary
@@ -551,32 +627,26 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             }
             last_fail_resync.retain(|k, _| seen.contains_key(k));
             st.relay_up = seen;
-            let swap = if !switches.is_empty() {
-                let before = relays_of(&st.settings, &st.relay_active);
-                let mut changed = false;
-                for (key, cur, winner) in switches {
-                    let still_in_group = st
-                        .settings
-                        .relays
-                        .iter()
-                        .any(|g| g.first().is_some_and(|f| f.to_string() == key)
-                            && g.contains(&winner)
-                            && rc_node::peer_book::active_url(g, &st.relay_active).as_ref() == Some(&cur));
-                    if still_in_group {
-                        log!("relay {key}: switching endpoint address {cur} -> {winner}");
-                        st.relay_active.insert(key, winner);
-                        changed = true;
-                    }
-                }
-                let after = relays_of(&st.settings, &st.relay_active);
-                (changed && before != after).then_some((before, after))
+            let mut changed = !switches.is_empty();
+            for (key, cur, winner) in switches {
+                log!("relay {key}: switching endpoint address {cur} -> {winner}");
+                st.relay_active.insert(key, winner);
+            }
+            let fallback = if any_up || !st.settings.public_relays {
+                down_since = None;
+                false
             } else {
-                None
+                st.fallback || down_since.get_or_insert(now).elapsed() >= FALLBACK_AFTER
             };
-            if was != st.relay_up.values().map(Option::is_some).collect::<Vec<_>>() || swap.is_some() {
+            if st.fallback != fallback {
+                log!("public relay fallback: {fallback}");
+                st.fallback = fallback;
+                changed = true;
+            }
+            if changed || was != st.relay_up.values().map(Option::is_some).collect::<Vec<_>>() {
                 sh.changed();
             }
-            swap
+            changed
         };
         if !resync_relays.is_empty() {
             let mut resync = sh.resync.lock().unwrap();
@@ -586,26 +656,8 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             drop(resync);
             sh.guests_wake.notify_one();
         }
-        if let Some((before, after)) = relay_swap {
-            apply_relays(&sh.ep(), &before, &after).await;
-            wake_all(&sh);
-        }
-        let on = sh.fallback.load(SeqCst);
-        if any_up || (on && !public_ok) {
-            down_since = None;
-            if on {
-                public_out(&sh, if public_ok { "an own relay answers again" } else { "public relays turned off" }).await;
-            }
-        } else if !on && public_ok {
-            let since = *down_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= FALLBACK_AFTER {
-                log!("no own relay answers for {} s: the public relays help meanwhile", since.elapsed().as_secs());
-                for u in net::public_relays() {
-                    sh.ep().insert_relay(u.clone(), Arc::new(RelayConfig::from(u))).await;
-                }
-                sh.fallback.store(true, SeqCst);
-                wake_all(&sh);
-            }
+        if map_changed {
+            sh.sync_relays().await;
         }
         tokio::select! {
             _ = tokio::time::sleep(RELAY_PROBE_EVERY) => {}
@@ -614,14 +666,6 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
     }
 }
 
-async fn public_out(sh: &Arc<Shared>, why: &str) {
-    log!("{why}: the public relays leave the map");
-    for u in net::public_relays() {
-        sh.ep().remove_relay(&u).await;
-    }
-    sh.fallback.store(false, std::sync::atomic::Ordering::SeqCst);
-    wake_all(sh);
-}
 
 /// Every device task says hello again (the home relay changed) or, if it is
 /// waiting to retry, tries now.

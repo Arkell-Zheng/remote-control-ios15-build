@@ -317,9 +317,8 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
     }
     rc_relay::tls::learn_all(&via);
     let outcome = net::connect_with_fallback(&ep, id, &addrs, &via, &[], ALPN, Duration::from_secs(15), || None).await;
-    if outcome.poisoned_addrs {
-        let _ = ask(&format!("clear-addrs\t{id}"));
-    }
+    // This is a separate endpoint. An id-only clear could erase newer node
+    // routes. connect_with_fallback already invalidated this socket's stale IPs.
     let conn = match outcome.result {
         net::DialResult::Connected(c) => c,
         net::DialResult::Failed(e) if format!("{e:#}").contains("no application protocol") || format!("{e:#}").contains("ALPN") => {

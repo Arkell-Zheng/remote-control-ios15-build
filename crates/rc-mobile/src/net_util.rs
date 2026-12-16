@@ -89,8 +89,8 @@ fn source_toward(probe: &str, bind: &str) -> Option<IpAddr> {
 }
 
 fn is_private_v4(ip: &Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_private() || ip.is_link_local() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+    // 100.64/10 is a separate overlay bucket: split tunnels need not share a LAN prefix.
+    ip.is_private() || ip.is_link_local()
 }
 
 /// Whether `ip` is a local LAN address (RFC1918, IPv4 link-local, or IPv6 ULA / link-local).
@@ -399,6 +399,16 @@ mod tests {
         );
         assert_eq!(v4_broadcast("192.168.43.1".parse().unwrap(), 0), None);
         assert_eq!(v4_broadcast("192.168.43.1".parse().unwrap(), 32), None);
+    }
+
+    #[test]
+    fn overlay_v4_does_not_require_a_matching_lan() {
+        let overlay = ["100.64.0.1:1000", "100.90.1.8:2000", "100.127.255.254:3000"]
+            .map(|s| s.parse().unwrap());
+        assert_eq!(super::usable_here(overlay.to_vec()), overlay);
+        for addr in overlay {
+            assert!(!super::is_lan_ip(addr.ip()));
+        }
     }
 
     #[test]

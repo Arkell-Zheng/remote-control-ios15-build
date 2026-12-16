@@ -112,7 +112,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.Inet6Address
-import java.net.NetworkInterface
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -776,10 +775,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         val deviceName = customName.ifEmpty { modelName }
         val selfForm = if (appCtx.resources.configuration.smallestScreenWidthDp >= 600) 4 else 3
-        val net = queryActiveNetwork(appCtx, includeKey = true)
-        val (broadcasts, subnets) = collectLanBroadcastsAndSubnets(net)
         acquireMulticastLock(appCtx)
-        ioExecutor.execute {
+        lifecycleExecutor.execute {
+            val initialKey = queryActiveNetwork(appCtx).key
             val err = RcNative.nativeInit(appCtx, appCtx.filesDir.absolutePath, deviceName, this)
             if (err.isNotEmpty()) {
                 Log.e(TAG, "nativeInit failed: $err")
@@ -791,11 +789,11 @@ class RcViewModel : ViewModel(), NativeCallback {
                 AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
             }.getOrDefault(48_000).takeIf { it > 0 } ?: 48_000
             RcNative.nativeSetAudioDeviceRate(nativeRate)
-            RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
-            RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
-            RcNative.nativeTriggerScan()
+            // Only the fingerprint predates nativeInit. Never publish a pre-init snapshot.
+            lastNetworkKey = initialKey
+            if (!refreshNetwork(appCtx, force = true)) RcNative.nativeTriggerScan()
         }
-        watchNetwork(appCtx, net.key)
+        watchNetwork(appCtx)
         watchSessionService(appCtx)
     }
 
@@ -866,10 +864,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    private fun watchNetwork(appCtx: Context, initialKey: String) {
+    private fun watchNetwork(appCtx: Context) {
         if (networkCallback != null) return
         val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        lastNetworkKey = initialKey
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = networkMaybeChanged()
             override fun onLost(network: Network) = networkMaybeChanged()
@@ -894,35 +891,33 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun onNetworkSettled() {
         val ctx = appContext ?: return
-        val net = queryActiveNetwork(ctx, includeKey = true)
-        // Capability callbacks also fire for signal strength and the like: skip those.
-        if (net.key == lastNetworkKey) return
+        lifecycleExecutor.execute { refreshNetwork(ctx) }
+    }
+
+    // Init, callbacks, foreground and manual refresh all read and publish on lifecycleExecutor.
+    private fun refreshNetwork(ctx: Context, force: Boolean = false): Boolean {
+        val net = queryActiveNetwork(ctx)
+        val changed = net.key != lastNetworkKey
+        if (!changed && !force) return false
+        val (broadcasts, subnets) = collectLanBroadcastsAndSubnets(net.props)
+        RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
+        RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
         lastNetworkKey = net.key
-        val (broadcasts, subnets) = collectLanBroadcastsAndSubnets(net)
-        ioExecutor.execute {
-            // Empty too: the old Wi-Fi's broadcast address is no use on mobile data.
-            RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
-            RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
-            RcNative.nativeNetworkChanged()
-        }
+        if (changed) RcNative.nativeNetworkChanged()
+        return changed
     }
 
     private class ActiveNetworkQuery(
         val props: LinkProperties?,
         val key: String,
-        val isCellularOnly: Boolean = false,
     )
 
-    /**
-     * Single ConnectivityManager query returning [LinkProperties] and, when [includeKey] is true,
-     * a stable network fingerprint (which network, transports, interface, and sorted addresses).
-     */
-    private fun queryActiveNetwork(context: Context, includeKey: Boolean): ActiveNetworkQuery {
+    private fun queryActiveNetwork(context: Context): ActiveNetworkQuery {
         return try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return ActiveNetworkQuery(props = null, key = "")
             val active = cm.activeNetwork
-                ?: return ActiveNetworkQuery(props = null, key = if (includeKey) "none" else "")
+                ?: return ActiveNetworkQuery(props = null, key = "none")
             val props = runCatching { cm.getLinkProperties(active) }
                 .onFailure { Log.w(TAG, "getLinkProperties error: ${it.message}") }
                 .getOrNull()
@@ -932,11 +927,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             val isCellularOnly = caps != null &&
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
                 !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            if (!includeKey) {
-                return ActiveNetworkQuery(props = props, key = "", isCellularOnly = isCellularOnly)
-            }
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
             val transports = listOf(
                 NetworkCapabilities.TRANSPORT_WIFI,
                 NetworkCapabilities.TRANSPORT_CELLULAR,
@@ -944,10 +935,11 @@ class RcViewModel : ViewModel(), NativeCallback {
                 NetworkCapabilities.TRANSPORT_VPN,
             ).filter { caps?.hasTransport(it) == true }
             val addrs = props?.linkAddresses.orEmpty()
-                .mapNotNull { it.address?.hostAddress }
+                .map { "${it.address.hostAddress}/${it.prefixLength}" }
                 .sorted()
             val key = "$active|$transports|${props?.interfaceName}|$addrs"
-            ActiveNetworkQuery(props = props, key = key, isCellularOnly = isCellularOnly)
+            val lan = isActiveLan(props?.interfaceName, caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true, isCellularOnly)
+            ActiveNetworkQuery(props = props.takeIf { lan }, key = key)
         } catch (e: Throwable) {
             Log.w(TAG, "queryActiveNetwork error: ${e.message}")
             ActiveNetworkQuery(props = null, key = "")
@@ -961,10 +953,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val appCtx = context.applicationContext
         acquireMulticastLock(appCtx)
         lifecycleExecutor.execute {
-            val net = queryActiveNetwork(appCtx, includeKey = false)
-            val (broadcasts, subnets) = collectLanBroadcastsAndSubnets(net)
-            RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
-            RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
+            refreshNetwork(appCtx, force = true)
             RcNative.nativeOnForeground()
         }
     }
@@ -982,12 +971,8 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun triggerScan(context: Context) {
         val appCtx = context.applicationContext
-        ioExecutor.execute {
-            val net = queryActiveNetwork(appCtx, includeKey = false)
-            val (broadcasts, subnets) = collectLanBroadcastsAndSubnets(net)
-            RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
-            RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
-            RcNative.nativeTriggerScan()
+        lifecycleExecutor.execute {
+            if (!refreshNetwork(appCtx, force = true)) RcNative.nativeTriggerScan()
         }
     }
 
@@ -2811,19 +2796,16 @@ class RcViewModel : ViewModel(), NativeCallback {
         )
     }
 
-    /**
-     * Collects LAN IPv4 broadcast targets and local subnets from both the active non-cellular
-     * network and live OS interfaces (including downstream hotspot `ap0`/`swlan0`/`wlan1`,
-     * USB tethering `rndis0`, and Wi-Fi beneath a VPN `tun0`).
-     */
-    private fun collectLanBroadcastsAndSubnets(net: ActiveNetworkQuery): Pair<List<String>, List<String>> {
+    // Only cache the default LAN. Rust reads live getifaddrs for hotspot, tethering and
+    // Wi-Fi under a VPN; those interfaces can disappear without a default-network callback.
+    private fun collectLanBroadcastsAndSubnets(props: LinkProperties?): Pair<List<String>, List<String>> {
         val broadcasts = LinkedHashSet<String>()
         val subnets = LinkedHashSet<String>()
 
-        fun addIpv4(addr: Inet4Address, prefix: Int, includeBroadcast: Boolean = true) {
+        fun addIpv4(addr: Inet4Address, prefix: Int) {
             if (addr.isLoopbackAddress || addr.isLinkLocalAddress) return
             val host = addr.hostAddress ?: return
-            if (includeBroadcast && prefix in 1..31) {
+            if (prefix in 1..31) {
                 val ipInt = addr.address.fold(0) { acc, b -> (acc shl 8) or (b.toInt() and 0xFF) }
                 val mask = (-1) shl (32 - prefix)
                 val bcast = ipInt or mask.inv()
@@ -2834,36 +2816,9 @@ class RcViewModel : ViewModel(), NativeCallback {
             subnets.add("$host/$prefix")
         }
 
-        if (!net.isCellularOnly && net.props != null) {
-            try {
-                val ifaceOk = net.props.interfaceName.let { it.isNullOrEmpty() || isLanInterfaceName(it) }
-                net.props.linkAddresses.forEach { la ->
-                    val addr = la.address
-                    if (addr is Inet4Address) {
-                        addIpv4(addr, la.prefixLength, includeBroadcast = ifaceOk)
-                    }
-                }
-            } catch (e: Throwable) {
-                Log.w(TAG, "collectLan(active) error: ${e.message}")
-            }
-        }
-
-        try {
-            val ifaces = NetworkInterface.getNetworkInterfaces()
-            while (ifaces != null && ifaces.hasMoreElements()) {
-                val nif = ifaces.nextElement()
-                if (!nif.isUp || nif.isLoopback || nif.isPointToPoint) continue
-                if (!isLanInterfaceName(nif.name ?: "")) continue
-                for (ia in nif.interfaceAddresses) {
-                    val addr = ia.address
-                    val prefix = ia.networkPrefixLength.toInt()
-                    if (addr is Inet4Address && addr.isSiteLocalAddress && prefix in 16..30) {
-                        addIpv4(addr, prefix)
-                    }
-                }
-            }
-        } catch (e: Throwable) {
-            Log.w(TAG, "collectLan(ifaces) error: ${e.message}")
+        props?.linkAddresses?.forEach { la ->
+            val addr = la.address
+            if (addr is Inet4Address) addIpv4(addr, la.prefixLength)
         }
 
         return broadcasts.toList() to subnets.toList()
@@ -2899,6 +2854,9 @@ private val NON_LAN_IFACE_PREFIXES = arrayOf(
     "rmnet", "r_rmnet", "ccmni", "pdp", "wwan", "seth_lte", "clat", "v4-",
     "tun", "tap", "ppp", "wg", "tailscale", "dummy", "epdg", "ims",
 )
+
+internal fun isActiveLan(name: String?, vpn: Boolean, cellularOnly: Boolean): Boolean =
+    !vpn && !cellularOnly && name != null && isLanInterfaceName(name)
 
 /** Whether an OS interface name can carry local LAN / hotspot / USB-tether traffic. */
 internal fun isLanInterfaceName(name: String): Boolean {

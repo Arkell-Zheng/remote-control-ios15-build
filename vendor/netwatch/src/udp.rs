@@ -79,21 +79,14 @@ impl UdpSocket {
 
     /// Rebind the underlying socket.
     pub fn rebind(&self) -> io::Result<()> {
-        {
-            let mut guard = self.socket.write().unwrap();
-            guard.rebind()?;
-
-            // Clear errors
-            self.is_broken
-                .store(false, std::sync::atomic::Ordering::Release);
-
-            drop(guard);
-        }
-
-        // wakeup
+        let mut guard = self.socket.write().unwrap();
+        let result = guard.rebind();
+        // A failed bind has already dropped the old socket. Let I/O retry.
+        self.is_broken
+            .store(result.is_err(), std::sync::atomic::Ordering::Release);
+        drop(guard);
         self.wake_all();
-
-        Ok(())
+        result
     }
 
     fn bind_raw(addr: impl Into<SocketAddr>) -> io::Result<Self> {
@@ -189,11 +182,25 @@ impl UdpSocket {
         socket.local_addr()
     }
 
+    fn take_socket(&self) -> Option<(tokio::net::UdpSocket, noq_udp::UdpSocketState)> {
+        let mut guard = self.socket.write().unwrap();
+        let socket = guard.close();
+        // Explicit shutdown must not be undone by an automatic retry.
+        self.is_broken
+            .store(false, std::sync::atomic::Ordering::Release);
+        drop(guard);
+        self.wake_all();
+        socket
+    }
+
+    /// Release the bound port synchronously when aborting without a running executor.
+    pub fn close_now(&self) {
+        drop(self.take_socket());
+    }
+
     /// Closes the socket, and waits for the underlying `libc::close` call to be finished.
     pub async fn close(&self) {
-        let socket = self.socket.write().unwrap().close();
-        self.wake_all();
-        if let Some((sock, _)) = socket {
+        if let Some((sock, _)) = self.take_socket() {
             let std_sock = sock.into_std();
             let res = tokio::runtime::Handle::current()
                 .spawn_blocking(move || {
@@ -1071,6 +1078,22 @@ mod tests {
     use testresult::TestResult;
 
     use super::*;
+
+    #[tokio::test]
+    async fn failed_explicit_rebind_retries_on_io() -> TestResult {
+        let socket = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let addr = socket.local_addr()?;
+        socket.close().await;
+        let blocker = std::net::UdpSocket::bind(addr)?;
+        assert!(socket.rebind().is_err());
+        assert!(socket.is_broken());
+        drop(blocker);
+        let peer = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        socket.send_to(b"test", peer.local_addr()?).await?;
+        assert_eq!(socket.local_addr()?, addr);
+        assert!(!socket.is_broken());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_reconnect() -> TestResult {

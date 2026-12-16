@@ -1290,7 +1290,8 @@ async fn watch_path(
     while conn.close_reason().is_none() {
         tick.tick().await;
         let (kind, addr, _) = net::selected_path(&conn);
-        let public = kind == net::PathKind::Public;
+        // Losing path selection while paused is not a recovery or a new grace period.
+        let public = kind == net::PathKind::Public || (since.is_some() && kind == net::PathKind::None);
         let away = sh.viewer_away.load(Ordering::Relaxed);
         // Nothing is shown while the viewer is away: the limit runs once it is back.
         if away && since.is_some() {

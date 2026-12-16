@@ -387,6 +387,7 @@ where
 
         let mut rate_limit_notified = false;
         let mut inactive = false;
+        let mut standby_ping = None;
 
         loop {
             tokio::select! {
@@ -409,16 +410,38 @@ where
                             .map_err(|err| e!(RunError::WriteFrame, err))?;
                     }
                 }
-                maybe_frame = self.stream.next() => {
-                    self
-                        .handle_frame(maybe_frame)
-                        .await?;
-                    // reset the ping interval, we just received a message
-                    ping_interval.reset_after(if inactive {
-                        INACTIVE_PING_INTERVAL
+                _ = self.ping_tracker.timeout() => {
+                    trace!("pong timed out");
+                    break;
+                }
+                _ = ping_interval.tick() => {
+                    trace!("keep alive ping");
+                    // new interval (strictly > timeout while inactive so timeout fires!)
+                    let data = if inactive {
+                        ping_interval.reset_after(INACTIVE_PING_INTERVAL);
+                        let nonce = self.ping_tracker.new_ping_with_timeout(INACTIVE_PING_TIMEOUT);
+                        standby_ping = Some(nonce);
+                        nonce
                     } else {
-                        next_interval()
-                    });
+                        ping_interval.reset_after(next_interval());
+                        self.ping_tracker.new_ping()
+                    };
+                    self.write_frame(RelayToClientMsg::Ping(data))
+                        .await
+                        .map_err(|err| e!(RunError::WriteFrame, err))?;
+                }
+                maybe_frame = self.stream.next() => {
+                    if let Some(Ok(ClientToRelayMsg::Pong(nonce))) = &maybe_frame
+                        && standby_ping == Some(*nonce)
+                    {
+                        standby_ping = None;
+                        self.clients.standby_pong(&self.guard, &self.metrics);
+                    }
+                    self.handle_frame(maybe_frame).await?;
+                    // Ordinary traffic must not postpone the first standby probe.
+                    if !inactive {
+                        ping_interval.reset_after(next_interval());
+                    }
                 }
                 // Second priority, sending regular packets
                 packet = self.packet_send_queue.recv() => {
@@ -465,24 +488,6 @@ where
                         _ => {}
                     }
                     self.write_frame(message)
-                        .await
-                        .map_err(|err| e!(RunError::WriteFrame, err))?;
-                }
-                _ = self.ping_tracker.timeout() => {
-                    trace!("pong timed out");
-                    break;
-                }
-                _ = ping_interval.tick() => {
-                    trace!("keep alive ping");
-                    // new interval (strictly > timeout while inactive so timeout fires!)
-                    let data = if inactive {
-                        ping_interval.reset_after(INACTIVE_PING_INTERVAL);
-                        self.ping_tracker.new_ping_with_timeout(INACTIVE_PING_TIMEOUT)
-                    } else {
-                        ping_interval.reset_after(next_interval());
-                        self.ping_tracker.new_ping()
-                    };
-                    self.write_frame(RelayToClientMsg::Ping(data))
                         .await
                         .map_err(|err| e!(RunError::WriteFrame, err))?;
                 }

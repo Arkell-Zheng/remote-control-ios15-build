@@ -218,7 +218,7 @@ enum ActiveRelayMessage {
     /// socket with an IP address in this list the relay server will be pinged.  If the
     /// connection uses a local socket with an IP address not in this list the server will
     /// always re-connect.
-    CheckConnection { local_ips: Vec<IpAddr> },
+    CheckConnection { local_ips: Vec<IpAddr>, rebind_udp: bool },
     /// Sets this relay as the home relay, or not.
     SetHomeRelay(bool),
     #[cfg(test)]
@@ -522,7 +522,15 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::SetHomeRelay(is_home) => {
                             self.set_home_relay(is_home);
                         }
-                        ActiveRelayMessage::CheckConnection { .. } => {
+                        ActiveRelayMessage::CheckConnection { rebind_udp, .. } => {
+                            #[cfg(not(wasm_browser))]
+                            if rebind_udp && let Some(u) = &self.udp {
+                                let info = iroh_relay::udp_relay::UdpRelayInfo {
+                                    addr: u.cands[0].addr,
+                                    token: u.token,
+                                };
+                                self.setup_udp(Some(info)).await;
+                            }
                             if wake_on_check {
                                 break DisconnectedWait::Check;
                             }
@@ -738,7 +746,9 @@ impl ActiveRelayActor {
         );
 
         #[cfg(not(wasm_browser))]
-        self.setup_udp(client.udp_relay()).await;
+        let udp_info = client.udp_relay();
+        #[cfg(not(wasm_browser))]
+        self.setup_udp(udp_info).await;
         let mut udp_timer = Box::pin(time::sleep(Duration::ZERO));
         #[cfg(not(wasm_browser))]
         let mut udp_rx_buf = [0u8; 2048];
@@ -832,8 +842,9 @@ impl ActiveRelayActor {
             {
                 udp_timer.as_mut().reset(t);
             }
+            // Fair polling: a continuously readable UDP socket must not starve
+            // TCP control frames or the outbound queues.
             tokio::select! {
-                biased;
                 _ = self.stop_token.cancelled() => {
                     debug!("Shutdown.");
                     break Ok(());
@@ -914,11 +925,15 @@ impl ActiveRelayActor {
                                     .set_status(&self.url, RelayConnectionState::Connected);
                             }
                         }
-                        ActiveRelayMessage::CheckConnection { local_ips } => {
+                        ActiveRelayMessage::CheckConnection { local_ips, rebind_udp } => {
+                            #[cfg(not(wasm_browser))]
+                            if rebind_udp {
+                                self.setup_udp(udp_info).await;
+                            }
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {
                                     #[cfg(not(wasm_browser))]
-                                    if let Some(u) = self.udp.as_mut() {
+                                    if !rebind_udp && let Some(u) = self.udp.as_mut() {
                                         u.on_network_change(Instant::now());
                                     }
                                     let data = state.ping_tracker.new_ping();
@@ -956,8 +971,7 @@ impl ActiveRelayActor {
                         }
                     }
                 }
-                // rc patch: poll incoming UDP and TCP before outgoing datagrams so
-                // high-bitrate video sending cannot starve incoming ACKs, input, or PONGs.
+                // Give the already-buffered TCP batch the next available slot.
                 res = std::future::poll_fn(|cx| {
                     #[cfg(not(wasm_browser))]
                     {
@@ -968,7 +982,7 @@ impl ActiveRelayActor {
                         let _ = cx;
                         std::task::Poll::<(usize, std::io::Result<usize>)>::Pending
                     }
-                }), if udp_some && recv_room => {
+                }), if udp_some && recv_room && pending_tcp_recv.is_none() => {
                     #[cfg(not(wasm_browser))]
                     {
                         if !self.handle_udp_recv(res.0, res.1, &udp_rx_buf)
@@ -1145,29 +1159,18 @@ impl ActiveRelayActor {
 /// rc patch: UDP fast path plumbing of the [`ActiveRelayActor`].
 #[cfg(not(wasm_browser))]
 impl ActiveRelayActor {
-    /// Adopts the UDP details of a freshly connected relay client.
-    ///
-    /// When the relay's UDP port and address are unchanged the existing sockets, known IP
-    /// families and RTTs are kept and only the token is swapped, so the path comes back one
-    /// PING round trip after the TCP connect instead of after a full rebuild.
+    /// A connected UDP socket pins its local address. Rebuild on both rebind
+    /// and rekey, even with the same remote, and require a new PONG per family.
     async fn setup_udp(&mut self, info: Option<iroh_relay::udp_relay::UdpRelayInfo>) {
-        let Some(info) = info else {
-            if let Some(u) = self.udp.take() {
-                u.send_bye_all();
-            }
-            self.udp_dns = None;
-            return;
-        };
-        let now = Instant::now();
-        let kept = self.udp.as_mut().is_some_and(|u| u.rekey(info, now));
-        if kept {
-            debug!(url = %self.url, "relay UDP: kept sockets, switched to new session token");
-        } else {
-            self.udp_dns = None;
-            self.udp_dns_next = None;
-            self.udp = UdpFastPath::new(info, now, &self.url).await;
+        if let Some(old) = self.udp.take() {
+            old.send_bye_all();
         }
-        self.start_udp_dns();
+        self.udp_dns = None;
+        self.udp_dns_next = None;
+        if let Some(info) = info {
+            self.udp = UdpFastPath::new(info, Instant::now(), &self.url).await;
+            self.start_udp_dns();
+        }
     }
 
     /// Starts an A/AAAA lookup of the relay host when the UDP path only knows one IP family.
@@ -1762,12 +1765,14 @@ impl RelayActor {
     async fn on_network_change(&mut self, report: Report) {
         let prev = self.config.my_relay.get();
         let prev_url = prev.as_ref().map(RelayStatus::url);
-        if report.preferred_relay.as_ref() == prev_url {
+        // A report started before removal may arrive after the map changed.
+        let home = report.preferred_relay.filter(|url| self.config.relay_map.contains(url));
+        if home.as_ref() == prev_url {
             // No change.
             return;
         }
 
-        if let Some(relay_url) = report.preferred_relay {
+        if let Some(relay_url) = &home {
             self.config.metrics.relay_home_change.inc();
 
             // On change, notify all currently connected relay servers and
@@ -1780,16 +1785,16 @@ impl RelayActor {
             self.config
                 .my_relay
                 .set(relay_url.clone(), RelayConnectionState::Connecting);
-            self.set_home_relay(relay_url).await;
         } else {
             self.config.my_relay.clear();
         }
+        self.set_home_relay(home).await;
     }
 
-    async fn set_home_relay(&mut self, home_url: RelayUrl) {
-        let home_url_ref = &home_url;
+    async fn set_home_relay(&mut self, home_url: Option<RelayUrl>) {
+        let home_url_ref = home_url.as_ref();
         n0_future::join_all(self.active_relays.iter().map(|(url, handle)| async move {
-            let is_preferred = url == home_url_ref;
+            let is_preferred = Some(url) == home_url_ref;
             handle
                 .inbox_addr
                 .send(ActiveRelayMessage::SetHomeRelay(is_preferred))
@@ -1797,8 +1802,9 @@ impl RelayActor {
                 .ok()
         }))
         .await;
-        // Ensure we have an ActiveRelayActor for the current home relay.
-        self.active_relay_handle(home_url);
+        if let Some(home_url) = home_url {
+            self.active_relay_handle(home_url);
+        }
     }
 
     /// rc patch: starts an actor for every relay marked `keep` that has none
@@ -1890,7 +1896,7 @@ impl RelayActor {
 
     /// Triggers an immediate health check on all relay connections after a network change.
     async fn check_connection_after_network_change(&mut self) {
-        self.send_check_connection().await;
+        self.send_check_connection(false).await;
     }
 
     /// Closes the relay connections not originating from a local IP address.
@@ -1899,13 +1905,13 @@ impl RelayActor {
     /// that's not known to be currently a local IP address should be closed.  All the other
     /// relay connections are pinged.
     async fn maybe_close_relays_on_rebind(&mut self) {
-        self.send_check_connection().await;
+        self.send_check_connection(true).await;
         self.log_active_relay();
     }
 
     /// Sends a [`ActiveRelayMessage::CheckConnection`] to all active relays with current
     /// local IPs.
-    async fn send_check_connection(&self) {
+    async fn send_check_connection(&self, rebind_udp: bool) {
         #[cfg(not(wasm_browser))]
         let ifs = interfaces::State::new().await;
         #[cfg(not(wasm_browser))]
@@ -1924,7 +1930,7 @@ impl RelayActor {
             async move {
                 handle
                     .inbox_addr
-                    .send(ActiveRelayMessage::CheckConnection { local_ips })
+                    .send(ActiveRelayMessage::CheckConnection { local_ips, rebind_udp })
                     .await
                     .ok();
             }
@@ -2034,9 +2040,8 @@ struct UdpCandidate {
 ///
 /// Holds one connected socket per relay IP family: the TCP connection's family, plus the
 /// other family when DNS returns it. Data uses at most one of them (`cur`); the others are
-/// standbys that are probed every [`Self::STANDBY_PROBE_INTERVAL`]. The whole struct lives
-/// in the [`ActiveRelayActor`] across TCP reconnects; a new TCP connection only swaps the
-/// token (see [`Self::rekey`]).
+/// standbys that are probed every [`Self::STANDBY_PROBE_INTERVAL`]. Sockets survive
+/// TCP backoff but never a session token change or network rebind.
 #[cfg(not(wasm_browser))]
 struct UdpFastPath {
     cands: Vec<UdpCandidate>,
@@ -2161,22 +2166,6 @@ impl UdpFastPath {
         !(self.has_family(true) && self.has_family(false))
     }
 
-    /// Switches to the token of a new TCP connection to the same relay.
-    ///
-    /// Returns `false` (and changes nothing) if the relay's UDP address changed, in which
-    /// case the caller rebuilds the path. Data stays on TCP until a PING with the new token
-    /// is answered; the first probe goes out immediately.
-    fn rekey(&mut self, info: iroh_relay::udp_relay::UdpRelayInfo, now: Instant) -> bool {
-        if info.addr.port() != self.port || !self.cands.iter().any(|c| c.addr == info.addr) {
-            return false;
-        }
-        self.token = info.token;
-        self.cur = None;
-        self.sent = [Self::EMPTY_SLOT; 8];
-        self.start_probing(now);
-        true
-    }
-
     /// Adds a socket for each IP family in `ips` that has none yet, and probes it.
     async fn add_candidates(&mut self, ips: Vec<IpAddr>, now: Instant, url: &RelayUrl) {
         for ip in ips {
@@ -2229,6 +2218,7 @@ impl UdpFastPath {
             self.next_tick = None;
             return;
         }
+        self.idle = false;
         self.probe_delay = Self::PROBE_MIN;
         self.probe_round(now);
     }
@@ -2257,7 +2247,6 @@ impl UdpFastPath {
             return;
         }
         if self.idle {
-            self.idle = false;
             debug!(%url, "relay UDP data channel: session open, probing");
             self.start_probing(now);
             return;
@@ -2709,6 +2698,7 @@ mod tests {
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: vec![local_addr.ip()],
+                rebind_udp: true,
             })
             .await
             .std_context("send check connection message")?;
@@ -2737,6 +2727,7 @@ mod tests {
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: Vec::new(),
+                rebind_udp: true,
             })
             .await
             .std_context("send check connection msg")?;
@@ -3034,10 +3025,11 @@ mod tests {
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: Vec::new(),
+                rebind_udp: false,
             })
             .await
             .expect("actor alive");
-        let (actor, wake) = tokio::time::timeout(Duration::from_secs(1), backoff)
+        let (mut actor, wake) = tokio::time::timeout(Duration::from_secs(1), backoff)
             .await
             .expect("CheckConnection did not immediately wake backoff")
             .expect("backoff task panicked");
@@ -3049,6 +3041,17 @@ mod tests {
             actor.udp.as_ref().is_some_and(|u| u.is_active()),
             "UDP fast path should remain active across backoff"
         );
+
+        // A new session on the same server must earn its own liveness and RTT.
+        let next = UdpRelayInfo { addr: udp_server_addr, token: [0x24; TOKEN_LEN] };
+        actor.setup_udp(Some(next)).await;
+        let fresh = actor.udp.as_mut().unwrap();
+        assert!(!fresh.is_active());
+        assert_eq!(fresh.token, next.token);
+        assert!(fresh.cands.iter().all(|c| c.last_rx.is_none() && c.rtt.is_none()));
+        fresh.idle = true;
+        fresh.start_probing(super::Instant::now());
+        assert!(!fresh.idle);
     }
 
     /// Regression test: when `relay_datagrams_recv` is full, a TCP `Datagrams` frame is
