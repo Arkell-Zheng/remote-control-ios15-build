@@ -47,11 +47,11 @@
 | **Platforms** | Win + macOS / Linux (Beta); Android + iOS (Beta, controller only) | All platforms (incl. Web) | All platforms (Apollo host is Win-only) | All platforms | All platforms |
 | **Account & Pricing** | No account · Open-source & free | No account · Open-source (Pro paid) | No account · Open-source & free | Login required · Closed-source (VIP for high quality) | Account required · Closed-source (paid tiers) |
 | **Connection** | Direct first · No free public relay (self-hostable) | Direct first · Free public relays or self-hosted | LAN / own VPN (no relay) | Built-in commercial relays | Built-in relays; Sunlogin adds wake hardware |
-| **Video & Audio** | Up to 144 fps · 4:4:4 · Lossless audio (no HDR / mic) | Up to 120 fps · 4:4:4 · AV1 | 120+ fps · 4:4:4 · AV1 & True HDR | Free: 30 fps (with mic); VIP: 4K 144 fps / HDR | Free: 1080p 30 fps; Paid: 4K 144 Hz / HDR |
+| **Video & Audio** | Up to 4K 144 fps · 4:4:4 · High-bitrate Opus audio (no HDR / mic) | Up to 120 fps · 4:4:4 · AV1 | 120+ fps · 4:4:4 · AV1 & True HDR | Free: 30 fps (with mic); VIP: 4K 144 fps / HDR | Free: 1080p 30 fps; Paid: 4K 144 Hz / HDR |
 | **Displays & Privacy** | Privacy Screen + window pulling; virtual screens & scaling Win-only | Virtual display + Privacy Mode + multi-monitor | Apollo auto virtual displays (with HDR) | Free privacy screen; VIP virtual & secondary displays | Virtual display & privacy screen (mostly paid) |
-| **Mobile UX** | PC Hub + Trackpad/Touch + floating keyboard; Android adds virtual pad & local custom Virtual KBM (presets, gyro, share codes), iOS adds PiP & Pencil | Full-screen + trackpad | Full-screen; Artemis adds trackpad/touch | Full-screen + game overlay (VIP cloud keymaps) | Full-screen + trackpad / Bluetooth KB & mouse |
+| **Mobile UX** | PC Hub + Trackpad/Touch; Android adds virtual gamepad & custom Virtual KBM, iOS adds PiP & Pencil | Full-screen + trackpad/touch | Full-screen; Artemis adds trackpad/touch | Full-screen + game overlay (VIP cloud keymaps) | Full-screen + trackpad / Bluetooth KB & mouse |
 | **Gamepad** | Xbox 360 + rumble (Win host only) | No | Multi-gamepad (incl. PS gyro) + virtual pad | Free physical & virtual gamepad | Gamepad mapping (mostly paid) |
-| **AI / CLI** | Native CLI + remote GUI control, one-click Claude Code / Codex | No official CLI (third-party MCPs exist) | No | Free `uuyc-cli` (devices & shell, no GUI control) | No official CLI |
+| **AI / CLI** | Native CLI (shell, files, GUI control) for Claude Code / Codex | No official CLI (third-party MCPs exist) | No | Built-in `uuyc-cli` (devices & shell) | No official CLI |
 
 > Note: Based on public information as of December 2026. PRs and Issues to correct anything outdated are welcome.
 
@@ -59,7 +59,7 @@
 
 - Need **mobile hosting / web client**, or a **notarized, out-of-the-box commercial macOS / Linux suite** → **RustDesk** or commercial tools.
 - Primary goal is **AAA game streaming** (true HDR, AV1, PlayStation gyro) → **Sunshine / Apollo + Moonlight / Artemis**.
-- Want **zero network or relay setup** with built-in public relays, cloud game keymaps, or wake hardware → **UU Remote, ToDesk, or Sunlogin**.
+- Want **zero network or relay setup** with built-in public relays, cloud game keymaps, kernel-level anti-cheat game compatibility, or wake hardware → **UU Remote, ToDesk, or Sunlogin**.
 
 ---
 
@@ -67,7 +67,7 @@
 
 - **Platforms & Beta**: No Windows ARM64 or web client yet; mobile devices can only control computers, not be controlled. macOS, Linux, and iOS are currently in Beta—macOS and Linux do not yet support virtual displays, gamepads, or auto-updates (Linux desktop also lacks Privacy Screen and relies on system FFmpeg / PipeWire or X11 libraries), and iOS requires sideloading.
 - **No free public relay**: Relies on direct connections and basic NAT hole-punching; on strict corporate or campus networks, try [EasyTier](https://github.com/EasyTier/EasyTier) first or self-host `rc-relay`.
-- **Video & peripherals**: No true HDR, AV1 encoding, or USB / printer redirection; gamepad support emulates Xbox 360 on Windows hosts only (no PS gyro and no official cloud game-keymap library; Android supports local custom Virtual KBM with share codes).
+- **Video & peripherals**: No true HDR, AV1 encoding, or USB / printer redirection; gamepad support emulates Xbox 360 on Windows hosts only (no PS gyro and no official cloud game-keymap library; Android supports local custom Virtual KBM with share codes); uses OS user-mode input without kernel drivers, so strict anti-cheat games may block input.
 - **Audio & sessions**: Audio streams one way from the remote computer (no mic passthrough); only one controller can connect at a time, and Wake-on-LAN is not supported.
 
 ---
