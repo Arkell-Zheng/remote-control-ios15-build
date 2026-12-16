@@ -80,6 +80,11 @@ impl Selection {
         self.1 || self.0.lock().unwrap().private_id.is_some()
     }
 
+    pub(crate) fn private_primary(&self) -> Option<String> {
+        if self.is_detached() { return None; }
+        self.0.lock().unwrap().private_id.clone()
+    }
+
     pub fn protect(&self, id: String, trigger_switch: bool) {
         let mut s = self.0.lock().unwrap();
         // Never carry a pre-privacy menu (or its physical indices) across the pin.
@@ -151,14 +156,14 @@ impl Selection {
     /// before processing resumed frames. Ordinary sessions take no driver trip.
     pub fn verify_private_sibling_output(&self, name: &str) -> Result<(), DisplayUnavailable> {
         if !self.is_detached() {
-            let (vd, id) = {
+            let (vd, id, handoff) = {
                 let s = self.0.lock().unwrap();
-                if s.bind_receipt.is_none() { return Ok(()); }
-                (s.vdisp.clone(), s.private_id.clone().ok_or(DisplayUnavailable)?)
+                let Some(id) = &s.private_id else { return Ok(()) };
+                (s.vdisp.clone(), id.clone(), s.bind_receipt.is_some())
             };
-            let source = crate::privacy::confirmed_handoff_source(vd.as_ref().ok_or(DisplayUnavailable)?, &id)
-                .map_err(|_| DisplayUnavailable)?;
-            return if source.eq_ignore_ascii_case(name) { Ok(()) } else { Err(DisplayUnavailable) };
+            if !handoff { return confirm_private_source(vd.as_ref(), &id, name); }
+            return check_private_source(crate::privacy::confirmed_handoff_source(
+                vd.as_ref().ok_or(DisplayUnavailable)?, &id), name);
         }
         let (vd, id, primary, owner) = {
             let s = self.0.lock().unwrap();
@@ -166,10 +171,8 @@ impl Selection {
             let pin = s.sibling.as_ref().ok_or(DisplayUnavailable)?;
             (s.vdisp.clone(), id.clone(), pin.primary.clone(), pin.owner.clone())
         };
-        let source = crate::privacy::confirmed_private_sibling(vd.as_ref().ok_or(DisplayUnavailable)?, &primary, &id, &owner)
-            .map_err(|_| DisplayUnavailable)?;
-        if !source.eq_ignore_ascii_case(name) { return Err(DisplayUnavailable); }
-        Ok(())
+        check_private_source(crate::privacy::confirmed_private_sibling(
+            vd.as_ref().ok_or(DisplayUnavailable)?, &primary, &id, &owner), name)
     }
 
     /// Ignore stale capture work after rapid A/B/A selection. Prove the source again
@@ -178,9 +181,8 @@ impl Selection {
         let s = self.0.lock().unwrap();
         if !s.bind_receipt.as_ref().is_some_and(|r| Arc::ptr_eq(r, receipt)) { return Ok(false); }
         let id = s.private_id.as_deref().ok_or(DisplayUnavailable)?;
-        let source = crate::privacy::confirmed_handoff_source(s.vdisp.as_ref().ok_or(DisplayUnavailable)?, id)
-            .map_err(|_| DisplayUnavailable)?;
-        if !source.eq_ignore_ascii_case(name) { return Err(DisplayUnavailable.into()); }
+        check_private_source(crate::privacy::confirmed_handoff_source(
+            s.vdisp.as_ref().ok_or(DisplayUnavailable)?, id), name)?;
         receipt.store(true, std::sync::atomic::Ordering::Release);
         Ok(true)
     }
@@ -234,9 +236,18 @@ pub(crate) fn publish_after_privacy(msg: &Msg, private: &mut bool) -> bool {
 pub(crate) fn confirm_private_source(
     vd: Option<&VirtualDisplayManager>, id: &str, name: &str,
 ) -> Result<(), DisplayUnavailable> {
-    let source = crate::privacy::confirmed_private_source(vd.ok_or(DisplayUnavailable)?, id)
-        .map_err(|_| DisplayUnavailable)?;
-    if !source.eq_ignore_ascii_case(name) { return Err(DisplayUnavailable); }
+    check_private_source(crate::privacy::confirmed_private_source(vd.ok_or(DisplayUnavailable)?, id), name)
+}
+
+fn check_private_source(source: Result<String>, name: &str) -> Result<(), DisplayUnavailable> {
+    let source = source.map_err(|e| {
+        log!("privacy: CCD source verification failed: {e:#}");
+        DisplayUnavailable
+    })?;
+    if !source.eq_ignore_ascii_case(name) {
+        log!("privacy: CCD source name changed");
+        return Err(DisplayUnavailable);
+    }
     Ok(())
 }
 
@@ -584,7 +595,14 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
     let mut s = sel.0.lock().unwrap();
     let private_id = s.private_id.clone();
     let selected = if let Some(id) = &private_id {
-        Some((private_index(&list, id)?, false))
+        let index = private_index(&list, id).inspect_err(|_| {
+            if list.iter().any(|m| !m.is_virtual) {
+                log!("privacy: unmanaged display in active DXGI outputs");
+            } else {
+                log!("privacy: pinned virtual display missing from DXGI outputs");
+            }
+        })?;
+        Some((index, false))
     } else if sel.1 {
         Some((pinned_index(&list, s.wanted_id.as_deref().unwrap_or(""))?, false))
     } else {
@@ -646,8 +664,9 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
         if sel.is_detached() || private_id.is_some() {
             // Adapter/output indices can change between the two enumerations.
             let desc = output.GetDesc()?;
-            if !desc.AttachedToDesktop.as_bool() || desc.Monitor != f.monitor ||
+            if !desc.AttachedToDesktop.as_bool() || desc.Monitor.is_invalid() || desc.Monitor != f.monitor ||
                 crate::capture::device_name(&output.cast()?)? != f.desc.name {
+                log!("capture: pinned output detached or its name/monitor handle changed");
                 return Err(DisplayUnavailable.into());
             }
         }
@@ -868,16 +887,16 @@ pub fn should_reopen(sel: &Selection) -> bool {
         if s.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) { return false; }
         s.checked = Some(Instant::now());
         if s.warp_factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool()) { return true; }
-        let verify = if (sel.is_detached() || s.bind_receipt.is_some()) && s.private_id.is_some() {
+        let verify = if s.private_id.is_some() {
             Some(s.list.get(s.current).map(|m| m.name.clone()).unwrap_or_default())
         } else { None };
         (s.vdisp.clone(), verify)
     };
+    // A clone can change CCD topology while leaving DXGI's display list unchanged.
+    if let Some(name) = &verify_source && sel.verify_private_sibling_output(name).is_err() { return true; }
     if vdisp.as_ref().is_some_and(|m| m.is_attaching()) {
         return false;
     }
-    // A clone can change CCD topology while leaving DXGI's display list unchanged.
-    if let Some(name) = &verify_source && sel.verify_private_sibling_output(name).is_err() { return true; }
     let Ok((found, _)) = enumerate(vdisp.as_ref()) else { return verify_source.is_some() };
     let s = sel.0.lock().unwrap();
     let changed = found.len() != s.list.len() || found.iter().zip(&s.list).any(|(f, m)| f.desc != *m);

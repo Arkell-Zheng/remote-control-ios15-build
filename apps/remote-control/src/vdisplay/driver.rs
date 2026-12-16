@@ -21,7 +21,7 @@ use super::{
     manager::State,
     topology::{
         RetainedOutput, TargetKey, activate_inactive_target, apply_layout_plan,
-        collect_other_displays, confirm_retained_outputs, confirm_target_removed,
+        collect_other_displays, confirm_retained_outputs, confirm_target_removed, dormant_panels,
         independent_target_path, plan_display_layout, query_display_mode, repair_and_confirm,
         require_attached_mode, restore_other_display_hz, retry_clone_on_free_source,
         retry_unconfirmed_extend, snapshot_active_displays, turn_off_woken, update_retained_outputs,
@@ -136,6 +136,17 @@ pub(super) fn capture_icons_if_user_desktop() -> Option<crate::desktop_icons::Sn
         .flatten()
 }
 
+/// Attaching before isolation must preserve physical outputs on failure, but
+/// must never save the intermediate, mixed layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AttachTopology { Persist, PreparePrivacy, Private }
+
+impl AttachTopology {
+    pub(super) fn for_add(persist: bool) -> Self {
+        if persist { Self::Persist } else { Self::Private }
+    }
+}
+
 pub(super) fn attach_sudo_display(
     managed: &[VirtualDisplayInfo],
     w: u16,
@@ -144,7 +155,7 @@ pub(super) fn attach_sudo_display(
     dpi_percent: u16,
     guid: GUID,
     allow_explicit_attach: bool,
-    persist_topology: bool,
+    topology: AttachTopology,
     pre_icons: Option<Option<crate::desktop_icons::Snapshot>>,
     attach_guard: Option<&mut AttachGuard<'_>>,
 ) -> Result<AttachedDisplay> {
@@ -154,7 +165,10 @@ pub(super) fn attach_sudo_display(
     let _ = crate::desktop::follow();
     // A failed CCD read is not a headless desktop. Do not touch the driver
     // until we know which connected outputs this transaction must preserve.
-    let (before, retained) = snapshot_active_displays(managed, !persist_topology)?;
+    let persist_topology = topology == AttachTopology::Persist;
+    let private = topology == AttachTopology::Private;
+    let (before, retained) = snapshot_active_displays(managed, private)?;
+    let dormant = (topology == AttachTopology::PreparePrivacy).then(dormant_panels).transpose()?;
     let icon_snap = if before.is_empty() {
         None
     } else {
@@ -168,20 +182,22 @@ pub(super) fn attach_sudo_display(
         guard.register_target(vdisp_key);
     }
     expected.push(RetainedOutput { key: vdisp_key, managed: true });
-    // Ordinary add preserves new hot-plugs too; privacy never sponsors an unknown
-    // output that Windows happened to wake during this transaction.
-    let private_keep: Vec<_> = if persist_topology { Vec::new() } else { expected.iter().map(|d| d.key).collect() };
+    // Only an already isolated session should drop physical retention anchors.
+    let private_keep: Vec<_> = if private { expected.iter().map(|d| d.key).collect() } else { Vec::new() };
 
-    let rollback = |mut e: anyhow::Error, undo_wake: bool| {
+    let undo_wake = || turn_off_woken(&before, out.adapter_luid, out.target_id, persist_topology, dormant.as_deref());
+    let rollback = |mut e: anyhow::Error, undo: bool| {
         if let Err(cleanup) = sudo_remove_display(guid)
             .and_then(|()| confirm_target_removed(out.adapter_luid, out.target_id)) {
             e = anyhow!("{e:#}; 未确认新虚拟屏已撤回 / Removal of the new virtual display was not confirmed: {cleanup:#}");
         }
-        if undo_wake { let _ = turn_off_woken(&before, out.adapter_luid, out.target_id, persist_topology); }
+        if undo && let Err(restore) = undo_wake() {
+            e = anyhow!("{e:#}; could not undo display wake: {restore:#}");
+        }
         crate::desktop_icons::schedule_restore(icon_snap.clone());
         // Free the failed new slot first, then try to recover the surviving
         // originals without overwriting the user's saved Windows topology.
-        if persist_topology && let Err(restore) = repair_and_confirm(&retained) {
+        if !private && let Err(restore) = repair_and_confirm(&retained) {
             return anyhow!("{e:#}; 原显示器未能全部恢复 / Previous outputs not fully restored: {restore:#}");
         }
         e
@@ -267,7 +283,7 @@ pub(super) fn attach_sudo_display(
         }
         let _ = sudo_ping();
     }
-    if turn_off_woken(&before, out.adapter_luid, out.target_id, persist_topology) {
+    if undo_wake().map_err(&abort_attach)? {
         let _ = sudo_ping();
     }
     if update_retained_outputs(&retained, true, &private_keep).map_err(&abort_attach)? {
@@ -327,7 +343,8 @@ pub(super) fn attach_sudo_display(
         thread::sleep(Duration::from_millis(50));
         let _ = sudo_ping();
     }
-    if dpi_percent > 0 {
+    // Privacy applies scale to the final isolated source, not a mixed topology.
+    if dpi_percent > 0 && topology != AttachTopology::PreparePrivacy {
         let snapped = snap_dpi(dpi_percent);
         match apply_monitor_dpi(settled.source_adapter_luid, settled.source_id, snapped, None) {
             DpiApply::Applied => {

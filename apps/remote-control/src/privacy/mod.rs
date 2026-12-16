@@ -369,7 +369,7 @@ impl PrivacyController {
                 let id = info.id.clone();
                 (info, Some(id))
             };
-        if let Err(e) = ensure_private_output(vd, &new_target_vd.id, had_physical) {
+        if let Err(e) = ensure_private_output(vd, &new_target_vd.id, had_physical, saved) {
             log!("privacy: self-heal could not confirm target isolation: {e:#}");
             if let Some(cid) = &new_created_id {
                 let _ = vd.close_privacy_temporary_if_present(cid);
@@ -546,6 +546,9 @@ impl PrivacyController {
             }
         }
         let primary_spec = primary_physical_spec(&phys_paths, &saved_modes);
+        // Bind physical identities before the driver can recycle a CCD target.
+        let path_device_paths: Vec<_> = phys_paths.iter().map(|p|
+            ccd::target_device_path(p.targetInfo.adapterId, p.targetInfo.id)).collect();
 
         // Reuse an existing usable virtual display (preferring one that matches
         // `preferred`, falling back to any active owned/local virtual display) so
@@ -566,22 +569,20 @@ impl PrivacyController {
                     let (width, height, hz) = choose_virtual_spec(primary_spec.0, primary_spec.1, primary_spec.2);
                     VdisplaySpec { width, height, hz, dpi_percent: primary_spec.3 }
                 });
-                let info = vd.add_remote(peer_id, peer_name, DisplayKind::Temporary,
-                    spec.width, spec.height, spec.hz, spec.dpi_percent)?;
+                let info = vd.prepare_private_display(peer_id, peer_name, spec)?;
                 let id = info.id.clone();
                 (info, Some(id))
             };
 
         // 3. Persist recovery marker BEFORE disabling physical monitors.
         let (saved_paths, saved_modes) = physical_recovery_snapshot(&saved_paths, &saved_modes, &existing_vdisps);
-        let path_device_paths: Vec<_> = saved_paths.iter().map(|p|
-            crate::ccd::target_device_path(p.targetInfo.adapterId, p.targetInfo.id)).collect();
+        let saved: Vec<_> = saved_paths.iter().copied().zip(path_device_paths.iter().cloned()).collect();
         let marker = RecoveryMarker {
             version: 1,
             had_physical,
             created_vdisp_id: created_vdisp_id.clone(),
             boot_id: boot_id(),
-            path_device_paths: path_device_paths.clone(),
+            path_device_paths,
             paths_hex: structs_to_hex(&saved_paths),
             modes_hex: structs_to_hex(&saved_modes),
             icon_snap: icon_snap.clone(),
@@ -598,7 +599,7 @@ impl PrivacyController {
         // target to primary. Preserve the user's live virtual scale, not its
         // creation-time cache or the physical panel's DPI.
         let reused = created_vdisp_id.is_none();
-        let wanted_dpi = if !had_physical {
+        let wanted_dpi = if reused && !had_physical {
             None
         } else if reused {
             vd.with_stable_topology(|| {
@@ -612,7 +613,7 @@ impl PrivacyController {
         };
         {
             let _ = crate::desktop::follow();
-            if let Err(e) = ensure_private_output(vd, &target_vd.id, had_physical) {
+            if let Err(e) = ensure_private_output(vd, &target_vd.id, had_physical, &saved) {
                 // Even a failed topology change can leave Windows part-way through it.
                 // Verify before discarding the only copy of the pre-privacy layout.
                 if let Err(restore_err) = self.restore_after_privacy(had_physical, &saved_paths, &saved_modes, created_vdisp_id.as_deref()) {
@@ -628,8 +629,8 @@ impl PrivacyController {
                 return Err(e);
             }
         }
-        if had_physical && private_virtual_metrics(vd, &target_vd, wanted_dpi, reused)
-            == Some((primary_spec.0, primary_spec.1, primary_spec.3))
+        let metrics = private_virtual_metrics(vd, &target_vd, wanted_dpi, reused);
+        if had_physical && metrics == Some((primary_spec.0, primary_spec.1, primary_spec.3))
         {
             // Keep icons in their original grid cells only if their scale and geometry still match.
             desktop_icons::schedule_restore_when_unlocked(icon_snap.clone(), false);
@@ -647,7 +648,7 @@ impl PrivacyController {
             target_vdisp_id: target_id.clone(),
             handoff: None,
             created_vdisp_id,
-            saved_paths: saved_paths.into_iter().zip(path_device_paths).collect(),
+            saved_paths: saved,
             saved_modes,
             icon_snap,
             auto_guard_pause: Some(auto_guard_pause),
@@ -664,6 +665,44 @@ impl PrivacyController {
             primary_spec.3
         );
         Ok(Some(target_id))
+    }
+
+    // Called by the primary capture thread while its output fence is held.
+    // Never acquire Selection here: restore and primary handoff use the reverse order.
+    pub(crate) fn try_resuppress_bounced_physical(&self, peer: &str, id: &str, deadline: Instant,
+        may_write: bool, current: impl Fn() -> bool) -> Result<bool> {
+        // The caller checks its exact connection, privacy session generation and output fence.
+        let vd = self.inner.vdisplay.as_ref().ok_or(LayoutNotReady)?;
+        let original = vd.list().into_iter().find(|d| d.id == id && d.expires_at.is_none()
+            && !matches!(&d.source, vdisplay::DisplaySource::Remote { peer_id, .. } if peer_id != peer));
+        // Debounce without holding either display lock. A replacement or an
+        // intentional switch while we wait must not inherit this repair.
+        thread::sleep(Duration::from_millis(180).min(deadline.saturating_duration_since(Instant::now())));
+        let _op = self.inner.op_lock.try_lock().map_err(|_| LayoutNotReady)?;
+        if self.is_recovering() || !current() {
+            return Err(LayoutNotReady.into());
+        }
+        let saved = {
+            let state = self.inner.state.lock().unwrap();
+            let active = state.as_ref().ok_or(LayoutNotReady)?;
+            if active.owner_peer_id != peer || active.target_vdisp_id != id
+                || active.lock_failed || active.retiring_target().is_some() {
+                return Err(LayoutNotReady.into());
+            }
+            active.saved_paths.clone()
+        };
+        crate::host::rebind_private_popouts();
+        let result = vd.with_stable_topology(|| {
+            let original = original.as_ref().ok_or_else(|| anyhow!("privacy target no longer registered"))?;
+            if Instant::now() >= deadline { bail!("privacy recovery deadline elapsed"); }
+            crate::desktop::follow()?;
+            driver::resuppress_bounced_physical(vd, original, &saved, may_write,
+                || current() && Instant::now() < deadline)
+        });
+        match result {
+            Err(e) if current() => self.stop_for_lost_isolation(e),
+            other => other,
+        }
     }
 
     /// Turns privacy screen OFF.

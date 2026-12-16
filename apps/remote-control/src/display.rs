@@ -283,10 +283,14 @@ impl PrivacyController {
     // Called under op_lock, even after a driver operation returned an error: Windows may
     // already have changed the topology. Don't report a private session we cannot verify.
     fn verify_after_display_change(&self, vd: &VirtualDisplayManager) -> Result<()> {
-        let target = self.inner.state.lock().unwrap().as_ref().map(|a| (a.target_vdisp_id.clone(), a.had_physical));
-        let Some((id, had_physical)) = target else { return Ok(()); };
-        let Err(e) = ensure_private_output(vd, &id, had_physical) else { return Ok(()); };
+        let target = self.inner.state.lock().unwrap().as_ref()
+            .map(|a| (a.target_vdisp_id.clone(), a.had_physical, a.saved_paths.clone()));
+        let Some((id, had_physical, saved)) = target else { return Ok(()); };
+        let Err(e) = ensure_private_output(vd, &id, had_physical, &saved) else { return Ok(()); };
+        self.stop_for_lost_isolation(e)
+    }
 
+    pub(super) fn stop_for_lost_isolation<T>(&self, e: anyhow::Error) -> Result<T> {
         crate::host::stop_desktops_for_recovery();
         // Keep the existing input guard until Windows confirms a lock; a stale
         // headless snapshot is not proof that no physical display is visible now.

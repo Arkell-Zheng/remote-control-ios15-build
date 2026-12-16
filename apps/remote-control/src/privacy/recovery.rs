@@ -369,10 +369,10 @@ impl PrivacyController {
             if !complete(&baseline, &before_modes) || !complete(&apply_paths, &apply_modes) {
                 bail!("无法核实物理屏实际信号；未改动显示配置 / Physical output timing unavailable; display settings left unchanged");
             }
-            let matches = |p: &[DISPLAYCONFIG_PATH_INFO], q: &[DISPLAYCONFIG_MODE_INFO]|
-                all_display_paths().is_ok_and(|all| check_saved_layout_with_all(&paths, &modes, p, q, &managed, Some(&all)).is_ok());
+            let mut trace = LayoutTrace::default();
             let ready = check_saved_layout_with_all(&paths, &modes, &before, &before_modes, &managed, Some(&all))
-                .inspect_err(|diff| log!("privacy: saved layout mismatch: {diff:#}")).is_ok();
+                .inspect_err(|diff| log!("privacy: saved layout mismatch: {diff:#} {}",
+                    layout_comparison(&paths, &modes, &before, &before_modes, &managed, Some(&all)))).is_ok();
             let want = collect_active_targets(&apply_paths);
             let live_phys: Vec<_> = baseline.iter().copied().filter(|p| !virtual_output(p, &managed) && !is_headless_placeholder_path(p)).collect();
             let live = collect_active_targets(&live_phys);
@@ -382,7 +382,7 @@ impl PrivacyController {
             let temp_slice = temp.map(std::slice::from_ref).unwrap_or_default();
             let baseline_managed: Vec<_> = managed.iter().filter(|d| temp.is_none_or(|t| d.id != t.id)).cloned().collect();
             if (ready && temp.is_some()) || (!ready && may_restore) {
-                log_recovery_outputs("before", &before, &before_modes);
+                if ready { log!("privacy: before active=[{}]", recovery_outputs(&before, &before_modes, &managed, Some(&all))); }
                 self.lock_for_recovery(lock_first)?;
             }
             let mut requested_targets = &[][..];
@@ -390,7 +390,7 @@ impl PrivacyController {
                 |rollback| {
                     if rollback {
                         let (current, current_modes) = query_active_config()?;
-                        log_recovery_outputs("before rollback", &current, &current_modes);
+                        log!("privacy: before rollback active=[{}]", recovery_outputs(&current, &current_modes, &managed, None));
                         let original = collect_active_targets(&before);
                         if !rollback_covers_targets(&collect_active_targets(&current), &original, requested_targets) {
                             bail!("检测到新显示器；未覆盖当前布局 / New output attached; refusing to overwrite its layout");
@@ -407,13 +407,26 @@ impl PrivacyController {
                         Ok(())
                     }
                 },
-                |rollback| query_active_config().ok().map(|(p, q)| {
-                    if rollback { same_saved_layout_with_managed(&baseline, &before_modes, &p, &q, temp_slice) }
-                    else if passive && !ready {
-                        physical_visible(&p) && complete(&p, &q) && matches(&p, &q)
-                    } else { matches(&p, &q) && (!ready || same_saved_layout_with_managed(&baseline, &before_modes, &p, &q, &baseline_managed)) }
-                }),
-                || thread::sleep(Duration::from_millis(250)))?;
+                |rollback| {
+                    let Ok((p, q)) = query_active_config() else {
+                        if !rollback { trace.unreadable(); }
+                        return None;
+                    };
+                    if rollback { return Some(same_saved_layout_with_managed(&baseline, &before_modes, &p, &q, temp_slice)); }
+                    let mut rows = None;
+                    let mut matches = || {
+                        rows = all_display_paths().ok();
+                        rows.as_deref().is_some_and(|all|
+                            check_saved_layout_with_all(&paths, &modes, &p, &q, &managed, Some(all)).is_ok())
+                    };
+                    let matched = if passive && !ready {
+                        physical_visible(&p) && complete(&p, &q) && matches()
+                    } else { matches() && (!ready || same_saved_layout_with_managed(&baseline, &before_modes, &p, &q, &baseline_managed)) };
+                    trace.observe(matched, || layout_comparison(&paths, &modes, &p, &q, &managed, rows.as_deref()));
+                    Some(matched)
+                },
+                || thread::sleep(Duration::from_millis(250)))
+                .inspect_err(|_| trace.exhausted("visible restore"))?;
         } else {
             self.lock_for_recovery(lock_first)?;
             self.restore_after_privacy(true, &paths, &modes, temporary)?;
@@ -543,8 +556,9 @@ impl PrivacyController {
             let (live, live_modes) = query_active_config()?;
             keep_new_outputs(paths, &live, &managed)?;
             if let Err(diff) = check_saved_layout_with_all(paths, modes, &live, &live_modes, &managed, Some(&all)) {
+                log!("privacy: restoring physical layout: {diff} {}",
+                    layout_comparison(paths, modes, &live, &live_modes, &managed, Some(&all)));
                 if apply_paths.is_empty() { return Err(diff.context("No verifiable destination for the original layout")); }
-                log!("privacy: restoring physical layout: {diff}");
                 restore_display_config(Some(&apply_paths), Some(&apply_modes));
             }
         }
@@ -571,30 +585,39 @@ impl PrivacyController {
         if had_physical {
             let managed = self.inner.vdisplay.as_ref().map(|vd| vd.list()).unwrap_or_default();
             let mut last_error = None;
-            let mut observe = || match query_active_config() {
+            let mut observe = |trace: &mut LayoutTrace| match query_active_config() {
                 Ok((p, m)) => {
-                    let result = all_display_paths().and_then(|all|
-                        check_saved_layout_with_all(paths, modes, &p, &m, &managed, Some(&all)));
+                    let (all, result) = match all_display_paths() {
+                        Ok(all) => {
+                            let result = check_saved_layout_with_all(paths, modes, &p, &m, &managed, Some(&all));
+                            (Some(all), result)
+                        }
+                        Err(e) => (None, Err(e)),
+                    };
                     let ready = result.is_ok();
+                    trace.observe(ready, || layout_comparison(paths, modes, &p, &m, &managed, all.as_deref()));
                     if let Err(e) = result { last_error = Some(e); }
                     Some(ready)
                 }
-                Err(e) => { last_error = Some(e); None }
+                Err(e) => { trace.unreadable(); last_error = Some(e); None }
             };
             let wait = || thread::sleep(Duration::from_millis(250));
-            if !settle_saved_layout(&mut observe, || {
-                if let Err(e) = query_active_config().and_then(|(live, _)| keep_new_outputs(paths, &live, &managed))
-                    .and_then(|()| {
-                        let all = all_display_paths()?;
-                        let filtered = without_disconnected(paths, &managed, Some(&all));
-                        if filtered.is_empty() { bail!("No verifiable destination for the original layout"); }
-                        let mut repaired_modes = modes.to_vec();
-                        normalize_topology_positions(&filtered, &mut repaired_modes);
-                        apply_exact_layout("physical restore retry", &filtered, &repaired_modes)
-                    }) {
+            let mut trace = LayoutTrace::default();
+            if !settle_saved_layout(|| observe(&mut trace), || {
+                if let Err(e) = query_active_config().and_then(|(live, live_modes)| {
+                    keep_new_outputs(paths, &live, &managed)?;
+                    let all = all_display_paths()?;
+                    log!("privacy: physical restore retry {}", layout_comparison(paths, modes, &live, &live_modes, &managed, Some(&all)));
+                    let filtered = without_disconnected(paths, &managed, Some(&all));
+                    if filtered.is_empty() { bail!("No verifiable destination for the original layout"); }
+                    let mut repaired_modes = modes.to_vec();
+                    normalize_topology_positions(&filtered, &mut repaired_modes);
+                    apply_exact_layout("physical restore retry", &filtered, &repaired_modes)
+                }) {
                     log!("privacy: physical restore retry: {e:#}");
                 }
             }, wait) {
+                trace.exhausted("physical restore");
                 return Err(last_error.unwrap_or_else(|| anyhow!("unstable readback")).context("原显示器布局未稳定恢复，已保留恢复记录 / Original layout did not stabilize"));
             }
             // Physical layout is settled. Never renegotiate its modes to attach an optional output.
@@ -605,7 +628,9 @@ impl PrivacyController {
                         d.id, d.adapter_luid.HighPart, d.adapter_luid.LowPart, d.target_id);
                 }
             }
-            if !keep.is_empty() && !settle_saved_layout(observe, || {}, wait) {
+            let mut trace = LayoutTrace::default();
+            if !keep.is_empty() && !settle_saved_layout(|| observe(&mut trace), || {}, wait) {
+                trace.exhausted("additional displays");
                 return Err(last_error.unwrap_or_else(|| anyhow!("unstable readback")).context("附加屏激活后物理布局未稳定，已保留恢复记录 / Physical layout after attaching additional displays"));
             }
         }
@@ -808,7 +833,10 @@ pub(super) fn rollback_covers_targets(live: &[ActiveTargetKey], before: &[Active
     live.iter().all(|t| before.contains(t) || requested.contains(t))
 }
 
-const LAYOUT_MISMATCH: &str = "原显示器布局不匹配；请在被控机恢复原显示模式后重连 / Restore the original display mode locally, then reconnect";
+const LAYOUT_MISMATCH: &str = "原显示器布局不匹配。请在被控机大厅的「设置 → 虚拟屏」中点击「恢复显示布局」。\
+    若仍失败，请核对所有屏幕，确认布局正常后再点击「接受当前布局」。 / \
+    Display layout mismatch. In the host lobby, open Settings → Virtual Displays and click “Restore display layout”. \
+    If it fails, click “Accept current layout” only after verifying all screens.";
 
 pub(super) fn recover_visible_layout(
     matches: bool, retire_temporary: bool, may_restore: bool, mut apply: impl FnMut(bool) -> Result<()>,
@@ -859,11 +887,64 @@ fn issue52_passive_recovery_exhausts_its_budget_without_writing() {
     }
 }
 
-fn log_recovery_outputs(stage: &str, paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) {
-    for p in paths {
-        if let (Some((_, _, w, h)), Some(s)) = (source_rect(p, modes), target_signal(p, modes)) {
-            log!("privacy: {stage} target={} desktop={w}x{h} signal={}x{} @ {}/{}",
-                p.targetInfo.id, s.activeSize.cx, s.activeSize.cy, s.vSyncFreq.Numerator, s.vSyncFreq.Denominator);
+// Diagnostics use only the current CCD rows. Never log device paths or omit
+// targets with unreadable modes: the second screen may explain the first diff.
+pub(super) fn recovery_outputs(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO],
+    managed: &[VirtualDisplayInfo], all: Option<&[DISPLAYCONFIG_PATH_INFO]>) -> String {
+    paths.iter().map(|p| {
+        let t = p.targetInfo;
+        let source = source_rect(p, modes).map_or_else(|| "?".into(),
+            |(x, y, w, h)| format!("({x},{y}) {w}x{h}"));
+        let signal = target_signal(p, modes).map_or_else(|| "?".into(), |s|
+            format!("{}x{}@{}/{}", s.activeSize.cx, s.activeSize.cy, s.vSyncFreq.Numerator, s.vSyncFreq.Denominator));
+        let kind = if path_is_virtual(p, managed) { "managed_virtual" }
+            else if virtual_output(p, managed) { "indirect_virtual" } else { "physical" };
+        let available = match all.and_then(|rows| target_available(p, rows)) {
+            Some(true) => "yes", Some(false) => "no", None => "?",
+        };
+        format!("target={}:{}:{} src={source} path={}/{} signal={signal} {kind} available={available} placeholder={}",
+            t.adapterId.HighPart, t.adapterId.LowPart, t.id, t.refreshRate.Numerator, t.refreshRate.Denominator,
+            is_headless_placeholder_path(p))
+    }).collect::<Vec<_>>().join("; ")
+}
+
+fn layout_comparison(saved: &[DISPLAYCONFIG_PATH_INFO], saved_modes: &[DISPLAYCONFIG_MODE_INFO],
+    active: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO], managed: &[VirtualDisplayInfo],
+    all: Option<&[DISPLAYCONFIG_PATH_INFO]>) -> String {
+    format!("saved=[{}] active=[{}]", recovery_outputs(saved, saved_modes, managed, all),
+        recovery_outputs(active, modes, managed, all))
+}
+
+// The last mismatch need not be the final sample: a short matching streak
+// or a failed CCD read can still exhaust the readback window.
+#[derive(Default)]
+struct LayoutTrace {
+    samples: usize,
+    stable: usize,
+    last_mismatch: Option<(usize, String)>,
+}
+
+impl LayoutTrace {
+    fn unreadable(&mut self) {
+        self.samples += 1;
+        self.stable = 0;
+    }
+
+    fn observe(&mut self, matched: bool, describe: impl FnOnce() -> String) {
+        self.samples += 1;
+        self.stable = if matched { self.stable + 1 } else { 0 };
+        if !matched {
+            let detail = describe();
+            if self.last_mismatch.is_none() {
+                log!("privacy: first layout mismatch sample={} {detail}", self.samples);
+            }
+            self.last_mismatch = Some((self.samples, detail));
+        }
+    }
+
+    fn exhausted(&self, stage: &str) {
+        if let Some((sample, detail)) = &self.last_mismatch {
+            log!("privacy: {stage} exhausted samples={} stable={} last_mismatch={sample} {detail}", self.samples, self.stable);
         }
     }
 }
