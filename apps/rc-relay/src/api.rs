@@ -120,7 +120,7 @@ impl std::fmt::Display for Refusal {
         f.write_str(match self {
             Refusal::BadRequest => "the relay did not understand the request",
             Refusal::UnknownKey => "the relay code was deleted or is not from this relay",
-            Refusal::UnknownInvite => "the connection code is used up, expired or unknown to the relay",
+            Refusal::UnknownInvite => "the connection code was rejected (used, expired, or device is no longer on this relay)",
             Refusal::NotOwner => "this device does not own the relay",
             Refusal::Clock => "this computer's clock is too far off the relay's",
             Refusal::Replay => "the relay saw this request before",

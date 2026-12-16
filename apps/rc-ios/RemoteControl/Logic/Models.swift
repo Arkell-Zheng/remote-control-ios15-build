@@ -363,11 +363,12 @@ struct NetEnvInfo: Encodable, Equatable {
     var deviceModel: String
     var osVersion: String
     var appVersion: String
+    var lang: String = "zh"
 
     enum CodingKeys: String, CodingKey {
         case transport, hasVpn = "has_vpn", hasInternet = "has_internet", localV4 = "local_v4"
         case localV6 = "local_v6", deviceModel = "device_model", osVersion = "android_version"
-        case appVersion = "app_version"
+        case appVersion = "app_version", lang
     }
 }
 

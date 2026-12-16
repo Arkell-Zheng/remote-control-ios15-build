@@ -474,7 +474,7 @@ struct HubDesktopTile: View {
                     .foregroundStyle(.white.opacity(0.7))
             }
             if model.canCancelDisplaySwitch {
-                Button("Cancel display switch", action: model.disconnect)
+                Button(model.tr("取消切屏", "Cancel display switch"), action: model.disconnect)
                     .glassButtonStyle()
             }
         case .paused:
@@ -482,7 +482,7 @@ struct HubDesktopTile: View {
                 .font(.footnote)
                 .foregroundStyle(.orange)
             if model.canCancelDisplaySwitch {
-                Button("Cancel display switch", action: model.disconnect)
+                Button(model.tr("取消切屏", "Cancel display switch"), action: model.disconnect)
                     .glassButtonStyle()
             }
         case .disconnected, .error:
@@ -506,7 +506,7 @@ struct RememberRequestBanner: View {
     let onRefuse: () -> Void
 
     private var message: String { "「\(device.displayName)」想记住这台设备" }
-    private var subtitle: String { "同意后，这台电脑可随时直连本设备" }
+    private var subtitle: String { "同意后双方会保存设备信息，以后可从本设备发起连接（是否免确认由电脑端设置决定）" }
 
     var body: some View {
         HStack(spacing: Theme.Spacing.s) {

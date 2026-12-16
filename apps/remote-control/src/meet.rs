@@ -36,8 +36,8 @@ pub fn refusal_text(reason: u8) -> &'static str {
             "Connection code was already used by another device; ask them to copy a new one",
         ),
         REFUSE_CODE_UNKNOWN => crate::i18n::tr(
-            "连接码已被撤销，或者对方重启过软件，请对方重新复制一个",
-            "Connection code was revoked or the other device restarted; ask them to copy a new one",
+            "连接码已失效（对方可能关闭了大厅或重启了软件），请对方重新复制一个",
+            "Connection code is no longer valid (the other device may have closed the lobby or restarted); ask them to copy a new one",
         ),
         REFUSE_BATCH_EXPIRED => crate::i18n::tr(
             "批量注册码已过期，请在控制端重新生成",

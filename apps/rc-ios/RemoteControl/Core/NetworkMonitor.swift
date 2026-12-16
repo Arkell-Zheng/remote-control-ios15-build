@@ -128,7 +128,7 @@ enum NetEnvCollector {
         })?.1 ?? "none"
     }
 
-    static func collect(path: NWPath?, appVersion: String) -> NetEnvInfo {
+    static func collect(path: NWPath?, appVersion: String, lang: String = "zh") -> NetEnvInfo {
         let hasInternet = path?.status == .satisfied
         let addrs: (v4: [String], v6: [String]) = hasInternet ? LocalAddresses.read() : ([], [])
         return NetEnvInfo(
@@ -139,7 +139,8 @@ enum NetEnvCollector {
             localV6: addrs.v6,
             deviceModel: hardwareModel(),
             osVersion: UIDevice.current.systemVersion,
-            appVersion: appVersion
+            appVersion: appVersion,
+            lang: lang
         )
     }
 

@@ -276,7 +276,7 @@ data class RcStrings(
 ) {
     // File transfer
     fun fileSendTo(count: Int) = if (isEn) "Send to a computer ($count)" else "发送 $count 项到电脑"
-    val fileOffline get() = if (isEn) "No computers found yet" else "暂未发现在线电脑"
+    val fileOffline get() = if (isEn) "No online computers found yet" else "暂未发现在线电脑"
     val fileRefresh get() = if (isEn) "Refresh" else "刷新"
     val fileSend get() = if (isEn) "Files" else "文件"
     val textTile get() = if (isEn) "Text" else "文字"
@@ -312,6 +312,28 @@ data class RcStrings(
     val fileSending get() = if (isEn) "Transferring" else "正在传输"
     val fileNotification get() = if (isEn) "Transfer in progress" else "传输中"
     val fileTargetOffline get() = if (isEn) "This computer is offline. Turn it on before sending." else "目标电脑未在线，请开机后再发"
+    val fileTargetNotConnected get() = if (isEn) "Not connected to this computer yet. Try again." else "当前未连上目标电脑，请稍后重试"
+    fun fileTargetUnavailable(status: String) = if (status == "offline") fileTargetOffline else fileTargetNotConnected
+    val pasteEmptyError get() = if (isEn) "Please paste a connection code or relay code first" else "请先粘贴连接码或自建中转码"
+    val pasteParseError get() = if (isEn) "Failed to parse code" else "解析失败"
+    fun localizeNativeMessage(raw: String): String {
+        if (!isEn) return raw
+        return when {
+            raw == "连接码已识别，正在与对方握手…" -> "Connection code recognized, handshaking..."
+            raw == "连接码已识别。中转未响应，正在尝试直连电脑…" -> "Relay unreachable; trying direct connection..."
+            raw == "连接码已识别，但中转未响应，也没有可用的直连地址。请让两台设备连同一 Wi-Fi，或检查中转网络后重试。" ->
+                "Relay unreachable and no direct address available. Connect both devices to the same Wi-Fi or check the relay network."
+            raw.startsWith("中转未接受该连接码") || raw.startsWith("中转未找到有效邀请") ->
+                "Relay rejected the connection code (used, expired, or device removed from relay). Confirm the PC is still on this relay and generate a new code."
+            raw.startsWith("连接码已识别，但中转握手失败：") ->
+                "Connection code recognized, but relay handshake failed: ${raw.removePrefix("连接码已识别，但中转握手失败：")}"
+            raw == "对方已把这台设备从设备列表中删除" -> "The computer removed this device from its list"
+            raw == "连接码已过期（超过 1 小时），请在对方重新复制" -> "Connection code expired (> 1 hour). Copy a new one on the PC."
+            raw == "连接码已被其他设备使用，请在对方重新复制" -> "Connection code was already used. Copy a new one on the PC."
+            raw == "连接码无效或对方软件已重启，请重新复制" -> "Connection code is invalid or the computer restarted. Copy a new one."
+            else -> raw
+        }
+    }
     val fileReceiveTitle get() = if (isEn) "Accept these files?" else "接收这些文件？"
     val fileReceive get() = if (isEn) "Receive" else "接收"
     val fileInstall get() = if (isEn) "Install" else "安装"
@@ -758,7 +780,7 @@ val ZhRcStrings = RcStrings(
     fsChromaSave = "省流模式",
     fsChromaSharp = "文字清晰 (4:4:4)",
     fsRelayOnlyTitle = "只走中转节点",
-    fsRelayOnlySub = "弱网或校园网直连失败时开启",
+    fsRelayOnlySub = "弱网或直连失败时开启（未设首选且中转失败时自动切回）",
     fsShowStatsHudTitle = "左上角显示帧率与延迟",
     fsAudioSubTitle = "音频编码与声道",
     fsAudioCodec = "编码格式",
@@ -807,7 +829,7 @@ val ZhRcStrings = RcStrings(
     toastBackAgain = "再滑一次断开并返回电脑列表",
     toastRechecking = "正在重新检测连接…",
     incomingAskTitleFmt = "「%s」想记住这台手机",
-    incomingAskSubtitle = "同意后，这台电脑以后可以直接连接",
+    incomingAskSubtitle = "同意后双方会保存设备信息，以后可从本设备发起连接（是否免确认由电脑端设置决定）",
 )
 
 val EnRcStrings = RcStrings(
@@ -838,8 +860,8 @@ val EnRcStrings = RcStrings(
     deviceNameFootnote = "Name shown on computers (blank uses phone model); Device ID can be used with `set allow`",
     secPrimaryRelay = "Primary Relay",
     relayAuto = "Auto (Fastest)",
-    relayPrimaryFootnote = "Uses this relay first; automatically fails over if unreachable",
-    relayAutoFootnote = "Automatically selects the fastest self-hosted relay",
+    relayPrimaryFootnote = "Uses this relay first; fails over if unreachable and switches back once recovered",
+    relayAutoFootnote = "Automatically picks the best self-hosted relay and switches if it slows down",
     secNetwork = "Network",
     netCheckTitle = "Network Diagnostics",
     netCheckIdle = "Check network, IPv6, NAT, and relay reachability",
@@ -1008,7 +1030,7 @@ val EnRcStrings = RcStrings(
     fsChromaSave = "Data Saver",
     fsChromaSharp = "Sharp Text (4:4:4)",
     fsRelayOnlyTitle = "Relay Only",
-    fsRelayOnlySub = "Use when direct connection fails",
+    fsRelayOnlySub = "Prefer private relays (falls back to Auto unless a primary relay is set)",
     fsShowStatsHudTitle = "Show FPS & latency in top-left",
     fsAudioSubTitle = "Audio Codec & Channels",
     fsAudioCodec = "Codec",
@@ -1057,7 +1079,7 @@ val EnRcStrings = RcStrings(
     toastBackAgain = "Swipe again to disconnect",
     toastRechecking = "Rechecking connection…",
     incomingAskTitleFmt = "\"%s\" wants to remember this device",
-    incomingAskSubtitle = "Once accepted, this computer can connect directly",
+    incomingAskSubtitle = "Once accepted, both devices remember each other so you can connect from here (auto-accept is controlled on the computer).",
 )
 
 val LocalRcStrings = staticCompositionLocalOf { ZhRcStrings }

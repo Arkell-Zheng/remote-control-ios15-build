@@ -24,7 +24,7 @@ struct ScanningCard: View {
         switch state {
         case .scanning: return "正在扫描局域网内的电脑…"
         case .nothingOnline: return "暂无在线电脑"
-        case .noLan: return "未连接 Wi-Fi，无法发现局域网电脑"
+        case .noLan: return "当前无可用局域网，无法扫描本地电脑"
         case .lanDenied: return "没有本地网络权限，无法发现局域网电脑"
         case .engineDown: return "连接服务未能启动"
         }

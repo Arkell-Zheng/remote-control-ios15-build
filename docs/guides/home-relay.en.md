@@ -6,7 +6,7 @@ Before skipping a cloud server, check the network limits and setup work involved
 
 ## 1. When It Works (Public IPv4 vs. IPv6-Only at Home)
 
-- **Home broadband has a public IPv4**: Works for all networks (including IPv4-only corporate LANs) once port forwarding/bridge mode is configured.
+- **Home broadband has a public IPv4**: Works for most networks (including IPv4-only corporate LANs, as long as the relay port isn't blocked) once port forwarding/bridge mode is configured.
 - **Home broadband only has public IPv6**: Only reachable from networks that also have IPv6. Common symmetric NAT (NAT4) networks vary:
   - **Mobile 4G / 5G hotspots**: Almost always have IPv6 — works.
   - **Campus networks**: Many have IPv6, some do not.
@@ -18,7 +18,7 @@ Before skipping a cloud server, check the network limits and setup work involved
 Most ISP modems in default router mode block unsolicited inbound connections. You must do one of the following:
 
 - **Bridge mode (recommended)**: Switch the ISP modem to bridge mode, dial with your own router, and allow `7843/TCP`, `7843/UDP`, and `7842/UDP`.
-- **Modem firewall rule**: Log into the modem's admin panel and disable the IPv6 firewall (or forward/allow `7843/TCP`, `7843/UDP`, and `7842/UDP` to the relay host).
+- **Modem firewall rule**: Log into the modem's admin panel and allow only `7843/TCP`, `7843/UDP`, and `7842/UDP` to the relay host (port forwarding for IPv4, inbound allow rule for IPv6).
 
 ## 3. Bind a Domain via DDNS (Recommended)
 

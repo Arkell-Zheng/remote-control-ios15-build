@@ -84,7 +84,7 @@
 
 > [!TIP]
 > **复杂网络推荐顺序：内置打洞 → [EasyTier](https://github.com/EasyTier/EasyTier) → 自建中转**
-> 本工具默认只通过公共节点交换地址协助打洞（画面与键鼠绝不经过公共节点）。直连失败时建议先用 [EasyTier](https://github.com/EasyTier/EasyTier) 组网直连，仍不通再自建 `rc-relay` 中转。
+> 默认公共节点仅用于设备发现、大厅信令与协助打洞，不提供免费远程桌面中转（画面、声音与键鼠绝不经过公共节点）。直连失败时建议先用 [EasyTier](https://github.com/EasyTier/EasyTier) 组网直连，仍不通再自建 `rc-relay` 中转。
 
 桌面端常驻节点默认监听 `47820/UDP`，方便已配对的设备在固定局域网或 VPN 地址上重连。端口被占用时自动改用系统分配的端口；这不固定路由器的公网映射。
 

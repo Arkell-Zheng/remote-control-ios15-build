@@ -35,7 +35,7 @@ enum Cmd {
     /// Run the relay.
     Serve {
         /// This relay's public address (IP or host name), instead of the IPs
-        /// found at start; repeatable, e.g. one IPv4 and one IPv6 address.
+        /// found at start; repeatable up to 4 addresses total, e.g. one IPv4 and one IPv6 address.
         #[arg(long, env = "RC_RELAY_PUBLIC", value_delimiter = ',')]
         public: Vec<String>,
     },
@@ -60,7 +60,7 @@ enum Cmd {
 
 #[derive(clap::Args)]
 struct ClientArgs {
-    /// Device key file (default: %APPDATA%\remote-control\device.key).
+    /// Device key file (default: %APPDATA%\remote-control\device.key, or ./remote-control/device.key if APPDATA is unset).
     #[arg(long)]
     key: Option<PathBuf>,
     /// Trust only the certificates in this PEM file (for tests).
@@ -152,7 +152,10 @@ fn codes(cfg: &Config) -> Result<()> {
                 for g in gs {
                     if g.kind != Kind::Temp && !owner_ids.contains(&g.id) && !kicked.contains(&(o.id, g.id)) && seen.insert(g.id) {
                         let tag = match g.kind {
-                            Kind::Mine if g.phone => "My Android",
+                            Kind::Mine if g.form == crate::api::FORM_TABLET => "My Tablet",
+                            Kind::Mine if g.form == crate::api::FORM_PHONE => "My Phone",
+                            Kind::Mine if g.phone => "My Mobile",
+                            Kind::Mine if g.form == crate::api::FORM_LAPTOP => "My Laptop",
                             Kind::Mine => "My PC",
                             Kind::Trusted => "Trusted",
                             Kind::Unknown | Kind::Temp => "Guest",
