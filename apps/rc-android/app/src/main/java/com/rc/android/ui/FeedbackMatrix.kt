@@ -102,6 +102,15 @@ internal fun FeedbackWheelToggles(
             darkOverlay = darkOverlay,
             horizontalPadding = hPad,
         )
+        MatrixDivider(sepColor, hPad)
+        FeedbackWheelToggleRow(
+            title = s.fbThreeFingerAutoImeTitle,
+            subtitle = s.fbThreeFingerAutoImeSubtitle,
+            enabled = prefs.threeFingerAutoIme,
+            onToggle = { onUpdate { it.copy(threeFingerAutoIme = !it.threeFingerAutoIme) } },
+            darkOverlay = darkOverlay,
+            horizontalPadding = hPad,
+        )
     }
 }
 

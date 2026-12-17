@@ -325,6 +325,7 @@ fun FullscreenScreen(
     var directImeView by remember { mutableStateOf<RemoteDirectImeView?>(null) }
     var morphPosResetTick by remember { mutableIntStateOf(0) }
     var draftTapNonce by remember { mutableIntStateOf(0) }
+    var directImeShowNonce by remember { mutableIntStateOf(0) }
     var kbDraftField by remember { mutableStateOf(TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1))) }
     val morphCtx = LocalContext.current
     val hostComposeView = LocalView.current
@@ -608,6 +609,29 @@ fun FullscreenScreen(
             pcKeyboardOpen = false
         }
     }
+
+    fun handleThreeFingerKeyboard() {
+        when (resolveThreeFingerKeyboardAction(
+            state.feedbackPrefs.threeFingerAutoIme, inputBarOpen, morphImeMode, imeVisible, imeTargetVisible,
+        )) {
+            ThreeFingerKeyboardAction.ToggleBar -> toggleKeyboard()
+            ThreeFingerKeyboardAction.OpenBarAndDirectIme -> {
+                onMenuExpandedChange(false)
+                if (state.virtualGamepadOpen) onToggleVirtualGamepad(false)
+                if (state.virtualKbmOpen) {
+                    kbmTimers.cancelAll()
+                    kbmEngine.releaseAll(true)
+                    onToggleVirtualKbm(false)
+                }
+                inputBarOpen = true
+                pcKeyboardOpen = false
+                morphImeMode = MorphImeMode.Direct
+                directImeShowNonce++
+            }
+            ThreeFingerKeyboardAction.NoOp -> Unit
+        }
+    }
+
     var imeEverShownForBar by remember { mutableStateOf(false) }
     // Where the user last tapped in direct-touch mode (stream coords), so the picture can be
     // pushed up to keep that spot above the keyboard.
@@ -1292,7 +1316,7 @@ fun FullscreenScreen(
         return true
     }
 
-    val currentToggleKeyboard by rememberUpdatedState { toggleKeyboard() }
+    val currentHandleThreeFingerKeyboard by rememberUpdatedState { handleThreeFingerKeyboard() }
     val gestureBridge = remember(scope, density, context, doubleTapMaxDistPx, hostCursor) {
         FullscreenGestureBridge(
             scope = scope,
@@ -1353,7 +1377,7 @@ fun FullscreenScreen(
             },
             onWheel = { delta, horiz -> currentOnWheel(delta, horiz) },
             onReleaseModifiers = ::releaseArmedModifiers,
-            onToggleKeyboard = { currentToggleKeyboard() },
+            onToggleKeyboard = { currentHandleThreeFingerKeyboard() },
         )
     }
 
@@ -2355,11 +2379,11 @@ fun FullscreenScreen(
         }
 
         // Module 3: First-open MorphKeyboardBar spotlight tutorial
-        LaunchedEffect(inputBarOpen, menuExpanded, imeVisible, touchTutorialVisible, onboardingResetTick) {
-            if (inputBarOpen && !menuExpanded && !imeVisible && !touchTutorialVisible && !kbTutorialVisible) {
+        LaunchedEffect(inputBarOpen, menuExpanded, morphImeMode, imeVisible, touchTutorialVisible, onboardingResetTick) {
+            if (inputBarOpen && !menuExpanded && morphImeMode == MorphImeMode.None && !imeVisible && !touchTutorialVisible && !kbTutorialVisible) {
                 if (OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
                     delay(260L)
-                    if (inputBarOpen && !menuExpanded && !imeVisible && OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
+                    if (inputBarOpen && !menuExpanded && morphImeMode == MorphImeMode.None && !imeVisible && OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
                         kbTutorialVisible = true
                     }
                 }
@@ -2462,7 +2486,7 @@ fun FullscreenScreen(
                 },
                 modifier = Modifier.size(1.dp),
             )
-            LaunchedEffect(directImeView) {
+            LaunchedEffect(directImeView, directImeShowNonce) {
                 val view = directImeView ?: return@LaunchedEffect
                 view.post { view.showKeyboard() }
                 delay(100L)

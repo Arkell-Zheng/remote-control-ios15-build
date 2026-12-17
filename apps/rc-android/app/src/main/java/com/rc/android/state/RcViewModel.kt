@@ -1161,6 +1161,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             .putString(FeedbackPrefs.KEY_UI_HAPTIC, prefs.uiHaptic.prefValue)
             .putBoolean(FeedbackPrefs.KEY_SHOW_SCROLL_WHEEL, prefs.showScrollWheel)
             .putBoolean(FeedbackPrefs.KEY_SHOW_PAN_WHEEL, prefs.showPanWheel)
+            .putBoolean(FeedbackPrefs.KEY_THREE_FINGER_AUTO_IME, prefs.threeFingerAutoIme)
             .apply()
     }
 
