@@ -34,7 +34,7 @@
 - **隐私屏**：远控时一键遮住对方屏幕并锁住本地键鼠，防旁人偷看，支持连上自动开、断开自动锁屏（支持 Windows 与 macOS 被控）。
 - **手机 / 平板导播台**：Android 与 iOS（测试版）都能控 Windows、macOS 与 Linux，连上就能实时预览桌面与所有窗口；支持触控板 / 直触双模式、悬浮键盘和外接键鼠；Android 另有双向剪贴板同步、虚拟屏刷新率选择、原生多点触控、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准与分享码导入导出，见 [Android 指南](docs/guides/android.md)），iOS 另有画中画与 Apple Pencil（[iOS 指南](docs/guides/ios.md)）。
 - **Xbox 手柄**：Windows 被控支持实体手柄直通与 Android 屏幕虚拟手柄（最多 4 个、带震动）。
-- **原生 AI Agent 与命令行**：一键装 Skill，让 Claude Code、Codex 直接跨电脑跑命令、传文件、截屏并操作桌面软件。
+- **原生 AI Agent 与命令行**：一键装好 Skill，Claude Code / Codex 就能跨电脑干两件事——**像人一样直接看屏幕点桌面软件**（截屏、识别按钮、点击输入，无需命令行），以及**远程跑命令、传文件**。
 - **轻量免账号**：Windows 单个约 24 MB exe 双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），Linux 提供 `desktop` / `desktop-legacy`（`.deb`）与 `headless`（`.tar.gz`）三种变体，免注册登录，支持自定义主题与扫码连接。
 - **弱网稳定、可自建中转**：全程端到端加密，基于 QUIC 抗丢包，热点和跨境也稳；直连不通时可自建中转，支持多中转自动择优和一键网络诊断。
 
@@ -42,16 +42,16 @@
 
 ## 与同类工具对比
 
-| 维度 | Remote Control | RustDesk | Sunshine / Apollo + Moonlight | UU 远程 | ToDesk / 向日葵 |
-| --- | --- | --- | --- | --- | --- |
-| **平台** | Win + macOS / Linux（测试版）；Android + iOS（测试版，仅主控） | 全平台（含网页版） | 全平台（Apollo 服务端仅 Win） | 全平台 | 全平台 |
-| **账号与收费** | 免账号 · 开源免费 | 免账号 · 开源（Pro 服务端收费） | 免账号 · 开源免费 | 需登录 · 闭源（高画质需 VIP） | 需注册 · 闭源（高画质需付费） |
-| **连接方式** | 直连优先 · 无免费中转（可自建） | 直连优先 · 有免费公共中转，也可自建 | 局域网 / 自己组网（无中转） | 官方多线中转，开箱即用 | 官方中转，开箱即用；向日葵有开机硬件 |
-| **画质与声音** | 最高 4K 144 fps · 4:4:4 · 高音质系统音频（无 HDR / 麦克风） | 最高 120 fps · 4:4:4 · 支持 AV1 | 120+ fps · 4:4:4 · 支持 AV1 和真 HDR | 免费 30 fps（含麦克风）；VIP 支持 4K 144 fps / HDR | 免费 1080p 30 fps；付费支持 4K 144 Hz / HDR |
-| **多屏与隐私** | 隐私屏 + 跨屏拉窗；虚拟屏与逐屏缩放仅 Win | 虚拟屏 + 隐私屏 + 多屏切换 | Apollo 自动建虚拟屏（支持 HDR） | 免费有防窥屏；VIP 支持虚拟屏与副屏 | 支持虚拟屏、隐私屏（多需付费） |
-| **手机操控** | 导播台 + 触控板/直触；安卓支持虚拟手柄与自定义键鼠，iOS 支持画中画与 Pencil | 全屏 + 触控板/直触 | 原版偏全屏；Artemis 支持触控板/直触 | 全屏 + 游戏键位（VIP 有云键位） | 全屏 + 触控板 / 蓝牙键鼠（部分付费） |
-| **手柄** | Xbox 360 手柄与震动（仅 Win 被控） | 不支持 | 原生多手柄（含 PS 陀螺仪）+ 虚拟手柄 | 免费支持实体与虚拟手柄 | 支持手柄映射（多为付费） |
-| **AI / 命令行** | 原生 CLI（终端 / 文件 / 桌面操控），可接入 Claude Code / Codex | 无官方 CLI（社区有第三方 MCP） | 无 | 内置 `uuyc-cli`（设备管理与终端） | 无官方 CLI |
+| 维度                  | Remote Control                                                              | RustDesk                             | Sunshine / Apollo + Moonlight          | UU 远程                                            | ToDesk / 向日葵                             |
+| --------------------- | --------------------------------------------------------------------------- | ------------------------------------ | -------------------------------------- | -------------------------------------------------- | ------------------------------------------- |
+| **平台**        | Win + macOS / Linux（测试版）；Android + iOS（测试版，仅主控）              | 全平台（含网页版）                   | 全平台（Apollo 服务端仅 Win）          | 全平台                                             | 全平台                                      |
+| **账号与收费**  | 免账号 · 开源免费                                                          | 免账号 · 开源（Pro 服务端收费）     | 免账号 · 开源免费                     | 需登录 · 闭源（高画质需 VIP）                     | 需注册 · 闭源（高画质需付费）              |
+| **连接方式**    | 直连优先 · 无免费中转（可自建）                                            | 直连优先 · 有免费公共中转，也可自建 | 局域网 / 自己组网（无中转）            | 官方多线中转，开箱即用                             | 官方中转，开箱即用；向日葵有开机硬件        |
+| **画质与声音**  | 最高 4K 144 fps · 4:4:4 · 高音质系统音频（无 HDR / 麦克风）               | 最高 120 fps · 4:4:4 · 支持 AV1    | 120+ fps · 4:4:4 · 支持 AV1 和真 HDR | 免费 30 fps（含麦克风）；VIP 支持 4K 144 fps / HDR | 免费 1080p 30 fps；付费支持 4K 144 Hz / HDR |
+| **多屏与隐私**  | 隐私屏 + 跨屏拉窗；虚拟屏与逐屏缩放仅 Win                                   | 虚拟屏 + 隐私屏 + 多屏切换           | Apollo 自动建虚拟屏（支持 HDR）        | 免费有防窥屏；VIP 支持虚拟屏与副屏                 | 支持虚拟屏、隐私屏（多需付费）              |
+| **手机操控**    | 导播台 + 触控板/直触；安卓支持虚拟手柄与自定义键鼠，iOS 支持画中画与 Pencil | 全屏 + 触控板/直触                   | 原版偏全屏；Artemis 支持触控板/直触    | 全屏 + 游戏键位（VIP 有云键位）                    | 全屏 + 触控板 / 蓝牙键鼠（部分付费）        |
+| **手柄**        | Xbox 360 手柄与震动（仅 Win 被控）                                          | 不支持                               | 原生多手柄（含 PS 陀螺仪）+ 虚拟手柄   | 免费支持实体与虚拟手柄                             | 支持手柄映射（多为付费）                    |
+| **AI / 命令行** | 原生 CLI（终端 / 文件 / 桌面操控），可接入 Claude Code / Codex              | 无官方 CLI（社区有第三方 MCP）       | 无                                     | 内置 `uuyc-cli`（设备管理与终端）                | 无官方 CLI                                  |
 
 > 注：以上基于 2026 年 12 月公开信息整理，各产品更新较快，有出入欢迎提 PR 或 Issue 纠偏。
 
@@ -117,7 +117,7 @@
 
 <p align="center">
   <img src="docs/images/android-gamepad.png" width="376" alt="Android 屏幕虚拟手柄" />
-  &nbsp;
+   
   <img src="docs/images/android-kbm.png" width="376" alt="Android 虚拟键鼠" />
   <br />
   <sub>左：屏幕虚拟手柄（Xbox 360，支持震动与自定义布局） · 右：虚拟键鼠（FPS / MMO 预设、轮盘、连发、陀螺仪与分享码）</sub>
@@ -131,18 +131,26 @@
 
 ### 4. AI Agent 与 CLI
 
-主控端打开 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 就能直接跨设备写代码、排查故障或操作桌面软件（「我的设备」免确认）。Windows、macOS 与 Linux 被控均支持 `shell`、`exec`、`cp`（`windows` 支持 Windows 与 macOS）；截屏（`shot`）、界面控件自动化（`ui`）及后台服务下的锁屏 / 无屏图形运行仅限 Windows 被控。为避免误操作，Windows 即使装了后台服务也默认按普通用户权限执行，仅在显式加 `--admin` 时提权（可在被控端用 `remote-control set ai-admin off` 彻底禁用）；所有调用都会自动记录到本地审计日志。
+主控端打开 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 就能直接跨电脑干活（「我的设备」免确认），主要分两块：
 
-Windows 程序默认不加入 PATH，命令行需写 exe 完整路径（PowerShell 带空格写成 `& "D:\路径\remote-control.exe" devices`）：
+- **直接操控桌面软件（不靠命令行，Windows 被控）**：AI 能远程看屏幕、识别窗口里的按钮和输入框，直接**点击、打字、滚轮、切窗口**——用来操作微信、浏览器、客户端这类没有命令行的图形软件，锁屏或没接显示器也能后台跑。
+- **远程命令行与传文件（Win / macOS / Linux 通用）**：直接连对方终端、跑命令、双向传文件或文件夹。
+
+安全上默认只用普通用户权限，所有调用都会记本地日志；需要管理员权限必须显式加 `--admin`（也可运行 `remote-control set ai-admin off` 彻底禁用）。
+
+常用命令（Windows 需写 `remote-control.exe` 完整路径）：
 
 ```powershell
-remote-control devices                                  # 查看在线设备（支持 --json）
-remote-control shell laptop                             # 远程交互式终端（Win: PowerShell / Mac: zsh / Linux: 登录 shell）
-remote-control exec laptop "git status"                 # 跑命令（支持 --shell / --stdin / --detach / --timeout）
-remote-control cp .\src laptop:Desktop --exclude target # 传文件或目录（可排除目录，参数对调即下载）
-remote-control windows laptop --filter 记事本 --wait 5   # 查窗口或等待窗口出现
-remote-control shot laptop                              # 截屏保存（仅 Win 被控，默认 JPEG，支持窗口/区域/虚拟屏）
-remote-control ui tree laptop --hwnd 12345              # 读界面控件树并操控软件（仅 Win 被控）
+# 1. 直接操控桌面界面（Windows 被控）
+remote-control shot laptop                              # 截屏看画面
+remote-control windows laptop --filter 记事本 --wait 5   # 找窗口
+remote-control ui tree laptop --hwnd 12345              # 读窗口里的按钮和控件，配合 click / type 直接操作
+
+# 2. 远程命令行与传文件（Win / macOS / Linux 通用）
+remote-control devices                                  # 看在线设备
+remote-control shell laptop                             # 开远程终端
+remote-control exec laptop "git status"                 # 远程跑命令
+remote-control cp .\src laptop:Desktop --exclude target # 传文件或文件夹（参数对调即下载）
 ```
 
 <details>
@@ -154,19 +162,19 @@ remote-control ui tree laptop --hwnd 12345              # 读界面控件树并�
 | `devices`                                 | 列出设备及在线状态（支持 `--json`）                                                                                              |
 | `view <设备>`                             | 直接打开指定设备的远程桌面会话窗口                                                                                                 |
 | `code`                                    | 生成一次性连接码 `rc1…`（`--json` 看详情）；主控加 `--batch` 生成批量装机码（`--ttl` / `--max-devices` / `--revoke`） |
-| `shell <设备>`                            | 进入远程交互式终端（Windows 为 PowerShell，macOS 为 zsh，Linux 为登录 shell）                                                       |
-| `exec <设备> "<命令>"`                    | 远程执行命令（支持 `--shell`、`--stdin`、`-f`、`--timeout`、`--detach`；`--admin` 仅限 Windows）                      |
+| `shell <设备>`                            | 进入远程交互式终端（Windows 为 PowerShell，macOS 为 zsh，Linux 为登录 shell）                                                      |
+| `exec <设备> "<命令>"`                    | 远程执行命令（支持 `--shell`、`--stdin`、`-f`、`--timeout`、`--detach`；`--admin` 仅限 Windows）                       |
 | `cp <源> <目标>`                          | 传文件或文件夹（支持 `--exclude`、`--max-size`，远程侧写 `设备:路径`）                                                       |
 | `windows <设备>`                          | 列出远程窗口（支持 `--filter`、`--wait`、`--json`）                                                                          |
-| `shot <设备> [输出路径]`                  | 远程截屏（仅 Windows 被控，默认 JPEG，支持 `--hwnd`、`--monitor`、`--region`、`--vdisplay`、`--format`）               |
-| `ui <子命令> <设备>`                      | 远程操控界面（仅 Windows 被控，`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`）     |
+| `shot <设备> [输出路径]`                  | 远程截屏（仅 Windows 被控，默认 JPEG，支持 `--hwnd`、`--monitor`、`--region`、`--vdisplay`、`--format`）                 |
+| `ui <子命令> <设备>`                      | 远程操控界面（仅 Windows 被控，`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`）   |
 | `vdisplay <子命令>`                       | 管理本机虚拟屏与驱动（仅 Windows，`status` / `install` / `uninstall` / `add` / `list` / `close`）                      |
 | `deploy --config <文件>`                  | 按 `deploy.toml` 一键初始化配置并安装服务（仅 Windows）                                                                          |
-| `set <设置> <值> …`                      | 修改本机设置，见[第 6 节](#6-命令行配置与批量部署仅-windows-被控端)                                                                                  |
+| `set <设置> <值> …`                      | 修改本机设置，见[第 6 节](#6-命令行配置与批量部署仅-windows-被控端)                                                                 |
 | `install-service` / `uninstall-service` | 安装 / 卸载后台服务（仅 Windows，需管理员）                                                                                        |
 | `service-status`                          | 查看后台服务状态（仅 Windows）                                                                                                     |
 | `doctor`                                  | 网络诊断（IPv6 / 防火墙 / 中转）                                                                                                   |
-| `update`                                  | 检查并安装更新（`--check` / `-y`，仅 Windows 自动替换）                                                                         |
+| `update`                                  | 检查并安装更新（`--check` / `-y`，仅 Windows 自动替换）                                                                        |
 | `id` / `host`                           | 显示本机 64 位设备 ID / 无窗口后台在线                                                                                             |
 
 </details>
