@@ -115,20 +115,13 @@ Both mobile apps control **Windows, macOS, and Linux** hosts (automatically swit
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />
 </p>
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/android-gamepad.jpg" alt="Android On-Screen Virtual Gamepad" />
-      <br />
-      <sub><b>On-Screen Virtual Gamepad (Xbox 360)</b> · Rumble feedback &amp; custom layout</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/android-kbm.jpg" alt="Android Virtual KBM" />
-      <br />
-      <sub><b>Virtual KBM</b> · FPS / MMO presets, radial menu, turbo, gyro &amp; share codes</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/images/android-gamepad.png" width="376" alt="Android On-Screen Virtual Gamepad" />
+  &nbsp;
+  <img src="docs/images/android-kbm.png" width="376" alt="Android Virtual KBM" />
+  <br />
+  <sub>Left: On-Screen Virtual Gamepad (Xbox 360 with rumble &amp; custom layout) · Right: Virtual KBM (FPS / MMO presets, radial menu, turbo, gyro &amp; share codes)</sub>
+</p>
 
 ### 3. Background Service & Auto-Start
 

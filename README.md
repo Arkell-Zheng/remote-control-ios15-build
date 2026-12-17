@@ -115,20 +115,13 @@
   <img src="docs/images/android-hub.png" width="760" alt="Android 电脑导播台" />
 </p>
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/android-gamepad.jpg" alt="Android 屏幕虚拟手柄" />
-      <br />
-      <sub><b>屏幕虚拟手柄（Xbox 360）</b> · 支持震动回传与自定义布局</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/android-kbm.jpg" alt="Android 虚拟键鼠" />
-      <br />
-      <sub><b>虚拟键鼠</b> · 内置 FPS / MMO 预设、轮盘、连发、陀螺仪与分享码</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/images/android-gamepad.png" width="376" alt="Android 屏幕虚拟手柄" />
+  &nbsp;
+  <img src="docs/images/android-kbm.png" width="376" alt="Android 虚拟键鼠" />
+  <br />
+  <sub>左：屏幕虚拟手柄（Xbox 360，支持震动与自定义布局） · 右：虚拟键鼠（FPS / MMO 预设、轮盘、连发、陀螺仪与分享码）</sub>
+</p>
 
 ### 3. 后台服务与常驻
 
