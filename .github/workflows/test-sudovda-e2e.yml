@@ -2,13 +2,6 @@ name: E2E Test SudoVDA Dual-Driver (Win10/Server2022)
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - fix/sudovda-win10-dual-driver
-    paths:
-      - .github/workflows/test-sudovda-e2e.yml
-      - apps/remote-control/src/vdisplay_driver.rs
-      - apps/remote-control/assets/sudovda/**
 
 jobs:
   e2e-windows-2022:

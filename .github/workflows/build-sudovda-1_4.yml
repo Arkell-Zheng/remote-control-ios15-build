@@ -2,11 +2,6 @@ name: Build SudoVDA 1.4 (SDR)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [fix/sudovda-win10-dual-driver]
-    paths:
-      - 'tools/sudovda-1_4/**'
-      - '.github/workflows/build-sudovda-1_4.yml'
 
 permissions:
   contents: read
