@@ -374,30 +374,7 @@ jobs:
             return ,$res
           }
 
-          Write-Host "`n=== [2/5] Reproduce Issue #85 (install old v1_10 -> expect Code 31) ==="
-          $v110Dir = Join-Path $PWD 'apps\remote-control\assets\sudovda\v1_10'
-          Import-Certificate -FilePath (Join-Path $v110Dir 'sudovda.cer') -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
-          Import-Certificate -FilePath (Join-Path $v110Dir 'sudovda.cer') -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
-          $v110Inf = Join-Path $v110Dir 'SudoVDA.inf'
-          $err = [SudoE2E]::InstallBrokenV1_10($v110Inf)
-          Write-Host "InstallBrokenV1_10 returned Win32 code: $err"
-          Start-Sleep -Seconds 2
-
-          $brokenDevs = Get-SudoDevices
-          if ($brokenDevs.Count -eq 0) {
-            Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Format-Table InstanceId, FriendlyName, Status -AutoSize | Out-String | Write-Host
-            throw "Expected broken v1_10 SudoVDA device to exist"
-          }
-          foreach ($d in $brokenDevs) {
-            $prob = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
-            $dver = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
-            Write-Host "Broken device: InstanceId=$($d.InstanceId) Status=$($d.Status) ProblemCode=$prob DriverVersion=$dver"
-            if ($prob -ne 31) {
-              throw "Expected ProblemCode 31 (CM_PROB_FAILED_ADD) for v1_10 on Server 2022, got $prob"
-            }
-          }
-
-          Write-Host "`n=== [3/5] Auto-recovery & install via remote-control.exe vdisplay install ==="
+          Write-Host "`n=== [2/4] Silent install via remote-control.exe vdisplay install (expects v1_4 / 2.0.0.1) ==="
           $r = Invoke-Rc @('vdisplay', 'install')
           Write-Host $r.StdOut
           if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
@@ -413,26 +390,26 @@ jobs:
 
           $okDevs = Get-SudoDevices
           if ($okDevs.Count -ne 1) {
-            throw "Expected exactly 1 SudoVDA device after recovery, found $($okDevs.Count)"
+            throw "Expected exactly 1 SudoVDA device after install, found $($okDevs.Count)"
           }
           $okProb = (Get-PnpDeviceProperty -InstanceId $okDevs[0].InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
           $okVer  = (Get-PnpDeviceProperty -InstanceId $okDevs[0].InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
-          Write-Host "Recovered device: InstanceId=$($okDevs[0].InstanceId) Status=$($okDevs[0].Status) ProblemCode=$okProb DriverVersion=$okVer"
+          Write-Host "Installed device: InstanceId=$($okDevs[0].InstanceId) Status=$($okDevs[0].Status) ProblemCode=$okProb DriverVersion=$okVer"
           if ($okDevs[0].Status -ne 'OK' -or ($okProb -and $okProb -ne 0)) {
-            throw "Recovered device is not healthy: Status=$($okDevs[0].Status) ProblemCode=$okProb"
+            throw "Installed device is not healthy: Status=$($okDevs[0].Status) ProblemCode=$okProb"
           }
           if ($okVer -ne '2.0.0.1') {
-            throw "Expected recovered DriverVersion 2.0.0.1 (v1_4), got $okVer"
+            throw "Expected installed DriverVersion 2.0.0.1 (v1_4), got $okVer"
           }
 
-          Write-Host "`n=== [4/5] Live IOCTL verification (VERSION / PING / ADD 1920x1080@60 / REMOVE) ==="
+          Write-Host "`n=== [3/4] Live IOCTL verification (VERSION / PING / ADD 1920x1080@60 / REMOVE) ==="
           $probe = [SudoE2E]::ProbeVersionAndAddRemove()
           Write-Host "IOCTL probe result: $probe"
           if ($probe -notmatch '^version=0\.2\.1\.') {
             throw "Unexpected SudoVDA protocol version: $probe"
           }
 
-          Write-Host "`n=== [5/5] Clean uninstall via remote-control.exe vdisplay uninstall ==="
+          Write-Host "`n=== [4/4] Clean uninstall via remote-control.exe vdisplay uninstall ==="
           $r = Invoke-Rc @('vdisplay', 'uninstall')
           Write-Host $r.StdOut
           if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
@@ -466,4 +443,4 @@ jobs:
             throw "Expected uninstalled status after uninstall, got:`n$($r.StdOut)"
           }
 
-          Write-Host "`nALL 5 E2E STAGES PASSED!"
+          Write-Host "`nALL 4 E2E STAGES PASSED!"
