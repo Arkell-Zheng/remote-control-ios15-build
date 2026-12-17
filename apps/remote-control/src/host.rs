@@ -190,6 +190,10 @@ pub(crate) fn peer_has_desktop(peer: &str) -> bool {
     PEER_SESSIONS.lock().unwrap().active.iter().any(|(_, p, _)| p == peer)
 }
 
+pub(crate) fn any_desktop_active() -> bool {
+    !PEER_SESSIONS.lock().unwrap().active.is_empty()
+}
+
 pub(crate) fn peer_has_primary(peer: &str) -> bool {
     PEER_SESSIONS.lock().unwrap().active.iter().any(|(_, p, main)| *main && p == peer)
 }
@@ -273,7 +277,7 @@ pub(crate) const POPOUT_CAPTURE_INTERRUPTED: &[u8] = b"private display capture i
 fn close_detached_for_privacy(keep_primary: usize) {
     let other: Vec<_> = PEER_SESSIONS.lock().unwrap().active.iter()
         .filter(|(id, _, main)| *main && *id != keep_primary).map(|(id, _, _)| *id).collect();
-    for conn in SESSIONS.lock().unwrap().iter().filter(|c| other.contains(&c.stable_id())) {
+    for (conn, _) in SESSIONS.lock().unwrap().iter().filter(|(c, _)| other.contains(&c.stable_id())) {
         conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"another primary enabled privacy");
     }
     close_matching_private_popouts(|_| true, POPOUT_REBIND);
@@ -291,7 +295,7 @@ pub(crate) fn rebind_private_popouts() {
 /// another primary already starting. Keep unrelated terminal/file services up.
 pub(crate) fn stop_desktops_for_recovery() {
     let ids: Vec<_> = PEER_SESSIONS.lock().unwrap().active.iter().map(|(id, _, _)| *id).collect();
-    for conn in SESSIONS.lock().unwrap().iter().filter(|c| ids.contains(&c.stable_id())) {
+    for (conn, _) in SESSIONS.lock().unwrap().iter().filter(|(c, _)| ids.contains(&c.stable_id())) {
         conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), crate::privacy::RESTORE_INCOMPLETE);
     }
     close_private_popouts();
@@ -323,7 +327,11 @@ fn close_matching_private_popouts(matches: impl Fn(&DetachedEntry) -> bool, reas
         if !matches(entry) { return true; }
         entry.sh.stop.store(true, Ordering::Release);
         entry.sh.notify_wake();
-        entry.conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), reason);
+        if crate::sessions::is_taken_over(&entry.conn) {
+            entry.conn.close(net::CLOSE_TAKEN_OVER.into(), crate::sessions::TAKEN_OVER_REASON);
+        } else {
+            entry.conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), reason);
+        }
         false
     });
 }
@@ -439,12 +447,12 @@ fn notify_detached_monitors_changed() {
 }
 
 pub async fn untrack(conn: &Connection, privacy: &crate::privacy::PrivacyController) {
-    let idle = crate::sessions::remove(conn);
-    if idle {
-        let privacy = privacy.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || privacy.restore_dpi_if_idle()).await {
-            log!("dpi: restore task failed: {e}");
-        }
+    if crate::sessions::remove(conn) { restore_idle_dpi(privacy.clone()).await; }
+}
+
+async fn restore_idle_dpi(privacy: crate::privacy::PrivacyController) {
+    if let Err(e) = tokio::task::spawn_blocking(move || privacy.restore_dpi_if_idle()).await {
+        log!("dpi: restore task failed: {e}");
     }
 }
 
@@ -452,7 +460,7 @@ pub async fn untrack(conn: &Connection, privacy: &crate::privacy::PrivacyControl
 pub(crate) fn with_dpi_session(sid: Option<usize>, f: impl FnOnce() -> Result<()>) -> Result<()> {
     let sessions = SESSIONS.lock().unwrap();
     let allowed = match sid {
-        Some(id) => sessions.iter().any(|c| c.stable_id() == id && c.close_reason().is_none()),
+        Some(id) => sessions.iter().any(|(c, _)| c.stable_id() == id && c.close_reason().is_none()),
         None => sessions.is_empty(),
     };
     if allowed { f()?; }
@@ -479,8 +487,8 @@ fn driver_status_msg(state: DriverState) -> Msg {
 }
 
 /// Register once under the node's admission lock, before any async setup.
-pub(crate) fn register_desktop(conn: &Connection, hello: &Hello, peer_id: &str) {
-    let replaced = replace_session(&mut SESSIONS.lock().unwrap(), conn);
+pub(crate) fn register_desktop(conn: &Connection, hello: &Hello, peer_id: &str, slot: usize) {
+    let replaced = replace_session(&mut SESSIONS.lock().unwrap(), conn, slot);
     {
         let mut peers = PEER_SESSIONS.lock().unwrap();
         for old in &replaced {
@@ -536,16 +544,17 @@ pub async fn session(
         &mut cancelled_prepare,
     )
     .await;
-    let idle = if cancelled_prepare.is_some() {
-        crate::sessions::remove(&conn)
-    } else {
-        untrack(&conn, &privacy).await;
-        false
-    };
+    let idle = crate::sessions::remove(&conn);
+    let taken_over = crate::sessions::take_taken_over(&conn);
+    if idle && !taken_over && cancelled_prepare.is_none() {
+        restore_idle_dpi(privacy.clone()).await;
+    }
     if private_child { return r; }
     let disconnect = PEER_SESSIONS.lock().unwrap().unregister(id, &peer_id);
+    let deferred = cancelled_prepare.is_some();
     let cleanup = move || {
-        if idle { privacy.restore_dpi_if_idle(); }
+        if taken_over { return; }
+        if idle && deferred { privacy.restore_dpi_if_idle(); }
         let Some(lock_on_disconnect) = disconnect else { return };
         if peer_has_desktop(&peer_id) { return; }
         if privacy.is_active() {
@@ -604,10 +613,14 @@ fn disconnect_grace_for(reason: Option<&iroh::endpoint::ConnectionError>) -> Dur
 /// its session key across reconnects and holds one connection at a time, so an
 /// older one from the same key is dead (its QUIC idle timeout has not run out
 /// yet) and would keep a second capture and encoder going.
-fn replace_session<C: SessionConn>(sessions: &mut Vec<C>, conn: &C) -> Vec<C> {
-    let (old, keep): (Vec<C>, Vec<C>) = std::mem::take(sessions).into_iter().partition(|c| c.remote() == conn.remote());
-    *sessions = keep;
-    sessions.push(conn.clone());
+fn replace_session<C: SessionConn>(sessions: &mut Vec<(C, usize)>, conn: &C, slot: usize) -> Vec<C> {
+    let mut old = Vec::new();
+    sessions.retain(|(c, _)| {
+        if c.remote() != conn.remote() { return true; }
+        old.push(c.clone());
+        false
+    });
+    sessions.push((conn.clone(), slot));
     old
 }
 
@@ -1025,7 +1038,7 @@ async fn stream(
         let request = crate::privacy::PrivacyRequest::Automatic;
         let spec = first.or(preferred_spec);
         let sid = conn.stable_id();
-        match tokio::task::spawn_blocking(move || p.enable(&cid, &pname, spec, request, || close_detached_for_privacy(sid))).await {
+        match tokio::task::spawn_blocking(move || p.enable_for_session(sid, &cid, &pname, spec, request, || close_detached_for_privacy(sid))).await {
             Ok(Ok(Some(target))) => Some(target),
             Ok(Ok(None)) => return refuse_private_start(conn, &mut send,
                 crate::i18n::tr("未能开启自动隐私屏，连接已停止", "Automatic privacy did not start; connection stopped").into(),
@@ -2371,7 +2384,7 @@ async fn control_loop(
                         let previous = if !p.is_active() {
                             uncovered_screen(&state).zip(crate::desktop::follow().ok())
                         } else { None };
-                        let result = p.enable(&cid, &pname, preferred_spec, crate::privacy::PrivacyRequest::Manual,
+                        let result = p.enable_for_session(session_id, &cid, &pname, preferred_spec, crate::privacy::PrivacyRequest::Manual,
                             || close_detached_for_privacy(session_id));
                         #[cfg(windows)]
                         if let Err(e) = &result && let Some((before, desktop)) = previous {
@@ -2908,13 +2921,13 @@ mod tests {
     fn reconnect_from_same_session_key_replaces_old_session() {
         let viewer = SecretKey::from_bytes(&[1; 32]).public();
         let other = SecretKey::from_bytes(&[2; 32]).public();
-        let mut s = vec![Fake(viewer, 1), Fake(other, 2)];
-        let old = replace_session(&mut s, &Fake(viewer, 3));
+        let mut s = vec![(Fake(viewer, 1), 11), (Fake(other, 2), 12)];
+        let old = replace_session(&mut s, &Fake(viewer, 3), 13);
         assert_eq!(old, vec![Fake(viewer, 1)]);
-        assert_eq!(s, vec![Fake(other, 2), Fake(viewer, 3)]);
+        assert_eq!(s, vec![(Fake(other, 2), 12), (Fake(viewer, 3), 13)]);
         // Another window (its own key) leaves the rest alone.
         let third = SecretKey::from_bytes(&[3; 32]).public();
-        assert!(replace_session(&mut s, &Fake(third, 4)).is_empty());
+        assert!(replace_session(&mut s, &Fake(third, 4), 14).is_empty());
         assert_eq!(s.len(), 3);
     }
 

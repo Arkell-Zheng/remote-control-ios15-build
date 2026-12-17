@@ -73,6 +73,8 @@ pub const CLOSE_HANDOFF: u32 = 10;
 pub const CLOSE_DISPLAY_UNAVAILABLE: u32 = 11;
 /// The authorized session could not produce video; reconnecting is not a recovery strategy.
 pub const CLOSE_CAPTURE_FAILED: u32 = 12;
+/// Another auto-accept authorized device manually took over this remote session.
+pub const CLOSE_TAKEN_OVER: u32 = 13;
 
 
 /// Largest control message accepted. Bulk data (clipboard) goes on its own streams.
@@ -442,6 +444,8 @@ pub struct VdisplayHello {
     pub read_only: bool,
     /// Controller prefers entering privacy screen automatically on connect (honored only for auto-accept peers).
     pub auto_privacy: bool,
+    /// Automatic background reconnect/rejoin (never preempts another active device).
+    pub rejoin: bool,
 }
 
 impl VdisplayHello {
@@ -450,9 +454,9 @@ impl VdisplayHello {
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
         w.str(&self.last_display_id).u8(self.read_only as u8);
-        if self.auto_privacy || !restore.is_empty() {
-            // v1.2.9 reads the first optional byte as auto_privacy, even in a new hello.
-            w.u8(self.auto_privacy as u8);
+        let flags = (self.auto_privacy as u8) | ((self.rejoin as u8) << 1);
+        if flags != 0 || !restore.is_empty() {
+            w.u8(flags);
         }
         if !restore.is_empty() {
             w.u8(restore.len().min(MAX_REMEMBERED_VDISPLAYS) as u8);
@@ -466,7 +470,9 @@ impl VdisplayHello {
         let saved_spec = VdisplaySpec::read(r)?;
         let last_display_id = r.str()?;
         let read_only = r.u8()? != 0;
-        let auto_privacy = !r.0.is_empty() && r.u8()? != 0;
+        let flags = if r.0.is_empty() { 0 } else { r.u8()? };
+        let auto_privacy = flags & 1 != 0;
+        let rejoin = flags & 2 != 0;
         Ok(Self {
             auto_spec,
             auto_mode,
@@ -474,6 +480,7 @@ impl VdisplayHello {
             last_display_id,
             read_only,
             auto_privacy,
+            rejoin,
         })
     }
 }
@@ -1630,6 +1637,7 @@ mod tests {
                     last_display_id: r"\\.\DISPLAY1".into(),
                     read_only: true,
                     auto_privacy: false,
+                    rejoin: true,
                 },
             },
             Msg::Quality(Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 30, kbps: 5_000, yuv444: false, auto_fps: false }),

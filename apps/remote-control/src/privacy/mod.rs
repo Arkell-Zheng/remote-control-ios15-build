@@ -281,6 +281,41 @@ impl PrivacyController {
         if lock_first { self.watch_recovery_on_unlock(); }
     }
 
+    /// Transfers active/pending privacy ownership during an authorized desktop takeover.
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+        if from == to { return; }
+        let _op = self.inner.op_lock.lock().unwrap();
+        let mut active_changed = false;
+        if let Some(a) = self.inner.state.lock().unwrap().as_mut()
+            && a.owner_peer_id == from {
+            // A private window's invitation belongs to its original live connection.
+            if a.popout_parent.take().is_some() { crate::host::close_private_popouts(); }
+            a.owner_peer_id = to.to_owned();
+            active_changed = true;
+        }
+        let mut recovery_changed = false;
+        if let Some(p) = self.inner.recovery.lock().unwrap().as_mut()
+            && p.owner.as_deref() == Some(from) {
+            p.owner = Some(to.to_owned());
+            // The old unlock watcher must not do owned teardown on the successor's journal.
+            // Keep the journal for prepare_primary's passive retry or explicit local recovery.
+            self.inner.recovery_gen.fetch_add(1, Ordering::SeqCst);
+            recovery_changed = true;
+        }
+        if active_changed || recovery_changed {
+            self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut pending = self.inner.pending_lock_peer.lock().unwrap();
+        let idle_changed = pending.as_deref() == Some(from);
+        if idle_changed { *pending = None; }
+        if active_changed || idle_changed {
+            self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(vd) = &self.inner.vdisplay {
+            vd.transfer_owner(from, to);
+        }
+    }
+
     /// A new authenticated primary may retry its own interrupted restore. No
     /// desktop producer starts until restoration has been positively verified.
     pub(crate) fn prepare_primary(&self, peer: &str, trusted: bool) -> Result<bool> {
@@ -449,7 +484,20 @@ impl PrivacyController {
     /// all physical display paths via `SetDisplayConfig`, and blocks local input.
     /// Returns the protected target, or None if a manual request found only virtual outputs.
     pub fn enable(&self, peer_id: &str, peer_name: &str, preferred: Option<VdisplaySpec>, request: PrivacyRequest, close_detached: impl FnOnce()) -> Result<Option<String>> {
+        self.enable_inner(None, peer_id, peer_name, preferred, request, close_detached)
+    }
+
+    pub(crate) fn enable_for_session(&self, session_id: usize, peer_id: &str, peer_name: &str, preferred: Option<VdisplaySpec>, request: PrivacyRequest, close_detached: impl FnOnce()) -> Result<Option<String>> {
+        self.enable_inner(Some(session_id), peer_id, peer_name, preferred, request, close_detached)
+    }
+
+    fn enable_inner(&self, session_id: Option<usize>, peer_id: &str, peer_name: &str, preferred: Option<VdisplaySpec>, request: PrivacyRequest, close_detached: impl FnOnce()) -> Result<Option<String>> {
         let _op = self.inner.op_lock.lock().unwrap();
+        if let Some(sid) = session_id
+            && (crate::sessions::is_taken_over_id(sid) || !crate::host::unique_primary(peer_id, sid))
+        {
+            bail!("{}", tr("会话已结束，已取消开启隐私屏", "Session ended; cancelled enabling privacy screen"));
+        }
         if self.inner.recovery.lock().unwrap().is_some() { bail!("{}", restore_incomplete()); }
         let existing_active = {
             let st = self.inner.state.lock().unwrap();
@@ -999,43 +1047,39 @@ impl PrivacyController {
     /// Locks the host workstation when `peer_id` disconnects with "lock on disconnect"
     /// enabled (without privacy screen active). Cancels if `peer_id` reconnects within `grace`.
     pub fn lock_on_disconnect(&self, peer_id: &str, grace: Duration) {
-        if self.is_active() || crate::host::peer_has_desktop(peer_id) {
-            return;
-        }
-        *self.inner.pending_lock_peer.lock().unwrap() = Some(peer_id.to_string());
-        let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let epoch = {
+            let _op = self.inner.op_lock.lock().unwrap();
+            if self.is_active() || crate::host::any_desktop_active() { return; }
+            let mut pending = self.inner.pending_lock_peer.lock().unwrap();
+            *pending = Some(peer_id.to_owned());
+            self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1
+        };
         let ctrl = self.clone();
-        let peer = peer_id.to_string();
-        if grace.is_zero() {
-            log!("privacy: lock-on-disconnect enabled and session closed cleanly; locking workstation");
-            let _ = thread::Builder::new().name("disconnect-lock".into()).spawn(move || {
-                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch || crate::host::peer_has_desktop(&peer) {
-                    return;
-                }
-                *ctrl.inner.pending_lock_peer.lock().unwrap() = None;
-                let _ = lock_workstation_and_wait(ctrl.inner.service);
-            });
-            return;
-        }
-        log!(
-            "privacy: lock-on-disconnect enabled; waiting {} s for reconnect before locking workstation",
-            grace.as_secs()
-        );
-        let _ = thread::Builder::new().name("disconnect-lock-grace".into()).spawn(move || {
+        let peer = peer_id.to_owned();
+        log!("privacy: lock-on-disconnect enabled; waiting {} s for reconnect", grace.as_secs());
+        if let Err(e) = thread::Builder::new().name("disconnect-lock".into()).spawn(move || {
             let deadline = Instant::now() + grace;
             while Instant::now() < deadline {
-                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch || crate::host::peer_has_desktop(&peer) {
+                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch || crate::host::any_desktop_active() {
                     return;
                 }
                 thread::sleep(Duration::from_millis(200));
             }
-            if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch || crate::host::peer_has_desktop(&peer) {
-                return;
+            let Some(_op) = ctrl.claim_idle_disconnect(epoch, &peer) else { return; };
+            if !lock_workstation_and_wait(ctrl.inner.service) {
+                log!("privacy: disconnect lock not confirmed");
             }
-            *ctrl.inner.pending_lock_peer.lock().unwrap() = None;
-            log!("privacy: disconnect-lock grace elapsed; locking workstation");
-            let _ = lock_workstation_and_wait(ctrl.inner.service);
-        });
+        }) { log!("privacy: could not schedule disconnect lock: {e}"); }
+    }
+
+    fn claim_idle_disconnect(&self, epoch: u64, peer: &str) -> Option<std::sync::MutexGuard<'_, ()>> {
+        // Hold the operation lock through the OS call, not just the final timer check.
+        let op = self.inner.op_lock.lock().unwrap();
+        let mut pending = self.inner.pending_lock_peer.lock().unwrap();
+        if pending.as_deref() != Some(peer) || self.inner.grace_gen.load(Ordering::SeqCst) != epoch
+            || self.is_active() || crate::host::any_desktop_active() { return None; }
+        *pending = None;
+        Some(op)
     }
 
     /// Called when `peer_id` has no remaining active desktop sessions:
@@ -1045,10 +1089,12 @@ impl PrivacyController {
     ///   physical displays (`TIMEOUT_RECONNECT_GRACE` after QUIC idle timeout,
     ///   `RECONNECT_GRACE` for other unexpected drops / route switches).
     pub fn on_peer_disconnected(&self, peer_id: &str, grace: Duration) {
-        let owns_privacy = self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id == peer_id);
-        if !owns_privacy || crate::host::peer_has_primary(peer_id) { return; }
-
-        let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let epoch = {
+            let _op = self.inner.op_lock.lock().unwrap();
+            let owns_privacy = self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id == peer_id);
+            if !owns_privacy || crate::host::peer_has_primary(peer_id) { return; }
+            self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1
+        };
         let ctrl = self.clone();
         let owner = peer_id.to_owned();
         let _ = thread::Builder::new().name("privacy-disconnect".into()).spawn(move || {

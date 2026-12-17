@@ -457,6 +457,30 @@ impl PrivacyController {
             Cover::Stopping | Cover::Unconfirmed { .. } | Cover::Starting { cancelled: true, .. })
     }
 
+    /// Transfers active/pending privacy ownership during an authorized desktop takeover.
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+        if from == to { return; }
+        let mut state = self.checked(None);
+        match &mut state.cover {
+            Cover::Active(a) if a.owner_peer_id == from => {
+                a.owner_peer_id = to.to_owned();
+                state.invalidate(); // Keep the helper epoch, supersede disconnect tokens.
+            }
+            Cover::Starting { owner, cancelled, .. } if owner == from => {
+                *cancelled = true;
+                let generation = state.generation;
+                let done = state.start_finished.clone();
+                let _ = done.wait_timeout_while(state, STOP_BUDGET, |s| {
+                    s.generation == generation && matches!(s.cover, Cover::Starting { .. })
+                }).unwrap();
+            }
+            Cover::Idle => {
+                if state.pending_lock_peer.as_deref() == Some(from) { state.invalidate(); }
+            }
+            _ => {}
+        }
+    }
+
     /// Only a confirmed active cover can be reused by its authorized owner.
     pub(crate) fn prepare_primary(&self, peer: &str, trusted: bool) -> Result<bool> {
         let mut state = self.checked(None);
@@ -586,7 +610,19 @@ impl PrivacyController {
         _request: PrivacyRequest,
         _close_detached: impl FnOnce(),
     ) -> Result<Option<String>> {
-        self.cover(peer_id, peer_name).map(Some)
+        self.cover(None, peer_id, peer_name).map(Some)
+    }
+
+    pub(crate) fn enable_for_session(
+        &self,
+        session_id: usize,
+        peer_id: &str,
+        peer_name: &str,
+        _preferred: Option<VdisplaySpec>,
+        _request: PrivacyRequest,
+        _close_detached: impl FnOnce(),
+    ) -> Result<Option<String>> {
+        self.cover(Some(session_id), peer_id, peer_name).map(Some)
     }
 
     pub(crate) fn resume_failed_cover(&self, err: &anyhow::Error, epoch: u64,
@@ -598,9 +634,14 @@ impl PrivacyController {
         }
     }
 
-    fn cover(&self, peer_id: &str, peer_name: &str) -> Result<String> {
+    fn cover(&self, session_id: Option<usize>, peer_id: &str, peer_name: &str) -> Result<String> {
         {
             let mut state = self.checked(None);
+            if let Some(sid) = session_id
+                && (crate::sessions::is_taken_over_id(sid) || !crate::host::unique_primary(peer_id, sid))
+            {
+                return Err(anyhow!("{}", tr("会话已结束，已取消开启隐私屏", "Session ended; cancelled enabling privacy screen")).context(CoverNotStarted));
+            }
             match &state.cover {
                 Cover::Active(a) if a.owner_peer_id == peer_id => {
                     state.invalidate();
@@ -760,7 +801,7 @@ impl PrivacyController {
     fn schedule(&self, peer: &str, grace: Duration, cover: bool) {
         let epoch = {
             let mut state = self.op_lock.lock().unwrap();
-            if crate::host::peer_has_desktop(peer) { return; }
+            if if cover { crate::host::peer_has_desktop(peer) } else { crate::host::any_desktop_active() } { return; }
             let Some(epoch) = state.reserve_grace(peer, cover) else { return; };
             epoch
         };
@@ -782,9 +823,9 @@ impl PrivacyController {
             }
         } else {
             let mut state = self.op_lock.lock().unwrap();
-            if !state.expired(peer, epoch) || crate::host::peer_has_desktop(peer) { return; }
+            if !state.expired(peer, epoch) || crate::host::any_desktop_active() { return; }
             state.invalidate();
-            drop(state);
+            // Commit the idle lock before a concurrent owner transfer can finish.
             lock_screen();
         }
     }
@@ -909,6 +950,26 @@ mod exit_tests {
         assert!(ctrl.is_recovering());
         let error = ctrl.op_lock.lock().unwrap().failed_start(anyhow!("cancelled"));
         assert!(!error.is::<CoverNotStarted>());
+    }
+
+    #[test]
+    fn takeover_invalidates_matching_idle_grace_and_cancels_only_the_matching_start() {
+        let ctrl = PrivacyController::default();
+        let old = ctrl.op_lock.lock().unwrap().reserve_grace("old", false).unwrap();
+        ctrl.transfer_owner("other", "new");
+        ctrl.transfer_owner("old", "old");
+        assert!(ctrl.op_lock.lock().unwrap().expired("old", old));
+        ctrl.transfer_owner("old", "new");
+        assert!(!ctrl.op_lock.lock().unwrap().expired("old", old));
+
+        ctrl.op_lock.lock().unwrap().cover = Cover::Starting {
+            owner: "old".into(), cancelled: false, lock_first: true,
+        };
+        ctrl.transfer_owner("other", "new");
+        assert!(!ctrl.is_recovering());
+        ctrl.transfer_owner("old", "new");
+        assert!(matches!(&ctrl.op_lock.lock().unwrap().cover,
+            Cover::Starting { owner, cancelled: true, lock_first: true } if owner == "old"));
     }
 
     #[test]

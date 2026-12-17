@@ -1323,6 +1323,7 @@ impl Engine {
                     last_display_id: pref.last_display_id,
                     read_only: false,
                     auto_privacy: pref.auto_privacy,
+                    rejoin: false,
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {

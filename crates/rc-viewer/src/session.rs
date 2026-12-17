@@ -25,7 +25,7 @@ use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
+        CLOSE_STOPPED, CLOSE_TAKEN_OVER, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
         HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX,
         STREAM_CLIPBOARD,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
@@ -481,6 +481,7 @@ fn close_reason_text_for(err: &ConnectionError, en: bool) -> String {
         ),
         CLOSE_SHUTDOWN => tr_for(en, "对方电脑正在关机或重启", "The computer is shutting down or restarting."),
         CLOSE_STOPPED => tr_for(en, "对方电脑的远控程序已关闭", "Remote Control is closed on the computer."),
+        CLOSE_TAKEN_OVER => tr_for(en, "已被另一台设备接管", "Taken over by another device."),
         CLOSE_DENIED => tr_for(en, "电脑端未允许此连接", "The computer denied this connection."),
         CLOSE_NO_ANSWER => tr_for(en, "电脑端未确认连接请求", "The computer did not confirm the connection request."),
         CLOSE_LOCKED => tr_for(
@@ -678,7 +679,7 @@ impl Peer {
 
     /// A new 线路 and the host dialed over it. The endpoint is closed (not
     /// just dropped) on failure: the next one has the same key.
-    async fn connect(&self, relay_only: bool, display_override: Option<&str>) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
+    async fn connect(&self, relay_only: bool, display_override: Option<&str>, rejoin: bool) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
         let mut line = self.open(relay_only).await.map_err(DialErr::Retry)?;
         let limit = if relay_only {
             Duration::from_secs(10)
@@ -686,7 +687,7 @@ impl Peer {
             Duration::from_secs(12)
         };
         let deadline = tokio::time::Instant::now() + limit;
-        let mut result = self.dial(&line, limit, display_override).await;
+        let mut result = self.dial(&line, limit, display_override, rejoin).await;
         // The lobby can be rebuilt even during the first Hello. Retry only
         // this interruption, retaining the requested display and dial budget.
         while line.shared && matches!(result, Err(DialErr::EndpointClosed)) {
@@ -694,7 +695,7 @@ impl Peer {
                 tokio::time::sleep(rejoin_backoff(1)).await;
                 let Some(ep) = (self.lobby)() else { return Err(DialErr::EndpointClosed) };
                 line.ep = ep;
-                self.dial(&line, deadline.saturating_duration_since(tokio::time::Instant::now()), display_override).await
+                self.dial(&line, deadline.saturating_duration_since(tokio::time::Instant::now()), display_override, rejoin).await
             }).await.map_err(|_| DialErr::Retry(tr("线路重建超时", "Route rebuild timed out.").into()))?;
         }
         match result {
@@ -707,7 +708,7 @@ impl Peer {
     }
 
     /// Dials the host over `line` and sends the hello; `line` stays open on failure.
-    async fn dial(&self, line: &Line, limit: Duration, display_override: Option<&str>) -> Result<(Connection, SendStream, RecvStream), DialErr> {
+    async fn dial(&self, line: &Line, limit: Duration, display_override: Option<&str>, rejoin: bool) -> Result<(Connection, SendStream, RecvStream), DialErr> {
         let (addrs, own_relays, extra_relays) = (self.candidates)();
         let (own_relays, extra_relays) = (&own_relays, &extra_relays);
         let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if line.relay_only {
@@ -807,6 +808,7 @@ impl Peer {
 
         let vs = self.view_state.lock().unwrap().clone();
         let mut vdisplay = (self.vdisplay.build_hello)();
+        vdisplay.rejoin = rejoin;
         if let Some(id) = display_override {
             vdisplay.last_display_id = id.to_owned();
             // An explicit selection is not a request to create a replacement if it disappears.
@@ -998,7 +1000,7 @@ async fn rejoin(
         if remaining.is_zero() {
             return Err(tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.").into());
         }
-        match peer.dial(line, REDIAL_LIMIT.min(remaining), None).await {
+        match peer.dial(line, REDIAL_LIMIT.min(remaining), None, true).await {
             Ok(parts) => return Ok(parts),
             Err(DialErr::Fatal(e)) => return Err(e),
             Err(DialErr::EndpointClosed) => tracing::info!("rejoin try {tries}: endpoint closed"),
@@ -1381,7 +1383,7 @@ async fn run_session(
     // The explicit target applies to this first connection (including its dial fallback),
     // not to normal route changes or redials after the picture is confirmed.
     let display_override = initial_display.lock().unwrap().as_ref().map(|d| d.id.clone());
-    let first = peer.connect(cur_relay_only, display_override.as_deref()).await;
+    let first = peer.connect(cur_relay_only, display_override.as_deref(), false).await;
 
     let (mut line, mut conn, send, recv) = match first {
         Ok(parts) => parts,
@@ -1390,7 +1392,7 @@ async fn run_session(
             // fall back automatically to Auto route so the user is never locked out.
             cb.on_route_changed(token, false);
             cb.on_notice(token, tr("中转连接失败，已自动切回自动线路", "Relay connection failed. Switched back to automatic routing."));
-            match peer.connect(false, display_override.as_deref()).await {
+            match peer.connect(false, display_override.as_deref(), false).await {
                 Ok(parts) => parts,
                 Err(err2) => {
                     if !cancel.load(Ordering::Relaxed) {
@@ -1609,7 +1611,7 @@ async fn run_session(
                 // Closed first: a 只走中转 line's next endpoint has the same key.
                 line.close().await;
 
-                let parts = match peer.connect(want, None).await {
+                let parts = match peer.connect(want, None, true).await {
                     Ok(parts) => {
                         cb.on_route_changed(token, want);
                         cb.on_notice(token, if want {
@@ -1631,7 +1633,7 @@ async fn run_session(
                         let fallback = !want;
                         cb.on_route_changed(token, fallback);
                         cb.on_notice(token, tr("切换线路失败，正在恢复原线路…", "Route switch failed. Restoring the previous route…"));
-                        peer.connect(fallback, None).await
+                        peer.connect(fallback, None, true).await
                     }
                 };
                 match parts {
@@ -2438,7 +2440,7 @@ mod tests {
             let conn = host.accept().await.unwrap().await.unwrap();
             let (_, mut recv) = conn.accept_bi().await.unwrap();
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, .. }
-                if vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
+                if !vdisplay.rejoin && vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::WatchWindows { mode: 0 }));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Audio(_)));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Throttle { fps: THROTTLE_AWAY }));
@@ -2447,7 +2449,7 @@ mod tests {
         };
         peer.throttle.store(THROTTLE_AWAY, Ordering::Relaxed);
         let (dial, (_host_conn, mut recv)) = tokio::time::timeout(Duration::from_secs(12), async {
-            tokio::join!(peer.connect(false, Some("screen-B")), read_initial)
+            tokio::join!(peer.connect(false, Some("screen-B"), false), read_initial)
         }).await.unwrap();
         let (_line, _conn, mut send, _recv) = dial.unwrap();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -2495,6 +2497,7 @@ mod tests {
             CLOSE_BUSY,
             CLOSE_LOCKED,
             CLOSE_DISCONNECTED,
+            CLOSE_TAKEN_OVER,
             CLOSE_STOPPED,
             CLOSE_SHUTDOWN,
             CLOSE_NO_ANSWER,
@@ -2592,6 +2595,9 @@ mod tests {
             error_code: CLOSE_CAPTURE_FAILED.into(),
             reason: b"detail".as_slice().into(),
         });
+        let takeover = app_close(CLOSE_TAKEN_OVER);
+        assert_eq!(close_reason_text_for(&takeover, false), "已被另一台设备接管");
+        assert_eq!(close_reason_text_for(&takeover, true), "Taken over by another device.");
         for (en, locked, capture, unknown) in [
             (false, "已锁屏", "无法采集画面", "暂时无法发送画面"),
             (true, "is locked", "capture the screen", "can't send video"),
@@ -2733,7 +2739,7 @@ mod tests {
                 Ok(ep)
             })
         });
-        let task = tokio::spawn(async move { peer.connect(false, None).await });
+        let task = tokio::spawn(async move { peer.connect(false, None, false).await });
         let ep = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
         task.abort();
         assert!(task.await.err().unwrap().is_cancelled());
@@ -2777,7 +2783,8 @@ mod tests {
             let wake = tokio::sync::Notify::new();
             let redial = rejoin(&peer, &mut line, Rejoin::Lost, Some(false),
                 Instant::now() + REJOIN_FOR, &cancel, &slot, &wake, &cb, 1);
-            let (dial, (remote, mut control, _recv)) = tokio::join!(redial, accept);
+            let (dial, (remote, mut control, mut host_recv)) = tokio::join!(redial, accept);
+            assert!(matches!(read_msg(&mut host_recv).await.unwrap(), Msg::Hello { vdisplay, .. } if vdisplay.rejoin));
             let (conn, send, recv) = dial.unwrap();
             assert!(line.shared && !line.relay_only && slot.lock().unwrap().is_none());
             let (ctrl, _ctrl_rx) = mpsc::unbounded_channel();

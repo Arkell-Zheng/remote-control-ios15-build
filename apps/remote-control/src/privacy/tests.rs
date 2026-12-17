@@ -260,6 +260,75 @@ fn waiting_disconnect_cannot_restore_across_owner_reconnect() {
 }
 
 #[test]
+fn takeover_rebinds_active_cover_and_supersedes_disconnects() {
+    let p = PrivacyController::new(PathBuf::from("takeover-active-test.key"), false, None);
+    *p.inner.state.lock().unwrap() = Some(ActivePrivacy {
+        owner_peer_id: "old".into(), target_vdisp_id: "v1".into(), had_physical: true,
+        popout_parent: None, handoff: None, created_vdisp_id: Some("v1".into()),
+        saved_paths: vec![], saved_modes: vec![], icon_snap: None, auto_guard_pause: None,
+        input_blocker: None, lock_failed: false, resuppress_budget: ResuppressBudget::default(),
+    });
+    let old_session = p.session_generation();
+    let old_grace = p.inner.grace_gen.load(Ordering::SeqCst);
+    for (from, to) in [("unrelated", "new"), ("old", "old")] {
+        p.transfer_owner(from, to);
+        assert_eq!(p.session_generation(), old_session);
+        assert!(p.current_disconnect(old_grace, "old").is_some());
+    }
+    p.transfer_owner("old", "new");
+    assert!(p.is_active());
+    assert_eq!(p.protected_display().as_deref(), Some("v1"));
+    assert_ne!(p.session_generation(), old_session);
+    assert_ne!(p.inner.grace_gen.load(Ordering::SeqCst), old_grace);
+    assert!(p.current_disconnect(old_grace, "old").is_none());
+    assert!(p.current_disconnect(old_grace, "new").is_none());
+    p.disconnect_generation(old_session, Some("old")).unwrap();
+    assert!(p.prepare_primary("old", true).is_err());
+    assert!(p.prepare_primary("new", true).unwrap());
+}
+
+#[test]
+fn takeover_moves_only_owned_recovery_and_preserves_lock_requirement() {
+    let p = PrivacyController::new(PathBuf::from("takeover-recovery-test.key"), false, None);
+    for owner in [None, Some("third"), Some("old")] {
+        *p.inner.recovery.lock().unwrap() = Some(PendingRestore {
+            owner: owner.map(str::to_owned), target: Some("v1".into()), lock_first: true, keep_extra: None,
+        });
+        let old = p.session_generation();
+        let old_watch = p.inner.recovery_gen.load(Ordering::SeqCst);
+        p.transfer_owner("old", "new");
+        let matched = owner == Some("old");
+        assert_eq!(p.session_generation() != old, matched);
+        assert_eq!(p.inner.recovery_gen.load(Ordering::SeqCst) != old_watch, matched);
+        if matched { p.disconnect_generation(old, Some("old")).unwrap(); }
+        let recovery = p.inner.recovery.lock().unwrap();
+        let pending = recovery.as_ref().unwrap();
+        assert_eq!(pending.owner.as_deref(), if matched { Some("new") } else { owner });
+        assert_eq!(pending.target.as_deref(), Some("v1"));
+        assert!(pending.lock_first);
+    }
+}
+
+#[test]
+fn takeover_cancels_only_the_old_peers_standalone_lock() {
+    let p = PrivacyController::new(PathBuf::from("takeover-idle-test.key"), false, None);
+    *p.inner.pending_lock_peer.lock().unwrap() = Some("old".into());
+    let old = p.inner.grace_gen.load(Ordering::SeqCst);
+    p.transfer_owner("other", "new");
+    p.transfer_owner("old", "old");
+    assert_eq!(p.inner.pending_lock_peer.lock().unwrap().as_deref(), Some("old"));
+    assert_eq!(p.inner.grace_gen.load(Ordering::SeqCst), old);
+    p.transfer_owner("old", "new");
+    assert!(p.inner.pending_lock_peer.lock().unwrap().is_none());
+    let next = p.inner.grace_gen.load(Ordering::SeqCst);
+    assert_ne!(next, old);
+    // Even an ABA (an unrelated, later lock for the original owner) cannot revive this worker.
+    *p.inner.pending_lock_peer.lock().unwrap() = Some("old".into());
+    assert!(p.claim_idle_disconnect(old, "old").is_none());
+    assert!(p.claim_idle_disconnect(next, "old").is_some());
+}
+
+#[test]
 fn grace_cancellation_matches_owner_only() {
     assert!(should_cancel_grace("peer-a", "peer-a"));
     assert!(!should_cancel_grace("peer-a", "peer-b"));

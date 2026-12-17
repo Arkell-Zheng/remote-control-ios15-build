@@ -63,6 +63,33 @@ pub(super) fn admitted_desktop(hello: host::Hello, auto_accept: bool) -> (host::
     (hello, auto_accept)
 }
 
+#[cfg(feature = "desktop")]
+fn manual_primary_request(hello: &host::Hello) -> bool {
+    !hello.vdisplay.rejoin && !hello.vdisplay.read_only
+        && hello.caps & proto::CAN_DETACHED_DISPLAY == 0 && hello.private_grant.is_none()
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[test]
+fn only_manual_primary_hello_requests_takeover() {
+    let mut hello = host::Hello {
+        caps: 0, quality: Default::default(), vdisplay: Default::default(),
+        restore_vdisplays: Vec::new(), private_grant: None,
+    };
+    assert!(manual_primary_request(&hello));
+    hello.vdisplay.rejoin = true;
+    assert!(!manual_primary_request(&hello));
+    hello.vdisplay.rejoin = false;
+    hello.vdisplay.read_only = true;
+    assert!(!manual_primary_request(&hello));
+    hello.vdisplay.read_only = false;
+    hello.caps = proto::CAN_DETACHED_DISPLAY;
+    assert!(!manual_primary_request(&hello));
+    hello.caps = 0;
+    hello.private_grant = Some(String::new());
+    assert!(!manual_primary_request(&hello));
+}
+
 #[cfg(win_mac_desktop)]
 fn wake_on_admission(new_slot: bool, read_only: bool, caps: u8) -> bool {
     new_slot && !read_only && caps & proto::CAN_DETACHED_DISPLAY == 0
@@ -105,7 +132,10 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             return;
         }
     };
-    let (name, auto_accept, token, new_slot) = match admit_inner(&sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop).await {
+    let allow_preempt = manual_primary_request(&hello.0);
+    let (name, auto_accept, token, new_slot) = match admit_inner(
+        &sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop, allow_preempt,
+    ).await {
         Ok(a) => a,
         Err(code) => {
             log!("refused a session from {} (close code {code})", device.fmt_short());
@@ -128,16 +158,19 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             end_use(&mut st, &token, false);
             drop(st);
             conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
+            #[cfg(win_mac_desktop)]
+            sh.privacy.restore_dpi_if_idle();
             sh.changed();
             return;
         }
+        let slot = Arc::as_ptr(&token) as usize;
         #[cfg(linux_desktop)]
         {
             paired = st.store.get(&device).is_some();
-            host::track(&conn);
+            crate::sessions::track_slot(&conn, slot);
         }
         #[cfg(win_mac_desktop)]
-        host::register_desktop(&conn, &hello, &peer_id);
+        host::register_desktop(&conn, &hello, &peer_id, slot);
     }
     // Only an admitted desktop may wake a new slot. Registration (including
     // the revocation recheck) is complete and the node lock is released.
@@ -170,6 +203,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         floor,
     )
     .await;
+    #[cfg(linux_desktop)]
+    crate::sessions::take_taken_over(&conn);
     sh.files.desktops.lock().unwrap().remove(&conn.stable_id());
     match r {
         Ok(()) => log!("{name} left"),
@@ -1046,7 +1081,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     };
     let access = Access::terminal(open.what);
     let (name, _, token, _) =
-        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access).await {
+        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access, false).await {
             Ok(a) => a,
             Err(code) => {
                 log!("refused a terminal request from {} (close code {code})", device.fmt_short());
@@ -1129,7 +1164,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                             // saved permissions and lock policy for every new stream.
                             let (name, _, token, _) = match admit_inner(
                                 &sh, device, &conn, &mut s2, &term::frame(term::WAITING, &[]),
-                                Access::terminal(open2.what),
+                                Access::terminal(open2.what), false,
                             ).await {
                                 Ok(a) => a,
                                 Err(code) => {
@@ -1234,11 +1269,16 @@ async fn admit_inner(
     send: &mut iroh::endpoint::SendStream,
     waiting: &[u8],
     access: Access,
+    allow_preempt: bool,
 ) -> Result<(String, bool, HostingToken, bool), u32> {
     #[cfg(win_mac_desktop)]
     let prompt;
-    let desktop_shown = unlock_check(sh, access).await;
+    let desktop_shown;
     {
+        // Order A→B and B→C transfers, without holding the node lock during OS work.
+        static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _admission = ADMISSION.lock().await;
+        desktop_shown = unlock_check(sh, access).await;
         let mut st = sh.st.lock().unwrap();
         if device == sh.me {
             return Err(net::CLOSE_NOT_MET);
@@ -1251,32 +1291,69 @@ async fn admit_inner(
         let listed = st.store.get(&device).cloned();
         let auto_accept = listed.as_ref().is_some_and(|d| d.auto_accept);
         hosting_over(&mut st);
+        let mut evicted = None;
+        let mut yielded_from = None;
         match &st.hosting {
             Some(h) if h.id != device => {
-                if !can_yield_idle_hosting(h.id, h.uses, device, auto_accept) {
+                if can_yield_idle_hosting(h.id, h.uses, device, auto_accept) {
+                    log!("yielding idle LINGER for {} to auto-accept device {name} ({})", h.name, device.fmt_short());
+                    yielded_from = Some(h.id);
+                    st.hosting = None;
+                } else if can_preempt_active_hosting(h.id, h.uses, st.active_terms, device, auto_accept, allow_preempt) {
+                    let old = st.hosting.take().unwrap();
+                    old.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+                    #[cfg(win_mac_desktop)]
+                    crate::sessions::mark_taken_over_slot(Arc::as_ptr(&old.cut) as usize);
+                    evicted = Some((old.id, old.cut));
+                } else {
                     return Err(net::CLOSE_BUSY);
                 }
-                log!(
-                    "yielding idle LINGER for {} to auto-accept device {name} ({})",
-                    h.name,
-                    device.fmt_short()
-                );
-                st.hosting = None;
             }
             Some(h) if h.cut.load(std::sync::atomic::Ordering::SeqCst) => return Err(net::CLOSE_BUSY),
             _ => {}
         }
         let new_slot = st.hosting.is_none();
-        if auto_accept && st.handoff_host.as_ref().is_some_and(|(hid, _, deadline)| *hid == device && Instant::now() < *deadline) {
-            let (_, hname, _) = st.handoff_host.take().unwrap();
-            let shown = if hname.is_empty() { name } else { hname };
-            let token = start_hosting(sh, &mut st, device, &shown, access);
-            log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
-            return Ok((shown, auto_accept, token, new_slot));
-        }
         if auto_accept {
-            let token = start_hosting(sh, &mut st, device, &name, access);
-            return Ok((name, true, token, new_slot));
+            let mut shown = name;
+            if st.handoff_host.as_ref().is_some_and(|(hid, _, deadline)| *hid == device && Instant::now() < *deadline) {
+                let (_, hname, _) = st.handoff_host.take().unwrap();
+                if !hname.is_empty() { shown = hname; }
+                log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
+            }
+            let token = start_hosting(sh, &mut st, device, &shown, access);
+            drop(st);
+            if let Some(old_id) = yielded_from {
+                #[cfg(win_mac_desktop)]
+                if access == Access::Desktop {
+                    sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string());
+                }
+                #[cfg(not(win_mac_desktop))]
+                let _ = old_id;
+            }
+            if let Some((old_id, old_cut)) = evicted {
+                #[cfg(win_mac_desktop)]
+                sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string());
+                crate::sessions::close_slot(Arc::as_ptr(&old_cut) as usize, net::CLOSE_TAKEN_OVER);
+                log!("desktop takeover: {} → {}", old_id.fmt_short(), device.fmt_short());
+                sh.changed();
+                // A local revoke can cut the successor while transfer_owner waits
+                // for the old privacy operation, before its disconnect snapshot
+                // sees the new owner. Honor that revoke against the transferred owner.
+                if token.load(std::sync::atomic::Ordering::SeqCst) {
+                    #[cfg(all(win_mac_desktop, windows))]
+                    if let Err(e) = sh.privacy.disconnect_generation(sh.privacy.session_generation(), Some(&device.to_string())) {
+                        log!("privacy: revoked takeover cleanup failed: {e:#}");
+                    }
+                    #[cfg(all(win_mac_desktop, not(windows)))]
+                    if let Err(e) = sh.privacy.disable_from_peer(&device.to_string(), true) {
+                        log!("privacy: revoked takeover cleanup failed: {e:#}");
+                    }
+                    #[cfg(win_mac_desktop)]
+                    sh.privacy.restore_dpi_if_idle();
+                    return Err(net::CLOSE_DISCONNECTED);
+                }
+            }
+            return Ok((shown, true, token, new_slot));
         }
         // Linux paired devices reach the local approval UI, not an implicit
         // grant. This branch is unreachable for a non-auto terminal.
@@ -1402,6 +1479,12 @@ pub(super) fn should_prompt_remember_popup(lobby_ui_visible: bool, asking_busy: 
 /// "my computer" (`auto_accept`) connects instead of returning `CLOSE_BUSY`.
 pub(super) fn can_yield_idle_hosting(host_id: EndpointId, uses: u32, incoming: EndpointId, auto_accept: bool) -> bool {
     host_id != incoming && uses == 0 && auto_accept
+}
+
+pub(super) fn can_preempt_active_hosting(
+    host_id: EndpointId, uses: u32, active_terms: usize, incoming: EndpointId, auto_accept: bool, allow_preempt: bool,
+) -> bool {
+    host_id != incoming && uses > 0 && active_terms == 0 && auto_accept && allow_preempt
 }
 
 fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str, access: Access) -> HostingToken {

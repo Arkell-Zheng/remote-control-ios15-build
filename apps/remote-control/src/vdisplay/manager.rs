@@ -1101,6 +1101,33 @@ impl VirtualDisplayManager {
         }
     }
 
+    /// Transfers ownership of non-persistent remote virtual displays during an authorized desktop takeover.
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let mut changed = false;
+        {
+            let _op = self.inner.op_lock.lock().unwrap();
+            let mut st = self.inner.state.lock().unwrap();
+            for d in &mut st.displays {
+                if let DisplaySource::Remote { peer_id, .. } = &mut d.source
+                    && peer_id == from
+                {
+                    *peer_id = to.to_owned();
+                    if d.kind != DisplayKind::Persistent && d.expires_at.take().is_some() {
+                        // Adopted by the successor; its disconnect will arm expiry.
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            log!("vdisplay: transferred remote display ownership {from} -> {to}");
+            self.notify();
+        }
+    }
+
     /// Starts the 2-minute deletion grace timer for temporary/auto displays owned by `peer_id`.
     pub fn on_peer_disconnected(&self, peer_id: &str, protected: &[String]) {
         let mut changed = false;

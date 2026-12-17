@@ -24,7 +24,7 @@ pub use rc_net::net::*;
 
 pub use rc_proto::proto::{
     CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT,
-    CLOSE_NOT_MET, CLOSE_SHUTDOWN, CLOSE_STOPPED,
+    CLOSE_NOT_MET, CLOSE_SHUTDOWN, CLOSE_STOPPED, CLOSE_TAKEN_OVER,
 };
 
 /// Why the host closed the connection, in words.
@@ -46,6 +46,7 @@ pub fn close_text(code: u32) -> &'static str {
         ),
         CLOSE_DISCONNECTED => tr("对方已断开连接", "Disconnected by remote PC"),
         CLOSE_HANDOFF => tr("对方正在切换后台服务", "Remote PC is switching to background service"),
+        CLOSE_TAKEN_OVER => tr("已被另一台设备接管", "Taken over by another device"),
         _ => tr("连接已断开", "Session disconnected"),
     }
 }

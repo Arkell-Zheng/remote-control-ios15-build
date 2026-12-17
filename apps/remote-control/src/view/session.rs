@@ -30,6 +30,7 @@ fn terminal_close_code(reason: &ConnectionError) -> Option<u32> {
                 | net::CLOSE_LOCKED
                 | net::CLOSE_DISCONNECTED
                 | net::CLOSE_STOPPED
+                | net::CLOSE_TAKEN_OVER
                 | crate::proto::CLOSE_DISPLAY_UNAVAILABLE
                 | crate::proto::CLOSE_CAPTURE_FAILED
                 // Asked its user again and got no answer: asking once more
@@ -364,7 +365,7 @@ pub(super) fn run_connected(
                 }
                 let choice = crate::quality::choice();
                 let restore = if primary { crate::quality::restore_vdisplays(&id, a.view_only) } else { Vec::new() };
-                let hello = desktop_hello(&mut hello_caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only), restore);
+                let hello = desktop_hello(&mut hello_caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only, handoff_deadline.is_some()), restore);
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
                     if primary { send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -805,7 +806,7 @@ pub(super) fn run_connected(
                     }
                     let quality = choice.quality(screen);
                     let restore = if primary { crate::quality::restore_vdisplays(&dev_id, view_only) } else { Vec::new() };
-                    let hello = desktop_hello(&mut hello_caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only), restore);
+                    let hello = desktop_hello(&mut hello_caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only, true), restore);
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
                         if primary { new_send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -1152,6 +1153,17 @@ mod tests {
             assert!(!park_refused_scope(&err, 5, &mut 4, &mut (4, 0)));
             assert_eq!(reconnect_refusal_action(true, &err, None), ReconnectRefusal::CloseImmediately(text.into()));
         }
+    }
+
+    #[test]
+    fn takeover_ends_startup_live_and_reconnect_even_when_silent() {
+        let code = net::CLOSE_TAKEN_OVER;
+        let err = app_close(code);
+        assert_eq!(terminal_close_code(&err), Some(code));
+        assert_eq!(rejoin_for(&err, false), None);
+        assert_eq!(rejoin_for(&err, true), None);
+        assert_eq!(why_closed(&err).as_deref(), Some(close_text(code)));
+        assert_eq!(refusal(err, None).as_deref(), Some(close_text(code)));
     }
 
     #[test]

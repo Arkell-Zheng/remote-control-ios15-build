@@ -272,8 +272,9 @@ fn status(s: &str) {
 
 /// The hello's virtual display part, asking for the display this window was
 /// popped out for (if any) instead of the last one this device watched.
-fn hello_vdisplay(device: &str, read_only: bool) -> crate::proto::VdisplayHello {
+fn hello_vdisplay(device: &str, read_only: bool, rejoin: bool) -> crate::proto::VdisplayHello {
     let mut hello = crate::quality::build_vdisp_hello(device, read_only);
+    hello.rejoin = rejoin;
     if let Some(display) = window::pinned_display() {
         hello.last_display_id = display;
     }

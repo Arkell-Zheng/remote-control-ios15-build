@@ -1022,10 +1022,27 @@ fn active_url_honors_failover_override_and_ignores_stale_entries() {
 }
 
 #[test]
+fn hosting_takeover_requires_different_active_host_manual_controller_and_no_term() {
+    let (a, b) = (id(1), id(2));
+    for incoming in [a, b] {
+        for uses in [0, 1, u32::MAX] {
+            for active_terms in [0, 1, usize::MAX] {
+                for auto_accept in [false, true] {
+                    for allow in [false, true] {
+                        let expected = (incoming, active_terms, auto_accept, allow) == (b, 0, true, true) && uses != 0;
+                        assert_eq!(super::hosting::can_preempt_active_hosting(a, uses, active_terms, incoming, auto_accept, allow), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn idle_linger_yields_to_auto_accept_device_only() {
     let a = id(1);
     let b = id(2);
-    // Active session (uses > 0) never yields, even to auto-accept.
+    // An active session cannot use the idle-LINGER path.
     assert!(!can_yield_idle_hosting(a, 1, b, true));
     // Idle LINGER (uses == 0) does NOT yield to non-auto-accept devices.
     assert!(!can_yield_idle_hosting(a, 0, b, false));

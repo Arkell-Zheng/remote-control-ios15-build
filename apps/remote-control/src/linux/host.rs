@@ -177,10 +177,23 @@ pub async fn session(
 ) -> Result<()> {
     // The node registered this connection under its admission mutex. The
     // contender must release that registration before returning without a lease.
-    let Ok(_exclusive) = ACTIVE.try_lock() else {
-        sessions::remove(&conn);
-        conn.close(net::CLOSE_BUSY.into(), b"another desktop session is active");
-        bail!("another desktop session is active");
+    // The previous session may still be tearing down after admission closed it.
+    let _exclusive = tokio::select! {
+        biased;
+        reason = conn.closed() => {
+            sessions::remove(&conn);
+            return Err(reason.into());
+        }
+        guard = tokio::time::timeout(Duration::from_secs(3), ACTIVE.lock()) => match guard {
+            Ok(guard) => guard,
+            Err(_) => {
+                sessions::remove(&conn);
+                if conn.close_reason().is_none() {
+                    conn.close(net::CLOSE_BUSY.into(), b"another desktop session is active");
+                }
+                bail!("another desktop session is active");
+            }
+        }
     };
     let lease = Lease {
         conn,
