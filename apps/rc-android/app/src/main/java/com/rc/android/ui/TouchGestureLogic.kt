@@ -185,7 +185,7 @@ private class TwoFingerArbitrator(
         }
         when {
             points.size == 2 -> rebase(points)
-            points.size == 3 && tapEligible -> phase = MultiPhase.Three
+            points.size in 3..4 && tapEligible -> phase = MultiPhase.Three
             else -> phase = MultiPhase.Ended
         }
     }
@@ -213,17 +213,25 @@ private class TwoFingerArbitrator(
         val now = points[0].uptimeMs
         if (!allowRemote) remoteAllowed = false
         val count = points.size
-        if (count > 3 || (count == 3 && phase != MultiPhase.Three)) {
-            if (count != 3 || phase != MultiPhase.Pending || remaining != null ||
+        if (count > 4 || (count >= 3 && phase != MultiPhase.Three)) {
+            if (count !in 3..4 || phase != MultiPhase.Pending || remaining != null ||
                 now - downMs > threeTapMs ||
                 points.none { it.id == a0.id } || points.none { it.id == b0.id }
             ) {
                 phase = MultiPhase.Ended
                 return
             }
-            val third = points.first { it.id != a0.id && it.id != b0.id }
-            tapOrigins[third.id] = third.pos
+            for (p in points) tapOrigins.putIfAbsent(p.id, p.pos)
             phase = MultiPhase.Three
+        } else if (phase == MultiPhase.Three && count == 4 && previousCount == 3) {
+            if (tapOrigins.size != 3 || remaining != null ||
+                now - downMs > threeTapMs ||
+                tapOrigins.keys.any { id -> points.none { it.id == id } }
+            ) {
+                phase = MultiPhase.Ended
+                return
+            }
+            for (p in points) tapOrigins.putIfAbsent(p.id, p.pos)
         } else if (count > previousCount) {
             tapEligible = false
         }

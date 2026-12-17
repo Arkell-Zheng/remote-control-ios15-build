@@ -104,6 +104,11 @@ internal object GuideCatalog {
         } else {
             GuideRowItem("双指张合", "缩放本地画面，捏住不松手可平移")
         }
+        val threeFinger = if (isEn) {
+            GuideRowItem("3 or 4-finger tap", "Open keyboard bar and system keyboard")
+        } else {
+            GuideRowItem("三指 / 四指轻点", "展开键盘工具栏并弹出系统键盘")
+        }
         val directSection = GuideSection(
             title = if (isEn) "Direct Touch" else "直触模式",
             icon = Icons.Rounded.TouchApp,
@@ -116,6 +121,7 @@ internal object GuideCatalog {
                     GuideRowItem("Two-finger tap", "Right-click"),
                     scroll,
                     zoom,
+                    threeFinger,
                 )
             } else {
                 listOf(
@@ -125,6 +131,7 @@ internal object GuideCatalog {
                     GuideRowItem("双指轻点", "点击右键"),
                     scroll,
                     zoom,
+                    threeFinger,
                 )
             },
         )
@@ -139,6 +146,7 @@ internal object GuideCatalog {
                     GuideRowItem("2-finger tap / hold", "2-finger tap or hold-and-release for right-click"),
                     scroll,
                     zoom,
+                    threeFinger,
                 )
             } else {
                 listOf(
@@ -147,6 +155,7 @@ internal object GuideCatalog {
                     GuideRowItem("双指轻点 / 长按松手", "呼出右键菜单"),
                     scroll,
                     zoom,
+                    threeFinger,
                 )
             },
         )
