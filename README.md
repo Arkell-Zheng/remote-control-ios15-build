@@ -115,6 +115,21 @@
   <img src="docs/images/android-hub.png" width="760" alt="Android 电脑导播台" />
 </p>
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/android-gamepad.jpg" alt="Android 屏幕虚拟手柄" />
+      <br />
+      <sub><b>屏幕虚拟手柄（Xbox 360）</b> · 支持震动回传与自定义布局</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/android-kbm.jpg" alt="Android 虚拟键鼠" />
+      <br />
+      <sub><b>虚拟键鼠</b> · 内置 FPS / MMO 预设、轮盘、连发、陀螺仪与分享码</sub>
+    </td>
+  </tr>
+</table>
+
 ### 3. 后台服务与常驻
 
 - **Windows**：在 **「设置 → 后台服务 → 安装」** 启用（需管理员），支持开机自启、关窗后台常驻，以及管理员窗口 / 锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效），配置保存在 `%APPDATA%\remote-control`。

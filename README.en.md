@@ -115,6 +115,21 @@ Both mobile apps control **Windows, macOS, and Linux** hosts (automatically swit
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />
 </p>
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/android-gamepad.jpg" alt="Android On-Screen Virtual Gamepad" />
+      <br />
+      <sub><b>On-Screen Virtual Gamepad (Xbox 360)</b> · Rumble feedback &amp; custom layout</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/android-kbm.jpg" alt="Android Virtual KBM" />
+      <br />
+      <sub><b>Virtual KBM</b> · FPS / MMO presets, radial menu, turbo, gyro &amp; share codes</sub>
+    </td>
+  </tr>
+</table>
+
 ### 3. Background Service & Auto-Start
 
 - **Windows**: Enable in **Settings → Background Service → Install** (admin) for boot auto-start, background presence, and elevated/admin windows, UAC, sign-in, and lock-screen control (lock-screen applies to **My Devices** only). Config lives in `%APPDATA%\remote-control`.
