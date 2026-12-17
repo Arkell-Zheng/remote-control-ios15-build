@@ -1470,8 +1470,11 @@ impl Backend {
             let res = if service_running || crate::vdisplay_driver::is_elevated() {
                 let cmd = if install { "vdisplay-install" } else { "vdisplay-uninstall" };
                 b.sh.request(cmd).map(|_| ())
+            } else if install {
+                crate::vdisplay_driver::check_install_supported()
+                    .and_then(|()| run_elevated_vdisplay(true, &b.sh.key))
             } else {
-                run_elevated_vdisplay(install, &b.sh.key)
+                run_elevated_vdisplay(false, &b.sh.key)
             };
             match res {
                 Ok(()) => {
