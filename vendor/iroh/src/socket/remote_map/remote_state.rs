@@ -1473,9 +1473,10 @@ impl State {
     }
 
     /// Returns the prioritized, bounded set of local direct addresses for QNT.
-    fn local_candidates(&mut self) -> BTreeSet<SocketAddr> {
-        let addrs = self.local_direct_addrs.get();
-        prioritized_qnt_candidates(&addrs, crate::socket::MAX_QNT_ADDRESSES as usize)
+    /// Only the actor's `updated()` branch may consume a change: it updates every connection.
+    fn local_candidates(&self) -> BTreeSet<SocketAddr> {
+        let addrs = self.local_direct_addrs.peek();
+        prioritized_qnt_candidates(addrs, crate::socket::MAX_QNT_ADDRESSES as usize)
             .into_iter()
             .collect()
     }
@@ -2513,6 +2514,98 @@ mod tests {
         schedule_next_direct_retry(&mut retries_left, &mut scheduled, false, t0);
         assert_eq!(retries_left, INITIAL_DIRECT_RETRIES);
         assert_eq!(scheduled, None);
+    }
+
+    #[cfg(with_crypto_provider)]
+    #[tokio::test]
+    async fn holepunch_and_new_connection_preserve_pending_qad_update() {
+        use crate::{
+            endpoint::{DirectAddrType, QuicTransportConfig},
+            socket::biased_rtt_path_selector::BiasedRttPathSelector,
+            tls::{self, DEFAULT_MAX_TLS_TICKETS, TlsConfig, misc::RustlsTokenKey},
+        };
+
+        // Use real loopback QUIC connections, with only this actor managing their QNT state.
+        let provider = tls::default_provider();
+        let server_key = crate::SecretKey::from_bytes(&[1; 32]);
+        let remote_id = server_key.public();
+        let make_tls = |key| TlsConfig::new(key, DEFAULT_MAX_TLS_TICKETS, provider.clone());
+        let alpns = vec![b"test/qnt".to_vec()];
+        let transport = QuicTransportConfig::default().to_inner_arc();
+        let mut server_tls = make_tls(server_key).make_server_config(false).unwrap();
+        server_tls.set_alpn_protocols(alpns.clone());
+        let token_key = RustlsTokenKey::new(&mut rand::rng(), &provider).unwrap();
+        let mut server_config = noq::ServerConfig::new(Arc::new(server_tls), Arc::new(token_key));
+        server_config.transport_config(transport.clone());
+        let loopback = "127.0.0.1:0".parse().unwrap();
+        let server = noq::Endpoint::server(server_config, loopback).unwrap();
+        let mut client_tls = make_tls(crate::SecretKey::from_bytes(&[2; 32]))
+            .make_client_config(false)
+            .unwrap();
+        client_tls.set_alpn_protocols(alpns);
+        let mut client_config = noq::ClientConfig::new(Arc::new(client_tls));
+        client_config.transport_config(transport);
+        let client = noq::Endpoint::client(loopback).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let connect = || async {
+            let dial = client
+                .connect_with(
+                    client_config.clone(),
+                    server_addr,
+                    &tls::name::encode(remote_id),
+                )
+                .unwrap();
+            tokio::try_join!(dial, async { server.accept().await.unwrap().await }).unwrap()
+        };
+        let (existing, peer) = connect().await;
+        let (new, _new_peer) = connect().await;
+        let mapping = tokio::net::UdpSocket::bind(loopback).await.unwrap();
+        let previous = client.local_addr().unwrap();
+        let qad = mapping.local_addr().unwrap();
+        let published = |addr| {
+            BTreeSet::from([DirectAddr {
+                addr,
+                typ: DirectAddrType::Qad,
+            }])
+        };
+        let local = n0_watcher::Watchable::new(published(previous));
+        let mut actor = RemoteStateActor::new(
+            remote_id,
+            local.watch(),
+            MappedAddrs::default(),
+            Arc::new(SocketMetrics::default()),
+            AddressLookupServices::default(),
+            Arc::new(BiasedRttPathSelector::default()),
+        );
+        actor.handle_msg_add_connection(existing.clone(), oneshot::channel().0);
+
+        // Reproduce the biased select order: handle the remote event before the local update.
+        peer.add_nat_traversal_address(server_addr).unwrap();
+        local.set(published(qad)).unwrap();
+        let (id, event) = time::timeout(Duration::from_secs(2), actor.state.addr_events.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, ConnId(existing.stable_id()));
+        event.unwrap();
+        actor.trigger_holepunching();
+        actor.handle_msg_add_connection(new.clone(), oneshot::channel().0);
+        let candidates = |conn: &noq::Connection| {
+            BTreeSet::from_iter(conn.get_local_nat_traversal_addresses().unwrap())
+        };
+        // peek() is the actor's last observed snapshot until updated() advances it.
+        for conn in [&existing, &new] {
+            assert_eq!(candidates(conn), BTreeSet::from([previous]));
+        }
+
+        now_or_never(actor.state.local_direct_addrs.updated())
+            .expect("a snapshot consumed the pending local update")
+            .unwrap();
+        actor.update_local_direct_address();
+        for conn in [&existing, &new] {
+            assert_eq!(candidates(conn), BTreeSet::from([qad]));
+        }
+        assert!(now_or_never(actor.state.local_direct_addrs.updated()).is_none());
     }
 
     #[test]

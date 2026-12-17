@@ -303,6 +303,16 @@ async fn refresh_link_from_node(ep: &Endpoint, link: &mut Link, relay_only: bool
     }
 }
 
+// merge_dial keeps fallbacks. Only a new port on the same WAN IP supersedes
+// a failed candidate; a reordering of previously tried ports does not.
+fn prune_replaced_wan(addrs: &mut Vec<SocketAddr>, tried: &[SocketAddr]) {
+    let fresh: Vec<_> = addrs.iter().copied().filter(|a| a.port() != 0 && !tried.contains(a)).collect();
+    addrs.retain(|a| {
+        net::is_lan(a.ip()) || !tried.contains(a)
+            || !fresh.iter().any(|b| b.ip() == a.ip() && b.port() != a.port())
+    });
+}
+
 pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let t_start = Instant::now();
@@ -379,7 +389,7 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         // Cold-start recovery: if the first attempt raced relay/QAD startup or
         // hit a stale direct address, refresh candidates from the local node,
         // clear inactive IP paths in memory, and perform one fast retry.
-        let tried_addrs = link.addrs.clone();
+        let tried_addrs = init_parts.0;
         log!("initial dial did not connect; refreshing candidates from local node and retrying once");
         first = rt.block_on(async {
             ep.clear_ip_addrs(link.id).await;
@@ -393,6 +403,8 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
             // so the handshake succeeds via relay and upgrades via QNT.
             if link.addrs == tried_addrs && !relays.is_empty() {
                 link.addrs.retain(|a| net::is_lan(a.ip()));
+            } else {
+                prune_replaced_wan(&mut link.addrs, &tried_addrs);
             }
             dial_link(&ep, &mut link, false, Duration::from_secs(10)).await
         });
@@ -503,20 +515,25 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
     // A rapid resume -> pause can coalesce in a watch channel. Keep an episode ID
     // so the second pause still gets a fresh budget even when we never saw false.
     loop {
-        episode = match paused.wait_for(|&(on, n)| on && n != episode).await {
-            Ok(state) => state.1,
-            Err(_) => return,
+        episode = tokio::select! {
+            _ = conn.closed() => return,
+            state = paused.wait_for(|&(on, n)| on && n != episode) => match state {
+                Ok(state) => state.1,
+                Err(_) => return,
+            },
         };
         let probe = async {
             let mut seen = Vec::new();
             let started = tokio::time::Instant::now();
             for delay in [0, 2, 5, 8] {
                 tokio::time::sleep_until(next_lookup.max(started + Duration::from_secs(delay))).await;
-                if conn.close_reason().is_some() {
-                    break;
+                // The host can notice the pause before our selected path catches up.
+                // Wait within the episode deadline without spending a lookup slot.
+                while net::selected_path_kind_rtt(&conn).0 != net::PathKind::Public {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                if net::selected_path_kind_rtt(&conn).0 != net::PathKind::Public {
-                    continue;
+                if conn.close_reason().is_some() {
+                    return;
                 }
                 next_lookup = tokio::time::Instant::now() + Duration::from_secs(1);
                 let Some(reply) = local_node_reply(format!("dial-live-wan\t{id}")).await else { continue };
@@ -537,6 +554,7 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
             biased;
             _ = conn.closed() => return,
             changed = paused.wait_for(|&(on, n)| !on || n != episode) => if changed.is_err() { return },
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
             _ = probe => {}
         }
     }
@@ -568,6 +586,29 @@ mod tests {
         let cli = crate::Cli::try_parse_from(cmd.into_iter().chain(flags.iter().copied())).unwrap();
         let Some(crate::Cmd::View(args)) = cli.cmd else { unreachable!() };
         Link::new(&args, SecretKey::from_bytes(&[7; 32]), "proof".into())
+    }
+
+    #[test]
+    fn cold_retry_prunes_only_replaced_wan_ports_after_merge() {
+        let mut link = cli_link(&["--proof-stdin", "--addr", "8.8.8.8:1111", "--addr", "9.9.9.9:1111"]);
+        let tried = link.addrs.clone();
+        let [lan, old, other] = tried[..] else { unreachable!() };
+        let new = SocketAddr::new(old.ip(), 2222);
+        let second = SocketAddr::new(old.ip(), 3333);
+        let new_lan = SocketAddr::new(lan.ip(), 2222);
+        link.merge_dial(parse_dial_reply(&format!("ok\t{new},{second},{new_lan}\t\t\t0")).unwrap());
+        assert_eq!(link.addrs, [new, second, new_lan, lan, old, other]);
+        prune_replaced_wan(&mut link.addrs, &tried);
+        assert_eq!(link.addrs, [new, second, new_lan, lan, other]);
+    }
+
+    #[test]
+    fn cold_retry_keeps_reordered_ports_without_a_new_mapping() {
+        let first: SocketAddr = "[2001:db8::1]:1234".parse().unwrap();
+        let second = SocketAddr::new(first.ip(), 5678);
+        let mut merged = vec![second, first];
+        prune_replaced_wan(&mut merged, &[first, second]);
+        assert_eq!(merged, [second, first]);
     }
 
     #[test]

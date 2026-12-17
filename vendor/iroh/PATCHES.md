@@ -42,3 +42,4 @@
 | `src/socket/transports/relay/actor.rs` | TCP 退避仍可用 UDP，换令牌或 rebind 时重建 socket、清空观测并重新探测；开探时退出 idle；连接态公平轮询，暂存 TCP 数据优先占用空位 | 取代早期复用旧 socket 和固定 UDP 接收优先的策略，切网后不能沿用旧路径或饿死 TCP 控制帧 |
 | `src/net_report.rs` | IPv4 和 IPv6 的 QAD 地址观察任务跟随端点关闭和保留连接的生命周期；提前收齐报告只取消其余探测 | 避免已保留的连接停止跟踪公网映射变化 |
 | `src/socket.rs` | 依据同一份网卡快照过滤 DAD 失败的 IPv6 直连候选，包括显式绑定和同 IP 的缓存 QAD；保留可用的临时 IPv6 | 避免发布已冲突的地址、占用直连候选名额 |
+| `src/socket/remote_map/remote_state.rs` | `local_candidates()` 用 `peek()` 读取快照，只有主循环的 `local_direct_addrs.updated()` 消费更新并同步到全部连接 | 防止远端地址事件触发打洞或新连接初始化时提前消费本地更新，导致已有 QUIC 连接漏掉新的 QAD 候选 |

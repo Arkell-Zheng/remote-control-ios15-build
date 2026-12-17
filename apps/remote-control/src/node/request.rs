@@ -190,7 +190,7 @@ impl Node {
             "dial" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i)),
             "dial-live-wan" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
                 let st = self.sh.st.lock().unwrap();
-                fresh_wan_hints(&st, &i).unwrap_or_default().iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+                fresh_wan_hints(&st, &i).iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
             }),
             "direct-seen" => match (id(1), f.get(2).and_then(|s| s.parse::<SocketAddr>().ok())) {
                 (Some(i), Some(addr)) => self.direct_seen(i, addr),
