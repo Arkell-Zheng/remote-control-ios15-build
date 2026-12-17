@@ -41,6 +41,8 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Run vdisplay_driver unit tests
         run: |
@@ -62,6 +64,26 @@ jobs:
 
           $exe = Join-Path $PWD 'target\debug\remote-control.exe'
           if (-not (Test-Path -LiteralPath $exe)) { throw "Binary not found: $exe" }
+
+          function Invoke-Rc {
+            param([string[]]$ArgsList)
+            $psi = [System.Diagnostics.ProcessStartInfo]::new($exe)
+            foreach ($a in $ArgsList) { [void]$psi.ArgumentList.Add($a) }
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $stdoutTask = $p.StandardOutput.ReadToEndAsync()
+            $stderrTask = $p.StandardError.ReadToEndAsync()
+            $p.WaitForExit()
+            return [PSCustomObject]@{
+              ExitCode = $p.ExitCode
+              StdOut   = $stdoutTask.GetAwaiter().GetResult()
+              StdErr   = $stderrTask.GetAwaiter().GetResult()
+            }
+          }
 
           Add-Type -TypeDefinition @"
           using System;
@@ -333,11 +355,12 @@ jobs:
           "@
 
           Write-Host "`n=== [1/5] Pre-install status ==="
-          $preStatus = (& $exe vdisplay status) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw "vdisplay status failed with $LASTEXITCODE" }
-          Write-Host $preStatus
-          if ($preStatus -notmatch 'IddCx 1\.4 SDR') {
-            throw "Expected pre-install status to report 'IddCx 1.4 SDR', got:`n$preStatus"
+          $r = Invoke-Rc @('vdisplay', 'status')
+          Write-Host $r.StdOut
+          if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
+          if ($r.ExitCode -ne 0) { throw "vdisplay status failed with $($r.ExitCode)" }
+          if ($r.StdOut -notmatch 'IddCx 1\.4 SDR') {
+            throw "Expected pre-install status to report 'IddCx 1.4 SDR', got:`n$($r.StdOut)"
           }
 
           Write-Host "`n=== [2/5] Reproduce Issue #85 (install old v1_10 -> expect Code 31) ==="
@@ -361,15 +384,17 @@ jobs:
           }
 
           Write-Host "`n=== [3/5] Auto-recovery & install via remote-control.exe vdisplay install ==="
-          $installOut = (& $exe vdisplay install) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw "vdisplay install failed ($LASTEXITCODE):`n$installOut" }
-          Write-Host $installOut
+          $r = Invoke-Rc @('vdisplay', 'install')
+          Write-Host $r.StdOut
+          if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
+          if ($r.ExitCode -ne 0) { throw "vdisplay install failed ($($r.ExitCode)):`n$($r.StdOut)`n$($r.StdErr)" }
 
-          $postStatus = (& $exe vdisplay status) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw "vdisplay status failed ($LASTEXITCODE)" }
-          Write-Host $postStatus
-          if ($postStatus -notmatch '已安装') {
-            throw "Expected installed status after vdisplay install, got:`n$postStatus"
+          $r = Invoke-Rc @('vdisplay', 'status')
+          Write-Host $r.StdOut
+          if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
+          if ($r.ExitCode -ne 0) { throw "vdisplay status failed ($($r.ExitCode))" }
+          if ($r.StdOut -notmatch '已安装') {
+            throw "Expected installed status after vdisplay install, got:`n$($r.StdOut)"
           }
 
           $okDevs = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'SUDOVDA' -or $_.FriendlyName -match 'SudoVDA' })
@@ -394,9 +419,10 @@ jobs:
           }
 
           Write-Host "`n=== [5/5] Clean uninstall via remote-control.exe vdisplay uninstall ==="
-          $uninstOut = (& $exe vdisplay uninstall) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw "vdisplay uninstall failed ($LASTEXITCODE):`n$uninstOut" }
-          Write-Host $uninstOut
+          $r = Invoke-Rc @('vdisplay', 'uninstall')
+          Write-Host $r.StdOut
+          if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
+          if ($r.ExitCode -ne 0) { throw "vdisplay uninstall failed ($($r.ExitCode)):`n$($r.StdOut)`n$($r.StdErr)" }
           Start-Sleep -Seconds 1
 
           $leftDevs = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'SUDOVDA' -or $_.FriendlyName -match 'SudoVDA' })
@@ -418,10 +444,12 @@ jobs:
             }
           }
 
-          $finalStatus = (& $exe vdisplay status) -join "`n"
-          Write-Host $finalStatus
-          if ($finalStatus -notmatch '未安装') {
-            throw "Expected uninstalled status after uninstall, got:`n$finalStatus"
+          $r = Invoke-Rc @('vdisplay', 'status')
+          Write-Host $r.StdOut
+          if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
+          if ($r.ExitCode -ne 0) { throw "vdisplay status failed ($($r.ExitCode))" }
+          if ($r.StdOut -notmatch '未安装') {
+            throw "Expected uninstalled status after uninstall, got:`n$($r.StdOut)"
           }
 
           Write-Host "`nALL 5 E2E STAGES PASSED!"
