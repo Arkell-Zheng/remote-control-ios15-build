@@ -363,6 +363,17 @@ jobs:
             throw "Expected pre-install status to report 'IddCx 1.4 SDR', got:`n$($r.StdOut)"
           }
 
+          function Get-SudoDevices {
+            $res = @()
+            foreach ($d in @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)) {
+              $hwids = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue).Data
+              if (($hwids -join ';') -match 'SudoVDA' -or $d.FriendlyName -match 'SudoMaker|SudoVDA') {
+                $res += $d
+              }
+            }
+            return ,$res
+          }
+
           Write-Host "`n=== [2/5] Reproduce Issue #85 (install old v1_10 -> expect Code 31) ==="
           $v110Dir = Join-Path $PWD 'apps\remote-control\assets\sudovda\v1_10'
           Import-Certificate -FilePath (Join-Path $v110Dir 'sudovda.cer') -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
@@ -372,8 +383,11 @@ jobs:
           Write-Host "InstallBrokenV1_10 returned Win32 code: $err"
           Start-Sleep -Seconds 2
 
-          $brokenDevs = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'SUDOVDA' -or $_.FriendlyName -match 'SudoVDA' })
-          if ($brokenDevs.Count -eq 0) { throw "Expected broken v1_10 SudoVDA device to exist" }
+          $brokenDevs = Get-SudoDevices
+          if ($brokenDevs.Count -eq 0) {
+            Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Format-Table InstanceId, FriendlyName, Status -AutoSize | Out-String | Write-Host
+            throw "Expected broken v1_10 SudoVDA device to exist"
+          }
           foreach ($d in $brokenDevs) {
             $prob = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
             $dver = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
@@ -397,7 +411,7 @@ jobs:
             throw "Expected installed status after vdisplay install, got:`n$($r.StdOut)"
           }
 
-          $okDevs = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'SUDOVDA' -or $_.FriendlyName -match 'SudoVDA' })
+          $okDevs = Get-SudoDevices
           if ($okDevs.Count -ne 1) {
             throw "Expected exactly 1 SudoVDA device after recovery, found $($okDevs.Count)"
           }
@@ -425,7 +439,7 @@ jobs:
           if ($r.ExitCode -ne 0) { throw "vdisplay uninstall failed ($($r.ExitCode)):`n$($r.StdOut)`n$($r.StdErr)" }
           Start-Sleep -Seconds 1
 
-          $leftDevs = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'SUDOVDA' -or $_.FriendlyName -match 'SudoVDA' })
+          $leftDevs = Get-SudoDevices
           if ($leftDevs.Count -ne 0) {
             throw "Expected 0 SudoVDA devices after uninstall, found $($leftDevs.Count)"
           }
