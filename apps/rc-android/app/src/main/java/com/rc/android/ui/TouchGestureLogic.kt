@@ -366,6 +366,7 @@ internal enum class DirectGesture {
 }
 
 internal interface TrackpadCallbacks : TwoFingerCallbacks {
+    fun confirmedTapUp(nx: Float, ny: Float)
     fun currentCursor(): Pair<Float, Float>
     fun sendMouseMove(nx: Float, ny: Float)
     fun sendMouseButton(button: Int, down: Boolean)
@@ -460,7 +461,7 @@ internal class TrackpadGestureController(
         callbacks.onRippleAtCursor(isRight = false)
         callbacks.sendMouseMove(tap.cursorX, tap.cursorY)
         callbacks.sendMouseButton(0, true)
-        callbacks.sendMouseButton(0, false)
+        callbacks.confirmedTapUp(tap.cursorX, tap.cursorY)
         callbacks.onReleaseModifiers()
     }
 
@@ -695,6 +696,7 @@ internal class TrackpadGestureController(
 }
 
 internal interface DirectCallbacks : TwoFingerCallbacks {
+    fun confirmedTapUp(pos: Offset)
     fun onMouseTo(pos: Offset)
     fun sendMouseButton(button: Int, down: Boolean)
     fun onLocalPan(dx: Float, dy: Float) {}
@@ -924,7 +926,7 @@ internal class DirectGestureController(
                 callbacks.onRipple(tapTargetPos, isRight = false)
                 callbacks.onMouseTo(tapTargetPos)
                 callbacks.sendMouseButton(0, true)
-                callbacks.sendMouseButton(0, false)
+                callbacks.confirmedTapUp(tapTargetPos)
                 callbacks.onReleaseModifiers()
             }
             DirectGesture.Pan -> {

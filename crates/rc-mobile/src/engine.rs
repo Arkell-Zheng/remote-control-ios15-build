@@ -1892,6 +1892,13 @@ impl Engine {
         }
     }
 
+    pub fn ime_tap_up(&self, token: u64, seq: u32) {
+        if seq == 0 { return; }
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.token == token) {
+            s.send_input(Msg::ImeTapUp { seq });
+        }
+    }
+
     pub fn send_touch_frame(&self, frame: rc_proto::proto::TouchFrame) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::TouchFrame(frame));

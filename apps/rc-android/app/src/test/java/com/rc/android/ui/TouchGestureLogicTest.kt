@@ -34,7 +34,11 @@ class TouchGestureLogicTest {
         val deltaDts = mutableListOf<Float>()
 
         var braking = false
+        var probe = false
         val callbacks = object : TrackpadCallbacks {
+            override fun confirmedTapUp(nx: Float, ny: Float) {
+                if (probe) events.add("imeUp") else sendMouseButton(0, false)
+            }
             override fun onCancelScrollFling() = braking
             override fun currentCursor(): Pair<Float, Float> = cursorX to cursorY
             override fun sendMouseMove(nx: Float, ny: Float) {
@@ -131,7 +135,11 @@ class TouchGestureLogicTest {
         val pinchSpans = mutableListOf<Pair<Float, Float>>()
         val panFlings = mutableListOf<Offset>()
         var flingCarry: WheelCarry? = null
+        var probe = false
         val callbacks = object : DirectCallbacks {
+            override fun confirmedTapUp(pos: Offset) {
+                if (probe) events.add("imeUp") else sendMouseButton(0, false)
+            }
             override fun onCancelScrollFling() = braking
             override fun zoomScale() = zoom
             override fun onPanFling(velocity: Offset) { panFlings.add(velocity) }
@@ -225,6 +233,34 @@ class TouchGestureLogicTest {
         assertEquals(1, pad.keyboardToggleCount)
         assertEquals(1, direct.keyboardToggleCount)
         assertTrue(pad.wheels.isEmpty() && direct.wheels.isEmpty())
+    }
+
+    @Test
+    fun confirmedSinglesReplaceOnlyTheirOwnLeftUp() {
+        val pad = FakeTrackpadHost().apply { probe = true }
+        val p = pad.newController()
+        p.onFirstDown(Offset.Zero, 100)
+        p.onPointerUpdate(emptyList(), 130)
+        assertTrue(pad.events.isEmpty())
+        p.onPendingTapTimeout(pad.scheduledToken!!)
+        assertEquals(listOf("rippleL", "move(0.50,0.50)", "L:down", "imeUp", "relMod"), pad.events)
+
+        val direct = FakeDirectHost().apply { probe = true }
+        val d = direct.newController()
+        d.onFirstDown(Offset.Zero, 100)
+        d.onPointerUpdate(emptyList(), 130)
+        assertEquals(1, direct.events.count { it == "imeUp" })
+        assertFalse("L:up" in direct.events)
+        d.onFirstDown(Offset(120f, 120f), 1000)
+        d.onLongPressTimeout()
+        d.onPointerUpdate(emptyList(), 1600)
+        assertTrue("R:up" in direct.events)
+        d.onFirstDown(Offset.Zero, 2000)
+        d.onLongPressTimeout()
+        d.onPointerUpdate(listOf(Offset(50f, 0f)), 2500)
+        d.onPointerUpdate(emptyList(), 2600)
+        assertTrue("L:up" in direct.events)
+        assertEquals(1, direct.events.count { it == "imeUp" })
     }
 
     @Test

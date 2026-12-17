@@ -21,6 +21,10 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.isAltPressed
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isMetaPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.isBackPressed
 import androidx.compose.ui.input.pointer.isForwardPressed
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -51,6 +55,8 @@ internal class FullscreenGestureBridge(
     val doubleTapMaxDistPx: Float,
     val hostCursor: State<HostCursor>,
     val currentState: () -> RcUiState,
+    val imeGesture: () -> Long?,
+    val onConfirmedTapUp: (Long?, Offset) -> Unit,
     val currentMenuExpanded: () -> Boolean,
     val onMenuExpandedChange: (Boolean) -> Unit,
     val onExternalMouseActiveChange: (Boolean) -> Unit,
@@ -190,6 +196,8 @@ internal fun Modifier.trackpadGestureInput(
     this.pointerInput(allowDirectMultiTouch, nativeInteractive, bridge.currentState().touchMode) {
         val touchSlop = viewConfiguration.touchSlop
         val dragMicroSlopPx = with(bridge.density) { 6.dp.toPx() }
+        var imeGesture: Long? = null
+        var pendingImeGesture: Long? = null
         var pendingTapJob: Job? = null
         var directEdgeJob: Job? = null
         var directEdgeDragPos = Offset.Zero
@@ -236,6 +244,8 @@ internal fun Modifier.trackpadGestureInput(
             densityScale = bridge.density.density,
             callbacks = object : TrackpadCallbacks {
                 override fun onCancelScrollFling() = bridge.onCancelScrollFling()
+                override fun confirmedTapUp(nx: Float, ny: Float) =
+                    bridge.onConfirmedTapUp(pendingImeGesture, Offset(nx, ny))
                 override fun currentCursor(): Pair<Float, Float> {
                     ensureCursorVisible()
                     return bridge.cursorNormX() to bridge.cursorNormY()
@@ -306,6 +316,7 @@ internal fun Modifier.trackpadGestureInput(
                 }
                 override fun schedulePendingTapFlush(token: Long, delayMs: Long) {
                     pendingTapJob?.cancel()
+                    pendingImeGesture = imeGesture
                     pendingTapJob = bridge.scope.launch {
                         delay(delayMs)
                         trackpadCtrl.onPendingTapTimeout(token)
@@ -328,6 +339,11 @@ internal fun Modifier.trackpadGestureInput(
             override fun zoomScale() = bridge.zoomScale()
             override fun onPanFling(velocity: Offset) = bridge.onPanFling(velocity)
             override fun onPinchEnded() = bridge.onPinchEnded()
+            override fun confirmedTapUp(pos: Offset) {
+                val anchor = bridge.liveMapToStream(pos, false)
+                if (anchor == null) bridge.onMouseButton(0, false)
+                else bridge.onConfirmedTapUp(imeGesture, Offset(anchor.first, anchor.second))
+            }
             override fun onMouseTo(pos: Offset) = moveDirectMouseTo(pos)
             override fun sendMouseButton(button: Int, down: Boolean) {
                 bridge.onMouseButton(button, down)
@@ -403,6 +419,10 @@ internal fun Modifier.trackpadGestureInput(
     try {
         suspend fun AwaitPointerEventScope.handleGesture(firstDown: PointerInputChange) {
             if (firstDown.type == PointerType.Mouse || (nativeInteractive && firstDown.type == PointerType.Touch)) return
+            // Latch before touching the picture dismisses a manually opened Draft.
+            val mods = currentEvent.keyboardModifiers
+            imeGesture = if (firstDown.type == PointerType.Touch && !mods.isAltPressed && !mods.isCtrlPressed &&
+                !mods.isMetaPressed && !mods.isShiftPressed) bridge.imeGesture() else null
             val st = bridge.currentState()
             firstDown.consume()
             bridge.onCancelLongPressRing()
