@@ -68,6 +68,99 @@ enum class AppLanguage(val prefValue: String) {
     }
 }
 
+enum class HapticLevel(val prefValue: String) {
+    OFF("off"),
+    LIGHT("light"),
+    MEDIUM("medium"),
+    STRONG("strong"),
+    ;
+
+    fun next(): HapticLevel = when (this) {
+        OFF -> LIGHT
+        LIGHT -> MEDIUM
+        MEDIUM -> STRONG
+        STRONG -> OFF
+    }
+
+    companion object {
+        fun fromPref(raw: String?): HapticLevel = when (raw) {
+            "off" -> OFF
+            "light" -> LIGHT
+            "strong" -> STRONG
+            else -> MEDIUM
+        }
+    }
+}
+
+data class FeedbackPrefs(
+    val trackpadRipple: Boolean = true,
+    val trackpadHoldRing: Boolean = true,
+    val trackpadHaptic: HapticLevel = HapticLevel.MEDIUM,
+    val directRipple: Boolean = true,
+    val directHoldRing: Boolean = true,
+    val directHaptic: HapticLevel = HapticLevel.MEDIUM,
+    val nativeTouchHaptic: HapticLevel = HapticLevel.MEDIUM,
+    val keyboardWheelHaptic: HapticLevel = HapticLevel.MEDIUM,
+    val uiHaptic: HapticLevel = HapticLevel.MEDIUM,
+    val showScrollWheel: Boolean = true,
+    val showPanWheel: Boolean = true,
+) {
+    fun hasHoldCueWarning(): Boolean =
+        (!trackpadHoldRing && trackpadHaptic == HapticLevel.OFF) ||
+            (!directHoldRing && directHaptic == HapticLevel.OFF)
+
+    fun toPrefMap(): Map<String, String> = mapOf(
+        KEY_TRACKPAD_RIPPLE to trackpadRipple.toString(),
+        KEY_TRACKPAD_HOLD_RING to trackpadHoldRing.toString(),
+        KEY_TRACKPAD_HAPTIC to trackpadHaptic.prefValue,
+        KEY_DIRECT_RIPPLE to directRipple.toString(),
+        KEY_DIRECT_HOLD_RING to directHoldRing.toString(),
+        KEY_DIRECT_HAPTIC to directHaptic.prefValue,
+        KEY_NATIVE_TOUCH_HAPTIC to nativeTouchHaptic.prefValue,
+        KEY_KEYBOARD_WHEEL_HAPTIC to keyboardWheelHaptic.prefValue,
+        KEY_UI_HAPTIC to uiHaptic.prefValue,
+        KEY_SHOW_SCROLL_WHEEL to showScrollWheel.toString(),
+        KEY_SHOW_PAN_WHEEL to showPanWheel.toString(),
+    )
+
+    companion object {
+        const val PREFS_NAME = "rc_feedback_prefs"
+        const val KEY_TRACKPAD_RIPPLE = "trackpad_ripple"
+        const val KEY_TRACKPAD_HOLD_RING = "trackpad_hold_ring"
+        const val KEY_TRACKPAD_HAPTIC = "trackpad_haptic"
+        const val KEY_DIRECT_RIPPLE = "direct_ripple"
+        const val KEY_DIRECT_HOLD_RING = "direct_hold_ring"
+        const val KEY_DIRECT_HAPTIC = "direct_haptic"
+        const val KEY_NATIVE_TOUCH_HAPTIC = "native_touch_haptic"
+        const val KEY_KEYBOARD_WHEEL_HAPTIC = "keyboard_wheel_haptic"
+        const val KEY_UI_HAPTIC = "ui_haptic"
+        const val KEY_SHOW_SCROLL_WHEEL = "show_scroll_wheel"
+        const val KEY_SHOW_PAN_WHEEL = "show_pan_wheel"
+
+        fun fromPrefReader(
+            readBool: (String, Boolean) -> Boolean,
+            readString: (String) -> String?,
+        ): FeedbackPrefs = FeedbackPrefs(
+            trackpadRipple = readBool(KEY_TRACKPAD_RIPPLE, true),
+            trackpadHoldRing = readBool(KEY_TRACKPAD_HOLD_RING, true),
+            trackpadHaptic = HapticLevel.fromPref(readString(KEY_TRACKPAD_HAPTIC)),
+            directRipple = readBool(KEY_DIRECT_RIPPLE, true),
+            directHoldRing = readBool(KEY_DIRECT_HOLD_RING, true),
+            directHaptic = HapticLevel.fromPref(readString(KEY_DIRECT_HAPTIC)),
+            nativeTouchHaptic = HapticLevel.fromPref(readString(KEY_NATIVE_TOUCH_HAPTIC)),
+            keyboardWheelHaptic = HapticLevel.fromPref(readString(KEY_KEYBOARD_WHEEL_HAPTIC)),
+            uiHaptic = HapticLevel.fromPref(readString(KEY_UI_HAPTIC)),
+            showScrollWheel = readBool(KEY_SHOW_SCROLL_WHEEL, true),
+            showPanWheel = readBool(KEY_SHOW_PAN_WHEEL, true),
+        )
+
+        fun fromPrefMap(map: Map<String, String?>): FeedbackPrefs = fromPrefReader(
+            readBool = { key, default -> map[key]?.toBooleanStrictOrNull() ?: default },
+            readString = { key -> map[key] },
+        )
+    }
+}
+
 data class CursorGlyph(
     val bitmap: ImageBitmap,
     val width: Int,
@@ -456,6 +549,7 @@ data class RcUiState(
     val modelName: String = "",
     val themeMode: ThemeMode = ThemeMode.System,
     val appLanguage: AppLanguage = AppLanguage.System,
+    val feedbackPrefs: FeedbackPrefs = FeedbackPrefs(),
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
 ) {
     val dpiMonitor: MonitorInfo?

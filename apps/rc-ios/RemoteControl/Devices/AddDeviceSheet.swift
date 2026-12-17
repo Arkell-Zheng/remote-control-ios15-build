@@ -59,7 +59,7 @@ struct AddDeviceSheet: View {
                 }
             }
             .sheet(isPresented: $showScanner) {
-                PairingScannerSheet(onCode: { scanned in
+                PairingScannerSheet(uiHapticLevel: model.feedbackPrefs.uiHaptic, onCode: { scanned in
                     code = scanned
                     model.beginPasteSession()
                     showScanner = false

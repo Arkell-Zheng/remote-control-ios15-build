@@ -84,8 +84,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -1022,7 +1021,8 @@ fun Modifier.liquidPress(
         },
         label = "liquidScale",
     )
-    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val feedbackPrefs = LocalFeedbackPrefs.current
     this
         .graphicsLayer {
             val s = scaleState.value
@@ -1035,7 +1035,7 @@ fun Modifier.liquidPress(
             enabled = enabled,
             onClick = {
                 if (haptic) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    playTouchHaptic(context, feedbackPrefs.uiHaptic)
                 }
                 onClick()
             },
@@ -1163,7 +1163,8 @@ fun RcSwitch(
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val feedbackPrefs = LocalFeedbackPrefs.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val trackW = 46.dp
@@ -1195,7 +1196,7 @@ fun RcSwitch(
                 interactionSource = interaction,
                 indication = null,
             ) {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                playTouchHaptic(context, feedbackPrefs.uiHaptic)
                 onCheckedChange(!checked)
             }
             .padding(pad),

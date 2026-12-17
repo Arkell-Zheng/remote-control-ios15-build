@@ -371,6 +371,7 @@ internal interface TrackpadCallbacks : TwoFingerCallbacks {
     fun sendMouseButton(button: Int, down: Boolean)
     fun applyTrackpadDelta(dx: Float, dy: Float, dtMs: Float, forceSend: Boolean)
     override fun onScrollStart(anchor: Offset?) {}
+    fun onTapHaptic() {}
     fun onTapDragArmedHaptic()
     fun onLongPressRightBuzz()
     fun onLongPressArmed() {}
@@ -455,6 +456,7 @@ internal class TrackpadGestureController(
         val tap = pendingTap ?: return
         pendingTap = null
         callbacks.cancelPendingTapFlush()
+        callbacks.onTapHaptic()
         callbacks.onRippleAtCursor(isRight = false)
         callbacks.sendMouseMove(tap.cursorX, tap.cursorY)
         callbacks.sendMouseButton(0, true)
@@ -700,6 +702,7 @@ internal interface DirectCallbacks : TwoFingerCallbacks {
     fun onPanFling(velocity: Offset) {}
     fun onHoldArmed(pos: Offset) {}
     fun onHoldCleared() {}
+    fun onTapHaptic() {}
     fun onDragHaptic() {}
     fun onDragStarted(pos: Offset)
     fun onDragMoved(pos: Offset)
@@ -917,6 +920,7 @@ internal class DirectGestureController(
             DirectGesture.Pending -> if (!suppressTap) {
                 lastTapAnchorPos = tapTargetPos
                 lastTapUpMs = upMs
+                callbacks.onTapHaptic()
                 callbacks.onRipple(tapTargetPos, isRight = false)
                 callbacks.onMouseTo(tapTargetPos)
                 callbacks.sendMouseButton(0, true)

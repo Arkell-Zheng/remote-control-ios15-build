@@ -107,6 +107,7 @@ final class AppModel: ObservableObject {
     @Published var showStatsHud = false
     @Published var appLanguage: AppLanguage = .system
     @Published var quality = QualityPrefs()
+    @Published var feedbackPrefs = FeedbackPrefs()
     @Published var networkCheck: NetworkCheckPhase = .idle
     @Published var updatePhase: AppUpdatePhase = .idle
     /// The user denied Local Network access: LAN discovery and same-network direct paths fail.
@@ -210,6 +211,10 @@ final class AppModel: ObservableObject {
             fpsPreset: defaults.integer(forKey: "quality_fps"),
             mbpsPreset: defaults.integer(forKey: "quality_mbps")
         ).sanitized()
+        if let data = defaults.data(forKey: Self.feedbackPrefsKey),
+           let decoded = try? JSONDecoder().decode(FeedbackPrefs.self, from: data) {
+            feedbackPrefs = decoded
+        }
         bridge.model = self
         audioPlayer.onMediaServicesReset = { [weak self] in
             guard let self else { return }
@@ -1147,6 +1152,20 @@ final class AppModel: ObservableObject {
     func setShowStatsHud(_ on: Bool) {
         showStatsHud = on
         defaults.set(on, forKey: "show_stats_hud")
+    }
+
+    private static let feedbackPrefsKey = "feedback_prefs"
+
+    func updateFeedbackPrefs(_ next: FeedbackPrefs) {
+        guard next != feedbackPrefs else { return }
+        feedbackPrefs = next
+        if let data = try? JSONEncoder().encode(next) {
+            defaults.set(data, forKey: Self.feedbackPrefsKey)
+        }
+    }
+
+    func resetFeedbackPrefs() {
+        updateFeedbackPrefs(.defaults)
     }
 
     func setQuality(_ next: QualityPrefs) {

@@ -208,6 +208,7 @@ internal fun FullscreenTapRippleOverlay(
     directHoldArmedPos: Offset?,
     directDragPos: Offset?,
 ) {
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val showOverlay by remember(tapPos, longPressAnchor, directHoldArmedPos, directDragPos) {
         derivedStateOf {
             (tapPos != null && rippleProgress.value < 1f) ||
@@ -217,10 +218,13 @@ internal fun FullscreenTapRippleOverlay(
         }
     }
     if (!showOverlay) return
+    val fb = currentFeedbackPrefs
+    val allowRipple = if (touchMode == TouchMode.Direct) fb.directRipple else fb.trackpadRipple
+    val allowHoldRing = if (touchMode == TouchMode.Direct) fb.directHoldRing else fb.trackpadHoldRing
     Canvas(modifier = Modifier.fillMaxSize()) {
         val rPos = tapPos
         val rp = rippleProgress.value
-        if (rPos != null && rp < 1f) {
+        if (allowRipple && rPos != null && rp < 1f) {
             val radius = (6.dp + 16.dp * rp).toPx()
             val alpha = (1f - rp).coerceIn(0f, 1f)
             drawCircle(
@@ -232,7 +236,7 @@ internal fun FullscreenTapRippleOverlay(
         }
         val lpPos = longPressAnchor
         val lp = longPressProgress.value
-        if (lpPos != null && lp > 0f) {
+        if (allowHoldRing && lpPos != null && lp > 0f) {
             val ringR = holdRingRadiusDp(touchMode).dp.toPx()
             val topLeft = Offset(lpPos.x - ringR, lpPos.y - ringR)
             val arcSize = Size(ringR * 2f, ringR * 2f)
@@ -253,7 +257,7 @@ internal fun FullscreenTapRippleOverlay(
             )
         }
         val armedPos = directHoldArmedPos
-        if (armedPos != null && directDragPos == null) {
+        if (allowHoldRing && armedPos != null && directDragPos == null) {
             val ringR = holdRingRadiusDp(touchMode).dp.toPx()
             drawCircle(
                 color = Color(0xFFFFD60A).copy(alpha = 0.95f),
@@ -263,7 +267,7 @@ internal fun FullscreenTapRippleOverlay(
             )
         }
         val dPos = directDragPos
-        if (dPos != null) {
+        if (allowHoldRing && dPos != null) {
             val ringR = 14.dp.toPx()
             drawCircle(
                 color = Color(0xFF4DA3FF).copy(alpha = 0.24f),
@@ -394,6 +398,7 @@ internal fun VirtualPanJoystick(
         1.0f to Color(0x14FFFFFF),
     )
 
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     Box(
         modifier = modifier
             .size(outerSizeDp.dp)
@@ -417,7 +422,7 @@ internal fun VirtualPanJoystick(
                     springHolder.job?.cancel()
                     springHolder.job = null
                     active = true
-                    playTouchHaptic(hapticContext)
+                    playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
 
                     fun updateStick(pos: Offset) {
                         val center = Offset(size.width * 0.5f, size.height * 0.5f)
@@ -512,6 +517,7 @@ internal fun VirtualScrollWheel(
     val currentOnCenterDrag by rememberUpdatedState(onCenterDrag)
     val currentOnCenterDragEnd by rememberUpdatedState(onCenterDragEnd)
     val hapticContext = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val density = LocalDensity.current
     val hubDragSlopPx = with(density) { 10.dp.toPx() }
 
@@ -608,7 +614,7 @@ internal fun VirtualScrollWheel(
                             } ?: false
 
                             if (!abortedEarly) {
-                                playTouchHaptic(hapticContext, heavy = true)
+                                playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                                 currentOnCenterDragStart(lastRoot)
                                 try {
                                     while (true) {
@@ -634,7 +640,7 @@ internal fun VirtualScrollWheel(
 
                     down.consume()
                     currentOnScrollStart()
-                    playTouchHaptic(hapticContext)
+                    playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                     activeDir = initialDir
                     dirEpoch++
                     emitStep(initialDir)
@@ -651,7 +657,7 @@ internal fun VirtualScrollWheel(
                                 activeDir = nextDir
                                 if (nextDir != null) {
                                     dirEpoch++
-                                    playTouchHaptic(hapticContext)
+                                    playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                                     emitStep(nextDir)
                                 }
                             }

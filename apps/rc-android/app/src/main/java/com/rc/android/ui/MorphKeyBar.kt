@@ -451,6 +451,7 @@ internal fun MorphKeyboardBar(
     val latestOnModifierUp by rememberUpdatedState(onModifierUp)
     val latestModStates by rememberUpdatedState(modStates)
     val hapticContext = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val slim = isPhoneLandscape
     val pillH = if (slim) 26.dp else 32.dp
     val touchH = if (slim) 36.dp else pillH
@@ -584,11 +585,11 @@ internal fun MorphKeyboardBar(
                                         val modScan = def.modifierScan
                                         Modifier.pointerInput(id) {
                                             awaitEachGesture {
-                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                val down = awaitFirstDown(requireUnconsumed = true)
                                                 val pid = down.id
                                                 val downPos = down.position
                                                 var canceled = false
-                                                playTouchHaptic(hapticContext)
+                                                playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                                                 val gesture = latestOnModifierDown?.invoke(modScan) ?: return@awaitEachGesture
                                                 holding = true
                                                 try {
@@ -616,7 +617,7 @@ internal fun MorphKeyboardBar(
                                                     val nowLocked =
                                                         (latestModStates[modScan] ?: KeyBarModState.Off) == KeyBarModState.Locked
                                                     if (!wasLocked && nowLocked) {
-                                                        playTouchHaptic(hapticContext, heavy = true)
+                                                        playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                                                     }
                                                 }
                                             }
@@ -625,7 +626,7 @@ internal fun MorphKeyboardBar(
                                     isRepeatKey -> {
                                         Modifier.pointerInput(id) {
                                             awaitEachGesture {
-                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                val down = awaitFirstDown(requireUnconsumed = true)
                                                 val pid = down.id
                                                 val downPos = down.position
                                                 var canceled = false
@@ -635,6 +636,7 @@ internal fun MorphKeyboardBar(
                                                     if (canceled) return@launch
                                                     repeated = true
                                                     holding = true
+                                                    playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                                                     var step = 0
                                                     while (!canceled) {
                                                         latestOnHitShortcut(def)
@@ -654,6 +656,7 @@ internal fun MorphKeyboardBar(
                                                         if (!ch.pressed) {
                                                             if (!canceled && !repeated) {
                                                                 ch.consume()
+                                                                playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                                                                 latestOnHitShortcut(def)
                                                             }
                                                             break
@@ -668,7 +671,10 @@ internal fun MorphKeyboardBar(
                                         }
                                     }
                                     else -> {
-                                        Modifier.liquidPress(pressedScale = 0.93f) { onHitShortcut(def) }
+                                        Modifier.liquidPress(pressedScale = 0.93f, haptic = false) {
+                                            playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
+                                            onHitShortcut(def)
+                                        }
                                     }
                                 },
                             ),
@@ -1202,6 +1208,7 @@ internal fun MorphShortcutCustomizerContent(
     macHost: Boolean = false,
 ) {
     val hapticContext = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val allKeys = remember(customKeys, macHost) { (if (macHost) MAC_MORPH_KEYS else ALL_MORPH_KEYS) + customKeys }
     val keyMap = remember(allKeys) { allKeys.associateBy { it.id } }
     val chipBounds = remember { mutableStateMapOf<String, Rect>() }
@@ -1464,7 +1471,7 @@ internal fun MorphShortcutCustomizerContent(
                                 } ?: false
                                 if (aborted) return@awaitEachGesture
                                 draggingId = id
-                                playTouchHaptic(hapticContext, heavy = true)
+                                playTouchHaptic(hapticContext, currentFeedbackPrefs.uiHaptic)
                                 try {
                                     while (true) {
                                         val ev = awaitPointerEvent(PointerEventPass.Initial)

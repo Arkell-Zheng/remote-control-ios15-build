@@ -318,6 +318,7 @@ internal fun FullscreenCapsuleOverlay(
         return null
     }
 
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     fun beginCapDrag(fingerRoot: Offset) {
         onTouchCapsule()
         val startTopLeft = Offset(
@@ -330,7 +331,7 @@ internal fun FullscreenCapsuleOverlay(
         capDragPos = startTopLeft
         capDragging = true
         capSnapEdge = null
-        playTouchHaptic(context)
+        playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
     }
 
     fun updateCapDrag(fingerRoot: Offset) {
@@ -644,7 +645,7 @@ internal fun FullscreenCapsuleOverlay(
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
                         onUndimCapsule()
-                        playTouchHaptic(context)
+                        playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                         while (true) {
                             val ev = awaitPointerEvent()
                             ev.changes.forEach { it.consume() }

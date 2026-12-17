@@ -53,6 +53,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.Lifecycle
@@ -97,6 +98,7 @@ import com.rc.android.update.ReleaseNotesPayload
 import com.rc.android.update.ReleaseNotesStore
 import com.rc.android.ui.RcTheme
 import com.rc.android.ui.RcThemeColors
+import com.rc.android.ui.LocalFeedbackPrefs
 import com.rc.android.ui.SettingsScreen
 import com.rc.android.ui.liquidPress
 import com.rc.android.ui.resolveRcStrings
@@ -320,6 +322,7 @@ class MainActivity : ComponentActivity() {
                 vm.dismissCreateVirtualDisplay()
             }
 
+            CompositionLocalProvider(LocalFeedbackPrefs provides state.feedbackPrefs) {
             RcTheme(darkTheme = isDark, strings = strings) {
                 val receivedTexts by RcViewModel.receivedTexts.collectAsState()
                 val textPreview by vm.textPreview.collectAsState()
@@ -482,6 +485,8 @@ class MainActivity : ComponentActivity() {
                                     onToggleOrientation = { toggleOrientation() },
                                     onSetTouchMode = { vm.setTouchMode(it) },
                                     onNativeMultiTouchChange = vm::setNativeMultiTouch,
+                                    onUpdateFeedbackPrefs = vm::updateFeedbackPrefs,
+                                    onResetFeedbackPrefs = vm::resetFeedbackPrefs,
                                     onTouchFrame = vm::sendTouchFrame,
                                     onUpdateQuality = { vm.setQuality(it) },
                                     onToggleAudioEnabled = { vm.toggleAudioEnabled() },
@@ -726,6 +731,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+            }
             }
         }
         // Android broadcasts capture changes down the View tree. The observer never receives

@@ -25,6 +25,7 @@ class TouchGestureLogicTest {
         var scheduledDelayMs: Long? = null
         var buzzCount = 0
         var longPressArmed = false
+        var tapHapticCount = 0
         var tapDragHapticCount = 0
         var pinchPanCount = 0
         var keyboardToggleCount = 0
@@ -58,6 +59,9 @@ class TouchGestureLogicTest {
             }
             override fun onTwoFingerScrollFling(velocity: Float, horizontal: Boolean, carry: WheelCarry) {
                 flings.add(if (horizontal) velocity to 0f else 0f to velocity)
+            }
+            override fun onTapHaptic() {
+                tapHapticCount++
             }
             override fun onTapDragArmedHaptic() {
                 tapDragHapticCount++
@@ -112,6 +116,7 @@ class TouchGestureLogicTest {
         val events = mutableListOf<String>()
         var holdArmed = false
         var dragActive = false
+        var tapHapticCount = 0
         var dragHapticCount = 0
         var buzzCount = 0
         var pinchPanCount = 0
@@ -159,6 +164,9 @@ class TouchGestureLogicTest {
             }
             override fun onHoldCleared() {
                 holdArmed = false
+            }
+            override fun onTapHaptic() {
+                tapHapticCount++
             }
             override fun onDragHaptic() {
                 dragHapticCount++
@@ -252,6 +260,7 @@ class TouchGestureLogicTest {
         assertNull(host.scheduledToken)
         ctrl.onPendingTapTimeout(token)
         assertTrue(host.events.isEmpty())
+        assertEquals(0, host.tapHapticCount)
     }
 
     @Test
@@ -1345,5 +1354,90 @@ class TouchGestureLogicTest {
         direct.onGestureFinally()
         assertTrue("dragEnd" in directHost.events)
         assertTrue("relMod" in directHost.events)
+    }
+
+    @Test
+    fun trackpadTapHapticFiresOnceOnConfirmedTapAndNotOnCancelDragOrSuppress() {
+        // Confirmed tap flushes on timeout -> fires once
+        val tapHost = FakeTrackpadHost()
+        val tapCtrl = tapHost.newController()
+        tapCtrl.onFirstDown(Offset(500f, 500f), 100L)
+        assertTrue(tapCtrl.onPointerUpdate(emptyList(), 140L))
+        assertEquals(0, tapHost.tapHapticCount)
+        tapCtrl.onPendingTapTimeout(tapHost.scheduledToken!!)
+        assertEquals(1, tapHost.tapHapticCount)
+
+        // Cancelled pending tap -> zero
+        val cancelHost = FakeTrackpadHost()
+        val cancelCtrl = cancelHost.newController()
+        cancelCtrl.onFirstDown(Offset(500f, 500f), 100L)
+        assertTrue(cancelCtrl.onPointerUpdate(emptyList(), 140L))
+        cancelCtrl.cancelPendingTap()
+        assertEquals(0, cancelHost.tapHapticCount)
+
+        // Double-tap-and-drag -> zero tap haptics
+        val dragHost = FakeTrackpadHost()
+        val dragCtrl = dragHost.newController()
+        dragCtrl.onFirstDown(Offset(500f, 500f), 100L)
+        dragCtrl.onPointerUpdate(emptyList(), 140L)
+        dragCtrl.onFirstDown(Offset(504f, 502f), 220L)
+        dragCtrl.onPointerUpdate(listOf(Offset(540f, 502f)), 260L)
+        assertTrue(dragCtrl.onPointerUpdate(emptyList(), 320L))
+        assertEquals(0, dragHost.tapHapticCount)
+        assertEquals(1, dragHost.tapDragHapticCount)
+
+        // Suppressed tap (braking scroll fling) -> zero
+        val suppressHost = FakeTrackpadHost().apply { braking = true }
+        val suppressCtrl = suppressHost.newController()
+        suppressCtrl.onFirstDown(Offset(500f, 500f), 100L)
+        assertTrue(suppressCtrl.onPointerUpdate(emptyList(), 140L))
+        assertEquals(0, suppressHost.tapHapticCount)
+    }
+
+    @Test
+    fun directTapHapticFiresOnceOnConfirmedTapAndNotOnPanZoomCancelOrSuppress() {
+        // Confirmed short tap on video -> fires once
+        val tapHost = FakeDirectHost()
+        val tapCtrl = tapHost.newController()
+        tapCtrl.onFirstDown(Offset(320f, 440f), 100L)
+        assertTrue(tapCtrl.onPointerUpdate(emptyList(), 150L))
+        assertEquals(1, tapHost.tapHapticCount)
+
+        // Single-finger pan -> zero
+        val panHost = FakeDirectHost()
+        val panCtrl = panHost.newController()
+        panCtrl.onFirstDown(Offset(300f, 400f), 100L)
+        panCtrl.onPointerUpdate(listOf(Offset(360f, 410f)), 130L)
+        assertTrue(panCtrl.onPointerUpdate(emptyList(), 170L))
+        assertEquals(0, panHost.tapHapticCount)
+
+        // Two-finger pinch/zoom -> zero
+        val zoomHost = FakeDirectHost()
+        val zoomCtrl = zoomHost.newController()
+        zoomCtrl.onFirstDown(Offset(200f, 400f), 100L)
+        zoomCtrl.onPointerUpdate(listOf(Offset(200f, 400f), Offset(400f, 400f)), 110L)
+        zoomCtrl.onPointerUpdate(listOf(Offset(140f, 400f), Offset(460f, 400f)), 150L)
+        assertTrue(zoomCtrl.onPointerUpdate(emptyList(), 190L))
+        assertEquals(0, zoomHost.tapHapticCount)
+
+        // Suppressed tap (braking fling and off-video black bar) -> zero
+        val brakeHost = FakeDirectHost().apply { braking = true }
+        val brakeCtrl = brakeHost.newController()
+        brakeCtrl.onFirstDown(Offset(320f, 440f), 100L)
+        assertTrue(brakeCtrl.onPointerUpdate(emptyList(), 140L))
+        assertEquals(0, brakeHost.tapHapticCount)
+
+        val offVideoHost = FakeDirectHost()
+        val offVideoCtrl = offVideoHost.newController()
+        offVideoCtrl.onFirstDown(Offset(10f, 10f), 100L, onVideo = false)
+        assertTrue(offVideoCtrl.onPointerUpdate(emptyList(), 140L))
+        assertEquals(0, offVideoHost.tapHapticCount)
+
+        // Cancelled/aborted gesture -> zero
+        val cancelHost = FakeDirectHost()
+        val cancelCtrl = cancelHost.newController()
+        cancelCtrl.onFirstDown(Offset(320f, 440f), 100L)
+        cancelCtrl.onGestureFinally()
+        assertEquals(0, cancelHost.tapHapticCount)
     }
 }

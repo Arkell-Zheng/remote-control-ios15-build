@@ -4,6 +4,7 @@ import android.os.SystemClock
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,7 +47,7 @@ import kotlin.math.roundToInt
 internal class FullscreenGestureBridge(
     val scope: CoroutineScope,
     val density: Density,
-    val haptic: (Boolean) -> Unit,
+    val haptic: (heavy: Boolean, isDirect: Boolean) -> Unit,
     val doubleTapMaxDistPx: Float,
     val hostCursor: State<HostCursor>,
     val currentState: () -> RcUiState,
@@ -176,14 +177,14 @@ internal fun Modifier.trackpadGestureInput(
     allowDirectMultiTouch: Boolean,
     nativeInteractive: Boolean,
     bridge: FullscreenGestureBridge,
+    cancelPendingTapAction: MutableState<(() -> Unit)?>,
     cancelTapSignal: Int = 0,
 ): Modifier = composed {
-    var cancelPendingTapAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var lastCancelSignal by remember { mutableStateOf(cancelTapSignal) }
     LaunchedEffect(cancelTapSignal) {
         if (cancelTapSignal != lastCancelSignal) {
             lastCancelSignal = cancelTapSignal
-            cancelPendingTapAction?.invoke()
+            cancelPendingTapAction.value?.invoke()
         }
     }
     this.pointerInput(allowDirectMultiTouch, nativeInteractive, bridge.currentState().touchMode) {
@@ -265,29 +266,35 @@ internal fun Modifier.trackpadGestureInput(
                     ensureCursorVisible(beforeWheel = true)
                     bridge.onStartScrollFling(velocity, horizontal, carry)
                 }
+                override fun onTapHaptic() {
+                    bridge.haptic(false, false)
+                }
                 override fun onTapDragArmedHaptic() {
-                    bridge.haptic(false)
+                    bridge.haptic(false, false)
                 }
                 override fun onLongPressRightBuzz() {
                     bridge.onCancelLongPressRing()
-                    bridge.haptic(true)
+                    bridge.haptic(true, false)
                 }
                 override fun onLongPressArmed() {
                     bridge.onCancelLongPressRing()
-                    bridge.liveStreamToScreen(bridge.cursorNormX(), bridge.cursorNormY())?.let {
-                        bridge.onDirectHoldArmedPos(it)
+                    if (bridge.currentState().feedbackPrefs.trackpadHoldRing) {
+                        bridge.liveStreamToScreen(bridge.cursorNormX(), bridge.cursorNormY())?.let {
+                            bridge.onDirectHoldArmedPos(it)
+                        }
                     }
                 }
                 override fun onLongPressCleared() {
                     bridge.onDirectHoldArmedPos(null)
                 }
                 override fun onRightClickHaptic() {
-                    bridge.haptic(true)
+                    bridge.haptic(true, false)
                 }
                 override fun onThreeFingerHaptic() {
-                    bridge.haptic(false)
+                    bridge.haptic(false, false)
                 }
                 override fun onRippleAtCursor(isRight: Boolean) {
+                    if (!bridge.currentState().feedbackPrefs.trackpadRipple) return
                     val rPos = bridge.liveStreamToScreen(bridge.cursorNormX(), bridge.cursorNormY()) ?: return
                     bridge.triggerRipple(rPos, isRight)
                 }
@@ -310,7 +317,7 @@ internal fun Modifier.trackpadGestureInput(
                 }
             },
         )
-        cancelPendingTapAction = { trackpadCtrl.cancelPendingTap() }
+        cancelPendingTapAction.value = trackpadCtrl::cancelPendingTap
 
     val directCtrl = DirectGestureController(
         touchSlop = touchSlop,
@@ -345,22 +352,31 @@ internal fun Modifier.trackpadGestureInput(
             }
             override fun onHoldArmed(pos: Offset) {
                 bridge.onCancelLongPressRing()
-                bridge.onDirectHoldArmedPos(pos)
+                if (bridge.currentState().feedbackPrefs.directHoldRing) {
+                    bridge.onDirectHoldArmedPos(pos)
+                }
             }
             override fun onHoldCleared() {
                 bridge.onDirectHoldArmedPos(null)
             }
+            override fun onTapHaptic() {
+                bridge.haptic(false, true)
+            }
             override fun onDragHaptic() {
-                bridge.haptic(false)
+                bridge.haptic(false, true)
             }
             override fun onDragStarted(pos: Offset) {
                 directEdgeDragPos = pos
-                bridge.onDirectDragPos(pos)
+                if (bridge.currentState().feedbackPrefs.directHoldRing) {
+                    bridge.onDirectDragPos(pos)
+                }
                 syncDirectEdgeAutoPan()
             }
             override fun onDragMoved(pos: Offset) {
                 directEdgeDragPos = pos
-                bridge.onDirectDragPos(pos)
+                if (bridge.currentState().feedbackPrefs.directHoldRing) {
+                    bridge.onDirectDragPos(pos)
+                }
                 syncDirectEdgeAutoPan()
             }
             override fun onDragEnded() {
@@ -370,12 +386,13 @@ internal fun Modifier.trackpadGestureInput(
             }
             override fun onHoldBuzz() {
                 bridge.onCancelLongPressRing()
-                bridge.haptic(true)
+                bridge.haptic(true, true)
             }
             override fun onThreeFingerHaptic() {
-                bridge.haptic(false)
+                bridge.haptic(false, true)
             }
             override fun onRipple(pos: Offset, isRight: Boolean) {
+                if (!bridge.currentState().feedbackPrefs.directRipple) return
                 bridge.triggerRipple(pos, isRight)
             }
             override fun onReleaseModifiers() = bridge.onReleaseModifiers()
@@ -481,7 +498,7 @@ internal fun Modifier.trackpadGestureInput(
             if (useDirect) {
                 if (onVideo) trackpadCtrl.flushPendingTap() else trackpadCtrl.cancelPendingTap()
                 directCtrl.onFirstDown(firstDown.position, firstDown.uptimeMillis, firstDown.id.value, onVideo)
-                if (onVideo && directCtrl.mode == DirectGesture.Pending) {
+                if (onVideo && directCtrl.mode == DirectGesture.Pending && st.feedbackPrefs.directHoldRing) {
                     bridge.onStartLongPressRing(firstDown.position, DIRECT_LONG_PRESS_MS)
                 }
                 try {
@@ -534,7 +551,7 @@ internal fun Modifier.trackpadGestureInput(
                 }
             }
             trackpadCtrl.onFirstDown(firstDown.position, trackpadDownMs, firstDown.id.value)
-            if (trackpadCtrl.mode == PadGesture.Pending) {
+            if (trackpadCtrl.mode == PadGesture.Pending && st.feedbackPrefs.trackpadHoldRing) {
                 bridge.liveStreamToScreen(bridge.cursorNormX(), bridge.cursorNormY())?.let {
                     bridge.onStartLongPressRing(it, GESTURE_LONG_PRESS_MS)
                 }
@@ -583,7 +600,7 @@ internal fun Modifier.trackpadGestureInput(
             }
         }
     } finally {
-        cancelPendingTapAction = null
+        cancelPendingTapAction.value = null
         bridge.onCancelLongPressRing()
         bridge.onCancelScrollFling()
         bridge.onDirectHoldArmedPos(null)

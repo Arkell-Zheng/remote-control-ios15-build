@@ -42,12 +42,11 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -318,7 +317,8 @@ private fun CursorUnlockPill(
     onToggleUnlock: () -> Unit,
     onSavePillPos: (KbmPillPos) -> Unit,
 ) {
-    val haptic = LocalHapticFeedback.current
+    val hapticContext = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     var pillSize by remember { mutableStateOf(IntSize.Zero) }
     var dragging by remember { mutableStateOf(false) }
     var dragDelta by remember { mutableStateOf(Offset.Zero) }
@@ -397,10 +397,11 @@ private fun CursorUnlockPill(
                     }
 
                     if (phase1 == true) {
+                        playTouchHaptic(hapticContext, currentFeedbackPrefs.uiHaptic)
                         latestOnToggle()
                         interactionTick++
                     } else if (phase1 == null && currentEvent.changes.any { it.id == pointerId && it.pressed }) {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        playTouchHaptic(hapticContext, currentFeedbackPrefs.uiHaptic)
                         val startBase = latestBaseOffset
                         val vw = latestViewport.width.toFloat()
                         val vh = latestViewport.height.toFloat()

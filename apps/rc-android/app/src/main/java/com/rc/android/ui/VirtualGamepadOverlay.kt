@@ -51,14 +51,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -66,16 +62,13 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import android.os.SystemClock
 import com.rc.android.input.ControlPlacement
 import com.rc.android.input.GamepadControlId
 import com.rc.android.input.GamepadNormalizer
-import com.rc.android.input.HapticRole
-import com.rc.android.input.HapticStyle
 import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.input.VirtualGamepadLayoutConfig
-import com.rc.android.input.VirtualGamepadLayoutStore
 import com.rc.android.model.GDRIVER_FAILED
+import com.rc.android.model.HapticLevel
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
 import com.rc.android.model.GDRIVER_UNKNOWN
@@ -211,25 +204,20 @@ fun VirtualGamepadOverlay(
             clearInputs()
         }
 
-        var lastPreviewMs by remember { mutableStateOf(0L) }
-
-        fun fireControlHaptic(id: GamepadControlId, role: HapticRole, preview: Boolean = false, cfg: VirtualGamepadLayoutConfig = layout) {
-            val p = cfg.placement(id)
-            VirtualGamepadHaptics.playKeyHaptic(
+        fun fireControlHaptic(id: GamepadControlId, preview: Boolean = false, cfg: VirtualGamepadLayoutConfig = layout) {
+            VirtualGamepadHaptics.play(
                 context = context,
-                role = role,
-                strength = p.hapticStrength,
-                style = p.hapticStyle,
+                level = cfg.placement(id).hapticLevel,
                 preview = preview,
             )
         }
 
-        fun setButton(id: GamepadControlId, bit: Int, down: Boolean, role: HapticRole = HapticRole.FACE) {
+        fun setButton(id: GamepadControlId, bit: Int, down: Boolean) {
             if (editDragMode) return
             val next = if (down) (buttons or bit) else (buttons and bit.inv())
             if (next != buttons) {
                 if (down) {
-                    fireControlHaptic(id, role)
+                    fireControlHaptic(id)
                 }
                 buttons = next
                 emitNow(b = next)
@@ -294,7 +282,7 @@ fun VirtualGamepadOverlay(
                                 onPressChange = { down ->
                                     val v = if (down) 255 else 0
                                     if (v != lt) {
-                                        if (down) fireControlHaptic(GamepadControlId.LEFT_SHOULDERS, HapticRole.SHOULDER)
+                                        if (down) fireControlHaptic(GamepadControlId.LEFT_SHOULDERS)
                                         lt = v
                                         emitNow(lTrig = v)
                                     }
@@ -304,7 +292,7 @@ fun VirtualGamepadOverlay(
                                 label = "LB",
                                 pressed = (buttons and GP_LB) != 0,
                                 enabled = !editDragMode,
-                                onPressChange = { setButton(GamepadControlId.LEFT_SHOULDERS, GP_LB, it, HapticRole.SHOULDER) },
+                                onPressChange = { setButton(GamepadControlId.LEFT_SHOULDERS, GP_LB, it) },
                             )
                         }
                     }
@@ -315,7 +303,7 @@ fun VirtualGamepadOverlay(
                                 label = "RB",
                                 pressed = (buttons and GP_RB) != 0,
                                 enabled = !editDragMode,
-                                onPressChange = { setButton(GamepadControlId.RIGHT_SHOULDERS, GP_RB, it, HapticRole.SHOULDER) },
+                                onPressChange = { setButton(GamepadControlId.RIGHT_SHOULDERS, GP_RB, it) },
                             )
                             VirtualShoulderButton(
                                 label = "RT",
@@ -324,7 +312,7 @@ fun VirtualGamepadOverlay(
                                 onPressChange = { down ->
                                     val v = if (down) 255 else 0
                                     if (v != rt) {
-                                        if (down) fireControlHaptic(GamepadControlId.RIGHT_SHOULDERS, HapticRole.SHOULDER)
+                                        if (down) fireControlHaptic(GamepadControlId.RIGHT_SHOULDERS)
                                         rt = v
                                         emitNow(rTrig = v)
                                     }
@@ -339,7 +327,7 @@ fun VirtualGamepadOverlay(
                             label = "L",
                             enabled = !editDragMode,
                             onEdgeHit = {
-                                fireControlHaptic(GamepadControlId.LEFT_STICK, HapticRole.STICK_EDGE)
+                                fireControlHaptic(GamepadControlId.LEFT_STICK)
                             },
                             onAxisChange = { rawX, rawY ->
                                 val nx = GamepadNormalizer.normalizeStickAxis(rawX, invert = false)
@@ -359,7 +347,7 @@ fun VirtualGamepadOverlay(
                             label = "R",
                             enabled = !editDragMode,
                             onEdgeHit = {
-                                fireControlHaptic(GamepadControlId.RIGHT_STICK, HapticRole.STICK_EDGE)
+                                fireControlHaptic(GamepadControlId.RIGHT_STICK)
                             },
                             onAxisChange = { rawX, rawY ->
                                 val nx = GamepadNormalizer.normalizeStickAxis(rawX, invert = false)
@@ -377,7 +365,7 @@ fun VirtualGamepadOverlay(
                         VirtualDpadCluster(
                             buttons = buttons,
                             enabled = !editDragMode,
-                            onButtonChange = { bit, down -> setButton(GamepadControlId.DPAD, bit, down, HapticRole.FACE) },
+                            onButtonChange = { bit, down -> setButton(GamepadControlId.DPAD, bit, down) },
                         )
                     }
 
@@ -385,7 +373,7 @@ fun VirtualGamepadOverlay(
                         VirtualAbxyCluster(
                             buttons = buttons,
                             enabled = !editDragMode,
-                            onButtonChange = { bit, down -> setButton(GamepadControlId.ABXY, bit, down, HapticRole.FACE) },
+                            onButtonChange = { bit, down -> setButton(GamepadControlId.ABXY, bit, down) },
                         )
                     }
 
@@ -395,13 +383,13 @@ fun VirtualGamepadOverlay(
                                 label = "BACK",
                                 pressed = (buttons and GP_BACK) != 0,
                                 enabled = !editDragMode,
-                                onPressChange = { setButton(GamepadControlId.MENU_KEYS, GP_BACK, it, HapticRole.FACE) },
+                                onPressChange = { setButton(GamepadControlId.MENU_KEYS, GP_BACK, it) },
                             )
                             VirtualPillButton(
                                 label = "START",
                                 pressed = (buttons and GP_START) != 0,
                                 enabled = !editDragMode,
-                                onPressChange = { setButton(GamepadControlId.MENU_KEYS, GP_START, it, HapticRole.FACE) },
+                                onPressChange = { setButton(GamepadControlId.MENU_KEYS, GP_START, it) },
                             )
                         }
                     }
@@ -411,7 +399,7 @@ fun VirtualGamepadOverlay(
                             label = "L3",
                             pressed = (buttons and GP_LTHUMB) != 0,
                             enabled = !editDragMode,
-                            onPressChange = { setButton(GamepadControlId.L3, GP_LTHUMB, it, HapticRole.THUMB) },
+                            onPressChange = { setButton(GamepadControlId.L3, GP_LTHUMB, it) },
                         )
                     }
 
@@ -420,7 +408,7 @@ fun VirtualGamepadOverlay(
                             label = "R3",
                             pressed = (buttons and GP_RTHUMB) != 0,
                             enabled = !editDragMode,
-                            onPressChange = { setButton(GamepadControlId.R3, GP_RTHUMB, it, HapticRole.THUMB) },
+                            onPressChange = { setButton(GamepadControlId.R3, GP_RTHUMB, it) },
                         )
                     }
                 }
@@ -570,136 +558,55 @@ fun VirtualGamepadOverlay(
                         )
                     }
 
-                    // Row 3: Context-aware per-control haptic settings (Plan A)
-                    if (selectedControl.isStick) {
-                        val edgeOn = selPlacement.hapticStyle != HapticStyle.OFF
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            EditorChip(
-                                label = if (isZh) "边缘轻磕" else "Edge Tick",
-                                active = edgeOn,
-                                onClick = {
-                                    val nextStyle = if (edgeOn) HapticStyle.OFF else HapticStyle.CRISP
-                                    val updated = layout.withControl(selectedControl, selPlacement.copy(hapticStyle = nextStyle))
-                                    updateLayout(updated)
-                                    if (nextStyle != HapticStyle.OFF) {
-                                        fireControlHaptic(selectedControl, HapticRole.STICK_EDGE, preview = true, cfg = updated)
-                                    }
-                                },
-                            )
-                            val pct = if (edgeOn) (selPlacement.hapticStrength * 100).roundToInt() else 0
-                            Text(
-                                text = if (isZh) "力度 ${if (pct == 0) "关" else "$pct%"}" else "Force ${if (pct == 0) "Off" else "$pct%"}",
-                                color = Color(0xCCFFFFFF),
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                            )
-                            Slider(
-                                value = if (edgeOn) selPlacement.hapticStrength else 0f,
-                                enabled = edgeOn,
-                                onValueChange = { next ->
-                                    val updated = layout.withControl(selectedControl, selPlacement.copy(hapticStrength = next))
-                                    updateLayout(updated)
-                                    val now = SystemClock.elapsedRealtime()
-                                    if (next > 0.01f && now - lastPreviewMs >= 120L) {
-                                        lastPreviewMs = now
-                                        fireControlHaptic(selectedControl, HapticRole.STICK_EDGE, preview = true, cfg = updated)
-                                    }
-                                },
-                                valueRange = 0f..1f,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Color.White,
-                                    activeTrackColor = Color(0xFF5AC8FA),
-                                    inactiveTrackColor = Color(0x38FFFFFF),
-                                ),
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    } else {
-                        val ctrlRole = when (selectedControl) {
-                            GamepadControlId.LEFT_SHOULDERS, GamepadControlId.RIGHT_SHOULDERS -> HapticRole.SHOULDER
-                            GamepadControlId.L3, GamepadControlId.R3 -> HapticRole.THUMB
-                            else -> HapticRole.FACE
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Text(
-                                text = if (isZh) "手感" else "Feel",
-                                color = Color(0xBBFFFFFF),
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                            )
-                            for (style in HapticStyle.entries) {
-                                EditorChip(
-                                    label = style.label(isZh),
-                                    active = selPlacement.hapticStyle == style,
-                                    onClick = {
-                                        val nextStr = if (style != HapticStyle.OFF && selPlacement.hapticStrength <= 0.01f) 0.6f else selPlacement.hapticStrength
-                                        val updated = layout.withControl(
-                                            selectedControl,
-                                            selPlacement.copy(hapticStyle = style, hapticStrength = nextStr),
-                                        )
-                                        updateLayout(updated)
-                                        if (style != HapticStyle.OFF) {
-                                            fireControlHaptic(selectedControl, ctrlRole, preview = true, cfg = updated)
-                                        }
-                                    },
-                                )
+                    // Row 3: Unified 4-tier per-control haptic settings for both sticks and buttons
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = if (isZh) "震感" else "Haptic",
+                            color = Color(0xBBFFFFFF),
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                        )
+                        for (level in HapticLevel.entries) {
+                            val tierLabel = when (level) {
+                                HapticLevel.OFF -> if (isZh) "无" else "Off"
+                                HapticLevel.LIGHT -> if (isZh) "轻" else "Light"
+                                HapticLevel.MEDIUM -> if (isZh) "中" else "Med"
+                                HapticLevel.STRONG -> if (isZh) "强" else "Strong"
                             }
-                            Spacer(modifier = Modifier.weight(1f))
                             EditorChip(
-                                label = if (isZh) "同步全部" else "Apply All",
-                                active = false,
+                                label = tierLabel,
+                                active = selPlacement.hapticLevel == level,
+                                haptic = false,
                                 onClick = {
-                                    val updated = layout.withAllButtonHaptics(selPlacement.hapticStyle, selPlacement.hapticStrength)
+                                    val updated = layout.withControl(
+                                        selectedControl,
+                                        selPlacement.copy(hapticLevel = level),
+                                    )
                                     updateLayout(updated)
-                                    if (selPlacement.hapticStyle != HapticStyle.OFF) {
-                                        fireControlHaptic(selectedControl, ctrlRole, preview = true, cfg = updated)
+                                    if (level != HapticLevel.OFF) {
+                                        VirtualGamepadHaptics.play(context, level, preview = true)
                                     }
                                 },
                             )
                         }
-
-                        if (selPlacement.hapticStyle != HapticStyle.OFF) {
-                            val pct = (selPlacement.hapticStrength * 100).roundToInt()
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = if (isZh) "力度 $pct%" else "Force $pct%",
-                                    color = Color(0xCCFFFFFF),
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                )
-                                Slider(
-                                    value = selPlacement.hapticStrength,
-                                    onValueChange = { next ->
-                                        val updated = layout.withControl(selectedControl, selPlacement.copy(hapticStrength = next))
-                                        updateLayout(updated)
-                                        val now = SystemClock.elapsedRealtime()
-                                        if (next > 0.01f && now - lastPreviewMs >= 120L) {
-                                            lastPreviewMs = now
-                                            fireControlHaptic(selectedControl, ctrlRole, preview = true, cfg = updated)
-                                        }
-                                    },
-                                    valueRange = 0.05f..1f,
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = Color.White,
-                                        activeTrackColor = Color(0xFF5AC8FA),
-                                        inactiveTrackColor = Color(0x38FFFFFF),
-                                    ),
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
+                        Spacer(modifier = Modifier.weight(1f))
+                        EditorChip(
+                            label = if (isZh) "全部应用" else "Apply All",
+                            active = false,
+                            haptic = false,
+                            onClick = {
+                                val level = selPlacement.hapticLevel
+                                val updated = layout.withAllHaptics(level)
+                                updateLayout(updated)
+                                if (level != HapticLevel.OFF) {
+                                    VirtualGamepadHaptics.play(context, level, preview = true)
+                                }
+                            },
+                        )
                     }
 
                     Text(
@@ -734,6 +641,7 @@ private fun EditableGamepadAnchor(
     var measured by remember { mutableStateOf(IntSize.Zero) }
     var dragging by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val latestSelect by rememberUpdatedState(onSelect)
     val latestDrag by rememberUpdatedState(onDragDelta)
 
@@ -791,13 +699,7 @@ private fun EditableGamepadAnchor(
                                 onDragStart = {
                                     dragging = true
                                     latestSelect()
-                                    VirtualGamepadHaptics.playKeyHaptic(
-                                        context = context,
-                                        role = HapticRole.SHOULDER,
-                                        strength = 0.7f,
-                                        style = HapticStyle.CRISP,
-                                        preview = true,
-                                    )
+                                    playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                                 },
                                 onDragEnd = { dragging = false },
                                 onDragCancel = { dragging = false },
@@ -837,6 +739,7 @@ private fun EditableGamepadAnchor(
 private fun EditorChip(
     label: String,
     active: Boolean,
+    haptic: Boolean = true,
     onClick: () -> Unit,
 ) {
     val bg = if (active) Color(0x4434C759) else Color(0x22FFFFFF)
@@ -846,7 +749,7 @@ private fun EditorChip(
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(999.dp))
-            .liquidPress(pressedScale = 0.94f) { onClick() }
+            .liquidPress(pressedScale = 0.94f, haptic = haptic) { onClick() }
             .padding(horizontal = 9.dp, vertical = 5.dp),
     ) {
         Text(

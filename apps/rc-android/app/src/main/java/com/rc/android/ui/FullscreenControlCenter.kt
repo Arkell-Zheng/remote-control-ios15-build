@@ -77,13 +77,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -102,6 +100,7 @@ import com.rc.android.input.KbmProfile
 import com.rc.android.input.VirtualGamepadHaptics
 import com.rc.android.input.VirtualGamepadLayoutConfig
 import com.rc.android.model.AudioState
+import com.rc.android.model.FeedbackPrefs
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
@@ -125,6 +124,7 @@ internal enum class ControlCenterPage {
     KeyboardMouseProfiles,
     Security,
     KeyboardShortcuts,
+    TouchFeedback,
     Guide,
 }
 
@@ -181,6 +181,8 @@ internal fun FullscreenControlCenterPopover(
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
+    onUpdateFeedbackPrefs: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit = {},
+    onResetFeedbackPrefs: () -> Unit = {},
     morphOrder: List<String>,
     onMorphOrderChange: (List<String>) -> Unit,
     customMorphKeys: List<MorphShortcutDef>,
@@ -352,6 +354,13 @@ internal fun FullscreenControlCenterPopover(
                         onResetDefault = onResetMorphShortcuts,
                         onShowToast = onShowToast,
                         macHost = state.hostMac,
+                    )
+
+                    ControlCenterPage.TouchFeedback -> ControlCenterTouchFeedbackPage(
+                        prefs = state.feedbackPrefs,
+                        onUpdate = onUpdateFeedbackPrefs,
+                        onReset = onResetFeedbackPrefs,
+                        onBack = { onNavigate(ControlCenterPage.Root) },
                     )
 
                     ControlCenterPage.Guide -> ControlCenterGuidePage(
@@ -589,6 +598,17 @@ private fun ControlCenterRootPage(
             onCheckedChange = onToggleEdgeAutoHide,
         )
         P2NavRow(
+            icon = Icons.Rounded.Tune,
+            title = s.secTouchFeedback,
+            subtitle = s.fbNavSubtitle,
+            summary = if (state.feedbackPrefs == FeedbackPrefs()) {
+                if (s.isEn) "Default" else "默认"
+            } else {
+                if (s.isEn) "Custom" else "已自定义"
+            },
+            onClick = { onNavigate(ControlCenterPage.TouchFeedback) },
+        )
+        P2NavRow(
             icon = Icons.Rounded.TouchApp,
             title = if (s.isEn) "Gesture & UI Guide" else "操作指南",
             subtitle = if (state.hostMac) {
@@ -600,6 +620,25 @@ private fun ControlCenterRootPage(
                 if (s.isEn) "Trackpad" else "触控板"
             },
             onClick = { onNavigate(ControlCenterPage.Guide) },
+        )
+    }
+}
+
+@Composable
+private fun ControlCenterTouchFeedbackPage(
+    prefs: FeedbackPrefs,
+    onUpdate: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit,
+    onReset: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val s = RcL10n.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        P2SubHeader(title = s.secTouchFeedback, onBack = onBack)
+        FeedbackMatrix(
+            prefs = prefs,
+            onUpdate = onUpdate,
+            onReset = onReset,
+            darkOverlay = true,
         )
     }
 }
@@ -1574,7 +1613,8 @@ private fun P2Switch(
     onDisabledClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val trackW = 36.dp
     val trackH = 20.dp
     val pad = 2.dp
@@ -1612,7 +1652,7 @@ private fun P2Switch(
                 indication = null,
             ) {
                 if (enabled) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                     onCheckedChange(!checked)
                 } else {
                     onDisabledClick?.invoke()
@@ -1640,7 +1680,8 @@ internal fun P2SegmentedBar(
 ) {
     if (options.isEmpty()) return
     val currentOnSelect by rememberUpdatedState(onSelect)
-    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val selectedIndex = options.indexOfFirst { it.first == selectedValue }.coerceAtLeast(0)
     val thumbPosState = animateFloatAsState(
         targetValue = selectedIndex.toFloat(),
@@ -1685,7 +1726,7 @@ internal fun P2SegmentedBar(
                                 indication = null,
                             ) {
                                 if (!selected) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                                     currentOnSelect(value)
                                 }
                             }
@@ -1725,7 +1766,8 @@ private fun P2AudioSliderRow(
     onToggleMute: () -> Unit,
     onSetVolume: (Int, Boolean) -> Unit,
 ) {
-    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val currentOnSetVolume by rememberUpdatedState(onSetVolume)
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf(volume / 100f) }
@@ -1775,7 +1817,7 @@ private fun P2AudioSliderRow(
             onDragStart = { frac ->
                 dragging = true
                 dragFraction = frac
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                 currentOnSetVolume((frac * 100f).roundToInt().coerceIn(0, 100), false)
             },
             onDragMove = { frac, changed ->

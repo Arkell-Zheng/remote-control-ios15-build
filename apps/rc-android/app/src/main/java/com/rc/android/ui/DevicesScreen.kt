@@ -83,6 +83,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.withFrameNanos
@@ -103,11 +104,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.TextRange
@@ -292,7 +292,8 @@ fun DevicesScreen(
                 }
 
             val density = LocalDensity.current
-            val haptics = LocalHapticFeedback.current
+            val context = LocalContext.current
+            val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
             val pullFraction = pullState.distanceFraction.coerceAtLeast(0f)
             val readyToRefresh = pullFraction >= 1f && !isRefreshing
             // Pure continuous iOS rubber-band displacement: the entire device list tracks the finger
@@ -307,7 +308,7 @@ fun DevicesScreen(
 
             LaunchedEffect(readyToRefresh) {
                 if (readyToRefresh) {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                 }
             }
 
@@ -892,7 +893,8 @@ private fun DevicesAddButton(
     onLongClick: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val plusScaleState = animateFloatAsState(
@@ -928,11 +930,11 @@ private fun DevicesAddButton(
                 interactionSource = interaction,
                 indication = null,
                 onClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                     onClick()
                 },
                 onLongClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                     onLongClick()
                 },
             ),

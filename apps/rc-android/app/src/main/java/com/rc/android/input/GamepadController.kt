@@ -459,11 +459,21 @@ class GamepadController(
         }
     }
 
+    // The first key or motion can register a controller before the hotplug notification.
+    private inline fun <T> withDeviceRegistration(block: () -> T): T = synchronized(lock) {
+        val wasVirtual = pipeline.isVirtualActive() && pipeline.deviceIdForSlot(0) == GamepadPipeline.NO_DEVICE
+        val result = block()
+        if (wasVirtual && pipeline.deviceIdForSlot(0) != GamepadPipeline.NO_DEVICE) {
+            VirtualGamepadHaptics.stopGameRumble(appContext)
+        }
+        result
+    }
+
     private val deviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {
             val dev = InputDevice.getDevice(deviceId) ?: return
             if (!GamepadNormalizer.isGamepadSource(dev.sources)) return
-            val count = synchronized(lock) {
+            val count = withDeviceRegistration {
                 pipeline.registerDevice(deviceId)
                 pipeline.physicalCount()
             }
@@ -499,7 +509,7 @@ class GamepadController(
 
     fun scanConnectedDevices() {
         val ids = runCatching { InputDevice.getDeviceIds() }.getOrNull() ?: return
-        val count = synchronized(lock) {
+        val count = withDeviceRegistration {
             for (id in ids) {
                 val dev = InputDevice.getDevice(id) ?: continue
                 if (GamepadNormalizer.isGamepadSource(dev.sources)) {
@@ -521,7 +531,7 @@ class GamepadController(
             KeyEvent.ACTION_UP -> false
             else -> return false
         }
-        val (consumed, count) = synchronized(lock) {
+        val (consumed, count) = withDeviceRegistration {
             val ok = pipeline.onKey(event.deviceId, event.keyCode, isDown)
             ok to pipeline.physicalCount()
         }
@@ -532,7 +542,7 @@ class GamepadController(
     fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (!GamepadNormalizer.isGamepadSource(event.source)) return false
         if (event.action != MotionEvent.ACTION_MOVE) return false
-        val (consumed, count) = synchronized(lock) {
+        val (consumed, count) = withDeviceRegistration {
             val ok = pipeline.onAxes(
                 deviceId = event.deviceId,
                 axisX = event.getAxisValue(MotionEvent.AXIS_X),
@@ -558,6 +568,7 @@ class GamepadController(
     fun setVirtualActive(active: Boolean) {
         synchronized(lock) {
             pipeline.setVirtualActive(active)
+            if (!active) VirtualGamepadHaptics.stopGameRumble(appContext)
         }
     }
 
@@ -580,6 +591,7 @@ class GamepadController(
         val count = synchronized(lock) {
             cancelFlushLocked()
             pipeline.disconnectAll()
+            VirtualGamepadHaptics.stopGameRumble(appContext)
             pipeline.physicalCount()
         }
         onPhysicalCountChanged(count)
@@ -592,9 +604,13 @@ class GamepadController(
      */
     fun onRumble(slot: Int, largeMotor: Int, smallMotor: Int) {
         val amp = maxOf(largeMotor, smallMotor).coerceIn(0, 255)
-        val (deviceId, useVirtualFallback) = synchronized(lock) {
+        val deviceId = synchronized(lock) {
             val id = pipeline.deviceIdForSlot(slot)
-            id to (id == GamepadPipeline.NO_DEVICE && slot == 0 && pipeline.isVirtualActive())
+            // Keep the fallback decision and playback atomic with stop and slot-0 takeover.
+            if (id == GamepadPipeline.NO_DEVICE && slot == 0 && pipeline.isVirtualActive()) {
+                VirtualGamepadHaptics.playGameRumble(appContext, largeMotor, smallMotor)
+            }
+            id
         }
 
         if (deviceId != GamepadPipeline.NO_DEVICE) {
@@ -610,11 +626,6 @@ class GamepadController(
                     }
                 }
             }
-            return
-        }
-
-        if (useVirtualFallback) {
-            VirtualGamepadHaptics.playGameRumble(appContext, largeMotor, smallMotor)
         }
     }
 

@@ -131,6 +131,7 @@ import com.rc.android.input.VirtualKbmHapticsPlayer
 import com.rc.android.input.VirtualKbmTemplates
 import com.rc.android.input.gameMouseCursor
 import com.rc.android.model.AppLayer
+import com.rc.android.model.FeedbackPrefs
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
@@ -223,6 +224,8 @@ fun FullscreenScreen(
     onToggleOrientation: () -> Unit,
     onSetTouchMode: (TouchMode) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
+    onUpdateFeedbackPrefs: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit = {},
+    onResetFeedbackPrefs: () -> Unit = {},
     onTouchFrame: (IntArray) -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
@@ -300,6 +303,7 @@ fun FullscreenScreen(
 
     var lastCapsuleTouchMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var capsuleDimmed by remember { mutableStateOf(false) }
+    val cancelPendingTapAction = remember { mutableStateOf<(() -> Unit)?>(null) }
     var cancelTapSignal by remember { mutableIntStateOf(0) }
     var motionJob by remember { mutableStateOf<Job?>(null) }
     var snapJob by remember { mutableStateOf<Job?>(null) }
@@ -325,13 +329,14 @@ fun FullscreenScreen(
     val morphCtx = LocalContext.current
     val hostComposeView = LocalView.current
     val sendNativeFrame by rememberUpdatedState(onTouchFrame)
+    val currentFeedbackPrefs by rememberUpdatedState(state.feedbackPrefs)
     val nativeInput = remember(hostComposeView) {
         NativeTouchInput(
             schedule = { hostComposeView.postOnAnimation(it) },
             send = { sendNativeFrame(it) },
             scheduleDelayed = { r, ms -> hostComposeView.postDelayed(r, ms) },
             cancelDelayed = { r -> hostComposeView.removeCallbacks(r) },
-            onHoldHaptic = { playTouchHaptic(morphCtx, heavy = true) },
+            onHoldHaptic = { playTouchHaptic(morphCtx, currentFeedbackPrefs.nativeTouchHaptic) },
         )
     }
     // A Mac host has its own shortcut catalogue, order and custom keys; a Windows host keeps MorphKeyStore's.
@@ -409,6 +414,7 @@ fun FullscreenScreen(
             },
             scheduler = kbmTimers,
             onHaptic = { cue, level -> kbmHapticsPlayer.play(level, cue) },
+            onBlankHaptic = { kbmHapticsPlayer.play(currentFeedbackPrefs.keyboardWheelHaptic) },
         )
     }
     if (kbmOpen) {
@@ -652,6 +658,7 @@ fun FullscreenScreen(
         // in the focus event itself, not on a later composition after new input could arrive.
         val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
             if (!focused) {
+                cancelPendingTapAction.value?.invoke()
                 cancelScrollFling()
                 externalMouseActive = false
                 nativeInput.cancel()
@@ -1290,7 +1297,11 @@ fun FullscreenScreen(
         FullscreenGestureBridge(
             scope = scope,
             density = density,
-            haptic = { heavy -> playTouchHaptic(context, heavy) },
+            haptic = { _, isDirect ->
+                val level = if (isDirect) currentState.feedbackPrefs.directHaptic
+                else currentState.feedbackPrefs.trackpadHaptic
+                playTouchHaptic(context, level)
+            },
             doubleTapMaxDistPx = doubleTapMaxDistPx,
             zoomScale = { zoomScale },
             imeLiftY = { imeLift.value },
@@ -1433,6 +1444,7 @@ fun FullscreenScreen(
                         allowDirectMultiTouch = true,
                         nativeInteractive = nativeInteractive,
                         bridge = gestureBridge,
+                        cancelPendingTapAction = cancelPendingTapAction,
                         cancelTapSignal = cancelTapSignal,
                     ),
             ) {
@@ -1856,6 +1868,8 @@ fun FullscreenScreen(
                 },
                 edgeAutoHide = edgeAutoHide,
                 onNativeMultiTouchChange = onNativeMultiTouchChange,
+                onUpdateFeedbackPrefs = onUpdateFeedbackPrefs,
+                onResetFeedbackPrefs = onResetFeedbackPrefs,
                 onToggleEdgeAutoHide = { next ->
                     edgeAutoHide = next
                     CapsuleLayoutStore.setEdgeAutoHide(context, next)
@@ -1920,7 +1934,7 @@ fun FullscreenScreen(
         val wheelSidePad = if (isLandscape) 22.dp else 18.dp
         val wheelBottomPad = if (isLandscape) 26.dp else 32.dp
         AnimatedVisibility(
-            visible = viewport.isZoomed && state.touchMode == TouchMode.Trackpad && !menuExpanded && !state.virtualGamepadOpen && !state.virtualKbmOpen,
+            visible = state.feedbackPrefs.showPanWheel && viewport.isZoomed && state.touchMode == TouchMode.Trackpad && !menuExpanded && !state.virtualGamepadOpen && !state.virtualKbmOpen,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.82f,
                 animationSpec = spring(
@@ -2000,7 +2014,7 @@ fun FullscreenScreen(
         val wheelMinOffY = (topSafePx - wheelBaseY).coerceAtMost(0f)
         val wheelMaxOffY = (screenH - wheelSizePx - bottomSafePx - wheelBaseY).coerceAtLeast(0f)
         AnimatedVisibility(
-            visible = !menuExpanded && !state.virtualGamepadOpen && !state.virtualKbmOpen && !nativeMode,
+            visible = state.feedbackPrefs.showScrollWheel && !menuExpanded && !state.virtualGamepadOpen && !state.virtualKbmOpen && !nativeMode,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.84f,
                 animationSpec = spring(
@@ -2226,7 +2240,7 @@ fun FullscreenScreen(
                         val startY = latestCurMorphY
                         val startFinger = lastRoot
                         morphDragPos = Offset(startX, startY)
-                        playTouchHaptic(context)
+                        playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                         try {
                             while (true) {
                                 val ev = awaitPointerEvent(PointerEventPass.Initial)

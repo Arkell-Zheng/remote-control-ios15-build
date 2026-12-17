@@ -122,15 +122,14 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
@@ -250,7 +249,7 @@ fun HubScreen(
 
     // P2 Hub Mission Control Card Fling state (long-press-drag window card -> monitor pill or TV preview)
     val s = RcL10n.current
-    val haptics = LocalHapticFeedback.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val density = LocalDensity.current
     val flingEnabled = state.sessionPhase == SessionPhase.Connected && state.monitors.size >= 2
     var hubRootOrigin by remember { mutableStateOf(Offset.Zero) }
@@ -266,7 +265,7 @@ fun HubScreen(
     val latestOnFocusWindow by rememberUpdatedState(onFocusWindow)
     val latestOnMoveWindowToMonitor by rememberUpdatedState(onMoveWindowToMonitor)
 
-    val hubCtx = androidx.compose.ui.platform.LocalContext.current
+    val hubCtx = LocalContext.current
     var showHubFlingTutorial by remember { mutableStateOf(false) }
 
     LaunchedEffect(flingEnabled, state.windows.isNotEmpty()) {
@@ -317,7 +316,7 @@ fun HubScreen(
     }
 
     val handleFlingStart: (RunningWindowItem, Offset) -> Unit = { win, rootPos ->
-        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
         flingWindow = win
         flingFingerRoot = rootPos
         flingTarget = resolveFlingTarget(rootPos)
@@ -328,7 +327,7 @@ fun HubScreen(
         val nextTarget = resolveFlingTarget(rootPos)
         if (nextTarget != flingTarget) {
             if (nextTarget != null) {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
             }
             flingTarget = nextTarget
         }
@@ -349,7 +348,7 @@ fun HubScreen(
             val targetMonIdx = droppedTarget.targetMonitorIndex
             val targetMon = st.monitors.firstOrNull { it.index == targetMonIdx }
             if (targetMon != null) {
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
                 val monTitle = s.monitorTitle(targetMon.index, targetMon.primary, targetMon.isVirtual, targetMon.slot)
                 val winLabel = droppedWin.title.ifBlank { droppedWin.appName }
                 if (droppedWin.monitor == targetMonIdx) {
@@ -2580,14 +2579,15 @@ private fun DockItemTile(
     onClick: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
 
     // Subtle tactile haptic right when the finger pinches down
     LaunchedEffect(pressed) {
         if (pressed) {
-            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
         }
     }
 

@@ -30,6 +30,7 @@ protocol TrackpadCallbacks: AnyObject {
     func onLocalPinchPan(centroid: CGPoint, prevCentroid: CGPoint?, span: CGFloat, prevSpan: CGFloat)
     func sendWheel(delta: Int, horizontal: Bool)
     func onTapDragArmedHaptic()
+    func onTapHaptic()
     func onLongPressRightBuzz()
     func onRightClickHaptic()
     func onThreeFingerHaptic()
@@ -42,6 +43,7 @@ protocol TrackpadCallbacks: AnyObject {
 }
 
 extension TrackpadCallbacks {
+    func onTapHaptic() {}
     func onScrollFling(vx: CGFloat, vy: CGFloat) {}
 }
 
@@ -79,6 +81,7 @@ final class TrackpadGestureController {
     private(set) var leftButtonDown = false
 
     private var startPos = CGPoint.zero
+    private var suppressTap = false
     private var downTime: Int64 = 0
     private var prevSinglePos = CGPoint.zero
     private var prevMoveMs: Int64 = 0
@@ -131,6 +134,7 @@ final class TrackpadGestureController {
         guard let tap = pendingTap else { return }
         pendingTap = nil
         callbacks.cancelPendingTapFlush()
+        callbacks.onTapHaptic()
         callbacks.sendMouseMove(nx: tap.cursor.x, ny: tap.cursor.y)
         callbacks.sendMouseButton(button: 0, down: true)
         callbacks.sendMouseButton(button: 0, down: false)
@@ -150,7 +154,8 @@ final class TrackpadGestureController {
         }
     }
 
-    func onFirstDown(pos: CGPoint, nowMs: Int64) {
+    func onFirstDown(pos: CGPoint, nowMs: Int64, suppressTap: Bool = false) {
+        self.suppressTap = suppressTap
         startPos = pos
         downTime = nowMs
         prevSinglePos = pos
@@ -161,6 +166,7 @@ final class TrackpadGestureController {
         twoFingerTapEligible = false
         scrollEmitter.reset()
 
+        if suppressTap { cancelPendingTap() }
         if let tap = pendingTap {
             let withinTime = (nowMs &- tap.upMs) <= doubleTapWindowMs
             let withinDist = distance(pos, tap.upPos) <= doubleTapMaxDistPx
@@ -223,7 +229,7 @@ final class TrackpadGestureController {
             let span = distance(pressed[0], pressed[1])
             switch mode {
             case .pending, .trackpadMove, .tapDragArmed, .dragging, .longPressed:
-                twoFingerTapEligible = mode == .pending && (nowMs &- downTime) <= twoFingerTapLimitMs
+                twoFingerTapEligible = !suppressTap && mode == .pending && (nowMs &- downTime) <= twoFingerTapLimitMs
                 mode = .twoPending
                 multiDownMs = nowMs
                 multiStartCentroid = centroid
@@ -315,6 +321,7 @@ final class TrackpadGestureController {
     private func finishOnAllUp(upMs: Int64) {
         switch mode {
         case .pending:
+            guard !suppressTap else { break }
             let cursor = callbacks.currentCursor()
             nextTapToken &+= 1
             let token = nextTapToken
@@ -399,6 +406,7 @@ protocol DirectCallbacks: AnyObject {
     func onDragMoved(pos: CGPoint)
     func onDragEnded()
     func onHoldBuzz()
+    func onTapHaptic()
     func onThreeFingerHaptic()
     func onRipple(pos: CGPoint, isRight: Bool)
     func onReleaseModifiers()
@@ -407,6 +415,7 @@ protocol DirectCallbacks: AnyObject {
 }
 
 extension DirectCallbacks {
+    func onTapHaptic() {}
     func onScrollFling(vx: CGFloat, vy: CGFloat) {}
 }
 
@@ -436,6 +445,7 @@ final class DirectGestureController {
     private(set) var leftButtonDown = false
 
     private var startPos = CGPoint.zero
+    private var suppressTap = false
     private var tapTargetPos = CGPoint.zero
     private var isMultiTapCandidate = false
     private var lastTapAnchorPos: CGPoint?
@@ -477,7 +487,8 @@ final class DirectGestureController {
         return max(longPressTimeoutMs &- (nowMs &- downMs), 1)
     }
 
-    func onFirstDown(pos: CGPoint, nowMs: Int64) {
+    func onFirstDown(pos: CGPoint, nowMs: Int64, suppressTap: Bool = false) {
+        self.suppressTap = suppressTap
         startPos = pos
         downMs = nowMs
         lastDragPos = pos
@@ -487,7 +498,7 @@ final class DirectGestureController {
         twoFingerTapEligible = false
         scrollEmitter.reset()
 
-        if let anchor = lastTapAnchorPos,
+        if !suppressTap, let anchor = lastTapAnchorPos,
            nowMs >= lastTapUpMs,
            (nowMs &- lastTapUpMs) <= doubleTapWindowMs,
            distance(pos, anchor) <= doubleTapMaxDistPx {
@@ -545,7 +556,7 @@ final class DirectGestureController {
             let span = distance(pressed[0], pressed[1])
             switch mode {
             case .pending, .drag, .hold:
-                twoFingerTapEligible = mode == .pending && (nowMs &- downMs) <= twoFingerTapLimitMs
+                twoFingerTapEligible = !suppressTap && mode == .pending && (nowMs &- downMs) <= twoFingerTapLimitMs
                 mode = .twoPending
                 multiDownMs = nowMs
                 multiStartCentroid = centroid
@@ -638,8 +649,10 @@ final class DirectGestureController {
     private func finishOnAllUp(upMs: Int64) {
         switch mode {
         case .pending:
+            guard !suppressTap else { break }
             lastTapAnchorPos = tapTargetPos
             lastTapUpMs = upMs
+            callbacks.onTapHaptic()
             callbacks.onRipple(pos: tapTargetPos, isRight: false)
             callbacks.onMouseTo(pos: tapTargetPos)
             callbacks.sendMouseButton(button: 0, down: true)

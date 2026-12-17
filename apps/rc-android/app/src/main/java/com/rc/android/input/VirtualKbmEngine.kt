@@ -146,6 +146,7 @@ internal class DefaultKbmGestureEngine(
         ).toFloat()
     },
     private val onHaptic: (KbmHapticCue, KbmControlHaptic) -> Unit = { _, _ -> },
+    private val onBlankHaptic: (KbmHapticCue) -> Unit = {},
 ) : KbmGestureEngine {
     private class Pointer(
         val id: Long, val control: KbmControl?, val startX: Float, val startY: Float, val startMs: Long,
@@ -276,10 +277,15 @@ internal class DefaultKbmGestureEngine(
             val (x, y) = checkNotNull(state.value.wheelCenterPx)
             if (hypot(xPx - x, yPx - y) <= wheel.scale * density * KbmWheelMath.RADIUS_DP) {
                 val sector = KbmWheelMath.sector(xPx - x, yPx - y, density)
-                if (sector != null) {
-                    onHaptic(KbmHapticCue.KEY_CLICK, wheel.haptic)
+                val binding = if (sector != null) {
+                    wheel.sectors.firstOrNull { it.index == sector }?.binding
+                } else {
+                    null
                 }
-                select(wheel, sector)
+                if (binding != null) {
+                    onHaptic(KbmHapticCue.KEY_CLICK, wheel.haptic)
+                    tap(binding)
+                }
             }
             closeWheel()
             pointers[pointerId] = Pointer(pointerId, null, xPx, yPx, nowMs).apply { dismissWheel = true }
@@ -302,7 +308,7 @@ internal class DefaultKbmGestureEngine(
                 if (pointers.values.any { it.control?.type == KbmControlType.WHEEL }) return false
                 scheduler.scheduleOnce(p.timer, 140L) {
                     expand(p, false)
-                    trackWheel(p)
+                    trackWheel(p, suppressHaptic = true)
                 }
             }
             KbmControlType.LOOK_ORB -> {
@@ -331,12 +337,14 @@ internal class DefaultKbmGestureEngine(
             null -> when (mode) {
                 KbmCameraMode.PASSTHROUGH -> return false
                 KbmCameraMode.FPS_LOOK -> {
+                    onBlankHaptic(KbmHapticCue.LOOK_TOUCH)
                     ledger.look(pointerId)
                     if (profile?.blankTapMode != KbmBlankTapMode.OFF) {
                         val targetLedger = ledger
                         scheduler.scheduleOnce(p.timer, KBM_BLANK_HOLD_MS) {
-                            if (ledger === targetLedger && pointers[pointerId] === p && !p.dragging) {
+                            if (ledger === targetLedger && pointers[pointerId] === p && !p.dragging && !p.blankLongHeld) {
                                 p.blankLongHeld = true
+                                onBlankHaptic(KbmHapticCue.KEY_CLICK)
                                 val b = KbmBinding(mouseAction = KbmMouseAction.LMB)
                                 p.held = b
                                 ledger.bind(b, true)
@@ -492,13 +500,13 @@ internal class DefaultKbmGestureEngine(
         state.value = state.value.copy(expandedWheelControlId = wheel.id, wheelCenterPx = cx to cy, wheelTapLocked = tap)
     }
 
-    private fun trackWheel(p: Pointer) {
+    private fun trackWheel(p: Pointer, suppressHaptic: Boolean = false) {
         // Clamping the expanded wheel can move its center away from a stationary finger.
         if (!p.dragging && p.x == p.startX && p.y == p.startY) return
         p.dragging = true
         val (cx, cy) = checkNotNull(state.value.wheelCenterPx)
         val nextSector = KbmWheelMath.sector(p.x - cx, p.y - cy, density)
-        if (nextSector != null && nextSector != state.value.wheelHighlightSector) {
+        if (!suppressHaptic && nextSector != null && nextSector != state.value.wheelHighlightSector) {
             onHaptic(KbmHapticCue.WHEEL_TICK, checkNotNull(p.control).haptic)
         }
         state.value = state.value.copy(wheelHighlightSector = nextSector)
@@ -528,12 +536,14 @@ internal class DefaultKbmGestureEngine(
                 return true
             }
             KbmControlType.WHEEL -> {
+                var justExpanded = false
                 if (state.value.expandedWheelControlId == null) {
                     if (distance < KbmWheelMath.CANCEL_DP) return true
                     scheduler.cancel(p.timer)
                     expand(p, false)
+                    justExpanded = true
                 }
-                trackWheel(p)
+                trackWheel(p, suppressHaptic = justExpanded)
                 return true
             }
             KbmControlType.LOOK_ORB, KbmControlType.FIRE_AIM -> if (!p.dragging) {
@@ -551,6 +561,7 @@ internal class DefaultKbmGestureEngine(
                 KbmCameraMode.MMO_BLANK_RMB -> if (!p.dragging) {
                     if (distance < KBM_BLANK_DRAG_DP) return false
                     p.dragging = true
+                    onBlankHaptic(KbmHapticCue.LOOK_TOUCH)
                     ledger.look(pointerId)
                     holdRight(p)
                 }

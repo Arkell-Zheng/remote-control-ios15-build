@@ -53,6 +53,7 @@ import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
 import com.rc.android.model.CursorGlyph
 import com.rc.android.model.DeviceItem
+import com.rc.android.model.FeedbackPrefs
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_NOT_INSTALLED
@@ -763,6 +764,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
         val touchMode = TouchMode.fromPref(sp.getString("touch_mode", null))
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
+        val feedbackPrefs = loadFeedbackPrefs(appCtx)
         _ui.update {
             it.copy(
                 quality = QualityPrefs(showStatsHud = savedShowStatsHud),
@@ -770,6 +772,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 modelName = modelName,
                 themeMode = themeMode,
                 appLanguage = appLanguage,
+                feedbackPrefs = feedbackPrefs,
                 touchMode = touchMode,
                 nativeMultiTouch = sp.getBoolean("native_multi_touch", false),
                 fullscreenOrientation = fullscreenOrientation,
@@ -1122,6 +1125,43 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(fullscreenOrientation = pref) }
         appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
             ?.edit()?.putString("fullscreen_orientation", pref.prefValue)?.apply()
+    }
+
+    fun updateFeedbackPrefs(transform: (FeedbackPrefs) -> FeedbackPrefs) {
+        var next = FeedbackPrefs()
+        _ui.update { st ->
+            next = transform(st.feedbackPrefs)
+            if (next == st.feedbackPrefs) st else st.copy(feedbackPrefs = next)
+        }
+        appContext?.let { saveFeedbackPrefs(it, next) }
+    }
+
+    fun resetFeedbackPrefs() {
+        updateFeedbackPrefs { FeedbackPrefs() }
+    }
+
+    private fun loadFeedbackPrefs(ctx: Context): FeedbackPrefs {
+        val sp = ctx.getSharedPreferences(FeedbackPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+        return FeedbackPrefs.fromPrefReader(
+            readBool = { key, default -> sp.getBoolean(key, default) },
+            readString = { key -> sp.getString(key, null) },
+        )
+    }
+
+    private fun saveFeedbackPrefs(ctx: Context, prefs: FeedbackPrefs) {
+        ctx.getSharedPreferences(FeedbackPrefs.PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(FeedbackPrefs.KEY_TRACKPAD_RIPPLE, prefs.trackpadRipple)
+            .putBoolean(FeedbackPrefs.KEY_TRACKPAD_HOLD_RING, prefs.trackpadHoldRing)
+            .putString(FeedbackPrefs.KEY_TRACKPAD_HAPTIC, prefs.trackpadHaptic.prefValue)
+            .putBoolean(FeedbackPrefs.KEY_DIRECT_RIPPLE, prefs.directRipple)
+            .putBoolean(FeedbackPrefs.KEY_DIRECT_HOLD_RING, prefs.directHoldRing)
+            .putString(FeedbackPrefs.KEY_DIRECT_HAPTIC, prefs.directHaptic.prefValue)
+            .putString(FeedbackPrefs.KEY_NATIVE_TOUCH_HAPTIC, prefs.nativeTouchHaptic.prefValue)
+            .putString(FeedbackPrefs.KEY_KEYBOARD_WHEEL_HAPTIC, prefs.keyboardWheelHaptic.prefValue)
+            .putString(FeedbackPrefs.KEY_UI_HAPTIC, prefs.uiHaptic.prefValue)
+            .putBoolean(FeedbackPrefs.KEY_SHOW_SCROLL_WHEEL, prefs.showScrollWheel)
+            .putBoolean(FeedbackPrefs.KEY_SHOW_PAN_WHEEL, prefs.showPanWheel)
+            .apply()
     }
 
     fun connectToDevice(
