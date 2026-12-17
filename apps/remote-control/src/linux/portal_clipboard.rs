@@ -106,7 +106,8 @@ pub(super) async fn run(
                 slot?.send(pending.take().unwrap());
             }
             Some(copy) = rx.recv() => {
-                if stopped.load(Ordering::Acquire) || copy.applied.is_closed() { break; }
+                if stopped.load(Ordering::Acquire) { break; }
+                if copy.applied.is_closed() { continue; }
                 ensure!(!copy.text.is_empty() && copy.text.len() <= LIMIT && !copy.text.contains('\0'), "invalid clipboard text");
                 timeout(WAIT, api.set_selection(session, SetSelectionOptions::default().set_mime_types(TEXT))).await??;
                 reading = None;

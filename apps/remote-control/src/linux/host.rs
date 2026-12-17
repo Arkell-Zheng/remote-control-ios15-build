@@ -65,8 +65,10 @@ pub(crate) struct ClipboardWrite {
 impl ClipboardWrite {
     pub fn confirm(self, local: &mut mpsc::Sender<String>) -> String {
         let (next, rx) = mpsc::channel(local.max_capacity());
-        *local = next;
-        let _ = self.applied.send(rx);
+        // A timed-out writer must not strand the backend on an orphaned queue.
+        if self.applied.send(rx).is_ok() {
+            *local = next;
+        }
         self.text
     }
 }
@@ -440,6 +442,11 @@ async fn media_workers(
 
 const PAUSE_LIMIT: Duration = Duration::from_secs(10);
 
+fn pause_for_path(kind: net::PathKind, paused: bool) -> bool {
+    // Losing path selection while paused doesn't start a new grace period.
+    kind == net::PathKind::Public || (paused && kind == net::PathKind::None)
+}
+
 async fn supervise(
     conn: &Connection,
     ch: &Channels,
@@ -450,7 +457,8 @@ async fn supervise(
     let mut notice = None;
     loop {
         tick.tick().await;
-        let public = net::selected_path_kind_rtt(conn).0 == net::PathKind::Public;
+        let kind = net::selected_path_kind_rtt(conn).0;
+        let public = pause_for_path(kind, since.is_some());
         let away = ch.away.load(Ordering::Acquire);
         match (public, since) {
             (true, None) => {
@@ -673,6 +681,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn losing_path_selection_keeps_the_public_pause_until_recovery() {
+        use net::PathKind::{Direct, None, Public, Relay};
+        let mut paused = false;
+        for (kind, expected) in [
+            (None, false), (Public, true), (None, true), (Public, true),
+            (Direct, false), (None, false), (Public, true), (Relay, false),
+        ] {
+            paused = pause_for_path(kind, paused);
+            assert_eq!(paused, expected, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn only_explicit_refusal_closes_as_denied() {
         assert_eq!(approval_rejection(Approval::Allowed), None);
         for (answer, expected) in [
@@ -717,6 +738,23 @@ mod tests {
         for mixed in ["ok中文", "user😀", "e\u{301}", "line\n", "x\0", "\u{7f}"] {
             assert!(!printable(mixed));
         }
+    }
+
+    pub(super) async fn test_pair(
+        sender: iroh::endpoint::QuicTransportConfig,
+        receiver: iroh::endpoint::QuicTransportConfig,
+    ) -> Result<(iroh::Endpoint, iroh::Endpoint, Connection, Connection)> {
+        use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets::Minimal};
+        let bind = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
+        let alpn = b"test/desktop";
+        let host = bind().alpns(vec![alpn.to_vec()]).transport_config(sender).bind().await?;
+        let peer = bind().transport_config(receiver).bind().await?;
+        let addr = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (remote, local) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(peer.connect(addr, alpn), async { host.accept().await.unwrap().await })
+        }).await?;
+        Ok((host, peer, local?, remote?))
     }
 
     pub(super) fn test_channels() -> (Channels, mpsc::Receiver<Input>) {

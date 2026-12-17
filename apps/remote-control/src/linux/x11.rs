@@ -216,36 +216,250 @@ mod tests {
 
     fn clipboard_roundtrip() -> Result<()> {
         use tokio::sync::mpsc;
+        use x11rb::{
+            NONE,
+            protocol::xproto::{
+                Atom, AtomEnum, ChangeWindowAttributesAux, CreateWindowAux, EventMask, GetPropertyReply,
+                PropMode, Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, WindowClass,
+            },
+            wrapper::ConnectionExt as _,
+        };
+
+        // Independent client. Check the wire types and bytes, never an in-process clipboard cache.
+        let (peer, screen) = RustConnection::connect(None)?;
+        let client = peer.generate_id()?;
+        peer.create_window(0, client, peer.setup().roots[screen].root, 0, 0, 1, 1, 0,
+            WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new())?.check()?;
+        let atom = |name: &[u8]| -> Result<Atom> { Ok(peer.intern_atom(false, name)?.reply()?.atom) };
+        let selection = atom(b"CLIPBOARD")?;
+        let targets = atom(b"TARGETS")?;
+        let timestamp = atom(b"TIMESTAMP")?;
+        let multiple = atom(b"MULTIPLE")?;
+        let pair = atom(b"ATOM_PAIR")?;
+        let incr = atom(b"INCR")?;
+        let utf8 = atom(b"UTF8_STRING")?;
+        let lower = atom(b"text/plain;charset=utf-8")?;
+        let upper = atom(b"text/plain;charset=UTF-8")?;
+        let plain = atom(b"text/plain")?;
+        let text = atom(b"TEXT")?;
+        let latin = u32::from(AtomEnum::STRING);
+        let take = || peer.set_selection_owner(client, selection, x11rb::CURRENT_TIME)?.check();
+        take()?;
         let (write, incoming) = mpsc::channel(2);
         let (local_tx, _before_write) = mpsc::channel(1);
-        let ready = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(true));
         let mut clip = clipboard::Clipboard::new(incoming, local_tx, ready.clone())?;
-        let fixture = "Xvfb • 你好";
-        let (applied, mut ack) = tokio::sync::oneshot::channel();
-        assert!(write.try_send(ClipboardWrite { text: fixture.to_owned(), applied }).is_ok());
-        clip.apply_incoming()?;
-        let mut local_rx = ack.try_recv()?;
-        // Self-written text must not echo back on poll.
+        clip.poll_local()?;
+        assert!(peer.poll_for_event()?.is_none(), "must not export pre-subscription text");
+        ready.store(false, Ordering::Release);
+
+        let apply = |clip: &mut clipboard::Clipboard, value: &str| -> Result<Receiver<String>> {
+            let (applied, mut ack) = tokio::sync::oneshot::channel();
+            assert!(write.try_send(ClipboardWrite { text: value.to_owned(), applied }).is_ok());
+            clip.apply_incoming()?;
+            let rx = ack.try_recv()?;
+            let owner = peer.get_selection_owner(selection)?.reply()?.owner;
+            assert_ne!(owner, NONE);
+            assert_ne!(owner, client);
+            Ok(rx)
+        };
+        let get = |property| -> Result<GetPropertyReply> {
+            Ok(peer.get_property(false, client, property, AtomEnum::ANY, 0, 262144)?.reply()?)
+        };
+        let request = |clip: &mut clipboard::Clipboard, target, property| -> Result<Option<GetPropertyReply>> {
+            peer.convert_selection(client, selection, target, property, x11rb::CURRENT_TIME)?.check()?;
+            clip.poll_local()?;
+            let mut result = None;
+            while let Some(event) = peer.poll_for_event()? {
+                if let XEvent::SelectionNotify(e) = event {
+                    assert_eq!((e.requestor, e.selection, e.target), (client, selection, target));
+                    assert!(result.replace(e.property).is_none(), "duplicate SelectionNotify");
+                }
+            }
+            let actual = result.context("missing SelectionNotify")?;
+            if actual == NONE { return Ok(None); }
+            assert_eq!(actual, if property == NONE { target } else { property });
+            Ok(Some(get(actual)?))
+        };
+
+        let fixture = "Xvfb • 你好👋";
+        let mut local_rx = apply(&mut clip, fixture)?;
         clip.poll_local()?;
         assert!(local_rx.try_recv().is_err());
-        // External copying before readiness, and later while the channel is full.
-        let mut other = arboard::Clipboard::new()?;
-        assert_eq!(other.get_text()?, fixture);
-        other.set_text("from-local-app")?;
+        let list = request(&mut clip, targets, selection)?.unwrap();
+        assert_eq!((list.type_, list.format), (u32::from(AtomEnum::ATOM), 32));
+        let list: Vec<_> = list.value32().unwrap().collect();
+        for target in [targets, timestamp, multiple, utf8, lower, upper, plain, text] {
+            assert!(list.contains(&target));
+        }
+        assert!(!list.contains(&latin));
+        assert!(request(&mut clip, latin, selection)?.is_none());
+        for target in [utf8, lower, upper, plain, text] {
+            let reply = request(&mut clip, target, NONE)?.unwrap();
+            assert_eq!((reply.type_, reply.format), (if target == text { utf8 } else { target }, 8));
+            assert_eq!(reply.value, fixture.as_bytes());
+        }
+        let stamp = request(&mut clip, timestamp, selection)?.unwrap();
+        assert_eq!((stamp.type_, stamp.format, stamp.value_len), (u32::from(AtomEnum::INTEGER), 32, 1));
+        assert_ne!(stamp.value32().unwrap().next(), Some(x11rb::CURRENT_TIME));
+        peer.change_property32(PropMode::REPLACE, client, selection, pair,
+            &[utf8, lower, latin, plain, multiple, pair, timestamp, upper])?.check()?;
+        let result = request(&mut clip, multiple, selection)?.unwrap();
+        assert_eq!((result.type_, result.format), (pair, 32));
+        assert_eq!(result.value32().unwrap().collect::<Vec<_>>(),
+            [utf8, lower, latin, NONE, multiple, NONE, timestamp, upper]);
+        assert_eq!(get(lower)?.value, fixture.as_bytes());
+        assert_eq!(get(upper)?.value, stamp.value);
+        // A requestor can disappear between ConvertSelection and our ChangeProperty.
+        let gone = peer.generate_id()?;
+        peer.create_window(0, gone, peer.setup().roots[screen].root, 0, 0, 1, 1, 0,
+            WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new())?.check()?;
+        peer.convert_selection(gone, selection, utf8, selection, x11rb::CURRENT_TIME)?.check()?;
+        peer.destroy_window(gone)?.check()?;
+        clip.poll_local()?;
+        assert_eq!(request(&mut clip, utf8, selection)?.unwrap().value, fixture.as_bytes());
+
+        let _latin_rx = apply(&mut clip, "café ÿ")?;
+        assert!(request(&mut clip, targets, selection)?.unwrap().value32().unwrap().any(|t| t == latin));
+        let result = request(&mut clip, latin, selection)?.unwrap();
+        assert_eq!((result.type_, result.format), (latin, 8));
+        assert_eq!(result.value, b"caf\xe9 \xff");
+
+        // Two transfers on one window. Lose ownership between the headers and the first DELETE.
+        let large = "中👋".repeat(70_000);
+        let _large_rx = apply(&mut clip, &large)?;
+        for property in [lower, upper] {
+            let header = request(&mut clip, utf8, property)?.unwrap();
+            assert_eq!((header.type_, header.format), (incr, 32));
+            assert_eq!(header.value32().unwrap().collect::<Vec<_>>(), [large.len() as u32]);
+        }
+        take()?;
+        let mut received = [Vec::new(), Vec::new()];
+        let mut blocks = 0;
+        loop {
+            for property in [lower, upper] { peer.delete_property(client, property)?.check()?; }
+            clip.poll_local()?;
+            let mut done = 0;
+            for (dest, property) in received.iter_mut().zip([lower, upper]) {
+                let block = get(property)?;
+                assert_eq!((block.type_, block.format, block.bytes_after), (utf8, 8, 0));
+                if block.value.is_empty() { done += 1; }
+                dest.extend(block.value);
+            }
+            if done == 2 { break; }
+            blocks += 1;
+            assert!(blocks < 256);
+        }
+        assert!(blocks > 1);
+        assert!(received.iter().all(|dest| dest == large.as_bytes()));
+
+        // Act as a separate selection owner. Only the actual X server can deliver
+        // requests, property deletions and replies between these two connections.
+        enum Offer { Utf8, Fallback, Latin, Incremental, WrongEnd, NonText, Refuse }
+        let serve = |clip: &mut clipboard::Clipboard, offer: Offer, data: &[u8]| -> Result<Vec<Atom>> {
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| clip.poll_local());
+                let mut requests = Vec::new();
+                let mut transfer = None;
+                let mut chunks = data.chunks(32_769); // Deliberately split UTF-8 code points.
+                while !reader.is_finished() {
+                    match peer.poll_for_event()? {
+                        Some(XEvent::SelectionRequest(e)) => {
+                            assert_eq!((e.selection, e.owner), (selection, client));
+                            requests.push(e.target);
+                            let mut property = e.property;
+                            if matches!(offer, Offer::Refuse) {
+                                property = NONE;
+                            } else if e.target == targets {
+                                if matches!(offer, Offer::Fallback) {
+                                    property = NONE;
+                                } else {
+                                    let supported: &[Atom] = match offer {
+                                        Offer::Latin => &[targets, latin],
+                                        Offer::WrongEnd => &[targets, lower, utf8],
+                                        Offer::NonText => &[targets, timestamp],
+                                        _ => &[targets, utf8],
+                                    };
+                                    peer.change_property32(PropMode::REPLACE, e.requestor, property,
+                                        AtomEnum::ATOM, supported)?.check()?;
+                                }
+                            } else if matches!(offer, Offer::Incremental | Offer::WrongEnd) && e.target == utf8 {
+                                peer.change_window_attributes(e.requestor, &ChangeWindowAttributesAux::new()
+                                    .event_mask(EventMask::PROPERTY_CHANGE))?.check()?;
+                                transfer = Some((e.requestor, property));
+                                peer.change_property32(PropMode::REPLACE, e.requestor, property, incr,
+                                    &[data.len() as u32])?.check()?;
+                            } else {
+                                let bytes = match offer {
+                                    Offer::Fallback if e.target == utf8 => &[0xff][..],
+                                    Offer::Fallback if e.target == lower => b"nul\0byte",
+                                    _ => data,
+                                };
+                                peer.change_property8(PropMode::REPLACE, e.requestor, property, e.target, bytes)?.check()?;
+                            }
+                            peer.send_event(false, e.requestor, EventMask::NO_EVENT, SelectionNotifyEvent {
+                                response_type: SELECTION_NOTIFY_EVENT, sequence: 0, time: e.time,
+                                requestor: e.requestor, selection, target: e.target, property,
+                            })?.check()?;
+                        }
+                        Some(XEvent::PropertyNotify(e)) if e.state == Property::DELETE
+                            && transfer == Some((e.window, e.atom)) => {
+                            let bytes = chunks.next().unwrap_or_default();
+                            if bytes.is_empty() { transfer = None; }
+                            let ty = if matches!(offer, Offer::WrongEnd) && bytes.is_empty() { latin } else { utf8 };
+                            peer.change_property8(PropMode::REPLACE, e.window, e.atom, ty, bytes)?.check()?;
+                        }
+                        Some(XEvent::Error(err)) => bail!("test peer: {err:?}"),
+                        Some(_) => {}
+                        None => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+                reader.join().unwrap()?;
+                Ok(requests)
+            })
+        };
+
+        local_rx = apply(&mut clip, fixture)?;
+        take()?;
         clip.poll_local()?;
         assert!(local_rx.try_recv().is_err());
         ready.store(true, Ordering::Release);
-        clip.poll_local()?;
-        other.set_text("newer-copy")?;
+        assert_eq!(serve(&mut clip, Offer::Utf8, b"from-local-app")?, [targets, utf8]);
+        take()?;
         clip.poll_local()?;
         assert_eq!(local_rx.try_recv().ok().as_deref(), Some("from-local-app"));
-        clip.poll_local()?;
+        assert_eq!(serve(&mut clip, Offer::Fallback, b"newer-copy")?, [targets, utf8, lower, upper]);
         assert_eq!(local_rx.try_recv().ok().as_deref(), Some("newer-copy"));
         clip.poll_local()?;
         assert!(local_rx.try_recv().is_err());
 
+        take()?;
+        assert_eq!(serve(&mut clip, Offer::Latin, b"caf\xe9")?, [targets, latin]);
+        assert_eq!(local_rx.try_recv()?.as_str(), "café");
+        take()?;
+        assert_eq!(serve(&mut clip, Offer::Incremental, large.as_bytes())?, [targets, utf8]);
+        assert!(local_rx.try_recv()? == large);
+        take()?;
+        assert_eq!(serve(&mut clip, Offer::WrongEnd, b"fallback")?, [targets, utf8, lower]);
+        assert_eq!(local_rx.try_recv()?, "fallback");
+        take()?;
+        assert_eq!(serve(&mut clip, Offer::NonText, &[])?, [targets]);
+        assert!(local_rx.is_empty());
+
+        // A clipboard manager immediately takes over; a later explicit copy of
+        // exactly the same string must still sync. A transient refusal gets a retry.
+        local_rx = apply(&mut clip, fixture)?;
+        take()?;
+        assert_eq!(serve(&mut clip, Offer::Utf8, fixture.as_bytes())?, [targets, utf8]);
+        assert!(local_rx.is_empty());
+        take()?;
+        assert_eq!(serve(&mut clip, Offer::Refuse, &[])?, [targets, utf8, lower, upper, plain, text, latin]);
+        assert!(local_rx.is_empty());
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(serve(&mut clip, Offer::Utf8, fixture.as_bytes())?, [targets, utf8]);
+        assert_eq!(local_rx.try_recv()?, fixture);
+
         // A real selection owner that never answers ConvertSelection.
-        use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
         let (stall, screen) = RustConnection::connect(None)?;
         let window = stall.generate_id()?;
         stall.create_window(0, window, stall.setup().roots[screen].root, 0, 0, 1, 1, 0,
@@ -271,7 +485,7 @@ mod tests {
         clip.apply_incoming()?;
         assert!(reply.try_recv().is_ok());
         assert!(start.elapsed() < Duration::from_millis(250));
-        assert_eq!(other.get_text()?, "interrupt");
+        assert_eq!(request(&mut clip, utf8, selection)?.unwrap().value, b"interrupt");
         Ok(())
     }
 

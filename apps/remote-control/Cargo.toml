@@ -83,7 +83,7 @@ ashpd = { version = "=0.14.3", default-features = false, features = ["tokio", "r
 pipewire = { version = "=0.10.1", features = ["v0_3_65"], optional = true }
 zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "proxy"], optional = true }
 futures-util = { version = "0.3", optional = true }
-x11rb = { version = "0.13", features = ["randr", "xtest", "shm", "screensaver", "xkb"], optional = true }
+x11rb = { version = "0.13", features = ["randr", "xtest", "shm", "screensaver", "xkb", "xfixes"], optional = true }
 egui = { version = "0.35", default-features = false, features = ["default_fonts"], optional = true }
 winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen"], optional = true }
 egui-wgpu = { version = "0.35", features = ["winit"], optional = true }

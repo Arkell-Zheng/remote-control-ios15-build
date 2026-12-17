@@ -45,6 +45,13 @@ pub(super) struct Decision {
     pub generation: u64,
 }
 
+impl Decision {
+    fn current(self, ch: &Channels) -> bool {
+        self.allowed && !ch.away.load(Ordering::Acquire)
+            && ch.permitted(self.generation) && *ch.clips.borrow() == Some(self)
+    }
+}
+
 pub(super) struct Transfer {
     decision: Decision,
     text: String,
@@ -153,18 +160,40 @@ async fn send_text(
     let (seq, seen) = order.local_copy();
     let bytes = text.len() as u32;
     let format = rc_viewer::clipboard::FORMAT_TEXT;
+    let mut offer_sent = false;
     let result = timeout(Duration::from_secs(6), async {
         let mut stream = conn.open_uni().await?;
         ch.response.send(Msg::ClipOffer { seq, seen, format, bytes }).await?;
+        offer_sent = true;
         stream.write_all(&encode_stream_header(seq, seen, format, bytes)).await?;
         stream.write_all(text.as_bytes()).await?;
         stream.finish()?;
         Ok::<(), anyhow::Error>(())
     }).await.context("clipboard send timed out").and_then(|sent| sent);
-    if result.is_err() {
+    if result.is_err() && !offer_sent {
         order.unsent();
     }
     result
+}
+
+async fn write_clip(
+    ch: &Channels,
+    output: &mpsc::Sender<ClipboardWrite>,
+    copy: Transfer,
+    local_clips: &mut mpsc::Receiver<String>,
+) -> Result<()> {
+    // Bound queue backpressure and the platform write by one deadline.
+    timeout(Duration::from_secs(5), async {
+        let slot = output.reserve().await?;
+        ensure!(copy.decision.current(ch), "clipboard offer expired before write");
+        let (applied, ack) = tokio::sync::oneshot::channel();
+        slot.send(ClipboardWrite { text: copy.text, applied });
+        // The backend has rotated its queue even if a newer offer arrived.
+        // Follow that queue, but never commit the stale ordering decision.
+        *local_clips = ack.await?;
+        ensure!(copy.decision.current(ch), "clipboard offer expired before confirmation");
+        Ok(())
+    }).await.context("clipboard write timed out")?
 }
 
 pub(super) async fn clipboard(
@@ -191,24 +220,17 @@ pub(super) async fn clipboard(
                     crate::log!("outbound clipboard sync failed: {e:#}");
                 }
             }
-            Some(Transfer { decision, text }) = transfers.recv() => {
-                let offer = decision.offer;
-                if !ch.permitted(decision.generation) || *ch.clips.borrow() != Some(decision)
-                    || output.is_closed()
-                {
+            Some(copy) = transfers.recv() => {
+                let offer = copy.decision.offer;
+                if !copy.decision.current(ch) || output.is_closed() {
                     continue;
                 }
                 order.heard(offer.0);
                 let mut next = order.clone();
                 if next.apply(offer.0, offer.1) {
-                    let (applied, ack) = tokio::sync::oneshot::channel();
-                    if output.send(ClipboardWrite { text, applied }).await.is_ok()
-                        && let Ok(fresh) = ack.await
-                    {
-                        local_clips = fresh;
-                        order = next;
-                    } else {
-                        crate::log!("clipboard write was not confirmed");
+                    match write_clip(ch, &output, copy, &mut local_clips).await {
+                        Ok(()) => order = next,
+                        Err(e) => crate::log!("clipboard write was not confirmed: {e:#}"),
                     }
                 }
             }
@@ -283,6 +305,7 @@ pub(super) async fn audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::tests::{test_channels, test_pair};
 
     #[test]
     fn confirmed_write_discards_only_pre_write_observations() {
@@ -301,18 +324,8 @@ mod tests {
 
     #[tokio::test]
     async fn outbound_failure_rolls_back_before_the_next_inbound_copy() -> Result<()> {
-        use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets::Minimal};
-        let bind = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
-            .bind_addr("127.0.0.1:0").unwrap();
-        let alpn = b"test/clip";
-        let host = bind().alpns(vec![alpn.to_vec()]).bind().await?;
-        let peer = bind().bind().await?;
-        let addr = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
-        let (remote, local) = tokio::join!(peer.connect(addr, alpn), async {
-            host.accept().await.unwrap().await
-        });
-        let (_remote, local) = (remote?, local?);
-        let (mut ch, _input) = super::super::tests::test_channels();
+        let (_host, _peer, local, _remote) = test_pair(Default::default(), Default::default()).await?;
+        let (mut ch, _input) = test_channels();
         // The control receiver was dropped: open_uni succeeds but no offer can be sent.
         let mut order = ClipOrder::new(true);
         assert!(send_text(&local, &ch, "fixture", &mut order).await.is_err());
@@ -326,6 +339,75 @@ mod tests {
         local.close(0u32.into(), b"test");
         assert!(send_text(&local, &ch, "fixture", &mut order).await.is_err());
         assert!(order.apply(3, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_body_does_not_reuse_an_announced_sequence() -> Result<()> {
+        // The first body cannot finish before the peer stops its stream.
+        let config = iroh::endpoint::QuicTransportConfig::builder().stream_receive_window(64u32.into()).build();
+        let (_host, _peer, local, remote) = test_pair(Default::default(), config).await?;
+        let (mut ch, _input) = test_channels();
+        let (tx, mut offers) = mpsc::channel(2);
+        ch.response = tx;
+        let mut order = ClipOrder::new(true);
+        let body = "a".repeat(1024);
+        let (sent, stopped) = tokio::join!(send_text(&local, &ch, &body, &mut order), async {
+            timeout(Duration::from_secs(5), remote.accept_uni()).await??.stop(0u32.into())?;
+            Ok::<(), anyhow::Error>(())
+        });
+        stopped?;
+        assert!(sent.is_err());
+        assert!(matches!(offers.try_recv()?, Msg::ClipOffer { seq: 1, .. }));
+        send_text(&local, &ch, "next", &mut order).await?;
+        assert!(matches!(offers.try_recv()?, Msg::ClipOffer { seq: 2, .. }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clipboard_rechecks_the_offer_after_waiting_for_space_and_ack() -> Result<()> {
+        let (ch, _input) = test_channels();
+        let decision = Decision { offer: (1, 0, 1, 4), allowed: true, generation: 0 };
+        let copy = || Transfer { decision, text: "text".into() };
+        let (output, mut writes) = mpsc::channel(1);
+        let (mut tx, mut local) = mpsc::channel(1);
+        ch.clips.send_replace(Some(decision));
+        let slot = output.reserve().await?;
+        let (written, ()) = tokio::join!(write_clip(&ch, &output, copy(), &mut local), async {
+            tokio::task::yield_now().await;
+            ch.clips.send_replace(None);
+            drop(slot);
+        });
+        assert!(written.is_err());
+        assert!(writes.is_empty());
+
+        ch.clips.send_replace(Some(decision));
+        let (written, ()) = tokio::join!(write_clip(&ch, &output, copy(), &mut local), async {
+            let write = writes.recv().await.unwrap();
+            ch.output.block();
+            write.confirm(&mut tx);
+        });
+        assert!(written.is_err());
+        tx.try_send("new".into())?;
+        assert_eq!(local.try_recv()?, "new");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_confirmation_keeps_the_live_queue() -> Result<()> {
+        let (ch, _input) = test_channels();
+        let decision = Decision { offer: (1, 0, 1, 4), allowed: true, generation: 0 };
+        ch.clips.send_replace(Some(decision));
+        let copy = Transfer { decision, text: "late".into() };
+        let (output, mut writes) = mpsc::channel(1);
+        let (mut tx, mut rx) = mpsc::channel(1);
+        let err = timeout(Duration::from_secs(7), write_clip(&ch, &output, copy, &mut rx)).await?.unwrap_err();
+        assert_eq!(err.to_string(), "clipboard write timed out");
+        let pending = writes.try_recv()?;
+        assert!(pending.applied.is_closed());
+        pending.confirm(&mut tx);
+        tx.try_send("local".into())?;
+        assert_eq!(rx.try_recv()?, "local");
         Ok(())
     }
 
