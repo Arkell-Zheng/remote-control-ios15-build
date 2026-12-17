@@ -1,10 +1,12 @@
-//! CPU H.264 for Linux desktop. One complete Annex B access unit per wire frame.
+//! Linux desktop codecs. One complete Annex B access unit per wire frame.
 //! All FFmpeg struct layout and buffer ownership stay inside ffmpeg.c.
 
 use std::{
-    ffi::{CStr, c_char, c_int, c_void},
+    collections::HashMap,
+    ffi::{CStr, CString, c_char, c_int, c_void},
     ptr::{self, NonNull},
     slice,
+    sync::{Mutex, OnceLock},
 };
 
 use anyhow::{Result, anyhow, bail, ensure};
@@ -13,6 +15,9 @@ use crate::host::Frame;
 
 unsafe extern "C" {
     fn rc_codec_open(out: *mut *mut c_void, w: i32, h: i32, fps: i32, bps: i32) -> c_int;
+    fn rc_codec_open_ex(out: *mut *mut c_void, backend: c_int, device: *const c_char,
+                        w: i32, h: i32, fps: i32, bps: i32) -> c_int;
+    fn rc_codec_has_encoder(backend: c_int) -> c_int;
     fn rc_codec_free(c: *mut c_void);
     fn rc_codec_bitrate(c: *mut c_void, bps: i32);
     fn rc_codec_encode(
@@ -42,7 +47,7 @@ fn check(operation: &str, status: i32) -> Result<i32> {
 
 struct Handle(NonNull<c_void>);
 
-// CPU codecs have no UI thread affinity. The handle is uniquely owned, never
+// These codecs have no UI thread affinity. The handle is uniquely owned, never
 // shared; all access to frames and packets is through &mut Encoder/Decoder.
 unsafe impl Send for Handle {}
 
@@ -68,7 +73,7 @@ fn dimensions(w: u32, h: u32) -> Result<()> {
 }
 
 fn bitrate(bps: u32) -> Result<i32> {
-    ensure!((1000..=i32::MAX as u32).contains(&bps), "invalid H.264 bitrate: {bps} bps");
+    ensure!((1000..=i32::MAX as u32).contains(&bps), "invalid video bitrate: {bps} bps");
     Ok(bps as i32)
 }
 
@@ -77,7 +82,133 @@ pub struct Encoded {
     pub key: bool,
 }
 
+// Discriminants match the private FFmpeg shim.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend { VaapiHevc = 2, VaapiH264 = 1, NvencHevc = 4, NvencH264 = 3, X264 = 0 }
+
+impl Backend {
+    pub fn is_hw(self) -> bool { self != Self::X264 }
+    pub fn is_hevc(self) -> bool { matches!(self, Self::VaapiHevc | Self::NvencHevc) }
+    pub fn supports_dynamic_bitrate(self) -> bool {
+        !matches!(self, Self::VaapiHevc | Self::VaapiH264)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VaapiHevc => "Linux VA-API HEVC",
+            Self::VaapiH264 => "Linux VA-API H.264",
+            Self::NvencHevc => "Linux NVENC HEVC",
+            Self::NvencH264 => "Linux NVENC H.264",
+            Self::X264 => "Linux FFmpeg H.264",
+        }
+    }
+}
+
+fn render_nodes() -> Vec<String> {
+    let entries = match std::fs::read_dir("/dev/dri") {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound { crate::log!("reading /dev/dri: {e}"); }
+            return Vec::new();
+        }
+    };
+    let mut nodes = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => { crate::log!("reading /dev/dri entry: {e}"); continue; }
+        };
+        let name = entry.file_name();
+        let Some(n) = name.to_str().and_then(|s| s.strip_prefix("renderD")) else { continue };
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        let path = format!("/dev/dri/renderD{n}");
+        let c = CString::new(path.as_str()).expect("numeric render node");
+        if unsafe { libc::access(c.as_ptr(), libc::R_OK | libc::W_OK) } == 0 { nodes.push(path); }
+    }
+    nodes.sort_unstable();
+    nodes
+}
+
+fn candidates(allow_hevc: bool) -> Result<Vec<(Backend, String)>> {
+    use Backend::*;
+    let mode = match std::env::var("RC_LINUX_ENCODER") {
+        Ok(mode) => mode.to_ascii_lowercase(),
+        Err(std::env::VarError::NotPresent) => "auto".into(),
+        Err(e) => return Err(e.into()),
+    };
+    let (va, nv, sw) = match mode.as_str() {
+        "auto" => (true, true, true),
+        "vaapi" => (true, false, false),
+        "nvenc" => (false, true, false),
+        "x264" | "sw" | "cpu" => (false, false, true),
+        _ => bail!("invalid RC_LINUX_ENCODER: {mode}"),
+    };
+    let nodes = if va { render_nodes() } else { Vec::new() };
+    let mut choices = Vec::new();
+    for (va_codec, nv_codec) in [(VaapiHevc, NvencHevc), (VaapiH264, NvencH264)] {
+        if va_codec.is_hevc() && !allow_hevc { continue; }
+        choices.extend(nodes.iter().cloned().map(|node| (va_codec, node)));
+        if nv { choices.push((nv_codec, String::new())); }
+    }
+    if sw { choices.push((X264, String::new())); }
+    Ok(choices)
+}
+
+// Three- and four-byte start codes both end in 00 00 01. Trailing zeros
+// before the next prefix do not count as a NAL payload.
+fn annex_b_key(data: &[u8], hevc: bool) -> bool {
+    let mut starts = data.windows(3).enumerate().filter(|(_, w)| *w == [0, 0, 1])
+        .map(|(i, _)| i).peekable();
+    let Some(&first) = starts.peek() else { return false };
+    if data[..first].iter().any(|&v| v != 0) { return false; }
+    let mut types = 0u64;
+    while let Some(i) = starts.next() {
+        let nal = &data[i + 3..starts.peek().copied().unwrap_or(data.len())];
+        let header_len = if hevc { 2 } else { 1 };
+        if nal.len() <= header_len || nal[0] & 0x80 != 0 || (hevc && nal[1] & 7 == 0)
+            || !nal[header_len..].iter().any(|&b| b != 0) { return false; }
+        let ty = if hevc { (nal[0] >> 1) & 63 } else { nal[0] & 31 };
+        types |= 1u64 << ty;
+    }
+    let has = |n: u8| types & (1u64 << n) != 0;
+    if hevc { has(32) && has(33) && has(34) && (has(19) || has(20)) }
+    else { has(7) && has(8) && has(5) }
+}
+
+fn probe(backend: Backend, device: &str) -> Result<()> {
+    ensure!(unsafe { rc_codec_has_encoder(backend as c_int) } > 0, "encoder not installed");
+    let mut enc = Encoder::open(backend, device, 640, 360, 30, 1_000_000)?;
+    let frame = Frame { width: 640, height: 360, stride: 640 * 4, bgra: vec![0; 640 * 360 * 4] };
+    let packet = enc.encode(&frame)?;
+    ensure!(annex_b_key(&packet.data, backend.is_hevc()), "missing Annex B headers or IDR");
+    if !backend.is_hevc() {
+        let picture = Decoder::new()?.decode(&packet.data)?
+            .ok_or_else(|| anyhow!("probe IDR did not decode"))?;
+        ensure!((picture.width, picture.height) == (640, 360), "wrong probe dimensions");
+    }
+    Ok(())
+}
+
+fn probed(backend: Backend, device: &str) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<(u8, String), bool>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Mutex::default).lock().expect("encoder probe cache poisoned");
+    *cache.entry((backend as u8, device.to_owned())).or_insert_with(|| {
+        match probe(backend, device) {
+            Ok(()) => true,
+            Err(e) => { crate::log!("{} {device} probe: {e:#}", backend.label()); false }
+        }
+    })
+}
+
+pub fn hw_available() -> bool {
+    match candidates(true) {
+        Ok(choices) => choices.into_iter().any(|(b, d)| b.is_hw() && probed(b, &d)),
+        Err(e) => { crate::log!("encoder selection: {e}"); false }
+    }
+}
+
 pub struct Encoder {
+    backend: Backend,
     codec: Handle,
     force_idr: bool,
     padded: Vec<u8>,
@@ -85,15 +216,58 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn new(width: u32, height: u32, fps: u32, bps: u32) -> Result<Self> {
+        Self::validate(width, height, fps, bps)?;
+        Self::open(Backend::X264, "", width, height, fps, bps)
+    }
+
+    fn validate(width: u32, height: u32, fps: u32, bps: u32) -> Result<()> {
         dimensions(width, height)?;
-        ensure!(width >= 16 && height >= 16 && (width | height) & 1 == 0, "H.264 requires even dimensions >= 16");
+        ensure!(width >= 16 && height >= 16 && (width | height) & 1 == 0, "4:2:0 requires even dimensions >= 16");
         ensure!((1..=240).contains(&fps), "invalid frame rate: {fps}");
         bitrate(bps)?;
-        Ok(Self { codec: Handle::open(width, height, fps, bps)?, force_idr: true, padded: Vec::new() })
+        Ok(())
     }
+
+    fn open(backend: Backend, device: &str, width: u32, height: u32, fps: u32, bps: u32) -> Result<Self> {
+        let codec = if backend == Backend::X264 {
+            Handle::open(width, height, fps, bps)?
+        } else {
+            let device = CString::new(device)?;
+            let name = if device.is_empty() { ptr::null() } else { device.as_ptr() };
+            let mut raw = ptr::null_mut();
+            check(backend.label(), unsafe {
+                rc_codec_open_ex(&mut raw, backend as c_int, name, width as i32, height as i32, fps as i32, bps as i32)
+            })?;
+            Handle(NonNull::new(raw).expect("rc_codec_open_ex returned success without a codec"))
+        };
+        Ok(Self { backend, codec, force_idr: true, padded: Vec::new() })
+    }
+
+    pub fn open_auto(width: u32, height: u32, fps: u32, bps: u32, allow_hevc: bool) -> Result<Self> {
+        Self::validate(width, height, fps, bps)?;
+        let mut last = anyhow!("no usable encoder for RC_LINUX_ENCODER");
+        for (backend, device) in candidates(allow_hevc)? {
+            if backend.is_hw() && !probed(backend, &device) { continue; }
+            // A real-size open can still fail; don't poison the small-probe cache.
+            match Self::open(backend, &device, width, height, fps, bps) {
+                Ok(enc) => return Ok(enc),
+                Err(e) => {
+                    crate::log!("{} {device} open at {width}x{height}: {e:#}", backend.label());
+                    last = e;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    pub fn backend(&self) -> Backend { self.backend }
+    pub fn is_hw(&self) -> bool { self.backend.is_hw() }
+    pub fn is_hevc(&self) -> bool { self.backend.is_hevc() }
+    pub fn label(&self) -> &'static str { self.backend.label() }
 
     /// Change the ABR target on the next frame. Actual encoded sizes depend on content.
     pub fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+        ensure!(self.backend.supports_dynamic_bitrate(), "{} requires reopening for bitrate changes", self.label());
         unsafe { rc_codec_bitrate(self.codec.0.as_ptr(), bitrate(bps)?) };
         Ok(())
     }
@@ -125,11 +299,11 @@ impl Encoder {
         };
         let mut bytes = ptr::null();
         let mut key = 0;
-        let len = check("encode H.264", unsafe {
+        let len = check(self.label(), unsafe {
             rc_codec_encode(self.codec.0.as_ptr(), pixels, *width as i32, *height as i32,
                             *stride as i32, self.force_idr.into(), &mut bytes, &mut key)
         })?;
-        ensure!(len > 0 && !bytes.is_null(), "empty H.264 packet");
+        ensure!(len > 0 && !bytes.is_null(), "empty video packet");
         ensure!(!self.force_idr || key != 0, "encoder did not honor the IDR request");
         self.force_idr = false;
         // Packet storage belongs to the handle until the next encode or Drop.
@@ -217,8 +391,20 @@ mod tests {
 
     fn check_idr(packet: &Encoded) {
         assert!(packet.key);
+        assert!(annex_b_key(&packet.data, false));
         let nals: Vec<_> = packet.data.windows(4).filter(|w| w[..3] == [0, 0, 1]).map(|w| w[3] & 31).collect();
         assert!(nals.contains(&7) && nals.contains(&8) && nals.contains(&5), "SPS/PPS/IDR missing: {nals:?}");
+    }
+
+    #[test]
+    fn hevc_probe_requires_parameter_sets_and_idr_not_cra() {
+        let mut au = vec![0, 0, 0, 1, 64, 1, 128, 0, 0, 1, 66, 1, 128,
+                          0, 0, 1, 68, 1, 128, 0, 0, 0, 1, 38, 1, 128];
+        assert!(annex_b_key(&au, true));
+        assert!(!annex_b_key(&au[7..], true)); // no VPS
+        let header = au.len() - 3;
+        au[header] = 42; // CRA, not IDR
+        assert!(!annex_b_key(&au, true));
     }
 
     #[test]
@@ -288,4 +474,3 @@ mod tests {
         Ok(())
     }
 }
-

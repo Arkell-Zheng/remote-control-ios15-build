@@ -8,7 +8,7 @@ mod image;
 mod controls;
 
 use std::{
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -103,6 +103,7 @@ pub fn run(
     local_clips: Sender<String>,
     ready: Arc<AtomicBool>,
     response: Sender<Msg>,
+    target_fps: Arc<AtomicU32>,
 ) -> Result<()> {
     local_session()?;
     ensure!(control || clipboard.is_none(), "clipboard requires an explicit control grant");
@@ -130,7 +131,6 @@ pub fn run(
     let mut next_frame = Instant::now();
     let mut next_notice = next_frame;
     let mut next_saver_check = next_frame;
-    let step = Duration::from_nanos(1_000_000_000 / 60);
     while !stopped.load(Ordering::Acquire) && !frames.is_closed() && !input.is_closed() {
         let mut guard = |input: &Receiver<Input>| {
             ensure!(!stopped.load(Ordering::Acquire) && !frames.is_closed() && !input.is_closed(),
@@ -157,6 +157,8 @@ pub fn run(
                 next_saver_check = now + Duration::from_millis(500);
             }
             guard(&input)?;
+            let fps = target_fps.load(Ordering::Relaxed).clamp(1, 144);
+            let step = Duration::from_nanos(1_000_000_000 / u64::from(fps));
             next_frame += step;
             if next_frame <= Instant::now() {
                 next_frame = Instant::now() + step;
@@ -313,7 +315,8 @@ mod tests {
         conn.poly_fill_rectangle(root, gc, &[Rectangle { x: 0, y: 0, width: 8, height: 8 }])?.check()?;
         let frame = image.capture()?;
         assert_eq!(&frame.bgra[..3], &[0x56, 0x34, 0x12]);
-        assert_eq!(frame.bgra.len(), frame.stride * frame.height as usize);
+        let visible = frame.stride * frame.height as usize;
+        assert_eq!(&frame.bgra[visible..], &[0; 16]);
 
         let pressed = || -> Result<bool> { Ok(conn.query_keymap()?.reply()?.keys[4] & 0x40 != 0) };
         assert!(!pressed()?);

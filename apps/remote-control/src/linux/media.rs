@@ -1,7 +1,7 @@
-//! H.264 desktop sender. Apply congestion control before encoding; never drop
+//! Linux desktop sender. Apply congestion control before encoding; never drop
 //! an encoded reference frame to shorten the render queue.
 use std::{
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::Frame;
 use crate::{
-    codec::Encoder,
+    codec::{self, Backend, Encoder},
     proto::{FrameHeader, Msg, Quality, Streaming},
     video_tx::{OutputFence, Plan, VideoTx},
 };
@@ -20,11 +20,11 @@ struct Format {
     width: u32,
     height: u32,
     fps: u32,
-    max_bps: u32,
+    allow_hevc: bool,
 }
 
 impl Format {
-    fn choose(width: u32, height: u32, q: Quality) -> Result<Self> {
+    fn choose(width: u32, height: u32, q: Quality, hw: bool, allow_hevc: bool) -> Result<(Self, u32)> {
         ensure!(width >= 16 && height >= 16, "desktop image too small");
         let mut scale = 1.0_f64;
         for (size, limit) in [(width, q.fit_w), (height, q.fit_h), (width.min(height), q.short)] {
@@ -35,24 +35,58 @@ impl Format {
         let width = (f64::from(width) * scale) as u32 & !1;
         let height = (f64::from(height) * scale) as u32 & !1;
         ensure!(width >= 16 && height >= 16, "requested picture too small");
-        let fps = if q.fps == 0 { 60 } else { q.fps.min(60) as u32 };
+        let fps = if q.fps == 0 { 60 } else { q.fps.min(if hw { 144 } else { 60 }) as u32 };
         let max_bps = if q.kbps == 0 { 20_000_000 } else { q.kbps.clamp(128, 100_000) * 1000 };
-        Ok(Self { width, height, fps, max_bps })
+        Ok((Self { width, height, fps, allow_hevc }, max_bps))
     }
 
-    fn info(self) -> Msg {
+    fn info(self, encoder: &Encoder, max_bps: u32) -> Msg {
         Msg::Info {
             width: self.width as u16,
             height: self.height as u16,
-            encoder: "Linux FFmpeg H.264".into(),
+            encoder: encoder.label().into(),
             streaming: Streaming {
-                fps: self.fps as u8, max_kbps: self.max_bps / 1000, ..Default::default()
+                fps: self.fps as u8, max_kbps: max_bps / 1000, ..Default::default()
             },
         }
     }
 }
 
+// A VA-API rate change costs a fresh encoder and a keyframe. Ignore brief
+// excursions (and excursions that reverse direction) instead of chasing them.
+struct RateChanges {
+    last: Instant,
+    drift: Option<(bool, Instant)>,
+}
+
+impl RateChanges {
+    fn new(now: Instant) -> Self {
+        Self { last: now, drift: None }
+    }
+
+    fn due(&mut self, backend: Backend, current: u32, target: u32, now: Instant) -> bool {
+        let delta = target.abs_diff(current);
+        if backend.supports_dynamic_bitrate() {
+            return delta > current / 5 && (!backend.is_hw() || now.duration_since(self.last) >= Duration::from_secs(1));
+        }
+        if delta <= current * 2 / 5 {
+            self.drift = None;
+            return false;
+        }
+        let rising = target > current;
+        match self.drift {
+            Some((direction, since)) if direction == rising => now.duration_since(since) >= Duration::from_secs(3),
+            _ => {
+                self.drift = Some((rising, now));
+                false
+            }
+        }
+    }
+}
+
 pub(super) struct Video {
+    pub caps: u8,
+    pub target_fps: Arc<AtomicU32>,
     pub tx: Arc<VideoTx>,
     pub key: Arc<AtomicBool>,
     pub ready: Arc<AtomicBool>,
@@ -61,9 +95,37 @@ pub(super) struct Video {
 }
 
 impl Video {
+    fn open(&self, format: &mut Format, bitrate: u32, max_bps: u32, hw_disabled: &mut bool) -> Result<Encoder> {
+        let requested = format.fps;
+        let mut encoder = if *hw_disabled {
+            format.fps = format.fps.min(60);
+            Encoder::new(format.width, format.height, format.fps, bitrate)?
+        } else {
+            Encoder::open_auto(format.width, format.height, format.fps, bitrate, format.allow_hevc)?
+        };
+        if !encoder.is_hw() {
+            *hw_disabled = true;
+            if format.fps > 60 {
+                format.fps = 60;
+                encoder = Encoder::new(format.width, format.height, format.fps, bitrate)?;
+            }
+        }
+        if requested != format.fps {
+            self.tx.configure(format.fps, f64::from(max_bps));
+        }
+        self.target_fps.store(format.fps, Ordering::Relaxed);
+        self.response.blocking_send(format.info(&encoder, max_bps))?;
+        Ok(encoder)
+    }
+
     pub fn run(self, mut frames: mpsc::Receiver<Frame>, settings: watch::Receiver<Quality>) -> Result<()> {
         let mut stream: Option<(Format, Encoder)> = None;
+        let allow_hevc = self.caps & crate::proto::CAN_HEVC != 0;
+        let hw_available = codec::hw_available();
+        let mut hw_disabled = false;
+        let mut max_bps = 0;
         let mut bitrate = 0;
+        let mut rates = RateChanges::new(Instant::now());
         let mut last = Instant::now() - Duration::from_secs(1);
         while let Some(frame) = frames.blocking_recv() {
             let started = Instant::now();
@@ -74,14 +136,21 @@ impl Video {
             if self.tx.is_paused() {
                 continue;
             }
-            let format = Format::choose(frame.width, frame.height, *settings.borrow())?;
-            if stream.as_ref().is_none_or(|(current, _)| *current != format) {
-                self.tx.configure(format.fps, f64::from(format.max_bps));
-                bitrate = (self.tx.bitrate() as u32).min(format.max_bps);
-                let encoder = Encoder::new(format.width, format.height, format.fps, bitrate)?;
-                self.response.blocking_send(format.info())?;
-                stream = Some((format, encoder));
-                self.key.store(true, Ordering::Release);
+            let (mut format, limit) = Format::choose(frame.width, frame.height, *settings.borrow(), hw_available && !hw_disabled, allow_hevc)?;
+            let rebuild = stream.as_ref().is_none_or(|(current, _)| *current != format);
+            if rebuild || limit != max_bps {
+                self.tx.configure(format.fps, f64::from(limit));
+                max_bps = limit;
+                if rebuild {
+                    drop(stream.take()); // Release the old hardware session before opening its replacement.
+                    bitrate = (self.tx.bitrate() as u32).min(limit);
+                    let encoder = self.open(&mut format, bitrate, limit, &mut hw_disabled)?;
+                    stream = Some((format, encoder));
+                    rates = RateChanges::new(Instant::now());
+                    self.key.store(true, Ordering::Release);
+                } else if let Some((_, encoder)) = &stream {
+                    self.response.blocking_send(format.info(encoder, limit))?;
+                }
             }
             if !self.key.load(Ordering::Acquire)
                 && (self.tx.key_frame_queued() || started.duration_since(last).as_micros() + 750 < 1_000_000 / u128::from(format.fps))
@@ -89,26 +158,46 @@ impl Video {
                 continue;
             }
             let Plan::Encode { chosen, normal } = self.tx.plan(bitrate) else { continue };
-            let (_, encoder) = stream.as_mut().expect("configured above");
-            let chosen = chosen.min(format.max_bps);
-            if chosen.abs_diff(bitrate) > bitrate / 5 {
-                encoder.set_bitrate(chosen)?;
+            let (_, mut encoder) = stream.take().expect("configured above");
+            let chosen = chosen.min(limit);
+            let backend = encoder.backend();
+            if rates.due(backend, bitrate, chosen, Instant::now()) {
+                if backend.supports_dynamic_bitrate() {
+                    encoder.set_bitrate(chosen)?;
+                } else {
+                    drop(encoder);
+                    encoder = self.open(&mut format, chosen, limit, &mut hw_disabled)?;
+                }
                 bitrate = chosen;
+                rates = RateChanges::new(Instant::now());
             }
             if self.key.swap(false, Ordering::AcqRel) {
                 encoder.request_key();
             }
             let encode = Instant::now();
-            let packet = encoder.encode(&frame)?;
+            let packet = match encoder.encode(&frame) {
+                Ok(packet) => packet,
+                Err(err) if encoder.is_hw() => {
+                    crate::log!("{} encode failed; switching to x264 for this session: {err:#}", encoder.label());
+                    drop(encoder);
+                    hw_disabled = true;
+                    bitrate = chosen;
+                    encoder = self.open(&mut format, bitrate, limit, &mut hw_disabled)?;
+                    encoder.request_key();
+                    encoder.encode(&frame)?
+                }
+                Err(err) => return Err(err),
+            };
             let encode_us = encode.elapsed().as_micros() as u32;
             let host_us = started.elapsed().as_micros() as u32;
             let header = FrameHeader {
                 width: format.width as u16, height: format.height as u16,
-                hevc: false, yuv444: false, key: packet.key, host_us,
+                hevc: encoder.is_hevc(), yuv444: false, key: packet.key, host_us,
             };
             let budget = (bitrate / 8 / format.fps).max(1) as usize;
             self.tx.submit(generation, header, &packet.data, normal, budget, host_us, encode_us);
             self.ready.store(true, Ordering::Release);
+            stream = Some((format, encoder));
             last = started;
         }
         Ok(())
@@ -122,10 +211,41 @@ mod tests {
     #[test]
     fn stream_respects_even_dimensions_and_both_viewer_bounds() {
         let q = Quality { fit_w: 1281, fit_h: 900, short: 720, fps: 30, kbps: 8_000, ..Default::default() };
-        let f = Format::choose(1920, 1080, q).unwrap();
-        assert_eq!((f.width, f.height, f.fps, f.max_bps), (1280, 720, 30, 8_000_000));
-        let f = Format::choose(801, 601, q).unwrap();
+        let (f, max_bps) = Format::choose(1920, 1080, q, false, false).unwrap();
+        assert_eq!((f.width, f.height, f.fps, max_bps), (1280, 720, 30, 8_000_000));
+        let (f, _) = Format::choose(801, 601, q, false, false).unwrap();
         assert_eq!((f.width, f.height), (800, 600));
-        assert!(Format::choose(0, 480, q).is_err());
+        assert!(Format::choose(0, 480, q, false, false).is_err());
+    }
+
+    #[test]
+    fn requested_fps_depends_on_backend_but_bitrate_is_not_a_format_change() {
+        let mut q = Quality { fps: 200, ..Default::default() };
+        let (hardware, old_limit) = Format::choose(1920, 1080, q, true, true).unwrap();
+        assert_eq!(hardware.fps, 144);
+        assert_eq!(Format::choose(1920, 1080, q, false, true).unwrap().0.fps, 60);
+        q.kbps = 8000;
+        let (new, limit) = Format::choose(1920, 1080, q, true, true).unwrap();
+        assert!(new == hardware);
+        assert_ne!(limit, old_limit);
+        q.fps = 0;
+        assert_eq!(Format::choose(1920, 1080, q, true, true).unwrap().0.fps, 60);
+    }
+
+    #[test]
+    fn hardware_rate_changes_ignore_pulses_and_restart_on_reversal() {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let mut rates = RateChanges::new(now);
+        assert!(rates.due(Backend::X264, 1000, 799, now));
+        assert!(!rates.due(Backend::NvencH264, 1000, 799, at(999)));
+        assert!(rates.due(Backend::NvencHevc, 1000, 799, at(1000)));
+        let va = Backend::VaapiH264;
+        assert!(!rates.due(va, 1000, 599, at(1000)));
+        assert!(!rates.due(va, 1000, 600, at(3900))); // Back inside the band.
+        assert!(!rates.due(va, 1000, 590, at(4100)));
+        assert!(!rates.due(va, 1000, 1500, at(6000)));
+        assert!(!rates.due(va, 1000, 1500, at(8999)));
+        assert!(rates.due(va, 1000, 1490, at(9000)));
     }
 }

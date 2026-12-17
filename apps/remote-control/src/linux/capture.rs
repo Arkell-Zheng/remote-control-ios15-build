@@ -82,7 +82,7 @@ fn formats() -> Result<Vec<u8>> {
         pod::property!(Prop::VideoSize, Choice, Range, Rectangle, Rectangle { width: 1920, height: 1080 },
             Rectangle { width: 1, height: 1 }, Rectangle { width: 8192, height: 8192 }),
         pod::property!(Prop::VideoFramerate, Choice, Range, Fraction, Fraction { num: 60, denom: 1 },
-            Fraction { num: 0, denom: 1 }, Fraction { num: 60, denom: 1 }),
+            Fraction { num: 0, denom: 1 }, Fraction { num: 144, denom: 1 }),
     ))
 }
 

@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -253,6 +253,7 @@ pub async fn session(
         send,
         recv,
         hello.quality,
+        hello.caps,
         floor,
         Access {
             display,
@@ -332,6 +333,7 @@ async fn stream(
     send: SendStream,
     recv: RecvStream,
     quality: Quality,
+    caps: u8,
     floor: cc::Floor,
     access: Access,
 ) -> Result<()> {
@@ -379,6 +381,8 @@ async fn stream(
     } else { None };
     let stopped = lease.stopped.clone();
     let clip_ready = ready.clone();
+    let target_fps = Arc::new(AtomicU32::new(60));
+    let capture_fps = target_fps.clone();
     let send_clip = access.clipboard.then_some(clipboard);
     let capture = tokio::task::spawn_blocking(move || match access.display {
         #[cfg(not(feature = "wayland-host"))]
@@ -402,9 +406,12 @@ async fn stream(
             local_clip_tx,
             clip_ready,
             report,
+            capture_fps,
         ),
     });
     let encoder = media::Video {
+        caps,
+        target_fps,
         tx: tx.clone(),
         key,
         ready: ready.clone(),
