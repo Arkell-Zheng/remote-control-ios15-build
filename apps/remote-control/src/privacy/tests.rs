@@ -404,10 +404,10 @@ fn waiting_disconnect_cannot_restore_across_owner_reconnect() {
 fn takeover_rebinds_active_cover_and_supersedes_disconnects() {
     let p = PrivacyController::new(PathBuf::from("takeover-active-test.key"), false, None);
     *p.inner.state.lock().unwrap() = Some(ActivePrivacy {
-        owner_peer_id: "old".into(), target_vdisp_id: "v1".into(), had_physical: true,
-        popout_parent: None, handoff: None, created_vdisp_id: Some("v1".into()),
+        owner_peer_id: "old".into(), target_vdisp_id: "v1".into(), target_device_path: None,
+        had_physical: true, popout_parent: None, handoff: None, created_vdisp_id: Some("v1".into()),
         saved_paths: vec![], saved_modes: vec![], icon_snap: None, auto_guard_pause: None,
-        input_blocker: None, lock_failed: false, resuppress_budget: ResuppressBudget::default(),
+        input_blocker: None, overlay_guard: None, lock_failed: false, resuppress_budget: ResuppressBudget::default(),
     });
     let old_session = p.session_generation();
     let old_grace = p.inner.grace_gen.load(Ordering::SeqCst);
