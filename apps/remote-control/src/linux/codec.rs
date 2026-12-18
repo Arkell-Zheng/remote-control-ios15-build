@@ -129,13 +129,25 @@ fn render_nodes() -> Vec<String> {
     nodes
 }
 
+fn encoder_mode() -> Result<String> {
+    match std::env::var("RC_LINUX_ENCODER") {
+        Ok(mode) => {
+            let trimmed = mode.trim();
+            Ok(if trimmed.is_empty() { "x264".into() } else { trimmed.to_ascii_lowercase() })
+        }
+        Err(std::env::VarError::NotPresent) => Ok("x264".into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(feature = "wayland-host")]
+pub fn hw_requested() -> bool {
+    matches!(encoder_mode().as_deref(), Ok("auto" | "vaapi" | "nvenc"))
+}
+
 fn candidates(allow_hevc: bool) -> Result<Vec<(Backend, String)>> {
     use Backend::*;
-    let mode = match std::env::var("RC_LINUX_ENCODER") {
-        Ok(mode) => mode.to_ascii_lowercase(),
-        Err(std::env::VarError::NotPresent) => "auto".into(),
-        Err(e) => return Err(e.into()),
-    };
+    let mode = encoder_mode()?;
     let (va, nv, sw) = match mode.as_str() {
         "auto" => (true, true, true),
         "vaapi" => (true, false, false),
@@ -200,8 +212,8 @@ fn probed(backend: Backend, device: &str) -> bool {
     })
 }
 
-pub fn hw_available() -> bool {
-    match candidates(true) {
+pub fn hw_available(allow_hevc: bool) -> bool {
+    match candidates(allow_hevc) {
         Ok(choices) => choices.into_iter().any(|(b, d)| b.is_hw() && probed(b, &d)),
         Err(e) => { crate::log!("encoder selection: {e}"); false }
     }

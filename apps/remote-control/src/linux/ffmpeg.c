@@ -54,7 +54,6 @@
     X(util, av_hwframe_ctx_init) \
     X(util, av_hwframe_get_buffer) \
     X(util, av_hwframe_transfer_data) \
-    X(util, av_buffer_ref) \
     X(util, av_buffer_unref) \
     X(util, av_frame_unref)
 

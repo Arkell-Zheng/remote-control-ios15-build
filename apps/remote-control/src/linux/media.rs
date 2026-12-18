@@ -95,8 +95,9 @@ pub(super) struct Video {
 }
 
 impl Video {
-    fn open(&self, format: &mut Format, bitrate: u32, max_bps: u32, hw_disabled: &mut bool) -> Result<Encoder> {
+    fn open(&self, format: &mut Format, bitrate: u32, max_bps: u32, hw_disabled: &mut bool, notify: bool) -> Result<Encoder> {
         let requested = format.fps;
+        let was_disabled = *hw_disabled;
         let mut encoder = if *hw_disabled {
             format.fps = format.fps.min(60);
             Encoder::new(format.width, format.height, format.fps, bitrate)?
@@ -114,14 +115,16 @@ impl Video {
             self.tx.configure(format.fps, f64::from(max_bps));
         }
         self.target_fps.store(format.fps, Ordering::Relaxed);
-        self.response.blocking_send(format.info(&encoder, max_bps))?;
+        if notify || (!was_disabled && *hw_disabled) || requested != format.fps {
+            self.response.blocking_send(format.info(&encoder, max_bps))?;
+        }
         Ok(encoder)
     }
 
     pub fn run(self, mut frames: mpsc::Receiver<Frame>, settings: watch::Receiver<Quality>) -> Result<()> {
         let mut stream: Option<(Format, Encoder)> = None;
         let allow_hevc = self.caps & crate::proto::CAN_HEVC != 0;
-        let hw_available = codec::hw_available();
+        let hw_available = codec::hw_available(allow_hevc);
         let mut hw_disabled = false;
         let mut max_bps = 0;
         let mut bitrate = 0;
@@ -144,7 +147,7 @@ impl Video {
                 if rebuild {
                     drop(stream.take()); // Release the old hardware session before opening its replacement.
                     bitrate = (self.tx.bitrate() as u32).min(limit);
-                    let encoder = self.open(&mut format, bitrate, limit, &mut hw_disabled)?;
+                    let encoder = self.open(&mut format, bitrate, limit, &mut hw_disabled, true)?;
                     stream = Some((format, encoder));
                     rates = RateChanges::new(Instant::now());
                     self.key.store(true, Ordering::Release);
@@ -161,12 +164,12 @@ impl Video {
             let (_, mut encoder) = stream.take().expect("configured above");
             let chosen = chosen.min(limit);
             let backend = encoder.backend();
-            if rates.due(backend, bitrate, chosen, Instant::now()) {
+            if limit < bitrate || rates.due(backend, bitrate, chosen, Instant::now()) {
                 if backend.supports_dynamic_bitrate() {
                     encoder.set_bitrate(chosen)?;
                 } else {
                     drop(encoder);
-                    encoder = self.open(&mut format, chosen, limit, &mut hw_disabled)?;
+                    encoder = self.open(&mut format, chosen, limit, &mut hw_disabled, false)?;
                 }
                 bitrate = chosen;
                 rates = RateChanges::new(Instant::now());
@@ -182,7 +185,7 @@ impl Video {
                     drop(encoder);
                     hw_disabled = true;
                     bitrate = chosen;
-                    encoder = self.open(&mut format, bitrate, limit, &mut hw_disabled)?;
+                    encoder = self.open(&mut format, bitrate, limit, &mut hw_disabled, true)?;
                     encoder.request_key();
                     encoder.encode(&frame)?
                 }
