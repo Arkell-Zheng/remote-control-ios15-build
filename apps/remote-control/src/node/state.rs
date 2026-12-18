@@ -296,6 +296,15 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                 Vec::new()
             }
         };
+        // Pre-classify discovered LAN addresses outside the state lock so no
+        // OS route queries run while holding `sh.st`.
+        let found_classified: Vec<(discovery::Found, bool)> = found
+            .into_iter()
+            .map(|f| {
+                let phys = rc_net::select::is_physical_on_link(f.addr);
+                (f, phys)
+            })
+            .collect();
         let mut try_direct = Vec::new();
         {
             let mut st = sh.st.lock().unwrap();
@@ -303,7 +312,7 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
             if !sh.lan_open(&st) || visibility.has_changed().unwrap_or(true) {
                 continue;
             }
-            for f in found {
+            for (f, found_is_physical) in found_classified {
                 if logged.insert(f.id) {
                     log!("found {} ({}) on the LAN at {}", f.name, f.id.fmt_short(), f.addr);
                 }
@@ -321,25 +330,29 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Lan);
                 }
-                let no_direct = p
-                    .conn
-                    .as_ref()
-                    .filter(|c| c.close_reason().is_none())
-                    .is_some_and(|c| !net::has_direct_path(c));
-                if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
-                    && (!was_seen || addr_changed || !net::has_direct_path(conn))
+                let live_conn = p.conn.as_ref().filter(|c| c.close_reason().is_none());
+                let no_direct = live_conn.is_some_and(|c| !net::has_direct_path(c));
+                let cur_direct = live_conn.and_then(net::direct_addr);
+                let upgrade_to_physical = found_is_physical
+                    && cur_direct.is_some_and(|a| a != f.addr && !rc_net::select::is_physical_on_link(a));
+                let cooldown_ok = !was_seen
+                    || addr_changed
+                    || p.last_lan_upgrade.is_none_or(|t| t.elapsed() >= LAN_UPGRADE_COOLDOWN);
+                if let Some(conn) = live_conn
+                    && (!was_seen
+                        || addr_changed
+                        || !net::has_direct_path(conn)
+                        || (upgrade_to_physical && cooldown_ok))
                 {
                     try_direct.push((f.id, f.addr));
                 }
                 // Just appeared or moved to a new port: abort any stale dial and try now.
                 // Also wake `peer_loop` (rate-limited) when the card is Online only over
-                // a relay (e.g. an incoming server-side connection where `try_direct_addr`
-                // is a no-op) so our own client-side dial can upgrade directly over LAN.
+                // a relay or non-physical overlay (e.g. an incoming server-side connection
+                // where `try_direct_addr` is a no-op) so our own client-side dial can
+                // upgrade directly over physical LAN.
                 let online = matches!(p.status, Status::Online { .. });
-                let lan_upgrade = no_direct
-                    && (!was_seen
-                        || addr_changed
-                        || p.last_lan_upgrade.is_none_or(|t| t.elapsed() >= LAN_UPGRADE_COOLDOWN));
+                let lan_upgrade = (no_direct || upgrade_to_physical) && cooldown_ok;
                 if lan_upgrade {
                     p.last_lan_upgrade = Some(Instant::now());
                 }

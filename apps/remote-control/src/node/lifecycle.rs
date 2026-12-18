@@ -534,6 +534,9 @@ fn unconfirmed_privacy_restore_does_not_remove_virtual_displays() {
 }
 
 pub(super) fn on_addr_change(sh: &Shared, ips_changed: bool) {
+    if ips_changed {
+        net::invalidate_egress_cache();
+    }
     {
         let mut st = sh.st.lock().unwrap();
         for p in st.peers.values_mut() {

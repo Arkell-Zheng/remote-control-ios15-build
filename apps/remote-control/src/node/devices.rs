@@ -9,32 +9,48 @@ fn code_addrs(ep: &Endpoint) -> Vec<SocketAddr> {
     let socks = ep.bound_sockets();
     let port4 = socks.iter().find(|a| a.is_ipv4()).map(|a| a.port());
     let port6 = socks.iter().find(|a| a.is_ipv6()).map(|a| a.port());
-    let (mut v6, mut gw4, mut other4) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut phys_v6, mut overlay_v6, mut gw4, mut phys_other4, mut overlay4) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for i in netdev::get_interfaces() {
         if !i.is_up() || i.is_loopback() {
             continue;
         }
-        let label = format!("{} {} {}", i.name, i.friendly_name.as_deref().unwrap_or_default(), i.description.as_deref().unwrap_or_default());
+        let label = discovery::interface_label(&i);
         if discovery::is_virtual_adapter_label(&label) {
             continue;
         }
+        let is_overlay = discovery::is_overlay_or_tun_adapter(&label, i.if_type);
         if let Some(p) = port6 {
             let global = i.ipv6.iter().zip(i.ipv6_addr_flags.iter().map(Some).chain(std::iter::repeat(None))).find(|(n, f)| {
                 let a = n.addr();
                 (a.segments()[0] & 0xe000) == 0x2000 && f.is_none_or(|f| !f.temporary && !f.deprecated && !f.tentative)
             });
             if let Some((n, _)) = global {
-                v6.push(SocketAddr::new(IpAddr::V6(n.addr()), p));
+                let a = SocketAddr::new(IpAddr::V6(n.addr()), p);
+                if is_overlay { overlay_v6.push(a) } else { phys_v6.push(a) }
             }
         }
         if let Some(p) = port4
             && let Some(n) = i.ipv4.iter().find(|n| discovery::usable_ipv4(n.addr()))
         {
             let a = SocketAddr::new(IpAddr::V4(n.addr()), p);
-            if i.gateway.is_some() { gw4.push(a) } else { other4.push(a) }
+            if is_overlay {
+                overlay4.push(a);
+            } else if i.gateway.is_some() {
+                gw4.push(a);
+            } else {
+                phys_other4.push(a);
+            }
         }
     }
-    v6.into_iter().chain(gw4).chain(other4).take(rc_ident::conn_code::MAX_ADDRS).collect()
+    phys_v6
+        .into_iter()
+        .chain(gw4)
+        .chain(phys_other4)
+        .chain(overlay_v6)
+        .chain(overlay4)
+        .take(rc_ident::conn_code::MAX_ADDRS)
+        .collect()
 }
 
 fn code_find(mut home: Vec<RelayUrl>) -> Find {

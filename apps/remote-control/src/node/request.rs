@@ -192,6 +192,33 @@ impl Node {
                 let st = self.sh.st.lock().unwrap();
                 fresh_wan_hints(&st, &i).iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
             }),
+            "dial-live-lan" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
+                let candidate = {
+                    let st = self.sh.st.lock().unwrap();
+                    st.peers
+                        .get(&i)
+                        .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
+                };
+                candidate
+                    .filter(|a| rc_net::select::is_physical_on_link(*a))
+                    .map(|a| a.to_string())
+                    .unwrap_or_default()
+            }),
+            "dial-live-alt" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
+                let saved: Vec<SocketAddr> = {
+                    let st = self.sh.st.lock().unwrap();
+                    st.store.get(&i).map(|d| d.addrs.clone()).unwrap_or_default()
+                };
+                // Prefer a known virtual overlay address, else any non-physical direct address.
+                let overlay = saved
+                    .iter()
+                    .copied()
+                    .find(|a| rc_net::select::egress_kind(*a) == rc_net::select::EgressKind::VirtualOverlay);
+                let fallback = overlay.or_else(|| {
+                    saved.into_iter().find(|a| !rc_net::select::is_physical_on_link(*a))
+                });
+                fallback.map(|a| a.to_string()).unwrap_or_default()
+            }),
             "direct-seen" => match (id(1), f.get(2).and_then(|s| s.parse::<SocketAddr>().ok())) {
                 (Some(i), Some(addr)) => self.direct_seen(i, addr),
                 (None, _) => Err(anyhow!("bad id")),

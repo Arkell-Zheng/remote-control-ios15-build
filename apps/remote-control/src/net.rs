@@ -146,6 +146,7 @@ async fn bind(b: iroh::endpoint::Builder, relays: &Relays) -> Result<Endpoint> {
 pub(crate) const POOLED_CLI_TEST_CHILD: &str = "RC_TEST_ISOLATED_POOLED_CLI";
 
 fn builder(secret: SecretKey, transport: QuicTransportConfig) -> iroh::endpoint::Builder {
+    rc_net::select::set_egress_classifier(egress_kind);
     let b = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .alpns(node_protocols())
@@ -451,8 +452,281 @@ pub fn is_lan(ip: IpAddr) -> bool {
     }
 }
 
+#[derive(Clone, Debug)]
+struct EgressIface {
+    index: u32,
+    is_virtual: bool,
+    #[cfg(any(test, not(windows)))]
+    ipv4: Vec<(std::net::Ipv4Addr, u8)>,
+    #[cfg(any(test, not(windows)))]
+    ipv6: Vec<(std::net::Ipv6Addr, u8)>,
+}
+
+static EGRESS_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<EgressIface>)>> = std::sync::Mutex::new(None);
+static EGRESS_RESULT_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(IpAddr, u32), (std::time::Instant, rc_net::select::EgressKind)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const EGRESS_TTL: Duration = Duration::from_secs(5);
+const EGRESS_RESULT_CAP: usize = 128;
+
+/// Invalidates the cached interface snapshot and per-destination route results
+/// used by [`egress_kind`] (called on OS address/interface changes).
+pub fn invalidate_egress_cache() {
+    *EGRESS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    EGRESS_RESULT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn egress_snapshot() -> Vec<EgressIface> {
+    let mut guard = EGRESS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, ref list)) = *guard
+        && at.elapsed() <= EGRESS_TTL
+    {
+        return list.clone();
+    }
+    #[cfg(windows)]
+    let interfaces = netdev_snapshot::address_snapshot();
+    #[cfg(unix)]
+    let interfaces = netdev::get_interfaces();
+    let list: Vec<EgressIface> = interfaces
+        .into_iter()
+        .filter(|i| i.is_up() && !i.is_loopback())
+        .map(|i| {
+            let label = crate::discovery::format_interface_label(
+                &i.name,
+                i.friendly_name.as_deref(),
+                i.description.as_deref(),
+            );
+            #[cfg(windows)]
+            let is_tunnel_type = matches!(
+                i.if_type,
+                netdev_snapshot::interface::types::InterfaceType::Tunnel
+                    | netdev_snapshot::interface::types::InterfaceType::ProprietaryVirtual
+            );
+            #[cfg(unix)]
+            let is_tunnel_type = matches!(
+                i.if_type,
+                netdev::interface::types::InterfaceType::Tunnel
+                    | netdev::interface::types::InterfaceType::ProprietaryVirtual
+            );
+            let is_virtual = crate::discovery::is_virtual_adapter_label(&label)
+                || crate::discovery::is_overlay_or_tun_with_tunnel(&label, is_tunnel_type);
+            #[cfg(any(test, not(windows)))]
+            let ipv4 = i.ipv4.into_iter().map(|n| (n.addr(), n.prefix_len())).collect();
+            #[cfg(any(test, not(windows)))]
+            let ipv6 = i.ipv6.into_iter().map(|n| (n.addr(), n.prefix_len())).collect();
+            EgressIface {
+                index: i.index,
+                is_virtual,
+                #[cfg(any(test, not(windows)))]
+                ipv4,
+                #[cfg(any(test, not(windows)))]
+                ipv6,
+            }
+        })
+        .collect();
+    *guard = Some((std::time::Instant::now(), list.clone()));
+    list
+}
+
+/// Pure route-table verdict given the OS kernel's chosen egress interface index
+/// and whether the route's next hop is unspecified (i.e. directly on-link with
+/// no gateway hop). Fails closed to `Other` when the interface is unknown.
+fn classify_route_by_index(
+    if_index: u32,
+    next_hop_on_link: bool,
+    ifaces: &[EgressIface],
+) -> rc_net::select::EgressKind {
+    use rc_net::select::EgressKind;
+    let Some(iface) = ifaces.iter().find(|i| i.index == if_index) else {
+        return EgressKind::Other;
+    };
+    if iface.is_virtual {
+        EgressKind::VirtualOverlay
+    } else if next_hop_on_link {
+        EgressKind::PhysicalOnLink
+    } else {
+        EgressKind::Other
+    }
+}
+
+#[cfg(windows)]
+fn windows_best_route(addr: SocketAddr) -> Option<(u32, bool)> {
+    use windows::Win32::{
+        Foundation::NO_ERROR,
+        NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2},
+        Networking::WinSock::{
+            AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6,
+            SOCKADDR_IN6_0, SOCKADDR_INET,
+        },
+    };
+    let mut dest: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+    match addr {
+        SocketAddr::V4(v4) => {
+            dest.si_family = AF_INET;
+            dest.Ipv4 = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: v4.port().to_be(),
+                sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(v4.ip().octets()) } },
+                sin_zero: [0; 8],
+            };
+        }
+        SocketAddr::V6(v6) => {
+            dest.si_family = AF_INET6;
+            dest.Ipv6 = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: 0,
+                sin6_addr: IN6_ADDR { u: IN6_ADDR_0 { Byte: v6.ip().octets() } },
+                Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: v6.scope_id() },
+            };
+        }
+    }
+    let mut route: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+    let mut best_src: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+    let err = unsafe { GetBestRoute2(None, 0, None, &dest, 0, &mut route, &mut best_src) };
+    if err != NO_ERROR || route.InterfaceIndex == 0 {
+        return None;
+    }
+    let next_hop_on_link = unsafe {
+        if route.NextHop.si_family == AF_INET {
+            route.NextHop.Ipv4.sin_addr.S_un.S_addr == 0
+        } else if route.NextHop.si_family == AF_INET6 {
+            route.NextHop.Ipv6.sin6_addr.u.Byte == [0u8; 16]
+        } else {
+            false
+        }
+    };
+    Some((route.InterfaceIndex, next_hop_on_link))
+}
+
+#[cfg(not(windows))]
+fn os_egress_local_ip(addr: SocketAddr) -> Option<IpAddr> {
+    let bind: SocketAddr = match addr {
+        SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    let sock = std::net::UdpSocket::bind(bind).ok()?;
+    sock.connect(addr).ok()?;
+    Some(sock.local_addr().ok()?.ip())
+}
+
+#[cfg(any(test, not(windows)))]
+fn same_v4_prefix(a: std::net::Ipv4Addr, b: std::net::Ipv4Addr, len: u8) -> bool {
+    let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+    u32::from(a) & mask == u32::from(b) & mask
+}
+
+#[cfg(any(test, not(windows)))]
+fn classify_egress(
+    local_ip: IpAddr,
+    remote_ip: IpAddr,
+    scope_id: u32,
+    ifaces: &[EgressIface],
+) -> rc_net::select::EgressKind {
+    use rc_net::select::EgressKind;
+    // When IPv6 carries an explicit scope_id (e.g. fe80::%idx), resolve the
+    // interface directly by index so duplicate link-local addresses on virtual
+    // adapters cannot shadow a physical NIC.
+    if scope_id != 0
+        && let Some(iface) = ifaces.iter().find(|i| i.index == scope_id)
+    {
+        if iface.is_virtual {
+            return EgressKind::VirtualOverlay;
+        }
+        let on_link = match remote_ip {
+            IpAddr::V6(r6) => {
+                r6.is_unicast_link_local()
+                    || iface.ipv6.iter().any(|&(a, len)| len > 0 && len < 128 && same_prefix(a, r6, len))
+            }
+            IpAddr::V4(_) => false,
+        };
+        return if on_link { EgressKind::PhysicalOnLink } else { EgressKind::Other };
+    }
+    let mut matched_physical: Option<&EgressIface> = None;
+    for iface in ifaces {
+        let owns_local = match local_ip {
+            IpAddr::V4(v4) => iface.ipv4.iter().any(|(a, _)| *a == v4),
+            IpAddr::V6(v6) => iface.ipv6.iter().any(|(a, _)| *a == v6),
+        };
+        if !owns_local {
+            continue;
+        }
+        if iface.is_virtual {
+            return EgressKind::VirtualOverlay;
+        }
+        matched_physical = Some(iface);
+    }
+    let Some(iface) = matched_physical else {
+        return EgressKind::Other;
+    };
+    let on_link = match remote_ip {
+        IpAddr::V4(r4) => iface.ipv4.iter().any(|&(a, len)| len > 0 && len < 32 && same_v4_prefix(a, r4, len)),
+        IpAddr::V6(r6) => {
+            r6.is_unicast_link_local()
+                || iface.ipv6.iter().any(|&(a, len)| len > 0 && len < 128 && same_prefix(a, r6, len))
+        }
+    };
+    if on_link { EgressKind::PhysicalOnLink } else { EgressKind::Other }
+}
+
+/// Classifies `addr` by querying the OS routing table (Windows `GetBestRoute2`
+/// verifying exact egress interface index + zero next-hop; Unix socket egress +
+/// interface/scope verification) with a 5 s per-destination cache so hot-path
+/// path selection performs zero syscalls on cache hit.
+pub fn egress_kind(addr: SocketAddr) -> rc_net::select::EgressKind {
+    let scope_id = match addr {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(v6) => v6.scope_id(),
+    };
+    let key = (addr.ip(), scope_id);
+    {
+        let cache = EGRESS_RESULT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(at, kind)) = cache.get(&key)
+            && at.elapsed() <= EGRESS_TTL
+        {
+            return kind;
+        }
+    }
+    let ifaces = egress_snapshot();
+    #[cfg(windows)]
+    let kind = match windows_best_route(addr) {
+        Some((if_index, next_hop_on_link)) => classify_route_by_index(if_index, next_hop_on_link, &ifaces),
+        None => rc_net::select::EgressKind::Other,
+    };
+    #[cfg(not(windows))]
+    let kind = match os_egress_local_ip(addr) {
+        Some(local_ip) => classify_egress(local_ip, addr.ip(), scope_id, &ifaces),
+        None => rc_net::select::EgressKind::Other,
+    };
+    let mut cache = EGRESS_RESULT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= EGRESS_RESULT_CAP {
+        cache.retain(|_, (at, _)| at.elapsed() <= EGRESS_TTL);
+        if cache.len() >= EGRESS_RESULT_CAP {
+            cache.clear();
+        }
+    }
+    cache.insert(key, (std::time::Instant::now(), kind));
+    kind
+}
+
 fn describe_ip(sa: &SocketAddr) -> String {
-    format!("{}{sa}", if is_lan(sa.ip()) { crate::i18n::tr("局域网 ", "LAN ") } else { "" })
+    let is_cgnat = matches!(sa.ip(), IpAddr::V4(v4) if matches!(v4.octets(), [100, 64..=127, _, _]));
+    let prefix = if is_lan(sa.ip()) || is_cgnat {
+        match egress_kind(*sa) {
+            rc_net::select::EgressKind::VirtualOverlay => crate::i18n::tr("虚拟局域网 ", "Virtual LAN "),
+            rc_net::select::EgressKind::PhysicalOnLink | rc_net::select::EgressKind::Other => {
+                if is_lan(sa.ip()) {
+                    crate::i18n::tr("局域网 ", "LAN ")
+                } else {
+                    crate::i18n::tr("虚拟局域网 ", "Virtual LAN ")
+                }
+            }
+        }
+    } else {
+        ""
+    };
+    format!("{prefix}{sa}")
 }
 
 pub fn dial_addr(id: EndpointId, ips: &[SocketAddr], relays: &[RelayUrl]) -> EndpointAddr {
@@ -466,6 +740,99 @@ pub fn dial_addr(id: EndpointId, ips: &[SocketAddr], relays: &[RelayUrl]) -> End
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egress_classifier_distinguishes_physical_on_link_overlay_and_hijacked_routes() {
+        use rc_net::select::EgressKind;
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let ifaces = vec![
+            EgressIface {
+                index: 6,
+                is_virtual: false,
+                ipv4: vec![(Ipv4Addr::new(192, 168, 1, 10), 24)],
+                ipv6: vec![
+                    ("240e:3b4:1::10".parse::<Ipv6Addr>().unwrap(), 64),
+                    ("fe80::10".parse::<Ipv6Addr>().unwrap(), 64),
+                ],
+            },
+            EgressIface {
+                index: 66,
+                is_virtual: true,
+                // ZeroTier configured with an overlapping 192.168.1.0/24 subnet, 10.147.20.0/24,
+                // and a duplicate link-local IPv6 address.
+                ipv4: vec![
+                    (Ipv4Addr::new(192, 168, 1, 200), 24),
+                    (Ipv4Addr::new(10, 147, 20, 10), 24),
+                ],
+                ipv6: vec![("fe80::10".parse::<Ipv6Addr>().unwrap(), 64)],
+            },
+            EgressIface {
+                index: 77,
+                is_virtual: true,
+                // Clash TUN adapter.
+                ipv4: vec![(Ipv4Addr::new(198, 18, 0, 1), 16)],
+                ipv6: vec![],
+            },
+        ];
+
+        // Kernel route-table classification (Windows GetBestRoute2 path):
+        // Physical NIC + zero next-hop (direct on-link) -> PhysicalOnLink.
+        assert_eq!(classify_route_by_index(6, true, &ifaces), EgressKind::PhysicalOnLink);
+        // Same physical NIC + gateway next-hop (e.g. more-specific route via gateway on same subnet) -> Other.
+        assert_eq!(classify_route_by_index(6, false, &ifaces), EgressKind::Other);
+        // Virtual/overlay/TUN NIC -> VirtualOverlay regardless of next-hop.
+        assert_eq!(classify_route_by_index(66, true, &ifaces), EgressKind::VirtualOverlay);
+        assert_eq!(classify_route_by_index(77, false, &ifaces), EgressKind::VirtualOverlay);
+        // Unknown interface index fails closed to Other.
+        assert_eq!(classify_route_by_index(999, true, &ifaces), EgressKind::Other);
+
+        // Unix fallback classification (local IP + scope_id + prefix):
+        // True physical on-link IPv4.
+        assert_eq!(
+            classify_egress(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 0, &ifaces),
+            EgressKind::PhysicalOnLink
+        );
+        // Overlapping subnet hijacked by ZeroTier (OS chooses ZeroTier's local IP) -> VirtualOverlay, NOT PhysicalOnLink.
+        assert_eq!(
+            classify_egress(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 200)), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 0, &ifaces),
+            EgressKind::VirtualOverlay
+        );
+        // Clash TUN hijacking route -> VirtualOverlay, NOT PhysicalOnLink.
+        assert_eq!(
+            classify_egress(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 0, &ifaces),
+            EgressKind::VirtualOverlay
+        );
+        // Cross-VLAN via physical NIC -> Other (still normal Way::Direct, not promoted to PhysicalOnLink).
+        assert_eq!(
+            classify_egress(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), IpAddr::V4(Ipv4Addr::new(192, 168, 2, 50)), 0, &ifaces),
+            EgressKind::Other
+        );
+        // Physical on-link IPv6 (global on-link & scoped link-local disambiguating duplicate fe80::10).
+        assert_eq!(
+            classify_egress("240e:3b4:1::10".parse().unwrap(), "240e:3b4:1::50".parse().unwrap(), 0, &ifaces),
+            EgressKind::PhysicalOnLink
+        );
+        assert_eq!(
+            classify_egress("fe80::10".parse().unwrap(), "fe80::50".parse().unwrap(), 6, &ifaces),
+            EgressKind::PhysicalOnLink
+        );
+        assert_eq!(
+            classify_egress("fe80::10".parse().unwrap(), "fe80::50".parse().unwrap(), 66, &ifaces),
+            EgressKind::VirtualOverlay
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_route_table_smoke_never_misclassifies_wan_as_on_link() {
+        use rc_net::select::EgressKind;
+        invalidate_egress_cache();
+        let wan: SocketAddr = "8.8.8.8:47820".parse().unwrap();
+        assert_ne!(egress_kind(wan), EgressKind::PhysicalOnLink);
+        // Second call hits EGRESS_RESULT_CACHE cleanly.
+        assert_ne!(egress_kind(wan), EgressKind::PhysicalOnLink);
+    }
 
     #[test]
     fn relay_map_filters_public_own_relays_when_disabled() {
