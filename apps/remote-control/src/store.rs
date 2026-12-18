@@ -431,6 +431,8 @@ pub struct Settings {
     pub lock_control: bool,
     /// Prevent computer from sleeping while on mains power.
     pub stay_awake: bool,
+    /// Use black-screen overlay compatibility mode (`WDA_EXCLUDEFROMCAPTURE`) instead of CCD physical-off.
+    pub privacy_overlay: bool,
     /// UI language preference (auto follows Windows UI language).
     pub language: crate::i18n::LangPref,
     /// UI appearance preference (auto follows Windows app theme).
@@ -466,6 +468,7 @@ impl Default for Settings {
             boot_online: true,
             lock_control: true,
             stay_awake: true,
+            privacy_overlay: false,
             language: crate::i18n::LangPref::Auto,
             theme: crate::theme::ThemePref::Auto,
             theme_axes: crate::theme::ThemeAxes::default(),
@@ -517,6 +520,7 @@ impl Settings {
                     Some(("boot_online", v)) => s.boot_online = v.trim() != "0",
                     Some(("lock_control", v)) => s.lock_control = v.trim() != "0",
                     Some(("stay_awake", v)) => s.stay_awake = v.trim() != "0",
+                    Some(("privacy_overlay", v)) => s.privacy_overlay = v.trim() == "1",
                     Some(("language", v)) => s.language = crate::i18n::LangPref::parse(v),
                     Some(("theme", v)) => s.theme = crate::theme::ThemePref::parse(v),
                     Some(("theme_axis", v)) => {
@@ -564,12 +568,13 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nprivacy_overlay={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
             self.lock_control as u8,
             self.stay_awake as u8,
+            self.privacy_overlay as u8,
             self.language.as_str(),
             self.theme.as_str(),
             self.theme_axes.as_str(),
@@ -972,6 +977,7 @@ mod tests {
         assert!(Settings::default().boot_online);
         assert!(Settings::default().lock_control);
         assert!(Settings::default().stay_awake);
+        assert!(!Settings::default().privacy_overlay);
         assert!(!Settings::default().host_only);
         assert!(!Settings::default().hide_trans_tip);
         assert!(!Settings::default().hide_service_tip);
@@ -990,6 +996,7 @@ mod tests {
             boot_online: true,
             lock_control: false,
             stay_awake: true,
+            privacy_overlay: true,
             language: crate::i18n::LangPref::En,
             theme: crate::theme::ThemePref::Light,
             theme_axes: crate::theme::ThemeAxes {

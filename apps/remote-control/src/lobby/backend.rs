@@ -35,6 +35,7 @@ pub struct Snap {
     pub boot: bool,
     pub lock: bool,
     pub awake: bool,
+    pub privacy_overlay: bool,
     pub language: crate::i18n::LangPref,
     pub theme: crate::theme::ThemePref,
     pub theme_axes: crate::theme::ThemeAxes,
@@ -279,6 +280,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 s.fleet_mode = on(13);
                 s.file_save_dir = g(14);
                 relay_primary = f.get(15).map(|&v| v == "1");
+                s.privacy_overlay = on(16);
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "files-active" => s.files_active = true,

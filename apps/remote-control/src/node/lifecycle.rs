@@ -310,6 +310,8 @@ impl Node {
             opts.service,
             vdisplay.clone(),
         );
+        #[cfg(win_mac_desktop)]
+        privacy.set_overlay_mode(st.settings.privacy_overlay);
         let lan_visibility = watch::channel(st.settings.lan_visible).0;
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             lan_visibility,

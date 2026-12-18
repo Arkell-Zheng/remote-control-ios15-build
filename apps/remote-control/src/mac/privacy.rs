@@ -448,6 +448,10 @@ impl PrivacyController {
         state
     }
 
+    pub fn set_overlay_mode(&self, _on: bool) {}
+
+    pub fn overlay_mode(&self) -> bool { false }
+
     pub fn is_active(&self) -> bool {
         matches!(self.checked(None).cover, Cover::Active(_))
     }

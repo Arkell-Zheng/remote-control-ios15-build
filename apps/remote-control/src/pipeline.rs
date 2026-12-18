@@ -83,6 +83,8 @@ pub struct PipeShared {
     pub output: Arc<crate::video_tx::OutputFence>,
     /// Only installed by the authorized, writable primary session.
     pub(crate) recover_private: Option<Box<dyn Fn(&PipeShared, &str, u64, Instant, bool) -> Result<bool> + Send + Sync>>,
+    pub(crate) privacy: Option<crate::privacy::PrivacyController>,
+    pub(crate) allow_privacy: bool,
     pub want_key: Arc<AtomicBool>,
     pub stop: AtomicBool,
     /// The captured display in desktop pixels, for mapping input.
@@ -120,6 +122,8 @@ impl Default for PipeShared {
             read_only: true,
             output: Default::default(),
             recover_private: None,
+            privacy: None,
+            allow_privacy: false,
             want_key: Arc::new(AtomicBool::new(false)),
             stop: AtomicBool::new(false),
             display: Mutex::new(RECT::default()),
@@ -579,6 +583,59 @@ impl std::fmt::Display for CaptureFailed {
 }
 impl std::error::Error for CaptureFailed {}
 
+#[derive(Debug)]
+pub(crate) struct OverlayPrivacyBroken(pub(crate) &'static str);
+impl std::fmt::Display for OverlayPrivacyBroken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+impl std::error::Error for OverlayPrivacyBroken {}
+
+fn overlay_active(sh: &PipeShared) -> bool {
+    sh.privacy.as_ref().is_some_and(|p| p.is_overlay_active())
+}
+
+fn check_overlay_integrity(sh: &PipeShared, info: &UnboundedSender<Msg>, users_desktop: bool) -> Result<()> {
+    let Some(p) = &sh.privacy else { return Ok(()); };
+    if !p.is_overlay_active() {
+        return Ok(());
+    }
+    let broken = if !users_desktop || !crate::desktop::user_desktop_shown() {
+        Some((
+            "secure_desktop",
+            "Overlay privacy ended on secure desktop",
+            crate::i18n::tr(
+                "已切换到锁屏或 UAC 安全桌面，黑屏遮罩兼容模式已自动关闭并停止画面",
+                "Switched to lock screen or UAC secure desktop; black-screen overlay mode was disabled and streaming stopped",
+            ),
+        ))
+    } else if !p.overlay_alive() {
+        Some((
+            "overlay_exited",
+            "Overlay privacy process exited",
+            crate::i18n::tr(
+                "黑屏遮罩窗口异常退出，隐私保护已中断并停止画面",
+                "Black-screen overlay exited unexpectedly; privacy protection stopped",
+            ),
+        ))
+    } else {
+        None
+    };
+    if let Some((reason, code, user_msg)) = broken {
+        sh.output.block();
+        sh.stop.store(true, Ordering::Release);
+        sh.notify_wake();
+        p.disable_overlay_on_break(reason);
+        let _ = info.send(Msg::PrivacyScreenState {
+            on: false,
+            error: user_msg.into(),
+            allowed: sh.allow_privacy,
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        return Err(OverlayPrivacyBroken(code).into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend { Wgc, Dxgi, Gdi, Window }
 
@@ -589,6 +646,7 @@ impl std::fmt::Display for Backend {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WgcTarget {
     Private(String),
+    Detached { id: String, name: String },
     Normal { id: String, name: String },
 }
 
@@ -602,6 +660,11 @@ impl std::fmt::Display for WgcOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("WGC open") }
 }
 
+fn capture_changed(sh: &PipeShared, generation: u64) -> bool {
+    !sh.output.permits(generation) || sh.stop.load(Ordering::Relaxed)
+        || crate::monitors::switch_pending(&sh.monitors) || sh.target_window_changed.load(Ordering::Acquire)
+}
+
 // One deadline across opens, device rebuilds and quality changes. Only an encoded
 // picture for the current output (not Info or a mouse-only update) ends recovery.
 #[derive(Default)]
@@ -610,6 +673,8 @@ struct Recovery {
     retry: Option<Backend>,
     restricted: bool,
     wgc_retry_target: Option<WgcTarget>,
+    // Reserved at most once per recovery, including any pre-frame format reopen.
+    dxgi_attempted: bool,
     // Survives retries and encoder restarts, not an output generation change.
     streamed: bool,
 }
@@ -643,10 +708,72 @@ impl Recovery {
         Ok(())
     }
 
+    fn can_reserve_dxgi(&self) -> bool {
+        !self.restricted && !self.dxgi_attempted
+    }
+
+    // A slow initial open must not spend the entire budget before duplication
+    // gets a chance. Reserve at dispatch, not on every repeat of a failed open.
+    fn reserve_dxgi(&mut self, now: Instant) -> bool {
+        if !self.can_reserve_dxgi() { return false; }
+        self.dxgi_attempted = true;
+        let minimum = now + Duration::from_millis(2500);
+        if self.begin(now) < minimum {
+            self.deadline = Some(minimum);
+            log!("capture: allowing one 2500 ms DXGI open and first-frame attempt");
+        }
+        true
+    }
+
     fn restrict(&mut self, now: Instant) {
         self.discard_wgc();
         self.restricted = true;
         self.deadline = Some(self.begin(now).min(now + Duration::from_secs(3)));
+    }
+
+    fn desktop_unavailable(&mut self, e: anyhow::Error) {
+        self.restrict(Instant::now());
+        log!("input desktop unavailable: {e:#}; rechecking");
+        std::thread::sleep(Duration::from_millis(180));
+    }
+
+    fn retry_switch(&mut self, sh: &PipeShared, in_time: bool) -> bool {
+        let window = sh.target_window_changed.load(Ordering::Acquire);
+        if in_time {
+            if !window && !crate::monitors::switch_pending(&sh.monitors) { return false; }
+            self.discard_wgc();
+        } else {
+            if self.restricted || (!window && !sh.monitors.take_expired_switch()) { return false; }
+            *self = Self::default();
+        }
+        true
+    }
+
+    /// Failed or superseded verification must not spend the one DXGI attempt.
+    fn dispatch(&mut self, sh: &PipeShared, generation: u64, backend: Backend, verified: Result<bool>) -> Result<bool> {
+        let changed = capture_changed(sh, generation);
+        let valid = match verified {
+            Err(e) if changed && e.is::<crate::monitors::DisplayUnavailable>() && sh.monitors.is_plain_detached() => false,
+            result => result?,
+        };
+        if changed || !valid {
+            // Plain detached retries deliberately enumerate the same ID again.
+            // prepare_wgc will discard the retry if the new selection differs.
+            if changed || !sh.monitors.is_plain_detached() { self.discard_wgc(); }
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if backend == Backend::Dxgi { self.reserve_dxgi(now); }
+        self.check(now)?;
+        Ok(true)
+    }
+
+    fn after_capture(&mut self) {
+        // An accepted picture already cleared retry. Until then a DXGI SDR
+        // format reopen must keep DXGI, even after a slow initial enumeration.
+        if !self.restricted && self.wgc_retry_target.is_none() && self.retry != Some(Backend::Dxgi) {
+            self.retry = None;
+        }
     }
 
     fn denied(hr: windows::core::HRESULT) -> bool {
@@ -670,6 +797,7 @@ impl Recovery {
     fn after_output_wait(&mut self, now: Instant) {
         self.deadline = None;
         self.wgc_retry_target = None;
+        self.dxgi_attempted = false;
         if self.restricted { self.restrict(now); } else { self.retry = None; }
     }
 
@@ -689,7 +817,9 @@ impl Recovery {
         target_hwnd: u64, users_desktop: bool) -> Option<WgcTarget> {
         if self.restricted || !users_desktop || target_hwnd != 0 { return None; }
         if let Some(id) = monitors.private_primary() { return Some(WgcTarget::Private(id)); }
-        if exact { return None; }
+        if exact {
+            return monitors.detached_output().map(|(id, name)| WgcTarget::Detached { id, name });
+        }
         let Msg::Monitors { list, current } = snapshot else { return None; };
         let m = list.get(usize::from(*current))?;
         if m.id.is_empty() || m.name.is_empty() { return None; }
@@ -699,7 +829,8 @@ impl Recovery {
     // Check the actual output again before a queued backend can override
     // selection. Adapter/output indices may have moved during enumeration.
     fn prepare_wgc(&mut self, selected: Option<&WgcTarget>, display_name: &str) -> Result<()> {
-        if let Some(WgcTarget::Normal { name, .. }) = selected && name != display_name {
+        if let Some(WgcTarget::Normal { name, .. } | WgcTarget::Detached { name, .. }) = selected
+            && name != display_name {
             self.discard_wgc();
             return Err(anyhow::Error::msg(crate::monitors::DisplayPending));
         }
@@ -710,28 +841,26 @@ impl Recovery {
     fn retry_wgc_open(&mut self, now: Instant, e: &anyhow::Error, current: Option<&WgcTarget>,
         sh: &PipeShared, generation: u64) -> Option<WgcStep> {
         let WgcOpen(Some(opened)) = e.downcast_ref::<WgcOpen>()? else { return None; };
-        if self.restricted || self.check(now).is_err()
-            || e.downcast_ref::<windows::core::Error>()?.code() != E_INVALIDARG {
-            return None;
-        }
-        if current != Some(opened) || crate::monitors::switch_pending(&sh.monitors)
-            || sh.target_window_changed.load(Ordering::Acquire)
-            || !sh.output.permits(generation) || sh.stop.load(Ordering::Relaxed) {
+        let invalid = e.downcast_ref::<windows::core::Error>().is_some_and(|e| e.code() == E_INVALIDARG);
+        let timeout = e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+        if self.restricted || (!invalid && !timeout) { return None; }
+        if current != Some(opened) || capture_changed(sh, generation) {
             self.discard_wgc();
             return Some(WgcStep::Reselect);
         }
         match self.wgc_retry_target.as_ref() {
             None => {
                 self.wgc_retry_target = Some(opened.clone());
-                self.retry = Some(Backend::Wgc);
-                Some(WgcStep::Retry)
+                if invalid && self.begin(now).saturating_duration_since(now) >= Duration::from_secs(4) {
+                    self.retry = Some(Backend::Wgc);
+                    return Some(WgcStep::Retry);
+                }
             }
-            Some(target) if target == opened && self.retry == Some(Backend::Wgc) => {
-                self.retry = Some(Backend::Dxgi);
-                Some(WgcStep::Fallback)
-            }
-            _ => None,
+            Some(target) if target == opened && self.retry == Some(Backend::Wgc) => {}
+            _ => return None,
         }
+        self.retry = Some(Backend::Dxgi);
+        Some(WgcStep::Fallback)
     }
 
     fn recheck(&mut self, now: Instant, e: &anyhow::Error) -> bool {
@@ -814,6 +943,10 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             display_wake_attempts = 0;
             continue;
         };
+        if e.is::<OverlayPrivacyBroken>() {
+            result = Err(e);
+            break;
+        }
         if !sh.output.permits(generation) || sh.stop.load(Ordering::Relaxed) { continue; }
         parked = None;
         let now = Instant::now();
@@ -831,6 +964,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             let deadline = recovery.begin(now);
             let may_write = recovery.may_resuppress();
             let Some(recover) = &sh.recover_private else { result = Err(e); break; };
+            log!("privacy: recovery trigger (desktop={:?}, gen={blocked}): {e:#}", previous_desktop);
             match recover(&sh, &id, blocked, deadline, may_write) {
                 Ok(wrote) => {
                     recovery.revalidated();
@@ -851,10 +985,14 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 }
             }
         }
+        if let Err(err) = check_overlay_integrity(&sh, &info, true) {
+            result = Err(err);
+            break;
+        }
         let recheck = recovery.recheck(now, &e);
         let rdp = recovery.restricted && !exact && sh.target_window.load(Ordering::Acquire) == 0
             && crate::desktop::active_rdp_session();
-        if recovery.wait_for_output(exact, &e, rdp) {
+        if recovery.wait_for_output(exact || overlay_active(&sh), &e, rdp) {
             if no_display && !sh.no_display.swap(true, Ordering::Relaxed) {
                 log!("capture: no display attached; waiting for an output");
                 let _ = info.send(crate::monitors::message(&sh.monitors));
@@ -882,28 +1020,17 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             continue;
         }
         recovery.begin(now);
-        if recovery.check(now).is_ok() && code != Some(E_OUTOFMEMORY) {
-            if code == Some(E_INVALIDARG) && let Some(WgcOpen(Some(target))) = e.downcast_ref::<WgcOpen>() {
-                let current = recovery.wgc_target(&sh.monitors, &crate::monitors::message(&sh.monitors),
-                    exact, sh.target_window.load(Ordering::Acquire), crate::desktop::user_desktop_shown());
-                let kind = match target { WgcTarget::Private(_) => "private", WgcTarget::Normal { .. } => "normal" };
-                match recovery.retry_wgc_open(Instant::now(), &e, current.as_ref(), &sh, generation) {
-                    Some(WgcStep::Reselect) => continue,
-                    Some(WgcStep::Retry) => {
-                        log!("capture: {e:#}; retrying WGC on the same {kind} output in 180 ms");
-                        std::thread::sleep(Duration::from_millis(180));
-                        continue;
-                    }
-                    Some(WgcStep::Fallback) => {
-                        log!("capture: {e:#}; falling back to DXGI on the same {kind} output");
-                        continue;
-                    }
-                    None => {
-                        result = Err(recovery.failure(exact, e));
-                        break;
-                    }
-                }
-            }
+        let next = backend.and_then(|b| recovery.fallback(b, exact || overlay_active(&sh), &e));
+        let in_time = recovery.check(now).is_ok();
+        // The deadline can also expire while waiting for a WGC picture, or
+        // before reopening after an otherwise recoverable WGC failure.
+        if !in_time && (e.is::<CaptureFailed>() || next == Some(Backend::Dxgi))
+            && sh.target_window.load(Ordering::Acquire) == 0 && !capture_changed(&sh, generation)
+            && recovery.can_reserve_dxgi() {
+            recovery.retry = Some(Backend::Dxgi);
+            continue;
+        }
+        if in_time && code != Some(E_OUTOFMEMORY) {
             let lost = matches!(code, Some(DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET))
                 || cached_gpu.as_ref().is_some_and(|g| g.device_removed_reason().is_some());
             if recheck || lost || missing || e.is::<crate::monitors::DisplayPending>() {
@@ -912,17 +1039,13 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 std::thread::sleep(Duration::from_millis(180));
                 continue;
             }
-            if let Some(next) = backend.and_then(|b| recovery.fallback(b, exact, &e)) {
+            if let Some(next) = next {
                 log!("capture: {e:#}; trying {next}");
                 recovery.retry = Some(next);
                 continue;
             }
         }
-        if crate::monitors::switch_pending(&sh.monitors)
-            || sh.target_window_changed.load(Ordering::Acquire) {
-            recovery.discard_wgc();
-            continue;
-        }
+        if recovery.retry_switch(&sh, in_time) { continue; }
         log!("capture stopped: {e:#}");
         result = Err(recovery.failure(exact, e));
         break;
@@ -1430,18 +1553,24 @@ fn run_once(
         });
         return Ok(());
     }
-    let deadline = recovery.begin(Instant::now());
-    recovery.check(Instant::now())?;
+    let now = Instant::now();
+    let deadline = recovery.begin(now);
+    // An expired WGC attempt may queue one fresh selection for DXGI. Start
+    // its grace only after selection succeeds, not while enumerating.
+    if recovery.retry != Some(Backend::Dxgi) || !recovery.can_reserve_dxgi() || capture_changed(sh, generation) {
+        recovery.check(now)?;
+    }
     // A failed desktop query must never be interpreted as the user desktop.
     let desktop = match crate::desktop::follow() {
         Ok(d) => d,
         Err(e) => {
-            recovery.restrict(Instant::now());
-            log!("input desktop unavailable: {e:#}; rechecking");
-            std::thread::sleep(Duration::from_millis(180));
+            check_overlay_integrity(sh, info, false)?;
+            recovery.desktop_unavailable(e);
             return Ok(());
         }
     };
+    let users_desktop = desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default"));
+    check_overlay_integrity(sh, info, users_desktop)?;
     let desktop_changed = *previous_desktop != desktop;
     if desktop_changed {
         if cached_gpu.as_ref().is_some_and(|g| g.is_warp) { *cached_gpu = None; }
@@ -1452,26 +1581,26 @@ fn run_once(
     let other_retry = recovery.wgc_retry_target.is_none() && recovery.retry.is_some();
     let retry_target = if other_retry { sh.monitors.active_id() } else { None };
     let (output, rect, bind_receipt) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
+    let expected_monitor = unsafe { output.GetDesc()? }.Monitor;
     if other_retry && retry_target != sh.monitors.active_id() {
         recovery.retry = None;
     }
-    if !sh.output.permits(generation) || crate::monitors::switch_pending(&sh.monitors)
-        || sh.target_window_changed.load(Ordering::Acquire) { return Ok(()); }
-    recovery.check(Instant::now())?;
+    if capture_changed(sh, generation) { return Ok(()); }
     let gpu = cached_gpu.as_ref().expect("gpu initialized by open_with_gpu");
     let display_name = crate::capture::device_name(&output)?;
     let snapshot = crate::monitors::message(&sh.monitors);
     let target_hwnd = sh.target_window.load(Ordering::Acquire);
     let bound = sh.monitors.needs_output_bound_capture();
     let exact = sh.monitors.requires_exact_output() || bound;
-    let users_desktop = desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default"));
+    check_overlay_integrity(sh, info, users_desktop)?;
+    let overlay_on = overlay_active(sh);
     let wgc_target = recovery.wgc_target(&sh.monitors, &snapshot, exact, target_hwnd,
         users_desktop && (desktop.is_some() || crate::desktop::user_desktop_shown()));
     recovery.prepare_wgc(wgc_target.as_ref(), &display_name)?;
     sh.no_display.store(false, Ordering::Relaxed);
     *sh.display.lock().unwrap() = rect;
     let _ = info.send(snapshot);
-    let backend = if !exact && target_hwnd != 0 && users_desktop {
+    let mut backend = if !exact && target_hwnd != 0 && users_desktop {
         if !crate::winlist::is_window_capturable(target_hwnd) {
             if recovery.restricted { return Err(CaptureFailed("Window no longer accessible").into()); }
             sh.target_window.store(0, Ordering::Release);
@@ -1480,39 +1609,96 @@ fn run_once(
         }
         Backend::Window
     } else {
-        capture_backend(recovery.retry, users_desktop, gpu.is_warp, exact || recovery.restricted)
+        capture_backend(recovery.retry, users_desktop, gpu.is_warp, exact || recovery.restricted || overlay_on)
     };
-    let mut cap = match backend {
-        Backend::Window => {
-            if desktop.is_some() { Capture::agent_window(gpu, &output, target_hwnd, parked.take(), deadline) }
-            else { Capture::wgc_window(gpu, target_hwnd) }
+    let current_target = |r: &Recovery| r.wgc_target(&sh.monitors, &crate::monitors::message(&sh.monitors),
+        sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture(),
+        sh.target_window.load(Ordering::Acquire),
+        users_desktop && (desktop.is_some() || crate::desktop::user_desktop_shown()));
+    let mut reverify = false;
+    let mut cap = loop {
+        // Even the initial enumeration may have exhausted the WGC budget.
+        if backend == Backend::Wgc && Instant::now() >= deadline && recovery.can_reserve_dxgi() {
+            backend = Backend::Dxgi;
+            recovery.retry = Some(backend);
+            recovery.wgc_retry_target.clone_from(&wgc_target);
+            reverify = true;
         }
-        // Bound siblings cannot resolve a GDI name in another process.
-        Backend::Wgc => {
-            let open = if !bound && desktop.is_some() {
-                Capture::agent(gpu, &output, parked.take(), deadline)
-            } else {
-                Capture::wgc(gpu, &output)
-            };
-            open.context(WgcOpen(wgc_target))
+        // Keep the same output and GPU, but never trust a stale desktop,
+        // selection or privacy witness across a blocking open or retry delay.
+        let verified = if reverify {
+            if capture_changed(sh, generation) {
+                recovery.discard_wgc();
+                return Ok(());
+            }
+            match crate::desktop::follow() {
+                Err(e) => {
+                    recovery.desktop_unavailable(e);
+                    return Ok(());
+                }
+                Ok(current) if current != desktop => {
+                    recovery.discard_wgc();
+                    return Ok(());
+                }
+                Ok(_) => {}
+            }
+            sh.monitors.reverify_output(&output, &display_name, expected_monitor)
+                .map(|valid| valid && current_target(recovery) == wgc_target)
+        } else { Ok(true) };
+        if !recovery.dispatch(sh, generation, backend, verified)? { return Ok(()); }
+        let agent_deadline = || crate::wgc::start_deadline(Instant::now(), deadline, recovery.restricted);
+        let open = match backend {
+            Backend::Window => {
+                if desktop.is_some() { Capture::agent_window(gpu, &output, target_hwnd, parked.take(), agent_deadline()) }
+                else { Capture::wgc_window(gpu, target_hwnd) }
+            }
+            // Bound siblings cannot resolve a GDI name in another process.
+            Backend::Wgc => {
+                let open = if !bound && desktop.is_some() {
+                    Capture::agent(gpu, &output, parked.take(), agent_deadline())
+                } else {
+                    Capture::wgc(gpu, &output)
+                };
+                open.context(WgcOpen(wgc_target.clone()))
+            }
+            Backend::Dxgi => {
+                let key = (desktop.clone(), display_name.clone());
+                if quirks.dxgi_no_fp16_for.as_ref() != Some(&key) { quirks.dxgi_no_fp16_for = None; }
+                Capture::dxgi_with_hdr(gpu, &output, allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref()))
+            }
+            Backend::Gdi if exact || overlay_on || recovery.restricted || (desktop.is_none() && !crate::desktop::user_desktop_shown()) =>
+                return Err(CaptureFailed("Desktop capture not permitted").into()),
+            Backend::Gdi => Capture::gdi(&output),
+        }.context(backend);
+        let e = match open {
+            Ok(cap) => break cap,
+            Err(e) if backend == Backend::Wgc => e,
+            Err(e) => return Err(e),
+        };
+
+        reverify = true;
+        let current = current_target(recovery);
+        match recovery.retry_wgc_open(Instant::now(), &e, current.as_ref(), sh, generation) {
+            Some(WgcStep::Retry) => {
+                log!("capture: {e:#}; retrying WGC on the same output in 180 ms");
+                std::thread::sleep(Duration::from_millis(180));
+            }
+            Some(WgcStep::Fallback) => {
+                log!("capture: {e:#}; falling back to DXGI on the same output");
+                backend = Backend::Dxgi;
+            }
+            Some(WgcStep::Reselect) => return Ok(()),
+            None => return Err(e),
         }
-        Backend::Dxgi => {
-            let key = (desktop.clone(), display_name.clone());
-            if quirks.dxgi_no_fp16_for.as_ref() != Some(&key) { quirks.dxgi_no_fp16_for = None; }
-            Capture::dxgi_with_hdr(gpu, &output, allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref()))
-        }
-        Backend::Gdi if exact || recovery.restricted || (desktop.is_none() && !crate::desktop::user_desktop_shown()) =>
-            return Err(CaptureFailed("Desktop capture not permitted").into()),
-        Backend::Gdi => Capture::gdi(&output),
-    }.context(backend)?;
+    };
     if backend == Backend::Window
         && let Some(wr) = crate::winlist::window_rect_matching_size(target_hwnd, cap.width, cap.height) {
         *sh.display.lock().unwrap() = wr;
     }
     // GDI captures a rectangle on the combined desktop, not a display-bound
     // surface. A layout change could put another monitor in that rectangle.
-    if cap.is_gdi() && (sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture()) {
-        return Err(crate::monitors::DisplayUnavailable.into());
+    if cap.is_gdi() && (sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture() || overlay_active(sh)) {
+        return Err(anyhow::Error::new(crate::monitors::DisplayUnavailable).context("open:gdi_fallback"));
     }
     // This receipt belongs to the exact DXGI output opened above, not the newest menu click.
     if let Some(bound) = bind_receipt && !sh.monitors.confirm_handoff(&bound, &display_name)? {
@@ -1528,8 +1714,7 @@ fn run_once(
             break;
         }
     }
-    // A pre-frame DXGI format reopen must not bounce back to WGC.
-    if !recovery.restricted && recovery.wgc_retry_target.is_none() { recovery.retry = None; }
+    recovery.after_capture();
     *parked = if sh.output.permits(generation) { cap.into_agent() } else { None };
     Ok(())
 }
@@ -1774,15 +1959,22 @@ fn stream(
         // switch (the Winlogon desktop is often still); look every 200 ms.
         if desktop_checked.elapsed() >= Duration::from_millis(200) {
             desktop_checked = Instant::now();
+            check_overlay_integrity(
+                sh,
+                info,
+                desktop.is_none_or(|d| d.eq_ignore_ascii_case("Default")),
+            )?;
             if crate::desktop::switched() {
                 return Ok(Next::Capture);
             }
             match crate::monitors::should_reopen(&sh.monitors) {
                 crate::monitors::ReopenCheck::None => {}
                 crate::monitors::ReopenCheck::Changed => return Ok(Next::Capture),
-                crate::monitors::ReopenCheck::PrivateSourceLost => {
+                crate::monitors::ReopenCheck::PrivateSourceLost(reason) => {
                     if crate::monitors::switch_pending(&sh.monitors) { return Ok(Next::Capture); }
-                    return Err(crate::monitors::DisplayUnavailable.into());
+                    return Err(anyhow::Error::new(crate::monitors::DisplayUnavailable)
+                        .context(reason)
+                        .context("should_reopen"));
                 }
             }
             let target_hwnd = sh.target_window.load(Ordering::Acquire);
@@ -1817,9 +2009,11 @@ fn stream(
             if let Some(d) = &mut recovery.deadline { *d += paused; }
             continue;
         }
-        if std::mem::take(&mut verify_on_resume) && let Err(e) = sh.monitors.verify_private_sibling_output(display_name) {
+        if std::mem::take(&mut verify_on_resume) && let Err(reason) = sh.monitors.verify_private_output_reason(display_name) {
             if crate::monitors::switch_pending(&sh.monitors) { return Ok(Next::Capture); }
-            return Err(e.into());
+            return Err(anyhow::Error::new(crate::monitors::DisplayUnavailable)
+                .context(reason)
+                .context("verify_on_resume"));
         }
         cap.set_paused(false);
         if throttle > 0 {
@@ -2790,7 +2984,7 @@ mod tests {
                 assert_eq!(capture_backend(r.retry, true, false, exact), Backend::Wgc);
                 for (step, backend) in [(WgcStep::Retry, Backend::Wgc), (WgcStep::Fallback, Backend::Dxgi)] {
                     assert_eq!(r.retry_wgc_open(now, &error, current, &sh, 0), Some(step));
-                    assert_eq!(r.retry_wgc_open(deadline, &error, current, &sh, 0), None);
+                    assert!(r.check(deadline).is_err());
                     r.before_open(&sh, false);
                     r.prepare_wgc(selected(&r).as_ref(), "DISPLAY2").unwrap();
                     assert_eq!(capture_backend(r.retry, true, false, exact), backend);
@@ -2800,6 +2994,7 @@ mod tests {
                     assert_eq!(r.streamed, streamed);
                 }
                 assert_eq!(r.retry_wgc_open(now, &error, current, &sh, 0), None);
+                assert_eq!(r.retry_wgc_open(deadline, &error, current, &sh, 0), None);
                 assert_eq!(r.retry, Some(Backend::Dxgi));
                 assert_eq!(r.deadline, Some(deadline));
                 assert_eq!(r.fallback(Backend::Dxgi, exact, &error), None);
@@ -2813,6 +3008,171 @@ mod tests {
                 assert_eq!(r.retry_wgc_open(now, &error, current, &sh, 0), None);
             }
         }
+    }
+
+    #[test]
+    fn issue68_wgc_open_budget_and_startup_timeout_go_straight_to_dxgi() {
+        let now = Instant::now();
+        let sh = PipeShared::default();
+        for target in [WgcTarget::Private("a".into()), WgcTarget::Detached { id: "a".into(), name: "DISPLAY2".into() },
+            WgcTarget::Normal { id: "a".into(), name: "DISPLAY2".into() }] {
+            let invalid = wgc_open_error(E_INVALIDARG, Some(target.clone()));
+            let timeout = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                .context("WGC agent startup").context(WgcOpen(Some(target.clone()))).context(Backend::Wgc);
+            for (elapsed, expected) in [(3999, WgcStep::Retry), (4000, WgcStep::Retry),
+                (4001, WgcStep::Fallback), (8000, WgcStep::Fallback), (9000, WgcStep::Fallback)] {
+                let mut r = Recovery::default();
+                let deadline = r.begin(now);
+                let at = now + Duration::from_millis(elapsed);
+                assert_eq!(r.retry_wgc_open(at, &invalid, Some(&target), &sh, 0), Some(expected));
+                if elapsed <= 4000 {
+                    assert_eq!(r.retry_wgc_open(deadline, &invalid, Some(&target), &sh, 0), Some(WgcStep::Fallback));
+                }
+                assert_eq!(r.retry, Some(Backend::Dxgi));
+                assert_eq!(r.retry_wgc_open(deadline, &invalid, Some(&target), &sh, 0), None);
+                assert_eq!(r.deadline, Some(deadline));
+            }
+            for second in [false, true] {
+                let mut r = Recovery::default();
+                r.begin(now);
+                if second { assert_eq!(r.retry_wgc_open(now, &invalid, Some(&target), &sh, 0), Some(WgcStep::Retry)); }
+                assert_eq!(r.retry_wgc_open(now, &timeout, Some(&target), &sh, 0), Some(WgcStep::Fallback));
+                assert_eq!(r.retry, Some(Backend::Dxgi));
+            }
+        }
+    }
+
+    #[test]
+    fn issue68_expired_capture_restarts_only_for_a_new_unrestricted_target() {
+        let now = Instant::now();
+        for case in ["refresh", "private", "display", "window"] {
+            for restricted in [false, true] {
+                let sh = PipeShared::default();
+                match case {
+                    "refresh" => sh.monitors.request_reopen(),
+                    "private" => sh.monitors.protect("a".into(), true),
+                    "display" => crate::monitors::set_wanted_id(&sh.monitors, Some("b".into()), true),
+                    "window" => sh.target_window_changed.store(true, Ordering::Release),
+                    _ => unreachable!(),
+                }
+                let mut r = Recovery { dxgi_attempted: true, ..Recovery::default() };
+                if restricted { r.restrict(now); }
+                let end = r.begin(now);
+                assert!(r.retry_switch(&sh, true));
+                assert_eq!(r.deadline, Some(end));
+                let restart = !restricted && matches!(case, "display" | "window");
+                assert_eq!(r.retry_switch(&sh, false), restart, "{case}, restricted={restricted}");
+                if restart {
+                    assert!(r.deadline.is_none() && !r.dxgi_attempted);
+                    assert!(capture_changed(&sh, 0), "the new target must still be pending");
+                } else {
+                    assert_eq!(r.deadline, Some(end));
+                    assert!(r.check(end).is_err());
+                    if !restricted { assert!(!crate::monitors::switch_pending(&sh.monitors)); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue68_stale_detached_error_never_hides_private_loss_or_spends_dxgi() {
+        for guarded in [None, Some(false), Some(true)] {
+            let sh = PipeShared { monitors: crate::monitors::Selection::detached("a".into()), ..Default::default() };
+            if let Some(guarded) = guarded { sh.monitors.protect_sibling("a", "main", "owner", guarded); }
+            let mut r = Recovery { retry: Some(Backend::Dxgi),
+                wgc_retry_target: Some(WgcTarget::Detached { id: "a".into(), name: "DISPLAY1".into() }),
+                ..Recovery::default() };
+            let end = r.begin(Instant::now());
+            let missing = || Err(crate::monitors::DisplayUnavailable.into());
+            assert!(r.dispatch(&sh, 0, Backend::Dxgi, missing()).unwrap_err().is::<crate::monitors::DisplayUnavailable>());
+            if guarded.is_none() {
+                assert!(!r.dispatch(&sh, 0, Backend::Dxgi, Ok(false)).unwrap());
+                assert_eq!(r.retry, Some(Backend::Dxgi), "reselect the same ID with the queued backend");
+                crate::monitors::set_wanted_id(&sh.monitors, Some("b".into()), true);
+                assert!(!r.dispatch(&sh, 0, Backend::Dxgi, missing()).unwrap());
+                assert!(r.retry.is_none() && r.wgc_retry_target.is_none());
+            } else {
+                sh.monitors.request_reopen();
+                assert!(r.dispatch(&sh, 0, Backend::Dxgi, missing()).unwrap_err().is::<crate::monitors::DisplayUnavailable>());
+            }
+            assert!(!r.dxgi_attempted);
+            assert_eq!(r.deadline, Some(end));
+        }
+    }
+
+    #[test]
+    fn issue68_dxgi_grace_begins_only_after_reverify_and_survives_sdr_reopen() {
+        let sh = PipeShared::default();
+        for streamed in [false, true] {
+            let expired = Instant::now();
+            let mut r = Recovery { deadline: Some(expired), streamed, ..Recovery::default() };
+            assert!(!r.dispatch(&sh, 0, Backend::Dxgi, Ok(false)).unwrap());
+            assert!(!r.dxgi_attempted);
+            assert_eq!(r.deadline, Some(expired));
+            r.retry = Some(Backend::Dxgi);
+            assert!(r.dispatch(&sh, 0, Backend::Dxgi, Ok(true)).unwrap());
+            assert!(r.dxgi_attempted);
+            let end = r.deadline.unwrap();
+            assert!(end >= expired + Duration::from_millis(2500));
+            r.after_capture();
+            assert_eq!(capture_backend(r.retry, true, false, false), Backend::Dxgi);
+            assert!(r.dispatch(&sh, 0, Backend::Dxgi, Ok(true)).unwrap());
+            assert_eq!(r.deadline, Some(end));
+            r.submitted(SubmitOutcome::Accepted(1));
+            r.after_capture();
+            assert_eq!(capture_backend(r.retry, true, false, false), Backend::Wgc);
+        }
+    }
+
+    #[test]
+    fn issue68_agent_wait_caps_respect_restricted_access_deadline() {
+        use crate::wgc::start_deadline;
+        let now = Instant::now();
+        let end = now + Duration::from_secs(8);
+        assert_eq!(start_deadline(now, end, false), now + Duration::from_secs(2));
+        assert_eq!(start_deadline(now, end, true), now + Duration::from_secs(5));
+        let mut r = Recovery::default();
+        r.restrict(now);
+        let end = r.begin(now);
+        assert_eq!(start_deadline(now, end, r.restricted), now + Duration::from_secs(3));
+        for restricted in [false, true] {
+            assert_eq!(start_deadline(end - Duration::from_millis(50), end, restricted), end);
+            assert_eq!(start_deadline(end, end, restricted), end);
+        }
+    }
+
+    #[test]
+    fn issue68_dxgi_grace_is_one_shot_until_a_picture_is_accepted() {
+        let now = Instant::now();
+        for elapsed in [0, 6, 8, 10] {
+            let mut r = Recovery::default();
+            let deadline = r.begin(now);
+            let at = now + Duration::from_secs(elapsed);
+            assert!(r.reserve_dxgi(at));
+            let end = deadline.max(at + Duration::from_millis(2500));
+            assert_eq!(r.deadline, Some(end));
+            assert!(r.check(end - Duration::from_millis(1)).is_ok());
+            r.submitted(SubmitOutcome::Rejected);
+            r.revalidated();
+            assert!(!r.reserve_dxgi(end));
+            assert_eq!(r.deadline, Some(end));
+            assert!(r.check(end).is_err());
+            r.submitted(SubmitOutcome::Accepted(1));
+            assert!(r.reserve_dxgi(end));
+        }
+    }
+
+    #[test]
+    fn issue68_restricted_capture_never_gets_dxgi_grace() {
+        let now = Instant::now();
+        let mut r = Recovery::default();
+        r.restrict(now);
+        let deadline = now + Duration::from_secs(3);
+        for at in [now, deadline, deadline + Duration::from_secs(1)] {
+            assert!(!r.reserve_dxgi(at));
+            assert_eq!(r.deadline, Some(deadline));
+        }
+        assert!(r.check(deadline).is_err());
     }
 
     #[test]

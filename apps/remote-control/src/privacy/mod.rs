@@ -40,6 +40,7 @@ use crate::{
 #[path = "../display.rs"]
 mod display;
 mod driver;
+pub(crate) mod overlay;
 mod popout;
 mod recovery;
 #[cfg(test)]
@@ -147,6 +148,7 @@ struct ActivePrivacy {
     owner_peer_id: String,
     had_physical: bool,
     target_vdisp_id: String,
+    target_device_path: Option<String>,
     // Prior source stays protected until the new exact capture opens (or the old session ends).
     handoff: Option<(String, Weak<AtomicBool>)>,
     created_vdisp_id: Option<String>,
@@ -155,6 +157,7 @@ struct ActivePrivacy {
     icon_snap: Option<desktop_icons::Snapshot>,
     auto_guard_pause: Option<desktop_icons::AutoGuardPause>,
     input_blocker: Option<InputBlocker>,
+    overlay_guard: Option<overlay::OverlayGuard>,
     lock_failed: bool,
     resuppress_budget: ResuppressBudget,
 }
@@ -175,6 +178,19 @@ struct PendingRestore {
 }
 
 impl ActivePrivacy {
+    // Never carry the previous device identity across a handoff, even if a
+    // self-healed display reuses the same slot GUID and its path is unavailable.
+    fn bind_target(&mut self, target: &VirtualDisplayInfo, device_path: Option<String>) {
+        self.target_vdisp_id.clone_from(&target.id);
+        self.target_device_path = device_path;
+    }
+
+    fn remember_recovery_device(&mut self, peer: &str, id: &str, device: &str) {
+        if self.owner_peer_id == peer && self.target_vdisp_id == id && self.target_device_path.is_none() {
+            self.target_device_path = Some(device.to_owned());
+        }
+    }
+
     fn retiring_target(&self) -> Option<&str> { pending_source(self.handoff.as_ref()) }
 }
 
@@ -190,15 +206,16 @@ pub(crate) struct Inner {
     session_gen: AtomicU64,
     grace_gen: AtomicU64,
     recovery_gen: AtomicU64,
+    overlay_mode: AtomicBool,
 }
 
 #[derive(Debug)]
-struct PrivacyUnavailable(&'static str);
+struct PrivacyUnavailable(String);
 
 impl std::error::Error for PrivacyUnavailable {}
 
 impl std::fmt::Display for PrivacyUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
 }
 
 #[derive(Clone)]
@@ -221,6 +238,7 @@ impl PrivacyController {
                 session_gen: AtomicU64::new(0),
                 grace_gen: AtomicU64::new(0),
                 recovery_gen: AtomicU64::new(0),
+                overlay_mode: AtomicBool::new(false),
             }),
         };
         if let Some(vd) = &ctrl.inner.vdisplay { vd.bind_display_gate(Arc::downgrade(&ctrl.inner)); }
@@ -254,6 +272,55 @@ impl PrivacyController {
             desktop_icons::schedule_restore_when_unlocked_persisted(Some(icons), true, Some(file));
         } else if !self.is_active() {
             desktop_icons::resume_pending_from_disk(&file);
+        }
+    }
+
+    pub fn set_overlay_mode(&self, on: bool) {
+        self.inner.overlay_mode.store(on, Ordering::Relaxed);
+    }
+
+    pub fn overlay_mode(&self) -> bool {
+        self.inner.overlay_mode.load(Ordering::Relaxed)
+    }
+
+    pub fn is_overlay_active(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|a| a.overlay_guard.is_some())
+    }
+
+    pub fn overlay_alive(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|a| a.overlay_guard.as_ref().is_some_and(overlay::OverlayGuard::is_alive))
+    }
+
+    /// Immediately tears down an active overlay privacy session when protection
+    /// is lost (e.g. Winlogon/UAC secure desktop switch or overlay process exit).
+    pub fn disable_overlay_on_break(&self, reason: &str) {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let active = {
+            let mut st = self.inner.state.lock().unwrap();
+            if st.as_ref().is_some_and(|a| a.overlay_guard.is_some()) {
+                st.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut a) = active {
+            log!("privacy: overlay protection broken ({reason}); stopping overlay and input blocker");
+            self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+            self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
+            drop(a.input_blocker.take());
+            if let Some(mut guard) = a.overlay_guard.take() {
+                guard.stop();
+            }
         }
     }
 
@@ -304,6 +371,20 @@ impl PrivacyController {
         if !self.on_peer_connected(peer) {
             return prepared(false);
         }
+        if self.is_overlay_active() {
+            if self.overlay_alive() && crate::desktop::user_desktop_shown() {
+                return prepared(true);
+            }
+            log!("privacy: overlay not active or desktop switched on reconnect; disabling overlay privacy");
+            self.disable_locked(false)?;
+            bail!(
+                "{}",
+                tr(
+                    "黑屏遮罩兼容模式已因桌面切换或遮罩退出而关闭，请重新连接",
+                    "Black-screen overlay mode ended due to desktop switch or overlay exit. Please reconnect."
+                )
+            );
+        }
         let Some(vd) = self.inner.vdisplay.clone() else {
             return prepared(true);
         };
@@ -327,6 +408,7 @@ impl PrivacyController {
         log!("privacy: active virtual display {target_id} missing on reconnect; reconciling");
         let _ = vd.reconcile_displays_now(false);
         if confirmed_private_source(&vd, &target_id).is_ok() {
+            self.refresh_reconciled_target_device_path(&vd, &target_id);
             return prepared(true);
         }
         if vd.driver_state(true) == DriverState::Installed
@@ -405,6 +487,7 @@ impl PrivacyController {
             }
             return false;
         }
+        let device_path = ccd::target_device_path(new_target_vd.adapter_luid, new_target_vd.target_id);
         let marker = RecoveryMarker {
             version: 1,
             had_physical,
@@ -426,13 +509,24 @@ impl PrivacyController {
             return false;
         }
         if let Some(a) = self.inner.state.lock().unwrap().as_mut() {
-            a.target_vdisp_id = new_target_vd.id.clone();
+            a.bind_target(&new_target_vd, device_path);
             a.created_vdisp_id = new_created_id;
             a.handoff = None;
             a.popout_parent = None;
         }
         log!("privacy: self-healed active virtual display {old_target_id} -> {}", new_target_vd.id);
         true
+    }
+
+    fn refresh_reconciled_target_device_path(&self, vd: &VirtualDisplayManager, target_id: &str) {
+        let device_path = vd.list().into_iter()
+            .find(|d| d.id == target_id && d.expires_at.is_none())
+            .and_then(|d| ccd::target_device_path(d.adapter_luid, d.target_id));
+        if let Some(a) = self.inner.state.lock().unwrap().as_mut()
+            && a.target_vdisp_id == target_id
+        {
+            a.target_device_path = device_path;
+        }
     }
 
     // A rollback or a rejected owner is not evidence that the old capture is still authorized.
@@ -455,6 +549,7 @@ impl PrivacyController {
             let st = self.inner.state.lock().unwrap();
             match st.as_ref() {
                 Some(active) if active.owner_peer_id == peer_id => Some((
+                    active.overlay_guard.is_some(),
                     active.target_vdisp_id.clone(),
                     active.had_physical,
                     active.created_vdisp_id.clone(),
@@ -469,19 +564,34 @@ impl PrivacyController {
                 None => None,
             }
         };
-        if let Some((target_id, had_physical, old_created_id, saved_paths, saved_modes, icon_snap)) = existing_active {
+        if let Some((is_overlay, target_id, had_physical, old_created_id, saved_paths, saved_modes, icon_snap)) = existing_active {
             let reenabled = |id| {
                 self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
                 Ok(Some(id))
             };
             // Cancel any pending grace timer if re-enabled.
             self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+            if is_overlay {
+                if self.overlay_alive() && crate::desktop::user_desktop_shown() {
+                    return reenabled(String::new());
+                }
+                log!("privacy: overlay exited or desktop switched on enable; disabling");
+                self.disable_locked(false)?;
+                bail!(
+                    "{}",
+                    tr(
+                        "黑屏遮罩窗口已失效，已关闭隐私屏，请重试",
+                        "Black-screen overlay is no longer active; privacy screen was turned off. Please retry."
+                    )
+                );
+            }
             if let Some(vd) = &self.inner.vdisplay
                 && confirmed_private_source(vd, &target_id).is_err()
             {
                 log!("privacy: active virtual display {target_id} missing on enable; reconciling");
                 let _ = vd.reconcile_displays_now(false);
                 if confirmed_private_source(vd, &target_id).is_ok() {
+                    self.refresh_reconciled_target_device_path(vd, &target_id);
                     return reenabled(target_id);
                 }
                 if vd.driver_state(true) == DriverState::Installed
@@ -521,13 +631,56 @@ impl PrivacyController {
             self.mark_restore_pending(None, None, true);
             return Err(anyhow!("{}: {e:#}", restore_incomplete()));
         }
+
+        if self.overlay_mode() {
+            if !crate::desktop::user_desktop_shown() {
+                bail!(PrivacyUnavailable(tr(
+                    "黑屏遮罩兼容模式仅在已解锁的桌面会话中可用（不支持锁屏或 UAC 安全桌面）",
+                    "Black-screen overlay compatibility mode is only available on an unlocked user desktop (not lock screen or UAC)",
+                ).to_owned()));
+            }
+            close_detached();
+            let guard = overlay::OverlayGuard::start(self.inner.service).map_err(|e| {
+                PrivacyUnavailable(format!(
+                    "{} ({e:#})",
+                    tr("无法启动黑屏遮罩兼容模式", "Failed to start black-screen overlay compatibility mode")
+                ))
+            })?;
+            let blocker = InputBlocker::start();
+            self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+            self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
+            *self.inner.state.lock().unwrap() = Some(ActivePrivacy {
+                popout_parent: None,
+                owner_peer_id: peer_id.to_string(),
+                had_physical: false,
+                target_vdisp_id: String::new(),
+                target_device_path: None,
+                handoff: None,
+                created_vdisp_id: None,
+                saved_paths: Vec::new(),
+                saved_modes: Vec::new(),
+                icon_snap: None,
+                auto_guard_pause: None,
+                input_blocker: blocker,
+                overlay_guard: Some(guard),
+                lock_failed: false,
+                resuppress_budget: ResuppressBudget::default(),
+            });
+            log!("privacy: enabled (black-screen overlay compatibility mode)");
+            return Ok(Some(String::new()));
+        }
+
         let Some(vd) = &self.inner.vdisplay else {
-            bail!(PrivacyUnavailable(tr("当前模式不支持虚拟屏与隐私屏", "Virtual display manager is unavailable in this mode")));
+            bail!(PrivacyUnavailable(tr("当前模式不支持虚拟屏与隐私屏", "Virtual display manager is unavailable in this mode").to_owned()));
         };
         if vd.driver_state(true) != DriverState::Installed {
-            bail!(PrivacyUnavailable(tr(
-                "需要先安装虚拟屏驱动（SudoVDA）才能开启隐私屏",
-                "Install the virtual display driver (SudoVDA) first to enable privacy screen",
+            bail!(PrivacyUnavailable(format!(
+                "{}。{}",
+                tr(
+                    "需要先安装虚拟屏驱动（SudoVDA）才能开启隐私屏",
+                    "Install the virtual display driver (SudoVDA) first to enable privacy screen",
+                ),
+                driver::overlay_compat_hint()
             )));
         }
 
@@ -658,6 +811,7 @@ impl PrivacyController {
                 return Err(e);
             }
         }
+        let target_device_path = ccd::target_device_path(target_vd.adapter_luid, target_vd.target_id);
         let metrics = private_virtual_metrics(vd, &target_vd, wanted_dpi, reused);
         if had_physical && metrics == Some((primary_spec.0, primary_spec.1, primary_spec.3))
         {
@@ -675,6 +829,7 @@ impl PrivacyController {
             owner_peer_id: peer_id.to_string(),
             had_physical,
             target_vdisp_id: target_id.clone(),
+            target_device_path,
             handoff: None,
             created_vdisp_id,
             saved_paths: saved,
@@ -682,6 +837,7 @@ impl PrivacyController {
             icon_snap,
             auto_guard_pause: Some(auto_guard_pause),
             input_blocker: blocker,
+            overlay_guard: None,
             lock_failed: false,
             resuppress_budget: ResuppressBudget::default(),
         });
@@ -719,14 +875,14 @@ impl PrivacyController {
         if self.is_recovering() || !current() {
             return Err(LayoutNotReady.into());
         }
-        let saved = {
+        let (saved, target_device_path) = {
             let state = self.inner.state.lock().unwrap();
             let active = state.as_ref().ok_or(LayoutNotReady)?;
             if active.owner_peer_id != peer || active.target_vdisp_id != id
                 || active.lock_failed || active.retiring_target().is_some() {
                 return Err(LayoutNotReady.into());
             }
-            active.saved_paths.clone()
+            (active.saved_paths.clone(), active.target_device_path.clone())
         };
         crate::host::rebind_private_popouts();
         let result = vd.with_stable_topology(|| {
@@ -741,12 +897,13 @@ impl PrivacyController {
             if Instant::now() >= deadline {
                 // The debounce itself can consume the last of the original window.
                 // A safe timeout is not a reason to lock and restore the workstation.
-                driver::confirmed_recovery_source(vd, &original, false)?;
+                driver::confirmed_recovery_source(vd, &original, false, target_device_path.as_deref())?;
                 return Ok(None);
             }
             driver::resuppress_bounced_physical(
                 vd,
                 original,
+                target_device_path.as_deref(),
                 &saved,
                 may_write,
                 || current() && Instant::now() < deadline,
@@ -761,7 +918,14 @@ impl PrivacyController {
             ).map(Some)
         });
         match result {
-            Ok(Some(outcome)) => Ok(outcome),
+            Ok(Some(outcome)) => {
+                if let Some(device) = &outcome.verified_device
+                    && let Some(a) = self.inner.state.lock().unwrap().as_mut()
+                {
+                    a.remember_recovery_device(peer, id, device);
+                }
+                Ok(outcome)
+            }
             Ok(None) => Err(LayoutNotReady.into()),
             Err(e) if current() => {
                 let reason = e.downcast_ref::<driver::ResuppressError>()
@@ -793,7 +957,7 @@ impl PrivacyController {
         if !current() { return Err(LayoutNotReady.into()); }
         let vd = self.inner.vdisplay.as_ref().ok_or(LayoutNotReady)?;
         vd.with_stable_topology(|| {
-            let source = driver::confirmed_recovery_source(vd, &outcome.original, handoff)?;
+            let source = driver::confirmed_recovery_source(vd, &outcome.original, handoff, outcome.verified_device.as_deref())?;
             Ok(check(&source))
         })
     }
@@ -875,6 +1039,20 @@ impl PrivacyController {
         let Some(mut active) = active else {
             return self.recover_if_needed(lock_first);
         };
+        if active.overlay_guard.is_some() {
+            log!("privacy: disabling black-screen overlay compatibility mode (lock_first={lock_first})");
+            if lock_first {
+                let _ = lock_workstation_and_wait(self.inner.service);
+            }
+            self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
+            drop(active.input_blocker.take());
+            if let Some(mut guard) = active.overlay_guard.take() {
+                guard.stop();
+            }
+            *self.inner.recovery.lock().unwrap() = None;
+            log!("privacy: black-screen overlay disabled");
+            return Ok(());
+        }
         log!("privacy: disabling (lock_first={lock_first}, had_physical={})", active.had_physical);
 
         if lock_first {
@@ -1133,8 +1311,9 @@ fn privacy_host_disconnect_cannot_revoke_replacement_recovery() {
     let p = PrivacyController::new(key, false, None);
     *p.inner.state.lock().unwrap() = Some(ActivePrivacy {
         owner_peer_id: "owner".into(), target_vdisp_id: "v1".into(), had_physical: true,
+        target_device_path: None,
         popout_parent: None, handoff: None, created_vdisp_id: None, saved_paths: vec![],
-        saved_modes: vec![], icon_snap: None, auto_guard_pause: None, input_blocker: None, lock_failed: false,
+        saved_modes: vec![], icon_snap: None, auto_guard_pause: None, input_blocker: None, overlay_guard: None, lock_failed: false,
         resuppress_budget: ResuppressBudget::default(),
     });
     let old = p.session_generation();
