@@ -736,3 +736,21 @@ fn plan_window_op_avoids_redundant_zorder_and_repaint() {
         WindowOp { pre_bounds: false, show_top: true, reposition: None, paint: true }
     );
 }
+
+#[test]
+fn mac_host_monitor_menu_uses_primary_flag_for_labels() {
+    let st = test_state();
+    let mut look = test_look();
+    look.host_mac = true;
+    look.monitor_list.truncate(2);
+    look.monitor_list[0].is_virtual = false;
+    look.monitor_list[0].primary = false;
+    look.monitor_list[1].is_virtual = false;
+    look.monitor_list[1].primary = true;
+    let px = |v: i32| v;
+    let layout = mac_host::monitor_menu_layout(&px, &st, &look, &PAL_DARK);
+    let labels = texts(&layout);
+    assert!(labels.iter().any(|t| t == tr("屏幕 1", "Display 1")), "labels: {labels:?}");
+    assert!(labels.iter().any(|t| t == tr("主屏 2", "Primary 2")), "labels: {labels:?}");
+    assert!(!labels.iter().any(|t| t == tr("主屏 1", "Primary 1")), "labels: {labels:?}");
+}

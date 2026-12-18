@@ -325,14 +325,34 @@ pub(crate) fn can_switch_private() -> bool {
         && crate::view::HOST_PRIVATE_SWITCH.load(Ordering::Acquire)
 }
 
+fn monitor_switch_blocked(
+    privacy_on: bool,
+    host_mac: bool,
+    current_index: usize,
+    target_index: usize,
+    can_switch_private: bool,
+    all_virtual: bool,
+) -> bool {
+    privacy_on && !host_mac && target_index != current_index && (!can_switch_private || !all_virtual)
+}
+
+fn should_save_selected_display(privacy_on: bool, host_mac: bool) -> bool {
+    !privacy_on || host_mac
+}
+
 pub fn select_monitor_index(index: usize) {
     game_mouse::request_stop(); // also invalidate a queued auto-start for the old screen
+    let host_mac = crate::quality::host_mac();
     let id_to_save = {
         let g = DISPLAYS.monitors.lock().unwrap();
-        if privacy_screen()
-            && index != g.0
-            && (!can_switch_private() || !g.1.iter().all(|m| m.is_virtual))
-        {
+        if monitor_switch_blocked(
+            privacy_screen(),
+            host_mac,
+            g.0,
+            index,
+            can_switch_private(),
+            g.1.iter().all(|m| m.is_virtual),
+        ) {
             return;
         }
         g.1.get(index).map(|m| m.id.clone())
@@ -344,7 +364,7 @@ pub fn select_monitor_index(index: usize) {
         if let Some(id) = id_to_save.as_deref() {
             set_detached(id);
         }
-    } else if !privacy_screen()
+    } else if should_save_selected_display(privacy_screen(), host_mac)
         && let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save)
     {
         crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
@@ -352,8 +372,13 @@ pub fn select_monitor_index(index: usize) {
 }
 
 /// A physical desktop reported while privacy starts is not a new user choice.
-fn remember_reported_monitor(pref: &mut crate::quality::VdisplayPref, id: &str, is_virtual: bool) {
-    if !pref.auto_privacy || is_virtual || pref.last_display_id.is_empty() {
+fn remember_reported_monitor(
+    pref: &mut crate::quality::VdisplayPref,
+    id: &str,
+    is_virtual: bool,
+    host_mac: bool,
+) {
+    if !pref.auto_privacy || is_virtual || host_mac || pref.last_display_id.is_empty() {
         id.clone_into(&mut pref.last_display_id);
     }
 }
@@ -396,7 +421,9 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
                 set_detached(&m.id);
             }
         } else if let (Some(dev), Some(m)) = (crate::quality::current_device_id(), list.get(current)) {
-            crate::quality::save_vdisp_pref(&dev, |p| remember_reported_monitor(p, &m.id, m.is_virtual));
+            crate::quality::save_vdisp_pref(&dev, |p| {
+                remember_reported_monitor(p, &m.id, m.is_virtual, crate::quality::host_mac())
+            });
         }
     }
     let h = WINDOW.load(Ordering::Relaxed);
@@ -558,16 +585,15 @@ pub fn set_stream(size: (u32, u32)) {
     }
 }
 
-pub(super) fn active_display_label() -> Option<String> {
-    let m = DISPLAYS.monitors.lock().unwrap();
-    let cur = m.1.get(m.0)?;
+fn display_label(list: &[MonitorDesc], index: usize) -> Option<String> {
+    let cur = list.get(index)?;
     if cur.is_virtual {
-        let n = m.1[..=m.0].iter().filter(|d| d.is_virtual).count();
+        let n = list[..=index].iter().filter(|d| d.is_virtual).count();
         Some(if crate::i18n::is_en() { format!("Virtual {n}") } else { format!("虚拟屏 {n}") })
     } else {
-        let n = m.1[..=m.0].iter().filter(|d| !d.is_virtual).count();
-        Some(if n == 1 {
-            crate::i18n::tr("主屏 1", "Primary 1").into()
+        let n = list[..=index].iter().filter(|d| !d.is_virtual).count();
+        Some(if cur.primary {
+            if crate::i18n::is_en() { format!("Primary {n}") } else { format!("主屏 {n}") }
         } else if crate::i18n::is_en() {
             format!("Display {n}")
         } else {
@@ -576,11 +602,17 @@ pub(super) fn active_display_label() -> Option<String> {
     }
 }
 
+pub(super) fn active_display_label() -> Option<String> {
+    let m = DISPLAYS.monitors.lock().unwrap();
+    display_label(&m.1, m.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_set_monitor_dpi, apply_toggle_remember_monitor_dpi, apply_vdisplay_memory_event,
-        game_mouse_display_changed, remember_reported_monitor,
+        MonitorDesc, apply_set_monitor_dpi, apply_toggle_remember_monitor_dpi,
+        apply_vdisplay_memory_event, display_label, game_mouse_display_changed,
+        monitor_switch_blocked, remember_reported_monitor, should_save_selected_display,
     };
 
     #[test]
@@ -620,14 +652,33 @@ mod tests {
     #[test]
     fn passive_physical_fallback_preserves_remembered_privacy_display() {
         let mut p = crate::quality::VdisplayPref { auto_privacy: true, ..Default::default() };
-        remember_reported_monitor(&mut p, "first-physical", false);
+        remember_reported_monitor(&mut p, "first-physical", false, false);
         assert_eq!(p.last_display_id, "first-physical");
-        remember_reported_monitor(&mut p, "remembered-virtual", true);
-        remember_reported_monitor(&mut p, "temporary-physical", false);
+        remember_reported_monitor(&mut p, "remembered-virtual", true, false);
+        remember_reported_monitor(&mut p, "temporary-physical", false, false);
         assert_eq!(p.last_display_id, "remembered-virtual");
         p.auto_privacy = false;
-        remember_reported_monitor(&mut p, "normal-physical", false);
+        remember_reported_monitor(&mut p, "normal-physical", false, false);
         assert_eq!(p.last_display_id, "normal-physical");
+    }
+
+    #[test]
+    fn mac_host_physical_display_updates_remembered_choice_under_auto_privacy() {
+        let mut mac_pref = crate::quality::VdisplayPref {
+            auto_privacy: true,
+            last_display_id: "mac-primary".into(),
+            ..Default::default()
+        };
+        remember_reported_monitor(&mut mac_pref, "mac-secondary", false, true);
+        assert_eq!(mac_pref.last_display_id, "mac-secondary");
+
+        let mut win_pref = crate::quality::VdisplayPref {
+            auto_privacy: true,
+            last_display_id: "win-virtual".into(),
+            ..Default::default()
+        };
+        remember_reported_monitor(&mut win_pref, "win-transient-physical", false, false);
+        assert_eq!(win_pref.last_display_id, "win-virtual");
     }
 
     #[test]
@@ -720,5 +771,115 @@ mod tests {
         assert!(!game_mouse_display_changed(Some("A"), Some("A")));
         assert!(game_mouse_display_changed(Some("A"), Some("B")));
         assert!(game_mouse_display_changed(Some("A"), None));
+    }
+
+    #[test]
+    fn mac_host_allows_monitor_switch_during_privacy_screen() {
+        assert!(!monitor_switch_blocked(true, true, 0, 1, false, false));
+        assert!(!monitor_switch_blocked(true, true, 0, 1, true, false));
+        assert!(should_save_selected_display(true, true));
+        assert!(should_save_selected_display(false, true));
+    }
+
+    #[test]
+    fn windows_host_privacy_screen_still_blocks_physical_monitor_switch() {
+        assert!(monitor_switch_blocked(true, false, 0, 1, false, false));
+        assert!(monitor_switch_blocked(true, false, 0, 1, true, false));
+        assert!(monitor_switch_blocked(true, false, 0, 1, false, true));
+        assert!(!monitor_switch_blocked(true, false, 0, 1, true, true));
+        assert!(!monitor_switch_blocked(true, false, 0, 0, false, false));
+        assert!(!monitor_switch_blocked(false, false, 0, 1, false, false));
+        assert!(!should_save_selected_display(true, false));
+        assert!(should_save_selected_display(false, false));
+    }
+
+    #[test]
+    fn display_label_uses_primary_flag_when_secondary_is_first() {
+        let list = vec![
+            MonitorDesc {
+                name: "DISPLAY1".into(),
+                id: "mac-2".into(),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: false,
+                rotation: 0,
+                hz: 60,
+                is_virtual: false,
+                kind: 0,
+                slot: 0,
+                dpi_percent: 0,
+                dpi_min_percent: 0,
+                dpi_max_percent: 0,
+            },
+            MonitorDesc {
+                name: "DISPLAY2".into(),
+                id: "mac-1".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                primary: true,
+                rotation: 0,
+                hz: 60,
+                is_virtual: false,
+                kind: 0,
+                slot: 0,
+                dpi_percent: 0,
+                dpi_min_percent: 0,
+                dpi_max_percent: 0,
+            },
+        ];
+        assert_eq!(display_label(&list, 0).as_deref(), Some(crate::i18n::tr("屏幕 1", "Display 1")));
+        assert_eq!(display_label(&list, 1).as_deref(), Some(crate::i18n::tr("主屏 2", "Primary 2")));
+    }
+
+    fn test_monitor(id: &str, primary: bool, is_virtual: bool) -> MonitorDesc {
+        MonitorDesc {
+            name: id.into(),
+            id: id.into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary,
+            rotation: 0,
+            hz: 60,
+            is_virtual,
+            kind: 0,
+            slot: 0,
+            dpi_percent: 0,
+            dpi_min_percent: 0,
+            dpi_max_percent: 0,
+        }
+    }
+
+    #[test]
+    fn display_label_edge_cases() {
+        // No monitor marked primary: physical monitors use Display N / 屏幕 N.
+        let no_primary = vec![
+            test_monitor("phys-1", false, false),
+            test_monitor("phys-2", false, false),
+        ];
+        assert_eq!(display_label(&no_primary, 0).as_deref(), Some(crate::i18n::tr("屏幕 1", "Display 1")));
+        assert_eq!(display_label(&no_primary, 1).as_deref(), Some(crate::i18n::tr("屏幕 2", "Display 2")));
+        assert_eq!(display_label(&no_primary, 2), None);
+
+        // Mixed virtual + physical: virtual and physical indices count independently.
+        let mixed = vec![
+            test_monitor("virt-1", false, true),
+            test_monitor("phys-1", false, false),
+            test_monitor("virt-2", false, true),
+            test_monitor("phys-2", true, false),
+        ];
+        assert_eq!(display_label(&mixed, 0).as_deref(), Some(crate::i18n::tr("虚拟屏 1", "Virtual 1")));
+        assert_eq!(display_label(&mixed, 1).as_deref(), Some(crate::i18n::tr("屏幕 1", "Display 1")));
+        assert_eq!(display_label(&mixed, 2).as_deref(), Some(crate::i18n::tr("虚拟屏 2", "Virtual 2")));
+        assert_eq!(display_label(&mixed, 3).as_deref(), Some(crate::i18n::tr("主屏 2", "Primary 2")));
+        assert_eq!(display_label(&mixed, 4), None);
+
+        // Empty roster out-of-bounds returns None.
+        assert_eq!(display_label(&[], 0), None);
     }
 }

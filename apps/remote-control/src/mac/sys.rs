@@ -169,6 +169,24 @@ fn only_successful_empty_queries_are_headless() {
     assert_eq!(checked_displays(0, &[4, 2, 0], 2).unwrap(), [4, 2]);
 }
 
+/// Normalizes CoreGraphics display rotation degrees into `0..360`.
+pub fn normalize_rotation(deg: f64) -> u16 {
+    if !deg.is_finite() {
+        return 0;
+    }
+    (deg.round() as i32).rem_euclid(360) as u16
+}
+
+/// Aligns mode pixel dimensions with the display's rotated bounds orientation.
+pub fn orient_pixels(pw: u32, ph: u32, bw: i32, bh: i32, rotation_deg: f64) -> (u32, u32) {
+    let rot = normalize_rotation(rotation_deg);
+    if matches!(rot, 90 | 270) && bw > 0 && bh > 0 && pw != ph && bw != bh && (pw > ph) != (bw > bh) {
+        (ph, pw)
+    } else {
+        (pw, ph)
+    }
+}
+
 /// Bounds in points on the global desktop.
 pub fn display_bounds(d: CGDirectDisplayID) -> Rect {
     unsafe { CGDisplayBounds(d) }.to_rect()
@@ -176,15 +194,61 @@ pub fn display_bounds(d: CGDirectDisplayID) -> Rect {
 
 /// Size in pixels of the display's current mode (Retina: twice its points).
 pub fn display_pixels(d: CGDirectDisplayID) -> (u32, u32) {
-    unsafe {
+    let (pw, ph) = unsafe {
         let mode = CGDisplayCopyDisplayMode(d);
         if mode.is_null() {
-            return (CGDisplayPixelsWide(d) as u32, CGDisplayPixelsHigh(d) as u32);
+            (CGDisplayPixelsWide(d) as u32, CGDisplayPixelsHigh(d) as u32)
+        } else {
+            let r = (CGDisplayModeGetPixelWidth(mode) as u32, CGDisplayModeGetPixelHeight(mode) as u32);
+            CGDisplayModeRelease(mode);
+            r
         }
-        let r = (CGDisplayModeGetPixelWidth(mode) as u32, CGDisplayModeGetPixelHeight(mode) as u32);
-        CGDisplayModeRelease(mode);
-        r
-    }
+    };
+    let b = display_bounds(d);
+    let rot = unsafe { CGDisplayRotation(d) };
+    orient_pixels(pw, ph, b.width(), b.height(), rot)
+}
+
+#[test]
+fn orient_pixels_swaps_unrotated_mode_dimensions_for_quarter_turns() {
+    assert_eq!(normalize_rotation(0.0), 0);
+    assert_eq!(normalize_rotation(45.0), 45);
+    assert_eq!(normalize_rotation(90.0), 90);
+    assert_eq!(normalize_rotation(180.0), 180);
+    assert_eq!(normalize_rotation(270.0), 270);
+    assert_eq!(normalize_rotation(-90.0), 270);
+    assert_eq!(normalize_rotation(360.0), 0);
+    assert_eq!(normalize_rotation(f64::NAN), 0);
+    assert_eq!(normalize_rotation(f64::INFINITY), 0);
+    assert_eq!(normalize_rotation(f64::NEG_INFINITY), 0);
+
+    // 0, 180, non-right, and non-finite angles keep pixel dimensions as reported.
+    assert_eq!(orient_pixels(3840, 2160, 1920, 1080, 0.0), (3840, 2160));
+    assert_eq!(orient_pixels(3840, 2160, 1920, 1080, 180.0), (3840, 2160));
+    assert_eq!(orient_pixels(3840, 2160, 1080, 1920, 45.0), (3840, 2160));
+    assert_eq!(orient_pixels(3840, 2160, 1080, 1920, f64::INFINITY), (3840, 2160));
+    assert_eq!(orient_pixels(3840, 2160, 1080, 1920, f64::NEG_INFINITY), (3840, 2160));
+
+    // 90 and 270 degrees swap landscape mode pixels to match portrait bounds.
+    assert_eq!(orient_pixels(3840, 2160, 1080, 1920, 90.0), (2160, 3840));
+    assert_eq!(orient_pixels(3840, 2160, 1080, 1920, 270.0), (2160, 3840));
+    assert_eq!(orient_pixels(3840, 2160, 1080, 1920, -90.0), (2160, 3840));
+
+    // Already-oriented modes are not swapped a second time.
+    assert_eq!(orient_pixels(2160, 3840, 1080, 1920, 90.0), (2160, 3840));
+    assert_eq!(orient_pixels(2160, 3840, 1080, 1920, 270.0), (2160, 3840));
+
+    // Degenerate bounds (non-positive width or height) never swap.
+    assert_eq!(orient_pixels(3840, 2160, 0, 1920, 90.0), (3840, 2160));
+    assert_eq!(orient_pixels(3840, 2160, 1080, 0, 90.0), (3840, 2160));
+    assert_eq!(orient_pixels(3840, 2160, -1080, 1920, 90.0), (3840, 2160));
+    assert_eq!(orient_pixels(3840, 2160, 1080, -1920, 270.0), (3840, 2160));
+
+    // Square modes and square bounds remain unchanged.
+    assert_eq!(orient_pixels(2048, 2048, 1024, 1024, 90.0), (2048, 2048));
+    assert_eq!(orient_pixels(2048, 2048, 1024, 1024, 270.0), (2048, 2048));
+    assert_eq!(orient_pixels(3840, 2160, 1080, 1080, 90.0), (3840, 2160));
+    assert_eq!(orient_pixels(2160, 3840, 1080, 1080, 270.0), (2160, 3840));
 }
 
 /// Refresh rate in Hz; 60 when the display does not say (most built-in panels
