@@ -93,6 +93,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.rc.android.state.RcViewModel
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -107,6 +110,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -243,6 +248,7 @@ fun HubScreen(
     }
     val glassBackdrop = rememberGlassBackdrop()
     val showHalo = state.sessionPhase == SessionPhase.Connected && state.monitors.isNotEmpty()
+    val assets by viewModel<RcViewModel>().hubAssets.collectAsState()
     val halo = rememberHalo(active = showHalo)
     var tvBounds by remember { mutableStateOf(Rect.Zero) }
     var haloOrigin by remember { mutableStateOf(Offset.Zero) }
@@ -436,8 +442,8 @@ fun HubScreen(
                     // Dock sits strictly under the left TV, so right cards only need 24dp bottom breathing room.
                     MissionControlWindowsSection(
                         windows = orderedWindows,
-                        appIcons = state.appIcons,
-                        windowThumbs = state.windowThumbs,
+                        appIcons = assets.appIcons,
+                        windowThumbs = assets.windowThumbs,
                         selectedWindowHwnd = state.activeWindow?.hwnd,
                         pinnedAppKey = dockPinnedApp,
                         pulseToken = dockPulseToken,
@@ -558,8 +564,8 @@ fun HubScreen(
                         // behind the floating TV tray and Dock — never wrap animated HubLiveDesktop inside it.
                         MissionControlWindowsSection(
                             windows = orderedWindows,
-                            appIcons = state.appIcons,
-                            windowThumbs = state.windowThumbs,
+                            appIcons = assets.appIcons,
+                            windowThumbs = assets.windowThumbs,
                             selectedWindowHwnd = state.activeWindow?.hwnd,
                             pinnedAppKey = dockPinnedApp,
                             pulseToken = dockPulseToken,
@@ -647,8 +653,8 @@ fun HubScreen(
                 ) {
                     MacOsFloatingDock(
                         appGroups = appGroups,
-                        appIcons = state.appIcons,
-                        dockIcons = state.dockIcons,
+                        appIcons = assets.appIcons,
+                        dockIcons = assets.dockIcons,
                         selectedAppKey = dockPinnedApp,
                         backdrop = if (sideBySide) null else glassBackdrop,
                         compact = compactDock,
@@ -669,7 +675,6 @@ fun HubScreen(
         // P2 Hub Mission Control Fling floating glass drag ghost pill
         val activeFlingWin = flingWindow
         if (activeFlingWin != null) {
-            val localPos = flingFingerRoot - hubRootOrigin
             var ghostWidthPx by remember { mutableIntStateOf(0) }
             var ghostHeightPx by remember { mutableIntStateOf(0) }
             val liftPx = with(density) { 34.dp.toPx() }
@@ -682,6 +687,7 @@ fun HubScreen(
                         ghostHeightPx = it.size.height
                     }
                     .offset {
+                        val localPos = flingFingerRoot - hubRootOrigin
                         IntOffset(
                             x = (localPos.x - ghostWidthPx * 0.5f).roundToInt(),
                             y = (localPos.y - ghostHeightPx * 0.5f - liftPx).roundToInt(),
@@ -1436,7 +1442,7 @@ private fun HubLiveDesktop(
     val ambCenterState = animateColorAsState(targetAmbCenter, tween(360), label = "ambC")
     val ambMidState = animateColorAsState(targetAmbMid, tween(360), label = "ambM")
 
-    val trayVisible = trayAlpha > 0.005f
+    val trayVisible by remember { derivedStateOf { trayAlpha > 0.005f } }
     val frostedTray = backdrop != null && supportsBackdropBlur
     val opaqueFallbackTray = backdrop != null && !supportsBackdropBlur
     val trayFill = when {
@@ -1856,21 +1862,15 @@ private fun MissionControlWindowsSection(
     val featherModifier = if (topFeather) {
         Modifier
             .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-            .drawWithContent {
-                drawContent()
+            .drawWithCache {
                 val fadePx = 28.dp.toPx().coerceAtMost(size.height * 0.2f)
-                if (fadePx > 1f) {
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            0.5f to Color(0x99000000),
-                            1.0f to Color.Black,
-                            startY = 0f,
-                            endY = fadePx,
-                        ),
-                        size = Size(size.width, fadePx),
-                        blendMode = BlendMode.DstIn,
-                    )
+                val fade = Brush.verticalGradient(
+                    0f to Color.Transparent, 0.5f to Color(0x99000000), 1f to Color.Black,
+                    startY = 0f, endY = fadePx,
+                )
+                onDrawWithContent {
+                    drawContent()
+                    if (fadePx > 1f) drawRect(fade, size = Size(size.width, fadePx), blendMode = BlendMode.DstIn)
                 }
             }
     } else {
@@ -2465,34 +2465,22 @@ private fun MacOsFloatingDock(
                                 if (needsFade) {
                                     Modifier
                                         .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                                        .drawWithContent {
-                                            drawContent()
+                                        .drawWithCache {
                                             val edgePx = 22.dp.toPx().coerceAtMost(size.width * 0.18f)
-                                            if (fadeRight && edgePx > 1f) {
-                                                drawRect(
-                                                    brush = Brush.horizontalGradient(
-                                                        0.0f to Color.Black,
-                                                        1.0f to Color.Transparent,
-                                                        startX = size.width - edgePx,
-                                                        endX = size.width,
-                                                    ),
-                                                    topLeft = Offset(size.width - edgePx, 0f),
-                                                    size = Size(edgePx, size.height),
-                                                    blendMode = BlendMode.DstIn,
-                                                )
-                                            }
-                                            if (fadeLeft && edgePx > 1f) {
-                                                drawRect(
-                                                    brush = Brush.horizontalGradient(
-                                                        0.0f to Color.Transparent,
-                                                        1.0f to Color.Black,
-                                                        startX = 0f,
-                                                        endX = edgePx,
-                                                    ),
-                                                    topLeft = Offset.Zero,
-                                                    size = Size(edgePx, size.height),
-                                                    blendMode = BlendMode.DstIn,
-                                                )
+                                            val edgeSize = Size(edgePx, size.height)
+                                            val rightOrigin = Offset(size.width - edgePx, 0f)
+                                            val right = if (fadeRight && edgePx > 1f) Brush.horizontalGradient(
+                                                0f to Color.Black, 1f to Color.Transparent,
+                                                startX = rightOrigin.x, endX = size.width,
+                                            ) else null
+                                            val left = if (fadeLeft && edgePx > 1f) Brush.horizontalGradient(
+                                                0f to Color.Transparent, 1f to Color.Black,
+                                                startX = 0f, endX = edgePx,
+                                            ) else null
+                                            onDrawWithContent {
+                                                drawContent()
+                                                if (right != null) drawRect(right, rightOrigin, edgeSize, blendMode = BlendMode.DstIn)
+                                                if (left != null) drawRect(left, size = edgeSize, blendMode = BlendMode.DstIn)
                                             }
                                         }
                                 } else {

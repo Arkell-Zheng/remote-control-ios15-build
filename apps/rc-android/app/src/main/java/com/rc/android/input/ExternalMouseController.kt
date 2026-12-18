@@ -24,6 +24,14 @@ object ExternalMouseButtons {
     const val HOST_X1 = 3
     const val HOST_X2 = 4
 
+    private val byMask = Array(1 shl (HOST_X2 + 1)) { mask ->
+        if (mask == 0) emptySet() else buildSet {
+            for (b in HOST_LEFT..HOST_X2) if (mask and (1 shl b) != 0) add(b)
+        }
+    }
+
+    internal fun forMask(mask: Int): Set<Int> = byMask[mask]
+
     fun fromFlags(
         primary: Boolean,
         secondary: Boolean,
@@ -31,27 +39,25 @@ object ExternalMouseButtons {
         back: Boolean,
         forward: Boolean,
     ): Set<Int> {
-        if (!primary && !secondary && !tertiary && !back && !forward) return emptySet()
-        val result = LinkedHashSet<Int>(2)
-        if (primary) result.add(HOST_LEFT)
-        if (secondary) result.add(HOST_RIGHT)
-        if (tertiary) result.add(HOST_MIDDLE)
-        if (back) result.add(HOST_X1)
-        if (forward) result.add(HOST_X2)
-        return result
+        val mask = (if (primary) 1 shl HOST_LEFT else 0) or
+            (if (secondary) 1 shl HOST_RIGHT else 0) or
+            (if (tertiary) 1 shl HOST_MIDDLE else 0) or
+            (if (back) 1 shl HOST_X1 else 0) or (if (forward) 1 shl HOST_X2 else 0)
+        return forMask(mask)
     }
 }
 
 class ExternalMouseState(
     private val backKeyDedupWindowMs: Long = 300L,
 ) {
-    private val heldButtons = LinkedHashSet<Int>()
+    private var heldMask = 0
+    private val heldButtons get() = ExternalMouseButtons.forMask(heldMask)
     private var lastSecondaryOrBackMotionMs: Long = Long.MIN_VALUE / 4
     private var lastForwardMotionMs: Long = Long.MIN_VALUE / 4
     private var syntheticRightKeyDown: Boolean = false
     private var syntheticForwardKeyDown: Boolean = false
 
-    fun currentHeldButtons(): Set<Int> = heldButtons.toSet()
+    fun currentHeldButtons(): Set<Int> = heldButtons
 
     fun recordSecondaryOrBackMotion(nowMs: Long) {
         lastSecondaryOrBackMotionMs = nowMs
@@ -65,16 +71,20 @@ class ExternalMouseState(
         target: Set<Int>,
         sendMouseButton: (Int, Boolean) -> Unit,
     ) {
-        val toRelease = heldButtons.filter { it !in target }.sorted()
-        for (b in toRelease) {
-            sendMouseButton(b, false)
+        var next = 0
+        for (b in ExternalMouseButtons.HOST_LEFT..ExternalMouseButtons.HOST_X2) {
+            if (b in target) next = next or (1 shl b)
         }
-        val toPress = target.filter { it !in heldButtons }.sorted()
-        for (b in toPress) {
-            sendMouseButton(b, true)
+        require(target.size == Integer.bitCount(next)) { "Unknown host mouse button: $target" }
+        val released = heldMask and next.inv()
+        val pressed = next and heldMask.inv()
+        for (b in ExternalMouseButtons.HOST_LEFT..ExternalMouseButtons.HOST_X2) {
+            if (released and (1 shl b) != 0) sendMouseButton(b, false)
         }
-        heldButtons.clear()
-        heldButtons.addAll(target)
+        for (b in ExternalMouseButtons.HOST_LEFT..ExternalMouseButtons.HOST_X2) {
+            if (pressed and (1 shl b) != 0) sendMouseButton(b, true)
+        }
+        heldMask = next
     }
 
     fun onPress(
@@ -88,7 +98,7 @@ class ExternalMouseState(
         if (ExternalMouseButtons.HOST_X2 in buttons) {
             lastForwardMotionMs = nowMs
         }
-        val effective = if (buttons.isEmpty()) setOf(ExternalMouseButtons.HOST_LEFT) else buttons
+        val effective = if (buttons.isEmpty()) ExternalMouseButtons.forMask(1 shl ExternalMouseButtons.HOST_LEFT) else buttons
         syncButtons(effective, sendMouseButton)
     }
 

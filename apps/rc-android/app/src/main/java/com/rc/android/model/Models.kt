@@ -1,5 +1,7 @@
 package com.rc.android.model
 
+import androidx.compose.runtime.Immutable
+
 import androidx.compose.ui.graphics.ImageBitmap
 import com.rc.android.input.KBM_DEFAULT_PROFILE_ID
 import java.util.Locale
@@ -92,6 +94,7 @@ enum class HapticLevel(val prefValue: String) {
     }
 }
 
+@Immutable
 data class FeedbackPrefs(
     val trackpadRipple: Boolean = true,
     val trackpadHoldRing: Boolean = true,
@@ -161,6 +164,7 @@ data class FeedbackPrefs(
     }
 }
 
+@Immutable
 data class CursorGlyph(
     val bitmap: ImageBitmap,
     val width: Int,
@@ -189,6 +193,7 @@ enum class SessionPhase {
 fun SessionPhase.backLeavesAtOnce(): Boolean =
     this != SessionPhase.Connected && this != SessionPhase.Paused
 
+@Immutable
 data class DeviceItem(
     val id: String,
     val shortId: String,
@@ -264,6 +269,7 @@ const val HINT_MAC_PERMISSION = 5
 const val HINT_ELEVATED = 6
 const val MAX_VIRTUAL_DISPLAYS = 4
 
+@Immutable
 data class MonitorInfo(
     val index: Int,
     val name: String,
@@ -302,6 +308,7 @@ data class MonitorInfo(
         }
 }
 
+@Immutable
 data class RunningWindowItem(
     val hwnd: Long,
     val id: String,
@@ -332,6 +339,7 @@ fun keepCardOrder(shown: List<Long>, windows: List<RunningWindowItem>): List<Run
     return fresh + known.sortedBy { place.getValue(it.hwnd) }
 }
 
+@Immutable
 data class StreamMeta(
     val width: Int = 1920,
     val height: Int = 1080,
@@ -340,6 +348,7 @@ data class StreamMeta(
     val maxKbps: Int = 20_000,
 )
 
+@Immutable
 data class LiveStats(
     val fps: Int = 0,
     val kbps: Int = 0,
@@ -348,6 +357,7 @@ data class LiveStats(
 )
 
 /** Where the computer's own cursor is (stream-normalized); kept out of [RcUiState] since it moves at up to 60 Hz. */
+@Immutable
 data class HostCursor(
     val visible: Boolean = false,
     val normX: Float = 0.5f,
@@ -357,6 +367,7 @@ data class HostCursor(
         this(visible, x.coerceIn(0, 65535) / 65535f, y.coerceIn(0, 65535) / 65535f)
 }
 
+@Immutable
 data class QualityPrefs(
     /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
     val resPreset: Int = 0,
@@ -372,6 +383,7 @@ data class QualityPrefs(
     val showStatsHud: Boolean = false,
 )
 
+@Immutable
 data class AudioState(
     val enabled: Boolean = true,
     val volume: Int = 100,
@@ -412,6 +424,7 @@ data class AudioState(
         }
 }
 
+@Immutable
 data class VdisplayPref(
     val lastDisplayId: String = "",
     val hasAuto: Boolean = false,
@@ -425,6 +438,7 @@ data class VdisplayPref(
     val monitorDpi: Map<String, Int> = emptyMap(),
 )
 
+@Immutable
 data class PhoneDisplaySpec(
     val width: Int = 1920,
     val height: Int = 1080,
@@ -484,14 +498,31 @@ sealed interface NetworkCheckPhase {
 }
 
 /** One self-hosted relay; `primary` marks the one set as 首选. */
+@Immutable
 data class OwnRelay(val url: String, val host: String, val primary: Boolean)
 
+@Immutable
+data class CursorVisualState(
+    val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
+    val currentCursorId: Int = 0,
+    val cursorVisible: Boolean = true,
+    val cursorHiddenSeq: Long = 0L,
+    val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
+)
+
+@Immutable
+data class HubAssetsState(
+    val appIcons: Map<String, ImageBitmap> = emptyMap(),
+    val dockIcons: Map<String, com.rc.android.ui.DockIconAsset> = emptyMap(),
+    val windowThumbs: Map<Long, ImageBitmap> = emptyMap(),
+)
+
+@Immutable
 data class RcUiState(
     val layer: AppLayer = AppLayer.Devices,
     val localDeviceId: String = "",
     val ownRelayCount: Int = 0,
     val ownRelays: List<OwnRelay> = emptyList(),
-    val devices: List<DeviceItem> = emptyList(),
     val activeDevice: DeviceItem? = null,
     val sessionPhase: SessionPhase = SessionPhase.Idle,
     val sessionMessage: String = "",
@@ -522,9 +553,6 @@ data class RcUiState(
     val createDisplayOpen: Boolean = false,
     val createDisplayForNoDisplay: Boolean = false,
     val noDisplayDismissed: Boolean = false,
-    val appIcons: Map<String, ImageBitmap> = emptyMap(),
-    val dockIcons: Map<String, com.rc.android.ui.DockIconAsset> = emptyMap(),
-    val windowThumbs: Map<Long, ImageBitmap> = emptyMap(),
     val hintCode: Int = 0,
     val hintMessage: String = "",
     val pasteFeedback: PasteFeedback? = null,
@@ -536,11 +564,6 @@ data class RcUiState(
     /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls; no virtual displays. */
     val hostMac: Boolean = false,
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
-    val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
-    val currentCursorId: Int = 0,
-    val cursorVisible: Boolean = true,
-    val cursorHiddenSeq: Long = 0L,
-    val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
     val remoteRelativeMouse: Boolean = false,
     val toastMessage: String? = null,
     val initError: String? = null,
@@ -584,9 +607,6 @@ data class RcUiState(
         createDisplayOpen = false,
         createDisplayForNoDisplay = false,
         noDisplayDismissed = false,
-        appIcons = emptyMap(),
-        dockIcons = emptyMap(),
-        windowThumbs = emptyMap(),
         hintCode = 0,
         hintMessage = "",
         hasFirstFrame = false,
@@ -595,10 +615,6 @@ data class RcUiState(
         // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
         // while clearing per-host quality overrides until the next device connects.
         quality = QualityPrefs(showStatsHud = quality.showStatsHud),
-        cursorGlyphs = emptyMap(),
-        currentCursorId = 0,
-        cursorVisible = true,
-        cursorMetaKind = 0,
         remoteRelativeMouse = false,
     )
 }

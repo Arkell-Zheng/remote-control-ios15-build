@@ -4,7 +4,11 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
+import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Low-latency streaming PCM16 audio playback backed by Android [AudioTrack].
@@ -14,6 +18,10 @@ import android.util.Log
  */
 class AudioPlayer {
     private val lock = Any()
+    private val generation = AtomicLong()
+    private var trackGeneration = 0L
+    private var nextBuildWarningMs = 0L
+    private var nextShortWriteWarningMs = 0L
     private var track: AudioTrack? = null
     private var currentSampleRate: Int = 0
     private var currentChannels: Int = 0
@@ -23,13 +31,21 @@ class AudioPlayer {
     private var draining = false
     private var dropped = 0
 
-    fun writePcm(sampleRate: Int, channels: Int, pcm16: ByteArray) {
-        if (sampleRate <= 0 || channels !in 1..2 || pcm16.isEmpty()) return
+    fun currentGeneration(): Long = generation.get()
+
+    fun writePcm(sampleRate: Int, channels: Int, pcm16: ByteBuffer, expectedGeneration: Long) {
+        if (sampleRate <= 0 || channels !in 1..2) return
+        val bytes = pcm16.remaining()
         val frameBytes = channels * 2
-        val validBytes = pcm16.size - (pcm16.size % frameBytes)
+        val validBytes = bytes - bytes % frameBytes
         if (validBytes <= 0) return
 
         synchronized(lock) {
+            if (expectedGeneration != generation.get()) return
+            if (trackGeneration != expectedGeneration) {
+                retireTrackLocked()
+                trackGeneration = expectedGeneration
+            }
             val activeTrack = ensureTrackLocked(sampleRate, channels, validBytes) ?: return
             try {
                 if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
@@ -41,7 +57,7 @@ class AudioPlayer {
                 // LOW_QUEUED_MS: cut only to the limit, the queue stays on it and every burst drops again.
                 val head = activeTrack.playbackHeadPosition
                 if (head != 0) {
-                    val queuedMs = (framesWritten - head) / (sampleRate / 1000)
+                    val queuedMs = (framesWritten - head).toLong() * 1000 / sampleRate
                     if (queuedMs > MAX_QUEUED_MS) draining = true
                     if (draining) {
                         if (queuedMs > LOW_QUEUED_MS) {
@@ -53,32 +69,38 @@ class AudioPlayer {
                         dropped = 0
                     }
                 }
-                val written = activeTrack.write(
-                    pcm16,
-                    0,
-                    validBytes,
-                    AudioTrack.WRITE_NON_BLOCKING,
-                )
+                // Stop may have overtaken a slow build/play. Only an already in-flight
+                // nonblocking write can still finish on the retired track.
+                if (expectedGeneration != generation.get()) return
+                val written = activeTrack.write(pcm16, validBytes, AudioTrack.WRITE_NON_BLOCKING)
                 if (written > 0) framesWritten += written / frameBytes
                 if (written < 0) {
                     Log.w(TAG, "AudioTrack.write failed with code $written; resetting track")
-                    releaseLocked()
+                    retireTrackLocked()
                 } else if (written < validBytes) {
-                    Log.w(TAG, "AudioTrack buffer full: wrote $written of $validBytes bytes")
+                    val now = SystemClock.elapsedRealtime()
+                    if (now >= nextShortWriteWarningMs) {
+                        nextShortWriteWarningMs = now + WARN_INTERVAL_MS
+                        Log.w(TAG, "AudioTrack buffer full: wrote $written of $validBytes bytes")
+                    }
                 }
             } catch (e: IllegalStateException) {
                 Log.w(TAG, "AudioTrack write illegal state: ${e.message}")
-                releaseLocked()
+                retireTrackLocked()
             } catch (e: Throwable) {
                 Log.w(TAG, "AudioTrack write error: ${e.message}")
-                releaseLocked()
+                retireTrackLocked()
             }
         }
     }
 
     fun stopAndRelease() {
-        synchronized(lock) {
-            releaseLocked()
+        val retired = generation.getAndIncrement()
+        cleanup.execute {
+            val old = synchronized(lock) {
+                if (trackGeneration == retired) detachTrackLocked() else null
+            }
+            if (old != null) releaseTrack(old)
         }
     }
 
@@ -92,7 +114,7 @@ class AudioPlayer {
             return existing
         }
 
-        releaseLocked()
+        retireTrackLocked()
 
         val channelMask = if (channels == 1) {
             AudioFormat.CHANNEL_OUT_MONO
@@ -127,8 +149,8 @@ class AudioPlayer {
         try {
             built.play()
         } catch (e: Throwable) {
-            Log.w(TAG, "AudioTrack.play failed: ${e.message}")
-            runCatching { built.release() }
+            warnBuild { "AudioTrack.play failed: ${e.message}" }
+            cleanup.execute { releaseTrack(built) }
             return null
         }
 
@@ -175,34 +197,53 @@ class AudioPlayer {
             if (candidate.state == AudioTrack.STATE_INITIALIZED) {
                 candidate
             } else {
-                Log.w(TAG, "AudioTrack not initialized (rate=$sampleRate, lowLatency=$lowLatency)")
-                runCatching { candidate.release() }
+                warnBuild { "AudioTrack not initialized (rate=$sampleRate, lowLatency=$lowLatency)" }
+                cleanup.execute { releaseTrack(candidate) }
                 null
             }
         } catch (e: Throwable) {
-            Log.w(TAG, "AudioTrack build failed (rate=$sampleRate, lowLatency=$lowLatency): ${e.message}")
+            warnBuild { "AudioTrack build failed (rate=$sampleRate, lowLatency=$lowLatency): ${e.message}" }
             null
         }
     }
 
-    private fun releaseLocked() {
-        val t = track
-        track = null
-        currentSampleRate = 0
-        currentChannels = 0
-        if (t != null) {
-            runCatching {
-                if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    t.pause()
-                    t.flush()
-                }
-                t.stop()
-            }
-            runCatching { t.release() }
+    private inline fun warnBuild(message: () -> String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now >= nextBuildWarningMs) {
+            nextBuildWarningMs = now + WARN_INTERVAL_MS
+            Log.w(TAG, message())
         }
     }
 
+    private fun detachTrackLocked(): AudioTrack? = track.also { track = null }
+
+    private fun retireTrackLocked() {
+        val old = detachTrackLocked() ?: return
+        cleanup.execute { releaseTrack(old) }
+    }
+
     companion object {
+        private val cleanup = Executors.newSingleThreadExecutor { Thread(it, "rc-audio-release").apply { isDaemon = true } }
+        private const val WARN_INTERVAL_MS = 5_000L
+
+        private fun releaseTrack(old: AudioTrack) {
+            try {
+                if (old.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    old.pause()
+                    old.flush()
+                }
+                if (old.state == AudioTrack.STATE_INITIALIZED) old.stop()
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "AudioTrack stop failed", e)
+            } finally {
+                try {
+                    old.release()
+                } catch (e: IllegalStateException) {
+                    Log.w(TAG, "AudioTrack release failed", e)
+                }
+            }
+        }
+
         private const val TAG = "AudioPlayer"
         private const val MAX_QUEUED_MS = 100
         private const val LOW_QUEUED_MS = 60

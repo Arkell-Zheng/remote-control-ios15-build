@@ -17,7 +17,9 @@ internal class NativeTouchInput(
     private val slots = IntArray(10) { -1 }
     private val lastPosition = IntArray(slots.size)
     private var tracking = false
-    private var pending: IntArray? = null
+    private var words = IntArray(slots.size * 4)
+    private var pendingWords = IntArray(words.size)
+    private var pendingSize = 0
     private var scheduled = false
     private var holdAnchorSlot = -1
     private var holdAnchorX = 0
@@ -27,8 +29,14 @@ internal class NativeTouchInput(
     }
     private val flush = Runnable {
         scheduled = false
-        pending?.let(send)
-        pending = null
+        sendPending()
+    }
+
+    private fun sendPending() {
+        if (pendingSize == 0) return
+        val packet = pendingWords.copyOf(pendingSize)
+        pendingSize = 0
+        send(packet)
     }
 
     private fun clearHoldAnchor() {
@@ -40,7 +48,7 @@ internal class NativeTouchInput(
 
     fun cancel() {
         tracking = false
-        pending = null
+        pendingSize = 0
         clearHoldAnchor()
         if (slots.any { it >= 0 }) send(IntArray(0))
         slots.fill(-1)
@@ -77,7 +85,6 @@ internal class NativeTouchInput(
     internal fun frame(count: Int, changed: Int, phase: Int, idAt: (Int) -> Int,
                        isFinger: (Int) -> Boolean = { true },
                        map: (Int, Boolean) -> Pair<Float, Float>?) {
-        val words = IntArray(count.coerceAtMost(slots.size) * 4)
         var n = 0
         var release = -1
         var transition = false
@@ -132,15 +139,17 @@ internal class NativeTouchInput(
             if (words[i + 1] == UP && lastPosition[slot] != position) finalMove = i + 1
             lastPosition[slot] = position
         }
-        val packet = if (n == words.size) words else words.copyOf(n)
         if (transition) {
             // The host lifts at the last injected point. Android may put the final movement in UP itself.
-            pending?.let(send)
-            pending = null
+            val packet = words.copyOf(n)
+            sendPending()
             if (finalMove >= 0) send(packet.copyOf().also { it[finalMove] = MOVE })
             send(packet)
         } else {
-            pending = packet
+            val spare = pendingWords
+            pendingWords = words
+            words = spare
+            pendingSize = n
             if (!scheduled) { scheduled = true; schedule(flush) }
         }
         if (release >= 0) {

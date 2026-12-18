@@ -8,6 +8,10 @@ import android.graphics.Path as NativePath
 import android.graphics.RectF
 import android.graphics.SweepGradient
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableFloatStateOf
@@ -92,6 +96,29 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 
+private val FrostedDarkGlassFill = Brush.verticalGradient(listOf(Color(0x9E383A46), Color(0x8F1A1B22)))
+private val FrostedLightGlassFill = Brush.verticalGradient(listOf(Color(0xD6FFFFFF), Color(0xA3FFFFFF)))
+private val OverlayDarkGlassFill = Brush.verticalGradient(listOf(Color(0xB82E303A), Color(0xAD16171E)))
+private val PlainDarkGlassFill = Brush.verticalGradient(listOf(Color(0xC42E303A), Color(0xB5181921)))
+private val PlainLightGlassFill = Brush.verticalGradient(listOf(Color(0xDBFFFFFF), Color(0xC2F4F6FA)))
+private val DarkGlassRim = Brush.linearGradient(
+    0.0f to Color(0x6BFFFFFF),
+    0.32f to Color(0x1AFFFFFF),
+    0.60f to Color(0x08FFFFFF),
+    1.0f to Color(0x2EFFFFFF),
+)
+private val LightGlassRim = Brush.linearGradient(
+    0.0f to Color(0xFAFFFFFF),
+    0.35f to Color(0x59FFFFFF),
+    0.65f to Color(0x26FFFFFF),
+    1.0f to Color(0xD1FFFFFF),
+)
+private fun glassSheen(alpha: Float) = Brush.verticalGradient(
+    0.0f to Color.White.copy(alpha = alpha), 0.22f to Color.Transparent,
+)
+private val DarkGlassSheen = glassSheen(0.18f)
+private val LightGlassSheen = glassSheen(0.42f)
+
 /**
  * Floating Liquid Glass container — reserved strictly for floating controls
  * (video HUD badges, fullscreen capsule, macOS floating Dock, popovers, bottom sheets).
@@ -107,43 +134,17 @@ fun FloatingGlass(
     content: @Composable BoxScope.() -> Unit,
 ) {
     val c = RcThemeColors.current
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
     val isDarkGlass = darkOverlay || c.isDark
     val frosted = backdrop != null && supportsBackdropBlur
     val glassFill = when {
-        // Over a real blur the tint stays airy so frosted content shines through like CSS backdrop-filter.
-        frosted && isDarkGlass -> Brush.verticalGradient(
-            listOf(Color(0x9E383A46), Color(0x8F1A1B22)),
-        )
-        frosted -> Brush.verticalGradient(
-            listOf(Color(0xD6FFFFFF), Color(0xA3FFFFFF)),
-        )
-        darkOverlay -> Brush.verticalGradient(
-            listOf(Color(0xB82E303A), Color(0xAD16171E)),
-        )
-        c.isDark -> Brush.verticalGradient(
-            listOf(Color(0xC42E303A), Color(0xB5181921)),
-        )
-        else -> Brush.verticalGradient(
-            listOf(Color(0xDBFFFFFF), Color(0xC2F4F6FA)),
-        )
+        frosted && isDarkGlass -> FrostedDarkGlassFill
+        frosted -> FrostedLightGlassFill
+        darkOverlay -> OverlayDarkGlassFill
+        c.isDark -> PlainDarkGlassFill
+        else -> PlainLightGlassFill
     }
-    // 165° diagonal Apple Liquid Glass specular rim matching android.html `--gl-rim`
-    val borderBrush = if (isDarkGlass) {
-        Brush.linearGradient(
-            0.0f to Color(0x6BFFFFFF),
-            0.32f to Color(0x1AFFFFFF),
-            0.60f to Color(0x08FFFFFF),
-            1.0f to Color(0x2EFFFFFF),
-        )
-    } else {
-        Brush.linearGradient(
-            0.0f to Color(0xFAFFFFFF),
-            0.35f to Color(0x59FFFFFF),
-            0.65f to Color(0x26FFFFFF),
-            1.0f to Color(0xD1FFFFFF),
-        )
-    }
+    val borderBrush = if (isDarkGlass) DarkGlassRim else LightGlassRim
     val shadowAmbient = if (isDarkGlass) Color(0x9E000000) else Color(0x3319243E)
 
     Box(
@@ -162,10 +163,7 @@ fun FloatingGlass(
                 val r = cornerRadius.toPx().coerceAtMost(size.minDimension / 2f)
                 // Soft top 22% specular sheen matching `.glass::before`
                 drawRoundRect(
-                    brush = Brush.verticalGradient(
-                        0.0f to Color.White.copy(alpha = if (isDarkGlass) 0.18f else 0.42f),
-                        0.22f to Color.Transparent,
-                    ),
+                    brush = if (isDarkGlass) DarkGlassSheen else LightGlassSheen,
                     cornerRadius = CornerRadius(r, r),
                 )
             }
@@ -213,6 +211,8 @@ private const val HALO_FRAME_MS = 33L
 internal class HaloCache {
     private var w = 0f
     private var h = 0f
+    private var corner = 0f
+    private var lastDensity = 0f
     var mask: Bitmap? = null
         private set
     val dst = RectF()
@@ -231,25 +231,32 @@ internal class HaloCache {
     }
 
     fun update(w: Float, h: Float, cornerPx: Float, density: Float) {
-        if (mask != null && w == this.w && h == this.h) return
+        val sameStyle = lastDensity == density && corner == cornerPx
+        if (mask != null && sameStyle && w == this.w && h == this.h) return
+        val padPx = HALO_REACH_DP * density
+        if (mask == null || !sameStyle || (w / 8f).roundToInt() != (this.w / 8f).roundToInt() ||
+            (h / 8f).roundToInt() != (this.h / 8f).roundToInt()
+        ) {
+            val bw = ceil((w + 2 * padPx) * HALO_MASK_SCALE).toInt()
+            val bh = ceil((h + 2 * padPx) * HALO_MASK_SCALE).toInt()
+            mask?.recycle()
+            val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ALPHA_8)
+            val cv = android.graphics.Canvas(bmp)
+            cv.scale(HALO_MASK_SCALE, HALO_MASK_SCALE)
+            cv.translate(padPx, padPx)
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+            for (s in HaloStrokes) {
+                p.strokeWidth = s.strokeDp * density
+                p.alpha = (s.alpha * 255f).toInt()
+                p.maskFilter = BlurMaskFilter(s.blurDp * density, BlurMaskFilter.Blur.NORMAL)
+                cv.drawRoundRect(0f, 0f, w, h, cornerPx, cornerPx, p)
+            }
+            mask = bmp
+        }
         this.w = w
         this.h = h
-        val padPx = HALO_REACH_DP * density
-        val bw = ceil((w + 2 * padPx) * HALO_MASK_SCALE).toInt()
-        val bh = ceil((h + 2 * padPx) * HALO_MASK_SCALE).toInt()
-        mask?.recycle()
-        val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ALPHA_8)
-        val cv = android.graphics.Canvas(bmp)
-        cv.scale(HALO_MASK_SCALE, HALO_MASK_SCALE)
-        cv.translate(padPx, padPx)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        for (s in HaloStrokes) {
-            p.strokeWidth = s.strokeDp * density
-            p.alpha = (s.alpha * 255f).toInt()
-            p.maskFilter = BlurMaskFilter(s.blurDp * density, BlurMaskFilter.Blur.NORMAL)
-            cv.drawRoundRect(0f, 0f, w, h, cornerPx, cornerPx, p)
-        }
-        mask = bmp
+        corner = cornerPx
+        lastDensity = density
         dst.set(-padPx, -padPx, w + padPx, h + padPx)
         frame.reset()
         frame.addRoundRect(0f, 0f, w, h, cornerPx, cornerPx, NativePath.Direction.CW)
@@ -273,8 +280,10 @@ class HaloState internal constructor() {
 @Composable
 fun rememberHalo(active: Boolean = true): HaloState {
     val halo = remember { HaloState() }
-    LaunchedEffect(halo, active) {
-        if (!active) return@LaunchedEffect
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val running = active && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) && LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(halo, running) {
+        if (!running) return@LaunchedEffect
         val baseAngle = halo.angle.floatValue
         val start = withFrameNanos { it }
         while (true) {

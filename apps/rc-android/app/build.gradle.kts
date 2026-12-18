@@ -120,7 +120,7 @@ android {
             excludes += listOf("**/libiroh.so", "**/libiroh_relay.so")
         }
         dex {
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
         resources {
             excludes += listOf("/META-INF/{AL2.0,LGPL2.1}", "DebugProbesKt.bin", "META-INF/*.version")

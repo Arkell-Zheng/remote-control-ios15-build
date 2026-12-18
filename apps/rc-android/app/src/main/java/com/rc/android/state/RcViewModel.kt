@@ -62,6 +62,10 @@ import com.rc.android.model.FullscreenOrientation
 import com.rc.android.model.GamepadState
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HostCursor
+import com.rc.android.model.CursorVisualState
+import com.rc.android.model.HubAssetsState
+import androidx.compose.ui.graphics.ImageBitmap
+import com.rc.android.ui.DockIconAsset
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.NetworkCheckItem
@@ -283,6 +287,12 @@ class RcViewModel : ViewModel(), NativeCallback {
     val ui: StateFlow<RcUiState> = _ui.asStateFlow()
 
     // Updated at 4–60 Hz, so they live outside [ui]: only the views showing them recompose.
+    private val _devices = MutableStateFlow<List<DeviceItem>>(emptyList())
+    val devices = _devices.asStateFlow()
+    private val _hubAssets = MutableStateFlow(HubAssetsState())
+    val hubAssets = _hubAssets.asStateFlow()
+    private val _cursorVisual = MutableStateFlow(CursorVisualState())
+    val cursorVisual = _cursorVisual.asStateFlow()
     private val _liveStats = MutableStateFlow(LiveStats())
     val liveStats: StateFlow<LiveStats> = _liveStats.asStateFlow()
     private val _hostCursor = MutableStateFlow(HostCursor())
@@ -317,6 +327,48 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** Decodes icon/thumbnail PNGs: the native thread that delivers them also forwards input. */
     private val imageExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rc-image-decode").apply { isDaemon = true }
+    }
+
+    // Mutable caches stay under this lock; Compose receives immutable snapshots.
+    private val visualLock = Any()
+    private val glyphs = LinkedHashMap<Int, CursorGlyph>(64, 0.75f, true)
+    private val icons = LinkedHashMap<String, ImageBitmap>(64, 0.75f, true)
+    private val docks = LinkedHashMap<String, DockIconAsset>(64, 0.75f, true)
+    private val thumbs = LinkedHashMap<Long, ImageBitmap>(32, 0.75f, true)
+    private val pendingThumbs = LinkedHashMap<Long, ByteArray>()
+    private var thumbWorkerActive = false
+    private var decodingThumb: Long? = null
+    private var cursorSelection = 0L
+    private var localCursorOverride = false
+
+    private fun <K, V> LinkedHashMap<K, V>.putLimited(key: K, value: V, limit: Int) {
+        put(key, value)
+        if (size > limit) keys.iterator().run { next(); remove() }
+    }
+
+    private fun beginSessionGeneration(): Long = synchronized(visualLock) {
+        val token = sessionGen.incrementAndGet()
+        glyphs.clear()
+        icons.clear()
+        docks.clear()
+        thumbs.clear()
+        pendingThumbs.clear()
+        thumbWorkerActive = false
+        decodingThumb = null
+        localCursorOverride = false
+        _cursorVisual.value = CursorVisualState()
+        _hubAssets.value = HubAssetsState()
+        token
+    }
+
+    internal fun trackpadRevealedCursor() = synchronized(visualLock) {
+        localCursorOverride = !_cursorVisual.value.cursorVisible
+    }
+
+    private fun decodeImage(block: () -> Unit) {
+        synchronized(visualLock) {
+            if (!cleared) imageExecutor.execute(block)
+        }
     }
 
     private val audioPlayer = AudioPlayer()
@@ -469,7 +521,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     private fun notifyText(peer: String, tag: String, item: ReceivedText?) {
-        val name = ui.value.devices.firstOrNull { it.id == peer }?.name ?: peer.take(8)
+        val name = devices.value.firstOrNull { it.id == peer }?.name ?: peer.take(8)
         appContext?.let { SessionService.notifyText(it, fileStrings, name, tag, item) }
     }
 
@@ -492,7 +544,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     internal fun sendText(peer: String, text: String): Boolean {
-        val dev = ui.value.devices.firstOrNull { it.id == peer }
+        val dev = devices.value.firstOrNull { it.id == peer }
         if (dev == null || !dev.isOnline) {
             showToast(fileStrings.fileTargetUnavailable(dev?.status ?: "offline"))
             return false
@@ -503,7 +555,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     internal fun sendFiles(peer: String, items: List<Uri>) {
         if (items.isEmpty()) return
-        val dev = ui.value.devices.firstOrNull { it.id == peer }
+        val dev = devices.value.firstOrNull { it.id == peer }
         if (dev == null || !dev.isOnline) {
             showToast(fileStrings.fileTargetUnavailable(dev?.status ?: "offline"))
             return
@@ -551,7 +603,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         fileScope.launch {
             try {
                 if (stage != null) cacheCleanup?.join()
-                val accepted = withContext(Dispatchers.IO) {
+                val dispatcher = if (batch == null && !textOnly) fileIo else Dispatchers.IO
+                val accepted = withContext(dispatcher) {
                     check(stage == null || stage.mkdirs()) { fileStrings.fileCacheError }
                     val request = JSONObject().put("peer", peer).put("id", id)
                     prepare(ctx, stage, request)
@@ -626,7 +679,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                             }.orEmpty()
                             val ctx = requireNotNull(appContext)
                             var first: SavedFile? = null
-                            withContext(Dispatchers.IO) {
+                            withContext(fileIo) {
                                 val root = stage.dir.canonicalFile
                                 publishReceivedFiles(paths, saved, publish = { path ->
                                     val file = File(path)
@@ -735,7 +788,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
         }
         if (initialized) {
-            triggerScan(appCtx)
+            scheduleLaunchScan()
             return
         }
         initialized = true
@@ -780,7 +833,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         val deviceName = customName.ifEmpty { modelName }
         val selfForm = if (appCtx.resources.configuration.smallestScreenWidthDp >= 600) 4 else 3
-        acquireMulticastLock(appCtx)
+        updateMulticastLock(appCtx)
         lifecycleExecutor.execute {
             syncNativeLanguage()
             val initialKey = queryActiveNetwork(appCtx).key
@@ -797,7 +850,15 @@ class RcViewModel : ViewModel(), NativeCallback {
             RcNative.nativeSetAudioDeviceRate(nativeRate)
             // Only the fingerprint predates nativeInit. Never publish a pre-init snapshot.
             lastNetworkKey = initialKey
-            if (!refreshNetwork(appCtx, force = true)) RcNative.nativeTriggerScan()
+            refreshNetwork(appCtx, force = true)
+        }
+        scheduleLaunchScan()
+        viewModelScope.launch {
+            combine(
+                ui.map { it.layer == AppLayer.Fullscreen && it.sessionPhase == SessionPhase.Connected }.distinctUntilChanged(),
+                liveStats.map { it.pathKind == "direct" }.distinctUntilChanged(),
+            ) { fullscreen, direct -> fullscreen && direct }
+                .distinctUntilChanged().collect { updateMulticastLock(appCtx) }
         }
         watchNetwork(appCtx)
         watchSessionService(appCtx)
@@ -846,6 +907,23 @@ class RcViewModel : ViewModel(), NativeCallback {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var lastNetworkKey: String? = null
+    // onResume also scans, but must run nativeOnForeground to resume a retained engine.
+    private val launchScan = Runnable { appContext?.let(::triggerScan) }
+    private fun scheduleLaunchScan() {
+        mainHandler.removeCallbacks(launchScan)
+        mainHandler.postDelayed(launchScan, 300L)
+    }
+
+    private fun updateMulticastLock(ctx: Context) {
+        val st = ui.value
+        if (!appInForeground || (st.layer == AppLayer.Fullscreen &&
+                st.sessionPhase == SessionPhase.Connected && liveStats.value.pathKind == "direct")) {
+            releaseMulticastLock()
+        } else {
+            acquireMulticastLock(ctx)
+        }
+    }
+
     private val networkSettled = Runnable { onNetworkSettled() }
 
     /** Needed while in foreground so Wi-Fi hardware delivers Windows's UDP 47821 discovery queries. */
@@ -866,7 +944,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun releaseMulticastLock() {
         try {
             multicastLock?.takeIf { it.isHeld }?.release()
-        } catch (_: Throwable) {
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "releaseMulticastLock failed", e)
         }
     }
 
@@ -957,7 +1036,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         appInForeground = true
         fileOwner = WeakReference(this)
         val appCtx = context.applicationContext
-        acquireMulticastLock(appCtx)
+        mainHandler.removeCallbacks(launchScan)
+        updateMulticastLock(appCtx)
         lifecycleExecutor.execute {
             refreshNetwork(appCtx, force = true)
             RcNative.nativeOnForeground()
@@ -967,6 +1047,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** The app left the screen: the picture pauses; after 3 minutes the engine ends the session. */
     fun onBackground() {
         appInForeground = false
+        mainHandler.removeCallbacks(launchScan)
         if (_ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
         onGamepadPause()
         releaseVirtualKbm(true)
@@ -1170,7 +1251,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHeightPx: Int,
         screenHz: Int = 60,
     ) {
-        val gen = sessionGen.incrementAndGet()
+        val gen = beginSessionGeneration()
+        clipboardSync?.session(null)
         decoder.resetSession(gen)
         audioPlayer.stopAndRelease()
         val phoneSpec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
@@ -1231,7 +1313,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun reconnectActive(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int = 60) {
         val dev = _ui.value.activeDevice ?: return
-        connectToDevice(dev, screenWidthPx, screenHeightPx, screenHz)
+        connectToDevice(devices.value.firstOrNull { it.id == dev.id } ?: dev, screenWidthPx, screenHeightPx, screenHz)
     }
 
     fun enterFullscreen() {
@@ -1279,7 +1361,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun disconnectAndReturnToDevices() {
-        val gen = sessionGen.incrementAndGet()
+        val gen = beginSessionGeneration()
+        clipboardSync?.session(null)
         releaseVirtualKbm(false)
         gamepadController?.disconnectAll()
         decoder.setActiveLayer(AppLayer.Devices.ordinal)
@@ -2120,13 +2203,17 @@ class RcViewModel : ViewModel(), NativeCallback {
                 ),
             )
         }
+        _devices.value = list
         _ui.update { st ->
-            val updatedActive = st.activeDevice?.let { cur -> list.find { it.id == cur.id } ?: cur }
+            // Lobby RTT/status churn belongs to devices; session UI only follows these attributes.
+            val updatedActive = st.activeDevice?.let { cur ->
+                val fresh = list.find { it.id == cur.id }
+                if (fresh != null && (fresh.name != cur.name || fresh.hasSelfHostedRelay != cur.hasSelfHostedRelay)) fresh else cur
+            }
             st.copy(
                 localDeviceId = localId,
                 ownRelayCount = ownRelayCount,
                 ownRelays = ownRelays,
-                devices = list,
                 activeDevice = updatedActive,
             )
         }
@@ -2190,8 +2277,8 @@ class RcViewModel : ViewModel(), NativeCallback {
                 if (phase == SessionPhase.Connected) clipboardSync?.resume()
             }
         }
-        if (leave) {
-            decoder.setActiveLayer(AppLayer.Hub.ordinal)
+        if (leave && !cleared) {
+            runCatching { decoder.setActiveLayer(AppLayer.Hub.ordinal) }
         }
         if (phase != SessionPhase.Connected && phase != SessionPhase.Paused) {
             _liveStats.value = LiveStats()
@@ -2301,15 +2388,22 @@ class RcViewModel : ViewModel(), NativeCallback {
                 ),
             )
         }
+        val liveHwnds = list.mapTo(HashSet(list.size)) { it.hwnd }
+        synchronized(visualLock) {
+            if (sessionGen.get() != sessionToken) return
+            pendingThumbs.keys.retainAll(liveHwnds)
+            if (decodingThumb !in liveHwnds) decodingThumb = null
+            if (thumbs.keys.retainAll(liveHwnds)) {
+                _hubAssets.value = _hubAssets.value.copy(windowThumbs = thumbs.toMap())
+            }
+        }
         _ui.update { st ->
-            val liveHwnds = list.mapTo(HashSet(list.size)) { it.hwnd }
-            val prunedThumbs = st.windowThumbs.filterKeys { it in liveHwnds }
+            if (sessionGen.get() != sessionToken) return@update st
             val nextActiveWindow = st.activeWindow?.let { cur ->
                 list.firstOrNull { it.hwnd == cur.hwnd }
             }
             st.copy(
                 windows = list,
-                windowThumbs = prunedThumbs,
                 activeWindow = nextActiveWindow,
             )
         }
@@ -2317,38 +2411,62 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onAppIcon(sessionToken: Long, appKey: String, pngBytes: ByteArray) {
         if (pngBytes.isEmpty() || sessionGen.get() != sessionToken) return
-        imageExecutor.execute {
-            if (sessionGen.get() != sessionToken || _ui.value.activeDevice == null) return@execute
-            val rawBmp = runCatching {
-                BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
-            }.getOrNull() ?: return@execute
-            val imgBmp = rawBmp.asImageBitmap()
-            val dockAsset = runCatching { DockIconNormalizer.normalize(rawBmp) }.getOrNull()
-            _ui.update { st ->
-                if (sessionGen.get() != sessionToken || st.activeDevice == null || st.layer == AppLayer.Devices) {
-                    st
-                } else {
-                    st.copy(
-                        appIcons = st.appIcons + (appKey to imgBmp),
-                        dockIcons = if (dockAsset != null) st.dockIcons + (appKey to dockAsset) else st.dockIcons,
-                    )
-                }
+        decodeImage {
+            if (sessionGen.get() != sessionToken || _ui.value.activeDevice == null) return@decodeImage
+            val decoded = runCatching {
+                val rawBmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size) ?: return@runCatching null
+                rawBmp.asImageBitmap() to DockIconNormalizer.normalize(rawBmp)
+            }.getOrNull() ?: return@decodeImage
+            synchronized(visualLock) {
+                if (sessionGen.get() != sessionToken || _ui.value.activeDevice == null) return@decodeImage
+                icons.putLimited(appKey, decoded.first, 128)
+                docks.putLimited(appKey, decoded.second, 128)
+                _hubAssets.value = _hubAssets.value.copy(appIcons = icons.toMap(), dockIcons = docks.toMap())
             }
         }
     }
 
     override fun onWindowThumb(sessionToken: Long, hwnd: Long, pngBytes: ByteArray) {
-        if (pngBytes.isEmpty() || sessionGen.get() != sessionToken) return
-        imageExecutor.execute {
-            if (sessionGen.get() != sessionToken || _ui.value.activeDevice == null) return@execute
+        if (pngBytes.isEmpty()) return
+        synchronized(visualLock) {
+            if (sessionGen.get() != sessionToken || _ui.value.activeDevice == null || cleared) return
+            pendingThumbs.putLimited(hwnd, pngBytes, 64)
+            if (!thumbWorkerActive) {
+                thumbWorkerActive = true
+                imageExecutor.execute { decodeThumb(sessionToken) }
+            }
+        }
+    }
+
+    private fun decodeThumb(token: Long) {
+        val (hwnd, bytes) = synchronized(visualLock) {
+            if (token != sessionGen.get() || cleared) return
+            val entry = pendingThumbs.entries.firstOrNull()
+            if (entry == null) {
+                thumbWorkerActive = false
+                return
+            }
+            decodingThumb = entry.key
+            (entry.key to entry.value).also { pendingThumbs.remove(entry.key) }
+        }
+        try {
             val bmp = runCatching {
-                BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
-            }.getOrNull() ?: return@execute
-            _ui.update { st ->
-                if (sessionGen.get() != sessionToken || st.activeDevice == null || st.layer == AppLayer.Devices) {
-                    st
-                } else {
-                    st.copy(windowThumbs = st.windowThumbs + (hwnd to bmp))
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+            if (bmp != null) {
+                synchronized(visualLock) {
+                    if (token == sessionGen.get() && !cleared && decodingThumb == hwnd) {
+                        thumbs.putLimited(hwnd, bmp, 64)
+                        _hubAssets.value = _hubAssets.value.copy(windowThumbs = thumbs.toMap())
+                    }
+                }
+            }
+        } finally {
+            synchronized(visualLock) {
+                if (token == sessionGen.get() && !cleared) {
+                    decodingThumb = null
+                    thumbWorkerActive = pendingThumbs.isNotEmpty()
+                    if (thumbWorkerActive) imageExecutor.execute { decodeThumb(token) }
                 }
             }
         }
@@ -2393,56 +2511,69 @@ class RcViewModel : ViewModel(), NativeCallback {
         rgba: ByteArray,
     ) {
         if (sessionGen.get() != sessionToken) return
-        if (width <= 0 || height <= 0 || rgba.size < width * height * 4) return
-        val effectiveDispW = if (dispWidth > 0) dispWidth else width
-        val effectiveDispH = if (dispHeight > 0) dispHeight else height
-        val glyph = runCatching {
-            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
-            CursorGlyph(
-                bitmap = bmp.asImageBitmap(),
-                width = width,
-                height = height,
-                displayWidth = effectiveDispW,
-                displayHeight = effectiveDispH,
-                hotX = hotX.coerceIn(0, width - 1),
-                hotY = hotY.coerceIn(0, height - 1),
+        if (width <= 0 || height <= 0 || width.toLong() * height > rgba.size / 4) return
+        val selection = synchronized(visualLock) {
+            if (sessionGen.get() != sessionToken || cleared) return
+            ++cursorSelection
+        }
+        decodeImage {
+            if (sessionGen.get() != sessionToken) return@decodeImage
+            val bmp = runCatching {
+                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+                    copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+                }
+            }.getOrNull() ?: return@decodeImage
+            val glyph = CursorGlyph(
+                bmp.asImageBitmap(), width, height,
+                if (dispWidth > 0) dispWidth else width, if (dispHeight > 0) dispHeight else height,
+                hotX.coerceIn(0, width - 1), hotY.coerceIn(0, height - 1),
             )
-        }.getOrNull() ?: return
-        _ui.update { st ->
-            val trimmed = if (st.cursorGlyphs.size >= 64 && id !in st.cursorGlyphs) {
-                val keys = st.cursorGlyphs.keys.drop(1)
-                st.cursorGlyphs.filterKeys { it in keys }
-            } else {
-                st.cursorGlyphs
+            synchronized(visualLock) {
+                if (sessionGen.get() != sessionToken || cleared) return@decodeImage
+                glyphs.putLimited(id, glyph, 64)
+                val st = _cursorVisual.value
+                // A subsequent Use/Hidden takes precedence over the asynchronous decode.
+                _cursorVisual.value = if (selection == cursorSelection) {
+                    localCursorOverride = false
+                    st.copy(cursorGlyphs = glyphs.toMap(), currentCursorId = id, cursorVisible = true)
+                } else st.copy(cursorGlyphs = glyphs.toMap())
             }
-            st.copy(
-                cursorGlyphs = trimmed + (id to glyph),
-                currentCursorId = id,
-                cursorVisible = true,
-            )
         }
     }
 
     override fun onCursorUse(sessionToken: Long, id: Int) {
-        if (sessionGen.get() != sessionToken) return
-        _ui.update { st ->
-            st.copy(
-                currentCursorId = id,
-                cursorVisible = true,
-            )
+        synchronized(visualLock) {
+            if (sessionGen.get() != sessionToken) return
+            cursorSelection++
+            localCursorOverride = false
+            glyphs[id] // refresh LRU order on reuse
+            val st = _cursorVisual.value
+            if (st.currentCursorId != id || !st.cursorVisible) {
+                _cursorVisual.value = st.copy(currentCursorId = id, cursorVisible = true)
+            }
         }
     }
 
     override fun onCursorHidden(sessionToken: Long) {
-        if (sessionGen.get() != sessionToken) return
-        _hostCursor.value = _hostCursor.value.copy(visible = false)
-        _ui.update { it.copy(cursorVisible = false, cursorHiddenSeq = it.cursorHiddenSeq + 1L, cursorMetaKind = 0) }
+        synchronized(visualLock) {
+            if (sessionGen.get() != sessionToken) return
+            cursorSelection++
+            val pos = _hostCursor.value
+            if (pos.visible) _hostCursor.value = pos.copy(visible = false)
+            val st = _cursorVisual.value
+            if (st.cursorVisible || st.cursorMetaKind != 0 || localCursorOverride) {
+                localCursorOverride = false
+                _cursorVisual.value = st.copy(cursorVisible = false, cursorHiddenSeq = st.cursorHiddenSeq + 1, cursorMetaKind = 0)
+            }
+        }
     }
 
     override fun onCursorMeta(sessionToken: Long, kind: Int) {
-        if (sessionGen.get() != sessionToken) return
-        _ui.update { it.copy(cursorMetaKind = kind) }
+        synchronized(visualLock) {
+            if (sessionGen.get() != sessionToken) return
+            val st = _cursorVisual.value
+            if (st.cursorMetaKind != kind) _cursorVisual.value = st.copy(cursorMetaKind = kind)
+        }
     }
 
     override fun onCursorPos(sessionToken: Long, visible: Boolean, x: Int, y: Int) {
@@ -2606,12 +2737,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         width: Int,
         height: Int,
         hostUs: Long,
-        data: ByteArray,
+        data: ByteBuffer,
     ) {
         if (sessionGen.get() != sessionToken) return
         // The shown size follows the decoder (onOutputSizeChanged), not the
         // packet, so a new monitor's aspect never stretches the old picture.
-        decoder.submitFrame(sessionToken, codec, key, width, height, data)
+        decoder.submitFrame(sessionToken, codec, key, width, height, data, hostUs)
     }
 
     override fun onAudioState(sessionToken: Long, audioJson: String) {
@@ -2641,7 +2772,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteArray) {
+    override fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteBuffer) {
+        val gen = audioPlayer.currentGeneration()
         if (sessionGen.get() != sessionToken) return
         val st = _ui.value
         if (appInForeground &&
@@ -2649,7 +2781,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             st.audio.enabled &&
             st.audio.volume > 0
         ) {
-            audioPlayer.writePcm(sampleRate, channels, pcm16)
+            audioPlayer.writePcm(sampleRate, channels, pcm16, gen)
         }
     }
 
@@ -2672,6 +2804,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             runCatching { cm?.unregisterNetworkCallback(cb) }
         }
         networkCallback = null
+        mainHandler.removeCallbacks(launchScan)
         releaseMulticastLock()
         gamepadController?.disconnectAll()
         gamepadController?.stop()
@@ -2682,7 +2815,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         lifecycleExecutor.shutdown()
         audioExecutor.shutdown()
         sessionCtrlExecutor.shutdown()
-        imageExecutor.shutdown()
+        synchronized(visualLock) { imageExecutor.shutdown() }
     }
 
     private fun buildDeviceName(): String {
@@ -2879,6 +3012,8 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     companion object {
         // The Rust queue and its staging files survive activity teardown within this process.
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        private val fileIo = Dispatchers.IO.limitedParallelism(2)
         private val fileScope = kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate + kotlinx.coroutines.SupervisorJob())
         private val fileStages = mutableMapOf<String, FileStage>()
         private var cacheCleanup: kotlinx.coroutines.Job? = null

@@ -284,7 +284,7 @@ internal fun VirtualKbmOverlay(
                 if (control.id != wheelId) KbmButton(control, viewport, snapshot)
             }
             controls.firstOrNull { it.id == wheelId }?.let { wheel ->
-                KbmWheel(wheel, snapshot.value)
+                KbmWheel(wheel, snapshot)
             }
         }
         if (!isEditing && profile.cameraMode != KbmCameraMode.PASSTHROUGH && viewport != IntSize.Zero) {
@@ -586,8 +586,9 @@ private fun KbmButton(control: KbmControl, viewport: IntSize, snapshot: State<Kb
 }
 
 @Composable
-private fun KbmWheel(control: KbmControl, snapshot: KbmOverlaySnapshot) {
-    val (cx, cy) = snapshot.wheelCenterPx ?: return
+private fun KbmWheel(control: KbmControl, snapshot: State<KbmOverlaySnapshot>) {
+    val wheelCenter by remember(snapshot) { derivedStateOf { snapshot.value.wheelCenterPx } }
+    val (cx, cy) = wheelCenter ?: return
     val radius = 90.dp * control.scale
     val sectors = remember(control.sectors) { control.normalizedSectors() }
     Box(
@@ -601,10 +602,11 @@ private fun KbmWheel(control: KbmControl, snapshot: KbmOverlaySnapshot) {
             val cancel = 14.dp.toPx()
             val ring = Stroke(r - cancel)
             val inset = (r - cancel) / 2f
+            val highlighted = snapshot.value.wheelHighlightSector
             // Same polar convention as the engine: sector zero at twelve o'clock, clockwise.
             repeat(6) { index ->
                 drawArc(
-                    if (snapshot.wheelHighlightSector == index) Color(0xEE0A84FF) else Color(0xDB16181E),
+                    if (highlighted == index) Color(0xEE0A84FF) else Color(0xDB16181E),
                     -119f + index * 60f, 58f, false,
                     Offset(inset, inset), Size(r + cancel, r + cancel), style = ring,
                 )

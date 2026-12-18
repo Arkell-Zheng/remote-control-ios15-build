@@ -36,6 +36,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,10 +70,12 @@ import androidx.compose.ui.unit.sp
 import com.rc.android.input.GameMouseCursor
 import com.rc.android.model.HostCursor
 import com.rc.android.model.LiveStats
+import com.rc.android.model.CursorGlyph
 import com.rc.android.model.RcUiState
 import com.rc.android.model.TouchMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -97,6 +100,7 @@ private data class ScrollChevronGeometry(
 @Composable
 internal fun FullscreenCursorOverlay(
     mouseCursor: GameMouseCursor,
+    glyph: CursorGlyph?,
     state: RcUiState,
     externalMouseActive: Boolean,
     hostCursor: State<HostCursor>,
@@ -114,7 +118,6 @@ internal fun FullscreenCursorOverlay(
     val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
     if (!showCursor || !hasContainer) return
     val density = LocalDensity.current
-    val glyph = state.cursorGlyphs[state.currentCursorId]
     // Phone px per host desktop px: the cursor image arrives at the size the host shows it,
     // so drawing it at this scale makes it as large as on the remote screen, zoom included.
     val hostToScreen = hostDesktopToScreenScale(
@@ -200,21 +203,21 @@ internal fun FullscreenCursorOverlay(
 @Composable
 internal fun FullscreenTapRippleOverlay(
     touchMode: TouchMode,
-    tapPos: Offset?,
+    tapPos: State<Offset?>,
     tapIsRight: Boolean,
     rippleProgress: Animatable<Float, AnimationVector1D>,
-    longPressAnchor: Offset?,
+    longPressAnchor: State<Offset?>,
     longPressProgress: Animatable<Float, AnimationVector1D>,
-    directHoldArmedPos: Offset?,
-    directDragPos: Offset?,
+    directHoldArmedPos: State<Offset?>,
+    directDragPos: State<Offset?>,
 ) {
     val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
-    val showOverlay by remember(tapPos, longPressAnchor, directHoldArmedPos, directDragPos) {
+    val showOverlay by remember(tapPos, longPressAnchor, directHoldArmedPos, directDragPos, rippleProgress, longPressProgress) {
         derivedStateOf {
-            (tapPos != null && rippleProgress.value < 1f) ||
-                (longPressAnchor != null && longPressProgress.value > 0f) ||
-                directHoldArmedPos != null ||
-                directDragPos != null
+            (tapPos.value != null && rippleProgress.value < 1f) ||
+                (longPressAnchor.value != null && longPressProgress.value > 0f) ||
+                directHoldArmedPos.value != null ||
+                directDragPos.value != null
         }
     }
     if (!showOverlay) return
@@ -222,7 +225,7 @@ internal fun FullscreenTapRippleOverlay(
     val allowRipple = if (touchMode == TouchMode.Direct) fb.directRipple else fb.trackpadRipple
     val allowHoldRing = if (touchMode == TouchMode.Direct) fb.directHoldRing else fb.trackpadHoldRing
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val rPos = tapPos
+        val rPos = tapPos.value
         val rp = rippleProgress.value
         if (allowRipple && rPos != null && rp < 1f) {
             val radius = (6.dp + 16.dp * rp).toPx()
@@ -234,7 +237,7 @@ internal fun FullscreenTapRippleOverlay(
                 style = Stroke(width = 1.75.dp.toPx()),
             )
         }
-        val lpPos = longPressAnchor
+        val lpPos = longPressAnchor.value
         val lp = longPressProgress.value
         if (allowHoldRing && lpPos != null && lp > 0f) {
             val ringR = holdRingRadiusDp(touchMode).dp.toPx()
@@ -256,8 +259,8 @@ internal fun FullscreenTapRippleOverlay(
                 style = Stroke(width = 2.75.dp.toPx(), cap = StrokeCap.Round),
             )
         }
-        val armedPos = directHoldArmedPos
-        if (allowHoldRing && armedPos != null && directDragPos == null) {
+        val armedPos = directHoldArmedPos.value
+        if (allowHoldRing && armedPos != null && directDragPos.value == null) {
             val ringR = holdRingRadiusDp(touchMode).dp.toPx()
             drawCircle(
                 color = Color(0xFFFFD60A).copy(alpha = 0.95f),
@@ -266,7 +269,7 @@ internal fun FullscreenTapRippleOverlay(
                 style = Stroke(width = 2.5.dp.toPx()),
             )
         }
-        val dPos = directDragPos
+        val dPos = directDragPos.value
         if (allowHoldRing && dPos != null) {
             val ringR = 14.dp.toPx()
             drawCircle(
@@ -318,6 +321,26 @@ internal fun StatsHudBadge(liveStats: State<LiveStats>, modifier: Modifier = Mod
     }
 }
 
+// Airy light-gray translucent glass matching idle floating capsule lightness
+private val panGlassFill = Brush.verticalGradient(
+    listOf(Color(0x5C4C505E), Color(0x4A2B2E38)),
+)
+private val panGlassRim = Brush.linearGradient(
+    0.0f to Color(0x5CFFFFFF),
+    0.35f to Color(0x1EFFFFFF),
+    0.65f to Color(0x0DFFFFFF),
+    1.0f to Color(0x2BFFFFFF),
+)
+private val panKnobRim = Brush.verticalGradient(
+    0.0f to Color(0x8AFFFFFF),
+    0.50f to Color(0x28FFFFFF),
+    1.0f to Color(0x14FFFFFF),
+)
+private val panSheen = Brush.verticalGradient(
+    0.0f to Color(0x24FFFFFF),
+    0.26f to Color.Transparent,
+)
+
 /**
  * Apple Liquid Glass pan joystick (left thumb) ported 1:1 from `android-v2.html` (`.joy.glass.dk` + `.k`).
  * Dark frosted circular glass body with top specular sheen & diagonal rim + translucent glass knob.
@@ -360,43 +383,41 @@ internal fun VirtualPanJoystick(
 
     LaunchedEffect(active) {
         if (!active) return@LaunchedEffect
-        var lastNs = 0L
-        while (active) {
-            withFrameNanos { nowNs ->
-                if (lastNs != 0L) {
-                    val dt = ((nowNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                    val travel = currentMaxTravelPx
-                    val rawNx = (knobX / travel).coerceIn(-1f, 1f)
-                    val rawNy = (knobY / travel).coerceIn(-1f, 1f)
-                    val mag = hypot(rawNx.toDouble(), rawNy.toDouble()).toFloat().coerceAtMost(1f)
-                    val deadzone = 0.06f
-                    if (mag > deadzone) {
-                        val remapped = ((mag - deadzone) / (1f - deadzone)).coerceIn(0f, 1f)
-                        val curved = remapped.pow(1.4f)
-                        val scale = curved / mag
-                        currentOnPan(rawNx * scale, rawNy * scale, dt)
+        var rested = false
+        snapshotFlow {
+            active && hypot(
+                (knobX / currentMaxTravelPx).coerceIn(-1f, 1f).toDouble(),
+                (knobY / currentMaxTravelPx).coerceIn(-1f, 1f).toDouble(),
+            ).toFloat() > 0.06f
+        }.collectLatest { moving ->
+            if (!moving) {
+                rested = true
+                return@collectLatest
+            }
+            // On re-entry use time since waking, never the whole idle interval. A fresh
+            // press outside the dead zone still uses its first frame as the baseline.
+            var lastNs = if (rested) System.nanoTime() else 0L
+            while (true) {
+                withFrameNanos { nowNs ->
+                    if (lastNs != 0L) {
+                        val dt = ((nowNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                        val travel = currentMaxTravelPx
+                        val rawNx = (knobX / travel).coerceIn(-1f, 1f)
+                        val rawNy = (knobY / travel).coerceIn(-1f, 1f)
+                        val mag = hypot(rawNx.toDouble(), rawNy.toDouble()).toFloat().coerceAtMost(1f)
+                        val deadzone = 0.06f
+                        if (mag > deadzone) {
+                            val remapped = ((mag - deadzone) / (1f - deadzone)).coerceIn(0f, 1f)
+                            val curved = remapped.pow(1.4f)
+                            val scale = curved / mag
+                            currentOnPan(rawNx * scale, rawNy * scale, dt)
+                        }
                     }
+                    lastNs = nowNs
                 }
-                lastNs = nowNs
             }
         }
     }
-
-    // Airy light-gray translucent glass matching idle floating capsule lightness
-    val glassFill = Brush.verticalGradient(
-        listOf(Color(0x5C4C505E), Color(0x4A2B2E38)),
-    )
-    val glassRim = Brush.linearGradient(
-        0.0f to Color(0x5CFFFFFF),
-        0.35f to Color(0x1EFFFFFF),
-        0.65f to Color(0x0DFFFFFF),
-        1.0f to Color(0x2BFFFFFF),
-    )
-    val knobRim = Brush.verticalGradient(
-        0.0f to Color(0x8AFFFFFF),
-        0.50f to Color(0x28FFFFFF),
-        1.0f to Color(0x14FFFFFF),
-    )
 
     val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     Box(
@@ -404,17 +425,12 @@ internal fun VirtualPanJoystick(
             .size(outerSizeDp.dp)
             .graphicsLayer { alpha = baseAlphaState.value }
             .clip(CircleShape)
-            .background(glassFill)
+            .background(panGlassFill)
             .drawWithContent {
                 drawContent()
-                drawCircle(
-                    brush = Brush.verticalGradient(
-                        0.0f to Color(0x24FFFFFF),
-                        0.26f to Color.Transparent,
-                    ),
-                )
+                drawCircle(brush = panSheen)
             }
-            .border(width = 0.85.dp, brush = glassRim, shape = CircleShape)
+            .border(width = 0.85.dp, brush = panGlassRim, shape = CircleShape)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -490,7 +506,7 @@ internal fun VirtualPanJoystick(
                 .size(knobSizeDp.dp)
                 .clip(CircleShape)
                 .background(if (active) Color(0x78FFFFFF) else Color(0x52FFFFFF))
-                .border(width = 0.85.dp, brush = knobRim, shape = CircleShape),
+                .border(width = 0.85.dp, brush = panKnobRim, shape = CircleShape),
         )
     }
 }
@@ -549,17 +565,6 @@ internal fun VirtualScrollWheel(
             delay(75L)
         }
     }
-
-    // Airy light-gray translucent glass matching idle floating capsule lightness
-    val glassFill = Brush.verticalGradient(
-        listOf(Color(0x5C4C505E), Color(0x4A2B2E38)),
-    )
-    val glassRim = Brush.linearGradient(
-        0.0f to Color(0x5CFFFFFF),
-        0.35f to Color(0x1EFFFFFF),
-        0.65f to Color(0x0DFFFFFF),
-        1.0f to Color(0x2BFFFFFF),
-    )
 
     Box(
         modifier = modifier
@@ -674,7 +679,7 @@ internal fun VirtualScrollWheel(
                 scaleY = sc
             }
             .clip(CircleShape)
-            .background(glassFill)
+            .background(panGlassFill)
             .then(
                 if (dragging) {
                     Modifier.border(
@@ -685,7 +690,7 @@ internal fun VirtualScrollWheel(
                         shape = CircleShape,
                     )
                 } else {
-                    Modifier.border(width = 0.85.dp, brush = glassRim, shape = CircleShape)
+                    Modifier.border(width = 0.85.dp, brush = panGlassRim, shape = CircleShape)
                 },
             )
             .semantics { contentDescription = "Scroll wheel" },

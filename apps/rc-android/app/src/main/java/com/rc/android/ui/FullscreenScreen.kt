@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.isImeVisible
@@ -55,6 +56,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -99,6 +101,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -151,6 +154,9 @@ import com.rc.android.state.RcViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.exp
@@ -202,13 +208,16 @@ internal fun offscreenCursorCenter(
 
 // MainActivity draws these scrims in the same window, so they don't cause focus loss.
 @Composable
-private fun transferScrimVisible(state: RcUiState): Boolean {
-    val vm = viewModel<RcViewModel>()
+private fun transferScrimVisible(vm: RcViewModel): Boolean {
     if (vm.sharedItems.collectAsState().value != null || vm.textPreview.collectAsState().value != null) return true
     val pending by vm.pendingFiles.collectAsState()
     val busy by vm.receivingFiles.collectAsState()
     val peer = pending.entries.firstOrNull { it.value.confirm && it.key !in busy }?.key ?: return false
-    return state.devices.any { it.id == peer && it.isOnline }
+    return key(vm, peer) {
+        remember(vm, peer) {
+            vm.devices.map { devices -> devices.any { it.id == peer && it.isOnline } }
+        }.collectAsState(initial = vm.devices.value.any { it.id == peer && it.isOnline }).value
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
@@ -290,13 +299,16 @@ fun FullscreenScreen(
     val config = LocalConfiguration.current
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
-    val imeBottomPx = WindowInsets.ime.getBottom(density)
-    val imeTargetBottomPx = WindowInsets.imeAnimationTarget.getBottom(density)
-    val imeVisible = imeBottomPx > 0
+    val vm = viewModel<RcViewModel>()
+    val visual by vm.cursorVisual.collectAsState()
+    val imeInsets = WindowInsets.ime
+    val imeTargetInsets = WindowInsets.imeAnimationTarget
     // Floating keyboards take no bottom inset, so their visibility has to come from the
     // insets' visible state rather than their height.
     val imeShown = WindowInsets.isImeVisible
-    val imeTargetVisible = imeTargetBottomPx > 0 || (imeShown && imeBottomPx == 0)
+    val imeTargetVisible by remember(imeInsets, imeTargetInsets, density, imeShown) {
+        derivedStateOf { imeTargetInsets.getBottom(density) > 0 || (imeShown && imeInsets.getBottom(density) == 0) }
+    }
 
     val hasHardwareKeyboard = config.keyboard == Configuration.KEYBOARD_QWERTY &&
         config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
@@ -354,6 +366,11 @@ fun FullscreenScreen(
     }
     val activeKbmProfile = remember(kbmProfiles, state.virtualKbmActiveProfileId) {
         kbmProfiles.find { it.id == state.virtualKbmActiveProfileId } ?: kbmProfiles.first()
+    }
+    var kbmOpacityPreview by remember(activeKbmProfile.id, menuExpanded) { mutableStateOf<Float?>(null) }
+    val previewKbmProfile = remember(activeKbmProfile, kbmOpacityPreview) {
+        val opacity = kbmOpacityPreview
+        if (opacity != null) activeKbmProfile.copy(opacity = opacity) else activeKbmProfile
     }
     var kbmEditing by remember { mutableStateOf(false) }
     var kbmTesting by remember { mutableStateOf(false) }
@@ -437,7 +454,6 @@ fun FullscreenScreen(
     LaunchedEffect(isPortrait) {
         if (kbmOpen) kbmEngine.releaseAll(true)
     }
-    val kbmSnapshot by kbmEngine.snapshot.collectAsState()
     val gyroController = remember(morphCtx) {
         VirtualKbmGyroController(morphCtx) { dx, dy -> kbmMouseDelta(dx, dy) }
     }
@@ -490,19 +506,24 @@ fun FullscreenScreen(
             gyroController.stop()
         }
     }
-    val gyroActive = kbmOpen && state.sessionPhase == SessionPhase.Connected && state.hasFirstFrame &&
+    val gyroAllowed = kbmOpen && state.sessionPhase == SessionPhase.Connected && state.hasFirstFrame &&
         LocalWindowInfo.current.isWindowFocused && !state.createDisplayOpen &&
         !kbmEditing && !menuExpanded && pendingKbmEnableAction == null &&
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible &&
         state.hintCode != HINT_NO_DISPLAY && state.hintCode != HINT_RDP && state.hintCode != HINT_MAC_PERMISSION &&
-        !kbmSnapshot.effectiveCursorUnlocked &&
-        when (activeKbmProfile.gyroMode) {
-            KbmGyroMode.OFF -> false
-            KbmGyroMode.ALWAYS -> true
-            KbmGyroMode.AIM_OR_FIRE -> kbmSnapshot.isAimingOrFiring
-        } && !transferScrimVisible(state)
-    LaunchedEffect(gyroController, gyroActive, activeKbmProfile.gyroSensitivity, displayRotation) {
-        gyroController.updateConfig(gyroActive, activeKbmProfile.gyroSensitivity, displayRotation)
+        activeKbmProfile.gyroMode != KbmGyroMode.OFF && !transferScrimVisible(vm)
+    val gyroMode = activeKbmProfile.gyroMode
+    val sensitivity = activeKbmProfile.gyroSensitivity
+    LaunchedEffect(kbmEngine, gyroController, gyroAllowed, gyroMode, sensitivity, displayRotation) {
+        if (!gyroAllowed) {
+            gyroController.updateConfig(false, sensitivity, displayRotation)
+            return@LaunchedEffect
+        }
+        kbmEngine.snapshot.map { snapshot ->
+            !snapshot.effectiveCursorUnlocked && (gyroMode == KbmGyroMode.ALWAYS || snapshot.isAimingOrFiring)
+        }.distinctUntilChanged().collect { active ->
+            gyroController.updateConfig(active, sensitivity, displayRotation)
+        }
     }
     var externalMouseActive by remember { mutableStateOf(false) }
     val gameMouseAvailable = gameMouse != null && state.sessionPhase == SessionPhase.Connected &&
@@ -556,10 +577,10 @@ fun FullscreenScreen(
             !state.virtualKbmOpen &&
             !state.createDisplayOpen &&
             !touchTutorialVisible &&
-            OnboardingStore.shouldShow(morphCtx, OnboardingModule.FullscreenTouch, state.devices.size)
+            OnboardingStore.shouldShow(morphCtx, OnboardingModule.FullscreenTouch, vm.devices.value.size)
         ) {
             delay(420L)
-            if (OnboardingStore.shouldShow(morphCtx, OnboardingModule.FullscreenTouch, state.devices.size)) {
+            if (OnboardingStore.shouldShow(morphCtx, OnboardingModule.FullscreenTouch, vm.devices.value.size)) {
                 touchTutorialVisible = true
             }
         }
@@ -722,12 +743,12 @@ fun FullscreenScreen(
 
     val scope = rememberCoroutineScope()
 
-    var tapPos by remember { mutableStateOf<Offset?>(null) }
+    val tapPos = remember { mutableStateOf<Offset?>(null) }
     var tapIsRight by remember { mutableStateOf(false) }
     val rippleProgress = remember { Animatable(1f) }
 
     fun triggerRipple(pos: Offset, isRight: Boolean = false) {
-        tapPos = pos
+        tapPos.value = pos
         tapIsRight = isRight
         scope.launch {
             rippleProgress.snapTo(0f)
@@ -735,17 +756,17 @@ fun FullscreenScreen(
         }
     }
 
-    var longPressAnchor by remember { mutableStateOf<Offset?>(null) }
+    val longPressAnchor = remember { mutableStateOf<Offset?>(null) }
     val longPressProgress = remember { Animatable(0f) }
     var longPressRingJob by remember { mutableStateOf<Job?>(null) }
     fun cancelLongPressRing() {
         longPressRingJob?.cancel()
         longPressRingJob = null
-        longPressAnchor = null
+        longPressAnchor.value = null
     }
     fun startLongPressRing(pos: Offset, totalMs: Long = GESTURE_LONG_PRESS_MS) {
         longPressRingJob?.cancel()
-        longPressAnchor = pos
+        longPressAnchor.value = pos
         longPressRingJob = scope.launch {
             longPressProgress.snapTo(0f)
             delay(GESTURE_LONG_PRESS_RING_DELAY_MS)
@@ -759,8 +780,8 @@ fun FullscreenScreen(
         }
     }
 
-    var directHoldArmedPos by remember { mutableStateOf<Offset?>(null) }
-    var directDragPos by remember { mutableStateOf<Offset?>(null) }
+    val directHoldArmedPos = remember { mutableStateOf<Offset?>(null) }
+    val directDragPos = remember { mutableStateOf<Offset?>(null) }
     val flingOnWheel by rememberUpdatedState(onWheel)
     fun startScrollFling(velocity: Float, horizontal: Boolean, carry: WheelCarry) {
         cancelScrollFling()
@@ -1030,22 +1051,19 @@ fun FullscreenScreen(
     // - Only lifts when the focused cursor is actually covered by the bottom keyboard.
     // - Caps lift at 38% of viewport height and accounts for the top MorphKeyBar height.
     val liftMarginPx = with(density) { 20.dp.toPx() }
-    // Only lift for System IME in Direct mode (never in Draft or during IME dismiss when mode is None).
-    val shouldLiftForIme = imeVisible && morphImeMode == MorphImeMode.Direct
-    val coveredPx = maxOf(
-        if (shouldLiftForIme) imeBottomPx else 0,
-        if (pcKeyboardOpen) pcKbHeightPx else 0,
-    )
-    val topCoveredPx = if (inputBarOpen) morphBarHeightPx else 0
     val rawImeLiftY = remember(
-        coveredPx,
-        topCoveredPx,
+        imeInsets, density,
         liftMarginPx,
         state.touchMode,
         state.streamMeta.width,
         state.streamMeta.height,
     ) {
         derivedStateOf {
+            val coveredPx = maxOf(
+                if (morphImeMode == MorphImeMode.Direct) imeInsets.getBottom(density) else 0,
+                if (pcKeyboardOpen) pcKbHeightPx else 0,
+            )
+            val topCoveredPx = if (inputBarOpen) morphBarHeightPx else 0
             if ((coveredPx <= 0 && topCoveredPx <= 0) || videoContainerSize.height <= 0) {
                 0f
             } else {
@@ -1090,7 +1108,7 @@ fun FullscreenScreen(
     val touchTrackpad = state.touchMode == TouchMode.Trackpad && !externalMouseActive
     // Absolute moves also come from hardware mice, so only override Hidden on genuine touch trackpad motion.
     var trackpadMoved by remember { mutableStateOf(false) }
-    LaunchedEffect(state.cursorVisible, state.cursorHiddenSeq, touchTrackpad, gameMouse?.armed) {
+    LaunchedEffect(visual.cursorVisible, visual.cursorHiddenSeq, touchTrackpad, gameMouse?.armed) {
         trackpadMoved = false
     }
     var heldMouseButtons by remember { mutableStateOf(0) }
@@ -1188,7 +1206,7 @@ fun FullscreenScreen(
             else -> (1.45f + (speedDpPerMs - 0.55f) * 1.15f).coerceAtMost(2.45f)
         }
         // Hover Assist: gentle magnetic damping over interactive links, resize handles & text fields
-        if (st.cursorMetaKind != 0 && speedDpPerMs < 0.28f) {
+        if (visual.cursorMetaKind != 0 && speedDpPerMs < 0.28f) {
             curveGain *= 0.78f
         }
 
@@ -1199,7 +1217,8 @@ fun FullscreenScreen(
         val nextY = (cursorNormY + dy * step / sh).coerceIn(0f, 1f)
         cursorNormX = nextX
         cursorNormY = nextY
-        if (st.touchMode == TouchMode.Trackpad && !externalMouseActive && !st.cursorVisible && gameMouse?.armed != true) {
+        if (st.touchMode == TouchMode.Trackpad && !externalMouseActive && !visual.cursorVisible && gameMouse?.armed != true) {
+            vm.trackpadRevealedCursor()
             trackpadMoved = true
         }
         liveAutoPanForCursor(nextX, nextY)
@@ -1343,8 +1362,8 @@ fun FullscreenScreen(
             onStartScrollFling = ::startScrollFling,
             onCancelLongPressRing = ::cancelLongPressRing,
             onStartLongPressRing = ::startLongPressRing,
-            onDirectHoldArmedPos = { directHoldArmedPos = it },
-            onDirectDragPos = { directDragPos = it },
+            onDirectHoldArmedPos = { directHoldArmedPos.value = it },
+            onDirectDragPos = { directDragPos.value = it },
             triggerRipple = ::triggerRipple,
             onMouseMove = { nx, ny -> currentOnMouseMove(nx, ny) },
             onMouseButton = { btn, down -> currentOnMouseButton(btn, down) },
@@ -1369,7 +1388,7 @@ fun FullscreenScreen(
         gameMouse?.armed == true,
         state.remoteRelativeMouse,
         gameMouse?.absoluteFallback == true,
-        state.cursorVisible,
+        visual.cursorVisible,
         touchTrackpad,
         trackpadMoved,
     )
@@ -1406,6 +1425,7 @@ fun FullscreenScreen(
                 },
         ) {
             ViewportVideoSurface(
+                fps = state.streamMeta.fps.toFloat(),
                 streamWidth = state.streamMeta.width,
                 streamHeight = state.streamMeta.height,
                 onSurfaceReady = onSurfaceReady,
@@ -1451,9 +1471,9 @@ fun FullscreenScreen(
                 // Virtual KBM overlay lives inside the gesture Box so externalMousePointerInput
                 // (Initial pass) handles physical mice on the ancestor, while unconsumed touches
                 // (PASSTHROUGH / MMO tap / unlocked cursor) propagate cleanly to trackpadGestureInput.
-                if (kbmOpen && !kbmEditing && !menuExpanded) {
+                if (kbmOpen && !kbmEditing && (!menuExpanded || kbmOpacityPreview != null)) {
                     VirtualKbmOverlay(
-                        profile = activeKbmProfile,
+                        profile = previewKbmProfile,
                         engine = kbmEngine,
                         strings = s.kbmStrings,
                         isEditing = false,
@@ -1471,6 +1491,7 @@ fun FullscreenScreen(
                 FullscreenCursorOverlay(
                     mouseCursor = mouseCursor,
                     state = state,
+                    glyph = visual.cursorGlyphs[visual.currentCursorId],
                     externalMouseActive = externalMouseActive,
                     hostCursor = hostCursor,
                     hostCursorVisible = hostCursorVisible,
@@ -1632,6 +1653,11 @@ fun FullscreenScreen(
         }
         val previewMorphBar = menuExpanded && menuPage == ControlCenterPage.KeyboardShortcuts
         val popoverTopPadDpState = remember { mutableStateOf(52.dp) }
+        val popoverTopPadding = remember {
+            object : PaddingValues by PaddingValues(0.dp) {
+                override fun calculateTopPadding(): Dp = popoverTopPadDpState.value
+            }
+        }
 
         if (!kbmEditing) {
             ViewportZoom(viewport.badgeZoom) { scale ->
@@ -1693,7 +1719,8 @@ fun FullscreenScreen(
             exit = fadeOut(tween(130)),
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = popoverTopPadDpState.value, start = 16.dp, end = 16.dp),
+                .padding(popoverTopPadding)
+                .padding(horizontal = 16.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -1732,7 +1759,8 @@ fun FullscreenScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .navigationBarsPadding()
-                .padding(top = popoverTopPadDpState.value, start = 12.dp, end = 12.dp, bottom = 12.dp),
+                .padding(popoverTopPadding)
+                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
         ) {
             FullscreenControlCenterPopover(
                 state = state,
@@ -1814,6 +1842,7 @@ fun FullscreenScreen(
                 onSetKbmBlankTapMode = onSetKbmBlankTapMode,
                 onSetKbmSensitivity = onSetKbmSensitivity,
                 onSetKbmOpacity = onSetKbmOpacity,
+                onPreviewKbmOpacity = { kbmOpacityPreview = it },
                 hasGyroscope = gyroController.hasGyroscope,
                 onSetKbmGyroMode = onSetKbmGyroMode,
                 onSetKbmGyroSensitivity = onSetKbmGyroSensitivity,
@@ -2113,22 +2142,21 @@ fun FullscreenScreen(
         val morphPadPx = with(density) { 8.dp.toPx() }
         val morphW = morphMeasured.width.toFloat().coerceAtLeast(1f)
         val morphH = morphMeasured.height.toFloat().coerceAtLeast(with(density) { 44.dp.toPx() })
-        val botReservedPx = maxOf(
-            if (imeVisible) imeBottomPx.toFloat() else 0f,
-            if (pcKeyboardOpen) pcKbHeightPx.toFloat() else 0f,
-        )
         val maxMorphX = (screenW - morphW - morphPadPx).coerceAtLeast(morphPadPx)
-        val maxMorphY = (screenH - botReservedPx - morphH - morphPadPx).coerceAtLeast(topSafePx)
+        fun maxMorphY(): Float {
+            val reserved = maxOf(imeInsets.getBottom(density), if (pcKeyboardOpen) pcKbHeightPx else 0)
+            return (screenH - reserved - morphH - morphPadPx).coerceAtLeast(topSafePx)
+        }
         val defaultMorphX = ((screenW - morphW) / 2f).coerceIn(morphPadPx, maxMorphX)
-        val defaultMorphY = topSafePx
-        val baseMorphX = morphSavedPos?.let { (it.x * screenW - morphW / 2f).coerceIn(morphPadPx, maxMorphX) } ?: defaultMorphX
-        val baseMorphY = morphSavedPos?.let { (it.y * screenH - morphH / 2f).coerceIn(topSafePx, maxMorphY) } ?: defaultMorphY
-        val curMorphX = if (morphDragging) morphDragPos.x else baseMorphX
-        val curMorphY = if (morphDragging) morphDragPos.y else baseMorphY
-        val latestCurMorphX by rememberUpdatedState(curMorphX)
-        val latestCurMorphY by rememberUpdatedState(curMorphY)
+        fun curMorphX() = if (morphDragging) morphDragPos.x else morphSavedPos?.let {
+            (it.x * screenW - morphW / 2f).coerceIn(morphPadPx, maxMorphX)
+        } ?: defaultMorphX
+        fun curMorphY() = if (morphDragging) morphDragPos.y else morphSavedPos?.let {
+            (it.y * screenH - morphH / 2f).coerceIn(topSafePx, maxMorphY())
+        } ?: topSafePx
+        val latestCurMorphPos by rememberUpdatedState { Offset(curMorphX(), curMorphY()) }
         val latestMaxMorphX by rememberUpdatedState(maxMorphX)
-        val latestMaxMorphY by rememberUpdatedState(maxMorphY)
+        val latestMaxMorphY by rememberUpdatedState { maxMorphY() }
         val latestMorphW by rememberUpdatedState(morphW)
         val latestMorphH by rememberUpdatedState(morphH)
         val latestScreenW by rememberUpdatedState(screenW)
@@ -2159,8 +2187,6 @@ fun FullscreenScreen(
         } else {
             availableMorphWidthDp.dp
         }
-        val displayMorphX = if (previewMorphBar) defaultMorphX else curMorphX
-        val displayMorphY = if (previewMorphBar) topSafePx else curMorphY
         AnimatedVisibility(
             visible = (inputBarOpen && !menuExpanded) || previewMorphBar,
             enter = fadeIn(tween(150)) + scaleIn(
@@ -2169,7 +2195,12 @@ fun FullscreenScreen(
             ),
             exit = fadeOut(tween(100)) + scaleOut(targetScale = 0.90f, animationSpec = tween(100)),
             modifier = Modifier
-                .offset { IntOffset(displayMorphX.roundToInt(), displayMorphY.roundToInt()) }
+                .offset {
+                    IntOffset(
+                        (if (previewMorphBar) defaultMorphX else curMorphX()).roundToInt(),
+                        (if (previewMorphBar) topSafePx else curMorphY()).roundToInt(),
+                    )
+                }
                 .alpha(if (previewMorphBar) 0.72f else 1f)
                 .widthIn(max = morphMaxWidthDp)
                 .onSizeChanged { morphMeasured = it }
@@ -2231,15 +2262,14 @@ fun FullscreenScreen(
                             } ?: false
                             if (aborted) return@awaitEachGesture
                         }
+                        val start = latestCurMorphPos()
                         morphDragging = true
                         morphImeMode = MorphImeMode.None
                         directImeView?.hideKeyboard()
                         focusManager.clearFocus()
                         keyboardController?.hide()
-                        val startX = latestCurMorphX
-                        val startY = latestCurMorphY
                         val startFinger = lastRoot
-                        morphDragPos = Offset(startX, startY)
+                        morphDragPos = start
                         playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                         try {
                             while (true) {
@@ -2249,8 +2279,8 @@ fun FullscreenScreen(
                                 if (!ch.pressed) break
                                 val cc = morphCoords?.takeIf { it.isAttached } ?: continue
                                 val cur = cc.localToRoot(ch.position)
-                                val nx = (startX + (cur.x - startFinger.x)).coerceIn(morphPadPx, latestMaxMorphX)
-                                val ny = (startY + (cur.y - startFinger.y)).coerceIn(latestTopSafePx, latestMaxMorphY)
+                                val nx = (start.x + (cur.x - startFinger.x)).coerceIn(morphPadPx, latestMaxMorphX)
+                                val ny = (start.y + (cur.y - startFinger.y)).coerceIn(latestTopSafePx, latestMaxMorphY())
                                 morphDragPos = Offset(nx, ny)
                             }
                         } finally {
@@ -2355,11 +2385,11 @@ fun FullscreenScreen(
         }
 
         // Module 3: First-open MorphKeyboardBar spotlight tutorial
-        LaunchedEffect(inputBarOpen, menuExpanded, imeVisible, touchTutorialVisible, onboardingResetTick) {
-            if (inputBarOpen && !menuExpanded && !imeVisible && !touchTutorialVisible && !kbTutorialVisible) {
+        LaunchedEffect(inputBarOpen, menuExpanded, imeShown, touchTutorialVisible, onboardingResetTick) {
+            if (inputBarOpen && !menuExpanded && !imeShown && !touchTutorialVisible && !kbTutorialVisible) {
                 if (OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
                     delay(260L)
-                    if (inputBarOpen && !menuExpanded && !imeVisible && OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
+                    if (inputBarOpen && !menuExpanded && !imeShown && OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
                         kbTutorialVisible = true
                     }
                 }
@@ -2377,16 +2407,15 @@ fun FullscreenScreen(
             }
         }
 
-        val morphBarBottomDp = with(density) { (curMorphY + morphH).toDp() } + 10.dp
         AnimatedVisibility(
-            visible = kbTutorialVisible && inputBarOpen && !menuExpanded && !imeVisible,
+            visible = kbTutorialVisible && inputBarOpen && !menuExpanded && !imeShown,
             enter = fadeIn(tween(180)),
             exit = fadeOut(tween(140)),
             modifier = Modifier.fillMaxSize(),
         ) {
             MorphKeyboardTutorialOverlay(
                 isEn = s.isEn,
-                barBottomDp = morphBarBottomDp,
+                barBottomDp = with(density) { (curMorphY() + morphH).toDp() } + 10.dp,
                 onDismiss = {
                     kbTutorialVisible = false
                     OnboardingStore.markSeen(context, OnboardingModule.MorphKeyboard)

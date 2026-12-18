@@ -59,15 +59,21 @@ private class KeymapInputLedger(val sink: KbmInputSink?) {
         if (buttons.edge(button, down)) sink?.sendMouseButton(button, down)
     }
 
-    fun bind(binding: KbmBinding, down: Boolean) {
+    private val scanSequences = mutableMapOf<KbmBinding, IntArray>()
+
+    fun scanSequence(binding: KbmBinding): IntArray = scanSequences.getOrPut(binding) {
         val ids = KbmKeyCatalog.normalizeComboKeyIds(binding.keyIds, hasMouseAction = binding.mouseAction != null)
+        IntArray(ids.size) { checkNotNull(KbmKeyCatalog.idToScan(ids[it])) }
+    }
+
+    fun bind(binding: KbmBinding, down: Boolean, sequence: IntArray = scanSequence(binding)) {
         if (down) {
-            for (id in ids) key(checkNotNull(KbmKeyCatalog.idToScan(id)), true)
+            for (scan in sequence) key(scan, true)
             binding.mouseAction?.wireButton?.let { button(it, true) }
             binding.mouseAction?.wheelDelta?.let { sink?.sendWheel(it, false) }
         } else {
             binding.mouseAction?.wireButton?.let { button(it, false) }
-            for (id in ids.asReversed()) key(checkNotNull(KbmKeyCatalog.idToScan(id)), false)
+            for (i in sequence.indices.reversed()) key(sequence[i], false)
         }
     }
 }
@@ -408,6 +414,7 @@ internal class DefaultKbmGestureEngine(
             .coerceIn(KBM_TURBO_MIN_HOLD_MS.toFloat(), KBM_TURBO_MAX_HOLD_MS.toFloat())
         val baseGapMs = (periodMs - baseHoldMs).coerceAtLeast(KBM_TURBO_MIN_GAP_MS.toFloat())
         val targetLedger = ledger
+        val sequence = targetLedger.scanSequence(binding)
         p.turboBinding = binding
 
         fun pulse() {
@@ -417,10 +424,10 @@ internal class DefaultKbmGestureEngine(
                 .coerceAtLeast(KBM_TURBO_MIN_GAP_MS)
             p.turboPressedDown = true
             p.control?.let { onHaptic(KbmHapticCue.TURBO_PULSE, it.haptic) }
-            targetLedger.bind(binding, true)
+            targetLedger.bind(binding, true, sequence)
             scheduler.scheduleOnce(p.timer, holdMs) {
                 if (ledger === targetLedger && pointers[p.id] === p && p.turboPressedDown) {
-                    targetLedger.bind(binding, false)
+                    targetLedger.bind(binding, false, sequence)
                     p.turboPressedDown = false
                     scheduler.scheduleOnce(p.timer, gapMs) {
                         if (ledger === targetLedger && pointers[p.id] === p && p.turboBinding === binding) {
@@ -625,7 +632,14 @@ internal class DefaultKbmGestureEngine(
     }
 
     override fun onSyncActivePointers(pressedPointerIds: Set<Long>) {
-        for (id in pointers.keys.toList()) if (id !in pressedPointerIds) onPointerCancel(id)
+        var missing: MutableList<Long>? = null
+        for (id in pointers.keys) {
+            if (id !in pressedPointerIds) {
+                if (missing == null) missing = mutableListOf()
+                missing.add(id)
+            }
+        }
+        missing?.forEach(::onPointerCancel)
     }
 
     override fun releaseAll(sendWireReleaseAll: Boolean) {

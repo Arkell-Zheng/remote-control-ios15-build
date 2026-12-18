@@ -58,6 +58,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -162,6 +164,7 @@ internal fun FullscreenControlCenterPopover(
     onSetKbmBlankTapMode: (KbmBlankTapMode) -> Unit,
     onSetKbmSensitivity: (Float) -> Unit,
     onSetKbmOpacity: (Float) -> Unit,
+    onPreviewKbmOpacity: (Float?) -> Unit = {},
     hasGyroscope: Boolean = true,
     onSetKbmGyroMode: (KbmGyroMode) -> Unit = {},
     onSetKbmGyroSensitivity: (Float) -> Unit = {},
@@ -307,6 +310,7 @@ internal fun FullscreenControlCenterPopover(
                         onSetBlankTapMode = onSetKbmBlankTapMode,
                         onSetSensitivity = onSetKbmSensitivity,
                         onSetOpacity = onSetKbmOpacity,
+                        onPreviewOpacity = onPreviewKbmOpacity,
                         onOpenEditLayout = onStartEditKbmLayout,
                         hasGyroscope = hasGyroscope,
                         onSetGyroMode = onSetKbmGyroMode,
@@ -1001,28 +1005,46 @@ private fun ControlCenterGamepadPage(
         Spacer(modifier = Modifier.height(6.dp))
 
         // Overall transparency (0% = fully opaque, 100% = fully transparent)
-        val transparency = (1f - layout.alpha).coerceIn(0f, 1f)
+        val compact = LocalConfiguration.current.screenWidthDp < 560
+        var sliderLayout by remember(compact, layout) { mutableStateOf(layout) }
+        val alphaEdit = rememberSliderEdit(compact) { alpha ->
+            sliderLayout = sliderLayout.withAlpha(alpha)
+            onLayoutChange(sliderLayout)
+        }
+        val transparency = (1f - (alphaEdit.pending ?: layout.alpha)).coerceIn(0f, 1f)
         val transparencyPct = (transparency * 100f).roundToInt().coerceIn(0, 100)
         P2GamepadSliderRow(
             label = s.fsGpOpacity,
             valueText = "$transparencyPct%",
             fraction = transparency,
+            onValueChangeFinished = alphaEdit::finish,
             onFractionChange = { f ->
-                onLayoutChange(layout.withAlpha(1f - f.coerceIn(0f, 1f)))
+                alphaEdit.preview(1f - f.coerceIn(0f, 1f))
             },
         )
 
         Spacer(modifier = Modifier.height(6.dp))
 
         // Game rumble strength (0%–100% / Off) with live preview
-        val rumPct = (layout.rumbleStrength * 100f).roundToInt().coerceIn(0, 100)
+        val rumbleEdit = rememberSliderEdit(Unit) { strength ->
+            sliderLayout = sliderLayout.withRumbleStrength(strength)
+            onLayoutChange(sliderLayout)
+        }
+        val rumble = rumbleEdit.pending ?: layout.rumbleStrength
+        LaunchedEffect(compact, rumble) {
+            VirtualGamepadHaptics.setRumbleStrength(rumble)
+            if (rumble <= 0f) VirtualGamepadHaptics.stopGameRumble(context)
+        }
+        val rumPct = (rumble * 100f).roundToInt().coerceIn(0, 100)
         P2GamepadSliderRow(
             label = s.fsGpGameRumble,
             valueText = if (rumPct == 0) (if (s.isEn) "Off" else "关") else "$rumPct%",
-            fraction = layout.rumbleStrength.coerceIn(0f, 1f),
+            fraction = rumble.coerceIn(0f, 1f),
+            onValueChangeFinished = rumbleEdit::finish,
             onFractionChange = { f ->
-                val updated = layout.withRumbleStrength(f)
-                onLayoutChange(updated)
+                rumbleEdit.preview(f)
+                VirtualGamepadHaptics.setRumbleStrength(f)
+                if (f <= 0f) VirtualGamepadHaptics.stopGameRumble(context)
                 val now = SystemClock.elapsedRealtime()
                 if (f > 0.01f && now - lastPreviewMs >= 160L) {
                     lastPreviewMs = now
@@ -1846,13 +1868,44 @@ private fun P2AudioSliderRow(
     }
 }
 
+internal class SliderEdit(private val commit: (Float) -> Unit) {
+    private var closed = false
+    var pending by mutableStateOf<Float?>(null)
+        private set
+
+    fun preview(value: Float) {
+        if (!closed) pending = value
+    }
+
+    fun close() {
+        closed = true
+        finish()
+    }
+
+    fun finish() {
+        val value = pending ?: return
+        pending = null
+        commit(value)
+    }
+}
+
+@Composable
+internal fun rememberSliderEdit(owner: Any, onCommit: (Float) -> Unit): SliderEdit = key(owner) {
+    val latestCommit by rememberUpdatedState(onCommit)
+    val edit = remember { SliderEdit { latestCommit(it) } }
+    DisposableEffect(edit) { onDispose { edit.close() } }
+    edit
+}
+
 @Composable
 internal fun P2GamepadSliderRow(
     label: String,
     valueText: String,
     fraction: Float,
     onFractionChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit = {},
 ) {
+    val currentOnFinish by rememberUpdatedState(onValueChangeFinished)
     val currentOnChange by rememberUpdatedState(onFractionChange)
     var dragging by remember { mutableStateOf(false) }
 
@@ -1882,6 +1935,7 @@ internal fun P2GamepadSliderRow(
                 onDragEnd = { frac ->
                     dragging = false
                     currentOnChange(frac)
+                    currentOnFinish()
                 },
                 modifier = Modifier.weight(1f),
             )

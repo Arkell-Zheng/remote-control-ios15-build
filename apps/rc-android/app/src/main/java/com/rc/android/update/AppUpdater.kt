@@ -57,8 +57,9 @@ class AppUpdater(context: Context) {
     private val _phase = MutableStateFlow<UpdatePhase>(UpdatePhase.Idle)
     val phase: StateFlow<UpdatePhase> = _phase.asStateFlow()
 
-    val currentVersion: String = packageInfo(0)?.versionName ?: BuildConfig.VERSION_NAME
-    val currentCode: Long = packageInfo(0)?.longVersionCode ?: BuildConfig.VERSION_CODE.toLong()
+    private val installed = installedPackageInfo(ctx)
+    val currentVersion: String = installed?.versionName ?: BuildConfig.VERSION_NAME
+    val currentCode: Long = installed?.longVersionCode ?: BuildConfig.VERSION_CODE.toLong()
 
     /** Only ever runs when the user taps 检查更新; the app never checks on its own. */
     fun check() {

@@ -1,6 +1,7 @@
 package com.rc.android.video
 
 import android.content.Context
+import android.graphics.PixelFormat
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -9,6 +10,11 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLES30
+import android.os.Build
+import android.os.Looper
+import android.os.PerformanceHintManager
+import android.os.Process
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -21,10 +27,14 @@ import com.rc.android.ui.HubStageFit
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+internal class DecoderRenderSurface(texture: SurfaceTexture, val renderer: GlVideoRenderer) : Surface(texture)
 
 /**
  * Shared MediaCodec -> SurfaceTexture (OES) -> EGL/GLES 2.0 video renderer used by both:
@@ -34,6 +44,7 @@ import kotlin.math.roundToInt
  *   and 1-FBO cross-dissolve eliminate SurfaceFlinger layer wobble and switch-veil flashes.
  */
 internal class GlVideoRenderer(
+    private val context: Context,
     private val transparentMode: Boolean,
     private val onDecoderSurfaceReady: (Surface) -> Unit,
     private val onDecoderSurfaceDestroyed: (Surface) -> Unit,
@@ -56,6 +67,26 @@ internal class GlVideoRenderer(
     @Volatile private var colorSampleDirty: Boolean = true
     @Volatile private var colorSampleDirtyMs: Long = 0L
     @Volatile private var onDominantColor: ((Float, Float, Float) -> Unit)? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile var displayHz = 60f
+        private set
+    @Volatile var videoFocused = true
+        private set
+    @Volatile var videoOccluded = false
+        private set
+
+    fun setWindowFocused(focused: Boolean) {
+        if (videoFocused == focused) return
+        videoFocused = focused
+        renderThread?.requestRender()
+    }
+
+    fun setOccluded(covered: Boolean) {
+        if (videoOccluded == covered) return
+        videoOccluded = covered
+        renderThread?.requestRender()
+    }
 
     private var renderThread: RenderThread? = null
 
@@ -129,7 +160,8 @@ internal class GlVideoRenderer(
         }
     }
 
-    fun start(surface: Surface, width: Int, height: Int) {
+    fun start(surface: Surface, width: Int, height: Int, refreshRate: Float) {
+        displayHz = refreshRate
         stop()
         val rt = RenderThread(surface, width.coerceAtLeast(1), height.coerceAtLeast(1))
         renderThread = rt
@@ -143,7 +175,7 @@ internal class GlVideoRenderer(
     fun stop() {
         val rt = renderThread
         renderThread = null
-        rt?.shutdownAndJoin()
+        rt?.stopWindow()
     }
 
     private inner class RenderThread(
@@ -162,6 +194,7 @@ internal class GlVideoRenderer(
         private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
         private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+        private var eglInitialized = false
         private var program = 0
         private var oesTexId = 0
         private var surfaceTexture: SurfaceTexture? = null
@@ -177,7 +210,16 @@ internal class GlVideoRenderer(
         private var uBgColorLoc = -1
         private var uPrevTexSizeLoc = -1
         private var uMixLoc = -1
-        private var uTransparentBgLoc = -1
+        private var uSimpleStLoc = -1
+        private var uScaleOffsetLoc = -1
+        private var uSingleTapLoc = -1
+        private var es3 = false
+        private var colorPbo = 0
+        private var colorFence = 0L
+        private var sampledToken = 0
+        private val windowDetached = CountDownLatch(1)
+        private var frameCbThread: HandlerThread? = null
+        private var hint: PerformanceHintManager.Session? = null
         private var uTrayAlphaLoc = -1
         private var uDarkThemeLoc = -1
         private var uDensityLoc = -1
@@ -270,22 +312,40 @@ internal class GlVideoRenderer(
             }
         }
 
-        fun shutdownAndJoin() {
+        fun stopWindow() {
             running.set(false)
-            synchronized(lock) {
-                lock.notifyAll()
-            }
+            synchronized(lock) { lock.notifyAll() }
             try {
-                join(1500)
+                if (!windowDetached.await(1500L, TimeUnit.MILLISECONDS)) {
+                    Log.w(TAG, "Timed out waiting for GL window detach")
+                    interrupt()
+                }
             } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
             }
         }
 
         override fun run() {
-            runCatching {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            try {
+                renderLoop()
+            } finally {
+                try {
+                    detachWindow()
+                } finally {
+                    windowDetached.countDown()
+                }
+                try {
+                    decoderSurface?.let(onDecoderSurfaceDestroyed)
+                } finally {
+                    if (Build.VERSION.SDK_INT >= 31) hint?.close()
+                    releaseGl()
+                }
             }
+        }
+
+        private fun renderLoop() {
             if (!initGl()) {
+                detachWindow()
                 releaseGl()
                 Log.e(TAG, "GL init failed; falling back to direct window Surface")
                 onDecoderSurfaceReady(windowSurface)
@@ -303,24 +363,22 @@ internal class GlVideoRenderer(
                 return
             }
 
-            val frameCbThread = HandlerThread(
-                "rc-gl-frame-cb",
-                android.os.Process.THREAD_PRIORITY_DISPLAY,
-            ).apply { start() }
-            val frameCbHandler = Handler(frameCbThread.looper)
+            val callbacks = HandlerThread("rc-gl-frame-cb").apply { start() }
+            frameCbThread = callbacks
+            val frameCbHandler = Handler(callbacks.looper)
             val st = SurfaceTexture(oesTexId)
             st.setOnFrameAvailableListener({
                 synchronized(lock) {
                     pendingFrames += 1
-                    renderRequested = true
                     lock.notifyAll()
                 }
             }, frameCbHandler)
-            val decSurf = Surface(st)
+            val decSurf = DecoderRenderSurface(st, this@GlVideoRenderer)
             surfaceTexture = st
             decoderSurface = decSurf
             onDecoderSurfaceReady(decSurf)
 
+            var activePolicy: Boolean? = null
             var hasReceivedFrame = false
             var latchedW = 0
             var latchedH = 0
@@ -328,13 +386,14 @@ internal class GlVideoRenderer(
 
             while (running.get()) {
                 var drainCount = 0
+                var explicitDraw = false
                 var needDraw = false
                 var sampleTimerReady = false
                 var vw = 0
                 var vh = 0
                 var keepGoing = true
                 synchronized(lock) {
-                    while (running.get() && !renderRequested && pendingFrames == 0 && !animating) {
+                    while (running.get() && !renderRequested && pendingFrames == 0 && (!animating || videoOccluded)) {
                         val colorWait = pendingColorSampleWaitMs(hasReceivedFrame && !switchArmed)
                         val armWait = pendingArmTimeoutWaitMs()
                         val waitMs = combineWaitMs(colorWait, armWait)
@@ -349,6 +408,10 @@ internal class GlVideoRenderer(
                         try {
                             if (waitMs > 0L) {
                                 lock.wait(waitMs)
+                                if (colorFence != 0L && videoFocused && !videoOccluded && !animating && !switchArmed) {
+                                    sampleTimerReady = true
+                                    break
+                                }
                             } else {
                                 lock.wait()
                             }
@@ -360,6 +423,7 @@ internal class GlVideoRenderer(
                     if (!running.get() || !keepGoing) {
                         keepGoing = false
                     } else {
+                        explicitDraw = renderRequested
                         drainCount = pendingFrames
                         pendingFrames = 0
                         needDraw = needDraw || renderRequested || drainCount > 0 || animating
@@ -369,6 +433,21 @@ internal class GlVideoRenderer(
                     }
                 }
                 if (!keepGoing) break
+
+                val active = videoFocused && !videoOccluded
+                if (active != activePolicy) {
+                    activePolicy = active
+                    try {
+                        Process.setThreadPriority(if (active) Process.THREAD_PRIORITY_DISPLAY else Process.THREAD_PRIORITY_DEFAULT)
+                    } catch (denied: SecurityException) {
+                        Log.w(TAG, "GL thread priority was denied", denied)
+                    }
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        hint?.close()
+                        hint = if (active) context.getSystemService(PerformanceHintManager::class.java)
+                            ?.createHintSession(intArrayOf(Process.myTid()), (1_000_000_000L / displayHz.toDouble()).toLong()) else null
+                    }
+                }
 
                 if (needDraw) {
                     val nowMs = SystemClock.uptimeMillis()
@@ -413,9 +492,7 @@ internal class GlVideoRenderer(
 
                     if (drainCount > 0) {
                         try {
-                            repeat(drainCount) {
-                                st.updateTexImage()
-                            }
+                            repeat(drainCount) { st.updateTexImage() }
                             st.getTransformMatrix(stMatrix)
                             val ts = st.timestamp
                             val packed = DecodedFrameSizeLedger.lookupPacked(ts)
@@ -479,7 +556,14 @@ internal class GlVideoRenderer(
                         }
                     }
 
+                    if (videoOccluded) continue
+                    // The already displayed snapshot is stable. Layout and focus changes may redraw it.
+                    if (switchArmed && hasPrevTex && !explicitDraw) continue
+                    val workStart = System.nanoTime()
                     drawFrame(vw, vh, hasReceivedFrame, latchedW, latchedH)
+                    if (Build.VERSION.SDK_INT >= 31) hint?.reportActualWorkDuration((System.nanoTime() - workStart).coerceAtLeast(1L))
+                    if (!videoOccluded) EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                    if (!switchArmed && !animating && prevTexId != 0) releasePrevFrameGl()
                     if (hasReceivedFrame && !switchArmed) {
                         maybeSampleDominantColor()
                     }
@@ -488,13 +572,10 @@ internal class GlVideoRenderer(
                 }
             }
 
-            onDecoderSurfaceDestroyed(decSurf)
-            releaseGl()
-            frameCbThread.quitSafely()
         }
 
         private fun pendingArmTimeoutWaitMs(): Long {
-            if (!switchArmed) return -1L
+            if (!switchArmed || videoOccluded) return -1L
             val elapsed = SystemClock.uptimeMillis() - armedAtMs
             return if (elapsed >= SWITCH_ARM_TIMEOUT_MS) {
                 0L
@@ -528,7 +609,6 @@ internal class GlVideoRenderer(
                     GLES20.glClearColor(0f, 0f, 0f, 1f)
                 }
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                 return
             }
 
@@ -640,7 +720,11 @@ internal class GlVideoRenderer(
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTexId)
             }
 
-            GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
+            val simpleSt = stMatrix[1] == 0f && stMatrix[4] == 0f
+            GLES20.glUniform1i(uSimpleStLoc, if (simpleSt) 1 else 0)
+            if (simpleSt) GLES20.glUniform4f(uScaleOffsetLoc, stMatrix[0], stMatrix[5], stMatrix[12], stMatrix[13])
+            else GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
+            GLES20.glUniform1i(uSingleTapLoc, if (videoFocused) 0 else 1)
             GLES20.glUniform2f(uViewSizeLoc, cw, ch)
             GLES20.glUniform4f(uVideoRectLoc, left, top, scaledW, scaledH)
             GLES20.glUniform1f(uCornerRadiusLoc, activeRadius)
@@ -656,18 +740,17 @@ internal class GlVideoRenderer(
                 GLES20.glUniform1f(uDensityLoc, dens)
             }
 
-            quadBuffer.position(0)
-            GLES20.glEnableVertexAttribArray(aPosLoc)
-            GLES20.glVertexAttribPointer(aPosLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
-
-            quadBuffer.position(2)
-            GLES20.glEnableVertexAttribArray(aTexLoc)
-            GLES20.glVertexAttribPointer(aTexLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
-
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-            GLES20.glDisableVertexAttribArray(aPosLoc)
-            GLES20.glDisableVertexAttribArray(aTexLoc)
+            val scissor = !transparentMode && activeRadius <= 0.5f
+            if (scissor) {
+                val x0 = kotlin.math.floor(left).toInt().coerceIn(0, vw)
+                val x1 = kotlin.math.ceil(left + scaledW).toInt().coerceIn(0, vw)
+                val y0 = kotlin.math.floor(top).toInt().coerceIn(0, vh)
+                val y1 = kotlin.math.ceil(top + scaledH).toInt().coerceIn(0, vh)
+                GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+                GLES20.glScissor(x0, vh - y1, x1 - x0, y1 - y0)
+            }
+            drawQuad(aPosLoc, aTexLoc)
+            if (scissor) GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
             if (activeMix < 0.998f && prevTexId != 0) {
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
@@ -675,15 +758,24 @@ internal class GlVideoRenderer(
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
-            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        }
+
+        private fun drawQuad(pos: Int, tex: Int) {
+            GLES20.glEnableVertexAttribArray(pos)
+            GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 16, 0)
+            GLES20.glEnableVertexAttribArray(tex)
+            GLES20.glVertexAttribPointer(tex, 2, GLES20.GL_FLOAT, false, 16, 8)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisableVertexAttribArray(pos)
+            GLES20.glDisableVertexAttribArray(tex)
         }
 
         private fun ensurePrevFrameGl(srcW: Int, srcH: Int): Boolean {
             if (prevCopyInitFailed) return false
-            val maxSide = max(srcW, srcH).coerceAtLeast(1)
-            val scale = if (maxSide > PREV_SNAPSHOT_MAX_SIDE) PREV_SNAPSHOT_MAX_SIDE.toFloat() / maxSide else 1f
-            val tw = (srcW * scale).roundToInt().coerceAtLeast(16)
-            val th = (srcH * scale).roundToInt().coerceAtLeast(16)
+            val scale = minOf(1f, PREV_SNAPSHOT_MAX_SIDE.toFloat() / max(srcW, srcH),
+                lastDrawnVw.toFloat() / srcW, lastDrawnVh.toFloat() / srcH)
+            val tw = (srcW * scale).roundToInt().coerceAtLeast(1)
+            val th = (srcH * scale).roundToInt().coerceAtLeast(1)
 
             if (copyProgram == 0) {
                 val prog = buildProgram(COLOR_SAMPLE_VERTEX_SHADER, COPY_OES_FRAGMENT_SHADER)
@@ -773,18 +865,7 @@ internal class GlVideoRenderer(
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
             GLES20.glUniformMatrix4fv(cpUStMatrixLoc, 1, false, stMatrix, 0)
 
-            quadBuffer.position(0)
-            GLES20.glEnableVertexAttribArray(cpAPosLoc)
-            GLES20.glVertexAttribPointer(cpAPosLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
-
-            quadBuffer.position(2)
-            GLES20.glEnableVertexAttribArray(cpATexLoc)
-            GLES20.glVertexAttribPointer(cpATexLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
-
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-            GLES20.glDisableVertexAttribArray(cpAPosLoc)
-            GLES20.glDisableVertexAttribArray(cpATexLoc)
+            drawQuad(cpAPosLoc, cpATexLoc)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             return true
@@ -799,10 +880,6 @@ internal class GlVideoRenderer(
                 GLES20.glDeleteTextures(1, intArrayOf(prevTexId), 0)
                 prevTexId = 0
             }
-            if (copyProgram != 0) {
-                GLES20.glDeleteProgram(copyProgram)
-                copyProgram = 0
-            }
             prevFboW = 0
             prevFboH = 0
             hasPrevTex = false
@@ -810,21 +887,27 @@ internal class GlVideoRenderer(
         }
 
         private fun maybeSampleDominantColor() {
-            val cb = onDominantColor
-            if (sampleColorEnabled && cb != null) {
+            if (!videoFocused || videoOccluded || animating) return
+            if (colorFence != 0L) {
+                readPendingColor()
+                if (colorFence != 0L) return
+            }
+            if (sampleColorEnabled && onDominantColor != null) {
                 val nowMs = SystemClock.uptimeMillis()
                 val dirtyReady = colorSampleDirty && (nowMs - colorSampleDirtyMs >= COLOR_SAMPLE_SETTLE_MS)
                 val periodicReady = !colorSampleDirty && (nowMs - lastColorSampleMs >= COLOR_SAMPLE_INTERVAL_MS)
                 if (dirtyReady || periodicReady) {
                     colorSampleDirty = false
                     lastColorSampleMs = nowMs
-                    sampleDominantRgb(cb)
+                    sampleDominantRgb()
                 }
             }
         }
 
         private fun pendingColorSampleWaitMs(hasFrame: Boolean): Long {
-            if (!hasFrame || !sampleColorEnabled || onDominantColor == null || !colorSampleDirty) return -1L
+            if (!hasFrame || !videoFocused || videoOccluded || animating) return -1L
+            if (colorFence != 0L) return 16L
+            if (!sampleColorEnabled || onDominantColor == null || !colorSampleDirty) return -1L
             val elapsed = SystemClock.uptimeMillis() - colorSampleDirtyMs
             return if (elapsed >= COLOR_SAMPLE_SETTLE_MS) {
                 0L
@@ -833,9 +916,26 @@ internal class GlVideoRenderer(
             }
         }
 
-        private fun sampleDominantRgb(cb: (Float, Float, Float) -> Unit) {
+        private fun sampleDominantRgb() {
             if (!renderColorSamplePass()) return
+            val sampleToken = requestedSwitchToken
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, colorSampleFboId)
+            if (es3) {
+                if (colorPbo == 0) {
+                    val id = IntArray(1)
+                    GLES30.glGenBuffers(1, id, 0)
+                    colorPbo = id[0]
+                    GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, colorPbo)
+                    GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, colorSampleBuf.capacity(), null, GLES30.GL_STREAM_READ)
+                } else GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, colorPbo)
+                GLES30.glReadPixels(0, 0, COLOR_SAMPLE_SIZE, COLOR_SAMPLE_SIZE, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, 0)
+                sampledToken = sampleToken
+                colorFence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                GLES20.glFlush()
+                return
+            }
             colorSampleBuf.position(0)
             GLES20.glReadPixels(
                 0,
@@ -847,18 +947,47 @@ internal class GlVideoRenderer(
                 colorSampleBuf,
             )
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            postColor(colorSampleBuf, sampleToken)
+        }
+
+        private fun readPendingColor() {
+            val result = GLES30.glClientWaitSync(colorFence, 0, 0L)
+            if (result == GLES30.GL_TIMEOUT_EXPIRED) return
+            GLES30.glDeleteSync(colorFence)
+            colorFence = 0L
+            if (result == GLES30.GL_WAIT_FAILED) {
+                Log.w(TAG, "Color sample fence wait failed")
+                return
+            }
+            val sampleToken = sampledToken
+            if (!sampleColorEnabled || onDominantColor == null || sampleToken != requestedSwitchToken || colorSampleDirty) return
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, colorPbo)
+            val mapped = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, colorSampleBuf.capacity(), GLES30.GL_MAP_READ_BIT) as? ByteBuffer
+            if (mapped != null) {
+                colorSampleBuf.clear()
+                colorSampleBuf.put(mapped)
+                if (GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)) postColor(colorSampleBuf, sampleToken)
+            } else Log.w(TAG, "Color sample PBO map failed")
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        }
+
+        private fun postColor(pixels: ByteBuffer, sampleToken: Int) {
             val pixelCount = COLOR_SAMPLE_SIZE * COLOR_SAMPLE_SIZE
             var rSum = 0f
             var gSum = 0f
             var bSum = 0f
             for (i in 0 until pixelCount) {
                 val base = i * 4
-                rSum += (colorSampleBuf.get(base).toInt() and 0xFF) / 255f
-                gSum += (colorSampleBuf.get(base + 1).toInt() and 0xFF) / 255f
-                bSum += (colorSampleBuf.get(base + 2).toInt() and 0xFF) / 255f
+                rSum += (pixels.get(base).toInt() and 0xFF) / 255f
+                gSum += (pixels.get(base + 1).toInt() and 0xFF) / 255f
+                bSum += (pixels.get(base + 2).toInt() and 0xFF) / 255f
             }
             val invCount = 1f / pixelCount.toFloat()
-            cb(rSum * invCount, gSum * invCount, bSum * invCount)
+            mainHandler.post {
+                if (running.get() && videoFocused && !videoOccluded && sampleColorEnabled && requestedSwitchToken == sampleToken) {
+                    onDominantColor?.invoke(rSum * invCount, gSum * invCount, bSum * invCount)
+                }
+            }
         }
 
         private fun ensureColorSampleGl(): Boolean {
@@ -954,39 +1083,11 @@ internal class GlVideoRenderer(
             val invSize = 1f / COLOR_SAMPLE_SIZE.toFloat()
             GLES20.glUniform2f(csUTexelSizeLoc, invSize, invSize)
 
-            quadBuffer.position(0)
-            GLES20.glEnableVertexAttribArray(csAPosLoc)
-            GLES20.glVertexAttribPointer(csAPosLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
-
-            quadBuffer.position(2)
-            GLES20.glEnableVertexAttribArray(csATexLoc)
-            GLES20.glVertexAttribPointer(csATexLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
-
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-            GLES20.glDisableVertexAttribArray(csAPosLoc)
-            GLES20.glDisableVertexAttribArray(csATexLoc)
+            drawQuad(csAPosLoc, csATexLoc)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             return true
-        }
-
-        private fun releaseColorSampleGl() {
-            if (colorSampleFboId != 0) {
-                GLES20.glDeleteFramebuffers(1, intArrayOf(colorSampleFboId), 0)
-                colorSampleFboId = 0
-            }
-            if (colorSampleTexId != 0) {
-                GLES20.glDeleteTextures(1, intArrayOf(colorSampleTexId), 0)
-                colorSampleTexId = 0
-            }
-            if (colorSampleProgram != 0) {
-                GLES20.glDeleteProgram(colorSampleProgram)
-                colorSampleProgram = 0
-            }
-            colorSampleFboReady = false
-            colorSampleInitFailed = false
         }
 
         private fun initGl(): Boolean {
@@ -994,36 +1095,69 @@ internal class GlVideoRenderer(
             if (eglDisplay == EGL14.EGL_NO_DISPLAY) return false
             val ver = IntArray(2)
             if (!EGL14.eglInitialize(eglDisplay, ver, 0, ver, 1)) return false
+            eglInitialized = true
 
-            val cfgAttrs = intArrayOf(
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 8,
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
-                EGL14.EGL_NONE,
-            )
-            val configs = arrayOfNulls<EGLConfig>(1)
-            val num = IntArray(1)
-            if (!EGL14.eglChooseConfig(eglDisplay, cfgAttrs, 0, configs, 0, 1, num, 0) || num[0] == 0) {
-                return false
-            }
-            val cfg = configs[0] ?: return false
-
-            val ctxAttrs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-            eglContext = EGL14.eglCreateContext(eglDisplay, cfg, EGL14.EGL_NO_CONTEXT, ctxAttrs, 0)
-            if (eglContext == EGL14.EGL_NO_CONTEXT) return false
-
+            val attr = IntArray(1)
+            val count = IntArray(1)
             val surfAttrs = intArrayOf(EGL14.EGL_NONE)
-            eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, windowSurface, surfAttrs, 0)
-            if (eglSurface == EGL14.EGL_NO_SURFACE) return false
+            val fragSrc = VIDEO_FRAGMENT_SHADER + if (transparentMode) HUB_FRAGMENT_MAIN else FULLSCREEN_FRAGMENT_MAIN
+            var ready = false
+            for (version in 3 downTo 2) {
+                val attrs = intArrayOf(
+                    EGL14.EGL_RED_SIZE, 8,
+                    EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8,
+                    EGL14.EGL_ALPHA_SIZE, if (transparentMode) 8 else 0,
+                    EGL14.EGL_DEPTH_SIZE, 0,
+                    EGL14.EGL_STENCIL_SIZE, 0,
+                    EGL14.EGL_RENDERABLE_TYPE, if (version == 3) 0x40 else EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                    EGL14.EGL_NONE,
+                )
+                if (!EGL14.eglChooseConfig(eglDisplay, attrs, 0, null, 0, 0, count, 0) || count[0] == 0) continue
+                val configs = arrayOfNulls<EGLConfig>(count[0])
+                if (!EGL14.eglChooseConfig(eglDisplay, attrs, 0, configs, 0, configs.size, count, 0)) continue
+                val validConfigs = configs.filterNotNull()
+                val cfg = if (transparentMode) {
+                    validConfigs.firstOrNull()
+                } else {
+                    validConfigs.firstOrNull {
+                        EGL14.eglGetConfigAttrib(eglDisplay, it, EGL14.EGL_ALPHA_SIZE, attr, 0) && attr[0] == 0
+                    } ?: validConfigs.firstOrNull()
+                } ?: continue
 
-            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return false
-            EGL14.eglSwapInterval(eglDisplay, 1)
+                eglContext = EGL14.eglCreateContext(
+                    eglDisplay,
+                    cfg,
+                    EGL14.EGL_NO_CONTEXT,
+                    intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, version, EGL14.EGL_NONE),
+                    0,
+                )
+                if (eglContext == EGL14.EGL_NO_CONTEXT) continue
 
-            program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
-            if (program == 0) return false
+                eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, windowSurface, surfAttrs, 0)
+                if (eglSurface == EGL14.EGL_NO_SURFACE) {
+                    cleanupInitAttempt()
+                    continue
+                }
+
+                if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                    cleanupInitAttempt()
+                    continue
+                }
+                EGL14.eglSwapInterval(eglDisplay, 1)
+
+                program = buildProgram(VERTEX_SHADER, fragSrc)
+                if (program == 0) {
+                    cleanupInitAttempt()
+                    continue
+                }
+
+                es3 = version == 3
+                ready = true
+                break
+            }
+            if (!ready) return false
 
             aPosLoc = GLES20.glGetAttribLocation(program, "aPos")
             aTexLoc = GLES20.glGetAttribLocation(program, "aTex")
@@ -1036,13 +1170,14 @@ internal class GlVideoRenderer(
             uBgColorLoc = GLES20.glGetUniformLocation(program, "uBgColor")
             uPrevTexSizeLoc = GLES20.glGetUniformLocation(program, "uPrevTexSize")
             uMixLoc = GLES20.glGetUniformLocation(program, "uMix")
-            uTransparentBgLoc = GLES20.glGetUniformLocation(program, "uTransparentBg")
+            uSimpleStLoc = GLES20.glGetUniformLocation(program, "uSimpleSt")
+            uScaleOffsetLoc = GLES20.glGetUniformLocation(program, "uScaleOffset")
+            uSingleTapLoc = GLES20.glGetUniformLocation(program, "uSingleTap")
             uTrayAlphaLoc = GLES20.glGetUniformLocation(program, "uTrayAlpha")
             uDarkThemeLoc = GLES20.glGetUniformLocation(program, "uDarkTheme")
             uDensityLoc = GLES20.glGetUniformLocation(program, "uDensity")
 
             GLES20.glUseProgram(program)
-            GLES20.glUniform1f(uTransparentBgLoc, if (transparentMode) 1f else 0f)
             val uTexLoc = GLES20.glGetUniformLocation(program, "uTex")
             if (uTexLoc >= 0) GLES20.glUniform1i(uTexLoc, 0)
             val uPrevTexLoc = GLES20.glGetUniformLocation(program, "uPrevTex")
@@ -1059,46 +1194,54 @@ internal class GlVideoRenderer(
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
+            val vbo = IntArray(1)
+            GLES20.glGenBuffers(1, vbo, 0)
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo[0])
+            GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, quadBuffer.capacity() * 4, quadBuffer, GLES20.GL_STATIC_DRAW)
             android.opengl.Matrix.setIdentityM(stMatrix, 0)
             return true
         }
 
-        private fun releaseGl() {
-            try {
-                decoderSurface?.release()
-            } catch (_: Throwable) {
-            }
-            decoderSurface = null
-            try {
-                surfaceTexture?.release()
-            } catch (_: Throwable) {
-            }
-            surfaceTexture = null
-
-            releaseColorSampleGl()
-            releasePrevFrameGl()
-
-            if (oesTexId != 0) {
-                GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0)
-                oesTexId = 0
-            }
+        private fun cleanupInitAttempt() {
             if (program != 0) {
                 GLES20.glDeleteProgram(program)
                 program = 0
             }
-            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                if (eglSurface != EGL14.EGL_NO_SURFACE) {
-                    EGL14.eglDestroySurface(eglDisplay, eglSurface)
-                }
-                if (eglContext != EGL14.EGL_NO_CONTEXT) {
-                    EGL14.eglDestroyContext(eglDisplay, eglContext)
-                }
-                EGL14.eglTerminate(eglDisplay)
+            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                eglSurface = EGL14.EGL_NO_SURFACE
             }
-            eglSurface = EGL14.EGL_NO_SURFACE
-            eglContext = EGL14.EGL_NO_CONTEXT
-            eglDisplay = EGL14.EGL_NO_DISPLAY
+            if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                EGL14.eglDestroyContext(eglDisplay, eglContext)
+                eglContext = EGL14.EGL_NO_CONTEXT
+            }
+            es3 = false
+        }
+
+        private fun detachWindow() {
+            if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                eglSurface = EGL14.EGL_NO_SURFACE
+            }
+        }
+
+        private fun releaseGl() {
+            frameCbThread?.quitSafely()
+            decoderSurface?.release()
+            surfaceTexture?.release()
+            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                // The context is unshared: destroying it releases its programs, textures, buffers and fences.
+                if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
+                if (eglInitialized) {
+                    EGL14.eglTerminate(eglDisplay)
+                    eglInitialized = false
+                }
+                EGL14.eglReleaseThread()
+                eglDisplay = EGL14.EGL_NO_DISPLAY
+                eglContext = EGL14.EGL_NO_CONTEXT
+            }
         }
     }
 
@@ -1115,7 +1258,7 @@ internal class GlVideoRenderer(
             precision mediump float;
             attribute vec2 aPos;
             attribute vec2 aTex;
-            varying vec2 vUv;
+            varying highp vec2 vUv;
             void main() {
                 gl_Position = vec4(aPos, 0.0, 1.0);
                 vUv = aTex;
@@ -1127,12 +1270,12 @@ internal class GlVideoRenderer(
             precision mediump float;
 
             uniform samplerExternalOES uTex;
-            uniform mat4 uStMatrix;
+            uniform highp mat4 uStMatrix;
 
-            varying vec2 vUv;
+            varying highp vec2 vUv;
 
             void main() {
-                vec2 uv = (uStMatrix * vec4(clamp(vUv, vec2(0.001), vec2(0.999)), 0.0, 1.0)).xy;
+                highp vec2 uv = (uStMatrix * vec4(clamp(vUv, vec2(0.001), vec2(0.999)), 0.0, 1.0)).xy;
                 gl_FragColor = vec4(texture2D(uTex, uv).rgb, 1.0);
             }
         """
@@ -1142,14 +1285,14 @@ internal class GlVideoRenderer(
             precision mediump float;
 
             uniform samplerExternalOES uTex;
-            uniform mat4 uStMatrix;
+            uniform highp mat4 uStMatrix;
             uniform vec2 uTexelSize;
 
-            varying vec2 vUv;
+            varying highp vec2 vUv;
 
-            vec3 sampleOes(vec2 p) {
-                vec2 c = clamp(p, vec2(0.001), vec2(0.999));
-                vec2 uv = (uStMatrix * vec4(c, 0.0, 1.0)).xy;
+            vec3 sampleOes(highp vec2 p) {
+                highp vec2 c = clamp(p, vec2(0.001), vec2(0.999));
+                highp vec2 uv = (uStMatrix * vec4(c, 0.0, 1.0)).xy;
                 return texture2D(uTex, uv).rgb;
             }
 
@@ -1169,7 +1312,7 @@ internal class GlVideoRenderer(
             precision highp float;
             attribute vec2 aPos;
             attribute vec2 aTex;
-            varying vec2 vScreenUv;
+            varying highp vec2 vScreenUv;
             void main() {
                 gl_Position = vec4(aPos, 0.0, 1.0);
                 // Top-left origin UV matching Android/Compose coordinates
@@ -1177,70 +1320,71 @@ internal class GlVideoRenderer(
             }
         """
 
-        private const val FRAGMENT_SHADER = """
+        private const val VIDEO_FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
-            precision highp float;
+            precision mediump float;
 
             const vec3 LUMA_W = vec3(0.2126, 0.7152, 0.0722);
 
             uniform samplerExternalOES uTex;
             uniform sampler2D uPrevTex;
-            uniform mat4 uStMatrix;
-            uniform vec2 uViewSize;
-            uniform vec4 uVideoRect; // left, top, width, height in top-left px
+            uniform highp mat4 uStMatrix;
+            uniform bool uSimpleSt;
+            uniform highp vec4 uScaleOffset;
+            uniform bool uSingleTap;
+            uniform highp vec2 uViewSize;
+            uniform highp vec4 uVideoRect; // left, top, width, height in top-left px
             uniform float uCornerRadius;
-            uniform vec2 uTexSize;
-            uniform vec2 uPrevTexSize;
+            uniform highp vec2 uTexSize;
+            uniform highp vec2 uPrevTexSize;
             uniform float uTexelsPerPx;
             uniform vec3 uBgColor;
             uniform float uMix;
-            uniform float uTransparentBg;
             uniform float uTrayAlpha;
             uniform float uDarkTheme;
             uniform float uDensity;
 
-            varying vec2 vScreenUv;
+            varying highp vec2 vScreenUv;
 
-            float sdRoundedBox(vec2 p, vec2 halfSize, float r) {
-                vec2 q = abs(p) - halfSize + vec2(r);
+            highp float sdRoundedBox(highp vec2 p, highp vec2 halfSize, highp float r) {
+                highp vec2 q = abs(p) - halfSize + vec2(r);
                 return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
             }
 
             // Center-cover UV mapping so aspect-ratio morphing never stretches either frame.
-            vec2 coverUv(vec2 uv, vec2 boxSize, vec2 texSize) {
-                float boxR = boxSize.x / max(boxSize.y, 1.0);
-                float texR = texSize.x / max(texSize.y, 1.0);
-                vec2 scale = (boxR > texR) ? vec2(1.0, texR / boxR) : vec2(boxR / texR, 1.0);
+            highp vec2 coverUv(highp vec2 uv, highp vec2 boxSize, highp vec2 texSize) {
+                highp float boxR = boxSize.x / max(boxSize.y, 1.0);
+                highp float texR = texSize.x / max(texSize.y, 1.0);
+                highp vec2 scale = (boxR > texR) ? vec2(1.0, texR / boxR) : vec2(boxR / texR, 1.0);
                 return (uv - vec2(0.5)) * scale + vec2(0.5);
             }
 
-            vec3 sampleVideo(vec2 stNorm) {
-                vec2 halfTexel = 0.5 / uTexSize;
-                vec2 clamped = clamp(stNorm, halfTexel, vec2(1.0) - halfTexel);
-                vec2 uv = (uStMatrix * vec4(clamped, 0.0, 1.0)).xy;
+            vec3 sampleVideo(highp vec2 stNorm) {
+                highp vec2 halfTexel = 0.5 / uTexSize;
+                highp vec2 clamped = clamp(stNorm, halfTexel, vec2(1.0) - halfTexel);
+                highp vec2 uv = uSimpleSt ? clamped * uScaleOffset.xy + uScaleOffset.zw
+                                         : (uStMatrix * vec4(clamped, 0.0, 1.0)).xy;
                 return texture2D(uTex, uv).rgb;
             }
 
-            vec3 sampleCatmullRomLuma(vec2 stNorm) {
-                vec3 base = sampleVideo(stNorm);
-                float yBase = dot(base, LUMA_W);
-
-                vec2 p = stNorm * uTexSize;
-                vec2 t1 = floor(p - 0.5) + 0.5;
+            vec3 sampleCatmullRomLuma(highp vec2 stNorm) {
+                highp vec2 p = stNorm * uTexSize;
+                highp vec2 t1 = floor(p - 0.5) + 0.5;
                 vec2 f = p - t1;
                 vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
                 vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
                 vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
                 vec2 w3 = f * f * (-0.5 + 0.5 * f);
                 vec2 w12 = w1 + w2;
-                vec2 t0 = t1 - 1.0;
-                vec2 t12 = t1 + w2 / w12;
-                vec2 t3 = t1 + 2.0;
+                highp vec2 t0 = t1 - 1.0;
+                highp vec2 t12 = t1 + w2 / w12;
+                highp vec2 t3 = t1 + 2.0;
 
-                vec2 invSize = 1.0 / uTexSize;
+                highp vec2 invSize = 1.0 / uTexSize;
                 float yTop = dot(sampleVideo(vec2(t12.x, t0.y) * invSize), LUMA_W);
                 float yLeft = dot(sampleVideo(vec2(t0.x, t12.y) * invSize), LUMA_W);
-                float yMid = dot(sampleVideo(t12 * invSize), LUMA_W);
+                vec3 base = sampleVideo(t12 * invSize);
+                float yMid = dot(base, LUMA_W);
                 float yRight = dot(sampleVideo(vec2(t3.x, t12.y) * invSize), LUMA_W);
                 float yBot = dot(sampleVideo(vec2(t12.x, t3.y) * invSize), LUMA_W);
 
@@ -1254,200 +1398,110 @@ internal class GlVideoRenderer(
 
                 float minY = min(yMid, min(min(yTop, yBot), min(yLeft, yRight)));
                 float maxY = max(yMid, max(max(yTop, yBot), max(yLeft, yRight)));
-                float dY = clamp(yCr, minY, maxY) - yBase;
+                float dY = clamp(yCr, minY, maxY) - yMid;
                 float minC = min(base.r, min(base.g, base.b));
                 float maxC = max(base.r, max(base.g, base.b));
                 dY = clamp(dY, -minC, 1.0 - maxC);
                 return base + vec3(dY);
             }
 
-            float catmullRom(float x) {
-                x = abs(x);
-                if (x < 1.0) return (1.5 * x - 2.5) * x * x + 1.0;
-                if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
-                return 0.0;
-            }
-
-            void mergePair(float wa, float sa, float wb, float sb, out float w, out float s) {
-                w = wa + wb;
-                s = (abs(w) > 1e-6) ? (wa * sa + wb * sb) / w : sa;
-            }
-
-            void compactAxis6(
-                float p,
-                float c0,
-                float k,
-                float invSize,
-                float texSize,
-                float lo,
-                float hi,
-                out float ow0, out float os0,
-                out float ow1, out float os1,
-                out float ow2, out float os2,
-                out float ow3, out float os3
-            ) {
-                float w0 = catmullRom((c0 + 0.5 - p) / k);
-                float w1 = catmullRom((c0 + 1.5 - p) / k);
-                float w2 = catmullRom((c0 + 2.5 - p) / k);
-                float w3 = catmullRom((c0 + 3.5 - p) / k);
-                float w4 = catmullRom((c0 + 4.5 - p) / k);
-                float w5 = catmullRom((c0 + 5.5 - p) / k);
-                float s0 = clamp((c0 + 0.5) * invSize, lo, hi) * texSize - c0;
-                float s1 = clamp((c0 + 1.5) * invSize, lo, hi) * texSize - c0;
-                float s2 = clamp((c0 + 2.5) * invSize, lo, hi) * texSize - c0;
-                float s3 = clamp((c0 + 3.5) * invSize, lo, hi) * texSize - c0;
-                float s4 = clamp((c0 + 4.5) * invSize, lo, hi) * texSize - c0;
-                float s5 = clamp((c0 + 5.5) * invSize, lo, hi) * texSize - c0;
-                if (w1 > 0.0) {
-                    ow0 = w0; os0 = s0;
-                    mergePair(w1, s1, w2, s2, ow1, os1);
-                    ow2 = w3; os2 = s3;
-                    mergePair(w4, s4, w5, s5, ow3, os3);
-                } else if (w4 > 0.0) {
-                    mergePair(w0, s0, w1, s1, ow0, os0);
-                    ow1 = w2; os1 = s2;
-                    mergePair(w3, s3, w4, s4, ow2, os2);
-                    ow3 = w5; os3 = s5;
-                } else {
-                    mergePair(w0, s0, w1, s1, ow0, os0);
-                    mergePair(w2, s2, w3, s3, ow1, os1);
-                    mergePair(w4, s4, w5, s5, ow2, os2);
-                    ow3 = 0.0; os3 = 0.0;
+            vec3 resampleLive(highp vec2 st) {
+                if (uSingleTap || abs(uTexelsPerPx - 1.0) <= 0.03) return sampleVideo(st);
+                if (uTexelsPerPx < 0.97) return sampleCatmullRomLuma(st);
+                if (uTexelsPerPx < 1.5) {
+                    // The central bilinear tap anchors chroma. Three symmetric surround taps
+                    // estimate local contrast without a fifth sample or out-of-range halos.
+                    highp vec2 d = uTexelsPerPx * 0.5 / uTexSize;
+                    vec3 center = sampleVideo(st);
+                    float yc = dot(center, LUMA_W);
+                    float a = dot(sampleVideo(st + vec2(0.0, -d.y)), LUMA_W);
+                    float b = dot(sampleVideo(st + vec2(0.866*d.x, 0.5*d.y)), LUMA_W);
+                    float c = dot(sampleVideo(st + vec2(-0.866*d.x, 0.5*d.y)), LUMA_W);
+                    float y = clamp(yc + 0.35*(yc - (a+b+c)/3.0),
+                                    min(yc, min(a,min(b,c))), max(yc, max(a,max(b,c))));
+                    float delta = clamp(y-yc, -min(center.r,min(center.g,center.b)),
+                                       1.0-max(center.r,max(center.g,center.b)));
+                    return center + delta;
                 }
-            }
-
-            vec3 sampleScaledCatmullRom(vec2 stNorm) {
-                float k = uTexelsPerPx;
-                vec2 p = stNorm * uTexSize;
-                vec2 c0 = floor(p - 0.5) - 2.0;
-                vec2 invSize = 1.0 / uTexSize;
-                vec2 halfTexel = 0.5 * invSize;
-                vec2 uv0 = (uStMatrix * vec4(c0 * invSize, 0.0, 1.0)).xy;
-                vec2 du = (uStMatrix * vec4(invSize.x, 0.0, 0.0, 0.0)).xy;
-                vec2 dv = (uStMatrix * vec4(0.0, invSize.y, 0.0, 0.0)).xy;
-                vec2 lo = halfTexel;
-                vec2 hi = vec2(1.0) - halfTexel;
-                float wx[4];
-                float sx[4];
-                float wy[4];
-                float sy[4];
-                compactAxis6(
-                    p.x, c0.x, k, invSize.x, uTexSize.x, lo.x, hi.x,
-                    wx[0], sx[0], wx[1], sx[1], wx[2], sx[2], wx[3], sx[3]
-                );
-                compactAxis6(
-                    p.y, c0.y, k, invSize.y, uTexSize.y, lo.y, hi.y,
-                    wy[0], sy[0], wy[1], sy[1], wy[2], sy[2], wy[3], sy[3]
-                );
-                vec3 acc = vec3(0.0);
-                float ws = 0.0;
-                for (int j = 0; j < 4; j++) {
-                    float wj = wy[j];
-                    if (abs(wj) < 1e-5) continue;
-                    vec2 rowUv = uv0 + dv * sy[j];
-                    for (int i = 0; i < 4; i++) {
-                        float wi = wx[i];
-                        if (abs(wi) < 1e-5) continue;
-                        float w = wi * wj;
-                        acc += w * texture2D(uTex, rowUv + du * sx[i]).rgb;
-                        ws += w;
-                    }
+                if (uTexelsPerPx <= 4.0) {
+                    highp vec2 d = (uTexelsPerPx < 2.75 ? uTexelsPerPx * 0.25 : 1.0) / uTexSize;
+                    return 0.25 * (sampleVideo(st + vec2(-d.x,-d.y)) + sampleVideo(st + vec2(d.x,-d.y))
+                                 + sampleVideo(st + vec2(-d.x, d.y)) + sampleVideo(st + vec2(d.x, d.y)));
                 }
-                return clamp(acc / ws, 0.0, 1.0);
-            }
-
-            vec3 resampleLive(vec2 stIn) {
-                if (abs(uTexelsPerPx - 1.0) < 0.03) {
-                    return sampleVideo(stIn);
-                } else if (uTexelsPerPx < 0.97) {
-                    return sampleCatmullRomLuma(stIn);
-                } else if (uTexelsPerPx < 1.5) {
-                    return sampleScaledCatmullRom(stIn);
-                } else if (uTexelsPerPx < 2.75) {
-                    vec2 stepSt = (uTexelsPerPx * 0.25) / uTexSize;
-                    return 0.25 * (
-                        sampleVideo(stIn + vec2(-stepSt.x, -stepSt.y)) +
-                        sampleVideo(stIn + vec2( stepSt.x, -stepSt.y)) +
-                        sampleVideo(stIn + vec2(-stepSt.x,  stepSt.y)) +
-                        sampleVideo(stIn + vec2( stepSt.x,  stepSt.y))
-                    );
-                } else {
-                    vec2 pixelSpan = uTexelsPerPx / uTexSize;
-                    vec3 acc = vec3(0.0);
-                    for (int j = 0; j < 4; j++) {
-                        float fy = (float(j) + 0.5) * 0.25 - 0.5;
-                        for (int i = 0; i < 4; i++) {
-                            float fx = (float(i) + 0.5) * 0.25 - 0.5;
-                            acc += sampleVideo(stIn + vec2(fx, fy) * pixelSpan);
-                        }
-                    }
-                    return acc * 0.0625;
+                highp vec2 d = 2.0 / uTexSize;
+                vec3 sum = vec3(0.0);
+                for (int j = -1; j <= 1; ++j) {
+                    for (int i = -1; i <= 1; ++i) sum += sampleVideo(st + vec2(float(i),float(j))*d);
                 }
+                return sum / 9.0;
             }
+        """
 
+        private const val HUB_FRAGMENT_MAIN = """
             void main() {
-                vec2 px = vScreenUv * uViewSize;
+                highp vec2 px = vScreenUv * uViewSize;
+                highp vec2 rectHalf = uVideoRect.zw * 0.5;
+                highp vec2 rectCenter = uVideoRect.xy + rectHalf;
+                float rad = min(uCornerRadius, min(rectHalf.x, rectHalf.y));
+                float d = sdRoundedBox(px - rectCenter, rectHalf, rad);
 
-                if (uTransparentBg > 0.5) {
-                    vec2 rectHalf = uVideoRect.zw * 0.5;
-                    vec2 rectCenter = uVideoRect.xy + rectHalf;
-                    float rad = min(uCornerRadius, min(rectHalf.x, rectHalf.y));
-                    float d = sdRoundedBox(px - rectCenter, rectHalf, rad);
-
-                    vec3 shCol = (uDarkTheme > 0.5) ? vec3(0.0) : vec3(0.07, 0.12, 0.24);
-                    if (d > 0.75) {
-                        if (uTrayAlpha <= 0.005) {
-                            gl_FragColor = vec4(0.0);
-                            return;
-                        }
-                        float sd = sdRoundedBox(px - (rectCenter + vec2(0.0, 3.0 * uDensity)), rectHalf, rad);
-                        float shStrength = (uDarkTheme > 0.5 ? 0.52 : 0.22) * uTrayAlpha;
-                        float shA = clamp(exp(-max(sd, 0.0) / (10.0 * uDensity)) * shStrength, 0.0, 1.0);
-                        gl_FragColor = vec4(shCol * shA, shA);
+                vec3 shCol = (uDarkTheme > 0.5) ? vec3(0.0) : vec3(0.07, 0.12, 0.24);
+                if (d > 0.75) {
+                    if (uTrayAlpha <= 0.005) {
+                        gl_FragColor = vec4(0.0);
                         return;
                     }
-
-                    vec2 boxUv = (px - uVideoRect.xy) / max(uVideoRect.zw, vec2(1.0));
-                    vec3 col;
-                    if (uMix >= 0.998) {
-                        vec2 liveUv = coverUv(boxUv, uVideoRect.zw, uTexSize);
-                        col = resampleLive(vec2(liveUv.x, 1.0 - liveUv.y));
-                    } else if (uMix <= 0.002) {
-                        vec2 prevUv = coverUv(boxUv, uVideoRect.zw, uPrevTexSize);
-                        col = texture2D(uPrevTex, vec2(prevUv.x, 1.0 - prevUv.y)).rgb;
-                    } else {
-                        vec2 liveUv = coverUv(boxUv, uVideoRect.zw, uTexSize);
-                        vec2 prevUv = coverUv(boxUv, uVideoRect.zw, uPrevTexSize);
-                        vec3 colNew = resampleLive(vec2(liveUv.x, 1.0 - liveUv.y));
-                        vec3 colOld = texture2D(uPrevTex, vec2(prevUv.x, 1.0 - prevUv.y)).rgb;
-                        col = mix(colOld, colNew, uMix);
-                    }
-
-                    // Crisp 0.75dp inner glass rim while floating inside Liquid Glass tray
-                    if (uTrayAlpha > 0.005) {
-                        float rimPx = max(0.75 * uDensity, 1.0);
-                        float rimMask = smoothstep(-rimPx - 0.5, -rimPx + 0.5, d) * (1.0 - smoothstep(-0.5, 0.5, d));
-                        vec3 rimCol = (uDarkTheme > 0.5) ? vec3(1.0) : vec3(0.06, 0.09, 0.16);
-                        float rimA = (uDarkTheme > 0.5 ? 0.18 : 0.13) * uTrayAlpha * rimMask;
-                        col = mix(col, rimCol, rimA);
-                    }
-
-                    float mask = 1.0 - smoothstep(-0.75, 0.75, d);
-                    float shA = 0.0;
-                    if (uTrayAlpha > 0.005 && mask < 0.999) {
-                        float sd = sdRoundedBox(px - (rectCenter + vec2(0.0, 3.0 * uDensity)), rectHalf, rad);
-                        float shStrength = (uDarkTheme > 0.5 ? 0.52 : 0.22) * uTrayAlpha;
-                        shA = clamp(exp(-max(sd, 0.0) / (10.0 * uDensity)) * shStrength, 0.0, 1.0);
-                    }
-                    float outA = mask + shA * (1.0 - mask);
-                    vec3 outPremul = col * mask + shCol * shA * (1.0 - mask);
-                    gl_FragColor = vec4(outPremul, outA);
+                    float sd = sdRoundedBox(px - (rectCenter + vec2(0.0, 3.0 * uDensity)), rectHalf, rad);
+                    float shStrength = (uDarkTheme > 0.5 ? 0.52 : 0.22) * uTrayAlpha;
+                    float shA = clamp(exp(-max(sd, 0.0) / (10.0 * uDensity)) * shStrength, 0.0, 1.0);
+                    gl_FragColor = vec4(shCol * shA, shA);
                     return;
                 }
 
-                // Opaque Fullscreen / SurfaceView path (unchanged zero-overhead rendering)
+                highp vec2 boxUv = (px - uVideoRect.xy) / max(uVideoRect.zw, vec2(1.0));
+                vec3 col;
+                if (uMix >= 0.998) {
+                    highp vec2 liveUv = coverUv(boxUv, uVideoRect.zw, uTexSize);
+                    col = resampleLive(vec2(liveUv.x, 1.0 - liveUv.y));
+                } else if (uMix <= 0.002) {
+                    highp vec2 prevUv = coverUv(boxUv, uVideoRect.zw, uPrevTexSize);
+                    col = texture2D(uPrevTex, vec2(prevUv.x, 1.0 - prevUv.y)).rgb;
+                } else {
+                    highp vec2 liveUv = coverUv(boxUv, uVideoRect.zw, uTexSize);
+                    highp vec2 prevUv = coverUv(boxUv, uVideoRect.zw, uPrevTexSize);
+                    vec3 colNew = resampleLive(vec2(liveUv.x, 1.0 - liveUv.y));
+                    vec3 colOld = texture2D(uPrevTex, vec2(prevUv.x, 1.0 - prevUv.y)).rgb;
+                    col = mix(colOld, colNew, uMix);
+                }
+
+                // Crisp 0.75dp inner glass rim while floating inside Liquid Glass tray
+                if (uTrayAlpha > 0.005) {
+                    float rimPx = max(0.75 * uDensity, 1.0);
+                    float rimMask = smoothstep(-rimPx - 0.5, -rimPx + 0.5, d) * (1.0 - smoothstep(-0.5, 0.5, d));
+                    vec3 rimCol = (uDarkTheme > 0.5) ? vec3(1.0) : vec3(0.06, 0.09, 0.16);
+                    float rimA = (uDarkTheme > 0.5 ? 0.18 : 0.13) * uTrayAlpha * rimMask;
+                    col = mix(col, rimCol, rimA);
+                }
+
+                float mask = 1.0 - smoothstep(-0.75, 0.75, d);
+                float shA = 0.0;
+                if (uTrayAlpha > 0.005 && mask < 0.999) {
+                    float sd = sdRoundedBox(px - (rectCenter + vec2(0.0, 3.0 * uDensity)), rectHalf, rad);
+                    float shStrength = (uDarkTheme > 0.5 ? 0.52 : 0.22) * uTrayAlpha;
+                    shA = clamp(exp(-max(sd, 0.0) / (10.0 * uDensity)) * shStrength, 0.0, 1.0);
+                }
+                float outA = mask + shA * (1.0 - mask);
+                vec3 outPremul = col * mask + shCol * shA * (1.0 - mask);
+                gl_FragColor = vec4(outPremul, outA);
+
+            }
+        """
+
+        private const val FULLSCREEN_FRAGMENT_MAIN = """
+            void main() {
+                highp vec2 px = vScreenUv * uViewSize;
                 if (uCornerRadius > 0.5) {
-                    vec2 halfView = uViewSize * 0.5;
+                    highp vec2 halfView = uViewSize * 0.5;
                     float d = sdRoundedBox(px - halfView, halfView, uCornerRadius);
                     if (d > 0.75) {
                         gl_FragColor = vec4(uBgColor, 1.0);
@@ -1455,7 +1509,7 @@ internal class GlVideoRenderer(
                     }
                 }
 
-                vec2 vidUv = (px - uVideoRect.xy) / uVideoRect.zw;
+                highp vec2 vidUv = (px - uVideoRect.xy) / uVideoRect.zw;
                 if (vidUv.x < 0.0 || vidUv.x > 1.0 || vidUv.y < 0.0 || vidUv.y > 1.0) {
                     vec3 barCol = (uCornerRadius > 0.5) ? uBgColor : vec3(0.0);
                     gl_FragColor = vec4(barCol, 1.0);
@@ -1465,7 +1519,7 @@ internal class GlVideoRenderer(
                 vec3 col = resampleLive(vec2(vidUv.x, 1.0 - vidUv.y));
 
                 if (uCornerRadius > 0.5) {
-                    vec2 halfView = uViewSize * 0.5;
+                    highp vec2 halfView = uViewSize * 0.5;
                     float d = sdRoundedBox(px - halfView, halfView, uCornerRadius);
                     float mask = 1.0 - smoothstep(-0.75, 0.75, d);
                     col = mix(uBgColor, col, mask);
@@ -1528,12 +1582,18 @@ class GlVideoSurfaceView(
 ) : SurfaceView(context), SurfaceHolder.Callback {
 
     private val renderer = GlVideoRenderer(
+        context = context.applicationContext,
         transparentMode = false,
         onDecoderSurfaceReady = onDecoderSurfaceReady,
         onDecoderSurfaceDestroyed = onDecoderSurfaceDestroyed,
     )
 
+    private var focusAllowed = true
+    private var covered = false
+    private var visibleInWindow = true
+
     init {
+        holder.setFormat(PixelFormat.OPAQUE)
         holder.addCallback(this)
     }
 
@@ -1565,8 +1625,64 @@ class GlVideoSurfaceView(
         )
     }
 
+    private var frameRate = 0f
+    private var requestedRate = Float.NaN
+
+    fun setVideoFrameRate(fps: Float) {
+        require(fps.isFinite() && fps >= 0f) { "Invalid video frame rate: $fps" }
+        if (frameRate == fps) return
+        frameRate = fps
+        applyFrameRate()
+    }
+
+    fun setWindowFocused(focused: Boolean) {
+        focusAllowed = focused
+        renderer.setWindowFocused(focusAllowed && hasWindowFocus())
+        applyFrameRate()
+    }
+
+    fun setOccluded(occluded: Boolean) {
+        covered = occluded
+        renderer.setOccluded(covered || !visibleInWindow)
+        applyFrameRate()
+    }
+
+    private fun applyFrameRate() {
+        if (Build.VERSION.SDK_INT < 30) return
+        val rate = when {
+            !renderer.videoFocused || renderer.videoOccluded -> 0f
+            frameRate > 0f -> frameRate
+            else -> display?.refreshRate ?: 0f
+        }
+        if (rate == requestedRate || !holder.surface.isValid) return
+        if (Build.VERSION.SDK_INT >= 31) holder.surface.setFrameRate(rate,
+            Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+        else holder.surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        requestedRate = rate
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        renderer.setWindowFocused(focusAllowed && hasWindowFocus())
+        applyFrameRate()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        setWindowFocused(focusAllowed)
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        visibleInWindow = isVisible
+        setOccluded(covered)
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
-        renderer.start(holder.surface, width, height)
+        renderer.setWindowFocused(focusAllowed && hasWindowFocus())
+        requestedRate = Float.NaN
+        applyFrameRate()
+        renderer.start(holder.surface, width, height, display?.refreshRate ?: 60f)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -1595,11 +1711,16 @@ class GlVideoTextureView(
 ) : TextureView(context), TextureView.SurfaceTextureListener {
 
     private val renderer = GlVideoRenderer(
+        context = context.applicationContext,
         transparentMode = true,
         onDecoderSurfaceReady = onDecoderSurfaceReady,
         onDecoderSurfaceDestroyed = onDecoderSurfaceDestroyed,
     )
     private var windowSurface: Surface? = null
+
+    private var focusAllowed = true
+    private var covered = false
+    private var visibleInWindow = true
 
     init {
         isOpaque = false
@@ -1633,11 +1754,38 @@ class GlVideoTextureView(
         )
     }
 
+    fun setWindowFocused(focused: Boolean) {
+        focusAllowed = focused
+        renderer.setWindowFocused(focusAllowed && hasWindowFocus())
+    }
+
+    fun setOccluded(occluded: Boolean) {
+        covered = occluded
+        renderer.setOccluded(covered || !visibleInWindow)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        renderer.setWindowFocused(focusAllowed && hasWindowFocus())
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        setWindowFocused(focusAllowed)
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        visibleInWindow = isVisible
+        setOccluded(covered)
+    }
+
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
         stopAndReleaseSurface()
+        renderer.setWindowFocused(focusAllowed && hasWindowFocus())
         val s = Surface(surface)
         windowSurface = s
-        renderer.start(s, width, height)
+        renderer.start(s, width, height, display?.refreshRate ?: 60f)
     }
 
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {

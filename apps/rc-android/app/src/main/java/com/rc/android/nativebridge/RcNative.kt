@@ -40,9 +40,11 @@ interface NativeCallback {
     fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean)
     fun onVdisplayPref(sessionToken: Long, prefJson: String)
     fun onRouteChanged(sessionToken: Long, relayOnly: Boolean)
-    fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: ByteArray)
+    /** Borrowed native memory: read only, never retain after returning. */
+    fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: java.nio.ByteBuffer)
     fun onAudioState(sessionToken: Long, audioJson: String)
-    fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteArray)
+    /** Borrowed native memory: read only, never retain after returning. */
+    fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: java.nio.ByteBuffer)
 }
 
 object RcNative {

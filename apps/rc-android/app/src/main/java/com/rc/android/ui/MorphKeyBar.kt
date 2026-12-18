@@ -3,7 +3,6 @@ package com.rc.android.ui
 import android.content.Context
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -49,7 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -111,7 +111,7 @@ private fun MorphBackspaceIcon(
     tint: Color,
     modifier: Modifier = Modifier,
 ) {
-    Canvas(modifier = modifier) {
+    Spacer(modifier.drawWithCache {
         val w = size.width
         val h = size.height
         val strokePx = (h * 0.115f).coerceIn(1.2.dp.toPx(), 1.7.dp.toPx())
@@ -133,30 +133,29 @@ private fun MorphBackspaceIcon(
             lineTo(shoulderX, botY)
             close()
         }
-        drawPath(
-            path = outline,
-            color = tint,
-            style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
-        )
+        val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
         // Small airy `×` centered inside the rectangular body (never touching outer stroke)
         val cx = (shoulderX + rightX) * 0.50f
         val arm = h * 0.17f
-        drawLine(
-            color = tint,
-            start = Offset(cx - arm, midY - arm),
-            end = Offset(cx + arm, midY + arm),
-            strokeWidth = strokePx,
-            cap = StrokeCap.Round,
-        )
-        drawLine(
-            color = tint,
-            start = Offset(cx + arm, midY - arm),
-            end = Offset(cx - arm, midY + arm),
-            strokeWidth = strokePx,
-            cap = StrokeCap.Round,
-        )
-    }
+        onDrawBehind {
+            drawPath(path = outline, color = tint, style = stroke)
+            drawLine(
+                color = tint,
+                start = Offset(cx - arm, midY - arm),
+                end = Offset(cx + arm, midY + arm),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round,
+            )
+            drawLine(
+                color = tint,
+                start = Offset(cx + arm, midY - arm),
+                end = Offset(cx - arm, midY + arm),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round,
+            )
+        }
+    })
 }
 
 /**
@@ -524,16 +523,16 @@ internal fun MorphKeyboardBar(
                         if (coords.isAttached) onKeysStripBoundsChanged(coords.boundsInRoot())
                     }
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
-                        drawRect(
-                            brush = Brush.horizontalGradient(
-                                0f to Color.Black,
-                                0.88f to Color.Black,
-                                1f to Color.Transparent,
-                            ),
-                            blendMode = BlendMode.DstIn,
+                    .drawWithCache {
+                        val fade = Brush.horizontalGradient(
+                            0f to Color.Black,
+                            0.88f to Color.Black,
+                            1f to Color.Transparent,
                         )
+                        onDrawWithContent {
+                            drawContent()
+                            drawRect(brush = fade, blendMode = BlendMode.DstIn)
+                        }
                     }
                     .horizontalScroll(rememberScrollState())
                     .padding(end = if (slim) 8.dp else 10.dp),

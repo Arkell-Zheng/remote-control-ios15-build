@@ -242,6 +242,13 @@ impl Reorder {
 
     /// A frame could be rebuilt. Returns the frames that can be decoded now, in order.
     pub fn push(&mut self, frame: u32, d: Delivered, now: Instant) -> Vec<Delivered> {
+        let mut out = Vec::new();
+        self.push_into(frame, d, now, &mut out);
+        out
+    }
+
+    /// Appends newly decodable frames to the caller's buffer.
+    pub fn push_into(&mut self, frame: u32, d: Delivered, now: Instant, out: &mut Vec<Delivered>) {
         self.incomplete.remove(&frame);
         self.behind.remove(&frame);
         let was_key_candidate = self.key_candidates.remove(&frame);
@@ -249,7 +256,7 @@ impl Reorder {
         if self.asked.remove(&frame) {
             self.resend_saved += 1;
         }
-        let mut out = Vec::new();
+        let start = out.len();
         let behind = self.next.is_some_and(|n| frame < n);
         let was_key = d.header.key;
         if was_key && !behind {
@@ -280,9 +287,9 @@ impl Reorder {
             {
                 self.pending.insert(frame, d);
             }
-            return out;
+            return;
         } else if behind {
-            return out;
+            return;
         } else {
             let n = self.next.expect("checked next.is_some() above");
             if frame == n {
@@ -305,7 +312,7 @@ impl Reorder {
                 self.asked.retain(|&f| f >= n);
                 self.behind.retain(|&f, _| f >= n);
             }
-            if !out.is_empty() {
+            if out.len() != start {
                 self.key_candidates.retain(|&f| f >= n);
                 self.non_key_frames.retain(|&f| f >= n);
             }
@@ -333,15 +340,54 @@ impl Reorder {
             }
         }
         // The wait for the missing frame restarts whenever something was delivered.
-        self.gap_since = match (self.pending.is_empty(), out.is_empty()) {
+        self.gap_since = match (self.pending.is_empty(), out.len() == start) {
             (true, _) => None,
             (false, false) => Some(now),
             (false, true) => Some(self.gap_since.unwrap_or(now)),
         };
-        if !out.is_empty() {
+        if out.len() != start {
             self.last_out = Some(now);
         }
-        out
+    }
+
+    /// Earliest time resends or a key-frame decision can become due without new input.
+    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let waiting_key = self.need_key || self.next.is_none();
+        let mut earliest = None;
+        let mut schedule = |t: Instant| {
+            earliest = Some(earliest.map_or(t, |prev: Instant| prev.min(t)));
+        };
+        // tick uses strict '>' for expiry, unlike the inclusive resend thresholds.
+        let after = Duration::from_nanos(1);
+        for (&f, &t) in &self.incomplete {
+            schedule(t + self.waits(f).1 + after);
+            if !self.asked.contains(&f) {
+                if waiting_key && self.key_candidates.contains(&f) {
+                    schedule(t + if self.newest.is_some_and(|n| n > f) { RESEND_AFTER } else { TAIL_WAIT });
+                } else if !waiting_key && self.newest == Some(f) {
+                    schedule(t + TAIL_WAIT);
+                }
+            }
+        }
+        if !waiting_key {
+            for (&f, &t) in &self.behind {
+                if !self.asked.contains(&f) {
+                    schedule(t + RESEND_AFTER);
+                }
+            }
+            if let (Some(t), Some(n)) = (self.gap_since, self.next) {
+                schedule(t + self.waits(n).0 + after);
+            }
+        } else {
+            let repeat = self.last_request.map(|t| t + KEY_REQUEST_GAP.max(self.rtt * 2));
+            if self.need_key {
+                schedule(repeat.unwrap_or(now));
+            } else if let Some(t) = self.first_seen {
+                let start = t + if self.min_active_key_candidate().is_some() { START_KEY_CAP } else { STUCK_WAIT } + after;
+                schedule(repeat.map_or(start, |r| r.max(start)));
+            }
+        }
+        earliest
     }
 
     /// Whether `resends` or `tick` may have work before another shard comes:
@@ -452,6 +498,30 @@ mod tests {
 
     fn ids(v: &[Delivered], first: u32) -> Vec<u32> {
         (first..first + v.len() as u32).collect()
+    }
+
+    #[test]
+    fn deadlines_follow_resend_loss_and_key_repeat_then_go_idle() {
+        let mut ro = Reorder::default();
+        let now = Instant::now();
+        assert_eq!(ro.next_deadline(now), None);
+        let mut delivered = Vec::new();
+        ro.push_into(10, frame(true), now, &mut delivered);
+        ro.on_shard_meta(12, 0, 1, Some(false), now);
+        ro.push_into(12, frame(false), now, &mut delivered);
+        let resend = ro.next_deadline(now).unwrap();
+        assert_eq!(resend, now + RESEND_AFTER);
+        assert_eq!(ro.resends(resend), [11]);
+        assert!(!ro.tick(resend));
+        let lost = ro.next_deadline(resend).unwrap();
+        assert!(lost > resend);
+        assert!(ro.tick(lost));
+        let repeat = ro.next_deadline(lost).unwrap();
+        assert_eq!(repeat, lost + KEY_REQUEST_GAP);
+        assert!(ro.tick(repeat));
+        ro.push_into(13, frame(true), repeat, &mut delivered);
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(ro.next_deadline(repeat), None);
     }
 
     #[test]

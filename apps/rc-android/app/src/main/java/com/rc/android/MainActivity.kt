@@ -1,5 +1,8 @@
 package com.rc.android
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.map
 import android.Manifest
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -157,12 +160,14 @@ class MainActivity : ComponentActivity() {
             }
             val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
             LaunchedEffect(Unit) {
-                postUpdateNotes = ReleaseNotesStore.pendingOnLaunch(
-                    context = this@MainActivity,
-                    currentVersion = updater.currentVersion,
-                    currentCode = updater.currentCode,
-                    isEn = strings.isEn,
-                )
+                postUpdateNotes = withContext(Dispatchers.IO) {
+                    ReleaseNotesStore.pendingOnLaunch(
+                        context = this@MainActivity,
+                        currentVersion = updater.currentVersion,
+                        currentCode = updater.currentCode,
+                        isEn = strings.isEn,
+                    )
+                }
             }
             var fullscreenMenuOpen by remember { mutableStateOf(false) }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
@@ -553,7 +558,9 @@ class MainActivity : ComponentActivity() {
                     }
 
                     val incomingAsk = if (state.layer != AppLayer.Devices) {
-                        state.devices.firstOrNull { it.ask == "in" }
+                        remember(vm) {
+                            vm.devices.map { devices -> devices.firstOrNull { it.ask == "in" } }
+                        }.collectAsState(initial = vm.devices.value.firstOrNull { it.ask == "in" }).value
                     } else {
                         null
                     }
@@ -666,7 +673,7 @@ class MainActivity : ComponentActivity() {
                     }
                     IncomingTextBanner(
                         item = bannerText,
-                        devices = state.devices,
+                        devices = vm.devices,
                         darkOverlay = isFullscreenOverlay,
                         onPreview = { vm.textPreview.value = it },
                         onAction = { vm.useText(this@MainActivity, it, open = it.isLink) },
@@ -687,13 +694,12 @@ class MainActivity : ComponentActivity() {
 
                     FileReceiveConsent(
                         vm = vm,
-                        devices = state.devices,
                         darkOverlay = isFullscreenOverlay,
                     )
 
                     TextPreviewSheet(
                         item = textPreview,
-                        devices = state.devices,
+                        devices = vm.devices,
                         darkOverlay = isFullscreenOverlay,
                         onCopy = { vm.useText(this@MainActivity, it, open = false) },
                         onOpenLink = { vm.useText(this@MainActivity, it, open = true) },
@@ -750,6 +756,11 @@ class MainActivity : ComponentActivity() {
         ThemeMode.Light -> false
         ThemeMode.Dark -> true
         ThemeMode.System -> isNightMode()
+    }
+
+    override fun onDestroy() {
+        vm.askNotificationPermission = null
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: android.content.Intent) {

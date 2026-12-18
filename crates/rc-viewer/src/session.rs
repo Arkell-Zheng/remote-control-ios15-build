@@ -18,7 +18,9 @@ use iroh::{
 };
 use rc_ident::proof::{DeviceProof, unix_now};
 use rc_net::net::{FastRtt, PathKind, has_self_hosted_relay, public_index, public_relays, selected_path, self_hosted_relays, transport_config};
+#[cfg(test)]
 use rc_net::read_msg;
+use rc_net::frame::read_msg_into;
 use rc_net::select::same_relay;
 use rc_proto::{
     i18n::{is_english, tr, tr_for},
@@ -1123,7 +1125,9 @@ impl Drop for FrameQueueCloseGuard {
 /// the control stream (`STREAM_AUX`). Only the control reader signals liveness.
 async fn accept_uni_loop(
     conn: Connection,
-    audio_tx: std::sync::mpsc::Sender<crate::audio::AudioPacket>,
+    audio_tx: std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
+    audio_runtime: Arc<crate::audio::AudioRuntime>,
+    audio_gen: u64,
     aux_in_tx: mpsc::UnboundedSender<Msg>,
     clip: Arc<crate::clipboard::ClipSession>,
     cb: Arc<dyn Callback>,
@@ -1133,6 +1137,7 @@ async fn accept_uni_loop(
     while let Ok(mut recv) = conn.accept_uni().await {
         while children.try_join_next().is_some() {}
         let audio_tx = audio_tx.clone();
+        let audio_runtime = audio_runtime.clone();
         let aux_in_tx = aux_in_tx.clone();
         let clip = clip.clone();
         let cb = cb.clone();
@@ -1143,9 +1148,12 @@ async fn accept_uni_loop(
             }
             match kind[0] {
                 STREAM_CLIPBOARD => clip.receive_stream(recv, cb, token).await,
-                STREAM_AUDIO => crate::audio::recv_lossless_stream(recv, audio_tx).await,
+                STREAM_AUDIO => {
+                    crate::audio::recv_bounded_lossless(recv, audio_tx, audio_runtime, audio_gen).await
+                }
                 STREAM_AUX => {
-                    while let Ok(msg) = read_msg(&mut recv).await {
+                    let mut scratch = Vec::new();
+                    while let Ok(msg) = read_msg_into(&mut recv, &mut scratch).await {
                         if !matches!(msg, Msg::AppIcon { .. } | Msg::WindowThumb { .. }) {
                             tracing::warn!("unexpected message on auxiliary stream");
                             break;
@@ -1227,7 +1235,8 @@ fn spawn_conn_tasks(
     mut recv: RecvStream,
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     frame_q: &Arc<FrameQueue>,
-    audio_tx: &std::sync::mpsc::Sender<crate::audio::AudioPacket>,
+    audio_tx: &std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
+    audio_runtime: &Arc<crate::audio::AudioRuntime>,
     away: &Arc<watch::Sender<bool>>,
     cb: &Arc<dyn Callback>,
     token: u64,
@@ -1252,7 +1261,8 @@ fn spawn_conn_tasks(
     });
 
     let reader = tokio::spawn(async move {
-        while let Ok(msg) = read_msg(&mut recv).await {
+        let mut scratch = Vec::new();
+        while let Ok(msg) = read_msg_into(&mut recv, &mut scratch).await {
             if inbound_tx.send(msg).is_err() {
                 break;
             }
@@ -1318,9 +1328,19 @@ fn spawn_conn_tasks(
             result
         },
         move |d| {
-            if let Some(frames) = rc_audio::decode_audio_datagram(&d) {
+            if let Some(frames) = rc_audio::audio_frames(&d) {
+                let mut ordered = [None, None, None];
+                let mut len = 0;
                 for f in frames {
-                    let _ = audio.send(crate::audio::AudioPacket::Opus {
+                    if len < ordered.len() {
+                        ordered[len] = Some(f);
+                        len += 1;
+                    }
+                }
+                // Enqueue newest/primary first so a tight queue never drops it for older RED copies.
+                for f in ordered[..len].iter_mut().rev().filter_map(Option::take) {
+                    // A late datagram is disposable; never stall video ACKs for audio.
+                    let _ = audio.try_send(crate::audio::AudioPacket::Opus {
                         seq: f.seq,
                         ch: f.ch,
                         payload: f.payload,
@@ -1333,9 +1353,12 @@ fn spawn_conn_tasks(
         |_| {},
     ));
 
+    let audio_gen = audio_runtime.generation();
     let uni_tasks = tokio::spawn(accept_uni_loop(
         conn.clone(),
         audio_tx.clone(),
+        audio_runtime.clone(),
+        audio_gen,
         aux_in_tx,
         clip.clone(),
         cb.clone(),
@@ -1427,6 +1450,8 @@ async fn run_session(
     if let Err(err) = std::thread::Builder::new()
         .name("rc-frame-cb".into())
         .spawn(move || {
+            #[cfg(target_os = "android")]
+            crate::audio::set_thread_nice(-4);
             while let Some(d) = frame_q_rx.pop() {
                 if cancel_frame.load(Ordering::Relaxed) {
                     break;
@@ -1456,7 +1481,7 @@ async fn run_session(
     }
 
     // Dedicated OS audio decode/jitter/output worker so platform audio output never stalls QUIC.
-    let (audio_tx, audio_rx) = std::sync::mpsc::channel::<crate::audio::AudioPacket>();
+    let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<crate::audio::AudioPacket>(32);
     crate::audio::spawn_audio_worker(
         audio_rx,
         peer.audio.runtime.clone(),
@@ -1473,6 +1498,7 @@ async fn run_session(
         &ctrl_tx,
         &frame_q,
         &audio_tx,
+        &peer.audio.runtime,
         &peer.away,
         &cb,
         token,
@@ -1961,9 +1987,12 @@ async fn run_session(
 
         // A new connection (redialed or another line).
         let Some((new_conn, new_send, new_recv)) = fresh else { continue };
-        // Abort is asynchronous: wait for the old producer before clearing its frames.
+        // Abort is asynchronous: wait for the old producers before clearing their queues.
         if let Err(err) = (&mut tasks.video).await && !err.is_cancelled() {
             tracing::error!(%err, "old video receiver failed during takeover");
+        }
+        if let Err(err) = (&mut tasks.uni_tasks).await && !err.is_cancelled() {
+            tracing::error!(%err, "old uni-stream receiver failed during takeover");
         }
         frame_q.clear();
         reset_takeover_ui(cb.as_ref(), token, &mut hint);
@@ -1979,7 +2008,7 @@ async fn run_session(
         last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
-        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away, &cb, token);
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -2788,8 +2817,8 @@ mod tests {
             let (conn, send, recv) = dial.unwrap();
             assert!(line.shared && !line.relay_only && slot.lock().unwrap().is_none());
             let (ctrl, _ctrl_rx) = mpsc::unbounded_channel();
-            let (audio, _audio_rx) = std::sync::mpsc::channel();
-            let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl, &Arc::new(FrameQueue::new()), &audio, &peer.away, &cb, 1);
+            let (audio, _audio_rx) = std::sync::mpsc::sync_channel(32);
+            let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
             let mut aux = remote.open_uni().await.unwrap();
             aux.write_all(&[STREAM_AUX]).await.unwrap();
             let icon = Msg::AppIcon { app_key: "app".into(), png: vec![1] }.encode();

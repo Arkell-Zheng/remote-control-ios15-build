@@ -7,10 +7,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use reed_solomon_simd::ReedSolomonEncoder;
+use reed_solomon_simd::{ReedSolomonDecoder, ReedSolomonEncoder};
 
 use crate::wire::{Report, SHARD_HDR, ShardHeader, T_SHARD_RESENT};
 
@@ -154,18 +155,80 @@ pub struct Completed {
     pub resent: bool,
 }
 
+// Most frames fit in one word; larger bitmaps are sized once from the wire header.
+struct ShardBits {
+    first: u64,
+    tail: Box<[u64]>,
+}
+
+impl ShardBits {
+    fn new(count: usize) -> Self {
+        Self { first: 0, tail: vec![0; (count - 1) / 64].into_boxed_slice() }
+    }
+
+    fn has(&self, i: usize) -> bool {
+        let word = if i < 64 { self.first } else { self.tail[i / 64 - 1] };
+        word & (1 << (i % 64)) != 0
+    }
+
+    fn insert(&mut self, i: usize) {
+        let word = if i < 64 { &mut self.first } else { &mut self.tail[i / 64 - 1] };
+        *word |= 1 << (i % 64);
+    }
+}
+
+#[derive(Default)]
+struct SlabPool(Mutex<Vec<Vec<u8>>>);
+
+impl SlabPool {
+    fn take(&self, len: usize) -> Vec<u8> {
+        let mut free = self.0.lock().unwrap();
+        let mut slab = free.iter().enumerate().min_by_key(|(_, v)| {
+            (v.capacity() < len, v.capacity().abs_diff(len))
+        }).map(|(i, _)| i).map(|i| free.swap_remove(i)).unwrap_or_default();
+        drop(free);
+        if slab.len() < len {
+            slab.resize(len, 0);
+        }
+        slab
+    }
+
+    fn put(&self, slab: Vec<u8>) {
+        const BUDGET: usize = 8 << 20;
+        let cap = slab.capacity();
+        if cap == 0 || cap > BUDGET { return; }
+        let mut free = self.0.lock().unwrap();
+        if free.len() < 32 && free.iter().map(Vec::capacity).sum::<usize>() <= BUDGET - cap {
+            free.push(slab);
+        }
+    }
+}
+
+struct RecyclableData {
+    data: Vec<u8>,
+    pool: Arc<SlabPool>,
+}
+
+impl AsRef<[u8]> for RecyclableData {
+    fn as_ref(&self) -> &[u8] { &self.data }
+}
+
+impl Drop for RecyclableData {
+    fn drop(&mut self) { self.pool.put(std::mem::take(&mut self.data)); }
+}
+
 struct Partial {
     data: u16,
     parity: u16,
     frame_len: u32,
     shard_len: usize,
-    /// Every shard's payload at `index * shard_len`, data shards first, so
-    /// the frame is the start of it and is handed out without a copy.
+    /// Data shards are contiguous; the complete frame moves directly to the decoder.
     slab: Vec<u8>,
+    parity_slab: Vec<u8>,
     /// Shards here, sent first or again.
-    seen: Vec<bool>,
+    seen: ShardBits,
     /// Shards that came the first time they were sent: what the loss report counts.
-    first: Vec<bool>,
+    first: ShardBits,
     received: u16,
     data_received: u16,
     resent_used: bool,
@@ -182,15 +245,30 @@ impl Partial {
         out
     }
 
-    fn try_recover(&mut self) -> Option<Vec<u8>> {
-        let (k, sl) = (self.data as usize, self.shard_len);
-        let here = self.slab.chunks_exact(sl).zip(&self.seen).enumerate();
-        let here = here.filter(|(_, (_, seen))| **seen).map(|(i, (s, _))| (i, s));
-        let originals = here.clone().filter(|&(i, _)| i < k);
-        let parity = here.filter(|&(i, _)| i >= k).map(|(i, s)| (i - k, s));
-        let restored = reed_solomon_simd::decode(k, self.parity as usize, originals, parity).ok()?;
-        for (i, s) in restored {
-            self.slab[i * sl..(i + 1) * sl].copy_from_slice(&s);
+    fn try_recover(&mut self, decoder: &mut Option<ReedSolomonDecoder>) -> Option<Vec<u8>> {
+        let (k, m, sl) = (self.data as usize, self.parity as usize, self.shard_len);
+        if let Some(rs) = decoder.as_mut()
+            && rs.reset(k, m, sl).is_err()
+        {
+            *decoder = None;
+            return None;
+        }
+        let rs = match decoder {
+            Some(rs) => rs,
+            None => decoder.insert(ReedSolomonDecoder::new(k, m, sl).ok()?),
+        };
+        for i in 0..k {
+            if self.seen.has(i) {
+                rs.add_original_shard(i, &self.slab[i * sl..(i + 1) * sl]).ok()?;
+            }
+        }
+        for j in 0..m {
+            if self.seen.has(k + j) {
+                rs.add_recovery_shard(j, &self.parity_slab[j * sl..(j + 1) * sl]).ok()?;
+            }
+        }
+        for (i, shard) in rs.decode().ok()?.restored_original_iter() {
+            self.slab[i * sl..(i + 1) * sl].copy_from_slice(shard);
         }
         Some(self.assemble())
     }
@@ -204,6 +282,9 @@ pub struct Assembler {
     newest_retired: u32,
     linger: Duration,
     pending: Report,
+    pool: Arc<SlabPool>,
+    decoder: Option<ReedSolomonDecoder>,
+    expired: Vec<u32>,
 }
 
 impl Assembler {
@@ -212,7 +293,15 @@ impl Assembler {
     /// shard rather than the first lets a large frame on a slow link finish
     /// arriving instead of being written off half way.
     pub fn new(linger: Duration) -> Self {
-        Assembler { frames: HashMap::new(), retired: HashSet::new(), newest_retired: 0, linger, pending: Report::default() }
+        Assembler {
+            frames: HashMap::new(), retired: HashSet::new(), newest_retired: 0, linger,
+            pending: Report::default(), pool: Arc::default(), decoder: None, expired: Vec::new(),
+        }
+    }
+
+    /// Retains the frame without copying and returns its slab after the last consumer drops it.
+    pub fn pooled_data(&self, data: Vec<u8>) -> impl AsRef<[u8]> + Send + Sync + use<> {
+        RecyclableData { data, pool: self.pool.clone() }
     }
 
     /// See `new`.
@@ -232,14 +321,17 @@ impl Assembler {
         }
         let resent = datagram[0] == T_SHARD_RESENT;
         let total = h.data as usize + h.parity as usize;
+        let data_bytes = (h.data as usize).checked_mul(body.len())?;
+        let parity_bytes = (h.parity as usize).checked_mul(body.len())?;
         let p = self.frames.entry(h.frame).or_insert_with(|| Partial {
             data: h.data,
             parity: h.parity,
             frame_len: h.frame_len,
             shard_len: body.len(),
-            slab: vec![0; total * body.len()],
-            seen: vec![false; total],
-            first: vec![false; total],
+            slab: self.pool.take(data_bytes),
+            parity_slab: Vec::new(),
+            seen: ShardBits::new(total),
+            first: ShardBits::new(total),
             received: 0,
             data_received: 0,
             resent_used: false,
@@ -251,12 +343,12 @@ impl Assembler {
             return None;
         }
         if !resent {
-            p.first[i] = true;
+            p.first.insert(i);
         }
-        if p.seen[i] {
+        if p.seen.has(i) {
             return None;
         }
-        p.seen[i] = true;
+        p.seen.insert(i);
         p.last_at = now;
         p.received += 1;
         if i < p.data as usize {
@@ -266,14 +358,21 @@ impl Assembler {
             return None;
         }
         p.resent_used |= resent;
-        p.slab[i * p.shard_len..(i + 1) * p.shard_len].copy_from_slice(body);
+        let (slab, index) = if i < h.data as usize {
+            (&mut p.slab, i)
+        } else {
+            if p.parity_slab.is_empty() { p.parity_slab = self.pool.take(parity_bytes); }
+            (&mut p.parity_slab, i - h.data as usize)
+        };
+        slab[index * p.shard_len..(index + 1) * p.shard_len].copy_from_slice(body);
         let (data, recovered) = if p.data_received == p.data {
             (p.assemble(), false)
         } else if p.parity > 0 && p.received >= p.data {
-            (p.try_recover()?, true)
+            (p.try_recover(&mut self.decoder)?, true)
         } else {
             return None;
         };
+        self.pool.put(std::mem::take(&mut p.parity_slab));
         p.done = Some(recovered);
         Some(Completed { frame: h.frame, data, recovered, resent: p.resent_used })
     }
@@ -292,8 +391,8 @@ impl Assembler {
         }
         let need = (p.data.saturating_sub(p.received)).max(1) as usize + 1;
         Some(
-            (0..p.seen.len())
-                .filter(|&i| !p.seen[i])
+            (0..p.data as usize + p.parity as usize)
+                .filter(|&i| !p.seen.has(i))
                 .take(need.min(crate::wire::RESEND_MAX))
                 .map(|i| i as u16)
                 .collect(),
@@ -303,15 +402,23 @@ impl Assembler {
     /// Moves frames with no shard for more than `linger` into the report.
     pub fn expire(&mut self, now: Instant) {
         let linger = self.linger;
-        let old: Vec<u32> =
-            self.frames.iter().filter(|(_, p)| now.duration_since(p.last_at) > linger).map(|(f, _)| *f).collect();
-        for f in old {
+        self.expired.extend(self.frames.iter().filter(|(_, p)| now.duration_since(p.last_at) > linger).map(|(f, _)| *f));
+        for f in self.expired.drain(..) {
             let p = self.frames.remove(&f).expect("listed above");
             let r = &mut self.pending;
             r.shards_expected += p.data as u32 + p.parity as u32;
-            r.shards_received += p.first.iter().filter(|&&s| s).count() as u32;
-            let run = p.first.split(|&s| s).map(<[bool]>::len).max().unwrap_or(0);
-            r.max_run = r.max_run.max(run.min(u8::MAX as usize) as u8);
+            let mut run = 0u8;
+            for i in 0..p.data as usize + p.parity as usize {
+                if p.first.has(i) {
+                    r.shards_received += 1;
+                    run = 0;
+                } else {
+                    run = run.saturating_add(1);
+                    r.max_run = r.max_run.max(run);
+                }
+            }
+            self.pool.put(p.slab);
+            self.pool.put(p.parity_slab);
             // A frame saved by shards sent again was more than parity could
             // repair: the sender should hear of it like of a lost one.
             match p.done {
@@ -341,6 +448,33 @@ mod tests {
 
     fn frame_bytes(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 7 + 3) as u8).collect()
+    }
+
+    #[test]
+    fn returned_data_reused_across_multiword_frames_with_burst_loss() {
+        let now = Instant::now();
+        let mut asm = Assembler::new(Duration::from_secs(1));
+        let mut prev = None;
+        for id in 1..=3 {
+            let data: Vec<u8> = (0..8192).map(|i| (i ^ id) as u8).collect();
+            let shards = encode_frame(id, &data, SHARD_HDR + 100, 20, 1);
+            let (h, _) = ShardHeader::parse(&shards[0]).unwrap();
+            assert!(h.data > 64);
+            // Alternate no loss and a full parity-sized burst across the 64-bit boundary.
+            let missing = if id == 1 { 0 } else { h.parity as usize };
+            let mut completed = None;
+            for (i, shard) in shards.iter().enumerate() {
+                if !(60..60 + missing).contains(&i) {
+                    if let Some(c) = asm.push(shard, now) { completed = Some(c); }
+                }
+            }
+            let c = completed.unwrap();
+            assert_eq!(c.recovered, missing > 0);
+            assert_eq!(c.data, data);
+            if let Some(ptr) = prev { assert_eq!(c.data.as_ptr(), ptr); }
+            prev = Some(c.data.as_ptr());
+            drop(asm.pooled_data(c.data));
+        }
     }
 
     #[test]
@@ -560,5 +694,43 @@ mod tests {
             }
             assert_eq!(out.expect("frame decodes").data, combined);
         }
+    }
+
+    #[test]
+    fn malformed_odd_shard_does_not_poison_cached_decoder() {
+        let now = Instant::now();
+        let mut a = Assembler::new(Duration::from_millis(100));
+
+        // Populate the cached ReedSolomonDecoder with a valid recovery.
+        let data1 = frame_bytes(100);
+        let pkts1 = encode_frame(1, &data1, SHARD_HDR + 40, 50, 1);
+        let mut out1 = None;
+        for p in pkts1.iter().skip(1) {
+            if let Some(c) = a.push(p, now) {
+                out1 = Some(c);
+            }
+        }
+        let c1 = out1.expect("first recovery succeeds");
+        assert!(c1.recovered);
+        assert_eq!(c1.data, data1);
+
+        // Trigger rs.reset() failure via a malformed odd-length parity shard.
+        let mut bad = Vec::new();
+        ShardHeader { frame: 2, index: 1, data: 1, parity: 1, frame_len: 3 }.write(&mut bad);
+        bad.extend_from_slice(&[1, 2, 3]);
+        assert!(a.push(&bad, now).is_none());
+
+        // Subsequent valid RS recovery must succeed without panicking.
+        let data3 = frame_bytes(120);
+        let pkts3 = encode_frame(3, &data3, SHARD_HDR + 40, 50, 1);
+        let mut out3 = None;
+        for p in pkts3.iter().skip(1) {
+            if let Some(c) = a.push(p, now) {
+                out3 = Some(c);
+            }
+        }
+        let c3 = out3.expect("recovery after malformed shard succeeds");
+        assert!(c3.recovered);
+        assert_eq!(c3.data, data3);
     }
 }

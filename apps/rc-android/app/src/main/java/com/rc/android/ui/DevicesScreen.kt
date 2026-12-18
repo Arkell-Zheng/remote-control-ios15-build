@@ -47,6 +47,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -93,6 +95,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -104,6 +107,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -168,6 +172,7 @@ fun DevicesScreen(
     val sendText: (DeviceItem) -> Unit = { device ->
         if (device.isOnline) textPeer = device.id else fileVm.showToast(s.fileTargetUnavailable(device.status))
     }
+    val devices by fileVm.devices.collectAsState()
     val incomingTexts by RcViewModel.receivedTexts.collectAsState()
     val pendingFiles by fileVm.pendingFiles.collectAsState()
     val busyFiles by fileVm.receivingFiles.collectAsState()
@@ -181,6 +186,7 @@ fun DevicesScreen(
     var codeText by remember { mutableStateOf("") }
     var isRefreshing by remember { mutableStateOf(false) }
     var renamingDeviceId by remember { mutableStateOf<String?>(null) }
+    var renameDraft by remember { mutableStateOf(TextFieldValue("")) }
 
     LaunchedEffect(openAddSheetTrigger) {
         if (openAddSheetTrigger > 0) {
@@ -222,11 +228,11 @@ fun DevicesScreen(
     }
 
     // Match android-v2.html: active/checking/asking/unreach/refused stay in 可用电脑, offline goes to 离线.
-    val activeDevices = remember(state.devices) {
-        state.devices.filter { it.status != "offline" || it.ask == "in" }
+    val activeDevices = remember(devices) {
+        devices.filter { it.status != "offline" || it.ask == "in" }
     }
-    val offlineDevices = remember(state.devices) {
-        state.devices.filter { it.status == "offline" && it.ask != "in" }
+    val offlineDevices = remember(devices) {
+        devices.filter { it.status == "offline" && it.ask != "in" }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -291,20 +297,14 @@ fun DevicesScreen(
                     }
                 }
 
-            val density = LocalDensity.current
             val context = LocalContext.current
             val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
-            val pullFraction = pullState.distanceFraction.coerceAtLeast(0f)
-            val readyToRefresh = pullFraction >= 1f && !isRefreshing
-            // Pure continuous iOS rubber-band displacement: the entire device list tracks the finger
-            // with zero jump between drag, refreshing rest (pullFraction == 1f), and release spring-back.
-            val pullOffsetDp = if (pullFraction <= 1f) {
-                (pullFraction * 58f).dp
-            } else {
-                val extra = pullFraction - 1f
-                (58f + (extra / (1f + extra * 0.85f)) * 50f).dp
+            val showPullHeader by remember {
+                derivedStateOf { pullOffsetDpValue(pullState.distanceFraction.coerceAtLeast(0f)) > 1f }
             }
-            val pullOffsetPx = with(density) { pullOffsetDp.toPx() }
+            val readyToRefresh by remember {
+                derivedStateOf { pullState.distanceFraction >= 1f && !isRefreshing }
+            }
 
             LaunchedEffect(readyToRefresh) {
                 if (readyToRefresh) {
@@ -338,20 +338,30 @@ fun DevicesScreen(
                     val hPad = if (isWide) 24.dp else 16.dp
 
                     // Inline Apple-style pull header strictly clipped inside the revealed gap above the displaced list
-                    if (pullOffsetDp > 1.dp) {
-                        val headerProgress = (pullOffsetDp.value / 42f).coerceIn(0f, 1f)
-                        val headerScale = 0.84f + 0.16f * headerProgress
+                    if (showPullHeader) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .fillMaxWidth()
-                                .height(pullOffsetDp)
+                                .layout { measurable, constraints ->
+                                    val hPx = pullOffsetDpValue(pullState.distanceFraction.coerceAtLeast(0f))
+                                        .dp.roundToPx().coerceAtLeast(0)
+                                    val placeable = measurable.measure(
+                                        constraints.copy(minHeight = hPx, maxHeight = hPx),
+                                    )
+                                    layout(placeable.width, hPx) {
+                                        placeable.place(0, 0)
+                                    }
+                                }
                                 .clipToBounds(),
                             contentAlignment = Alignment.Center,
                         ) {
                             Row(
                                 modifier = Modifier
                                     .graphicsLayer {
+                                        val dpVal = pullOffsetDpValue(pullState.distanceFraction.coerceAtLeast(0f))
+                                        val headerProgress = (dpVal / 42f).coerceIn(0f, 1f)
+                                        val headerScale = 0.84f + 0.16f * headerProgress
                                         alpha = headerProgress
                                         scaleX = headerScale
                                         scaleY = headerScale
@@ -367,6 +377,7 @@ fun DevicesScreen(
                                     )
                                 } else {
                                     Canvas(modifier = Modifier.size(15.dp)) {
+                                        val pullFraction = pullState.distanceFraction.coerceAtLeast(0f)
                                         val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
                                         val sweep = (pullFraction.coerceIn(0f, 1f) * 270f).coerceAtLeast(24f)
                                         drawArc(
@@ -393,31 +404,46 @@ fun DevicesScreen(
                         }
                     }
 
+                    val activeRows = remember(activeDevices, isWide) {
+                        if (isWide) activeDevices.chunked(2) else emptyList()
+                    }
+                    val offlineRows = remember(offlineDevices, isWide) {
+                        if (isWide) offlineDevices.chunked(2) else emptyList()
+                    }
+
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
                             .widthIn(max = maxContentW)
-                            .graphicsLayer { translationY = pullOffsetPx },
+                            .graphicsLayer {
+                                translationY = pullOffsetDpValue(pullState.distanceFraction.coerceAtLeast(0f)) * density
+                            },
                         contentPadding = PaddingValues(
                             start = hPad,
                             end = hPad,
                             top = 8.dp,
                             bottom = 42.dp,
                         ),
-                        verticalArrangement = Arrangement.spacedBy(22.dp),
                     ) {
-                        val hasFileDelivery = incomingTexts.isNotEmpty() || recentFile != null || state.devices.any { d ->
+                        val hasFileDelivery = incomingTexts.isNotEmpty() || recentFile != null || devices.any { d ->
                             val offer = pendingFiles[d.id]
                             d.isOnline && offer != null && !offer.confirm &&
                                 !(offer.count == offer.textCount && d.id in busyFiles)
                         }
                         if (hasFileDelivery) {
-                            item(key = "file_delivery") { FilePendingRows(state.devices) }
+                            item(key = "file_delivery") {
+                                Box(Modifier.padding(bottom = 22.dp)) {
+                                    FilePendingRows(devices)
+                                }
+                            }
                         }
                         if (state.initError != null) {
                             item(key = "init_error") {
-                                LiquidGlassGroup(cornerRadius = 18.dp) {
+                                LiquidGlassGroup(
+                                    cornerRadius = 18.dp,
+                                    modifier = Modifier.padding(bottom = 22.dp),
+                                ) {
                                     Text(
                                         text = "${s.initFailedPrefix}${state.initError}",
                                         color = c.redText,
@@ -429,37 +455,44 @@ fun DevicesScreen(
                         }
 
                         if (activeDevices.isNotEmpty()) {
-                            item(key = "active_group") {
-                                DeviceGroupSection(
-                                    title = s.availableComputers,
-                                    devices = activeDevices,
-                                    isWide = isWide,
-                                    isOfflineSection = false,
-                                    animationsActive = animationsActive,
-                                    renamingDeviceId = renamingDeviceId,
-                                    onStartRename = { renamingDeviceId = it.id },
-                                    onCommitRename = { dev, newName ->
-                                        renamingDeviceId = null
-                                        if (newName.trim() != dev.name) {
-                                            onRenameDevice(dev, newName)
-                                        }
-                                    },
-                                    onCancelRename = { renamingDeviceId = null },
-                                    onSelectDevice = onSelectDevice,
-                                    onRememberDevice = onRememberDevice,
-                                    onAgreeRemember = onAgreeRemember,
-                                    onRefuseRemember = onRefuseRemember,
-                                    onCancelRemember = onCancelRemember,
-                                    onForgetDevice = onForgetDevice,
-                                    onRetryDevice = onRetryDevice,
-                                    onSendFiles = sendFiles,
-                                    onSendText = sendText,
-                                )
-                            }
-                        } else if (state.devices.isEmpty() && state.initError == null) {
+                            deviceGroupItems(
+                                groupKey = "active",
+                                title = s.availableComputers,
+                                devices = activeDevices,
+                                wideRows = activeRows,
+                                isWide = isWide,
+                                isOfflineSection = false,
+                                animationsActive = animationsActive,
+                                renamingDeviceId = renamingDeviceId,
+                                renameDraft = renameDraft,
+                                onRenameDraftChange = { renameDraft = it },
+                                onStartRename = {
+                                    renamingDeviceId = it.id
+                                    renameDraft = TextFieldValue(it.name, selection = TextRange(0, it.name.length))
+                                },
+                                onCommitRename = { dev, newName ->
+                                    renamingDeviceId = null
+                                    if (newName.trim() != dev.name) {
+                                        onRenameDevice(dev, newName)
+                                    }
+                                },
+                                onCancelRename = { renamingDeviceId = null },
+                                onSelectDevice = onSelectDevice,
+                                onRememberDevice = onRememberDevice,
+                                onAgreeRemember = onAgreeRemember,
+                                onRefuseRemember = onRefuseRemember,
+                                onCancelRemember = onCancelRemember,
+                                onForgetDevice = onForgetDevice,
+                                onRetryDevice = onRetryDevice,
+                                onSendFiles = sendFiles,
+                                onSendText = sendText,
+                            )
+                        } else if (devices.isEmpty() && state.initError == null) {
                             item(key = "empty_scanning") {
                                 Column(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 22.dp),
                                     verticalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
                                     DeviceSectionHeader(title = s.availableComputers, count = 0)
@@ -485,33 +518,38 @@ fun DevicesScreen(
                         }
 
                         if (offlineDevices.isNotEmpty()) {
-                            item(key = "offline_group") {
-                                DeviceGroupSection(
-                                    title = s.offlineComputers,
-                                    devices = offlineDevices,
-                                    isWide = isWide,
-                                    isOfflineSection = true,
-                                    animationsActive = animationsActive,
-                                    renamingDeviceId = renamingDeviceId,
-                                    onStartRename = { renamingDeviceId = it.id },
-                                    onCommitRename = { dev, newName ->
-                                        renamingDeviceId = null
-                                        if (newName.trim() != dev.name) {
-                                            onRenameDevice(dev, newName)
-                                        }
-                                    },
-                                    onCancelRename = { renamingDeviceId = null },
-                                    onSelectDevice = onSelectDevice,
-                                    onRememberDevice = onRememberDevice,
-                                    onAgreeRemember = onAgreeRemember,
-                                    onRefuseRemember = onRefuseRemember,
-                                    onCancelRemember = onCancelRemember,
-                                    onForgetDevice = onForgetDevice,
-                                    onRetryDevice = onRetryDevice,
-                                    onSendFiles = sendFiles,
-                                    onSendText = sendText,
-                                )
-                            }
+                            deviceGroupItems(
+                                groupKey = "offline",
+                                title = s.offlineComputers,
+                                devices = offlineDevices,
+                                wideRows = offlineRows,
+                                isWide = isWide,
+                                isOfflineSection = true,
+                                animationsActive = animationsActive,
+                                renamingDeviceId = renamingDeviceId,
+                                renameDraft = renameDraft,
+                                onRenameDraftChange = { renameDraft = it },
+                                onStartRename = {
+                                    renamingDeviceId = it.id
+                                    renameDraft = TextFieldValue(it.name, selection = TextRange(0, it.name.length))
+                                },
+                                onCommitRename = { dev, newName ->
+                                    renamingDeviceId = null
+                                    if (newName.trim() != dev.name) {
+                                        onRenameDevice(dev, newName)
+                                    }
+                                },
+                                onCancelRename = { renamingDeviceId = null },
+                                onSelectDevice = onSelectDevice,
+                                onRememberDevice = onRememberDevice,
+                                onAgreeRemember = onAgreeRemember,
+                                onRefuseRemember = onRefuseRemember,
+                                onCancelRemember = onCancelRemember,
+                                onForgetDevice = onForgetDevice,
+                                onRetryDevice = onRetryDevice,
+                                onSendFiles = sendFiles,
+                                onSendText = sendText,
+                            )
                         }
 
                         item(key = "footnote") {
@@ -874,7 +912,7 @@ fun DevicesScreen(
         }
 
         val textPeerName = textPeer?.let { peer ->
-            state.devices.firstOrNull { it.id == peer }?.name ?: peer.take(8)
+            devices.firstOrNull { it.id == peer }?.name ?: peer.take(8)
         }
         SendTextDialog(
             targetName = textPeerName,
@@ -982,14 +1020,24 @@ private fun DeviceSectionHeader(
 internal fun takeFileSendPeer(pending: MutableState<String?>): String? =
     pending.value.also { pending.value = null }
 
-@Composable
-private fun DeviceGroupSection(
+private fun pullOffsetDpValue(pullFraction: Float): Float = if (pullFraction <= 1f) {
+    pullFraction * 58f
+} else {
+    val extra = pullFraction - 1f
+    58f + (extra / (1f + extra * 0.85f)) * 50f
+}
+
+private fun LazyListScope.deviceGroupItems(
+    groupKey: String,
     title: String,
     devices: List<DeviceItem>,
+    wideRows: List<List<DeviceItem>>,
     isWide: Boolean,
     isOfflineSection: Boolean,
     animationsActive: Boolean,
     renamingDeviceId: String?,
+    renameDraft: TextFieldValue,
+    onRenameDraftChange: (TextFieldValue) -> Unit,
     onStartRename: (DeviceItem) -> Unit,
     onCommitRename: (DeviceItem, String) -> Unit,
     onCancelRename: () -> Unit,
@@ -1003,78 +1051,93 @@ private fun DeviceGroupSection(
     onSendFiles: (DeviceItem) -> Unit,
     onSendText: (DeviceItem) -> Unit,
 ) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
-    ) {
-        DeviceSectionHeader(title = title, count = devices.size)
-
-        if (isWide) {
-            // Landscape / Tablet: Bento 2-column frosted glass cards
-            Column(verticalArrangement = Arrangement.spacedBy(11.dp)) {
-                devices.chunked(2).forEach { pair ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(11.dp),
-                    ) {
-                        pair.forEach { device ->
-                            key(device.id) {
-                                LiquidGlassGroup(
-                                    muted = isOfflineSection,
-                                    cornerRadius = 20.dp,
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    DeviceRow(
-                                        device = device,
-                                        isRenaming = renamingDeviceId == device.id,
-                                        animationsActive = animationsActive,
-                                        onStartRename = { onStartRename(device) },
-                                        onCommitRename = { onCommitRename(device, it) },
-                                        onCancelRename = onCancelRename,
-                                        onSelect = { onSelectDevice(device) },
-                                        onRemember = { onRememberDevice(device) },
-                                        onAgree = { onAgreeRemember(device) },
-                                        onRefuse = { onRefuseRemember(device) },
-                                        onCancelAsk = { onCancelRemember(device) },
-                                        onForget = { onForgetDevice(device) },
-                                        onRetry = { onRetryDevice(device) },
-                                        onSendFiles = { onSendFiles(device) },
-                                        onSendText = { onSendText(device) },
-                                    )
-                                }
-                            }
-                        }
-                        if (pair.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
+    if (isWide) {
+        item(key = "${groupKey}_header") {
+            Box(Modifier.padding(bottom = 7.dp)) {
+                DeviceSectionHeader(title = title, count = devices.size)
+            }
+        }
+        itemsIndexed(
+            items = wideRows,
+            key = { _, pair -> "${groupKey}_row_${pair[0].id}" },
+        ) { rowIndex, pair ->
+            val bottomPad = if (rowIndex < wideRows.lastIndex) 11.dp else 22.dp
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = bottomPad),
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
+            ) {
+                pair.forEach { device ->
+                    key(device.id) {
+                        LiquidGlassGroup(
+                            muted = isOfflineSection,
+                            cornerRadius = 20.dp,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            DeviceRow(
+                                device = device,
+                                isRenaming = renamingDeviceId == device.id,
+                                renameDraft = renameDraft,
+                                onRenameDraftChange = onRenameDraftChange,
+                                animationsActive = animationsActive,
+                                onStartRename = { onStartRename(device) },
+                                onCommitRename = { onCommitRename(device, it) },
+                                onCancelRename = onCancelRename,
+                                onSelect = { onSelectDevice(device) },
+                                onRemember = { onRememberDevice(device) },
+                                onAgree = { onAgreeRemember(device) },
+                                onRefuse = { onRefuseRemember(device) },
+                                onCancelAsk = { onCancelRemember(device) },
+                                onForget = { onForgetDevice(device) },
+                                onRetry = { onRetryDevice(device) },
+                                onSendFiles = { onSendFiles(device) },
+                                onSendText = { onSendText(device) },
+                            )
                         }
                     }
                 }
+                if (pair.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
             }
-        } else {
-            // Portrait: iOS Inset Grouped frosted glass card
-            LiquidGlassGroup(muted = isOfflineSection, cornerRadius = 22.dp) {
-                devices.forEachIndexed { idx, device ->
-                    key(device.id) {
-                        DeviceRow(
-                            device = device,
-                            isRenaming = renamingDeviceId == device.id,
-                            animationsActive = animationsActive,
-                            onStartRename = { onStartRename(device) },
-                            onCommitRename = { onCommitRename(device, it) },
-                            onCancelRename = onCancelRename,
-                            onSelect = { onSelectDevice(device) },
-                            onRemember = { onRememberDevice(device) },
-                            onAgree = { onAgreeRemember(device) },
-                            onRefuse = { onRefuseRemember(device) },
-                            onCancelAsk = { onCancelRemember(device) },
-                            onForget = { onForgetDevice(device) },
-                            onRetry = { onRetryDevice(device) },
-                            onSendFiles = { onSendFiles(device) },
-                            onSendText = { onSendText(device) },
-                        )
-                    }
-                    if (idx < devices.lastIndex) {
-                        HairlineDivider(modifier = Modifier.padding(start = 68.dp))
+        }
+    } else {
+        item(key = "${groupKey}_group") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                DeviceSectionHeader(title = title, count = devices.size)
+                // Narrow screen: iOS Inset Grouped frosted glass card (single shared gradient border)
+                LiquidGlassGroup(muted = isOfflineSection, cornerRadius = 22.dp) {
+                    devices.forEachIndexed { idx, device ->
+                        key(device.id) {
+                            DeviceRow(
+                                device = device,
+                                isRenaming = renamingDeviceId == device.id,
+                                renameDraft = renameDraft,
+                                onRenameDraftChange = onRenameDraftChange,
+                                animationsActive = animationsActive,
+                                onStartRename = { onStartRename(device) },
+                                onCommitRename = { onCommitRename(device, it) },
+                                onCancelRename = onCancelRename,
+                                onSelect = { onSelectDevice(device) },
+                                onRemember = { onRememberDevice(device) },
+                                onAgree = { onAgreeRemember(device) },
+                                onRefuse = { onRefuseRemember(device) },
+                                onCancelAsk = { onCancelRemember(device) },
+                                onForget = { onForgetDevice(device) },
+                                onRetry = { onRetryDevice(device) },
+                                onSendFiles = { onSendFiles(device) },
+                                onSendText = { onSendText(device) },
+                            )
+                        }
+                        if (idx < devices.lastIndex) {
+                            HairlineDivider(modifier = Modifier.padding(start = 68.dp))
+                        }
                     }
                 }
             }
@@ -1086,6 +1149,8 @@ private fun DeviceGroupSection(
 private fun DeviceRow(
     device: DeviceItem,
     isRenaming: Boolean,
+    renameDraft: TextFieldValue,
+    onRenameDraftChange: (TextFieldValue) -> Unit,
     animationsActive: Boolean,
     onStartRename: () -> Unit,
     onCommitRename: (String) -> Unit,
@@ -1125,17 +1190,18 @@ private fun DeviceRow(
     }
 
     val rowBgModifier = if (askIn) {
-        Modifier.drawBehind {
-            val p = askPulseState?.value ?: 1f
-            drawRect(
-                brush = Brush.linearGradient(
-                    listOf(
-                        c.askGradA.copy(alpha = (c.askGradA.alpha * p).coerceIn(0f, 0.42f)),
-                        c.askGradB.copy(alpha = (c.askGradB.alpha * p).coerceIn(0f, 0.24f)),
-                        c.askGradC,
-                    ),
+        Modifier.drawWithCache {
+            val peakBrush = Brush.linearGradient(
+                listOf(
+                    c.askGradA.copy(alpha = (c.askGradA.alpha * 1.22f).coerceIn(0f, 0.42f)),
+                    c.askGradB.copy(alpha = (c.askGradB.alpha * 1.22f).coerceIn(0f, 0.24f)),
+                    c.askGradC,
                 ),
             )
+            onDrawBehind {
+                val p = askPulseState?.value ?: 1f
+                drawRect(brush = peakBrush, alpha = (p / 1.22f).coerceIn(0f, 1f))
+            }
         }
     } else {
         Modifier
@@ -1192,7 +1258,8 @@ private fun DeviceRow(
         Column(modifier = Modifier.weight(1f)) {
             if (isRenaming) {
                 InlineRenameField(
-                    initialName = device.name,
+                    value = renameDraft,
+                    onValueChange = onRenameDraftChange,
                     onCommit = onCommitRename,
                     onCancel = onCancelRename,
                 )
@@ -1351,7 +1418,8 @@ private fun DeviceRow(
 
 @Composable
 private fun InlineRenameField(
-    initialName: String,
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
     onCommit: (String) -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -1361,9 +1429,6 @@ private fun InlineRenameField(
     val windowInfo = LocalWindowInfo.current
     val keyboard = LocalSoftwareKeyboardController.current
     val requester = remember { FocusRequester() }
-    var value by remember(initialName) {
-        mutableStateOf(TextFieldValue(initialName, selection = TextRange(0, initialName.length)))
-    }
     var hadFocus by remember { mutableStateOf(false) }
     var committed by remember { mutableStateOf(false) }
     var focusRequested by remember { mutableStateOf(false) }
@@ -1402,7 +1467,7 @@ private fun InlineRenameField(
                 value = value,
                 onValueChange = { next ->
                     val cleaned = next.text.replace("\n", "").take(64)
-                    value = next.copy(text = cleaned)
+                    onValueChange(next.copy(text = cleaned))
                 },
                 singleLine = true,
                 textStyle = TextStyle(

@@ -400,6 +400,8 @@ internal fun Modifier.trackpadGestureInput(
         },
     )
 
+    val pressed = TouchPointBuffer()
+
     try {
         suspend fun AwaitPointerEventScope.handleGesture(firstDown: PointerInputChange) {
             if (firstDown.type == PointerType.Mouse || (nativeInteractive && firstDown.type == PointerType.Touch)) return
@@ -466,9 +468,10 @@ internal fun Modifier.trackpadGestureInput(
             val blankIds = if (st.virtualKbmOpen) mutableSetOf(firstDown.id) else null
             val useDirect = allowDirectMultiTouch && st.touchMode == TouchMode.Direct
             var onVideo = !useDirect || bridge.liveMapToStream(firstDown.position, false) != null
-            fun PointerEvent.consumeGesturePositions(): List<TouchPoint>? {
-                val pressed = ArrayList<TouchPoint>(changes.size)
-                for (change in changes) {
+            fun PointerEvent.consumeGesturePositions(): TouchPointBuffer? {
+                pressed.clear()
+                for (i in changes.indices) {
+                    val change = changes[i]
                     if (blankIds != null && change.id !in blankIds) {
                         if (change.type == PointerType.Mouse || !change.changedToDown() || change.isConsumed) continue
                         blankIds.add(change.id)
@@ -478,11 +481,11 @@ internal fun Modifier.trackpadGestureInput(
                         onVideo = false
                     }
                     change.consume()
-                    val point = TouchPoint(change.id.value, change.position, change.uptimeMillis)
                     if (change.pressed) {
-                        pressed.add(point)
+                        pressed.add(change.id.value, change.position, change.uptimeMillis)
                     } else {
-                        if (useDirect) directCtrl.onFingerLift(point) else trackpadCtrl.onFingerLift(point)
+                        if (useDirect) directCtrl.onFingerLift(change.id.value, change.position)
+                        else trackpadCtrl.onFingerLift(change.id.value, change.position)
                         blankIds?.remove(change.id)
                     }
                 }

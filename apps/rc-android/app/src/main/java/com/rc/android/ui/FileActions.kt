@@ -19,6 +19,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,7 +30,6 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +73,9 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -83,6 +87,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -267,7 +272,7 @@ internal fun BoxScope.SendTextDialog(
 @Composable
 internal fun BoxScope.TextPreviewSheet(
     item: ReceivedText?,
-    devices: List<DeviceItem>,
+    devices: StateFlow<List<DeviceItem>>,
     darkOverlay: Boolean = false,
     onCopy: (ReceivedText) -> Unit,
     onOpenLink: (ReceivedText) -> Unit,
@@ -319,7 +324,7 @@ internal fun BoxScope.TextPreviewSheet(
             .padding(horizontal = 18.dp, vertical = 16.dp),
     ) {
         val current = lastItem ?: return@AnimatedVisibility
-        val name = devices.firstOrNull { it.id == current.peer }?.name ?: current.peer.take(8)
+        val name = devices.collectAsState().value.firstOrNull { it.id == current.peer }?.name ?: current.peer.take(8)
         CompositionLocalProvider(LocalRcColors provides palette) {
             GlassModalSurface(
                 cornerRadius = 24.dp,
@@ -452,7 +457,6 @@ internal fun BoxScope.TextPreviewSheet(
 @Composable
 internal fun BoxScope.FileReceiveConsent(
     vm: RcViewModel,
-    devices: List<DeviceItem>,
     darkOverlay: Boolean = false,
 ) {
     val c = RcThemeColors.current
@@ -463,7 +467,7 @@ internal fun BoxScope.FileReceiveConsent(
     val busy by vm.receivingFiles.collectAsState()
     val activeEntry = pending.entries.firstOrNull { it.value.confirm && it.key !in busy }
     val activeDevice = activeEntry?.let { (peer, _) ->
-        devices.firstOrNull { it.id == peer && it.isOnline }
+        vm.devices.collectAsState().value.firstOrNull { it.id == peer && it.isOnline }
     }
     val open = activeEntry != null && activeDevice != null
 
@@ -617,19 +621,15 @@ internal fun BoxScope.FileReceiveConsent(
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(3.dp)
-                                .clip(CircleShape)
-                                .background(palette.separator),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(progress.value.coerceIn(0f, 1f))
-                                    .clip(CircleShape)
-                                    .background(palette.accent.copy(alpha = 0.72f)),
+                        Canvas(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(palette.separator)) {
+                            val width = size.width * progress.value
+                            val left = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
+                            val radius = minOf(width, size.height) / 2f
+                            drawRoundRect(
+                                color = palette.accent.copy(alpha = 0.72f),
+                                topLeft = Offset(left, 0f),
+                                size = Size(width, size.height),
+                                cornerRadius = CornerRadius(radius),
                             )
                         }
                         Text(
@@ -675,24 +675,11 @@ internal fun BoxScope.FileShareTarget(
     val ctx = LocalContext.current
     val palette = if (darkOverlay) DarkRcPalette else c
     val shared = vm.sharedItems.collectAsState().value
-    val ui by vm.ui.collectAsState()
-    val computers = remember(ui.devices) {
-        ui.devices.filter { it.isOnline && it.form !in listOf("phone", "tablet") }
-    }
-    val ready = ui.localDeviceId.isNotEmpty()
     var scanning by remember(shared) { mutableStateOf(true) }
     val open = shared != null
     val dismiss = { vm.sharedItems.value = null }
 
     BackHandler(enabled = open, onBack = dismiss)
-
-    // Startup and foreground already request a scan. Empty scans don't emit a devices callback.
-    LaunchedEffect(shared, ready, scanning) {
-        if (shared != null && ready && scanning) {
-            delay(1500)
-            scanning = false
-        }
-    }
 
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val centeredModal = isLandscape || darkOverlay
@@ -718,6 +705,19 @@ internal fun BoxScope.FileShareTarget(
     val shareBody: @Composable () -> Unit = {
         val current = shared
         if (current != null) {
+            val ui by vm.ui.collectAsState()
+            val devices by vm.devices.collectAsState()
+            val computers = remember(devices) {
+                devices.filter { it.isOnline && it.form !in listOf("phone", "tablet") }
+            }
+            val ready = ui.localDeviceId.isNotEmpty()
+            // Startup and foreground already request a scan. Empty scans don't emit a devices callback.
+            LaunchedEffect(current, ready, scanning) {
+                if (ready && scanning) {
+                    delay(1500)
+                    scanning = false
+                }
+            }
             CompositionLocalProvider(LocalRcColors provides palette) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -1272,7 +1272,7 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
 @Composable
 internal fun IncomingTextBanner(
     item: ReceivedText?,
-    devices: List<DeviceItem>,
+    devices: StateFlow<List<DeviceItem>>,
     darkOverlay: Boolean,
     onPreview: (ReceivedText) -> Unit,
     onAction: (ReceivedText) -> Unit,
@@ -1294,7 +1294,7 @@ internal fun IncomingTextBanner(
         modifier = modifier,
     ) {
         val current = lastItem ?: return@AnimatedVisibility
-        val name = devices.firstOrNull { it.id == current.peer }?.name ?: current.peer.take(8)
+        val name = devices.collectAsState().value.firstOrNull { it.id == current.peer }?.name ?: current.peer.take(8)
         CompositionLocalProvider(LocalRcColors provides palette) {
             GlassModalSurface(
                 cornerRadius = 22.dp,

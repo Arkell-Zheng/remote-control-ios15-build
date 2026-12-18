@@ -45,12 +45,16 @@ use rc_viewer::{
 };
 
 const LAN_SCAN_INTERVAL: Duration = Duration::from_millis(2500);
+const LAN_SCAN_ACTIVE_INTERVAL: Duration = Duration::from_secs(20);
 const LAN_SCAN_WAIT: Duration = Duration::from_millis(700);
 const LAN_FORGET: Duration = Duration::from_secs(12);
+/// LAN TTL while an active desktop session throttles LAN scans to 20 s.
+const LAN_FORGET_ACTIVE: Duration = Duration::from_secs(50);
 const MEET_TIMEOUT: Duration = Duration::from_secs(6);
 const CODE_NET_TIMEOUT: Duration = Duration::from_secs(12);
 /// How often `keep_loop` looks at the computers.
 const KEEP_EVERY: Duration = Duration::from_secs(5);
+const OTHER_PEER_INTERVAL: Duration = Duration::from_secs(45);
 const KEEP_CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// After this long in the background a control session ends (as if the user
 /// left it); until then the host only pauses the picture.
@@ -266,13 +270,17 @@ impl PeerState {
         self.redial()
     }
 
-    fn lan_addr(&self) -> Option<SocketAddr> {
+    fn lan_addr_with_ttl(&self, ttl: Option<Duration>) -> Option<SocketAddr> {
         self.lan
-            .filter(|(_, t)| t.elapsed() < LAN_FORGET)
+            .filter(|(_, t)| ttl.is_none_or(|limit| t.elapsed() < limit))
             .map(|(a, _)| a)
     }
 
-    fn candidate_addrs(&self) -> Vec<SocketAddr> {
+    fn lan_addr(&self) -> Option<SocketAddr> {
+        self.lan_addr_with_ttl(Some(LAN_FORGET))
+    }
+
+    fn candidate_addrs_with_ttl(&self, ttl: Option<Duration>) -> Vec<SocketAddr> {
         let mut out = Vec::new();
         let mut push = |a: SocketAddr| {
             if !out.contains(&a) {
@@ -291,11 +299,15 @@ impl PeerState {
         // A remembered home-LAN address is useless on mobile data.
         let mut out = net_util::usable_here(out);
         // Just seen on this LAN: always worth a try.
-        if let Some(a) = self.lan_addr() {
+        if let Some(a) = self.lan_addr_with_ttl(ttl) {
             out.retain(|&b| b != a);
             out.insert(0, a);
         }
         out
+    }
+
+    fn candidate_addrs(&self) -> Vec<SocketAddr> {
+        self.candidate_addrs_with_ttl(Some(LAN_FORGET))
     }
 
     fn candidate_relays(&self) -> Vec<RelayUrl> {
@@ -568,6 +580,121 @@ struct PendingAutoVdisplay {
     custom_hz: u16,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Desktop {
+    generation: u64,
+    target: EndpointId,
+    active: bool,
+    relay_only: bool,
+    direct: bool,
+}
+
+fn scan_interval(desktop: Option<Desktop>) -> Option<Duration> {
+    match desktop.filter(|s| s.active) {
+        None => Some(LAN_SCAN_INTERVAL),
+        Some(s) if s.relay_only || s.direct => None,
+        Some(_) => Some(LAN_SCAN_ACTIVE_INTERVAL),
+    }
+}
+
+/// Effective LAN discovery TTL for the current desktop session state.
+/// `None` means periodic LAN scans are paused, so existing LAN evidence is
+/// retained until network change, explicit refresh, or scan resumption.
+fn lan_ttl(desktop: Option<Desktop>) -> Option<Duration> {
+    match desktop.filter(|s| s.active) {
+        None => Some(LAN_FORGET),
+        Some(s) if s.relay_only || s.direct => None,
+        Some(_) => Some(LAN_FORGET_ACTIVE),
+    }
+}
+
+fn other_desktop(desktop: Option<Desktop>, id: EndpointId) -> bool {
+    desktop.is_some_and(|s| s.active && s.target != id)
+}
+
+// Observe the desktop connection itself, not its independent lobby/meet connection.
+// Keep platform callbacks intact, including optional audio, input and clipboard events.
+struct DesktopCallback {
+    ui: Arc<dyn Callback>,
+    activity: watch::Sender<Option<Desktop>>,
+    generation: u64,
+}
+
+impl DesktopCallback {
+    fn update(&self, edit: impl FnOnce(&mut Desktop)) {
+        self.activity.send_if_modified(|slot| {
+            let Some(s) = slot.as_mut().filter(|s| s.generation == self.generation) else { return false };
+            let before = *s;
+            edit(s);
+            *s != before
+        });
+    }
+}
+
+macro_rules! forward_ui {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(fn $name(&self, $($arg: $ty),*) { self.ui.$name($($arg),*) })*
+    };
+}
+
+impl Callback for DesktopCallback {
+    fn on_session_state(&self, token: u64, state: &str, message: &str) {
+        self.update(|s| {
+            s.active = matches!(state, "connected" | "paused");
+            if !s.active { s.direct = false; }
+        });
+        self.ui.on_session_state(token, state, message);
+    }
+
+    fn on_stats(&self, token: u64, fps: i32, kbps: i32, rtt: i32, path: &str) {
+        self.update(|s| s.direct = path == "direct");
+        self.ui.on_stats(token, fps, kbps, rtt, path);
+    }
+
+    fn on_route_changed(&self, token: u64, relay_only: bool) {
+        self.update(|s| { s.relay_only = relay_only; s.direct = false; });
+        self.ui.on_route_changed(token, relay_only);
+    }
+
+    forward_ui! {
+        on_devices_updated(devices_json: &str);
+        on_file_pending(json: &str);
+        on_file_transfers_updated(json: &str);
+        on_stream_info(session_token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32);
+        on_monitors(session_token: u64, monitors_json: &str, current_index: i32);
+        on_windows(session_token: u64, windows_json: &str);
+        on_app_icon(session_token: u64, app_key: &str, png: &[u8]);
+        on_window_thumb(session_token: u64, hwnd: u64, png: &[u8]);
+        on_hint(session_token: u64, code: i32, message: &str);
+        on_notice(session_token: u64, message: &str);
+        on_cursor_shape(session_token: u64, id: i32, width: i32, height: i32, disp_w: i32, disp_h: i32, hot_x: i32, hot_y: i32, rgba: &[u8]);
+        on_cursor_use(session_token: u64, id: i32);
+        on_cursor_hidden(session_token: u64);
+        on_cursor_meta(session_token: u64, kind: i32);
+        on_cursor_pos(session_token: u64, visible: bool, x: i32, y: i32);
+        on_relative_mouse(session_token: u64, active: bool);
+        on_touch_capability(token: u64, supported: bool);
+        on_host_mac(token: u64, mac: bool);
+        on_vdriver_status(session_token: u64, status: i32, error: &str);
+        on_vdisplay_error(session_token: u64, message: &str);
+        on_vdisplay_pref(session_token: u64, pref_json: &str);
+        on_audio_state(session_token: u64, audio_json: &str);
+        on_audio_pcm(session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
+        on_privacy_screen_state(token: u64, on: bool, error: &str, allowed: bool);
+        on_gamepad_rumble(session_token: u64, slot: i32, large_motor: i32, small_motor: i32);
+        on_gamepad_driver_status(session_token: u64, status: i32, error: &str);
+        on_clipboard(session_token: u64, format: u8, data: &[u8]);
+        on_video_frame(session_token: u64, codec: i32, key: bool, width: i32, height: i32, host_us: i64, data: &[u8]);
+    }
+}
+
+#[derive(Default)]
+struct DevicesDispatch {
+    sending: bool,
+    pending: bool,
+    last: Option<Arc<String>>,
+}
+
 struct Inner {
     secret: SecretKey,
     me: EndpointId,
@@ -592,6 +719,9 @@ struct Inner {
     audio: Mutex<AudioEngineState>,
     audio_runtime: Arc<AudioRuntime>,
     cb: Arc<dyn Callback>,
+    desktop: watch::Sender<Option<Desktop>>,
+    devices_dispatch: Mutex<DevicesDispatch>,
+    fallback_wake: Notify,
     /// The lobby endpoint was built without IPv6 (`net_util::ipv6_detour`).
     detoured: AtomicBool,
     /// The app is in the background (Android blocks its network unless a
@@ -606,6 +736,10 @@ struct Inner {
 impl Inner {
     fn is_background(&self) -> bool {
         *self.bg_tx.borrow()
+    }
+
+    fn lan_ttl(&self) -> Option<Duration> {
+        lan_ttl(*self.desktop.borrow())
     }
 
     // Serialize invalidation with scan commits and endpoint swaps under the peers lock.
@@ -677,6 +811,7 @@ fn take_session(inner: &Inner, generation: Option<u64>) -> Option<ActiveSession>
         return None;
     }
     let old = session.take();
+    if old.is_some() { inner.desktop.send_replace(None); }
     *inner.pending_vdisplay.lock().unwrap() = None;
     inner.known_virtual_ids.lock().unwrap().clear();
     inner.session_monitor_dpi.lock().unwrap().clear();
@@ -723,7 +858,7 @@ impl Engine {
     ) -> Result<(Self, Vec<String>)> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(4)
+            .worker_threads(if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8) { 3 } else { 2 })
             .thread_name("rc-android-rt")
             .build()?;
 
@@ -790,6 +925,9 @@ impl Engine {
             audio_runtime: Arc::new(AudioRuntime::new(audio_allowed, 100)),
             cb,
             detoured: AtomicBool::new(detoured),
+            desktop: watch::channel(None).0,
+            devices_dispatch: Mutex::default(),
+            fallback_wake: Notify::new(),
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
@@ -835,6 +973,7 @@ impl Engine {
 
     /// Publishes the current lobby state after the app has swapped its callback table.
     pub fn refresh_devices(&self) {
+        self.inner.devices_dispatch.lock().unwrap().last = None;
         emit_devices(&self.inner);
         self.trigger_scan();
     }
@@ -892,6 +1031,7 @@ impl Engine {
             }
             rc_net::select::set_primary(st.primary_group().unwrap_or_default());
         }
+        self.inner.fallback_wake.notify_one();
         emit_devices(&self.inner);
         let inner = self.inner.clone();
         self.rt.spawn(async move {
@@ -992,6 +1132,7 @@ impl Engine {
                     st.add_own_relay(&urls);
                     rc_net::select::set_primary(st.primary_group().unwrap_or_default());
                 }
+                inner.fallback_wake.notify_one();
                 rebuild_endpoint(&inner).await?;
                 inner.guests_wake.notify_one();
                 emit_devices(&inner);
@@ -1058,8 +1199,9 @@ impl Engine {
                     Find::Nowhere => {}
                 }
 
+                let ttl = inner.lan_ttl();
                 let has_direct = meet.is_err() && (
-                    inner.peers.lock().unwrap().get(&target).and_then(PeerState::lan_addr).is_some()
+                    inner.peers.lock().unwrap().get(&target).and_then(|p| p.lan_addr_with_ttl(ttl)).is_some()
                     || !net_util::usable_here(cc.addrs.clone()).is_empty()
                 );
                 let feedback = pairing_feedback(meet, has_direct)?;
@@ -1420,9 +1562,10 @@ impl Engine {
                         .as_ref()
                         .filter(|c| c.close_reason().is_none())
                         .and_then(net_util::direct_addr);
-                    let existing = p.candidate_addrs();
+                    let ttl = i.lan_ttl();
+                    let existing = p.candidate_addrs_with_ttl(ttl);
                     let addrs = if live.is_some() {
-                        rc_net::net::merge_live_addrs(live, p.lan_addr(), &existing)
+                        rc_net::net::merge_live_addrs(live, p.lan_addr_with_ttl(ttl), &existing)
                     } else {
                         existing
                     };
@@ -1475,7 +1618,9 @@ impl Engine {
             vdisplay,
             audio,
             net,
-            self.inner.cb.clone(),
+            Arc::new(DesktopCallback {
+                ui: self.inner.cb.clone(), activity: self.inner.desktop.clone(), generation,
+            }),
             watch_windows,
             session_token,
             generation,
@@ -1491,6 +1636,7 @@ impl Engine {
             }
             let away = self.inner.is_background();
             sess.send(Msg::Throttle { fps: if away { THROTTLE_AWAY } else { 0 } });
+            self.inner.desktop.send_replace(Some(Desktop { generation, target, active: false, relay_only, direct: false }));
             *slot = Some(sess);
         }
         let inner = self.inner.clone();
@@ -1504,6 +1650,13 @@ impl Engine {
 
     pub fn set_relay_only(&self, relay_only: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            self.inner.desktop.send_if_modified(|slot| {
+                let Some(active) = slot.as_mut() else { return false };
+                if active.relay_only == relay_only { return false; }
+                active.relay_only = relay_only;
+                active.direct = false;
+                true
+            });
             s.set_relay_only(relay_only);
         }
     }
@@ -2292,7 +2445,7 @@ impl Engine {
             } else {
                 if let Some(p) = peers.get_mut(&target) {
                     reset_peer_for_lan(p);
-                    if p.lan_addr().is_none() {
+                    if p.lan_addr_with_ttl(self.inner.lan_ttl()).is_none() {
                         if let Some(c) = p.conn.take() {
                             c.close(0u32.into(), b"removed");
                         }
@@ -2479,8 +2632,15 @@ async fn sleep_while_foreground(dur: Duration, bg_rx: &mut watch::Receiver<bool>
 /// rule as the Windows app (`node::keep_loop`).
 async fn keep_loop(inner: Arc<Inner>) {
     let mut bg_rx = inner.bg_tx.subscribe();
+    let mut desktop = inner.desktop.subscribe();
+    let mut other_due = Instant::now();
     loop {
-        match sleep_while_foreground(KEEP_EVERY, &mut bg_rx).await {
+        let target = desktop.borrow_and_update().filter(|s| s.active).map(|s| s.target);
+        match tokio::select! {
+            biased;
+            r = sleep_while_foreground(KEEP_EVERY, &mut bg_rx) => r,
+            _ = desktop.wait_for(|s| s.filter(|s| s.active).map(|s| s.target) != target) => Some(true),
+        } {
             None => break,
             Some(false) => {
                 if wait_foreground(&mut bg_rx).await.is_none() {
@@ -2495,6 +2655,9 @@ async fn keep_loop(inner: Arc<Inner>) {
         };
         let home = ep.addr().relay_urls().next().cloned();
         let mut dial = Vec::new();
+        let target = desktop.borrow().filter(|s| s.active).map(|s| s.target);
+        let check_all = target.is_none() || Instant::now() >= other_due;
+        if check_all { other_due = Instant::now() + OTHER_PEER_INTERVAL; }
         {
             let st = inner.store.lock().unwrap();
             let own = st.own_relay_urls();
@@ -2504,6 +2667,7 @@ async fn keep_loop(inner: Arc<Inner>) {
             let mut peers = inner.peers.lock().unwrap();
             let now = Instant::now();
             for (id, p) in peers.iter_mut() {
+                if !check_all && target != Some(*id) { continue; }
                 let main = p
                     .conn
                     .as_ref()
@@ -2718,7 +2882,21 @@ async fn fallback_loop(inner: Arc<Inner>) {
     let mut down_since: Option<Instant> = None;
     let mut pending = BTreeMap::new();
     loop {
-        match sleep_while_foreground(FALLBACK_EVERY, &mut bg_rx).await {
+        if wait_foreground(&mut bg_rx).await.is_none() { break; }
+        if inner.store.lock().unwrap().own_relay_groups().is_empty() {
+            down_since = None;
+            pending.clear();
+            inner.fallback.store(false, Ordering::SeqCst);
+            tokio::select! {
+                _ = inner.fallback_wake.notified() => {}
+                _ = bg_rx.changed() => {}
+            }
+            continue;
+        }
+        match tokio::select! {
+            r = sleep_while_foreground(FALLBACK_EVERY, &mut bg_rx) => r,
+            _ = inner.fallback_wake.notified() => continue,
+        } {
             None => break,
             Some(false) => {
                 down_since = None;
@@ -2731,12 +2909,7 @@ async fn fallback_loop(inner: Arc<Inner>) {
             Some(true) => {}
         }
         let groups = inner.store.lock().unwrap().own_relay_groups();
-        if groups.is_empty() {
-            down_since = None;
-            pending.clear();
-            inner.fallback.store(false, Ordering::SeqCst);
-            continue;
-        }
+        if groups.is_empty() { continue; }
         let Some(ep) = inner.endpoint.lock().unwrap().clone() else {
             pending.clear();
             continue;
@@ -2826,25 +2999,31 @@ async fn fallback_loop(inner: Arc<Inner>) {
 
 async fn lan_discovery_loop(inner: Arc<Inner>) {
     let mut bg_rx = inner.bg_tx.subscribe();
-    let mut wait_first = false;
+    let mut desktop = inner.desktop.subscribe();
+    let mut immediate = true;
     loop {
-        // Android blocks a background app's network: park until foreground.
-        match wait_foreground(&mut bg_rx).await {
-            None => break,
-            // `on_foreground()` already runs an immediate `scan_once`; wait a
-            // full interval before resuming periodic scans.
-            Some(true) => wait_first = true,
-            Some(false) => {}
+        let Some(resumed) = wait_foreground(&mut bg_rx).await else { break };
+        let interval = scan_interval(*desktop.borrow_and_update());
+        // Foreground and manual refresh already issue one independent scan.
+        if interval.is_some() && immediate && !resumed {
+            scan_once(&inner).await;
+            immediate = false;
+            continue;
         }
-        if wait_first {
-            match sleep_while_foreground(LAN_SCAN_INTERVAL, &mut bg_rx).await {
-                None => break,
-                Some(false) => continue,
-                Some(true) => {}
+        immediate = tokio::select! {
+            biased;
+            _ = bg_rx.wait_for(|&bg| bg) => false,
+            r = desktop.wait_for(|s| scan_interval(*s) != interval) => {
+                if r.is_err() { break; }
+                true
             }
-        }
-        scan_once(&inner).await;
-        wait_first = true;
+            _ = async {
+                match interval {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending().await,
+                }
+            } => true,
+        };
     }
 }
 
@@ -2892,6 +3071,7 @@ async fn scan_once(inner: &Arc<Inner>) {
         if !inner.current_network(generation) {
             return;
         }
+        let desktop = *inner.desktop.borrow();
         for f in found {
             if matches!(f.form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET) {
                 continue;
@@ -2916,19 +3096,20 @@ async fn scan_once(inner: &Arc<Inner>) {
                 }
                 let id_str = f.id.to_string();
                 if st.data.devices.iter().any(|d| d.id == id_str) {
-                    st.upsert_device(&f.id, None, None, &[], None, f.form);
+                    st.refresh_metadata(&f.id, None, None, &[], f.form);
                 }
             }
             let was_seen = p.lan.is_some();
             let addr_changed = p.lan.is_none_or(|(a, _)| a != f.addr);
             p.lan = Some((f.addr, now));
-            let no_direct = p
+            let probe = !other_desktop(desktop, f.id);
+            let no_direct = probe && p
                 .conn
                 .as_ref()
                 .filter(|c| c.close_reason().is_none())
                 .is_some_and(|c| !net_util::has_direct_path(c));
             if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
-                && (!was_seen || addr_changed || !net_util::has_direct_path(conn))
+                && probe && (!was_seen || addr_changed || !net_util::has_direct_path(conn))
             {
                 try_direct.push((f.id, f.addr));
             }
@@ -2940,7 +3121,7 @@ async fn scan_once(inner: &Arc<Inner>) {
             if lan_upgrade {
                 p.last_lan_upgrade = Some(now);
             }
-            if addr_changed || lan_upgrade || matches!(p.status, PeerStatus::Offline) || forgotten {
+            if addr_changed || lan_upgrade || (probe && matches!(p.status, PeerStatus::Offline)) || forgotten {
                 if addr_changed && !forgotten {
                     changed = true;
                 }
@@ -2956,8 +3137,10 @@ async fn scan_once(inner: &Arc<Inner>) {
             }
         }
         // Expire stale LAN-only peers that are no longer online.
+        // An explicit scan while periodic scans are paused still expires peers that missed it.
+        let ttl = lan_ttl(desktop).unwrap_or(LAN_FORGET);
         for p in peers.values_mut() {
-            if p.lan.is_some_and(|(_, t)| t.elapsed() >= LAN_FORGET) {
+            if p.lan.is_some_and(|(_, t)| t.elapsed() >= ttl) {
                 p.lan = None;
                 changed = true;
             }
@@ -3090,7 +3273,7 @@ async fn serve_meet(inner: Arc<Inner>, conn: Connection) {
                     let mut peers = inner.peers.lock().unwrap();
                     if let Some(p) = peers.get_mut(&from) {
                         reset_peer_for_lan(p);
-                        if p.lan_addr().is_none() {
+                        if p.lan_addr_with_ttl(inner.lan_ttl()).is_none() {
                             p.conn = None;
                             p.conn_since = None;
                             peers.remove(&from);
@@ -3331,11 +3514,12 @@ fn on_hi(
     }
 
     let lan_direct = net_util::lan_addr(conn);
+    let ttl = inner.lan_ttl();
     let mut peers = inner.peers.lock().unwrap();
     let known_or_lan = st.is_remembered(&from)
         || peers
             .get(&from)
-            .is_some_and(|p| p.lan_addr().is_some() || !p.is_lan_only_temp())
+            .is_some_and(|p| p.lan_addr_with_ttl(ttl).is_some() || !p.is_lan_only_temp())
         || lan_direct.is_some();
     if !known_or_lan {
         return Msg::MeetRefuse {
@@ -3392,7 +3576,7 @@ fn on_hi(
     if peer_form != FORM_UNKNOWN || !name.is_empty() || direct.is_some() || !parsed_home.is_empty() {
         let id_str = from.to_string();
         if st.data.devices.iter().any(|d| d.id == id_str) {
-            st.upsert_device(&from, Some(&name), direct, &parsed_home, None, peer_form);
+            st.refresh_metadata(&from, Some(&name), direct, &parsed_home, peer_form);
         }
     }
     let notice = heard(&mut st, &mut peers, from, event, &inner.guests_wake);
@@ -3437,12 +3621,27 @@ fn ensure_peer_loop(rt: &Runtime, inner: Arc<Inner>, id: EndpointId) {
     rt.spawn(peer_loop(inner, id, wake));
 }
 
+// Only periodic work slows down. Pairing, forgetting, socket closure and
+// explicit requests still use the peer's existing wake/connection branches.
+async fn peer_tick(desktop: &mut watch::Receiver<Option<Desktop>>, id: EndpointId, usual: Duration) -> bool {
+    loop {
+        let slow = other_desktop(*desktop.borrow_and_update(), id);
+        tokio::select! {
+            _ = tokio::time::sleep(if slow { usual.max(OTHER_PEER_INTERVAL) } else { usual }) => return slow,
+            _ = desktop.wait_for(|s| other_desktop(*s, id) != slow) => {
+                if slow { return false; }
+            }
+        }
+    }
+}
+
 async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
     let mut settled_path: Option<(usize, PathKind)> = None;
     // The connection this loop dialed. A computer answers hellos only on
     // connections it accepted, so one it dialed in (`on_hi`) shows the card
     // but is never used for a hello.
     let mut own: Option<usize> = None;
+    let mut desktop = inner.desktop.subscribe();
     let mut bg_rx = inner.bg_tx.subscribe();
 
     loop {
@@ -3455,15 +3654,16 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
             let peers = inner.peers.lock().unwrap();
             // Gone, or deleted and added again (that entry has its own loop).
             let Some(p) = peers.get(&id).filter(|p| Arc::ptr_eq(&p.wake, &wake)) else { return };
+            let ttl = inner.lan_ttl();
             let relays = p.dial_relays(&own_relays);
             let lan_fallback: Vec<SocketAddr> = if relays.is_empty() {
-                p.lan_addr().into_iter().collect()
+                p.lan_addr_with_ttl(ttl).into_iter().collect()
             } else {
                 Vec::new()
             };
             (
                 inner.endpoint.lock().unwrap().clone(),
-                p.candidate_addrs(),
+                p.candidate_addrs_with_ttl(ttl),
                 relays,
                 lan_fallback,
                 p.token,
@@ -3477,7 +3677,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
         };
 
         let Some(ep) = ep else {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            peer_tick(&mut desktop, id, Duration::from_secs(1)).await;
             continue;
         };
         let conn = match existing_conn {
@@ -3487,7 +3687,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     // Keep a pending deletion until an authenticated reply, even off-LAN.
                     tokio::select! {
                         _ = wake.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = peer_tick(&mut desktop, id, Duration::from_secs(5)) => {}
                     }
                     continue;
                 }
@@ -3538,7 +3738,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                         // to the foreground or a network change wake it early.
                         tokio::select! {
                             _ = wake.notified() => {}
-                            _ = tokio::time::sleep(wait) => {}
+                            _ = peer_tick(&mut desktop, id, wait) => {}
                         }
                         continue;
                     }
@@ -3639,7 +3839,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                         PeerStatus::Online { rtt_ms: shown_rtt.round() as i32, path: path_kind }
                     };
                     p.file_hint(&inner, id, reply_ev);
-                    let flags = (p.remembered, p.lan_addr().is_some());
+                    let flags = (p.remembered, p.lan_addr_with_ttl(inner.lan_ttl()).is_some());
                     if event == EVENT_REMEMBER {
                         st.set_tell_remember(&id, false);
                     }
@@ -3651,7 +3851,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                             || !parsed_home.is_empty()
                             || peer_form != FORM_UNKNOWN)
                     {
-                        st.upsert_device(&id, Some(&name), direct, &parsed_home, None, peer_form);
+                        st.refresh_metadata(&id, Some(&name), direct, &parsed_home, peer_form);
                     }
                     (flags.0, flags.1, path_kind, sample.map_or(0.0, |(_, _, ms)| ms), notice)
                 };
@@ -3710,7 +3910,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                                 break;
                             }
                         }
-                        _ = tokio::time::sleep(interval) => {
+                        slowed = peer_tick(&mut desktop, id, interval) => {
                             let sample = selected_path_sample(&conn);
                             let has_direct = net_util::has_direct_path(&conn);
                             let direct_now = net_util::direct_addr(&conn);
@@ -3732,7 +3932,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                                 {
                                     p.record_direct(a);
                                     if p.remembered {
-                                        st.upsert_device(&id, None, Some(a), &[], None, FORM_UNKNOWN);
+                                        st.refresh_metadata(&id, None, Some(a), &[], FORM_UNKNOWN);
                                     }
                                 }
                                 let elapsed = p.conn_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
@@ -3784,7 +3984,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                                 emit_devices(&inner);
                             }
                             rounds += 1;
-                            if rounds >= total_rounds {
+                            if slowed || rounds >= total_rounds {
                                 break;
                             }
                         }
@@ -3831,7 +4031,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                 };
                 tokio::select! {
                     _ = wake.notified() => {}
-                    _ = tokio::time::sleep(wait) => {}
+                    _ = peer_tick(&mut desktop, id, wait) => {}
                 }
             }
             other => {
@@ -3852,7 +4052,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                 emit_devices(&inner);
                 tokio::select! {
                     _ = wake.notified() => {}
-                    _ = tokio::time::sleep(wait) => {}
+                    _ = peer_tick(&mut desktop, id, wait) => {}
                 }
             }
         }
@@ -3868,6 +4068,31 @@ async fn meet_ask(conn: &Connection, hi: &Msg) -> Result<Msg> {
 }
 
 fn emit_devices(inner: &Arc<Inner>) {
+    let mut state = inner.devices_dispatch.lock().unwrap();
+    if state.sending {
+        state.pending = true;
+        return;
+    }
+    state.sending = true;
+    loop {
+        drop(state);
+        let json = devices_json(inner);
+        state = inner.devices_dispatch.lock().unwrap();
+        if state.last.as_deref() != Some(&json) {
+            let json = Arc::new(json);
+            state.last = Some(json.clone());
+            drop(state);
+            inner.cb.on_devices_updated(&json);
+            state = inner.devices_dispatch.lock().unwrap();
+        }
+        if !std::mem::take(&mut state.pending) {
+            state.sending = false;
+            return;
+        }
+    }
+}
+
+fn devices_json(inner: &Inner) -> String {
     let (own_relay_count, own_relays, relay_list) = {
         let st = inner.store.lock().unwrap();
         let relay_list = st
@@ -3927,7 +4152,7 @@ fn emit_devices(inner: &Arc<Inner>) {
                 status,
                 rtt_ms,
                 path,
-                on_lan: p.lan_addr().is_some(),
+                on_lan: p.lan_addr_with_ttl(inner.lan_ttl()).is_some(),
                 remembered: p.remembered,
                 has_self_hosted_relay,
                 ask: p.ask.as_str().into(),
@@ -3957,9 +4182,7 @@ fn emit_devices(inner: &Arc<Inner>) {
         own_relays: relay_list,
         devices: list,
     };
-    if let Ok(json) = serde_json::to_string(&payload) {
-        inner.cb.on_devices_updated(&json);
-    }
+    serde_json::to_string(&payload).expect("device snapshot contains only JSON primitives")
 }
 
 /// Tracks virtual display IDs on the session and commits a pending headless auto-display
@@ -4143,6 +4366,81 @@ mod keep_tests {
         assert!(PeerState::paste_superseded(Some(&p), Some(before.clone())));
         assert!(PeerState::paste_superseded(None, Some(before.clone())));
         assert!(PeerState::paste_superseded(Some(&PeerState::new()), Some(before)));
+    }
+
+    #[tokio::test]
+    async fn fallback_without_groups_has_no_periodic_wakeup() {
+        use std::task::{Context, Wake, Waker};
+        struct WakeFlag(AtomicBool);
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) { self.0.store(true, Ordering::SeqCst); }
+        }
+        let dir = std::env::temp_dir().join(format!("rc-fallback-idle-{}", SecretKey::generate().public()));
+        let inner = offline_inner(&dir);
+        let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(flag.clone());
+        let mut task = Box::pin(fallback_loop(inner.clone()));
+        assert!(task.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        tokio::time::sleep(FALLBACK_EVERY + Duration::from_millis(100)).await;
+        assert!(!flag.0.load(Ordering::SeqCst), "empty relay configuration armed the polling timer");
+        inner.store.lock().unwrap().add_own_relay(&[url("https://127.0.0.1:7843/")]);
+        inner.fallback_wake.notify_one();
+        assert!(flag.0.load(Ordering::SeqCst), "adding a relay must wake the parked loop");
+        drop(task);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unchanged_device_list_skips_callback_but_rebind_replays_it() {
+        let dir = std::env::temp_dir().join(format!("rc-devices-replay-{}", SecretKey::generate().public()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = Engine {
+            inner: offline_inner_with_file_events(&dir, Some(tx)),
+            rt: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
+        };
+        emit_devices(&engine.inner);
+        let initial = rx.try_recv().unwrap();
+        assert_eq!(initial.0, "devices");
+        emit_devices(&engine.inner);
+        assert!(rx.try_recv().is_err());
+        engine.refresh_devices();
+        assert_eq!(rx.try_recv().unwrap(), initial);
+        engine.inner.peers.lock().unwrap().insert(SecretKey::generate().public(), PeerState::new());
+        emit_devices(&engine.inner);
+        assert_ne!(rx.try_recv().unwrap(), initial);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn desktop_route_gates_scans_and_release_wakes_other_peers() {
+        let dir = std::env::temp_dir().join(format!("rc-desktop-gate-{}", SecretKey::generate().public()));
+        let inner = offline_inner(&dir);
+        let cb = DesktopCallback { ui: inner.cb.clone(), activity: inner.desktop.clone(), generation: 7 };
+        let target = inner.me;
+        let other = SecretKey::generate().public();
+        let mut rx = inner.desktop.subscribe();
+        inner.desktop.send_replace(Some(Desktop { generation: 7, target, active: false, relay_only: false, direct: false }));
+        let interval = || scan_interval(*inner.desktop.borrow());
+        cb.on_session_state(1, "connected", "");
+        cb.on_stats(1, 60, 1000, 10, "direct");
+        assert_eq!(interval(), None);
+        cb.on_stats(1, 60, 1000, 10, "relay");
+        assert_eq!(interval(), Some(Duration::from_secs(20)));
+        cb.on_route_changed(1, true);
+        assert_eq!(interval(), None);
+        cb.on_route_changed(1, false);
+        assert_eq!(interval(), Some(Duration::from_secs(20)));
+        let stale = DesktopCallback { generation: 6, ..cb };
+        stale.on_stats(0, 60, 1000, 10, "direct");
+        assert_eq!(interval(), Some(Duration::from_secs(20)));
+        assert!(!peer_tick(&mut rx, target, Duration::ZERO).await);
+        let tick = peer_tick(&mut rx, other, Duration::ZERO);
+        tokio::pin!(tick);
+        assert!(tokio::time::timeout(Duration::from_millis(25), &mut tick).await.is_err());
+        inner.desktop.send_replace(None);
+        assert!(!tokio::time::timeout(Duration::from_secs(1), tick).await.unwrap());
+        assert_eq!(interval(), Some(LAN_SCAN_INTERVAL));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -4556,6 +4854,9 @@ mod keep_tests {
             audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
             cb: cb.clone(),
             detoured: AtomicBool::new(false),
+            desktop: watch::channel(None).0,
+            devices_dispatch: Mutex::default(),
+            fallback_wake: Notify::new(),
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
@@ -4663,7 +4964,9 @@ mod keep_tests {
             fn on_file_transfers_updated(&self, json: &str) {
                 if let Some(tx) = &self.0 { let _ = tx.send(("jobs", json.to_owned())); }
             }
-            fn on_devices_updated(&self, _: &str) {}
+            fn on_devices_updated(&self, json: &str) {
+                if let Some(tx) = &self.0 { let _ = tx.send(("devices", json.to_owned())); }
+            }
             fn on_session_state(&self, _: u64, _: &str, _: &str) {}
             fn on_stream_info(&self, _: u64, _: i32, _: i32, _: &str, _: i32, _: i32) {}
             fn on_monitors(&self, _: u64, _: &str, _: i32) {}
@@ -4713,6 +5016,9 @@ mod keep_tests {
             audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
             cb: Arc::new(NoopCb(file_events)),
             detoured: AtomicBool::new(false),
+            desktop: watch::channel(None).0,
+            devices_dispatch: Mutex::default(),
+            fallback_wake: Notify::new(),
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),

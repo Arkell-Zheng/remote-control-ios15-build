@@ -417,6 +417,22 @@ object VirtualGamepadHaptics {
     private var activeOwner: ActiveMotorOwner = ActiveMotorOwner.NONE
     private var activeUntilMs: Long = 0L
 
+    // Accessed under the motor ownership lock. A replacement motor gets fresh capabilities.
+    private class MotorCapabilities(val motor: Vibrator) {
+        val supportsClick by lazy(LazyThreadSafetyMode.NONE) {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                motor.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK)
+        }
+        val amplitude by lazy(LazyThreadSafetyMode.NONE) { useAmplitudeControl(motor.hasAmplitudeControl()) }
+    }
+
+    private var cachedCapabilities: MotorCapabilities? = null
+    private fun capabilities(motor: Vibrator): MotorCapabilities {
+        val cached = cachedCapabilities
+        if (cached != null && cached.motor === motor) return cached
+        return MotorCapabilities(motor).also { cachedCapabilities = it }
+    }
+
     internal var clockMs: () -> Long = SystemClock::elapsedRealtime
 
     fun setRumbleStrength(strength: Float) {
@@ -513,7 +529,7 @@ object VirtualGamepadHaptics {
                     if (isPreApi33TouchHapticsEnabled(appContext)) getVibrator(appContext) else null
                 },
                 cancel = { cancel() },
-                supportsClick = { areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK) },
+                supportsClick = { capabilities(this).supportsClick },
                 click = { scale ->
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, scale)
@@ -521,7 +537,7 @@ object VirtualGamepadHaptics {
                     vibrateTouchEffect(effect)
                 },
                 oneShot = { spec ->
-                    val ms = if (useAmplitudeControl(hasAmplitudeControl())) spec.oneShotMs else spec.basicFallbackMs
+                    val ms = if (capabilities(this).amplitude) spec.oneShotMs else spec.basicFallbackMs
                     vibrateTouchEffect(VibrationEffect.createOneShot(ms, spec.oneShotAmp))
                     ms
                 },
@@ -566,7 +582,7 @@ object VirtualGamepadHaptics {
                 val vib = getVibrator(appContext) ?: return
                 val amp = (strength.pow(0.85f) * 235f).roundToInt().coerceIn(1, 255)
                 interruptRumbleForPreviewLocked { vib.cancel() }
-                val durationMs = if (useAmplitudeControl(vib.hasAmplitudeControl())) {
+                val durationMs = if (capabilities(vib).amplitude) {
                     vib.vibrate(VibrationEffect.createOneShot(85L, amp))
                     85L
                 } else {
@@ -620,7 +636,7 @@ object VirtualGamepadHaptics {
             val weighted = large * 0.70f + small * 0.30f
             val norm = ((peak * 0.65f + weighted * 0.35f) / 255f).coerceIn(0f, 1f)
             val shaped = (norm.pow(0.85f) * scale).coerceIn(0.04f, 1f)
-            val durationMs = if (useAmplitudeControl(vib.hasAmplitudeControl())) {
+            val durationMs = if (capabilities(vib).amplitude) {
                 val amp = (shaped * 255f).roundToInt().coerceIn(1, 255)
                 vib.vibrate(VibrationEffect.createOneShot(RUMBLE_DURATION_MS, amp))
                 RUMBLE_DURATION_MS

@@ -31,11 +31,16 @@ internal class ClipboardSyncManager(
     private val logic = ClipboardSyncLogic()
     private val cache = File(context.cacheDir, "clipboard")
     private var token: Long? = null
+    // Default workers may finish out of order. Only a newer valid payload may
+    // replace the pending one; session/permission changes invalidate outstanding work.
+    private var remoteSequence = 0L
+    private var acceptedSequence = 0L
     private var focused = false
     private var applying = false
     private var baseline: Long? = null
     private var baselined = false
     private var job: Job? = null
+    private var remoteDecodeJob: Job? = null
     private var readAgain = false
     private var manual = false
     private var lastPublishedImage: String? = null
@@ -43,11 +48,14 @@ internal class ClipboardSyncManager(
         if (focused && !applying) refresh()
     }
 
-    init { clipboard.addPrimaryClipChangedListener(listener) }
-
     fun session(value: Long?) {
         if (token == value) return
+        if (token == null) clipboard.addPrimaryClipChangedListener(listener)
+        else if (value == null) clipboard.removePrimaryClipChangedListener(listener)
         token = value
+        acceptedSequence = ++remoteSequence
+        remoteDecodeJob?.cancel()
+        remoteDecodeJob = null
         logic.reset()
         baselined = false
         manual = false
@@ -56,6 +64,11 @@ internal class ClipboardSyncManager(
     }
 
     fun enabled(value: Boolean) {
+        if (logic.enabled != value) {
+            acceptedSequence = ++remoteSequence
+            remoteDecodeJob?.cancel()
+            remoteDecodeJob = null
+        }
         logic.enabled = value
         if (focused) captureBaseline()
     }
@@ -67,9 +80,20 @@ internal class ClipboardSyncManager(
 
     fun remote(session: Long, format: Int, bytes: ByteArray) {
         if (token != session || !logic.enabled) return
-        val payload = ClipboardPayload.decode(format, bytes) ?: return
-        logic.receive(payload)
-        if (focused) refresh()
+        val sequence = ++remoteSequence
+        remoteDecodeJob?.cancel()
+        remoteDecodeJob = scope.launch {
+            val payload = withContext(Dispatchers.Default) { ClipboardPayload.decode(format, bytes) }
+            if (sequence <= acceptedSequence || token != session || !logic.enabled) return@launch
+            if (payload != null) {
+                acceptedSequence = sequence
+                logic.receive(payload)
+            }
+            if (sequence == remoteSequence) {
+                remoteDecodeJob = null
+                if (focused) refresh()
+            }
+        }
     }
 
     fun resume() { if (focused) refresh() }
@@ -88,6 +112,7 @@ internal class ClipboardSyncManager(
     private fun refresh() {
         val id = token ?: return
         if (!focused || (!logic.enabled && !manual)) return
+        if (!manual && remoteDecodeJob?.isActive == true) return
         if (job?.isActive == true) { readAgain = true; return }
         job = scope.launch {
             var explicit = false
@@ -130,9 +155,12 @@ internal class ClipboardSyncManager(
                 val text = item?.text
                 val uri = item?.uri
                 val payload = when {
-                    text != null && text.length in 1..ClipboardPayload.MAX_TEXT ->
+                    text != null && text.length in 1..ClipboardPayload.MAX_TEXT -> withContext(Dispatchers.Default) {
                         ClipboardPayload.decode(ClipboardPayload.TEXT, text.toString().toByteArray(Charsets.UTF_8))
-                    uri?.scheme == "content" -> withContext(Dispatchers.IO) { readImage(uri) }
+                    }
+                    uri?.scheme == "content" -> withContext(Dispatchers.IO) { readImage(uri) }?.let { bytes ->
+                        withContext(Dispatchers.Default) { ClipboardPayload.decode(ClipboardPayload.PNG, bytes) }
+                    }
                     else -> null
                 }
                 if (focused && token == id && canSend(id) && clipboard.primaryClipDescription?.timestamp == timestamp) {
@@ -165,7 +193,7 @@ internal class ClipboardSyncManager(
         return ClipData.newUri(context.contentResolver, "Remote Control image", uri)
     }
 
-    private fun readImage(uri: Uri): ClipboardPayload? {
+    private fun readImage(uri: Uri): ByteArray? {
         val resolver = context.contentResolver
         if (resolver.getType(uri)?.startsWith("image/") != true) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -179,9 +207,9 @@ internal class ClipboardSyncManager(
         }
         opts.inSampleSize = sample
         val bitmap = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
+        val bytes = ByteArrayOutputStream()
         try {
             if (bitmap.width.toLong() * bitmap.height > ClipboardPayload.MAX_PIXELS) return null
-            val bytes = ByteArrayOutputStream()
             val output = object : OutputStream() {
                 override fun write(value: Int) {
                     if (bytes.size() >= ClipboardPayload.MAX_PNG) throw IOException("Clipboard image exceeds limit")
@@ -192,17 +220,17 @@ internal class ClipboardSyncManager(
                     bytes.write(data, off, len)
                 }
             }
-            return if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
-                ClipboardPayload.decode(ClipboardPayload.PNG, bytes.toByteArray()) else null
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) return null
         } finally {
             bitmap.recycle()
         }
+        return bytes.toByteArray()
     }
 
     fun close() {
-        token = null
+        session(null)
+        remoteDecodeJob?.cancel()
+        remoteDecodeJob = null
         job?.cancel()
-        clipboard.removePrimaryClipChangedListener(listener)
-        logic.reset()
     }
 }
