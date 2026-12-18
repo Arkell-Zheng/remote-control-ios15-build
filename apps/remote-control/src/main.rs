@@ -26,6 +26,8 @@ mod pipe;
 mod proto;
 #[cfg(windows)]
 mod reg;
+#[cfg(all(windows, feature = "desktop"))]
+mod plugin_easytier;
 mod release;
 #[cfg_attr(target_os = "macos", path = "mac/service.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/service.rs")]

@@ -49,6 +49,7 @@ fn code_addrs(ep: &Endpoint) -> Vec<SocketAddr> {
         .chain(phys_other4)
         .chain(overlay_v6)
         .chain(overlay4)
+        .filter(|a| !a.ip().to_canonical().is_loopback())
         .take(rc_ident::conn_code::MAX_ADDRS)
         .collect()
 }
@@ -210,7 +211,7 @@ impl Node {
         }
         let p = st.peers.entry(code.device).or_insert_with(Peer::new);
         p.token = Some(code.token);
-        p.code_addrs = code.addrs.clone();
+        p.code_addrs = code.addrs.iter().copied().filter(|a| !a.ip().to_canonical().is_loopback()).collect();
         p.home = match &code.find {
             Find::Relay(u) => u.clone(),
             Find::Public(n) => net::public_relay(*n).into_iter().collect(),
@@ -387,6 +388,8 @@ impl Node {
             let at = at.unwrap_or(st.settings.relays.len()).min(st.settings.relays.len());
             st.settings.relays.insert(at, relay);
         }
+        #[cfg(all(windows, feature = "desktop"))]
+        self.sh.sync_easytier(&st.settings, false);
         self.sh.settings_changed(&mut st, before);
     }
 
@@ -504,7 +507,7 @@ impl Node {
     /// computer's own relay, whether public relays are on.
     pub(super) fn dial(&self, id: EndpointId) -> String {
         let st = self.sh.st.lock().unwrap();
-        let (mut addrs, relays) = self.sh.session_plan(&st, &id);
+        let (mut addrs, relays) = self.sh.session_base_plan(&st, &id);
         // Only seed an otherwise cold viewer. Never displace or mix a socket-specific
         // NAT mapping with addresses that the node itself has reached.
         if addrs.is_empty() && st.store.get(&id).is_some_and(|d| !d.tell)
@@ -519,13 +522,18 @@ impl Node {
         } else {
             own_map(&st.settings.relays, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect()
         };
+        let public=!lan_only && st.settings.public_relays;
+        let name=self.sh.shown_name(&st,&id);
+        drop(st);
+        #[cfg(all(windows, feature = "desktop"))]
+        if !lan_only && let Some(a)=self.sh.easytier.viewer_candidate(id) { addrs.push(a); }
         format!(
             "{}\t{}\t{}\t{}\t{}",
             list(addrs.iter().map(|a| a.to_string()).collect()),
             list(relays.iter().map(|r| r.to_string()).collect()),
             list(own_relays),
-            (!lan_only && st.settings.public_relays) as u8,
-            self.sh.shown_name(&st, &id),
+            public as u8,
+            name,
         )
     }
 
@@ -571,6 +579,8 @@ impl Node {
         #[cfg(win_mac_desktop)]
         let before_boot = st.settings.boot_online;
         f(&mut st.settings);
+        #[cfg(all(windows, feature = "desktop"))]
+        self.sh.sync_easytier(&st.settings, false);
         #[cfg(win_mac_desktop)]
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
         #[cfg(win_mac_desktop)]

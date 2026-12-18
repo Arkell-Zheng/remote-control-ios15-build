@@ -37,6 +37,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -94,6 +97,10 @@ fun SettingsScreen(
     onSetThemeMode: (ThemeMode) -> Unit,
     appLanguage: AppLanguage,
     onSetAppLanguage: (AppLanguage) -> Unit,
+    easyTier: com.rc.android.model.EasyTierState,
+    onRoomSave: (com.rc.android.model.EasyTierRoom, Boolean) -> Boolean,
+    onRoomInstall: (Boolean) -> Unit,
+    onRoomScan: () -> Unit,
     ownRelays: List<OwnRelay>,
     onSetPrimaryRelay: (String) -> Unit,
     networkCheck: NetworkCheckPhase,
@@ -212,11 +219,56 @@ fun SettingsScreen(
                 Footnote(s.netCheckFootnote)
 
                 Spacer(Modifier.height(22.dp))
+                SectionHead(if (s.isEn) "Plugins" else "插件")
+                RoomPluginSettings(easyTier, onRoomSave, onRoomInstall, onRoomScan)
+                Spacer(Modifier.height(22.dp))
                 SectionHead(s.secAbout)
                 SettingsGroup {
                     AboutRow(version, update, onCheckUpdate, onUpdateNow, onCancelUpdate, onRetryUpdate, onInstall, onOpenReleaseNotes)
                 }
                 Spacer(Modifier.height(24.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoomPluginSettings(state: com.rc.android.model.EasyTierState,
+    save: (com.rc.android.model.EasyTierRoom, Boolean) -> Boolean, install: (Boolean) -> Unit, scan: () -> Unit) {
+    val en = RcL10n.current.isEn
+    var open by remember { mutableStateOf(false) }
+    var name by remember(state.room) { mutableStateOf(state.room?.name.orEmpty()) }
+    var secret by remember(state.room) { mutableStateOf(state.room?.password.orEmpty()) }
+    var peers by remember(state.room) { mutableStateOf(state.room?.peers?.joinToString("\n") ?: "tcp://easytier.weiai.org.cn:11010\ntcp://225284.xyz:11010") }
+    var error by remember(state.room) { mutableStateOf(false) }
+    SettingsGroup {
+        TextButton(onClick = { open = !open }) { Text("EasyTier") }
+        if (open) {
+            Column(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (en) "Enable for sessions" else "连接电脑时启用")
+                    Switch(state.enabled, { enable ->
+                        state.room?.let { error = !save(it, enable) }
+                    }, enabled = state.installed && state.room != null && !state.busy)
+                }
+                TextButton(onClick = { install(!state.installed) }, enabled = !state.busy) {
+                    Text(if (state.busy) (if (en) "Working…" else "处理中…") else if (state.installed)
+                        (if (en) "Uninstall plugin" else "卸载插件") else (if (en) "Download verified plugin" else "下载并校验插件"))
+                }
+                OutlinedTextField(name, { name = it }, label = { Text(if (en) "Room" else "房间名") }, singleLine = true)
+                OutlinedTextField(secret, { secret = it }, label = { Text(if (en) "Room password" else "房间密码") },
+                    singleLine = true, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password))
+                OutlinedTextField(peers, { peers = it }, label = { Text(if (en) "Peers (one per line)" else "节点（每行一个）") })
+                Row {
+                    TextButton(onClick = {
+                        error = !save(com.rc.android.model.EasyTierRoom(name, secret, peers.lines().map(String::trim).filter(String::isNotEmpty)), state.enabled)
+                    }, enabled = !state.busy) { Text(if (en) "Save" else "保存") }
+                    TextButton(onClick = scan, enabled = !state.busy) { Text(if (en) "Scan room code" else "扫码同步房间") }
+                }
+                if (error) Text(if (en) "Check the room, password and peer addresses." else "请检查房间名、密码与节点地址。")
+                Footnote(if (en) "Allow loopback traffic to bypass your proxy. Restart the app after reinstalling the plugin."
+                    else "请让回环流量绕过代理。重新安装插件后请重启应用。")
             }
         }
     }

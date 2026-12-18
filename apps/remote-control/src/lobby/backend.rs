@@ -21,6 +21,10 @@ use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, host::
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snap {
+    #[cfg(windows)]
+    pub easytier: String,
+    #[cfg(windows)]
+    pub easytier_available: bool,
     pub me: String,
     /// The node runs in the service's helper.
     pub service: bool,
@@ -255,6 +259,8 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 s.service = g(2) == "1";
                 s.form = g(3).parse().unwrap_or(0);
             }
+            #[cfg(windows)]
+            "easytier" => {s.easytier = g(1); s.easytier_available = g(2) == "1";}
             "settings" => {
                 s.name = g(1);
                 s.set_name = g(2);

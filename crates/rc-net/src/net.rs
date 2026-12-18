@@ -217,7 +217,7 @@ enum AddrBucket {
 fn addr_bucket_with(addr: SocketAddr, classify: fn(SocketAddr) -> crate::select::EgressKind) -> AddrBucket {
     match addr.ip() {
         IpAddr::V4(v4) => {
-            if matches!(v4.octets(), [100, 64..=127, _, _]) {
+            if v4.is_loopback() || matches!(v4.octets(), [100, 64..=127, _, _]) {
                 AddrBucket::OverlayV4
             } else if v4.is_private() || v4.is_link_local() {
                 if classify(addr) == crate::select::EgressKind::VirtualOverlay {
@@ -248,6 +248,7 @@ fn remember_direct_addr_with(
     addr: SocketAddr,
     classify: fn(SocketAddr) -> crate::select::EgressKind,
 ) -> bool {
+    if addr.ip().to_canonical().is_loopback() { return false; }
     const MAX_BUCKETS: usize = 5;
     let b = addr_bucket_with(addr, classify);
     if addrs.first() == Some(&addr)
@@ -869,6 +870,18 @@ mod tests {
     }
 
     #[test]
+    fn easytier_loopbacks_are_transient_and_never_evict_an_overlay() {
+        let vpn = "100.64.0.11:5000".parse().unwrap();
+        let mut addrs = vec![vpn];
+        for text in ["127.0.0.1:45000", "127.24.3.2:45001", "[::ffff:127.0.0.1]:45000", "[::1]:45000"] {
+            let sa: SocketAddr = text.parse().unwrap();
+            if sa.is_ipv4() { assert!(addr_bucket(sa) == AddrBucket::OverlayV4); }
+            assert!(!remember_direct_addr(&mut addrs, sa));
+            assert_eq!(addrs, [vpn]);
+        }
+    }
+
+    #[test]
     fn remember_direct_addr_virtual_overlay_rfc1918_does_not_evict_physical_lan() {
         use crate::select::EgressKind;
 
@@ -997,8 +1010,9 @@ mod tests {
             assert!(!abort.confirms_stale_addrs(&out.result, &[target], &[]));
             assert!(!abort.confirms_stale_addrs(&out.result, &[stale], &[]));
             assert!(abort.confirms_stale_addrs(&out.result, &[stale], &[target]));
-            assert_eq!(out.funnel.lan_v4, 0); // Loopback is in the existing WAN v4 storage bucket.
-            assert_eq!(out.funnel.wan_v4, 1);
+            assert_eq!(out.funnel.lan_v4, 0);
+            assert_eq!(out.funnel.overlay_v4, 1);
+            assert_eq!(out.funnel.wan_v4, 0);
             assert_eq!(out.funnel.relay_count, 0);
             assert_eq!(out.funnel.warmup_wait_ms, 0);
             assert_eq!(out.funnel.fallback_reason, Some(DialFallbackReason::Timeout));

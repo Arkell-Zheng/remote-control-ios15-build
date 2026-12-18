@@ -675,6 +675,7 @@ fn classify_egress(
 /// interface/scope verification) with a 5 s per-destination cache so hot-path
 /// path selection performs zero syscalls on cache hit.
 pub fn egress_kind(addr: SocketAddr) -> rc_net::select::EgressKind {
+    if addr.ip().to_canonical().is_loopback() { return rc_net::select::EgressKind::VirtualOverlay; }
     let scope_id = match addr {
         SocketAddr::V4(_) => 0,
         SocketAddr::V6(v6) => v6.scope_id(),
@@ -712,7 +713,7 @@ pub fn egress_kind(addr: SocketAddr) -> rc_net::select::EgressKind {
 
 fn describe_ip(sa: &SocketAddr) -> String {
     let is_cgnat = matches!(sa.ip(), IpAddr::V4(v4) if matches!(v4.octets(), [100, 64..=127, _, _]));
-    let prefix = if is_lan(sa.ip()) || is_cgnat {
+    let prefix = if is_lan(sa.ip()) || is_cgnat || sa.ip().to_canonical().is_loopback() {
         match egress_kind(*sa) {
             rc_net::select::EgressKind::VirtualOverlay => crate::i18n::tr("虚拟局域网 ", "Virtual LAN "),
             rc_net::select::EgressKind::PhysicalOnLink | rc_net::select::EgressKind::Other => {

@@ -251,6 +251,8 @@ pub struct App {
     page: Page,
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     hotkeys_load_failed: bool,
+    #[cfg(windows)]
+    easytier: Option<settings::RoomEditor>,
     recording: Option<settings::HotkeyRecording>,
     hotkeys_open: bool,
     pub(super) paste: String,
@@ -332,6 +334,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 page: Page::Devices,
                 hotkeys: None,
                 hotkeys_load_failed: false,
+                #[cfg(windows)]
+                easytier: None,
                 recording: None,
                 hotkeys_open: false,
                 paste: String::new(),

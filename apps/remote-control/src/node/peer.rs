@@ -171,6 +171,17 @@ impl Shared {
     /// Session endpoints use a fresh socket. Prefer the live path but keep
     /// distinct saved routes and the peer's advertised public fallback.
     pub(super) fn session_plan(&self, st: &St, id: &EndpointId) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
+        let (addrs, relays)=self.session_base_plan(st,id);
+        #[cfg(all(windows, feature = "desktop"))]
+        let addrs = {
+            let mut addrs=addrs;
+            if !is_lan_temp(st,id) && let Some(a)=self.easytier.candidate(*id) && !addrs.contains(&a) { addrs.push(a); }
+            addrs
+        };
+        (addrs,relays)
+    }
+
+    pub(super) fn session_base_plan(&self, st: &St, id: &EndpointId) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let (mut addrs, mut relays) = self.dial_plan(st, id, 0);
         if is_lan_temp(st, id) {
             return (addrs, relays);
@@ -179,6 +190,8 @@ impl Shared {
         let live = peer.and_then(|p| p.conn.as_ref())
             .filter(|c| c.close_reason().is_none()).and_then(net::direct_addr);
         let lan = peer.and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        #[cfg(all(windows, feature = "desktop"))]
+        let live = live.filter(|a| !a.ip().to_canonical().is_loopback());
         if live.is_some() || lan.is_some() {
             addrs = net::merge_live_addrs(live, lan, &addrs);
         }
@@ -284,6 +297,8 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 return;
             }
             let (addrs, relays) = sh.dial_plan(&st, &id, round);
+            #[cfg(all(windows, feature = "desktop"))]
+            let addrs = { let mut ips = addrs; if !is_lan_temp(&st,&id) && let Some(a)=sh.easytier.candidate(id) && !ips.contains(&a) { ips.push(a); } ips };
             let lan_fallback = if relays.is_empty() {
                 st.peers
                     .get(&id)

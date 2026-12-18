@@ -143,9 +143,13 @@ private val RC_CODE_REGEX = Regex("^rcr?1[1-9A-HJ-NP-Za-km-z]{16,}$")
 /**
  * Extracts a valid `rc1...` connection code or `rcr1...` relay code from raw QR text.
  */
+private val ROOM_CODE_REGEX = Regex("rcet1:[A-Za-z0-9_-]+")
 internal fun extractValidRcCode(raw: String?): String? {
     val trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty()) return null
+    if (trimmed.startsWith("rcet1:")) {
+        return trimmed.takeIf { it.length <= 512 && ROOM_CODE_REGEX.matches(it) }
+    }
     if (RC_CODE_REGEX.matches(trimmed)) return trimmed
     // Also tolerate whitespace-wrapped tokens inside scanned text
     return trimmed.split(Regex("\\s+")).firstOrNull { RC_CODE_REGEX.matches(it) }

@@ -424,7 +424,7 @@ impl Shared {
             false
         };
         p.status = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: shown_rtt, path: kind } };
-        let direct = net::direct_addr(conn);
+        let direct = net::direct_addr(conn).filter(|a| !a.ip().to_canonical().is_loopback());
         if direct.is_some() {
             p.reached_at = direct;
         }

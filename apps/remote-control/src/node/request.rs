@@ -61,6 +61,16 @@ impl Node {
                     Err(e) => format!("err\t{e:#}"),
                 };
             }
+            #[cfg(all(windows, feature = "desktop"))]
+            "easytier-install" | "easytier-remove" | "easytier-save" => {
+                let r = match f[0] {
+                    "easytier-save" => f.get(1).filter(|p| p.len() <= 8192)
+                        .and_then(|p| serde_json::from_str::<crate::plugin_easytier::Room>(p).ok())
+                        .ok_or_else(|| anyhow!("房间设置无效")).and_then(|room| self.sh.easytier.configure(room)),
+                    cmd => self.sh.easytier.manage(cmd == "easytier-install"),
+                };
+                return match r { Ok(()) => "ok\t".into(), Err(e) => format!("err\t{e}") };
+            }
             "version" => return format!("ok\n{}\n", crate::release::APP_VERSION),
             #[cfg(not(win_mac_desktop))]
             "prepare-update" | "admin-check-update" | "admin-trigger-update" => {
@@ -396,6 +406,8 @@ impl Node {
             sh.opts.service as u8,
             crate::discovery::local_device_form()
         );
+        #[cfg(all(windows, feature = "desktop"))]
+        { out += &format!("easytier\t{}\t{}\n", sh.easytier.status(), sh.easytier.available() as u8); }
         out += "files-supported\n";
         #[cfg(win_mac_desktop)]
         if !sh.files.inbox.lock().unwrap().is_empty() { out += "file-text\n"; }
@@ -855,6 +867,8 @@ impl Shared {
                 bail!("{}", crate::i18n::tr("远程设置保存失败", "Failed to save remote settings"));
             }
             rc_relay::tls::learn_all(next.relays.iter().flatten());
+            #[cfg(all(windows, feature = "desktop"))]
+            self.sync_easytier(&next, false);
             st.settings = next;
             #[cfg(win_mac_desktop)]
             crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
