@@ -473,3 +473,74 @@ enum Subnet {
         "\((a >> 24) & 0xFF).\((a >> 16) & 0xFF).\((a >> 8) & 0xFF).\(a & 0xFF)"
     }
 }
+
+/// Intensity tier for tactile feedback across touch gestures, keys/wheels, and UI controls.
+enum HapticLevel: String, CaseIterable, Codable, Equatable {
+    case off, light, medium, strong
+
+    func next() -> HapticLevel {
+        switch self {
+        case .off: return .light
+        case .light: return .medium
+        case .medium: return .strong
+        case .strong: return .off
+        }
+    }
+
+    func label(isEnglish: Bool) -> String {
+        switch self {
+        case .off: return isEnglish ? "Off" : "无"
+        case .light: return isEnglish ? "Light" : "轻"
+        case .medium: return isEnglish ? "Medium" : "中"
+        case .strong: return isEnglish ? "Strong" : "强"
+        }
+    }
+}
+
+/// User preferences for touch ripples, haptics, and floating wheel controls.
+struct FeedbackPrefs: Equatable, Codable {
+    var trackpadRipple: Bool = true
+    var trackpadHaptic: HapticLevel = .medium
+    var directRipple: Bool = true
+    var directHaptic: HapticLevel = .medium
+    var keyboardWheelHaptic: HapticLevel = .medium
+    var uiHaptic: HapticLevel = .medium
+    var showScrollWheel: Bool = true
+    var showPanWheel: Bool = true
+
+    static let defaults = FeedbackPrefs()
+
+    var isDefault: Bool { self == Self.defaults }
+
+    init(
+        trackpadRipple: Bool = true,
+        trackpadHaptic: HapticLevel = .medium,
+        directRipple: Bool = true,
+        directHaptic: HapticLevel = .medium,
+        keyboardWheelHaptic: HapticLevel = .medium,
+        uiHaptic: HapticLevel = .medium,
+        showScrollWheel: Bool = true,
+        showPanWheel: Bool = true
+    ) {
+        self.trackpadRipple = trackpadRipple
+        self.trackpadHaptic = trackpadHaptic
+        self.directRipple = directRipple
+        self.directHaptic = directHaptic
+        self.keyboardWheelHaptic = keyboardWheelHaptic
+        self.uiHaptic = uiHaptic
+        self.showScrollWheel = showScrollWheel
+        self.showPanWheel = showPanWheel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        trackpadRipple = try c.decodeIfPresent(Bool.self, forKey: .trackpadRipple) ?? true
+        trackpadHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .trackpadHaptic) ?? .medium
+        directRipple = try c.decodeIfPresent(Bool.self, forKey: .directRipple) ?? true
+        directHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .directHaptic) ?? .medium
+        keyboardWheelHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .keyboardWheelHaptic) ?? .medium
+        uiHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .uiHaptic) ?? .medium
+        showScrollWheel = try c.decodeIfPresent(Bool.self, forKey: .showScrollWheel) ?? true
+        showPanWheel = try c.decodeIfPresent(Bool.self, forKey: .showPanWheel) ?? true
+    }
+}

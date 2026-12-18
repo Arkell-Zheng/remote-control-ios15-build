@@ -186,9 +186,10 @@ fn issue68_unconfirmed_lock_keeps_active_target_and_journal() {
     for (had_physical, isolation_unknown) in [(true, false), (false, true)] {
         let active = ActivePrivacy {
             owner_peer_id: "owner".into(), target_vdisp_id: "target".into(), had_physical,
+            target_device_path: None,
             popout_parent: None, handoff: None, created_vdisp_id: Some("target".into()),
             saved_paths: vec![(Default::default(), Some("saved".into()))], saved_modes: vec![],
-            icon_snap: None, auto_guard_pause: None, input_blocker: None, lock_failed: false,
+            icon_snap: None, auto_guard_pause: None, input_blocker: None, overlay_guard: None, lock_failed: false,
             resuppress_budget: ResuppressBudget::default(),
         };
         *p.inner.recovery.lock().unwrap() = Some(PendingRestore {
@@ -218,15 +219,154 @@ fn issue68_unconfirmed_lock_keeps_active_target_and_journal() {
     std::fs::remove_dir(dir).unwrap();
 }
 
-#[test]
-fn issue68_recovery_registration_rejects_replacement_or_expiry() {
+fn issue68_privacy_target() -> VirtualDisplayInfo {
     use crate::vdisplay::DisplaySource;
-    let original = VirtualDisplayInfo {
+    VirtualDisplayInfo {
         slot: 1, id: "pinned".into(), guid: Default::default(), device_name: "DISPLAY1".into(),
         adapter_luid: LUID::default(), target_id: 5, width: 1920, height: 1080, hz: 60,
         dpi_percent: 100, kind: DisplayKind::Temporary, source: DisplaySource::Local,
         peer_slot: 0, expires_at: None,
+    }
+}
+
+fn issue68_virtual_path(target: &VirtualDisplayInfo, source: u32) -> DISPLAYCONFIG_PATH_INFO {
+    let mut p = DISPLAYCONFIG_PATH_INFO::default();
+    p.sourceInfo.adapterId = target.adapter_luid;
+    p.sourceInfo.id = source;
+    p.targetInfo.adapterId = target.adapter_luid;
+    p.targetInfo.id = target.target_id;
+    p.targetInfo.targetAvailable = true.into();
+    p.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+    p
+}
+
+#[test]
+fn issue68_recovery_rejects_unknown_forced_or_replaced_active_rows() {
+    use driver::{RecoveryOutput, ResuppressFailure::UnrecognizedOutput};
+    let panel = issue68_dual_layout().0[0];
+    let saved = [(panel, Some("panel".into()))];
+    let displays = [issue68_privacy_target()];
+    let check = |p, device| {
+        let active = [RecoveryOutput::classify(panel, Some("panel"), &displays, &saved),
+            RecoveryOutput::classify(p, device, &displays, &saved)];
+        RecoveryOutput::validate(&active)
     };
+    let mut unknown = panel;
+    unknown.targetInfo.adapterId = LUID { HighPart: 0, LowPart: 55290 };
+    unknown.targetInfo.id = 318767361;
+    assert_eq!(check(unknown, Some("panel")), Err(UnrecognizedOutput));
+    assert_eq!(check(panel, Some("replacement")), Err(UnrecognizedOutput));
+    assert_eq!(check(panel, None), Err(UnrecognizedOutput));
+    let mut forced = panel;
+    forced.targetInfo.statusFlags |= 0x08;
+    assert_eq!(check(forced, Some("panel")), Err(UnrecognizedOutput));
+    let mut v = issue68_virtual_path(&displays[0], 1);
+    v.flags = DISPLAYCONFIG_PATH_ACTIVE;
+    assert_eq!(check(v, None), Ok(()));
+    v.targetInfo.targetAvailable = false.into();
+    assert_eq!(check(v, None), Err(UnrecognizedOutput));
+    v.targetInfo.targetAvailable = true.into();
+    v.targetInfo.statusFlags |= 0x10;
+    assert_eq!(check(v, None), Err(UnrecognizedOutput));
+    v.targetInfo.statusFlags = 0;
+    v.targetInfo.id += 1;
+    assert_eq!(check(v, None), Err(UnrecognizedOutput));
+}
+
+#[test]
+fn issue68_recovery_recognizes_registered_hdmi_beside_saved_panel() {
+    use driver::{RecoveryOutput, ResuppressFailure::UnrecognizedOutput};
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
+    };
+
+    // SudoVDA can report HDMI instead of INDIRECT_VIRTUAL; match registration, not connector type.
+    let mut panel = issue68_dual_layout().0[0];
+    panel.targetInfo.adapterId = LUID { HighPart: 0, LowPart: 55290 };
+    panel.sourceInfo.adapterId = panel.targetInfo.adapterId;
+    panel.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED;
+    let saved = [(panel, Some("panel".into()))];
+    let target = VirtualDisplayInfo {
+        adapter_luid: LUID { HighPart: 1, LowPart: 1844276880 }, target_id: 258, ..issue68_privacy_target()
+    };
+    let displays = std::slice::from_ref(&target);
+    let mut hdmi = issue68_virtual_path(&target, 1);
+    hdmi.flags = DISPLAYCONFIG_PATH_ACTIVE;
+    hdmi.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
+    let active = [
+        RecoveryOutput::classify(panel, Some("panel"), displays, &saved),
+        RecoveryOutput::classify(hdmi, None, displays, &saved),
+    ];
+    RecoveryOutput::validate(&active).unwrap();
+
+    let unknown = RecoveryOutput::classify(hdmi, None, &[], &saved);
+    assert_eq!(RecoveryOutput::validate(&[unknown]), Err(UnrecognizedOutput));
+    panel.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
+    let changed = RecoveryOutput::classify(panel, Some("panel"), displays, &saved);
+    assert_eq!(RecoveryOutput::validate(&[changed]), Err(UnrecognizedOutput));
+}
+
+#[test]
+fn issue68_recovery_pending_name_never_masks_a_changed_device() {
+    use crate::monitors::DisplayPending;
+    use driver::recovery_source_name;
+    let bound = Some("original");
+    let pending = recovery_source_name(None, bound, bound).unwrap_err();
+    assert!(pending.is::<DisplayPending>());
+    assert!(recovery_source_name(None, None, None).unwrap_err().is::<DisplayPending>());
+    assert_eq!(recovery_source_name(Some("DISPLAY2".into()), bound, bound).unwrap(), "DISPLAY2");
+    for device in [None, Some("replaced")] {
+        for name in [None, Some("DISPLAY2".into())] {
+            let err = recovery_source_name(name, bound, device).unwrap_err();
+            assert!(!err.is::<DisplayPending>());
+            assert_eq!(err.to_string(), "privacy target device changed");
+        }
+    }
+}
+
+#[test]
+fn issue68_only_typed_name_pending_can_defer_post_verify() {
+    use crate::monitors::{DisplayPending, DisplayUnavailable};
+    use driver::{ResuppressFailure, verify_applied_isolation};
+    verify_applied_isolation(Ok("DISPLAY2".into())).unwrap();
+    let pending = anyhow::Error::msg(DisplayPending);
+    let same_text = anyhow!(pending.to_string());
+    verify_applied_isolation(Err(pending.context("await GDI"))).unwrap();
+    for error in [same_text, DisplayUnavailable.into(), LayoutNotReady.into(),
+        driver::recovery_source_name(None, Some("old"), Some("new")).unwrap_err()] {
+        let failure = verify_applied_isolation(Err(error)).unwrap_err();
+        assert_eq!(failure.kind, ResuppressFailure::PostVerifyFailed);
+    }
+}
+
+#[test]
+fn issue68_handoff_and_same_slot_self_heal_replace_the_bound_identity() {
+    let mut a = ActivePrivacy {
+        owner_peer_id: "owner".into(), target_vdisp_id: "old".into(), had_physical: true,
+        target_device_path: Some("old-device".into()), popout_parent: None, handoff: None,
+        created_vdisp_id: None, saved_paths: vec![], saved_modes: vec![],
+        icon_snap: None, auto_guard_pause: None, input_blocker: None, overlay_guard: None, lock_failed: false,
+        resuppress_budget: ResuppressBudget::default(),
+    };
+    let target = issue68_privacy_target();
+    a.bind_target(&target, Some("new-device".into()));
+    assert_eq!(a.target_vdisp_id, target.id);
+    assert_eq!(a.target_device_path.as_deref(), Some("new-device"));
+    a.bind_target(&target, None);
+    assert_eq!(a.target_vdisp_id, target.id);
+    assert_eq!(a.target_device_path, None);
+    a.remember_recovery_device("other", &target.id, "wrong-owner");
+    a.remember_recovery_device("owner", "old", "wrong-slot");
+    assert_eq!(a.target_device_path, None);
+    a.remember_recovery_device("owner", &target.id, "verified");
+    a.remember_recovery_device("owner", &target.id, "replacement");
+    assert_eq!(a.target_device_path.as_deref(), Some("verified"));
+}
+
+#[test]
+fn issue68_recovery_registration_rejects_replacement_or_expiry() {
+    use crate::vdisplay::DisplaySource;
+    let original = issue68_privacy_target();
     let valid = |d| driver::recovery_target(&[d], &original).is_ok();
     assert!(valid(VirtualDisplayInfo { device_name: "DISPLAY2".into(), ..original.clone() }));
     assert!(!valid(VirtualDisplayInfo { target_id: 6, ..original.clone() }));
@@ -245,9 +385,10 @@ fn waiting_disconnect_cannot_restore_across_owner_reconnect() {
     let owner = "stale-disconnect-test";
     *p.inner.state.lock().unwrap() = Some(ActivePrivacy {
         owner_peer_id: owner.into(), target_vdisp_id: "v1".into(), had_physical: true,
+        target_device_path: None,
         popout_parent: None, handoff: None, created_vdisp_id: None,
         saved_paths: vec![], saved_modes: vec![], icon_snap: None, auto_guard_pause: None,
-        input_blocker: None, lock_failed: false, resuppress_budget: ResuppressBudget::default(),
+        input_blocker: None, overlay_guard: None, lock_failed: false, resuppress_budget: ResuppressBudget::default(),
     });
     assert!(p.current_disconnect(0, owner).is_some());
     let held = p.inner.op_lock.lock().unwrap();
@@ -257,6 +398,75 @@ fn waiting_disconnect_cannot_restore_across_owner_reconnect() {
     drop(held);
     assert!(!timer.join().unwrap());
     assert!(p.current_disconnect(1, "different-peer").is_none());
+}
+
+#[test]
+fn takeover_rebinds_active_cover_and_supersedes_disconnects() {
+    let p = PrivacyController::new(PathBuf::from("takeover-active-test.key"), false, None);
+    *p.inner.state.lock().unwrap() = Some(ActivePrivacy {
+        owner_peer_id: "old".into(), target_vdisp_id: "v1".into(), target_device_path: None,
+        had_physical: true, popout_parent: None, handoff: None, created_vdisp_id: Some("v1".into()),
+        saved_paths: vec![], saved_modes: vec![], icon_snap: None, auto_guard_pause: None,
+        input_blocker: None, overlay_guard: None, lock_failed: false, resuppress_budget: ResuppressBudget::default(),
+    });
+    let old_session = p.session_generation();
+    let old_grace = p.inner.grace_gen.load(Ordering::SeqCst);
+    for (from, to) in [("unrelated", "new"), ("old", "old")] {
+        p.transfer_owner(from, to);
+        assert_eq!(p.session_generation(), old_session);
+        assert!(p.current_disconnect(old_grace, "old").is_some());
+    }
+    p.transfer_owner("old", "new");
+    assert!(p.is_active());
+    assert_eq!(p.protected_display().as_deref(), Some("v1"));
+    assert_ne!(p.session_generation(), old_session);
+    assert_ne!(p.inner.grace_gen.load(Ordering::SeqCst), old_grace);
+    assert!(p.current_disconnect(old_grace, "old").is_none());
+    assert!(p.current_disconnect(old_grace, "new").is_none());
+    p.disconnect_generation(old_session, Some("old")).unwrap();
+    assert!(p.prepare_primary("old", true).is_err());
+    assert!(p.prepare_primary("new", true).unwrap());
+}
+
+#[test]
+fn takeover_moves_only_owned_recovery_and_preserves_lock_requirement() {
+    let p = PrivacyController::new(PathBuf::from("takeover-recovery-test.key"), false, None);
+    for owner in [None, Some("third"), Some("old")] {
+        *p.inner.recovery.lock().unwrap() = Some(PendingRestore {
+            owner: owner.map(str::to_owned), target: Some("v1".into()), lock_first: true, keep_extra: None,
+        });
+        let old = p.session_generation();
+        let old_watch = p.inner.recovery_gen.load(Ordering::SeqCst);
+        p.transfer_owner("old", "new");
+        let matched = owner == Some("old");
+        assert_eq!(p.session_generation() != old, matched);
+        assert_eq!(p.inner.recovery_gen.load(Ordering::SeqCst) != old_watch, matched);
+        if matched { p.disconnect_generation(old, Some("old")).unwrap(); }
+        let recovery = p.inner.recovery.lock().unwrap();
+        let pending = recovery.as_ref().unwrap();
+        assert_eq!(pending.owner.as_deref(), if matched { Some("new") } else { owner });
+        assert_eq!(pending.target.as_deref(), Some("v1"));
+        assert!(pending.lock_first);
+    }
+}
+
+#[test]
+fn takeover_cancels_only_the_old_peers_standalone_lock() {
+    let p = PrivacyController::new(PathBuf::from("takeover-idle-test.key"), false, None);
+    *p.inner.pending_lock_peer.lock().unwrap() = Some("old".into());
+    let old = p.inner.grace_gen.load(Ordering::SeqCst);
+    p.transfer_owner("other", "new");
+    p.transfer_owner("old", "old");
+    assert_eq!(p.inner.pending_lock_peer.lock().unwrap().as_deref(), Some("old"));
+    assert_eq!(p.inner.grace_gen.load(Ordering::SeqCst), old);
+    p.transfer_owner("old", "new");
+    assert!(p.inner.pending_lock_peer.lock().unwrap().is_none());
+    let next = p.inner.grace_gen.load(Ordering::SeqCst);
+    assert_ne!(next, old);
+    // Even an ABA (an unrelated, later lock for the original owner) cannot revive this worker.
+    *p.inner.pending_lock_peer.lock().unwrap() = Some("old".into());
+    assert!(p.claim_idle_disconnect(old, "old").is_none());
+    assert!(p.claim_idle_disconnect(next, "old").is_some());
 }
 
 #[test]
@@ -1066,4 +1276,46 @@ fn issue68_resuppress_budget_uses_monotonic_sliding_window() {
     // After all prior writes expire, the full budget is available again.
     let t_reset = t_open + RESUPPRESS_WINDOW;
     assert_eq!(budget.remaining(t_reset), MAX_RESUPPRESSIONS_PER_WINDOW);
+}
+
+#[test]
+fn issue68_overlay_signal_parsing_and_monitor_rect_normalization() {
+    use super::overlay::{OverlaySignal, normalize_monitor_rects, parse_overlay_signal};
+    use windows::Win32::Foundation::RECT;
+
+    assert_eq!(parse_overlay_signal("READY\n"), OverlaySignal::Ready);
+    assert_eq!(parse_overlay_signal("  READY \r\n"), OverlaySignal::Ready);
+    assert_eq!(
+        parse_overlay_signal("ERR SetWindowDisplayAffinity failed\n"),
+        OverlaySignal::Err("SetWindowDisplayAffinity failed".to_owned())
+    );
+    assert_eq!(parse_overlay_signal("ERR\n"), OverlaySignal::Err("unknown error".to_owned()));
+    assert_eq!(parse_overlay_signal("debug line"), OverlaySignal::Other);
+
+    let rects = normalize_monitor_rects(vec![
+        RECT { left: 0, top: 0, right: 2560, bottom: 1440 },
+        RECT { left: -1920, top: 0, right: 0, bottom: 1080 },
+        RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, // duplicate
+        RECT { left: 100, top: 100, right: 100, bottom: 500 }, // zero width
+    ]);
+    assert_eq!(rects.len(), 2);
+    assert_eq!((rects[0].left, rects[0].right), (-1920, 0));
+    assert_eq!((rects[1].left, rects[1].right), (0, 2560));
+}
+
+#[test]
+fn issue68_overlay_mode_flag_and_compat_hint() {
+    let key = std::env::temp_dir()
+        .join(iroh::SecretKey::generate().public().to_string())
+        .join("device.key");
+    let p = PrivacyController::new(key, false, None);
+    assert!(!p.overlay_mode());
+    assert!(!p.is_overlay_active());
+    assert!(!p.overlay_alive());
+    p.set_overlay_mode(true);
+    assert!(p.overlay_mode());
+    p.set_overlay_mode(false);
+    assert!(!p.overlay_mode());
+    let hint = super::driver::overlay_compat_hint();
+    assert!(hint.contains("黑屏遮罩") || hint.contains("Black Overlay"));
 }

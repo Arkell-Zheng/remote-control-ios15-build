@@ -17,12 +17,15 @@ typedef struct {
     void (*copy)(RcCodec *, uint8_t *, uint8_t *, uint8_t *);
     int (*strerror)(int, char *, size_t);
     int (*has_x264)(void);
+    int (*open_ex)(RcCodec **, int, const char *, int, int, int, int);
+    int (*has_encoder)(int);
 } RcAbi;
 
 #define DECLARE(n, fn) extern __typeof__(*(((RcAbi *)0)->fn)) rc_ff##n##_##fn;
 #define ABI(n) \
     DECLARE(n, load) DECLARE(n, open) DECLARE(n, free) DECLARE(n, bitrate) \
-    DECLARE(n, encode) DECLARE(n, decode) DECLARE(n, copy) DECLARE(n, strerror) DECLARE(n, has_x264)
+    DECLARE(n, encode) DECLARE(n, decode) DECLARE(n, copy) DECLARE(n, strerror) DECLARE(n, has_x264) \
+    DECLARE(n, open_ex) DECLARE(n, has_encoder)
 ABI(61)
 ABI(60)
 ABI(59)
@@ -31,7 +34,8 @@ ABI(58)
 #define ENTRY(n, u, s) { \
     "libavcodec.so." #n, "libavutil.so." #u, "libswscale.so." #s, \
     rc_ff##n##_load, rc_ff##n##_open, rc_ff##n##_free, rc_ff##n##_bitrate, \
-    rc_ff##n##_encode, rc_ff##n##_decode, rc_ff##n##_copy, rc_ff##n##_strerror, rc_ff##n##_has_x264 \
+    rc_ff##n##_encode, rc_ff##n##_decode, rc_ff##n##_copy, rc_ff##n##_strerror, rc_ff##n##_has_x264, \
+    rc_ff##n##_open_ex, rc_ff##n##_has_encoder \
 }
 static const RcAbi candidates[] = {
     ENTRY(61, 59, 8), ENTRY(60, 58, 7), ENTRY(59, 57, 6), ENTRY(58, 56, 5)
@@ -61,6 +65,17 @@ int rc_codec_open(RcCodec **out, int w, int h, int fps, int bps) {
     pthread_once(&once, select_abi);
     if (!api) return -ENOENT;
     return api->open(out, w, h, fps, bps);
+}
+
+int rc_codec_open_ex(RcCodec **out, int backend, const char *device, int w, int h, int fps, int bps) {
+    pthread_once(&once, select_abi);
+    if (!api) return -ENOENT;
+    return api->open_ex(out, backend, device, w, h, fps, bps);
+}
+
+int rc_codec_has_encoder(int backend) {
+    pthread_once(&once, select_abi);
+    return api && api->has_encoder(backend);
 }
 
 int rc_codec_strerror(int err, char *buf, size_t len) {

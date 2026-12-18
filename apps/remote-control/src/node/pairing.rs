@@ -41,16 +41,26 @@ pub(super) fn bounded_wan_candidates(addrs: impl IntoIterator<Item = SocketAddr>
     out
 }
 
-pub(super) fn fresh_wan_hints<'a>(st: &'a St, id: &EndpointId) -> Option<&'a [SocketAddr]> {
-    let d = st.store.get(id).filter(|d| !d.tell)?;
-    let p = st.peers.get(id)?;
-    let h = p.wan_hints.as_ref()?;
-    let active = p.conn.as_ref()?;
-    let source = h.source.upgrade()?;
-    (h.received.elapsed() < MEET_WAN_HINT_TTL && source.stable_id() == active.stable_id()
-        && active.remote_id() == *id && active.close_reason().is_none()
-        && h.addrs.iter().all(|a| d.addrs.iter().any(|s| s.ip() == a.ip())))
-        .then_some(h.addrs.as_slice())
+/// Only for dial-live-wan. The current selected path is independent of the
+/// last hello's lifetime, but neither source may introduce a new WAN IP.
+pub(super) fn fresh_wan_hints(st: &St, id: &EndpointId) -> Vec<SocketAddr> {
+    let Some(d) = st.store.get(id).filter(|d| !d.tell) else { return Vec::new() };
+    let Some(p) = st.peers.get(id) else { return Vec::new() };
+    let Some(active) = p.conn.as_ref() else { return Vec::new() };
+    if active.remote_id() != *id || active.close_reason().is_some() { return Vec::new(); }
+
+    let hints = p.wan_hints.as_ref().filter(|h|
+        h.received.elapsed() < MEET_WAN_HINT_TTL
+            && h.source.upgrade().is_some_and(|source| source.stable_id() == active.stable_id())
+    ).map_or(&[][..], |h| h.addrs.as_slice());
+    live_wan_candidates(&d.addrs, net::direct_addr(active), hints)
+}
+
+pub(super) fn live_wan_candidates(
+    saved: &[SocketAddr], selected: Option<SocketAddr>, hints: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    bounded_wan_candidates(selected.into_iter().chain(hints.iter().copied())
+        .filter(|a| saved.iter().any(|s| s.ip() == a.ip())))
 }
 
 impl Shared {

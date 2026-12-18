@@ -7,6 +7,7 @@ struct PcKeyboardView: View {
     @ObservedObject var modifiers: KeyModifiers
     /// The PC rows, or a Mac host's (`MacKeyboardLayout.rows`).
     var rows: [[PcKeyboardLayout.Key]] = PcKeyboardLayout.rows
+    var hapticLevel: HapticLevel = .medium
     let onKey: (Int) -> Void
 
     static let gap: CGFloat = 5
@@ -14,7 +15,7 @@ struct PcKeyboardView: View {
     var body: some View {
         VStack(spacing: Self.gap) {
             ForEach(rows.indices, id: \.self) { index in
-                PcKeyRow(keys: rows[index], modifiers: modifiers, onKey: onKey)
+                PcKeyRow(keys: rows[index], modifiers: modifiers, hapticLevel: hapticLevel, onKey: onKey)
             }
         }
     }
@@ -23,6 +24,7 @@ struct PcKeyboardView: View {
 private struct PcKeyRow: View {
     let keys: [PcKeyboardLayout.Key]
     @ObservedObject var modifiers: KeyModifiers
+    let hapticLevel: HapticLevel
     let onKey: (Int) -> Void
 
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -35,6 +37,7 @@ private struct PcKeyRow: View {
                         key: key,
                         shifted: modifiers.shiftActive,
                         state: key.modifier ? modifiers.state(key.scan) : .off,
+                        hapticLevel: hapticLevel,
                         onPress: { press(key) },
                         onLock: { modifiers.lock(key.scan) }
                     )
@@ -69,6 +72,7 @@ private struct PcKeyCap: View {
     let key: PcKeyboardLayout.Key
     let shifted: Bool
     let state: ModifierState
+    let hapticLevel: HapticLevel
     let onPress: () -> Void
     /// Locks a modifier key at once (accessibility action 锁定).
     let onLock: () -> Void
@@ -94,7 +98,7 @@ private struct PcKeyCap: View {
                     .onChanged { _ in
                         guard !pressed else { return }
                         pressed = true
-                        UISelectionFeedbackGenerator().selectionChanged()
+                        playFeedbackHaptic(level: hapticLevel, style: .selection)
                         onPress()
                         if key.repeats {
                             let r = KeyRepeater(action: onPress)

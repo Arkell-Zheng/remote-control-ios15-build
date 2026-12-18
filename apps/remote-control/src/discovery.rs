@@ -96,25 +96,148 @@ pub(crate) fn is_virtual_adapter_label(label: &str) -> bool {
         || name.strip_prefix("bridge").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Known virtual LAN / overlay VPN brands (ZeroTier, Tailscale, EasyTier, etc.).
+pub(crate) fn virtual_lan_brand(label_lower: &str) -> Option<&'static str> {
+    const BRANDS: [(&str, &str); 7] = [
+        ("tailscale", "Tailscale"),
+        ("easytier", "EasyTier"),
+        ("zerotier", "ZeroTier"),
+        ("radmin", "Radmin VPN"),
+        ("hamachi", "Hamachi"),
+        ("nebula", "Nebula"),
+        ("headscale", "Headscale"),
+    ];
+    BRANDS
+        .iter()
+        .find(|(k, _)| label_lower.contains(k))
+        .map(|(_, name)| *name)
+}
+
+/// Whether an adapter looks like a TUN/VPN/proxy tunnel interface.
+pub(crate) fn is_tun_adapter_with_tunnel(label_lower: &str, is_tunnel_type: bool) -> bool {
+    const SUBSTRS: [&str; 36] = [
+        "wintun",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "singbox",
+        "v2ray",
+        "xray",
+        "nekoray",
+        "flclash",
+        "clash verge",
+        "clash-verge",
+        "shadowsocks",
+        "wireguard",
+        "openvpn",
+        "tap-windows",
+        "nordlynx",
+        "mullvad",
+        "cloudflare warp",
+        "letsvpn",
+        "sangfor",
+        "easyconnect",
+        "atrust",
+        "anyconnect",
+        "globalprotect",
+        "fortinet",
+        "fortissl",
+        "softether",
+        "hillstone",
+        "sslvpn",
+        "pulse secure",
+        "ivanti",
+        "netextender",
+        "sonicwall",
+        "uu accelerator",
+        "netease uu",
+        "leigod",
+    ];
+    if SUBSTRS.iter().any(|k| label_lower.contains(k))
+        || label_lower.contains("uu加速器")
+        || label_lower.contains("biubiu")
+    {
+        return true;
+    }
+    let has_token = label_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "tun" | "utun" | "meta" | "warp" | "mihomo" | "clash"));
+    has_token || is_tunnel_type
+}
+
+pub(crate) fn is_tun_adapter(label_lower: &str, if_type: netdev::interface::types::InterfaceType) -> bool {
+    use netdev::interface::types::InterfaceType;
+    is_tun_adapter_with_tunnel(
+        label_lower,
+        matches!(if_type, InterfaceType::Tunnel | InterfaceType::ProprietaryVirtual),
+    )
+}
+
+/// Whether an adapter is a virtual LAN overlay (ZeroTier/Tailscale/EasyTier/...)
+/// or a TUN/VPN tunnel interface. Unlike local VM bridges, these may still reach
+/// remote peers, so they are deprioritized below physical LAN rather than dropped.
+pub(crate) fn is_overlay_or_tun_with_tunnel(label: &str, is_tunnel_type: bool) -> bool {
+    let lower = label.to_lowercase();
+    virtual_lan_brand(&lower).is_some() || is_tun_adapter_with_tunnel(&lower, is_tunnel_type)
+}
+
+pub(crate) fn is_overlay_or_tun_adapter(label: &str, if_type: netdev::interface::types::InterfaceType) -> bool {
+    use netdev::interface::types::InterfaceType;
+    is_overlay_or_tun_with_tunnel(
+        label,
+        matches!(if_type, InterfaceType::Tunnel | InterfaceType::ProprietaryVirtual),
+    )
+}
+
+pub(crate) fn format_interface_label(name: &str, friendly: Option<&str>, desc: Option<&str>) -> String {
+    format!("{name} {} {}", friendly.unwrap_or(""), desc.unwrap_or(""))
+}
+
+pub(crate) fn interface_label(i: &netdev::Interface) -> String {
+    format_interface_label(&i.name, i.friendly_name.as_deref(), i.description.as_deref())
+}
+
+pub(crate) fn interface_rank(label: &str, if_type: netdev::interface::types::InterfaceType, has_gateway: bool) -> u8 {
+    if is_virtual_adapter_label(label) || is_overlay_or_tun_adapter(label, if_type) {
+        2
+    } else if has_gateway {
+        0
+    } else {
+        1
+    }
+}
+
 pub(crate) fn usable_ipv4(addr: Ipv4Addr) -> bool {
     !addr.is_loopback() && !addr.is_link_local() && !matches!(addr.octets(), [198, 18..=19, ..])
 }
 
-#[cfg(test)]
-#[test]
-fn local_bridges_and_fake_ip_ranges_do_not_fill_connection_codes() {
-    for label in ["vethffab", "virbr0", "br-2ed1", "VMnet8", "vboxnet0", "bridge100"] {
-        assert!(is_virtual_adapter_label(label), "{label}");
+    #[cfg(test)]
+    #[test]
+    fn local_bridges_and_fake_ip_ranges_do_not_fill_connection_codes() {
+        for label in ["vethffab", "virbr0", "br-2ed1", "VMnet8", "vboxnet0", "bridge100"] {
+            assert!(is_virtual_adapter_label(label), "{label}");
+        }
+        for label in ["wlan0", "utun2", "tailscale0", "ZeroTier One", "Ethernet Wireless Bridge"] {
+            assert!(!is_virtual_adapter_label(label), "{label}");
+        }
+        for ip in ["198.18.0.1", "198.19.255.254", "169.254.2.4", "127.0.0.1"] {
+            assert!(!usable_ipv4(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(usable_ipv4("198.20.0.1".parse().unwrap()));
+        assert!(usable_ipv4("100.64.1.3".parse().unwrap()));
     }
-    for label in ["wlan0", "utun2", "tailscale0", "Ethernet Wireless Bridge"] {
-        assert!(!is_virtual_adapter_label(label), "{label}");
+
+    #[cfg(test)]
+    #[test]
+    fn physical_adapters_outrank_virtual_lan_and_tun_even_with_gateway() {
+        use netdev::interface::types::InterfaceType;
+        assert_eq!(interface_rank("eth0 Ethernet", InterfaceType::Ethernet, true), 0);
+        assert_eq!(interface_rank("eth1 Direct Link", InterfaceType::Ethernet, false), 1);
+        assert_eq!(interface_rank("ZeroTier One [abcd]", InterfaceType::Ethernet, true), 2);
+        assert_eq!(interface_rank("Tailscale Tunnel", InterfaceType::Tunnel, true), 2);
+        assert_eq!(interface_rank("EasyTier", InterfaceType::Ethernet, false), 2);
+        assert_eq!(interface_rank("Mihomo Meta", InterfaceType::Tunnel, true), 2);
     }
-    for ip in ["198.18.0.1", "198.19.255.254", "169.254.2.4", "127.0.0.1"] {
-        assert!(!usable_ipv4(ip.parse().unwrap()), "{ip}");
-    }
-    assert!(usable_ipv4("198.20.0.1".parse().unwrap()));
-    assert!(usable_ipv4("100.64.1.3".parse().unwrap()));
-}
 
 /// This computer's IPv4 networks: `(own address, broadcast address, priority rank)`.
 /// Lower rank wins when the same peer answers on multiple interfaces:
@@ -125,19 +248,8 @@ fn networks() -> Vec<(Ipv4Addr, Ipv4Addr, u8)> {
         if !i.is_up() || i.is_loopback() {
             continue;
         }
-        let label = format!(
-            "{} {} {}",
-            i.name,
-            i.friendly_name.as_deref().unwrap_or(""),
-            i.description.as_deref().unwrap_or("")
-        );
-        let rank = if is_virtual_adapter_label(&label) {
-            2
-        } else if i.gateway.is_some() {
-            0
-        } else {
-            1
-        };
+        let label = interface_label(&i);
+        let rank = interface_rank(&label, i.if_type, i.gateway.is_some());
         for n in &i.ipv4 {
             if n.prefix_len() < 32 && usable_ipv4(n.addr()) {
                 v.push((n.addr(), n.broadcast(), rank));

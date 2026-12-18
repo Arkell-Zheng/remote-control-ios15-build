@@ -102,7 +102,15 @@ impl ClipSession {
             return;
         }
         let (seq, seen, format, len) = decode_stream_header(&head);
-        if !validate_payload(format, len) {
+        #[cfg(target_os = "android")]
+        let supported = match format {
+            FORMAT_TEXT => (1..=256 * 1024).contains(&len),
+            FORMAT_PNG => (1..=16 << 20).contains(&len),
+            _ => false,
+        };
+        #[cfg(not(target_os = "android"))]
+        let supported = validate_payload(format, len);
+        if !supported {
             let _ = r.stop(0u32.into());
             return;
         }

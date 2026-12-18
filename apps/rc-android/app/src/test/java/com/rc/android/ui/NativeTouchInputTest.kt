@@ -167,7 +167,7 @@ class NativeTouchInputTest {
         )
         // Stationary single-finger hold with jitter inside deadzone fires haptic once.
         input.frame(1, 0, 1, { 1 }) { _, _ -> .5f to .5f }
-        assertEquals(800L, delayedMs)
+        assertEquals(580L, delayedMs)
         input.frame(1, -1, 2, { 1 }) { _, _ -> .501f to .5f }
         checkNotNull(delayed).run()
         assertEquals(1, haptics)

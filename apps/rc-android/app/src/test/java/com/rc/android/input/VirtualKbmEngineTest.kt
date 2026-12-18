@@ -1,7 +1,9 @@
 package com.rc.android.input
 
+import android.content.ContentResolver
 import android.content.Context
 import android.content.ContextWrapper
+import com.rc.android.model.HapticLevel
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.math.cos
@@ -962,74 +964,172 @@ class VirtualKbmEngineTest : KbmInputSink, KbmTimerScheduler {
         expect()
     }
 
-    @Test fun resolveKbmHapticMapsLevelsAndCuesToGamepadHaptics() {
-        // OFF returns null for all cues
-        for (cue in KbmHapticCue.entries) {
-            assertNull(resolveKbmHaptic(KbmControlHaptic.OFF, cue))
-        }
+    @Test fun kbmControlHapticMapsDirectlyToUnifiedHapticLevel() {
+        assertEquals(HapticLevel.OFF, KbmControlHaptic.OFF.toHapticLevel())
+        assertEquals(HapticLevel.LIGHT, KbmControlHaptic.LIGHT.toHapticLevel())
+        assertEquals(HapticLevel.MEDIUM, KbmControlHaptic.MEDIUM.toHapticLevel())
+        assertEquals(HapticLevel.STRONG, KbmControlHaptic.STRONG.toHapticLevel())
+    }
 
-        // Level -> HapticStyle & strength
-        val keyLight = resolveKbmHaptic(KbmControlHaptic.LIGHT, KbmHapticCue.KEY_CLICK)!!
-        assertEquals(ResolvedHaptic(HapticRole.FACE, 0.35f, HapticStyle.SOFT), keyLight)
+    @Test fun hapticsPlayerIgnoresOffDoesNotThrottleRapidCallsAndPreviewDoesNotBlockNextPlay() {
+        VirtualGamepadHaptics.resetArbitrationForTest()
+        try {
+            // Count dispatches entering VirtualGamepadHaptics.play past the OFF guard.
+            var dispatches = 0
+            val innerContext = object : ContextWrapper(null) {
+                override fun getApplicationContext(): Context = this
+                override fun getContentResolver(): ContentResolver? = null
+                override fun getSystemService(name: String): Any? = null
+            }
+            val appContext = object : ContextWrapper(null) {
+                override fun getApplicationContext(): Context {
+                    dispatches++
+                    return innerContext
+                }
+            }
+            val context = object : ContextWrapper(null) {
+                override fun getApplicationContext(): Context = appContext
+            }
+            val player = VirtualKbmHapticsPlayer(context)
+            assertEquals(0, dispatches)
 
-        val keyMed = resolveKbmHaptic(KbmControlHaptic.MEDIUM, KbmHapticCue.KEY_CLICK)!!
-        assertEquals(ResolvedHaptic(HapticRole.FACE, 0.60f, HapticStyle.CRISP), keyMed)
+            // OFF does nothing across all overloads.
+            player.play(KbmControlHaptic.OFF, KbmHapticCue.KEY_CLICK)
+            player.play(HapticLevel.OFF)
+            player.playPreview(KbmControlHaptic.OFF)
+            assertEquals(0, dispatches)
 
-        val keyStrong = resolveKbmHaptic(KbmControlHaptic.STRONG, KbmHapticCue.KEY_CLICK)!!
-        assertEquals(ResolvedHaptic(HapticRole.FACE, 1.00f, HapticStyle.HEAVY), keyStrong)
+            // Rapid consecutive calls within 17ms are NOT dropped.
+            player.play(KbmControlHaptic.LIGHT, KbmHapticCue.KEY_CLICK)
+            assertEquals(1, dispatches)
+            advance(5)
+            player.play(KbmControlHaptic.STRONG, KbmHapticCue.TRIGGER_HEAVY)
+            assertEquals(2, dispatches)
+            advance(12)
+            player.play(HapticLevel.MEDIUM)
+            assertEquals(3, dispatches)
 
-        // Cue -> HapticRole mapping
-        assertEquals(
-            ResolvedHaptic(HapticRole.SHOULDER, 1.00f, HapticStyle.HEAVY),
-            resolveKbmHaptic(KbmControlHaptic.STRONG, KbmHapticCue.TRIGGER_HEAVY),
-        )
-        assertEquals(
-            ResolvedHaptic(HapticRole.FACE, 0.60f, HapticStyle.CRISP),
-            resolveKbmHaptic(KbmControlHaptic.MEDIUM, KbmHapticCue.WHEEL_OPEN),
-        )
-        for (edgeCue in listOf(
-            KbmHapticCue.WHEEL_TICK,
-            KbmHapticCue.STICK_EDGE,
-            KbmHapticCue.TURBO_PULSE,
-            KbmHapticCue.LOOK_TOUCH,
-        )) {
-            assertEquals(
-                ResolvedHaptic(HapticRole.STICK_EDGE, 0.35f, HapticStyle.SOFT),
-                resolveKbmHaptic(KbmControlHaptic.LIGHT, edgeCue),
-            )
+            // Preview fires immediately and does NOT block the next play.
+            player.playPreview(KbmControlHaptic.STRONG)
+            assertEquals(4, dispatches)
+            advance(1)
+            player.play(KbmControlHaptic.MEDIUM, KbmHapticCue.WHEEL_TICK)
+            assertEquals(5, dispatches)
+        } finally {
+            VirtualGamepadHaptics.resetArbitrationForTest()
         }
     }
 
-    @Test fun perControlHapticsThrottleAt18msIgnoreOffAndLetPreviewBypass() {
-        // Count dispatches at the hardware boundary, without a device vibrator.
-        var dispatches = 0
-        val context = object : ContextWrapper(null) {
-            override fun getApplicationContext(): Context = this
-            override fun getSystemService(name: String): Any? {
-                dispatches++
-                return null
-            }
-        }
-        val player = VirtualKbmHapticsPlayer(context) { now }
-        player.play(KbmControlHaptic.OFF, KbmHapticCue.KEY_CLICK)
-        player.play(KbmControlHaptic.LIGHT, KbmHapticCue.KEY_CLICK)
-        assertEquals(1, dispatches)
-        advance(17)
-        player.play(KbmControlHaptic.STRONG, KbmHapticCue.TRIGGER_HEAVY)
-        player.playPreview(KbmControlHaptic.OFF)
-        assertEquals(1, dispatches)
+    @Test fun blankAreaHapticsFireOnFpsDownHoldAndMmoDragThreshold() {
+        val blankCues = mutableListOf<KbmHapticCue>()
+        val blankEngine = DefaultKbmGestureEngine(
+            sink = this,
+            scheduler = this,
+            onBlankHaptic = { cue -> blankCues += cue },
+        )
+
+        // FPS_LOOK: down fires LOOK_TOUCH once; short tap UP does not fire again; 220ms hold fires KEY_CLICK once.
+        val fpsProfile = KbmProfile(
+            "fps", "FPS", false, KbmCameraMode.FPS_LOOK,
+            blankTapMode = KbmBlankTapMode.LEFT,
+        )
+        blankEngine.updateConfig(fpsProfile, viewport, false)
+
+        assertTrue(blankEngine.onPointerDown(1, 800f, 250f, now))
+        assertEquals(listOf(KbmHapticCue.LOOK_TOUCH), blankCues)
+        advance(100)
+        assertTrue(blankEngine.onPointerUp(1, 800f, 250f, now))
+        assertEquals(listOf(KbmHapticCue.LOOK_TOUCH), blankCues)
+        blankCues.clear()
+
+        assertTrue(blankEngine.onPointerDown(2, 800f, 250f, now))
+        assertEquals(listOf(KbmHapticCue.LOOK_TOUCH), blankCues)
+        advance(219)
+        assertEquals(listOf(KbmHapticCue.LOOK_TOUCH), blankCues)
         advance(1)
-        player.play(KbmControlHaptic.MEDIUM, KbmHapticCue.WHEEL_TICK)
-        assertEquals(2, dispatches)
-        advance(1)
-        player.playPreview(KbmControlHaptic.STRONG)
-        assertEquals(3, dispatches)
-        advance(17)
-        player.play(KbmControlHaptic.LIGHT, KbmHapticCue.TURBO_PULSE)
-        assertEquals(3, dispatches)
-        advance(1)
-        player.play(KbmControlHaptic.LIGHT, KbmHapticCue.TURBO_PULSE)
-        assertEquals(4, dispatches)
+        assertEquals(listOf(KbmHapticCue.LOOK_TOUCH, KbmHapticCue.KEY_CLICK), blankCues)
+        blankEngine.onPointerMove(2, 820f, 240f, now)
+        blankEngine.onPointerUp(2, 820f, 240f, now)
+        assertEquals(listOf(KbmHapticCue.LOOK_TOUCH, KbmHapticCue.KEY_CLICK), blankCues)
+        blankCues.clear()
+
+        // MMO_BLANK_RMB: passive down and 5dp move emit nothing; 6dp drag emits LOOK_TOUCH once.
+        val mmoProfile = KbmProfile("mmo", "MMO", false, KbmCameraMode.MMO_BLANK_RMB)
+        blankEngine.updateConfig(mmoProfile, viewport, false)
+
+        assertFalse(blankEngine.onPointerDown(3, 800f, 250f, now))
+        assertFalse(blankEngine.onPointerMove(3, 805f, 250f, now))
+        assertTrue(blankCues.isEmpty())
+        assertTrue(blankEngine.onPointerMove(3, 806f, 250f, now))
+        assertEquals(listOf(KbmHapticCue.LOOK_TOUCH), blankCues)
+        assertTrue(blankEngine.onPointerMove(3, 820f, 250f, now))
+        assertTrue(blankEngine.onPointerUp(3, 820f, 250f, now))
+        assertEquals(listOf(KbmHapticCue.LOOK_TOUCH), blankCues)
+    }
+
+    @Test fun wheelSameStepExpandDedupesOpenTickAndLockedTapChecksBinding() {
+        val cues = mutableListOf<Pair<KbmHapticCue, KbmControlHaptic>>()
+        val wheelEngine = DefaultKbmGestureEngine(
+            sink = this,
+            scheduler = this,
+            onHaptic = { cue, level -> cues += cue to level },
+        )
+        val partialWheel = KbmControl(
+            id = "wheel",
+            type = KbmControlType.WHEEL,
+            x = 50f,
+            y = 50f,
+            haptic = KbmControlHaptic.MEDIUM,
+            sectors = listOf(
+                KbmWheelSector(0, KbmBinding(listOf("1"))),
+                KbmWheelSector(1, null),
+            ),
+        )
+        val profile = KbmProfile(
+            "p", "Profile", false, KbmCameraMode.PASSTHROUGH,
+            layouts = KbmLayouts(listOf(partialWheel), listOf(partialWheel)),
+        )
+        wheelEngine.updateConfig(profile, viewport, false)
+
+        // Move-triggered expand into sector 0 emits WHEEL_OPEN only (no same-step WHEEL_TICK).
+        wheelEngine.onPointerDown(1, 500f, 250f, now)
+        wheelEngine.onPointerMove(1, 500f, 190f, now)
+        assertEquals(0, wheelEngine.snapshot.value.wheelHighlightSector)
+        assertEquals(listOf(KbmHapticCue.WHEEL_OPEN to KbmControlHaptic.MEDIUM), cues)
+        cues.clear()
+        // Subsequent real sector change to sector 1 emits WHEEL_TICK.
+        wheelEngine.onPointerMove(1, 550f, 220f, now)
+        assertEquals(1, wheelEngine.snapshot.value.wheelHighlightSector)
+        assertEquals(listOf(KbmHapticCue.WHEEL_TICK to KbmControlHaptic.MEDIUM), cues)
+        wheelEngine.onPointerUp(1, 550f, 220f, now)
+        cues.clear()
+
+        // 140ms timer expand with pre-positioned finger in sector 0 emits WHEEL_OPEN only.
+        wheelEngine.onPointerDown(2, 500f, 240f, now)
+        wheelEngine.onPointerMove(2, 500f, 234f, now)
+        advance(140)
+        assertEquals(0, wheelEngine.snapshot.value.wheelHighlightSector)
+        assertEquals(listOf(KbmHapticCue.WHEEL_OPEN to KbmControlHaptic.MEDIUM), cues)
+        cues.clear()
+        wheelEngine.onPointerMove(2, 550f, 220f, now)
+        assertEquals(listOf(KbmHapticCue.WHEEL_TICK to KbmControlHaptic.MEDIUM), cues)
+        wheelEngine.onPointerUp(2, 550f, 220f, now)
+        cues.clear()
+
+        // Tap-locked wheel: empty sector (sector 1) emits no KEY_CLICK; bound sector (sector 0) emits KEY_CLICK.
+        wheelEngine.onPointerDown(3, 500f, 250f, now)
+        wheelEngine.onPointerUp(3, 500f, 250f, now)
+        cues.clear()
+        wheelEngine.onPointerDown(4, 550f, 220f, now)
+        wheelEngine.onPointerUp(4, 550f, 220f, now)
+        assertTrue(cues.isEmpty())
+
+        wheelEngine.onPointerDown(5, 500f, 250f, now)
+        wheelEngine.onPointerUp(5, 500f, 250f, now)
+        cues.clear()
+        wheelEngine.onPointerDown(6, 500f, 190f, now)
+        wheelEngine.onPointerUp(6, 500f, 190f, now)
+        assertEquals(listOf(KbmHapticCue.KEY_CLICK to KbmControlHaptic.MEDIUM), cues)
     }
 
     @Test fun engineEmitsExactHapticCuesWithoutHoldOrDragSpam() {

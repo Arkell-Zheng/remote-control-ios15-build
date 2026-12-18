@@ -16,6 +16,38 @@ internal const val THREE_FINGER_TAP_MAX_MS = 280L
 
 internal data class TouchPoint(val id: Long, val pos: Offset, val uptimeMs: Long = 0L)
 
+/** Event-local slots. Gesture anchors that outlive an event must snapshot their values. */
+internal class TouchPointBuffer {
+    class Slot(var id: Long, var pos: Offset, var uptimeMs: Long) {
+        fun snapshot() = TouchPoint(id, pos, uptimeMs)
+    }
+
+    private val slots = ArrayList<Slot>(4)
+    var size = 0
+        private set
+
+    operator fun get(index: Int) = slots[index]
+    fun clear() { size = 0 }
+    fun add(id: Long, pos: Offset, uptimeMs: Long) {
+        if (size == slots.size) slots.add(Slot(id, pos, uptimeMs)) else {
+            val slot = slots[size]
+            slot.id = id
+            slot.pos = pos
+            slot.uptimeMs = uptimeMs
+        }
+        size++
+    }
+
+    fun indexOfId(id: Long): Int {
+        for (i in 0 until size) if (slots[i].id == id) return i
+        return -1
+    }
+}
+
+private fun List<TouchPoint>.toBuffer() = TouchPointBuffer().also { buffer ->
+    for (point in this) buffer.add(point.id, point.pos, point.uptimeMs)
+}
+
 internal data class TwoFingerPolicy(
     val anchorCursorOnScrollStart: Boolean,
     val recenterCursorOnPinch: Boolean,
@@ -55,28 +87,40 @@ internal class WheelCarry {
 
 /** Velocity over the last 60 ms of hardware time, interpolating the oldest interval. */
 private class MotionWindow {
-    private data class Sample(val pos: Offset, val ms: Long)
-    private val samples = ArrayDeque<Sample>()
+    // Monotonic hardware milliseconds, equal timestamps coalesced: at most 60 distinct
+    // in-window positions, one interpolation anchor and one incoming sample.
+    private val times = LongArray(64)
+    private val xs = FloatArray(times.size)
+    private val ys = FloatArray(times.size)
+    private var first = 0
+    private var last = 0
+    private fun next(index: Int) = (index + 1) % times.size
+
+    private fun put(pos: Offset, ms: Long) {
+        xs[last] = pos.x
+        ys[last] = pos.y
+        times[last] = ms
+    }
 
     fun reset(pos: Offset, ms: Long) {
-        samples.clear()
-        samples.addLast(Sample(pos, ms))
+        first = 0
+        last = 0
+        put(pos, ms)
     }
 
     fun sample(pos: Offset, ms: Long): Offset {
-        if (samples.last().ms == ms) samples.removeLast()
-        samples.addLast(Sample(pos, ms))
+        if (times[last] != ms) last = next(last)
+        put(pos, ms)
         val cutoff = ms - 60L
-        while (samples.size > 1 && samples[1].ms <= cutoff) samples.removeFirst()
-        if (samples.size == 1) return Offset.Zero
-        val first = samples.first()
-        if (first.ms >= cutoff) return (pos - first.pos) * (1000f / (ms - first.ms))
-        val second = samples[1]
-        // A stationary contact may have no intervening events. Treat its last known position
-        // as the start of our window, not the full dwell or a synthetic 4 ms motion.
-        if (samples.size == 2) return (pos - first.pos) * (1000f / 60f)
-        val t = (cutoff - first.ms).toFloat() / (second.ms - first.ms)
-        val start = first.pos + (second.pos - first.pos) * t
+        while (first != last && times[next(first)] <= cutoff) first = next(first)
+        if (first == last) return Offset.Zero
+        val firstPos = Offset(xs[first], ys[first])
+        if (times[first] >= cutoff) return (pos - firstPos) * (1000f / (ms - times[first]))
+        val second = next(first)
+        // No intervening events during a dwell: start the window at the last known position.
+        if (second == last) return (pos - firstPos) * (1000f / 60f)
+        val t = (cutoff - times[first]).toFloat() / (times[second] - times[first])
+        val start = firstPos + (Offset(xs[second], ys[second]) - firstPos) * t
         return (pos - start) * (1000f / 60f)
     }
 }
@@ -152,20 +196,20 @@ private class TwoFingerArbitrator(
     first: TouchPoint,
     firstTravel: Float,
     canTap: Boolean,
-    points: List<TouchPoint>,
+    points: TouchPointBuffer,
     private var remoteAllowed: Boolean = true,
 ) {
-    private val downMs = points.first().uptimeMs
+    private val downMs = points[0].uptimeMs
     private val slop = if (downMs - first.uptimeMs <= 60L) 8f * density else touchSlop.coerceIn(8f * density, 10f * density)
     private val pinchThreshold = maxOf(1.25f * slop, explicitPinchSlopPx)
     private val motion = MotionWindow()
     private val scroll = TwoFingerScrollEmitter(density, callbacks)
-    private val tapOrigins = mutableMapOf(first.id to first.pos)
-    private var tapEligible = canTap && firstTravel < slop && points.any { it.id == first.id }
+    private val tapOrigins = TouchPointBuffer().apply { add(first.id, first.pos, first.uptimeMs) }
+    private var tapEligible = canTap && firstTravel < slop && points.indexOfId(first.id) >= 0
     private var tapDownMs = downMs
     private var previousCount = points.size
-    private var a0 = points[0]
-    private var b0 = points[1]
+    private var a0 = points[0].snapshot()
+    private var b0 = points[1].snapshot()
     private var span0 = 0f
     private var startCenter = Offset.Zero
     private var prevCenter = Offset.Zero
@@ -179,26 +223,27 @@ private class TwoFingerArbitrator(
     val visiblePhase: MultiPhase get() = if (remaining != null) MultiPhase.Suspended else phase
 
     init {
-        for (p in points) {
-            tapOrigins.putIfAbsent(p.id, p.pos)
-            observe(p)
+        for (i in 0 until points.size) {
+            val p = points[i]
+            if (tapOrigins.indexOfId(p.id) < 0) tapOrigins.add(p.id, p.pos, p.uptimeMs)
+            observe(p.id, p.pos)
         }
         when {
             points.size == 2 -> rebase(points)
-            points.size == 3 && tapEligible -> phase = MultiPhase.Three
+            points.size in 3..4 && tapEligible -> phase = MultiPhase.Three
             else -> phase = MultiPhase.Ended
         }
     }
 
-    fun observe(point: TouchPoint) {
+    fun observe(id: Long, pos: Offset) {
         if (!tapEligible) return
-        val origin = tapOrigins[point.id]
-        if (origin == null || (point.pos - origin).getDistance() >= slop) tapEligible = false
+        val i = tapOrigins.indexOfId(id)
+        if (i < 0 || (pos - tapOrigins[i].pos).getDistance() >= slop) tapEligible = false
     }
 
-    private fun rebase(points: List<TouchPoint>) {
-        a0 = points[0]
-        b0 = points[1]
+    private fun rebase(points: TouchPointBuffer) {
+        a0 = points[0].snapshot()
+        b0 = points[1].snapshot()
         startCenter = (a0.pos + b0.pos) * 0.5f
         span0 = (a0.pos - b0.pos).getDistance()
         prevCenter = startCenter
@@ -208,36 +253,57 @@ private class TwoFingerArbitrator(
         remaining = null
     }
 
-    fun update(points: List<TouchPoint>, allowRemote: Boolean = true, zoom: Float = 1f) {
+    fun update(points: TouchPointBuffer, allowRemote: Boolean = true, zoom: Float = 1f) {
         if (phase == MultiPhase.Ended) return
         val now = points[0].uptimeMs
         if (!allowRemote) remoteAllowed = false
         val count = points.size
-        if (count > 3 || (count == 3 && phase != MultiPhase.Three)) {
-            if (count != 3 || phase != MultiPhase.Pending || remaining != null ||
+        if (count > 4 || (count >= 3 && phase != MultiPhase.Three)) {
+            if (count !in 3..4 || phase != MultiPhase.Pending || remaining != null ||
                 now - downMs > threeTapMs ||
-                points.none { it.id == a0.id } || points.none { it.id == b0.id }
+                points.indexOfId(a0.id) < 0 || points.indexOfId(b0.id) < 0
             ) {
                 phase = MultiPhase.Ended
                 return
             }
-            val third = points.first { it.id != a0.id && it.id != b0.id }
-            tapOrigins[third.id] = third.pos
+            for (i in 0 until count) {
+                val p = points[i]
+                if (tapOrigins.indexOfId(p.id) < 0) tapOrigins.add(p.id, p.pos, p.uptimeMs)
+            }
             phase = MultiPhase.Three
+        } else if (phase == MultiPhase.Three && count == 4 && previousCount == 3) {
+            var missingOrigin = false
+            for (i in 0 until tapOrigins.size) {
+                if (points.indexOfId(tapOrigins[i].id) < 0) {
+                    missingOrigin = true
+                    break
+                }
+            }
+            if (tapOrigins.size != 3 || remaining != null ||
+                now - downMs > threeTapMs ||
+                missingOrigin
+            ) {
+                phase = MultiPhase.Ended
+                return
+            }
+            for (i in 0 until count) {
+                val p = points[i]
+                if (tapOrigins.indexOfId(p.id) < 0) tapOrigins.add(p.id, p.pos, p.uptimeMs)
+            }
         } else if (count > previousCount) {
             tapEligible = false
         }
         previousCount = count
-        points.forEach(::observe)
+        for (i in 0 until count) observe(points[i].id, points[i].pos)
         if (phase == MultiPhase.Three) {
             if (!tapEligible) phase = MultiPhase.Ended
             return
         }
         val survivor = remaining
         if (count == 1) {
-            val p = points.first()
+            val p = points[0]
             if (survivor == null) {
-                remaining = p
+                remaining = p.snapshot()
             } else if (survivor.id != p.id) {
                 phase = MultiPhase.Ended
             } else if (phase == MultiPhase.Pinch && policy.allowPinchToSinglePanHandoff &&
@@ -258,7 +324,7 @@ private class TwoFingerArbitrator(
             return
         }
         if (survivor != null) {
-            if (now - survivor.uptimeMs > 160L || points.none { it.id == survivor.id }) {
+            if (now - survivor.uptimeMs > 160L || points.indexOfId(survivor.id) < 0) {
                 phase = MultiPhase.Ended
                 return
             }
@@ -366,11 +432,13 @@ internal enum class DirectGesture {
 }
 
 internal interface TrackpadCallbacks : TwoFingerCallbacks {
+    fun confirmedTapUp(nx: Float, ny: Float)
     fun currentCursor(): Pair<Float, Float>
     fun sendMouseMove(nx: Float, ny: Float)
     fun sendMouseButton(button: Int, down: Boolean)
     fun applyTrackpadDelta(dx: Float, dy: Float, dtMs: Float, forceSend: Boolean)
     override fun onScrollStart(anchor: Offset?) {}
+    fun onTapHaptic() {}
     fun onTapDragArmedHaptic()
     fun onLongPressRightBuzz()
     fun onLongPressArmed() {}
@@ -455,10 +523,11 @@ internal class TrackpadGestureController(
         val tap = pendingTap ?: return
         pendingTap = null
         callbacks.cancelPendingTapFlush()
+        callbacks.onTapHaptic()
         callbacks.onRippleAtCursor(isRight = false)
         callbacks.sendMouseMove(tap.cursorX, tap.cursorY)
         callbacks.sendMouseButton(0, true)
-        callbacks.sendMouseButton(0, false)
+        callbacks.confirmedTapUp(tap.cursorX, tap.cursorY)
         callbacks.onReleaseModifiers()
     }
 
@@ -519,14 +588,19 @@ internal class TrackpadGestureController(
         callbacks.onLongPressArmed()
     }
 
-    fun onFingerLift(point: TouchPoint) {
-        multi?.observe(point)
+    fun onFingerLift(point: TouchPoint) = onFingerLift(point.id, point.pos)
+
+    fun onFingerLift(id: Long, pos: Offset) {
+        multi?.observe(id, pos)
     }
 
-    fun onTouchPoints(pressed: List<TouchPoint>, nowMs: Long): Boolean {
+    fun onTouchPoints(pressed: List<TouchPoint>, nowMs: Long): Boolean =
+        onTouchPoints(pressed.toBuffer(), nowMs)
+
+    fun onTouchPoints(pressed: TouchPointBuffer, nowMs: Long): Boolean {
         val eventDtMs = (nowMs - lastEventMs).coerceIn(4L, 32L)
         lastEventMs = nowMs
-        if (pressed.isEmpty()) {
+        if (pressed.size == 0) {
             finishOnAllUp(nowMs)
             return true
         }
@@ -554,7 +628,7 @@ internal class TrackpadGestureController(
             return false
         }
 
-        val pos = pressed.first().pos
+        val pos = pressed[0].pos
         firstTravel = maxOf(firstTravel, (pos - startPos).getDistance())
         when (mode) {
             PadGesture.Pending -> {
@@ -693,6 +767,7 @@ internal class TrackpadGestureController(
 }
 
 internal interface DirectCallbacks : TwoFingerCallbacks {
+    fun confirmedTapUp(pos: Offset)
     fun onMouseTo(pos: Offset)
     fun sendMouseButton(button: Int, down: Boolean)
     fun onLocalPan(dx: Float, dy: Float) {}
@@ -700,6 +775,7 @@ internal interface DirectCallbacks : TwoFingerCallbacks {
     fun onPanFling(velocity: Offset) {}
     fun onHoldArmed(pos: Offset) {}
     fun onHoldCleared() {}
+    fun onTapHaptic() {}
     fun onDragHaptic() {}
     fun onDragStarted(pos: Offset)
     fun onDragMoved(pos: Offset)
@@ -816,12 +892,17 @@ internal class DirectGestureController(
         callbacks.onHoldArmed(startPos)
     }
 
-    fun onFingerLift(point: TouchPoint) {
-        multi?.observe(point)
+    fun onFingerLift(point: TouchPoint) = onFingerLift(point.id, point.pos)
+
+    fun onFingerLift(id: Long, pos: Offset) {
+        multi?.observe(id, pos)
     }
 
-    fun onTouchPoints(pressed: List<TouchPoint>, nowMs: Long, onVideo: Boolean = true): Boolean {
-        if (pressed.isEmpty()) {
+    fun onTouchPoints(pressed: List<TouchPoint>, nowMs: Long, onVideo: Boolean = true): Boolean =
+        onTouchPoints(pressed.toBuffer(), nowMs, onVideo)
+
+    fun onTouchPoints(pressed: TouchPointBuffer, nowMs: Long, onVideo: Boolean = true): Boolean {
+        if (pressed.size == 0) {
             finishOnAllUp(nowMs)
             return true
         }
@@ -849,7 +930,7 @@ internal class DirectGestureController(
                 MultiPhase.Pinch -> DirectGesture.TwoPinch
                 MultiPhase.Three -> DirectGesture.Three
                 MultiPhase.Pan -> {
-                    prevSinglePos = pressed.first().pos
+                    prevSinglePos = pressed[0].pos
                     panMotion.reset(prevSinglePos, nowMs)
                     panVelocity = Offset.Zero
                     DirectGesture.Pan
@@ -859,7 +940,7 @@ internal class DirectGestureController(
             return false
         }
 
-        val pos = pressed.first().pos
+        val pos = pressed[0].pos
         firstTravel = maxOf(firstTravel, (pos - startPos).getDistance())
         if (mode == DirectGesture.Pending || mode == DirectGesture.Pan) {
             panVelocity = panMotion.sample(pos, nowMs)
@@ -917,10 +998,11 @@ internal class DirectGestureController(
             DirectGesture.Pending -> if (!suppressTap) {
                 lastTapAnchorPos = tapTargetPos
                 lastTapUpMs = upMs
+                callbacks.onTapHaptic()
                 callbacks.onRipple(tapTargetPos, isRight = false)
                 callbacks.onMouseTo(tapTargetPos)
                 callbacks.sendMouseButton(0, true)
-                callbacks.sendMouseButton(0, false)
+                callbacks.confirmedTapUp(tapTargetPos)
                 callbacks.onReleaseModifiers()
             }
             DirectGesture.Pan -> {

@@ -190,7 +190,34 @@ impl Node {
             "dial" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i)),
             "dial-live-wan" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
                 let st = self.sh.st.lock().unwrap();
-                fresh_wan_hints(&st, &i).unwrap_or_default().iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+                fresh_wan_hints(&st, &i).iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+            }),
+            "dial-live-lan" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
+                let candidate = {
+                    let st = self.sh.st.lock().unwrap();
+                    st.peers
+                        .get(&i)
+                        .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
+                };
+                candidate
+                    .filter(|a| rc_net::select::is_physical_on_link(*a))
+                    .map(|a| a.to_string())
+                    .unwrap_or_default()
+            }),
+            "dial-live-alt" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
+                let saved: Vec<SocketAddr> = {
+                    let st = self.sh.st.lock().unwrap();
+                    st.store.get(&i).map(|d| d.addrs.clone()).unwrap_or_default()
+                };
+                // Prefer a known virtual overlay address, else any non-physical direct address.
+                let overlay = saved
+                    .iter()
+                    .copied()
+                    .find(|a| rc_net::select::egress_kind(*a) == rc_net::select::EgressKind::VirtualOverlay);
+                let fallback = overlay.or_else(|| {
+                    saved.into_iter().find(|a| !rc_net::select::is_physical_on_link(*a))
+                });
+                fallback.map(|a| a.to_string()).unwrap_or_default()
             }),
             "direct-seen" => match (id(1), f.get(2).and_then(|s| s.parse::<SocketAddr>().ok())) {
                 (Some(i), Some(addr)) => self.direct_seen(i, addr),
@@ -208,6 +235,12 @@ impl Node {
                     "boot" => Ok(self.settings(|s| s.boot_online = on)),
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
+                    #[cfg(win_mac_desktop)]
+                    "wake-display" => match &f[2..] {
+                        ["0" | "1"] => self.sh.set_wake_display_on_connect(on).map(|()| String::new()),
+                        _ => Err(anyhow!("wake-display expects 0 or 1")),
+                    },
+                    "privacy-overlay" => Ok(self.settings(|s| s.privacy_overlay = on)),
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
                     "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
@@ -371,7 +404,7 @@ impl Node {
         }
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -387,6 +420,8 @@ impl Node {
             s.fleet_mode as u8,
             s.file_save_dir.as_deref().unwrap_or(""),
             s.primary as u8,
+            s.wake_display_on_connect as u8,
+            s.privacy_overlay as u8,
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
@@ -622,6 +657,8 @@ fn admin_settings_text(s: &Settings, _service: bool) -> String {
         out += &format!("lock_control={}\n", s.lock_control as u8);
         out += &format!("stay_awake={}\n", s.stay_awake as u8);
     }
+    #[cfg(windows)]
+    out.push_str(&format!("privacy_overlay={}\n", s.privacy_overlay as u8));
     #[cfg(feature = "desktop")]
     out.push_str(&format!("host_only={}\n", s.host_only as u8));
     out
@@ -684,6 +721,8 @@ impl<'a> AdminConfig<'a> {
                 "lock_control" => s.lock_control = enabled,
                 #[cfg(win_mac_desktop)]
                 "stay_awake" => s.stay_awake = enabled,
+                #[cfg(windows)]
+                "privacy_overlay" => s.privacy_overlay = matches!(v, "1" | "true"),
                 #[cfg(feature = "desktop")]
                 "host_only" => s.host_only = matches!(v, "1" | "true"),
                 _ => {}
@@ -764,12 +803,14 @@ mod admin_tests {
         for (key, supported) in [
             ("service=1", cfg!(windows)), ("boot_online=1", cfg!(win_mac_desktop)),
             ("lock_control=1", cfg!(win_mac_desktop)), ("stay_awake=1", cfg!(win_mac_desktop)),
+            ("privacy_overlay=0", cfg!(windows)),
             ("host_only=0", cfg!(feature = "desktop")), ("public_relays=1", true), ("lan_visible=1", true),
         ] {
             assert_eq!(text.lines().any(|line| line == key), supported, "{key}");
         }
-        AdminConfig::parse("boot_online=0\nlock_control=0\nstay_awake=0\nhost_only=1\nlan_visible=0").unwrap().apply(&mut s);
+        AdminConfig::parse("boot_online=0\nlock_control=0\nstay_awake=0\nprivacy_overlay=1\nhost_only=1\nlan_visible=0").unwrap().apply(&mut s);
         assert_eq!((s.boot_online, s.lock_control, s.stay_awake), (!cfg!(win_mac_desktop), !cfg!(win_mac_desktop), !cfg!(win_mac_desktop)));
+        assert_eq!(s.privacy_overlay, cfg!(windows));
         assert_eq!(s.host_only, cfg!(feature = "desktop"));
         assert!(!s.lan_visible);
     }
@@ -817,6 +858,8 @@ impl Shared {
             st.settings = next;
             #[cfg(win_mac_desktop)]
             crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(win_mac_desktop)]
+            self.privacy.set_overlay_mode(st.settings.privacy_overlay);
             #[cfg(win_mac_desktop)]
             if self.opts.service
                 && before_boot != st.settings.boot_online

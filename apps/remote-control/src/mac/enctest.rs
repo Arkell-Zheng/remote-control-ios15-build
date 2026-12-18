@@ -50,16 +50,17 @@ pub fn run(a: EncTestArgs) -> Result<()> {
     let codec = if a.hevc { Codec::Hevc } else { Codec::H264 };
     let (w, h) = (a.width & !1, a.height & !1);
     let mut enc = Encoder::new(w, h, a.fps, (a.mbps * 1e6) as u32, EncOptions { codec, ..Default::default() })?;
-    println!("{} {w}x{h} at {} fps", enc.name, a.fps);
+    let fps = enc.fps;
+    println!("{} {w}x{h} at {fps} fps", enc.name);
     let mut cap = if a.live {
         let d = crate::macsys::active_displays().first().copied().ok_or_else(|| anyhow::anyhow!("no display"))?;
-        Some(crate::macsck::Capture::start(crate::macsck::Target::Display(d), crate::macsck::Config { width: w, height: h, fps: a.fps, bgra: false })?)
+        Some(crate::macsck::Capture::start(crate::macsck::Target::Display(d), crate::macsck::Config { width: w, height: h, fps, bgra: false })?)
     } else {
         None
     };
     let pic = PixelBuffer::nv12(w, h)?;
     let steps = [1.0, 0.5, 0.25, 1.0];
-    let frame_time = Duration::from_secs_f64(1.0 / a.fps.max(1) as f64);
+    let frame_time = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
     for (i, k) in steps.iter().enumerate() {
         let bps = (a.mbps * 1e6 * k) as u32;
         enc.set_bitrate(bps);

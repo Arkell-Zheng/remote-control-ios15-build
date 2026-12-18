@@ -234,9 +234,12 @@ final class RemoteScreenView: UIView {
     private var userAdjustedViewport = false
     private var lastFocusInputs: FocusInputs?
 
-    private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
-    private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
-    private let selectionHaptic = UISelectionFeedbackGenerator()
+    private var feedbackPrefs: FeedbackPrefs { model?.feedbackPrefs ?? .defaults }
+
+    private var activeGestureHapticLevel: HapticLevel {
+        let isDirect = route == .direct || (route == .none && touchMode == .direct)
+        return isDirect ? feedbackPrefs.directHaptic : feedbackPrefs.trackpadHaptic
+    }
 
     init(video: VideoPipeline, model: AppModel) {
         self.video = video
@@ -771,7 +774,7 @@ final class RemoteScreenView: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         endPencilHover()
         guard canSendInput else { return }
-        stopScrollMomentum()
+        let brakedMomentum = stopScrollMomentum()
         onScreenInteraction()
         // From now on window updates leave the view where the person puts it.
         userAdjustedViewport = true
@@ -792,7 +795,7 @@ final class RemoteScreenView: UIView {
         }
         guard added else { return }
         if route == .none {
-            beginGesture()
+            beginGesture(brakedMomentum: brakedMomentum)
             // Fingers that land together arrive in one call: the state machine must see them
             // all, or a two-finger tap reads as a one-finger tap.
             if active.count > 1 { updateGesture() }
@@ -857,20 +860,26 @@ final class RemoteScreenView: UIView {
         updateGesture()
     }
 
-    private func beginGesture() {
+    private func beginGesture(brakedMomentum: Bool) {
         guard let first = active.first else { return }
         let pos = first.location(in: self)
         let now = Self.nowMsInt()
-        lightHaptic.prepare()
-        mediumHaptic.prepare()
         if touchMode == .direct {
-            trackpad.flushPendingTap()
+            let inVideo = ViewMapping.videoFrame(
+                container: container, stream: streamSize, scale: zoom, pan: drawPan
+            )?.contains(pos) ?? false
+            let suppressTap = brakedMomentum || !inVideo
+            if suppressTap {
+                trackpad.cancelPendingTap()
+            } else {
+                trackpad.flushPendingTap()
+            }
             route = .direct
-            direct.onFirstDown(pos: pos, nowMs: now)
+            direct.onFirstDown(pos: pos, nowMs: now, suppressTap: suppressTap)
             scheduleLongPress(direct.longPressRemainingMs(nowMs: now))
         } else {
             route = .trackpad
-            trackpad.onFirstDown(pos: pos, nowMs: now)
+            trackpad.onFirstDown(pos: pos, nowMs: now, suppressTap: brakedMomentum)
             scheduleLongPress(trackpad.longPressRemainingMs(nowMs: now))
         }
     }
@@ -1015,10 +1024,13 @@ final class RemoteScreenView: UIView {
         )
     }
 
-    private func stopScrollMomentum() {
+    @discardableResult
+    private func stopScrollMomentum() -> Bool {
+        let wasActive = scrollMomentum.isActive
         scrollMomentumTimer?.invalidate()
         scrollMomentumTimer = nil
         scrollMomentum.stop()
+        return wasActive
     }
 
     @objc private func scrollMomentumTick() {
@@ -1608,15 +1620,28 @@ extension RemoteScreenView: TrackpadCallbacks {
         bridge.wheel(delta, horizontal: horizontal)
     }
 
-    func onTapDragArmedHaptic() { selectionHaptic.selectionChanged() }
+    func onTapDragArmedHaptic() {
+        playFeedbackHaptic(level: feedbackPrefs.trackpadHaptic, style: .selection)
+    }
 
-    func onLongPressRightBuzz() { mediumHaptic.impactOccurred() }
+    func onTapHaptic() {
+        playFeedbackHaptic(level: activeGestureHapticLevel, style: .light)
+    }
 
-    func onRightClickHaptic() { mediumHaptic.impactOccurred() }
+    func onLongPressRightBuzz() {
+        playFeedbackHaptic(level: feedbackPrefs.trackpadHaptic, style: .medium)
+    }
 
-    func onThreeFingerHaptic() { lightHaptic.impactOccurred() }
+    func onRightClickHaptic() {
+        playFeedbackHaptic(level: activeGestureHapticLevel, style: .medium)
+    }
+
+    func onThreeFingerHaptic() {
+        playFeedbackHaptic(level: activeGestureHapticLevel, style: .light)
+    }
 
     func onRippleAtCursor(isRight: Bool) {
+        guard feedbackPrefs.trackpadRipple else { return }
         if let p = toScreen(cursorNorm) { ripple(at: p, right: isRight) }
     }
 
@@ -1680,11 +1705,14 @@ extension RemoteScreenView: DirectCallbacks {
     }
 
     func onHoldBuzz() {
-        mediumHaptic.impactOccurred()
+        playFeedbackHaptic(level: feedbackPrefs.directHaptic, style: .medium)
         updateCursor()
     }
 
-    func onRipple(pos: CGPoint, isRight: Bool) { ripple(at: pos, right: isRight) }
+    func onRipple(pos: CGPoint, isRight: Bool) {
+        guard feedbackPrefs.directRipple else { return }
+        ripple(at: pos, right: isRight)
+    }
 }
 
 extension RemoteScreenView: UIPencilInteractionDelegate {
@@ -1714,7 +1742,7 @@ extension RemoteScreenView: UIPencilInteractionDelegate {
         if let sample = hoverStream.latest {
             if canHover, sample.frame == hoverVideoFrame { presentPencilHover(sample) } else { endPencilHover() }
         }
-        selectionHaptic.selectionChanged()
+        playFeedbackHaptic(level: feedbackPrefs.uiHaptic, style: .selection)
         onScreenInteraction()
         onToast(pencilEraserMode ? "Apple Pencil：橡皮擦" : "Apple Pencil：画笔")
     }

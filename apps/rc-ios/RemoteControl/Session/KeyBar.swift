@@ -116,10 +116,17 @@ struct KeyBar: View {
             }
             if pcKeyboardOpen {
                 if model.hostMac {
-                    PcKeyboardView(modifiers: modifiers, rows: MacKeyboardLayout.rows) { scan in tapKey(scan) }
+                    PcKeyboardView(
+                        modifiers: modifiers,
+                        rows: MacKeyboardLayout.rows,
+                        hapticLevel: model.feedbackPrefs.keyboardWheelHaptic
+                    ) { scan in tapKey(scan) }
                         .transition(.opacity)
                 } else {
-                    PcKeyboardView(modifiers: modifiers) { scan in tapKey(scan) }
+                    PcKeyboardView(
+                        modifiers: modifiers,
+                        hapticLevel: model.feedbackPrefs.keyboardWheelHaptic
+                    ) { scan in tapKey(scan) }
                         .transition(.opacity)
                 }
             } else {
@@ -319,7 +326,10 @@ struct KeyBar: View {
                                 key: key,
                                 state: key.mod ? modifiers.state(key.scan) : .off,
                                 action: { tap(key) },
-                                onLock: { modifiers.lock(key.scan) }
+                                onLock: {
+                                    playFeedbackHaptic(level: model.feedbackPrefs.keyboardWheelHaptic, style: .medium)
+                                    modifiers.lock(key.scan)
+                                }
                             )
                             .disabled(key.scan == Scan.backspace && isComposing)
                         }
@@ -341,6 +351,7 @@ struct KeyBar: View {
     // MARK: - Actions
 
     private func togglePhoneKeyboard() {
+        playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
         if focused && !pcKeyboardOpen {
             focused = false
             onReleaseFocus()
@@ -351,6 +362,7 @@ struct KeyBar: View {
     }
 
     private func togglePcKeyboard() {
+        playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
         pcKeyboardOpen.toggle()
         if pcKeyboardOpen {
             focused = false
@@ -360,12 +372,14 @@ struct KeyBar: View {
     }
 
     private func close() {
+        playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
         focused = false
         onClose()
     }
 
     private func tap(_ k: Key) {
         if k.mod {
+            playFeedbackHaptic(level: model.feedbackPrefs.keyboardWheelHaptic, style: .selection)
             modifiers.toggle(k.scan)
             return
         }
@@ -373,12 +387,14 @@ struct KeyBar: View {
             guard !isComposing else { return }
             // Under the open PC keyboard the draft is hidden: Backspace is the computer's.
             if !pcKeyboardOpen && !draft.isEmpty {
+                playFeedbackHaptic(level: model.feedbackPrefs.keyboardWheelHaptic, style: .selection)
                 // Delete at the caret through the field; without focus the caret is at the end.
                 if draftHandle.deleteBackward?() != true { draft.removeLast() }
                 return
             }
         }
         guard model.canSendSessionInput else { return }
+        playFeedbackHaptic(level: model.feedbackPrefs.keyboardWheelHaptic, style: .selection)
         beforeRemoteInput()
         if !k.mods.isEmpty {
             let mods = MacShortcuts.unheld(k.mods, isHeld: modifiers.isHeld)
@@ -411,10 +427,12 @@ struct KeyBar: View {
     }
 
     private func sendTyped() {
+        playFeedbackHaptic(level: model.feedbackPrefs.keyboardWheelHaptic, style: .selection)
         sendDraft(withEnter: false)
     }
 
     private func sendWithEnter() {
+        playFeedbackHaptic(level: model.feedbackPrefs.keyboardWheelHaptic, style: .selection)
         if draft.isEmpty {
             tapKey(Scan.enter)
         } else {

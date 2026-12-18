@@ -25,6 +25,7 @@ class TouchGestureLogicTest {
         var scheduledDelayMs: Long? = null
         var buzzCount = 0
         var longPressArmed = false
+        var tapHapticCount = 0
         var tapDragHapticCount = 0
         var pinchPanCount = 0
         var keyboardToggleCount = 0
@@ -33,7 +34,11 @@ class TouchGestureLogicTest {
         val deltaDts = mutableListOf<Float>()
 
         var braking = false
+        var probe = false
         val callbacks = object : TrackpadCallbacks {
+            override fun confirmedTapUp(nx: Float, ny: Float) {
+                if (probe) events.add("imeUp") else sendMouseButton(0, false)
+            }
             override fun onCancelScrollFling() = braking
             override fun currentCursor(): Pair<Float, Float> = cursorX to cursorY
             override fun sendMouseMove(nx: Float, ny: Float) {
@@ -58,6 +63,9 @@ class TouchGestureLogicTest {
             }
             override fun onTwoFingerScrollFling(velocity: Float, horizontal: Boolean, carry: WheelCarry) {
                 flings.add(if (horizontal) velocity to 0f else 0f to velocity)
+            }
+            override fun onTapHaptic() {
+                tapHapticCount++
             }
             override fun onTapDragArmedHaptic() {
                 tapDragHapticCount++
@@ -112,6 +120,7 @@ class TouchGestureLogicTest {
         val events = mutableListOf<String>()
         var holdArmed = false
         var dragActive = false
+        var tapHapticCount = 0
         var dragHapticCount = 0
         var buzzCount = 0
         var pinchPanCount = 0
@@ -126,7 +135,11 @@ class TouchGestureLogicTest {
         val pinchSpans = mutableListOf<Pair<Float, Float>>()
         val panFlings = mutableListOf<Offset>()
         var flingCarry: WheelCarry? = null
+        var probe = false
         val callbacks = object : DirectCallbacks {
+            override fun confirmedTapUp(pos: Offset) {
+                if (probe) events.add("imeUp") else sendMouseButton(0, false)
+            }
             override fun onCancelScrollFling() = braking
             override fun zoomScale() = zoom
             override fun onPanFling(velocity: Offset) { panFlings.add(velocity) }
@@ -159,6 +172,9 @@ class TouchGestureLogicTest {
             }
             override fun onHoldCleared() {
                 holdArmed = false
+            }
+            override fun onTapHaptic() {
+                tapHapticCount++
             }
             override fun onDragHaptic() {
                 dragHapticCount++
@@ -220,6 +236,34 @@ class TouchGestureLogicTest {
     }
 
     @Test
+    fun confirmedSinglesReplaceOnlyTheirOwnLeftUp() {
+        val pad = FakeTrackpadHost().apply { probe = true }
+        val p = pad.newController()
+        p.onFirstDown(Offset.Zero, 100)
+        p.onPointerUpdate(emptyList(), 130)
+        assertTrue(pad.events.isEmpty())
+        p.onPendingTapTimeout(pad.scheduledToken!!)
+        assertEquals(listOf("rippleL", "move(0.50,0.50)", "L:down", "imeUp", "relMod"), pad.events)
+
+        val direct = FakeDirectHost().apply { probe = true }
+        val d = direct.newController()
+        d.onFirstDown(Offset.Zero, 100)
+        d.onPointerUpdate(emptyList(), 130)
+        assertEquals(1, direct.events.count { it == "imeUp" })
+        assertFalse("L:up" in direct.events)
+        d.onFirstDown(Offset(120f, 120f), 1000)
+        d.onLongPressTimeout()
+        d.onPointerUpdate(emptyList(), 1600)
+        assertTrue("R:up" in direct.events)
+        d.onFirstDown(Offset.Zero, 2000)
+        d.onLongPressTimeout()
+        d.onPointerUpdate(listOf(Offset(50f, 0f)), 2500)
+        d.onPointerUpdate(emptyList(), 2600)
+        assertTrue("L:up" in direct.events)
+        assertEquals(1, direct.events.count { it == "imeUp" })
+    }
+
+    @Test
     fun trackpadSingleTapFlushesAfter180msWithDeferredRipple() {
         val host = FakeTrackpadHost()
         val ctrl = host.newController()
@@ -252,6 +296,7 @@ class TouchGestureLogicTest {
         assertNull(host.scheduledToken)
         ctrl.onPendingTapTimeout(token)
         assertTrue(host.events.isEmpty())
+        assertEquals(0, host.tapHapticCount)
     }
 
     @Test
@@ -1324,6 +1369,105 @@ class TouchGestureLogicTest {
     }
 
     @Test
+    fun fourFingerTapTogglesKeyboardOnceInBothModes() {
+        val points = listOf(Offset(50f, 40f), Offset(90f, 50f), Offset(140f, 40f), Offset(190f, 50f))
+        val pad = FakeTrackpadHost()
+        val direct = FakeDirectHost()
+        val trackpad = pad.newController()
+        val touch = direct.newController()
+        trackpad.onFirstDown(points.first(), 10L)
+        touch.onFirstDown(points.first(), 10L)
+        trackpad.onPointerUpdate(points, 40L)
+        touch.onPointerUpdate(points, 40L)
+        trackpad.onPointerUpdate(emptyList(), 90L)
+        touch.onPointerUpdate(emptyList(), 90L)
+        assertEquals(1, pad.keyboardToggleCount)
+        assertEquals(1, direct.keyboardToggleCount)
+        assertTrue(pad.wheels.isEmpty() && direct.wheels.isEmpty())
+    }
+
+    @Test
+    fun staggeredFourFingerTapTogglesKeyboardOnceInBothModes() {
+        val p1 = Offset(50f, 40f)
+        val p2 = Offset(90f, 50f)
+        val p3 = Offset(140f, 40f)
+        val p4 = Offset(190f, 50f)
+        val pad = FakeTrackpadHost()
+        val direct = FakeDirectHost()
+        val trackpad = pad.newController()
+        val touch = direct.newController()
+
+        trackpad.onFirstDown(p1, 10L)
+        touch.onFirstDown(p1, 10L)
+        trackpad.onPointerUpdate(listOf(p1, p2), 25L)
+        touch.onPointerUpdate(listOf(p1, p2), 25L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3), 40L)
+        touch.onPointerUpdate(listOf(p1, p2, p3), 40L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3, p4), 55L)
+        touch.onPointerUpdate(listOf(p1, p2, p3, p4), 55L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3), 75L)
+        touch.onPointerUpdate(listOf(p1, p2, p3), 75L)
+        trackpad.onPointerUpdate(listOf(p1, p2), 90L)
+        touch.onPointerUpdate(listOf(p1, p2), 90L)
+        trackpad.onPointerUpdate(listOf(p1), 105L)
+        touch.onPointerUpdate(listOf(p1), 105L)
+        trackpad.onPointerUpdate(emptyList(), 120L)
+        touch.onPointerUpdate(emptyList(), 120L)
+
+        assertEquals(1, pad.keyboardToggleCount)
+        assertEquals(1, direct.keyboardToggleCount)
+    }
+
+    @Test
+    fun fiveFingerTapDoesNotToggleKeyboard() {
+        val points = listOf(
+            Offset(50f, 40f),
+            Offset(90f, 50f),
+            Offset(140f, 40f),
+            Offset(190f, 50f),
+            Offset(240f, 40f),
+        )
+        val pad = FakeTrackpadHost()
+        val direct = FakeDirectHost()
+        val trackpad = pad.newController()
+        val touch = direct.newController()
+        trackpad.onFirstDown(points.first(), 10L)
+        touch.onFirstDown(points.first(), 10L)
+        trackpad.onPointerUpdate(points, 40L)
+        touch.onPointerUpdate(points, 40L)
+        trackpad.onPointerUpdate(emptyList(), 90L)
+        touch.onPointerUpdate(emptyList(), 90L)
+        assertEquals(0, pad.keyboardToggleCount)
+        assertEquals(0, direct.keyboardToggleCount)
+    }
+
+    @Test
+    fun fourFingerRecontactAfterLiftDoesNotToggleKeyboard() {
+        val p1 = Offset(50f, 40f)
+        val p2 = Offset(90f, 50f)
+        val p3 = Offset(140f, 40f)
+        val p4 = Offset(190f, 50f)
+        val pad = FakeTrackpadHost()
+        val direct = FakeDirectHost()
+        val trackpad = pad.newController()
+        val touch = direct.newController()
+
+        trackpad.onFirstDown(p1, 10L)
+        touch.onFirstDown(p1, 10L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3, p4), 30L)
+        touch.onPointerUpdate(listOf(p1, p2, p3, p4), 30L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3), 50L)
+        touch.onPointerUpdate(listOf(p1, p2, p3), 50L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3, p4), 70L)
+        touch.onPointerUpdate(listOf(p1, p2, p3, p4), 70L)
+        trackpad.onPointerUpdate(emptyList(), 100L)
+        touch.onPointerUpdate(emptyList(), 100L)
+
+        assertEquals(0, pad.keyboardToggleCount)
+        assertEquals(0, direct.keyboardToggleCount)
+    }
+
+    @Test
     fun abortedDragReleasesModifiersInTrackpadAndDirect() {
         val padHost = FakeTrackpadHost()
         val pad = padHost.newController(touchSlop = 8f, densityScale = 1f)
@@ -1345,5 +1489,90 @@ class TouchGestureLogicTest {
         direct.onGestureFinally()
         assertTrue("dragEnd" in directHost.events)
         assertTrue("relMod" in directHost.events)
+    }
+
+    @Test
+    fun trackpadTapHapticFiresOnceOnConfirmedTapAndNotOnCancelDragOrSuppress() {
+        // Confirmed tap flushes on timeout -> fires once
+        val tapHost = FakeTrackpadHost()
+        val tapCtrl = tapHost.newController()
+        tapCtrl.onFirstDown(Offset(500f, 500f), 100L)
+        assertTrue(tapCtrl.onPointerUpdate(emptyList(), 140L))
+        assertEquals(0, tapHost.tapHapticCount)
+        tapCtrl.onPendingTapTimeout(tapHost.scheduledToken!!)
+        assertEquals(1, tapHost.tapHapticCount)
+
+        // Cancelled pending tap -> zero
+        val cancelHost = FakeTrackpadHost()
+        val cancelCtrl = cancelHost.newController()
+        cancelCtrl.onFirstDown(Offset(500f, 500f), 100L)
+        assertTrue(cancelCtrl.onPointerUpdate(emptyList(), 140L))
+        cancelCtrl.cancelPendingTap()
+        assertEquals(0, cancelHost.tapHapticCount)
+
+        // Double-tap-and-drag -> zero tap haptics
+        val dragHost = FakeTrackpadHost()
+        val dragCtrl = dragHost.newController()
+        dragCtrl.onFirstDown(Offset(500f, 500f), 100L)
+        dragCtrl.onPointerUpdate(emptyList(), 140L)
+        dragCtrl.onFirstDown(Offset(504f, 502f), 220L)
+        dragCtrl.onPointerUpdate(listOf(Offset(540f, 502f)), 260L)
+        assertTrue(dragCtrl.onPointerUpdate(emptyList(), 320L))
+        assertEquals(0, dragHost.tapHapticCount)
+        assertEquals(1, dragHost.tapDragHapticCount)
+
+        // Suppressed tap (braking scroll fling) -> zero
+        val suppressHost = FakeTrackpadHost().apply { braking = true }
+        val suppressCtrl = suppressHost.newController()
+        suppressCtrl.onFirstDown(Offset(500f, 500f), 100L)
+        assertTrue(suppressCtrl.onPointerUpdate(emptyList(), 140L))
+        assertEquals(0, suppressHost.tapHapticCount)
+    }
+
+    @Test
+    fun directTapHapticFiresOnceOnConfirmedTapAndNotOnPanZoomCancelOrSuppress() {
+        // Confirmed short tap on video -> fires once
+        val tapHost = FakeDirectHost()
+        val tapCtrl = tapHost.newController()
+        tapCtrl.onFirstDown(Offset(320f, 440f), 100L)
+        assertTrue(tapCtrl.onPointerUpdate(emptyList(), 150L))
+        assertEquals(1, tapHost.tapHapticCount)
+
+        // Single-finger pan -> zero
+        val panHost = FakeDirectHost()
+        val panCtrl = panHost.newController()
+        panCtrl.onFirstDown(Offset(300f, 400f), 100L)
+        panCtrl.onPointerUpdate(listOf(Offset(360f, 410f)), 130L)
+        assertTrue(panCtrl.onPointerUpdate(emptyList(), 170L))
+        assertEquals(0, panHost.tapHapticCount)
+
+        // Two-finger pinch/zoom -> zero
+        val zoomHost = FakeDirectHost()
+        val zoomCtrl = zoomHost.newController()
+        zoomCtrl.onFirstDown(Offset(200f, 400f), 100L)
+        zoomCtrl.onPointerUpdate(listOf(Offset(200f, 400f), Offset(400f, 400f)), 110L)
+        zoomCtrl.onPointerUpdate(listOf(Offset(140f, 400f), Offset(460f, 400f)), 150L)
+        assertTrue(zoomCtrl.onPointerUpdate(emptyList(), 190L))
+        assertEquals(0, zoomHost.tapHapticCount)
+
+        // Suppressed tap (braking fling and off-video black bar) -> zero
+        val brakeHost = FakeDirectHost().apply { braking = true }
+        val brakeCtrl = brakeHost.newController()
+        brakeCtrl.onFirstDown(Offset(320f, 440f), 100L)
+        assertTrue(brakeCtrl.onPointerUpdate(emptyList(), 140L))
+        assertEquals(0, brakeHost.tapHapticCount)
+
+        val offVideoHost = FakeDirectHost()
+        val offVideoCtrl = offVideoHost.newController()
+        offVideoCtrl.onFirstDown(Offset(10f, 10f), 100L, onVideo = false)
+        assertTrue(offVideoCtrl.onPointerUpdate(emptyList(), 140L))
+        assertEquals(0, offVideoHost.tapHapticCount)
+
+        // Cancelled/aborted gesture -> zero
+        val cancelHost = FakeDirectHost()
+        val cancelCtrl = cancelHost.newController()
+        cancelCtrl.onFirstDown(Offset(320f, 440f), 100L)
+        cancelCtrl.onGestureFinally()
+        assertEquals(0, cancelHost.tapHapticCount)
     }
 }

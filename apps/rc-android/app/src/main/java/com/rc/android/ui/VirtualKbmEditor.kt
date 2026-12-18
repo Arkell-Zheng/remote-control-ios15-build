@@ -278,13 +278,27 @@ private fun EditorButton(
     selected: Boolean = false,
     enabled: Boolean = true,
     interactive: Boolean = true,
+    haptic: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val shape = RoundedCornerShape(10.dp)
     Box(
         Modifier.height(30.dp).widthIn(min = 28.dp).clip(shape)
             .background(if (selected) KbmGuide else Color.White.copy(alpha = 0.08f))
-            .then(if (interactive) Modifier.clickable(enabled = enabled, onClick = onClick) else Modifier)
+            .then(
+                if (interactive) {
+                    Modifier.clickable(enabled = enabled) {
+                        if (enabled && haptic) {
+                            playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
+                        }
+                        onClick()
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -336,6 +350,7 @@ internal fun VirtualKbmEditor(
     var showDiscardDialog by remember(profile.id, isPortrait) { mutableStateOf(false) }
     var discardOtherLayout by remember(profile.id, isPortrait) { mutableStateOf(false) }
     val context = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val hapticsPlayer = remember(context) { VirtualKbmHapticsPlayer(context) }
 
     val selected = state.selected
@@ -399,6 +414,7 @@ internal fun VirtualKbmEditor(
                     sink = PreviewSink,
                     scheduler = PreviewTimers(scope),
                     onHaptic = { cue, level -> hapticsPlayer.play(level, cue) },
+                    onBlankHaptic = { hapticsPlayer.play(currentFeedbackPrefs.keyboardWheelHaptic) },
                 )
             }
             VirtualKbmOverlay(
@@ -763,6 +779,7 @@ internal fun VirtualKbmEditor(
                                 label = strings.hapticName(option),
                                 selected = selected.haptic == option,
                                 interactive = dockInteractive,
+                                haptic = false,
                             ) {
                                 state = state.setHaptic(selected.id, option)
                                 if (option != KbmControlHaptic.OFF) {

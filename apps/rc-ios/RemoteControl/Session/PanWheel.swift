@@ -5,6 +5,7 @@ import SwiftUI
 /// (Android's VirtualPanJoystick). In trackpad mode the cursor keeps its place on this screen
 /// while the desktop slides under it; in direct mode only the view moves.
 struct PanWheel: View {
+    var hapticLevel: HapticLevel = .medium
     let onPan: (_ nx: CGFloat, _ ny: CGFloat, _ dt: CGFloat) -> Void
     let onEnd: () -> Void
 
@@ -42,6 +43,9 @@ struct PanWheel: View {
                 DragGesture(minimumDistance: 0)
                     .updating($dragging) { _, state, _ in state = true }
                     .onChanged { v in
+                        if !driver.isRunning {
+                            playFeedbackHaptic(level: hapticLevel, style: .light)
+                        }
                         let dx = v.location.x - size / 2
                         let dy = v.location.y - size / 2
                         let len = hypot(dx, dy)
@@ -78,6 +82,7 @@ struct PanWheel: View {
 
     /// A quarter-second push, for assistive technologies.
     private func nudge(_ nx: CGFloat, _ ny: CGFloat) {
+        playFeedbackHaptic(level: hapticLevel, style: .light)
         onPan(nx, ny, 0.25)
         onEnd()
     }

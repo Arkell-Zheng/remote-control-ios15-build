@@ -5,8 +5,8 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError},
     },
     time::{Duration, Instant},
 };
@@ -14,7 +14,7 @@ use std::{
 use bytes::Bytes;
 use iroh::endpoint::RecvStream;
 use rc_audio::{
-    CODEC_OPUS, CODEC_PCM24, Decoder, FRAME_SAMPLES, JitterCtrl, SAMPLE_RATE, decode_pcm24, normalize_lossless_rate, volume_gain,
+    CODEC_OPUS, CODEC_PCM24, Decoder, FRAME_SAMPLES, JitterCtrl, SAMPLE_RATE, pcm24_samples, normalize_lossless_rate, volume_gain,
 };
 use rc_proto::proto::{AudioCfg, HOST_VOL_UNCHANGED};
 use serde::{Deserialize, Serialize};
@@ -100,9 +100,12 @@ pub fn pcm_f32_to_i16_le(samples: &[f32], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(samples.len() * 2);
     for &s in samples {
-        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        out.extend_from_slice(&q.to_le_bytes());
+        out.extend_from_slice(&pcm16(s));
     }
+}
+
+fn pcm16(sample: f32) -> [u8; 2] {
+    ((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()
 }
 
 /// Incoming audio packet queued for the dedicated audio worker thread.
@@ -129,6 +132,8 @@ pub struct AudioRuntime {
     pub active_rate_hz: AtomicU32,
     pub away: AtomicBool,
     pub reset: AtomicBool,
+    generation: AtomicU64,
+    slot_freed: tokio::sync::Notify,
 }
 
 impl AudioRuntime {
@@ -139,6 +144,8 @@ impl AudioRuntime {
             active_rate_hz: AtomicU32::new(SAMPLE_RATE),
             away: AtomicBool::new(false),
             reset: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            slot_freed: tokio::sync::Notify::new(),
         }
     }
 
@@ -172,7 +179,13 @@ impl AudioRuntime {
     }
 
     pub fn request_reset(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.reset.store(true, Ordering::Release);
+        self.slot_freed.notify_waiters();
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn take_reset(&self) -> bool {
@@ -183,19 +196,53 @@ impl AudioRuntime {
 /// Reads the lossless PCM24 frames of one `STREAM_AUDIO` uni stream (its kind
 /// byte already read) and forwards them to `tx`.
 pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<AudioPacket>) {
+    while let Some(packet) = read_lossless_packet(&mut r).await {
+        if tx.send(packet).is_err() { break; }
+    }
+}
+
+pub(crate) async fn recv_bounded_lossless(
+    mut r: RecvStream,
+    tx: SyncSender<AudioPacket>,
+    runtime: Arc<AudioRuntime>,
+    generation: u64,
+) {
+    while let Some(mut packet) = read_lossless_packet(&mut r).await {
+        loop {
+            if runtime.generation() != generation {
+                return;
+            }
+            let notified = runtime.slot_freed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match tx.try_send(packet) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(p)) => {
+                    packet = p;
+                    // Only the reliable audio stream waits; cancellation-safe so aborting
+                    // or resetting the connection drops the pending packet instead of leaking it.
+                    notified.await;
+                }
+            }
+        }
+    }
+}
+
+async fn read_lossless_packet(r: &mut RecvStream) -> Option<AudioPacket> {
     let mut len_buf = [0u8; 4];
     loop {
         if r.read_exact(&mut len_buf).await.is_err() {
-            break;
+            return None;
         }
         let len = u32::from_be_bytes(len_buf) as usize;
         if !(8..=MAX_LOSSLESS_FRAME).contains(&len) {
             let _ = r.stop(0u32.into());
-            break;
+            return None;
         }
         let mut body = vec![0u8; len];
         if r.read_exact(&mut body).await.is_err() {
-            break;
+            return None;
         }
         if body[0] != CODEC_PCM24 {
             continue;
@@ -205,18 +252,7 @@ pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<AudioPacket>) {
         let raw_rate = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
         let rate = normalize_lossless_rate(raw_rate);
         let payload = Bytes::from(body).slice(8..);
-        if tx
-            .send(AudioPacket::Pcm24 {
-                seq,
-                ch,
-                rate,
-                payload,
-            })
-            .is_err()
-        {
-            let _ = r.stop(0u32.into());
-            break;
-        }
+        return Some(AudioPacket::Pcm24 { seq, ch, rate, payload });
     }
 }
 
@@ -226,11 +262,17 @@ struct PendingPkt {
     payload: Bytes,
 }
 
-fn drain_rx(rx: &Receiver<AudioPacket>) -> bool {
+fn drain_rx(rx: &Receiver<AudioPacket>, slot_freed: &tokio::sync::Notify) -> bool {
+    let mut drained = false;
     loop {
         match rx.try_recv() {
-            Ok(_) => {}
-            Err(TryRecvError::Empty) => return true,
+            Ok(_) => drained = true,
+            Err(TryRecvError::Empty) => {
+                if drained {
+                    slot_freed.notify_waiters();
+                }
+                return true;
+            }
             Err(TryRecvError::Disconnected) => return false,
         }
     }
@@ -244,18 +286,42 @@ fn apply_gain_ramp(samples: &mut [f32], ch: usize, rate: u32, cur_gain: &mut f32
     }
     let gain_step = 1.0 / (rate as f32 * 0.015).max(1.0);
     for frame in samples.chunks_exact_mut(ch) {
-        if (*cur_gain - target_gain).abs() <= gain_step {
-            *cur_gain = target_gain;
-        } else if *cur_gain < target_gain {
-            *cur_gain += gain_step;
-        } else {
-            *cur_gain -= gain_step;
-        }
-        let g = *cur_gain;
+        let g = next_gain(cur_gain, target_gain, gain_step);
         for s in frame {
             *s *= g;
         }
     }
+}
+
+fn next_gain(gain: &mut f32, target: f32, step: f32) -> f32 {
+    if (*gain - target).abs() <= step {
+        *gain = target;
+    } else if *gain < target {
+        *gain += step;
+    } else {
+        *gain -= step;
+    }
+    *gain
+}
+
+fn pcm24_to_pcm16(bytes: &[u8], ch: usize, rate: u32, gain: &mut f32, target: f32, out: &mut Vec<u8>) -> usize {
+    let frames = bytes.chunks_exact(ch * 3);
+    let n = frames.len();
+    out.clear();
+    out.reserve(n * ch * 2);
+    let step = 1.0 / (rate as f32 * 0.015).max(1.0);
+    for frame in frames {
+        let g = next_gain(gain, target, step);
+        for s in pcm24_samples(frame) { out.extend_from_slice(&pcm16(s * g)); }
+    }
+    n
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn set_thread_nice(nice: i32) {
+    unsafe extern "C" { fn setpriority(which: i32, who: u32, prio: i32) -> i32; }
+    // PRIO_PROCESS and who=0 select the calling Linux thread. Permission is best-effort.
+    unsafe { setpriority(0, 0, nice); }
 }
 
 /// Spawns the dedicated OS thread that consumes queued audio packets, decodes Opus / PCM24,
@@ -272,6 +338,8 @@ pub fn spawn_audio_worker(
     let _ = std::thread::Builder::new()
         .name("rc-audio-worker".into())
         .spawn(move || {
+            #[cfg(target_os = "android")]
+            set_thread_nice(-16);
             run_audio_worker(rx, runtime, stop, cb, on_rate_changed, session_token);
         });
 }
@@ -291,7 +359,6 @@ fn run_audio_worker(
 
     let mut pending: BTreeMap<i64, PendingPkt> = BTreeMap::new();
     let mut decode_buf = vec![0.0f32; FRAME_SAMPLES * 2];
-    let mut pcm24_f32: Vec<f32> = Vec::new();
     let mut pcm16_out: Vec<u8> = Vec::new();
 
     let mut last_rx: Option<(u16, i64)> = None;
@@ -349,7 +416,7 @@ fn run_audio_worker(
 
         let active = runtime.is_enabled() && !runtime.is_away();
         if !active {
-            if !drain_rx(&rx) {
+            if !drain_rx(&rx, &runtime.slot_freed) {
                 break;
             }
             reset_state(
@@ -367,7 +434,10 @@ fn run_audio_worker(
             // Nothing plays: sleep until the next packet (or the session's end);
             // a packet carried over from before is dropped with the rest.
             match rx.recv() {
-                Ok(pkt) => next_pkt = Some(pkt),
+                Ok(pkt) => {
+                    runtime.slot_freed.notify_waiters();
+                    next_pkt = Some(pkt);
+                }
                 Err(_) => break,
             }
             continue;
@@ -377,7 +447,13 @@ fn run_audio_worker(
         loop {
             let got = match next_pkt.take() {
                 Some(pkt) => Ok(pkt),
-                None => rx.try_recv(),
+                None => {
+                    let r = rx.try_recv();
+                    if r.is_ok() {
+                        runtime.slot_freed.notify_waiters();
+                    }
+                    r
+                }
             };
             match got {
                 Ok(pkt) => {
@@ -554,12 +630,8 @@ fn run_audio_worker(
                     jitter.clear_gap();
                     let ch = pkt.ch as usize;
                     if pkt.codec == CODEC_PCM24 {
-                        decode_pcm24(&pkt.payload, &mut pcm24_f32);
-                        let n_frames = pcm24_f32.len() / ch;
+                        let n_frames = pcm24_to_pcm16(&pkt.payload, ch, active_rate, &mut cur_gain, target_gain, &mut pcm16_out);
                         if n_frames > 0 {
-                            pcm24_f32.truncate(n_frames * ch);
-                            apply_gain_ramp(&mut pcm24_f32, ch, active_rate, &mut cur_gain, target_gain);
-                            pcm_f32_to_i16_le(&pcm24_f32, &mut pcm16_out);
                             cb.on_audio_pcm(session_token, active_rate as i32, pkt.ch as i32, &pcm16_out);
                             let dur = Duration::from_secs_f64(n_frames as f64 / active_rate as f64);
                             let base = playout_end.filter(|&t| t > now).unwrap_or(now);
@@ -663,16 +735,38 @@ fn run_audio_worker(
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match got {
-            Ok(pkt) => next_pkt = Some(pkt),
+            Ok(pkt) => {
+                runtime.slot_freed.notify_waiters();
+                next_pkt = Some(pkt);
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
+    drop(rx);
+    runtime.slot_freed.notify_waiters();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_pcm24_matches_reference_for_partial_stereo_and_gain_changes() {
+        let bytes: Vec<u8> = (0..187).map(|i| (i * 97) as u8).collect();
+        let (mut fused_gain, mut ref_gain) = (0.0, 0.0);
+        for target in [1.0, 0.25, 0.0] {
+            let mut f32s = Vec::new();
+            rc_audio::decode_pcm24(&bytes, &mut f32s);
+            f32s.truncate(f32s.len() / 2 * 2);
+            apply_gain_ramp(&mut f32s, 2, 48_000, &mut ref_gain, target);
+            let (mut reference, mut fused) = (Vec::new(), Vec::new());
+            pcm_f32_to_i16_le(&f32s, &mut reference);
+            assert_eq!(pcm24_to_pcm16(&bytes, 2, 48_000, &mut fused_gain, target, &mut fused), f32s.len() / 2);
+            assert_eq!(fused, reference);
+            assert_eq!(fused_gain, ref_gain);
+        }
+    }
 
     #[test]
     fn pcm_f32_to_i16_le_clamps_and_packs_le() {

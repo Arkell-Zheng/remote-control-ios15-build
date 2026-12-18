@@ -314,6 +314,9 @@ enum DesktopCmd {
     /// Started by the helper as the user: snapshot or restore desktop icon positions.
     #[command(hide = true)]
     DesktopIcons { action: String },
+    /// Started by the host as the user: show WDA_EXCLUDEFROMCAPTURE black-screen privacy overlays.
+    #[command(hide = true)]
+    PrivacyOverlay,
     /// Simulated session window for UI preview builds.
     #[cfg(feature = "preview")]
     #[command(hide = true)]
@@ -465,6 +468,7 @@ fn needs_parent_console() -> bool {
                 | "clip-files"
                 | "audio-agent"
                 | "desktop-icons"
+                | "privacy-overlay"
                 | "apply-update"
                 | "fix-net"
                 | "preview-view"
@@ -540,7 +544,10 @@ fn main() -> Result<()> {
             tracing_subscriber::filter::LevelFilter::WARN
         });
     #[cfg(win_mac_desktop)]
-    let audio_agent = matches!(parsed.cmd, Some(Cmd::Desktop(DesktopCmd::AudioAgent)));
+    let audio_agent = matches!(
+        parsed.cmd,
+        Some(Cmd::Desktop(DesktopCmd::AudioAgent | DesktopCmd::PrivacyOverlay))
+    );
     #[cfg(not(win_mac_desktop))]
     let audio_agent = false;
     let tracing = tracing_subscriber::fmt().with_max_level(level);
@@ -756,6 +763,10 @@ fn run_desktop(cmd: DesktopCmd) -> Result<()> {
         DesktopCmd::DesktopIcons { action } => desktop_icons::run_cli(&action),
         #[cfg(target_os = "macos")]
         DesktopCmd::DesktopIcons { .. } => anyhow::bail!("desktop-icons is only used on Windows"),
+        #[cfg(windows)]
+        DesktopCmd::PrivacyOverlay => privacy::overlay::serve(),
+        #[cfg(target_os = "macos")]
+        DesktopCmd::PrivacyOverlay => anyhow::bail!("privacy-overlay is only used on Windows"),
         #[cfg(feature = "preview")]
         DesktopCmd::PreviewView { name, no_display, fullscreen } => view::run_preview(&name, no_display, fullscreen),
         #[cfg(feature = "preview")]

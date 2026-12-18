@@ -679,6 +679,40 @@ impl App {
                         }
                     });
             }
+            #[cfg(target_os = "macos")]
+            {
+                let title = tr("连接时唤醒屏幕", "Wake display on connect");
+                let mut wake = snap.wake_display_on_connect;
+                Item::new(Lead::Icon(ic::DESKTOP), title)
+                    .desc(tr(
+                        "远程连入时自动点亮休眠中的显示器，避免黑屏无法捕获",
+                        "Automatically wake a sleeping display when a remote session connects",
+                    ))
+                    .show(ui, |ui| {
+                        if switch(ui, &mut wake, true, title).changed() {
+                            b.set_wake_display_on_connect(wake);
+                        }
+                    });
+            }
+            #[cfg(windows)]
+            {
+                let mut v = snap.privacy_overlay;
+                let title = tr(
+                    "隐私屏兼容模式（黑屏遮罩）",
+                    "Privacy Screen Compatibility Mode (Black Overlay)",
+                );
+                let desc = tr(
+                    "物理熄屏被显卡驱动拒绝或未装虚拟屏时启用；仅遮罩桌面，不遮挡锁屏与 UAC，显示器背光保持开启",
+                    "Use when GPU drivers reject turning off physical monitors or without a virtual display; covers the desktop only (not lock screen/UAC) and keeps backlight on",
+                );
+                Item::new(Lead::Icon(ic::DESKTOP), title)
+                    .desc(desc)
+                    .show(ui, |ui| {
+                        if switch(ui, &mut v, true, title).changed() {
+                            b.act(&format!("set\tprivacy-overlay\t{}", v as u8));
+                        }
+                    });
+            }
         });
 
         ui.add_space(22.0);

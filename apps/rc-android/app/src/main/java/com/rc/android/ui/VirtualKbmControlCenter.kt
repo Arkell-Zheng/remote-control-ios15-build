@@ -48,18 +48,43 @@ internal fun ControlCenterKbmPage(
     onSetBlankTapMode: (KbmBlankTapMode) -> Unit,
     onSetSensitivity: (Float) -> Unit,
     onSetOpacity: (Float) -> Unit,
+    onPreviewOpacity: (Float?) -> Unit = {},
     onOpenEditLayout: () -> Unit,
     hasGyroscope: Boolean = true,
     onSetGyroMode: (KbmGyroMode) -> Unit = {},
     onSetGyroSensitivity: (Float) -> Unit = {},
-) {
+) = key(activeProfile.id) {
+    val lookEdit = rememberSliderEdit(activeProfile.id, onSetSensitivity)
+    val opacityEdit = rememberSliderEdit(activeProfile.id) {
+        onPreviewOpacity(null)
+        onSetOpacity(it)
+    }
+    DisposableEffect(activeProfile.id) {
+        onDispose { onPreviewOpacity(null) }
+    }
+    val gyroEdit = rememberSliderEdit(activeProfile.id, onSetGyroSensitivity)
+    val look = lookEdit.pending ?: activeProfile.sensitivity
+    val opacity = opacityEdit.pending ?: activeProfile.opacity
+    val gyro = gyroEdit.pending ?: activeProfile.gyroSensitivity
+    fun finishEdits() {
+        lookEdit.finish()
+        opacityEdit.finish()
+        gyroEdit.finish()
+    }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        P2SubHeader(strings.title, onBack)
+        P2SubHeader(strings.title) { finishEdits(); onBack() }
         P2ToggleRow(strings.showToggleTitle, enabled, onToggleEnabled, strings.showToggleSub)
-        P2SubHeaderLinkRow(strings.currentProfile, strings.manageProfiles, onOpenManageProfiles)
+        P2SubHeaderLinkRow(strings.currentProfile, strings.manageProfiles) { finishEdits(); onOpenManageProfiles() }
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (p in profiles.sortedBy { it.builtin }) {
-                P2PillButton(p.displayName(strings), primary = p.id == activeProfile.id) { onSelectProfile(p.id) }
+                P2PillButton(p.displayName(strings), primary = p.id == activeProfile.id) {
+                    if (p.id != activeProfile.id) {
+                        lookEdit.close()
+                        opacityEdit.close()
+                        gyroEdit.close()
+                    }
+                    onSelectProfile(p.id)
+                }
             }
         }
         P2SectionLabel(strings.cameraModeLabel)
@@ -85,15 +110,23 @@ internal fun ControlCenterKbmPage(
         val sensitivityRange = KBM_MAX_SENSITIVITY - KBM_MIN_SENSITIVITY
         Box(Modifier.alpha(if (canLook) 1f else 0.45f)) {
             P2GamepadSliderRow(
-                strings.sensitivityLabel, String.format(Locale.ROOT, "%.1f×", activeProfile.sensitivity),
-                (activeProfile.sensitivity - KBM_MIN_SENSITIVITY) / sensitivityRange,
-            ) { if (canLook) onSetSensitivity(KBM_MIN_SENSITIVITY + it * sensitivityRange) }
+                strings.sensitivityLabel, String.format(Locale.ROOT, "%.1f×", look),
+                (look - KBM_MIN_SENSITIVITY) / sensitivityRange,
+                onFractionChange = { if (canLook) lookEdit.preview(KBM_MIN_SENSITIVITY + it * sensitivityRange) },
+                onValueChangeFinished = lookEdit::finish,
+            )
         }
         val opacityRange = KBM_MAX_OPACITY - KBM_MIN_OPACITY
         P2GamepadSliderRow(
-            strings.opacityLabel, "${(activeProfile.opacity * 100).roundToInt()}%",
-            (activeProfile.opacity - KBM_MIN_OPACITY) / opacityRange,
-        ) { onSetOpacity(KBM_MIN_OPACITY + it * opacityRange) }
+            strings.opacityLabel, "${(opacity * 100).roundToInt()}%",
+            (opacity - KBM_MIN_OPACITY) / opacityRange,
+            onFractionChange = {
+                val next = KBM_MIN_OPACITY + it * opacityRange
+                opacityEdit.preview(next)
+                onPreviewOpacity(next)
+            },
+            onValueChangeFinished = opacityEdit::finish,
+        )
         P2SectionLabel(strings.gyroModeLabel)
         if (hasGyroscope) {
             P2SegmentedBar(
@@ -110,9 +143,11 @@ internal fun ControlCenterKbmPage(
                 val gyroRange = KBM_MAX_GYRO_SENSITIVITY - KBM_MIN_GYRO_SENSITIVITY
                 P2GamepadSliderRow(
                     strings.gyroSensitivityLabel,
-                    String.format(Locale.ROOT, "%.1f×", activeProfile.gyroSensitivity),
-                    ((activeProfile.gyroSensitivity - KBM_MIN_GYRO_SENSITIVITY) / gyroRange).coerceIn(0f, 1f),
-                ) { onSetGyroSensitivity(KBM_MIN_GYRO_SENSITIVITY + it * gyroRange) }
+                    String.format(Locale.ROOT, "%.1f×", gyro),
+                    ((gyro - KBM_MIN_GYRO_SENSITIVITY) / gyroRange).coerceIn(0f, 1f),
+                    onFractionChange = { gyroEdit.preview(KBM_MIN_GYRO_SENSITIVITY + it * gyroRange) },
+                    onValueChangeFinished = gyroEdit::finish,
+                )
             }
         } else {
             Text(
@@ -122,7 +157,10 @@ internal fun ControlCenterKbmPage(
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
             )
         }
-        P2ActionRow(strings.editLayoutTitle, trailingText = strings.editLayoutHint, onClick = onOpenEditLayout)
+        P2ActionRow(strings.editLayoutTitle, trailingText = strings.editLayoutHint, onClick = {
+            finishEdits()
+            onOpenEditLayout()
+        })
     }
 }
 

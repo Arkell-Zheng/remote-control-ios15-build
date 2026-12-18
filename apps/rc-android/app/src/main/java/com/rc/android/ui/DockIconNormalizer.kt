@@ -36,8 +36,10 @@ object DockIconNormalizer {
             return DockIconAsset(src.asImageBitmap())
         }
 
-        val pixels = IntArray(w * h)
-        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        // Bound scratch to 64 KiB, including very wide images.
+        val tileWidth = minOf(w, 16 * 1024)
+        val tileHeight = minOf(h, 16 * 1024 / tileWidth)
+        val pixels = IntArray(tileWidth * tileHeight)
 
         var minX = w
         var minY = h
@@ -45,16 +47,22 @@ object DockIconNormalizer {
         var maxY = -1
         var opaqueCount = 0
 
-        for (y in 0 until h) {
-            val row = y * w
-            for (x in 0 until w) {
-                val a = (pixels[row + x] ushr 24) and 0xFF
-                if (a >= ALPHA_THRESHOLD) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                    opaqueCount++
+        for (top in 0 until h step tileHeight) {
+            val rows = minOf(tileHeight, h - top)
+            for (left in 0 until w step tileWidth) {
+                val cols = minOf(tileWidth, w - left)
+                src.getPixels(pixels, 0, cols, left, top, cols, rows)
+                for (y in 0 until rows) {
+                    val row = y * cols
+                    for (x in 0 until cols) {
+                        if (pixels[row + x] ushr 24 >= ALPHA_THRESHOLD) {
+                            minX = minOf(minX, left + x)
+                            maxX = maxOf(maxX, left + x)
+                            minY = minOf(minY, top + y)
+                            maxY = maxOf(maxY, top + y)
+                            opaqueCount++
+                        }
+                    }
                 }
             }
         }

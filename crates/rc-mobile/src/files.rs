@@ -821,6 +821,7 @@ impl Work {
         let Reply::Ready { len, resume_offset, .. } = stream.reply().await?
             else { bail!(tr("对方未接受上传", "upload not accepted")) };
         ensure!(len == item.len, tr("上传长度不符", "upload length mismatch"));
+        ensure!(resume_offset <= len, tr("上传续传偏移无效", "invalid upload resume offset"));
         if !item.directory {
             ensure!(fs::symlink_metadata(&item.local).await?.is_file(), tr("源文件已不是普通文件", "source is no longer a regular file"));
             let mut file = fs::File::open(&item.local).await?;
@@ -828,11 +829,14 @@ impl Work {
             ensure!(identity(&file.metadata().await?)? == expected, tr("源文件已更改", "source changed"));
             file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
             let mut offset = resume_offset;
-            let mut buf = vec![0u8; MAX_CHUNK];
+            let mut buf = vec![0u8; 5 + MAX_CHUNK];
+            buf[4] = Kind::Data as u8;
             while offset < len {
-                let n = file.read(&mut buf[..(len - offset).min(MAX_CHUNK as u64) as usize]).await?;
+                let chunk = (len - offset).min(MAX_CHUNK as u64) as usize;
+                let n = file.read(&mut buf[5..5 + chunk]).await?;
                 ensure!(n > 0, tr("源文件已截短", "source truncated"));
-                stream.write(Frame { kind: Kind::Data, payload: Bytes::copy_from_slice(&buf[..n]) }).await?;
+                buf[..4].copy_from_slice(&(1 + n as u32).to_be_bytes());
+                network(stream.send.write_all(&buf[..5 + n])).await?;
                 offset += n as u64;
             }
             ensure!(identity(&file.metadata().await?)? == expected, tr("上传时源文件已更改", "source changed during upload"));
@@ -1183,12 +1187,15 @@ mod tests {
         let work = || Work { id: new_id(), client: client.clone(), active: None };
         let file = dir.join("example.txt");
         fs::write(&file, b"abcde").await?;
+        let large = dir.join("chunks.bin");
+        let contents: Vec<u8> = (0..2 * MAX_CHUNK + 31).map(|i| (i % 251) as u8).collect();
+        fs::write(&large, &contents).await?;
         let remote = FilePath { relative: "example.txt".into() };
         let offer = Offer { id: 44, kind: EntryKind::File, name: remote.relative.clone(), len: 5, modified_ms: 42 };
         let stale = dir.join(format!(".{:032x}.rcpart", offer.id));
         fs::write(&stale, b"stale").await?;
         let peer = async {
-            for step in 0..6 {
+            for step in 0..7 {
                 if step == 3 {
                     host = server.accept().await.unwrap().await?;
                     assert_eq!(net_util::read_file_identity(&host).await?, "pending:");
@@ -1218,6 +1225,21 @@ mod tests {
                     (4, Request::Ack { id: 44 }) => s.write(Reply::Done.encode()?).await?,
                     (5, Request::PutInit { .. }) =>
                         s.write(Reply::Error { code: 403, message: "destination denied".into() }.encode()?).await?,
+                    (6, Request::PutInit { file, len, modified_ms, .. }) => {
+                        assert_eq!(len, contents.len() as u64);
+                        s.write(Reply::Ready { len, modified_ms, resume_offset: 7 }.encode()?).await?;
+                        let mut offset = 7;
+                        while offset < contents.len() {
+                            let frame = s.read().await?;
+                            assert_eq!(frame.kind, Kind::Data);
+                            assert!(!frame.payload.is_empty() && frame.payload.len() <= MAX_CHUNK);
+                            let end = offset + frame.payload.len();
+                            assert_eq!(&frame.payload[..], &contents[offset..end]);
+                            offset = end;
+                        }
+                        assert_eq!(s.read().await?.kind, Kind::Finish);
+                        s.write(Reply::Stored { file }.encode()?).await?;
+                    }
                     other => panic!("unexpected request {other:?}"),
                 }
                 s.send.finish()?;
@@ -1241,6 +1263,7 @@ mod tests {
             let err = work().run(Transfer::Send(vec![file.clone()]), &mut Output::default()).await.unwrap_err();
             assert!(matches!(err.downcast_ref::<RemoteFailure>(), Some(RemoteFailure(403))));
             assert_eq!(err.root_cause().to_string(), "destination denied");
+            work().run(Transfer::Send(vec![large]), &mut Output::default()).await?;
             assert!(denied(&std::io::Error::from(ErrorKind::PermissionDenied).into()));
             assert!(!dir.read_dir()?.any(|e| e.unwrap().path().extension().is_some_and(|ext| ext == "rcpart")));
             Ok::<_, anyhow::Error>(())

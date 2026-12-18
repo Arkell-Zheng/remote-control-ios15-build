@@ -211,32 +211,65 @@ enum AddrBucket {
     OverlayV4,
     WanV4,
     V6,
+    OverlayV6,
+}
+
+fn addr_bucket_with(addr: SocketAddr, classify: fn(SocketAddr) -> crate::select::EgressKind) -> AddrBucket {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            if matches!(v4.octets(), [100, 64..=127, _, _]) {
+                AddrBucket::OverlayV4
+            } else if v4.is_private() || v4.is_link_local() {
+                if classify(addr) == crate::select::EgressKind::VirtualOverlay {
+                    AddrBucket::OverlayV4
+                } else {
+                    AddrBucket::LanV4
+                }
+            } else {
+                AddrBucket::WanV4
+            }
+        }
+        IpAddr::V6(_) => {
+            if classify(addr) == crate::select::EgressKind::VirtualOverlay {
+                AddrBucket::OverlayV6
+            } else {
+                AddrBucket::V6
+            }
+        }
+    }
 }
 
 fn addr_bucket(addr: SocketAddr) -> AddrBucket {
-    match addr.ip() {
-        IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => AddrBucket::LanV4,
-        IpAddr::V4(v4) if matches!(v4.octets(), [100, 64..=127, _, _]) => AddrBucket::OverlayV4,
-        IpAddr::V4(_) => AddrBucket::WanV4,
-        IpAddr::V6(_) => AddrBucket::V6,
+    addr_bucket_with(addr, crate::select::egress_kind)
+}
+
+fn remember_direct_addr_with(
+    addrs: &mut Vec<SocketAddr>,
+    addr: SocketAddr,
+    classify: fn(SocketAddr) -> crate::select::EgressKind,
+) -> bool {
+    const MAX_BUCKETS: usize = 5;
+    let b = addr_bucket_with(addr, classify);
+    if addrs.first() == Some(&addr)
+        && addrs.iter().skip(1).all(|a| addr_bucket_with(*a, classify) != b)
+        && addrs.len() <= MAX_BUCKETS
+    {
+        return false;
     }
+    addrs.retain(|a| addr_bucket_with(*a, classify) != b);
+    addrs.insert(0, addr);
+    addrs.truncate(MAX_BUCKETS);
+    true
 }
 
 /// Records `addr` as the latest direct address for a peer, keeping at most one
-/// address per bucket (LAN IPv4, CGNAT/overlay IPv4, WAN IPv4, IPv6; max 4
-/// entries, newest first). Replacing older entries in the same bucket avoids
-/// accumulating stale NAT or proxy ports across network switches while keeping
-/// Tailscale/EasyTier `100.64.0.0/10` routes intact across WAN switches.
+/// address per bucket (LAN IPv4, overlay IPv4, WAN IPv4, IPv6, overlay IPv6;
+/// max 5 entries, newest first). Replacing older entries in the same bucket
+/// avoids accumulating stale NAT or proxy ports across network switches while
+/// keeping overlay routes and physical LAN addresses isolated from each other.
 /// Returns `true` if `addrs` changed.
 pub fn remember_direct_addr(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) -> bool {
-    let b = addr_bucket(addr);
-    if addrs.first() == Some(&addr) && addrs.iter().skip(1).all(|a| addr_bucket(*a) != b) && addrs.len() <= 4 {
-        return false;
-    }
-    addrs.retain(|a| addr_bucket(*a) != b);
-    addrs.insert(0, addr);
-    addrs.truncate(4);
-    true
+    remember_direct_addr_with(addrs, addr, crate::select::egress_kind)
 }
 
 // Do not hold a potentially fast LAN/overlay path behind relay startup.
@@ -445,7 +478,7 @@ pub async fn connect_with_fallback(
             AddrBucket::LanV4 => funnel.lan_v4 += 1,
             AddrBucket::OverlayV4 => funnel.overlay_v4 += 1,
             AddrBucket::WanV4 => funnel.wan_v4 += 1,
-            AddrBucket::V6 => funnel.ipv6 += 1,
+            AddrBucket::V6 | AddrBucket::OverlayV6 => funnel.ipv6 += 1,
         }
     }
     let mut result = dial_once(ep, id, addrs, relays, alpn, make_opts(), primary_deadline, &mut funnel).await;
@@ -833,6 +866,45 @@ mod tests {
         // Subsequent WAN IPv4 update must not evict the Tailscale/overlay entry.
         assert!(remember_direct_addr(&mut addrs, proxy1));
         assert_eq!(addrs, vec![proxy1, ts, v6_2, lan2]);
+    }
+
+    #[test]
+    fn remember_direct_addr_virtual_overlay_rfc1918_does_not_evict_physical_lan() {
+        use crate::select::EgressKind;
+
+        fn fake_classifier(addr: SocketAddr) -> EgressKind {
+            match addr.ip() {
+                IpAddr::V4(v4) if v4.octets()[0] == 10 || v4.octets()[0] == 172 => EgressKind::VirtualOverlay,
+                IpAddr::V4(v4) if v4.octets()[0] == 192 => EgressKind::PhysicalOnLink,
+                // Simulate full-tunnel Clash TUN hijacking public WAN routes.
+                IpAddr::V4(v4) if !v4.is_private() => EgressKind::VirtualOverlay,
+                // Simulate ZeroTier/Tailscale overlay IPv6 vs physical IPv6.
+                IpAddr::V6(v6) if v6.segments()[0] == 0xfd7a => EgressKind::VirtualOverlay,
+                _ => EgressKind::Other,
+            }
+        }
+        let phys_lan: SocketAddr = "192.168.1.50:47820".parse().unwrap();
+        let zt1: SocketAddr = "10.147.20.5:47820".parse().unwrap();
+        let zt2: SocketAddr = "172.22.0.9:47820".parse().unwrap();
+        let wan: SocketAddr = "203.0.113.5:47820".parse().unwrap();
+        let phys_v6: SocketAddr = "[240e:3b4:1::50]:47820".parse().unwrap();
+        let overlay_v6: SocketAddr = "[fd7a:115c:a1e0::5]:47820".parse().unwrap();
+
+        let mut addrs = Vec::new();
+        assert!(remember_direct_addr_with(&mut addrs, phys_lan, fake_classifier));
+        assert!(remember_direct_addr_with(&mut addrs, zt1, fake_classifier));
+        assert_eq!(addrs, vec![zt1, phys_lan], "ZeroTier RFC1918 must go to OverlayV4 and keep physical LAN");
+        assert!(remember_direct_addr_with(&mut addrs, zt2, fake_classifier));
+        assert_eq!(addrs, vec![zt2, phys_lan], "second ZeroTier RFC1918 replaces first overlay without evicting physical LAN");
+        assert!(remember_direct_addr_with(&mut addrs, wan, fake_classifier));
+        assert_eq!(addrs, vec![wan, zt2, phys_lan], "public WAN IPv4 stays in WanV4 even under full-tunnel TUN");
+        assert!(remember_direct_addr_with(&mut addrs, phys_v6, fake_classifier));
+        assert!(remember_direct_addr_with(&mut addrs, overlay_v6, fake_classifier));
+        assert_eq!(
+            addrs,
+            vec![overlay_v6, phys_v6, wan, zt2, phys_lan],
+            "overlay IPv6 gets its own slot without evicting physical IPv6 or physical LAN"
+        );
     }
 
     #[test]

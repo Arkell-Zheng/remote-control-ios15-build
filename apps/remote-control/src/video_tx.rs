@@ -385,14 +385,8 @@ impl VideoTx {
             let f = s.frame;
             s.frame = s.frame.wrapping_add(1);
             s.rc.on_frame_offered(payload_len as u64);
-            if payload_len > budget + budget / 2 {
-                // Time the extra bytes need at the chosen rate, and the
-                // pacer's spread. Only frames over twice their budget counted:
-                // a LAN at 100 Mbps fell to 5-16 when frames 1.6-2.5 times
-                // their budget filled the queue and read as a full link
-                // (ROG over Wi-Fi, 2026-12-01).
-                let extra = (payload_len - budget) as f64 * 8.0 / s.rc.bitrate().max(1.0);
-                let until = Instant::now() + Duration::from_secs_f64(extra) + PACE_MAX;
+            if let Some(excuse) = own_backlog_exemption(payload_len, budget, s.rc.bitrate()) {
+                let until = Instant::now() + excuse;
                 s.own_backlog_until = Some(s.own_backlog_until.map_or(until, |t| t.max(until)));
             }
             if payload_len <= 2 * budget && !is_key {
@@ -649,15 +643,7 @@ impl VideoTx {
                 let pad = (p.bps * k - s.wire_bps).max(0.25 * p.bps * k);
                 let max = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
                 let normal = (rate / 8.0 / self.fps.load(Ordering::Relaxed).max(1) as f64) as usize;
-                // Under one frame queued, a frame is never skipped behind the
-                // padding (`WHOLE_FRAMES`). At high refresh rates (120-240 fps)
-                // a single frame can be smaller than one 5 ms `PROBE_STEP` of
-                // padding, which would cap probes below `PROBE_GAIN * link`;
-                // ensure at least 1.5 probe steps fit so high-fps links can climb.
-                let min_probe_queue = (pad / 8.0 * PROBE_STEP.as_secs_f64() * 1.5) as usize;
-                let max_queue = (wire_frame_bytes(normal, fec, max, s.rc.min_parity()) * 9 / 10)
-                    .max(min_probe_queue)
-                    .max(2 * max);
+                let max_queue = probe_max_queue(normal, fec, max, s.rc.min_parity(), pad, rate);
                 s.probe_floor = Some((p.bps, now + PROBE_TIME + REPORT_EVERY));
                 let quiet = now + PROBE_TIME + PROBE_QUIET;
                 s.own_backlog_until = Some(s.own_backlog_until.map_or(quiet, |t| t.max(quiet)));
@@ -706,7 +692,7 @@ impl VideoTx {
             let due = (pad_bps / 8.0 * elapsed.as_secs_f64()) as usize;
             let before = sent;
             while sent < due {
-                if self.queued_bytes() > max_queue {
+                if self.queued_bytes().saturating_add(len) > max_queue {
                     held = true;
                     break;
                 }
@@ -731,11 +717,13 @@ impl VideoTx {
             }
             _ => (wire_now(sent) - wire0) as f64 * 8.0 / start.elapsed().as_secs_f64().max(1e-3),
         };
-        // Cut short (a Wi-Fi round trip that jumped for a moment) or sent at
-        // under half the padding rate: what got through says little about the
-        // link, so it must not lower it (such probes read a 100 Mbps LAN at
-        // 5-16, ROG over Wi-Fi, 2026-12-01).
-        held |= probe_inconclusive(start.elapsed(), bps, pad_bps);
+        // Cut short (a Wi-Fi round trip that jumped for a moment), sent at
+        // under half the padding rate, or genuinely starved by our own queue
+        // (<90% of requested padding sent): what got through says little about
+        // the link, so it must not lower it. A single-tick pause when a normal
+        // video frame briefly enters the queue that catches up to >=90% of
+        // requested padding is not self-throttling.
+        held = probe_own_limited(held, sent, start.elapsed(), bps, pad_bps);
         let mut s = self.st.lock().unwrap();
         if s.probe_running != Some(id) {
             // A newer probe started meanwhile.
@@ -747,6 +735,51 @@ impl VideoTx {
             probe_answered(&mut s, r);
         }
     }
+}
+
+/// Excuse window for local encoder overshoots (>1.17x budget) so routine
+/// P-frame variance at low bitrates (e.g. 1.5 Mbps / 30 fps where
+/// `wire_normal` is ~7 KB) does not misreport network backlog and starve
+/// probes, while normal-sized frames or persistent bottleneck queues still
+/// trigger `on_backlog` once the single-frame drain time elapses.
+fn own_backlog_exemption(payload_len: usize, budget: usize, rate_bps: f64) -> Option<Duration> {
+    if payload_len > budget + budget / 6 {
+        let extra = (payload_len - budget) as f64 * 8.0 / rate_bps.max(1.0);
+        Some(Duration::from_secs_f64(extra) + PACE_MAX)
+    } else {
+        None
+    }
+}
+
+/// Hard send-queue cap (already-queued QUIC datagrams + pacer-reserved bytes)
+/// for probe padding. Keeps normal frames from skipping behind padding, allows
+/// at least 1.5 probe steps at high fps, and adds a soft low-rate floor capped
+/// at 8 KiB / 45 ms of wire rate so 1.5 Mbps / 30 fps probes are not
+/// self-throttled without inflating bottleneck queuing latency.
+fn probe_max_queue(
+    normal: usize,
+    fec: u32,
+    max_datagram: usize,
+    min_parity: u16,
+    pad_bps: f64,
+    rate_bps: f64,
+) -> usize {
+    let min_probe_queue = (pad_bps / 8.0 * PROBE_STEP.as_secs_f64() * 1.5) as usize;
+    let low_rate_floor = ((rate_bps / 8.0) * 0.045).min(8192.0) as usize;
+    (wire_frame_bytes(normal, fec, max_datagram, min_parity) * 9 / 10)
+        .max(min_probe_queue)
+        .max(low_rate_floor)
+        .max(2 * max_datagram)
+        .min(SEND_BUFFER)
+}
+
+/// Whether the probe was genuinely limited by our own queue or cut short, as
+/// opposed to pausing for a single 5 ms tick when a video frame landed and
+/// catching back up to >=90% of the requested padding.
+fn probe_own_limited(held_any_tick: bool, sent_pad: usize, ran: Duration, sent_bps: f64, pad_bps: f64) -> bool {
+    let pad_due = pad_bps / 8.0 * ran.as_secs_f64();
+    let starved = held_any_tick && (sent_pad as f64) < 0.9 * pad_due;
+    starved || probe_inconclusive(ran, sent_bps, pad_bps)
 }
 
 /// A probe that ran under half its time or sent under half its padding rate.
@@ -1060,5 +1093,373 @@ mod tests {
             let full = enc_full.encode_frame(frame, &concat, MAX_DATAGRAM, fec_pct, MIN_PARITY);
             assert_eq!(parts, full, "mismatch for frame {frame} (body_len={body_len}, fec_pct={fec_pct})");
         }
+    }
+
+    #[test]
+    fn w3_real_video_tx_low_rate_probe_not_self_throttled() {
+        let t0 = Instant::now();
+        let mut rc = RateController::new(RateConfig::new(1.5e6, 20.0e6), t0);
+        let max_dgram = 1200usize;
+        let step_ms = 5u64;
+        let mut queued = 0usize;
+        let mut own_backlog_until: Option<Instant> = None;
+        let mut wire_bps = 1.5e6;
+        let mut wire_in_tick = 0u64;
+
+        struct ActiveProbe {
+            id: u16,
+            pad_bps: f64,
+            max_queue: usize,
+            start: Instant,
+            sent_pad: usize,
+            wire_at_start: u64,
+            held: bool,
+        }
+        let mut active: Option<ActiveProbe> = None;
+        let mut pending_reply: Option<(Instant, u16, f64, f64, bool)> = None;
+        let mut wire_total = 0u64;
+        let mut next_frame_ms = 0u64;
+        let mut frame_idx = 0usize;
+        let mut recovery_held_probes = 0usize;
+        let mut recovered_at_ms: Option<u64> = None;
+
+        // 0..2s: 30 Mbps wire warm-up -> 2..10s: 1.5 Mbps drop -> 10..15s: 30 Mbps wire recovery
+        // (30 Mbps wire comfortably carries 20 Mbps max video + 10% FEC + headroom.)
+        for ms in (0..=15_000u64).step_by(step_ms as usize) {
+            let now = t0 + Duration::from_millis(ms);
+            let (link_bps, fps) = if ms < 2_000 {
+                (30.0e6, 60u32)
+            } else if ms < 10_000 {
+                (1.5e6, 30u32)
+            } else {
+                (30.0e6, 30u32)
+            };
+            // Drain send queue at real link capacity.
+            let drain = (link_bps / 8.0 * (step_ms as f64 / 1000.0)) as usize;
+            let drained = queued.min(drain);
+            queued -= drained;
+            if drained > 0 {
+                let rtt_ms = 20.0 + (queued as f64 * 8.0 / link_bps) * 1000.0;
+                rc.on_frame_acked(rtt_ms, drained as u64);
+            }
+
+            // Deliver pending probe answer after 20 ms RTT.
+            if let Some((due_at, id, sent_b, got_b, held)) = pending_reply
+                && now >= due_at
+            {
+                pending_reply = None;
+                let wire_k = 1.0 + rc.fec_pct() as f64 / 100.0;
+                if ms >= 10_000 && held {
+                    recovery_held_probes += 1;
+                }
+                rc.on_probe(now, id, sent_b / wire_k, got_b / wire_k, held);
+            }
+
+            // Frame plan + submit using real video_tx queue and exemption math.
+            if ms >= next_frame_ms {
+                let rate = rc.bitrate();
+                let normal = ((rate / 8.0 / fps as f64) as usize).max(1);
+                let wire_normal = wire_frame_bytes(normal, rc.fec_pct(), max_dgram, rc.min_parity());
+                if queued <= wire_normal {
+                    // Realistic active-desktop P-frame variance (1.05x, 1.15x, 1.22x).
+                    let factor = [1.05, 1.15, 1.22][frame_idx % 3];
+                    let payload = ((normal as f64 * factor) as usize).max(1);
+                    rc.on_frame_offered(payload as u64);
+                    if let Some(excuse) = own_backlog_exemption(payload, normal, rate) {
+                        let until = now + excuse;
+                        own_backlog_until = Some(own_backlog_until.map_or(until, |t| t.max(until)));
+                    }
+                    let frame_wire = wire_frame_bytes(payload, rc.fec_pct(), max_dgram, rc.min_parity());
+                    queued += frame_wire;
+                    wire_total += frame_wire as u64;
+                    wire_in_tick += frame_wire as u64;
+                } else if own_backlog_until.is_none_or(|t| now >= t) {
+                    rc.on_backlog();
+                    rc.on_frame_offered(normal as u64);
+                }
+                frame_idx += 1;
+                next_frame_ms += (1000 / fps) as u64;
+            }
+
+            // Active probe 5 ms padding step using real `queued + len > max_queue` hard cap.
+            if let Some(p) = active.as_mut() {
+                let elapsed = now.duration_since(p.start);
+                if elapsed >= PROBE_TIME {
+                    let ran = elapsed;
+                    let sent_bps = (wire_total - p.wire_at_start) as f64 * 8.0 / ran.as_secs_f64();
+                    let held = probe_own_limited(p.held, p.sent_pad, ran, sent_bps, p.pad_bps);
+                    let got_bps = sent_bps.min(link_bps);
+                    pending_reply = Some((now + Duration::from_millis(20), p.id, sent_bps, got_bps, held));
+                    active = None;
+                } else {
+                    let due = (p.pad_bps / 8.0 * elapsed.as_secs_f64()) as usize;
+                    while p.sent_pad < due {
+                        if queued.saturating_add(max_dgram) > p.max_queue {
+                            p.held = true;
+                            break;
+                        }
+                        queued += max_dgram;
+                        p.sent_pad += max_dgram;
+                        wire_total += max_dgram as u64;
+                        wire_in_tick += max_dgram as u64;
+                    }
+                }
+            }
+
+            // 100 ms RateController tick + probe launch.
+            if ms % 100 == 0 && ms > 0 {
+                let rate = rc.update(now);
+                let w = wire_in_tick as f64 * 8.0 / 0.1;
+                wire_in_tick = 0;
+                wire_bps = 0.5 * wire_bps + 0.5 * w;
+                if active.is_none()
+                    && let Some(p) = rc.probe(now)
+                {
+                    let k = 1.0 + rc.fec_pct() as f64 / 100.0;
+                    let pad = (p.bps * k - wire_bps).max(0.25 * p.bps * k);
+                    let normal = (rate / 8.0 / fps as f64) as usize;
+                    let max_queue = probe_max_queue(normal, rc.fec_pct(), max_dgram, rc.min_parity(), pad, rate);
+                    let quiet = now + PROBE_TIME + PROBE_QUIET;
+                    own_backlog_until = Some(own_backlog_until.map_or(quiet, |t| t.max(quiet)));
+                    active = Some(ActiveProbe {
+                        id: p.id,
+                        pad_bps: pad,
+                        max_queue,
+                        start: now,
+                        sent_pad: 0,
+                        wire_at_start: wire_total,
+                        held: false,
+                    });
+                }
+                if ms >= 10_000 && recovered_at_ms.is_none() && rate >= 7.28e6 {
+                    recovered_at_ms = Some(ms - 10_000);
+                }
+            }
+        }
+
+        let rec_ms = recovered_at_ms.expect("rate must recover above 1080p60 threshold");
+        eprintln!(
+            "[REAL_VIDEO_TX W3] recovery_held_probes={recovery_held_probes} rec_ms={rec_ms}ms end_rate={:.2}M",
+            rc.bitrate() / 1e6
+        );
+        assert_eq!(recovery_held_probes, 0, "low-rate recovery probes must not self-throttle");
+        assert!(rec_ms <= 2_000, "real video_tx W3 rate recovery took {rec_ms} ms, expected <= 2000 ms");
+    }
+
+    #[test]
+    fn w7_real_video_tx_sustained_2mbps_bottleneck_queue_and_backlog_guard() {
+        struct W7Stats {
+            avg_rate_mbps: f64,
+            end_rate_mbps: f64,
+            q_p95_ms: f64,
+            q_p99_ms: f64,
+            q_max_ms: f64,
+            backlog_reports: usize,
+        }
+
+        let run_w7 = |legacy: bool, frame_factor: f64| -> W7Stats {
+            let t0 = Instant::now();
+            let mut rc = RateController::new(RateConfig::new(1.5e6, 20.0e6), t0);
+            let max_dgram = 1200usize;
+            let step_ms = 5u64;
+            let link_bps = 2.0e6;
+            let fps = 30u32;
+            let mut queued = 0usize;
+            let mut own_backlog_until: Option<Instant> = None;
+            let mut wire_bps = 2.0e6;
+            let mut wire_in_tick = 0u64;
+            let mut wire_total = 0u64;
+            let mut next_frame_ms = 0u64;
+            let mut backlog_reports = 0usize;
+            let mut q_samples: Vec<f64> = Vec::new();
+            let mut rate_sum = 0.0f64;
+            let mut rate_n = 0usize;
+
+            struct ActiveProbe {
+                id: u16,
+                pad_bps: f64,
+                max_queue: usize,
+                start: Instant,
+                sent_pad: usize,
+                wire_at_start: u64,
+                held: bool,
+            }
+            let mut active: Option<ActiveProbe> = None;
+            let mut pending_reply: Option<(Instant, u16, f64, f64, bool)> = None;
+
+            for ms in (0..=25_000u64).step_by(step_ms as usize) {
+                let now = t0 + Duration::from_millis(ms);
+                let drain = (link_bps / 8.0 * (step_ms as f64 / 1000.0)) as usize;
+                let drained = queued.min(drain);
+                queued -= drained;
+                if drained > 0 {
+                    let q_ms = (queued as f64 * 8.0 / link_bps) * 1000.0;
+                    if ms >= 2_000 {
+                        q_samples.push(q_ms);
+                    }
+                    rc.on_frame_acked(20.0 + q_ms, drained as u64);
+                }
+
+                if let Some((due_at, id, sent_b, got_b, held)) = pending_reply
+                    && now >= due_at
+                {
+                    pending_reply = None;
+                    let wire_k = 1.0 + rc.fec_pct() as f64 / 100.0;
+                    rc.on_probe(now, id, sent_b / wire_k, got_b / wire_k, held);
+                }
+
+                if ms >= next_frame_ms {
+                    let rate = rc.bitrate();
+                    let normal = ((rate / 8.0 / fps as f64) as usize).max(1);
+                    let wire_normal = wire_frame_bytes(normal, rc.fec_pct(), max_dgram, rc.min_parity());
+                    if queued <= wire_normal {
+                        let payload = ((normal as f64 * frame_factor) as usize).max(1);
+                        rc.on_frame_offered(payload as u64);
+                        let excuse = if legacy {
+                            (payload > normal + normal / 2).then(|| {
+                                let extra = (payload - normal) as f64 * 8.0 / rate.max(1.0);
+                                Duration::from_secs_f64(extra) + PACE_MAX
+                            })
+                        } else {
+                            own_backlog_exemption(payload, normal, rate)
+                        };
+                        if let Some(ex) = excuse {
+                            let until = now + ex;
+                            own_backlog_until = Some(own_backlog_until.map_or(until, |t| t.max(until)));
+                        }
+                        let frame_wire = wire_frame_bytes(payload, rc.fec_pct(), max_dgram, rc.min_parity());
+                        queued += frame_wire;
+                        wire_total += frame_wire as u64;
+                        wire_in_tick += frame_wire as u64;
+                    } else if own_backlog_until.is_none_or(|t| now >= t) {
+                        backlog_reports += 1;
+                        rc.on_backlog();
+                        rc.on_frame_offered(normal as u64);
+                    }
+                    next_frame_ms += (1000 / fps) as u64;
+                }
+
+                if let Some(p) = active.as_mut() {
+                    let elapsed = now.duration_since(p.start);
+                    if elapsed >= PROBE_TIME {
+                        let sent_bps = (wire_total - p.wire_at_start) as f64 * 8.0 / elapsed.as_secs_f64();
+                        let held = if legacy {
+                            p.held || probe_inconclusive(elapsed, sent_bps, p.pad_bps)
+                        } else {
+                            probe_own_limited(p.held, p.sent_pad, elapsed, sent_bps, p.pad_bps)
+                        };
+                        pending_reply = Some((now + Duration::from_millis(20), p.id, sent_bps, sent_bps.min(link_bps), held));
+                        active = None;
+                    } else {
+                        let due = (p.pad_bps / 8.0 * elapsed.as_secs_f64()) as usize;
+                        while p.sent_pad < due {
+                            let over = if legacy { queued > p.max_queue } else { queued.saturating_add(max_dgram) > p.max_queue };
+                            if over {
+                                p.held = true;
+                                break;
+                            }
+                            queued += max_dgram;
+                            if !legacy {
+                                assert!(queued <= p.max_queue, "probe exceeded hard max_queue cap: {queued} > {}", p.max_queue);
+                            }
+                            p.sent_pad += max_dgram;
+                            wire_total += max_dgram as u64;
+                            wire_in_tick += max_dgram as u64;
+                        }
+                    }
+                }
+
+                if ms % 100 == 0 && ms > 0 {
+                    let rate = rc.update(now);
+                    if ms >= 2_000 {
+                        rate_sum += rate;
+                        rate_n += 1;
+                    }
+                    let w = wire_in_tick as f64 * 8.0 / 0.1;
+                    wire_in_tick = 0;
+                    wire_bps = 0.5 * wire_bps + 0.5 * w;
+                    if active.is_none()
+                        && let Some(p) = rc.probe(now)
+                    {
+                        let k = 1.0 + rc.fec_pct() as f64 / 100.0;
+                        let pad = (p.bps * k - wire_bps).max(0.25 * p.bps * k);
+                        let normal = (rate / 8.0 / fps as f64) as usize;
+                        let max_queue = if legacy {
+                            let min_probe_queue = (pad / 8.0 * PROBE_STEP.as_secs_f64() * 1.5) as usize;
+                            (wire_frame_bytes(normal, rc.fec_pct(), max_dgram, rc.min_parity()) * 9 / 10)
+                                .max(min_probe_queue)
+                                .max(2 * max_dgram)
+                        } else {
+                            probe_max_queue(normal, rc.fec_pct(), max_dgram, rc.min_parity(), pad, rate)
+                        };
+                        let quiet = now + PROBE_TIME + PROBE_QUIET;
+                        own_backlog_until = Some(own_backlog_until.map_or(quiet, |t| t.max(quiet)));
+                        active = Some(ActiveProbe {
+                            id: p.id,
+                            pad_bps: pad,
+                            max_queue,
+                            start: now,
+                            sent_pad: 0,
+                            wire_at_start: wire_total,
+                            held: false,
+                        });
+                    }
+                }
+            }
+
+            q_samples.sort_by(f64::total_cmp);
+            let q_max_ms = q_samples.last().copied().unwrap_or(0.0);
+            W7Stats {
+                avg_rate_mbps: (rate_sum / rate_n.max(1) as f64) / 1e6,
+                end_rate_mbps: rc.bitrate() / 1e6,
+                q_p95_ms: percentile(&mut q_samples, 95.0),
+                q_p99_ms: percentile(&mut q_samples, 99.0),
+                q_max_ms,
+                backlog_reports,
+            }
+        };
+
+        // Apples-to-apples W7 comparison (old vs new) on 1.0x normal frames and 1.20x persistent overshoot.
+        let base_1x = run_w7(true, 1.0);
+        let new_1x = run_w7(false, 1.0);
+        let base_12x = run_w7(true, 1.2);
+        let new_12x = run_w7(false, 1.2);
+        eprintln!(
+            "[REAL_VIDEO_TX W7 1.0x] OLD: avg={:.2}M end={:.2}M p95={:.1}ms p99={:.1}ms max={:.1}ms backlogs={} | NEW: avg={:.2}M end={:.2}M p95={:.1}ms p99={:.1}ms max={:.1}ms backlogs={}",
+            base_1x.avg_rate_mbps, base_1x.end_rate_mbps, base_1x.q_p95_ms, base_1x.q_p99_ms, base_1x.q_max_ms, base_1x.backlog_reports,
+            new_1x.avg_rate_mbps, new_1x.end_rate_mbps, new_1x.q_p95_ms, new_1x.q_p99_ms, new_1x.q_max_ms, new_1x.backlog_reports,
+        );
+        eprintln!(
+            "[REAL_VIDEO_TX W7 1.2x] OLD: avg={:.2}M end={:.2}M p95={:.1}ms p99={:.1}ms max={:.1}ms backlogs={} | NEW: avg={:.2}M end={:.2}M p95={:.1}ms p99={:.1}ms max={:.1}ms backlogs={}",
+            base_12x.avg_rate_mbps, base_12x.end_rate_mbps, base_12x.q_p95_ms, base_12x.q_p99_ms, base_12x.q_max_ms, base_12x.backlog_reports,
+            new_12x.avg_rate_mbps, new_12x.end_rate_mbps, new_12x.q_p95_ms, new_12x.q_p99_ms, new_12x.q_max_ms, new_12x.backlog_reports,
+        );
+        assert!(new_12x.backlog_reports > 0, "1.20x frame exemption must never mask genuine sustained 2 Mbps backlog");
+        assert!(new_1x.q_p95_ms <= base_1x.q_p95_ms + 5.0, "W7 1.0x P95 queue regressed");
+        assert!(new_1x.q_p99_ms <= base_1x.q_p99_ms + 5.0, "W7 1.0x P99 queue regressed");
+        assert!(new_12x.q_p95_ms <= base_12x.q_p95_ms + 5.0, "W7 1.2x P95 queue regressed");
+        assert!(new_12x.q_p99_ms <= base_12x.q_p99_ms + 5.0, "W7 1.2x P99 queue regressed");
+        assert!(new_1x.end_rate_mbps <= 2.1 && new_12x.end_rate_mbps <= 2.1);
+
+        // Part B: 1.10x P-frames (inside 1.00-1.17x range) on an uncongested
+        // 20 Mbps link at 1.5 Mbps / 30 fps must produce zero false backlog alarms.
+        let max_dgram = 1200usize;
+        let mut q_uncongested = 0usize;
+        let mut false_backlogs = 0usize;
+        let normal_1_5m = (1.5e6 / 8.0 / 30.0) as usize;
+        let wire_normal_1_5m = wire_frame_bytes(normal_1_5m, 10, max_dgram, MIN_PARITY);
+        let payload_1_10x = normal_1_5m * 11 / 10;
+        let wire_1_10x = wire_frame_bytes(payload_1_10x, 10, max_dgram, MIN_PARITY);
+        for _frame in 0..90 {
+            // Drain 33.3 ms at 20 Mbps between frames.
+            let drain = (20.0e6 / 8.0 * (1.0 / 30.0)) as usize;
+            q_uncongested = q_uncongested.saturating_sub(drain);
+            if q_uncongested > wire_normal_1_5m {
+                false_backlogs += 1;
+            } else {
+                q_uncongested += wire_1_10x;
+            }
+        }
+        assert_eq!(false_backlogs, 0, "1.10x P-frames on uncongested link must not false-alarm backlog");
     }
 }

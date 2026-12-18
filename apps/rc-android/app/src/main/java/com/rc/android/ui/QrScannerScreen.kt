@@ -99,12 +99,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -179,11 +177,11 @@ fun QrScannerScreen(
     val s = RcL10n.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     val currentOnDecoded by rememberUpdatedState(onDecodedCode)
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
 
     var hasCameraPerm by remember {
         mutableStateOf(
@@ -250,7 +248,7 @@ fun QrScannerScreen(
             flow.invalidJob = null
             scanState = ScanVisualState.Locked
             hintKind = ScanHint.Recognized
-            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
             flow.decodeJob?.cancel()
             flow.decodeJob = scope.launch {
                 if (shakeOffset.value != 0f) {
@@ -274,7 +272,7 @@ fun QrScannerScreen(
             } else {
                 ScanHint.InvalidCode
             }
-            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
             flow.invalidJob?.cancel()
             flow.invalidJob = scope.launch {
                 shakeOffset.snapTo(0f)

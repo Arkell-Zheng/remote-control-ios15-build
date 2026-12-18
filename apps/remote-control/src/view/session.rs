@@ -30,6 +30,7 @@ fn terminal_close_code(reason: &ConnectionError) -> Option<u32> {
                 | net::CLOSE_LOCKED
                 | net::CLOSE_DISCONNECTED
                 | net::CLOSE_STOPPED
+                | net::CLOSE_TAKEN_OVER
                 | crate::proto::CLOSE_DISPLAY_UNAVAILABLE
                 | crate::proto::CLOSE_CAPTURE_FAILED
                 // Asked its user again and got no answer: asking once more
@@ -364,7 +365,7 @@ pub(super) fn run_connected(
                 }
                 let choice = crate::quality::choice();
                 let restore = if primary { crate::quality::restore_vdisplays(&id, a.view_only) } else { Vec::new() };
-                let hello = desktop_hello(&mut hello_caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only), restore);
+                let hello = desktop_hello(&mut hello_caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only, handoff_deadline.is_some()), restore);
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
                     if primary { send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -407,6 +408,9 @@ pub(super) fn run_connected(
                 ))
                 .abort_handle();
             let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn), !a.view_only);
+            if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
+                rt.spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
+            }
             let v_handle = rt
                 .spawn(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone())));
             let asked = Instant::now();
@@ -415,7 +419,7 @@ pub(super) fn run_connected(
                     if sh.paused.load(Ordering::SeqCst) || is_blocking_hint(sh.hint.load(Ordering::SeqCst)) {
                         break Ok((1280, 720, String::new()));
                     }
-                    let limit = if sh.waiting.load(Ordering::SeqCst) { 40 } else { 10 };
+                    let limit = if sh.waiting.load(Ordering::SeqCst) { 55 } else { 18 };
                     if conn.close_reason().is_some() || asked.elapsed() > Duration::from_secs(limit) {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         let msg = if is_en() {
@@ -427,8 +431,17 @@ pub(super) fn run_connected(
                     }
                     tokio::select! {
                         r = info_rx.recv() => {
-                            if let Some(i) = r {
-                                break Ok(i);
+                            match r {
+                                Some(i) => break Ok(i),
+                                None => {
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    let msg = if is_en() {
+                                        "Control stream closed before video started".to_string()
+                                    } else {
+                                        "未收到画面前控制流已关闭".to_string()
+                                    };
+                                    break Err(msg);
+                                }
                             }
                         }
                         _ = conn.closed() => {}
@@ -805,7 +818,7 @@ pub(super) fn run_connected(
                     }
                     let quality = choice.quality(screen);
                     let restore = if primary { crate::quality::restore_vdisplays(&dev_id, view_only) } else { Vec::new() };
-                    let hello = desktop_hello(&mut hello_caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only), restore);
+                    let hello = desktop_hello(&mut hello_caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only, true), restore);
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
                         if primary { new_send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -841,13 +854,18 @@ pub(super) fn run_connected(
                     ))
                     .abort_handle();
                     let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn), !view_only);
+                    if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
+                        tokio::spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
+                    }
                     let first_video = rc_viewer::session::FirstVideo::default();
                     let start_video = || tokio::spawn(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(),
                         counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
                         primary.then(|| audio_tx.clone())));
                     // In a privacy handoff do not let a candidate produce pixels before the host accepts the exact display.
                     let mut new_video = (!rescope).then(&start_video);
-                    let info_deadline = Instant::now() + Duration::from_secs(10);
+                    let info_started = Instant::now();
+                    let info_deadline = info_started + Duration::from_secs(18);
+                    let waiting_deadline = info_started + Duration::from_secs(55);
                     let ready = loop {
                         if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
                             new_read.abort();
@@ -859,11 +877,15 @@ pub(super) fn run_connected(
                         if !rescope && (sh.paused.load(Ordering::SeqCst) || is_blocking_hint(sh.hint.load(Ordering::SeqCst))) {
                             break true;
                         }
-                        let rem = info_deadline.saturating_duration_since(Instant::now());
-                        // While the host asks its user, its answer (a picture
-                        // or a close code) ends the wait, not this timer:
-                        // redialing would pop the question up again.
-                        if rem.is_zero() && !sh.waiting.load(Ordering::SeqCst) {
+                        // While the host asks its user, allow up to 55s (covering 30s
+                        // host confirmation + wake/privacy headroom) before timing out.
+                        let active_deadline = if sh.waiting.load(Ordering::SeqCst) {
+                            waiting_deadline
+                        } else {
+                            info_deadline
+                        };
+                        let rem = active_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
                             break false;
                         }
                         tokio::select! {
@@ -873,7 +895,7 @@ pub(super) fn run_connected(
                             _ = new_conn.closed() => {
                                 break false;
                             }
-                            _ = tokio::time::sleep(if rem.is_zero() { Duration::from_millis(100) } else { rem.min(Duration::from_millis(100)) }) => {}
+                            _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
                         }
                     };
                     let scope_current = !rescope || crate::popout_link::next(bound_scope, &window::pinned_display().unwrap_or_default())
@@ -1152,6 +1174,17 @@ mod tests {
             assert!(!park_refused_scope(&err, 5, &mut 4, &mut (4, 0)));
             assert_eq!(reconnect_refusal_action(true, &err, None), ReconnectRefusal::CloseImmediately(text.into()));
         }
+    }
+
+    #[test]
+    fn takeover_ends_startup_live_and_reconnect_even_when_silent() {
+        let code = net::CLOSE_TAKEN_OVER;
+        let err = app_close(code);
+        assert_eq!(terminal_close_code(&err), Some(code));
+        assert_eq!(rejoin_for(&err, false), None);
+        assert_eq!(rejoin_for(&err, true), None);
+        assert_eq!(why_closed(&err).as_deref(), Some(close_text(code)));
+        assert_eq!(refusal(err, None).as_deref(), Some(close_text(code)));
     }
 
     #[test]

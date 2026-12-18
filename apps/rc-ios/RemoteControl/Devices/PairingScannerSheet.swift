@@ -7,6 +7,7 @@ import UIKit
 struct PairingScannerSheet: View {
     private enum CameraState { case starting, scanning, interrupted, failed }
 
+    var uiHapticLevel: HapticLevel = .medium
     let onCode: (String) -> Void
     let openSettings: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -152,7 +153,7 @@ struct PairingScannerSheet: View {
             switch result {
             case .code(let code):
                 closing = true
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                playFeedbackHaptic(level: uiHapticLevel, style: .notificationSuccess)
                 onCode(code)
             case .unrelated:
                 unrelated = true
@@ -200,7 +201,7 @@ struct PairingScannerSheet: View {
             unrelated = true
         case .scan(.code(let code)):
             closing = true
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            playFeedbackHaptic(level: uiHapticLevel, style: .notificationSuccess)
             onCode(code)
         case .failed:
             cameraState = .failed

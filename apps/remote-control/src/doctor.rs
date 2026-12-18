@@ -1082,77 +1082,15 @@ fn is_vm_adapter(label_lower: &str) -> bool {
 }
 
 fn is_virtual_lan_adapter(label_lower: &str) -> bool {
-    virtual_lan_brand(label_lower).is_some()
+    crate::discovery::virtual_lan_brand(label_lower).is_some()
 }
 
 fn virtual_lan_brand(label_lower: &str) -> Option<String> {
-    const BRANDS: [(&str, &str); 7] = [
-        ("tailscale", "Tailscale"),
-        ("easytier", "EasyTier"),
-        ("zerotier", "ZeroTier"),
-        ("radmin", "Radmin VPN"),
-        ("hamachi", "Hamachi"),
-        ("nebula", "Nebula"),
-        ("headscale", "Headscale"),
-    ];
-    BRANDS
-        .iter()
-        .find(|(k, _)| label_lower.contains(k))
-        .map(|(_, name)| (*name).to_string())
+    crate::discovery::virtual_lan_brand(label_lower).map(str::to_string)
 }
 
 fn is_tun_adapter(label_lower: &str, if_type: InterfaceType) -> bool {
-    const SUBSTRS: [&str; 36] = [
-        "wintun",
-        "clash",
-        "mihomo",
-        "sing-box",
-        "singbox",
-        "v2ray",
-        "xray",
-        "nekoray",
-        "flclash",
-        "clash verge",
-        "clash-verge",
-        "shadowsocks",
-        "wireguard",
-        "openvpn",
-        "tap-windows",
-        "nordlynx",
-        "mullvad",
-        "cloudflare warp",
-        "letsvpn",
-        "sangfor",
-        "easyconnect",
-        "atrust",
-        "anyconnect",
-        "globalprotect",
-        "fortinet",
-        "fortissl",
-        "softether",
-        "hillstone",
-        "sslvpn",
-        "pulse secure",
-        "ivanti",
-        "netextender",
-        "sonicwall",
-        "uu accelerator",
-        "netease uu",
-        "leigod",
-    ];
-    if SUBSTRS.iter().any(|k| label_lower.contains(k))
-        || label_lower.contains("uu加速器")
-        || label_lower.contains("biubiu")
-    {
-        return true;
-    }
-    let has_token = label_lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "tun" | "utun" | "meta" | "warp" | "mihomo" | "clash"));
-    if has_token {
-        return true;
-    }
-    matches!(if_type, InterfaceType::Tunnel | InterfaceType::ProprietaryVirtual)
+    crate::discovery::is_tun_adapter(label_lower, if_type)
 }
 
 #[cfg(windows)]

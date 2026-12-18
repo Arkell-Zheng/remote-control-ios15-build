@@ -10,7 +10,7 @@ use crate::{
 use anyhow::Result;
 use iroh::{
     SecretKey,
-    endpoint::{Connection, RecvStream, SendStream},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use rc_viewer::{
     clipboard::ClipSession,
@@ -189,8 +189,7 @@ pub(super) async fn connect(
     let result = match dial {
         Some(net::DialResult::Connected(conn)) => {
             let result = stream(&conn, proof, args.fps, args.view_only, ui, actions).await;
-            conn.close(0u32.into(), b"viewer closed");
-            result
+            finish_stream(&conn, result).await
         }
         Some(net::DialResult::Failed(e)) => Err(e.into()),
         Some(net::DialResult::TimedOut) => Err(anyhow::anyhow!("{}", tr("连接超时", "Connection timed out"))),
@@ -198,6 +197,30 @@ pub(super) async fn connect(
     };
     ep.close().await;
     result
+}
+
+async fn finish_stream(conn: &Connection, result: Result<()>) -> Result<()> {
+    // Stream EOF can beat the host's QUIC close frame. A successful stream
+    // return is the local Close action and does not need a grace period.
+    let reason = match conn.close_reason() {
+        None if result.is_err() => {
+            tokio::time::timeout(Duration::from_millis(300), conn.closed()).await.ok()
+        }
+        reason => reason,
+    };
+    match reason {
+        Some(ConnectionError::ApplicationClosed(close)) => {
+            match u32::try_from(close.error_code.into_inner()) {
+                Ok(code) => Err(anyhow::anyhow!(net::close_text(code))),
+                Err(_) => Err(ConnectionError::ApplicationClosed(close).into()),
+            }
+        }
+        None => {
+            conn.close(0u32.into(), b"viewer closed");
+            result
+        }
+        Some(_) => result,
+    }
 }
 
 async fn stream(
@@ -493,6 +516,38 @@ mod tests {
         assert_eq!(items.len(), INPUT_CAPACITY + 2);
         assert!(matches!(items.pop_back(), Some(Action::Control(StampedMsg { msg: Msg::ReleaseAll, .. }))));
         assert!(matches!(items.pop_back(), Some(Action::Control(StampedMsg { msg: Msg::Key { down: false, .. }, .. }))));
+    }
+
+    #[tokio::test]
+    async fn stream_eof_does_not_hide_host_takeover() -> Result<()> {
+        use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets::Minimal};
+
+        let bind = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0").unwrap();
+        let alpn = b"test/takeover";
+        let host = bind().alpns(vec![alpn.to_vec()]).bind().await?;
+        let viewer = bind().bind().await?;
+        let addr = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (viewer_conn, host_conn) = tokio::join!(viewer.connect(addr, alpn), async {
+            host.accept().await.unwrap().await
+        });
+        let (viewer_conn, host_conn) = (viewer_conn?, host_conn?);
+        let mut tx = host_conn.open_uni().await?;
+        tx.write_all(b"x").await?;
+        tx.finish()?;
+        let mut rx = viewer_conn.accept_uni().await?;
+        let mut byte = [0; 1];
+        rx.read_exact(&mut byte).await?;
+        let eof = rx.read_exact(&mut byte).await.unwrap_err();
+        assert!(viewer_conn.close_reason().is_none());
+
+        let (result, ()) = tokio::join!(
+            biased;
+            finish_stream(&viewer_conn, Err(eof.into())),
+            async { host_conn.close(net::CLOSE_TAKEN_OVER.into(), b"takeover"); }
+        );
+        assert_eq!(result.unwrap_err().to_string(), net::close_text(net::CLOSE_TAKEN_OVER));
+        Ok(())
     }
 
     #[test]

@@ -38,11 +38,15 @@ pub fn encode_pcm24(pcm: &[f32], out: &mut Vec<u8>) {
 pub fn decode_pcm24(bytes: &[u8], out: &mut Vec<f32>) {
     out.clear();
     out.reserve(bytes.len() / 3);
-    for tri in bytes.chunks_exact(3) {
-        let sign = if tri[2] & 0x80 != 0 { 0xFF } else { 0x00 };
-        let q = i32::from_le_bytes([tri[0], tri[1], tri[2], sign]);
-        out.push(q as f32 / 8_388_608.0);
-    }
+    out.extend(pcm24_samples(bytes));
+}
+
+/// Iterates over whole signed 24-bit samples without an intermediate buffer.
+pub fn pcm24_samples(bytes: &[u8]) -> impl ExactSizeIterator<Item = f32> + '_ {
+    bytes.chunks_exact(3).map(|b| {
+        let q = i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8;
+        q as f32 / 8_388_608.0
+    })
 }
 
 /// Maps UI volume percentage `0..=100` to linear amplitude using a quadratic
@@ -70,6 +74,12 @@ pub struct RedFrame {
 
 /// Decodes a `T_AUDIO` or `T_AUDIO_RED` datagram into frames ordered oldest-to-newest.
 pub fn decode_audio_datagram(d: &Bytes) -> Option<Vec<RedFrame>> {
+    Some(audio_frames(d)?.collect())
+}
+
+/// Parses the whole datagram before exposing any frame; RED carries at most three.
+pub fn audio_frames(d: &Bytes) -> Option<impl Iterator<Item = RedFrame> + use<>> {
+    let mut frames = [None, None, None];
     let tag = *d.first()?;
     match tag {
         T_AUDIO => {
@@ -78,7 +88,7 @@ pub fn decode_audio_datagram(d: &Bytes) -> Option<Vec<RedFrame>> {
             }
             let seq = u16::from_be_bytes([d[1], d[2]]);
             let ch = d[3].clamp(1, 2);
-            Some(vec![RedFrame { seq, ch, payload: d.slice(4..), is_redundant: false }])
+            frames[0] = Some(RedFrame { seq, ch, payload: d.slice(4..), is_redundant: false });
         }
         T_AUDIO_RED => {
             if d.len() < 5 {
@@ -91,7 +101,6 @@ pub fn decode_audio_datagram(d: &Bytes) -> Option<Vec<RedFrame>> {
                 return None;
             }
 
-            let mut frames = Vec::with_capacity(count as usize);
             let mut cursor = 5usize;
             for i in 0..count as usize {
                 if d.len() - cursor < 2 {
@@ -102,7 +111,7 @@ pub fn decode_audio_datagram(d: &Bytes) -> Option<Vec<RedFrame>> {
                 if len == 0 || d.len() - cursor < len {
                     return None;
                 }
-                frames.push(RedFrame {
+                frames[count as usize - i - 1] = Some(RedFrame {
                     seq: seq.wrapping_sub(i as u16),
                     ch,
                     payload: d.slice(cursor..cursor + len),
@@ -115,11 +124,10 @@ pub fn decode_audio_datagram(d: &Bytes) -> Option<Vec<RedFrame>> {
                 return None;
             }
 
-            frames.reverse();
-            Some(frames)
         }
-        _ => None,
+        _ => return None,
     }
+    Some(frames.into_iter().flatten())
 }
 
 /// 48 kHz Opus decoder for 20 ms frames; recreates itself when the channel count changes.

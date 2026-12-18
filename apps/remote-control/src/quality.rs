@@ -515,6 +515,7 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         last_display_id: pref.last_display_id,
         read_only,
         auto_privacy: pref.auto_privacy,
+        rejoin: false,
     }
 }
 

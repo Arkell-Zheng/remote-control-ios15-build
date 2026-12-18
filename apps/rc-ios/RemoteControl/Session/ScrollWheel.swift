@@ -8,6 +8,7 @@ import UIKit
 /// read in light and dark appearance. Earlier systems keep the dark translucent disc, which
 /// dims while idle.
 struct ScrollWheel: View {
+    var hapticLevel: HapticLevel = .medium
     let onStart: () -> Void
     let onStep: (_ delta: Int, _ horizontal: Bool) -> Void
 
@@ -195,7 +196,7 @@ struct ScrollWheel: View {
         dir = next
         guard let next else { return }
         if wasIdle { onStart() }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        playFeedbackHaptic(level: hapticLevel, style: .light)
         let step = onStep
         let (delta, horizontal): (Int, Bool)
         switch next {
@@ -211,6 +212,7 @@ struct ScrollWheel: View {
     /// using the same callbacks and deltas as a tap on the wheel.
     private func stepOnce(_ delta: Int, horizontal: Bool) {
         onStart()
+        playFeedbackHaptic(level: hapticLevel, style: .light)
         onStep(delta, horizontal)
     }
 }

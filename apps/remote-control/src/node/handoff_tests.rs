@@ -7,7 +7,7 @@ use super::lifecycle::{
     GOODBYE_BUDGET, HANDOFF_TTL_SECS, handoff_path,
     load_handoff_at, on_addr_change, write_handoff,
 };
-use super::pairing::{bounded_wan_candidates, fresh_wan_hints, public_wan_socket};
+use super::pairing::{bounded_wan_candidates, fresh_wan_hints, live_wan_candidates, public_wan_socket};
 use super::peer::{
     SAVED_PORT_REFRESH_EVERY, is_lan_temp, saved_refresh_addrs,
     saved_refresh_due, should_upgrade_public_relay,
@@ -392,6 +392,20 @@ fn issue28_wan_filter_bounds_and_order() {
 }
 
 #[test]
+fn dial_live_wan_prefers_selected_public_port_on_saved_ip() {
+    let [saved, selected, a, b, c, d, private, unknown] = [
+        "8.8.8.8:40000", "8.8.8.8:40001", "8.8.8.8:40002", "8.8.8.8:40003",
+        "8.8.8.8:40004", "8.8.8.8:40005", "10.0.0.1:40001", "9.9.9.9:40001",
+    ].map(|s| s.parse::<SocketAddr>().unwrap());
+    assert_eq!(live_wan_candidates(&[saved], Some(selected), &[]), [selected]);
+    assert_eq!(live_wan_candidates(&[saved], Some(selected), &[a, selected, b]), [selected, a, b]);
+    assert_eq!(live_wan_candidates(&[saved], Some(selected), &[a, b, c, d]), [selected, a, b, c]);
+    for rejected in [private, unknown] {
+        assert_eq!(live_wan_candidates(&[saved, private], Some(rejected), &[a]), [a]);
+    }
+}
+
+#[test]
 fn view_direct_seen_hint_does_not_override_verified_route() {
     let dir = temp_dir("view_direct_seen");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
@@ -469,11 +483,14 @@ fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
             .bind_addr("127.0.0.1:0").unwrap().bind().await.unwrap();
         let id = peer.id();
         let addr = peer.bound_sockets().into_iter().find(|sa| sa.is_ipv4() && sa.ip().is_loopback()).unwrap();
-        let (client, _server) = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(ep.connect(net::dial_addr(id, &[addr], &[]), meet::ALPN),
-                async { peer.accept().await.unwrap().await.unwrap() })
-        }).await.expect("local Meet");
-        let conn = client.unwrap();
+        let connect = || async {
+            let (client, server) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(ep.connect(net::dial_addr(id, &[addr], &[]), meet::ALPN),
+                    async { peer.accept().await.unwrap().await.unwrap() })
+            }).await.expect("local Meet");
+            (client.unwrap(), server)
+        };
+        let (conn, _server) = connect().await;
         // File-only sessions are not reflected in st.hosting. A file admitted
         // during bind must still veto the replacement at publication time.
         node.sh.files.connections.lock().unwrap().insert(conn.stable_id(), (id, conn.clone()));
@@ -490,24 +507,49 @@ fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
             let mut st = node.sh.st.lock().unwrap();
             st.peers.entry(id).or_insert_with(Peer::new).conn = Some(conn.clone());
             node.sh.receive_meet_wan(&mut st, &conn, vec![new]);
-            assert!(fresh_wan_hints(&st, &id).is_none(), "unlisted peer");
+            assert!(fresh_wan_hints(&st, &id).is_empty(), "unlisted peer");
             st.store.add(id).addrs = vec![old];
         }
         let ordinary_before = node.request(&format!("dial\t{id}"));
         {
             let mut st = node.sh.st.lock().unwrap();
             node.sh.receive_meet_wan(&mut st, &conn, vec![new, unrelated, new]);
-            assert_eq!(fresh_wan_hints(&st, &id), Some([new].as_slice()));
+            assert_eq!(fresh_wan_hints(&st, &id), [new]);
             assert_eq!(st.store.get(&id).unwrap().addrs, [old], "never persist a hint");
         }
         assert_eq!(node.request(&format!("dial-live-wan\t{id}")), format!("ok\t{new}"));
         let ordinary = node.request(&format!("dial\t{id}"));
         assert!(!ordinary.contains(&new.to_string()), "unverified ports never enter dial/clear-addrs");
         assert_eq!(ordinary, ordinary_before, "existing dial policy unchanged byte-for-byte");
+
+        let (replacement, _second_server) = connect().await;
+        assert_eq!(replacement.remote_id(), id);
+        assert_ne!(replacement.stable_id(), conn.stable_id());
         {
             let mut st = node.sh.st.lock().unwrap();
+            let v6 = "[2400:100::1]:40003".parse::<SocketAddr>().unwrap();
+            st.store.get_mut(&id).unwrap().addrs.push(v6);
+            node.sh.receive_meet_wan(&mut st, &conn, vec![v6, new]);
+            assert_eq!(fresh_wan_hints(&st, &id), [v6, new]);
+            st.peers.get_mut(&id).unwrap().conn = Some(replacement.clone());
+            assert!(fresh_wan_hints(&st, &id).is_empty(), "different Meet, same peer");
+            st.peers.get_mut(&id).unwrap().conn = Some(conn.clone());
+            st.store.get_mut(&id).unwrap().addrs = vec![old, "[2400:100::2]:40003".parse().unwrap()];
+            assert_eq!(fresh_wan_hints(&st, &id), [new], "only the IPv6 address changed");
+        }
+        assert_eq!(node.request(&format!("dial-live-wan\t{id}")), format!("ok\t{new}"));
+        replacement.close(0u32.into(), b"test done");
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            st.store.get_mut(&id).unwrap().addrs = vec![unrelated];
+            assert!(fresh_wan_hints(&st, &id).is_empty(), "no IP still listed");
+            st.store.get_mut(&id).unwrap().addrs = vec![old];
+            st.store.get_mut(&id).unwrap().tell = true;
+            assert!(fresh_wan_hints(&st, &id).is_empty(), "not mutually remembered");
+            st.store.get_mut(&id).unwrap().tell = false;
+            assert_eq!(fresh_wan_hints(&st, &id), [new]);
             st.peers.get_mut(&id).unwrap().wan_hints.as_mut().unwrap().received -= MEET_WAN_HINT_TTL;
-            assert!(fresh_wan_hints(&st, &id).is_none(), "expired");
+            assert!(fresh_wan_hints(&st, &id).is_empty(), "expired");
             node.sh.receive_meet_wan(&mut st, &conn, vec![new]);
             st.peers.get_mut(&id).unwrap().view_hints.push((new, Instant::now()));
         }
@@ -518,7 +560,7 @@ fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
             assert!(st.peers[&id].view_hints.is_empty());
             node.sh.receive_meet_wan(&mut st, &conn, vec![new]);
             st.store.forget(&id);
-            assert!(fresh_wan_hints(&st, &id).is_none(), "tombstoned");
+            assert!(fresh_wan_hints(&st, &id).is_empty(), "tombstoned");
             st.store.remove(&id);
         }
         conn.close(0u32.into(), b"test done");
@@ -980,10 +1022,27 @@ fn active_url_honors_failover_override_and_ignores_stale_entries() {
 }
 
 #[test]
+fn hosting_takeover_requires_different_active_host_manual_controller_and_no_term() {
+    let (a, b) = (id(1), id(2));
+    for incoming in [a, b] {
+        for uses in [0, 1, u32::MAX] {
+            for active_terms in [0, 1, usize::MAX] {
+                for auto_accept in [false, true] {
+                    for allow in [false, true] {
+                        let expected = (incoming, active_terms, auto_accept, allow) == (b, 0, true, true) && uses != 0;
+                        assert_eq!(super::hosting::can_preempt_active_hosting(a, uses, active_terms, incoming, auto_accept, allow), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn idle_linger_yields_to_auto_accept_device_only() {
     let a = id(1);
     let b = id(2);
-    // Active session (uses > 0) never yields, even to auto-accept.
+    // An active session cannot use the idle-LINGER path.
     assert!(!can_yield_idle_hosting(a, 1, b, true));
     // Idle LINGER (uses == 0) does NOT yield to non-auto-accept devices.
     assert!(!can_yield_idle_hosting(a, 0, b, false));

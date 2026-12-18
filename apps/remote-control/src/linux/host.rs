@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -276,10 +276,23 @@ pub async fn session(
 ) -> Result<()> {
     // The node registered this connection under its admission mutex. The
     // contender must release that registration before returning without a lease.
-    let Ok(_exclusive) = ACTIVE.try_lock() else {
-        sessions::remove(&conn);
-        conn.close(net::CLOSE_BUSY.into(), b"another desktop session is active");
-        bail!("another desktop session is active");
+    // The previous session may still be tearing down after admission closed it.
+    let _exclusive = tokio::select! {
+        biased;
+        reason = conn.closed() => {
+            sessions::remove(&conn);
+            return Err(reason.into());
+        }
+        guard = tokio::time::timeout(Duration::from_secs(3), ACTIVE.lock()) => match guard {
+            Ok(guard) => guard,
+            Err(_) => {
+                sessions::remove(&conn);
+                if conn.close_reason().is_none() {
+                    conn.close(net::CLOSE_BUSY.into(), b"another desktop session is active");
+                }
+                bail!("another desktop session is active");
+            }
+        }
     };
     let lease = Lease {
         files: Arc::default(),
@@ -353,6 +366,7 @@ pub async fn session(
         send,
         recv,
         hello.quality,
+        hello.caps,
         floor,
         Access {
             display,
@@ -437,6 +451,7 @@ async fn stream(
     send: SendStream,
     recv: RecvStream,
     quality: Quality,
+    caps: u8,
     floor: cc::Floor,
     access: Access,
 ) -> Result<()> {
@@ -501,6 +516,8 @@ async fn stream(
     } else { None };
     let stopped = lease.stopped.clone();
     let clip_ready = ready.clone();
+    let target_fps = Arc::new(AtomicU32::new(60));
+    let capture_fps = target_fps.clone();
     let send_clip = access.clipboard.then_some(clipboard);
     let capture = tokio::task::spawn_blocking(move || match access.display {
         #[cfg(not(feature = "wayland-host"))]
@@ -525,9 +542,12 @@ async fn stream(
             observed_gen,
             clip_ready,
             report,
+            capture_fps,
         ),
     });
     let encoder = media::Video {
+        caps,
+        target_fps,
         tx: tx.clone(),
         key,
         ready: ready.clone(),
@@ -728,6 +748,13 @@ async fn receive(mut recv: RecvStream, access: &Access, ch: &Channels, tx: &Vide
     }
 }
 
+fn normalize_ime_up(msg: Msg) -> Msg {
+    match msg {
+        Msg::ImeTapUp { .. } => Msg::MouseButton { button: 0, down: false },
+        other => other,
+    }
+}
+
 async fn handle(
     msg: Msg,
     access: &Access,
@@ -735,6 +762,7 @@ async fn handle(
     tx: &VideoTx,
     pending: &mut Option<Motion>,
 ) -> Result<()> {
+    let msg = normalize_ime_up(msg);
     let generation = ch.output.generation();
     let active = !tx.is_paused() && ch.permitted(generation);
     match msg {
@@ -848,6 +876,12 @@ mod tests {
             paused = pause_for_path(kind, paused);
             assert_eq!(paused, expected, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn ime_target_normalizes_only_tagged_up() {
+        assert!(matches!(normalize_ime_up(Msg::ImeTapUp { seq: 1 }), Msg::MouseButton { button: 0, down: false }));
+        assert!(matches!(normalize_ime_up(Msg::MouseButton { button: 1, down: true }), Msg::MouseButton { button: 1, down: true }));
     }
 
     #[test]

@@ -370,6 +370,7 @@ private fun ModifierKeyCap(
     onUp: (canceled: Boolean, gesture: Long) -> Unit,
 ) {
     val hapticContext = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val currentIsLocked by rememberUpdatedState(isLocked)
     val currentOnDown by rememberUpdatedState(onDown)
     val currentOnUp by rememberUpdatedState(onUp)
@@ -402,7 +403,7 @@ private fun ModifierKeyCap(
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false).consume()
                     pressed = true
-                    playTouchHaptic(hapticContext)
+                    playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                     val gesture = currentOnDown()
                     val up = try {
                         waitForUpOrCancellation()
@@ -412,7 +413,7 @@ private fun ModifierKeyCap(
                     val wasLocked = currentIsLocked()
                     currentOnUp(up == null, gesture)
                     if (!wasLocked && currentIsLocked()) {
-                        playTouchHaptic(hapticContext, heavy = true)
+                        playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                     }
                 }
             },
@@ -443,6 +444,7 @@ private fun KeyCap(
     onPress: () -> Unit,
 ) {
     val hapticContext = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val scope = rememberCoroutineScope()
     val currentOnPress by rememberUpdatedState(onPress)
     var pressed by remember { mutableStateOf(false) }
@@ -474,7 +476,7 @@ private fun KeyCap(
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false).consume()
                     pressed = true
-                    playTouchHaptic(hapticContext)
+                    playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                     currentOnPress()
                     var job: Job? = null
                     if (repeat) {

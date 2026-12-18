@@ -35,6 +35,8 @@ pub struct Snap {
     pub boot: bool,
     pub lock: bool,
     pub awake: bool,
+    pub wake_display_on_connect: bool,
+    pub privacy_overlay: bool,
     pub language: crate::i18n::LangPref,
     pub theme: crate::theme::ThemePref,
     pub theme_axes: crate::theme::ThemeAxes,
@@ -239,7 +241,7 @@ fn preview_make_code(token: [u8; 8]) -> (String, String) {
 }
 
 fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
-    let mut s = Snap::default();
+    let mut s = Snap { wake_display_on_connect: true, ..Snap::default() };
     let mut has_lang = false;
     let mut has_theme = false;
     let mut has_axes = false;
@@ -279,6 +281,9 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 s.fleet_mode = on(13);
                 s.file_save_dir = g(14);
                 relay_primary = f.get(15).map(|&v| v == "1");
+                // Older nodes omit this field. Only an explicit 0 opts out.
+                s.wake_display_on_connect = f.get(16) != Some(&"0");
+                s.privacy_overlay = on(17);
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "files-active" => s.files_active = true,
@@ -1181,6 +1186,16 @@ impl Backend {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn set_wake_display_on_connect(&self, on: bool) {
+        if PREVIEW {
+            self.sh.snap.lock().unwrap().wake_display_on_connect = on;
+            self.sh.changed();
+            return;
+        }
+        self.act(&format!("set\twake-display\t{}", on as u8));
+    }
+
     pub fn set_language(&self, lang: crate::i18n::LangPref) {
         crate::i18n::set_pref(lang);
         if PREVIEW {
@@ -1470,8 +1485,11 @@ impl Backend {
             let res = if service_running || crate::vdisplay_driver::is_elevated() {
                 let cmd = if install { "vdisplay-install" } else { "vdisplay-uninstall" };
                 b.sh.request(cmd).map(|_| ())
+            } else if install {
+                crate::vdisplay_driver::check_install_supported()
+                    .and_then(|()| run_elevated_vdisplay(true, &b.sh.key))
             } else {
-                run_elevated_vdisplay(install, &b.sh.key)
+                run_elevated_vdisplay(false, &b.sh.key)
             };
             match res {
                 Ok(()) => {
@@ -2004,6 +2022,20 @@ mod tests {
             assert_eq!(s.relay_primary, expected, "{field:?}/{state}");
         }
         assert!(!parse(row).relay_primary);
+    }
+
+    #[test]
+    fn parse_snap_reads_wake_display_after_relay_primary_and_defaults_on_for_older_helpers() {
+        let old = "settings\tHost\t\t1\t1\t0\t1\t0\ten\t0\tauto\t0\t\t1\t/tmp/files\t0";
+        for (suffix, wake) in [("", true), ("\t", true), ("\tbad", true), ("\t0", false), ("\t1", true)] {
+            let snap = parse(&format!("{old}{suffix}\n"));
+            assert!(!snap.awake);
+            assert!(snap.fleet_mode);
+            assert_eq!(snap.file_save_dir, "/tmp/files");
+            assert_eq!(snap.wake_display_on_connect, wake);
+        }
+        assert!(parse("settings\tHost\t\t1\t1\t0\t1\t0\ten\t0\tauto\t0\t\t1\t/tmp/files\n").wake_display_on_connect);
+        assert!(!parse("settings\tHost\t\t1\t1\t0\t1\t1\ten\t0\tauto\t0\t\t0\t\t0\t0\n").wake_display_on_connect);
     }
 
     #[test]

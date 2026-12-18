@@ -1,14 +1,16 @@
 //! JNI entrypoints for the Android controller app (`com.rc.android.nativebridge.RcNative`).
 
 use std::{
+    cell::RefCell,
     net::Ipv4Addr,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock, Weak, atomic::{AtomicU64, Ordering}},
 };
 
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JClass, JObject, JString, JValue},
+    objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue},
+    signature::{Primitive, ReturnType},
     sys::{jboolean, jint, jlong, jstring},
 };
 
@@ -33,8 +35,36 @@ static CALLBACK: OnceLock<Arc<JniCallback>> = OnceLock::new();
 
 struct JniCallback {
     vm: JavaVM,
-    /// The current ViewModel's callback object.
-    obj: RwLock<GlobalRef>,
+    generation: AtomicU64,
+    binding: RwLock<Arc<Binding>>,
+}
+
+struct Binding {
+    obj: GlobalRef,
+    // IDs are valid while this class remains loaded, including across a concurrent rebind.
+    _class: GlobalRef,
+    video: JMethodID,
+    pcm: JMethodID,
+    cursor: JMethodID,
+    stats: JMethodID,
+}
+
+impl Binding {
+    fn new(env: &mut JNIEnv<'_>, obj: JObject<'_>) -> jni::errors::Result<Self> {
+        let class = env.get_object_class(&obj)?;
+        Ok(Self {
+            video: env.get_method_id(&class, "onVideoFrame", "(JIZIIJLjava/nio/ByteBuffer;)V")?,
+            pcm: env.get_method_id(&class, "onAudioPcm", "(JIILjava/nio/ByteBuffer;)V")?,
+            cursor: env.get_method_id(&class, "onCursorPos", "(JZII)V")?,
+            stats: env.get_method_id(&class, "onStats", "(JIIILjava/lang/String;)V")?,
+            _class: env.new_global_ref(class)?,
+            obj: env.new_global_ref(obj)?,
+        })
+    }
+}
+
+thread_local! {
+    static LOCAL_BINDING: RefCell<(u64, Weak<Binding>)> = const { RefCell::new((0, Weak::new())) };
 }
 
 impl JniCallback {
@@ -47,19 +77,31 @@ impl JniCallback {
     }
 
     fn with_env<F: FnOnce(&mut JNIEnv<'_>, &JObject<'_>)>(&self, f: F) {
+        self.with_binding(|env, b| f(env, b.obj.as_obj()));
+    }
+
+    fn with_binding<F: FnOnce(&mut JNIEnv<'_>, &Binding)>(&self, f: F) {
         // Stays attached until the thread exits: attaching and detaching on every
         // callback is a full ART thread registration, ~200 times a second while
         // video and audio play.
         let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else {
             return;
         };
-        // Cloned out of the lock, so a callback that leads to `nativeInit` cannot deadlock.
-        let obj = self.obj.read().unwrap().clone();
-        let obj = obj.as_obj();
+        let binding = LOCAL_BINDING.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.0 == self.generation.load(Ordering::Acquire)
+                && let Some(b) = cache.1.upgrade()
+            {
+                return b;
+            }
+            let b = self.binding.read().unwrap();
+            *cache = (self.generation.load(Ordering::Relaxed), Arc::downgrade(&b));
+            Arc::clone(&b)
+        });
         // The thread never returns to Java, so the callback's local references
         // are freed with this frame instead.
         let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
-            f(env, obj);
+            f(env, &binding);
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_describe();
                 let _ = env.exception_clear();
@@ -185,20 +227,19 @@ impl Callback for JniCallback {
     }
 
     fn on_stats(&self, token: u64, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str) {
-        self.with_env(|env, obj| {
+        self.with_binding(|env, b| {
             if let Ok(pk) = env.new_string(path_kind) {
-                let _ = env.call_method(
-                    obj,
-                    "onStats",
-                    "(JIIILjava/lang/String;)V",
+                // SAFETY: Binding::new resolved this exact signature on b.obj's class.
+                let _ = unsafe { env.call_method_unchecked(
+                    b.obj.as_obj(), b.stats, ReturnType::Primitive(Primitive::Void),
                     &[
                         JValue::Long(token as jlong),
                         JValue::Int(fps),
                         JValue::Int(kbps),
                         JValue::Int(rtt_ms),
                         JValue::Object(&pk),
-                    ],
-                );
+                    ].map(|v| v.as_jni()),
+                ) };
             }
         });
     }
@@ -301,18 +342,27 @@ impl Callback for JniCallback {
     }
 
     fn on_cursor_pos(&self, token: u64, visible: bool, x: i32, y: i32) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(
-                obj,
-                "onCursorPos",
-                "(JZII)V",
+        self.with_binding(|env, b| {
+            // SAFETY: Binding::new resolved this exact signature on b.obj's class.
+            let _ = unsafe { env.call_method_unchecked(
+                b.obj.as_obj(), b.cursor, ReturnType::Primitive(Primitive::Void),
                 &[
                     JValue::Long(token as jlong),
                     JValue::Bool(if visible { 1 } else { 0 }),
                     JValue::Int(x),
                     JValue::Int(y),
-                ],
-            );
+                ].map(|v| v.as_jni()),
+            ) };
+        });
+    }
+
+    fn on_ime_target(&self, token: u64, seq: u32, field: u32) {
+        self.with_env(|env, obj| {
+            if let Err(err) = env.call_method(obj, "onImeTarget", "(JJJ)V", &[
+                JValue::Long(token as jlong), JValue::Long(seq.into()), JValue::Long(field.into()),
+            ]) {
+                eprintln!("onImeTarget callback failed: {err}");
+            }
         });
     }
 
@@ -460,20 +510,19 @@ impl Callback for JniCallback {
     }
 
     fn on_audio_pcm(&self, token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]) {
-        self.with_env(|env, obj| {
-            if let Ok(arr) = env.byte_array_from_slice(pcm16) {
-                let _ = env.call_method(
-                    obj,
-                    "onAudioPcm",
-                    "(JII[B)V",
+        self.with_binding(|env, b| {
+            // SAFETY: Kotlin only reads this slice, synchronously, before the callback returns.
+            if let Ok(arr) = unsafe { env.new_direct_byte_buffer(pcm16.as_ptr() as *mut u8, pcm16.len()) } {
+                // SAFETY: Binding::new resolved this exact signature on b.obj's class.
+                let _ = unsafe { env.call_method_unchecked(
+                    b.obj.as_obj(), b.pcm, ReturnType::Primitive(Primitive::Void),
                     &[
                         JValue::Long(token as jlong),
                         JValue::Int(sample_rate),
                         JValue::Int(channels),
                         JValue::Object(&arr),
-                    ],
-                );
-                let _ = env.delete_local_ref(arr);
+                    ].map(|v| v.as_jni()),
+                ) };
             }
         });
     }
@@ -502,12 +551,12 @@ impl Callback for JniCallback {
         host_us: i64,
         data: &[u8],
     ) {
-        self.with_env(|env, obj| {
-            if let Ok(arr) = env.byte_array_from_slice(data) {
-                let _ = env.call_method(
-                    obj,
-                    "onVideoFrame",
-                    "(JIZIIJ[B)V",
+        self.with_binding(|env, b| {
+            // SAFETY: Kotlin only reads this slice, synchronously, before the callback returns.
+            if let Ok(arr) = unsafe { env.new_direct_byte_buffer(data.as_ptr() as *mut u8, data.len()) } {
+                // SAFETY: Binding::new resolved this exact signature on b.obj's class.
+                let _ = unsafe { env.call_method_unchecked(
+                    b.obj.as_obj(), b.video, ReturnType::Primitive(Primitive::Void),
                     &[
                         JValue::Long(token as jlong),
                         JValue::Int(codec),
@@ -516,8 +565,8 @@ impl Callback for JniCallback {
                         JValue::Int(height),
                         JValue::Long(host_us),
                         JValue::Object(&arr),
-                    ],
-                );
+                    ].map(|v| v.as_jni()),
+                ) };
             }
         });
     }
@@ -591,11 +640,19 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInit(
         return to_jstring(&mut env, "failed to acquire JavaVM");
     };
     install_dns_context(&mut env, &vm, &app_context);
-    let Ok(global_cb) = env.new_global_ref(callback) else {
-        return to_jstring(&mut env, "failed to create global ref");
+    let binding = match Binding::new(&mut env, callback) {
+        Ok(b) => Arc::new(b),
+        Err(_) if env.exception_check().unwrap_or(true) => return std::ptr::null_mut(),
+        Err(e) => return to_jstring(&mut env, &format!("failed to bind callback: {e}")),
     };
-    let cb = CALLBACK.get_or_init(|| Arc::new(JniCallback { vm, obj: RwLock::new(global_cb.clone()) }));
-    *cb.obj.write().unwrap() = global_cb;
+    let cb = CALLBACK.get_or_init(|| Arc::new(JniCallback {
+        vm, binding: RwLock::new(binding.clone()), generation: AtomicU64::new(0),
+    }));
+    {
+        let mut slot = cb.binding.write().unwrap();
+        *slot = binding;
+        cb.generation.fetch_add(1, Ordering::Release);
+    }
 
     let mut slot = engine_slot().lock().unwrap();
     if let Some(eng) = slot.clone() {
@@ -1098,6 +1155,15 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouse
 ) {
     if let Some(eng) = get_engine() {
         eng.send_mouse_button(button.clamp(0, 4) as u8, down != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeTapUp(
+    _env: JNIEnv<'_>, _cls: JClass<'_>, token: jlong, seq: jlong,
+) {
+    if let (Some(eng), Ok(seq)) = (get_engine(), u32::try_from(seq)) {
+        eng.ime_tap_up(token as u64, seq);
     }
 }
 

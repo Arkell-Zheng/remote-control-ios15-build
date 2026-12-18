@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -54,10 +55,14 @@ fun VideoSurface(
     sampleColor: Boolean = false,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
     hideSystemPointer: Boolean = false,
+    windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
+    occluded: Boolean = false,
+    fps: Float = 0f,
 ) {
     ViewportVideoSurface(
         streamWidth, streamHeight, onSurfaceReady, onSurfaceDestroyed,
         modifier, cornerRadius, outsideColor, sampleColor, onDominantColor, hideSystemPointer,
+        windowFocused, occluded, fps,
     ) { AutoFocusViewport(zoomScale, panX, panY) }
 }
 
@@ -73,6 +78,9 @@ internal fun ViewportVideoSurface(
     sampleColor: Boolean = false,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
     hideSystemPointer: Boolean = false,
+    windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
+    occluded: Boolean = false,
+    fps: Float = 0f,
     readViewport: () -> AutoFocusViewport,
 ) {
     val density = LocalDensity.current
@@ -110,6 +118,9 @@ internal fun ViewportVideoSurface(
                 }
             },
             update = { view ->
+                view.setWindowFocused(windowFocused)
+                view.setOccluded(occluded)
+                view.setVideoFrameRate(fps)
                 // AndroidView observes these snapshot reads independently of the screen composition.
                 val (zoomScale, panX, panY) = readViewport()
                 view.updateRenderParams(
@@ -148,7 +159,26 @@ fun HubStageVideoSurface(
     modifier: Modifier = Modifier,
     sampleColor: Boolean = false,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
+) = HubStageVideoSurface(
+    streamWidth, streamHeight, outerCornerRadius, darkTheme, switchToken,
+    onSurfaceReady, onSurfaceDestroyed, modifier, sampleColor, false, onDominantColor,
+)
+
+@Composable
+fun HubStageVideoSurface(
+    streamWidth: Int,
+    streamHeight: Int,
+    outerCornerRadius: Dp,
+    darkTheme: Boolean,
+    switchToken: Int,
+    onSurfaceReady: (Surface) -> Unit,
+    onSurfaceDestroyed: (Surface) -> Unit,
+    modifier: Modifier = Modifier,
+    sampleColor: Boolean = false,
+    occluded: Boolean,
+    onDominantColor: ((Float, Float, Float) -> Unit)? = null,
 ) {
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
     val density = LocalDensity.current.density
     var glViewRef by remember { mutableStateOf<GlVideoTextureView?>(null) }
 
@@ -181,6 +211,8 @@ fun HubStageVideoSurface(
             }
         },
         update = { view ->
+            view.setWindowFocused(windowFocused)
+            view.setOccluded(occluded)
             view.updateRenderParams(
                 streamW = streamWidth,
                 streamH = streamHeight,

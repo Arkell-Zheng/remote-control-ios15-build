@@ -73,7 +73,7 @@ fn pod_bytes(obj: pod::Object) -> Result<Vec<u8>> {
         .map_err(|_| anyhow!("serialize PipeWire parameters"))?.0.into_inner())
 }
 
-fn formats() -> Result<Vec<u8>> {
+fn formats(max_fps: u32) -> Result<Vec<u8>> {
     pod_bytes(pod::object!(SpaTypes::ObjectParamFormat, ParamType::EnumFormat,
         pod::property!(Prop::MediaType, Id, MediaType::Video),
         pod::property!(Prop::MediaSubtype, Id, MediaSubtype::Raw),
@@ -82,7 +82,7 @@ fn formats() -> Result<Vec<u8>> {
         pod::property!(Prop::VideoSize, Choice, Range, Rectangle, Rectangle { width: 1920, height: 1080 },
             Rectangle { width: 1, height: 1 }, Rectangle { width: 8192, height: 8192 }),
         pod::property!(Prop::VideoFramerate, Choice, Range, Fraction, Fraction { num: 60, denom: 1 },
-            Fraction { num: 0, denom: 1 }, Fraction { num: 60, denom: 1 }),
+            Fraction { num: 0, denom: 1 }, Fraction { num: max_fps, denom: 1 }),
     ))
 }
 
@@ -165,7 +165,7 @@ pub(super) async fn run(fd: OwnedFd, node: u32, frames: Sender<Frame>, geometry:
         .process(|stream, state| {
             if let Err(e) = state.process(stream) { state.failure.set(Some(e)); }
         }).register()?;
-    let fmt = formats()?;
+    let fmt = formats(if crate::codec::hw_requested() { 144 } else { 60 })?;
     let flags = pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS;
     stream.connect(Direction::Input, Some(node), flags, &mut [Pod::from_bytes(&fmt).context("PipeWire format")?])?;
     // SAFETY: the loop owns this stable fd and outlives the registration.
@@ -199,7 +199,7 @@ mod tests {
         assert!(copy_pixels(&src[..27], 16, VideoFormat::BGRA, area).is_err());
         assert!(Area::new((3, 2), Some((1, 0, 3, 2))).is_err());
         assert!(Area::new((3, 2), Some((-1, 0, 1, 1))).is_err());
-        assert!(Pod::from_bytes(&formats()?).is_some());
+        assert!(Pod::from_bytes(&formats(60)?).is_some());
         Ok(())
     }
 }
