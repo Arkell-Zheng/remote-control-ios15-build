@@ -226,20 +226,27 @@ fn stable_id(d: CGDirectDisplayID) -> String {
     }
 }
 
-fn describe(d: CGDirectDisplayID) -> MonitorDesc {
-    let b = macsys::display_bounds(d);
-    let (pw, ph) = macsys::display_pixels(d);
-    let scale = if b.width() > 0 { pw as f64 / b.width() as f64 } else { 1.0 };
+fn describe_from(
+    name: String,
+    id: String,
+    bounds: Rect,
+    raw_pixels: (u32, u32),
+    primary: bool,
+    rotation_deg: f64,
+    raw_hz: u32,
+) -> MonitorDesc {
+    let (pw, ph) = macsys::orient_pixels(raw_pixels.0, raw_pixels.1, bounds.width(), bounds.height(), rotation_deg);
+    let scale = if bounds.width() > 0 { pw as f64 / bounds.width() as f64 } else { 1.0 };
     MonitorDesc {
-        name: d.to_string(),
-        id: stable_id(d),
-        x: (b.left as f64 * scale).round() as i32,
-        y: (b.top as f64 * scale).round() as i32,
+        name,
+        id,
+        x: (bounds.left as f64 * scale).round() as i32,
+        y: (bounds.top as f64 * scale).round() as i32,
         width: pw,
         height: ph,
-        primary: unsafe { macsys::CGDisplayIsMain(d) } != 0,
-        rotation: (unsafe { macsys::CGDisplayRotation(d) }.round() as i32).rem_euclid(360) as u16,
-        hz: normalize_refresh_hz(macsys::display_hz(d)),
+        primary,
+        rotation: macsys::normalize_rotation(rotation_deg),
+        hz: normalize_refresh_hz(raw_hz),
         is_virtual: false,
         kind: crate::proto::VDISP_KIND_NONE,
         slot: 0,
@@ -248,6 +255,18 @@ fn describe(d: CGDirectDisplayID) -> MonitorDesc {
         dpi_min_percent: 0,
         dpi_max_percent: 0,
     }
+}
+
+fn describe(d: CGDirectDisplayID) -> MonitorDesc {
+    describe_from(
+        d.to_string(),
+        stable_id(d),
+        macsys::display_bounds(d),
+        macsys::display_pixels(d),
+        unsafe { macsys::CGDisplayIsMain(d) } != 0,
+        unsafe { macsys::CGDisplayRotation(d) },
+        macsys::display_hz(d),
+    )
 }
 
 fn active(d: CGDirectDisplayID) -> bool {
@@ -702,6 +721,104 @@ mod tests {
         assert_eq!(sh.monitors.active_id().as_deref(), Some("b"));
         assert_eq!(ready(&sh.monitors, 2), Some(1));
         assert!(matches!(ready_message(&sh.monitors, 2), Some((1, Msg::Monitors { current: 1, .. }))));
+    }
+
+    #[test]
+    fn describe_from_handles_landscape_retina_and_rotated_displays() {
+        let landscape = describe_from(
+            "1".into(),
+            "mac-ext-1".into(),
+            Rect { left: 1512, top: 0, right: 3432, bottom: 1080 },
+            (1920, 1080),
+            false,
+            0.0,
+            60,
+        );
+        assert_eq!((landscape.x, landscape.y, landscape.width, landscape.height), (1512, 0, 1920, 1080));
+        assert_eq!(landscape.rotation, 0);
+        assert_eq!(landscape.hz, 60);
+        assert!(!landscape.primary);
+
+        let retina = describe_from(
+            "2".into(),
+            "mac-builtin-1".into(),
+            Rect { left: 0, top: 0, right: 1512, bottom: 982 },
+            (3024, 1964),
+            true,
+            0.0,
+            120,
+        );
+        assert_eq!((retina.x, retina.y, retina.width, retina.height), (0, 0, 3024, 1964));
+        assert_eq!(retina.rotation, 0);
+        assert_eq!(retina.hz, 120);
+        assert!(retina.primary);
+
+        let rot90 = describe_from(
+            "3".into(),
+            "mac-rot-90".into(),
+            Rect { left: -1080, top: 0, right: 0, bottom: 1920 },
+            (3840, 2160),
+            false,
+            90.0,
+            59,
+        );
+        assert_eq!((rot90.x, rot90.y, rot90.width, rot90.height), (-2160, 0, 2160, 3840));
+        assert_eq!(rot90.rotation, 90);
+        assert_eq!(rot90.hz, 60);
+
+        let rot270 = describe_from(
+            "4".into(),
+            "mac-rot-270".into(),
+            Rect { left: 1512, top: -200, right: 2592, bottom: 1720 },
+            (3840, 2160),
+            false,
+            270.0,
+            143,
+        );
+        assert_eq!((rot270.x, rot270.y, rot270.width, rot270.height), (3024, -400, 2160, 3840));
+        assert_eq!(rot270.rotation, 270);
+        assert_eq!(rot270.hz, 144);
+    }
+
+    #[test]
+    fn secondary_display_to_the_left_of_primary_can_be_selected() {
+        let primary_rect = Rect { left: 0, top: 0, right: 1512, bottom: 982 };
+        let left_rect = Rect { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let list = enumerate_snapshot(
+            Ok(vec![10, 20]),
+            || unreachable!(),
+            |_| false,
+            |d| match d {
+                10 => describe_from("10".into(), "mac-primary".into(), primary_rect, (3024, 1964), true, 0.0, 120),
+                20 => describe_from("20".into(), "mac-left".into(), left_rect, (1920, 1080), false, 0.0, 60),
+                _ => unreachable!(),
+            },
+        )
+        .unwrap();
+
+        // Sorted by x: left secondary (-1920) is index 0, primary (0) is index 1.
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "mac-left");
+        assert!(list[0].x < 0);
+        assert_eq!(list[1].id, "mac-primary");
+        assert!(list[1].primary);
+
+        // Default selection still chooses the primary display (index 1).
+        assert_eq!(choose(&list, None, None), Some(1));
+        assert_eq!(choose(&list, Some("mac-left"), Some("20")), Some(0));
+
+        let sh = crate::pipeline::PipeShared::default();
+        let source = Source { display: 10, rect: primary_rect, list: list.clone(), current: 1, revision: 0, checked: Instant::now() };
+        source.submit(&sh, 0, primary_rect, || SubmitOutcome::Accepted(1));
+        assert_eq!(sh.monitors.active_id().as_deref(), Some("mac-primary"));
+
+        // Selecting index 0 switches to the left secondary display.
+        assert!(select(&sh.monitors, 0, &sh.output).unwrap());
+        assert!(switch_pending(&sh.monitors));
+        let mut s = sh.monitors.0.lock().unwrap();
+        assert_eq!(s.select_source(&list).unwrap(), (0, false));
+        assert_eq!(s.wanted_id.as_deref(), Some("mac-left"));
+        assert_eq!(s.wanted_name.as_deref(), Some("20"));
     }
 }
 
