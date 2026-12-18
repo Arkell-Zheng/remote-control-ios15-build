@@ -151,7 +151,11 @@ where
     F: FnOnce(Option<&str>) -> Option<Vec<u8>>,
 {
     with_file_lock(path, || {
-        let current = std::fs::read_to_string(path).ok();
+        let current = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
         if let Some(next) = f(current.as_deref()) {
             write_atomic(path, &next)?;
         }
@@ -431,6 +435,8 @@ pub struct Settings {
     pub lock_control: bool,
     /// Prevent computer from sleeping while on mains power.
     pub stay_awake: bool,
+    /// Wake a sleeping display on connection, independently of mains power.
+    pub wake_display_on_connect: bool,
     /// UI language preference (auto follows Windows UI language).
     pub language: crate::i18n::LangPref,
     /// UI appearance preference (auto follows Windows app theme).
@@ -466,6 +472,7 @@ impl Default for Settings {
             boot_online: true,
             lock_control: true,
             stay_awake: true,
+            wake_display_on_connect: true,
             language: crate::i18n::LangPref::Auto,
             theme: crate::theme::ThemePref::Auto,
             theme_axes: crate::theme::ThemeAxes::default(),
@@ -517,6 +524,11 @@ impl Settings {
                     Some(("boot_online", v)) => s.boot_online = v.trim() != "0",
                     Some(("lock_control", v)) => s.lock_control = v.trim() != "0",
                     Some(("stay_awake", v)) => s.stay_awake = v.trim() != "0",
+                    Some(("wake_display_on_connect", v)) => match v.trim() {
+                        "0" => s.wake_display_on_connect = false,
+                        "1" => s.wake_display_on_connect = true,
+                        _ => {}
+                    },
                     Some(("language", v)) => s.language = crate::i18n::LangPref::parse(v),
                     Some(("theme", v)) => s.theme = crate::theme::ThemePref::parse(v),
                     Some(("theme_axis", v)) => {
@@ -564,12 +576,13 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nwake_display_on_connect={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
             self.lock_control as u8,
             self.stay_awake as u8,
+            self.wake_display_on_connect as u8,
             self.language.as_str(),
             self.theme.as_str(),
             self.theme_axes.as_str(),
@@ -611,6 +624,16 @@ impl Settings {
             cmd_as_ctrl: disk.map_or(self.cmd_as_ctrl, |s| s.cmd_as_ctrl),
             ..self.clone()
         })?;
+        Ok(())
+    }
+
+    #[cfg(win_mac_desktop)]
+    pub(crate) fn save_wake_display_on_connect(&mut self, path: &Path, on: bool) -> Result<()> {
+        Self::update(path, |disk| Self {
+            wake_display_on_connect: on,
+            ..disk.unwrap_or_else(|| self.clone())
+        })?;
+        self.wake_display_on_connect = on;
         Ok(())
     }
 
@@ -963,6 +986,49 @@ mod tests {
     }
 
     #[test]
+    fn wake_display_defaults_on_and_round_trips_independently() {
+        let dir = temp("wake-display");
+        let path = settings_path(&dir.join("device.key"));
+        assert!(Settings::default().wake_display_on_connect);
+        for suffix in ["", "wake_display_on_connect=0x0\n", "wake_display_on_connect=\n"] {
+            std::fs::write(&path, format!("stay_awake=0\n{suffix}")).unwrap();
+            let legacy = Settings::try_load(&path).unwrap().unwrap();
+            assert!(!legacy.stay_awake);
+            assert!(legacy.wake_display_on_connect);
+        }
+        for on in [false, true] {
+            let mut settings = Settings { stay_awake: !on, wake_display_on_connect: on, ..Settings::default() };
+            settings.save_node(&path).unwrap();
+            let line = format!("wake_display_on_connect={}", on as u8);
+            assert!(std::fs::read_to_string(&path).unwrap().lines().any(|s| s == line));
+            assert_eq!(Settings::load(&path), settings);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(win_mac_desktop)]
+    fn wake_display_save_preserves_other_preferences_and_publishes_only_on_success() {
+        let dir = temp("wake-display-save");
+        let path = settings_path(&dir.join("device.key"));
+        let mut settings = Settings::default();
+        std::fs::create_dir(&path).unwrap();
+        assert!(settings.save_wake_display_on_connect(&path, false).is_err());
+        assert!(settings.wake_display_on_connect);
+        std::fs::remove_dir(&path).unwrap();
+
+        let mut disk = Settings { cmd_as_ctrl: true, stay_awake: false, ..Settings::default() };
+        disk.save(&path).unwrap();
+        for on in [false, true] {
+            settings.save_wake_display_on_connect(&path, on).unwrap();
+            assert_eq!(settings.wake_display_on_connect, on);
+            disk.wake_display_on_connect = on;
+            assert_eq!(Settings::load(&path), disk);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn settings_defaults_and_round_trip() {
         let dir = temp("set");
         let p = settings_path(&dir.join("device.key"));
@@ -990,6 +1056,7 @@ mod tests {
             boot_online: true,
             lock_control: false,
             stay_awake: true,
+            wake_display_on_connect: false,
             language: crate::i18n::LangPref::En,
             theme: crate::theme::ThemePref::Light,
             theme_axes: crate::theme::ThemeAxes {
@@ -1022,6 +1089,26 @@ mod tests {
         assert_eq!(Settings::load(&p).relays, Vec::<Vec<RelayUrl>>::new());
         std::fs::write(&p, "relay=https://203.0.113.7:7843\n").unwrap();
         assert_eq!(Settings::load(&p).relays, vec![vec!["https://203.0.113.7:7843".parse().unwrap()]]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_locked_distinguishes_missing_from_unreadable_data() {
+        let dir = temp("locked-read");
+        let path = dir.join("shared.txt");
+        update_locked(&path, |current| {
+            assert!(current.is_none());
+            Some(vec![0xff]) // simulate an unreadable (invalid UTF-8) profile
+        }).unwrap();
+        let err = update_locked(&path, |_| panic!("must not overwrite unreadable data")).unwrap_err();
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+
+        let folder = dir.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let err = update_locked(&folder, |_| panic!("directory is not a missing file")).unwrap_err();
+        // Opening a directory as a file reports different I/O errors on macOS and Windows.
+        assert_ne!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
         let _ = std::fs::remove_dir_all(dir);
     }
 

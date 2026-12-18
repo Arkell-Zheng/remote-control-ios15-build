@@ -16,7 +16,7 @@ pub fn follow() -> Result<Option<String>> {
 
 /// The user's desktop is what the screen shows (not the lock screen).
 pub fn user_desktop_shown() -> bool {
-    !screen_locked()
+    unlocked_for_access()
 }
 
 /// The lock screen is up (Windows: so the session picks the main display).
@@ -43,21 +43,47 @@ pub fn secure_screen_hint() -> u8 {
     }
 }
 
+/// Quartz session lock status from `CGSessionCopyCurrentDictionary`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockState {
+    Locked,
+    Unlocked,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoolField {
+    Missing,
+    Invalid,
+    Value(bool),
+}
+
+fn classify(on_console: Option<bool>, locked: BoolField) -> LockState {
+    match (on_console, locked) {
+        (Some(true), BoolField::Value(true)) => LockState::Locked,
+        // On macOS an unlocked foreground session frequently omits
+        // CGSSessionScreenIsLocked; a malformed type or failed lookup is
+        // still treated as Unknown.
+        (Some(true), BoolField::Missing | BoolField::Value(false)) => LockState::Unlocked,
+        _ => LockState::Unknown,
+    }
+}
+
 pub fn screen_locked() -> bool {
-    session_snapshot().and_then(|(_, locked)| locked).unwrap_or(false)
+    lock_state() == LockState::Locked
 }
 
 pub(crate) fn unlocked_for_access() -> bool {
-    session_snapshot().and_then(|(_, locked)| locked) == Some(false)
+    lock_state() == LockState::Unlocked
 }
 
-/// (On the console, locked) from one Quartz snapshot. No dictionary is not a GUI session.
-pub(crate) fn session_state() -> (bool, bool) {
-    session_snapshot().map(|(on_console, locked)| (on_console, locked.unwrap_or(false))).unwrap_or((false, false))
+pub fn lock_state() -> LockState {
+    let (console, locked) = session_snapshot();
+    classify(console, locked)
 }
 
-/// A missing lock key means unlocked; a missing session is not a grant.
-fn session_snapshot() -> Option<(bool, Option<bool>)> {
+/// A single Quartz snapshot prevents mixing fields from two different sessions.
+fn session_snapshot() -> (Option<bool>, BoolField) {
     use std::ffi::c_void;
     type CFDictionaryRef = *const c_void;
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -75,23 +101,43 @@ fn session_snapshot() -> Option<(bool, Option<bool>)> {
     unsafe {
         let d = CGSessionCopyCurrentDictionary();
         if d.is_null() {
-            return None;
+            return (None, BoolField::Invalid);
         }
         let bool_key = |name| {
             let key = crate::macsys::cf_string(name);
-            if key.is_null() { return None; }
+            if key.is_null() { return BoolField::Invalid; }
             let v = CFDictionaryGetValue(d, key);
             CFRelease(key);
             if v.is_null() {
-                Some(false)
+                BoolField::Missing
+            } else if CFGetTypeID(v) != CFBooleanGetTypeID() {
+                BoolField::Invalid
             } else {
-                (CFGetTypeID(v) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(v))
+                BoolField::Value(CFBooleanGetValue(v))
             }
         };
         // CGSession.h defines kCGSessionOnConsoleKey with the extra S in the CFString.
-        let on_console = bool_key("kCGSSessionOnConsoleKey").unwrap_or(false);
+        let on_console = match bool_key("kCGSSessionOnConsoleKey") {
+            BoolField::Value(value) => Some(value),
+            _ => None,
+        };
         let locked = bool_key("CGSSessionScreenIsLocked");
         CFRelease(d);
-        Some((on_console, locked))
+        (on_console, locked)
+    }
+}
+
+#[test]
+fn console_lock_hint_distinguishes_missing_from_malformed() {
+    use BoolField::*;
+    use LockState::*;
+    assert_eq!(classify(Some(true), Missing), Unlocked);
+    assert_eq!(classify(Some(true), Value(false)), Unlocked);
+    assert_eq!(classify(Some(true), Value(true)), Locked);
+    assert_eq!(classify(Some(true), Invalid), Unknown);
+    for on_console in [None, Some(false)] {
+        for locked in [Missing, Invalid, Value(false), Value(true)] {
+            assert_eq!(classify(on_console, locked), Unknown);
+        }
     }
 }

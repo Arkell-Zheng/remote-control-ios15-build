@@ -416,7 +416,7 @@ pub(super) fn run_connected(
                     if sh.paused.load(Ordering::SeqCst) || is_blocking_hint(sh.hint.load(Ordering::SeqCst)) {
                         break Ok((1280, 720, String::new()));
                     }
-                    let limit = if sh.waiting.load(Ordering::SeqCst) { 40 } else { 10 };
+                    let limit = if sh.waiting.load(Ordering::SeqCst) { 55 } else { 18 };
                     if conn.close_reason().is_some() || asked.elapsed() > Duration::from_secs(limit) {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         let msg = if is_en() {
@@ -428,8 +428,17 @@ pub(super) fn run_connected(
                     }
                     tokio::select! {
                         r = info_rx.recv() => {
-                            if let Some(i) = r {
-                                break Ok(i);
+                            match r {
+                                Some(i) => break Ok(i),
+                                None => {
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    let msg = if is_en() {
+                                        "Control stream closed before video started".to_string()
+                                    } else {
+                                        "未收到画面前控制流已关闭".to_string()
+                                    };
+                                    break Err(msg);
+                                }
                             }
                         }
                         _ = conn.closed() => {}
@@ -848,7 +857,9 @@ pub(super) fn run_connected(
                         primary.then(|| audio_tx.clone())));
                     // In a privacy handoff do not let a candidate produce pixels before the host accepts the exact display.
                     let mut new_video = (!rescope).then(&start_video);
-                    let info_deadline = Instant::now() + Duration::from_secs(10);
+                    let info_started = Instant::now();
+                    let info_deadline = info_started + Duration::from_secs(18);
+                    let waiting_deadline = info_started + Duration::from_secs(55);
                     let ready = loop {
                         if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
                             new_read.abort();
@@ -860,11 +871,15 @@ pub(super) fn run_connected(
                         if !rescope && (sh.paused.load(Ordering::SeqCst) || is_blocking_hint(sh.hint.load(Ordering::SeqCst))) {
                             break true;
                         }
-                        let rem = info_deadline.saturating_duration_since(Instant::now());
-                        // While the host asks its user, its answer (a picture
-                        // or a close code) ends the wait, not this timer:
-                        // redialing would pop the question up again.
-                        if rem.is_zero() && !sh.waiting.load(Ordering::SeqCst) {
+                        // While the host asks its user, allow up to 55s (covering 30s
+                        // host confirmation + wake/privacy headroom) before timing out.
+                        let active_deadline = if sh.waiting.load(Ordering::SeqCst) {
+                            waiting_deadline
+                        } else {
+                            info_deadline
+                        };
+                        let rem = active_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
                             break false;
                         }
                         tokio::select! {
@@ -874,7 +889,7 @@ pub(super) fn run_connected(
                             _ = new_conn.closed() => {
                                 break false;
                             }
-                            _ = tokio::time::sleep(if rem.is_zero() { Duration::from_millis(100) } else { rem.min(Duration::from_millis(100)) }) => {}
+                            _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
                         }
                     };
                     let scope_current = !rescope || crate::popout_link::next(bound_scope, &window::pinned_display().unwrap_or_default())

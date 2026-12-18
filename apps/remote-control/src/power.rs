@@ -55,6 +55,17 @@ pub fn stay_awake_on_mains() {
     }
 }
 
+// The configurable, timed wake is macOS-only. Keep Windows' existing
+// one-shot wake and streaming power requests independent of this setting.
+pub fn set_wake_on_connect(_on: bool) {}
+pub fn wake_on_connect() -> bool { false }
+pub fn wake_display_for(_duration: Duration) {}
+
+// desktop_modules.rs maps crate::power directly to mac/power.rs on macOS.
+// This Windows backend intentionally has no timed, explicit wake behavior.
+#[allow(dead_code)]
+pub fn wake_display_now(duration: std::time::Duration) { let _ = duration; }
+
 /// Refresh the display power request without generating input.
 pub(crate) fn request_display() {
     unsafe {
@@ -124,7 +135,14 @@ impl Drop for DisplayAwakeGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::DisplayAwakeGuard;
+    use super::{DisplayAwakeGuard, wake_display_now};
+
+    #[test]
+    fn timed_wake_is_a_noop_on_windows() {
+        let wake: fn(std::time::Duration) = wake_display_now;
+        wake(std::time::Duration::ZERO);
+        wake(std::time::Duration::MAX);
+    }
 
     #[test]
     fn display_awake_guard_acquires_and_releases_power_request() {

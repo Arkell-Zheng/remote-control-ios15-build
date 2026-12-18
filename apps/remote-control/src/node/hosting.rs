@@ -172,6 +172,12 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         #[cfg(win_mac_desktop)]
         host::register_desktop(&conn, &hello, &peer_id, slot);
     }
+    // New and reused slots meet here after the final revocation check.
+    // The timed wake is desktop-only and runs outside the node lock.
+    #[cfg(win_mac_desktop)]
+    if crate::power::wake_on_connect() && conn.close_reason().is_none() {
+        crate::power::wake_display_for(Duration::from_secs(10));
+    }
     // Only an admitted desktop may wake a new slot. Registration (including
     // the revocation recheck) is complete and the node lock is released.
     #[cfg(win_mac_desktop)]
@@ -575,19 +581,32 @@ async fn admit_files(sh: &Shared, _conn: &Connection, peer: EndpointId, _preview
 }
 
 #[cfg(feature = "desktop")]
+struct PullGuard {
+    node: Arc<Shared>,
+    peer: EndpointId,
+}
+
+#[cfg(feature = "desktop")]
+impl Drop for PullGuard {
+    fn drop(&mut self) {
+        self.node.files.pulling.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.peer);
+    }
+}
+
+#[cfg(feature = "desktop")]
 pub(super) fn receive_offers(sh: &Arc<Shared>, peer: EndpointId) {
     if !sh.files.pulling.lock().unwrap().insert(peer) { return; }
+    let guard = PullGuard { node: sh.clone(), peer };
     let node = sh.clone();
     sh.rt.spawn(async move {
-        if let Err(e) = receive_pending(&node, peer).await {
+        if let Err(e) = receive_pending(&node, peer, guard).await {
             log!("file offers from {}: {e:#}", peer.fmt_short());
         }
-        node.files.pulling.lock().unwrap().remove(&peer);
     });
 }
 
 #[cfg(feature = "desktop")]
-async fn receive_pending(sh: &Arc<Shared>, peer: EndpointId) -> Result<()> {
+async fn receive_pending(sh: &Arc<Shared>, peer: EndpointId, guard: PullGuard) -> Result<()> {
     let (save, allow_public, from) = {
         let Ok((FileAccess::Own, st)) = file_access(sh, peer).await else { return Ok(()); };
         (st.settings.file_save_dir.clone(), sh.opts.service && st.settings.lock_control, sh.shown_name(&st, &peer))
@@ -598,6 +617,7 @@ async fn receive_pending(sh: &Arc<Shared>, peer: EndpointId) -> Result<()> {
     let node = sh.clone();
     let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let valid = async || matches!(file_access(&node, peer).await, Ok((FileAccess::Own, _)));
         let result = crate::term_proc::as_file_user(service, |home| {
             rt.block_on(crate::files::client::collect(
@@ -637,9 +657,10 @@ pub(super) fn text_access(sh: &Shared) -> Result<(), u16> {
     #[cfg(windows)]
     let unlocked = desktop::session_locked(false).map(|locked| !locked && desktop::user_desktop_shown());
     #[cfg(target_os = "macos")]
-    let (logged_in, unlocked) = {
-        let (on_console, locked) = desktop::session_state();
-        (on_console, Some(!locked))
+    let (logged_in, unlocked) = match desktop::lock_state() {
+        desktop::LockState::Unlocked => (true, Some(true)),
+        desktop::LockState::Locked => (true, Some(false)),
+        desktop::LockState::Unknown => (false, None),
     };
     check_text_session(super::request::text_lobby_active(sh), logged_in, unlocked, sh.privacy.is_active())
 }
@@ -681,6 +702,9 @@ async fn accept_text(sh: &Shared, conn: &Connection, peer: EndpointId, text: Str
     text_available(sh).await.map_err(|_| 403u16)?;
     let preview: String = text.chars().take(120).map(|c| if c.is_control() { ' ' } else { c }).collect();
     let (grant, from) = admit_files(sh, conn, peer, Some(&preview)).await.map_err(|_| 403u16)?;
+    // Consented text must not be cut by this peer's lock-on-disconnect before it is published.
+    #[cfg(target_os = "macos")]
+    let _file_session = sh.privacy.file_session(&peer.to_string());
     text_available(sh).await.map_err(|_| 403u16)?;
     // text_available just checked the live Linux session, including for Own.
     let st = sh.st.lock().unwrap();
@@ -710,6 +734,31 @@ async fn file_device(conn: &Connection) -> Result<(EndpointId, FileIntent)> {
     Ok((ident::identify(conn.remote_id(), identity)?, intent))
 }
 
+struct FileConnectionGuard<'a> {
+    sh: &'a Shared,
+    conn_id: usize,
+    end_offer: bool,
+    notify_change: bool,
+}
+
+impl<'a> FileConnectionGuard<'a> {
+    fn new(sh: &'a Shared, conn_id: usize, end_offer: bool, notify_change: bool) -> Self {
+        Self { sh, conn_id, end_offer, notify_change }
+    }
+}
+
+impl Drop for FileConnectionGuard<'_> {
+    fn drop(&mut self) {
+        if self.end_offer {
+            self.sh.files.end_offer_session(self.conn_id);
+        }
+        self.sh.files.connections.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.conn_id);
+        if self.notify_change {
+            self.sh.changed();
+        }
+    }
+}
+
 pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     let reject = |peer: EndpointId, code: u32, reason: &str| {
         log!("file connection from {} closed (code {code}): {reason}", peer.fmt_short());
@@ -720,24 +769,18 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         Err(_) => return reject(conn.remote_id(), net::CLOSE_NOT_MET, "invalid file identity"),
     };
     if intent == FileIntent::Text {
-        {
+        let _tracked = {
             let _st = match file_access(&sh, peer).await {
                 Ok((_, st)) => st,
                 Err(code) => return reject(peer, code, "text permission refused"),
             };
             #[cfg(windows)]
             if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
+            let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), false, true);
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
-        }
+            tracked
+        };
         // Revocation must also reach a connection waiting for its first frame or consent.
-        struct TextConnection<'a>(&'a Shared, usize);
-        impl Drop for TextConnection<'_> {
-            fn drop(&mut self) {
-                self.0.files.connections.lock().unwrap().remove(&self.1);
-                self.0.changed();
-            }
-        }
-        let _tracked = TextConnection(&sh, conn.stable_id());
         if let Err(code) = text_available(&sh).await {
             return reject(peer, code, "text unavailable");
         }
@@ -748,40 +791,43 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         return;
     }
     if intent == FileIntent::Pending {
-        let grant = {
+        let (grant, _tracked) = {
             let st = sh.st.lock().unwrap();
             let Ok(grant) = outbound_file_access(&sh, &st, peer) else {
                 return reject(peer, net::CLOSE_DENIED, "file offer denied");
             };
             #[cfg(windows)]
             if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
+            let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), true, false);
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
-            grant
+            (grant, tracked)
         };
         let valid = || outbound_file_access(&sh, &sh.st.lock().unwrap(), peer) == Ok(grant);
         if let Err(e) = sh.files.serve_pending(&conn, sh.me, peer, sh.opts.service, grant != FileAccess::Own, valid).await {
             log!("file request from {}: {e:#}", peer.fmt_short());
             reject(peer, net::CLOSE_DISCONNECTED, "file offer ended");
         }
-        sh.files.end_offer_session(conn.stable_id());
-        sh.files.connections.lock().unwrap().remove(&conn.stable_id());
         return;
     }
     let (grant, _name) = match admit_files(&sh, &conn, peer, None).await {
         Ok(permit) => permit,
         Err(code) => return reject(peer, code, "file permission refused"),
     };
+    // Only an admitted upload postpones this peer's lock-on-disconnect: locking would cut it.
+    #[cfg(target_os = "macos")]
+    let _file_session = sh.privacy.file_session(&peer.to_string());
     let node = sh.clone();
     let access = async move || {
         let (access, st) = file_access(&node, peer).await.ok()?;
         (access == grant).then_some(grant == FileAccess::Own && st.settings.lock_control)
     };
-    let configured = {
+    let (configured, _tracked) = {
         let st = sh.st.lock().unwrap();
         #[cfg(windows)]
         if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
+        let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), false, true);
         sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
-        st.settings.file_save_dir.clone()
+        (st.settings.file_save_dir.clone(), tracked)
     };
     #[cfg(win_mac_desktop)]
     let _bar = if grant != FileAccess::Own && desktop::user_desktop_shown() && !sh.privacy.is_active() && sh.st.lock().unwrap().hosting.is_none() {
@@ -793,8 +839,6 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         log!("file transfer from {}: {e:#}", peer.fmt_short());
         reject(peer, net::CLOSE_DENIED, "file scope unavailable");
     }
-    sh.files.connections.lock().unwrap().remove(&conn.stable_id());
-    sh.changed();
 }
 
 #[cfg(all(test, windows))]

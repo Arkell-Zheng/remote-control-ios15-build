@@ -894,10 +894,11 @@ fn active_rejoin(reason: Option<&ConnectionError>, cancelled: bool) -> Option<Re
 /// The host answers pings every 250 ms; this long without a word once the
 /// picture runs, it is gone (as `HOST_SILENT` on Windows).
 const HOST_SILENT: Duration = Duration::from_secs(6);
-/// How long a host has to send its first `Info`, unless it asks its user.
-const REJOIN_INFO_WAIT: Duration = Duration::from_secs(10);
+/// How long a host has to send its first `Info` / first video frame, unless it asks its user.
+/// 18 s covers the macOS host's 15 s wake-recovery budget plus connection margin.
+const REJOIN_INFO_WAIT: Duration = Duration::from_secs(18);
 /// How long to wait once the host sent `Waiting` (asking its user to accept).
-const WAITING_INFO_WAIT: Duration = Duration::from_secs(40);
+const WAITING_INFO_WAIT: Duration = Duration::from_secs(55);
 
 /// Per transport, not per window: old queued pixels and control traffic cannot prove video.
 #[derive(Default)]
@@ -926,6 +927,11 @@ fn silence_limit(live: bool, consent: bool) -> Duration {
         REJOIN_INFO_WAIT
     }
 }
+
+fn host_silent(last_heard: tokio::time::Instant, now: tokio::time::Instant, live: bool, consent: bool) -> bool {
+    now.duration_since(last_heard) >= silence_limit(live, consent)
+}
+
 /// How long a session is dialed again before it gives up.
 const REJOIN_FOR: Duration = Duration::from_secs(45);
 
@@ -1591,8 +1597,7 @@ async fn run_session(
             LoopEvent::SwitchRoute(None) => break,
             LoopEvent::Watch => {
                 let now = tokio::time::Instant::now();
-                let deadline = last_heard + silence_limit(live, consent);
-                if now >= deadline {
+                if host_silent(last_heard, now, live, consent) {
                     tracing::info!(
                         "nothing from the host for {:.1} s: redialing",
                         now.saturating_duration_since(last_heard).as_secs_f64()
@@ -1602,11 +1607,11 @@ async fn run_session(
                 } else if picture_due.is_some_and(|due| now >= due) && !tasks.first_video.received.load(Ordering::Relaxed) {
                     tasks.abort_all();
                     conn.close(0u32.into(), b"no first video frame");
-                    cb.on_session_state(token, "disconnected", tr("已连接，但 10 秒内未收到完整视频帧", "Connected, but no complete video frame arrived within 10 seconds."));
+                    cb.on_session_state(token, "disconnected", tr("已连接，但 18 秒内未收到完整视频帧", "Connected, but no complete video frame arrived within 18 seconds."));
                     line.close().await;
                     return;
                 } else {
-                    silence.as_mut().reset(deadline);
+                    silence.as_mut().reset(last_heard + silence_limit(live, consent));
                 }
             }
             LoopEvent::SwitchRoute(Some(mut want)) => {
@@ -2687,6 +2692,20 @@ mod tests {
         assert_eq!(silence_limit(false, true), WAITING_INFO_WAIT);
         assert_eq!(silence_limit(true, false), HOST_SILENT);
         assert_eq!(silence_limit(true, true), HOST_SILENT);
+    }
+
+    #[test]
+    fn waiting_silence_expires_55_seconds_after_the_last_control_message() {
+        let waiting = tokio::time::Instant::now();
+        let at = |seconds| waiting + Duration::from_secs(seconds);
+        let silent = |last_control, now| host_silent(last_control, now, false, true);
+        assert!(!silent(waiting, at(40)));
+        assert!(silent(waiting, at(55)));
+
+        let control = at(40);
+        assert!(!silent(control, at(55)));
+        assert!(!silent(control, at(95) - Duration::from_nanos(1)));
+        assert!(silent(control, at(95)));
     }
 
     #[derive(Default)]
