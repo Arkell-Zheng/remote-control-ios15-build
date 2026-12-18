@@ -32,7 +32,7 @@ pub(super) fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color3
     }
     match session {
         Some(SessionInfo { state: SessionState::Connecting, .. }) => return (tr("正在连接…", "Connecting…").into(), pal().text3, true),
-        Some(SessionInfo { state: SessionState::Waiting, since }) => {
+        Some(SessionInfo { state: SessionState::Waiting, since, .. }) => {
             let left = 30u64.saturating_sub(since.elapsed().as_secs());
             let s = if is_en() {
                 if left > 0 {
@@ -47,7 +47,26 @@ pub(super) fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color3
             };
             return (s, pal().text3, true);
         }
-        Some(SessionInfo { state: SessionState::Connected, .. }) => return (tr("控制中", "Controlling").into(), pal().green, false),
+        Some(SessionInfo { state: SessionState::Connected, route, .. }) => {
+            let label = match route {
+                Some(r) if r.path != PathKind::None => {
+                    let kind = match r.path {
+                        PathKind::Direct => tr("会话直连", "Session Direct"),
+                        PathKind::Relay => tr("会话中转", "Session Relay"),
+                        PathKind::Public => tr("公共节点", "Public Relay"),
+                        PathKind::None => "",
+                    };
+                    let rtt = match r.rtt_tenths_ms {
+                        Some(t) if t < 10 => " <1 ms".to_string(),
+                        Some(t) => format!(" {:.0} ms", t as f64 / 10.0),
+                        None => String::new(),
+                    };
+                    format!("{} · {kind}{rtt}", tr("控制中", "Controlling"))
+                }
+                _ => tr("控制中", "Controlling").into(),
+            };
+            return (label, pal().green, false);
+        }
         Some(SessionInfo { state: SessionState::Paused, .. }) => {
             return (tr("控制中 · 画面暂停", "Controlling · Video paused").into(), pal().amber_text, false);
         }

@@ -966,7 +966,6 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
 {
     mf::init_thread().context(CaptureFailed("Media Foundation initialization failed"))?;
     let _boost = StreamingBoost::enter();
-    let _wlan = crate::wlan::LowLatency::enter();
     let _display_awake = crate::power::DisplayAwakeGuard::enter();
     // Keep the machine and its screen awake while someone is connected.
     unsafe {

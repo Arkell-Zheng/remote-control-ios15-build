@@ -1051,14 +1051,21 @@ async fn stream(
     // Reconcile virtual displays against Windows CCD before privacy screen or initial
     // monitor probe so missing/CCD-inactive persistent displays self-heal and stale
     // ephemeral ghost entries are pruned.
+    #[cfg(windows)]
+    let mut reconciled = false;
     if allow_privacy && !needs_private_target && !rdp_active
         && let Some(vd) = vdisplay.clone()
     {
         match tokio::task::spawn_blocking(move || vd.reconcile_displays()).await {
-            Ok(Ok(rep)) if rep.changed() => {
-                log!("vdisplay: reconciled on connect: {rep:?}");
+            Ok(Ok(rep)) => {
+                #[cfg(windows)]
+                {
+                    reconciled = true;
+                }
+                if rep.changed() {
+                    log!("vdisplay: reconciled on connect: {rep:?}");
+                }
             }
-            Ok(Ok(_)) => {}
             Ok(Err(e)) => log!("vdisplay: reconcile on connect failed: {e:#}"),
             Err(e) => log!("vdisplay: reconcile on connect task panicked: {e}"),
         }
@@ -1070,7 +1077,7 @@ async fn stream(
     let init_driver_state = match &vdisplay {
         Some(vd) => {
             let vd = vd.clone();
-            tokio::task::spawn_blocking(move || vd.driver_state(true))
+            tokio::task::spawn_blocking(move || vd.driver_state(!reconciled))
                 .await
                 .unwrap_or(DriverState::NotInstalled)
         }
@@ -1349,16 +1356,7 @@ async fn stream(
         };
         let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Snapshot(initial_snap)));
     }
-    if shared_services {
-        let _ = wtx.send(Msg::GamepadDriverStatus {
-            status: if crate::gamepad::driver_installed() {
-                crate::proto::GDRIVER_INSTALLED
-            } else {
-                crate::proto::GDRIVER_NOT_INSTALLED
-            },
-            error: String::new(),
-        });
-    }
+    let gamepad_install_seen = Arc::new(AtomicBool::new(false));
     let _ = wtx.send(Msg::PrivacyScreenState {
         on: needs_private_target,
         error: if needs_private_target { privacy.lock_error() } else { String::new() },
@@ -1369,6 +1367,8 @@ async fn stream(
     if needs_private_target && !overlay_privacy_active && let Some(c) = eligible_parent && let Some(grant) = privacy.popout_grant(&peer_id, c) {
         let _ = wtx.send(grant);
     }
+    #[cfg(windows)]
+    let _host_wlan = tokio::task::spawn_blocking(crate::wlan::LowLatency::enter);
     let mut workers = StreamWorkers::new(sh.clone());
     {
         #[cfg(windows)]
@@ -1401,6 +1401,33 @@ async fn stream(
                 close_detached(&conn);
             }
         })?;
+    }
+    if shared_services {
+        let (wtx, conn, sh, install_seen) = (
+            wtx.clone(),
+            conn.clone(),
+            sh.clone(),
+            gamepad_install_seen.clone(),
+        );
+        tokio::spawn(async move {
+            let installed = tokio::task::spawn_blocking(crate::gamepad::driver_installed)
+                .await
+                .unwrap_or(false);
+            if conn.close_reason().is_some()
+                || sh.stop.load(Ordering::Relaxed)
+                || install_seen.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let _ = wtx.send(Msg::GamepadDriverStatus {
+                status: if installed {
+                    crate::proto::GDRIVER_INSTALLED
+                } else {
+                    crate::proto::GDRIVER_NOT_INSTALLED
+                },
+                error: String::new(),
+            });
+        });
     }
     let mut restore_task = if want_vdisplay_restore && let Some(vd) = vdisplay.clone() {
         let p = privacy.clone();
@@ -1522,6 +1549,7 @@ async fn stream(
         want_windows,
         supports_vdisplay_memory,
         &mut restore_task,
+        &gamepad_install_seen,
     )
     .await;
     drop(parent); // revoke and close children before cleanup or any topology restore
@@ -1943,6 +1971,7 @@ async fn control_loop(
     want_windows: bool,
     supports_vdisplay_memory: bool,
     restore_task: &mut Option<tokio::task::JoinHandle<()>>,
+    gamepad_install_seen: &Arc<AtomicBool>,
 ) -> Result<()> {
     let session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
@@ -2275,6 +2304,7 @@ async fn control_loop(
                 }
             }
             Msg::GamepadDriverInstall if shared_services => {
+                gamepad_install_seen.store(true, Ordering::Release);
                 if crate::gamepad::driver_installed() {
                     let _ = send_input(InjectCmd::GamepadResetNotice);
                     let _ = wtx.send(Msg::GamepadDriverStatus {
