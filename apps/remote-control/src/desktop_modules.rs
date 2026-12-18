@@ -37,6 +37,8 @@ mod gpu;
 #[cfg(windows)]
 mod hdr;
 mod host;
+#[cfg(windows)]
+mod ime_target;
 #[cfg_attr(target_os = "macos", path = "mac/inject.rs")]
 mod inject;
 mod input_guard;

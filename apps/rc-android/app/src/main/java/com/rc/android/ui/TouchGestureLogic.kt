@@ -230,7 +230,7 @@ private class TwoFingerArbitrator(
         }
         when {
             points.size == 2 -> rebase(points)
-            points.size == 3 && tapEligible -> phase = MultiPhase.Three
+            points.size in 3..4 && tapEligible -> phase = MultiPhase.Three
             else -> phase = MultiPhase.Ended
         }
     }
@@ -258,8 +258,8 @@ private class TwoFingerArbitrator(
         val now = points[0].uptimeMs
         if (!allowRemote) remoteAllowed = false
         val count = points.size
-        if (count > 3 || (count == 3 && phase != MultiPhase.Three)) {
-            if (count != 3 || phase != MultiPhase.Pending || remaining != null ||
+        if (count > 4 || (count >= 3 && phase != MultiPhase.Three)) {
+            if (count !in 3..4 || phase != MultiPhase.Pending || remaining != null ||
                 now - downMs > threeTapMs ||
                 points.indexOfId(a0.id) < 0 || points.indexOfId(b0.id) < 0
             ) {
@@ -267,15 +267,29 @@ private class TwoFingerArbitrator(
                 return
             }
             for (i in 0 until count) {
-                val third = points[i]
-                if (third.id != a0.id && third.id != b0.id) {
-                    val previous = tapOrigins.indexOfId(third.id)
-                    if (previous < 0) tapOrigins.add(third.id, third.pos, third.uptimeMs)
-                    else tapOrigins[previous].pos = third.pos
+                val p = points[i]
+                if (tapOrigins.indexOfId(p.id) < 0) tapOrigins.add(p.id, p.pos, p.uptimeMs)
+            }
+            phase = MultiPhase.Three
+        } else if (phase == MultiPhase.Three && count == 4 && previousCount == 3) {
+            var missingOrigin = false
+            for (i in 0 until tapOrigins.size) {
+                if (points.indexOfId(tapOrigins[i].id) < 0) {
+                    missingOrigin = true
                     break
                 }
             }
-            phase = MultiPhase.Three
+            if (tapOrigins.size != 3 || remaining != null ||
+                now - downMs > threeTapMs ||
+                missingOrigin
+            ) {
+                phase = MultiPhase.Ended
+                return
+            }
+            for (i in 0 until count) {
+                val p = points[i]
+                if (tapOrigins.indexOfId(p.id) < 0) tapOrigins.add(p.id, p.pos, p.uptimeMs)
+            }
         } else if (count > previousCount) {
             tapEligible = false
         }
@@ -418,6 +432,7 @@ internal enum class DirectGesture {
 }
 
 internal interface TrackpadCallbacks : TwoFingerCallbacks {
+    fun confirmedTapUp(nx: Float, ny: Float)
     fun currentCursor(): Pair<Float, Float>
     fun sendMouseMove(nx: Float, ny: Float)
     fun sendMouseButton(button: Int, down: Boolean)
@@ -512,7 +527,7 @@ internal class TrackpadGestureController(
         callbacks.onRippleAtCursor(isRight = false)
         callbacks.sendMouseMove(tap.cursorX, tap.cursorY)
         callbacks.sendMouseButton(0, true)
-        callbacks.sendMouseButton(0, false)
+        callbacks.confirmedTapUp(tap.cursorX, tap.cursorY)
         callbacks.onReleaseModifiers()
     }
 
@@ -752,6 +767,7 @@ internal class TrackpadGestureController(
 }
 
 internal interface DirectCallbacks : TwoFingerCallbacks {
+    fun confirmedTapUp(pos: Offset)
     fun onMouseTo(pos: Offset)
     fun sendMouseButton(button: Int, down: Boolean)
     fun onLocalPan(dx: Float, dy: Float) {}
@@ -986,7 +1002,7 @@ internal class DirectGestureController(
                 callbacks.onRipple(tapTargetPos, isRight = false)
                 callbacks.onMouseTo(tapTargetPos)
                 callbacks.sendMouseButton(0, true)
-                callbacks.sendMouseButton(0, false)
+                callbacks.confirmedTapUp(tapTargetPos)
                 callbacks.onReleaseModifiers()
             }
             DirectGesture.Pan -> {

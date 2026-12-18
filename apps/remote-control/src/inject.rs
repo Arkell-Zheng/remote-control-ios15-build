@@ -78,7 +78,7 @@ fn follow_desktop(force: bool) {
     }
 }
 
-fn send(inputs: &[INPUT]) {
+fn send(inputs: &[INPUT]) -> bool {
     follow_desktop(false);
     let mut n = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if n as usize != inputs.len() && crate::desktop::enabled() {
@@ -92,6 +92,7 @@ fn send(inputs: &[INPUT]) {
             crate::log!("input refused by Windows ({count} times): {err}");
         }
     }
+    n as usize == inputs.len()
 }
 
 fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -691,7 +692,7 @@ impl Injector {
         }
     }
 
-    pub fn button(&mut self, button: u8, down: bool) {
+    pub fn button(&mut self, button: u8, down: bool) -> bool {
         let (flags, data) = match (button, down) {
             (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (0, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -701,10 +702,10 @@ impl Injector {
             (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
             (3, d) => (if d { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON1 as i32),
             (4, d) => (if d { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON2 as i32),
-            _ => return,
+            _ => return false,
         };
         self.buttons[button as usize] = down;
-        send(&[mouse(0, 0, data, flags)]);
+        send(&[mouse(0, 0, data, flags)])
     }
 
     pub fn wheel(&self, delta: i16, horizontal: bool) {

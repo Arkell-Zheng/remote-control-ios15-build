@@ -299,6 +299,8 @@ data class RcStrings(
     val fbScrollWheelSubtitle get() = if (isEn) "Bottom-right one-handed scroll wheel" else "右下角单手滚动轮盘"
     val fbPanWheelTitle get() = if (isEn) "Zoom Pan Wheel" else "缩放平移轮盘"
     val fbPanWheelSubtitle get() = if (isEn) "Bottom-left pan joystick when zoomed in Trackpad mode" else "触控板放大时显示左下角平移摇杆"
+    val fbThreeFingerAutoImeTitle get() = if (isEn) "3/4-Finger Tap System Keyboard" else "三指 / 四指轻点弹出系统键盘"
+    val fbThreeFingerAutoImeSubtitle get() = if (isEn) "Also open system keyboard in Direct & Trackpad modes (4-finger avoids system screenshot; off: toolbar only)" else "直触与触控板模式下同步弹出系统键盘，支持四指避开系统截屏（关闭仅展开工具栏）"
 
     // File transfer
     fun fileSendTo(count: Int) = if (isEn) "Send to a computer ($count)" else "发送 $count 项到电脑"

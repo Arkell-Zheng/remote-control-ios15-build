@@ -34,7 +34,11 @@ class TouchGestureLogicTest {
         val deltaDts = mutableListOf<Float>()
 
         var braking = false
+        var probe = false
         val callbacks = object : TrackpadCallbacks {
+            override fun confirmedTapUp(nx: Float, ny: Float) {
+                if (probe) events.add("imeUp") else sendMouseButton(0, false)
+            }
             override fun onCancelScrollFling() = braking
             override fun currentCursor(): Pair<Float, Float> = cursorX to cursorY
             override fun sendMouseMove(nx: Float, ny: Float) {
@@ -131,7 +135,11 @@ class TouchGestureLogicTest {
         val pinchSpans = mutableListOf<Pair<Float, Float>>()
         val panFlings = mutableListOf<Offset>()
         var flingCarry: WheelCarry? = null
+        var probe = false
         val callbacks = object : DirectCallbacks {
+            override fun confirmedTapUp(pos: Offset) {
+                if (probe) events.add("imeUp") else sendMouseButton(0, false)
+            }
             override fun onCancelScrollFling() = braking
             override fun zoomScale() = zoom
             override fun onPanFling(velocity: Offset) { panFlings.add(velocity) }
@@ -225,6 +233,34 @@ class TouchGestureLogicTest {
         assertEquals(1, pad.keyboardToggleCount)
         assertEquals(1, direct.keyboardToggleCount)
         assertTrue(pad.wheels.isEmpty() && direct.wheels.isEmpty())
+    }
+
+    @Test
+    fun confirmedSinglesReplaceOnlyTheirOwnLeftUp() {
+        val pad = FakeTrackpadHost().apply { probe = true }
+        val p = pad.newController()
+        p.onFirstDown(Offset.Zero, 100)
+        p.onPointerUpdate(emptyList(), 130)
+        assertTrue(pad.events.isEmpty())
+        p.onPendingTapTimeout(pad.scheduledToken!!)
+        assertEquals(listOf("rippleL", "move(0.50,0.50)", "L:down", "imeUp", "relMod"), pad.events)
+
+        val direct = FakeDirectHost().apply { probe = true }
+        val d = direct.newController()
+        d.onFirstDown(Offset.Zero, 100)
+        d.onPointerUpdate(emptyList(), 130)
+        assertEquals(1, direct.events.count { it == "imeUp" })
+        assertFalse("L:up" in direct.events)
+        d.onFirstDown(Offset(120f, 120f), 1000)
+        d.onLongPressTimeout()
+        d.onPointerUpdate(emptyList(), 1600)
+        assertTrue("R:up" in direct.events)
+        d.onFirstDown(Offset.Zero, 2000)
+        d.onLongPressTimeout()
+        d.onPointerUpdate(listOf(Offset(50f, 0f)), 2500)
+        d.onPointerUpdate(emptyList(), 2600)
+        assertTrue("L:up" in direct.events)
+        assertEquals(1, direct.events.count { it == "imeUp" })
     }
 
     @Test
@@ -1330,6 +1366,105 @@ class TouchGestureLogicTest {
 
         assertEquals(0, padHost.keyboardToggleCount)
         assertEquals(0, directHost.keyboardToggleCount)
+    }
+
+    @Test
+    fun fourFingerTapTogglesKeyboardOnceInBothModes() {
+        val points = listOf(Offset(50f, 40f), Offset(90f, 50f), Offset(140f, 40f), Offset(190f, 50f))
+        val pad = FakeTrackpadHost()
+        val direct = FakeDirectHost()
+        val trackpad = pad.newController()
+        val touch = direct.newController()
+        trackpad.onFirstDown(points.first(), 10L)
+        touch.onFirstDown(points.first(), 10L)
+        trackpad.onPointerUpdate(points, 40L)
+        touch.onPointerUpdate(points, 40L)
+        trackpad.onPointerUpdate(emptyList(), 90L)
+        touch.onPointerUpdate(emptyList(), 90L)
+        assertEquals(1, pad.keyboardToggleCount)
+        assertEquals(1, direct.keyboardToggleCount)
+        assertTrue(pad.wheels.isEmpty() && direct.wheels.isEmpty())
+    }
+
+    @Test
+    fun staggeredFourFingerTapTogglesKeyboardOnceInBothModes() {
+        val p1 = Offset(50f, 40f)
+        val p2 = Offset(90f, 50f)
+        val p3 = Offset(140f, 40f)
+        val p4 = Offset(190f, 50f)
+        val pad = FakeTrackpadHost()
+        val direct = FakeDirectHost()
+        val trackpad = pad.newController()
+        val touch = direct.newController()
+
+        trackpad.onFirstDown(p1, 10L)
+        touch.onFirstDown(p1, 10L)
+        trackpad.onPointerUpdate(listOf(p1, p2), 25L)
+        touch.onPointerUpdate(listOf(p1, p2), 25L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3), 40L)
+        touch.onPointerUpdate(listOf(p1, p2, p3), 40L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3, p4), 55L)
+        touch.onPointerUpdate(listOf(p1, p2, p3, p4), 55L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3), 75L)
+        touch.onPointerUpdate(listOf(p1, p2, p3), 75L)
+        trackpad.onPointerUpdate(listOf(p1, p2), 90L)
+        touch.onPointerUpdate(listOf(p1, p2), 90L)
+        trackpad.onPointerUpdate(listOf(p1), 105L)
+        touch.onPointerUpdate(listOf(p1), 105L)
+        trackpad.onPointerUpdate(emptyList(), 120L)
+        touch.onPointerUpdate(emptyList(), 120L)
+
+        assertEquals(1, pad.keyboardToggleCount)
+        assertEquals(1, direct.keyboardToggleCount)
+    }
+
+    @Test
+    fun fiveFingerTapDoesNotToggleKeyboard() {
+        val points = listOf(
+            Offset(50f, 40f),
+            Offset(90f, 50f),
+            Offset(140f, 40f),
+            Offset(190f, 50f),
+            Offset(240f, 40f),
+        )
+        val pad = FakeTrackpadHost()
+        val direct = FakeDirectHost()
+        val trackpad = pad.newController()
+        val touch = direct.newController()
+        trackpad.onFirstDown(points.first(), 10L)
+        touch.onFirstDown(points.first(), 10L)
+        trackpad.onPointerUpdate(points, 40L)
+        touch.onPointerUpdate(points, 40L)
+        trackpad.onPointerUpdate(emptyList(), 90L)
+        touch.onPointerUpdate(emptyList(), 90L)
+        assertEquals(0, pad.keyboardToggleCount)
+        assertEquals(0, direct.keyboardToggleCount)
+    }
+
+    @Test
+    fun fourFingerRecontactAfterLiftDoesNotToggleKeyboard() {
+        val p1 = Offset(50f, 40f)
+        val p2 = Offset(90f, 50f)
+        val p3 = Offset(140f, 40f)
+        val p4 = Offset(190f, 50f)
+        val pad = FakeTrackpadHost()
+        val direct = FakeDirectHost()
+        val trackpad = pad.newController()
+        val touch = direct.newController()
+
+        trackpad.onFirstDown(p1, 10L)
+        touch.onFirstDown(p1, 10L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3, p4), 30L)
+        touch.onPointerUpdate(listOf(p1, p2, p3, p4), 30L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3), 50L)
+        touch.onPointerUpdate(listOf(p1, p2, p3), 50L)
+        trackpad.onPointerUpdate(listOf(p1, p2, p3, p4), 70L)
+        touch.onPointerUpdate(listOf(p1, p2, p3, p4), 70L)
+        trackpad.onPointerUpdate(emptyList(), 100L)
+        touch.onPointerUpdate(emptyList(), 100L)
+
+        assertEquals(0, pad.keyboardToggleCount)
+        assertEquals(0, direct.keyboardToggleCount)
     }
 
     @Test

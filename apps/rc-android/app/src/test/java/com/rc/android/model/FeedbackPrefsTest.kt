@@ -20,6 +20,7 @@ class FeedbackPrefsTest {
         assertEquals(HapticLevel.MEDIUM, prefs.uiHaptic)
         assertTrue(prefs.showScrollWheel)
         assertTrue(prefs.showPanWheel)
+        assertTrue(prefs.threeFingerAutoIme)
         assertFalse(prefs.hasHoldCueWarning())
     }
 
@@ -55,6 +56,7 @@ class FeedbackPrefsTest {
             uiHaptic = HapticLevel.LIGHT,
             showScrollWheel = false,
             showPanWheel = false,
+            threeFingerAutoIme = false,
         )
         val restored = FeedbackPrefs.fromPrefMap(custom.toPrefMap())
         assertEquals(custom, restored)
@@ -74,6 +76,16 @@ class FeedbackPrefsTest {
         assertTrue(reset.showScrollWheel)
         assertTrue(reset.showPanWheel)
         assertEquals(reset, FeedbackPrefs.fromPrefMap(reset.toPrefMap()))
+    }
+
+    @Test
+    fun threeFingerAutoImeToggleRoundTripsAndResets() {
+        val defaults = FeedbackPrefs()
+        val off = defaults.copy(threeFingerAutoIme = false)
+        val saved = off.toPrefMap()
+        assertEquals("false", saved[FeedbackPrefs.KEY_THREE_FINGER_AUTO_IME])
+        assertEquals(off, FeedbackPrefs.fromPrefMap(saved))
+        assertEquals(defaults, FeedbackPrefs.fromPrefMap(saved - FeedbackPrefs.KEY_THREE_FINGER_AUTO_IME))
     }
 
     @Test

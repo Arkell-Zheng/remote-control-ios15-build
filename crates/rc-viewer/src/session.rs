@@ -69,6 +69,8 @@ pub trait Callback: Send + Sync + 'static {
     fn on_cursor_use(&self, session_token: u64, id: i32);
     fn on_cursor_hidden(&self, session_token: u64);
     fn on_cursor_meta(&self, session_token: u64, kind: i32);
+    /// A reply for a tap, or (seq, field) = (0, 0) to clear state on same-token takeover.
+    fn on_ime_target(&self, _token: u64, _seq: u32, _field: u32) {}
     fn on_cursor_pos(&self, session_token: u64, visible: bool, x: i32, y: i32);
     // Optional on platforms that do not implement game mouse (e.g. the iOS C callback).
     fn on_relative_mouse(&self, _session_token: u64, _active: bool) {}
@@ -1874,6 +1876,7 @@ async fn run_session(
                 Msg::CursorHidden => {
                     cb.on_cursor_hidden(token);
                 }
+                Msg::ImeTarget { seq, field } => cb.on_ime_target(token, seq, field),
                 Msg::CursorMeta { kind } => {
                     cb.on_cursor_meta(token, kind as i32);
                 }
@@ -2039,6 +2042,7 @@ fn reset_takeover_ui(cb: &dyn Callback, token: u64, hint: &mut u8) {
         cb.on_hint(token, HINT_NONE as i32, "");
     }
     cb.on_cursor_pos(token, false, 0, 0);
+    cb.on_ime_target(token, 0, 0);
 }
 
 /// Throttle messages in the mobile command queue wake the writer; their
@@ -2689,6 +2693,7 @@ mod tests {
     struct RecordingCb {
         hints: Mutex<Vec<(u64, i32, String)>>,
         positions: Mutex<Vec<(u64, bool, i32, i32)>>,
+        ime_targets: Mutex<Vec<(u64, u32, u32)>>,
         errors: Mutex<Vec<(u64, String)>>,
         driver_statuses: Mutex<Vec<(u64, i32, String)>>,
     }
@@ -2709,6 +2714,9 @@ mod tests {
         fn on_cursor_use(&self, _: u64, _: i32) {}
         fn on_cursor_hidden(&self, _: u64) {}
         fn on_cursor_meta(&self, _: u64, _: i32) {}
+        fn on_ime_target(&self, token: u64, seq: u32, field: u32) {
+            self.ime_targets.lock().unwrap().push((token, seq, field));
+        }
         fn on_cursor_pos(&self, token: u64, visible: bool, x: i32, y: i32) {
             self.positions.lock().unwrap().push((token, visible, x, y));
         }
@@ -2842,6 +2850,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ime_target_reaches_the_active_session_callback() {
+        let lobby = local_ep().await;
+        let mut peer = test_peer(Arc::new(move || Some(lobby.clone())));
+        let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+            .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        peer.target = host.id();
+        peer.candidates = Arc::new(move || (vec![addr], vec![], vec![]));
+        let cb = Arc::new(RecordingCb::default());
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (_route_tx, route_rx) = mpsc::unbounded_channel();
+        let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, clip_rx,
+            route_rx, Default::default(), Default::default(), Default::default(), Default::default(), cb.clone(), 99);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(session, async {
+                let conn = host.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { .. }));
+                for msg in [Msg::ImeTarget { seq: 12, field: 48 }, Msg::ImeTarget { seq: 13, field: 0 }, Msg::Ping { t_us: 42 }] {
+                    send.write_all(&msg.encode()).await.unwrap();
+                }
+                // Pong is ordered after both callbacks; no timing sleeps.
+                while read_msg(&mut recv).await.unwrap() != (Msg::Pong { t_us: 42 }) {}
+                assert_eq!(*cb.ime_targets.lock().unwrap(), [(99, 12, 48), (99, 13, 0)]);
+                conn.close(CLOSE_NOT_MET.into(), b"test finished");
+            });
+        }).await.unwrap();
+        host.close().await;
+    }
+
+    #[tokio::test]
     async fn takeover_filters_stale_input_and_resyncs_config() {
 
         let lobby: LobbyEndpoint = Arc::new(|| None);
@@ -2884,6 +2926,7 @@ mod tests {
         ctrl_tx.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl_tx.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl_tx.send(Msg::TextInput { text: "stale".into() }).unwrap();
+        ctrl_tx.send(Msg::ImeTapUp { seq: 7 }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayCreate { width: 1920, height: 1080, hz: 60, dpi_percent: 100, auto: false }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayDriverInstall).unwrap();
         ctrl_tx.send(Msg::SetMonitorDpi { monitor_id: "screen".into(), dpi_percent: 150 }).unwrap();
@@ -2891,12 +2934,7 @@ mod tests {
         ctrl_tx.send(Msg::Quality(quality.clone())).unwrap();
         ctrl_tx.send(Msg::WatchWindows { mode: 1 }).unwrap();
 
-        let rec = Arc::new(RecordingCb {
-            hints: Mutex::new(Vec::new()),
-            positions: Mutex::new(Vec::new()),
-            errors: Mutex::new(Vec::new()),
-            driver_statuses: Mutex::new(Vec::new()),
-        });
+        let rec = Arc::new(RecordingCb::default());
         let cb: Arc<dyn Callback> = rec.clone();
         let mut hint = HINT_NO_DISPLAY;
         reset_takeover_ui(cb.as_ref(), 99, &mut hint);
@@ -2907,6 +2945,7 @@ mod tests {
         reset_takeover_ui(cb.as_ref(), 99, &mut hint);
         assert_eq!(rec.hints.lock().unwrap().len(), 1);
         assert_eq!(rec.positions.lock().unwrap().as_slice(), &[(99, false, 0, 0); 2]);
+        assert_eq!(*rec.ime_targets.lock().unwrap(), [(99, 0, 0); 2]);
 
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
 
@@ -2915,7 +2954,7 @@ mod tests {
             sent.push(m);
         }
         assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. })));
-        assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll)));
+        assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll | Msg::ImeTapUp { .. })));
         assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));
         assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));
