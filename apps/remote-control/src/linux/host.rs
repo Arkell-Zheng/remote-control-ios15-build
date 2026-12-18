@@ -42,9 +42,13 @@ pub async fn approve_files(conn: &Connection, peer: &str, preview: Option<&str>)
         tr("允许本次连接接收文件吗？", "Accept files for this connection only?")
     };
     let Ok(_exclusive) = ACTIVE.try_lock() else { return false };
-    file_approval_available() && crate::wayland::unlocked().await.unwrap_or(false)
+    let reject_on_error = |e: anyhow::Error| {
+        crate::log!("file approval: cannot verify desktop lock: {e:#}");
+        false
+    };
+    file_approval_available() && crate::wayland::unlocked().await.unwrap_or_else(reject_on_error)
         && consent::approved_with_preview(conn, peer, purpose, preview).await
-        && crate::wayland::unlocked().await.unwrap_or(false)
+        && crate::wayland::unlocked().await.unwrap_or_else(reject_on_error)
 }
 
 static FILE_CONTROL: std::sync::Mutex<Option<(usize, InputGate, Arc<AtomicBool>)>> = std::sync::Mutex::new(None);
@@ -252,6 +256,28 @@ impl Display {
     }
 }
 
+const SESSION_UNAVAILABLE: &str = "Cannot verify the local graphical session or its lock state.";
+
+fn require_unlocked(conn: &Connection, stage: &str, result: Result<bool>) -> Result<()> {
+    let close = |code: u32, reason: &'static str| {
+        if conn.close_reason().is_none() {
+            conn.close(code.into(), reason.as_bytes());
+        }
+    };
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let reason = "desktop locked or inactive";
+            close(net::CLOSE_LOCKED, reason);
+            bail!(reason);
+        }
+        Err(e) => {
+            close(proto::CLOSE_CAPTURE_FAILED, SESSION_UNAVAILABLE);
+            bail!("cannot verify desktop lock ({stage}): {e:#}");
+        }
+    }
+}
+
 fn approval_rejection(approval: Approval) -> Option<(u32, &'static str)> {
     match approval {
         Approval::Allowed => None,
@@ -259,6 +285,7 @@ fn approval_rejection(approval: Approval) -> Option<(u32, &'static str)> {
         Approval::NoAnswer => Some((net::CLOSE_NO_ANSWER, "no answer to local approval request")),
         Approval::Busy => Some((net::CLOSE_BUSY, "another approval request is pending")),
         Approval::Locked => Some((net::CLOSE_LOCKED, "desktop locked or inactive")),
+        Approval::SessionUnavailable => Some((proto::CLOSE_CAPTURE_FAILED, SESSION_UNAVAILABLE)),
         Approval::Unavailable => Some((proto::CLOSE_CAPTURE_FAILED, "local approval requires the lobby or zenity")),
     }
 }
@@ -325,10 +352,7 @@ pub async fn session(
     }
     let can_control = matches!(display, Display::X11) || crate::wayland::can_control().await;
     let control = !hello.vdisplay.read_only && can_control;
-    if !crate::wayland::unlocked().await.unwrap_or(false) {
-        conn.close(net::CLOSE_LOCKED.into(), b"desktop locked or inactive");
-        bail!("desktop locked or inactive");
-    }
+    require_unlocked(conn, "pre-consent", crate::wayland::unlocked().await)?;
     let setup_failed = |_: &_| {
         if conn.close_reason().is_none() {
             conn.close(proto::CLOSE_CAPTURE_FAILED.into(), b"desktop setup write failed");
@@ -343,10 +367,7 @@ pub async fn session(
             }
             bail!(reason);
         }
-        if !crate::wayland::unlocked().await.unwrap_or(false) {
-            conn.close(net::CLOSE_LOCKED.into(), b"desktop locked or inactive");
-            bail!("desktop locked or inactive");
-        }
+        require_unlocked(conn, "post-consent", crate::wayland::unlocked().await)?;
     }
     if !hello.vdisplay.read_only && !can_control {
         send.write_all(
@@ -896,9 +917,35 @@ mod tests {
             assert_eq!(approval_rejection(answer).unwrap().0, expected);
         }
         assert_eq!(
+            approval_rejection(Approval::SessionUnavailable),
+            Some((proto::CLOSE_CAPTURE_FAILED, "Cannot verify the local graphical session or its lock state.")),
+        );
+        assert_eq!(
             approval_rejection(Approval::Unavailable),
             Some((proto::CLOSE_CAPTURE_FAILED, "local approval requires the lobby or zenity")),
         );
+    }
+
+    #[tokio::test]
+    async fn lock_check_distinguishes_inactive_from_unverifiable() -> Result<()> {
+        for (result, code, reason, diagnostic) in [
+            (Ok(false), net::CLOSE_LOCKED, "desktop locked or inactive", "desktop locked or inactive"),
+            (Err(anyhow::anyhow!("logind timeout")), proto::CLOSE_CAPTURE_FAILED, SESSION_UNAVAILABLE,
+                "cannot verify desktop lock (post-consent): logind timeout"),
+        ] {
+            let (_host, _peer, local, remote) = test_pair(Default::default(), Default::default()).await?;
+            require_unlocked(&local, "pre-consent", Ok(true))?;
+            assert!(local.close_reason().is_none());
+            let error = require_unlocked(&local, "post-consent", result).unwrap_err();
+            assert_eq!(error.to_string(), diagnostic);
+            let closed = tokio::time::timeout(Duration::from_secs(5), remote.closed()).await?;
+            let iroh::endpoint::ConnectionError::ApplicationClosed(close) = closed else {
+                panic!("expected application close, got {closed:?}");
+            };
+            assert_eq!(close.error_code.into_inner(), u64::from(code));
+            assert_eq!(&close.reason[..], reason.as_bytes());
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -14,6 +14,7 @@ pub(super) enum Approval {
     NoAnswer,
     Busy,
     Locked,
+    SessionUnavailable,
     Unavailable,
 }
 
@@ -57,11 +58,15 @@ impl Drop for PendingAnswer {
     }
 }
 
-async fn still_unlocked() -> bool {
-    crate::wayland::unlocked().await.unwrap_or_else(|e| {
-        crate::log!("desktop: cannot verify lock during approval: {e:#}");
-        false
-    })
+async fn still_unlocked() -> Result<(), Approval> {
+    match crate::wayland::unlocked().await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Approval::Locked),
+        Err(e) => {
+            crate::log!("desktop: cannot verify lock during approval: {e:#}");
+            Err(Approval::SessionUnavailable)
+        }
+    }
 }
 
 async fn ask(peer: &str, peer_id: Option<EndpointId>, purpose: &str, preview: Option<&str>) -> Approval {
@@ -93,8 +98,8 @@ async fn ask(peer: &str, peer_id: Option<EndpointId>, purpose: &str, preview: Op
                     if !lobby_active() {
                         return Approval::NoAnswer;
                     }
-                    if !still_unlocked().await {
-                        return Approval::Locked;
+                    if let Err(rejection) = still_unlocked().await {
+                        return rejection;
                     }
                 }
             }
@@ -133,8 +138,8 @@ async fn ask(peer: &str, peer_id: Option<EndpointId>, purpose: &str, preview: Op
             },
             _ = tokio::time::sleep(Duration::from_millis(300)) => {
                 // kill_on_drop also dismisses the dialog on a lock or lost session.
-                if !still_unlocked().await {
-                    return Approval::Locked;
+                if let Err(rejection) = still_unlocked().await {
+                    return rejection;
                 }
             }
         }
