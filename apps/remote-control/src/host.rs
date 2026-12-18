@@ -895,6 +895,10 @@ async fn stream(
         #[cfg(windows)]
         read_only,
         #[cfg(windows)]
+        privacy: Some(privacy.clone()),
+        #[cfg(windows)]
+        allow_privacy,
+        #[cfg(windows)]
         recover_private: if allow_privacy {
             let (p, peer, c) = (privacy.clone(), peer_id.clone(), conn.clone());
             Some(Box::new(move |sh, id, blocked, deadline, may_write| {
@@ -1129,6 +1133,10 @@ async fn stream(
         None
     };
 
+    #[cfg(windows)]
+    let overlay_privacy_active = privacy.is_overlay_active();
+    #[cfg(not(windows))]
+    let overlay_privacy_active = false;
     let initial_mons = if cfg!(target_os = "macos") && shared_services && !needs_private_target {
         // A remembered screen is only a preference. Resolve it on the capture thread's live snapshot.
         Vec::new()
@@ -1139,7 +1147,7 @@ async fn stream(
         #[cfg(target_os = "macos")]
         let preflight_conn = conn.clone();
         tokio::task::spawn_blocking(move || {
-            if needs_private_target {
+            if needs_private_target && !overlay_privacy_active {
                 let Some(id) = private_id else { return Vec::new(); };
                 #[cfg(windows)]
                 let list = crate::monitors::observe_now(&sh.monitors);
@@ -1162,7 +1170,22 @@ async fn stream(
             crate::monitors::probe(&sh.monitors)
         }).await.unwrap_or_default()
     };
-    if needs_private_target && !private_target_ready(privacy_target_id.as_deref(), &initial_mons) {
+    let overlay_ready = {
+        #[cfg(windows)]
+        { overlay_privacy_active && privacy.overlay_alive() && !initial_mons.is_empty() }
+        #[cfg(not(windows))]
+        { false }
+    };
+    if needs_private_target && !overlay_ready && !private_target_ready(privacy_target_id.as_deref(), &initial_mons) {
+        if overlay_privacy_active {
+            #[cfg(windows)]
+            privacy.disable_overlay_on_break("overlay_not_ready_on_start");
+            let reason = crate::i18n::tr(
+                "未确认黑屏遮罩兼容模式已就绪或没有可用显示器，已停止连接",
+                "Could not confirm black-screen overlay compatibility mode is ready or an active display is available; session stopped",
+            );
+            return refuse_private_start(conn, &mut send, reason.into(), allow_privacy, false).await;
+        }
         let reason = crate::i18n::tr(
             "未确认隐私虚拟屏已就绪且物理屏已关闭，已停止连接",
             "Could not confirm the private display and that all physical displays are off; session stopped",
@@ -1230,8 +1253,10 @@ async fn stream(
     {
         let no_display_hints = no_display_hints.clone();
         let (tx, sh) = (tx.clone(), sh.clone());
+        #[cfg(windows)]
+        let privacy_fwd = privacy.clone();
         tokio::spawn(async move {
-            let mut private = needs_private_target;
+            let mut private = needs_private_target && !overlay_privacy_active;
             #[cfg(target_os = "macos")]
             let mut mac_announced = false;
             loop {
@@ -1269,6 +1294,13 @@ async fn stream(
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
                 }
+                #[cfg(windows)]
+                if privacy_fwd.is_overlay_active() {
+                    private = false;
+                } else if !crate::monitors::publish_after_privacy(&m, &mut private) {
+                    continue;
+                }
+                #[cfg(not(windows))]
                 if !crate::monitors::publish_after_privacy(&m, &mut private) { continue; }
                 // The display may have recovered while the hint waited in the queue.
                 let no_display_hint = matches!(m, Msg::Hint { what: HINT_NO_DISPLAY });
@@ -1334,7 +1366,7 @@ async fn stream(
     });
     let parent = shared_services.then(|| ParentLease(&privacy, conn.stable_id()));
     let eligible_parent = (shared_services && allow_privacy && hello.caps & crate::proto::CAN_PRIVATE_POPOUT != 0).then_some(conn);
-    if needs_private_target && let Some(c) = eligible_parent && let Some(grant) = privacy.popout_grant(&peer_id, c) {
+    if needs_private_target && !overlay_privacy_active && let Some(c) = eligible_parent && let Some(grant) = privacy.popout_grant(&peer_id, c) {
         let _ = wtx.send(grant);
     }
     let mut workers = StreamWorkers::new(sh.clone());
@@ -1350,6 +1382,11 @@ async fn stream(
                 if let Some(failure) = e.downcast_ref::<pipeline::ExactCaptureUnavailable>() {
                     let reason = if failure.interrupted { POPOUT_CAPTURE_INTERRUPTED } else { POPOUT_CAPTURE_UNAVAILABLE };
                     conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), reason);
+                    return;
+                }
+                #[cfg(windows)]
+                if let Some(failure) = e.downcast_ref::<pipeline::OverlayPrivacyBroken>() {
+                    conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), failure.0.as_bytes());
                     return;
                 }
                 if !e.is::<crate::monitors::DisplayUnavailable>() && let Some(failure) = e.downcast_ref::<pipeline::CaptureFailed>() {
@@ -2534,16 +2571,45 @@ async fn control_loop(
                             let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: notice.into(), allowed: allow_privacy });
                         }
                         Ok(Ok(Some(target_id))) => {
-                            // The Mac returns an empty id: its source was pinned before starting.
-                            if !target_id.is_empty() {
-                                sh.target_window.store(0, Ordering::Release);
-                                sh.monitors.protect(target_id, true);
+                            // The Mac and Windows black-screen overlay mode return an empty id.
+                            let has_target = !target_id.is_empty();
+                            #[cfg(windows)]
+                            let overlay_broken = !has_target
+                                && (sh.stop.load(Ordering::Acquire)
+                                    || !privacy.is_overlay_active()
+                                    || !privacy.overlay_alive()
+                                    || !crate::desktop::user_desktop_shown());
+                            #[cfg(not(windows))]
+                            let overlay_broken = false;
+                            if overlay_broken {
+                                sh.output.block();
+                                #[cfg(windows)]
+                                privacy.disable_overlay_on_break("enable_post_check");
+                                let _ = wtx.send(Msg::PrivacyScreenState {
+                                    on: false,
+                                    error: crate::i18n::tr(
+                                        "黑屏遮罩窗口已失效或切换到安全桌面，隐私屏已自动关闭",
+                                        "Black-screen overlay exited or switched to a secure desktop; privacy screen was turned off",
+                                    )
+                                    .into(),
+                                    allowed: allow_privacy,
+                                });
+                            } else {
+                                if has_target {
+                                    sh.target_window.store(0, Ordering::Release);
+                                    sh.monitors.protect(target_id, true);
+                                }
+                                sh.output.resume();
+                                let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });
+                                if has_target
+                                    && let Some(c) = eligible_parent
+                                    && let Some(msg) = privacy.popout_grant(peer_id, c)
+                                {
+                                    let _ = wtx.send(msg);
+                                }
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                             }
-                            sh.output.resume();
-                            let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });
-                            if let Some(c) = eligible_parent && let Some(msg) = privacy.popout_grant(peer_id, c) { let _ = wtx.send(msg); }
-                            tokio::time::sleep(Duration::from_millis(150)).await;
-                            let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         }
                         Ok(Err(e)) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {

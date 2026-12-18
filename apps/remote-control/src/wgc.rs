@@ -276,7 +276,14 @@ impl Drop for Wgc {
 /// Shared textures in the ring: one being filled, one being read, one spare.
 const RING: usize = 3;
 /// How long the helper waits for the agent's textures.
-const START_WAIT: Duration = Duration::from_secs(5);
+const START_WAIT: Duration = Duration::from_secs(2);
+
+/// A restricted capture cannot fall back to DXGI. Let it use the remaining
+/// access budget, never a fresh wait for each retarget or process restart.
+pub(crate) fn start_deadline(now: Instant, deadline: Instant, restricted: bool) -> Instant {
+    let wait = if restricted { Duration::from_secs(5) } else { START_WAIT };
+    deadline.min(now + wait)
+}
 
 /// Agent -> helper, 24 bytes each: kind, slot, two values.
 const TEXTURE: u32 = 1; // a: the shared handle in the agent, b: width | height << 32
@@ -637,9 +644,8 @@ fn launch_failure(e: anyhow::Error) -> anyhow::Error {
 
 impl Agent {
     /// The agent on `target` (see `serve`): `prev` moved there when given and
-    /// still running, else a new one.
+    /// still running, else a new one. Both share the caller's start_deadline.
     pub fn open(gpu: &Gpu, target: &str, prev: Option<Agent>, deadline: Instant) -> Result<Agent> {
-        let deadline = deadline.min(Instant::now() + START_WAIT);
         if let Some(p) = prev {
             match p.retarget(gpu, target, deadline) {
                 Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) =>

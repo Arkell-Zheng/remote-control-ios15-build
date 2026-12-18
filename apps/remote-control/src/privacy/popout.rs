@@ -98,7 +98,8 @@ impl PrivacyController {
         let mut state = self.inner.state.lock().unwrap();
         let a = state.as_mut()?;
         // This is an invitation to request an exact output, not permission to transmit frames.
-        if a.lock_failed || a.owner_peer_id != peer || conn.close_reason().is_some()
+        if a.lock_failed || a.overlay_guard.is_some() || a.target_vdisp_id.is_empty()
+            || a.owner_peer_id != peer || conn.close_reason().is_some()
             || !crate::host::unique_primary(peer, conn.stable_id())
         { return None; }
         if let Some((prior, _)) = &a.popout_parent && prior.stable_id() != conn.stable_id() {
@@ -184,9 +185,11 @@ impl PrivacyController {
         }
         let vd = self.inner.vdisplay.as_ref().ok_or(crate::monitors::DisplayUnavailable)?;
         vd.with_stable_topology(|| {
-            if !vd.list().iter().any(|d| d.id == target.id && d.expires_at.is_none()
+            let display = vd.list().into_iter().find(|d| d.id == target.id && d.expires_at.is_none()
                 && !matches!(&d.source, crate::vdisplay::DisplaySource::Remote { peer_id, .. } if peer_id != peer))
-                || !confirmed_private_sibling(vd, old, &target.id, peer)?.eq_ignore_ascii_case(&target.name)
+                .ok_or(crate::monitors::DisplayUnavailable)?;
+            let device_path = crate::ccd::target_device_path(display.adapter_luid, display.target_id);
+            if !confirmed_private_sibling(vd, old, &target.id, peer)?.eq_ignore_ascii_case(&target.name)
                 || !crate::host::unique_primary(peer, sid) {
                 return Err(crate::monitors::DisplayUnavailable.into());
             }
@@ -194,7 +197,7 @@ impl PrivacyController {
             let mut state = self.inner.state.lock().unwrap();
             let a = state.as_mut().ok_or(crate::monitors::DisplayUnavailable)?;
             a.handoff = Some((old.to_owned(), Arc::downgrade(bound)));
-            a.target_vdisp_id.clone_from(&target.id);
+            a.bind_target(&display, device_path);
             crate::host::update_private_witness(peer, old, &target.id);
             Ok(a.had_physical)
         })

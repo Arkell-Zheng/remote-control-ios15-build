@@ -293,39 +293,51 @@ pub(super) fn privacy_path_index(paths: &[DISPLAYCONFIG_PATH_INFO], target: &Vir
 /// A capture boundary must not trust cached GDI names or infer that DXGI's single
 /// output means a physical clone is off. Inspect every active CCD target together.
 pub(crate) fn confirmed_private_source(vd: &VirtualDisplayManager, id: &str) -> Result<String> {
-    private_primary_source(vd, id, false, None)
+    private_primary_source(vd, id, false, None)?
+        .ok_or_else(|| anyhow!("无法确认隐私屏采集源 / Privacy capture source unavailable"))
 }
 
 /// After the old display is retired it need not still exist; the new source
 /// must remain isolated and independently addressable on every subsequent reopen.
 pub(crate) fn confirmed_handoff_source(vd: &VirtualDisplayManager, id: &str) -> Result<String> {
-    private_primary_source(vd, id, true, None)
+    private_primary_source(vd, id, true, None)?
+        .ok_or_else(|| crate::monitors::DisplayUnavailable.into())
 }
 
 pub(super) fn confirmed_recovery_source(vd: &VirtualDisplayManager, original: &VirtualDisplayInfo,
-    handoff: bool) -> Result<String> {
-    private_primary_source(vd, &original.id, handoff, Some(original))
+    handoff: bool, expected_device: Option<&str>) -> Result<String> {
+    let name = private_primary_source(vd, &original.id, handoff, Some(original))?;
+    let device = expected_device.and_then(|_| ccd::target_device_path(original.adapter_luid, original.target_id));
+    recovery_source_name(name, expected_device, device.as_deref())
+}
+
+// A missing GDI name can wait only after the device identity has been proven.
+pub(super) fn recovery_source_name(name: Option<String>, expected: Option<&str>, device: Option<&str>) -> Result<String> {
+    if expected.is_some() && device != expected {
+        bail!("privacy target device changed");
+    }
+    name.ok_or_else(|| anyhow::Error::msg(crate::monitors::DisplayPending))
 }
 
 // Same CCD witness as Selection::verify_private_sibling_output, plus the
 // original registration and active source mode during bounded recovery.
 fn private_primary_source(vd: &VirtualDisplayManager, id: &str, handoff: bool,
-    original: Option<&VirtualDisplayInfo>) -> Result<String> {
+    original: Option<&VirtualDisplayInfo>) -> Result<Option<String>> {
     let displays = vd.list();
     let (paths, modes) = query_active_config()?;
     let p = confirmed_private_path(&paths, &displays, id)?;
     if let Some(original) = original {
         recovery_target(&displays, original)?;
-        if source_rect(p, &modes).is_none() { bail!("privacy target is unavailable"); }
-    }
-    if handoff && (!independent_source(&paths, p) || (paths.len() > 1 && !distinct_desktops(&paths, &modes))) {
+        if !independent_source(&paths, p)
+            || (paths.len() > 1 && !distinct_desktops(&paths, &modes))
+            || source_rect(p, &modes).is_none()
+        {
+            bail!("privacy target is unavailable");
+        }
+    } else if handoff && (!independent_source(&paths, p) || (paths.len() > 1 && !distinct_desktops(&paths, &modes))) {
         return Err(crate::monitors::DisplayUnavailable.into());
     }
-    source_device_name(p).filter(|s| !s.is_empty()).ok_or_else(|| {
-        if original.is_some() { anyhow::Error::msg(crate::monitors::DisplayPending) }
-        else if handoff { crate::monitors::DisplayUnavailable.into() }
-        else { anyhow!("无法确认隐私屏采集源 / Privacy capture source unavailable") }
-    })
+    Ok(source_device_name(p).filter(|s| !s.is_empty()))
 }
 
 /// A sibling must be independently addressable: two virtual targets cloned
@@ -444,8 +456,21 @@ pub(super) fn confirm_or_suppress(can_restore: bool, mut confirmed: impl FnMut()
     // or disable it without a restorable layout.
     if !can_restore { bail!("仍有无法识别的活动输出 / An unidentified display is active"); }
     suppress()?;
-    if !confirmed()? { bail!("无法确认所有物理屏已关闭 / A display is still active after re-suppression"); }
+    if !confirmed()? {
+        bail!(
+            "{}。{}",
+            tr("无法确认所有物理屏已关闭", "A physical display is still active after re-suppression"),
+            overlay_compat_hint()
+        );
+    }
     Ok(())
+}
+
+pub(super) fn overlay_compat_hint() -> &'static str {
+    tr(
+        "可在被控端「设置」中开启「隐私屏兼容模式（黑屏遮罩）」",
+        "You can enable \"Privacy Screen Compatibility Mode (Black Overlay)\" in host Settings",
+    )
 }
 
 #[test]
@@ -542,6 +567,7 @@ pub(crate) struct Resuppression {
     pub managed: usize,
     pub physical: usize,
     pub(super) original: VirtualDisplayInfo,
+    pub(super) verified_device: Option<String>,
 }
 
 // Slot GUIDs and GDI names can be recycled. Retain the pre-debounce registration
@@ -554,10 +580,43 @@ pub(super) fn recovery_target<'a>(displays: &'a [VirtualDisplayInfo], original: 
         && d.source == original.source).ok_or_else(|| anyhow!("privacy target changed"))
 }
 
+pub(super) struct RecoveryOutput {
+    managed: bool,
+    saved: bool,
+}
+
+impl RecoveryOutput {
+    pub(super) fn classify(path: DISPLAYCONFIG_PATH_INFO, device: Option<&str>,
+        displays: &[VirtualDisplayInfo], saved: &[(DISPLAYCONFIG_PATH_INFO, Option<String>)]) -> Self {
+        // SudoVDA can report HDMI. Match its registration, not the connector type.
+        let managed = only_managed_virtual_outputs(std::slice::from_ref(&path), displays);
+        let saved = !virtual_output(&path, displays) && saved_physical_target(&path, device, saved);
+        Self { managed, saved }
+    }
+
+    pub(super) fn validate(active: &[Self]) -> Result<(), ResuppressFailure> {
+        if active.iter().any(|p| !p.managed && !p.saved) {
+            return Err(ResuppressFailure::UnrecognizedOutput);
+        }
+        Ok(())
+    }
+}
+
+// Only the GDI name may still be pending. The host keeps the output fenced
+// through its bounded read-only settle and checks the same device again.
+pub(super) fn verify_applied_isolation(source: Result<String>) -> Result<(), ResuppressError> {
+    match source {
+        Ok(_) => Ok(()),
+        Err(e) if e.is::<crate::monitors::DisplayPending>() => Ok(()),
+        Err(e) => Err(ResuppressError::new(ResuppressFailure::PostVerifyFailed, e)),
+    }
+}
+
 // Called only under privacy.op_lock and the virtual display mutation lock. The
 // checked paths and modes must be the very ones submitted, not another query.
 pub(super) fn resuppress_bounced_physical(vd: &VirtualDisplayManager, original: VirtualDisplayInfo,
-    saved: &[(DISPLAYCONFIG_PATH_INFO, Option<String>)], may_write: bool, authorized: impl Fn() -> bool,
+    bound_device: Option<&str>, saved: &[(DISPLAYCONFIG_PATH_INFO, Option<String>)],
+    may_write: bool, authorized: impl Fn() -> bool,
     consume_budget: impl FnOnce() -> bool,
 ) -> Result<Resuppression> {
     use ResuppressFailure::*;
@@ -569,38 +628,38 @@ pub(super) fn resuppress_bounced_physical(vd: &VirtualDisplayManager, original: 
         .map_err(|e| ResuppressError::new(DriverOrQuery, e))?;
     let (paths, modes) = query_active_config()
         .map_err(|e| ResuppressError::new(DriverOrQuery, e))?;
+    let active: Vec<_> = paths.iter().map(|p| {
+        let device = if virtual_output(p, &displays) { None }
+            else { ccd::target_device_path(p.targetInfo.adapterId, p.targetInfo.id) };
+        RecoveryOutput::classify(*p, device.as_deref(), &displays, saved)
+    }).collect();
+    RecoveryOutput::validate(&active).map_err(|kind| {
+        ResuppressError::new(kind, anyhow!("unrecognized active output; refusing to suppress it"))
+    })?;
     let selected = &paths[privacy_path_index(&paths, target)
         .map_err(|e| ResuppressError::new(TargetUnavailable, e))?];
-    if is_headless_placeholder_path(selected) || source_rect(selected, &modes).is_none()
-        || source_device_name(selected).is_none_or(|name| name.is_empty()) {
+    if !independent_source(&paths, selected)
+        || source_rect(selected, &modes).is_none()
+        || source_device_name(selected).is_none_or(|name| name.is_empty())
+    {
         return Err(ResuppressError::new(TargetUnavailable, anyhow!("privacy target is unavailable")).into());
     }
-    let total = paths.len();
-    let outcome = |action, physical| Resuppression {
-        action, elapsed: start.elapsed(), managed: total - physical, physical, original,
-    };
-    if only_managed_virtual_outputs(&paths, &displays) {
-        return Ok(outcome(ResuppressAction::AlreadyPrivate, 0));
+    let current_device = ccd::target_device_path(target.adapter_luid, target.target_id);
+    if bound_device.is_some() && current_device.as_deref() != bound_device {
+        return Err(ResuppressError::new(TargetUnavailable, anyhow!("privacy target device changed")).into());
     }
-    let mut physical = 0;
-    for p in &paths {
-        if path_is_virtual(p, &displays) {
-            if !only_managed_virtual_outputs(std::slice::from_ref(p), &displays) {
-                return Err(ResuppressError::new(
-                    UnrecognizedOutput,
-                    anyhow!("ambiguous or unavailable managed output"),
-                ).into());
-            }
-            continue;
-        }
-        let device = ccd::target_device_path(p.targetInfo.adapterId, p.targetInfo.id);
-        if virtual_output(p, &displays) || !saved_physical_target(p, device.as_deref(), saved) {
-            return Err(ResuppressError::new(
-                UnrecognizedOutput,
-                anyhow!("unrecognized active output; refusing to suppress it"),
-            ).into());
-        }
-        physical += 1;
+    let verified_device = current_device.or_else(|| bound_device.map(str::to_owned));
+    let physical = active.iter().filter(|p| p.saved).count();
+    let managed = active.len() - physical;
+    if physical == 0 {
+        return Ok(Resuppression {
+            action: ResuppressAction::AlreadyPrivate,
+            elapsed: start.elapsed(),
+            managed,
+            physical,
+            original,
+            verified_device,
+        });
     }
     if !may_write {
         return Err(ResuppressError::new(
@@ -622,9 +681,15 @@ pub(super) fn resuppress_bounced_physical(vd: &VirtualDisplayManager, original: 
     }
     disable_physical_keep_virtual(target, &displays, (paths, modes))
         .map_err(|e| ResuppressError::new(ApplyFailed, e))?;
-    confirmed_private_source(vd, &target.id)
-        .map_err(|e| ResuppressError::new(PostVerifyFailed, e))?;
-    Ok(outcome(ResuppressAction::AppliedVerified, physical))
+    verify_applied_isolation(confirmed_recovery_source(vd, &original, false, verified_device.as_deref()))?;
+    Ok(Resuppression {
+        action: ResuppressAction::AppliedVerified,
+        elapsed: start.elapsed(),
+        managed,
+        physical,
+        original,
+        verified_device,
+    })
 }
 
 /// Applies a CCD display topology containing ONLY virtual display path(s), with
@@ -675,8 +740,9 @@ fn disable_physical_keep_virtual(
     let rc = set_display_config(Some(&virt_paths), Some(&modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
     if rc != ERROR_SUCCESS.0 as i32 {
         bail!(
-            "{} (SetDisplayConfig={rc})",
-            tr("无法关闭物理显示器", "Failed to disable physical displays")
+            "{} (SetDisplayConfig={rc})。{}",
+            tr("无法关闭物理显示器", "Failed to disable physical displays"),
+            overlay_compat_hint()
         );
     }
     Ok(())

@@ -185,6 +185,7 @@ pub(super) struct RemoteConfigModal {
     boot_online: Option<bool>,
     lock_control: Option<bool>,
     stay_awake: Option<bool>,
+    privacy_overlay: Option<bool>,
     host_only: Option<bool>,
     sync_local_relays: Option<bool>,
 }
@@ -195,7 +196,7 @@ impl RemoteConfigModal {
             id, name, platform, loading: true, saving: false, error: None,
             version: String::new(), service: None, relay_count: 0,
             public_relays: None, lan_visible: None, boot_online: None, lock_control: None,
-            stay_awake: None, host_only: None, sync_local_relays: None,
+            stay_awake: None, privacy_overlay: None, host_only: None, sync_local_relays: None,
         }
     }
 
@@ -217,6 +218,7 @@ impl RemoteConfigModal {
         self.boot_online = if win_mac { flag("boot_online") } else { None };
         self.lock_control = if win_mac { flag("lock_control") } else { None };
         self.stay_awake = if win_mac { flag("stay_awake") } else { None };
+        self.privacy_overlay = if self.platform == PLATFORM_WINDOWS { flag("privacy_overlay") } else { None };
         self.host_only = flag("host_only");
         self.sync_local_relays = flag("relay_primary").map(|_| false);
     }
@@ -239,7 +241,7 @@ impl RemoteConfigModal {
         for (key, value) in [
             ("public_relays", self.public_relays), ("lan_visible", self.lan_visible),
             ("boot_online", self.boot_online), ("lock_control", self.lock_control),
-            ("stay_awake", self.stay_awake), ("host_only", self.host_only),
+            ("stay_awake", self.stay_awake), ("privacy_overlay", self.privacy_overlay), ("host_only", self.host_only),
         ] {
             if let Some(value) = value {
                 lines.push(format!("{key}={}", value as u8));
@@ -368,6 +370,7 @@ impl DeployExportOpts {
             boot_online: Some(true),
             lock_control: Some(snap.lock),
             stay_awake: Some(snap.awake),
+            privacy_overlay: Some(snap.privacy_overlay),
             host_only: Some(self.host_only),
             ai_admin: None,
             install_service: self.install_service,
@@ -639,6 +642,7 @@ impl App {
                             ("rc-boot", boot_label, &mut m.boot_online),
                             ("rc-lock", tr("锁屏状态允许控制", "Control on lock screen"), &mut m.lock_control),
                             ("rc-awake", tr("插电时保持唤醒", "Keep awake on AC power"), &mut m.stay_awake),
+                            ("rc-overlay", tr("隐私屏兼容模式（黑屏遮罩）", "Privacy screen compatibility mode (black overlay)"), &mut m.privacy_overlay),
                             ("rc-host", tr("仅被控模式（隐藏主控入口）", "Host-only mode"), &mut m.host_only),
                             ("rc-sync", tr("同时把本机中转列表同步过去", "Also sync this PC's relay list"), &mut m.sync_local_relays),
                         ];

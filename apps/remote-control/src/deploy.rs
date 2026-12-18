@@ -49,6 +49,7 @@ pub struct DeployConfig {
     pub boot_online: Option<bool>,
     pub lock_control: Option<bool>,
     pub stay_awake: Option<bool>,
+    pub privacy_overlay: Option<bool>,
     pub host_only: Option<bool>,
     pub ai_admin: Option<bool>,
     pub install_service: bool,
@@ -67,6 +68,7 @@ impl Default for DeployConfig {
             boot_online: Some(true),
             lock_control: Some(true),
             stay_awake: Some(true),
+            privacy_overlay: None,
             host_only: None,
             ai_admin: None,
             install_service: true,
@@ -219,6 +221,7 @@ pub fn parse_deploy_toml(text: &str) -> Result<DeployConfig> {
             "boot_online" => cfg.boot_online = Some(parse_bool(&val, key)?),
             "lock_control" => cfg.lock_control = Some(parse_bool(&val, key)?),
             "stay_awake" => cfg.stay_awake = Some(parse_bool(&val, key)?),
+            "privacy_overlay" => cfg.privacy_overlay = Some(parse_bool(&val, key)?),
             "host_only" => cfg.host_only = Some(parse_bool(&val, key)?),
             "ai_admin" => cfg.ai_admin = Some(parse_bool(&val, key)?),
             "install_service" => cfg.install_service = parse_bool(&val, key)?,
@@ -265,6 +268,9 @@ pub fn render_deploy_toml(cfg: &DeployConfig) -> String {
     }
     if let Some(v) = cfg.stay_awake {
         out.push_str(&format!("stay_awake = {v}\n"));
+    }
+    if let Some(v) = cfg.privacy_overlay {
+        out.push_str(&format!("privacy_overlay = {v}\n"));
     }
     if let Some(v) = cfg.host_only {
         out.push_str(&format!("host_only = {v}\n"));
@@ -449,6 +455,9 @@ fn persist_config(cfg: &DeployConfig, key_path: &Path, device_id: EndpointId, en
     }
     if let Some(v) = cfg.stay_awake {
         settings.stay_awake = v;
+    }
+    if let Some(v) = cfg.privacy_overlay {
+        settings.privacy_overlay = v;
     }
     if let Some(v) = cfg.host_only {
         settings.host_only = v;
@@ -642,6 +651,7 @@ mod tests {
             boot_online: Some(true),
             lock_control: Some(true),
             stay_awake: Some(false),
+            privacy_overlay: Some(true),
             host_only: Some(true),
             ai_admin: Some(false),
             install_service: true,
@@ -670,6 +680,7 @@ mod tests {
             boot_online: Some(true),
             lock_control: Some(false),
             stay_awake: Some(true),
+            privacy_overlay: Some(true),
             host_only: Some(true),
             ai_admin: Some(false),
             install_service: false,
@@ -685,6 +696,7 @@ mod tests {
         assert!(settings.host_only);
         assert!(!settings.ai_admin);
         assert!(!settings.lock_control);
+        assert!(settings.privacy_overlay);
         assert!(settings.primary);
 
         let store = Store::load(&store::devices_path(&key_path)).unwrap();
