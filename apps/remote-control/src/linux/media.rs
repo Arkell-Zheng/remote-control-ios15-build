@@ -12,7 +12,7 @@ use super::Frame;
 use crate::{
     codec::{self, Backend, Encoder},
     proto::{FrameHeader, Msg, Quality, Streaming},
-    video_tx::{OutputFence, Plan, VideoTx},
+    video_tx::{OutputFence, Plan, SubmitOutcome, VideoTx},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,6 +123,7 @@ impl Video {
 
     pub fn run(self, mut frames: mpsc::Receiver<Frame>, settings: watch::Receiver<Quality>) -> Result<()> {
         let mut stream: Option<(Format, Encoder)> = None;
+        let mut keyed_generation = None;
         let allow_hevc = self.caps & crate::proto::CAN_HEVC != 0;
         let hw_available = codec::hw_available(allow_hevc);
         let mut hw_disabled = false;
@@ -150,13 +151,21 @@ impl Video {
                     let encoder = self.open(&mut format, bitrate, limit, &mut hw_disabled, true)?;
                     stream = Some((format, encoder));
                     rates = RateChanges::new(Instant::now());
-                    self.key.store(true, Ordering::Release);
+                    keyed_generation = None;
                 } else if let Some((_, encoder)) = &stream {
                     self.response.blocking_send(format.info(encoder, limit))?;
                 }
             }
-            if !self.key.load(Ordering::Acquire)
-                && (self.tx.key_frame_queued() || started.duration_since(last).as_micros() + 750 < 1_000_000 / u128::from(format.fps))
+            // Only a usable key of this format and generation can cover a
+            // duplicate request. Keep a required key pending across Plan::Skip.
+            if self.key.swap(false, Ordering::AcqRel)
+                && keyed_generation == Some(generation) && !self.tx.key_frame_queued()
+            {
+                keyed_generation = None;
+            }
+            let force_key = keyed_generation != Some(generation);
+            if !force_key
+                && started.duration_since(last).as_micros() + 750 < 1_000_000 / u128::from(format.fps)
             {
                 continue;
             }
@@ -174,7 +183,7 @@ impl Video {
                 bitrate = chosen;
                 rates = RateChanges::new(Instant::now());
             }
-            if self.key.swap(false, Ordering::AcqRel) {
+            if force_key {
                 encoder.request_key();
             }
             let encode = Instant::now();
@@ -198,10 +207,16 @@ impl Video {
                 hevc: encoder.is_hevc(), yuv444: false, key: packet.key, host_us,
             };
             let budget = (bitrate / 8 / format.fps).max(1) as usize;
-            self.tx.submit(generation, header, &packet.data, normal, budget, host_us, encode_us);
-            self.ready.store(true, Ordering::Release);
+            let outcome = self.tx.submit(generation, header, &packet.data, normal, budget, host_us, encode_us);
             stream = Some((format, encoder));
-            last = started;
+            if let SubmitOutcome::Accepted(_frame) = outcome && self.output.permits(generation) {
+                keyed_generation = Some(generation);
+                self.ready.store(true, Ordering::Release);
+                last = started;
+            } else {
+                // The encoder has advanced past a reference the peer won't see.
+                keyed_generation = None;
+            }
         }
         Ok(())
     }
@@ -210,6 +225,58 @@ impl Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_queued_key_only_suppresses_duplicate_requests() -> Result<()> {
+        use crate::{cc, net};
+        use rc_stream::wire::ShardHeader;
+
+        // Leave a small, deterministic queue bias: the previous key still
+        // looks queued but the normal frame budget easily covers it.
+        let config = iroh::endpoint::QuicTransportConfig::builder()
+            .datagram_send_buffer_size(net::SEND_BUFFER - 4096).build();
+        let (_host, _peer, local, remote) = super::super::tests::test_pair(config, Default::default()).await?;
+        let key = Arc::new(AtomicBool::new(true));
+        let output = Arc::new(OutputFence::default());
+        let ready = Arc::new(AtomicBool::new(false));
+        let tx = VideoTx::start(local, cc::Floor::new(), 60, 20e6, key.clone(), output.clone());
+        let (response, _rx) = mpsc::channel(2);
+        let video = Video {
+            caps: 0,
+            target_fps: Arc::new(AtomicU32::new(60)),
+            tx: tx.clone(),
+            key: key.clone(),
+            ready: ready.clone(),
+            output: output.clone(),
+            response,
+        };
+        let (frames, rx) = mpsc::channel(1);
+        let worker = tokio::task::spawn_blocking(move || video.run(rx, watch::channel(Quality::default()).1));
+        for (n, width, expected_key) in [(0, 64, true), (1, 64, false), (2, 64, false), (3, 64, true), (4, 80, true)] {
+            if n > 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                assert!(tx.key_frame_queued());
+            }
+            if n == 2 { key.store(true, Ordering::Release); }
+            if n == 3 { output.block(); output.resume(); }
+            let stride = width as usize * 4;
+            frames.send(Frame { width, height: 64, stride, bgra: vec![0; stride * 64] }).await?;
+            let header = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let datagram = remote.read_datagram().await.unwrap();
+                    if let Some((shard, bytes)) = ShardHeader::parse(&datagram)
+                        && shard.frame == n && shard.index == 0
+                    {
+                        break FrameHeader::parse(bytes).unwrap().0;
+                    }
+                }
+            }).await?;
+            assert_eq!((header.width, header.key), (width as u16, expected_key), "frame {n}");
+            assert!(ready.load(Ordering::Acquire));
+        }
+        drop(frames);
+        worker.await?
+    }
 
     #[test]
     fn stream_respects_even_dimensions_and_both_viewer_bounds() {

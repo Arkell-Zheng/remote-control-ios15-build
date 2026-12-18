@@ -11,7 +11,7 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 #[cfg(feature = "wayland-host")]
 use tokio::sync::mpsc;
 #[cfg(feature = "wayland-host")]
-use crate::host::{ClipboardWrite, Frame, Input, InputGate};
+use crate::host::{ClipboardWrite, Frame, Input, InputGate, LocalClip};
 
 #[cfg(feature = "wayland-host")]
 #[path = "capture.rs"]
@@ -191,7 +191,7 @@ struct Job {
     frames: mpsc::Sender<Frame>,
     input: mpsc::Receiver<Input>,
     clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
-    outbound: Option<mpsc::Sender<String>>,
+    outbound: Option<mpsc::Sender<LocalClip>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -224,7 +224,7 @@ pub(crate) fn run(
     input: mpsc::Receiver<Input>,
     stopped: Arc<AtomicBool>,
     clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
-    local_clip_tx: mpsc::Sender<String>,
+    local_clip_tx: mpsc::Sender<LocalClip>,
     gate: InputGate,
 ) -> Result<()> {
     let outbound = clipboard.is_some().then_some(local_clip_tx);
@@ -256,12 +256,12 @@ mod tests {
         let (pause, mut ack) = tokio::sync::oneshot::channel();
         let (applied, mut reply) = tokio::sync::oneshot::channel();
         assert!(tx.try_send(Input::Pause(pause)).is_ok());
-        assert!(clipboard.try_send(ClipboardWrite { text: "pending".into(), applied }).is_ok());
-        assert!(job.outbound.as_ref().unwrap().try_send("pending".into()).is_ok());
+        assert!(clipboard.try_send(ClipboardWrite { content: crate::host::IncomingClip::Text("pending".into()), applied }).is_ok());
+        assert!(job.outbound.as_ref().unwrap().try_send(LocalClip::Text("pending".into())).is_ok());
         job.revoke();
         assert!(job.stopped.load(Ordering::Acquire));
         assert!(tx.is_closed() && clipboard.is_closed() && requests.is_closed());
-        assert_eq!(requests.try_recv().unwrap(), "pending");
+        assert!(matches!(requests.try_recv().unwrap(), LocalClip::Text(s) if s == "pending"));
         assert!(job.input.is_empty());
         use tokio::sync::oneshot::error::TryRecvError;
         assert_eq!(ack.try_recv(), Err(TryRecvError::Closed));

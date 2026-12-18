@@ -314,13 +314,17 @@ impl VideoTx {
         }
     }
 
+    fn queued_bytes(&self) -> usize {
+        transport_queued(self.conn.datagram_send_buffer_space()) + self.pacer_bytes.load(Ordering::Relaxed)
+    }
+
     /// True while some of the latest key frame still waits in our own
     /// queues: a key frame asked for now was asked for before that one could
     /// arrive. On a 1.5 Mbps link a 140 KB key frame takes 0.75 s, the
     /// viewer asked again every 300 ms meanwhile, and a second key frame
     /// made the picture stand still 1.8 s (2026-11-24).
     pub fn key_frame_queued(&self) -> bool {
-        let queued = SEND_BUFFER.saturating_sub(self.conn.datagram_send_buffer_space()) + self.pacer_bytes.load(Ordering::Relaxed);
+        let queued = self.queued_bytes();
         let s = self.st.lock().unwrap();
         s.key_end.is_some_and(|end| (s.wire_sent + s.padding_sent).saturating_sub(queued as u64) < end)
     }
@@ -342,8 +346,7 @@ impl VideoTx {
         let bits = encoder_bps as f64;
         let normal = ((bits / 8.0 / self.fps.load(Ordering::Relaxed) as f64) as usize).max(1);
         let wire_normal = wire_frame_bytes(normal, s.rc.fec_pct(), max_datagram, s.rc.min_parity());
-        let queued = SEND_BUFFER.saturating_sub(self.conn.datagram_send_buffer_space())
-            + self.pacer_bytes.load(Ordering::Relaxed);
+        let queued = self.queued_bytes();
         s.sec.queued_max = s.sec.queued_max.max(queued);
         if queued <= wire_normal {
             return Plan::Encode { chosen: chosen as u32, normal };
@@ -689,9 +692,7 @@ impl VideoTx {
             let due = (pad_bps / 8.0 * elapsed.as_secs_f64()) as usize;
             let before = sent;
             while sent < due {
-                let queued =
-                    SEND_BUFFER.saturating_sub(self.conn.datagram_send_buffer_space()) + self.pacer_bytes.load(Ordering::Relaxed);
-                if queued.saturating_add(len) > max_queue {
+                if self.queued_bytes().saturating_add(len) > max_queue {
                     held = true;
                     break;
                 }
@@ -816,6 +817,12 @@ fn wire_frame_bytes(payload: usize, fec_pct: u32, max_datagram: usize, min_parit
     wire_payload.saturating_add((data_shards + parity_shards) * SHARD_HDR)
 }
 
+/// noq-proto reserves space for one Datagram even when no payload is queued.
+fn transport_queued(space: usize) -> usize {
+    const EMPTY_SPACE: usize = SEND_BUFFER - size_of::<noq_proto::Datagram>();
+    EMPTY_SPACE.saturating_sub(space)
+}
+
 /// Tracks queued `pacer_bytes` for one frame in `pace()`, subtracting each
 /// packet immediately after `send_datagram` and any remaining bytes on drop.
 struct PacerBytesGuard<'a> {
@@ -888,10 +895,10 @@ async fn pace(
                     // only yield when outgoing datagrams have actually built up,
                     // avoiding repeated coarse 1-2 ms Windows timer sleeps on
                     // every packet.
-                    if SEND_BUFFER.saturating_sub(conn.datagram_send_buffer_space()) > ctrl_backlog_threshold {
+                    if transport_queued(conn.datagram_send_buffer_space()) > ctrl_backlog_threshold {
                         yielded_for_ctrl = true;
                         tokio::task::yield_now().await;
-                        if SEND_BUFFER.saturating_sub(conn.datagram_send_buffer_space()) > ctrl_backlog_threshold {
+                        if transport_queued(conn.datagram_send_buffer_space()) > ctrl_backlog_threshold {
                             tokio::time::sleep(Duration::from_millis(1)).await;
                         }
                     }
@@ -978,6 +985,66 @@ mod tests {
         assert!(w0 < w10 && w10 < w50);
         // 50% FEC adds ~50% payload plus parity shard headers.
         assert!(w50 >= payload * 3 / 2);
+    }
+
+    #[test]
+    fn transport_queue_counts_payload_only() {
+        let empty = SEND_BUFFER - size_of::<noq_proto::Datagram>();
+        let threshold = MAX_DATAGRAM * 4;
+        for bytes in [0, 1, MAX_DATAGRAM, threshold - 1, threshold, threshold + 1, empty - 1, empty] {
+            assert_eq!(transport_queued(empty - bytes), bytes);
+        }
+        assert_eq!(transport_queued(empty + 1), 0);
+        assert_eq!(transport_queued(SEND_BUFFER), 0);
+    }
+
+    #[tokio::test]
+    async fn key_frame_clears_when_pacer_and_transport_drain() {
+        use iroh::{Endpoint, RelayMode, endpoint::presets::Minimal};
+
+        let alpn = crate::proto::ALPN;
+        let bind = || Endpoint::builder(Minimal).clear_ip_transports()
+            .bind_addr("127.0.0.1:0").unwrap().alpns(vec![alpn.to_vec()])
+            .transport_config(net::transport_config()).relay_mode(RelayMode::Disabled).bind();
+        let (sender, receiver) = tokio::try_join!(bind(), bind()).unwrap();
+        let addr = net::dial_addr(receiver.id(), &receiver.bound_sockets(), &[]);
+        let (conn, peer) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(sender.connect(addr, alpn), async { receiver.accept().await.unwrap().await.unwrap() })
+        }).await.unwrap();
+        let tx = VideoTx::start(conn.unwrap(), cc::Floor::new(), 60, 20e6, Arc::default(), Arc::default());
+        let empty = SEND_BUFFER - size_of::<noq_proto::Datagram>();
+        assert_eq!(tx.conn.datagram_send_buffer_space(), empty);
+        {
+            let mut s = tx.st.lock().unwrap();
+            s.wire_sent = 6000;
+            s.padding_sent = 100;
+            s.key_end = Some(s.wire_sent + s.padding_sent);
+        }
+        assert!(!tx.key_frame_queued());
+
+        // On a current-thread runtime, poll the actual pacer before QUIC can drain.
+        let (send, rx) = mpsc::unbounded_channel();
+        let packets = vec![Bytes::from_static(&[0; 1000]); 6];
+        send.send(PaceFrame { generation: 0, packets, bytes: 6000, link_bps: 20e6, fast_lan: true }).unwrap();
+        drop(send);
+        tx.pacer_bytes.store(6000, Ordering::Relaxed);
+        tx.notify_ctrl();
+        assert!(tx.key_frame_queued());
+        tokio::select! {
+            biased;
+            () = pace(
+                tx.conn.clone(), rx, tx.fps.clone(), tx.pacer_bytes.clone(), tx.ctrl_pending.clone(), tx.output.clone(),
+            ) => {}
+            () = std::future::ready(()) => panic!("pacer-only backlog must not yield for control"),
+        }
+        assert_eq!(tx.pacer_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(tx.conn.datagram_send_buffer_space(), empty - 6000);
+        assert!(tx.key_frame_queued());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..6 { peer.read_datagram().await.unwrap(); }
+        }).await.unwrap();
+        assert!(!tx.key_frame_queued());
+        tokio::join!(sender.close(), receiver.close());
     }
 
     #[test]

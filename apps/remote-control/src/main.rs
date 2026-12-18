@@ -44,6 +44,8 @@ include!("desktop_modules.rs");
 #[cfg(linux_desktop)]
 include!("linux/modules.rs");
 #[cfg(linux_desktop)]
+mod clipfiles;
+#[cfg(linux_desktop)]
 mod video_tx;
 #[cfg(linux_desktop)]
 pub mod audio {
