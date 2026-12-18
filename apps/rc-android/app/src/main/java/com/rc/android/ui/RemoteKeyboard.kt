@@ -3,14 +3,21 @@ package com.rc.android.ui
 import android.content.Context
 import android.graphics.Color
 import android.os.SystemClock
+import android.text.Editable
 import android.text.InputType
 import android.text.Selection
 import android.view.KeyEvent
+import android.view.View
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.TextAttribute
 import android.widget.EditText
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsAnimationCompat
+import androidx.core.view.WindowInsetsCompat
 
 /** Windows set-1 scan codes used by the key bar and the keyboard sink. */
 internal object Scan {
@@ -375,6 +382,29 @@ internal fun selectedRangeForDeleteSurrounding(
     return if (end > start) DraftDeleteSpan(start, end) else null
 }
 
+/** Only the latest InputConnection may reach the editor. Posted work also belongs to a route. */
+internal class DirectImeConnections {
+    var generation = 0L
+        private set
+    private var retire: (() -> Unit)? = null
+    val connected get() = retire != null
+
+    fun replace(next: (() -> Unit)?) {
+        val old = retire
+        retire = next
+        old?.invoke()
+    }
+
+    fun discard() {
+        generation++
+        replace(null)
+    }
+
+    fun runIfCurrent(captured: Long, action: () -> Unit) {
+        if (captured == generation) action()
+    }
+}
+
 /**
  * Zero-draft invisible IME sink (P2.3).
  *
@@ -404,11 +434,30 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
 
         /** Called when the sink gains focus. */
         fun onFocused()
+
+        /** Called on frame 0 when the system IME hide animation starts. */
+        fun onImeHideAnimationStart() {}
+
+        /** Called on frame 0 when Back is pressed while the soft IME is active. */
+        fun onBackPressedPreIme() {}
     }
 
-    var listener: Listener? = null
+    private var rawListener: Listener? = null
+    var listener: Listener?
+        get() = if (acceptsInput()) rawListener else null
+        set(value) {
+            rawListener = value
+        }
+    var acceptsInput: () -> Boolean = { true }
     private val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
     private var lastImeEnterMs = 0L
+    private val icGeneration = DirectImeConnections()
+    // A retired wrapper, including platform overloads we don't override, has no live editable
+    // or key destination. Never retarget it to the next field's connection.
+    private val retiredInput = object : BaseInputConnection(View(context), true) {
+        override fun getEditable(): Editable? = null
+        override fun sendKeyEvent(event: KeyEvent): Boolean = false
+    }
 
     init {
         background = null
@@ -428,7 +477,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
             EditorInfo.IME_FLAG_NO_FULLSCREEN
 
         setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) listener?.onFocused()
+            if (hasFocus) listener?.onFocused() else discardComposing(restartIme = false)
         }
 
         setOnEditorActionListener { _, actionId, event ->
@@ -445,6 +494,29 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
                 false
             }
         }
+
+        ViewCompat.setWindowInsetsAnimationCallback(
+            this,
+            object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onStart(
+                    animation: WindowInsetsAnimationCompat,
+                    bounds: WindowInsetsAnimationCompat.BoundsCompat,
+                ): WindowInsetsAnimationCompat.BoundsCompat {
+                    if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0 &&
+                        ViewCompat.getRootWindowInsets(this@RemoteDirectImeView)
+                            ?.isVisible(WindowInsetsCompat.Type.ime()) == false
+                    ) {
+                        rawListener?.onImeHideAnimationStart()
+                    }
+                    return bounds
+                }
+
+                override fun onProgress(
+                    insets: WindowInsetsCompat,
+                    runningAnimations: MutableList<WindowInsetsAnimationCompat>,
+                ): WindowInsetsCompat = insets
+            },
+        )
     }
 
     private fun deleteComposingLocally(forward: Boolean): Boolean {
@@ -460,6 +532,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
     }
 
     private fun flushPendingAndEnter(fromIme: Boolean) {
+        if (!acceptsInput()) return
         if (fromIme) {
             val now = SystemClock.uptimeMillis()
             if (now - lastImeEnterMs < 70L) return
@@ -475,6 +548,20 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
         }
     }
 
+    private fun clearComposition() {
+        val buffer = editableText
+        BaseInputConnection.removeComposingSpans(buffer)
+        buffer.clear()
+        Selection.setSelection(buffer, 0)
+    }
+
+    fun discardComposing(restartIme: Boolean = true) {
+        icGeneration.discard()
+        clearComposition()
+        lastImeEnterMs = 0L
+        if (restartIme) imm.restartInput(this)
+    }
+
     fun clearBuffer() {
         if (!editableText.isNullOrEmpty()) {
             editableText?.clear()
@@ -483,19 +570,58 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
     }
 
     fun showKeyboard() {
-        requestFocus()
-        post {
-            requestFocus()
-            imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+        if (!isAttachedToWindow || !acceptsInput()) return
+        isFocusable = true
+        isFocusableInTouchMode = true
+        val focused = hasFocus()
+        if (!requestFocus()) return
+        if (focused && !icGeneration.connected) imm.restartInput(this)
+        val controller = ViewCompat.getWindowInsetsController(this)
+        if (controller != null) {
+            controller.show(WindowInsetsCompat.Type.ime())
+        } else {
+            val generation = icGeneration.generation
+            post {
+                icGeneration.runIfCurrent(generation) {
+                    if (isAttachedToWindow && hasFocus() && acceptsInput()) {
+                        imm.showSoftInput(this, 0)
+                    }
+                }
+            }
         }
     }
 
+    fun releaseFocus() {
+        isFocusableInTouchMode = false
+        isFocusable = false
+        if (hasFocus()) clearFocus()
+    }
+
     fun hideKeyboard() {
-        imm.hideSoftInputFromWindow(windowToken, 0)
+        val wasFocused = hasFocus()
+        isFocusableInTouchMode = false
+        isFocusable = false
+        if (!wasFocused) return
+        ViewCompat.getWindowInsetsController(this)?.hide(WindowInsetsCompat.Type.ime())
+            ?: imm.hideSoftInputFromWindow(windowToken, 0)
         clearFocus()
     }
 
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && acceptsInput() && event != null && !event.isCanceled) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> return true
+                KeyEvent.ACTION_UP -> {
+                    listener?.onBackPressedPreIme()
+                    return true
+                }
+            }
+        }
+        return super.onKeyPreIme(keyCode, event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (!acceptsInput()) return false
         when (keyCode) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                 flushPendingAndEnter(fromIme = true)
@@ -530,12 +656,16 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        icGeneration.replace(null)
+        if (!acceptsInput()) return null
         val base = super.onCreateInputConnection(outAttrs) ?: return null
+        var active = true
+        val restartIfActive = Runnable { if (active) imm.restartInput(this) }
         outAttrs.imeOptions = (outAttrs.imeOptions and EditorInfo.IME_MASK_ACTION.inv()) or
             EditorInfo.IME_ACTION_NONE or
             EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN
-        return object : InputConnectionWrapper(base, true) {
+        val sink = object : InputConnectionWrapper(base, false) {
             private var consumedLocalDeleteDown = false
 
             private fun handleDeleteSurrounding(
@@ -594,22 +724,27 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
                     super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
                 }
 
+            override fun commitText(txt: CharSequence, newCursorPosition: Int, attr: TextAttribute?): Boolean =
+                commitText(txt, newCursorPosition)
+
+            override fun setComposingText(txt: CharSequence, newCursorPosition: Int, attr: TextAttribute?): Boolean =
+                setComposingText(txt, newCursorPosition)
+
             override fun commitText(txt: CharSequence?, newCursorPosition: Int): Boolean {
                 val l = listener ?: return super.commitText(txt, newCursorPosition)
                 val committed = txt?.toString().orEmpty()
                 // Clear any active composing span so text never accumulates in the hidden buffer.
-                if (!editableText.isNullOrEmpty()) {
-                    beginBatchEdit()
-                    try {
-                        editableText?.clear()
-                    } finally {
-                        endBatchEdit()
-                    }
+                beginBatchEdit()
+                try {
+                    clearComposition()
+                } finally {
+                    endBatchEdit()
                 }
+                imm.updateSelection(this@RemoteDirectImeView, 0, 0, -1, -1)
                 if (committed.isNotEmpty()) {
                     if (l.modifierActive()) {
                         l.onModifierChordText(committed)
-                        post { imm.restartInput(this@RemoteDirectImeView) }
+                        post(restartIfActive)
                     } else {
                         l.onCommitText(committed, withEnter = false)
                     }
@@ -624,10 +759,11 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
                 if (l != null && pending.isNotEmpty()) {
                     beginBatchEdit()
                     try {
-                        editableText?.clear()
+                        clearComposition()
                     } finally {
                         endBatchEdit()
                     }
+                    imm.updateSelection(this@RemoteDirectImeView, 0, 0, -1, -1)
                     if (l.modifierActive()) {
                         l.onModifierChordText(pending)
                     } else {
@@ -641,7 +777,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
                 val l = listener
                 if (l != null && l.modifierActive() && editableText.isNullOrEmpty() && txt != null && txt.length == 1 && txt[0].code < 128) {
                     l.onModifierChordText(txt.toString())
-                    post { imm.restartInput(this@RemoteDirectImeView) }
+                    post(restartIfActive)
                     return true
                 }
                 return super.setComposingText(txt, newCursorPosition)
@@ -697,6 +833,13 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
                     }
                 }
                 return super.sendKeyEvent(event)
+            }
+        }
+        return InputConnectionWrapper(sink, true).also { wrapper ->
+            icGeneration.replace {
+                active = false
+                wrapper.setTarget(retiredInput)
+                base.closeConnection()
             }
         }
     }

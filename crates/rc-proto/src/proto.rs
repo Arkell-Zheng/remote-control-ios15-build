@@ -552,10 +552,6 @@ pub enum Msg {
     MouseMove { x: u16, y: u16 },
     /// 0 left, 1 right, 2 middle, 3 back, 4 forward.
     MouseButton { button: u8, down: bool },
-    /// Viewer -> host: left-button up for a confirmed tap, identified by a nonzero sequence.
-    ImeTapUp { seq: u32 },
-    /// Host -> viewer: reply to that tap. Zero field means a confirmed non-input target.
-    ImeTarget { seq: u32, field: u32 },
     /// Wheel delta in WHEEL_DELTA units (120 per notch).
     Wheel { delta: i16, horizontal: bool },
     /// Set-1 scan code; 0xE0xx for extended keys.
@@ -1031,8 +1027,6 @@ impl Msg {
             Msg::VirtualDisplayError { .. } => 81,
             Msg::VdisplayMemory(_) => 94,
             Msg::SetMonitorDpi { .. } => 95,
-            Msg::ImeTapUp { .. } => 96,
-            Msg::ImeTarget { .. } => 97,
             Msg::WatchWindows { .. } => 82,
             Msg::HostAudioState { .. } => 83,
             Msg::MoveWindowToMonitor { .. } => 84,
@@ -1091,11 +1085,6 @@ impl Msg {
             }
             Msg::MouseMove { x, y } | Msg::Probe { x, y } | Msg::ProbeReply { x, y } => {
                 w.u16(*x).u16(*y);
-            }
-            Msg::ImeTapUp { seq } | Msg::ImeTarget { seq, .. } => {
-                assert_ne!(*seq, 0, "zero IME sequence is reserved for local reset");
-                w.u32(*seq);
-                if let Msg::ImeTarget { field, .. } = self { w.u32(*field); }
             }
             Msg::MouseButton { button, down } => {
                 w.u8(*button).u8(*down as u8);
@@ -1525,13 +1514,6 @@ impl Msg {
             }
             81 => Msg::VirtualDisplayError { message: r.long_str()? },
             95 => Msg::SetMonitorDpi { monitor_id: r.str()?, dpi_percent: r.u16()? },
-            96 | 97 => {
-                let seq = r.u32()?;
-                if seq == 0 { bail!("zero IME sequence"); }
-                let msg = if tag == 96 { Msg::ImeTapUp { seq } } else { Msg::ImeTarget { seq, field: r.u32()? } };
-                if !r.0.is_empty() { bail!("trailing IME frame bytes"); }
-                msg
-            }
             94 => Msg::VdisplayMemory(match r.u8()? {
                 0 => {
                     let count = r.u8()? as usize;
@@ -1611,29 +1593,6 @@ mod tests {
         assert!(Msg::decode(&oversized[4..]).is_err());
         assert_eq!(Msg::decode(&hello(vec![spec; 5]).encode()[4..]).unwrap(), hello(vec![spec; 4]));
         assert_eq!(Msg::decode(&hello(vec![]).encode()[4..]).unwrap(), hello(vec![]));
-    }
-
-    #[test]
-    fn ime_wire_contract() {
-        let seq = 0x8123_4567;
-        for (msg, frame) in [
-            (Msg::ImeTapUp { seq }, vec![0, 0, 0, 5, 96, 0x81, 0x23, 0x45, 0x67]),
-            (Msg::ImeTarget { seq, field: 0xfedc_ba98 }, vec![0, 0, 0, 9, 97, 0x81, 0x23, 0x45, 0x67, 0xfe, 0xdc, 0xba, 0x98]),
-            (Msg::ImeTarget { seq, field: 0 }, vec![0, 0, 0, 9, 97, 0x81, 0x23, 0x45, 0x67, 0, 0, 0, 0]),
-        ] {
-            assert_eq!(msg.encode(), frame);
-            let mut body = frame[4..].to_vec();
-            assert_eq!(Msg::decode(&body).unwrap(), msg);
-            for n in 0..body.len() { assert!(Msg::decode(&body[..n]).is_err()); }
-            body.push(0);
-            assert!(Msg::decode(&body).is_err());
-            body.pop();
-            body[1..5].fill(0);
-            assert!(Msg::decode(&body).is_err());
-        }
-        for msg in [Msg::ImeTapUp { seq: 0 }, Msg::ImeTarget { seq: 0, field: 0 }] {
-            assert!(std::panic::catch_unwind(|| msg.encode()).is_err());
-        }
     }
 
     #[test]
