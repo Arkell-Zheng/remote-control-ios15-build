@@ -231,7 +231,10 @@ impl Node {
             log!("node: listening on {a}");
         }
         #[cfg(win_mac_desktop)]
-        crate::power::STAY_AWAKE.store(settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+        {
+            crate::power::STAY_AWAKE.store(settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            crate::power::set_wake_on_connect(settings.wake_display_on_connect);
+        }
         #[cfg(win_mac_desktop)]
         if opts.service
             && let Err(e) = crate::install::set_auto_start(settings.boot_online)

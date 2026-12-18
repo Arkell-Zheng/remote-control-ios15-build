@@ -135,14 +135,31 @@ pub(crate) fn confirm_private_source(_vd: Option<&VirtualDisplayManager>, _id: &
 }
 
 /// Read-only probes do not overwrite a confirmed capture or its input map.
+/// Keep the old Vec API fail-closed. Preflight callers that need to distinguish
+/// a pending display from no display should use observe_preflight directly.
 pub(crate) fn observe_now(_sel: &Selection) -> Vec<MonitorDesc> {
-    match enumerate() {
+    match observe_preflight() {
         Ok(list) => list,
+        Err(e) if e.is::<DisplayPending>() => {
+            log!("macOS display is asleep or still changing");
+            Vec::new()
+        }
         Err(e) => {
             log!("cannot confirm macOS display topology: {e:#}");
             Vec::new()
         }
     }
+}
+
+/// Ok([]) means no attached display; DisplayPending and query failures remain
+/// distinct. No second sample or cached flag is needed for this decision.
+pub(crate) fn observe_preflight() -> Result<Vec<MonitorDesc>> {
+    enumerate()
+}
+
+/// Standalone live probe. Unlike the wake heuristic, an empty desktop is not pending.
+pub fn display_is_pending() -> bool {
+    observe_preflight().is_err_and(|error| error.is::<DisplayPending>())
 }
 
 #[derive(Default)]
@@ -232,20 +249,61 @@ pub(crate) fn has_active_display() -> Result<bool> {
     Ok(macsys::try_online_displays().context(DisplayPending)?.into_iter().any(active))
 }
 
-/// A failed query isn't an unplug. Fall back to sleeping non-mirrors only
-/// when there is no drawable display, never mixing two partial snapshots.
-fn enumerate() -> Result<Vec<MonitorDesc>> {
-    let mut ids = macsys::try_active_displays().context(DisplayPending)?;
-    ids.retain(|&d| active(d));
-    if ids.is_empty() {
-        ids = macsys::try_online_displays().context(DisplayPending)?;
-        if ids.iter().copied().any(active) { return Err(DisplayPending.into()); }
-        ids.retain(|&d| unsafe {
-            macsys::CGDisplayIsAsleep(d) != 0 && macsys::CGDisplayMirrorsDisplay(d) == 0
-        });
+fn asleep(d: CGDirectDisplayID) -> bool {
+    unsafe { macsys::CGDisplayIsAsleep(d) != 0 }
+}
+
+fn none_awake(ids: Result<Vec<CGDirectDisplayID>>, sleeping: impl FnMut(CGDirectDisplayID) -> bool) -> bool {
+    ids.is_ok_and(|ids| ids.into_iter().all(sleeping))
+}
+
+/// For preflight, no active displays alone does not mean they are asleep.
+/// Only a confirmed, nonempty set of sleeping displays warrants that hint.
+pub fn all_displays_asleep() -> bool {
+    sleeping_snapshot(macsys::try_active_displays(), online_displays, asleep)
+}
+
+fn sleeping_snapshot(active: Result<Vec<CGDirectDisplayID>>, online: impl FnOnce() -> Result<Vec<CGDirectDisplayID>>,
+    sleeping: impl FnMut(CGDirectDisplayID) -> bool) -> bool {
+    let ids = match active {
+        Ok(ids) if ids.is_empty() => online(),
+        active => active,
+    };
+    ids.as_ref().is_ok_and(|ids| !ids.is_empty()) && none_awake(ids, sleeping)
+}
+
+// A sleeping output may be online but absent from the active list. Never
+// select a capture source from this second list.
+fn online_displays() -> Result<Vec<CGDirectDisplayID>> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGGetOnlineDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
     }
-    let mut list: Vec<_> = ids.into_iter().map(describe).collect();
-    if list.iter().any(|m| m.width == 0 || m.height == 0) {
+    let mut ids = [0; 64];
+    let mut count = 0;
+    let status = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    anyhow::ensure!(status == 0, "CGGetOnlineDisplayList failed ({status})");
+    anyhow::ensure!((count as usize) < ids.len(), "incomplete online display list");
+    let ids = &ids[..count as usize];
+    anyhow::ensure!(ids.iter().enumerate().all(|(i, &id)| id != 0 && !ids[..i].contains(&id)),
+        "invalid online display list");
+    Ok(ids.to_vec())
+}
+
+fn enumerate() -> Result<Vec<MonitorDesc>> {
+    enumerate_snapshot(macsys::try_active_displays(), || online_displays().map(|ids| !ids.is_empty()), asleep, describe)
+}
+
+fn enumerate_snapshot(ids: Result<Vec<CGDirectDisplayID>>, online: impl FnOnce() -> Result<bool>,
+    mut sleeping: impl FnMut(CGDirectDisplayID) -> bool, describe: impl FnMut(CGDirectDisplayID) -> MonitorDesc,
+) -> Result<Vec<MonitorDesc>> {
+    let ids = ids?;
+    if ids.is_empty() {
+        return if online()? { Err(DisplayPending.into()) } else { Ok(Vec::new()) };
+    }
+    // The automatic wake preference affects requests, never detection.
+    let mut list: Vec<_> = ids.into_iter().filter(|&d| !sleeping(d)).map(describe).collect();
+    if list.is_empty() || list.iter().any(|m| m.width == 0 || m.height == 0) {
         return Err(DisplayPending.into());
     }
     disambiguate(&mut list);
@@ -443,8 +501,52 @@ mod tests {
     use super::*;
     use crate::video_tx::SubmitOutcome;
 
+    #[test]
+    fn wake_probe_distinguishes_empty_mixed_and_failed_snapshots() {
+        assert!(none_awake(Ok(vec![]), |_| unreachable!()));
+        assert!(none_awake(Ok(vec![1]), |_| true));
+        assert!(none_awake(Ok(vec![1, 2]), |_| true));
+        assert!(!none_awake(Ok(vec![1, 2]), |d| d == 1));
+        assert!(!none_awake(Err(anyhow::anyhow!("unknown")), |_| unreachable!()));
+    }
+
     fn monitor(id: &str, name: &str) -> MonitorDesc {
         MonitorDesc { id: id.into(), name: name.into(), width: 800, height: 600, ..Default::default() }
+    }
+
+    #[test]
+    fn preflight_wake_requires_positive_sleep_evidence() {
+        assert!(!sleeping_snapshot(Ok(vec![]), || Ok(vec![]), |_| unreachable!()));
+        assert!(!sleeping_snapshot(Ok(vec![]), || Err(anyhow::anyhow!("unknown")), |_| unreachable!()));
+        assert!(!sleeping_snapshot(Err(anyhow::anyhow!("unknown")), || unreachable!(), |_| unreachable!()));
+        assert!(sleeping_snapshot(Ok(vec![]), || Ok(vec![1]), |_| true));
+        assert!(!sleeping_snapshot(Ok(vec![]), || Ok(vec![1, 2]), |d| d == 1));
+        assert!(sleeping_snapshot(Ok(vec![1]), || unreachable!(), |_| true));
+    }
+
+    #[test]
+    fn preflight_needs_confirmed_empty_active_and_online_lists() {
+        let empty = |online| enumerate_snapshot(Ok(vec![]), || online, |_| unreachable!(), |_| unreachable!());
+        assert!(empty(Ok(false)).unwrap().is_empty());
+        assert!(empty(Ok(true)).unwrap_err().is::<DisplayPending>());
+        assert!(!empty(Err(anyhow::anyhow!("online query failed"))).unwrap_err().is::<DisplayPending>());
+        let failed = enumerate_snapshot(Err(anyhow::anyhow!("active query failed")), || unreachable!(),
+            |_| unreachable!(), |_| unreachable!());
+        assert!(!failed.unwrap_err().is::<DisplayPending>());
+    }
+
+    #[test]
+    fn preflight_sleep_and_invalid_sizes_are_pending_not_headless() {
+        let snapshot = |ids| enumerate_snapshot(Ok(ids), || unreachable!(), |d| d < 3, |d| {
+            let mut m = monitor("awake", &d.to_string());
+            if d == 4 { m.width = 0; }
+            if d == 5 { m.height = 0; }
+            m
+        });
+        for ids in [vec![1], vec![1, 2], vec![4], vec![5], vec![3, 4]] {
+            assert!(snapshot(ids).unwrap_err().is::<DisplayPending>());
+        }
+        assert_eq!(snapshot(vec![1, 3]).unwrap(), [monitor("awake", "3")]);
     }
 
     #[test]

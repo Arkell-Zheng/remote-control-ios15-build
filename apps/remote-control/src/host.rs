@@ -776,6 +776,81 @@ async fn refuse_private_start_with_reason(conn: &Connection, send: &mut SendStre
     anyhow::bail!("{reason}")
 }
 
+/// Own every OS thread as soon as it starts. A later spawn error (or a
+/// cancelled setup future) must not leave the capture and its power lease alive.
+struct StreamWorkers {
+    shared: Arc<PipeShared>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl StreamWorkers {
+    fn new(shared: Arc<PipeShared>) -> Self {
+        Self { shared, handles: Vec::with_capacity(3) }
+    }
+
+    fn spawn(&mut self, name: &str, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        self.handles.push(std::thread::Builder::new().name(name.into()).spawn(job)?);
+        Ok(())
+    }
+
+    fn signal_stop(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.wake_win_watch();
+        self.shared.notify_wake();
+    }
+
+    fn join(&mut self) {
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StreamWorkers {
+    fn drop(&mut self) {
+        if !self.handles.is_empty() {
+            self.signal_stop();
+            self.join();
+        }
+    }
+}
+
+// An empty list, a failed enumeration and a pending display are different
+// outcomes of ONE probe. Only the last warrants an automatic wake request.
+#[cfg(target_os = "macos")]
+fn mac_private_preflight(
+    mut observe: impl FnMut() -> Result<Vec<crate::proto::MonitorDesc>>,
+    enabled: impl Fn() -> bool,
+    closed: impl Fn() -> bool,
+    wake: impl Fn(Duration),
+    now: impl Fn() -> Instant,
+    mut wait: impl FnMut(Duration),
+) -> Vec<crate::proto::MonitorDesc> {
+    let mut deadline = None;
+    let cancelled = |end: Option<Instant>| closed() || end.is_some_and(|t| !enabled() || now() >= t);
+    while !cancelled(deadline) {
+        let snapshot = observe();
+        if cancelled(deadline) { break; }
+        match snapshot {
+            Ok(list) => return list,
+            Err(e) if e.is::<crate::monitors::DisplayPending>() => {
+                if !enabled() { break; }
+                let until = *deadline.get_or_insert_with(|| {
+                    let until = now() + Duration::from_secs(4);
+                    wake(Duration::from_secs(10));
+                    until
+                });
+                wait(until.saturating_duration_since(now()).min(Duration::from_millis(200)));
+            }
+            Err(e) => {
+                log!("privacy: macOS display preflight failed: {e:#}");
+                break;
+            }
+        }
+    }
+    Vec::new()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream(
     conn: &Connection,
@@ -1048,11 +1123,23 @@ async fn stream(
         let sh = sh.clone();
         let private_id = privacy_target_id.clone();
         let vd = vdisplay.clone();
+        #[cfg(target_os = "macos")]
+        let preflight_conn = conn.clone();
         tokio::task::spawn_blocking(move || {
             if needs_private_target {
+                let Some(id) = private_id else { return Vec::new(); };
+                #[cfg(windows)]
                 let list = crate::monitors::observe_now(&sh.monitors);
-                if let Some(id) = private_id
-                    && let Ok(i) = crate::monitors::private_index(&list, &id)
+                #[cfg(target_os = "macos")]
+                let list = mac_private_preflight(
+                    crate::monitors::observe_preflight,
+                    crate::power::wake_on_connect,
+                    || preflight_conn.close_reason().is_some(),
+                    crate::power::wake_display_for,
+                    Instant::now,
+                    std::thread::sleep,
+                );
+                if let Ok(i) = crate::monitors::private_index(&list, &id)
                     && crate::monitors::confirm_private_source(vd.as_ref(), &id, &list[i].name).is_ok()
                 {
                     return list;
@@ -1163,7 +1250,9 @@ async fn stream(
                 if let Msg::Monitors { list, .. } = &m
                     && (sh.output.generation() & 1 != 0 || !crate::monitors::roster_allowed(sh.monitors.requires_exact_output() && !sh.monitors.is_detached(), list))
                 { continue; }
-                if let Msg::Info { streaming, .. } = &mut m { streaming.multi_touch_supported = cfg!(windows) && !read_only; }
+                if let Msg::Info { streaming, .. } = &mut m {
+                    streaming.multi_touch_supported = cfg!(windows) && !read_only;
+                }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
                 }
@@ -1177,12 +1266,12 @@ async fn stream(
                 if !mac_announced {
                     // A control-stream refresh must not overtake the capture pair.
                     if matches!(m, Msg::Monitors { .. }) { continue; }
-                    if no_display_hint {
+                    if no_display_hint || matches!(m, Msg::Hint { what: crate::proto::HINT_LOCKED }) {
                         tx.notify_ctrl();
                         if send.write_all(&crate::vdisplay::no_display_info().encode()).await.is_err() { break; }
                         mac_announced = true;
                         // The placeholder was sent, but the hint may have gone stale during that write.
-                        if no_display_hints.lock().unwrap().discard_if_recovered(&sh.no_display) { continue; }
+                        if no_display_hint && no_display_hints.lock().unwrap().discard_if_recovered(&sh.no_display) { continue; }
                     } else if matches!(m, Msg::Info { .. }) {
                         mac_announced = true;
                     }
@@ -1235,13 +1324,14 @@ async fn stream(
     if needs_private_target && let Some(c) = eligible_parent && let Some(grant) = privacy.popout_grant(&peer_id, c) {
         let _ = wtx.send(grant);
     }
-    let pipe = {
+    let mut workers = StreamWorkers::new(sh.clone());
+    {
         #[cfg(windows)]
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
         #[cfg(target_os = "macos")]
         let (tx, sh, info) = (tx.clone(), sh.clone(), sampled.clone());
         let conn = conn.clone();
-        std::thread::Builder::new().name("capture".into()).spawn(move || {
+        workers.spawn("capture", move || {
             if let Err(e) = pipeline::run(cfg, tx, sh, info) {
                 log!("capture ended: {e:#}");
                 if let Some(failure) = e.downcast_ref::<pipeline::ExactCaptureUnavailable>() {
@@ -1260,8 +1350,8 @@ async fn stream(
                 }
                 close_detached(&conn);
             }
-        })?
-    };
+        })?;
+    }
     let mut restore_task = if want_vdisplay_restore && let Some(vd) = vdisplay.clone() {
         let p = privacy.clone();
         let (conn, wtx, sh) = (conn.clone(), wtx.clone(), sh.clone());
@@ -1302,10 +1392,10 @@ async fn stream(
     {
         let sh = sh.clone();
         let caps = if read_only { 0 } else { hello.caps };
-        std::thread::Builder::new().name("cursor".into()).spawn(move || cursor::watch(cursor_tx, sh, caps))?;
+        workers.spawn("cursor", move || cursor::watch(cursor_tx, sh, caps))?;
     }
     let want_windows = shared_services && !read_only && (hello.caps & crate::proto::CAN_NO_WINDOWS) == 0;
-    let win_watch = if want_windows {
+    if want_windows {
         // Icons and thumbnails go on their own low-priority stream: a burst of
         // them must not hold up the control stream (pongs, cursor, stats).
         let (aux_out, mut arx) = mpsc::unbounded_channel::<(u64, Msg)>();
@@ -1324,11 +1414,10 @@ async fn stream(
             }
         });
         let (out, sh) = (sampled.clone(), sh.clone());
-        Some(std::thread::Builder::new().name("windows".into()).spawn(move || watch_windows(out, aux_out, sh))?)
+        workers.spawn("windows", move || watch_windows(out, aux_out, sh))?;
     } else {
         sh.win_watch_mode.store(crate::proto::WIN_WATCH_OFF, Ordering::Relaxed);
-        None
-    };
+    }
     let clip = if shared_services && !read_only {
         ClipSync::start_clip(conn, wtx.clone(), true, service)
             .inspect_err(|e| log!("clipboard sharing off: {e:#}"))
@@ -1410,15 +1499,8 @@ async fn stream(
     if let Some(audio_host) = audio_host {
         let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
     }
-    sh.stop.store(true, Ordering::Relaxed);
-    sh.wake_win_watch();
-    sh.notify_wake();
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = pipe.join();
-        if let Some(h) = win_watch {
-            let _ = h.join();
-        }
-    }).await;
+    workers.signal_stop();
+    let _ = tokio::task::spawn_blocking(move || workers.join()).await;
     if let Some(task) = restore_task {
         let _ = task.await;
     }
@@ -2627,6 +2709,92 @@ async fn control_loop(
 #[cfg(test)]
 mod tests {
     use super::{Msg, NoDisplayHints, SessionConn, host_message_allowed, replace_session};
+
+    #[test]
+    fn stream_workers_stop_wake_and_join_after_partial_start_or_normal_shutdown() {
+        use super::{Arc, Ordering, PipeShared, StreamWorkers};
+        use std::{sync::atomic::AtomicUsize, time::Duration};
+        for count in 1..=3 {
+            let sh = Arc::new(PipeShared::default());
+            let done = Arc::new(AtomicUsize::new(0));
+            let start = || -> std::io::Result<()> {
+                let mut workers = StreamWorkers::new(sh.clone());
+                for name in ["capture", "cursor", "windows"].into_iter().take(count) {
+                    let (sh, done) = (sh.clone(), done.clone());
+                    workers.spawn(name, move || {
+                        let (lock, cv) = &sh.win_watch_wake;
+                        let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(2),
+                            |_| !sh.stop.load(Ordering::Acquire));
+                        if sh.stop.load(Ordering::Acquire) { done.fetch_add(1, Ordering::Release); }
+                    })?;
+                }
+                if count < 3 { return Err(std::io::Error::other("synthetic next spawn failure")); }
+                workers.signal_stop();
+                workers.join();
+                Ok(())
+            };
+            assert_eq!(start().is_err(), count < 3);
+            assert!(sh.stop.load(Ordering::Acquire));
+            assert_eq!(*sh.win_watch_wake.0.lock().unwrap(), 1);
+            assert_eq!(done.load(Ordering::Acquire), count);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_private_preflight_only_wakes_for_pending_then_rechecks() {
+        use std::time::{Duration, Instant};
+        let ready = || vec![crate::proto::MonitorDesc { id: "main".into(), ..Default::default() }];
+        for (sample, enabled, expected) in [
+            (Ok(ready()), false, 1), (Ok(Vec::new()), true, 0),
+            (Err(anyhow::anyhow!("query failed")), true, 0),
+            (Err(crate::monitors::DisplayPending.into()), false, 0),
+        ] {
+            let mut first = Some(sample);
+            let list = super::mac_private_preflight(
+                || first.take().expect("unexpected extra probe"), || enabled, || false,
+                |_| panic!("unexpected wake"), Instant::now, |_| panic!("unexpected poll"));
+            assert_eq!(list.len(), expected);
+        }
+        let wakes = std::cell::Cell::new(0);
+        let mut probes = 0;
+        let list = super::mac_private_preflight(|| {
+            probes += 1;
+            if probes < 3 { Err(crate::monitors::DisplayPending.into()) } else { Ok(ready()) }
+        }, || true, || false, |hold| {
+            assert_eq!(hold, Duration::from_secs(10));
+            wakes.set(wakes.get() + 1);
+        }, Instant::now, |_| {});
+        assert_eq!((wakes.get(), probes), (1, 3));
+        assert!(super::private_target_ready(Some("main"), &list));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_private_preflight_stops_on_toggle_disconnect_or_deadline() {
+        use std::{cell::Cell, time::{Duration, Instant}};
+        for reason in ["off", "closed", "timeout"] {
+            let start = Instant::now();
+            let now = Cell::new(start);
+            let mut probes = 0;
+            let wakes = Cell::new(0);
+            let list = super::mac_private_preflight(
+                || { probes += 1; Err(crate::monitors::DisplayPending.into()) },
+                || reason != "off" || now.get() == start,
+                || reason == "closed" && now.get() != start,
+                |_| wakes.set(wakes.get() + 1),
+                || now.get(), |d| now.set(now.get() + d),
+            );
+            assert!(list.is_empty());
+            assert_eq!(wakes.get(), 1);
+            if reason == "timeout" {
+                assert_eq!(now.get() - start, Duration::from_secs(4));
+                assert_eq!(probes, 20);
+            } else {
+                assert_eq!(probes, 1);
+            }
+        }
+    }
 
     #[test]
     fn no_display_retries_once_after_either_recovery_check() {

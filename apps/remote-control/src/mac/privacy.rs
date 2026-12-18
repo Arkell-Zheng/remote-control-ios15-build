@@ -21,12 +21,13 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::HashMap,
     ffi::c_void,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
@@ -139,8 +140,13 @@ impl std::fmt::Display for CoverNotStarted {
     }
 }
 
+// These tests observe or advance the process-wide cover generation.
+#[cfg(test)]
+static TEST_COVER_TRANSITION: Mutex<()> = Mutex::new(());
+
 #[test]
 fn only_a_confirmed_failed_cover_can_reopen_the_same_output_epoch() {
+    let _transition = TEST_COVER_TRANSITION.lock().unwrap();
     let privacy = PrivacyController::default();
     let output = crate::video_tx::OutputFence::default();
     let epoch = cover_gen();
@@ -195,12 +201,17 @@ struct Control {
     cover: Cover,
     start_finished: Arc<std::sync::Condvar>,
     pending_lock_peer: Option<String>,
+    // The pending lock's grace ran out while its owner still had a file session.
+    lock_deferred: bool,
+    // Authorized inbound file sessions per peer, which a screen lock would cut.
+    file_sessions: HashMap<String, usize>,
     generation: u64,
 }
 
 impl Control {
     fn invalidate(&mut self) -> u64 {
         self.pending_lock_peer = None;
+        self.lock_deferred = false;
         self.generation = self.generation.wrapping_add(1);
         self.generation
     }
@@ -253,6 +264,29 @@ impl Control {
             if a.epoch == token.epoch && !crate::host::peer_has_desktop(&a.owner_peer_id))
     }
 
+    // A veto consumes this timer too: it must not leave another owner blocked
+    // by a stale pending_lock_peer. A superseded timer must change nothing.
+    // The owner's own file session only postpones the lock until it ends.
+    fn take_idle_grace(&mut self, peer: &str, generation: u64, busy: bool) -> bool {
+        if !matches!(self.cover, Cover::Idle) || !self.expired(peer, generation) { return false; }
+        if !busy && self.file_sessions.contains_key(peer) {
+            self.lock_deferred = true;
+            return false;
+        }
+        self.invalidate();
+        !busy
+    }
+
+    // The generation of the deferred lock that `peer`'s last file session held back.
+    // While the grace timer still runs, that timer locks by itself.
+    fn end_file_session(&mut self, peer: &str) -> Option<u64> {
+        let open = self.file_sessions.get_mut(peer)?;
+        *open -= 1;
+        if *open > 0 { return None; }
+        self.file_sessions.remove(peer);
+        (self.lock_deferred && self.pending_lock_peer.as_deref() == Some(peer)).then_some(self.generation)
+    }
+
     fn expired(&self, peer: &str, generation: u64) -> bool {
         self.generation == generation && match &self.cover {
             Cover::Active(a) => a.owner_peer_id == peer,
@@ -265,6 +299,30 @@ impl Control {
 #[derive(Clone, Default)]
 pub struct PrivacyController {
     op_lock: Arc<Mutex<Control>>,
+}
+
+/// An authorized inbound file session (an admitted upload, or text after
+/// consent) that locking the screen would cut. While its peer holds one, that
+/// peer's lock-on-disconnect waits for it instead of being dropped.
+pub(crate) struct FileSessionGuard {
+    ctrl: PrivacyController,
+    peer: String,
+    lock: fn(),
+}
+
+impl Drop for FileSessionGuard {
+    fn drop(&mut self) {
+        let due = self.ctrl.op_lock.lock().unwrap_or_else(|e| e.into_inner()).end_file_session(&self.peer);
+        let Some(epoch) = due else { return; };
+        // Drop may run on an async worker: lock from a thread, as the grace timer does.
+        let (ctrl, peer, lock) = (self.ctrl.clone(), self.peer.clone(), self.lock);
+        let job = thread::Builder::new().name("privacy-grace".into())
+            .spawn(move || ctrl.finish_idle_grace(&peer, epoch, lock));
+        if let Err(e) = job {
+            log!("privacy: deferred lock runs inline: {e}");
+            self.ctrl.finish_idle_grace(&self.peer, epoch, self.lock);
+        }
+    }
 }
 
 const STOP_BUDGET: Duration = Duration::from_secs(10);
@@ -314,7 +372,7 @@ fn reap(
         };
         let finish = result.is_err() || remaining(deadline) <= reserve;
         if lock_first && !forced && (gone || finish)
-            && (!gone || result.is_err() || !crate::desktop::screen_locked())
+            && (!gone || result.is_err() || !cover_screen_locked())
         {
             // A broken write, nonzero exit or timeout bypassed the helper's
             // handshake. The host must request and witness the lock itself.
@@ -753,11 +811,29 @@ impl PrivacyController {
         self.schedule(peer_id, grace, false);
     }
 
+    /// Postpones `peer_id`'s lock-on-disconnect while the guard lives.
+    #[must_use]
+    pub(crate) fn file_session(&self, peer_id: &str) -> FileSessionGuard {
+        self.file_session_with(peer_id, lock_screen)
+    }
+
+    fn file_session_with(&self, peer: &str, lock: fn()) -> FileSessionGuard {
+        *self.op_lock.lock().unwrap().file_sessions.entry(peer.to_owned()).or_default() += 1;
+        FileSessionGuard { ctrl: self.clone(), peer: peer.to_owned(), lock }
+    }
+
     pub fn on_peer_disconnected(&self, peer_id: &str, grace: Duration) {
         self.schedule(peer_id, grace, true);
     }
 
     fn schedule(&self, peer: &str, grace: Duration, cover: bool) {
+        self.schedule_with(peer, grace, cover, |job| {
+            thread::Builder::new().name("privacy-grace".into()).spawn(job).map(drop)
+        });
+    }
+
+    fn schedule_with(&self, peer: &str, grace: Duration, cover: bool,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>) {
         let epoch = {
             let mut state = self.op_lock.lock().unwrap();
             if crate::host::peer_has_desktop(peer) { return; }
@@ -765,27 +841,46 @@ impl PrivacyController {
             epoch
         };
         let (ctrl, owner) = (self.clone(), peer.to_owned());
-        let task = thread::Builder::new().name("privacy-grace".into()).spawn(move || {
+        let task = spawn(Box::new(move || {
             thread::sleep(grace);
-            ctrl.finish_grace(&owner, epoch, cover);
-        });
+            if cover {
+                ctrl.finish_cover_grace(&owner, epoch);
+            } else {
+                ctrl.finish_idle_grace(&owner, epoch, lock_screen);
+            }
+        }));
         if let Err(e) = task {
-            log!("privacy: could not schedule cleanup: {e}; checking now");
-            self.finish_grace(peer, epoch, cover);
+            if cover {
+                // No timer will stop the heartbeat. Claim only this disconnect:
+                // a reconnect or a replacement may already own the cover.
+                self.finish_cover_grace(peer, epoch);
+            } else {
+                self.op_lock.lock().unwrap().take_idle_grace(peer, epoch, true);
+            }
+            log!("privacy: could not schedule cleanup: {e}");
         }
     }
 
-    fn finish_grace(&self, peer: &str, epoch: u64, cover: bool) {
-        if cover {
-            if let Err(e) = self.stop(Some(peer), Some(StopGuard::Grace(epoch)), true) {
-                log!("privacy: disconnect restore failed: {e:#}");
-            }
-        } else {
-            let mut state = self.op_lock.lock().unwrap();
-            if !state.expired(peer, epoch) || crate::host::peer_has_desktop(peer) { return; }
-            state.invalidate();
-            drop(state);
-            lock_screen();
+    fn finish_cover_grace(&self, peer: &str, epoch: u64) {
+        if let Err(e) = self.stop(Some(peer), Some(StopGuard::Grace(epoch)), true) {
+            log!("privacy: disconnect restore failed: {e:#}");
+        }
+    }
+
+    fn finish_idle_grace(&self, peer: &str, epoch: u64, action: impl FnOnce()) {
+        // None runs the callback only for an empty SESSIONS list. A skipped callback
+        // also returns Ok; session_count() inside would relock the same mutex.
+        let mut idle = false;
+        let check = crate::host::with_dpi_session(None, || {
+            idle = !crate::host::peer_has_desktop(peer);
+            Ok(())
+        });
+        // The owner's file sessions are checked under the controller lock: they defer, not veto.
+        let proceed = self.op_lock.lock().unwrap().take_idle_grace(peer, epoch, check.is_err() || !idle);
+        // Recheck after the timer claim in case a new session arrived meanwhile.
+        // The OS operation must run outside both SESSIONS and the controller lock.
+        if proceed && crate::host::session_count() == 0 && !crate::host::peer_has_desktop(peer) {
+            action();
         }
     }
 
@@ -982,6 +1077,177 @@ mod exit_tests {
     }
 
     #[test]
+    fn busy_or_superseded_disconnect_cannot_act_or_strand_idle_grace() {
+        let mut state = Control::default();
+        let old = state.reserve_grace("first", false).unwrap();
+        assert!(!state.take_idle_grace("first", old, true));
+        assert!(state.pending_lock_peer.is_none());
+        let next = state.reserve_grace("second", false).unwrap();
+        assert!(!state.take_idle_grace("first", old, false));
+        assert!(state.expired("second", next));
+        state.connected("second");
+        assert!(!state.take_idle_grace("second", next, false));
+        let fresh = state.reserve_grace("second", false).unwrap();
+        assert!(state.take_idle_grace("second", fresh, false));
+        assert!(!state.take_idle_grace("second", fresh, false));
+    }
+
+    #[test]
+    fn failed_grace_spawn_releases_only_its_own_reservation() {
+        let ctrl = PrivacyController::default();
+        let failed = || Err(std::io::Error::other("synthetic spawn failure"));
+        ctrl.schedule_with("first", Duration::ZERO, false, |_| failed());
+        assert!(ctrl.op_lock.lock().unwrap().pending_lock_peer.is_none());
+        for replacement in ["first", "other"] {
+            ctrl.schedule_with("first", Duration::ZERO, false, |_| {
+                let mut state = ctrl.op_lock.lock().unwrap();
+                state.connected("first");
+                assert!(state.reserve_grace(replacement, false).is_some());
+                failed()
+            });
+            let mut state = ctrl.op_lock.lock().unwrap();
+            assert!(state.expired(replacement, state.generation));
+            state.invalidate();
+        }
+    }
+
+    struct FakeScreenLocked;
+    impl FakeScreenLocked {
+        fn new() -> Self {
+            TEST_SCREEN_LOCKED.store(true, Ordering::SeqCst);
+            Self
+        }
+    }
+    impl Drop for FakeScreenLocked {
+        fn drop(&mut self) {
+            TEST_SCREEN_LOCKED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn failed_cover_grace_spawn_stops_only_the_disconnected_generation() {
+        let _transition = TEST_COVER_TRANSITION.lock().unwrap();
+        let _locked = FakeScreenLocked::new();
+        let ctrl = PrivacyController::default();
+        // A harmless pipe reader stands in for the helper. No windows or OS lock.
+        let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let (stop, rx) = std::sync::mpsc::channel::<Stop>();
+        let owner = "cover-spawn-test";
+        ctrl.op_lock.lock().unwrap().cover = Cover::Active(Active {
+            epoch: 0, owner_peer_id: owner.into(), child, stop,
+        });
+        let failure = || Err(std::io::Error::other("synthetic spawn failure"));
+        ctrl.schedule_with(owner, RECONNECT_GRACE, true, |_| {
+            assert!(ctrl.op_lock.lock().unwrap().connected(owner));
+            failure()
+        });
+        assert!(matches!(ctrl.op_lock.lock().unwrap().cover, Cover::Active(_)));
+        assert!(rx.try_recv().is_err());
+
+        let writer = thread::spawn(move || {
+            let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(input);
+            request.written.send(Ok(())).unwrap();
+            request.lock_first
+        });
+        ctrl.schedule_with(owner, RECONNECT_GRACE, true, |_| failure());
+        assert!(writer.join().unwrap());
+        assert!(matches!(ctrl.op_lock.lock().unwrap().cover, Cover::Idle));
+    }
+
+    static TEST_IDLE_GRACE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn idle_grace_action_is_once_only_and_outside_both_locks() {
+        let _guard = TEST_IDLE_GRACE.lock().unwrap();
+        let ctrl = PrivacyController::default();
+        let reserve = || ctrl.op_lock.lock().unwrap().reserve_grace("test-owner", false).unwrap();
+        let stale = reserve();
+        let current = reserve();
+        ctrl.finish_idle_grace("test-owner", stale, || panic!("superseded"));
+        ctrl.finish_idle_grace("wrong-owner", current, || panic!("foreign"));
+        let mut ran = false;
+        ctrl.finish_idle_grace("test-owner", current, || {
+            assert!(crate::sessions::SESSIONS.try_lock().is_ok());
+            assert!(ctrl.op_lock.try_lock().is_ok());
+            ran = true;
+        });
+        assert!(ran);
+        ctrl.finish_idle_grace("test-owner", current, || panic!("duplicate"));
+    }
+
+    #[test]
+    fn owner_file_session_postpones_idle_lock_until_its_last_guard_drops() {
+        static LOCKS: AtomicU32 = AtomicU32::new(0);
+        fn lock() { LOCKS.fetch_add(1, Ordering::SeqCst); }
+        let _guard = TEST_IDLE_GRACE.lock().unwrap();
+        let ctrl = PrivacyController::default();
+        let reserve = |peer: &str| ctrl.op_lock.lock().unwrap().reserve_grace(peer, false).unwrap();
+
+        // Another peer's transfer cannot hold back this peer's lock.
+        let foreign = ctrl.file_session_with("file-other", lock);
+        let mut locked = false;
+        ctrl.finish_idle_grace("file-owner", reserve("file-owner"), || locked = true);
+        assert!(locked);
+
+        // The owner's own transfer postpones the lock instead of cancelling it.
+        let epoch = reserve("file-owner");
+        let first = ctrl.file_session_with("file-owner", lock);
+        let second = ctrl.file_session_with("file-owner", lock);
+        ctrl.finish_idle_grace("file-owner", epoch, || panic!("locked during the owner's transfer"));
+        assert!(ctrl.op_lock.lock().unwrap().expired("file-owner", epoch));
+        drop(foreign);
+        drop(first);
+        assert!(ctrl.op_lock.lock().unwrap().expired("file-owner", epoch));
+        assert_eq!(LOCKS.load(Ordering::SeqCst), 0);
+
+        // Its last session ending runs the deferred lock exactly once.
+        drop(second);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while LOCKS.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(LOCKS.load(Ordering::SeqCst), 1);
+        let state = ctrl.op_lock.lock().unwrap();
+        assert!(state.pending_lock_peer.is_none() && state.file_sessions.is_empty());
+    }
+
+    #[test]
+    fn deferred_lock_waits_for_expiry_and_yields_to_reconnect_or_busy_host() {
+        let mut state = Control::default();
+        // Ending before expiry leaves the lock to the running grace timer.
+        let epoch = state.reserve_grace("owner", false).unwrap();
+        state.file_sessions.insert("owner".into(), 1);
+        assert_eq!(state.end_file_session("owner"), None);
+        assert!(state.take_idle_grace("owner", epoch, false));
+
+        // A reconnect cancels a deferred lock.
+        let epoch = state.reserve_grace("owner", false).unwrap();
+        state.file_sessions.insert("owner".into(), 1);
+        assert!(!state.take_idle_grace("owner", epoch, false));
+        assert!(state.expired("owner", epoch));
+        state.connected("owner");
+        assert_eq!(state.end_file_session("owner"), None);
+
+        // A busy host still vetoes rather than postpones.
+        let epoch = state.reserve_grace("owner", false).unwrap();
+        state.file_sessions.insert("owner".into(), 1);
+        assert!(!state.take_idle_grace("owner", epoch, true));
+        assert!(state.pending_lock_peer.is_none());
+        assert_eq!(state.end_file_session("owner"), None);
+
+        // Only the owner's last session makes a deferred lock due.
+        let epoch = state.reserve_grace("owner", false).unwrap();
+        state.file_sessions.extend([("owner".to_owned(), 2), ("other".to_owned(), 1)]);
+        assert!(!state.take_idle_grace("owner", epoch, false));
+        assert_eq!(state.end_file_session("other"), None);
+        assert_eq!(state.end_file_session("owner"), None);
+        assert_eq!(state.end_file_session("owner"), Some(epoch));
+        assert!(state.take_idle_grace("owner", epoch, false));
+    }
+
+    #[test]
     fn expired_timer_needs_the_same_owner_and_epoch() {
         let mut state = Control { pending_lock_peer: Some("old".into()), ..Default::default() };
         assert!(!state.expired("new", 0));
@@ -1002,18 +1268,38 @@ mod exit_tests {
 /// sleeps (which locks when a password is required after sleep).
 pub fn lock_screen() {
     const LOGIN: &std::ffi::CStr = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
-    unsafe {
+    type Lock = unsafe extern "C" fn() -> i32;
+    static LOCK: OnceLock<Option<Lock>> = OnceLock::new();
+    let lock = LOCK.get_or_init(|| unsafe {
         let lib = libc::dlopen(LOGIN.as_ptr(), libc::RTLD_LAZY);
-        if !lib.is_null() {
-            let f = libc::dlsym(lib, c"SACLockScreenImmediate".as_ptr());
-            if !f.is_null() {
-                let lock: extern "C" fn() -> i32 = std::mem::transmute(f);
-                lock();
-                return;
-            }
+        if lib.is_null() { return None; }
+        let f = libc::dlsym(lib, c"SACLockScreenImmediate".as_ptr());
+        if f.is_null() {
+            libc::dlclose(lib);
+            return None;
         }
+        // Keep the one successful handle alive for the cached function pointer.
+        Some(std::mem::transmute::<*mut c_void, Lock>(f))
+    });
+    if let Some(lock) = lock {
+        unsafe { lock(); }
+        return;
     }
-    let _ = std::process::Command::new("/usr/bin/pmset").arg("displaysleepnow").status();
+    if let Ok(mut child) = Command::new("/usr/bin/pmset").arg("displaysleepnow").spawn() {
+        // Include the forced-stop and reap reserve in the same bounded budget.
+        let _ = reap(&mut child, Instant::now() + Duration::from_secs(3), Ok(()), false);
+    }
+}
+
+#[cfg(test)]
+static TEST_SCREEN_LOCKED: AtomicBool = AtomicBool::new(false);
+
+fn cover_screen_locked() -> bool {
+    #[cfg(test)]
+    if TEST_SCREEN_LOCKED.load(Ordering::SeqCst) {
+        return true;
+    }
+    crate::desktop::screen_locked()
 }
 
 /// Locks the screen and waits (up to `wait`) until the lock screen is up.

@@ -182,6 +182,16 @@ impl Shared {
         Ok(st.settings.hotkeys.ipc_fields())
     }
 
+    /// Local power preference only. Keep the lock until the runtime flag
+    /// matches the committed value, even with concurrent lobby requests.
+    #[cfg(win_mac_desktop)]
+    pub(super) fn set_wake_display_on_connect(&self, on: bool) -> Result<()> {
+        let mut st = self.st.lock().unwrap();
+        st.settings.save_wake_display_on_connect(&store::settings_path(&self.opts.key), on)?;
+        crate::power::set_wake_on_connect(on);
+        Ok(())
+    }
+
     pub(super) fn settings_changed(self: &Arc<Self>, st: &mut St, before: net::Relays) {
         if let Err(e) = st.settings.save_node(&store::settings_path(&self.opts.key)) {
             let prefix = crate::i18n::tr("设置保存失败：", "Failed to save settings: ");

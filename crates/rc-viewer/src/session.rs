@@ -888,8 +888,9 @@ fn active_rejoin(reason: Option<&ConnectionError>, cancelled: bool) -> Option<Re
 /// The host answers pings every 250 ms; this long without a word once the
 /// picture runs, it is gone (as `HOST_SILENT` on Windows).
 const HOST_SILENT: Duration = Duration::from_secs(6);
-/// How long a host has to send its first `Info`, unless it asks its user.
-const REJOIN_INFO_WAIT: Duration = Duration::from_secs(10);
+/// How long a host has to send its first `Info` / first video frame, unless it asks its user.
+/// 18 s covers the macOS host's 15 s wake-recovery budget plus connection margin.
+const REJOIN_INFO_WAIT: Duration = Duration::from_secs(18);
 /// How long to wait once the host sent `Waiting` (asking its user to accept).
 const WAITING_INFO_WAIT: Duration = Duration::from_secs(40);
 
@@ -1514,7 +1515,7 @@ async fn run_session(
                 } else if picture_due.is_some_and(|due| now >= due) && !tasks.first_video.received.load(Ordering::Relaxed) {
                     tasks.abort_all();
                     conn.close(0u32.into(), b"no first video frame");
-                    cb.on_session_state(token, "disconnected", tr("已连接，但 10 秒内未收到完整视频帧", "Connected, but no complete video frame arrived within 10 seconds."));
+                    cb.on_session_state(token, "disconnected", tr("已连接，但 18 秒内未收到完整视频帧", "Connected, but no complete video frame arrived within 18 seconds."));
                     line.close().await;
                     return;
                 } else {

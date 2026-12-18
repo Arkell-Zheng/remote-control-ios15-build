@@ -141,6 +141,7 @@ impl PipeShared {
 
     /// Share a wake throttle across first-frame waits, retries and output switches.
     fn wake_if_asleep(&self, tx: &VideoTx, generation: u64) {
+        if !crate::power::wake_on_connect() { return; }
         if self.recovery().next_wake.is_some_and(|t| Instant::now() < t) { return; }
         match crate::monitors::has_active_display() {
             Ok(true) => return,
@@ -175,8 +176,11 @@ impl PipeShared {
         self.pause_wake.1.notify_all();
     }
 
-    fn wait_paused(&self, tx: &VideoTx, generation: u64, cap: Option<&Capture>) -> Result<bool> {
-        if !tx.is_paused() { return Ok(false); }
+    fn wait_paused(&self, tx: &VideoTx, generation: u64, cap: Option<&Capture>,
+        awake: &mut Option<crate::power::DisplayAwakeGuard>) -> Result<bool> {
+        let paused = tx.is_paused();
+        sync_display_awake(awake, !paused, crate::power::DisplayAwakeGuard::enter);
+        if !paused { return Ok(false); }
         if let Some(cap) = cap { cap.check_running()?; }
         crate::macsck::ensure_permission()?;
         let _ = self.pause_wake.1.wait_timeout_while(self.recovery(), Duration::from_millis(180), |_| {
@@ -526,6 +530,12 @@ impl std::fmt::Display for CaptureFailed {
 }
 impl std::error::Error for CaptureFailed {}
 
+const CAPTURE_BUDGET: Duration = Duration::from_secs(8);
+const WAKE_BUDGET: Duration = Duration::from_secs(15);
+const WAKE_RETRY: Duration = Duration::from_secs(3);
+const WAKE_HINT_GRACE: Duration = Duration::from_millis(3500);
+const MANUAL_WAKE_GRACE: Duration = Duration::from_secs(2);
+
 /// One budget for all attempts to obtain the next usable output. A static
 /// picture has no deadline once its first encoded frame entered the queue.
 #[derive(Default)]
@@ -535,6 +545,9 @@ pub(crate) struct Recovery {
     next_wake: Option<Instant>,
     paused_at: Option<Instant>,
     streamed: bool,
+    first_wake: Option<Instant>,
+    retried_wake: bool,
+    pending_since: Option<Instant>,
 }
 
 impl Recovery {
@@ -544,7 +557,10 @@ impl Recovery {
 
     fn resume(&mut self, now: Instant) {
         if let Some(start) = self.paused_at.take() && let Some(d) = &mut self.deadline {
-            *d += now.saturating_duration_since(start);
+            let paused = now.saturating_duration_since(start);
+            *d += paused;
+            if let Some(first) = &mut self.first_wake { *first += paused; }
+            if let Some(first) = &mut self.pending_since { *first += paused; }
         }
     }
 
@@ -552,7 +568,45 @@ impl Recovery {
         if self.generation != generation {
             *self = Self { generation, paused_at: self.paused_at, next_wake: self.next_wake, ..Default::default() };
         }
-        *self.deadline.get_or_insert(self.paused_at.unwrap_or(now) + Duration::from_secs(8))
+        *self.deadline.get_or_insert(self.paused_at.unwrap_or(now) + CAPTURE_BUDGET)
+    }
+
+    fn request_wake(&mut self, now: Instant, needed: bool) -> bool {
+        if !needed || self.paused_at.is_some() || self.deadline.is_none_or(|at| now >= at) {
+            return false;
+        }
+        if let Some(first) = self.first_wake {
+            if self.retried_wake || now.saturating_duration_since(first) < WAKE_RETRY { return false; }
+            self.retried_wake = true;
+        } else {
+            // A late wake adds only the difference, not another full budget.
+            self.first_wake = Some(now);
+            if let Some(at) = &mut self.deadline { *at += WAKE_BUDGET - CAPTURE_BUDGET; }
+        }
+        true
+    }
+
+    fn show_no_display(&self, now: Instant, empty: bool) -> bool {
+        empty && self.first_wake.is_none_or(|at| now.saturating_duration_since(at) >= WAKE_HINT_GRACE)
+    }
+
+    // A pending display is not a confirmed empty desktop. Offer manual wake
+    // only after sustained evidence, without extending the capture deadline.
+    fn manual_wake_due(&mut self, now: Instant, pending: bool, automatic: bool) -> bool {
+        if !pending {
+            self.pending_since = None;
+            return false;
+        }
+        let first = *self.pending_since.get_or_insert(now);
+        !automatic && now.saturating_duration_since(first) >= MANUAL_WAKE_GRACE
+    }
+
+    fn retry_delay(&self, now: Instant) -> Duration {
+        match self.first_wake {
+            None => Duration::from_millis(180),
+            Some(t) if now.saturating_duration_since(t) < Duration::from_secs(1) => Duration::from_millis(200),
+            Some(_) => Duration::from_millis(400),
+        }
     }
 
     fn retry(&mut self, generation: u64, no_display: bool, now: Instant) -> Result<()> {
@@ -586,6 +640,9 @@ impl Recovery {
         let SubmitOutcome::Accepted(frame) = outcome else { return None; };
         self.streamed = true;
         self.deadline = None;
+        self.first_wake = None;
+        self.retried_wake = false;
+        self.pending_since = None;
         Some(frame)
     }
 
@@ -659,18 +716,110 @@ fn pause_preserves_the_remaining_time_across_retries_and_resizes() {
     assert!(r.deadline.is_none());
 }
 
+#[test]
+fn wake_retries_share_a_bounded_budget_and_delay_only_the_empty_hint() {
+    let mut r = Recovery::default();
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    assert_eq!(r.begin(2, t), ms(8000));
+    assert!(!r.request_wake(ms(500), false));
+    assert!(r.show_no_display(ms(500), true));
+    assert!(r.request_wake(ms(1000), true));
+    assert_eq!(r.begin(2, ms(1100)), ms(15000));
+    assert_eq!(r.retry_delay(ms(1100)), Duration::from_millis(200));
+    assert_eq!(r.retry_delay(ms(2100)), Duration::from_millis(400));
+    assert!(!r.request_wake(ms(3999), true));
+    assert!(r.request_wake(ms(4000), true));
+    assert!(!r.show_no_display(ms(4499), true));
+    assert!(r.show_no_display(ms(4500), true));
+    assert!(!r.show_no_display(ms(4500), false));
+    r.submitted(SubmitOutcome::Rejected);
+    assert!(!r.request_wake(ms(10000), true));
+    assert!(r.check(ms(15000)).is_err());
+    r.submitted(SubmitOutcome::Accepted(4));
+    assert_eq!(r.begin(2, ms(16000)), ms(24000));
+    assert!(r.request_wake(ms(16000), true));
+    assert_eq!(r.begin(3, ms(17000)), ms(25000));
+    assert!(r.show_no_display(ms(17000), true));
+    assert!(!r.request_wake(ms(25000), true));
+}
+
+#[test]
+fn pause_freezes_wake_spacing_grace_and_deadline_together() {
+    let mut r = Recovery::default();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    r.begin(1, t);
+    assert!(r.request_wake(t, true));
+    r.pause(at(1));
+    assert!(!r.request_wake(at(4), true));
+    r.resume(at(21));
+    assert_eq!(r.begin(1, at(21)), at(35));
+    assert!(!r.request_wake(at(22), true));
+    assert!(r.request_wake(at(23), true));
+    assert!(!r.show_no_display(at(23), true));
+    assert!(r.show_no_display(at(24), true));
+}
+
+#[test]
+fn manual_wake_hint_needs_two_active_seconds_and_resets_on_recovery() {
+    let mut r = Recovery::default();
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    r.begin(1, t);
+    assert!(!r.manual_wake_due(t, true, false));
+    r.pause(ms(1000));
+    r.resume(ms(11000));
+    assert!(!r.manual_wake_due(ms(11999), true, false));
+    assert!(r.manual_wake_due(ms(12000), true, false));
+    assert_eq!(r.deadline, Some(ms(18000)));
+    assert!(!r.manual_wake_due(ms(12001), true, true));
+    assert!(!r.manual_wake_due(ms(12002), false, false));
+    assert!(!r.manual_wake_due(ms(12003), true, false));
+    assert!(r.manual_wake_due(ms(14003), true, false));
+    r.submitted(SubmitOutcome::Accepted(1));
+    assert!(!r.manual_wake_due(ms(15000), true, false));
+    r.begin(2, ms(17000));
+    assert!(!r.manual_wake_due(ms(17000), true, false));
+}
+
+// The capture thread owns one lease across reconfigurations. Release it
+// before any paused wait, including the inner frame loop.
+fn sync_display_awake<T>(lease: &mut Option<T>, active: bool, enter: impl FnOnce() -> T) {
+    if active {
+        lease.get_or_insert_with(enter);
+    } else {
+        *lease = None;
+    }
+}
+
+#[test]
+fn display_awake_lease_is_dropped_on_pause_and_reentered_once_on_resume() {
+    let token = std::rc::Rc::new(());
+    let mut lease = None;
+    let mut enters = 0;
+    for active in [false, true, true, false, false, true, true] {
+        sync_display_awake(&mut lease, active, || { enters += 1; token.clone() });
+        assert_eq!(std::rc::Rc::strong_count(&token), if active { 2 } else { 1 });
+    }
+    assert_eq!(enters, 2);
+    drop(lease);
+    assert_eq!(std::rc::Rc::strong_count(&token), 1);
+}
+
 type Notifications = UnboundedSender<(u64, Option<u64>, Msg)>;
 
 /// Runs until stopped or this authorized source cannot be confirmed.
 pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notifications) -> Result<()> {
     let _boost = StreamingBoost::enter();
     let _wlan = crate::wlan::LowLatency::enter();
-    let _display_awake = crate::power::DisplayAwakeGuard::enter();
+    let mut awake = None;
     let mut quirks = Quirks::default();
     let mut auto = AutoSize::default();
     while !sh.stop.load(Ordering::Relaxed) {
         let generation = sh.output.generation();
         if !sh.output.permits(generation) {
+            awake = None;
             let (lock, cv) = &sh.pause_wake;
             let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_millis(180), |_| {
                 sh.output.generation() == generation && !sh.output.permits(generation)
@@ -678,9 +827,9 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notific
             });
             continue;
         }
-        if sh.wait_paused(&tx, generation, None).map_err(|e| sh.recovery().failure(e))? { continue; }
+        if sh.wait_paused(&tx, generation, None, &mut awake).map_err(|e| sh.recovery().failure(e))? { continue; }
         sh.recovery().begin(generation, Instant::now());
-        let result = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, generation);
+        let result = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, generation, &mut awake);
         crate::monitors::invalidate(&sh.monitors);
         if sh.stop.load(Ordering::Relaxed) { break; }
         let Err(e) = result else { continue };
@@ -690,16 +839,27 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notific
         }
         if !sh.output.permits(generation) { continue; }
         let empty = e.is::<crate::monitors::NoDisplay>();
-        let pending = e.is::<crate::monitors::DisplayPending>()
-            || (cause == Cause::Topology && sh.target_window.load(Ordering::Acquire) == 0);
+        let pending = e.is::<crate::monitors::DisplayPending>();
         crate::macsck::ensure_permission().map_err(|e| sh.recovery().failure(e))?;
-        if !pending && !empty { return Err(sh.recovery().failure(e)); }
-        // Only Source::submit may clear this hint, on an accepted current frame.
-        if empty { sh.no_display.store(true, Ordering::Release); }
-        sh.wake_if_asleep(&tx, generation);
+        if (!pending && !empty && cause != Cause::Topology) || sh.target_window.load(Ordering::Acquire) != 0 {
+            return Err(sh.recovery().failure(e));
+        }
+        // The initial open and later topology changes take this same path.
+        // A topology-only SCK error needs corroboration before waking a display.
+        let automatic = crate::power::wake_on_connect();
+        let needed = automatic && (empty || pending || crate::monitors::all_displays_asleep());
         let mut recovery = sh.recovery();
-        if recovery.retry(generation, empty, Instant::now()).is_err() { return Err(recovery.failure(e)); }
-        let wait = recovery.limit(Duration::from_millis(180));
+        if tx.is_paused() || !sh.output.permits(generation) || sh.stop.load(Ordering::Acquire) { continue; }
+        let now = Instant::now();
+        recovery.begin(generation, now);
+        if recovery.check(now).is_err() { return Err(recovery.failure(e)); }
+        let wake = recovery.request_wake(now, needed);
+        let manual = recovery.manual_wake_due(now, pending, automatic);
+        sh.no_display.store(manual || recovery.show_no_display(now, empty), Ordering::Release);
+        if wake {
+            crate::power::wake_display_for(Duration::from_secs(10));
+        }
+        let wait = recovery.limit(recovery.retry_delay(now));
         let _ = sh.pause_wake.1.wait_timeout_while(recovery, wait, |_| {
             !tx.is_paused() && sh.output.permits(generation) && !sh.stop.load(Ordering::Relaxed)
         });
@@ -743,6 +903,7 @@ fn display_scale(d: u32) -> f64 {
     if b.width() > 0 { pw as f64 / b.width() as f64 } else { 1.0 }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_once(
     cfg: PipeConfig,
     tx: &VideoTx,
@@ -751,6 +912,7 @@ fn run_once(
     quirks: &mut Quirks,
     auto: &mut AutoSize,
     generation: u64,
+    awake: &mut Option<crate::power::DisplayAwakeGuard>,
 ) -> Result<()> {
     crate::macsck::ensure_permission()?;
     sh.recovery().check(Instant::now())?;
@@ -782,10 +944,10 @@ fn run_once(
     }
     let mut cap: Option<Capture> = None;
     while !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation) {
-        if sh.wait_paused(tx, generation, cap.as_ref())? { continue; }
+        if sh.wait_paused(tx, generation, cap.as_ref(), awake)? { continue; }
         sh.recovery().check(Instant::now())?;
         if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, &mut cap, &target,
-            (cw, ch), generation, &mut source, &mut rect)? {
+            (cw, ch), generation, &mut source, &mut rect, awake)? {
             break;
         }
     }
@@ -829,6 +991,7 @@ fn stream(
     generation: u64,
     source: &mut crate::monitors::Source,
     rect: &mut Rect,
+    awake: &mut Option<crate::power::DisplayAwakeGuard>,
 ) -> Result<Next> {
     let mut quality = {
         let g = sh.quality.lock().unwrap();
@@ -916,7 +1079,7 @@ fn stream(
         if !sh.output.permits(generation) {
             return Ok(Next::Capture);
         }
-        if sh.wait_paused(tx, generation, Some(cap))? {
+        if sh.wait_paused(tx, generation, Some(cap), awake)? {
             pending = None;
             refine_until = None;
             due = None;

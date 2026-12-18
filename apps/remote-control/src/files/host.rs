@@ -1,7 +1,5 @@
 use super::*;
-#[cfg(feature = "desktop")]
-use std::collections::HashSet;
-use std::{collections::HashMap, sync::atomic::{AtomicBool, Ordering}, time::Instant};
+use std::{collections::{HashMap, HashSet}, sync::atomic::{AtomicBool, Ordering}, time::Instant};
 use tokio::sync::{Semaphore, watch};
 
 #[derive(Default)]
@@ -67,6 +65,7 @@ enum OfferReply {
 struct Outbox {
     path: PathBuf,
     items: Vec<Pending>,
+    active_sessions: HashSet<usize>,
 }
 
 impl Outbox {
@@ -81,7 +80,8 @@ impl Outbox {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
                 Err(e) => return Err(e.into()),
             };
-            *self = Self { path, items };
+            self.path = path;
+            self.items = items;
         }
         self.retain(|_| true, rc_ident::proof::unix_now())
     }
@@ -136,6 +136,13 @@ impl Outbox {
             _ => bail!("invalid file offer request"),
         };
         Ok(OfferReply::Frame(reply))
+    }
+
+    // An ended session already released its claims: a request still in flight
+    // from that connection must not claim offers again.
+    fn respond_for_session(&mut self, peer: EndpointId, transient: bool, session: usize, request: Request) -> Result<OfferReply> {
+        ensure!(self.active_sessions.contains(&session), "file offer session ended");
+        self.respond(peer, transient, session, request)
     }
 
     fn save(&self) -> Result<()> {
@@ -345,13 +352,24 @@ impl Host {
     }
 
     pub(crate) fn end_offer_session(&self, session: usize) {
-        self.outbox.lock().unwrap().items.retain(|p| p.accepted != Some(session));
+        let mut q = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        q.active_sessions.remove(&session);
+        q.items.retain(|p| p.accepted != Some(session));
     }
 
     pub(crate) async fn serve_pending(
         &self, conn: &Connection, me: EndpointId, id: EndpointId, service: bool, trusted: bool,
         valid: impl Fn() -> bool,
     ) -> Result<()> {
+        struct OfferSessionGuard<'a>(&'a Host, usize);
+        impl Drop for OfferSessionGuard<'_> {
+            fn drop(&mut self) {
+                self.0.end_offer_session(self.1);
+            }
+        }
+        let session = conn.stable_id();
+        self.outbox.lock().unwrap().active_sessions.insert(session);
+        let _offer_session = OfferSessionGuard(self, session);
         loop {
             let (mut out, mut input) = match timeout(IO_WAIT, conn.accept_bi()).await? {
                 Ok(stream) => stream,
@@ -366,7 +384,6 @@ impl Host {
                 Request::GetInit { id, .. } => Some(*id),
                 _ => None,
             };
-            let session = conn.stable_id();
             let queue = self.outbox.clone();
             let rt = tokio::runtime::Handle::current();
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
@@ -375,7 +392,7 @@ impl Host {
                 let result = {
                     let mut q = queue.lock().unwrap();
                     q.check_user(home, me)?;
-                    q.respond(id, trusted, session, request)?
+                    q.respond_for_session(id, trusted, session, request)?
                 };
                 rt.block_on(async {
                     match result {
@@ -832,6 +849,48 @@ mod tests {
         host.end_offer_session(1);
         assert!(host.outbox.lock().unwrap().items.is_empty());
         assert_eq!(fs::read(&path)?, b"temporary");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ended_offer_sessions_cannot_claim_and_cold_loads_keep_live_sessions() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("rc-offer-session-{:032x}", nonce()?));
+        fs::create_dir(&root)?;
+        #[cfg(unix)]
+        let root = root.canonicalize()?;
+        let me = iroh::SecretKey::generate().public();
+        let peer = iroh::SecretKey::generate().public();
+        let path = root.join("offer.txt");
+        fs::write(&path, b"batch")?;
+        let host = Host::default();
+        let mut q = host.outbox.lock().unwrap();
+        q.active_sessions.extend([1, 2]);
+        // The first request of a session may be the one that loads the outbox.
+        q.check_user(&root, me)?;
+        assert_eq!(q.active_sessions, HashSet::from([1, 2]));
+        q.load(&root, iroh::SecretKey::generate().public())?;
+        q.load(&root, me)?;
+        assert_eq!(q.active_sessions, HashSet::from([1, 2]));
+        q.add(peer, std::slice::from_ref(&path), true)?;
+        let id = q.items[0].id;
+        drop(q);
+
+        host.end_offer_session(2);
+        let mut q = host.outbox.lock().unwrap();
+        assert!(q.respond_for_session(peer, true, 2, Request::GetInit { id, offset: 0 }).is_err());
+        assert!(q.respond_for_session(peer, true, 2, Request::Pending).is_err());
+        assert_eq!(q.items[0].accepted, None);
+        assert!(matches!(q.respond_for_session(peer, true, 1, Request::GetInit { id, offset: 0 })?,
+            OfferReply::Data(..)));
+        assert_eq!(q.items[0].accepted, Some(1));
+        drop(q);
+
+        host.end_offer_session(1);
+        let q = host.outbox.lock().unwrap();
+        assert!(q.items.is_empty() && q.active_sessions.is_empty());
+        drop(q);
+        assert_eq!(fs::read(&path)?, b"batch");
         fs::remove_dir_all(root)?;
         Ok(())
     }

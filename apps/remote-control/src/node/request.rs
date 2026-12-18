@@ -208,6 +208,11 @@ impl Node {
                     "boot" => Ok(self.settings(|s| s.boot_online = on)),
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
+                    #[cfg(win_mac_desktop)]
+                    "wake-display" => match &f[2..] {
+                        ["0" | "1"] => self.sh.set_wake_display_on_connect(on).map(|()| String::new()),
+                        _ => Err(anyhow!("wake-display expects 0 or 1")),
+                    },
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
                     "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
@@ -371,7 +376,7 @@ impl Node {
         }
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -387,6 +392,7 @@ impl Node {
             s.fleet_mode as u8,
             s.file_save_dir.as_deref().unwrap_or(""),
             s.primary as u8,
+            s.wake_display_on_connect as u8,
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest

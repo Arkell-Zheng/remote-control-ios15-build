@@ -679,6 +679,21 @@ impl App {
                         }
                     });
             }
+            #[cfg(target_os = "macos")]
+            {
+                let title = tr("连接时唤醒屏幕", "Wake display on connect");
+                let mut wake = snap.wake_display_on_connect;
+                Item::new(Lead::Icon(ic::DESKTOP), title)
+                    .desc(tr(
+                        "远程连入时自动点亮休眠中的显示器，避免黑屏无法捕获",
+                        "Automatically wake a sleeping display when a remote session connects",
+                    ))
+                    .show(ui, |ui| {
+                        if switch(ui, &mut wake, true, title).changed() {
+                            b.set_wake_display_on_connect(wake);
+                        }
+                    });
+            }
         });
 
         ui.add_space(22.0);
