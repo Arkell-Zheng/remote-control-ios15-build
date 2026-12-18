@@ -120,11 +120,18 @@ android {
             excludes += listOf("**/libiroh.so", "**/libiroh_relay.so")
         }
         dex {
+            // Keep Debug uncompressed for fastest local build/install; Release overrides to true below for smallest APK.
             useLegacyPackaging = false
         }
         resources {
             excludes += listOf("/META-INF/{AL2.0,LGPL2.1}", "DebugProbesKt.bin", "META-INF/*.version")
         }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.packaging.dex.useLegacyPackaging.set(true)
     }
 }
 

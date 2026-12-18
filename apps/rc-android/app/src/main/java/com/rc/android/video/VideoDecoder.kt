@@ -183,13 +183,17 @@ class VideoDecoder(
     private var lastKeyW: Int = 0
     private var lastKeyH: Int = 0
     private var lastKeyData: ByteArray? = null
+    private var lastKeyframeRequestMs: Long = 0L
 
     init {
         outputThread.start()
     }
 
     private fun requestKeyframe() {
-        if (decoderToken == sessionGen.get()) onRequestKeyframe()
+        if (decoderToken == sessionGen.get()) {
+            lastKeyframeRequestMs = SystemClock.uptimeMillis()
+            onRequestKeyframe()
+        }
     }
 
     private fun waitForKeyframe() {
@@ -203,14 +207,19 @@ class VideoDecoder(
             recoveryGen.incrementAndGet()
         }
         if (retry != null || activeSurface?.isValid != true || executor.isShutdown) return
-        requestKeyframe()
+        val remainingMs = if (lastKeyframeRequestMs == 0L) 0L
+        else (MIN_KEYFRAME_REQUEST_INTERVAL_MS - (SystemClock.uptimeMillis() - lastKeyframeRequestMs)).coerceAtLeast(0L)
+        if (remainingMs == 0L) {
+            requestKeyframe()
+        }
+        val initialDelayMs = if (remainingMs == 0L) RECOVERY_RETRY_MS else remainingMs
         retry = executor.scheduleWithFixedDelay({
             if (activeSurface?.isValid != true) {
                 stopRecovery()
             } else if (retry != null) {
                 requestKeyframe()
             }
-        }, RECOVERY_RETRY_MS, RECOVERY_RETRY_MS, TimeUnit.MILLISECONDS)
+        }, initialDelayMs, RECOVERY_RETRY_MS, TimeUnit.MILLISECONDS)
     }
 
     private fun stopRecovery() {
@@ -226,6 +235,7 @@ class VideoDecoder(
                 if (token != sessionGen.get()) return@execute
                 pendingStreamSwitch = true
                 lastKeyData = null
+                lastKeyframeRequestMs = 0L
             }
         }
     }
@@ -461,6 +471,7 @@ class VideoDecoder(
             activeStreamGen = 1
             pendingStreamSwitch = false
             lastKeySubmittedMs = 0L
+            lastKeyframeRequestMs = 0L
             lastKeyCodec = -1
             lastKeyW = 0
             lastKeyH = 0
@@ -1051,6 +1062,7 @@ class VideoDecoder(
         private const val MAX_QUEUED_FRAMES = 4
         private const val OUTPUT_POLL_TIMEOUT_US = 8_000L
         private const val OUTPUT_IDLE_TIMEOUT_MS = 250L
-        private const val RECOVERY_RETRY_MS = 350L
+        private const val MIN_KEYFRAME_REQUEST_INTERVAL_MS = 500L
+        private const val RECOVERY_RETRY_MS = 500L
     }
 }

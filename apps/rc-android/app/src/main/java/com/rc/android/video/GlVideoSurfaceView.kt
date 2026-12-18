@@ -383,6 +383,7 @@ internal class GlVideoRenderer(
             var latchedW = 0
             var latchedH = 0
             var latchedGen = 0
+            var lastUnfocusedSwapMs = 0L
 
             while (running.get()) {
                 var drainCount = 0
@@ -559,6 +560,14 @@ internal class GlVideoRenderer(
                     if (videoOccluded) continue
                     // The already displayed snapshot is stable. Layout and focus changes may redraw it.
                     if (switchArmed && hasPrevTex && !explicitDraw) continue
+                    // Unfocused overlays (e.g. translucent Control Center) lose window focus without
+                    // occluding the view; still drain SurfaceTexture above, but cap swaps to ~20 fps
+                    // so SurfaceFlinger backdrop blur isn't re-composited at 60 Hz.
+                    if (!videoFocused && !explicitDraw && !animating) {
+                        val nowMs = SystemClock.uptimeMillis()
+                        if (nowMs - lastUnfocusedSwapMs < 50L) continue
+                        lastUnfocusedSwapMs = nowMs
+                    }
                     val workStart = System.nanoTime()
                     drawFrame(vw, vh, hasReceivedFrame, latchedW, latchedH)
                     if (Build.VERSION.SDK_INT >= 31) hint?.reportActualWorkDuration((System.nanoTime() - workStart).coerceAtLeast(1L))

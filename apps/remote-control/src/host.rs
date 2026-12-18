@@ -2019,6 +2019,8 @@ async fn control_loop(
     let guard_epoch = Instant::now();
     let mut input_guard = crate::input_guard::InputGuard::new();
     let mut batch_verdict = crate::input_guard::InputVerdict::Accept;
+    let mut last_client_key_req: Option<Instant> = None;
+    const MIN_CLIENT_KEYFRAME_GAP: Duration = Duration::from_millis(450);
     let result = loop {
         let msg = match read_msg(recv).await {
             Ok(m) => m,
@@ -2575,7 +2577,13 @@ async fn control_loop(
                     }
                 }
             }
-            Msg::RequestKeyframe => sh.want_key.store(true, Ordering::Relaxed),
+            Msg::RequestKeyframe => {
+                let now = Instant::now();
+                if last_client_key_req.is_none_or(|prev| now.duration_since(prev) >= MIN_CLIENT_KEYFRAME_GAP) {
+                    last_client_key_req = Some(now);
+                    sh.want_key.store(true, Ordering::Relaxed);
+                }
+            }
             Msg::Quality(q) => {
                 let mut cur = sh.quality.lock().unwrap();
                 if *cur != q {
@@ -2585,6 +2593,7 @@ async fn control_loop(
                 }
             }
             Msg::SelectMonitor { index } => {
+                last_client_key_req = None;
                 #[cfg(windows)]
                 let _ = send_input(InjectCmd::CancelTouch("monitor_selected"));
                 #[cfg(target_os = "macos")]
