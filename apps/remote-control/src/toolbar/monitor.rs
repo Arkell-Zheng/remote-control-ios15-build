@@ -373,10 +373,7 @@ pub(super) fn resolve_monitor_row(list: &[MonitorDesc], old_index: usize, id: &s
 }
 
 pub(super) fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
-    if look.host_mac {
-        return mac_host::monitor_menu_layout(px, st, look, pal);
-    }
-    let popouts_supported = !window::detached() && crate::view::can_detach_display();
+    let popouts_supported = !look.host_mac && !window::detached() && crate::view::can_detach_display();
     monitor_menu_layout_inner(px, st, look, pal, popouts_supported)
 }
 
@@ -458,7 +455,19 @@ pub(super) fn monitor_menu_layout_inner(
             (name, Some(tag))
         } else {
             phys_n += 1;
-            let name = if phys_n == 1 {
+            let name = if look.host_mac {
+                if mon.primary {
+                    if is_en() {
+                        format!("Primary {phys_n}")
+                    } else {
+                        format!("主屏 {phys_n}")
+                    }
+                } else if is_en() {
+                    format!("Display {phys_n}")
+                } else {
+                    format!("屏幕 {phys_n}")
+                }
+            } else if phys_n == 1 {
                 tr("主屏 1", "Primary 1").into()
             } else if is_en() {
                 format!("Display {phys_n}")
@@ -625,6 +634,8 @@ pub(super) fn monitor_menu_layout_inner(
                 y += mh_h + px(4);
                 let hint = if look.vdriver_status == VDRIVER_FAILED && !look.vdriver_error.is_empty() {
                     look.vdriver_error.clone()
+                } else if look.host_mac {
+                    tr("对方 Mac 暂不支持虚拟屏", "Virtual displays are unavailable on this Mac").into()
                 } else if look.vdriver_status == VDRIVER_FAILED {
                     tr("虚拟屏驱动安装失败", "Virtual display driver install failed").into()
                 } else {
@@ -638,33 +649,44 @@ pub(super) fn monitor_menu_layout_inner(
                     font: MonFont::Regular,
                 });
                 y += px(28);
-                let btxt = if look.vdriver_status == VDRIVER_FAILED {
-                    tr("重试安装", "Retry install")
-                } else {
-                    tr("远程安装", "Install driver")
-                };
-                let bw = c.text_width(btxt, f_sm) + px(26);
-                let bh = px(28);
-                elems.push(MonElem::Text {
-                    r: rect(pad + px(10), y, w - pad - bw - px(16), y + bh),
-                    text: tr("安装后即可新建虚拟屏", "Install to add virtual displays").into(),
-                    color: pal.text2,
-                    center: false,
-                    font: MonFont::Tiny,
-                });
-                if look.input {
-                    elems.push(MonElem::Button {
-                        r: rect(w - pad - px(6) - bw, y, w - pad - px(6), y + bh),
-                        radius: bh / 2,
-                        text: btxt.into(),
-                        action: MonAction::InstallDriver,
-                        style: BtnStyle::Primary,
-                        active: false,
-                        disabled: false,
-                        font: MonFont::Small,
+                if look.host_mac {
+                    elems.push(MonElem::Text {
+                        r: rect(pad + px(10), y, w - pad - px(10), y + px(22)),
+                        text: tr("请检查 Mac 端虚拟屏支持状态后重试", "Check virtual display support on the Mac and retry").into(),
+                        color: pal.text2,
+                        center: false,
+                        font: MonFont::Tiny,
                     });
+                    y += px(26);
+                } else {
+                    let btxt = if look.vdriver_status == VDRIVER_FAILED {
+                        tr("重试安装", "Retry install")
+                    } else {
+                        tr("远程安装", "Install driver")
+                    };
+                    let bw = c.text_width(btxt, f_sm) + px(26);
+                    let bh = px(28);
+                    elems.push(MonElem::Text {
+                        r: rect(pad + px(10), y, w - pad - bw - px(16), y + bh),
+                        text: tr("安装后即可新建虚拟屏", "Install to add virtual displays").into(),
+                        color: pal.text2,
+                        center: false,
+                        font: MonFont::Tiny,
+                    });
+                    if look.input {
+                        elems.push(MonElem::Button {
+                            r: rect(w - pad - px(6) - bw, y, w - pad - px(6), y + bh),
+                            radius: bh / 2,
+                            text: btxt.into(),
+                            action: MonAction::InstallDriver,
+                            style: BtnStyle::Primary,
+                            active: false,
+                            disabled: false,
+                            font: MonFont::Small,
+                        });
+                    }
+                    y += bh + px(4);
                 }
-                y += bh + px(4);
             }
         }
         return MonLayout { size: (w, y + pad), radius: px(12), elems };
@@ -701,7 +723,7 @@ pub(super) fn monitor_menu_layout_inner(
                 action: MonAction::SelectMonitor(row.idx, look.monitor_list[row.idx].id.clone()),
                 style: BtnStyle::Row,
                 active: false,
-                disabled: look.privacy_screen && !active &&
+                disabled: !look.host_mac && look.privacy_screen && !active &&
                     !(look.private_switch && look.monitor_list.iter().all(|m| m.is_virtual)),
                 font: MonFont::Regular,
             });
@@ -836,7 +858,7 @@ pub(super) fn monitor_menu_layout_inner(
         }
     }
 
-    if look.input && let Some(mon) = look.monitor_list.get(look.monitor_idx)
+    if !look.host_mac && look.input && let Some(mon) = look.monitor_list.get(look.monitor_idx)
         && !mon.id.is_empty() && (mon.dpi_min_percent != 0 || look.remembered_dpi != 0)
     {
         let left = pad + px(6);
@@ -1532,9 +1554,6 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
 }
 
 pub(super) fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
-    if look.host_mac {
-        return mac_host::no_display_card_layout(px, look, pal);
-    }
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f = c.font(px(13), false);
     let f_sm = c.font(px(12), false);
@@ -1587,9 +1606,27 @@ pub(super) fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: 
 
     let (title, sub, btn): (&str, &str, Option<(&str, MonAction)>) = match look.vdriver_status {
         VDRIVER_INSTALLED if look.input => (
-            tr("对方没有可用显示器", "No display available on remote PC"),
+            if look.host_mac {
+                tr("对方 Mac 没有可用显示器", "No display available on the Mac")
+            } else {
+                tr("对方没有可用显示器", "No display available on remote PC")
+            },
             tr("新建一块虚拟屏即可远程查看", "Create a virtual display to continue"),
             Some((tr("新建虚拟屏", "New virtual display"), MonAction::OpenNoDisplayCreate)),
+        ),
+        VDRIVER_NOT_INSTALLED if look.host_mac => (
+            tr("对方 Mac 没有可用显示器", "No display available on the Mac"),
+            tr("唤醒 Mac 或接上显示器后即可远程查看", "Wake the Mac or connect a display to continue"),
+            None,
+        ),
+        VDRIVER_FAILED if look.host_mac => (
+            tr("对方 Mac 虚拟屏不可用", "Virtual display unavailable on the Mac"),
+            if look.vdriver_error.is_empty() {
+                tr("唤醒 Mac 或接上显示器后即可远程查看", "Wake the Mac or connect a display to continue")
+            } else {
+                look.vdriver_error.as_str()
+            },
+            None,
         ),
         VDRIVER_NOT_INSTALLED if look.input => (
             tr("对方没有可用显示器", "No display available on remote PC"),

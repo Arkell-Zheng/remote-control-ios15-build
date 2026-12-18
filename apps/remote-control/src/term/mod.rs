@@ -179,7 +179,15 @@ mod tests {
         assert_eq!(skill_state_in(&home, exe_a), SkillState::NotInstalled);
 
         let where_msg = install_skill_in(&home, exe_a).unwrap();
-        assert_eq!(where_msg, format!(r"~\.claude\skills{}~\.agents\skills", tr(" 和 ", " and ")));
+        assert_eq!(
+            where_msg,
+            format!(
+                "{}{}{}",
+                skill::display_skill_dir(".claude"),
+                tr(" 和 ", " and "),
+                skill::display_skill_dir(".agents")
+            )
+        );
         assert_eq!(skill_state_in(&home, exe_a), SkillState::Installed);
         assert_eq!(skill_state_in(&home, exe_b), SkillState::Outdated);
 

@@ -505,12 +505,11 @@ fn texts(layout: &MonLayout) -> Vec<String> {
 }
 
 #[test]
-fn mac_host_menus_offer_no_virtual_displays_or_ctrl_alt_del() {
+fn mac_host_menus_support_virtual_displays_while_keeping_mac_rules() {
     let mut st = test_state();
     let mut look = test_look();
     look.host_mac = true;
     for m in &mut look.monitor_list {
-        m.is_virtual = false;
         m.dpi_percent = 0;
         m.dpi_min_percent = 0;
         m.dpi_max_percent = 0;
@@ -520,16 +519,30 @@ fn mac_host_menus_offer_no_virtual_displays_or_ctrl_alt_del() {
     let hits = paint_hits(&mon, &st);
     assert_eq!(hits.iter().filter(|(a, _)| matches!(a, MonAction::SelectMonitor(..))).count(), 3);
     assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::PullWindow(_))));
+    assert!(hits.iter().any(|(a, _)| *a == MonAction::OpenCreate));
+    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1")));
+    assert!(hits.iter().any(|(a, _)| *a == MonAction::ToggleRememberVdisplays));
     assert!(!hits.iter().any(|(a, _)| matches!(
         a,
-        MonAction::OpenCreate
-            | MonAction::CloseVirtual(_)
-            | MonAction::Detach(..)
-            | MonAction::ToggleRememberVdisplays
+        MonAction::Detach(..)
             | MonAction::SetMonitorDpi(..)
             | MonAction::ToggleRememberMonitorDpi
+            | MonAction::InstallDriver
     )));
-    assert!(!texts(&mon).iter().any(|t| t.contains("虚拟") || t.contains("Virtual")));
+
+    // Headless Mac with installed virtual display support offers virtual display creation.
+    let no_disp = no_display_card_layout(&px, &st, &look, &PAL_DARK);
+    assert!(paint_hits(&no_disp, &st).iter().any(|(a, _)| *a == MonAction::OpenNoDisplayCreate));
+
+    // When virtual display support is unavailable on Mac, never offer Windows driver install.
+    look.vdriver_status = crate::proto::VDRIVER_NOT_INSTALLED;
+    let no_disp_unavail = no_display_card_layout(&px, &st, &look, &PAL_DARK);
+    assert!(!paint_hits(&no_disp_unavail, &st).iter().any(|(a, _)| *a == MonAction::InstallDriver));
+    st.mon_view = MonView::Create;
+    let create_unavail = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
+    assert!(!paint_hits(&create_unavail, &st).iter().any(|(a, _)| *a == MonAction::InstallDriver));
+    st.mon_view = MonView::List;
+    look.vdriver_status = crate::proto::VDRIVER_INSTALLED;
 
     // The privacy screen of a Mac covers every display: switching stays open.
     look.privacy_screen = true;
@@ -748,7 +761,7 @@ fn mac_host_monitor_menu_uses_primary_flag_for_labels() {
     look.monitor_list[1].is_virtual = false;
     look.monitor_list[1].primary = true;
     let px = |v: i32| v;
-    let layout = mac_host::monitor_menu_layout(&px, &st, &look, &PAL_DARK);
+    let layout = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
     let labels = texts(&layout);
     assert!(labels.iter().any(|t| t == tr("屏幕 1", "Display 1")), "labels: {labels:?}");
     assert!(labels.iter().any(|t| t == tr("主屏 2", "Primary 2")), "labels: {labels:?}");

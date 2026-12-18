@@ -31,7 +31,6 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use crate::{
     gdi::{Canvas, rect, rgb},
     i18n::{is_en, tr},
-    proto::WindowDesc,
     window,
 };
 

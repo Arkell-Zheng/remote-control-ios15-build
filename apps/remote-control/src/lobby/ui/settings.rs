@@ -317,11 +317,19 @@ impl App {
                 theme_toast = Some(tr("已复制本机设备 ID", "Device ID copied").into());
             }
             let cur_lang = i18n::pref();
-            Item::new(Lead::Icon(ic::GLOBE), tr("语言", "Language"))
-                .desc(tr(
+            let lang_desc = if cfg!(target_os = "macos") {
+                tr(
+                    "界面显示语言（默认跟随 macOS 系统语言）",
+                    "Interface language (Auto follows macOS language)",
+                )
+            } else {
+                tr(
                     "界面显示语言（默认跟随 Windows 系统语言）",
                     "Interface language (Auto follows Windows UI language)",
-                ))
+                )
+            };
+            Item::new(Lead::Icon(ic::GLOBE), tr("语言", "Language"))
+                .desc(lang_desc)
                 .right_width(276.0)
                 .show(ui, |ui| {
                     let prefs = [LangPref::En, LangPref::Zh, LangPref::Auto];
@@ -332,11 +340,19 @@ impl App {
                     }
                 });
             let cur_theme = theme::pref();
-            Item::new(Lead::Icon(ic::THEME), tr("主题", "Theme"))
-                .desc(tr(
+            let theme_desc = if cfg!(target_os = "macos") {
+                tr(
+                    "界面外观（默认跟随 macOS 系统主题）",
+                    "Interface appearance (Auto follows macOS appearance)",
+                )
+            } else {
+                tr(
                     "界面外观（默认跟随 Windows 系统主题）",
                     "Interface appearance (Auto follows Windows theme)",
-                ))
+                )
+            };
+            Item::new(Lead::Icon(ic::THEME), tr("主题", "Theme"))
+                .desc(theme_desc)
                 .right_width(220.0)
                 .show(ui, |ui| {
                     let prefs = [ThemePref::Light, ThemePref::Dark, ThemePref::Auto];
@@ -1229,9 +1245,18 @@ impl App {
                 // The hint, with the command in the code font.
                 let (before, after) = if is_en() { ("Run ", " on your relay server to get a relay code") } else { ("在自建中转服务器上运行 ", " 获取中转码") };
                 let fmt = |f: FontId| TextFormat { font_id: f, color: c.text2, line_height: Some(17.4), ..Default::default() };
+                let mono_fmt = if cfg!(target_os = "macos") {
+                    // Menlo has line_gap=0 (row_h≈14pt at 12pt) while Hiragino uses
+                    // y_offset_factor=0.25; letting epaint center Menlo within the
+                    // 17.4pt row aligns it with adjacent Hiragino text without shifting
+                    // standalone monospace pills/descenders globally.
+                    TextFormat { font_id: FontId::monospace(12.0), color: c.text2, valign: Align::Center, ..Default::default() }
+                } else {
+                    fmt(FontId::monospace(12.0))
+                };
                 let mut job = LayoutJob::default();
                 job.append(before, 0.0, fmt(font(12.0)));
-                job.append("rc-relay ui", 0.0, fmt(FontId::monospace(12.0)));
+                job.append("rc-relay ui", 0.0, mono_fmt);
                 job.append(after, 0.0, fmt(font(12.0)));
                 let g = ui.painter().layout_job(job);
                 ui.painter().galley(pos2(rect.left() + 48.0, top + 32.0 + 5.0), g, c.text2);
@@ -1264,7 +1289,11 @@ impl App {
         let vd_resp = group_highlighted(ui, vd_hi, |ui| {
             let c = pal();
             // The driver line: its title with a "?" that opens what it is for.
-            let drv_title = tr("虚拟屏驱动", "Virtual Display Driver");
+            let drv_title = if cfg!(target_os = "macos") {
+                tr("系统虚拟屏", "Built-in Virtual Display")
+            } else {
+                tr("虚拟屏驱动", "Virtual Display Driver")
+            };
             let help_open = self.vdisp_info_open && !failed;
             let mut line = Item::new(Lead::Icon(ic::DESKTOP), drv_title).first(true).right_width(300.0);
             if !failed {
@@ -1274,13 +1303,19 @@ impl App {
                 if busy {
                     Btn::new(tr("处理中…", "Working…")).busy().enabled(false).show(ui);
                 } else if installed {
+                    #[cfg(not(target_os = "macos"))]
                     if Btn::new(tr("卸载", "Uninstall")).look(Look::Ghost).show(ui).clicked() {
                         self.b.vdisplay_driver(false, snap.service);
                     }
-                    ui.label(RichText::new(tr("已安装", "Installed")).font(font(13.0)).color(c.green));
+                    let ready = if cfg!(target_os = "macos") {
+                        tr("系统内置 · 已就绪", "Built-in · Ready")
+                    } else {
+                        tr("已安装", "Installed")
+                    };
+                    ui.label(RichText::new(ready).font(font(13.0)).color(c.green));
                 } else if failed {
                     let mut btn = Btn::new(tr("重试", "Retry")).look(Look::Primary);
-                    if !snap.service {
+                    if !cfg!(target_os = "macos") && !snap.service {
                         btn = btn.icon(ic::SHIELD);
                     }
                     if btn.show(ui).clicked() {
@@ -1289,7 +1324,18 @@ impl App {
                     if icon_button(ui, ic::INFO, 28.0, 14.0, tr("查看失败原因", "Show failure details"), false).clicked() {
                         self.vdisp_err_open = !self.vdisp_err_open;
                     }
-                    ui.label(RichText::new(tr("安装失败", "Failed")).font(font(13.0)).color(c.danger));
+                    let failed_lbl = if cfg!(target_os = "macos") {
+                        tr("不可用", "Unavailable")
+                    } else {
+                        tr("安装失败", "Failed")
+                    };
+                    ui.label(RichText::new(failed_lbl).font(font(13.0)).color(c.danger));
+                } else if cfg!(target_os = "macos") && vd.is_none() {
+                    ui.label(RichText::new(tr("检测中…", "Checking…")).font(font(13.0)).color(c.text2));
+                } else if cfg!(target_os = "macos") {
+                    if Btn::new(tr("重新检测", "Re-check")).look(Look::Normal).show(ui).clicked() {
+                        self.b.vdisplay_driver(true, snap.service);
+                    }
                 } else {
                     let mut btn = Btn::new(tr("安装", "Install")).look(Look::Primary);
                     if !snap.service {
@@ -1306,10 +1352,17 @@ impl App {
 
             // `.vd-help`: what the driver is for, on a faint band (slides down).
             reveal(ui, Id::new("vd-help"), help_open, 0.0, |ui| {
-                let info_text = tr(
-                    "安装后支持：\n· 未连接显示器或笔记本合盖时，仍可远程查看桌面\n· 为电脑添加虚拟屏，将其他设备用作副屏\n如无需要，可不安装",
-                    "Enables:\n· Remote desktop even with no monitor or laptop lid closed\n· Extra virtual displays for phones or other PCs as side screens\nOptional if you don't need it",
-                );
+                let info_text = if cfg!(target_os = "macos") {
+                    tr(
+                        "支持：\n· 未连接显示器或合盖时，仍可远程查看桌面\n· 为 Mac 添加虚拟屏，将其他设备用作副屏\n使用 macOS 系统内置能力，无需额外安装驱动",
+                        "Supports:\n· Remote desktop even with no monitor or lid closed\n· Extra virtual displays for phones or other devices as side screens\nUses macOS built-in display APIs — no extra driver needed",
+                    )
+                } else {
+                    tr(
+                        "安装后支持：\n· 未连接显示器或笔记本合盖时，仍可远程查看桌面\n· 为电脑添加虚拟屏，将其他设备用作副屏\n如无需要，可不安装",
+                        "Enables:\n· Remote desktop even with no monitor or laptop lid closed\n· Extra virtual displays for phones or other PCs as side screens\nOptional if you don't need it",
+                    )
+                };
                 let lines: Vec<&str> = info_text.lines().collect();
                 let (body, last) = lines.split_at(lines.len().saturating_sub(1));
                 let hide = set_band(ui, &body.join("\n"), c.text2, last.first().copied().unwrap_or(""), tr("收起", "Hide"));
@@ -1319,7 +1372,11 @@ impl App {
             });
             reveal(ui, Id::new("vd-err"), failed && self.vdisp_err_open, 0.0, |ui| {
                 let msg = if fail_err.is_empty() {
-                    tr("安装未完成，可尝试以管理员身份运行 remote-control vdisplay install", "Install did not complete; try running remote-control vdisplay install as administrator").to_string()
+                    if cfg!(target_os = "macos") {
+                        tr("当前系统未能启用内置虚拟屏，请确认 macOS 版本支持并重试", "Built-in virtual display is unavailable on this Mac; check your macOS version and try again").to_string()
+                    } else {
+                        tr("安装未完成，可尝试以管理员身份运行 remote-control vdisplay install", "Install did not complete; try running remote-control vdisplay install as administrator").to_string()
+                    }
                 } else {
                     fail_err.to_string()
                 };
@@ -1477,7 +1534,12 @@ impl App {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.add_space(-6.0);
-                        ui.label(RichText::new(tr("手动关闭前一直保留，重启后自动恢复", "Kept until closed; auto-restored on reboot")).size(11.5).color(c.text2));
+                        let persist_note = if cfg!(target_os = "macos") {
+                            tr("手动关闭前一直保留，重启软件后自动恢复", "Kept until closed; auto-restored on app restart")
+                        } else {
+                            tr("手动关闭前一直保留，重启后自动恢复", "Kept until closed; auto-restored on reboot")
+                        };
+                        ui.label(RichText::new(persist_note).size(11.5).color(c.text2));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             if Btn::new(tr("创建", "Create")).look(Look::Primary).height(30.0).enabled(!busy && spec_ok.is_ok()).show(ui).clicked()

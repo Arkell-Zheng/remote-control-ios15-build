@@ -85,8 +85,15 @@ pub(crate) enum PrivacyRequest {
     Automatic,
 }
 
-pub(crate) fn confirmed_headless(_vd: Option<&VirtualDisplayManager>) -> Result<bool> {
-    Err(vdisplay::unsupported())
+pub(crate) fn confirmed_headless(vd: Option<&VirtualDisplayManager>) -> Result<bool> {
+    let list = crate::monitors::observe_preflight()?;
+    let vdisp_ids: Vec<u32> = vd
+        .map(|m| m.list().into_iter().map(|d| d.target_id).collect())
+        .unwrap_or_default();
+    let has_physical = list.iter().any(|m| {
+        m.name.parse::<u32>().ok().is_none_or(|id| !vdisp_ids.contains(&id))
+    });
+    Ok(!has_physical)
 }
 
 /// A saved custom size without permission to auto-create a headless display
@@ -128,7 +135,7 @@ pub(crate) fn restore_incomplete() -> &'static str {
 }
 
 fn no_virtual_displays() -> anyhow::Error {
-    vdisplay::unsupported()
+    anyhow!("{}", tr("这台 Mac 不支持此操作", "This operation is not supported on this Mac"))
 }
 
 /// The helper either never started or was confirmed gone before it became ready.
@@ -578,54 +585,60 @@ impl PrivacyController {
 
     pub(crate) fn create_local_display(
         &self,
-        _vd: &VirtualDisplayManager,
-        _w: u16,
-        _h: u16,
-        _hz: u16,
+        vd: &VirtualDisplayManager,
+        w: u16,
+        h: u16,
+        hz: u16,
     ) -> Result<VirtualDisplayInfo> {
-        Err(no_virtual_displays())
+        vd.add_persistent(w, h, hz)
     }
 
     pub(crate) fn close_local_display(
         &self,
-        _vd: &VirtualDisplayManager,
-        _id: &str,
+        vd: &VirtualDisplayManager,
+        id: &str,
     ) -> Result<VirtualDisplayInfo> {
-        Err(no_virtual_displays())
+        vd.close_by_id(id)
     }
 
     pub(crate) fn restore_remembered_displays(
         &self,
-        _vd: &VirtualDisplayManager,
-        _peer: &str,
-        _name: &str,
-        _req: &[VdisplaySpec],
-        _cancelled: impl Fn() -> bool,
+        vd: &VirtualDisplayManager,
+        peer: &str,
+        name: &str,
+        req: &[VdisplaySpec],
+        cancelled: impl Fn() -> bool,
     ) -> vdisplay::RestoreOutcome {
-        vdisplay::RestoreOutcome { snapshot: Vec::new(), error: Some(vdisplay::Unsupported.to_string()) }
+        vd.restore_remote_displays(peer, name, req, cancelled, |spec| {
+            vd.add_remote(peer, name, DisplayKind::Temporary, spec.width, spec.height, spec.hz, spec.dpi_percent)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn create_display(
         &self,
-        _vd: &VirtualDisplayManager,
-        _peer_id: &str,
-        _peer_name: &str,
-        _kind: DisplayKind,
-        _width: u16,
-        _height: u16,
-        _hz: u16,
-        _dpi_percent: u16,
+        vd: &VirtualDisplayManager,
+        peer_id: &str,
+        peer_name: &str,
+        kind: DisplayKind,
+        width: u16,
+        height: u16,
+        hz: u16,
+        dpi_percent: u16,
     ) -> Result<VirtualDisplayInfo> {
-        Err(no_virtual_displays())
+        vd.add_remote(peer_id, peer_name, kind, width, height, hz, dpi_percent)
     }
 
-    pub fn close_display_if_present(&self, _vd: &VirtualDisplayManager, _id: &str, _before: impl FnOnce()) -> Result<Option<VirtualDisplayInfo>> {
-        Err(no_virtual_displays())
+    pub fn close_display_if_present(&self, vd: &VirtualDisplayManager, id: &str, before: impl FnOnce()) -> Result<Option<VirtualDisplayInfo>> {
+        if !vd.list().iter().any(|d| d.id.eq_ignore_ascii_case(id)) {
+            return Ok(None);
+        }
+        before();
+        vd.close_by_id_if_present(id)
     }
 
-    pub fn close_display_by_slot(&self, _vd: &VirtualDisplayManager, _slot: u8) -> Result<VirtualDisplayInfo> {
-        Err(no_virtual_displays())
+    pub fn close_display_by_slot(&self, vd: &VirtualDisplayManager, slot: u8) -> Result<VirtualDisplayInfo> {
+        vd.close_by_slot(slot)
     }
 
     /// Nothing to put back after a crash: the cover is a process, and it

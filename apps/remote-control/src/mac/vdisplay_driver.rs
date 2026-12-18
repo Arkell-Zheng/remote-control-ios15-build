@@ -1,21 +1,335 @@
-//! macOS: no virtual display driver to install.
+//! macOS built-in virtual display backend powered by CoreGraphics'
+//! `CGVirtualDisplay` Objective-C API (macOS 11+).
+//!
+//! No external kernel extension or driver installation is required: the
+//! classes are resolved dynamically at runtime via `AnyClass::get`, and each
+//! virtual display lives as long as its retained `CGVirtualDisplay` instance
+//! is held. Dropping `VirtualDisplayHandle` releases the Objective-C object
+//! and destroys the virtual display cleanly.
 
 #![allow(dead_code)]
 
-use anyhow::{Result, bail};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, anyhow, bail};
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchRetained};
+use objc2::{
+    msg_send,
+    rc::{Retained, autoreleasepool},
+    runtime::{AnyClass, AnyObject},
+    sel,
+};
+use objc2_core_foundation::{CGPoint, CGSize};
+use objc2_foundation::{NSArray, NSString};
+
+use crate::{
+    log,
+    macsys::{self, CGDirectDisplayID},
+};
+
+/// Distinct vendor/product IDs so our virtual displays are recognizable.
+pub(crate) const RC_VIRTUAL_VENDOR_ID: u32 = 0x5243; // "RC"
+pub(crate) const RC_VIRTUAL_PRODUCT_ID: u32 = 0x5644; // "VD"
+
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+// Ensure CoreGraphics is linked so the runtime classes are always loaded.
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {}
+
+struct VirtualDisplayClasses {
+    display: &'static AnyClass,
+    descriptor: &'static AnyClass,
+    settings: &'static AnyClass,
+    mode: &'static AnyClass,
+}
+
+fn lookup_classes() -> Option<VirtualDisplayClasses> {
+    Some(VirtualDisplayClasses {
+        display: AnyClass::get(c"CGVirtualDisplay")?,
+        descriptor: AnyClass::get(c"CGVirtualDisplayDescriptor")?,
+        settings: AnyClass::get(c"CGVirtualDisplaySettings")?,
+        mode: AnyClass::get(c"CGVirtualDisplayMode")?,
+    })
+}
 
 pub fn is_elevated() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Built-in macOS CoreGraphics virtual displays require no driver install;
+/// returns `true` whenever the `CGVirtualDisplay*` classes are present.
 pub fn driver_installed() -> bool {
-    false
+    lookup_classes().is_some()
 }
 
 pub fn install_driver() -> Result<()> {
-    bail!("virtual displays are not supported on macOS yet")
+    if driver_installed() {
+        return Ok(());
+    }
+    bail!(
+        "{}",
+        crate::i18n::tr(
+            "当前 macOS 系统未提供内置虚拟屏 API (CGVirtualDisplay)",
+            "Built-in macOS virtual display API (CGVirtualDisplay) is unavailable on this system",
+        )
+    )
 }
 
 pub fn uninstall_driver() -> Result<()> {
-    Ok(())
+    bail!(
+        "{}",
+        crate::i18n::tr(
+            "macOS 使用系统内置虚拟屏，无需也不支持卸载",
+            "macOS uses built-in system virtual displays and cannot be uninstalled",
+        )
+    )
+}
+
+/// Retained handle to a live `CGVirtualDisplay`.
+///
+/// Releasing the Objective-C object on `Drop` immediately tears down the
+/// virtual display in WindowServer / CoreGraphics.
+pub(crate) struct VirtualDisplayHandle {
+    /// Retained `CGVirtualDisplay *` (+1 refcount owned by this handle).
+    raw_display: *mut AnyObject,
+    _queue: DispatchRetained<DispatchQueue>,
+    display_id: CGDirectDisplayID,
+    terminated: Arc<AtomicBool>,
+}
+
+// `CGVirtualDisplay` is reference-counted by the Objective-C runtime and safe
+// to move across threads and release on any thread.
+unsafe impl Send for VirtualDisplayHandle {}
+unsafe impl Sync for VirtualDisplayHandle {}
+
+impl VirtualDisplayHandle {
+    pub(crate) fn display_id(&self) -> CGDirectDisplayID {
+        self.display_id
+    }
+
+    pub(crate) fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for VirtualDisplayHandle {
+    fn drop(&mut self) {
+        if !self.raw_display.is_null() {
+            let ptr = std::mem::replace(&mut self.raw_display, std::ptr::null_mut());
+            autoreleasepool(|_| unsafe {
+                drop(Retained::from_raw(ptr));
+            });
+        }
+    }
+}
+
+/// Computes `(hidpi_flag, mode_width, mode_height)` for `CGVirtualDisplaySettings`.
+///
+/// When `dpi_percent >= 150` and dimensions are at least 1440p (`long >= 2560`,
+/// `short >= 1440`, landscape or portrait) with even width/height, we enable
+/// HiDPI (`hiDPI = 1`) and pass half-resolution point dimensions so WindowServer
+/// backs the display with the full `width x height` pixel framebuffer at 2x scale.
+/// Smaller resolutions (such as 1920x1080) stay at 1x because WindowServer
+/// silently downgrades them from 2x HiDPI.
+pub(crate) fn mode_params(width: u16, height: u16, dpi_percent: u16) -> (u32, u32, u32) {
+    let long = width.max(height);
+    let short = width.min(height);
+    let hidpi = dpi_percent >= 150
+        && long >= 2560
+        && short >= 1440
+        && width % 2 == 0
+        && height % 2 == 0;
+    if hidpi {
+        (1, (width / 2) as u32, (height / 2) as u32)
+    } else {
+        (0, width as u32, height as u32)
+    }
+}
+
+/// Computes a sensible physical screen size in millimeters (~96 logical PPI,
+/// yielding ~23" for 1080p 1x or 4K 2x HiDPI).
+pub(crate) fn size_in_millimeters(width: u16, height: u16, hidpi: bool) -> CGSize {
+    let scale = if hidpi { 2.0 } else { 1.0 };
+    let logical_w = (width as f64) / scale;
+    let logical_h = (height as f64) / scale;
+    CGSize {
+        width: (logical_w * 25.4 / 96.0).round().max(100.0),
+        height: (logical_h * 25.4 / 96.0).round().max(100.0),
+    }
+}
+
+/// Creates a live `CGVirtualDisplay`, applies the requested resolution/refresh
+/// mode, and waits until CoreGraphics reports it in `CGGetActiveDisplayList`.
+pub(crate) fn create_virtual_display(
+    name: &str,
+    serial: u32,
+    width: u16,
+    height: u16,
+    hz: u16,
+    dpi_percent: u16,
+    on_terminated: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<VirtualDisplayHandle> {
+    let classes = lookup_classes().ok_or_else(|| {
+        anyhow!(
+            "{}",
+            crate::i18n::tr(
+                "当前 macOS 系统未提供内置虚拟屏 API (CGVirtualDisplay)",
+                "Built-in macOS virtual display API (CGVirtualDisplay) is unavailable",
+            )
+        )
+    })?;
+
+    let (hidpi, mode_w, mode_h) = mode_params(width, height, dpi_percent);
+    let size_mm = size_in_millimeters(width, height, hidpi != 0);
+    let queue_label = format!("com.rc.vdisplay.{serial}");
+    let queue = DispatchQueue::new(&queue_label, None);
+    let terminated = Arc::new(AtomicBool::new(false));
+    let terminated_cb = terminated.clone();
+
+    let handle = autoreleasepool(|_| -> Result<VirtualDisplayHandle> {
+        unsafe {
+            let desc_alloc: *mut AnyObject = msg_send![classes.descriptor, alloc];
+            let desc_ptr: *mut AnyObject = msg_send![desc_alloc, init];
+            let desc = Retained::from_raw(desc_ptr)
+                .ok_or_else(|| anyhow!("CGVirtualDisplayDescriptor init returned nil"))?;
+
+            let ns_name = NSString::from_str(name);
+            let _: () = msg_send![&*desc, setName: &*ns_name];
+            let _: () = msg_send![&*desc, setMaxPixelsWide: width as u32];
+            let _: () = msg_send![&*desc, setMaxPixelsHigh: height as u32];
+            let _: () = msg_send![&*desc, setSizeInMillimeters: size_mm];
+            let _: () = msg_send![&*desc, setVendorID: RC_VIRTUAL_VENDOR_ID];
+            let _: () = msg_send![&*desc, setProductID: RC_VIRTUAL_PRODUCT_ID];
+            let _: () = msg_send![&*desc, setSerialNum: serial];
+            let has_serial_number: bool = msg_send![&*desc, respondsToSelector: sel!(setSerialNumber:)];
+            if has_serial_number {
+                let _: () = msg_send![&*desc, setSerialNumber: serial];
+            }
+            // Standard sRGB color primaries & D65 white point.
+            let _: () = msg_send![&*desc, setRedPrimary: CGPoint { x: 0.64, y: 0.33 }];
+            let _: () = msg_send![&*desc, setGreenPrimary: CGPoint { x: 0.30, y: 0.60 }];
+            let _: () = msg_send![&*desc, setBluePrimary: CGPoint { x: 0.15, y: 0.06 }];
+            let _: () = msg_send![&*desc, setWhitePoint: CGPoint { x: 0.3127, y: 0.3290 }];
+
+            let queue_ptr = (&*queue as *const DispatchQueue).cast::<AnyObject>();
+            let _: () = msg_send![&*desc, setQueue: queue_ptr];
+
+            let block = RcBlock::new(move |_display: *mut AnyObject, _error: *mut AnyObject| {
+                terminated_cb.store(true, Ordering::Release);
+                log!("vdisplay: macOS terminated virtual display (serial={serial:#x})");
+                if let Some(cb) = &on_terminated {
+                    cb();
+                }
+            });
+            let _: () = msg_send![&*desc, setTerminationHandler: &*block];
+
+            let disp_alloc: *mut AnyObject = msg_send![classes.display, alloc];
+            let disp_ptr: *mut AnyObject = msg_send![disp_alloc, initWithDescriptor: &*desc];
+            let disp = Retained::from_raw(disp_ptr)
+                .ok_or_else(|| anyhow!("CGVirtualDisplay initWithDescriptor returned nil"))?;
+
+            let settings_alloc: *mut AnyObject = msg_send![classes.settings, alloc];
+            let settings_ptr: *mut AnyObject = msg_send![settings_alloc, init];
+            let settings = Retained::from_raw(settings_ptr)
+                .ok_or_else(|| anyhow!("CGVirtualDisplaySettings init returned nil"))?;
+
+            let _: () = msg_send![&*settings, setHiDPI: hidpi];
+
+            let mode_alloc: *mut AnyObject = msg_send![classes.mode, alloc];
+            let mode_ptr: *mut AnyObject = msg_send![
+                mode_alloc,
+                initWithWidth: mode_w,
+                height: mode_h,
+                refreshRate: hz as f64,
+            ];
+            let mode = Retained::from_raw(mode_ptr)
+                .ok_or_else(|| anyhow!("CGVirtualDisplayMode init returned nil"))?;
+            let modes = NSArray::from_retained_slice(&[mode]);
+            let _: () = msg_send![&*settings, setModes: &*modes];
+
+            let applied: bool = msg_send![&*disp, applySettings: &*settings];
+            if !applied {
+                bail!("CGVirtualDisplay applySettings failed for {width}x{height}@{hz}Hz (hiDPI={hidpi})");
+            }
+
+            let display_id: CGDirectDisplayID = msg_send![&*disp, displayID];
+            if display_id == 0 {
+                bail!("CGVirtualDisplay returned displayID 0");
+            }
+
+            Ok(VirtualDisplayHandle {
+                raw_display: Retained::into_raw(disp),
+                _queue: queue,
+                display_id,
+                terminated,
+            })
+        }
+    })?;
+
+    // Wait briefly until CoreGraphics surfaces the new display in the active list
+    // with non-zero bounds, matching Windows' post-attach confirmation.
+    let deadline = Instant::now() + ATTACH_TIMEOUT;
+    loop {
+        if handle.is_terminated() {
+            bail!("virtual display {} was terminated during startup", handle.display_id);
+        }
+        if is_display_active_and_ready(handle.display_id) {
+            return Ok(handle);
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for macOS virtual display {} ({width}x{height}@{hz}Hz) to become active",
+                handle.display_id
+            );
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+pub(crate) fn is_display_active_and_ready(display_id: CGDirectDisplayID) -> bool {
+    let Ok(active) = macsys::try_active_displays() else {
+        return false;
+    };
+    if !active.contains(&display_id) {
+        return false;
+    }
+    let bounds = macsys::display_bounds(display_id);
+    if bounds.width() <= 0 || bounds.height() <= 0 {
+        return false;
+    }
+    unsafe {
+        let mode = macsys::CGDisplayCopyDisplayMode(display_id);
+        if mode.is_null() {
+            return false;
+        }
+        let pw = macsys::CGDisplayModeGetPixelWidth(mode);
+        let ph = macsys::CGDisplayModeGetPixelHeight(mode);
+        macsys::CGDisplayModeRelease(mode);
+        pw > 0 && ph > 0
+    }
+}
+
+/// Polls until `display_id` disappears from `CGGetActiveDisplayList` or `timeout` elapses.
+pub(crate) fn wait_display_removed(display_id: CGDirectDisplayID, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match macsys::try_active_displays() {
+            Ok(active) if !active.contains(&display_id) => return true,
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
 }

@@ -37,7 +37,6 @@ use crate::{
     video_tx::VideoTx,
 };
 
-#[cfg(windows)]
 use crate::{
     proto::{VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED},
     vdisplay::DriverState,
@@ -468,7 +467,6 @@ pub struct Hello {
     pub restore_vdisplays: Vec<VdisplaySpec>,
 }
 
-#[cfg(windows)]
 fn driver_status_msg(state: DriverState) -> Msg {
     match state {
         DriverState::NotInstalled => Msg::VirtualDisplayDriverStatus { status: VDRIVER_NOT_INSTALLED, error: String::new() },
@@ -1047,9 +1045,6 @@ async fn stream(
         }
     }
 
-    #[cfg(target_os = "macos")]
-    let driver_ready = false;
-    #[cfg(windows)]
     let init_driver_state = match &vdisplay {
         Some(vd) => {
             let vd = vd.clone();
@@ -1059,9 +1054,8 @@ async fn stream(
         }
         None => DriverState::NotInstalled,
     };
-    #[cfg(windows)]
     let driver_ready = init_driver_state == DriverState::Installed;
-    let supports_vdisplay_memory = cfg!(windows) && allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
+    let supports_vdisplay_memory = cfg!(any(windows, target_os = "macos")) && allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
     let want_vdisplay_restore = supports_vdisplay_memory
         && !rdp_active
         && !hello.restore_vdisplays.is_empty()
@@ -1194,10 +1188,8 @@ async fn stream(
         // Windows only renders the Winlogon lock/login UI on the primary display.
         crate::monitors::set_wanted_id(&sh.monitors, Some(primary.id.clone()), false);
     } else if cfg!(target_os = "macos") {
-        // A Mac privacy cover has no fixed target. A missing remembered screen
-        // must still go through the capture thread's replacement confirmation.
         #[cfg(target_os = "macos")]
-        crate::monitors::set_preferred_id(&sh.monitors, last_id.to_owned());
+        apply_mac_initial_selection(&sh.monitors, last_id, first_restored);
     } else if !last_id.is_empty()
         && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
     {
@@ -1288,13 +1280,7 @@ async fn stream(
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
     let lock_keys = !read_only && hello.caps & crate::proto::CAN_LOCK_KEYS != 0;
     if lock_keys { let _ = wtx.send(Msg::LockKeysReady); }
-    #[cfg(windows)]
     let _ = wtx.send(driver_status_msg(init_driver_state));
-    #[cfg(target_os = "macos")]
-    if !hello.restore_vdisplays.is_empty() {
-        let _ = wtx.send(crate::vdisplay::unsupported_message());
-    }
-    #[cfg(windows)]
     if supports_vdisplay_memory && !want_vdisplay_restore {
         let initial_snap = if let Some(vd) = vdisplay.clone() {
             let (cid, req) = (peer_id.clone(), hello.restore_vdisplays.clone());
@@ -1369,7 +1355,6 @@ async fn stream(
                     if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    #[cfg(windows)]
                     let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Snapshot(out.snapshot)));
                     if let Some(message) = out.error {
                         let _ = wtx.send(Msg::VirtualDisplayError { message });
@@ -2067,9 +2052,6 @@ async fn control_loop(
                 Msg::GamepadDriverInstall => Msg::GamepadDriverStatus {
                     status: crate::proto::GDRIVER_FAILED, error: error.into(),
                 },
-                #[cfg(target_os = "macos")]
-                Msg::VirtualDisplayDriverInstall => Msg::VirtualDisplayError { message: error.into() },
-                #[cfg(windows)]
                 Msg::VirtualDisplayDriverInstall => Msg::VirtualDisplayDriverStatus {
                     status: VDRIVER_FAILED, error: error.into(),
                 },
@@ -2354,6 +2336,8 @@ async fn control_loop(
                 }
                 match res {
                     Ok(Ok(closed)) => {
+                        #[cfg(target_os = "macos")]
+                        let was_closed = closed.is_some();
                         if supports_vdisplay_memory
                             && let Some(info) = closed
                             && info.kind == DisplayKind::Temporary
@@ -2362,6 +2346,10 @@ async fn control_loop(
                             let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Closed {
                                 id: info.id,
                             }));
+                        }
+                        #[cfg(target_os = "macos")]
+                        if was_closed && sh.monitors.clear_selected_if_unpinned(&closed_id) {
+                            sh.notify_wake();
                         }
                         let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         close_detached_for_display(&closed_id);
@@ -2375,11 +2363,6 @@ async fn control_loop(
                     }
                 }
             }
-            #[cfg(target_os = "macos")]
-            Msg::VirtualDisplayDriverInstall if shared_services => {
-                let _ = wtx.send(crate::vdisplay::unsupported_message());
-            }
-            #[cfg(windows)]
             Msg::VirtualDisplayDriverInstall if shared_services => {
                 let Some(vd) = vdisplay.cloned() else {
                     let _ = wtx.send(Msg::VirtualDisplayDriverStatus {
@@ -2491,6 +2474,9 @@ async fn control_loop(
                             #[cfg(target_os = "macos")]
                             if let Some((epoch, screen)) = previous && sh.uncovered_output() == Some(screen) {
                                 privacy.resume_failed_cover(&e, epoch, &sh.output, generation | 1);
+                                if sh.output.permits(sh.output.generation()) {
+                                    let _ = sh.monitors.restore_privacy(|| Ok(()));
+                                }
                             }
                         }
                         Err(e) => {
@@ -2706,6 +2692,17 @@ async fn control_loop(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn apply_mac_initial_selection(monitors: &crate::monitors::Selection, last_id: &str, first_restored: Option<String>) {
+    if let Some(target) = first_restored {
+        crate::monitors::set_wanted_id(monitors, Some(target), false);
+    } else {
+        // A Mac privacy cover has no fixed target. A missing remembered screen
+        // must still go through the capture thread's replacement confirmation.
+        crate::monitors::set_preferred_id(monitors, last_id.to_owned());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Msg, NoDisplayHints, SessionConn, host_message_allowed, replace_session};
@@ -2738,6 +2735,18 @@ mod tests {
             assert_eq!(*sh.win_watch_wake.0.lock().unwrap(), 1);
             assert_eq!(done.load(Ordering::Acquire), count);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_initial_selection_honors_first_restored_over_last_id() {
+        let monitors = crate::monitors::Selection::default();
+        super::apply_mac_initial_selection(&monitors, "old-display", Some("vd-headless".into()));
+        assert_eq!(monitors.selection_ids(), (None, Some("vd-headless".into())));
+
+        let fallback = crate::monitors::Selection::default();
+        super::apply_mac_initial_selection(&fallback, "old-display", None);
+        assert_eq!(fallback.selection_ids(), (Some("old-display".into()), None));
     }
 
     #[cfg(target_os = "macos")]

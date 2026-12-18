@@ -538,7 +538,7 @@ impl Sh {
         let answer = match local {
             Some(n) => n.request(line),
             None => {
-                let seconds = if line == "vdisplay-recover" || line.starts_with("vdisplay-recover\t") || line.starts_with("vdisplay-close\t") { 30 } else { 1 };
+                let seconds = if line == "vdisplay-recover" || line.starts_with("vdisplay-recover\t") || line.starts_with("vdisplay-close\t") || line.starts_with("vdisplay-add\t") { 30 } else { 1 };
                 crate::pipe::call(node::PIPE, line, Duration::from_secs(seconds))?
             }
         };
@@ -1480,7 +1480,7 @@ impl Backend {
         b.sh.changed();
         let _ = std::thread::Builder::new().name("vdisplay-driver".into()).spawn(move || {
             b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
-            let res = if service_running || crate::vdisplay_driver::is_elevated() {
+            let res = if cfg!(target_os = "macos") || service_running || crate::vdisplay_driver::is_elevated() {
                 let cmd = if install { "vdisplay-install" } else { "vdisplay-uninstall" };
                 b.sh.request(cmd).map(|_| ())
             } else {
@@ -1488,7 +1488,9 @@ impl Backend {
             };
             match res {
                 Ok(()) => {
-                    let msg = if install {
+                    let msg = if cfg!(target_os = "macos") && install {
+                        crate::i18n::tr("系统虚拟屏已就绪", "Built-in virtual display ready")
+                    } else if install {
                         crate::i18n::tr("虚拟屏驱动已安装", "Virtual display driver installed")
                     } else {
                         crate::i18n::tr("虚拟屏驱动已卸载", "Virtual display driver uninstalled")

@@ -212,7 +212,7 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
         let scale = if m.dpi_percent == 0 { String::new() } else { format!(" · {}%", m.dpi_percent) };
         let title = format!("{name} · {}×{} · {} Hz{scale}", m.width, m.height, m.hz);
         rows.push(opt(title, Action::Display(idx, m.id.clone()), idx == s.current, s.can_switch && idx != s.current));
-        if !s.mac && m.is_virtual && !m.id.is_empty() {
+        if m.is_virtual && !m.id.is_empty() {
             let pending = s.closing.contains(&m.id);
             let title = if pending { format!("{name} · {}", tr("正在关闭…", "Closing…")) } else { name };
             closes.push(opt(title, Action::Close(m.id.clone()), false, s.input && !pending && (!s.privacy || (s.can_switch && idx != s.current))));
@@ -237,7 +237,7 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
             rows.push(opt(tr("记住缩放", "Remember Scale"), Action::RememberDpi, s.remember, s.input));
         }
     }
-    if !s.mac && s.input {
+    if s.input {
         if s.driver == VDRIVER_INSTALLED && virt >= HOST_VDISPLAY_LIMIT {
             rows.push(Row::Note(tr("新建虚拟显示器：已达到数量上限", "Create Virtual Display: limit reached").into()));
         } else if s.driver == VDRIVER_INSTALLED {
@@ -266,7 +266,7 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
                 ));
             }
             rows.push(group(tr("新建虚拟显示器", "Create Virtual Display"), choices));
-        } else {
+        } else if !s.mac {
             // As the Windows viewer: say so, and offer to install it there (toolbar.rs, InstallDriver).
             rows.push(Row::Note(
                 match s.driver {
@@ -284,6 +284,8 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
                 };
                 rows.push(opt(title, Action::InstallDriver, false, true));
             }
+        } else if s.driver == VDRIVER_FAILED {
+            rows.push(Row::Note(tr("对方 Mac 虚拟屏不可用", "Virtual displays unavailable on this Mac").into()));
         }
         if !closes.is_empty() {
             rows.push(group(tr("关闭虚拟显示器", "Close Virtual Display"), closes));
@@ -392,7 +394,10 @@ mod tests {
         assert!(!has(&rows, &|a, _, _| matches!(a, Action::Dpi(_, 100))));
         assert!(has(&rows, &|a, _, enabled| matches!(a, Action::Close(_)) && !enabled));
         s.mac = true;
-        assert!(!has(&displays(&s), &|a, _, _| matches!(a, Action::Dpi(..) | Action::Create(..) | Action::Close(_))));
+        let mac_rows = displays(&s);
+        assert!(!has(&mac_rows, &|a, _, _| matches!(a, Action::Dpi(..))));
+        assert!(has(&mac_rows, &|a, _, enabled| matches!(a, Action::Create(..)) && enabled));
+        assert!(has(&mac_rows, &|a, _, _| matches!(a, Action::Close(_))));
         s.mac = false;
         s.input = false;
         assert!(!has(&displays(&s), &|a, _, enabled| matches!(a, Action::Create(..) | Action::Dpi(..)) && enabled));

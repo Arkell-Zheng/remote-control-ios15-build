@@ -440,7 +440,7 @@ data class RcUiState(
     val touchMode: TouchMode = TouchMode.Trackpad,
     val nativeMultiTouch: Boolean = false,
     val hostSupportsMultiTouch: Boolean = false,
-    /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls; no virtual displays. */
+    /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls. */
     val hostMac: Boolean = false,
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),

@@ -939,8 +939,7 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
             }
         }
         Create(s, follow)
-            if !quality::host_mac()
-                && window::input()
+            if window::input()
                 && window::vdriver_status().0 == crate::proto::VDRIVER_INSTALLED =>
         {
             let (_, monitors) = window::monitors_list();

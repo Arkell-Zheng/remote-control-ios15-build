@@ -529,6 +529,18 @@ pub fn vdisplay(a: VdisplayArgs) -> Result<()> {
     }
 }
 
+fn vdisplay_driver_tag() -> &'static str {
+    if cfg!(target_os = "macos") { "系统内置" } else { "SudoVDA" }
+}
+
+fn vdisplay_installed_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "已安装 (系统内置)"
+    } else {
+        "已安装 (SudoVDA)"
+    }
+}
+
 fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
     if let Ok(raw) = node::call("vdisplay-status")
         && let Ok(body) = parse_node_reply(&raw)
@@ -538,7 +550,7 @@ fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
         let count: usize = f.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         let err = f.get(5).copied().unwrap_or("");
         let state_label = match state {
-            "installed" => "已安装 (SudoVDA)",
+            "installed" => vdisplay_installed_label(),
             "installing" => "安装中",
             "failed" => "安装失败",
             _ => "未安装",
@@ -555,7 +567,7 @@ fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
     let cfg = vdisplay::PersistentConfig::load(cfg_path);
     println!(
         "虚拟屏驱动: {}",
-        if installed { "已安装 (SudoVDA)" } else { "未安装" }
+        if installed { vdisplay_installed_label() } else { "未安装" }
     );
     println!("当前虚拟屏: 0 / {}（后台服务或主程序未运行）", vdisplay::MAX_VIRTUAL_DISPLAYS);
     if !cfg.displays.is_empty() {
@@ -565,14 +577,15 @@ fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
 }
 
 fn vdisplay_install() -> Result<()> {
+    let tag = vdisplay_driver_tag();
     if vdisplay_driver::driver_installed() {
         let _ = node::call("vdisplay-status");
-        println!("虚拟屏驱动已安装 (SudoVDA)");
+        println!("虚拟屏驱动已安装 ({tag})");
         return Ok(());
     }
     if let Ok(raw) = node::call("vdisplay-install") {
         if parse_node_reply(&raw).is_ok() {
-            println!("虚拟屏驱动安装成功 (SudoVDA)");
+            println!("虚拟屏驱动安装成功 ({tag})");
             return Ok(());
         }
         if !vdisplay_driver::is_elevated() {
@@ -582,7 +595,7 @@ fn vdisplay_install() -> Result<()> {
     if vdisplay_driver::is_elevated() {
         vdisplay_driver::install_driver()?;
         let _ = node::call("vdisplay-status");
-        println!("虚拟屏驱动安装成功 (SudoVDA)");
+        println!("虚拟屏驱动安装成功 ({tag})");
         return Ok(());
     }
     bail!("安装虚拟屏驱动需要管理员权限（请以管理员身份运行，或先安装后台服务）")
@@ -648,6 +661,9 @@ fn vdisplay_add(cfg_path: &std::path::Path, width: u16, height: u16, hz: u16) ->
         }
         Err(_) => {
             if !vdisplay_driver::driver_installed() {
+                if cfg!(target_os = "macos") {
+                    bail!("当前 macOS 系统不支持内置虚拟屏驱动");
+                }
                 bail!("未安装虚拟屏驱动（请先运行 remote-control vdisplay install）");
             }
             let mut cfg = vdisplay::PersistentConfig::load(cfg_path);

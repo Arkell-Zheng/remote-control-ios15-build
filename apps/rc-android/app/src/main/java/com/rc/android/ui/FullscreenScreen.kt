@@ -143,6 +143,7 @@ import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.StreamMeta
 import com.rc.android.model.TouchMode
+import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.state.RcViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -1428,7 +1429,7 @@ fun FullscreenScreen(
                         .background(Color(0xCC0B0C10)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (state.hostMac) {
+                    if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) {
                         MacNoDisplayHintContent(compact = false)
                     } else {
                         NoDisplayHintContent(

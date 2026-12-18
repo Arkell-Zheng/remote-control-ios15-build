@@ -33,7 +33,7 @@ pub struct Selection(Mutex<State>);
 /// A detached session is never admitted (see `privacy.rs`).
 impl Selection {
     pub fn detached(id: String) -> Self {
-        Self(Mutex::new(State { wanted_id: Some(id), ..Default::default() }))
+        Self(Mutex::new(State { wanted_id: Some(id), pinned: true, detached: true, ..Default::default() }))
     }
 
     /// No native touch on the Mac.
@@ -42,7 +42,11 @@ impl Selection {
     }
 
     pub fn is_detached(&self) -> bool {
-        false
+        self.0.lock().unwrap().detached
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.0.lock().unwrap().pinned
     }
 
     pub fn requires_exact_output(&self) -> bool {
@@ -52,6 +56,7 @@ impl Selection {
     /// Only a Windows host pins a private display; here it is a plain choice.
     pub fn protect(&self, id: String, trigger_switch: bool) {
         set_wanted_id(self, Some(id), trigger_switch);
+        self.0.lock().unwrap().pinned = true;
     }
 
     /// A manual cover may keep an accepted source or an explicit pin, never a preference.
@@ -59,13 +64,15 @@ impl Selection {
         let mut s = self.0.lock().unwrap();
         if s.ready == Some((generation, s.revision)) {
             let Some(m) = s.list.get(s.current) else { return false; };
-            let (id, name) = (m.id.clone(), m.name.clone());
+            let (id, name, is_virtual) = (m.id.clone(), m.name.clone(), m.is_virtual);
             s.wanted_id = Some(id);
             s.wanted_name = Some(name);
+            s.wanted_virtual = is_virtual;
         } else if s.wanted_id.as_deref().is_none_or(str::is_empty) {
             return false;
         }
         s.preferred_id = None;
+        s.pinned = true;
         true
     }
 
@@ -87,12 +94,47 @@ impl Selection {
 
     /// The privacy screen goes; the display the viewer looks at stays.
     pub fn restore_privacy(&self, restore: impl FnOnce() -> Result<()>) -> Result<()> {
-        restore()
+        restore()?;
+        let mut s = self.0.lock().unwrap();
+        if !s.detached { s.pinned = false; }
+        Ok(())
     }
 
     pub fn active_id(&self) -> Option<String> {
         let s = self.0.lock().unwrap();
         s.list.get(s.current).map(|m| m.id.clone())
+    }
+
+    pub(crate) fn is_selected(&self, id: &str) -> bool {
+        let s = self.0.lock().unwrap();
+        s.wanted_id.as_deref() == Some(id)
+            || s.list.get(s.current).is_some_and(|m| m.id == id)
+    }
+
+    pub fn clear_selected_if_unpinned(&self, id: &str) -> bool {
+        let mut s = self.0.lock().unwrap();
+        if s.pinned || s.detached {
+            return false;
+        }
+        let selected = s.wanted_id.as_deref() == Some(id)
+            || s.list.get(s.current).is_some_and(|m| m.id == id);
+        if !selected {
+            return false;
+        }
+        s.preferred_id = None;
+        s.wanted_id = None;
+        s.wanted_name = None;
+        s.wanted_virtual = false;
+        s.switch = true;
+        s.ready = None;
+        s.revision = s.revision.wrapping_add(1);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selection_ids(&self) -> (Option<String>, Option<String>) {
+        let s = self.0.lock().unwrap();
+        (s.preferred_id.clone(), s.wanted_id.clone())
     }
 }
 
@@ -137,8 +179,9 @@ pub(crate) fn confirm_private_source(_vd: Option<&VirtualDisplayManager>, _id: &
 /// Read-only probes do not overwrite a confirmed capture or its input map.
 /// Keep the old Vec API fail-closed. Preflight callers that need to distinguish
 /// a pending display from no display should use observe_preflight directly.
-pub(crate) fn observe_now(_sel: &Selection) -> Vec<MonitorDesc> {
-    match observe_preflight() {
+pub(crate) fn observe_now(sel: &Selection) -> Vec<MonitorDesc> {
+    let vdisp = sel.0.lock().unwrap().vdisp.clone();
+    match enumerate_with(vdisp.as_ref()) {
         Ok(list) => list,
         Err(e) if e.is::<DisplayPending>() => {
             log!("macOS display is asleep or still changing");
@@ -169,11 +212,15 @@ struct State {
     wanted_id: Option<String>,
     // Pair even a unique stable id with the exact CG source within this session.
     wanted_name: Option<String>,
+    wanted_virtual: bool,
+    pinned: bool,
+    detached: bool,
     list: Vec<MonitorDesc>,
     current: usize,
     switch: bool,
     revision: u64,
     ready: Option<(u64, u64)>, // output generation and source revision
+    vdisp: Option<VirtualDisplayManager>,
 }
 
 #[derive(Debug)]
@@ -310,23 +357,64 @@ fn online_displays() -> Result<Vec<CGDirectDisplayID>> {
 }
 
 fn enumerate() -> Result<Vec<MonitorDesc>> {
-    enumerate_snapshot(macsys::try_active_displays(), || online_displays().map(|ids| !ids.is_empty()), asleep, describe)
+    enumerate_with(None)
+}
+
+fn enumerate_with(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<MonitorDesc>> {
+    let vdisplays = vdisp.map(|m| m.list()).unwrap_or_default();
+    enumerate_snapshot_with(
+        macsys::try_active_displays(),
+        || online_displays().map(|ids| !ids.is_empty()),
+        asleep,
+        describe,
+        &vdisplays,
+    )
 }
 
 fn enumerate_snapshot(ids: Result<Vec<CGDirectDisplayID>>, online: impl FnOnce() -> Result<bool>,
-    mut sleeping: impl FnMut(CGDirectDisplayID) -> bool, describe: impl FnMut(CGDirectDisplayID) -> MonitorDesc,
+    sleeping: impl FnMut(CGDirectDisplayID) -> bool, describe: impl FnMut(CGDirectDisplayID) -> MonitorDesc,
+) -> Result<Vec<MonitorDesc>> {
+    enumerate_snapshot_with(ids, online, sleeping, describe, &[])
+}
+
+fn enumerate_snapshot_with(
+    ids: Result<Vec<CGDirectDisplayID>>,
+    online: impl FnOnce() -> Result<bool>,
+    mut sleeping: impl FnMut(CGDirectDisplayID) -> bool,
+    mut describe: impl FnMut(CGDirectDisplayID) -> MonitorDesc,
+    vdisplays: &[crate::vdisplay::VirtualDisplayInfo],
 ) -> Result<Vec<MonitorDesc>> {
     let ids = ids?;
     if ids.is_empty() {
         return if online()? { Err(DisplayPending.into()) } else { Ok(Vec::new()) };
     }
     // The automatic wake preference affects requests, never detection.
-    let mut list: Vec<_> = ids.into_iter().filter(|&d| !sleeping(d)).map(describe).collect();
+    let mut list: Vec<_> = ids
+        .into_iter()
+        .filter(|&d| !sleeping(d))
+        .map(|d| {
+            let mut desc = describe(d);
+            if let Some(vd) = vdisplays.iter().find(|v| v.target_id == d) {
+                desc.id = vd.id.clone();
+                desc.is_virtual = true;
+                desc.kind = vd.kind.to_wire();
+                desc.slot = vd.slot;
+                if vd.hz > 0 {
+                    desc.hz = vd.hz;
+                }
+                desc.dpi_percent = vd.dpi_percent;
+            }
+            desc
+        })
+        .collect();
     if list.is_empty() || list.iter().any(|m| m.width == 0 || m.height == 0) {
         return Err(DisplayPending.into());
     }
     disambiguate(&mut list);
-    list.sort_by(|a, b| (a.x, a.y, &a.name).cmp(&(b.x, b.y, &b.name)));
+    list.sort_by(|a, b| {
+        (a.is_virtual, if a.is_virtual { a.slot as i32 } else { a.x }, a.y, &a.name)
+            .cmp(&(b.is_virtual, if b.is_virtual { b.slot as i32 } else { b.x }, b.y, &b.name))
+    });
     Ok(list)
 }
 
@@ -362,13 +450,16 @@ pub(crate) fn set_preferred_id(sel: &Selection, last_id: String) {
     if s.wanted_id.is_none() { s.preferred_id = Some(last_id); }
 }
 
-pub fn set_vdisplay_manager(_sel: &Selection, _mgr: Option<VirtualDisplayManager>) {}
+pub fn set_vdisplay_manager(sel: &Selection, mgr: Option<VirtualDisplayManager>) {
+    sel.0.lock().unwrap().vdisp = mgr;
+}
 
 pub fn set_wanted_id(sel: &Selection, id: Option<String>, trigger_switch: bool) {
     let mut s = sel.0.lock().unwrap();
     s.preferred_id = None;
     s.wanted_id = id;
     s.wanted_name = None;
+    s.wanted_virtual = false;
     s.switch |= trigger_switch;
     s.ready = None;
     s.revision = s.revision.wrapping_add(1);
@@ -390,6 +481,7 @@ pub(crate) struct Source {
     current: usize,
     revision: u64,
     checked: Instant,
+    vdisp: Option<VirtualDisplayManager>,
 }
 
 impl State {
@@ -402,10 +494,21 @@ impl State {
             }
             return Ok((choose(list, None, None).ok_or(NoDisplay)?, !id.is_empty()));
         }
-        let i = choose(list, self.wanted_id.as_deref(), self.wanted_name.as_deref()).ok_or(DisplayUnavailable)?;
+        let i = match choose(list, self.wanted_id.as_deref(), self.wanted_name.as_deref()) {
+            Some(i) => i,
+            None if !self.pinned && self.wanted_virtual => {
+                log!(
+                    "virtual display {} is gone; falling back to available display",
+                    self.wanted_id.as_deref().unwrap_or("")
+                );
+                choose(list, None, None).ok_or(NoDisplay)?
+            }
+            None => return Err(DisplayUnavailable.into()),
+        };
         let m = &list[i];
         self.wanted_id = Some(m.id.clone());
         self.wanted_name = Some(m.name.clone());
+        self.wanted_virtual = m.is_virtual;
         Ok((i, false))
     }
 
@@ -414,6 +517,7 @@ impl State {
         self.preferred_id = None;
         self.wanted_id = Some(screen.id.clone());
         self.wanted_name = Some(screen.name.clone());
+        self.wanted_virtual = screen.is_virtual;
         self.list.clone_from(&source.list);
         self.current = source.current;
         self.ready = Some((epoch, source.revision));
@@ -421,7 +525,8 @@ impl State {
 }
 
 pub(crate) fn open(sel: &Selection, confirm: impl FnOnce(&MonitorDesc) -> Result<()>) -> Result<Source> {
-    let list = enumerate()?;
+    let vdisp = sel.0.lock().unwrap().vdisp.clone();
+    let list = enumerate_with(vdisp.as_ref())?;
     let mut s = sel.0.lock().unwrap();
     let (current, replacement) = s.select_source(&list)?;
     if replacement {
@@ -429,7 +534,7 @@ pub(crate) fn open(sel: &Selection, confirm: impl FnOnce(&MonitorDesc) -> Result
         let revision = s.revision;
         drop(s);
         confirm(&list[current])?;
-        if enumerate()? != list { return Err(DisplayPending.into()); }
+        if enumerate_with(vdisp.as_ref())? != list { return Err(DisplayPending.into()); }
         s = sel.0.lock().unwrap();
         if s.revision != revision { return Err(DisplayPending.into()); }
     }
@@ -438,7 +543,7 @@ pub(crate) fn open(sel: &Selection, confirm: impl FnOnce(&MonitorDesc) -> Result
     if rect.width() <= 0 || rect.height() <= 0 { return Err(DisplayPending.into()); }
     s.switch = false;
     s.revision = s.revision.wrapping_add(1);
-    Ok(Source { display, rect, list, current, revision: s.revision, checked: Instant::now() })
+    Ok(Source { display, rect, list, current, revision: s.revision, checked: Instant::now(), vdisp })
 }
 
 impl Source {
@@ -447,7 +552,7 @@ impl Source {
     pub fn should_reopen(&mut self, first: bool) -> Result<bool> {
         if !first && self.checked.elapsed() < CHECK_EVERY { return Ok(false); }
         self.checked = Instant::now();
-        Ok(enumerate()? != self.list || macsys::display_bounds(self.display) != self.rect)
+        Ok(enumerate_with(self.vdisp.as_ref())? != self.list || macsys::display_bounds(self.display) != self.rect)
     }
 
     /// Linearize a selection change against both submission and publication.
@@ -504,6 +609,7 @@ pub fn select(sel: &Selection, index: u8, output: &crate::video_tx::OutputFence)
     s.preferred_id = None;
     s.wanted_id = Some(target.id);
     s.wanted_name = Some(target.name);
+    s.wanted_virtual = target.is_virtual;
     s.ready = None;
     s.switch = true;
     s.revision = s.revision.wrapping_add(1);
@@ -608,7 +714,7 @@ mod tests {
         assert_eq!(s.select_source(&list).unwrap(), (0, true));
         drop(s);
         let rect = Rect { right: 800, bottom: 600, ..Default::default() };
-        let source = Source { display: 2, rect, list, current: 0, revision: 0, checked: Instant::now() };
+        let source = Source { display: 2, rect, list, current: 0, revision: 0, checked: Instant::now(), vdisp: None };
         sh.no_display.store(true, std::sync::atomic::Ordering::Release);
         source.submit(&sh, 0, rect, || SubmitOutcome::Rejected);
         assert!(sh.no_display.load(std::sync::atomic::Ordering::Acquire));
@@ -664,7 +770,7 @@ mod tests {
         let list = vec![monitor("a", "5"), monitor("b", "7")];
         let a = Rect { right: 800, bottom: 600, ..Default::default() };
         let b = Rect { left: 800, right: 1600, bottom: 600, top: 0 };
-        let mut source = Source { display: 5, rect: a, list, current: 0, revision: 0, checked: Instant::now() };
+        let mut source = Source { display: 5, rect: a, list, current: 0, revision: 0, checked: Instant::now(), vdisp: None };
         source.submit(&sh, 0, a, || SubmitOutcome::Accepted(1));
         assert!(select(&sh.monitors, 1, &sh.output).unwrap());
         assert_eq!(ready(&sh.monitors, 2), None);
@@ -770,7 +876,7 @@ mod tests {
         assert_eq!(choose(&list, Some("mac-left"), Some("20")), Some(0));
 
         let sh = crate::pipeline::PipeShared::default();
-        let source = Source { display: 10, rect: primary_rect, list: list.clone(), current: 1, revision: 0, checked: Instant::now() };
+        let source = Source { display: 10, rect: primary_rect, list: list.clone(), current: 1, revision: 0, checked: Instant::now(), vdisp: None };
         source.submit(&sh, 0, primary_rect, || SubmitOutcome::Accepted(1));
         assert_eq!(sh.monitors.active_id().as_deref(), Some("mac-primary"));
 
@@ -781,6 +887,192 @@ mod tests {
         assert_eq!(s.select_source(&list).unwrap(), (0, false));
         assert_eq!(s.wanted_id.as_deref(), Some("mac-left"));
         assert_eq!(s.wanted_name.as_deref(), Some("20"));
+    }
+
+    #[test]
+    fn virtual_displays_are_tagged_and_sorted_after_physical() {
+        use crate::vdisplay::{DisplayKind, DisplaySource, VirtualDisplayInfo};
+        let vdisplays = vec![
+            VirtualDisplayInfo {
+                slot: 2,
+                id: "vd-slot2".into(),
+                device_name: "display:300".into(),
+                target_id: 300,
+                width: 1920,
+                height: 1080,
+                hz: 60,
+                dpi_percent: 0,
+                kind: DisplayKind::Persistent,
+                source: DisplaySource::Local,
+                peer_slot: 0,
+                expires_at: None,
+            },
+            VirtualDisplayInfo {
+                slot: 1,
+                id: "vd-slot1".into(),
+                device_name: "display:200".into(),
+                target_id: 200,
+                width: 2560,
+                height: 1440,
+                hz: 120,
+                dpi_percent: 0,
+                kind: DisplayKind::Temporary,
+                source: DisplaySource::Remote {
+                    peer_id: "peer".into(),
+                    peer_name: "Peer".into(),
+                },
+                peer_slot: 0,
+                expires_at: None,
+            },
+        ];
+        let list = enumerate_snapshot_with(
+            Ok(vec![300, 100, 200]),
+            || unreachable!(),
+            |_| false,
+            |d| match d {
+                100 => describe_from(
+                    "100".into(),
+                    "mac-builtin-1".into(),
+                    Rect { left: 0, top: 0, right: 1512, bottom: 982 },
+                    (3024, 1964),
+                    true,
+                    0.0,
+                    120,
+                ),
+                200 => describe_from(
+                    "200".into(),
+                    "mac-virt-a".into(),
+                    Rect { left: -2560, top: 0, right: 0, bottom: 1440 },
+                    (2560, 1440),
+                    false,
+                    0.0,
+                    60,
+                ),
+                300 => describe_from(
+                    "300".into(),
+                    "mac-virt-b".into(),
+                    Rect { left: 1512, top: 0, right: 3432, bottom: 1080 },
+                    (1920, 1080),
+                    false,
+                    0.0,
+                    60,
+                ),
+                _ => unreachable!(),
+            },
+            &vdisplays,
+        )
+        .unwrap();
+
+        assert_eq!(list.len(), 3);
+        // Physical display first even though virtual display 200 has negative x.
+        assert!(!list[0].is_virtual);
+        assert_eq!(list[0].id, "mac-builtin-1");
+        assert_eq!(list[0].name, "100");
+        // Virtual displays sorted by slot (1 then 2), keeping CGDirectDisplayID as `name`.
+        assert!(list[1].is_virtual);
+        assert_eq!(list[1].id, "vd-slot1");
+        assert_eq!(list[1].name, "200");
+        assert_eq!(list[1].slot, 1);
+        assert_eq!(list[1].hz, 120);
+        assert_eq!(list[1].kind, crate::proto::VDISP_KIND_TEMP);
+        assert!(list[2].is_virtual);
+        assert_eq!(list[2].id, "vd-slot2");
+        assert_eq!(list[2].name, "300");
+        assert_eq!(list[2].slot, 2);
+        assert_eq!(list[2].kind, crate::proto::VDISP_KIND_PERSISTENT);
+    }
+
+    #[test]
+    fn non_pinned_virtual_display_falls_back_when_removed_but_pinned_fails() {
+        let mut phys = monitor("mac-builtin-1", "100");
+        phys.primary = true;
+        let mut virt = monitor("vd-slot1", "200");
+        virt.is_virtual = true;
+        virt.slot = 1;
+        let both = vec![phys.clone(), virt.clone()];
+
+        // Non-pinned session viewing a virtual display falls back to the remaining display.
+        let sel = Selection::default();
+        set_wanted_id(&sel, Some("vd-slot1".into()), false);
+        {
+            let mut s = sel.0.lock().unwrap();
+            assert_eq!(s.select_source(&both).unwrap(), (1, false));
+            assert!(s.wanted_virtual);
+            // Virtual display disappears externally -> falls back to physical display.
+            assert_eq!(s.select_source(std::slice::from_ref(&phys)).unwrap(), (0, false));
+            assert_eq!(s.wanted_id.as_deref(), Some("mac-builtin-1"));
+            assert!(!s.wanted_virtual);
+            // Empty list still returns NoDisplay.
+            assert!(s.select_source(&[]).unwrap_err().is::<NoDisplay>());
+        }
+
+        // Detached/pinned session on a virtual display never falls back.
+        let detached = Selection::detached("vd-slot1".into());
+        {
+            let mut s = detached.0.lock().unwrap();
+            assert_eq!(s.select_source(&both).unwrap(), (1, false));
+            assert!(s.select_source(std::slice::from_ref(&phys)).unwrap_err().is::<DisplayUnavailable>());
+        }
+
+        // Privacy-pinned session on a virtual display never falls back until restored.
+        let sh = crate::pipeline::PipeShared::default();
+        let rect = Rect { right: 800, bottom: 600, ..Default::default() };
+        let source = Source { display: 200, rect, list: both.clone(), current: 1, revision: 0, checked: Instant::now(), vdisp: None };
+        source.submit(&sh, 0, rect, || SubmitOutcome::Accepted(1));
+        assert!(sh.monitors.pin_for_privacy(0));
+        assert!(sh.monitors.0.lock().unwrap().select_source(std::slice::from_ref(&phys)).unwrap_err().is::<DisplayUnavailable>());
+        sh.monitors.restore_privacy(|| Ok(())).unwrap();
+        assert_eq!(sh.monitors.0.lock().unwrap().select_source(std::slice::from_ref(&phys)).unwrap(), (0, false));
+    }
+
+    #[test]
+    fn clear_selected_if_unpinned_respects_pinned_and_detached_state() {
+        let mut phys = monitor("mac-builtin-1", "100");
+        phys.primary = true;
+        let mut virt = monitor("vd-1", "200");
+        virt.is_virtual = true;
+        virt.slot = 1;
+        let both = vec![phys, virt];
+
+        // Non-pinned, non-detached session selecting vd-1 clears wanted_id and allows fallback.
+        let sel = Selection::default();
+        assert!(!sel.is_pinned());
+        assert!(!sel.is_detached());
+        set_wanted_id(&sel, Some("vd-1".into()), false);
+        let rev_before = sel.0.lock().unwrap().revision;
+        assert!(!sel.clear_selected_if_unpinned("vd-other"));
+        assert!(sel.clear_selected_if_unpinned("vd-1"));
+        {
+            let s = sel.0.lock().unwrap();
+            assert_eq!(s.wanted_id, None);
+            assert_eq!(s.wanted_name, None);
+            assert!(!s.wanted_virtual);
+            assert!(s.switch);
+            assert_eq!(s.revision, rev_before.wrapping_add(1));
+        }
+
+        // Detached session refuses to clear wanted_id.
+        let detached = Selection::detached("vd-1".into());
+        assert!(detached.is_detached());
+        assert!(detached.is_pinned());
+        assert!(!detached.clear_selected_if_unpinned("vd-1"));
+        assert_eq!(detached.0.lock().unwrap().wanted_id.as_deref(), Some("vd-1"));
+
+        // Privacy-pinned session refuses to clear wanted_id until restored.
+        let sh = crate::pipeline::PipeShared::default();
+        let rect = Rect { right: 800, bottom: 600, ..Default::default() };
+        let source = Source { display: 200, rect, list: both, current: 1, revision: 0, checked: Instant::now(), vdisp: None };
+        source.submit(&sh, 0, rect, || SubmitOutcome::Accepted(1));
+        assert!(sh.monitors.pin_for_privacy(0));
+        assert!(sh.monitors.is_pinned());
+        assert!(!sh.monitors.is_detached());
+        assert!(!sh.monitors.clear_selected_if_unpinned("vd-1"));
+        assert_eq!(sh.monitors.0.lock().unwrap().wanted_id.as_deref(), Some("vd-1"));
+
+        sh.monitors.restore_privacy(|| Ok(())).unwrap();
+        assert!(!sh.monitors.is_pinned());
+        assert!(sh.monitors.clear_selected_if_unpinned("vd-1"));
+        assert_eq!(sh.monitors.0.lock().unwrap().wanted_id, None);
     }
 }
 

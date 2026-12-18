@@ -274,7 +274,7 @@ pub(crate) fn closing_displays() -> HashSet<String> {
 }
 
 pub(crate) fn request_close_virtual(id: &str) {
-    if id.is_empty() || !input() || crate::quality::host_mac() || is_closed() {
+    if id.is_empty() || !input() || is_closed() {
         return;
     }
     let (current, monitors) = monitors_list();

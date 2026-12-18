@@ -686,6 +686,9 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             submit_mon_create(st);
         }
         MonAction::InstallDriver => {
+            if quality::host_mac() {
+                return None;
+            }
             window::clear_vdisplay_error();
             window::send_ctrl(Msg::VirtualDisplayDriverInstall);
         }

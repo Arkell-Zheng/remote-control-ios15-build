@@ -309,9 +309,9 @@ final class AppModel: ObservableObject {
     var canCancelDisplaySwitch: Bool { monitorSwitch.isPending && monitorSwitch.step != .waitingForFocus }
     var currentDisplayIsVirtual: Bool { monitors.contains { $0.index == currentMonitor && $0.isVirtual } }
     var virtualDisplayCount: Int { monitors.filter(\.isVirtual).count }
-    /// A Mac host has no virtual displays: never offer to create one or install a driver.
+    /// A Mac host uses macOS virtual displays when available (never Windows driver installation).
     var canOpenVirtualDisplay: Bool {
-        !hostMac && !monitorSwitch.isPending && (phase == .connected || hasNoDisplay) && virtualDisplayCount < Self.maxVirtualDisplays
+        (!hostMac || vdriverStatus == .installed) && !monitorSwitch.isPending && (phase == .connected || hasNoDisplay) && virtualDisplayCount < Self.maxVirtualDisplays
     }
     var canTogglePrivacy: Bool {
         guard !monitorSwitch.isPending, phase == .connected || hasNoDisplay else { return false }
@@ -1214,7 +1214,7 @@ final class AppModel: ObservableObject {
     }
 
     func installVirtualDisplayDriver() {
-        guard canOpenVirtualDisplay, vdriverStatus == .notInstalled || vdriverStatus == .failed else { return }
+        guard !hostMac, canOpenVirtualDisplay, vdriverStatus == .notInstalled || vdriverStatus == .failed else { return }
         vdisplayError = nil
         vdriverError = ""
         vdriverStatus = .installing

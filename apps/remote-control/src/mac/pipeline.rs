@@ -807,6 +807,34 @@ fn display_awake_lease_is_dropped_on_pause_and_reentered_once_on_resume() {
     assert_eq!(std::rc::Rc::strong_count(&token), 1);
 }
 
+fn should_wait_empty(empty: bool, monitors: &crate::monitors::Selection) -> bool {
+    empty && !monitors.is_pinned() && !monitors.is_detached()
+}
+
+#[test]
+fn pinned_and_detached_sessions_enforce_recovery_deadline_on_no_display() {
+    let normal = crate::monitors::Selection::default();
+    assert!(should_wait_empty(true, &normal));
+    assert!(!should_wait_empty(false, &normal));
+
+    let detached = crate::monitors::Selection::detached("vd-1".into());
+    assert!(!should_wait_empty(true, &detached));
+
+    let pinned = crate::monitors::Selection::default();
+    pinned.protect("vd-1".into(), false);
+    assert!(!should_wait_empty(true, &pinned));
+
+    let mut r = Recovery::default();
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    r.begin(0, start);
+    assert!(r.retry(0, should_wait_empty(true, &pinned), at(7)).is_ok());
+    assert!(r.retry(0, should_wait_empty(true, &pinned), at(8)).is_err());
+
+    pinned.restore_privacy(|| Ok(())).unwrap();
+    assert!(should_wait_empty(true, &pinned));
+}
+
 type Notifications = UnboundedSender<(u64, Option<u64>, Msg)>;
 
 /// Runs until stopped or this authorized source cannot be confirmed.
@@ -851,8 +879,10 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notific
         let mut recovery = sh.recovery();
         if tx.is_paused() || !sh.output.permits(generation) || sh.stop.load(Ordering::Acquire) { continue; }
         let now = Instant::now();
-        recovery.begin(generation, now);
-        if recovery.check(now).is_err() { return Err(recovery.failure(e)); }
+        // Confirmed empty desktop (not sleeping/pending and not a pinned/detached session)
+        // waits indefinitely for a virtual display or monitor to attach.
+        let wait_empty = should_wait_empty(empty, &sh.monitors);
+        if recovery.retry(generation, wait_empty, now).is_err() { return Err(recovery.failure(e)); }
         let wake = recovery.request_wake(now, needed);
         let manual = recovery.manual_wake_due(now, pending, automatic);
         sh.no_display.store(manual || recovery.show_no_display(now, empty), Ordering::Release);

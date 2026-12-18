@@ -1254,7 +1254,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun openCreateVirtualDisplay(forNoDisplay: Boolean = false) {
-        if (_ui.value.hostMac) return // A Mac host has no virtual displays.
+        val st = _ui.value
+        if (st.hostMac && st.vdriverStatus != VDRIVER_INSTALLED) return
         _ui.update {
             it.copy(
                 createDisplayOpen = true,
@@ -1318,6 +1319,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun installVirtualDisplayDriver() {
+        if (_ui.value.hostMac) return
         _ui.update { it.copy(vdisplayError = null) }
         ioExecutor.execute { RcNative.nativeInstallVirtualDisplayDriver() }
     }
@@ -2094,7 +2096,6 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun maybeAutoOpenNoDisplay(st: RcUiState): RcUiState {
         val shouldOpen = st.sessionPhase == SessionPhase.Connected &&
-            !st.hostMac &&
             st.hintCode == HINT_NO_DISPLAY &&
             st.vdriverStatus == VDRIVER_INSTALLED &&
             !st.vdisplayPref.hasAuto &&

@@ -153,6 +153,7 @@ import com.rc.android.model.MonitorInfo
 import com.rc.android.model.RcUiState
 import com.rc.android.model.RunningWindowItem
 import com.rc.android.model.SessionPhase
+import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.model.keepCardOrder
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -511,8 +512,8 @@ fun HubScreen(
                                 hotMonitorIndex = hotMonitorPillIndex,
                                 onMonitorPillBounds = { idx, rect -> monitorPillBounds[idx] = rect },
                                 onSelect = onSelectMonitor,
-                                onOpenCreate = if (state.hostMac) null else onOpenCreateVirtualDisplay,
-                                onCloseVirtual = if (state.hostMac) null else onCloseVirtualDisplay,
+                                onOpenCreate = if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) null else onOpenCreateVirtualDisplay,
+                                onCloseVirtual = onCloseVirtualDisplay,
                             )
                         }
                     }
@@ -948,8 +949,8 @@ private fun WideHubTopBar(
                     hotMonitorIndex = hotMonitorIndex,
                     onMonitorPillBounds = onMonitorPillBounds,
                     onSelect = onSelectMonitor,
-                    onOpenCreate = if (state.hostMac) null else onOpenCreateVirtualDisplay,
-                    onCloseVirtual = if (state.hostMac) null else onCloseVirtualDisplay,
+                    onOpenCreate = if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) null else onOpenCreateVirtualDisplay,
+                    onCloseVirtual = onCloseVirtualDisplay,
                 )
             }
         }
@@ -1705,7 +1706,7 @@ private fun HubLiveDesktop(
                             .then(if (showNoDisplay) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                     ) {
                         if (showNoDisplay) {
-                            if (state.hostMac) {
+                            if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) {
                                 MacNoDisplayHintContent(compact = true)
                             } else {
                                 NoDisplayHintContent(
