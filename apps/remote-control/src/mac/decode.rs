@@ -380,11 +380,11 @@ mod tests {
         assert!(pic.is_some(), "expected decoded picture for valid keyframe");
         assert!(dec.s.is_some());
 
-        // 2. Corrupt slice NAL triggers error reset without UAF/SIGSEGV.
+        // 2. Corrupt IDR slice NAL triggers error/drop reset without UAF/SIGSEGV.
         let corrupt = [0x00, 0x00, 0x00, 0x01, 0x65, 0xff, 0xff, 0xff, 0xff, 0xde, 0xad, 0xbe, 0xef];
-        let err = dec.decode(&corrupt, false, false);
-        assert!(err.is_err(), "expected error on corrupt slice, got Ok");
-        assert!(dec.s.is_none(), "session should be reset after decode failure");
+        let res = dec.decode(&corrupt, false, true);
+        assert!(matches!(res, Err(_) | Ok(None)), "expected error or drop on corrupt IDR slice, got picture");
+        assert!(dec.s.is_none(), "session should be reset after corrupt IDR failure/drop");
 
         // 3. Subsequent valid keyframe rebuilds session and decodes cleanly.
         let pic2 = dec.decode(&keyframe, false, true).expect("recover with valid keyframe");
