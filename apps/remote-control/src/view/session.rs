@@ -408,6 +408,9 @@ pub(super) fn run_connected(
                 ))
                 .abort_handle();
             let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn), !a.view_only);
+            if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
+                rt.spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
+            }
             let v_handle = rt
                 .spawn(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone())));
             let asked = Instant::now();
@@ -851,6 +854,9 @@ pub(super) fn run_connected(
                     ))
                     .abort_handle();
                     let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn), !view_only);
+                    if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
+                        tokio::spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
+                    }
                     let first_video = rc_viewer::session::FirstVideo::default();
                     let start_video = || tokio::spawn(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(),
                         counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
