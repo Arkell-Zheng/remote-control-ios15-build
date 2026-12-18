@@ -302,11 +302,21 @@ const SHRINK_AFTER: Duration = Duration::from_secs(3);
 /// larger again, but not sooner than `GROW_GAP` after the last change: each
 /// change starts a new encoder and a key frame.
 const GROW_MARGIN: f64 = 1.3;
-const GROW_AFTER: Duration = Duration::from_secs(10);
-const GROW_GAP: Duration = Duration::from_secs(15);
+const GROW_AFTER: Duration = Duration::from_secs(5);
+const GROW_GAP: Duration = Duration::from_secs(8);
+/// Total brief dip duration tolerated before an upscale countdown resets.
+const GROW_GRACE: Duration = Duration::from_millis(500);
 
 /// Lowest frame rate a slow link drops to when frame rate is 自动.
 const AUTO_FPS_FLOOR: u32 = 30;
+
+#[derive(Clone, Copy)]
+struct PendingStep {
+    level: usize,
+    since: Instant,
+    grace_used: Duration,
+    dip_since: Option<Instant>,
+}
 
 /// A slow link streams a smaller or slower picture than the one chosen, only
 /// changing the items the viewer left on 自动. At 3-5 Mbps (a phone hotspot's
@@ -320,7 +330,7 @@ struct AutoSize {
     /// 0 = the chosen picture, then smaller resolutions (if 自动), then 30 fps (if 自动).
     level: usize,
     /// The step the rate points to, and since when.
-    pending: Option<(usize, Instant)>,
+    pending: Option<PendingStep>,
     changed: Option<Instant>,
 }
 
@@ -365,18 +375,65 @@ impl AutoSize {
         let free = rate >= 0.9 * max_bps;
         let want = if self.level + 1 < steps.len() && rate < need(self.level) && !free {
             Some((self.level + 1, SHRINK_AFTER))
-        } else if self.level > 0 && (free || rate >= GROW_MARGIN * need(self.level - 1)) {
-            Some((self.level - 1, GROW_AFTER))
+        } else if self.level > 0 {
+            (0..self.level)
+                .find(|&i| free || rate >= GROW_MARGIN * need(i))
+                .map(|target| (target, GROW_AFTER))
         } else {
             None
         };
         let Some((level, after)) = want else {
-            self.pending = None;
+            if let Some(p) = self.pending.as_mut()
+                && p.level < self.level
+            {
+                let d = *p.dip_since.get_or_insert(now);
+                if p.grace_used + now.saturating_duration_since(d) > GROW_GRACE {
+                    self.pending = None;
+                }
+            } else {
+                self.pending = None;
+            }
             return false;
         };
-        let since = match self.pending {
-            Some((l, t)) if l == level => t,
-            _ => self.pending.insert((level, now)).1,
+        let since = match self.pending.as_mut() {
+            Some(p) if p.level == level => {
+                if let Some(d) = p.dip_since.take() {
+                    let dip = now.saturating_duration_since(d);
+                    p.grace_used += dip;
+                    if p.grace_used > GROW_GRACE {
+                        p.since = now;
+                        p.grace_used = Duration::ZERO;
+                    } else {
+                        p.since += dip;
+                    }
+                }
+                p.since
+            }
+            // Brief dip from a higher upscale target (e.g. 1080p60) to a lower
+            // upscale target (e.g. 720p60): absorb within the same GROW_GRACE
+            // budget instead of immediately wiping out the higher countdown.
+            Some(p) if p.level < self.level && level < self.level && level > p.level => {
+                let d = *p.dip_since.get_or_insert(now);
+                if p.grace_used + now.saturating_duration_since(d) <= GROW_GRACE {
+                    return false;
+                }
+                self.pending = Some(PendingStep {
+                    level,
+                    since: now,
+                    grace_used: Duration::ZERO,
+                    dip_since: None,
+                });
+                now
+            }
+            _ => {
+                self.pending = Some(PendingStep {
+                    level,
+                    since: now,
+                    grace_used: Duration::ZERO,
+                    dip_since: None,
+                });
+                now
+            }
         };
         let soon = level < self.level && self.changed.is_some_and(|t| now.duration_since(t) < GROW_GAP);
         if now.duration_since(since) < after || soon {
@@ -2410,21 +2467,21 @@ mod tests {
         assert!(a.step(1.5 * mbps, max, at(14_000)));
         assert_eq!(a.pick(q, full, 60), ((1080, 720), 30));
         // Recovery reverses the order: 30->60 fps first (needs 1.3 * 2.1 = 2.73 Mbps),
-        // respecting GROW_AFTER (10 s) and GROW_GAP (15 s since last change at 14 s).
+        // respecting GROW_AFTER (5 s) and GROW_GAP (8 s since last change at 14 s).
         assert!(!a.step(3.0 * mbps, max, at(15_000)));
-        assert!(!a.step(3.0 * mbps, max, at(25_000)), "11 s after last change < 15 s GROW_GAP");
-        assert!(!a.step(3.0 * mbps, max, at(28_900)), "14.9 s after last change");
-        assert!(a.step(3.0 * mbps, max, at(29_000)));
+        assert!(!a.step(3.0 * mbps, max, at(20_000)), "6 s after last change < 8 s GROW_GAP");
+        assert!(!a.step(3.0 * mbps, max, at(21_900)), "7.9 s after last change");
+        assert!(a.step(3.0 * mbps, max, at(22_000)));
         assert_eq!(a.pick(q, full, 60), ((1080, 720), 60));
         // Then 720p->1080p (needs 1.3 * 4.725 = 6.14 Mbps).
-        assert!(!a.step(6.5 * mbps, max, at(30_000)));
-        assert!(!a.step(6.5 * mbps, max, at(40_000)), "10 s at rate, but 11 s since change < 15 s");
-        assert!(a.step(6.5 * mbps, max, at(44_000)));
+        assert!(!a.step(6.5 * mbps, max, at(23_000)));
+        assert!(!a.step(6.5 * mbps, max, at(28_000)), "5 s at rate, but 6 s since change < 8 s");
+        assert!(a.step(6.5 * mbps, max, at(30_000)));
         assert_eq!(a.pick(q, full, 60), ((1620, 1080), 60));
         // Then 1080p->full (at max = free link, respecting GROW_AFTER and GROW_GAP).
-        assert!(!a.step(max, max, at(50_000)));
-        assert!(!a.step(max, max, at(59_000)), "9 s at rate");
-        assert!(a.step(max, max, at(60_000)));
+        assert!(!a.step(max, max, at(35_000)));
+        assert!(!a.step(max, max, at(39_000)), "4 s at rate");
+        assert!(a.step(max, max, at(40_000)));
         assert_eq!(a.pick(q, full, 60), (full, 60));
         // A highest bitrate the viewer chose below the need (rate == max) keeps the picture...
         let low = 5.0 * mbps;
@@ -2438,6 +2495,103 @@ mod tests {
         assert_eq!(a.pick(q720, small, 60), (small, 60));
         assert_eq!(super::AutoSize::steps(q720, small, 60), vec![(small, 60), (small, 30)], "fixed 720p only steps fps");
         assert_eq!(super::AutoSize::steps(q720, small, 30), vec![(small, 30)], "never below 30 fps");
+    }
+
+    #[test]
+    fn auto_size_multitier_jump_does_not_inherit_timer_and_grace_is_bounded() {
+        use crate::proto::Quality;
+        let q = Quality { fit_w: 1920, fit_h: 1080, short: 0, fps: 60, kbps: 0, yuv444: false, auto_fps: true };
+        let full = (1920, 1080);
+        let max = super::auto_bps(1920, 1080, 60) as f64; // 20 Mbps
+        let mut a = super::AutoSize::default();
+        assert_eq!(a.pick(q, full, 60), (full, 60));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mbps = 1e6;
+
+        // Drop 1080p60 -> 720p60 -> 720p30.
+        assert!(!a.step(1.5 * mbps, max, at(0)));
+        assert!(a.step(1.5 * mbps, max, at(3_000)));
+        assert_eq!(a.pick(q, full, 60), ((1280, 720), 60));
+        assert!(!a.step(1.5 * mbps, max, at(3_100)));
+        assert!(a.step(1.5 * mbps, max, at(6_100)));
+        assert_eq!(a.pick(q, full, 60), ((1280, 720), 30));
+
+        // Qualify for 720p60 (4.0M >= 3.24M) for 4s, then jump to 10.0M (>= 7.28M for 1080p60).
+        // 1080p60 MUST NOT inherit 720p60's 4s timer: it must earn its own full 5s.
+        assert!(!a.step(4.0 * mbps, max, at(15_000)));
+        assert!(!a.step(4.0 * mbps, max, at(19_000)));
+        assert!(!a.step(10.0 * mbps, max, at(19_100)), "target upgraded to 1080p60, timer restarts");
+        assert!(!a.step(10.0 * mbps, max, at(23_900)), "4.8s at 1080p60 target < 5s");
+        // Single 200ms dip at 24.0s (below 7.28M, still above 3.24M) is absorbed by 500ms grace.
+        assert!(!a.step(5.0 * mbps, max, at(24_000)));
+        assert!(!a.step(10.0 * mbps, max, at(24_200)), "200ms dip paused timer, needs 5.2s wall clock");
+        assert!(a.step(10.0 * mbps, max, at(24_300)), "direct jump 720p30 -> 1080p60 after 5s qualified");
+        assert_eq!(a.pick(q, full, 60), ((1920, 1080), 60));
+
+        // Drop back to 720p60 and verify total grace > 500ms resets countdown (no infinite refill).
+        assert!(!a.step(1.5 * mbps, max, at(25_000)));
+        assert!(a.step(1.5 * mbps, max, at(28_000)));
+        assert_eq!(a.pick(q, full, 60), ((1280, 720), 60));
+        assert!(!a.step(10.0 * mbps, max, at(37_000)));
+        assert!(!a.step(6.0 * mbps, max, at(40_000))); // dip 1: 300ms
+        assert!(!a.step(10.0 * mbps, max, at(40_300)));
+        assert!(!a.step(6.0 * mbps, max, at(41_000))); // dip 2: 300ms -> total 600ms > 500ms -> reset!
+        assert!(!a.step(10.0 * mbps, max, at(41_300)));
+        assert!(!a.step(10.0 * mbps, max, at(43_000)), "countdown was reset after exceeding 500ms total grace");
+        assert!(a.step(10.0 * mbps, max, at(46_300)), "completes 5s after reset");
+    }
+
+    #[test]
+    fn auto_size_free_requires_proven_rate_and_grace_never_counts_toward_5s() {
+        use crate::proto::Quality;
+        let q = Quality { fit_w: 1920, fit_h: 1080, short: 0, fps: 60, kbps: 0, yuv444: false, auto_fps: true };
+        let full = (1920, 1080);
+        let max = super::auto_bps(1920, 1080, 60) as f64; // 20 Mbps
+        let mut a = super::AutoSize::default();
+        assert_eq!(a.pick(q, full, 60), (full, 60));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mbps = 1e6;
+
+        // Drop 1080p60 -> 720p60 -> 720p30.
+        assert!(!a.step(1.5 * mbps, max, at(0)));
+        assert!(a.step(1.5 * mbps, max, at(3_000)));
+        assert_eq!(a.pick(q, full, 60), ((1280, 720), 60));
+        assert!(!a.step(1.5 * mbps, max, at(3_100)));
+        assert!(a.step(1.5 * mbps, max, at(6_100)));
+        assert_eq!(a.pick(q, full, 60), ((1280, 720), 30));
+
+        // Multiple dips totaling 450 ms (200 ms + 250 ms) must shift the 5 s
+        // deadline by exactly 450 ms (grace time never counts toward 5 s).
+        assert!(!a.step(10.0 * mbps, max, at(15_000)));
+        assert!(!a.step(5.0 * mbps, max, at(17_000))); // dip 1 start
+        assert!(!a.step(10.0 * mbps, max, at(17_200))); // +200 ms
+        assert!(!a.step(2.0 * mbps, max, at(18_500))); // dip 2 start (want == None)
+        assert!(!a.step(10.0 * mbps, max, at(18_750))); // +250 ms -> total 450 ms
+        assert!(!a.step(10.0 * mbps, max, at(20_449)), "450 ms grace must not count toward 5 s");
+        assert!(a.step(10.0 * mbps, max, at(20_450)), "exactly 5000 ms qualified time");
+        assert_eq!(a.pick(q, full, 60), ((1920, 1080), 60));
+
+        // Low manual max_bps (5 Mbps): `free` (>= 4.5 Mbps) still requires
+        // holding the proven rate for the full 5 s + 8 s gap, never instant.
+        let low_max = 5.0 * mbps;
+        assert!(!a.step(1.5 * mbps, low_max, at(21_000)));
+        assert!(a.step(1.5 * mbps, low_max, at(24_000)));
+        assert_eq!(a.pick(q, full, 60), ((1280, 720), 60));
+        assert!(!a.step(1.5 * mbps, low_max, at(24_100)));
+        assert!(a.step(1.5 * mbps, low_max, at(27_100)));
+        assert_eq!(a.pick(q, full, 60), ((1280, 720), 30));
+        // Below 0.9 * low_max (4.5M) and below 7.28M: cannot jump to 1080p60.
+        assert!(!a.step(4.0 * mbps, low_max, at(36_000)));
+        assert!(a.step(4.0 * mbps, low_max, at(41_000)), "4.0M only qualifies for 720p60, not free");
+        assert_eq!(a.pick(q, full, 60), ((1280, 720), 60));
+        // At 4.6M (>= 0.9 * low_max): `free` qualifies for 1080p60, but must wait full 5 s + 8 s gap.
+        assert!(!a.step(4.6 * mbps, low_max, at(42_000)));
+        assert!(!a.step(4.6 * mbps, low_max, at(46_999)), "4.999 s < 5 s");
+        assert!(!a.step(4.6 * mbps, low_max, at(48_999)), "7.999 s since last change < 8 s GROW_GAP");
+        assert!(a.step(4.6 * mbps, low_max, at(49_000)));
+        assert_eq!(a.pick(q, full, 60), ((1920, 1080), 60));
     }
 
     #[test]

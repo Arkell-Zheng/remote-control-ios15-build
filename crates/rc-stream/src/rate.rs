@@ -62,6 +62,8 @@ impl RateConfig {
 }
 
 const BASE_WINDOW: Duration = Duration::from_secs(10);
+/// How long a pre-drop link reading is remembered for a fast recovery probe.
+const BEFORE_DROP_TTL: Duration = Duration::from_secs(30);
 /// Delivery slots kept: one per update, about one second.
 const SLOTS: usize = 10;
 const WARMUP: Duration = Duration::from_millis(500);
@@ -88,6 +90,9 @@ const GROWTH: f64 = 1.04;
 const HEADROOM: f64 = 0.85;
 /// A probe's total rate over the link's...
 const PROBE_GAIN: f64 = 1.25;
+/// ...accelerated after consecutive clean full probes prove ample headroom.
+const PROBE_GAIN_FAST: f64 = 1.5;
+const PROBE_STREAK_FAST: u8 = 2;
 /// ...or, before the link is known, from this and twice what the last probe
 /// got through. Starting at the highest rate instead would put 150 ms of up
 /// to 60 Mbps into a phone hotspot carrying 5: a second of queue.
@@ -105,6 +110,8 @@ const MAX_RANDOM_LOSS: f64 = 0.35;
 /// about `PROBE_ABORT_MS` there.
 const PROBE_EVERY: Duration = Duration::from_secs(5);
 const PROBE_AGAIN: Duration = Duration::from_millis(500);
+/// Shorter probe cadence once consecutive clean full probes prove ample headroom.
+const PROBE_AGAIN_FAST: Duration = Duration::from_millis(250);
 /// A probe not answered within this time (or three round trips) is given up,
 /// and the next one waits `PROBE_EVERY`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -171,6 +178,11 @@ pub struct RateController {
     /// The last update could judge the link, and saw no backlog or stall.
     warm: bool,
     calm: bool,
+    /// Calm enough to launch an active probe (allows at most 1 isolated past
+    /// backlog slot in the 1 s window when the current tick is clear).
+    probe_calm: bool,
+    /// Consecutive clean, full, non-own-limited probes on the current path.
+    probe_streak: u8,
     /// Extra parity in percent while whole frames still fail despite FEC.
     burst_pct: f64,
     /// Longest recent run of shards lost from one frame, fading.
@@ -220,6 +232,8 @@ impl RateController {
             before_drop: None,
             warm: false,
             calm: false,
+            probe_calm: false,
+            probe_streak: 0,
             burst_pct: 0.0,
             run: 0.0,
         }
@@ -277,6 +291,8 @@ impl RateController {
         self.probing = None;
         self.next_probe = None;
         self.before_drop = None;
+        self.probe_calm = false;
+        self.probe_streak = 0;
         self.slots.clear();
         self.first_ack = None;
         self.loss = 0.0;
@@ -306,10 +322,11 @@ impl RateController {
         if let Some(l) = self.link
             && to < l
         {
-            let peak = self.before_drop.filter(|&(_, at)| now.duration_since(at) < BASE_WINDOW).map_or(l, |(p, _)| p.max(l));
+            let peak = self.before_drop.filter(|&(_, at)| now.duration_since(at) < BEFORE_DROP_TTL).map_or(l, |(p, _)| p.max(l));
             self.before_drop = Some((peak, now));
             self.next_probe = Some(now);
         }
+        self.probe_streak = 0;
         self.link = Some(to);
     }
 
@@ -329,19 +346,21 @@ impl RateController {
                 return None;
             }
             self.probing = None;
+            self.probe_streak = 0;
             self.next_probe = Some(now + PROBE_EVERY);
         }
         let ceiling = self.cfg.max_bps / HEADROOM;
-        let retry = self.before_drop.filter(|&(p, at)| now.duration_since(at) < BASE_WINDOW && self.link.is_some_and(|l| p > l));
+        let retry = self.before_drop.filter(|&(p, at)| now.duration_since(at) < BEFORE_DROP_TTL && self.link.is_some_and(|l| p > l));
         let wanted = match self.link {
             Some(l) => l < ceiling && (retry.is_some() || self.rate >= 0.98 * self.top()),
             None => true,
         };
-        if !(self.warm && self.calm && wanted && self.next_probe.is_none_or(|t| now >= t)) {
+        if !(self.warm && self.probe_calm && wanted && self.next_probe.is_none_or(|t| now >= t)) {
             return None;
         }
+        let gain = if self.probe_streak >= PROBE_STREAK_FAST { PROBE_GAIN_FAST } else { PROBE_GAIN };
         let bps = match self.link {
-            Some(l) => (PROBE_GAIN * l).max(retry.map_or(0.0, |r| r.0)),
+            Some(l) => (gain * l).max(retry.map_or(0.0, |r| r.0)),
             None => (STARTUP_GAIN * self.shown).max(FIRST_PROBE),
         }
         .min(ceiling);
@@ -359,7 +378,15 @@ impl RateController {
             return;
         }
         self.probing = None;
-        let retried = self.before_drop.take().is_some();
+        // Local queue throttling (`own_limited`) never proved the network is
+        // still degraded; preserve `before_drop` (without refreshing its TTL)
+        // so the next unobstructed probe can still test pre-drop capacity.
+        let retried = if own_limited {
+            self.before_drop
+                .is_some_and(|(p, at)| now.duration_since(at) < BEFORE_DROP_TTL && self.link.is_some_and(|l| p > l))
+        } else {
+            self.before_drop.take().is_some()
+        };
         // More arriving than was sent is a queue draining (a phone hotspot
         // catching up after a hiccup read 22 Mbps on a 0.7 Mbps probe):
         // the probe shows only what it sent.
@@ -403,7 +430,17 @@ impl RateController {
             Some(l) => (full || got > 1.05 * l) && !capped || got < 0.8 * l && !own_limited,
             None => full && !capped,
         };
-        self.next_probe = Some(now + if again { PROBE_AGAIN } else { PROBE_EVERY });
+        if full && !queueing && !own_limited {
+            self.probe_streak = self.probe_streak.saturating_add(1);
+        } else {
+            self.probe_streak = 0;
+        }
+        let next_gap = if again {
+            if self.probe_streak >= PROBE_STREAK_FAST { PROBE_AGAIN_FAST } else { PROBE_AGAIN }
+        } else {
+            PROBE_EVERY
+        };
+        self.next_probe = Some(now + next_gap);
         // A retry that got more through than frames read: the drop was a
         // hiccup, and the rate cut for it goes back at once.
         if retried && before.is_some_and(|l| got > l) {
@@ -413,7 +450,7 @@ impl RateController {
         // need not climb to it at `GROWTH` (after a slow relay gave way to a
         // direct path, 4% per update took about 6 s from 2 to 20 Mbps).
         if full && !queueing && !own_limited {
-            self.rate = self.rate.max(0.8 * HEADROOM * got);
+            self.rate = self.rate.max(HEADROOM * got);
         }
         self.rate = self.rate.min(self.top()).max(self.cfg.min_bps);
     }
@@ -520,6 +557,7 @@ impl RateController {
         }
         self.warm = warm;
         self.calm = backlogged == 0 && !stalled;
+        self.probe_calm = backlogged <= 1 && !self.backlog && !stalled && self.queue_ms < RUN_QUEUE_MS;
         self.delivery = if saturated { mean } else { self.slots.iter().map(|s| s.delivered).fold(0.0, f64::max) };
         // A backlog or frames failing judge the link whatever the load: a
         // skipped frame is offered at its share of the highest frame rate, so
@@ -1451,7 +1489,7 @@ mod tests {
         c.new_path();
         c.probing = Some((1, 32.0 * MBPS, t));
         c.on_probe(t, 1, 32.0 * MBPS, 32.0 * MBPS, false);
-        assert!((c.bitrate() - 0.8 * HEADROOM * 32.0 * MBPS).abs() < 1.0, "{}", c.bitrate());
+        assert!((c.bitrate() - HEADROOM * 32.0 * MBPS).abs() < 1.0, "{}", c.bitrate());
     }
 
     #[test]
@@ -1463,5 +1501,93 @@ mod tests {
         c.on_probe(t, 1, 16.6 * MBPS, 12.5 * MBPS, false);
         assert!(c.link().is_none(), "{:?}", c.link());
         assert!(c.bitrate() >= rate, "{} < {rate}", c.bitrate());
+    }
+
+    #[test]
+    fn own_limited_probe_preserves_before_drop_without_refreshing_ttl() {
+        let t0 = Instant::now();
+        let mut t = t0;
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 20.0 * MBPS), t0);
+        c.link = Some(20.0 * MBPS);
+        c.lower_link(t0, 1.5 * MBPS);
+        let original_at = c.before_drop.expect("before_drop recorded").1;
+
+        // Advance 5s and simulate an own_limited probe: before_drop must stay with original timestamp.
+        t += Duration::from_secs(5);
+        c.probing = Some((1, 20.0 * MBPS, t));
+        c.on_probe(t, 1, 1.56 * MBPS, 1.56 * MBPS, true);
+        let (peak, at_after) = c.before_drop.expect("before_drop preserved on own_limited");
+        assert_eq!(peak, 20.0 * MBPS);
+        assert_eq!(at_after, original_at, "TTL must not be refreshed by own_limited");
+
+        // A non-own-limited probe consumes before_drop.
+        t += Duration::from_secs(1);
+        c.probing = Some((2, 20.0 * MBPS, t));
+        c.on_probe(t, 2, 20.0 * MBPS, 1.5 * MBPS, false);
+        assert!(c.before_drop.is_none(), "genuine network probe must consume before_drop");
+    }
+
+    #[test]
+    fn new_path_clears_before_drop_streak_and_ignores_stale_probe() {
+        let t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 20.0 * MBPS), t);
+        c.link = Some(20.0 * MBPS);
+        c.lower_link(t, 1.5 * MBPS);
+        c.probe_streak = 3;
+        c.probing = Some((7, 20.0 * MBPS, t));
+
+        c.new_path();
+        assert!(c.before_drop.is_none());
+        assert_eq!(c.probe_streak, 0);
+        // Late probe answer from old path must be ignored.
+        c.on_probe(t, 7, 20.0 * MBPS, 1.5 * MBPS, false);
+        assert!(c.link().is_none(), "stale probe from previous path must not write link");
+    }
+
+    #[test]
+    fn high_rtt_220ms_probes_never_overlap() {
+        let t0 = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 20.0 * MBPS), t0);
+        c.link = Some(4.0 * MBPS);
+        c.rate = 3.4 * MBPS;
+        c.probe_streak = PROBE_STREAK_FAST;
+        c.warm = true;
+
+        // Warm up calm state at 220 ms RTT.
+        let mut in_flight: Option<(u16, f64, Instant)> = None;
+        let mut completed = 0usize;
+        let mut last_reply_at: Option<Instant> = None;
+        for step in 1..=60u64 {
+            let now = t0 + Duration::from_millis(step * 100);
+            let bytes = (c.bitrate() / 8.0 * 0.1) as u64;
+            c.on_frame_offered(bytes);
+            c.on_frame_acked(220.0, bytes);
+            c.update(now);
+
+            // Probe completes after 200 ms probe + 220 ms RTT = 420 ms.
+            if let Some((pid, bps, started)) = in_flight
+                && now.duration_since(started) >= Duration::from_millis(420)
+            {
+                c.on_probe(now, pid, bps, bps, false);
+                in_flight = None;
+                last_reply_at = Some(now);
+                completed += 1;
+            }
+
+            if let Some(p) = c.probe(now) {
+                assert!(in_flight.is_none(), "overlapping probe {} started while another was in flight", p.id);
+                if let Some(replied) = last_reply_at {
+                    let gap = now.duration_since(replied);
+                    assert!(
+                        gap >= PROBE_AGAIN_FAST,
+                        "probe started only {} ms after previous reply (< {} ms)",
+                        gap.as_millis(),
+                        PROBE_AGAIN_FAST.as_millis()
+                    );
+                }
+                in_flight = Some((p.id, p.bps, now));
+            }
+        }
+        assert!(completed >= 3, "expected multiple serialized fast probes at 220 ms RTT, got {completed}");
     }
 }
