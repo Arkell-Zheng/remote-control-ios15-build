@@ -526,6 +526,16 @@ mod admin_reply_tests {
     }
 }
 
+/// Map a confirmed service match and the first real settings snapshot to a Run entry decision.
+#[cfg(windows)]
+fn windows_autostart_want(installed_here: &Result<Option<bool>>, boot: Option<bool>) -> Option<bool> {
+    match installed_here {
+        Ok(None) => Some(false),
+        Ok(Some(true)) => boot,
+        Ok(Some(false)) | Err(_) => None,
+    }
+}
+
 impl Sh {
     fn changed(&self) {
         if let Some(f) = self.repaint.lock().unwrap().as_ref() {
@@ -721,21 +731,27 @@ impl Sh {
     /// the service starts with Windows (开机自动在线); otherwise not. On the
     /// Mac the lobby is the host: it starts at login as the setting says
     /// (once the node's settings are known), from where it is now.
-    fn sync_autostart(&self, last: &mut Option<(bool, PathBuf)>) {
-        let Ok(me) = install::live_exe() else { return };
-        #[cfg(target_os = "macos")]
-        let want = {
+    fn sync_autostart(&self, last: &mut Option<(bool, PathBuf)>) -> bool {
+        if PREVIEW {
+            return true;
+        }
+        let Ok(me) = install::live_exe() else { return true };
+        let boot = {
             let s = self.snap.lock().unwrap();
-            if s.me.is_empty() || PREVIEW {
-                return;
-            }
-            s.boot
+            (!s.me.is_empty()).then_some(s.boot)
         };
-        #[cfg(not(target_os = "macos"))]
-        let want = match install::service_exe() {
-            Some(exe) if install::same_file(&me, &exe) => self.snap.lock().unwrap().boot,
-            Some(_) => return,
-            None => false,
+        #[cfg(target_os = "macos")]
+        let Some(want) = boot else { return false };
+        #[cfg(windows)]
+        let want = {
+            let installed_here = install::try_service_exe()
+                .map(|exe| exe.map(|path| install::same_file(&me, &path)))
+                .inspect_err(|e| log!("lobby: query service for start at logon: {e:#}"));
+            let Some(want) = windows_autostart_want(&installed_here, boot) else {
+                // Only our own service waiting for its first snapshot needs an immediate retry.
+                return !matches!(installed_here, Ok(Some(true)));
+            };
+            want
         };
         if last.as_ref().is_none_or(|(w, p)| *w != want || p != &me) {
             match install::set_autostart(&me, want) {
@@ -743,6 +759,7 @@ impl Sh {
                 Err(e) => log!("lobby: start at logon: {e:#}"),
             }
         }
+        true
     }
 
     /// Keeps the mode in line with the service (also when it is installed or
@@ -754,9 +771,11 @@ impl Sh {
         let mut remote_failing: Option<Instant> = None;
         let (mut last_autostart_check, mut autostart) = (Instant::now() - Duration::from_secs(60), None);
         loop {
-            if last_autostart_check.elapsed() >= Duration::from_secs(5) && self.busy.lock().unwrap().is_none() {
+            if last_autostart_check.elapsed() >= Duration::from_secs(5)
+                && self.busy.lock().unwrap().is_none()
+                && self.sync_autostart(&mut autostart)
+            {
                 last_autostart_check = Instant::now();
-                self.sync_autostart(&mut autostart);
             }
             if last_mode_check.elapsed() >= Duration::from_secs(1) {
                 last_mode_check = Instant::now();
@@ -2072,6 +2091,17 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_autostart_requires_our_service_and_its_first_snapshot() {
+        for (boot, expected) in [(None, None), (Some(false), Some(false)), (Some(true), Some(true))] {
+            assert_eq!(windows_autostart_want(&Ok(Some(true)), boot), expected);
+            assert_eq!(windows_autostart_want(&Ok(None), boot), Some(false));
+            assert_eq!(windows_autostart_want(&Ok(Some(false)), boot), None);
+            assert_eq!(windows_autostart_want(&Err(anyhow!("SCM unavailable")), boot), None);
+        }
+    }
 
     #[cfg(windows)]
     #[test]

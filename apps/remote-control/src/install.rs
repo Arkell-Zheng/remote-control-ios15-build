@@ -9,6 +9,7 @@
 //! those copies.
 
 use std::{
+    io,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -18,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, ERROR_BAD_FILE_TYPE, ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_OBJECT_0},
         Security::{GetTokenInformation, IsWellKnownSid, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid},
         System::{
             Diagnostics::ToolHelp::{
@@ -218,11 +219,23 @@ pub fn live_exe() -> std::io::Result<PathBuf> {
     }
 }
 
-/// The exe the installed service runs (`None`: no service).
+/// The exe the installed service runs (`Ok(None)`: confirmed not installed).
+pub fn try_service_exe() -> Result<Option<PathBuf>> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let svc = match mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG) {
+        Ok(svc) => svc,
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Some(exe_of(&svc.query_config()?.executable_path.to_string_lossy())))
+}
+
 pub fn service_exe() -> Option<PathBuf> {
-    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
-    let svc = mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG).ok()?;
-    Some(exe_of(&svc.query_config().ok()?.executable_path.to_string_lossy()))
+    try_service_exe().ok().flatten()
 }
 
 /// The data directory inferred from the installed service's `--key` argument (`None`: no service or no `--key`).
@@ -708,16 +721,44 @@ pub fn restart_service() -> Result<()> {
 /// The lobby starts hidden in the tray at logon (`on`), or not. The lobby
 /// sets this itself: the elevated install may run as another user.
 pub fn set_autostart(exe: &Path, on: bool) -> Result<()> {
-    let run = Key::create(HKEY_CURRENT_USER, RUN_KEY)?;
-    let value = format!("\"{}\" lobby --hidden", exe.display());
-    if on {
-        if run.text(RUN_VALUE).ok().as_deref() != Some(value.as_str()) {
-            run.set_text(RUN_VALUE, &value)?;
-        }
-    } else if run.value_exists(RUN_VALUE).is_ok() {
-        run.delete_value(RUN_VALUE)?;
-    }
+    let want = on.then(|| format!("\"{}\" lobby --hidden", exe.display()));
+    sync_run_entry(
+        want.as_deref(),
+        || Key::open(HKEY_CURRENT_USER, RUN_KEY)?.text(RUN_VALUE),
+        || Key::open(HKEY_CURRENT_USER, RUN_KEY)?.value_exists(RUN_VALUE),
+        |value| Key::create(HKEY_CURRENT_USER, RUN_KEY)?.set_text(RUN_VALUE, value),
+        || Key::open_write(HKEY_CURRENT_USER, RUN_KEY)?.delete_value(RUN_VALUE),
+    )?;
     Ok(())
+}
+
+fn sync_run_entry(
+    want: Option<&str>,
+    read_text: impl FnOnce() -> io::Result<String>,
+    exists: impl FnOnce() -> io::Result<()>,
+    set: impl FnOnce(&str) -> io::Result<()>,
+    delete: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(want) = want {
+        match read_text() {
+            Ok(current) if current == want => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(ERROR_BAD_FILE_TYPE.0 as i32) => {}
+            Err(e) => return Err(e),
+        }
+        set(want)
+    } else {
+        match exists() {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(ERROR_BAD_FILE_TYPE.0 as i32) => {}
+            Err(e) => return Err(e),
+        }
+        match delete() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
 }
 
 /// Run elevated by the lobby: the output goes to a file next to the user's
@@ -912,8 +953,67 @@ pub fn status() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exe_of, live_exe, retired_image, service_key_of, should_self_heal_service_exe};
-    use std::path::PathBuf;
+    use super::{ERROR_BAD_FILE_TYPE, exe_of, live_exe, retired_image, service_key_of, should_self_heal_service_exe, sync_run_entry};
+    use std::{io, path::PathBuf};
+
+    #[test]
+    fn autostart_enable_only_writes_when_required() {
+        let wrong_type = io::Error::from_raw_os_error(ERROR_BAD_FILE_TYPE.0 as i32);
+        for (read, writes) in [
+            (Ok("wanted".to_owned()), 0),
+            (Ok("old".to_owned()), 1),
+            (Err(io::ErrorKind::NotFound.into()), 1),
+            (Err(wrong_type), 1),
+        ] {
+            let mut calls = 0;
+            sync_run_entry(Some("wanted"), || read, || panic!("unexpected existence check"), |value| {
+                assert_eq!(value, "wanted");
+                calls += 1;
+                Ok(())
+            }, || panic!("unexpected delete")).unwrap();
+            assert_eq!(calls, writes);
+        }
+    }
+
+    #[test]
+    fn autostart_disable_only_deletes_existing_entries() {
+        let wrong_type = io::Error::from_raw_os_error(ERROR_BAD_FILE_TYPE.0 as i32);
+        for (exists, deletes) in [
+            (Err(io::ErrorKind::NotFound.into()), 0),
+            (Ok(()), 1),
+            (Err(wrong_type), 1),
+        ] {
+            let mut calls = 0;
+            sync_run_entry(None, || panic!("unexpected text read"), || exists, |_| panic!("unexpected set"), || {
+                calls += 1;
+                Ok(())
+            }).unwrap();
+            assert_eq!(calls, deletes);
+        }
+    }
+
+    #[test]
+    fn autostart_propagates_read_denial_without_mutation() {
+        for want in [Some("wanted"), None] {
+            let e = sync_run_entry(want, || Err(io::ErrorKind::PermissionDenied.into()),
+                || Err(io::ErrorKind::PermissionDenied.into()), |_| panic!("unexpected set"),
+                || panic!("unexpected delete")).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn autostart_delete_ignores_only_concurrent_removal() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            let mut calls = 0;
+            let result = sync_run_entry(None, || panic!("unexpected text read"), || Ok(()), |_| panic!("unexpected set"), || {
+                calls += 1;
+                Err(kind.into())
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(result.err().map(|e| e.kind()), (kind != io::ErrorKind::NotFound).then_some(kind));
+        }
+    }
 
     #[test]
     fn exe_of_a_service_command_line() {

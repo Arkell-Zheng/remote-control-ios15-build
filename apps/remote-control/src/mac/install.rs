@@ -62,12 +62,18 @@ pub fn restart_service() -> Result<()> {
 }
 
 pub fn set_autostart(exe: &Path, on: bool) -> Result<()> {
-    let plist = agent_plist();
+    set_autostart_at(&agent_plist(), exe, on)
+}
+
+fn set_autostart_at(plist: &Path, exe: &Path, on: bool) -> Result<()> {
+    use std::io::ErrorKind;
+
     if !on {
-        if plist.exists() {
-            std::fs::remove_file(&plist).with_context(|| format!("remove {}", plist.display()))?;
-        }
-        return Ok(());
+        return match std::fs::remove_file(plist) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("remove {}", plist.display())),
+        };
     }
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let body = format!(
@@ -99,11 +105,16 @@ pub fn set_autostart(exe: &Path, on: bool) -> Result<()> {
 "#,
         esc(&exe.to_string_lossy())
     );
-    if let Some(dir) = plist.parent() {
-        std::fs::create_dir_all(dir)?;
+    match std::fs::read(plist) {
+        Ok(existing) if existing == body.as_bytes() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("read {}", plist.display())),
     }
-    std::fs::write(&plist, body).with_context(|| format!("write {}", plist.display()))?;
-    Ok(())
+    if let Some(dir) = plist.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    std::fs::write(plist, body).with_context(|| format!("write {}", plist.display()))
 }
 
 /// Whether the lobby starts at login.
@@ -153,4 +164,53 @@ pub fn stop_service_and_wait_exit() -> Result<Option<u32>> {
 
 pub fn start_service_fresh() -> Result<u32> {
     bail!("the background service is Windows only")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn launch_agent_tracks_exe_without_rewriting_unchanged_plist() -> Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!("rc-autostart-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let plist = dir.join("LaunchAgents").join("lobby.plist");
+        let exe = Path::new("/Apps/A&B");
+        set_autostart_at(&plist, exe, true)?;
+        let original = fs::read_to_string(&plist)?;
+        assert!(original.contains("<string>com.remote-control.lobby</string>"));
+        assert!(original.contains("<string>/Apps/A&amp;B</string>"));
+        assert!(original.contains("<string>lobby</string>"));
+        assert!(original.contains("<string>--hidden</string>"));
+
+        // An old timestamp makes a rewrite detectable even on a coarse filesystem clock.
+        fs::File::options()
+            .write(true)
+            .open(&plist)?
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))?;
+        let before = fs::metadata(&plist)?.modified()?;
+        set_autostart_at(&plist, exe, true)?;
+        assert_eq!(fs::metadata(&plist)?.modified()?, before);
+
+        set_autostart_at(&plist, Path::new("/Apps/Moved"), true)?;
+        assert_eq!(
+            fs::read_to_string(&plist)?,
+            original.replace("/Apps/A&amp;B", "/Apps/Moved")
+        );
+        set_autostart_at(&plist, exe, false)?;
+        assert!(!plist.try_exists()?);
+        set_autostart_at(&plist, exe, false)?;
+
+        // Binary or corrupted plists are overwritten; OS read/remove errors still propagate.
+        fs::write(&plist, [0xff])?;
+        set_autostart_at(&plist, exe, true)?;
+        assert_eq!(fs::read_to_string(&plist)?, original);
+        assert!(set_autostart_at(&dir, exe, true).is_err());
+        assert!(set_autostart_at(&dir, exe, false).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

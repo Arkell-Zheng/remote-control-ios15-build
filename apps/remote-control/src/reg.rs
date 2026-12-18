@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Foundation::{ERROR_BAD_FILE_TYPE, ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR},
         System::Registry::{
-            KEY_ALL_ACCESS, KEY_READ, REG_DWORD, REG_DWORD_BIG_ENDIAN, REG_EXPAND_SZ, REG_MULTI_SZ,
+            KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_DWORD_BIG_ENDIAN, REG_EXPAND_SZ, REG_MULTI_SZ,
             REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
             RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
             RegSetValueExW,
@@ -45,6 +45,12 @@ impl Key {
     pub(crate) fn open(root: HKEY, path: &str) -> io::Result<Self> {
         let mut key = HKEY::default();
         result(unsafe { RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ, &mut key) })?;
+        Ok(Self(key))
+    }
+
+    pub(crate) fn open_write(root: HKEY, path: &str) -> io::Result<Self> {
+        let mut key = HKEY::default();
+        result(unsafe { RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_SET_VALUE, &mut key) })?;
         Ok(Self(key))
     }
 
