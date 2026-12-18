@@ -69,6 +69,8 @@ pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: u32 = u32::from_be_by
 pub const kCVPixelFormatType_32BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
 pub const kVTEncodeInfo_FrameDropped: u32 = 1 << 1;
+pub const kVTDecodeInfo_Asynchronous: u32 = 1 << 0;
+pub const kVTDecodeInfo_FrameDropped: u32 = 1 << 1;
 
 #[repr(C)]
 pub struct CFDictionaryKeyCallBacks {
