@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     net::SocketAddr,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -17,7 +17,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::timeout,
 };
 use windows::Win32::{
@@ -417,6 +417,7 @@ struct State {
     done: Option<tokio::sync::oneshot::Receiver<()>>,
     tx: Option<mpsc::Sender<Forward>>,
     ports: HashMap<EndpointId, u16>,
+    peers: BTreeSet<EndpointId>,
     status: String,
 }
 pub(super) struct Plugin {
@@ -424,6 +425,7 @@ pub(super) struct Plugin {
     me: EndpointId,
     rt: tokio::runtime::Handle,
     state: Arc<Mutex<State>>,
+    peers_tx: watch::Sender<Vec<EndpointId>>,
 }
 impl Plugin {
     pub fn new(me: EndpointId) -> Self {
@@ -446,8 +448,10 @@ impl Plugin {
                 done: None,
                 tx: None,
                 ports: HashMap::new(),
+                peers: BTreeSet::new(),
                 status,
             })),
+            peers_tx: watch::channel(Vec::new()).0,
         }
     }
     pub fn available(&self) -> bool {
@@ -456,19 +460,29 @@ impl Plugin {
     pub fn status(&self) -> String {
         self.state.lock().unwrap().status.clone()
     }
-    fn retire(s: &mut State) {
+    pub fn subscribe_peers(&self) -> watch::Receiver<Vec<EndpointId>> {
+        self.peers_tx.subscribe()
+    }
+    pub fn has_peer(&self, id: EndpointId) -> bool {
+        self.state.lock().unwrap().peers.contains(&id)
+    }
+    fn retire(s: &mut State, peers_tx: &watch::Sender<Vec<EndpointId>>) {
         s.generation += 1;
         s.tx.take();
         s.job.take();
         s.done.take();
         s.ports.clear();
+        if !s.peers.is_empty() {
+            s.peers.clear();
+            let _ = peers_tx.send(Vec::new());
+        }
     }
     pub async fn stop(&self) {
         let (job, done) = {
             let mut s = self.state.lock().unwrap();
             s.closed = true;
             let guard = (s.job.take(), s.done.take());
-            Self::retire(&mut s);
+            Self::retire(&mut s, &self.peers_tx);
             guard
         };
         // Closing tx requests a graceful NDJSON stop. Never let a wedged child
@@ -491,7 +505,7 @@ impl Plugin {
         let Some(dir) = self.dir.clone() else {
             return;
         };
-        Self::retire(s);
+        Self::retire(s, &self.peers_tx);
         if s.closed || s.busy {
             return;
         }
@@ -503,16 +517,17 @@ impl Plugin {
         let relay = s.relay;
         let me = self.me;
         let shared = self.state.clone();
+        let peers_tx = self.peers_tx.clone();
         let (tx, rx) = mpsc::channel(64);
         let (done, finished) = tokio::sync::oneshot::channel();
         s.done = Some(finished);
         s.tx = Some(tx);
         s.status = "正在检查插件".into();
         self.rt.spawn(async move {
-            let result = run(&shared, epoch, &dir, me, port, relay, rx).await;
+            let result = run(&shared, &peers_tx, epoch, &dir, me, port, relay, rx).await;
             let mut s = shared.lock().unwrap();
             if s.generation == epoch {
-                Self::retire(&mut s);
+                Self::retire(&mut s, &peers_tx);
                 s.status = match result {
                     Ok(msg) => msg.into(),
                     Err(e) => format!("插件不可用：{e}"),
@@ -550,29 +565,49 @@ impl Plugin {
             .get(&id)
             .map(|p| ([127, 0, 0, 1], *p).into())
     }
-    pub fn configure(self: &Arc<Self>, room: Room) -> Result<()> {
-        let dir = self.dir.as_ref().context("当前进程不能管理用户目录插件")?;
+    pub fn configure(self: &Arc<Self>, mut room: Room) -> Result<()> {
+        let dir = self.dir.clone().context("当前进程不能管理用户目录插件")?;
+        if room.peers.is_empty() {
+            room.peers = Room::default().peers;
+        }
         if room.enabled {
             room.validate()?;
         }
         let data = serde_json::to_vec(&room)?;
         ensure!(data.len() <= 8192, "房间设置过大");
+        let need_install = room.enabled && !dir.join(EXE).try_exists().unwrap_or(false);
         let mut s = self.state.lock().unwrap();
         ensure!(!s.closed && !s.busy, "插件正忙或节点已停止");
         s.busy = true;
-        Self::retire(&mut s);
-        s.status = "正在保存设置".into();
-        let path = Room::path(dir, self.me);
+        Self::retire(&mut s, &self.peers_tx);
+        s.status = if need_install {
+            "正在下载并校验"
+        } else {
+            "正在保存设置"
+        }
+        .into();
+        let path = Room::path(&dir, self.me);
         let plugin = self.clone();
-        self.rt.spawn_blocking(move || {
-            let r = crate::store::write_atomic(&path, &data);
+        self.rt.spawn(async move {
+            let save_res = tokio::task::spawn_blocking(move || crate::store::write_atomic(&path, &data))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            if save_res.is_err() {
+                let mut s = plugin.state.lock().unwrap();
+                s.busy = false;
+                s.status = "插件设置保存失败".into();
+                return;
+            }
+            if need_install && install(&dir).await.is_err() {
+                let mut s = plugin.state.lock().unwrap();
+                s.busy = false;
+                s.status = "插件下载或校验失败".into();
+                return;
+            }
             let mut s = plugin.state.lock().unwrap();
             s.busy = false;
-            if r.is_ok() {
-                plugin.restart(&mut s);
-            } else {
-                s.status = "插件设置保存失败".into();
-            }
+            plugin.restart(&mut s);
         });
         Ok(())
     }
@@ -581,7 +616,7 @@ impl Plugin {
         let mut s = self.state.lock().unwrap();
         ensure!(!s.busy && !s.closed, "插件正忙或节点已停止");
         s.busy = true;
-        Self::retire(&mut s);
+        Self::retire(&mut s, &self.peers_tx);
         s.status = if download {
             "正在下载并校验"
         } else {
@@ -619,6 +654,7 @@ impl Plugin {
 }
 async fn run(
     shared: &Mutex<State>,
+    peers_tx: &watch::Sender<Vec<EndpointId>>,
     epoch: u64,
     dir: &Path,
     me: EndpointId,
@@ -661,9 +697,44 @@ async fn run(
                 let r=session.call(json!({"cmd":"status"})).await?;
                 ensure!(r["ok"]==true && r["status"]["running"]==true, "插件未运行");
                 let peers=r["status"]["peers"].as_array().context("插件状态无效")?;
-                let mut s=shared.lock().unwrap(); if s.generation!=epoch {break;}
                 let direct=peers.iter().filter(|p|p["direct"].as_bool()==Some(true)).count();
+                let mut found: BTreeSet<EndpointId> = BTreeSet::new();
+                for peer in peers {
+                    if let Some(id) = peer["hostname"]
+                        .as_str()
+                        .and_then(|h| h.strip_prefix("rc-"))
+                        .and_then(|hex| hex.parse::<EndpointId>().ok())
+                        && id != me
+                    {
+                        found.insert(id);
+                    }
+                }
+                let need_forward: Vec<EndpointId> = {
+                    let s = shared.lock().unwrap();
+                    if s.generation != epoch { break; }
+                    found.iter().copied().filter(|id| !s.ports.contains_key(id)).collect()
+                };
+                let mut mapped = Vec::new();
+                for id in need_forward {
+                    let fr = session.call(json!({"cmd":"ensure_forward","target_hostname":format!("rc-{id}")})).await?;
+                    if fr["ok"] == true
+                        && let Some(p) = fr["port"].as_u64().and_then(|n| u16::try_from(n).ok()).filter(|p| *p != 0)
+                    {
+                        mapped.push((id, p));
+                    }
+                }
+                let mut s=shared.lock().unwrap(); if s.generation!=epoch {break;}
+                let mut notify = s.peers != found;
+                for (id, p) in mapped {
+                    if s.ports.insert(id, p) != Some(p) {
+                        notify = true;
+                    }
+                }
+                s.peers = found;
                 s.status=format!("运行中 · {} 个节点，其中 {direct} 个直连", peers.len());
+                if notify {
+                    let _ = peers_tx.send(s.peers.iter().copied().collect());
+                }
             }
             req=rx.recv()=> {
                 let Some((id,reply))=req else {break;};

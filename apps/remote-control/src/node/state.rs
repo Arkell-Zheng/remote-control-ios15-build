@@ -80,7 +80,7 @@ impl Shared {
     pub(super) fn forget_strangers(&self, st: &mut St) {
         lobby_closed(st);
         let abandoned = |id: EndpointId| st.store.get(&id).is_none()
-            && !st.peers.get(&id).is_some_and(|p| p.met == Some(Met::Lan));
+            && !st.peers.get(&id).is_some_and(|p| matches!(p.met, Some(Met::Lan | Met::Room)));
         for c in self.meets.lock().unwrap().iter() {
             if abandoned(c.remote_id()) { c.close(0u32.into(), b"forgotten"); }
         }
@@ -158,6 +158,18 @@ impl Shared {
         }
     }
 
+    pub(super) fn easytier_has_peer(&self, id: EndpointId) -> bool {
+        #[cfg(all(windows, feature = "desktop"))]
+        {
+            self.easytier.has_peer(id)
+        }
+        #[cfg(not(all(windows, feature = "desktop")))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
     /// Whether `id` should have a card and a meet connection.
     pub(super) fn wanted(&self, st: &St, id: &EndpointId) -> bool {
         if self.is_stopped() {
@@ -170,6 +182,7 @@ impl Shared {
         match p.met {
             Some(Met::Code) => self.lobby_open(st),
             Some(Met::Lan) => self.lan_open(st) && p.lan_active(),
+            Some(Met::Room) => self.easytier_has_peer(*id),
             None => false,
         }
     }
@@ -386,6 +399,66 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
     }
 }
 
+#[cfg(all(windows, feature = "desktop"))]
+pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
+    let mut rx = sh.easytier.subscribe_peers();
+    loop {
+        if sh.is_stopped() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+        let found: BTreeSet<EndpointId> = rx.borrow_and_update().iter().copied().collect();
+        let mut try_direct = Vec::new();
+        {
+            let mut st = sh.st.lock().unwrap();
+            for &id in &found {
+                if id == sh.me {
+                    continue;
+                }
+                let forgotten = st.store.is_forgotten(&id);
+                let p = st.peers.entry(id).or_insert_with(Peer::new);
+                if p.met.is_none() && !forgotten {
+                    p.met = Some(Met::Room);
+                }
+                let live_conn = p.conn.as_ref().filter(|c| c.close_reason().is_none());
+                if let Some(addr) = sh.easytier.candidate(id)
+                    && live_conn.is_some_and(|c| !net::has_direct_path(c))
+                {
+                    try_direct.push((id, addr));
+                }
+                let online = matches!(p.status, Status::Online { .. });
+                if !online || !p.running {
+                    sh.ensure(&mut st, id);
+                }
+            }
+            let St { peers, store, pending_enrolls, .. } = &mut *st;
+            for (id, p) in peers.iter_mut() {
+                if p.met == Some(Met::Room) && !found.contains(id) {
+                    p.met = None;
+                    if store.get(id).is_none() && pending_enrolls.code(id).is_none() {
+                        p.ask = Ask::None;
+                        p.say_no = false;
+                        if let Some(c) = p.conn.take() {
+                            c.close(0u32.into(), b"room left");
+                        }
+                        p.status = Status::Offline;
+                    }
+                    p.wake.notify_one();
+                }
+            }
+        }
+        if !try_direct.is_empty() {
+            let ep = sh.ep();
+            for (id, addr) in try_direct {
+                ep.try_direct_addr(id, addr);
+            }
+        }
+        sh.changed();
+    }
+}
+
 /// Once a second: codes that expired, and in service mode what follows from
 /// the lobby window closing (`target-plan` 6.5): codes void, temporary
 /// devices forgotten.
@@ -466,7 +539,7 @@ pub(super) fn lobby_closed(st: &mut St) {
     // Devices met on the LAN stay while "visible on the LAN" is on (see `lan_open`).
     let keep_lan = st.settings.lan_visible;
     for p in st.peers.values_mut() {
-        if keep_lan && p.met == Some(Met::Lan) {
+        if (keep_lan && p.met == Some(Met::Lan)) || p.met == Some(Met::Room) {
             continue;
         }
         p.met = None;

@@ -374,6 +374,8 @@ impl Node {
         if sh.opts.lan {
             tokio::spawn(discovery_loop(sh.clone()));
         }
+        #[cfg(all(windows, feature = "desktop"))]
+        tokio::spawn(super::state::easytier_discovery_loop(sh.clone()));
         tokio::spawn(housekeeping(sh.clone()));
         tokio::spawn(guests_loop(sh.clone()));
         tokio::spawn(fallback_loop(sh.clone()));

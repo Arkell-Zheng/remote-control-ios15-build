@@ -1419,10 +1419,15 @@ async fn admit_inner(
             let met = st.peers.get(&device).and_then(|p| p.met).filter(|m| match m {
                 Met::Lan => sh.lan_open(&st),
                 Met::Code => sh.lobby_open(&st),
+                Met::Room => sh.easytier_has_peer(device),
             });
-            // A device asking from the LAN is met on the LAN, as its hello would
-            // be (`on_hi`), even if its lobby connection just went away.
+            // A device asking from the EasyTier room or LAN is met there, as its hello
+            // would be (`on_hi`), even if its lobby connection just went away.
             let met = met.or_else(|| {
+                if sh.easytier_has_peer(device) && !st.store.is_forgotten(&device) {
+                    st.peers.entry(device).or_insert_with(Peer::new).met = Some(Met::Room);
+                    return Some(Met::Room);
+                }
                 let on_lan = st.peers.get(&device).is_some_and(|p| p.on_lan()) || net::lan_addr(conn).is_some();
                 (on_lan && st.settings.lan_visible && !st.store.is_forgotten(&device)).then(|| {
                     st.peers.entry(device).or_insert_with(Peer::new).met = Some(Met::Lan);

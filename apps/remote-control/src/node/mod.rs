@@ -100,6 +100,7 @@ pub struct Options {
 pub enum Met {
     Lan,
     Code,
+    Room,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

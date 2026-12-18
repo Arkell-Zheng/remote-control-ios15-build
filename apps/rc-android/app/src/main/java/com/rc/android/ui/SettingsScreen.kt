@@ -237,38 +237,100 @@ private fun RoomPluginSettings(state: com.rc.android.model.EasyTierState,
     save: (com.rc.android.model.EasyTierRoom, Boolean) -> Boolean, install: (Boolean) -> Unit, scan: () -> Unit) {
     val en = RcL10n.current.isEn
     var open by remember { mutableStateOf(false) }
+    var advanced by remember { mutableStateOf(false) }
     var name by remember(state.room) { mutableStateOf(state.room?.name.orEmpty()) }
     var secret by remember(state.room) { mutableStateOf(state.room?.password.orEmpty()) }
     var peers by remember(state.room) { mutableStateOf(state.room?.peers?.joinToString("\n") ?: "tcp://easytier.weiai.org.cn:11010\ntcp://225284.xyz:11010") }
     var error by remember(state.room) { mutableStateOf(false) }
+    val buildRoom = {
+        com.rc.android.model.EasyTierRoom(name, secret, peers.lines().map(String::trim).filter(String::isNotEmpty))
+    }
     SettingsGroup {
-        TextButton(onClick = { open = !open }) { Text("EasyTier") }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            TextButton(onClick = { open = !open }) { Text("EasyTier") }
+            Text(
+                when {
+                    state.busy -> if (en) "Downloading…" else "正在下载…"
+                    state.enabled -> if (en) "On" else "已开启"
+                    else -> if (en) "Off" else "已关闭"
+                },
+                color = RcThemeColors.current.label2,
+                fontSize = 13.sp,
+            )
+        }
         if (open) {
-            Column(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (en) "Enable for sessions" else "连接电脑时启用")
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(if (en) "Enable EasyTier" else "启用 EasyTier")
                     Switch(state.enabled, { enable ->
-                        state.room?.let { error = !save(it, enable) }
-                    }, enabled = state.installed && state.room != null && !state.busy)
+                        error = !save(buildRoom(), enable)
+                    }, enabled = !state.busy)
                 }
-                TextButton(onClick = { install(!state.installed) }, enabled = !state.busy) {
-                    Text(if (state.busy) (if (en) "Working…" else "处理中…") else if (state.installed)
-                        (if (en) "Uninstall plugin" else "卸载插件") else (if (en) "Download verified plugin" else "下载并校验插件"))
-                }
-                OutlinedTextField(name, { name = it }, label = { Text(if (en) "Room" else "房间名") }, singleLine = true)
-                OutlinedTextField(secret, { secret = it }, label = { Text(if (en) "Room password" else "房间密码") },
-                    singleLine = true, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password))
-                OutlinedTextField(peers, { peers = it }, label = { Text(if (en) "Peers (one per line)" else "节点（每行一个）") })
-                Row {
+                OutlinedTextField(
+                    name, { name = it; error = false },
+                    label = { Text(if (en) "Room name" else "房间名") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    secret, { secret = it; error = false },
+                    label = { Text(if (en) "Room password" else "房间密码") },
+                    singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = {
-                        error = !save(com.rc.android.model.EasyTierRoom(name, secret, peers.lines().map(String::trim).filter(String::isNotEmpty)), state.enabled)
-                    }, enabled = !state.busy) { Text(if (en) "Save" else "保存") }
-                    TextButton(onClick = scan, enabled = !state.busy) { Text(if (en) "Scan room code" else "扫码同步房间") }
+                        error = !save(buildRoom(), state.enabled)
+                    }, enabled = !state.busy) {
+                        Text(if (en) "Save" else "保存并应用")
+                    }
+                    if (state.busy) {
+                        Text(
+                            if (en) "Downloading & verifying plugin…" else "正在下载并校验插件…",
+                            color = RcThemeColors.current.label2,
+                            fontSize = 12.sp,
+                        )
+                    }
                 }
-                if (error) Text(if (en) "Check the room, password and peer addresses." else "请检查房间名、密码与节点地址。")
-                Footnote(if (en) "Allow loopback traffic to bypass your proxy. Restart the app after reinstalling the plugin."
-                    else "请让回环流量绕过代理。重新安装插件后请重启应用。")
+                if (error) {
+                    Text(
+                        if (en) "Enter room name and password (and valid peers in Advanced)." else "请填写房间名和密码（高级设置中的节点地址需有效）。",
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.error,
+                        fontSize = 12.sp,
+                    )
+                }
+                TextButton(onClick = { advanced = !advanced }) {
+                    Text(if (advanced) (if (en) "Hide Advanced" else "收起高级设置") else (if (en) "Advanced" else "高级设置"))
+                }
+                if (advanced) {
+                    OutlinedTextField(
+                        peers, { peers = it; error = false },
+                        label = { Text(if (en) "Peers (one per line, blank for defaults)" else "节点（每行一个，留空用默认公共节点）") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row {
+                        TextButton(onClick = scan, enabled = !state.busy) {
+                            Text(if (en) "Scan room QR" else "扫码同步房间")
+                        }
+                        if (state.installed) {
+                            TextButton(onClick = { install(false) }, enabled = !state.busy) {
+                                Text(if (en) "Uninstall plugin" else "卸载插件")
+                            }
+                        }
+                    }
+                    Footnote(if (en) "Allow loopback traffic to bypass your proxy. Restart the app after reinstalling the plugin."
+                        else "请让回环流量绕过代理。重新安装插件后请重启应用。")
+                }
             }
         }
     }

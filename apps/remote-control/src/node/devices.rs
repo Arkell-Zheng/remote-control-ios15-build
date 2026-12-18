@@ -517,12 +517,13 @@ impl Node {
         }
         let list = |v: Vec<String>| v.join(",");
         let lan_only = super::peer::is_lan_temp(&st, &id);
-        let own_relays = if lan_only {
+        let local_only = lan_only || super::peer::is_room_temp(&st, &id);
+        let own_relays = if local_only {
             Vec::new()
         } else {
             own_map(&st.settings.relays, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect()
         };
-        let public=!lan_only && st.settings.public_relays;
+        let public=!local_only && st.settings.public_relays;
         let name=self.sh.shown_name(&st,&id);
         drop(st);
         #[cfg(all(windows, feature = "desktop"))]

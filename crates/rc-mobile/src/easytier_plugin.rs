@@ -1,6 +1,8 @@
 //! A room is opt-in. Only the app-private, verified plugin at the fixed install path is loaded.
 use anyhow::{Result, ensure};
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +45,28 @@ pub fn decode_room(code: &str) -> Result<Room> {
     Ok(room)
 }
 
+pub fn parse_status_peers(val: &serde_json::Value, me: EndpointId) -> Result<Vec<EndpointId>> {
+    ensure!(val["running"].as_bool() == Some(true), "plugin is not running");
+    let peers = val["peers"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("plugin status missing peers"))?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for peer in peers {
+        let Some(id) = peer["hostname"]
+            .as_str()
+            .and_then(|h| h.strip_prefix("rc-"))
+            .and_then(|hex| hex.parse::<EndpointId>().ok())
+        else {
+            continue;
+        };
+        if id != me && seen.insert(id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(target_os = "android")]
 mod native {
     use super::*;
@@ -80,22 +104,36 @@ mod native {
                 .ok_or_else(|| anyhow::anyhow!("plugin load or ABI failure; restart after reinstall"))
         }
 
-        pub fn start(&self, cfg: &str, target: &str) -> Result<u16> {
+        pub fn start(&self, cfg: &str) -> Result<()> {
             let cfg = CString::new(cfg)?;
-            let hostname = CString::new(target)?;
             let r = unsafe { (self.start)(cfg.as_ptr()) };
             ensure!(r == 0, "plugin start failed ({r})");
+            let val = self.status_value()?;
+            ensure!(val["running"].as_bool() == Some(true), "plugin is not running");
+            Ok(())
+        }
+
+        pub fn ensure_forward(&self, target: &str) -> Result<u16> {
+            let hostname = CString::new(target)?;
             let port = unsafe { (self.forward)(hostname.as_ptr()) };
             ensure!((1..=65535).contains(&port), "plugin forward failed");
+            Ok(port as u16)
+        }
+
+        pub fn status_peers(&self, me: EndpointId) -> Result<Vec<EndpointId>> {
+            let val = self.status_value()?;
+            parse_status_peers(&val, me)
+        }
+
+        fn status_value(&self) -> Result<serde_json::Value> {
             let status = unsafe { (self.status)() };
             ensure!(!status.is_null(), "plugin status unavailable");
-            let running = unsafe {
+            let parsed = unsafe {
                 let json = serde_json::from_slice::<serde_json::Value>(CStr::from_ptr(status).to_bytes());
                 (self.free)(status);
-                json.ok().and_then(|v| v["running"].as_bool())
+                json
             };
-            ensure!(running == Some(true), "plugin is not running");
-            Ok(port as u16)
+            Ok(parsed?)
         }
 
         pub fn stop(&self) -> Result<()> {
@@ -113,13 +151,17 @@ pub struct Api;
 #[cfg(not(target_os = "android"))]
 impl Api {
     pub fn load(_: &Path) -> Result<&'static Self> { anyhow::bail!("Android plugin unavailable") }
-    pub fn start(&self, _: &str, _: &str) -> Result<u16> { anyhow::bail!("Android plugin unavailable") }
+    pub fn start(&self, _: &str) -> Result<()> { anyhow::bail!("Android plugin unavailable") }
+    pub fn ensure_forward(&self, _: &str) -> Result<u16> { anyhow::bail!("Android plugin unavailable") }
+    pub fn status_peers(&self, _: EndpointId) -> Result<Vec<EndpointId>> { anyhow::bail!("Android plugin unavailable") }
     pub fn stop(&self) -> Result<()> { Ok(()) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::SecretKey;
+
     #[test]
     fn canonical_room_code_only() {
         let code = "rcet1:eyJuIjoiYSIsInMiOiJiIiwicCI6WyJ0Y3A6Ly94OjEiXX0";
@@ -127,5 +169,23 @@ mod tests {
         for bad in [format!("{code}="), format!("{code}A"), "rc1:x".into(), format!("rcet1:{}", "x".repeat(507))] {
             assert!(decode_room(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn parse_status_peers_filters_self_and_invalid() {
+        let me = SecretKey::from_bytes(&[1; 32]).public();
+        let other = SecretKey::from_bytes(&[2; 32]).public();
+        let val = serde_json::json!({
+            "running": true,
+            "peers": [
+                {"hostname": format!("rc-{me}")},
+                {"hostname": format!("rc-{other}")},
+                {"hostname": format!("rc-{other}")},
+                {"hostname": "not-an-rc-peer"},
+                {"hostname": "rc-bad"}
+            ]
+        });
+        assert_eq!(parse_status_peers(&val, me).unwrap(), vec![other]);
+        assert!(parse_status_peers(&serde_json::json!({"running": false, "peers": []}), me).is_err());
     }
 }

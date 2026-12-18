@@ -1556,47 +1556,51 @@ impl App {
                 self.easytier = Some(RoomEditor {id, peers:room.peers.join(" "), room, qr:None});
             }
             let editor = self.easytier.as_mut().unwrap();
-            ui.horizontal(|ui| {
-                if ui.button(tr("下载插件", "Download")).clicked() {self.b.act("easytier-install");}
-                if ui.button(tr("删除插件", "Remove")).clicked() {self.b.act("easytier-remove");}
-            });
-            let mut edited = ui.checkbox(&mut editor.room.enabled, tr("启用 EasyTier", "Enable EasyTier")).changed();
+            let mut edited = ui.checkbox(&mut editor.room.enabled, tr("启用 EasyTier（开启时自动下载插件）", "Enable EasyTier (auto-downloads plugin)")).changed();
             ui.label(tr("房间名", "Room name"));
             edited |= ui.text_edit_singleline(&mut editor.room.room_name).changed();
             ui.label(tr("房间密码", "Room password"));
             edited |= ui.add(TextEdit::singleline(&mut editor.room.room_secret).password(true)).changed();
-            ui.label(tr("节点（空格分隔）", "Peers (space-separated)"));
-            edited |= ui.text_edit_singleline(&mut editor.peers).changed();
-            if edited {editor.qr=None;}
-            editor.room.peers = editor.peers.split_whitespace().map(str::to_owned).collect();
-            ui.horizontal(|ui| {
-                if ui.button(tr("保存并应用", "Save and apply")).clicked() {
-                    match serde_json::to_string(&editor.room) {
-                        Ok(json) => self.b.act(&format!("easytier-save\t{json}")),
-                        Err(_) => {ui.label(tr("设置无效", "Invalid settings"));}
-                    }
+            if ui.button(tr("保存并应用", "Save and apply")).clicked() {
+                editor.room.peers = editor.peers.split_whitespace().map(str::to_owned).collect();
+                match serde_json::to_string(&editor.room) {
+                    Ok(json) => self.b.act(&format!("easytier-save\t{json}")),
+                    Err(_) => {ui.label(tr("设置无效", "Invalid settings"));}
                 }
-                if ui.button(if editor.qr.is_some() {tr("隐藏二维码","Hide QR")} else {tr("显示房间二维码","Show room QR")}).clicked() {
-                    if editor.qr.is_some() {editor.qr=None;} else {
-                        match editor.room.code() {
-                            Ok(code) => editor.qr=qr::QrCode::encode(&code),
-                            Err(e) => {ui.label(e.to_string());}
+            }
+            ui.collapsing(tr("高级设置", "Advanced"), |ui| {
+                ui.label(tr("节点（空格分隔，留空使用默认公共节点）", "Peers (space-separated, leave blank for defaults)"));
+                edited |= ui.text_edit_singleline(&mut editor.peers).changed();
+                editor.room.peers = editor.peers.split_whitespace().map(str::to_owned).collect();
+                ui.horizontal(|ui| {
+                    if ui.button(if editor.qr.is_some() {tr("隐藏房间二维码","Hide room QR")} else {tr("显示房间二维码","Show room QR")}).clicked() {
+                        if editor.qr.is_some() {editor.qr=None;} else {
+                            let mut qr_room = editor.room.clone();
+                            if qr_room.peers.is_empty() {
+                                qr_room.peers = crate::plugin_easytier::Room::default().peers;
+                            }
+                            match qr_room.code() {
+                                Ok(code) => editor.qr=qr::QrCode::encode(&code),
+                                Err(e) => {ui.label(e.to_string());}
+                            }
                         }
                     }
+                    if ui.button(tr("删除插件", "Remove plugin")).clicked() {self.b.act("easytier-remove");}
+                });
+                if let Some(q)=&editor.qr {
+                    ui.label(tr("含房间密码，请仅向受信任的人展示。","Contains the room password. Share only with people you trust."));
+                    let cell=(ui.available_width().min(320.)/(q.size+8) as f32).floor().max(1.);
+                    let (rect, _)=ui.allocate_exact_size(egui::Vec2::splat(cell*(q.size+8) as f32), egui::Sense::hover());
+                    ui.painter().rect_filled(rect,0.,egui::Color32::WHITE);
+                    for y in 0..q.size {for x in 0..q.size {
+                        if q.get(y,x) {
+                            let p=rect.min+vec2((x+4) as f32*cell,(y+4) as f32*cell);
+                            ui.painter().rect_filled(Rect::from_min_size(p,egui::Vec2::splat(cell)),0.,egui::Color32::BLACK);
+                        }
+                    }}
                 }
             });
-            if let Some(q)=&editor.qr {
-                ui.label(tr("含房间密码，请仅向受信任的人展示。","Contains the room password. Share only with people you trust."));
-                let cell=(ui.available_width().min(320.)/(q.size+8) as f32).floor().max(1.);
-                let (rect, _)=ui.allocate_exact_size(egui::Vec2::splat(cell*(q.size+8) as f32), egui::Sense::hover());
-                ui.painter().rect_filled(rect,0.,egui::Color32::WHITE);
-                for y in 0..q.size {for x in 0..q.size {
-                    if q.get(y,x) {
-                        let p=rect.min+vec2((x+4) as f32*cell,(y+4) as f32*cell);
-                        ui.painter().rect_filled(Rect::from_min_size(p,egui::Vec2::splat(cell)),0.,egui::Color32::BLACK);
-                    }
-                }}
-            }
+            if edited {editor.qr=None;}
         });
     }
 }

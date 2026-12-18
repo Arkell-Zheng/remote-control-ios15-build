@@ -492,6 +492,7 @@ impl Node {
             let shown = match p.met {
                 Some(Met::Code) => !matches!(p.status, Status::Refused(_)),
                 Some(Met::Lan) => sh.lan_open(&st) && p.lan_active(),
+                Some(Met::Room) => sh.easytier_has_peer(*id),
                 None => false,
             };
             if shown {
@@ -1124,6 +1125,7 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
     let met = match p.and_then(|p| p.met) {
         Some(Met::Lan) => "lan",
         Some(Met::Code) => "code",
+        Some(Met::Room) => "room",
         None => "-",
     };
     let lan = p.is_some_and(|p| p.on_lan()) as u8;

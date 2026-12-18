@@ -587,6 +587,7 @@ impl Shared {
             || st.peers.get(id).is_some_and(|p| match p.met {
                 Some(Met::Code) => self.lobby_open(st),
                 Some(Met::Lan) => self.lan_open(st) && p.lan_active(),
+                Some(Met::Room) => self.easytier_has_peer(*id),
                 None => false,
             })
     }
@@ -648,9 +649,9 @@ impl Shared {
         }
         let open = self.lobby_open(&st);
         let known = |st: &St| self.knows(st, &from);
-        // A device met on the LAN takes its code too: then it stays when the
-        // LAN no longer shows it.
-        let lan_met = st.peers.get(&from).is_some_and(|p| p.met == Some(Met::Lan));
+        // A device met on the LAN or EasyTier room takes its code too: then it stays
+        // when the LAN or room no longer shows it.
+        let lan_met = st.peers.get(&from).is_some_and(|p| matches!(p.met, Some(Met::Lan | Met::Room)));
         if let Some(t) = token
             && st.store.get(&from).is_none()
             && (lan_met || !known(&st))
@@ -684,17 +685,22 @@ impl Shared {
             return Msg::MeetRefuse { reason: meet::REFUSE_FORGOTTEN };
         }
         if !known(&st) {
-            let lan_direct = net::lan_addr(conn);
-            let lan = st.peers.get(&from).is_some_and(|p| p.on_lan()) || lan_direct.is_some();
-            if !(lan && st.settings.lan_visible) {
-                return Msg::MeetRefuse { reason: meet::REFUSE_UNKNOWN };
-            }
-            let p = st.peers.entry(from).or_insert_with(Peer::new);
-            p.met = Some(Met::Lan);
-            if let Some(a) = lan_direct {
-                p.reached_at = Some(a);
-                // Or its peer task, started below, finds it off the LAN and drops it.
-                p.lan = Some((a, Instant::now()));
+            if self.easytier_has_peer(from) {
+                let p = st.peers.entry(from).or_insert_with(Peer::new);
+                p.met = Some(Met::Room);
+            } else {
+                let lan_direct = net::lan_addr(conn);
+                let lan = st.peers.get(&from).is_some_and(|p| p.on_lan()) || lan_direct.is_some();
+                if !(lan && st.settings.lan_visible) {
+                    return Msg::MeetRefuse { reason: meet::REFUSE_UNKNOWN };
+                }
+                let p = st.peers.entry(from).or_insert_with(Peer::new);
+                p.met = Some(Met::Lan);
+                if let Some(a) = lan_direct {
+                    p.reached_at = Some(a);
+                    // Or its peer task, started below, finds it off the LAN and drops it.
+                    p.lan = Some((a, Instant::now()));
+                }
             }
         }
         let home = relay_urls(&home);
