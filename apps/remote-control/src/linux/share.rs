@@ -264,10 +264,16 @@ pub(super) async fn audio(
 ) -> Result<()> {
     'listen: loop {
         enabled.wait_for(|on| *on).await?;
-        while (!ch.ready.load(Ordering::Acquire) || !ch.output.permits(ch.output.generation())) && *enabled.borrow() {
+        while (!ch.ready.load(Ordering::Acquire) || !ch.output.permits(ch.output.generation()))
+            && *enabled.borrow()
+        {
+            if !ch.gate.enabled() {
+                ch.audio.send_replace(false);
+                continue 'listen;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if *enabled.borrow_and_update() {
+        if *enabled.borrow_and_update() && ch.gate.enabled() {
             let mut audio = AudioStop {
                 stop: Arc::default(),
                 worker: None,
@@ -279,6 +285,10 @@ pub(super) async fn audio(
                         tokio::select! {
                             result = enabled.wait_for(|on| !*on) => { result?; break; }
                             _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                                if !ch.gate.enabled() {
+                                    ch.audio.send_replace(false);
+                                    continue 'listen;
+                                }
                                 if !ch.output.permits(ch.output.generation()) { continue 'listen; }
                                 if audio.worker.as_ref().is_none_or(|w| w.is_finished()) { break; }
                             }
@@ -289,6 +299,7 @@ pub(super) async fn audio(
             }
         }
         if *enabled.borrow_and_update() {
+            ch.audio_wanted.store(false, Ordering::Release);
             ch.audio.send_replace(false);
             ch.response
                 .send(Msg::Audio(AudioCfg {

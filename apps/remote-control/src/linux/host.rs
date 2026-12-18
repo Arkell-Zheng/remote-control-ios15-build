@@ -326,6 +326,7 @@ struct Channels {
     quality: watch::Sender<Quality>,
     key: Arc<AtomicBool>,
     audio: watch::Sender<bool>,
+    audio_wanted: AtomicBool,
     clips: watch::Sender<Option<share::Decision>>,
 }
 
@@ -368,6 +369,7 @@ async fn stream(
         quality: settings,
         key: key.clone(),
         audio,
+        audio_wanted: AtomicBool::new(false),
         clips,
         output: lease.output.clone(),
         gate: gate.clone(),
@@ -631,11 +633,16 @@ async fn handle(
                 }
             } else {
                 ch.key.store(true, Ordering::Release);
+                if ch.gate.enabled() && ch.audio_wanted.load(Ordering::Acquire) {
+                    ch.audio.send_replace(true);
+                }
             }
         }
         Msg::Audio(cfg) => {
+            let want = ch.gate.enabled() && cfg.enabled && !cfg.lossless && cfg.channels == 2;
+            ch.audio_wanted.store(want, Ordering::Release);
             ch.audio
-                .send_replace(active && cfg.enabled && !cfg.lossless && cfg.channels == 2);
+                .send_replace(want && !ch.away.load(Ordering::Acquire));
         }
         Msg::ClipOffer {
             seq,
@@ -770,6 +777,7 @@ mod tests {
             quality: watch::channel(Quality::default()).0,
             key: Default::default(),
             audio: watch::channel(false).0,
+            audio_wanted: AtomicBool::new(false),
             clips: watch::channel(None).0,
         };
         (channels, rx)
@@ -899,6 +907,96 @@ mod tests {
         )
         .await?;
         assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initial_audio_request_before_first_frame_is_honored_and_survives_away() -> Result<()> {
+        let (_host, _peer, local, _remote) =
+            test_pair(Default::default(), Default::default()).await?;
+        let (ch, _rx) = test_channels();
+        ch.ready.store(false, Ordering::Release);
+        let audio_rx = ch.audio.subscribe();
+        let tx = VideoTx::start(
+            local,
+            cc::Floor::default(),
+            60,
+            20e6,
+            ch.key.clone(),
+            ch.output.clone(),
+        );
+        let access = Access {
+            display: Display::X11,
+            control: true,
+            clipboard: true,
+        };
+        let mut pending = None;
+
+        // Initial Msg::Audio arrives right after Hello, before frame 0 sets ch.ready.
+        handle(
+            Msg::Audio(proto::AudioCfg::default()),
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        assert!(*audio_rx.borrow(), "initial audio enable should not be swallowed before ready");
+
+        // Going away pauses audio without forgetting the viewer's audio preference.
+        handle(
+            Msg::Throttle {
+                fps: proto::THROTTLE_AWAY,
+            },
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        assert!(!*audio_rx.borrow());
+
+        // Returning from away restores audio.
+        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
+        assert!(*audio_rx.borrow());
+
+        // Explicitly disabling audio stays disabled across away/resume.
+        handle(
+            Msg::Audio(proto::AudioCfg {
+                enabled: false,
+                ..Default::default()
+            }),
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        assert!(!*audio_rx.borrow());
+        handle(
+            Msg::Throttle {
+                fps: proto::THROTTLE_AWAY,
+            },
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
+        assert!(!*audio_rx.borrow());
+
+        // View-only gate rejects audio enable.
+        ch.gate.view_only();
+        handle(
+            Msg::Audio(proto::AudioCfg::default()),
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        assert!(!*audio_rx.borrow());
         Ok(())
     }
 }
