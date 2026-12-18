@@ -15,7 +15,7 @@ use ashpd::desktop::{
 use futures_util::StreamExt;
 use tokio::{io::{Interest, unix::AsyncFd}, sync::mpsc::{Receiver, Sender}, time::timeout};
 
-use super::ClipboardWrite;
+use crate::host::{ClipboardWrite, IncomingClip, LocalClip};
 
 const TEXT: &[&str] = &["text/plain;charset=utf-8", "text/plain"];
 const LIMIT: usize = 1024 * 1024;
@@ -65,7 +65,7 @@ async fn read(fd: OwnedFd) -> Result<String> {
 
 pub(super) async fn run(
     session: &Session<RemoteDesktop>, api: &Clipboard,
-    mut rx: Receiver<ClipboardWrite>, mut local_clip_tx: Sender<String>, stopped: &AtomicBool,
+    mut rx: Receiver<ClipboardWrite>, mut local_clip_tx: Sender<LocalClip>, stopped: &AtomicBool,
 ) -> Result<()> {
     let transfers = api.receive_selection_transfer::<RemoteDesktop>().await?;
     let changes = api.receive_selection_owner_changed::<RemoteDesktop>().await?;
@@ -103,16 +103,18 @@ pub(super) async fn run(
             }
             slot = local_clip_tx.clone().reserve_owned(), if pending.is_some() => {
                 if stopped.load(Ordering::Acquire) { break; }
-                slot?.send(pending.take().unwrap());
+                slot?.send(LocalClip::Text(pending.take().unwrap()));
             }
             Some(copy) = rx.recv() => {
                 if stopped.load(Ordering::Acquire) { break; }
                 if copy.applied.is_closed() { continue; }
-                ensure!(!copy.text.is_empty() && copy.text.len() <= LIMIT && !copy.text.contains('\0'), "invalid clipboard text");
+                let IncomingClip::Text(text) = &copy.content else { continue };
+                ensure!(!text.is_empty() && text.len() <= LIMIT && !text.contains('\0'), "invalid clipboard text");
                 timeout(WAIT, api.set_selection(session, SetSelectionOptions::default().set_mime_types(TEXT))).await??;
                 reading = None;
                 pending = None;
-                selection = copy.confirm(&mut local_clip_tx);
+                let IncomingClip::Text(text) = copy.confirm(&mut local_clip_tx) else { unreachable!() };
+                selection = text;
             }
             item = transfers.next() => {
                 let Some((owner, mime, serial)) = item else { bail!("clipboard portal disconnected") };

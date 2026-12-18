@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -55,21 +55,116 @@ pub fn file_control_active(sid: usize) -> bool {
     })
 }
 
-// The platform writer switches to a fresh outgoing queue only after the OS
-// accepts the write. Queued observations of the old selection die with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyStamp {
+    pub local_gen: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum LocalClip {
+    Text(String),
+    Files {
+        roots: Vec<std::path::PathBuf>,
+        observed: CopyStamp,
+    },
+}
+
+// A watch sender is never reset in place: an old receiver stays revoked even
+// when the same connection comes back from away or a public path.
+struct FileEpoch {
+    local_gen: Arc<AtomicU64>,
+    generation: u64,
+    revoked: watch::Sender<bool>,
+    recent: share::Recent,
+}
+
+impl Default for FileEpoch {
+    fn default() -> Self {
+        Self { local_gen: Arc::default(), generation: 0, revoked: watch::channel(false).0, recent: Default::default() }
+    }
+}
+
+impl FileEpoch {
+    fn revoke(&mut self) {
+        self.local_gen.fetch_add(1, Ordering::AcqRel);
+        self.revoked.send_replace(true);
+        self.generation = self.generation.checked_add(1).expect("file generation exhausted");
+        self.revoked = watch::channel(false).0;
+        self.recent.clear();
+    }
+}
+
+#[derive(Clone)]
+struct FileAccess {
+    active: Arc<dyn Fn() -> bool + Send + Sync>,
+    output: Arc<OutputFence>,
+    epoch: Arc<std::sync::Mutex<FileEpoch>>,
+}
+
+impl FileAccess {
+    fn permit(&self) -> Option<FilePermit> {
+        let epoch = self.epoch.lock().unwrap();
+        let permit = FilePermit {
+            active: self.active.clone(),
+            output: self.output.clone(),
+            generation: self.output.generation(),
+            file_gen: epoch.generation,
+            revoked: epoch.revoked.subscribe(),
+        };
+        permit.is_valid().then_some(permit)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FilePermit {
+    active: Arc<dyn Fn() -> bool + Send + Sync>,
+    output: Arc<OutputFence>,
+    generation: u64,
+    file_gen: u64,
+    revoked: watch::Receiver<bool>,
+}
+
+impl FilePermit {
+    pub(crate) fn is_valid(&self) -> bool {
+        !*self.revoked.borrow() && (self.active)() && self.output.permits(self.generation)
+    }
+
+    pub(crate) fn subscribe_revoked(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.revoked.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, tokio::sync::watch::Sender<bool>) {
+        let (tx, revoked) = watch::channel(false);
+        (Self { active: Arc::new(|| true), output: Arc::default(), generation: 0, file_gen: 0, revoked }, tx)
+    }
+}
+
+pub(crate) struct RemoteFiles {
+    pub source: Arc<crate::clipfiles::Source>,
+    pub entries: Arc<[crate::clipfiles::Entry]>,
+    pub total_bytes: u64,
+    pub permit: FilePermit,
+}
+
+pub(crate) enum IncomingClip {
+    Text(String),
+    Files(RemoteFiles),
+}
+
+// Rotate observations only after the platform actually accepts the write.
 pub(crate) struct ClipboardWrite {
-    pub text: String,
-    pub applied: tokio::sync::oneshot::Sender<mpsc::Receiver<String>>,
+    pub content: IncomingClip,
+    pub applied: tokio::sync::oneshot::Sender<mpsc::Receiver<LocalClip>>,
 }
 
 impl ClipboardWrite {
-    pub fn confirm(self, local: &mut mpsc::Sender<String>) -> String {
+    pub fn confirm(self, local: &mut mpsc::Sender<LocalClip>) -> IncomingClip {
         let (next, rx) = mpsc::channel(local.max_capacity());
-        // A timed-out writer must not strand the backend on an orphaned queue.
         if self.applied.send(rx).is_ok() {
             *local = next;
         }
-        self.text
+        self.content
     }
 }
 
@@ -99,6 +194,7 @@ pub struct Frame {
 }
 
 struct Lease {
+    files: Arc<std::sync::Mutex<FileEpoch>>,
     conn: Connection,
     output: Arc<OutputFence>,
     stopped: Arc<AtomicBool>,
@@ -108,6 +204,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         *FILE_CONTROL.lock().unwrap() = None;
         self.stopped.store(true, Ordering::Release);
+        self.files.lock().unwrap().revoke();
         self.output.block();
         if self.conn.close_reason().is_none() {
             self.conn.close(0u32.into(), b"desktop session ended");
@@ -148,8 +245,8 @@ impl Display {
             ),
             (Self::X11, false) => tr("允许对方仅查看你的桌面吗？", "Share your entire X11 desktop (all monitors) for viewing only?"),
             (Self::X11, true) => tr(
-                "允许对方查看并控制整个 X11 桌面（所有显示器），并双向同步剪贴板文字吗？",
-                "Allow control of your entire X11 desktop (all monitors) and two-way text clipboard sync?",
+                "允许对方查看并控制整个 X11 桌面（所有显示器），并双向分享剪贴板文字以及复制的文件和文件夹内容吗？文件管理器可能在粘贴前读取文件。",
+                "Allow control of your entire X11 desktop (all monitors) and two-way sharing of clipboard text and copied files and folders? File managers may read files before paste.",
             ),
         }
     }
@@ -185,6 +282,7 @@ pub async fn session(
         bail!("another desktop session is active");
     };
     let lease = Lease {
+        files: Arc::default(),
         conn,
         output: Arc::default(),
         stopped: Arc::default(),
@@ -288,13 +386,16 @@ struct Access {
 /// shrink during this connection; a later upgrade needs a fresh consent flow.
 #[derive(Clone)]
 pub struct InputGate {
+    files: Arc<std::sync::Mutex<FileEpoch>>,
     control: Arc<AtomicBool>,
     response: mpsc::Sender<Msg>,
 }
 
 impl InputGate {
+    #[cfg(test)]
     pub fn new(control: bool, response: mpsc::Sender<Msg>) -> Self {
         Self {
+            files: Arc::default(),
             control: Arc::new(AtomicBool::new(control)),
             response,
         }
@@ -307,6 +408,7 @@ impl InputGate {
     #[cfg(any(feature = "wayland-host", test))]
     pub fn view_only(&self) {
         if self.control.swap(false, Ordering::AcqRel) {
+            self.files.lock().unwrap().revoke();
             self.reject("View only: the portal did not grant keyboard and pointer control.".into());
         }
     }
@@ -317,7 +419,7 @@ impl InputGate {
 }
 
 struct Channels {
-    away: AtomicBool,
+    away: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     input: mpsc::Sender<Input>,
     output: Arc<OutputFence>,
@@ -358,11 +460,15 @@ async fn stream(
         lease.output.clone(),
     );
     let ready = Arc::new(AtomicBool::new(false));
-    let gate = InputGate::new(access.control, response.clone());
+    let gate = InputGate {
+        files: lease.files.clone(),
+        control: Arc::new(AtomicBool::new(access.control)),
+        response: response.clone(),
+    };
     *FILE_CONTROL.lock().unwrap() = Some((conn.stable_id(), gate.clone(), ready.clone()));
     let report = response.clone();
     let channels = Channels {
-        away: AtomicBool::new(false),
+        away: Arc::default(),
         ready: ready.clone(),
         input,
         response: response.clone(),
@@ -374,6 +480,18 @@ async fn stream(
         output: lease.output.clone(),
         gate: gate.clone(),
     };
+    let files = (access.control && access.clipboard && matches!(access.display, Display::X11)).then(|| {
+        let (conn, away, ready, stopped, control) = (conn.clone(), channels.away.clone(),
+            ready.clone(), lease.stopped.clone(), gate.control.clone());
+        FileAccess {
+            active: Arc::new(move || conn.close_reason().is_none() && !away.load(Ordering::Acquire)
+                && ready.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) && control.load(Ordering::Acquire)),
+            output: lease.output.clone(),
+            epoch: lease.files.clone(),
+        }
+    });
+    let local_gen = lease.files.lock().unwrap().local_gen.clone();
+    let observed_gen = local_gen.clone();
     // Fence the first frame before either worker can run on a public path.
     let public_since = if net::selected_path_kind_rtt(conn).0 == net::PathKind::Public {
         lease.output.block();
@@ -404,6 +522,7 @@ async fn stream(
             stopped,
             send_clip,
             local_clip_tx,
+            observed_gen,
             clip_ready,
             report,
         ),
@@ -424,8 +543,9 @@ async fn stream(
         result = receive(recv, &access, &channels, &tx) => result,
         result = transmit(send, messages, &tx) => result,
         result = share::audio(conn, &channels, listen, tx.audio_red_level()) => result,
-        result = share::incoming(conn, decisions, incoming, access.clipboard, &channels.gate) => result,
-        result = share::clipboard(conn, &channels, transfers, clip_tx, local_clip_rx), if access.clipboard => result,
+        result = share::file_streams(conn, files.as_ref()) => result,
+        result = share::incoming(conn, decisions, incoming, access.clipboard, &channels.gate, files.as_ref()) => result,
+        result = share::clipboard(conn, &channels, transfers, clip_tx, local_clip_rx, local_gen, files.as_ref()), if access.clipboard => result,
     }
 }
 
@@ -465,6 +585,7 @@ async fn supervise(
         match (public, since) {
             (true, None) => {
                 ch.output.block();
+                ch.gate.files.lock().unwrap().revoke();
                 tx.paused.store(true, Ordering::Release);
                 since = Some(tokio::time::Instant::now());
                 notice = Some(true);
@@ -477,6 +598,7 @@ async fn supervise(
             (false, Some(_)) => {
                 since = None;
                 ch.key.store(true, Ordering::Release);
+                ch.gate.files.lock().unwrap().revoke();
                 ch.output.resume();
                 tx.paused.store(away, Ordering::Release);
                 notice = Some(false);
@@ -623,7 +745,10 @@ async fn handle(
         }
         Msg::Throttle { fps } => {
             let away = fps == proto::THROTTLE_AWAY;
-            ch.away.store(away, Ordering::Release);
+            {
+                let mut epoch = ch.gate.files.lock().unwrap();
+                if ch.away.swap(away, Ordering::AcqRel) != away { epoch.revoke(); }
+            }
             tx.paused.store(away || !ch.output.permits(generation), Ordering::Release);
             if away {
                 ch.audio.send_replace(false);
@@ -651,14 +776,32 @@ async fn handle(
             bytes,
         } => {
             let offer = (seq, seen, format, bytes as usize);
-            let allowed = active && access.clipboard && share::supported(offer);
+            // A late duplicate must not revive a superseded or rejected offer.
+            if ch.clips.borrow().is_some_and(|last| last.offer.0 >= seq) {
+                return Ok(());
+            }
+            let files_allowed = matches!(access.display, Display::X11) && access.control;
+            let reason = if !active || !access.clipboard {
+                Some("Clipboard is paused or not authorized.")
+            } else if seq == 0 {
+                Some("Invalid clipboard sequence.")
+            } else if share::supported(offer, files_allowed) {
+                None
+            } else {
+                use rc_viewer::clipboard::{FORMAT_FILES, FORMAT_TEXT};
+                Some(match format {
+                    FORMAT_FILES if !files_allowed => "Wayland clipboard sharing supports text only.",
+                    FORMAT_FILES => "Invalid file list size (expected 26 bytes to 64 MiB).",
+                    FORMAT_TEXT => "Clipboard text must be between 1 byte and 1 MiB.",
+                    _ => "Unsupported clipboard format.",
+                })
+            };
             ch.clips.send_replace(Some(share::Decision {
-                offer,
-                allowed,
-                generation,
+                offer, allowed: reason.is_none(), generation,
+                file_gen: ch.gate.files.lock().unwrap().generation,
             }));
-            if !allowed {
-                ch.gate.reject("Clipboard unavailable: only UTF-8 text up to 1 MiB is accepted.".into());
+            if let Some(reason) = reason {
+                ch.gate.reject(reason.into());
             }
         }
         Msg::TextInput { ref text } if !printable(text) => {
@@ -682,6 +825,13 @@ async fn handle(
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) use tests::test_pair;
+
+#[cfg(test)]
+#[path = "clipfiles_transport_tests.rs"]
+mod clipfiles_transport_tests;
 
 #[cfg(test)]
 mod tests {
@@ -747,7 +897,7 @@ mod tests {
         }
     }
 
-    pub(super) async fn test_pair(
+    pub(crate) async fn test_pair(
         sender: iroh::endpoint::QuicTransportConfig,
         receiver: iroh::endpoint::QuicTransportConfig,
     ) -> Result<(iroh::Endpoint, iroh::Endpoint, Connection, Connection)> {
@@ -768,7 +918,7 @@ mod tests {
         let (input, rx) = mpsc::channel(1);
         let (response, _) = mpsc::channel(2);
         let channels = Channels {
-            away: AtomicBool::new(false),
+            away: Arc::default(),
             ready: Arc::new(AtomicBool::new(true)),
             input,
             output: Default::default(),

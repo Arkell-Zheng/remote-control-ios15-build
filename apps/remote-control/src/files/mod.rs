@@ -5,6 +5,8 @@ pub mod api;
 pub(crate) mod client;
 mod host;
 mod platform;
+#[cfg(linux_desktop)]
+pub(crate) use platform::{clip_child, clip_fd_path, clip_parent};
 
 pub(crate) use host::Host;
 #[cfg(feature = "desktop")]

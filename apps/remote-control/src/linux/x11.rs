@@ -2,13 +2,16 @@
 //! approved locally. A lock, layout change or loss of the session ends sharing.
 #[path = "x11_clipboard.rs"]
 mod clipboard;
+#[cfg(test)]
+#[path = "x11_clipfiles_tests.rs"]
+mod clipfiles_tests;
 #[path = "x11_image.rs"]
 mod image;
 #[path = "x11_input.rs"]
 mod controls;
 
 use std::{
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -22,7 +25,7 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-use crate::{host::{ClipboardWrite, Frame, Input}, input, proto::Msg, wayland::Locked};
+use crate::{host::{ClipboardWrite, Frame, Input, LocalClip}, input, proto::Msg, wayland::Locked};
 
 fn native_display(session: &str, display: &str, wayland: bool) -> bool {
     let Some(number) = display.strip_prefix(':') else { return false };
@@ -100,7 +103,8 @@ pub fn run(
     mut input: Receiver<Input>,
     stopped: Arc<AtomicBool>,
     clipboard: Option<Receiver<ClipboardWrite>>,
-    local_clips: Sender<String>,
+    local_clips: Sender<LocalClip>,
+    local_gen: Arc<AtomicU64>,
     ready: Arc<AtomicBool>,
     response: Sender<Msg>,
 ) -> Result<()> {
@@ -125,7 +129,7 @@ pub fn run(
     let image = image::Image::new(&conn, screen)?;
     let mut controls = control.then(|| controls::Controls::new(&conn, root)).transpose()?;
     if let Some(incoming) = clipboard {
-        clipboard::Clipboard::spawn(incoming, local_clips, ready, stopped.clone())?;
+        clipboard::Clipboard::spawn(incoming, local_clips, local_gen, ready, stopped.clone())?;
     }
     let mut next_frame = Instant::now();
     let mut next_notice = next_frame;
@@ -216,6 +220,11 @@ mod tests {
 
     fn clipboard_roundtrip() -> Result<()> {
         use tokio::sync::mpsc;
+        use crate::host::IncomingClip;
+        let text_value = |copy: LocalClip| match copy {
+            LocalClip::Text(text) => text,
+            LocalClip::Files { .. } => panic!("expected text clipboard"),
+        };
         use x11rb::{
             NONE,
             protocol::xproto::{
@@ -237,6 +246,8 @@ mod tests {
         let multiple = atom(b"MULTIPLE")?;
         let pair = atom(b"ATOM_PAIR")?;
         let incr = atom(b"INCR")?;
+        let gnome = atom(b"x-special/gnome-copied-files")?;
+        let uri = atom(b"text/uri-list")?;
         let utf8 = atom(b"UTF8_STRING")?;
         let lower = atom(b"text/plain;charset=utf-8")?;
         let upper = atom(b"text/plain;charset=UTF-8")?;
@@ -248,14 +259,15 @@ mod tests {
         let (write, incoming) = mpsc::channel(2);
         let (local_tx, _before_write) = mpsc::channel(1);
         let ready = Arc::new(AtomicBool::new(true));
-        let mut clip = clipboard::Clipboard::new(incoming, local_tx, ready.clone())?;
+        let local_gen = Arc::new(AtomicU64::new(0));
+        let mut clip = clipboard::Clipboard::new(incoming, local_tx, local_gen.clone(), ready.clone())?;
         clip.poll_local()?;
         assert!(peer.poll_for_event()?.is_none(), "must not export pre-subscription text");
         ready.store(false, Ordering::Release);
 
-        let apply = |clip: &mut clipboard::Clipboard, value: &str| -> Result<Receiver<String>> {
+        let apply = |clip: &mut clipboard::Clipboard, value: &str| -> Result<Receiver<LocalClip>> {
             let (applied, mut ack) = tokio::sync::oneshot::channel();
-            assert!(write.try_send(ClipboardWrite { text: value.to_owned(), applied }).is_ok());
+            assert!(write.try_send(ClipboardWrite { content: IncomingClip::Text(value.to_owned()), applied }).is_ok());
             clip.apply_incoming()?;
             let rx = ack.try_recv()?;
             let owner = peer.get_selection_owner(selection)?.reply()?.owner;
@@ -355,7 +367,7 @@ mod tests {
 
         // Act as a separate selection owner. Only the actual X server can deliver
         // requests, property deletions and replies between these two connections.
-        enum Offer { Utf8, Fallback, Latin, Incremental, WrongEnd, NonText, Refuse }
+        enum Offer { Utf8, Fallback, Latin, Incremental, WrongEnd, NonText, Refuse, Gnome, Uri }
         let serve = |clip: &mut clipboard::Clipboard, offer: Offer, data: &[u8]| -> Result<Vec<Atom>> {
             std::thread::scope(|scope| {
                 let reader = scope.spawn(|| clip.poll_local());
@@ -375,6 +387,8 @@ mod tests {
                                     property = NONE;
                                 } else {
                                     let supported: &[Atom] = match offer {
+                                        Offer::Gnome => &[targets, utf8, uri, gnome],
+                                        Offer::Uri => &[targets, utf8, uri],
                                         Offer::Latin => &[targets, latin],
                                         Offer::WrongEnd => &[targets, lower, utf8],
                                         Offer::NonText => &[targets, timestamp],
@@ -427,23 +441,48 @@ mod tests {
         assert_eq!(serve(&mut clip, Offer::Utf8, b"from-local-app")?, [targets, utf8]);
         take()?;
         clip.poll_local()?;
-        assert_eq!(local_rx.try_recv().ok().as_deref(), Some("from-local-app"));
+        assert_eq!(local_rx.try_recv().ok().map(text_value).as_deref(), Some("from-local-app"));
         assert_eq!(serve(&mut clip, Offer::Fallback, b"newer-copy")?, [targets, utf8, lower, upper]);
-        assert_eq!(local_rx.try_recv().ok().as_deref(), Some("newer-copy"));
+        assert_eq!(local_rx.try_recv().ok().map(text_value).as_deref(), Some("newer-copy"));
         clip.poll_local()?;
         assert!(local_rx.try_recv().is_err());
 
         take()?;
         assert_eq!(serve(&mut clip, Offer::Latin, b"caf\xe9")?, [targets, latin]);
-        assert_eq!(local_rx.try_recv()?.as_str(), "café");
+        assert_eq!(text_value(local_rx.try_recv()?).as_str(), "café");
         take()?;
         assert_eq!(serve(&mut clip, Offer::Incremental, large.as_bytes())?, [targets, utf8]);
-        assert!(local_rx.try_recv()? == large);
+        assert!(text_value(local_rx.try_recv()?) == large);
         take()?;
         assert_eq!(serve(&mut clip, Offer::WrongEnd, b"fallback")?, [targets, utf8, lower]);
-        assert_eq!(local_rx.try_recv()?, "fallback");
+        assert_eq!(text_value(local_rx.try_recv()?), "fallback");
         take()?;
         assert_eq!(serve(&mut clip, Offer::NonText, &[])?, [targets]);
+        assert!(local_rx.is_empty());
+
+        let root = std::env::current_exe()?;
+        let url = format!("file://{}", root.display()).replace(' ', "%20");
+        for (offer, target, wire) in [
+            (Offer::Gnome, gnome, format!("copy\n{url}\n")),
+            (Offer::Uri, uri, format!("{url}\r\n")),
+        ] {
+            take()?;
+            assert_eq!(serve(&mut clip, offer, wire.as_bytes())?, [targets, target]);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let item = loop {
+                clip.poll_local()?;
+                if let Ok(item) = local_rx.try_recv() { break item; }
+                ensure!(Instant::now() < deadline, "file observation timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let LocalClip::Files { roots, observed } = item else { bail!("file offer turned into text") };
+            assert_eq!(roots, [root.clone()]);
+            assert_eq!(observed.local_gen, local_gen.load(Ordering::Acquire));
+        }
+        take()?;
+        assert_eq!(serve(&mut clip, Offer::Gnome, format!("cut\n{url}").as_bytes())?, [targets, gnome]);
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(serve(&mut clip, Offer::Gnome, b"should not retry cut")?.is_empty());
         assert!(local_rx.is_empty());
 
         // A clipboard manager immediately takes over; a later explicit copy of
@@ -457,7 +496,7 @@ mod tests {
         assert!(local_rx.is_empty());
         std::thread::sleep(Duration::from_millis(35));
         assert_eq!(serve(&mut clip, Offer::Utf8, fixture.as_bytes())?, [targets, utf8]);
-        assert_eq!(local_rx.try_recv()?, fixture);
+        assert_eq!(text_value(local_rx.try_recv()?), fixture);
 
         // A real selection owner that never answers ConvertSelection.
         let (stall, screen) = RustConnection::connect(None)?;
@@ -478,7 +517,7 @@ mod tests {
         std::thread::scope(|scope| -> Result<()> {
             scope.spawn(|| {
                 std::thread::sleep(Duration::from_millis(25));
-                assert!(write.try_send(ClipboardWrite { text: "interrupt".into(), applied }).is_ok());
+                assert!(write.try_send(ClipboardWrite { content: IncomingClip::Text("interrupt".into()), applied }).is_ok());
             });
             clip.poll_local()
         })?;
