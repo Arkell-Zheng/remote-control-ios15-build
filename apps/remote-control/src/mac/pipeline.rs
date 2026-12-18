@@ -1157,7 +1157,7 @@ fn stream(
             wake_checked = true;
             sh.wake_if_asleep(tx, generation);
         }
-        if sh.want_key.load(Ordering::Relaxed) && tx.key_frame_queued() {
+        if should_suppress_duplicate_keyframe(sent_info, sh.want_key.load(Ordering::Relaxed), tx.key_frame_queued()) {
             sh.want_key.store(false, Ordering::Relaxed);
             log!("a key frame was asked for while the last one is still on its way: not sending another");
         }
@@ -1211,7 +1211,12 @@ fn stream(
         let enc_start_ns = macsys::host_time_ns();
         let e = match enc.encode(frame.pixel_buffer(), sh.limit(ENCODE_TIMEOUT)) {
             Ok(Some(e)) => e,
-            Ok(None) => continue,
+            Ok(None) => {
+                if !sent_info {
+                    sh.want_key.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
             Err(err) if enc.format == Codec::Hevc => {
                 log!("HEVC encoder failed ({err:#}); using H.264 from now on");
                 quirks.no_hevc = true;
@@ -1282,4 +1287,29 @@ fn stream(
         }
     }
     Ok(Next::Capture)
+}
+
+fn should_suppress_duplicate_keyframe(sent_info: bool, want_key: bool, key_frame_queued: bool) -> bool {
+    sent_info && want_key && key_frame_queued
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_suppress_duplicate_keyframe;
+
+    #[test]
+    fn duplicate_keyframe_suppression_requires_sent_info() {
+        // Before the first frame/info for the current display is sent, a draining
+        // keyframe from the previous display must not clear `want_key`.
+        assert!(!should_suppress_duplicate_keyframe(false, true, true));
+        assert!(!should_suppress_duplicate_keyframe(false, true, false));
+        assert!(!should_suppress_duplicate_keyframe(false, false, true));
+
+        // Once info has been sent for the current display, suppress duplicate
+        // keyframe requests only when one is already queued.
+        assert!(should_suppress_duplicate_keyframe(true, true, true));
+        assert!(!should_suppress_duplicate_keyframe(true, true, false));
+        assert!(!should_suppress_duplicate_keyframe(true, false, true));
+        assert!(!should_suppress_duplicate_keyframe(true, false, false));
+    }
 }

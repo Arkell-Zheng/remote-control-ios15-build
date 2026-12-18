@@ -9,9 +9,13 @@
 use super::*;
 use crate::mac_keys::{self, SHORTCUTS};
 
-fn display_name(n: usize) -> String {
-    if n == 1 {
-        tr("主屏 1", "Primary 1").into()
+fn display_name(n: usize, primary: bool) -> String {
+    if primary {
+        if is_en() {
+            format!("Primary {n}")
+        } else {
+            format!("主屏 {n}")
+        }
     } else if is_en() {
         format!("Display {n}")
     } else {
@@ -178,7 +182,8 @@ pub(super) fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, _st: &State, look: &L
     let f_xs = c.font(px(11), false);
     let pad = px(8);
     let is_detached = window::detached();
-    let names: Vec<String> = (1..=look.monitor_list.len()).map(display_name).collect();
+    let names: Vec<String> =
+        look.monitor_list.iter().enumerate().map(|(i, m)| display_name(i + 1, m.primary)).collect();
     let specs: Vec<String> = look.monitor_list.iter().map(|m| format!("{}×{} · {}Hz", m.width, m.height, m.hz)).collect();
     let mut need_w = if is_detached { px(320) } else { px(340) };
     for (name, spec) in names.iter().zip(&specs) {

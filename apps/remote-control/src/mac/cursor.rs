@@ -106,11 +106,22 @@ fn digest(img: &CursorImage) -> u64 {
     h.finish()
 }
 
+fn point_in_rect(rect: &crate::macsys::Rect, x: f64, y: f64) -> bool {
+    rect.left < rect.right
+        && rect.top < rect.bottom
+        && x.is_finite()
+        && y.is_finite()
+        && x >= rect.left as f64
+        && x < rect.right as f64
+        && y >= rect.top as f64
+        && y < rect.bottom as f64
+}
+
 /// Pixels per point of the display the pointer is on.
 fn scale_at(x: f64, y: f64) -> f64 {
     for d in crate::macsys::active_displays() {
         let b = crate::macsys::display_bounds(d);
-        if (x as i32) >= b.left && (x as i32) < b.right && (y as i32) >= b.top && (y as i32) < b.bottom {
+        if point_in_rect(&b, x, y) {
             let (pw, _) = crate::macsys::display_pixels(d);
             return if b.width() > 0 { pw as f64 / b.width() as f64 } else { 1.0 };
         }
@@ -204,11 +215,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
         was_hidden = false;
         hidden_while_shown = false;
         let disp = *sh.display.lock().unwrap();
-        let inside = disp.width() > 0
-            && (x as i32) >= disp.left
-            && (x as i32) < disp.right
-            && (y as i32) >= disp.top
-            && (y as i32) < disp.bottom;
+        let inside = point_in_rect(&disp, x, y);
         // The host's own pointer, while someone moves it on the Mac.
         let send_pos = if sh.ms_since_pointer_inject() < 150 {
             shown.then_some(None)
@@ -363,4 +370,76 @@ pub fn dump(img: &CursorImage, path: &Path) -> Result<()> {
     let png = crate::clipboard::png_encode(&crate::clipboard::Image { width: img.width as u32, height: img.height as u32, rgba })?;
     std::fs::write(path, png)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macsys::Rect;
+
+    #[test]
+    fn point_in_rect_handles_negative_fractional_edges_and_invalid_inputs() {
+        let left = Rect { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let primary = Rect { left: 0, top: 0, right: 1512, bottom: 982 };
+        let above = Rect { left: 0, top: -1080, right: 1920, bottom: 0 };
+
+        // Negative fractional x just left of the primary display belongs to `left`, not `primary`.
+        assert!(point_in_rect(&left, -0.5, 500.0));
+        assert!(!point_in_rect(&primary, -0.5, 500.0));
+
+        // Negative fractional y just above the primary display belongs to `above`, not `primary`.
+        assert!(point_in_rect(&above, 500.0, -0.5));
+        assert!(!point_in_rect(&primary, 500.0, -0.5));
+
+        // Exact inclusive start edges and exclusive end edges.
+        assert!(point_in_rect(&left, -1920.0, 0.0));
+        assert!(point_in_rect(&left, -1.0, 1079.9));
+        assert!(!point_in_rect(&left, 0.0, 0.0));
+        assert!(!point_in_rect(&left, -1920.1, 0.0));
+        assert!(!point_in_rect(&left, -10.0, 1080.0));
+
+        assert!(point_in_rect(&primary, 0.0, 0.0));
+        assert!(point_in_rect(&primary, 1511.9, 981.9));
+        assert!(!point_in_rect(&primary, 1512.0, 0.0));
+        assert!(!point_in_rect(&primary, 0.0, 982.0));
+
+        // Empty or inverted rects never contain any point.
+        let zero_w = Rect { left: 0, top: 0, right: 0, bottom: 100 };
+        let zero_h = Rect { left: 0, top: 0, right: 100, bottom: 0 };
+        let inverted = Rect { left: 100, top: 100, right: 0, bottom: 0 };
+        assert!(!point_in_rect(&zero_w, 0.0, 50.0));
+        assert!(!point_in_rect(&zero_h, 50.0, 0.0));
+        assert!(!point_in_rect(&inverted, 50.0, 50.0));
+
+        // Non-finite coordinates are rejected.
+        assert!(!point_in_rect(&primary, f64::NAN, 100.0));
+        assert!(!point_in_rect(&primary, 100.0, f64::NAN));
+        assert!(!point_in_rect(&primary, f64::INFINITY, 100.0));
+        assert!(!point_in_rect(&primary, f64::NEG_INFINITY, 100.0));
+        assert!(!point_in_rect(&primary, 100.0, f64::INFINITY));
+        assert!(!point_in_rect(&primary, 100.0, f64::NEG_INFINITY));
+
+        // Extreme finite coordinates must not saturate into i32::MIN/i32::MAX rects,
+        // and wide rects spanning i32::MIN..i32::MAX must not overflow width/height.
+        let min_anchored = Rect { left: i32::MIN, top: i32::MIN, right: i32::MIN + 100, bottom: i32::MIN + 100 };
+        let max_anchored = Rect { left: i32::MAX - 100, top: i32::MAX - 100, right: i32::MAX, bottom: i32::MAX };
+        let wide = Rect { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX };
+
+        assert!(point_in_rect(&min_anchored, i32::MIN as f64, i32::MIN as f64));
+        assert!(!point_in_rect(&min_anchored, -1e20, i32::MIN as f64));
+        assert!(!point_in_rect(&min_anchored, f64::MIN, i32::MIN as f64));
+        assert!(!point_in_rect(&min_anchored, i32::MIN as f64, -1e20));
+
+        assert!(point_in_rect(&max_anchored, (i32::MAX - 1) as f64, (i32::MAX - 1) as f64));
+        assert!(!point_in_rect(&max_anchored, 1e20, (i32::MAX - 1) as f64));
+        assert!(!point_in_rect(&max_anchored, f64::MAX, (i32::MAX - 1) as f64));
+        assert!(!point_in_rect(&max_anchored, (i32::MAX - 1) as f64, 1e20));
+
+        assert!(point_in_rect(&wide, 0.0, 0.0));
+        assert!(point_in_rect(&wide, i32::MIN as f64, i32::MIN as f64));
+        assert!(!point_in_rect(&wide, i32::MAX as f64, 0.0));
+        assert!(!point_in_rect(&wide, -1e20, 0.0));
+        assert!(!point_in_rect(&wide, 1e20, 0.0));
+        assert!(!point_in_rect(&wide, f64::MIN, f64::MAX));
+    }
 }
