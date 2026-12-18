@@ -185,6 +185,29 @@ struct StatsPanel {
     rows: Vec<(String, String)>,
 }
 
+fn format_first_frame(english: bool, metrics: Option<FirstFrameMetrics>) -> String {
+    let tr = |zh, en| if english { en } else { zh };
+    let Some(m) = metrics else {
+        return tr("等待首帧", "Waiting for first frame").to_string();
+    };
+    let dur = if m.viewer_total_ms < 1000 {
+        format!("{} ms", m.viewer_total_ms)
+    } else {
+        format!("{:.1} s", m.viewer_total_ms as f64 / 1000.0)
+    };
+    let init = match m.init_path {
+        net::PathKind::None => return dur,
+        net::PathKind::Direct => tr("直连", "Direct"),
+        net::PathKind::Relay => tr("中转", "Relay"),
+        net::PathKind::Public => tr("公共节点", "Public relay"),
+    };
+    if english {
+        format!("{dur} · initial {init}")
+    } else {
+        format!("{dur} · 初连{init}")
+    }
+}
+
 fn stats_panel(
     english: bool,
     paused: bool,
@@ -193,6 +216,7 @@ fn stats_panel(
     (path, path_rtt): (net::PathKind, f64),
     [host_ms, net_ms, local_ms]: [f64; 3],
     input_ms: f64,
+    first_frame: Option<FirstFrameMetrics>,
 ) -> StatsPanel {
     use net::PathKind;
     use toolbar::Tone;
@@ -230,7 +254,7 @@ fn stats_panel(
             tr("画面", "Display").to_string(),
             format!("{sw}×{sh} · {fps} {} · {mbps:.1} Mbps", tr("帧/秒", "fps")),
         ),
-        (tr("线路", "Route").to_string(), route),
+        (tr("会话线路", "Session route").to_string(), route),
         (tr("画面延迟约", "Display latency").to_string(), ms(host_ms + net_ms + local_ms)),
         (
             tr("被控端 + 网络 + 本机", "Host + Net + Local").to_string(),
@@ -238,6 +262,7 @@ fn stats_panel(
         ),
         (tr("键鼠往返", "Input RTT").to_string(), ms(input_ms)),
         (tr("跳帧", "Skipped frames").to_string(), format!("{skipped:.1}%")),
+        (tr("打开会话到首帧", "Session to first frame").to_string(), format_first_frame(english, first_frame)),
     ];
     StatsPanel { tone, badge, rows }
 }
@@ -267,6 +292,7 @@ pub(super) async fn stats_loop(
     };
     let mut probe_done = !probe;
     let mut last_path = String::new();
+    let mut last_reported_route: Option<(net::PathKind, Option<u64>)> = None;
     let mut direct_report = from_lobby.then(DirectReport::default);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.tick().await;
@@ -296,6 +322,18 @@ pub(super) async fn stats_loop(
             log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
             last_path = path_addr;
         }
+        let rtt_bucket = if path == net::PathKind::None || !path_rtt.is_finite() || path_rtt <= 0.0 {
+            None
+        } else if path_rtt < 1.0 {
+            Some(0)
+        } else {
+            Some(path_rtt.round() as u64)
+        };
+        let route_key = (path, rtt_bucket);
+        if last_reported_route != Some(route_key) {
+            last_reported_route = Some(route_key);
+            status(&format!("route\t{}\t{}", path_kind_code(path), format_rtt_wire(path, path_rtt)));
+        }
         if let Some(report) = &mut direct_report {
             report.observe(&conn);
         }
@@ -312,6 +350,7 @@ pub(super) async fn stats_loop(
         let decode_ms = percentile(&r.decode_ms, 50.0);
         let stream = *wstate.stream.lock().unwrap();
         let paused = sh.paused.load(Ordering::Relaxed);
+        let first_frame = *sh.startup.first_frame.lock().unwrap();
         let StatsPanel { tone, badge, rows } = stats_panel(
             is_en(),
             paused,
@@ -320,6 +359,7 @@ pub(super) async fn stats_loop(
             (path, path_rtt),
             [host_ms, net_ms, local_ms],
             in50,
+            first_frame,
         );
         let raw_hint = sh.hint.load(Ordering::Relaxed);
         let hint = hint_text(raw_hint);
@@ -558,14 +598,17 @@ mod tests {
             (PathKind::Public, 375.2),
             [empty, 187.6, empty],
             empty,
+            None,
         );
         assert_eq!(panel.badge, "正在找直连…");
         assert!(panel.rows.iter().all(|(_, value)| !value.contains("NaN")));
         assert_eq!(panel.rows[0].1, "1920×1080 · 0 帧/秒 · 0.0 Mbps");
+        assert_eq!(panel.rows[1].0, "会话线路");
         assert_eq!(panel.rows[1].1, "公共节点 · 往返 375 ms");
         assert_eq!(panel.rows[2].1, "—");
         assert_eq!(panel.rows[3].1, "— + 187.6 + — ms");
         assert_eq!(panel.rows[4].1, "—");
+        assert_eq!(panel.rows[6], ("打开会话到首帧".to_string(), "等待首帧".to_string()));
     }
 
     #[test]
@@ -578,13 +621,22 @@ mod tests {
             (PathKind::Relay, 20.0),
             [3.2, 10.0, 2.6],
             percentile(&[], 50.0),
+            Some(FirstFrameMetrics {
+                dial_ms: 820,
+                conn_to_frame_ms: 980,
+                viewer_total_ms: 1800,
+                init_path: PathKind::Relay,
+                init_rtt_ms: 120.0,
+            }),
         );
         assert_eq!(panel.badge, "Relay · 20 ms");
         assert_eq!(panel.rows[0].1, "1280×720 · 60 fps · 8.1 Mbps");
+        assert_eq!(panel.rows[1].0, "Session route");
         assert_eq!(panel.rows[2].1, "16 ms");
         assert_eq!(panel.rows[3].1, "3.2 + 10.0 + 2.6 ms");
         assert_eq!(panel.rows[4].1, "—");
         assert_eq!(panel.rows[5].1, "2.3%");
+        assert_eq!(panel.rows[6], ("Session to first frame".to_string(), "1.8 s · initial Relay".to_string()));
     }
 
     #[test]
@@ -596,7 +648,7 @@ mod tests {
             (PathKind::Relay, f64::INFINITY, "中转"),
         ] {
             let panel = stats_panel(
-                false, false, (0, 0), (0, 0.0, 0.0), (path, rtt), [f64::NAN, 0.0, f64::NAN], 3.0,
+                false, false, (0, 0), (0, 0.0, 0.0), (path, rtt), [f64::NAN, 0.0, f64::NAN], 3.0, None,
             );
             assert_eq!(panel.badge, label);
             assert_eq!(panel.rows[1].1, label);
@@ -613,7 +665,7 @@ mod tests {
             ([1.0, 2.0, f64::NEG_INFINITY], "1.0 + 2.0 + — ms"),
         ] {
             let panel = stats_panel(
-                true, false, (800, 600), (1, 1.0, 0.0), (PathKind::Direct, 4.0), parts, f64::INFINITY,
+                true, false, (800, 600), (1, 1.0, 0.0), (PathKind::Direct, 4.0), parts, f64::INFINITY, None,
             );
             assert_eq!(panel.rows[2].1, "—");
             assert_eq!(panel.rows[3].1, expected);
@@ -625,7 +677,7 @@ mod tests {
     fn direct_frame_and_input_samples_with_short_rtt() {
         for (rtt, expected) in [(0.1, "<1 ms"), (0.9, "<1 ms"), (1.0, "1 ms"), (2.7, "3 ms")] {
             let panel = stats_panel(
-                true, false, (800, 600), (30, 2.0, 0.0), (PathKind::Direct, rtt), [1.0, 2.0, 3.0], 4.8,
+                true, false, (800, 600), (30, 2.0, 0.0), (PathKind::Direct, rtt), [1.0, 2.0, 3.0], 4.8, None,
             );
             assert_eq!(panel.badge, format!("Direct · {expected}"));
             assert_eq!(panel.rows[1].1, format!("Direct · RTT {expected}"));
@@ -633,5 +685,18 @@ mod tests {
             assert_eq!(panel.rows[3].1, "1.0 + 2.0 + 3.0 ms");
             assert_eq!(panel.rows[4].1, "5 ms");
         }
+    }
+
+    #[test]
+    fn first_frame_formats_subsecond_and_initial_path() {
+        let sub = FirstFrameMetrics {
+            dial_ms: 120,
+            conn_to_frame_ms: 410,
+            viewer_total_ms: 530,
+            init_path: PathKind::Direct,
+            init_rtt_ms: 2.0,
+        };
+        assert_eq!(format_first_frame(false, Some(sub)), "530 ms · 初连直连");
+        assert_eq!(format_first_frame(true, Some(sub)), "530 ms · initial Direct");
     }
 }

@@ -400,7 +400,9 @@ impl VirtualDisplayManager {
         persist_topology: bool,
     ) -> Result<ReconcileReport> {
         let _op = self.inner.op_lock.lock().unwrap();
-        if !vdisplay_driver::driver_installed() {
+        let installed = vdisplay_driver::driver_installed();
+        self.inner.state.lock().unwrap().driver_probe_cache = Some((Instant::now(), installed));
+        if !installed {
             return Ok(ReconcileReport::default());
         }
         let _ = crate::desktop::follow();

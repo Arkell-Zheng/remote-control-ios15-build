@@ -244,7 +244,7 @@ pub(super) fn testing_relay() -> bool {
 }
 
 
-async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Duration) -> net::DialResult {
+async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Duration) -> (net::DialResult, net::DialFunnel) {
     let (addrs, relays) = link.dial_parts(relay_only);
     rc_relay::tls::learn_all(&relays);
     let outcome = net::connect_with_fallback(ep, link.id, &addrs, &relays, &[], crate::proto::ALPN, limit, || None).await;
@@ -254,7 +254,7 @@ async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Dura
         log!("stale direct address caused handshake abort; cleared this viewer's cached addresses");
         link.addrs.clear();
     }
-    outcome.result
+    (outcome.result, outcome.funnel)
 }
 
 /// Named-pipe I/O is blocking; never run it on the control/media reader.
@@ -313,6 +313,25 @@ fn prune_replaced_wan(addrs: &mut Vec<SocketAddr>, tried: &[SocketAddr]) {
     });
 }
 
+#[cfg(windows)]
+pub(super) enum InitialGpu {
+    Ready(Option<Gpu>),
+    Pending(std::thread::JoinHandle<Option<Gpu>>),
+}
+
+#[cfg(windows)]
+impl InitialGpu {
+    pub(super) fn take(self) -> Option<Gpu> {
+        match self {
+            Self::Ready(gpu) => gpu,
+            Self::Pending(worker) => worker.join().unwrap_or_else(|_| {
+                log!("viewer GPU initialization panicked; retrying in renderer");
+                None
+            }),
+        }
+    }
+}
+
 pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let t_start = Instant::now();
@@ -329,6 +348,8 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         window::set_detached(&display);
     } else {
         let _ = DETACH.set(DetachSpec {
+            #[cfg(windows)]
+            caps: Default::default(),
             device: a.id.to_string(),
             key: a.key.clone().unwrap_or_else(net::default_key_path),
             addr: a.addr.clone(),
@@ -348,12 +369,32 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
     crate::quality::follow_shared(a.id.to_string());
     // Whether HEVC (and its 4:4:4) decodes here, found out while connecting.
     #[cfg(windows)]
-    let hevc = std::thread::spawn(|| -> Result<u8> {
-        mf::init_thread()?;
-        let gpu = Gpu::default_adapter()?;
-        Decoder::available(&gpu.device, Codec::Hevc)?;
-        Ok(CAN_HEVC | if Decoder::can_444(&gpu.device) { CAN_HEVC444 } else { 0 })
-    });
+    enum HevcStartup {
+        Hinted(u8, InitialGpu),
+        Probing(std::thread::JoinHandle<(Result<u8>, Option<Gpu>)>),
+    }
+    #[cfg(windows)]
+    let hevc = {
+        let init_gpu = || mf::init_thread().and_then(|()| Gpu::default_adapter());
+        match a.hevc_caps {
+            Some(raw) => {
+                let worker = std::thread::spawn(move || match init_gpu() {
+                    Ok(gpu) => Some(gpu),
+                    Err(e) => {
+                        log!("viewer GPU initialization failed ({e:#}); retrying in renderer");
+                        None
+                    }
+                });
+                HevcStartup::Hinted(normalize_hevc_caps(raw), InitialGpu::Pending(worker))
+            }
+            None => HevcStartup::Probing(std::thread::spawn(move || match init_gpu() {
+                Ok(gpu) => (Decoder::probe_hevc_caps(&gpu.device), Some(gpu)),
+                Err(e) => (Err(e), None),
+            })),
+        }
+    };
+    #[cfg(windows)]
+    let precompile = std::thread::spawn(crate::torgb::precompile);
     #[cfg(not(windows))]
     let hevc = std::thread::spawn(|| -> Result<u8> {
         let _ = CAN_HEVC444;
@@ -375,7 +416,8 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         init_parts.1.len()
     );
     let dial_start = Instant::now();
-    let mut first = rt.block_on(dial_link(&ep, &mut link, relay_only, first_limit));
+    let (mut first, mut funnel) = rt.block_on(dial_link(&ep, &mut link, relay_only, first_limit));
+    let mut retried = false;
     log!("viewer startup: first dial took {} ms", dial_start.elapsed().as_millis());
     if relay_only && !a.relay_only && !testing_relay() && !matches!(first, net::DialResult::Connected(_)) {
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
@@ -383,15 +425,17 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
             let _ = tokio::time::timeout(Duration::from_millis(1500), ep.close()).await;
         });
         relay_only = false;
+        retried = true;
         (ep, _) = rt.block_on(link.open(false))?;
-        first = rt.block_on(dial_link(&ep, &mut link, false, Duration::from_secs(15)));
+        (first, funnel) = rt.block_on(dial_link(&ep, &mut link, false, Duration::from_secs(15)));
     } else if !relay_only && link.from_lobby && !matches!(first, net::DialResult::Connected(_)) {
         // Cold-start recovery: if the first attempt raced relay/QAD startup or
         // hit a stale direct address, refresh candidates from the local node,
         // clear inactive IP paths in memory, and perform one fast retry.
         let tried_addrs = init_parts.0;
+        retried = true;
         log!("initial dial did not connect; refreshing candidates from local node and retrying once");
-        first = rt.block_on(async {
+        (first, funnel) = rt.block_on(async {
             ep.clear_ip_addrs(link.id).await;
             refresh_link_from_node(&ep, &mut link, false).await;
             let (_, relays) = link.dial_parts(false);
@@ -422,13 +466,43 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         net::DialResult::TimedOut => Err(anyhow!(no_answer)),
     };
     let r = connected.and_then(|conn| {
-        let caps = match hevc.join() {
-            Ok(Ok(caps)) => caps,
-            Ok(Err(e)) => {
+        let connected_at = Instant::now();
+        let dial_ms = connected_at.duration_since(t_start).as_millis() as u64;
+        let (init_path, _, init_rtt_ms) = net::selected_path(&conn);
+        log!(
+            "viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",
+            net::path_label(init_path),
+            format_rtt_log(init_path, init_rtt_ms),
+            format_dial_funnel(&funnel, retried),
+        );
+        let initial_dial = InitialDial {
+            t_start,
+            dial_ms,
+            connected_at,
+            init_path,
+            init_rtt_ms,
+            funnel,
+            retried,
+        };
+        #[cfg(windows)]
+        let (hevc_res, initial_gpu) = match hevc {
+            HevcStartup::Hinted(caps, pending_gpu) => (Ok(caps), pending_gpu),
+            HevcStartup::Probing(worker) => {
+                let (caps, gpu) = worker.join().unwrap_or_else(|_| (Err(anyhow!("HEVC probe panicked")), None));
+                (caps, InitialGpu::Ready(gpu))
+            }
+        };
+        #[cfg(not(windows))]
+        let hevc_res = match hevc.join() {
+            Ok(res) => res,
+            Err(_) => Ok(0),
+        };
+        let caps = match hevc_res {
+            Ok(caps) => caps,
+            Err(e) => {
                 log!("no HEVC decoding here ({e:#}); asking for H.264");
                 0
             }
-            Err(_) => 0,
         } | crate::proto::CAN_NO_WINDOWS
             | if a.view_only { 0 } else { crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS }
             | if a.display.is_some() {
@@ -441,7 +515,19 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         #[cfg(not(windows))]
         let caps = caps & !(crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS
             | crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT | crate::proto::CAN_VDISPLAY_MEMORY);
-        run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
+        run_connected(
+            &rt,
+            a,
+            Route { link, ep: ep.clone(), target, relay_only },
+            &conn,
+            initial_dial,
+            caps,
+            proof,
+            #[cfg(windows)]
+            initial_gpu,
+            #[cfg(windows)]
+            precompile,
+        )
     });
     rt.block_on(async {
         let _ = tokio::time::timeout(Duration::from_secs(2), ep.close()).await;
@@ -474,7 +560,7 @@ impl Route {
     }
 
     pub(super) async fn dial(&mut self, limit: Duration) -> net::DialResult {
-        let res = dial_link(&self.ep, &mut self.link, self.relay_only, limit).await;
+        let (res, _) = dial_link(&self.ep, &mut self.link, self.relay_only, limit).await;
         self.target = self.link.dial_target(self.relay_only);
         res
     }

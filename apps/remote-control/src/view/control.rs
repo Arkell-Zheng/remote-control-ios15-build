@@ -96,10 +96,14 @@ pub(super) fn spawn_ctrl_read(
                 Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
                 Msg::Waiting => {
                     sh.waiting.store(true, Ordering::SeqCst);
+                    sh.startup.saw_waiting.store(true, Ordering::Relaxed);
                     log!("the host asks its user");
                     status("waiting");
                 }
                 Msg::Paused { on } => {
+                    if on {
+                        sh.startup.saw_paused.store(true, Ordering::Relaxed);
+                    }
                     if let Some(tx) = &notify_pause {
                         tx.send_if_modified(|(old, n)| {
                             if *old == on { return false; }

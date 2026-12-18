@@ -137,18 +137,22 @@ pub(super) fn run_connected(
     a: &ViewArgs,
     mut route: Route,
     initial_conn: &Connection,
-    t_start: Instant,
+    initial_dial: InitialDial,
     caps: u8,
     proof: String,
+    #[cfg(windows)] initial_gpu: super::connection::InitialGpu,
+    #[cfg(windows)] precompile: std::thread::JoinHandle<()>,
 ) -> Result<()> {
     let _timer = crate::audio::TimerPeriodGuard::enter(1);
+    #[cfg(windows)]
+    let wlan_init = std::thread::spawn(crate::wlan::LowLatency::enter);
     let mut conn = initial_conn.clone();
     if let Some(dir) = &a.cursor_dump {
         std::fs::create_dir_all(dir)?;
         window::set_cursor_dump(dir.clone());
     }
     let (k, addr, rtt) = net::selected_path(&conn);
-    log!("connected in {} ms via {} {addr} (rtt {rtt:.0} ms)", t_start.elapsed().as_millis(), net::path_label(k));
+    log!("connected in {} ms via {} {addr} (rtt {rtt:.0} ms)", initial_dial.t_start.elapsed().as_millis(), net::path_label(k));
 
     let input_epoch = Instant::now();
     let (stamped_tx, mut ctrl_rx) = mpsc::unbounded_channel::<StampedMsg>();
@@ -293,6 +297,10 @@ pub(super) fn run_connected(
     });
 
     let (caps, mut hello_caps) = watch::channel(caps);
+    #[cfg(windows)]
+    if let Some(spec) = DETACH.get() {
+        spec.caps.set(hello_caps.clone()).expect("single initial desktop session");
+    }
     let sh = Arc::new(Shared {
         ctrl: ctrl_tx.clone(),
         caps,
@@ -305,6 +313,7 @@ pub(super) fn run_connected(
         input_rtt: Mutex::default(),
         probe: Mutex::default(),
         first_present: Once::new(),
+        startup: StartupTiming::new(initial_dial),
         last_picture: Mutex::default(),
         last_heard: Mutex::new(Instant::now()),
         silent: AtomicBool::new(false),
@@ -544,7 +553,7 @@ pub(super) fn run_connected(
         let (sh, frames) = (sh.clone(), frames.clone());
         std::thread::Builder::new().name("render".into()).spawn(move || {
             #[cfg(windows)]
-            let r = render_loop(&sh, frames, HWND(hwnd_raw as *mut _));
+            let r = render_loop(&sh, frames, HWND(hwnd_raw as *mut _), initial_gpu, precompile, wlan_init);
             #[cfg(not(windows))]
             let r = render::render_loop(&sh, frames, hwnd);
             if let Err(e) = r {
