@@ -21,10 +21,6 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.changedToDown
-import androidx.compose.ui.input.pointer.isAltPressed
-import androidx.compose.ui.input.pointer.isCtrlPressed
-import androidx.compose.ui.input.pointer.isMetaPressed
-import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.isBackPressed
 import androidx.compose.ui.input.pointer.isForwardPressed
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -55,13 +51,10 @@ internal class FullscreenGestureBridge(
     val doubleTapMaxDistPx: Float,
     val hostCursor: State<HostCursor>,
     val currentState: () -> RcUiState,
-    val imeGesture: () -> Long?,
-    val onConfirmedTapUp: (Long?, Offset) -> Unit,
     val currentMenuExpanded: () -> Boolean,
     val onMenuExpandedChange: (Boolean) -> Unit,
     val onExternalMouseActiveChange: (Boolean) -> Unit,
     val onCapsuleDimmed: () -> Unit,
-    val onDismissDraftIme: () -> Unit,
     val onUserAdjustedViewport: () -> Unit,
     val cursorNormX: () -> Float,
     val cursorNormY: () -> Float,
@@ -145,7 +138,6 @@ internal fun Modifier.externalMousePointerInput(
                     bridge.onExternalMouseActiveChange(true)
                     event.changes.forEach { it.consume() }
                     bridge.onCapsuleDimmed()
-                    bridge.onDismissDraftIme()
                     bridge.onUserAdjustedViewport()
                     if (bridge.currentMenuExpanded()) {
                         bridge.onMenuExpandedChange(false)
@@ -196,8 +188,6 @@ internal fun Modifier.trackpadGestureInput(
     this.pointerInput(allowDirectMultiTouch, nativeInteractive, bridge.currentState().touchMode) {
         val touchSlop = viewConfiguration.touchSlop
         val dragMicroSlopPx = with(bridge.density) { 6.dp.toPx() }
-        var imeGesture: Long? = null
-        var pendingImeGesture: Long? = null
         var pendingTapJob: Job? = null
         var directEdgeJob: Job? = null
         var directEdgeDragPos = Offset.Zero
@@ -244,8 +234,6 @@ internal fun Modifier.trackpadGestureInput(
             densityScale = bridge.density.density,
             callbacks = object : TrackpadCallbacks {
                 override fun onCancelScrollFling() = bridge.onCancelScrollFling()
-                override fun confirmedTapUp(nx: Float, ny: Float) =
-                    bridge.onConfirmedTapUp(pendingImeGesture, Offset(nx, ny))
                 override fun currentCursor(): Pair<Float, Float> {
                     ensureCursorVisible()
                     return bridge.cursorNormX() to bridge.cursorNormY()
@@ -316,7 +304,6 @@ internal fun Modifier.trackpadGestureInput(
                 }
                 override fun schedulePendingTapFlush(token: Long, delayMs: Long) {
                     pendingTapJob?.cancel()
-                    pendingImeGesture = imeGesture
                     pendingTapJob = bridge.scope.launch {
                         delay(delayMs)
                         trackpadCtrl.onPendingTapTimeout(token)
@@ -339,11 +326,6 @@ internal fun Modifier.trackpadGestureInput(
             override fun zoomScale() = bridge.zoomScale()
             override fun onPanFling(velocity: Offset) = bridge.onPanFling(velocity)
             override fun onPinchEnded() = bridge.onPinchEnded()
-            override fun confirmedTapUp(pos: Offset) {
-                val anchor = bridge.liveMapToStream(pos, false)
-                if (anchor == null) bridge.onMouseButton(0, false)
-                else bridge.onConfirmedTapUp(imeGesture, Offset(anchor.first, anchor.second))
-            }
             override fun onMouseTo(pos: Offset) = moveDirectMouseTo(pos)
             override fun sendMouseButton(button: Int, down: Boolean) {
                 bridge.onMouseButton(button, down)
@@ -421,19 +403,12 @@ internal fun Modifier.trackpadGestureInput(
     try {
         suspend fun AwaitPointerEventScope.handleGesture(firstDown: PointerInputChange) {
             if (firstDown.type == PointerType.Mouse || (nativeInteractive && firstDown.type == PointerType.Touch)) return
-            // Latch before touching the picture dismisses a manually opened Draft.
-            val mods = currentEvent.keyboardModifiers
-            imeGesture = if (firstDown.type == PointerType.Touch && !mods.isAltPressed && !mods.isCtrlPressed &&
-                !mods.isMetaPressed && !mods.isShiftPressed) bridge.imeGesture() else null
             val st = bridge.currentState()
             firstDown.consume()
             bridge.onCancelLongPressRing()
             bridge.onDirectHoldArmedPos(null)
-            // Touching the picture puts the capsule away at once (small + faded),
-            // and immediately blurs the Morph Bar Draft box so dual-focus can never occur.
-            // (Direct IME mode stays open so tapping remote PC text boxes works seamlessly.)
+            // Touching the picture puts the capsule away at once (small + faded).
             bridge.onCapsuleDimmed()
-            bridge.onDismissDraftIme()
             bridge.onUserAdjustedViewport()
 
             if (bridge.currentMenuExpanded()) {
@@ -452,33 +427,25 @@ internal fun Modifier.trackpadGestureInput(
                 bridge.onCancelScrollFling()
                 trackpadCtrl.flushPendingTap()
                 val flags = if (firstDown.type == PointerType.Eraser) 2 else 0
-                bridge.liveMapToStream(firstDown.position, true)?.let { (nx, ny) ->
-                    bridge.onPen(1, nx, ny, firstDown.pressure, 0, 0, flags)
-                }
-                var lastNorm = bridge.liveMapToStream(firstDown.position, true) ?: (0.5f to 0.5f)
+                var lastNorm = bridge.liveMapToStream(firstDown.position, true) ?: return
+                bridge.onPen(1, lastNorm.first, lastNorm.second, firstDown.pressure, 0, 0, flags)
                 try {
                     while (true) {
                         val ev = awaitPointerEvent()
+                        val pen = ev.changes.firstOrNull { it.id == firstDown.id } ?: break
                         ev.changes.forEach { it.consume() }
-                        val pen = ev.changes.firstOrNull { it.id == firstDown.id } ?: ev.changes.firstOrNull()
-                        if (pen == null || !pen.pressed) {
-                            val endNorm = pen?.let { bridge.liveMapToStream(it.position, true) } ?: lastNorm
-                            bridge.onPen(3, endNorm.first, endNorm.second, 0f, 0, 0, flags)
-                            break
-                        }
                         for (h in pen.historical) {
                             bridge.liveMapToStream(h.position, true)?.let { (nx, ny) ->
                                 lastNorm = nx to ny
                                 bridge.onPen(2, nx, ny, pen.pressure, 0, 0, flags)
                             }
                         }
-                        bridge.liveMapToStream(pen.position, true)?.let { (nx, ny) ->
-                            lastNorm = nx to ny
-                            bridge.onPen(2, nx, ny, pen.pressure, 0, 0, flags)
-                        }
+                        lastNorm = bridge.liveMapToStream(pen.position, true) ?: lastNorm
+                        if (!pen.pressed) break
+                        bridge.onPen(2, lastNorm.first, lastNorm.second, pen.pressure, 0, 0, flags)
                     }
                 } finally {
-                    // Nothing lingering
+                    bridge.onPen(3, lastNorm.first, lastNorm.second, 0f, 0, 0, flags)
                 }
                 return
             }

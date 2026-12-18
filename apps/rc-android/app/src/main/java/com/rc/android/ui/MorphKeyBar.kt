@@ -46,6 +46,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -66,6 +67,11 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreInterceptKeyBeforeSoftKeyboard
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -393,6 +399,7 @@ internal object MorphKeyStore {
 
 internal const val MORPH_DRAFT_SENTINEL = "\u200B"
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun MorphKeyboardBar(
     isWide: Boolean,
@@ -723,6 +730,7 @@ internal fun MorphKeyboardBar(
         val latestIsPhoneLandscape by rememberUpdatedState(isPhoneLandscape)
         val latestIsEn by rememberUpdatedState(isEn)
         val latestOnDraftFieldChange by rememberUpdatedState(onDraftFieldChange)
+        val latestOnBackToCapsule by rememberUpdatedState(onBackToCapsule)
         val latestOnFocusDraftInput by rememberUpdatedState(onFocusDraftInput)
         val latestOnDraftFocusChanged by rememberUpdatedState(onDraftFocusChanged)
         val latestOnSendDraft by rememberUpdatedState(onSendDraft)
@@ -822,9 +830,9 @@ internal fun MorphKeyboardBar(
                     if (curClean.isEmpty()) {
                         Text(
                             text = when {
-                                curWideTakeover -> if (curEn) "Type here, auto-wraps & scrolls…" else "输入文字，超长自动换行可上下滑改…"
-                                curWideIdle -> if (curEn) "Type here…" else "点此打字…"
-                                else -> if (curEn) "Tap to type (multi-line)…" else "点此打字（支持多行长文本）…"
+                                curWideTakeover -> if (curEn) "Draft text, wraps & scrolls…" else "草稿箱，超长自动换行可上下滑改…"
+                                curWideIdle -> if (curEn) "Draft" else "草稿箱"
+                                else -> if (curEn) "Draft box (multi-line)…" else "草稿箱（支持多行编辑）…"
                             },
                             color = Color(0x70EBEBF5),
                             fontSize = if (curPhoneLand) 11.sp else 12.5.sp,
@@ -880,7 +888,21 @@ internal fun MorphKeyboardBar(
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(focusRequester)
-                            .onFocusChanged { st -> latestOnDraftFocusChanged(st.isFocused) },
+                            .onFocusChanged { st -> latestOnDraftFocusChanged(st.isFocused) }
+                            .onPreInterceptKeyBeforeSoftKeyboard { ev ->
+                                if (ev.key == Key.Back && !ev.nativeKeyEvent.isCanceled) {
+                                    when (ev.type) {
+                                        KeyEventType.KeyDown -> true
+                                        KeyEventType.KeyUp -> {
+                                            latestOnBackToCapsule()
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                } else {
+                                    false
+                                }
+                            },
                     )
                 }
 
@@ -956,19 +978,19 @@ internal fun MorphKeyboardBar(
         }
 
         val directImeBtn: @Composable () -> Unit = {
-            val isImeOn = imeMode != MorphImeMode.None
-            val fg = if (isImeOn) Color(0xFF141519) else Color(0xE6FFFFFF)
+            val isDirectOn = imeMode == MorphImeMode.Direct
+            val fg = if (isDirectOn) Color(0xFF141519) else Color(0xE6FFFFFF)
             Row(
                 modifier = Modifier
                     .height(pillH)
                     .widthIn(min = if (slim) 28.dp else 34.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(if (isImeOn) Color(0xFFF5F5F7) else Color(0x1CFFFFFF))
+                    .background(if (isDirectOn) Color(0xFFF5F5F7) else Color(0x1CFFFFFF))
                     .semantics {
-                        contentDescription = if (isImeOn) {
+                        contentDescription = if (isDirectOn) {
                             if (isEn) "Hide system IME" else "关闭系统输入法"
                         } else {
-                            if (isEn) "Open system IME" else "开启系统输入法"
+                            if (isEn) "Direct system IME" else "直输模式"
                         }
                     }
                     .liquidPress(pressedScale = 0.92f, onClick = onToggleDirectIme)

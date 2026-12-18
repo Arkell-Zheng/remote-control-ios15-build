@@ -42,6 +42,22 @@ use windows::Win32::{
     },
 };
 
+// A fallback pen may release only a left button it pressed. MOVE may be the
+// first contact packet after a stream starts; hover never changes the hold.
+fn pen_mouse_action(phase: u8, pen_down: bool, left_down: bool) -> Option<MOUSE_EVENT_FLAGS> {
+    if left_down && !pen_down { return None; }
+    match phase {
+        0 => Some(MOUSEEVENTF_MOVE),
+        1 | 2 => Some(if pen_down { MOUSEEVENTF_MOVE } else { MOUSEEVENTF_LEFTDOWN }),
+        3 | 4 if pen_down => Some(MOUSEEVENTF_LEFTUP),
+        _ => None,
+    }
+}
+
+fn fresh_touch_down(frame: &TouchFrame, touching: bool) -> bool {
+    !touching && !frame.contacts().is_empty() && frame.contacts().iter().all(|c| c.phase == TouchPhase::Down)
+}
+
 pub struct Injector {
     /// The streamed display in desktop pixels.
     display: RECT,
@@ -143,6 +159,23 @@ fn unicode_key_inputs(unit: u16, extra_info: usize) -> [INPUT; 2] {
         keyboard(unit, VIRTUAL_KEY::default(), KEYEVENTF_UNICODE, extra_info),
         keyboard(unit, VIRTUAL_KEY::default(), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, extra_info),
     ]
+}
+
+/// SendInput accepts at most 64 records per batch here. Reserve both key
+/// events for every UTF-16 unit of the same scalar before appending any of it.
+fn unicode_batches(line: &str, extra_info: usize, mut emit: impl FnMut(&[INPUT])) {
+    if line.is_empty() { return; }
+    let mut batch = Vec::with_capacity(64);
+    for ch in line.chars().filter(|&ch| ch != '\r') {
+        if batch.len() + 2 * ch.len_utf16() > 64 {
+            emit(&batch);
+            batch.clear();
+        }
+        for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+            batch.extend(unicode_key_inputs(unit, extra_info));
+        }
+    }
+    if !batch.is_empty() { emit(&batch); }
 }
 
 /// Moves the mouse one pixel and back: input, without a visible change.
@@ -402,15 +435,15 @@ impl Injector {
         }
         use crate::desktop::TouchDesktop::*;
         let state = crate::desktop::touch_desktop();
-        let first_attach = matches!(state, Ok(NeedsAttach)) && !self.touching()
-            && frame.contacts().iter().all(|c| c.phase == TouchPhase::Down);
+        let clean_down = fresh_touch_down(frame, self.touching());
+        let first_attach = matches!(state, Ok(NeedsAttach)) && clean_down;
         let switched = matches!(state, Ok(Switched));
         if first_attach || switched {
             if switched {
                 self.accept_touch_desktop(state);
             }
-            // Attach for a later frame on a switch; keep the first clean DOWN
-            // in service mode if the thread has never attached before.
+            // Never carry an old gesture across desktops. An idle, clean DOWN
+            // can start immediately after Default is attached and revalidated.
             match crate::desktop::follow_touch() {
                 Ok(Some(name)) if name.eq_ignore_ascii_case("Default") => {}
                 Ok(_) => {
@@ -423,7 +456,7 @@ impl Injector {
                     return;
                 }
             }
-            if switched || !self.touch_target_valid(not_ready) {
+            if !clean_down || !self.touch_target_valid(not_ready) {
                 return;
             }
         } else if !self.accept_touch_desktop(state) {
@@ -509,7 +542,7 @@ impl Injector {
 
     /// Refreshes cached virtual desktop bounds and drops the pen device (made again on next use)
     /// if the monitor topology changed (e.g. virtual display added/removed) while idle.
-    fn refresh_virtual_desktop(&mut self, force: bool) {
+    pub(crate) fn refresh_virtual_desktop(&mut self, force: bool) {
         if !force && self.virt_at.elapsed() < Duration::from_secs(1) {
             return;
         }
@@ -535,54 +568,28 @@ impl Injector {
     pub fn pen(&mut self, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8) {
         self.refresh_virtual_desktop(false);
         let Some(dev) = self.ensure_pen_device() else {
-            // Fallback to mouse for devices without pen injection.
-            match phase {
-                0 => self.move_to(x, y),
-                1 => {
-                    self.move_to(x, y);
-                    self.button(0, true);
-                }
-                2 => self.move_to(x, y),
-                3 | 4 => {
-                    self.move_to(x, y);
-                    self.button(0, false);
-                }
-                _ => {}
+            let Some(action) = pen_mouse_action(phase, self.pen_down, self.buttons[0]) else { return; };
+            // Always attempt an owned UP, even if positioning it failed.
+            let moved = self.try_move_to(x, y);
+            if action == MOUSEEVENTF_LEFTDOWN {
+                if !moved || !self.button(0, true) { return; }
+                self.pen_down = true;
+            } else if action == MOUSEEVENTF_LEFTUP {
+                self.button(0, false);
             }
             return;
         };
 
         let (px, py) = self.to_desktop(x, y);
         let (tx, ty) = desktop_to_synthetic_pointer(&self.virt, px, py);
-        self.pen_last_pos = (tx, ty);
         let pflags = match phase {
             0 => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY,
-            1 => {
-                self.pen_down = true;
-                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY
+            1 | 2 => {
+                let change = if phase == 1 || !self.pen_down { POINTER_FLAG_DOWN } else { POINTER_FLAG_UPDATE };
+                change | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY
             }
-            2 => {
-                if self.pen_down {
-                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY
-                } else {
-                    self.pen_down = true;
-                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY
-                }
-            }
-            3 => {
-                if !self.pen_down {
-                    return;
-                }
-                self.pen_down = false;
-                POINTER_FLAG_UP | POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY
-            }
-            4 => {
-                if !self.pen_down {
-                    return;
-                }
-                self.pen_down = false;
-                POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_PRIMARY
-            }
+            3 if self.pen_down => POINTER_FLAG_UP | POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY,
+            4 if self.pen_down => POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_PRIMARY,
             _ => return,
         };
 
@@ -619,7 +626,16 @@ impl Injector {
             },
         };
         follow_desktop(false);
-        let _ = unsafe { InjectSyntheticPointerInput(dev, &[info]) };
+        if unsafe { InjectSyntheticPointerInput(dev, &[info]) }.is_err() {
+            follow_desktop(true);
+            if let Err(error) = unsafe { InjectSyntheticPointerInput(dev, &[info]) } {
+                let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if count.is_power_of_two() { crate::log!("pen input refused by Windows ({count} times): {error}"); }
+                return;
+            }
+        }
+        if phase != 0 { self.pen_down = !releasing; }
+        self.pen_last_pos = (tx, ty);
     }
 
     pub fn set_display(&mut self, display: RECT) {
@@ -636,10 +652,14 @@ impl Injector {
     }
 
     pub fn move_to(&mut self, x: u16, y: u16) {
+        self.try_move_to(x, y);
+    }
+
+    fn try_move_to(&mut self, x: u16, y: u16) -> bool {
         let (px, py) = self.to_desktop(x, y);
         self.refresh_virtual_desktop(false);
         let (ax, ay) = desktop_to_absolute(&self.virt, px, py);
-        send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
+        send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])
     }
 
     fn query_unclipped_foreground_anchor(&self) -> Option<(RECT, i32, i32)> {
@@ -693,6 +713,9 @@ impl Injector {
     }
 
     pub fn button(&mut self, button: u8, down: bool) -> bool {
+        // An ordinary left-button transition supersedes fallback pen ownership,
+        // even on failure. The held-button ledger still retries cleanup.
+        if button == 0 && matches!(self.pen_device, Some(None)) { self.pen_down = false; }
         let (flags, data) = match (button, down) {
             (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (0, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -704,8 +727,9 @@ impl Injector {
             (4, d) => (if d { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON2 as i32),
             _ => return false,
         };
-        self.buttons[button as usize] = down;
-        send(&[mouse(0, 0, data, flags)])
+        let inserted = send(&[mouse(0, 0, data, flags)]);
+        if inserted { self.buttons[button as usize] = down; }
+        inserted
     }
 
     pub fn wheel(&self, delta: i16, horizontal: bool) {
@@ -748,35 +772,13 @@ impl Injector {
 
     /// Injects arbitrary UTF-8 text directly via `KEYEVENTF_UNICODE`.
     pub fn text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let mut batch = Vec::<INPUT>::with_capacity(64);
-        let flush = |buf: &mut Vec<INPUT>| {
-            if !buf.is_empty() {
-                send(buf);
-                buf.clear();
-            }
-        };
-        for ch in text.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            if ch == '\n' {
-                flush(&mut batch);
+        for (i, line) in text.split('\n').enumerate() {
+            if i != 0 {
                 self.key(0x1C, true);
                 self.key(0x1C, false);
-                continue;
             }
-            let mut u16buf = [0u16; 2];
-            for unit in ch.encode_utf16(&mut u16buf).iter().copied() {
-                batch.extend(unicode_key_inputs(unit, self.extra_info));
-                if batch.len() >= 64 {
-                    flush(&mut batch);
-                }
-            }
+            unicode_batches(line, self.extra_info, |batch| { send(batch); });
         }
-        flush(&mut batch);
     }
 
     /// Lets go of everything the viewer pressed (focus lost or disconnected).
@@ -814,6 +816,7 @@ impl Injector {
             self.key(scan, false);
             self.keys.remove(&scan);
         }
+        self.pen_down = false;
         for b in 0..5u8 {
             if self.buttons[b as usize] {
                 self.button(b, false);
@@ -1078,6 +1081,47 @@ mod tests {
         assert_eq!(prepare_touch(&held, &down, &display, &virt, &mut out), Err(("down_on_active", 8)));
         assert_eq!(prepare_touch(&empty, &cancel, &display, &virt, &mut out), Err(("cancel_on_empty", 2)));
         assert_eq!(prepare_touch(&empty, &make(vec![c(8, TouchPhase::Up, 0)]), &display, &virt, &mut out), Err(("up_on_empty", 8)));
+    }
+
+    #[test]
+    fn pen_fallback_moves_synthesizes_down_and_releases_only_its_own_hold() {
+        assert_eq!(pen_mouse_action(2, false, false), Some(MOUSEEVENTF_LEFTDOWN));
+        assert_eq!(pen_mouse_action(1, false, false), Some(MOUSEEVENTF_LEFTDOWN));
+        assert_eq!(pen_mouse_action(0, true, true), Some(MOUSEEVENTF_MOVE));
+        assert_eq!(pen_mouse_action(2, true, true), Some(MOUSEEVENTF_MOVE));
+        assert_eq!(pen_mouse_action(3, true, true), Some(MOUSEEVENTF_LEFTUP));
+        assert_eq!(pen_mouse_action(4, true, true), Some(MOUSEEVENTF_LEFTUP));
+        for phase in [1, 2, 3, 4] {
+            // Ordinary mouse DOWN, including an ambiguous transition or refused
+            // UP that left the button held, does not belong to the pen.
+            assert_eq!(pen_mouse_action(phase, false, true), None);
+        }
+        // Failed DOWN, successful release and replay all leave no pen contact.
+        assert_eq!(pen_mouse_action(3, false, false), None);
+    }
+
+    #[test]
+    fn desktop_switch_allows_only_an_idle_clean_down_to_start_after_attach() {
+        use crate::proto::TouchContact;
+        let frame = |phases: &[TouchPhase]| TouchFrame::new(phases.iter().enumerate()
+            .map(|(id, &phase)| TouchContact { id: id as u8, x: 17, y: 36, phase }).collect()).unwrap();
+        let down = frame(&[TouchPhase::Down]);
+        assert!(fresh_touch_down(&down, false));
+        assert!(!fresh_touch_down(&down, true));
+        assert!(fresh_touch_down(&frame(&[TouchPhase::Down, TouchPhase::Down]), false));
+        for phases in [vec![], vec![TouchPhase::Move], vec![TouchPhase::Up], vec![TouchPhase::Cancel],
+            vec![TouchPhase::Down, TouchPhase::Move]] {
+            assert!(!fresh_touch_down(&frame(&phases), false));
+        }
+    }
+
+    #[test]
+    fn unicode_batches_keep_both_surrogates_after_31_ascii() {
+        let mut batches = Vec::new();
+        unicode_batches(&("a".repeat(31) + "😀"), 0, |batch| {
+            batches.push(batch.iter().map(|i| unsafe { i.Anonymous.ki.wScan }).collect::<Vec<_>>());
+        });
+        assert_eq!(batches, [vec![b'a' as u16; 62], vec![0xd83d, 0xd83d, 0xde00, 0xde00]]);
     }
 
     #[test]

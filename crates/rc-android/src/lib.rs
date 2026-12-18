@@ -356,16 +356,6 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_ime_target(&self, token: u64, seq: u32, field: u32) {
-        self.with_env(|env, obj| {
-            if let Err(err) = env.call_method(obj, "onImeTarget", "(JJJ)V", &[
-                JValue::Long(token as jlong), JValue::Long(seq.into()), JValue::Long(field.into()),
-            ]) {
-                eprintln!("onImeTarget callback failed: {err}");
-            }
-        });
-    }
-
     fn on_touch_capability(&self, token: u64, supported: bool) {
         self.with_env(|env, obj| {
             let _ = env.call_method(obj, "onTouchCapability", "(JZ)V",
@@ -1155,15 +1145,6 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouse
 ) {
     if let Some(eng) = get_engine() {
         eng.send_mouse_button(button.clamp(0, 4) as u8, down != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeTapUp(
-    _env: JNIEnv<'_>, _cls: JClass<'_>, token: jlong, seq: jlong,
-) {
-    if let (Some(eng), Ok(seq)) = (get_engine(), u32::try_from(seq)) {
-        eng.ime_tap_up(token as u64, seq);
     }
 }
 
