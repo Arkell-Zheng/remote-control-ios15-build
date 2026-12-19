@@ -50,7 +50,7 @@ pub(super) fn spawn_ctrl_read(
     rt: &tokio::runtime::Handle,
     sh: Arc<Shared>,
     mut recv: RecvStream,
-    clip: Option<Arc<ClipSync>>,
+    clip: Option<Arc<crate::clipsync::PendingClip>>,
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
     pause_route: Option<(Endpoint, Connection)>,
     input: bool,
@@ -65,10 +65,10 @@ pub(super) fn spawn_ctrl_read(
     let reader = sh.paused.begin_reader();
     let notify_pause = pause_route.map(|(ep, conn)| {
         let (tx, rx) = tokio::sync::watch::channel((false, 0));
-        rt.spawn(watch_public_pause(ep, conn, rx));
+        rt.spawn(crate::session_log::task(watch_public_pause(ep, conn, rx)));
         tx
     });
-    let task = rt.spawn(async move {
+    let task = rt.spawn(crate::session_log::task(async move {
         let mut missing_pin = None;
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
@@ -82,8 +82,9 @@ pub(super) fn spawn_ctrl_read(
             match m {
                 Msg::LockKeysReady => ack.store(true, Ordering::Release),
                 Msg::Info { width, height, encoder, streaming: s } => {
-                    HOST_POPOUTS.store(s.detached_display_supported, Ordering::Release);
-                    HOST_PRIVATE_SWITCH.store(s.private_primary_switch, Ordering::Release);
+                    let _ = sh.startup.info.set(Instant::now());
+                    local().popouts.store(s.detached_display_supported, Ordering::Release);
+                    local().private_switch.store(s.private_primary_switch, Ordering::Release);
                     log!(
                         "host streams {width}x{height} at up to {} fps and {:.1} Mbps, {}",
                         s.fps,
@@ -146,9 +147,9 @@ pub(super) fn spawn_ctrl_read(
                             #[cfg(windows)]
                             window::invalidate_absolute_position();
                             // Only the host can distinguish a temporary topology change from deletion.
-                            if missing_pin.is_none() && POPOUT_PICTURE_EPOCH.load(Ordering::Acquire) & 1 == 0 {
+                            if missing_pin.is_none() && local().picture_epoch.load(Ordering::Acquire) & 1 == 0 {
                                 popout_picture_wait(true);
-                                missing_pin = Some(POPOUT_PICTURE_EPOCH.load(Ordering::Acquire));
+                                missing_pin = Some(local().picture_epoch.load(Ordering::Acquire));
                             }
                             log!("display {pin} is unavailable; waiting for the host to rebind or close");
                             toolbar::update(toolbar::Tone::Fair,
@@ -157,7 +158,7 @@ pub(super) fn spawn_ctrl_read(
                         pin => {
                             if pin.as_deref().is_some_and(|id| list.get(current as usize).is_some_and(|m| m.id == id))
                                 && !sh.reconnecting.load(Ordering::Acquire)
-                                && missing_pin.take() == Some(POPOUT_PICTURE_EPOCH.load(Ordering::Acquire))
+                                && missing_pin.take() == Some(local().picture_epoch.load(Ordering::Acquire))
                             {
                                 #[cfg(windows)]
                                 window::invalidate_absolute_position();
@@ -212,7 +213,7 @@ pub(super) fn spawn_ctrl_read(
                     window::on_vdisplay_memory(event);
                 }
                 Msg::PrivatePopout { grant, primary } if !window::detached() && window::privacy_screen() => {
-                    *PARENT_GRANT.lock().unwrap() = Some((grant, primary));
+                    *local().parent_grant.lock().unwrap() = Some((grant, primary));
                     publish_popout_scope(true);
                     toolbar::refresh();
                 }
@@ -233,7 +234,7 @@ pub(super) fn spawn_ctrl_read(
                 }
                 Msg::ClipOffer { seq, .. } => {
                     if let Some(c) = &clip {
-                        c.on_offer(seq);
+                        c.offer(seq);
                     }
                 }
                 Msg::HostAudioState { volume, muted } if !window::detached() => {
@@ -245,7 +246,7 @@ pub(super) fn spawn_ctrl_read(
                 _ => {}
             }
         }
-    })
+    }))
     .abort_handle();
     (task, lock_keys, dpi)
 }
@@ -253,7 +254,7 @@ pub(super) fn spawn_ctrl_read(
 pub(super) fn spawn_watchdog(
     rt: &tokio::runtime::Handle, sh: Arc<Shared>, conn: Connection, mut first: rc_viewer::session::FirstVideo,
 ) -> AbortHandle {
-    rt.spawn(async move {
+    rt.spawn(crate::session_log::task(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tick.tick().await;
@@ -267,18 +268,18 @@ pub(super) fn spawn_watchdog(
             }
             let now = tokio::time::Instant::now();
             // This watchdog starts only after admission; Waiting can precede a late Info.
-            let paused = sh.paused.load(Ordering::SeqCst) || POPOUT_PICTURE_EPOCH.load(Ordering::Acquire) & 1 != 0;
+            let paused = sh.paused.load(Ordering::SeqCst) || local().picture_epoch.load(Ordering::Acquire) & 1 != 0;
             if first.deadline(paused, sh.hint.load(Ordering::SeqCst), now).is_some_and(|due| now >= due) {
                 let why = tr("已连接，但 10 秒内未收到完整视频帧", "Connected, but no complete video frame arrived in 10s");
                 conn.close(0u32.into(), b"no first video frame");
-                status(&format!("closed\t{why}"));
+                closed_status(why.to_owned());
                 crate::toolbar::closed(why);
                 tokio::time::sleep(CLOSED_NOTICE).await;
                 window::close();
                 break;
             }
         }
-    })
+    }))
     .abort_handle()
 }
 
@@ -290,26 +291,9 @@ pub(super) fn spawn_watchdog(
 /// its last send, and iroh keeps trying paths.
 const HOST_SILENT: Duration = Duration::from_secs(6);
 
-/// Coalesces consecutive `Msg::MouseMove` entries in a queued control batch to
-/// the latest pointer coordinate (and its enqueue timestamp) while preserving
-/// strict ordering around clicks, keys, wheels, and every other control message.
 pub(super) fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
-    if batch.len() <= 1 {
-        return;
-    }
-    let mut write = 0usize;
-    for read in 0..batch.len() {
-        let is_move = matches!(batch[read].msg, Msg::MouseMove { .. });
-        if is_move && write > 0 && matches!(batch[write - 1].msg, Msg::MouseMove { .. }) {
-            batch.swap(write - 1, read);
-        } else {
-            if write != read {
-                batch.swap(write, read);
-            }
-            write += 1;
-        }
-    }
-    batch.truncate(write);
+    use rc_viewer::control::{InputCoalescer, WheelPolicy};
+    InputCoalescer(WheelPolicy::SameDirectionChecked).compact(batch);
 }
 
 /// Drains `ctrl_rx` on stream reconnect, dropping any stale queued input events

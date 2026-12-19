@@ -26,12 +26,9 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use windows::Win32::Graphics::Gdi::HFONT;
-
 use crate::{
     gdi::{Canvas, rect, rgb},
     i18n::{is_en, tr},
-    proto::WindowDesc,
     window,
 };
 
@@ -41,8 +38,11 @@ pub(in crate::toolbar) use monitor::*;
 pub(in crate::toolbar) use state::*;
 
 pub use actions::{
-    caption_hit, caption_mouse, closed, create, dismiss, follow, has_modal_popup, has_popup,
+    caption_hit, caption_mouse, closed, dismiss, follow, has_modal_popup, has_popup,
     on_char, on_key, on_no_display_changed, on_privacy_changed, refresh, update, wants_keyboard,
 };
 pub use layout::paint_caption;
 pub use state::{CAPTION, Tone, caption_bg};
+
+pub(crate) use actions::open as try_create;
+pub(crate) use state::{ToolbarInstance, ToolbarUi};

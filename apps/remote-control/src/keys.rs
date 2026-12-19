@@ -25,8 +25,17 @@ pub fn lock_keys() -> u8 {
         .fold(0, |mask, &(bit, vk, _)| mask | if unsafe { GetKeyState(i32::from(vk.0)) } & 1 != 0 { bit } else { 0 })
 }
 
+/// Both ends derive the same local replay discriminator without putting it on the wire.
+#[cfg(windows)]
+pub fn connection_inject_tag(device: &str, conn: &iroh::endpoint::Connection) -> anyhow::Result<usize> {
+    let mut id = [0; 32];
+    conn.export_keying_material(&mut id, b"rc-inject-loop-guard-v1", b"")
+        .map_err(|_| anyhow::anyhow!("could not derive input loop guard from QUIC connection"))?;
+    Ok(inject_tag(device, &id))
+}
+
 /// Local dwExtraInfo marker only, not authentication. Hash the controller's
-/// stable device and per-viewer endpoint separately so either can stop a loop.
+/// stable device and per-connection discriminator separately so either can stop a loop.
 #[cfg(any(windows, test))]
 pub fn inject_tag(device_id: &str, session_id: &[u8; 32]) -> usize {
     #[cfg(target_pointer_width = "64")]
@@ -54,7 +63,7 @@ pub fn is_self_loop_inject(extra_info: usize, guard_tag: usize) -> bool {
     let (tagged, device, session) = (extra_info >> 56 == 0x52, 0x0FFF_FFFFusize << 28, 0x0FFF_FFFF);
     #[cfg(not(target_pointer_width = "64"))]
     let (tagged, device, session) = (extra_info & 0x8000_0000 != 0, 0xFFFFusize << 15, 0x7FFF);
-    // Same device: reciprocal connection. Same endpoint: local replay, even
+    // Same device: reciprocal connection. Same connection: local replay, even
     // when the host and viewer on this computer use different device keys.
     let diff = extra_info ^ guard_tag;
     guard_tag != 0 && tagged && (diff & device == 0 || diff & session == 0)
@@ -264,6 +273,36 @@ impl KeyRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn replay_guard_follows_connection_not_shared_endpoint() -> anyhow::Result<()> {
+        use iroh::{Endpoint, RelayMode, endpoint::presets::Minimal};
+        let endpoint = || Endpoint::builder(Minimal).clear_ip_transports()
+            .bind_addr("127.0.0.1:0").unwrap().relay_mode(RelayMode::Disabled);
+        let controller = endpoint().bind().await?;
+        let host = endpoint().alpns(vec![crate::proto::ALPN.to_vec()]).bind().await?;
+        let dial = || async {
+            let target = crate::net::dial_addr(host.id(), &host.bound_sockets(), &[]);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::try_join!(async { Ok::<_, anyhow::Error>(controller.connect(target, crate::proto::ALPN).await?) },
+                    async { Ok(host.accept().await.unwrap().await?) })
+            }).await?
+        };
+        let (v1, h1) = dial().await?;
+        let first = connection_inject_tag("host", &v1)?;
+        let from_controller = connection_inject_tag("controller", &h1)?;
+        assert!(is_self_loop_inject(from_controller, first));
+        let (v2, h2) = dial().await?;
+        let second = connection_inject_tag("host", &v2)?;
+        assert_eq!(h1.remote_id(), h2.remote_id());
+        assert_ne!(first, second);
+        assert!(!is_self_loop_inject(from_controller, second));
+        assert!(is_self_loop_inject(connection_inject_tag("controller", &h2)?, second));
+        assert!(is_self_loop_inject(connection_inject_tag("host", &h1)?, second));
+        tokio::join!(controller.close(), host.close());
+        Ok(())
+    }
 
     #[test]
     fn inject_tag_and_loop_guard_matrix() {

@@ -36,6 +36,7 @@ const MAX_HW_DECODE_FAILS: u32 = 5;
 #[derive(Default)]
 struct DecodeState {
     prefer_software: bool,
+    reject_444: bool,
     use_warp: bool,
     hw_device_losses: u32,
     hw_decode_fails: u32,
@@ -67,15 +68,30 @@ impl DecodeState {
         self.hw_decode_fails = 0;
     }
 
-    /// Records a runtime `decode()` error while running on the hardware decoder.
-    /// Returns `true` on the transition that enables `prefer_software`.
-    fn note_decode_err(&mut self) -> bool {
+    /// Retain hardware HEVC 4:2:0 when only the 4:4:4 profile failed.
+    fn downgrade(&mut self, caps: &watch::Sender<u8>, failed_hevc444: bool) {
+        self.hw_decode_fails = 0;
+        if failed_hevc444 && caps.send_if_modified(|bits| {
+            let before = *bits;
+            *bits &= !CAN_HEVC444;
+            before != *bits
+        }) {
+            self.reject_444 = true;
+            log!("decoder fallback: requesting HEVC 4:2:0");
+        } else {
+            self.prefer_software = true;
+            require_h264(caps);
+            log!("decoder fallback: switching to software H.264");
+        }
+    }
+
+    fn note_decode_err(&mut self, caps: &watch::Sender<u8>, hevc444: bool) -> bool {
         if self.prefer_software {
             return false;
         }
         self.hw_decode_fails += 1;
         if self.hw_decode_fails >= MAX_HW_DECODE_FAILS {
-            self.prefer_software = true;
+            self.downgrade(caps, hevc444);
             true
         } else {
             false
@@ -86,7 +102,7 @@ impl DecodeState {
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn decode_batch(
-    batch: Vec<Delivered>,
+    batch: &mut Vec<Delivered>,
     sh: &Shared,
     gpu: &Gpu,
     pres: &mut Option<Presenter>,
@@ -95,12 +111,12 @@ fn decode_batch(
     last_key_req: &mut Option<Instant>,
     state: &mut DecodeState,
 ) -> Option<DecodedFrame> {
-    // FrameQueue::take_wait drains a whole batch; a keyframe, if present, is first.
+    // FrameQueue::take_wait_into drains a whole batch; a keyframe, if present, is first.
     let mut newest = None;
-    for f in batch {
+    for f in batch.drain(..) {
         let size = (f.header.width as u32, f.header.height as u32);
-        // Frames from the old HEVC stream can arrive until the new Hello takes effect.
-        if state.prefer_software && f.header.hevc { continue; }
+        // Datagrams from the previous codec may arrive after SetCodec.
+        if f.header.hevc && (state.prefer_software || (state.reject_444 && f.header.yuv444)) { continue; }
         let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
         if dec.as_ref().is_none_or(|d| d.1 != size || d.2 != codec || d.3 != f.header.yuv444) {
             if !f.header.key {
@@ -128,12 +144,11 @@ fn decode_batch(
                             break;
                         }
                         log!(
-                            "hardware decoder init ({}x{} {codec:?}) failed ({hw_err:#}); trying software decoder",
+                            "hardware decoder init ({}x{} {codec:?}) failed: {hw_err:#}",
                             size.0,
                             size.1
                         );
-                        state.prefer_software = true;
-                        require_h264(&sh.caps);
+                        state.downgrade(&sh.caps, f.header.hevc && f.header.yuv444);
                         if f.header.hevc { break; }
                         Decoder::new_software(gpu, size.0, size.1, Codec::H264)
                             .map_err(|e| e.context(format!("hardware: {hw_err:#}; software")))
@@ -189,13 +204,7 @@ fn decode_batch(
                     state.needs_rebuild = true;
                     break;
                 }
-                if state.note_decode_err() {
-                    require_h264(&sh.caps);
-                    log!(
-                        "hardware decoder failed {} consecutive times; switching to software decoder",
-                        state.hw_decode_fails
-                    );
-                }
+                state.note_decode_err(&sh.caps, f.header.hevc && f.header.yuv444);
                 maybe_request_key(sh, last_key_req, Instant::now());
             }
         }
@@ -221,6 +230,52 @@ fn build_renderer(hwnd: HWND, warp_only: bool, initial_gpu: Option<Gpu>) -> Resu
     Gpu::warp().and_then(with_presenter)
 }
 
+/// The renderer stays on its own OS thread: its D3D context and swap chain never cross apartments.
+pub(super) struct EarlyRender {
+    hint: Option<u8>,
+    probed: std::sync::mpsc::Receiver<Result<u8>>,
+    start: std::sync::mpsc::Sender<(Arc<Shared>, Arc<FrameQueue>)>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl EarlyRender {
+    pub fn start(window: window::ViewerWindowHandle, hint: Option<u8>) -> Result<Self> {
+        let (caps, probed) = std::sync::mpsc::channel();
+        let (start, wait) = std::sync::mpsc::channel::<(Arc<Shared>, Arc<FrameQueue>)>();
+        let worker = std::thread::Builder::new().name("viewer-render".into()).spawn(crate::session_log::worker(move || {
+            let gpu = mf::init_thread().and_then(|()| Gpu::default_adapter());
+            if hint.is_none() {
+                let result = match &gpu { Ok(gpu) => Decoder::probe_hevc_caps(&gpu.device), Err(e) => Err(anyhow!("{e:#}")) };
+                let _ = caps.send(result);
+            }
+            crate::torgb::precompile();
+            let renderer = window.ready().and_then(|()| build_renderer(window.picture(), false, gpu.ok()));
+            let Ok((sh, frames)) = wait.recv() else { return };
+            let result = renderer.and_then(|(gpu, presenter)| render_ready(&sh, frames, window.picture(), gpu, presenter));
+            if let Err(e) = result { super::session::render_error(&sh, e); }
+        }))?;
+        Ok(Self { hint, probed, start, worker })
+    }
+
+    pub fn caps(&mut self) -> (Result<u8>, Duration) {
+        if let Some(caps) = self.hint { return (Ok(normalize_hevc_caps(caps)), Duration::ZERO); }
+        match self.probed.try_recv() {
+            Ok(caps) => (caps, Duration::ZERO),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let t = Instant::now();
+                let caps = self.probed.recv().unwrap_or_else(|_| Err(anyhow!("HEVC probe stopped")));
+                (caps, t.elapsed())
+            }
+            Err(_) => (Err(anyhow!("HEVC probe stopped")), Duration::ZERO),
+        }
+    }
+
+    pub fn attach(self, sh: Arc<Shared>, frames: Arc<FrameQueue>) -> Result<std::thread::JoinHandle<()>> {
+        self.start.send((sh, frames)).map_err(|_| anyhow!("render worker stopped"))?;
+        Ok(self.worker)
+    }
+}
+
 #[cfg(windows)]
 /// Decodes every frame (delta frames depend on each other) and presents the newest.
 pub(super) fn render_loop(
@@ -229,12 +284,14 @@ pub(super) fn render_loop(
     hwnd: HWND,
     initial_gpu: super::connection::InitialGpu,
     precompile: std::thread::JoinHandle<()>,
-    wlan_init: std::thread::JoinHandle<Option<crate::wlan::LowLatency>>,
 ) -> Result<()> {
     mf::init_thread()?;
     let _ = precompile.join();
-    let _wlan = wlan_init.join().ok().flatten();
-    let (mut gpu, presenter) = build_renderer(hwnd, false, initial_gpu.take())?;
+    let (gpu, presenter) = build_renderer(hwnd, false, initial_gpu.take())?;
+    render_ready(sh, frames, hwnd, gpu, presenter)
+}
+
+fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, mut gpu: Gpu, presenter: Presenter) -> Result<()> {
     let mut pres = Some(presenter);
     log!("decoding on {}", gpu.name);
     let mut dstate = DecodeState::default();
@@ -255,9 +312,11 @@ pub(super) fn render_loop(
     let mut throttled = false;
     let mut was_reconnecting = false;
     let detached = window::detached();
-    let current_epoch = || if detached { POPOUT_PICTURE_EPOCH.load(Ordering::Acquire) } else { 0 };
+    let current_epoch = || if detached { local().picture_epoch.load(Ordering::Acquire) } else { 0 };
     let mut epoch = 0;
     let mut blank_pending = false;
+    let mut batch = Vec::new();
+    let mut more = Vec::new();
     while !sh.quit.load(Ordering::Relaxed) {
         let now = current_epoch();
         if epoch != now {
@@ -320,7 +379,7 @@ pub(super) fn render_loop(
                 "Video decoding failed on this PC; please update your graphics driver",
             );
             log!("fatal: decoder failed {MAX_DECODER_INIT_FAILS} times even on WARP; closing session");
-            status(&format!("closed\t{why}"));
+            closed_status(why.to_owned());
             crate::toolbar::closed(why);
             sh.quit.store(true, Ordering::Relaxed);
             std::thread::sleep(CLOSED_NOTICE);
@@ -344,9 +403,9 @@ pub(super) fn render_loop(
                 log!("shot {}: {r:?}", path.display());
             });
         }
-        let Some(batch) = frames.take_wait(Duration::from_millis(50)) else {
+        if !frames.take_wait_into(Duration::from_millis(50), &mut batch) {
             break;
-        };
+        }
         if epoch & 1 != 0 || current_epoch() != epoch {
             continue;
         }
@@ -378,7 +437,7 @@ pub(super) fn render_loop(
         let mut newest = None;
         if !batch.is_empty() {
             newest = decode_batch(
-                batch,
+                &mut batch,
                 sh,
                 &gpu,
                 &mut pres,
@@ -405,10 +464,10 @@ pub(super) fn render_loop(
                 continue;
             }
             // Swapchain is ready now; drain any newer frames that arrived during the wait.
-            if let Some(more) = frames.take_wait(Duration::ZERO)
+            if frames.take_wait_into(Duration::ZERO, &mut more)
                 && !more.is_empty()
                 && let Some(n) = decode_batch(
-                    more,
+                    &mut more,
                     sh,
                     &gpu,
                     &mut pres,
@@ -480,7 +539,7 @@ pub(super) fn render_loop(
         }
         note_first_present(shown, &sh.first_present, || {
             window::mark_frame_shown();
-            sh.on_first_frame();
+            sh.on_first_frame(frames.first_idr_at());
         });
     }
     Ok(())
@@ -490,12 +549,29 @@ pub(super) fn render_loop(
 mod tests {
     use super::*;
 
+    #[test]
+    fn decoder_fallback_loses_only_the_failed_profile() {
+        let keep = crate::proto::CAN_LOCK_KEYS;
+        let (caps, mut rx) = watch::channel(keep | CAN_HEVC | CAN_HEVC444);
+        let mut state = DecodeState::default();
+        state.downgrade(&caps, true);
+        assert!(state.reject_444 && !state.prefer_software);
+        assert_eq!(*rx.borrow_and_update(), keep | CAN_HEVC);
+        for _ in 1..MAX_HW_DECODE_FAILS { assert!(!state.note_decode_err(&caps, false)); }
+        assert!(state.note_decode_err(&caps, false));
+        assert!(state.prefer_software);
+        assert_eq!(*rx.borrow_and_update(), keep);
+        assert!(!state.note_decode_err(&caps, false));
+        assert!(!rx.has_changed().unwrap());
+    }
+
     #[cfg(windows)]
     #[test]
     fn consecutive_hw_decode_errors_fall_back_to_software() {
         let mut st = DecodeState::default();
+        let (caps, _rx) = watch::channel(CAN_HEVC);
         for _ in 0..(MAX_HW_DECODE_FAILS - 1) {
-            assert!(!st.note_decode_err());
+            assert!(!st.note_decode_err(&caps, false));
             assert!(!st.prefer_software);
         }
         // A successful frame resets the consecutive failure counter.
@@ -503,11 +579,11 @@ mod tests {
         assert_eq!(st.hw_decode_fails, 0);
 
         for _ in 0..(MAX_HW_DECODE_FAILS - 1) {
-            assert!(!st.note_decode_err());
+            assert!(!st.note_decode_err(&caps, false));
         }
-        assert!(st.note_decode_err());
+        assert!(st.note_decode_err(&caps, false));
         assert!(st.prefer_software);
         // Already on software: subsequent errors do not re-trigger the transition.
-        assert!(!st.note_decode_err());
+        assert!(!st.note_decode_err(&caps, false));
     }
 }

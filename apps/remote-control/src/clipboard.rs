@@ -28,12 +28,12 @@ use windows::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, S_OK, WPARAM},
         System::{
             DataExchange::{
-                AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+                AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
                 IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener,
                 SetClipboardData,
             },
             LibraryLoader::GetModuleHandleW,
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+            Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Com::IDataObject,
             Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, OleInitialize, OleSetClipboard, OleUninitialize},
         },
@@ -129,6 +129,15 @@ impl Content {
         })
     }
 
+    /// Owned variant of `encode` that transfers `Content::Text` bytes without copying.
+    pub fn into_encoded(self) -> Result<(u8, Vec<u8>)> {
+        Ok(match self {
+            Content::Text(t) => (FORMAT_TEXT, t.into_bytes()),
+            Content::Image(i) => (FORMAT_PNG, png_encode(&i)?),
+            Content::Files(_) | Content::Remote(_) => bail!("files are not sent as clipboard data"),
+        })
+    }
+
     pub fn decode(format: u8, data: &[u8]) -> Result<Content> {
         Ok(match format {
             FORMAT_TEXT => {
@@ -138,6 +147,22 @@ impl Content {
                 Content::Text(String::from_utf8_lossy(data).into_owned())
             }
             FORMAT_PNG => Content::Image(png_decode(data)?),
+            f => bail!("unknown clipboard format {f}"),
+        })
+    }
+
+    /// Owned variant of `decode` that reuses the UTF-8 buffer for valid text without copying.
+    pub fn decode_owned(format: u8, data: Vec<u8>) -> Result<Content> {
+        Ok(match format {
+            FORMAT_TEXT => {
+                if data.len() > MAX_TEXT {
+                    bail!("text of {} bytes is too long", data.len());
+                }
+                let text = String::from_utf8(data)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                Content::Text(text)
+            }
+            FORMAT_PNG => Content::Image(png_decode(&data)?),
             f => bail!("unknown clipboard format {f}"),
         })
     }
@@ -168,12 +193,12 @@ pub fn png_decode(data: &[u8]) -> Result<Image> {
     check_size(w as u64, h as u64)?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let frame = reader.next_frame(&mut buf)?;
-    let px = &buf[..frame.buffer_size()];
+    buf.truncate(frame.buffer_size());
     let rgba = match frame.color_type {
-        png::ColorType::Rgba => px.to_vec(),
-        png::ColorType::Rgb => px.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => px.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-        png::ColorType::Grayscale => px.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => buf.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::GrayscaleAlpha => buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         c => bail!("PNG colour type {c:?} after expansion"),
     };
     Ok(Image { width: w, height: h, rgba })
@@ -192,7 +217,7 @@ pub fn dib_to_image(dib: &[u8]) -> Result<Image> {
     }
     let width = u32_at(dib, 4)? as i32;
     let height = u32_at(dib, 8)? as i32;
-    let bits = u16::from_le_bytes([dib[14], dib[15]]);
+    let bits = u16::from_le_bytes(dib.get(14..16).context("DIB too short")?.try_into().expect("2 bytes"));
     let compression = u32_at(dib, 16)?;
     let colors_used = u32_at(dib, 32)? as usize;
     if width <= 0 || height == 0 {
@@ -238,23 +263,33 @@ pub fn dib_to_image(dib: &[u8]) -> Result<Image> {
 }
 
 /// RGBA to a packed 32-bit bottom-up DIB for CF_DIB.
+#[cfg(test)]
 pub fn image_to_dib(img: &Image) -> Vec<u8> {
-    let (w, h) = (img.width as usize, img.height as usize);
-    let mut out = Vec::with_capacity(40 + w * h * 4);
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(w as i32).to_le_bytes());
-    out.extend_from_slice(&(h as i32).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&((w * h * 4) as u32).to_le_bytes());
-    out.extend_from_slice(&[0u8; 16]);
-    for y in (0..h).rev() {
-        for p in img.rgba[y * w * 4..(y + 1) * w * 4].chunks_exact(4) {
-            out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+    let mut out = vec![0; dib_size(img)];
+    fill_dib(img, &mut out);
+    out
+}
+
+fn dib_size(img: &Image) -> usize {
+    40 + img.width as usize * img.height as usize * 4
+}
+
+fn fill_dib(img: &Image, out: &mut [u8]) {
+    let stride = img.width as usize * 4;
+    let (header, pixels) = out.split_at_mut(40);
+    header.fill(0);
+    header[..4].copy_from_slice(&40u32.to_le_bytes());
+    header[4..8].copy_from_slice(&(img.width as i32).to_le_bytes());
+    header[8..12].copy_from_slice(&(img.height as i32).to_le_bytes());
+    header[12..14].copy_from_slice(&1u16.to_le_bytes());
+    header[14..16].copy_from_slice(&32u16.to_le_bytes());
+    header[20..24].copy_from_slice(&(pixels.len() as u32).to_le_bytes());
+    if stride == 0 { return; }
+    for (row, dest) in img.rgba[..pixels.len()].chunks_exact(stride).rev().zip(pixels.chunks_exact_mut(stride)) {
+        for (src, dst) in row.chunks_exact(4).zip(dest.chunks_exact_mut(4)) {
+            dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
         }
     }
-    out
 }
 
 static SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -265,9 +300,16 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 /// Reads again when nothing known was on the clipboard (see `on_settled`).
 const RETRIES: u8 = 5;
 
+enum Command {
+    Bind(Option<UnboundedSender<Content>>),
+    Set(UnboundedSender<Content>, Content),
+}
+
 struct ThreadState {
-    changed: UnboundedSender<Content>,
-    incoming: mpsc::Receiver<Content>,
+    changed: Option<UnboundedSender<Content>>,
+    /// Ignore notifications/timers for a copy made before this binding.
+    bind_sequence: u32,
+    incoming: mpsc::Receiver<Command>,
     /// What both sides have: last sent or last set. Not sent again.
     synced: Option<u64>,
     /// The other side's files, as last put on the clipboard here.
@@ -277,10 +319,11 @@ struct ThreadState {
 }
 
 /// Whether the clipboard still holds the other side's files set here.
-fn holds_ours(ts: &ThreadState) -> bool {
+fn holds_ours() -> bool {
     // S_FALSE when it is not: the windows crate's wrapper calls that success.
     windows_core::link!("ole32.dll" "system" fn OleIsCurrentClipboard(pdataobj: *mut core::ffi::c_void) -> windows_core::HRESULT);
-    ts.files.as_ref().is_some_and(|d| unsafe { OleIsCurrentClipboard(d.as_raw()) } == S_OK)
+    let files = TS.with_borrow(|ts| ts.as_ref()?.files.clone());
+    files.is_some_and(|d| unsafe { OleIsCurrentClipboard(d.as_raw()) } == S_OK)
 }
 
 thread_local! {
@@ -290,17 +333,17 @@ thread_local! {
 /// The clipboard thread. Dropping it stops the thread.
 pub struct Clipboard {
     hwnd: isize,
-    set_tx: mpsc::Sender<Content>,
+    set_tx: mpsc::Sender<Command>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Clipboard {
-    /// Local changes arrive on `changed`.
-    pub fn start(changed: UnboundedSender<Content>, service: bool) -> Result<Clipboard> {
+    pub fn start(service: bool) -> Result<Clipboard> {
         SERVICE.store(service, std::sync::atomic::Ordering::Relaxed);
         let (set_tx, set_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize>>();
-        let thread = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
+        let sink = crate::session_log::current();
+        let thread = std::thread::Builder::new().name("clipboard".into()).spawn(move || crate::session_log::thread(sink, || {
             // The OLE clipboard (the other side's files) needs a single-threaded apartment.
             let ole = unsafe { OleInitialize(None) };
             if let Err(e) = &ole {
@@ -313,7 +356,7 @@ impl Clipboard {
                     return;
                 }
             };
-            TS.set(Some(ThreadState { changed, incoming: set_rx, synced: None, files: None, retries: 0 }));
+            TS.set(Some(ThreadState { changed: None, bind_sequence: 0, incoming: set_rx, synced: None, files: None, retries: 0 }));
             let _ = ready_tx.send(Ok(hwnd.0 as isize));
             unsafe {
                 let mut msg = MSG::default();
@@ -324,18 +367,24 @@ impl Clipboard {
                     OleUninitialize();
                 }
             }
-        })?;
+        }))?;
         let hwnd = ready_rx.recv().map_err(|_| anyhow!("clipboard thread ended"))??;
         Ok(Clipboard { hwnd, set_tx, thread: Some(thread) })
     }
 
-    /// Puts what the other side copied on the local clipboard.
-    pub fn set(&self, c: Content) {
-        if self.set_tx.send(c).is_ok() {
-            unsafe {
-                let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_APP_SET, WPARAM(0), LPARAM(0));
-            }
-        }
+    fn post(&self, cmd: Command) -> Result<()> {
+        self.set_tx.send(cmd).map_err(|_| anyhow!("clipboard thread ended"))?;
+        unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_APP_SET, WPARAM(0), LPARAM(0))? };
+        Ok(())
+    }
+
+    /// A bind (or disconnect) invalidates the previous channel on the STA.
+    pub fn bind(&self, changed: Option<UnboundedSender<Content>>) -> Result<()> {
+        self.post(Command::Bind(changed))
+    }
+
+    pub fn set(&self, binding: &UnboundedSender<Content>, c: Content) -> Result<()> {
+        self.post(Command::Set(binding.clone(), c))
     }
 }
 
@@ -346,9 +395,9 @@ impl Drop for Clipboard {
         }
         if let Some(t) = self.thread.take() {
             if tokio::runtime::Handle::try_current().is_ok() {
-                let _ = std::thread::Builder::new().name("clipboard-join".into()).spawn(move || {
+                let _ = std::thread::Builder::new().name("clipboard-join".into()).spawn(crate::session_log::log_worker(move || {
                     let _ = t.join();
-                });
+                }));
             } else {
                 let _ = t.join();
             }
@@ -403,17 +452,15 @@ fn open_ui(hwnd: HWND) -> Result<()> {
     open_retry(hwnd, 6, Duration::from_millis(5))
 }
 
-/// Bytes of a clipboard handle, while the clipboard is open.
-fn global_bytes(h: HANDLE) -> Option<Vec<u8>> {
+/// Borrow clipboard memory only while locked; the callback cannot return a borrowed slice.
+fn with_global_bytes<T>(h: HANDLE, read: impl FnOnce(&[u8]) -> T) -> Result<T> {
     let g = HGLOBAL(h.0);
     unsafe {
-        let p = GlobalLock(g) as *const u8;
-        if p.is_null() {
-            return None;
-        }
-        let v = std::slice::from_raw_parts(p, GlobalSize(g)).to_vec();
+        let p = GlobalLock(g).cast::<u8>();
+        if p.is_null() { return Err(windows::core::Error::from_thread().into()); }
+        let r = read(std::slice::from_raw_parts(p, GlobalSize(g)));
         let _ = GlobalUnlock(g);
-        Some(v)
+        Ok(r)
     }
 }
 
@@ -422,10 +469,12 @@ fn unicode_text() -> Result<Option<String>> {
         return Ok(None);
     }
     let h = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }?;
-    let bytes = global_bytes(h).context("no text data")?;
-    let units: Vec<u16> = bytes.chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|&u| u != 0).collect();
-    Ok(Some(String::from_utf16_lossy(&units)))
+    with_global_bytes(h, |bytes| {
+        // GlobalLock returns naturally aligned storage; Windows UTF-16 is little-endian.
+        let units = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u16>(), bytes.len() / 2) };
+        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        Some(String::from_utf16_lossy(&units[..end]))
+    })
 }
 
 pub(crate) fn get_text(hwnd: HWND) -> Result<Option<String>> {
@@ -438,21 +487,19 @@ pub(crate) fn get_text(hwnd: HWND) -> Result<Option<String>> {
 }
 
 pub(crate) fn set_text(hwnd: HWND, text: String) -> Result<()> {
-    let mut b: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-    b.shrink_to_fit();
-    write_raw(hwnd, CF_UNICODETEXT.0 as u32, &b, true)
+    replace_clipboard(hwnd, true, || write_text(&text))
 }
 
 fn read(hwnd: HWND) -> Result<Option<Content>> {
     open(hwnd)?;
     let r = (|| unsafe {
         if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
-            let b = GetClipboardData(CF_HDROP.0 as u32).ok().and_then(global_bytes).context("no file list")?;
-            let paths = clipfiles::dropfiles_paths(&b);
+            let h = GetClipboardData(CF_HDROP.0 as u32).context("no file list")?;
+            let (paths, len) = with_global_bytes(h, |b| (clipfiles::dropfiles_paths(b), b.len()))?;
             if !paths.is_empty() {
                 return Ok(Some(Content::Files(paths)));
             }
-            log!("clipboard: an empty or unreadable list of copied files ({} bytes)", b.len());
+            log!("clipboard: an empty or unreadable list of copied files ({len} bytes)");
         }
         if let Some(text) = unicode_text()? {
             if text.len() > MAX_TEXT {
@@ -462,9 +509,12 @@ fn read(hwnd: HWND) -> Result<Option<Content>> {
         }
         for f in [CF_DIBV5, CF_DIB] {
             if IsClipboardFormatAvailable(f.0 as u32).is_ok()
-                && let Some(b) = GetClipboardData(f.0 as u32).ok().and_then(global_bytes)
+                && let Ok(h) = GetClipboardData(f.0 as u32)
             {
-                return Ok(Some(Content::Image(dib_to_image(&b)?)));
+                match with_global_bytes(h, dib_to_image) {
+                    Ok(image) => return Ok(Some(Content::Image(image?))),
+                    Err(e) => log!("clipboard: could not lock bitmap format {}: {e:#}", f.0),
+                }
             }
         }
         Ok(None)
@@ -481,9 +531,12 @@ fn read(hwnd: HWND) -> Result<Option<Content>> {
 pub fn print_copied_files() -> Result<()> {
     open(HWND::default())?;
     let paths = unsafe {
-        let b = IsClipboardFormatAvailable(CF_HDROP.0 as u32).ok().and_then(|_| GetClipboardData(CF_HDROP.0 as u32).ok()).and_then(global_bytes);
+        let files = if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+            GetClipboardData(CF_HDROP.0 as u32).map_err(anyhow::Error::from)
+                .and_then(|h| with_global_bytes(h, clipfiles::dropfiles_paths))
+        } else { Ok(Vec::new()) };
         let _ = CloseClipboard();
-        b.map(|b| clipfiles::dropfiles_paths(&b)).unwrap_or_default()
+        files?
     };
     let out: String = paths.iter().map(|p| format!("{}\n", p.display())).collect();
     std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes())?;
@@ -509,49 +562,21 @@ fn user_files() -> Option<Vec<PathBuf>> {
 /// `"PNG"` formats so chat apps (WeChat, QQ, Telegram, etc.) and image editors
 /// paste it cleanly.
 pub fn copy_image(hwnd: HWND, img: &Image) -> Result<()> {
-    let dib = image_to_dib(img);
     let png = png_encode(img)?;
     let cf_png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-    open(hwnd)?;
-    let r = unsafe {
-        let put = |format: u32, bytes: &[u8]| -> Result<()> {
-            let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
-            let p = GlobalLock(g) as *mut u8;
-            if p.is_null() {
-                let _ = GlobalFree(Some(g));
-                bail!("GlobalLock failed");
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-            let _ = GlobalUnlock(g);
-            if let Err(e) = SetClipboardData(format, Some(HANDLE(g.0))) {
-                let _ = GlobalFree(Some(g));
-                return Err(e.into());
-            }
-            Ok(())
-        };
-        (|| {
-            EmptyClipboard()?;
-            put(CF_DIB.0 as u32, &dib)?;
-            if cf_png != 0 {
-                let _ = put(cf_png, &png);
-            }
-            Ok(())
-        })()
-    };
-    unsafe {
-        let _ = CloseClipboard();
-    }
-    r
+    replace_clipboard(hwnd, false, || {
+        write_dib(img)?;
+        if cf_png != 0 && let Err(e) = write_global(cf_png, png.len(), |out| out.copy_from_slice(&png)) {
+            log!("clipboard: copied DIB, but could not publish optional PNG: {e:#}");
+        }
+        Ok(())
+    })
 }
 
 fn write(hwnd: HWND, c: &Content) -> Result<()> {
-    let (format, bytes) = match c {
-        Content::Text(t) => {
-            let mut b: Vec<u8> = t.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-            b.shrink_to_fit();
-            (CF_UNICODETEXT.0 as u32, b)
-        }
-        Content::Image(i) => (CF_DIB.0 as u32, image_to_dib(i)),
+    match c {
+        Content::Text(t) => replace_clipboard(hwnd, false, || write_text(t)),
+        Content::Image(i) => replace_clipboard(hwnd, false, || write_dib(i)),
         Content::Remote(r) => {
             let obj = clipfiles::data_object(r.src.clone(), r.entries.clone());
             let mut tries = 0;
@@ -567,46 +592,66 @@ fn write(hwnd: HWND, c: &Content) -> Result<()> {
                     ts.files = Some(obj);
                 }
             });
-            return Ok(());
+            Ok(())
         }
         Content::Files(_) => bail!("files copied here are not set here"),
-    };
-    write_raw(hwnd, format, &bytes, false)
+    }
 }
 
-fn write_raw(hwnd: HWND, format: u32, bytes: &[u8], ui_budget: bool) -> Result<()> {
+fn replace_clipboard(hwnd: HWND, ui_budget: bool, write: impl FnOnce() -> Result<()>) -> Result<()> {
     if ui_budget { open_ui(hwnd)?; } else { open(hwnd)?; }
-    let r = unsafe {
-        (|| {
-            EmptyClipboard()?;
-            let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
-            let p = GlobalLock(g) as *mut u8;
-            if p.is_null() {
-                let _ = GlobalFree(Some(g));
-                bail!("GlobalLock failed");
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-            let _ = GlobalUnlock(g);
-            if let Err(e) = SetClipboardData(format, Some(HANDLE(g.0))) {
-                let _ = GlobalFree(Some(g));
-                return Err(e.into());
-            }
-            Ok(())
-        })()
-    };
+    let result = unsafe { EmptyClipboard() }.map_err(anyhow::Error::from).and_then(|_| write());
+    unsafe { let _ = CloseClipboard(); }
+    result
+}
+
+fn write_text(text: &str) -> Result<()> {
+    write_global(CF_UNICODETEXT.0 as u32, (text.encode_utf16().count() + 1) * 2, |out| {
+        for (u, dst) in text.encode_utf16().chain([0]).zip(out.chunks_exact_mut(2)) {
+            dst.copy_from_slice(&u.to_le_bytes());
+        }
+    })
+}
+
+fn write_dib(img: &Image) -> Result<()> {
+    write_global(CF_DIB.0 as u32, dib_size(img), |out| fill_dib(img, out))
+}
+
+// SetClipboardData takes ownership only on success. Zero the allocation (including
+// allocator padding) before passing a mutable byte slice to the format encoder.
+fn write_global(format: u32, size: usize, fill: impl FnOnce(&mut [u8])) -> Result<()> {
     unsafe {
-        let _ = CloseClipboard();
+        let g = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size)?;
+        let p = GlobalLock(g).cast::<u8>();
+        if p.is_null() {
+            let error = windows::core::Error::from_thread();
+            let _ = GlobalFree(Some(g));
+            return Err(error.into());
+        }
+        fill(std::slice::from_raw_parts_mut(p, size));
+        let _ = GlobalUnlock(g);
+        if let Err(e) = SetClipboardData(format, Some(HANDLE(g.0))) {
+            let _ = GlobalFree(Some(g));
+            return Err(e.into());
+        }
+        Ok(())
     }
-    r
 }
 
 fn on_settled(hwnd: HWND) {
+    if !TS.with_borrow(|ts| ts.as_ref().is_some_and(|ts|
+        ts.changed.is_some() && ts.bind_sequence != unsafe { GetClipboardSequenceNumber() }
+    )) { return; }
     // Our own write: the other side has it already.
-    if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd) || TS.with_borrow(|ts| ts.as_ref().is_some_and(holds_ours)) {
+    if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd) || holds_ours() {
         return;
     }
-    let user = SERVICE.load(std::sync::atomic::Ordering::Relaxed).then(user_files).flatten();
-    let content = match user.map(|p| Ok(Some(Content::Files(p)))).unwrap_or_else(|| read(hwnd)) {
+    let content = match read(hwnd).map(|content| {
+        content.or_else(|| {
+            if SERVICE.load(std::sync::atomic::Ordering::Relaxed) { user_files().map(Content::Files) }
+            else { None }
+        })
+    }) {
         Ok(Some(c)) => c,
         Ok(None) => {
             // Programs that copy through OLE (PowerShell's Set-Clipboard, for
@@ -632,12 +677,55 @@ fn on_settled(hwnd: HWND) {
             return;
         }
         ts.synced = Some(digest);
-        let _ = ts.changed.send(content);
+        if let Some(changed) = &ts.changed {
+            let _ = changed.send(content);
+        }
     });
 }
 
+/// OLE can re-enter the message pump; don't hold a RefCell borrow across a clear.
+fn clear_owned_files() {
+    if holds_ours()
+        && let Err(e) = unsafe { OleSetClipboard(None) }
+    {
+        log!("clipboard: could not clear remote files: {e}");
+        return;
+    }
+    TS.with_borrow_mut(|ts| {
+        if let Some(ts) = ts { ts.files = None; }
+    });
+}
+
+/// Coalesce pending data, never across a disconnect or a writer change.
+fn take_current_set(hwnd: HWND) -> Option<Content> {
+    let mut pending = None;
+    while let Some(cmd) = TS.with_borrow(|ts| ts.as_ref()?.incoming.try_recv().ok()) {
+        match cmd {
+            Command::Bind(changed) => {
+                pending = None;
+                clear_owned_files();
+                unsafe { let _ = KillTimer(Some(hwnd), DEBOUNCE_TIMER); }
+                TS.with_borrow_mut(|ts| {
+                    let ts = ts.as_mut().expect("clipboard thread running");
+                    ts.changed = changed;
+                    ts.bind_sequence = unsafe { GetClipboardSequenceNumber() };
+                    ts.synced = None;
+                    ts.retries = 0;
+                });
+            }
+            Command::Set(source, c) => {
+                if TS.with_borrow(|ts| ts.as_ref().and_then(|ts| ts.changed.as_ref())
+                    .is_some_and(|active| active.same_channel(&source))) {
+                    pending = Some(c);
+                }
+            }
+        }
+    }
+    pending
+}
+
 fn on_set(hwnd: HWND) {
-    let Some(c) = TS.with_borrow(|ts| ts.as_ref().and_then(|ts| ts.incoming.try_iter().last())) else { return };
+    let Some(c) = take_current_set(hwnd) else { return };
     match write(hwnd, &c) {
         Ok(()) => {
             TS.with_borrow_mut(|ts| {
@@ -671,9 +759,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => unsafe {
             let _ = RemoveClipboardFormatListener(hwnd);
             // The other side's files cannot be pasted once the session is over.
-            if TS.with_borrow(|ts| ts.as_ref().is_some_and(holds_ours)) {
-                let _ = OleSetClipboard(None);
-            }
+            clear_owned_files();
             TS.set(None);
             PostQuitMessage(0);
         },
@@ -685,6 +771,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebind_discards_queued_and_late_old_writes_before_touching_clipboard() {
+        // Drive the real STA command queue without setting the system clipboard.
+        let hwnd = create_window().unwrap();
+        let (tx, incoming) = mpsc::channel();
+        let (old, _old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (new, _new_rx) = tokio::sync::mpsc::unbounded_channel();
+        TS.set(Some(ThreadState { changed: None, bind_sequence: 0, incoming, synced: None, files: None, retries: 0 }));
+        let put = |binding: &UnboundedSender<Content>, text: &str| {
+            tx.send(Command::Set(binding.clone(), Content::Text(text.into()))).unwrap();
+        };
+        tx.send(Command::Bind(Some(old.clone()))).unwrap();
+        put(&old, "queued before disconnect");
+        tx.send(Command::Bind(None)).unwrap();
+        put(&old, "completed after disconnect");
+        assert!(take_current_set(hwnd).is_none());
+        tx.send(Command::Bind(Some(new.clone()))).unwrap();
+        put(&new, "first");
+        put(&new, "newest");
+        put(&old, "completed after rebind");
+        assert_eq!(take_current_set(hwnd), Some(Content::Text("newest".into())));
+        assert!(!holds_ours());
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+    }
 
     fn sample(w: u32, h: u32) -> Image {
         let rgba = (0..w * h).flat_map(|i| [(i % 251) as u8, (i / 7 % 256) as u8, 200, (i % 3 * 100) as u8]).collect();
@@ -708,6 +819,15 @@ mod tests {
         assert_eq!(f, FORMAT_TEXT);
         assert_eq!(Content::decode(f, &b).unwrap(), c);
         assert!(Content::decode(9, &b).is_err());
+    }
+
+    #[test]
+    fn short_dib_header_is_an_error() {
+        for len in 12..16 {
+            let mut data = vec![0; len];
+            data[..4].copy_from_slice(&40u32.to_le_bytes());
+            assert!(dib_to_image(&data).is_err());
+        }
     }
 
     #[test]

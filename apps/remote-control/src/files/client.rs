@@ -6,6 +6,7 @@ use tokio::sync::{Notify, mpsc::UnboundedReceiver};
 #[derive(Clone)]
 pub(crate) struct FileLink {
     conn: Connection,
+    // Keeps the dial endpoint alive; a FileLink must never close a shared endpoint.
     _endpoint: Option<iroh::Endpoint>,
     proof: String,
 }
@@ -431,6 +432,8 @@ mod tests {
         );
         let conn = client?;
         assert_eq!(server.remote_id(), a.id());
+        drop(FileLink::delegated(conn.clone(), a.clone(), String::new()));
+        assert!(!a.is_closed(), "dropping a file link closed its shared endpoint");
         let host = Host::default();
         let target = dest.to_str().unwrap().to_owned();
         let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
