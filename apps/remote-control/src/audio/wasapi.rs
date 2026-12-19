@@ -1,7 +1,7 @@
 //! WASAPI process/endpoint loopback capture, host speaker volume guard, and viewer audio playback.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     mem::ManuallyDrop,
     ptr,
     sync::{
@@ -9,24 +9,27 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
+    task::{Context as TaskContext, Poll, Waker},
 };
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use iroh::endpoint::RecvStream;
-use rc_stream::wire::{T_AUDIO, T_AUDIO_PCM24};
+use rc_stream::wire::T_AUDIO_PCM24;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError};
 use windows::{
     Win32::{
-        Foundation::{E_NOINTERFACE, E_POINTER, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
+        Foundation::{E_NOINTERFACE, E_POINTER, HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::{
             Audio::{
                 AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
                 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
                 AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
                 AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync,
-                Endpoints::IAudioEndpointVolume, IActivateAudioInterfaceAsyncOperation,
+                AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl,
+                PKEY_AudioEngine_DeviceFormat, Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl},
+                IActivateAudioInterfaceAsyncOperation,
                 IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
                 IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
                 MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
@@ -42,17 +45,21 @@ use windows::{
                 CoUninitialize, IAgileObject, IAgileObject_Impl,
                 StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0},
             },
+            Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
             Variant::VT_BLOB,
         },
     },
-    core::{HRESULT, Interface},
+    core::{HRESULT, Interface, PCWSTR},
 };
 
 use super::codec::{
-    CODEC_OPUS, CODEC_PCM24, Decoder, DownmixResampler, Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES, PcmFormat,
+    CODEC_OPUS, CODEC_PCM24, DownmixResampler, Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES, PcmFormat,
     SAMPLE_RATE, SampleFmt, SilenceGate, decode_pcm24, encode_pcm24, normalize_lossless_rate,
 };
-use rc_audio::{JitterCtrl, volume_gain};
+use rc_audio::{
+    AudioPlayout, DecodedFrame, PushEvent, apply_gain_ramp, gain_step_15ms, next_gain,
+    parse_wire_packets, volume_gain,
+};
 use crate::{log, proto::HOST_VOL_UNCHANGED};
 
 /// Maximum lossless audio frame payload size accepted over the uni-stream (64 KB).
@@ -121,13 +128,83 @@ fn default_render_rate(enumerator: &IMMDeviceEnumerator) -> Option<(String, u32)
     Some((id, normalize_lossless_rate(rate)))
 }
 
-/// Probes the local default render device's native sample rate (0 if unavailable).
-pub fn local_render_rate() -> u32 {
-    let Ok(_com) = ComGuard::init() else { return 0 };
-    let Ok(enumerator) = (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }) else {
-        return 0;
-    };
-    default_render_rate(&enumerator).map(|(_, r)| r).unwrap_or(0)
+/// Owned, auto-reset Win32 event. All users hold an Arc for the duration of any wait/callback.
+pub(super) struct Event(std::os::windows::io::OwnedHandle);
+
+impl Event {
+    pub(super) fn new() -> Result<Arc<Self>> {
+        use std::os::windows::io::FromRawHandle;
+        let h = unsafe { CreateEventW(None, false, false, None) }?;
+        Ok(Arc::new(Self(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(h.0) })))
+    }
+
+    fn handle(&self) -> HANDLE {
+        use std::os::windows::io::AsRawHandle;
+        HANDLE(self.0.as_raw_handle())
+    }
+
+    pub(super) fn signal(&self) {
+        unsafe { SetEvent(self.handle()) }.expect("valid owned audio event");
+    }
+}
+
+impl std::task::Wake for Event {
+    fn wake(self: Arc<Self>) { self.signal(); }
+    fn wake_by_ref(self: &Arc<Self>) { self.signal(); }
+}
+
+fn wait(handles: &[HANDLE], timeout_ms: u32) -> Result<Option<usize>> {
+    let result = unsafe { WaitForMultipleObjects(handles, false, timeout_ms) };
+    if result == WAIT_TIMEOUT {
+        Ok(None)
+    } else if result == WAIT_FAILED {
+        Err(windows::core::Error::from_thread().into())
+    } else {
+        Ok(Some((result.0 - WAIT_OBJECT_0.0) as usize))
+    }
+}
+
+#[windows_core::implement(IMMNotificationClient, IAgileObject)]
+struct DeviceCallback(Arc<Event>);
+impl IAgileObject_Impl for DeviceCallback_Impl {}
+impl IMMNotificationClient_Impl for DeviceCallback_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> { Ok(()) }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && role == eConsole { self.0.signal(); }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, key: &PROPERTYKEY) -> windows::core::Result<()> {
+        if *key == PKEY_AudioEngine_DeviceFormat { self.0.signal(); }
+        Ok(())
+    }
+}
+
+struct DeviceSubscription<'a>(&'a IMMDeviceEnumerator, IMMNotificationClient);
+impl<'a> DeviceSubscription<'a> {
+    fn new(enumerator: &'a IMMDeviceEnumerator, event: Arc<Event>) -> Result<Self> {
+        let callback: IMMNotificationClient = DeviceCallback(event).into();
+        unsafe { enumerator.RegisterEndpointNotificationCallback(&callback) }?;
+        Ok(Self(enumerator, callback))
+    }
+}
+impl Drop for DeviceSubscription<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = unsafe { self.0.UnregisterEndpointNotificationCallback(&self.1) } {
+            log!("audio: unregister endpoint notifications: {e}");
+        }
+    }
+}
+
+#[windows_core::implement(IAudioEndpointVolumeCallback, IAgileObject)]
+struct VolumeCallback(Arc<Event>);
+impl IAgileObject_Impl for VolumeCallback_Impl {}
+impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
+    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
+        self.0.signal();
+        Ok(())
+    }
 }
 
 fn effective_lossless_rate(host_rate: u32, viewer_max_rate: u32) -> u32 {
@@ -255,7 +332,7 @@ fn activate_process_loopback() -> Result<IAudioClient> {
         .context("process loopback activation failed")
 }
 
-fn open_process_loopback(target_rate: u32) -> Result<(IAudioClient, PcmFormat, usize)> {
+fn open_process_loopback(target_rate: u32, event: &Event) -> Result<(IAudioClient, PcmFormat, usize)> {
     let auto_flags =
         AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     let mut rate = target_rate;
@@ -265,8 +342,9 @@ fn open_process_loopback(target_rate: u32) -> Result<(IAudioClient, PcmFormat, u
         let audio_client = activate_process_loopback()?;
         let wfx = stereo_f32_wfx(rate);
         let Err(e) = (unsafe {
-            audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &wfx, None)
+            audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 1_000_000, 0, &wfx, None)
         }) else {
+            unsafe { audio_client.SetEventHandle(event.handle()) }?;
             return Ok((audio_client, PcmFormat { rate, channels: 2, sample: SampleFmt::F32 }, 8));
         };
 
@@ -338,8 +416,10 @@ fn pct_to_scalar(pct: u8) -> f32 {
 
 /// Controls the host's default render endpoint volume (`0..=100%`) without
 /// restoring prior volume or mute state on disconnect.
-pub struct HostVolumeGuard {
+struct HostVolumeGuard {
     enumerator: IMMDeviceEnumerator,
+    callback: IAudioEndpointVolumeCallback,
+    endpoint: Option<(String, IAudioEndpointVolume)>,
     target: u8,
     last_applied: Option<(String, u8)>,
     last_reported: Option<(u8, bool)>,
@@ -347,14 +427,18 @@ pub struct HostVolumeGuard {
 }
 
 impl HostVolumeGuard {
-    pub fn new(enumerator: IMMDeviceEnumerator) -> Self {
-        Self {
+    fn new(enumerator: IMMDeviceEnumerator, event: Arc<Event>) -> Self {
+        let mut guard = Self {
             enumerator,
+            callback: VolumeCallback(event).into(),
+            endpoint: None,
             target: HOST_VOL_UNCHANGED,
             last_applied: None,
             last_reported: None,
             apply_failed: false,
-        }
+        };
+        guard.refresh_endpoint();
+        guard
     }
 
     /// Forces the next `set_target` call to re-apply to WASAPI even if the
@@ -386,14 +470,32 @@ impl HostVolumeGuard {
         self.apply_target()
     }
 
-    pub fn poll(&mut self) -> Option<(u8, bool)> {
-        if self.target <= 100
-            && let Ok((_, id)) = default_render_device(&self.enumerator)
-            && self.last_applied.as_ref().map(|(prev_id, _)| prev_id.as_str()) != Some(id.as_str())
-        {
-            return self.apply_target();
+    // All endpoint activation and registration stays on the capture thread.
+    fn refresh_endpoint(&mut self) {
+        let result = (|| -> Result<()> {
+            let (device, id) = default_render_device(&self.enumerator)?;
+            if self.endpoint.as_ref().is_some_and(|(cached, _)| *cached == id) {
+                return Ok(());
+            }
+            self.unbind();
+            let volume: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }?;
+            unsafe { volume.RegisterControlChangeNotify(&self.callback) }?;
+            self.endpoint = Some((id, volume));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.unbind();
+            log!("audio: host volume endpoint unavailable: {e:#}");
         }
-        self.sample_state()
+    }
+
+    fn unbind(&mut self) {
+        if let Some((_, volume)) = self.endpoint.take() {
+            if let Err(e) = unsafe { volume.UnregisterControlChangeNotify(&self.callback) } {
+                log!("audio: unregister endpoint volume notification: {e}");
+            }
+            self.invalidate_applied();
+        }
     }
 
     fn apply_target(&mut self) -> Option<(u8, bool)> {
@@ -401,32 +503,27 @@ impl HostVolumeGuard {
         if target > 100 {
             return None;
         }
-        let Ok((dev, id)) = default_render_device(&self.enumerator) else {
-            self.apply_failed = true;
-            return None;
+        let (id, vol) = self.endpoint.as_ref()?;
+        let result = unsafe {
+            if target == 0 {
+                vol.SetMute(true, ptr::null())
+            } else {
+                vol.SetMasterVolumeLevelScalar(pct_to_scalar(target), ptr::null())
+                    .and_then(|()| vol.SetMute(false, ptr::null()))
+            }
         };
-        let Ok(vol) = (unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }) else {
+        if let Err(e) = result {
+            log!("audio: set host volume: {e}");
             self.apply_failed = true;
-            return None;
-        };
-        if target == 0 {
-            let _ = unsafe { vol.SetMute(true, ptr::null()) };
-        } else {
-            let _ = unsafe { vol.SetMasterVolumeLevelScalar(pct_to_scalar(target), ptr::null()) };
-            let _ = unsafe { vol.SetMute(false, ptr::null()) };
+            return self.sample_state();
         }
         self.apply_failed = false;
-        self.last_applied = Some((id, target));
+        self.last_applied = Some((id.clone(), target));
         self.sample_state()
     }
 
     fn sample_state(&mut self) -> Option<(u8, bool)> {
-        let Ok((dev, _)) = default_render_device(&self.enumerator) else {
-            return None;
-        };
-        let Ok(vol) = (unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }) else {
-            return None;
-        };
+        let (_, vol) = self.endpoint.as_ref()?;
         let scalar = unsafe { vol.GetMasterVolumeLevelScalar() }.ok()?;
         let muted = unsafe { vol.GetMute() }.ok()?.as_bool();
         let state = (scalar_to_pct(scalar), muted);
@@ -438,6 +535,10 @@ impl HostVolumeGuard {
     }
 }
 
+impl Drop for HostVolumeGuard {
+    fn drop(&mut self) { self.unbind(); }
+}
+
 pub struct CaptureState {
     pub stop: AtomicBool,
     pub enabled: AtomicBool,
@@ -447,6 +548,7 @@ pub struct CaptureState {
     pub host_volume: AtomicU8,
     pub host_volume_gen: AtomicU32,
     pub red_level: Arc<AtomicU8>,
+    cmd_evt: Option<Arc<Event>>,
 }
 
 impl CaptureState {
@@ -464,6 +566,14 @@ impl CaptureState {
             host_volume: AtomicU8::new(HOST_VOL_UNCHANGED),
             host_volume_gen: AtomicU32::new(0),
             red_level,
+            cmd_evt: Event::new().ok(),
+        }
+    }
+
+    /// Wakes a sleeping capture loop immediately after updating control atomics.
+    pub fn notify(&self) {
+        if let Some(evt) = &self.cmd_evt {
+            evt.signal();
         }
     }
 }
@@ -481,11 +591,14 @@ impl CaptureLoop {
         let _com = ComGuard::init().context("COM init for audio capture")?;
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.context("MMDeviceEnumerator")?;
-        let mut vol_guard = HostVolumeGuard::new(enumerator.clone());
+        let dev_evt = Event::new()?;
+        let volume_evt = Event::new()?;
+        let _devices = DeviceSubscription::new(&enumerator, dev_evt.clone())?;
+        let mut vol_guard = HostVolumeGuard::new(enumerator.clone(), volume_evt.clone());
         let mut last_vol_gen = shared.host_volume_gen.load(Ordering::Relaxed);
         let init_state = match vol_guard.set_target(shared.host_volume.load(Ordering::Relaxed)) {
             Some(s) => Some(s),
-            None => vol_guard.poll(),
+            None => vol_guard.sample_state(),
         };
         if let Some((volume, muted)) = init_state
             && !emit(CaptureEvent::HostState { volume, muted })
@@ -499,9 +612,8 @@ impl CaptureLoop {
         let mut opus_buf = [0u8; MAX_PACKET_BYTES];
         let mut pcm24_buf: Vec<u8> = Vec::new();
         let mut seq: u16 = 0;
-        let mut last_idle_poll = Instant::now();
 
-        while !shared.stop.load(Ordering::Relaxed) {
+        while !shared.stop.load(Ordering::Acquire) {
             let cur_gen = shared.host_volume_gen.load(Ordering::Relaxed);
             if cur_gen != last_vol_gen {
                 last_vol_gen = cur_gen;
@@ -512,20 +624,26 @@ impl CaptureLoop {
             {
                 return Ok(());
             }
-            if !shared.enabled.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(50));
-                if last_idle_poll.elapsed() >= Duration::from_secs(1) {
-                    last_idle_poll = Instant::now();
-                    if let Some((volume, muted)) = vol_guard.poll()
-                        && !emit(CaptureEvent::HostState { volume, muted })
-                    {
-                        return Ok(());
-                    }
+            if !shared.enabled.load(Ordering::Acquire) {
+                let waited = if let Some(cmd_evt) = &shared.cmd_evt {
+                    wait(&[dev_evt.handle(), volume_evt.handle(), cmd_evt.handle()], INFINITE)?
+                } else {
+                    wait(&[dev_evt.handle(), volume_evt.handle()], 50)?
+                };
+                match waited {
+                    Some(0) => vol_guard.refresh_endpoint(),
+                    Some(1) => {}
+                    _ => continue,
+                }
+                if let Some((volume, muted)) = vol_guard.sample_state()
+                    && !emit(CaptureEvent::HostState { volume, muted })
+                {
+                    return Ok(());
                 }
                 continue;
             }
 
-            let _timer = super::TimerPeriodGuard::enter(1);
+            let audio_evt = Event::new()?;
 
             let cur_lossless = shared.lossless.load(Ordering::Relaxed);
             let cur_max_rate = shared.max_rate_hz.load(Ordering::Relaxed);
@@ -539,7 +657,7 @@ impl CaptureLoop {
             let cur_id = default_info.map(|(id, _)| id);
 
             let (audio_client, fmt, block_align, using_process_loopback) =
-                match open_process_loopback(target_rate) {
+                match open_process_loopback(target_rate, &audio_evt) {
                     Ok((ac, fmt, align)) => (ac, fmt, align, true),
                     Err(e) => {
                         log!("audio capture: process loopback unavailable ({e:#}); trying endpoint loopback");
@@ -548,6 +666,33 @@ impl CaptureLoop {
                     }
                 };
 
+            let (capture_wait, cmd_idx, audio_idx) = if using_process_loopback {
+                if shared.cmd_evt.is_some() {
+                    (INFINITE, Some(2usize), Some(3usize))
+                } else {
+                    (100, None, Some(2usize))
+                }
+            } else {
+                let mut period = 0i64;
+                unsafe { audio_client.GetDevicePeriod(Some(&mut period), None) }?;
+                anyhow::ensure!(period > 0, "invalid WASAPI device period: {period}");
+                let period_ms = u32::try_from((period - 1) / 10_000 + 1)?;
+                let cmd_idx = shared.cmd_evt.as_ref().map(|_| 2usize);
+                (period_ms, cmd_idx, None)
+            };
+            let mut event_buf = [HANDLE::default(); 4];
+            let mut n_events = 2usize;
+            event_buf[0] = dev_evt.handle();
+            event_buf[1] = volume_evt.handle();
+            if let Some(cmd_evt) = &shared.cmd_evt {
+                event_buf[n_events] = cmd_evt.handle();
+                n_events += 1;
+            }
+            if using_process_loopback {
+                event_buf[n_events] = audio_evt.handle();
+                n_events += 1;
+            }
+            let events = &event_buf[..n_events];
             let cap_client: IAudioCaptureClient =
                 unsafe { audio_client.GetService() }.context("GetService IAudioCaptureClient")?;
             unsafe { audio_client.Start() }.context("IAudioClient::Start loopback")?;
@@ -568,7 +713,6 @@ impl CaptureLoop {
             }
 
             let mut last_ch = shared.channels.load(Ordering::Relaxed).clamp(1, 2);
-            let mut last_dev_check = Instant::now();
             let frame_samples = if cur_lossless {
                 (target_rate as usize / 100).max(1) // 10 ms frames
             } else {
@@ -605,6 +749,51 @@ impl CaptureLoop {
                     gate.reset();
                 }
 
+                let event = wait(events, capture_wait)?;
+                if event == Some(0) {
+                    vol_guard.refresh_endpoint();
+                }
+                if matches!(event, Some(0 | 1)) {
+                    if let Some((volume, muted)) = vol_guard.sample_state()
+                        && !emit(CaptureEvent::HostState { volume, muted })
+                    {
+                        let _ = unsafe { audio_client.Stop() };
+                        return Ok(());
+                    }
+                }
+                if event == Some(0) {
+                    // Process loopback with Opus uses neither the default endpoint ID nor its mix rate.
+                    let latest = if !using_process_loopback || cur_lossless {
+                        default_render_rate(&enumerator)
+                    } else {
+                        None
+                    };
+                    if !using_process_loopback
+                        && latest.as_ref().map(|(id, _)| id.as_str()) != cur_id.as_deref()
+                    {
+                        log!("audio capture: default output device switched");
+                        break 'reopen;
+                    }
+                    if cur_lossless
+                        && let Some((_, r)) = latest
+                        && effective_lossless_rate(r, cur_max_rate) != target_rate
+                    {
+                        log!(
+                            "audio capture: effective lossless rate changed ({target_rate} -> {} Hz)",
+                            effective_lossless_rate(r, cur_max_rate)
+                        );
+                        break 'reopen;
+                    }
+                }
+                if cmd_idx.is_some() && event == cmd_idx {
+                    continue 'reopen;
+                }
+                // A non-audio wake only checks owner commands on process loopback. Endpoint loopback
+                // has no audio event: its device period timeout is the packet-read deadline.
+                if using_process_loopback && event != audio_idx {
+                    continue 'reopen;
+                }
+
                 loop {
                     let pkt_frames = match unsafe { cap_client.GetNextPacketSize() } {
                         Ok(n) => n,
@@ -633,6 +822,22 @@ impl CaptureLoop {
                             resampler.reset();
                             let out_frames = (num_frames as u64 * target_rate as u64 / fmt.rate as u64) as usize;
                             pcm_acc.resize(pcm_acc.len() + out_frames * ch as usize, 0.0);
+                        } else if fmt.sample == SampleFmt::F32
+                            && fmt.channels == 2
+                            && fmt.rate == target_rate
+                            && ch == 2
+                        {
+                            let n_floats = num_frames as usize * 2;
+                            if (data as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                                let src = unsafe { std::slice::from_raw_parts(data as *const f32, n_floats) };
+                                pcm_acc.extend_from_slice(src);
+                            } else {
+                                let raw = unsafe { std::slice::from_raw_parts(data, num_frames as usize * block_align) };
+                                pcm_acc.reserve(n_floats);
+                                for chunk in raw.chunks_exact(4) {
+                                    pcm_acc.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                                }
+                            }
                         } else {
                             let byte_len = num_frames as usize * block_align;
                             let raw = unsafe { std::slice::from_raw_parts(data, byte_len) };
@@ -690,47 +895,15 @@ impl CaptureLoop {
                     }
                     consumed += frame_floats;
                 }
-                if consumed > 0 {
+                if consumed == pcm_acc.len() {
+                    pcm_acc.clear();
+                } else if consumed > 0 {
                     pcm_acc.drain(..consumed);
                 }
 
-                if last_dev_check.elapsed() >= Duration::from_secs(1) {
-                    last_dev_check = Instant::now();
-                    if let Some((volume, muted)) = vol_guard.poll()
-                        && !emit(CaptureEvent::HostState { volume, muted })
-                    {
-                        let _ = unsafe { audio_client.Stop() };
-                        return Ok(());
-                    }
-                    // Process loopback with Opus uses neither the default endpoint ID nor its mix rate.
-                    let latest = if !using_process_loopback || cur_lossless {
-                        default_render_rate(&enumerator)
-                    } else {
-                        None
-                    };
-                    if !using_process_loopback
-                        && latest.as_ref().map(|(id, _)| id.as_str()) != cur_id.as_deref()
-                    {
-                        log!("audio capture: default output device switched");
-                        break 'reopen;
-                    }
-                    if cur_lossless
-                        && let Some((_, r)) = latest
-                        && effective_lossless_rate(r, cur_max_rate) != target_rate
-                    {
-                        log!(
-                            "audio capture: effective lossless rate changed ({target_rate} -> {} Hz)",
-                            effective_lossless_rate(r, cur_max_rate)
-                        );
-                        break 'reopen;
-                    }
-                }
-
-                std::thread::sleep(Duration::from_millis(4));
             }
 
             let _ = unsafe { audio_client.Stop() };
-            last_idle_poll = Instant::now();
             if !shared.stop.load(Ordering::Relaxed) && shared.enabled.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -765,48 +938,6 @@ pub async fn recv_lossless_stream(mut r: RecvStream, tx: UnboundedSender<Bytes>)
             let _ = r.stop(0u32.into());
             break;
         }
-    }
-}
-
-struct ParsedPkt {
-    codec: u8,
-    seq: u16,
-    ch: u8,
-    rate: u32,
-    payload: Bytes,
-    is_redundant: bool,
-}
-
-fn parse_incoming_pkts(d: Bytes) -> Option<Vec<ParsedPkt>> {
-    match *d.first()? {
-        T_AUDIO | rc_stream::wire::T_AUDIO_RED => {
-            let frames = super::red::decode_audio_datagram(&d)?;
-            Some(
-                frames
-                    .into_iter()
-                    .map(|f| ParsedPkt {
-                        codec: CODEC_OPUS,
-                        seq: f.seq,
-                        ch: f.ch,
-                        rate: SAMPLE_RATE,
-                        payload: f.payload,
-                        is_redundant: f.is_redundant,
-                    })
-                    .collect(),
-            )
-        }
-        T_AUDIO_PCM24 if d.len() >= 8 => {
-            let rate = normalize_lossless_rate(u32::from_be_bytes([d[4], d[5], d[6], d[7]]));
-            Some(vec![ParsedPkt {
-                codec: CODEC_PCM24,
-                seq: u16::from_be_bytes([d[1], d[2]]),
-                ch: d[3].clamp(1, 2),
-                rate,
-                payload: d.slice(8..),
-                is_redundant: false,
-            }])
-        }
-        _ => None,
     }
 }
 
@@ -852,47 +983,48 @@ pub struct Player;
 impl Player {
     /// Runs the audio player with an explicit `reset` signal (set on reconnect or
     /// host handoff so sequence numbers restarting from 0 are accepted immediately).
-    pub fn run_with_reset(mut rx: UnboundedReceiver<Bytes>, stop: Arc<AtomicBool>, reset: Arc<AtomicBool>) {
-        if let Err(e) = Self::run_inner(&mut rx, &stop, &reset) {
+    pub fn run_with_reset(rx: UnboundedReceiver<Bytes>, signal: Arc<super::PlayerSignal>) {
+        Self::run_for(super::config::current(), rx, signal)
+    }
+
+    pub fn run_for(session: Arc<super::config::AudioSession>, mut rx: UnboundedReceiver<Bytes>, signal: Arc<super::PlayerSignal>) {
+        if let Err(e) = Self::run_inner(&session, &mut rx, &signal) {
             log!("audio playback ended: {e:#}");
         }
     }
 
-    fn run_inner(rx: &mut UnboundedReceiver<Bytes>, stop: &AtomicBool, reset: &AtomicBool) -> Result<()> {
+    fn run_inner(session: &super::config::AudioSession, rx: &mut UnboundedReceiver<Bytes>, signal: &super::PlayerSignal) -> Result<()> {
         let _com = ComGuard::init().context("COM init for audio playback")?;
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.context("MMDeviceEnumerator")?;
+        let dev_evt = Event::new()?;
+        let _devices = DeviceSubscription::new(&enumerator, dev_evt.clone())?;
+        let wake = &signal.wake;
+        let waker = Waker::from(wake.clone());
+        let mut cx = TaskContext::from_waker(&waker);
+        session.register_player_wake(wake);
+        let control_events = [dev_evt.handle(), wake.handle()];
+        let (stop, reset) = (&signal.stop, &signal.reset);
 
-        let mut decoder = Decoder::new(2)?;
+        let mut playout = AudioPlayout::new(false)?;
         let mut resampler = DownmixResampler::new();
-        let mut pending: BTreeMap<i64, (u8, u8, Bytes)> = BTreeMap::new();
         let mut pcm_queue: VecDeque<f32> = VecDeque::new();
-        let mut decode_buf = vec![0.0f32; FRAME_SAMPLES * 2];
         let mut pcm24_f32: Vec<f32> = Vec::new();
         let mut resampled_buf: Vec<f32> = Vec::new();
-        let mut last_rx: Option<(u16, i64)> = None;
-        let mut expected_seq: Option<i64> = None;
-        let mut last_rx_at: Option<Instant> = None;
-        let mut desired_rate: u32 = SAMPLE_RATE;
-        let mut cur_codec: u8 = CODEC_OPUS;
-        let mut jitter = JitterCtrl::new();
 
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Acquire) {
             if reset.swap(false, Ordering::AcqRel) {
-                pending.clear();
+                playout.reset();
                 pcm_queue.clear();
-                expected_seq = None;
-                last_rx = None;
-                last_rx_at = None;
-                jitter.reset_stream();
                 resampler.reset();
             }
 
+            let audio_evt = Event::new()?;
             let Ok((dev, cur_id)) = default_render_device(&enumerator) else {
                 if !drain_rx(rx) {
                     return Ok(());
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                wait(&control_events, 500)?;
                 continue;
             };
 
@@ -900,19 +1032,19 @@ impl Player {
                 if !drain_rx(rx) {
                     return Ok(());
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                wait(&control_events, 500)?;
                 continue;
             };
 
-            if let Ok(mix_ptr) = unsafe { audio_client.GetMixFormat() } {
-                let viewer_rate = unsafe { (*mix_ptr).nSamplesPerSec };
+            let native_rate = if let Ok(mix_ptr) = unsafe { audio_client.GetMixFormat() } {
+                let rate = unsafe { (*mix_ptr).nSamplesPerSec };
                 unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
-                super::config::set_viewer_rate_hz(viewer_rate);
-            }
+                Some(normalize_lossless_rate(rate))
+            } else { None };
 
-            let active_rate = desired_rate;
+            let active_rate = playout.active_rate();
             let req_wfx = stereo_f32_wfx(active_rate);
-            let auto_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            let auto_flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             let fmt = if unsafe {
                 audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, auto_flags, 1_000_000, 0, &req_wfx, None)
             }
@@ -925,12 +1057,12 @@ impl Player {
                     if !drain_rx(rx) {
                         return Ok(());
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    wait(&control_events, 500)?;
                     continue;
                 };
                 let fmt_res = parse_mix_format(mix_ptr);
                 let init_res = fmt_res.and_then(|(fmt, _)| {
-                    unsafe { audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mix_ptr, None) }?;
+                    unsafe { audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 1_000_000, 0, mix_ptr, None) }?;
                     Ok(fmt)
                 });
                 unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
@@ -938,17 +1070,22 @@ impl Player {
                     if !drain_rx(rx) {
                         return Ok(());
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    wait(&control_events, 500)?;
                     continue;
                 };
                 log!("audio playback: {} Hz, {} ch ({:?}, native mix fallback)", fmt.rate, fmt.channels, fmt.sample);
                 fmt
             };
 
-            super::config::set_active_rate_hz(active_rate);
+            unsafe { audio_client.SetEventHandle(audio_evt.handle()) }?;
+            let events = [dev_evt.handle(), wake.handle(), audio_evt.handle()];
+            if let Some(rate) = native_rate {
+                session.set_viewer_rate_hz(rate);
+            }
+            session.set_active_rate_hz(active_rate);
             let buffer_frames = unsafe { audio_client.GetBufferSize() }?;
             let render_client: IAudioRenderClient = unsafe { audio_client.GetService() }?;
-            let mut stream_running = if super::config::playback_enabled() {
+            let mut stream_running = if session.playback_enabled() {
                 unsafe { audio_client.Start() }?;
                 true
             } else {
@@ -957,14 +1094,10 @@ impl Player {
 
             resampler.reset();
             pcm_queue.clear();
-            jitter.reset_stream();
-            let mut primed = false;
-            let mut first_pending_at: Option<Instant> = None;
-            let mut underrun_armed = false;
-            let mut last_dev_check = Instant::now();
-            let mut timer_guard: Option<super::TimerPeriodGuard> = None;
+            playout.on_device_reopened();
+            let mut device_changed = false;
             let mut cur_gain = if stream_running {
-                volume_gain(super::config::viewer_volume())
+                volume_gain(session.viewer_volume())
             } else {
                 0.0
             };
@@ -972,57 +1105,42 @@ impl Player {
             let dev_10ms_floats = (fmt.rate as usize / 100).max(1) * dev_ch;
             let max_queue_floats = dev_10ms_floats * 12; // ~120 ms cap
 
-            'reopen: while !stop.load(Ordering::Relaxed) {
+            'reopen: while !stop.load(Ordering::Acquire) {
+                if device_changed {
+                    let latest = default_render_rate(&enumerator);
+                    if latest.as_ref().map(|(id, _)| id) != Some(&cur_id)
+                        || latest.as_ref().map(|(_, rate)| *rate) != native_rate {
+                        break 'reopen;
+                    }
+                }
                 if reset.swap(false, Ordering::AcqRel) {
-                    pending.clear();
+                    playout.reset();
                     pcm_queue.clear();
-                    expected_seq = None;
-                    last_rx = None;
-                    last_rx_at = None;
-                    primed = false;
-                    first_pending_at = None;
-                    underrun_armed = false;
-                    jitter.reset_stream();
                     resampler.reset();
                 }
 
-                if !super::config::playback_enabled() {
-                    if !drain_rx(rx) {
-                        if stream_running {
-                            let _ = unsafe { audio_client.Stop() };
+                if !session.playback_enabled() {
+                    loop {
+                        match rx.poll_recv(&mut cx) {
+                            Poll::Ready(Some(_)) => {}
+                            Poll::Ready(None) => return Ok(()),
+                            Poll::Pending => break,
                         }
-                        return Ok(());
                     }
-                    timer_guard = None;
                     if stream_running {
                         let _ = unsafe { audio_client.Stop() };
                         let _ = unsafe { audio_client.Reset() };
                         stream_running = false;
                     }
                     cur_gain = 0.0;
-                    pending.clear();
+                    playout.reset();
                     pcm_queue.clear();
-                    expected_seq = None;
-                    last_rx = None;
-                    last_rx_at = None;
-                    primed = false;
-                    first_pending_at = None;
-                    underrun_armed = false;
-                    jitter.reset_stream();
                     resampler.reset();
-                    std::thread::sleep(Duration::from_millis(40));
+                    device_changed = wait(&control_events, INFINITE)? == Some(0);
                     continue 'reopen;
                 }
 
                 if !stream_running {
-                    if let Some((id, r)) = default_render_rate(&enumerator) {
-                        super::config::set_viewer_rate_hz(r);
-                        if id != cur_id {
-                            log!("audio playback: default output device switched");
-                            break 'reopen;
-                        }
-                    }
-                    last_dev_check = Instant::now();
                     if let Err(e) = unsafe { audio_client.Start() } {
                         if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
                             break 'reopen;
@@ -1030,116 +1148,39 @@ impl Player {
                         return Err(e.into());
                     }
                     stream_running = true;
-                    timer_guard = Some(super::TimerPeriodGuard::enter(1));
                 }
 
                 loop {
-                    match rx.try_recv() {
-                        Ok(d) => {
-                            let Some(pkts) = parse_incoming_pkts(d) else {
+                    match rx.poll_recv(&mut cx) {
+                        Poll::Ready(Some(d)) => {
+                            let Some(pkts) = parse_wire_packets(&d) else {
                                 continue;
                             };
-                            if !super::config::playback_enabled() {
+                            if !session.playback_enabled() {
                                 continue;
                             }
-                            if pcm_queue.is_empty()
-                                && pending.is_empty()
-                                && last_rx_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(250))
-                            {
-                                expected_seq = None;
-                                last_rx = None;
-                                primed = false;
-                                first_pending_at = None;
-                                underrun_armed = false;
-                                jitter.reset_stream();
-                            }
-                            last_rx_at = Some(Instant::now());
+                            let now = Instant::now();
                             for pkt in pkts {
-                                // Drop stale in-flight packets from the previous codec so Opus <-> PCM24
-                                // transitions never ping-pong and flush the playback queue.
-                                if pkt.codec != cur_codec
-                                    && let Some((prev_u16, _)) = last_rx
-                                    && (pkt.seq.wrapping_sub(prev_u16) as i16) <= 0
-                                {
-                                    continue;
-                                }
-                                if pkt.rate != active_rate {
-                                    desired_rate = pkt.rate;
-                                    cur_codec = pkt.codec;
-                                    pending.clear();
-                                    pcm_queue.clear();
-                                    resampler.reset();
-                                    jitter.reset_stream();
-                                    last_rx = Some((pkt.seq, pkt.seq as i64));
-                                    expected_seq = Some(pkt.seq as i64);
-                                    pending.insert(pkt.seq as i64, (pkt.codec, pkt.ch, pkt.payload));
-                                    break 'reopen;
-                                }
-                                if pkt.codec != cur_codec {
-                                    cur_codec = pkt.codec;
-                                    pending.clear();
-                                    fade_out_tail(&mut pcm_queue, fmt.rate, dev_ch);
-                                    resampler.reset();
-                                    last_rx = None;
-                                    expected_seq = None;
-                                    primed = false;
-                                    first_pending_at = Some(Instant::now());
-                                    underrun_armed = false;
-                                    jitter.reset_stream();
-                                }
-                                let u_seq = match last_rx {
-                                    None => {
-                                        last_rx = Some((pkt.seq, pkt.seq as i64));
-                                        pkt.seq as i64
-                                    }
-                                    Some((prev_u16, prev_u)) => {
-                                        let diff = pkt.seq.wrapping_sub(prev_u16) as i16 as i64;
-                                        let val = prev_u + diff;
-                                        if diff > 0 {
-                                            last_rx = Some((pkt.seq, val));
-                                        }
-                                        val
-                                    }
-                                };
-                                match expected_seq {
-                                    None => {
-                                        expected_seq = Some(u_seq);
-                                        primed = false;
-                                        first_pending_at = Some(Instant::now());
-                                        jitter.reset_stream();
-                                    }
-                                    Some(e) if (u_seq - e).abs() > 100 => {
-                                        pending.clear();
+                                match playout.push_packet(pkt, now, pcm_queue.is_empty()) {
+                                    PushEvent::None | PushEvent::StaleReset | PushEvent::ChannelChanged(_) => {}
+                                    PushEvent::RateChanged(_) => {
                                         pcm_queue.clear();
                                         resampler.reset();
-                                        expected_seq = Some(u_seq);
-                                        primed = false;
-                                        first_pending_at = Some(Instant::now());
-                                        underrun_armed = false;
-                                        jitter.reset_stream();
+                                        break 'reopen;
                                     }
-                                    _ => {}
-                                }
-                                if underrun_armed && !pkt.is_redundant {
-                                    jitter.on_jitter_event(Instant::now());
-                                    underrun_armed = false;
-                                }
-                                if let Some(e) = expected_seq {
-                                    if u_seq >= e {
-                                        pending.entry(u_seq).or_insert((pkt.codec, pkt.ch, pkt.payload));
-                                        if !primed && first_pending_at.is_none() {
-                                            first_pending_at = Some(Instant::now());
-                                        }
-                                    } else if !pkt.is_redundant {
-                                        // Redundant RED historical copies for already-played
-                                        // frames are normal and must NOT inflate JitterCtrl.
-                                        jitter.on_jitter_event(Instant::now());
+                                    PushEvent::CodecChanged => {
+                                        fade_out_tail(&mut pcm_queue, fmt.rate, dev_ch);
+                                        resampler.reset();
+                                    }
+                                    PushEvent::SeqJump => {
+                                        pcm_queue.clear();
+                                        resampler.reset();
                                     }
                                 }
                             }
                         }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
+                        Poll::Pending => break,
+                        Poll::Ready(None) => {
                             let _ = unsafe { audio_client.Stop() };
                             return Ok(());
                         }
@@ -1156,60 +1197,37 @@ impl Player {
                 };
 
                 let now = Instant::now();
-                let enabled = super::config::playback_enabled();
+                let enabled = session.playback_enabled();
                 let mut target_wasapi_frames = 0usize;
                 if !enabled {
-                    timer_guard = None;
                     cur_gain = 0.0;
-                    pending.clear();
+                    playout.reset();
                     pcm_queue.clear();
-                    expected_seq = None;
-                    last_rx = None;
-                    last_rx_at = None;
-                    primed = false;
-                    first_pending_at = None;
-                    underrun_armed = false;
-                    jitter.reset_stream();
                 } else {
-                    if timer_guard.is_none() {
-                        timer_guard = Some(super::TimerPeriodGuard::enter(1));
-                    }
-                    jitter.tick(now);
-                    let frame_ms = if cur_codec == CODEC_PCM24 { 10 } else { 20 };
-                    let (prime_packets, prime_timeout) = jitter.prime_params(frame_ms);
-                    let max_pending = jitter.max_pending(cur_codec);
-                    target_wasapi_frames = ((fmt.rate as usize * (jitter.target_ms() + WASAPI_HEADROOM_MS) as usize) / 1000)
+                    playout.tick_and_prime(now);
+                    target_wasapi_frames = ((fmt.rate as usize * (playout.target_ms() + WASAPI_HEADROOM_MS) as usize) / 1000)
                         .min(buffer_frames as usize);
 
-                    if !primed
-                        && (pending.len() >= prime_packets
-                            || first_pending_at.is_some_and(|t| t.elapsed() >= prime_timeout))
-                    {
-                        primed = true;
-                    }
-                    if primed {
-                        while pending.len() > max_pending {
-                            if let Some((&k, _)) = pending.first_key_value() {
-                                pending.remove(&k);
-                                expected_seq = Some(k + 1);
-                                jitter.clear_gap();
-                            }
-                        }
+                    if playout.is_primed() {
                         while (padding as usize + (pcm_queue.len() / dev_ch)) < target_wasapi_frames
                             && pcm_queue.len() < max_queue_floats
                         {
-                            let Some(exp) = expected_seq else { break };
-                            if let Some((codec, ch, payload)) = pending.remove(&exp) {
-                                jitter.clear_gap();
-                                if codec == CODEC_PCM24 {
+                            let sw_frames = pcm_queue.len() / dev_ch;
+                            let buffered_ms =
+                                (((padding as usize + sw_frames) as u64 * 1000) / fmt.rate as u64) as u32;
+                            let Some(frame) = playout.next_frame(now, buffered_ms) else {
+                                break;
+                            };
+                            match frame {
+                                DecodedFrame::Pcm24 { ch, rate, payload } => {
                                     decode_pcm24(&payload, &mut pcm24_f32);
-                                    if ch as usize == dev_ch && active_rate == fmt.rate {
+                                    if ch as usize == dev_ch && rate == fmt.rate {
                                         pcm_queue.extend(pcm24_f32.iter().copied());
                                     } else {
                                         resampled_buf.clear();
                                         resampler.process_f32(
                                             &pcm24_f32,
-                                            active_rate,
+                                            rate,
                                             ch as usize,
                                             fmt.rate,
                                             dev_ch,
@@ -1217,38 +1235,14 @@ impl Player {
                                         );
                                         pcm_queue.extend(resampled_buf.iter().copied());
                                     }
-                                } else if let Ok(n) = decoder.decode(ch, &payload, &mut decode_buf) {
-                                    resampled_buf.clear();
-                                    resampler.process_f32(
-                                        &decode_buf[..n * ch as usize],
-                                        SAMPLE_RATE,
-                                        ch as usize,
-                                        fmt.rate,
-                                        dev_ch,
-                                        &mut resampled_buf,
-                                    );
-                                    pcm_queue.extend(resampled_buf.iter().copied());
                                 }
-                                expected_seq = Some(exp + 1);
-                            } else if let Some(&next_k) = pending.keys().next() {
-                                let gap = next_k - exp;
-                                if gap <= 0 {
-                                    pending.remove(&next_k);
-                                    continue;
-                                }
-                                let sw_frames = pcm_queue.len() / dev_ch;
-                                let buffered_ms =
-                                    (((padding as usize + sw_frames) as u64 * 1000) / fmt.rate as u64) as u32;
-                                if jitter.should_wait_gap(now, buffered_ms) {
-                                    break;
-                                }
-                                jitter.on_jitter_event(now);
-                                if cur_codec == CODEC_OPUS && (1..=3).contains(&gap) {
-                                    if decoder.decode_plc(&mut decode_buf).is_ok() {
-                                        let ch = decoder.channels();
+                                DecodedFrame::Opus { ch, samples } => {
+                                    if ch as usize == dev_ch && SAMPLE_RATE == fmt.rate {
+                                        pcm_queue.extend(samples.iter().copied());
+                                    } else {
                                         resampled_buf.clear();
                                         resampler.process_f32(
-                                            &decode_buf[..FRAME_SAMPLES * ch as usize],
+                                            samples,
                                             SAMPLE_RATE,
                                             ch as usize,
                                             fmt.rate,
@@ -1257,35 +1251,14 @@ impl Player {
                                         );
                                         pcm_queue.extend(resampled_buf.iter().copied());
                                     }
-                                    expected_seq = Some(exp + 1);
-                                } else {
-                                    expected_seq = Some(next_k);
                                 }
-                            } else {
-                                break;
                             }
                         }
                         if pcm_queue.len() > max_queue_floats {
                             let drop_n = ((pcm_queue.len() - max_queue_floats) / dev_ch) * dev_ch;
                             pcm_queue.drain(..drop_n);
                         }
-                        if pcm_queue.is_empty() && pending.is_empty() {
-                            if last_rx_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(250)) {
-                                expected_seq = None;
-                                last_rx = None;
-                                primed = false;
-                                first_pending_at = None;
-                                underrun_armed = false;
-                                jitter.reset_stream();
-                            } else if padding == 0
-                                && last_rx_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
-                            {
-                                primed = false;
-                                first_pending_at = None;
-                                underrun_armed = false;
-                                jitter.reset_stream();
-                            }
-                        }
+                        let _ = playout.check_idle(now, pcm_queue.is_empty(), padding == 0);
                     }
                 }
 
@@ -1303,44 +1276,39 @@ impl Player {
                         }
                     };
                     let n_floats = frames_to_write * dev_ch;
-                    let target_gain = volume_gain(super::config::viewer_volume());
-                    let gain_step = 1.0 / (fmt.rate as f32 * 0.015).max(1.0);
-                    let mut next_frame_gain = || {
-                        if (cur_gain - target_gain).abs() <= gain_step {
-                            cur_gain = target_gain;
-                        } else if cur_gain < target_gain {
-                            cur_gain += gain_step;
-                        } else {
-                            cur_gain -= gain_step;
-                        }
-                        cur_gain
-                    };
+                    let target_gain = volume_gain(session.viewer_volume());
+                    let (s1, s2) = pcm_queue.as_slices();
+                    let take1 = s1.len().min(n_floats);
+                    let take2 = n_floats - take1;
                     match fmt.sample {
                         SampleFmt::F32 => {
                             let dst = unsafe { std::slice::from_raw_parts_mut(buf_ptr as *mut f32, n_floats) };
-                            for frame in dst.chunks_exact_mut(dev_ch) {
-                                let g = next_frame_gain();
-                                for slot in frame {
-                                    *slot = pcm_queue.pop_front().unwrap_or(0.0) * g;
-                                }
+                            dst[..take1].copy_from_slice(&s1[..take1]);
+                            if take2 > 0 {
+                                dst[take1..n_floats].copy_from_slice(&s2[..take2]);
                             }
+                            apply_gain_ramp(dst, dev_ch, fmt.rate, &mut cur_gain, target_gain);
                         }
                         SampleFmt::I16 => {
                             let dst = unsafe { std::slice::from_raw_parts_mut(buf_ptr as *mut i16, n_floats) };
+                            let step = gain_step_15ms(fmt.rate);
+                            let mut src = s1[..take1].iter().chain(&s2[..take2]);
                             for frame in dst.chunks_exact_mut(dev_ch) {
-                                let g = next_frame_gain();
+                                let g = next_gain(&mut cur_gain, target_gain, step);
                                 for slot in frame {
-                                    let s = (pcm_queue.pop_front().unwrap_or(0.0) * g).clamp(-1.0, 1.0);
+                                    let s = (*src.next().unwrap_or(&0.0) * g).clamp(-1.0, 1.0);
                                     *slot = (s * 32767.0) as i16;
                                 }
                             }
                         }
                         SampleFmt::I24 => {
                             let dst = unsafe { std::slice::from_raw_parts_mut(buf_ptr, n_floats * 3) };
+                            let step = gain_step_15ms(fmt.rate);
+                            let mut src = s1[..take1].iter().chain(&s2[..take2]);
                             for frame in dst.chunks_exact_mut(dev_ch * 3) {
-                                let g = next_frame_gain();
+                                let g = next_gain(&mut cur_gain, target_gain, step);
                                 for tri in frame.chunks_exact_mut(3) {
-                                    let s = (pcm_queue.pop_front().unwrap_or(0.0) * g).clamp(-1.0, 1.0);
+                                    let s = (*src.next().unwrap_or(&0.0) * g).clamp(-1.0, 1.0);
                                     let q = (s * 8_388_607.0).round() as i32;
                                     let b = q.to_le_bytes();
                                     tri.copy_from_slice(&b[..3]);
@@ -1349,15 +1317,18 @@ impl Player {
                         }
                         SampleFmt::I32 => {
                             let dst = unsafe { std::slice::from_raw_parts_mut(buf_ptr as *mut i32, n_floats) };
+                            let step = gain_step_15ms(fmt.rate);
+                            let mut src = s1[..take1].iter().chain(&s2[..take2]);
                             for frame in dst.chunks_exact_mut(dev_ch) {
-                                let g = next_frame_gain();
+                                let g = next_gain(&mut cur_gain, target_gain, step);
                                 for slot in frame {
-                                    let s = (pcm_queue.pop_front().unwrap_or(0.0) * g).clamp(-1.0, 1.0);
+                                    let s = (*src.next().unwrap_or(&0.0) * g).clamp(-1.0, 1.0);
                                     *slot = (s as f64 * 2_147_483_647.0).round() as i32;
                                 }
                             }
                         }
                     }
+                    pcm_queue.drain(..n_floats);
                     if let Err(e) = unsafe { render_client.ReleaseBuffer(frames_to_write as u32, 0) } {
                         if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
                             break 'reopen;
@@ -1365,29 +1336,15 @@ impl Player {
                         let _ = unsafe { audio_client.Stop() };
                         return Err(e.into());
                     }
-                } else if enabled && primed && padding == 0 && pcm_queue.is_empty() {
-                    underrun_armed = true;
+                } else if enabled && playout.is_primed() && padding == 0 && pcm_queue.is_empty() {
+                    playout.arm_underrun();
                 }
 
-                if last_dev_check.elapsed() >= Duration::from_secs(1) {
-                    last_dev_check = Instant::now();
-                    if let Some((id, r)) = default_render_rate(&enumerator) {
-                        super::config::set_viewer_rate_hz(r);
-                        if id != cur_id {
-                            log!("audio playback: default output device switched");
-                            break 'reopen;
-                        }
-                    }
-                }
-
-                std::thread::sleep(Duration::from_millis(4));
+                device_changed = wait(&events, INFINITE)? == Some(0);
             }
 
             if stream_running {
                 let _ = unsafe { audio_client.Stop() };
-            }
-            if !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(80));
             }
         }
         Ok(())
@@ -1396,7 +1353,46 @@ impl Player {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_audio_sessions_wake_only_their_own_player() {
+        use super::{Event, wait};
+        use crate::audio::config::AudioSession;
+        let (a, b) = (AudioSession::empty(), AudioSession::empty());
+        let (ea, eb) = (Event::new().unwrap(), Event::new().unwrap());
+        a.register_player_wake(&ea);
+        b.register_player_wake(&eb);
+        a.set_boss_muted(true);
+        assert!(!a.playback_enabled() && b.playback_enabled());
+        assert_eq!(wait(&[eb.handle(), ea.handle()], 0).unwrap(), Some(1));
+        assert_eq!(wait(&[eb.handle()], 0).unwrap(), None);
+        b.set_boss_muted(true);
+        assert_eq!(wait(&[ea.handle(), eb.handle()], 0).unwrap(), Some(1));
+    }
+
     use super::*;
+
+    #[test]
+    fn player_event_wakes_on_data_close_reset_and_stop() {
+        let signal = super::super::PlayerSignal::new().unwrap();
+        let handles = [signal.wake.handle()];
+        let waker = Waker::from(signal.wake.clone());
+        let mut cx = TaskContext::from_waker(&waker);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(rx.poll_recv(&mut cx).is_pending());
+        tx.send(42).unwrap();
+        assert_eq!(wait(&handles, 100).unwrap(), Some(0));
+        assert_eq!(rx.poll_recv(&mut cx), Poll::Ready(Some(42)));
+        assert!(rx.poll_recv(&mut cx).is_pending());
+        drop(tx);
+        assert_eq!(wait(&handles, 100).unwrap(), Some(0));
+        assert_eq!(rx.poll_recv(&mut cx), Poll::Ready(None));
+        signal.request_reset();
+        assert_eq!(wait(&handles, 0).unwrap(), Some(0));
+        assert!(signal.reset.swap(false, Ordering::Acquire));
+        signal.request_stop();
+        assert_eq!(wait(&handles, 0).unwrap(), Some(0));
+        assert!(signal.stop.load(Ordering::Acquire));
+    }
 
     #[test]
     fn host_volume_target_and_scalar_conversion() {
@@ -1421,6 +1417,11 @@ mod tests {
 
         let st = CaptureState::new(false, 2, false);
         assert_eq!(st.host_volume.load(Ordering::Relaxed), HOST_VOL_UNCHANGED);
+        let cmd_evt = st.cmd_evt.as_ref().expect("capture command wake event");
+        assert_eq!(wait(&[cmd_evt.handle()], 0).unwrap(), None);
+        st.notify();
+        assert_eq!(wait(&[cmd_evt.handle()], 0).unwrap(), Some(0));
+        assert_eq!(wait(&[cmd_evt.handle()], 0).unwrap(), None);
     }
 
     #[test]
@@ -1438,7 +1439,8 @@ mod tests {
     fn process_loopback_retries_invalid_format_at_48khz() {
         let _com = ComGuard::init().unwrap();
         // Force WASAPI to reject the requested format regardless of the default device's rate.
-        let (_ac, fmt, align) = open_process_loopback(0).unwrap();
+        let event = Event::new().unwrap();
+        let (_ac, fmt, align) = open_process_loopback(0, &event).unwrap();
         assert_eq!((fmt.rate, fmt.channels, align), (SAMPLE_RATE, 2, 8));
         let mut pcm = Vec::new();
         DownmixResampler::new().process_raw(&[0; 480 * 8], fmt, 44_100, 2, &mut pcm);
@@ -1448,7 +1450,8 @@ mod tests {
     #[test]
     fn process_loopback_opens_and_reads() {
         let _com = ComGuard::init().unwrap();
-        let res = open_process_loopback(48_000);
+        let event = Event::new().unwrap();
+        let res = open_process_loopback(48_000, &event);
         eprintln!("PROCESS_LOOPBACK_OPEN: {:?}", res.as_ref().map(|(_, f, a)| (*f, *a)));
         let (ac, _fmt, _align) = res.expect("open_process_loopback failed");
         let cap: IAudioCaptureClient = unsafe { ac.GetService() }.unwrap();
@@ -1456,8 +1459,9 @@ mod tests {
         let mut total_pkts = 0u32;
         let mut total_frames = 0u32;
         let mut silent_pkts = 0u32;
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(10));
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            if wait(&[event.handle()], 50).unwrap().is_none() { continue; }
             while let Ok(sz) = unsafe { cap.GetNextPacketSize() } {
                 if sz == 0 {
                     break;

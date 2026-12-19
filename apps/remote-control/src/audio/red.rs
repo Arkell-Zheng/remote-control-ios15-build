@@ -111,10 +111,14 @@ impl RedEncoder {
         };
 
         if !payload.is_empty() {
-            if self.history.len() == 2 {
-                self.history.pop_back();
-            }
-            self.history.push_front(payload.to_vec());
+            let mut slot = if self.history.len() == 2 {
+                self.history.pop_back().unwrap()
+            } else {
+                Vec::with_capacity(payload.len())
+            };
+            slot.clear();
+            slot.extend_from_slice(payload);
+            self.history.push_front(slot);
         } else {
             self.history.clear();
         }

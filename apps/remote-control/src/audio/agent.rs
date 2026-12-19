@@ -74,16 +74,19 @@ pub fn serve() -> Result<()> {
                             if host_volume <= 100 {
                                 shared.host_volume_gen.fetch_add(1, Ordering::Relaxed);
                             }
-                            shared.enabled.store(cmd[1] != 0, Ordering::Relaxed);
+                            shared.enabled.store(cmd[1] != 0, Ordering::Release);
+                            shared.notify();
                         }
                         CMD_RED_LEVEL => {
                             shared.red_level.store(cmd[1].min(2), Ordering::Relaxed);
+                            shared.notify();
                         }
                         CMD_STOP => break,
                         _ => {}
                     }
                 }
                 shared.stop.store(true, Ordering::SeqCst);
+                shared.notify();
             })?;
     }
 
@@ -170,7 +173,8 @@ impl AudioHost {
         if new_cfg.host_volume <= 100 {
             self.state.host_volume_gen.fetch_add(1, Ordering::Relaxed);
         }
-        self.state.enabled.store(new_cfg.enabled, Ordering::Relaxed);
+        self.state.enabled.store(new_cfg.enabled, Ordering::Release);
+        self.state.notify();
 
         if let Some(stdin) = guard.as_mut() {
             let pkt = encode_cmd(CMD_CONFIG, new_cfg);
@@ -185,6 +189,7 @@ impl Drop for AudioHost {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.state.stop.store(true, Ordering::SeqCst);
+        self.state.notify();
         if let Some(mut stdin) = self.agent_stdin.lock().unwrap().take() {
             let _ = stdin.write_all(&encode_cmd(CMD_STOP, AudioCfg::default()));
             let _ = stdin.flush();
@@ -195,6 +200,9 @@ impl Drop for AudioHost {
     }
 }
 
+/// Bounded queue depth for lossless PCM24 frames (~160 ms at 10 ms/frame).
+const LOSSLESS_QUEUE_CAP: usize = 16;
+
 struct AudioSender {
     conn: Connection,
     rt: tokio::runtime::Handle,
@@ -202,8 +210,7 @@ struct AudioSender {
     red_level: Arc<AtomicU8>,
     red_enc: RedEncoder,
     started_at: Instant,
-    stream: Option<SendStream>,
-    wire_buf: Vec<u8>,
+    lossless_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     /// Monotonic connection-wide sequence number, surviving `audio-agent` restarts.
     tx_seq: u16,
 }
@@ -222,16 +229,14 @@ impl AudioSender {
             red_level,
             red_enc: RedEncoder::new(),
             started_at: Instant::now(),
-            stream: None,
-            wire_buf: Vec::with_capacity(16_384),
+            lossless_tx: None,
             tx_seq: 0,
         }
     }
 
     fn close_stream(&mut self) {
-        if let Some(mut s) = self.stream.take() {
-            let _ = s.finish();
-        }
+        // Dropping the sender causes the async writer task to finish the QUIC stream and exit.
+        self.lossless_tx = None;
     }
 
     fn send(&mut self, codec: u8, _seq: u16, ch: u8, rate: u32, payload: &[u8]) {
@@ -257,33 +262,47 @@ impl AudioSender {
         } else if codec == CODEC_PCM24 {
             self.red_enc.reset();
             let body_len = 8 + payload.len();
-            self.wire_buf.clear();
-            self.wire_buf.extend_from_slice(&(body_len as u32).to_be_bytes());
-            self.wire_buf.push(CODEC_PCM24);
-            self.wire_buf.extend_from_slice(&seq.to_be_bytes());
-            self.wire_buf.push(ch);
-            self.wire_buf.extend_from_slice(&rate.to_be_bytes());
-            self.wire_buf.extend_from_slice(payload);
+            let mut wire = Vec::with_capacity(4 + body_len);
+            wire.extend_from_slice(&(body_len as u32).to_be_bytes());
+            wire.push(CODEC_PCM24);
+            wire.extend_from_slice(&seq.to_be_bytes());
+            wire.push(ch);
+            wire.extend_from_slice(&rate.to_be_bytes());
+            wire.extend_from_slice(payload);
 
-            let conn = self.conn.clone();
-            let buf = &self.wire_buf;
-            let mut stream = self.stream.take();
-            let res: Result<SendStream> = self.rt.block_on(async {
-                let mut s = match stream.take() {
-                    Some(s) => s,
-                    None => {
-                        let mut s = conn.open_uni().await?;
-                        let _ = s.set_priority(10);
-                        s.write_all(&[STREAM_AUDIO]).await?;
-                        s
+            if self.lossless_tx.as_ref().is_none_or(|tx| tx.is_closed()) {
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(LOSSLESS_QUEUE_CAP);
+                let conn = self.conn.clone();
+                self.rt.spawn(async move {
+                    let mut stream: Option<SendStream> = None;
+                    while let Some(buf) = rx.recv().await {
+                        let res: Result<SendStream> = async {
+                            let mut s = match stream.take() {
+                                Some(s) => s,
+                                None => {
+                                    let mut s = conn.open_uni().await?;
+                                    let _ = s.set_priority(10);
+                                    s.write_all(&[STREAM_AUDIO]).await?;
+                                    s
+                                }
+                            };
+                            s.write_all(&buf).await?;
+                            Ok(s)
+                        }
+                        .await;
+                        match res {
+                            Ok(s) => stream = Some(s),
+                            Err(_) => stream = None,
+                        }
                     }
-                };
-                s.write_all(buf).await?;
-                Ok(s)
-            });
-            match res {
-                Ok(s) => self.stream = Some(s),
-                Err(_) => self.stream = None,
+                    if let Some(mut s) = stream.take() {
+                        let _ = s.finish();
+                    }
+                });
+                self.lossless_tx = Some(tx);
+            }
+            if let Some(tx) = &self.lossless_tx {
+                let _ = tx.try_send(wire);
             }
         }
     }

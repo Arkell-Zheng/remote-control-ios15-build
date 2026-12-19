@@ -47,14 +47,48 @@ impl State {
     }
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
-static VIEWER_ENABLED: AtomicBool = AtomicBool::new(true);
-#[cfg(windows)]
-static BOSS_MUTED: AtomicBool = AtomicBool::new(false);
-static HOST_MUTED: AtomicBool = AtomicBool::new(false);
-static HOST_DISPLAY_VOLUME: AtomicU8 = AtomicU8::new(100);
-static VIEWER_VOLUME: AtomicU8 = AtomicU8::new(100);
-static ACTIVE_RATE_HZ: AtomicU32 = AtomicU32::new(super::codec::SAMPLE_RATE);
+pub struct AudioSession {
+    prefs: PathBuf,
+    state: Mutex<Option<State>>,
+    viewer_enabled: AtomicBool, host_muted: AtomicBool, host_display_volume: AtomicU8,
+    viewer_volume: AtomicU8, active_rate_hz: AtomicU32,
+    #[cfg(windows)] boss_muted: AtomicBool,
+    #[cfg(windows)] player_wake: Mutex<std::sync::Weak<super::wasapi::Event>>,
+    #[cfg(windows)]
+    pub(crate) toolbar: Mutex<std::sync::Weak<crate::toolbar::ToolbarInstance>>,
+}
+
+impl AudioSession {
+    pub(crate) fn empty() -> Self { Self::empty_at(path()) }
+
+    fn empty_at(prefs: PathBuf) -> Self {
+        Self {
+            prefs,
+            state: Mutex::new(None),
+            #[cfg(windows)] toolbar: Default::default(),
+            viewer_enabled: true.into(), host_muted: false.into(), host_display_volume: 100.into(),
+            viewer_volume: 100.into(), active_rate_hz: super::codec::SAMPLE_RATE.into(),
+            #[cfg(windows)] boss_muted: false.into(),
+            #[cfg(windows)] player_wake: Mutex::default(),
+        }
+    }
+
+    fn refresh(&self) {
+        #[cfg(windows)]
+        if let Some(bar) = self.toolbar.lock().unwrap().upgrade() { bar.refresh(); }
+        #[cfg(not(windows))]
+        crate::toolbar::refresh();
+    }
+}
+
+static PRIMARY: std::sync::LazyLock<std::sync::RwLock<std::sync::Arc<AudioSession>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(std::sync::Arc::new(AudioSession::empty())));
+
+pub(crate) fn current() -> std::sync::Arc<AudioSession> {
+    #[cfg(windows)]
+    if let Some(window) = crate::window::bound_instance() { return window.audio(); }
+    PRIMARY.read().unwrap().clone()
+}
 
 fn format_line(device: &str, cfg: &AudioCfg, volume: u8) -> String {
     let ch = if cfg.channels == 1 { "mono" } else { "stereo" };
@@ -126,353 +160,457 @@ fn path() -> PathBuf {
     crate::net::default_key_path().with_file_name("audio.txt")
 }
 
-fn load(device: &str) -> Option<(AudioCfg, u8)> {
-    let text = std::fs::read_to_string(path()).ok()?;
+fn load(path: &std::path::Path, device: &str) -> Option<(AudioCfg, u8)> {
+    let text = std::fs::read_to_string(path).ok()?;
     text.lines().filter_map(parse_line).find(|(d, _, _)| *d == device).map(|(_, c, v)| (c, v))
 }
 
-fn store(device: &str, choice: &AudioCfg, volume: u8) -> std::io::Result<()> {
+fn store(path: &std::path::Path, device: &str, choice: &AudioCfg, volume: u8) -> anyhow::Result<()> {
     if cfg!(feature = "preview") {
         return Ok(());
     }
-    let path = path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut out: String = text
-        .lines()
-        .filter(|l| parse_line(l).is_some_and(|(d, _, _)| d != device))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    let host_volume = if choice.host_volume <= 100 { choice.host_volume } else { HOST_VOL_UNCHANGED };
-    let persisted = AudioCfg { max_rate_hz: 0, host_volume, ..*choice };
-    let vol = volume.min(100);
-    if persisted != AudioCfg::default() || vol != 100 {
-        out += &format!("{}\n", format_line(device, &persisted, vol));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, out)?;
-    std::fs::rename(&tmp, &path)
+    crate::store::update_locked(path, |current| {
+        let text = current.unwrap_or_default();
+        let mut out: String = text
+            .lines()
+            .filter(|l| parse_line(l).is_some_and(|(d, _, _)| d != device))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let host_volume = if choice.host_volume <= 100 { choice.host_volume } else { HOST_VOL_UNCHANGED };
+        let persisted = AudioCfg { max_rate_hz: 0, host_volume, ..*choice };
+        let vol = volume.min(100);
+        if persisted != AudioCfg::default() || vol != 100 {
+            out += &format!("{}\n", format_line(device, &persisted, vol));
+        }
+        Some(out.into_bytes())
+    })
 }
 
 pub fn start(device: &str) -> AudioCfg {
-    let (mut choice, loaded_vol) = load(device).unwrap_or((AudioCfg::default(), 100));
-    let volume = if loaded_vol == 0 { 100 } else { loaded_vol.min(100) };
-    choice.max_rate_hz = super::wasapi::local_render_rate();
-    let host_display = if choice.host_volume <= 100 { choice.host_volume } else { 100 };
-    let host_muted = choice.host_volume == 0;
-    let last_nonzero_host_vol = if choice.host_volume > 0 && choice.host_volume <= 100 {
-        choice.host_volume
-    } else {
-        100
-    };
-    VIEWER_ENABLED.store(choice.enabled, Ordering::Relaxed);
-    HOST_MUTED.store(host_muted, Ordering::Relaxed);
-    HOST_DISPLAY_VOLUME.store(host_display, Ordering::Relaxed);
-    VIEWER_VOLUME.store(volume, Ordering::Relaxed);
-    log!("audio: {choice:?} vol={volume}%");
-    *STATE.lock().unwrap() = Some(State {
-        device: device.to_string(),
-        choice,
-        volume,
-        last_nonzero_vol: volume,
-        reported_host_vol: None,
-        reported_host_muted: None,
-        last_nonzero_host_vol,
-        host_vol_dragging: false,
-        last_host_vol_sent: None,
-        last_host_vol_sent_val: None,
-        last_host_vol_cmd_at: None,
-        ctrl: None,
-    });
+    let session = AudioSession::new(device);
+    let choice = session.choice();
+    *PRIMARY.write().unwrap() = session;
     choice
 }
 
 pub fn connect(ctrl: UnboundedSender<Msg>) {
-    if let Some(s) = STATE.lock().unwrap().as_mut() {
-        s.ctrl = Some(ctrl);
-    }
+    current().connect(ctrl)
 }
 
 pub fn choice() -> AudioCfg {
-    STATE.lock().unwrap().as_ref().map(State::stream_cfg).unwrap_or_default()
+    current().choice()
 }
 
 pub fn choose(f: impl FnOnce(&mut AudioCfg)) {
-    let changed = {
-        let mut g = STATE.lock().unwrap();
-        let Some(s) = g.as_mut() else { return };
-        let before = s.choice;
-        f(&mut s.choice);
-        s.choice.channels = s.choice.channels.clamp(1, 2);
-        if s.choice == before {
-            false
+    current().choose(f)
+}
+
+#[cfg(any(not(windows), test))]
+pub fn set_volume_live(vol: u8) {
+    current().set_volume_live(vol)
+}
+
+#[cfg(any(not(windows), test))]
+pub fn commit_volume() {
+    current().commit_volume()
+}
+
+#[cfg(not(windows))]
+pub fn viewer_enabled() -> bool {
+    current().viewer_enabled()
+}
+
+#[cfg(windows)]
+pub(crate) fn set_boss_muted(muted: bool) {
+    current().set_boss_muted(muted)
+}
+
+pub fn host_muted() -> bool {
+    current().host_muted()
+}
+
+#[cfg(any(not(windows), test))]
+pub fn viewer_volume() -> u8 {
+    current().viewer_volume()
+}
+
+pub fn display_volume() -> u8 {
+    current().display_volume()
+}
+
+pub fn display_host_volume() -> u8 {
+    current().display_host_volume()
+}
+
+pub fn on_host_audio_state(volume: u8, muted: bool) {
+    current().on_host_audio_state(volume, muted)
+}
+
+#[cfg(not(windows))]
+pub fn set_host_volume_live(vol: u8) {
+    current().set_host_volume_live(vol)
+}
+
+#[cfg(not(windows))]
+pub fn commit_host_volume() {
+    current().commit_host_volume()
+}
+
+pub fn active_rate_hz() -> u32 {
+    current().active_rate_hz()
+}
+
+#[cfg(not(windows))]
+pub fn set_active_rate_hz(rate: u32) {
+    current().set_active_rate_hz(rate)
+}
+
+#[cfg(not(windows))]
+pub fn set_viewer_rate_hz(rate: u32) {
+    current().set_viewer_rate_hz(rate)
+}
+
+impl AudioSession {
+    pub fn new(device: &str) -> std::sync::Arc<Self> {
+        Self::at(path(), device)
+    }
+
+    pub(crate) fn at(prefs: PathBuf, device: &str) -> std::sync::Arc<Self> {
+        let session = std::sync::Arc::new(Self::empty_at(prefs));
+        let (mut choice, loaded_vol) = load(&session.prefs, device).unwrap_or((AudioCfg::default(), 100));
+        let volume = if loaded_vol == 0 { 100 } else { loaded_vol.min(100) };
+        choice.max_rate_hz = 0; // The player publishes the native rate from its audio thread.
+        let host_display = if choice.host_volume <= 100 { choice.host_volume } else { 100 };
+        let host_muted = choice.host_volume == 0;
+        let last_nonzero_host_vol = if choice.host_volume > 0 && choice.host_volume <= 100 {
+            choice.host_volume
         } else {
-            VIEWER_ENABLED.store(s.choice.enabled, Ordering::Relaxed);
-            if s.choice.host_volume != before.host_volume && s.choice.host_volume <= 100 {
-                s.reported_host_muted = None;
-                HOST_MUTED.store(s.choice.host_volume == 0, Ordering::Relaxed);
-                HOST_DISPLAY_VOLUME.store(s.choice.host_volume, Ordering::Relaxed);
+            100
+        };
+        session.viewer_enabled.store(choice.enabled, Ordering::Relaxed);
+        session.host_muted.store(host_muted, Ordering::Relaxed);
+        session.host_display_volume.store(host_display, Ordering::Relaxed);
+        session.viewer_volume.store(volume, Ordering::Relaxed);
+        log!("audio: {choice:?} vol={volume}%");
+        *session.state.lock().unwrap() = Some(State {
+            device: device.to_string(),
+            choice,
+            volume,
+            last_nonzero_vol: volume,
+            reported_host_vol: None,
+            reported_host_muted: None,
+            last_nonzero_host_vol,
+            host_vol_dragging: false,
+            last_host_vol_sent: None,
+            last_host_vol_sent_val: None,
+            last_host_vol_cmd_at: None,
+            ctrl: None,
+        });
+        session
+    }
+
+    pub fn connect(&self, ctrl: UnboundedSender<Msg>) {
+        if let Some(s) = self.state.lock().unwrap().as_mut() {
+            s.ctrl = Some(ctrl);
+        }
+    }
+
+    pub fn choice(&self) -> AudioCfg {
+        self.state.lock().unwrap().as_ref().map(State::stream_cfg).unwrap_or_default()
+    }
+
+    pub fn choose(&self, f: impl FnOnce(&mut AudioCfg)) {
+        let changed = {
+            let mut g = self.state.lock().unwrap();
+            let Some(s) = g.as_mut() else { return };
+            let before = s.choice;
+            f(&mut s.choice);
+            s.choice.channels = s.choice.channels.clamp(1, 2);
+            if s.choice == before {
+                false
+            } else {
+                self.viewer_enabled.store(s.choice.enabled, Ordering::Relaxed);
+                if s.choice.host_volume != before.host_volume && s.choice.host_volume <= 100 {
+                    s.reported_host_muted = None;
+                    self.host_muted.store(s.choice.host_volume == 0, Ordering::Relaxed);
+                    self.host_display_volume.store(s.choice.host_volume, Ordering::Relaxed);
+                }
+                log!("audio: {:?}", s.choice);
+                if let Err(e) = store(&self.prefs, &s.device, &s.choice, s.volume) {
+                    log!("audio choice not saved: {e}");
+                }
+                if let Some(c) = &s.ctrl {
+                    let _ = c.send(Msg::Audio(s.stream_cfg()));
+                }
+                true
             }
-            log!("audio: {:?}", s.choice);
-            if let Err(e) = store(&s.device, &s.choice, s.volume) {
+        };
+        if changed {
+            self.wake_player();
+            self.refresh();
+        }
+    }
+
+    pub fn toggle_enabled(&self) {
+        let changed = {
+            let mut g = self.state.lock().unwrap();
+            let Some(s) = g.as_mut() else { return };
+            s.choice.enabled = !s.choice.enabled;
+            if s.choice.enabled && s.volume == 0 {
+                s.volume = s.last_nonzero_vol.max(1);
+                self.viewer_volume.store(s.volume, Ordering::Relaxed);
+            }
+            self.viewer_enabled.store(s.choice.enabled, Ordering::Relaxed);
+            log!("audio: {:?} vol={}%", s.choice, s.volume);
+            if let Err(e) = store(&self.prefs, &s.device, &s.choice, s.volume) {
                 log!("audio choice not saved: {e}");
             }
             if let Some(c) = &s.ctrl {
                 let _ = c.send(Msg::Audio(s.stream_cfg()));
             }
             true
+        };
+        if changed {
+            self.wake_player();
+            self.refresh();
         }
-    };
-    if changed {
-        crate::toolbar::refresh();
     }
-}
 
-pub fn toggle_enabled() {
-    let changed = {
-        let mut g = STATE.lock().unwrap();
+    /// Live slider preview while dragging: updates playback volume immediately
+    /// without hitting disk on every mouse move. Dragging above 0 while disabled
+    /// re-enables remote audio streaming right away.
+    pub fn set_volume_live(&self, vol: u8) {
+        let vol = vol.min(100);
+        let changed = {
+            let mut g = self.state.lock().unwrap();
+            let Some(s) = g.as_mut() else { return };
+            let prev_vol = s.volume;
+            let prev_en = s.choice.enabled;
+            s.volume = vol;
+            self.viewer_volume.store(vol, Ordering::Relaxed);
+            if vol > 0 {
+                s.last_nonzero_vol = vol;
+                if !s.choice.enabled {
+                    s.choice.enabled = true;
+                    self.viewer_enabled.store(true, Ordering::Relaxed);
+                    if let Some(c) = &s.ctrl {
+                        let _ = c.send(Msg::Audio(s.stream_cfg()));
+                    }
+                }
+            }
+            s.volume != prev_vol || s.choice.enabled != prev_en
+        };
+        if changed {
+            self.wake_player();
+            self.refresh();
+        }
+    }
+
+    /// Finalises a slider interaction: dragging to 0% disables streaming while
+    /// remembering the last non-zero volume for the next speaker click, then saves.
+    pub fn commit_volume(&self) {
+        let changed = {
+            let mut g = self.state.lock().unwrap();
+            let Some(s) = g.as_mut() else { return };
+            if s.volume == 0 {
+                if s.choice.enabled {
+                    s.choice.enabled = false;
+                    self.viewer_enabled.store(false, Ordering::Relaxed);
+                    if let Some(c) = &s.ctrl {
+                        let _ = c.send(Msg::Audio(s.stream_cfg()));
+                    }
+                }
+                s.volume = s.last_nonzero_vol.max(1);
+                self.viewer_volume.store(s.volume, Ordering::Relaxed);
+            }
+            log!("audio: {:?} vol={}%", s.choice, s.volume);
+            if let Err(e) = store(&self.prefs, &s.device, &s.choice, s.volume) {
+                log!("audio choice not saved: {e}");
+            }
+            true
+        };
+        if changed {
+            self.wake_player();
+            self.refresh();
+        }
+    }
+
+    pub fn viewer_enabled(&self) -> bool {
+        self.viewer_enabled.load(Ordering::Relaxed)
+    }
+
+    /// The per-viewer temporary mute does not alter the configured volume or host audio.
+    #[cfg(windows)]
+    pub(crate) fn set_boss_muted(&self, muted: bool) {
+        self.boss_muted.store(muted, Ordering::Relaxed);
+        self.wake_player();
+    }
+
+    #[cfg(windows)]
+    pub(super) fn playback_enabled(&self) -> bool {
+        self.viewer_enabled() && !self.boss_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn host_muted(&self) -> bool {
+        self.host_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn viewer_volume(&self) -> u8 {
+        self.viewer_volume.load(Ordering::Relaxed)
+    }
+
+    pub fn display_volume(&self) -> u8 {
+        if self.viewer_enabled() { self.viewer_volume() } else { 0 }
+    }
+
+    pub fn display_host_volume(&self) -> u8 {
+        self.host_display_volume.load(Ordering::Relaxed)
+    }
+
+    /// Applies a live host speaker volume/mute update reported by the host (`Msg::HostAudioState`).
+    pub fn on_host_audio_state(&self, volume: u8, muted: bool) {
+        let vol = volume.min(100);
+        let refresh = {
+            let mut g = self.state.lock().unwrap();
+            let Some(s) = g.as_mut() else { return };
+            let guard_active = s.host_vol_dragging
+                || s.last_host_vol_cmd_at.is_some_and(|t| t.elapsed() < HOST_VOL_ECHO_GUARD);
+            if guard_active {
+                // An echo may predate the final target. Do not replay it after the drag:
+                // macOS sends a fresh speaker snapshot on subsequent volume polls.
+                return;
+            }
+            let state_changed = s.reported_host_vol != Some(vol) || s.reported_host_muted != Some(muted);
+            s.reported_host_vol = Some(vol);
+            s.reported_host_muted = Some(muted);
+            if vol > 0 {
+                s.last_nonzero_host_vol = vol;
+            }
+            if state_changed {
+                log!("audio: host speakers {vol}%{}", if muted { " (muted)" } else { "" });
+            }
+            let shown = if muted { 0 } else { vol };
+            let prev_disp = self.host_display_volume.swap(shown, Ordering::Relaxed);
+            let prev_muted = self.host_muted.swap(shown == 0, Ordering::Relaxed);
+            if !muted && s.choice.host_volume <= 100 {
+                s.choice.host_volume = vol;
+            }
+            let changed = prev_disp != shown || prev_muted != (shown == 0);
+            if changed {
+                s.last_host_vol_sent_val = None;
+            }
+            changed
+        };
+        if refresh {
+            self.refresh();
+        }
+    }
+
+    /// Live slider preview for the remote host's speaker volume (`0..=100%`).
+    /// Throttles control messages while dragging without writing `audio.txt` on every move.
+    pub fn set_host_volume_live(&self, vol: u8) {
+        let vol = vol.min(100);
+        let changed = {
+            let mut g = self.state.lock().unwrap();
+            let Some(s) = g.as_mut() else { return };
+            let now = Instant::now();
+            let prev_disp = self.host_display_volume.swap(vol, Ordering::Relaxed);
+            let prev_muted = self.host_muted.swap(vol == 0, Ordering::Relaxed);
+            let prev_hv = s.choice.host_volume;
+            // A new gesture may retry the same target before the next host snapshot.
+            if !s.host_vol_dragging {
+                s.last_host_vol_sent_val = None;
+            }
+            s.host_vol_dragging = true;
+            s.choice.host_volume = vol;
+            s.reported_host_muted = None;
+            if vol > 0 {
+                s.last_nonzero_host_vol = vol;
+            }
+            s.last_host_vol_cmd_at = Some(now);
+            let should_send = s.last_host_vol_sent_val != Some(vol)
+                && (vol == 0
+                    || s.last_host_vol_sent.is_none_or(|t| now.saturating_duration_since(t) >= HOST_VOL_THROTTLE));
+            if should_send {
+                s.last_host_vol_sent = Some(now);
+                s.last_host_vol_sent_val = Some(vol);
+                if let Some(c) = &s.ctrl {
+                    let _ = c.send(Msg::Audio(s.choice));
+                }
+            }
+            prev_disp != vol || prev_muted != (vol == 0) || prev_hv != vol
+        };
+        if changed {
+            self.refresh();
+        }
+    }
+
+    /// Finalises a host speaker slider interaction: flushes the final target if
+    /// throttled during drag, then persists `audio.txt`.
+    pub fn commit_host_volume(&self) {
+        let changed = {
+            let mut g = self.state.lock().unwrap();
+            let Some(s) = g.as_mut() else { return };
+            let now = Instant::now();
+            s.host_vol_dragging = false;
+            s.last_host_vol_cmd_at = Some(now);
+            if s.last_host_vol_sent_val != Some(s.choice.host_volume) {
+                s.last_host_vol_sent = Some(now);
+                s.last_host_vol_sent_val = Some(s.choice.host_volume);
+                if let Some(c) = &s.ctrl {
+                    let _ = c.send(Msg::Audio(s.choice));
+                }
+            }
+            log!("audio: {:?} vol={}%", s.choice, s.volume);
+            if let Err(e) = store(&self.prefs, &s.device, &s.choice, s.volume) {
+                log!("audio choice not saved: {e}");
+            }
+            true
+        };
+        if changed {
+            self.refresh();
+        }
+    }
+
+    pub fn active_rate_hz(&self) -> u32 {
+        self.active_rate_hz.load(Ordering::Relaxed)
+    }
+
+    pub fn set_active_rate_hz(&self, rate: u32) {
+        let rate = rate.clamp(44_100, 192_000);
+        if self.active_rate_hz.swap(rate, Ordering::Relaxed) != rate {
+            self.refresh();
+        }
+    }
+
+    /// Updates the viewer's local output device sample rate and informs the host so
+    /// lossless mode uses `min(host_rate, viewer_rate)`.
+    pub fn set_viewer_rate_hz(&self, rate: u32) {
+        let rate = if rate == 0 { 0 } else { super::codec::normalize_lossless_rate(rate) };
+        let mut g = self.state.lock().unwrap();
         let Some(s) = g.as_mut() else { return };
-        s.choice.enabled = !s.choice.enabled;
-        if s.choice.enabled && s.volume == 0 {
-            s.volume = s.last_nonzero_vol.max(1);
-            VIEWER_VOLUME.store(s.volume, Ordering::Relaxed);
+        if s.choice.max_rate_hz == rate {
+            return;
         }
-        VIEWER_ENABLED.store(s.choice.enabled, Ordering::Relaxed);
-        log!("audio: {:?} vol={}%", s.choice, s.volume);
-        if let Err(e) = store(&s.device, &s.choice, s.volume) {
-            log!("audio choice not saved: {e}");
-        }
+        s.choice.max_rate_hz = rate;
+        log!("audio: viewer native rate {rate} Hz");
         if let Some(c) = &s.ctrl {
             let _ = c.send(Msg::Audio(s.stream_cfg()));
         }
-        true
-    };
-    if changed {
-        crate::toolbar::refresh();
     }
-}
 
-/// Live slider preview while dragging: updates playback volume immediately
-/// without hitting disk on every mouse move. Dragging above 0 while disabled
-/// re-enables remote audio streaming right away.
-pub fn set_volume_live(vol: u8) {
-    let vol = vol.min(100);
-    let changed = {
-        let mut g = STATE.lock().unwrap();
-        let Some(s) = g.as_mut() else { return };
-        let prev_vol = s.volume;
-        let prev_en = s.choice.enabled;
-        s.volume = vol;
-        VIEWER_VOLUME.store(vol, Ordering::Relaxed);
-        if vol > 0 {
-            s.last_nonzero_vol = vol;
-            if !s.choice.enabled {
-                s.choice.enabled = true;
-                VIEWER_ENABLED.store(true, Ordering::Relaxed);
-                if let Some(c) = &s.ctrl {
-                    let _ = c.send(Msg::Audio(s.stream_cfg()));
-                }
-            }
-        }
-        s.volume != prev_vol || s.choice.enabled != prev_en
-    };
-    if changed {
-        crate::toolbar::refresh();
+    #[cfg(windows)]
+    pub(super) fn register_player_wake(&self, event: &std::sync::Arc<super::wasapi::Event>) {
+        *self.player_wake.lock().unwrap() = std::sync::Arc::downgrade(event);
     }
-}
 
-/// Finalises a slider interaction: dragging to 0% disables streaming while
-/// remembering the last non-zero volume for the next speaker click, then saves.
-pub fn commit_volume() {
-    let changed = {
-        let mut g = STATE.lock().unwrap();
-        let Some(s) = g.as_mut() else { return };
-        if s.volume == 0 {
-            if s.choice.enabled {
-                s.choice.enabled = false;
-                VIEWER_ENABLED.store(false, Ordering::Relaxed);
-                if let Some(c) = &s.ctrl {
-                    let _ = c.send(Msg::Audio(s.stream_cfg()));
-                }
-            }
-            s.volume = s.last_nonzero_vol.max(1);
-            VIEWER_VOLUME.store(s.volume, Ordering::Relaxed);
-        }
-        log!("audio: {:?} vol={}%", s.choice, s.volume);
-        if let Err(e) = store(&s.device, &s.choice, s.volume) {
-            log!("audio choice not saved: {e}");
-        }
-        true
-    };
-    if changed {
-        crate::toolbar::refresh();
+    fn wake_player(&self) {
+        #[cfg(windows)]
+        if let Some(event) = self.player_wake.lock().unwrap().upgrade() { event.signal(); }
     }
-}
 
-pub fn viewer_enabled() -> bool {
-    VIEWER_ENABLED.load(Ordering::Relaxed)
-}
-
-/// The per-viewer temporary mute does not alter the configured volume or host audio.
-#[cfg(windows)]
-#[allow(dead_code)] // Called by the window coordinator in Wave 2.
-pub(crate) fn set_boss_muted(muted: bool) {
-    BOSS_MUTED.store(muted, Ordering::Relaxed);
-}
-
-#[cfg(windows)]
-pub(super) fn playback_enabled() -> bool {
-    viewer_enabled() && !BOSS_MUTED.load(Ordering::Relaxed)
-}
-
-pub fn host_muted() -> bool {
-    HOST_MUTED.load(Ordering::Relaxed)
-}
-
-pub fn viewer_volume() -> u8 {
-    VIEWER_VOLUME.load(Ordering::Relaxed)
-}
-
-pub fn display_volume() -> u8 {
-    if viewer_enabled() { viewer_volume() } else { 0 }
-}
-
-pub fn display_host_volume() -> u8 {
-    HOST_DISPLAY_VOLUME.load(Ordering::Relaxed)
-}
-
-/// Applies a live host speaker volume/mute update reported by the host (`Msg::HostAudioState`).
-pub fn on_host_audio_state(volume: u8, muted: bool) {
-    let vol = volume.min(100);
-    let refresh = {
-        let mut g = STATE.lock().unwrap();
-        let Some(s) = g.as_mut() else { return };
-        let guard_active = s.host_vol_dragging
-            || s.last_host_vol_cmd_at.is_some_and(|t| t.elapsed() < HOST_VOL_ECHO_GUARD);
-        if guard_active {
-            // An echo may predate the final target. Do not replay it after the drag:
-            // macOS sends a fresh speaker snapshot on subsequent volume polls.
-            return;
-        }
-        let state_changed = s.reported_host_vol != Some(vol) || s.reported_host_muted != Some(muted);
-        s.reported_host_vol = Some(vol);
-        s.reported_host_muted = Some(muted);
-        if vol > 0 {
-            s.last_nonzero_host_vol = vol;
-        }
-        if state_changed {
-            log!("audio: host speakers {vol}%{}", if muted { " (muted)" } else { "" });
-        }
-        let shown = if muted { 0 } else { vol };
-        let prev_disp = HOST_DISPLAY_VOLUME.swap(shown, Ordering::Relaxed);
-        let prev_muted = HOST_MUTED.swap(shown == 0, Ordering::Relaxed);
-        if !muted && s.choice.host_volume <= 100 {
-            s.choice.host_volume = vol;
-        }
-        let changed = prev_disp != shown || prev_muted != (shown == 0);
-        if changed {
-            s.last_host_vol_sent_val = None;
-        }
-        changed
-    };
-    if refresh {
-        crate::toolbar::refresh();
-    }
-}
-
-/// Live slider preview for the remote host's speaker volume (`0..=100%`).
-/// Throttles control messages while dragging without writing `audio.txt` on every move.
-pub fn set_host_volume_live(vol: u8) {
-    let vol = vol.min(100);
-    let changed = {
-        let mut g = STATE.lock().unwrap();
-        let Some(s) = g.as_mut() else { return };
-        let now = Instant::now();
-        let prev_disp = HOST_DISPLAY_VOLUME.swap(vol, Ordering::Relaxed);
-        let prev_muted = HOST_MUTED.swap(vol == 0, Ordering::Relaxed);
-        let prev_hv = s.choice.host_volume;
-        // A new gesture may retry the same target before the next host snapshot.
-        if !s.host_vol_dragging {
-            s.last_host_vol_sent_val = None;
-        }
-        s.host_vol_dragging = true;
-        s.choice.host_volume = vol;
-        s.reported_host_muted = None;
-        if vol > 0 {
-            s.last_nonzero_host_vol = vol;
-        }
-        s.last_host_vol_cmd_at = Some(now);
-        let should_send = s.last_host_vol_sent_val != Some(vol)
-            && (vol == 0
-                || s.last_host_vol_sent.is_none_or(|t| now.saturating_duration_since(t) >= HOST_VOL_THROTTLE));
-        if should_send {
-            s.last_host_vol_sent = Some(now);
-            s.last_host_vol_sent_val = Some(vol);
-            if let Some(c) = &s.ctrl {
-                let _ = c.send(Msg::Audio(s.choice));
-            }
-        }
-        prev_disp != vol || prev_muted != (vol == 0) || prev_hv != vol
-    };
-    if changed {
-        crate::toolbar::refresh();
-    }
-}
-
-/// Finalises a host speaker slider interaction: flushes the final target if
-/// throttled during drag, then persists `audio.txt`.
-pub fn commit_host_volume() {
-    let changed = {
-        let mut g = STATE.lock().unwrap();
-        let Some(s) = g.as_mut() else { return };
-        let now = Instant::now();
-        s.host_vol_dragging = false;
-        s.last_host_vol_cmd_at = Some(now);
-        if s.last_host_vol_sent_val != Some(s.choice.host_volume) {
-            s.last_host_vol_sent = Some(now);
-            s.last_host_vol_sent_val = Some(s.choice.host_volume);
-            if let Some(c) = &s.ctrl {
-                let _ = c.send(Msg::Audio(s.choice));
-            }
-        }
-        log!("audio: {:?} vol={}%", s.choice, s.volume);
-        if let Err(e) = store(&s.device, &s.choice, s.volume) {
-            log!("audio choice not saved: {e}");
-        }
-        true
-    };
-    if changed {
-        crate::toolbar::refresh();
-    }
-}
-
-pub fn active_rate_hz() -> u32 {
-    ACTIVE_RATE_HZ.load(Ordering::Relaxed)
-}
-
-pub fn set_active_rate_hz(rate: u32) {
-    let rate = rate.clamp(44_100, 192_000);
-    if ACTIVE_RATE_HZ.swap(rate, Ordering::Relaxed) != rate {
-        crate::toolbar::refresh();
-    }
-}
-
-/// Updates the viewer's local output device sample rate and informs the host so
-/// lossless mode uses `min(host_rate, viewer_rate)`.
-pub fn set_viewer_rate_hz(rate: u32) {
-    let rate = if rate == 0 { 0 } else { super::codec::normalize_lossless_rate(rate) };
-    let mut g = STATE.lock().unwrap();
-    let Some(s) = g.as_mut() else { return };
-    if s.choice.max_rate_hz == rate {
-        return;
-    }
-    s.choice.max_rate_hz = rate;
-    log!("audio: viewer native rate {rate} Hz");
-    if let Some(c) = &s.ctrl {
-        let _ = c.send(Msg::Audio(s.stream_cfg()));
-    }
+    #[cfg(test)]
+    pub fn device_id(&self) -> Option<String> { self.state.lock().unwrap().as_ref().map(|s| s.device.clone()) }
 }
 
 #[cfg(test)]
@@ -483,7 +621,7 @@ mod tests {
     #[cfg(windows)]
     fn boss_mute_gates_only_local_playback() {
         set_boss_muted(true);
-        let muted_playback = playback_enabled();
+        let muted_playback = current().playback_enabled();
         set_boss_muted(false);
         assert!(!muted_playback);
     }
@@ -491,7 +629,8 @@ mod tests {
     #[test]
     fn muted_report_preserves_target_without_replaying_it() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let previous = STATE.lock().unwrap().replace(State {
+        let session = AudioSession::empty();
+        let previous = session.state.lock().unwrap().replace(State {
             device: "test".into(),
             choice: AudioCfg { host_volume: 42, ..Default::default() },
             volume: 100,
@@ -505,56 +644,56 @@ mod tests {
             last_host_vol_cmd_at: None,
             ctrl: Some(tx),
         });
-        let old_display = HOST_DISPLAY_VOLUME.swap(42, Ordering::Relaxed);
-        let old_mute = HOST_MUTED.swap(false, Ordering::Relaxed);
-        on_host_audio_state(73, true);
-        assert!(host_muted());
-        assert_eq!(display_host_volume(), 0);
-        let saved = STATE.lock().unwrap().as_ref().unwrap().choice;
+        let old_display = session.host_display_volume.swap(42, Ordering::Relaxed);
+        let old_mute = session.host_muted.swap(false, Ordering::Relaxed);
+        session.on_host_audio_state(73, true);
+        assert!(session.host_muted());
+        assert_eq!(session.display_host_volume(), 0);
+        let saved = session.state.lock().unwrap().as_ref().unwrap().choice;
         assert_eq!(saved.host_volume, 42);
         assert_eq!(parse_line(&format_line("test", &saved, 100)).unwrap().1, saved);
-        assert_eq!(choice().host_volume, HOST_VOL_UNCHANGED);
-        set_viewer_rate_hz(48_000);
+        assert_eq!(session.choice().host_volume, HOST_VOL_UNCHANGED);
+        session.set_viewer_rate_hz(48_000);
         assert!(matches!(rx.try_recv(), Ok(Msg::Audio(c)) if c.host_volume == HOST_VOL_UNCHANGED));
-        on_host_audio_state(68, false);
-        assert_eq!(display_host_volume(), 68);
-        assert_eq!(choice().host_volume, 68);
-        on_host_audio_state(68, true);
-        set_host_volume_live(42);
-        assert_eq!(display_host_volume(), 42);
-        assert!(!host_muted());
+        session.on_host_audio_state(68, false);
+        assert_eq!(session.display_host_volume(), 68);
+        assert_eq!(session.choice().host_volume, 68);
+        session.on_host_audio_state(68, true);
+        session.set_host_volume_live(42);
+        assert_eq!(session.display_host_volume(), 42);
+        assert!(!session.host_muted());
         assert!(matches!(rx.try_recv(), Ok(Msg::Audio(c)) if c.host_volume == 42));
-        on_host_audio_state(68, true); // Stale echo while dragging.
-        assert_eq!(choice().host_volume, 42);
+        session.on_host_audio_state(68, true); // Stale echo while dragging.
+        assert_eq!(session.choice().host_volume, 42);
         {
-            let mut guard = STATE.lock().unwrap();
+            let mut guard = session.state.lock().unwrap();
             let s = guard.as_mut().unwrap();
             s.host_vol_dragging = false;
             s.last_host_vol_cmd_at = Some(Instant::now());
         }
-        on_host_audio_state(68, true); // Still guarded after mouse-up.
-        assert_eq!(display_host_volume(), 42);
-        STATE.lock().unwrap().as_mut().unwrap().last_host_vol_cmd_at = Instant::now().checked_sub(HOST_VOL_ECHO_GUARD);
-        on_host_audio_state(68, true); // Same authoritative state, sampled after the guard.
-        assert_eq!(display_host_volume(), 0);
-        assert_eq!(choice().host_volume, HOST_VOL_UNCHANGED);
+        session.on_host_audio_state(68, true); // Still guarded after mouse-up.
+        assert_eq!(session.display_host_volume(), 42);
+        session.state.lock().unwrap().as_mut().unwrap().last_host_vol_cmd_at = Instant::now().checked_sub(HOST_VOL_ECHO_GUARD);
+        session.on_host_audio_state(68, true); // Same authoritative state, sampled after the guard.
+        assert_eq!(session.display_host_volume(), 0);
+        assert_eq!(session.choice().host_volume, HOST_VOL_UNCHANGED);
         assert!(rx.try_recv().is_err());
 
         // Repeating a value sends it again across gestures, not within one drag.
         {
-            let mut guard = STATE.lock().unwrap();
+            let mut guard = session.state.lock().unwrap();
             let s = guard.as_mut().unwrap();
             s.last_host_vol_sent_val = Some(42);
             s.last_host_vol_sent = Instant::now().checked_sub(HOST_VOL_THROTTLE);
         }
-        set_host_volume_live(42);
+        session.set_host_volume_live(42);
         assert!(matches!(rx.try_recv(), Ok(Msg::Audio(c)) if c.host_volume == 42));
-        STATE.lock().unwrap().as_mut().unwrap().last_host_vol_sent = Instant::now().checked_sub(HOST_VOL_THROTTLE);
-        set_host_volume_live(42);
+        session.state.lock().unwrap().as_mut().unwrap().last_host_vol_sent = Instant::now().checked_sub(HOST_VOL_THROTTLE);
+        session.set_host_volume_live(42);
         assert!(rx.try_recv().is_err());
-        *STATE.lock().unwrap() = previous;
-        HOST_DISPLAY_VOLUME.store(old_display, Ordering::Relaxed);
-        HOST_MUTED.store(old_mute, Ordering::Relaxed);
+        *session.state.lock().unwrap() = previous;
+        session.host_display_volume.store(old_display, Ordering::Relaxed);
+        session.host_muted.store(old_mute, Ordering::Relaxed);
     }
 
     #[test]
