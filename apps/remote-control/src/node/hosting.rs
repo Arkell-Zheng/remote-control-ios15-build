@@ -1578,14 +1578,8 @@ fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str, acc
                 node.disconnect_hosted_device(st, id);
             }
         };
-        #[cfg(windows)]
-        let bar = {
-            let node = Arc::downgrade(_sh);
-            ctlbar::show_with_receiving(name, disconnect, move || node.upgrade().is_some_and(|sh| sh.files.receiving()))
-        };
-        #[cfg(not(windows))]
-        let bar = ctlbar::show(name, disconnect);
-        bar
+        let node = Arc::downgrade(_sh);
+        ctlbar::show_with_receiving(name, disconnect, move || node.upgrade().is_some_and(|sh| sh.files.receiving()))
     };
     st.hosting = Some(Hosting {
         id, name: name.to_string(), uses: 1, idle_since: None, cut: cut.clone(),

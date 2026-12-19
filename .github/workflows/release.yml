@@ -305,18 +305,142 @@ jobs:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p remote-control
 
-      - name: Package Remote Control.app
+      - name: Prepare temporary signing keychain
+        id: signing
+        shell: bash
+        env:
+          CERT_P12_B64: ${{ secrets.MACOS_CERT_P12_B64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CERT_P12_B64" || -z "$CERT_PASSWORD" || -z "$SIGN_IDENTITY" ]]; then
+            echo 'mode=debug' >> "$GITHUB_OUTPUT"
+            echo '::warning::Developer ID credentials incomplete; using ad-hoc signing (not notarized).'
+            echo 'macOS: ad-hoc signing; not notarized.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          umask 077
+          dir=$(mktemp -d "$RUNNER_TEMP/rc-macos.XXXXXXXX")
+          echo "RC_SIGN_TEMP=$dir" >> "$GITHUB_ENV"
+          kc="$dir/signing.keychain-db"
+          password=$(openssl rand -hex 32)
+          printf '%s' "$CERT_P12_B64" | base64 -D > "$dir/identity.p12"
+          security create-keychain -p "$password" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$password" "$kc"
+          security import "$dir/identity.p12" -f pkcs12 -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$kc" >/dev/null
+          python3 - "$kc" <<'PY'
+          import shlex, subprocess, sys
+          cmd = ["security", "list-keychains", "-d", "user"]
+          existing = shlex.split(subprocess.check_output(cmd, text=True))
+          kc = sys.argv[1]
+          subprocess.run([*cmd, "-s", kc, *(p for p in existing if p != kc)], check=True)
+          PY
+          echo 'mode=release' >> "$GITHUB_OUTPUT"
+
+      - name: Sign and verify Remote Control.app
+        id: verify
+        shell: bash
         env:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          RC_SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          RC_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
-          bash apps/remote-control/macos/make-app.sh \
-            "target/${{ matrix.target }}/release/remote-control" \
-            "target/macos-${{ matrix.arch }}"
+          set -euo pipefail
+          if [[ "$RC_SIGN_MODE" == release ]]; then
+            export RC_SIGN_KEYCHAIN="$RC_SIGN_TEMP/signing.keychain-db"
+            signed=true
+          else
+            export RC_SIGN_IDENTITY=-
+            signed=false
+          fi
+          out="target/macos-${{ matrix.arch }}"
+          bash apps/remote-control/macos/make-app.sh "target/${{ matrix.target }}/release/remote-control" "$out"
+          codesign --verify --deep --strict --verbose=2 "$out/Remote Control.app"
+          echo "signed=$signed" >> "$GITHUB_OUTPUT"
+
+      - name: Notarize and verify Remote Control.app
+        id: notary
+        if: steps.verify.outputs.signed == 'true'
+        shell: bash
+        env:
+          KEY_B64: ${{ secrets.MACOS_NOTARY_KEY_B64 }}
+          KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          APP_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+          TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -n "$KEY_B64" && -n "$KEY_ID" && -n "$ISSUER_ID" ]]; then
+            printf '%s' "$KEY_B64" | base64 -D > "$RC_SIGN_TEMP/notary.p8"
+            auth=(--key "$RC_SIGN_TEMP/notary.p8" --key-id "$KEY_ID" --issuer "$ISSUER_ID")
+          elif [[ -n "$APPLE_ID" && -n "$APP_PASSWORD" && -n "$TEAM_ID" ]]; then
+            auth=(--apple-id "$APPLE_ID" --password "$APP_PASSWORD" --team-id "$TEAM_ID")
+          else
+            echo 'macOS: Developer ID signed; no complete notarization credential set.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'notarized=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          app="target/macos-${{ matrix.arch }}/Remote Control.app"
+          ditto -c -k --keepParent "$app" "$RC_SIGN_TEMP/submission.zip"
+          xcrun notarytool submit "$RC_SIGN_TEMP/submission.zip" "${auth[@]}" --wait --output-format json > "$RC_SIGN_TEMP/result.json"
+          python3 -c 'import json,sys; d=json.load(sys.stdin); s=d.get("status"); i=d.get("id"); sys.exit(0 if s == "Accepted" else f"Apple notarization failed (status={s}, id={i})")' < "$RC_SIGN_TEMP/result.json"
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          # Verbose assessment can print the signing identity; report only pass/fail.
+          if ! spctl -a -vv --type execute "$app" >/dev/null 2>&1; then
+            echo 'Gatekeeper rejected the stapled app' >&2
+            exit 1
+          fi
+          echo 'notarized=true' >> "$GITHUB_OUTPUT"
+          echo 'macOS: Developer ID signature, notarization ticket and Gatekeeper assessment verified.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up signing materials
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=${RC_SIGN_TEMP:-}
+          [[ -n "$dir" ]] || exit 0
+          [[ -n "${RUNNER_TEMP:-}" && "$dir" != *..* && "${dir%/*}" == "$RUNNER_TEMP" ]] || exit 1
+          case "$dir" in "$RUNNER_TEMP"/rc-macos.?*) ;; *) exit 1 ;; esac
+          rc=0
+          if [[ -f "$dir/signing.keychain-db" ]]; then
+            security delete-keychain "$dir/signing.keychain-db" || rc=1
+          fi
+          rm -rf -- "$dir"
+          exit "$rc"
+
+      - name: Package verified app for distribution
+        run: |
           mkdir -p dist
           ditto -c -k --keepParent \
             "target/macos-${{ matrix.arch }}/Remote Control.app" \
             "dist/remote-control-macos-${{ matrix.arch }}.zip"
           ls -lh "dist/remote-control-macos-${{ matrix.arch }}.zip"
+
+      - name: Record verification state for this architecture
+        env:
+          SIGNED: ${{ steps.verify.outputs.signed }}
+          NOTARIZED: ${{ steps.notary.outputs.notarized || 'false' }}
+        run: |
+          case "$SIGNED:$NOTARIZED" in
+            true:true) state=notarized ;;
+            true:false) state=signed ;;
+            false:false) state=ad-hoc ;;
+            *) echo 'Missing or inconsistent signing status' >&2; exit 1 ;;
+          esac
+          printf '%s\n' "$state" > "$RUNNER_TEMP/status-${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-macos-status-${{ matrix.arch }}
+          path: ${{ runner.temp }}/status-${{ matrix.arch }}.txt
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
@@ -581,6 +705,39 @@ jobs:
           path: release-dist
 
       - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_macos == 'true'
+        with:
+          name: remote-control-macos-status-arm64
+          path: macos-status/arm64
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_macos == 'true'
+        with:
+          name: remote-control-macos-status-x86_64
+          path: macos-status/x86_64
+
+      - name: Validate macOS verification states
+        id: macos_status
+        if: needs.plan.outputs.build_macos == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          arm=macos-status/arm64/status-arm64.txt
+          intel=macos-status/x86_64/status-x86_64.txt
+          if [[ ! -f "$arm" || ! -f "$intel" ]] || ! cmp -s "$arm" "$intel"; then
+            echo 'Missing or mismatched macOS verification states; refusing to publish' >&2
+            exit 1
+          fi
+          for state in notarized signed ad-hoc; do
+            if cmp -s "$arm" <(printf '%s\n' "$state"); then
+              echo "state=$state" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo 'Invalid macOS verification state; refusing to publish' >&2
+          exit 1
+
+      - uses: actions/download-artifact@v4
         if: needs.plan.outputs.build_linux == 'true'
         with:
           name: remote-control-linux-headless-amd64
@@ -650,11 +807,23 @@ jobs:
       - name: Prepare release notes header
         id: notes
         shell: bash
+        env:
+          MAC_STATUS: ${{ steps.macos_status.outputs.state }}
         run: |
           {
             echo "body<<EOF"
             if [[ "${{ needs.plan.outputs.build_macos }}" == "true" ]]; then
-              echo '> **macOS 测试版说明**：下载对应架构的 `.zip`（Apple Silicon 选 `arm64`，Intel 选 `x86_64`），解压后将 `Remote Control.app` 拖入「应用程序」。未签名公证，首次打开如被拦截请在「系统设置 → 隐私与安全性」点击「仍要打开」；若提示「已损坏」，在终端执行 `xattr -cr "/Applications/Remote Control.app"` 后再打开。'
+              echo '> **macOS 安装**：Apple Silicon 选 `arm64`，Intel 选 `x86_64`。解压后将 `Remote Control.app` 拖入「应用程序」。'
+              if [[ "$MAC_STATUS" == notarized ]]; then
+                echo '> 两个架构均通过 Developer ID 签名和 Apple 公证，直接打开即可。'
+              elif [[ "$MAC_STATUS" == signed ]]; then
+                echo '> 已使用 Developer ID 签名，但未经 Apple 公证。若系统拦截，建议改用已公证版本。'
+              elif [[ "$MAC_STATUS" == ad-hoc ]]; then
+                echo '> 此测试包只有 ad-hoc 签名，未经 Apple 公证。仅在已独立核实来源和完整性后，才在「系统设置 → 隐私与安全性」为本应用选择「仍要打开」；若系统报告损坏或恶意软件，请勿运行。每次升级后须重新授予录屏和辅助功能权限，并退出重开应用。'
+              else
+                echo 'Missing macOS verification result; refusing to publish' >&2
+                exit 1
+              fi
             fi
             if [[ "${{ needs.plan.outputs.build_ios }}" == "true" ]]; then
               if [[ "${{ needs.plan.outputs.build_macos }}" == "true" ]]; then

@@ -11,7 +11,7 @@ mod qr;
 #[cfg_attr(target_os = "macos", path = "../mac/lobby_tray.rs")]
 mod tray;
 #[cfg(target_os = "macos")]
-pub(crate) use tray::{ViewerSocket, profile_id};
+pub(crate) use tray::{ViewerSocket, clear_hosting_indicator, profile_id, set_hosting_indicator};
 mod ui;
 
 use std::path::PathBuf;
@@ -169,8 +169,9 @@ fn leave_own_console(log: &std::path::Path) -> bool {
 
 #[cfg(target_os = "macos")]
 /// One lobby per data directory. Keep the returned file locked until shutdown;
-/// a second launch asks only that directory's tray to show its window.
-fn first_lobby(key: &std::path::Path) -> Result<Option<std::fs::File>> {
+/// a second launch asks only that directory's tray to show its window unless
+/// started with `--hidden` (e.g. LaunchAgent bootstrap while already in tray).
+fn first_lobby(key: &std::path::Path, hidden: bool) -> Result<Option<std::fs::File>> {
     use std::{fs::TryLockError, time::{Duration, Instant}};
 
     let path = crate::store::data_dir(key).join("lobby.lock");
@@ -182,7 +183,7 @@ fn first_lobby(key: &std::path::Path) -> Result<Option<std::fs::File>> {
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        if backend::PREVIEW || tray::open_running(key) || Instant::now() >= deadline {
+        if backend::PREVIEW || hidden || tray::open_running(key) || Instant::now() >= deadline {
             return Ok(None);
         }
         // A previous lobby might still be shutting down. Wait for its lock.
@@ -196,9 +197,10 @@ fn lobby_lock_excludes_other_keys_only_in_the_same_directory() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("rc-lobby-lock-{}", std::process::id()));
     let other = dir.join("other");
     std::fs::create_dir_all(&other)?;
-    assert!(first_lobby(&dir.join("missing/device.key")).is_err());
-    let first = first_lobby(&dir.join("custom.key"))?.unwrap();
-    let second = first_lobby(&other.join("custom.key"))?.unwrap();
+    assert!(first_lobby(&dir.join("missing/device.key"), false).is_err());
+    let first = first_lobby(&dir.join("custom.key"), false)?.unwrap();
+    assert!(first_lobby(&dir.join("custom.key"), true)?.is_none());
+    let second = first_lobby(&other.join("custom.key"), false)?.unwrap();
     let lock = std::fs::OpenOptions::new().write(true).open(dir.join("lobby.lock"))?;
     assert!(matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
     drop(first);
@@ -237,7 +239,7 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
-    let Some(_lobby_lock) = first_lobby(&key)? else { return Ok(()) };
+    let Some(_lobby_lock) = first_lobby(&key, a.hidden)? else { return Ok(()) };
     #[cfg(windows)]
     if leave_own_console(&log) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };

@@ -13,6 +13,7 @@
 #                    This is independent of Cargo's optimization profile.
 # RC_SIGN_IDENTITY   codesign identity. In debug mode, prefer the fixed
 #                    dev-cert.sh identity to keep TCC grants, else ad hoc.
+# RC_SIGN_KEYCHAIN   optional keychain for Developer ID release signing.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -41,6 +42,10 @@ case "$mode" in
         if [[ "$identity" != "Developer ID Application:"*[![:space:]]* ]]; then
             echo "release signing requires RC_SIGN_IDENTITY to start with 'Developer ID Application:' followed by a name" >&2
             exit 1
+        fi
+        sign_args=(--options runtime --timestamp --entitlements "$here/entitlements.plist")
+        if [[ -n "${RC_SIGN_KEYCHAIN:-}" ]]; then
+            sign_args+=(--keychain "$RC_SIGN_KEYCHAIN")
         fi
         ;;
     *) echo "RC_SIGN_MODE must be debug or release" >&2; exit 1 ;;
@@ -78,9 +83,9 @@ iconutil -c icns "$tmp/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns
 codesign --force --sign "$identity" ${sign_args[@]+"${sign_args[@]}"} --identifier com.rc.remote-control "$app"
 if [ "$mode" = release ]; then
     # Check the resolved leaf too; the supplied identity is only a search string.
-    codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.CN] = "Developer ID Application:"*' "$app"
+    codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[subject.CN] = "Developer ID Application:"*' "$app"
 else
-    codesign --verify --strict "$app"
+    codesign --verify --deep --strict "$app"
 fi
 
 # A pair of mv operations leaves a gap. Darwin's RENAME_SWAP atomically
@@ -95,4 +100,4 @@ if renamex_np(src, dst, UInt32(flags)) != 0 {
     exit(1)
 }
 SWIFT
-echo "$dest ($version, mode: $mode, signed: $identity)"
+echo "$dest ($version, signing mode: $mode)"

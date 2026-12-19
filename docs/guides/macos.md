@@ -82,11 +82,29 @@ open "target/macos/Remote Control.app"          # 启动大厅
 
 ```bash
 cargo build --release -p remote-control
-RC_BUILD_VERSION=1.3.0 RC_SIGN_IDENTITY="Developer ID Application: …" \
+RC_SIGN_MODE=release RC_BUILD_VERSION=1.3.0 RC_SIGN_IDENTITY="Developer ID Application: …" \
   apps/remote-control/macos/make-app.sh target/release/remote-control
 ```
 
-`make-app.sh` 会写入 `Info.plist`（`com.rc.remote-control`）、用 `assets/icon.ico` 生成图标，再做代码签名。不设 `RC_SIGN_IDENTITY` 时，若本机运行过 `macos/dev-cert.sh` 就用它生成的固定开发证书，否则用 ad hoc 签名（`-`）。
+脚本写入 `Info.plist`（`com.rc.remote-control`）、生成图标并签名。默认 `RC_SIGN_MODE=debug`，优先使用固定开发证书，没有则回退到 ad-hoc（`-`）；发布时必须显式选 `release`，可用 `RC_SIGN_KEYCHAIN` 指定专用钥匙串。发布签名启用 hardened runtime 和安全时间戳，并验证 Developer ID Application 证书；两种模式均须通过 `codesign --verify --deep --strict` 才替换旧包。手工运行上述脚本只会签名，不会完成公证。
+
+### CI 签名与公证
+
+在 GitHub Actions 的 Secrets 中配置下列值；不要把证书、密钥或密码提交到仓库。
+
+| 用途 | 所需 Secrets（每行须配齐） |
+| --- | --- |
+| Developer ID 签名 | `MACOS_CERT_P12_B64`（含私钥的 .p12，以 Base64 编码）、`MACOS_CERT_PASSWORD`、`MACOS_SIGN_IDENTITY`（完整 Developer ID Application 名称） |
+| 公证：App Store Connect 团队 API Key | `MACOS_NOTARY_KEY_B64`（Base64 编码的 .p8）、`MACOS_NOTARY_KEY_ID`、`MACOS_NOTARY_ISSUER_ID` |
+| 公证：Apple ID | `MACOS_NOTARY_APPLE_ID`、`MACOS_NOTARY_PASSWORD`（App 专用密码，不是账户密码）、`MACOS_NOTARY_TEAM_ID` |
+
+两个架构各自构建和校验。签名凭据齐全时，CI 导入临时钥匙串，打包后再次严格校验签名。公证只对 Developer ID 包执行：优先使用完整 API Key 组合，否则使用完整 Apple ID 组合。CI 用 `ditto` 生成待提交 ZIP，等待 Apple 返回 `Accepted`，再把票据装订到应用并通过 `stapler validate`、`spctl -a -vv --type execute` 检查。最终下载包重新从已装订的应用生成。任一已启用门禁失败都停止出包，不降级；临时钥匙串、证书和密钥在清理步骤删除。
+
+下载前看发布说明，区分三种状态：
+
+- **Developer ID 已签名并公证**：下载相应架构的 ZIP（Apple Silicon：arm64；Intel：x86_64），解压，将应用拖到「应用程序」并打开。
+- **Developer ID 已签名，未公证**：两组公证凭据均未配齐。系统可能拒绝首次打开，建议使用已公证的版本。
+- **ad-hoc 测试包，未公证**：签名凭据未配齐，CI 会在日志和摘要中注明回退。仅在已独立核实来源与完整性后，才通过「系统设置 › 隐私与安全性 › 仍要打开」批准这个应用。若系统报告应用损坏或含恶意软件，请勿运行。**每次升级后都须在本机重新授予录屏和辅助功能权限**，然后退出并重新打开应用；旧版权限不会随新签名转移。
 
 **作主控**时可以直接运行裸二进制（`target/debug/remote-control view …`）。**作被控**时必须通过 `.app` 运行，因为 macOS 把权限授给 app 包，见下节。
 

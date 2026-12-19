@@ -437,7 +437,61 @@ fn queue_file_event(events: &mut Vec<FileUiEvent>, mut event: FileUiEvent) {
     events.push(event);
 }
 
+#[derive(Default)]
+struct AutostartStatus {
+    applied: Option<(bool, PathBuf)>,
+    last_error: Option<(bool, PathBuf, String)>,
+}
+
+impl AutostartStatus {
+    fn should_attempt(&self, want: bool, exe: &Path, explicit: bool) -> bool {
+        if explicit { return true; }
+        if self.applied.as_ref().is_some_and(|(w, p)| *w == want && p == exe) { return false; }
+        // Windows has no explicit lobby retry: preserve its service reconciliation.
+        !(cfg!(target_os = "macos")
+            && self.last_error.as_ref().is_some_and(|(w, p, _)| *w == want && p == exe))
+    }
+
+    fn failure(&mut self, want: bool, exe: &Path, error: &str) -> bool {
+        self.applied = None;
+        let key = (want, exe.to_owned(), error.to_owned());
+        if self.last_error.as_ref() == Some(&key) { return false; }
+        self.last_error = Some(key);
+        true
+    }
+
+    fn success(&mut self, want: bool, exe: PathBuf) {
+        self.applied = Some((want, exe));
+        self.last_error = None;
+    }
+}
+
+/// None means the snapshot hasn't caught up to the local `set boot` mutation yet.
+/// Once `applied_gen >= target`, consume the target generation and reconcile
+/// with `explicit = true` against the authoritative `snap.boot`.
+#[cfg(target_os = "macos")]
+fn take_boot_explicit(explicit_gen: &AtomicU64, applied_gen: u64) -> Option<bool> {
+    let target = explicit_gen.load(Ordering::SeqCst);
+    if target == 0 {
+        return Some(false);
+    }
+    if applied_gen < target {
+        return None;
+    }
+    match explicit_gen.compare_exchange(target, 0, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => Some(true),
+        Err(_) => None,
+    }
+}
+
 struct Sh {
+    /// Snapshot generation of the latest local `set boot` mutation (0 = none).
+    /// launchctl runs on the poll thread once `applied_snap_gen` catches up.
+    #[cfg(target_os = "macos")]
+    boot_explicit_gen: AtomicU64,
+    /// Latest `snap_gen` whose snapshot has been applied to `snap`.
+    #[cfg(target_os = "macos")]
+    applied_snap_gen: AtomicU64,
     key: PathBuf,
     lan: bool,
     /// The node always runs here, never the service's (tests).
@@ -721,15 +775,15 @@ impl Sh {
     /// the service starts with Windows (开机自动在线); otherwise not. On the
     /// Mac the lobby is the host: it starts at login as the setting says
     /// (once the node's settings are known), from where it is now.
-    fn sync_autostart(&self, last: &mut Option<(bool, PathBuf)>) {
+    fn sync_autostart(&self, status: &mut AutostartStatus) {
         let Ok(me) = install::live_exe() else { return };
         #[cfg(target_os = "macos")]
-        let want = {
+        let (want, applied) = {
             let s = self.snap.lock().unwrap();
             if s.me.is_empty() || PREVIEW {
                 return;
             }
-            s.boot
+            (s.boot, self.applied_snap_gen.load(Ordering::SeqCst))
         };
         #[cfg(not(target_os = "macos"))]
         let want = match install::service_exe() {
@@ -737,10 +791,18 @@ impl Sh {
             Some(_) => return,
             None => false,
         };
-        if last.as_ref().is_none_or(|(w, p)| *w != want || p != &me) {
-            match install::set_autostart(&me, want) {
-                Ok(()) => *last = Some((want, me)),
-                Err(e) => log!("lobby: start at logon: {e:#}"),
+        #[cfg(target_os = "macos")]
+        let Some(explicit) = take_boot_explicit(&self.boot_explicit_gen, applied) else { return };
+        #[cfg(not(target_os = "macos"))]
+        let explicit = false;
+        if !status.should_attempt(want, &me, explicit) { return; }
+        match install::set_autostart(&me, want) {
+            Ok(()) => status.success(want, me),
+            Err(e) => {
+                let text = format!("{e:#}");
+                if status.failure(want, &me, &text) || explicit {
+                    self.note(Tone::Err, format!("{}: {text}", crate::i18n::tr("登录自启设置失败", "Start at login failed")));
+                }
             }
         }
     }
@@ -752,12 +814,8 @@ impl Sh {
         let mut files_shown = self.shown.load(Ordering::SeqCst);
         let mut last_mode_check = Instant::now() - Duration::from_secs(10);
         let mut remote_failing: Option<Instant> = None;
-        let (mut last_autostart_check, mut autostart) = (Instant::now() - Duration::from_secs(60), None);
+        let (mut last_autostart_check, mut autostart) = (Instant::now() - Duration::from_secs(60), AutostartStatus::default());
         loop {
-            if last_autostart_check.elapsed() >= Duration::from_secs(5) && self.busy.lock().unwrap().is_none() {
-                last_autostart_check = Instant::now();
-                self.sync_autostart(&mut autostart);
-            }
             if last_mode_check.elapsed() >= Duration::from_secs(1) {
                 last_mode_check = Instant::now();
                 let running = self.refresh_service_cache() && !self.own_node;
@@ -839,10 +897,15 @@ impl Sh {
                             let transfer_started = !cur.files_active && s.files_active
                                 && !text.lines().any(|line| line == "file-text");
                             *cur = s;
+                            #[cfg(target_os = "macos")]
+                            self.applied_snap_gen.fetch_max(seq, Ordering::SeqCst);
                             drop(cur);
                             #[cfg(target_os = "macos")]
                             if transfer_started { super::tray::notify_transfer(); }
                             self.changed();
+                        } else {
+                            #[cfg(target_os = "macos")]
+                            self.applied_snap_gen.fetch_max(seq, Ordering::SeqCst);
                         }
                     }
                 }
@@ -861,6 +924,14 @@ impl Sh {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            let requested = self.boot_explicit_gen.load(Ordering::SeqCst) != 0;
+            #[cfg(not(target_os = "macos"))]
+            let requested = false;
+            if (requested || last_autostart_check.elapsed() >= Duration::from_secs(5)) && self.busy.lock().unwrap().is_none() {
+                last_autostart_check = Instant::now();
+                self.sync_autostart(&mut autostart);
+            }
             // Hidden in the tray, nothing shows the snapshot (`set_visible`
             // refreshes it when the window shows): look once a second.
             let visible = self.visible.load(Ordering::SeqCst);
@@ -875,6 +946,10 @@ impl Backend {
         let sh = Arc::new(Sh {
             key,
             lan,
+            #[cfg(target_os = "macos")]
+            boot_explicit_gen: AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            applied_snap_gen: AtomicU64::new(0),
             own_node,
             view_args,
             #[cfg(windows)]
@@ -954,8 +1029,16 @@ impl Backend {
                     b.control(id, &name);
                     return "ok\t".into();
                 }
+                b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
                 match b.sh.request(req) {
-                    Ok(t) => format!("ok\t{t}"),
+                    Ok(t) => {
+                        #[cfg(target_os = "macos")]
+                        if matches!(req, "set\tboot\t0" | "set\tboot\t1") {
+                            let target = b.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            b.sh.boot_explicit_gen.fetch_max(target, Ordering::SeqCst);
+                        }
+                        format!("ok\t{t}")
+                    }
                     Err(e) => format!("err\t{e:#}"),
                 }
             });
@@ -1070,8 +1153,14 @@ impl Backend {
             return;
         }
         self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
-        if let Err(e) = self.sh.request(line) {
+        let reply = self.sh.request(line);
+        if let Err(e) = &reply {
             self.sh.note(Tone::Err, format!("{e:#}"));
+        }
+        #[cfg(target_os = "macos")]
+        if !PREVIEW && reply.is_ok() && matches!(line, "set\tboot\t0" | "set\tboot\t1") {
+            let target = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            self.sh.boot_explicit_gen.fetch_max(target, Ordering::SeqCst);
         }
         self.refresh();
     }
@@ -1261,6 +1350,8 @@ impl Backend {
                     crate::theme::set_axes(s.theme_axes);
                 }
                 *cur = s;
+                #[cfg(target_os = "macos")]
+                self.sh.applied_snap_gen.fetch_max(seq, Ordering::SeqCst);
             }
         }
         self.sh.changed();
@@ -2082,6 +2173,55 @@ mod tests {
         assert_eq!(cached_hevc_hint(Some(&3), &[]), Some(3));
         assert_eq!(cached_hevc_hint(Some(&3), &["--hevc-caps".into(), "1".into()]), None);
         assert_eq!(cached_hevc_hint(Some(&3), &["--hevc-caps=1".into()]), None);
+    }
+
+    #[test]
+    fn autostart_errors_deduplicate_by_preference_exe_and_message_until_success() {
+        let mut s = AutostartStatus::default();
+        let a = Path::new("/a");
+        let b = Path::new("/b");
+        assert!(s.failure(true, a, "denied"));
+        assert!(!s.failure(true, a, "denied"));
+        assert!(s.failure(false, a, "denied"));
+        assert!(s.failure(false, b, "denied"));
+        assert!(s.failure(false, b, "other"));
+        s.success(false, b.into());
+        assert!(s.failure(false, b, "other"));
+        assert!(s.applied.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn autostart_failed_tuple_waits_for_explicit_retry_or_changed_inputs() {
+        let mut s = AutostartStatus::default();
+        let a = Path::new("/a");
+        let b = Path::new("/b");
+        assert!(s.should_attempt(true, a, false));
+        assert!(s.failure(true, a, "denied"));
+        assert!(!s.should_attempt(true, a, false));
+        assert!(s.should_attempt(true, a, true));
+        assert!(s.should_attempt(false, a, false));
+        assert!(s.should_attempt(true, b, false));
+        s.success(false, b.into());
+        assert!(!s.should_attempt(false, b, false));
+        assert!(s.should_attempt(true, a, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn boot_explicit_gen_waits_for_applied_snapshot_and_is_consumed_once() {
+        let explicit_gen = AtomicU64::new(0);
+        assert_eq!(take_boot_explicit(&explicit_gen, 0), Some(false));
+        explicit_gen.store(5, Ordering::SeqCst);
+        assert_eq!(take_boot_explicit(&explicit_gen, 4), None);
+        assert_eq!(explicit_gen.load(Ordering::SeqCst), 5);
+        assert_eq!(take_boot_explicit(&explicit_gen, 5), Some(true));
+        assert_eq!(explicit_gen.load(Ordering::SeqCst), 0);
+        assert_eq!(take_boot_explicit(&explicit_gen, 5), Some(false));
+        // Even if a later snapshot jumps past target (e.g. concurrent flip), it is still consumed.
+        explicit_gen.store(6, Ordering::SeqCst);
+        assert_eq!(take_boot_explicit(&explicit_gen, 9), Some(true));
+        assert_eq!(explicit_gen.load(Ordering::SeqCst), 0);
     }
 
     #[test]
