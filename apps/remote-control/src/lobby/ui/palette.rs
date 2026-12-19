@@ -338,6 +338,7 @@ pub(super) mod ic {
     pub const FOLDER: char = '\u{E8B7}';
     pub const TEXT: char = '\u{E8E4}';
     pub const KEYBOARD: char = '\u{E765}';
+    pub const PLUGIN: char = '\u{EA86}';
 }
 
 /// macOS: no Segoe icons; Unicode symbols from Apple Symbols / Arial Unicode instead.
@@ -380,6 +381,7 @@ pub(super) mod ic {
     pub const FOLDER: char = '\u{25A3}';
     pub const TEXT: char = '\u{2261}';
     pub const KEYBOARD: char = '\u{2328}';
+    pub const PLUGIN: char = '\u{25C8}';
 }
 
 

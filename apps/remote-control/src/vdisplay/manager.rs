@@ -616,7 +616,7 @@ impl VirtualDisplayManager {
     ) -> Result<VirtualDisplayInfo> {
         let _op = self.inner.op_lock.lock().unwrap();
         if !vdisplay_driver::driver_installed() {
-            bail!("未安装虚拟屏驱动（请先运行 vdisplay install 或在设置页安装）");
+            bail!("未安装虚拟屏驱动（请先运行 vdisplay install 或在插件页安装）");
         }
         let slot = {
             let st = self.inner.state.lock().unwrap();

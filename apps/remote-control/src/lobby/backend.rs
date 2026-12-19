@@ -196,6 +196,7 @@ fn preview_snap() -> String {
     let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
     let mut t = format!("me\t{}\t0\t{}\n", id(9), crate::discovery::local_device_form());
     t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\n");
+    t.push_str("easytier\t运行中 · 2 个节点，其中 1 个直连\t1\n");
     t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
     t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
     // (n, listed, auto, status, rtt, path, on_lan, name, ask, phone, form)
@@ -215,6 +216,7 @@ fn preview_snap() -> String {
     for (n, listed, auto, st, rtt, path, lan, name, ask, phone, form) in devs {
         t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\n", id(n)));
     }
+    t.push_str(&format!("dev\t{}\t0\t0\troom\tonline\t18.0\t1\t0\t客厅电脑\t-\t0\t1\n", id(10)));
     if std::env::var_os("RC_PREVIEW_STATES").is_some() {
         t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\t1\n", id(7)));
         t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\t2\n", id(8)));

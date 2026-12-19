@@ -1245,28 +1245,46 @@ pub(super) fn set_para(ui: &mut egui::Ui, text: &str, font: FontId, color: Color
 /// `dim` in the third text colour with a `hide` link at the end of its
 /// line. Returns whether the link was clicked.
 pub(super) fn set_band(ui: &mut egui::Ui, body: &str, color: Color32, dim: &str, hide: &str) -> bool {
+    set_band_with_link(ui, body, color, dim, hide, None).0
+}
+
+/// Same as `set_band`, with an optional external link aligned inline beside `hide`.
+pub(super) fn set_band_with_link(
+    ui: &mut egui::Ui,
+    body: &str,
+    color: Color32,
+    dim: &str,
+    hide: &str,
+    link: Option<(&str, &str)>,
+) -> (bool, bool) {
     let c = pal();
     let w = ui.available_width();
     let text_w = w - 48.0 - 16.0;
+    let right_reserve = if link.is_some() { 160.0 } else { 80.0 };
     let g = set_text(ui, body, font(13.0), color, 18.85, text_w);
-    let d = (!dim.is_empty()).then(|| set_text(ui, dim, font(13.0), c.text3, 18.85, text_w - 80.0));
+    let d = (!dim.is_empty()).then(|| set_text(ui, dim, font(13.0), c.text3, 18.85, (text_w - right_reserve).max(120.0)));
     let row_h = d.as_ref().map_or(0.0, |d| d.size().y).max(26.0);
     let gh = g.size().y;
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 10.0 + gh + row_h + 12.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 10.0 + gh + 4.0 + row_h + 10.0), Sense::hover());
     set_row_fill(ui, rect, 1.0);
     ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.sep));
     let x = rect.left() + 48.0;
     ui.painter().galley(pos2(x, rect.top() + 10.0), g, color);
-    let row = Rect::from_min_size(pos2(x, rect.top() + 10.0 + gh), vec2(rect.right() - 16.0 - x, row_h));
+    let row = Rect::from_min_size(pos2(x, rect.top() + 10.0 + gh + 4.0), vec2(rect.right() - 16.0 - x, row_h));
     if let Some(d) = d {
-        ui.painter().galley(pos2(x, row.bottom() - d.size().y), d, c.text3);
+        ui.painter().galley(pos2(x, row.center().y - d.size().y / 2.0), d, c.text3);
     }
     let mut hit = false;
-    ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Max)), |ui| {
+    let mut link_hit = false;
+    ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
         hit = Btn::new(hide).look(Look::Link).height(26.0).show(ui).clicked();
+        if let Some((label, url)) = link {
+            link_hit = set_head_link(ui, label, url).clicked();
+        }
     });
     ui.advance_cursor_after_rect(rect);
-    hit
+    (hit, link_hit)
 }
 
 /// The line that adds one more (`.item.add`), its icon `indent` in: bold,

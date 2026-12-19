@@ -19,7 +19,10 @@ pub use cli::{CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, cp_with_opts, exec_wit
 #[cfg(win_mac_desktop)]
 pub use cli::{shot, ui, windows};
 #[cfg(win_mac_desktop)]
-pub use skill::{SkillState, install_skill, skill_state, uninstall_skill};
+pub use skill::{
+    SkillState, SkillStates, SkillTarget, install_skill, install_skill_target, render_skill,
+    skill_states, uninstall_skill_target, update_installed_skills,
+};
 pub use client::devices;
 pub use host::{ServeOutcome, serve};
 pub use protocol::{ALPN, ERROR, OPEN, Open, ShellKind, WAITING, What, encode_hex_32, frame, read_frame, read_frame_io, write_frame, write_frame_io};
@@ -47,7 +50,10 @@ mod tests {
     use crate::i18n::tr;
     use crate::term_proc::{self, Pty};
     use cli::remote_side;
-    use skill::{SkillState, install_skill_in, skill_state_in, uninstall_skill_in};
+    use skill::{
+        SkillState, SkillTarget, install_skill_in, install_skill_target_in, skill_states_in,
+        uninstall_skill_in, uninstall_skill_target_in, update_installed_skills_in,
+    };
     use protocol::dest;
 
     #[test]
@@ -176,19 +182,40 @@ mod tests {
         let exe_b = Path::new(r"C:\b\remote-control.exe");
 
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(skill_state_in(&home, exe_a), SkillState::NotInstalled);
+        assert_eq!(skill_states_in(&home, exe_a).aggregate(), SkillState::NotInstalled);
 
+        // Installing only Claude Code keeps Agents untouched and reports Installed overall.
+        assert_eq!(install_skill_target_in(&home, exe_a, SkillTarget::Claude).unwrap(), "~/.claude/skills");
+        let s = skill_states_in(&home, exe_a);
+        assert_eq!(s.claude, SkillState::Installed);
+        assert_eq!(s.agents, SkillState::NotInstalled);
+        assert_eq!(s.aggregate(), SkillState::Installed);
+
+        // Updating installed targets only updates Claude Code and does not create .agents.
+        assert_eq!(skill_states_in(&home, exe_b).aggregate(), SkillState::Outdated);
+        assert_eq!(update_installed_skills_in(&home, exe_b).unwrap(), "~/.claude/skills");
+        let s = skill_states_in(&home, exe_b);
+        assert_eq!(s.claude, SkillState::Installed);
+        assert_eq!(s.agents, SkillState::NotInstalled);
+
+        // Full install writes both targets.
         let where_msg = install_skill_in(&home, exe_a).unwrap();
-        assert_eq!(where_msg, format!(r"~\.claude\skills{}~\.agents\skills", tr(" 和 ", " and ")));
-        assert_eq!(skill_state_in(&home, exe_a), SkillState::Installed);
-        assert_eq!(skill_state_in(&home, exe_b), SkillState::Outdated);
+        assert_eq!(where_msg, format!("~/.claude/skills{}~/.agents/skills", tr(" 和 ", " and ")));
+        let s = skill_states_in(&home, exe_a);
+        assert_eq!(s.claude, SkillState::Installed);
+        assert_eq!(s.agents, SkillState::Installed);
+        assert_eq!(s.aggregate(), SkillState::Installed);
+        assert_eq!(skill_states_in(&home, exe_b).aggregate(), SkillState::Outdated);
 
-        // Removing one target leaves it Outdated; uninstalling cleans up the rest.
-        std::fs::remove_file(home.join(".claude").join("skills").join("remote-control").join("SKILL.md")).unwrap();
-        assert_eq!(skill_state_in(&home, exe_a), SkillState::Outdated);
+        // Uninstalling a single target leaves the other Installed.
+        uninstall_skill_target_in(&home, SkillTarget::Claude).unwrap();
+        let s = skill_states_in(&home, exe_a);
+        assert_eq!(s.claude, SkillState::NotInstalled);
+        assert_eq!(s.agents, SkillState::Installed);
+        assert_eq!(s.aggregate(), SkillState::Installed);
 
         uninstall_skill_in(&home).unwrap();
-        assert_eq!(skill_state_in(&home, exe_a), SkillState::NotInstalled);
+        assert_eq!(skill_states_in(&home, exe_a).aggregate(), SkillState::NotInstalled);
         uninstall_skill_in(&home).unwrap();
 
         let _ = std::fs::remove_dir_all(&home);
