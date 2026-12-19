@@ -175,7 +175,12 @@ pub fn lock_screen_shown() -> bool {
     if session_locked(enabled()) == Some(true) {
         return true;
     }
-    match open_input(false) {
+    is_winlogon_desktop()
+}
+
+/// Whether the current input desktop is strictly `Winlogon`.
+pub fn is_winlogon_desktop() -> bool {
+    match open_input(true) {
         Ok((d, name)) => {
             unsafe {
                 let _ = CloseDesktop(d);

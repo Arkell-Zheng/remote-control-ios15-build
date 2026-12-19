@@ -1177,6 +1177,7 @@ impl<'a> Item<'a> {
         let x = rect.left() + TEXT_X;
         let y = rect.center().y - text_h / 2.0;
         p.galley(pos2(x, y), title, c.text);
+        let mut badge_extra = 0.0;
         if let Some((tag, bg, fg)) = self.title_badge {
             let g = p.layout_no_wrap(tag.to_string(), font(10.5), fg);
             let bw = g.size().x + 14.0;
@@ -1185,6 +1186,7 @@ impl<'a> Item<'a> {
             let by = y + (title_h - bh) / 2.0;
             p.rect_filled(Rect::from_min_size(pos2(bx, by), vec2(bw, bh)), bh / 2.0, bg);
             p.galley(pos2(bx + 7.0, by + 1.0), g, fg);
+            badge_extra = bw + 6.0;
         }
         let id_response = id_label.map(|g| {
             let at = Rect::from_min_size(pos2(x, y + title_h), vec2(g.size().x + 21.0, 18.0));
@@ -1204,7 +1206,7 @@ impl<'a> Item<'a> {
         }
         // A 17px ring with "?": brighter under the pointer or while open (.2s).
         let info = self.info.map(|(open, name)| {
-            let at = Rect::from_min_size(pos2(x + title_w + 7.0, y + (title_line - 17.0) / 2.0), Vec2::splat(17.0));
+            let at = Rect::from_min_size(pos2(x + title_w + 7.0 + badge_extra, y + (title_line - 17.0) / 2.0), Vec2::splat(17.0));
             let r = ui.interact(at, resp.id.with("info"), Sense::click());
             r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, open, name));
             let k = w_anim(ui.ctx(), r.id.with("hot"), (open || r.hovered()) as u8 as f32, 0.2, W_CSS_EASE);

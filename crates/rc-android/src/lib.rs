@@ -462,6 +462,36 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_lock_state(&self, token: u64, locked: bool, can_unlock: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(
+                obj,
+                "onLockState",
+                "(JZZ)V",
+                &[
+                    JValue::Long(token as jlong),
+                    JValue::Bool(if locked { 1 } else { 0 }),
+                    JValue::Bool(if can_unlock { 1 } else { 0 }),
+                ],
+            );
+        });
+    }
+
+    fn on_unlock_result(&self, token: u64, ok: bool, reason: u8) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(
+                obj,
+                "onUnlockResult",
+                "(JZI)V",
+                &[
+                    JValue::Long(token as jlong),
+                    JValue::Bool(if ok { 1 } else { 0 }),
+                    JValue::Int(reason as jint),
+                ],
+            );
+        });
+    }
+
     fn on_vdisplay_pref(&self, token: u64, pref_json: &str) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(pref_json) {
@@ -1093,6 +1123,22 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendText(
         && let Some(eng) = get_engine()
     {
         eng.send_text(&s);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendUnlock(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    secret: JString<'_>,
+    is_pin: jboolean,
+    auto: jboolean,
+) {
+    let s = jstr(&mut env, secret);
+    if !s.is_empty()
+        && let Some(eng) = get_engine()
+    {
+        eng.send_unlock(s, is_pin != 0, auto != 0);
     }
 }
 

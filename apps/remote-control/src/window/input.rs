@@ -119,6 +119,36 @@ pub(super) fn clear_router() {
     });
 }
 
+static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
+    REMOTE_CAN_UNLOCK.store(locked && can_unlock, Ordering::Release);
+}
+
+pub fn remote_can_unlock() -> bool {
+    REMOTE_CAN_UNLOCK.load(Ordering::Acquire)
+}
+
+/// Sends the locally saved DPAPI unlock credential for the current host (manual trigger).
+pub fn request_manual_unlock() -> bool {
+    #[cfg(windows)]
+    {
+        let Some(dev_id) = crate::quality::current_device_id() else { return false };
+        let Some((mut secret, meta)) = crate::unlock_vault::decrypt(&dev_id) else { return false };
+        send(Msg::Unlock {
+            secret: std::mem::take(&mut secret),
+            is_pin: meta.is_pin,
+            auto: false,
+        });
+        crate::unlock_vault::wipe_string(&mut secret);
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Ctrl+Alt+Del on the host (needs its service).
 pub fn send_sas() {
     send(Msg::ReleaseAll);

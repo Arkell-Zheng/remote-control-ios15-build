@@ -159,6 +159,34 @@ pub(super) struct GamepadUi {
     err_open: bool,
 }
 
+#[cfg(windows)]
+pub(super) struct AutoUnlockUi {
+    expanded: bool,
+    info_open: bool,
+    loaded: bool,
+    meta: std::collections::BTreeMap<String, crate::unlock_vault::VaultMeta>,
+    editing_id: Option<String>,
+    secret: String,
+    is_pin: bool,
+    auto: bool,
+}
+
+#[cfg(windows)]
+impl Default for AutoUnlockUi {
+    fn default() -> Self {
+        Self {
+            expanded: false,
+            info_open: false,
+            loaded: false,
+            meta: std::collections::BTreeMap::new(),
+            editing_id: None,
+            secret: String::new(),
+            is_pin: true,
+            auto: true,
+        }
+    }
+}
+
 /// 统一的「展开 / 收起」胶囊按钮，宽度锁定为两者较大值，切换时不抖动。
 fn expand_pill_btn(ui: &mut egui::Ui, open: bool) -> egui::Response {
     let open_lbl = tr("展开", "Expand");
@@ -285,6 +313,11 @@ impl App {
                     .first(true)
                     .show(ui, |_| {});
             });
+        }
+        #[cfg(windows)]
+        {
+            ui.add_space(12.0);
+            self.auto_unlock_plugin_card(ui, snap);
         }
         if !snap.host_only {
             ui.add_space(12.0);
@@ -1166,6 +1199,256 @@ impl App {
 
         if open_repo && let Err(e) = crate::doctor::open_shell_target(VIGEMBUS_REPO_URL) {
             self.toast(Tone::Warn, format!("{e:#}"));
+        }
+    }
+
+    #[cfg(windows)]
+    fn auto_unlock_plugin_card(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        if !self.auto_unlock.loaded {
+            self.auto_unlock.meta = crate::unlock_vault::list_meta();
+            self.auto_unlock.loaded = true;
+        }
+        let mut toast_msg: Option<(Tone, String)> = None;
+        let mut set_remote_unlock: Option<bool> = None;
+
+        group(ui, |ui| {
+            let c = pal();
+            let host_on = snap.service && snap.allow_remote_unlock;
+            let saved_n = self.auto_unlock.meta.len();
+            let summary = if host_on && saved_n > 0 {
+                if is_en() {
+                    format!("Host unlock ON · {saved_n} saved device(s)")
+                } else {
+                    format!("本机已开启 · 已保存 {saved_n} 台设备凭据")
+                }
+            } else if host_on {
+                tr("本机已允许「我的设备」在锁屏时自动解锁", "Host allows \"My Devices\" to unlock on lock screen").to_string()
+            } else if saved_n > 0 {
+                if is_en() {
+                    format!("{saved_n} saved device credential(s)")
+                } else {
+                    format!("已保存 {saved_n} 台设备解锁凭据")
+                }
+            } else {
+                tr("连入已锁屏的 Windows 电脑时自动解锁（凭据仅本地加密存储）", "Auto-unlock locked Windows PCs on connect (credentials encrypted locally)").to_string()
+            };
+
+            let mut line = Item::new(Lead::Icon(ic::LOCK), tr("自动解锁", "Auto-Unlock"))
+                .desc(&summary)
+                .first(true)
+                .right_width(140.0)
+                .title_info(self.auto_unlock.info_open, tr("自动解锁说明", "About auto-unlock"));
+            if host_on || saved_n > 0 {
+                line = line.title_badge(
+                    if host_on { tr("已启用", "On") } else { tr("已配置", "Ready") },
+                    c.green_tint,
+                    c.green,
+                );
+            } else {
+                line = line.title_badge(tr("未启用", "Off"), c.fill, c.text2);
+            }
+
+            let info = line.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if expand_pill_btn(ui, self.auto_unlock.expanded).clicked() {
+                    self.auto_unlock.expanded = !self.auto_unlock.expanded;
+                }
+            });
+            if info.is_some_and(|r| r.clicked()) {
+                self.auto_unlock.info_open = !self.auto_unlock.info_open;
+            }
+
+            reveal(ui, Id::new("unlock-help"), self.auto_unlock.info_open, 0.0, |ui| {
+                if set_band(
+                    ui,
+                    tr(
+                        "· 凭据使用 Windows DPAPI 仅加密保存在当前控制端本机，绝不上传或写入被控端硬盘\n· 支持 Windows Hello PIN、Microsoft 账号密码与本地密码，连入锁屏桌面时自动解锁\n· 被控端需安装后台服务、开启此开关，且仅对「我的设备」免确认连接生效",
+                        "· Credentials are encrypted locally with Windows DPAPI on the controller only — never synced or stored on the host\n· Supports Windows Hello PIN, Microsoft account, and local passwords\n· Host requires background service, this toggle enabled, and \"My Devices\" auto-accept",
+                    ),
+                    c.text2,
+                    tr("单次锁屏最多自动尝试 1 次，防止触发账号锁定", "Max 1 auto-attempt per lock cycle to prevent lockout"),
+                    tr("收起", "Hide"),
+                ) {
+                    self.auto_unlock.info_open = false;
+                }
+            });
+
+            reveal(ui, Id::new("unlock-drawer"), self.auto_unlock.expanded, 0.0, |ui| {
+                // 1. 作为被控端开关
+                let mut v = snap.service && snap.allow_remote_unlock;
+                let host_desc = if snap.service {
+                    tr("仅允许「我的设备」在锁屏状态下自动解锁本机", "Only \"My Devices\" can unlock this PC on the lock screen")
+                } else {
+                    tr("安装后台服务后可用", "Available after installing the background service")
+                };
+                Item::new(Lead::Icon(ic::SHIELD), tr("允许远程自动解锁本机", "Allow Remote Auto-Unlock"))
+                    .sub()
+                    .desc(host_desc)
+                    .enabled(snap.service)
+                    .show(ui, |ui| {
+                        if switch(ui, &mut v, snap.service, tr("允许远程自动解锁本机", "Allow Remote Auto-Unlock")).changed() {
+                            set_remote_unlock = Some(v);
+                        }
+                    });
+
+                // 2. 作为控制端：管理已配对 Windows 设备的解锁凭据
+                if !snap.host_only {
+                    let win_devs: Vec<_> = snap
+                        .devs
+                        .iter()
+                        .filter(|d| d.listed && !d.phone && d.platform == rc_proto::proto::PLATFORM_WINDOWS)
+                        .collect();
+                    drawer_section(ui, Margin { left: 48, right: 14, top: 8, bottom: 10 }, |ui| {
+                        ui.label(
+                            RichText::new(tr("已保存的 Windows 设备凭据（默认连入自动解锁）", "Saved Windows Device Credentials (auto-unlock on connect)"))
+                                .font(font(12.0))
+                                .color(c.text2),
+                        );
+                        ui.add_space(6.0);
+                        if win_devs.is_empty() {
+                            ui.label(
+                                RichText::new(tr("暂无已配对的 Windows 设备", "No paired Windows devices yet"))
+                                    .font(font(12.5))
+                                    .color(c.text3),
+                            );
+                        } else {
+                            for dev in win_devs {
+                                let dev_id = dev.id.to_string();
+                                let meta = self.auto_unlock.meta.get(&dev_id).cloned();
+                                let is_editing = self.auto_unlock.editing_id.as_deref() == Some(dev_id.as_str());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(RichText::new(&dev.name).font(font(13.0)).color(c.text));
+                                    let (tag_txt, tag_bg, tag_fg) = if let Some(m) = &meta {
+                                        let kind = if m.is_pin { "PIN" } else { tr("密码", "Password") };
+                                        let mode = if m.auto { tr("自动", "Auto") } else { tr("手动", "Manual") };
+                                        (format!("{kind} · {mode}"), c.green_tint, c.green)
+                                    } else {
+                                        (tr("未设置", "Not set").to_owned(), c.fill, c.text2)
+                                    };
+                                    Frame::NONE
+                                        .fill(tag_bg)
+                                        .corner_radius(6.0)
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(tag_txt).font(font(11.0)).color(tag_fg));
+                                        });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if meta.is_some() {
+                                            if Btn::new(tr("清除", "Clear")).look(Look::Danger).height(26.0).show(ui).clicked() {
+                                                match crate::unlock_vault::remove(&dev_id) {
+                                                    Ok(()) => {
+                                                        self.auto_unlock.meta = crate::unlock_vault::list_meta();
+                                                        if is_editing {
+                                                            crate::unlock_vault::wipe_string(&mut self.auto_unlock.secret);
+                                                            self.auto_unlock.editing_id = None;
+                                                        }
+                                                        toast_msg = Some((Tone::Info, tr("已清除解锁凭据", "Unlock credential cleared").into()));
+                                                    }
+                                                    Err(e) => toast_msg = Some((Tone::Err, format!("{e:#}"))),
+                                                }
+                                            }
+                                        }
+                                        let edit_lbl = if is_editing {
+                                            tr("取消", "Cancel")
+                                        } else if meta.is_some() {
+                                            tr("修改", "Edit")
+                                        } else {
+                                            tr("设置凭据", "Set Credential")
+                                        };
+                                        if Btn::new(edit_lbl).height(26.0).show(ui).clicked() {
+                                            crate::unlock_vault::wipe_string(&mut self.auto_unlock.secret);
+                                            if is_editing {
+                                                self.auto_unlock.editing_id = None;
+                                            } else {
+                                                self.auto_unlock.editing_id = Some(dev_id.clone());
+                                                self.auto_unlock.is_pin = meta.as_ref().map_or(true, |m| m.is_pin);
+                                                self.auto_unlock.auto = meta.as_ref().map_or(true, |m| m.auto);
+                                            }
+                                        }
+                                        if let Some(m) = &meta {
+                                            let mut auto_v = m.auto;
+                                            if switch(ui, &mut auto_v, true, tr("连入自动解锁", "Auto-unlock on connect")).changed() {
+                                                if let Err(e) = crate::unlock_vault::set_auto(&dev_id, auto_v) {
+                                                    toast_msg = Some((Tone::Err, format!("{e:#}")));
+                                                } else {
+                                                    self.auto_unlock.meta = crate::unlock_vault::list_meta();
+                                                }
+                                            }
+                                            ui.label(RichText::new(tr("连入自动", "Auto")).font(font(12.0)).color(c.text2));
+                                        }
+                                    });
+                                });
+                                if is_editing {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if Btn::new("PIN")
+                                            .look(if self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
+                                            .height(26.0)
+                                            .show(ui)
+                                            .clicked()
+                                        {
+                                            self.auto_unlock.is_pin = true;
+                                        }
+                                        if Btn::new(tr("密码", "Password"))
+                                            .look(if !self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
+                                            .height(26.0)
+                                            .show(ui)
+                                            .clicked()
+                                        {
+                                            self.auto_unlock.is_pin = false;
+                                        }
+                                        let edit = TextEdit::singleline(&mut self.auto_unlock.secret)
+                                            .password(true)
+                                            .hint_text(if self.auto_unlock.is_pin {
+                                                tr("输入 Windows Hello PIN", "Enter Windows Hello PIN")
+                                            } else {
+                                                tr("输入 Windows 登录密码", "Enter Windows password")
+                                            })
+                                            .desired_width(180.0);
+                                        ui.add(edit);
+                                        ui.checkbox(&mut self.auto_unlock.auto, tr("连入自动", "Auto"));
+                                        let can_save = !self.auto_unlock.secret.is_empty();
+                                        if Btn::new(tr("保存", "Save"))
+                                            .look(Look::Primary)
+                                            .enabled(can_save)
+                                            .height(26.0)
+                                            .show(ui)
+                                            .clicked()
+                                        {
+                                            let res = crate::unlock_vault::save(
+                                                &dev_id,
+                                                &self.auto_unlock.secret,
+                                                self.auto_unlock.is_pin,
+                                                self.auto_unlock.auto,
+                                            );
+                                            crate::unlock_vault::wipe_string(&mut self.auto_unlock.secret);
+                                            match res {
+                                                Ok(()) => {
+                                                    self.auto_unlock.editing_id = None;
+                                                    self.auto_unlock.meta = crate::unlock_vault::list_meta();
+                                                    toast_msg = Some((Tone::Ok, tr("已加密保存解锁凭据", "Unlock credential saved securely").into()));
+                                                }
+                                                Err(e) => toast_msg = Some((Tone::Err, format!("{e:#}"))),
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.add_space(6.0);
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+        if let Some(on) = set_remote_unlock {
+            self.b.act(&format!("set\tremote-unlock\t{}", on as u8));
+        }
+        if let Some((tone, msg)) = toast_msg {
+            self.toast(tone, msg);
         }
     }
 

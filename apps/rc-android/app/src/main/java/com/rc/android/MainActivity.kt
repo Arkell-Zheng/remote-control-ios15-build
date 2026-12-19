@@ -407,6 +407,7 @@ class MainActivity : ComponentActivity() {
                                     enter = fadeIn(tween(180)) + slideInHorizontally(tween(240)) { it / 3 },
                                     exit = fadeOut(tween(150)) + slideOutHorizontally(tween(200)) { it / 3 },
                                 ) {
+                                    val settingsDevices by vm.devices.collectAsState()
                                     SettingsScreen(
                                         localDeviceId = state.localDeviceId,
                                         customName = state.customName,
@@ -423,6 +424,11 @@ class MainActivity : ComponentActivity() {
                                         onRoomSave = vm::saveRoom,
                                         onRoomInstall = vm::installRoomPlugin,
                                         onRoomScan = { qrScannerOpen = true },
+                                        devices = settingsDevices,
+                                        unlockVaultMeta = state.unlockVaultMeta,
+                                        onSaveUnlockCredential = vm::saveUnlockCredential,
+                                        onSetUnlockAuto = vm::setUnlockAuto,
+                                        onClearUnlockCredential = vm::clearUnlockCredential,
                                         networkCheck = state.networkCheck,
                                         onRunNetworkCheck = { vm.runNetworkCheck(this@MainActivity, updater.currentVersion) },
                                         onCopyNetworkReport = { vm.copyNetworkReport(this@MainActivity) },
@@ -529,6 +535,7 @@ class MainActivity : ComponentActivity() {
                                     onTogglePrivacyScreen = { vm.togglePrivacyScreen() },
                                     onToggleAutoPrivacy = { vm.toggleAutoPrivacy() },
                                     onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
+                                    onUnlockNow = { vm.requestManualUnlock() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
                                     onMouseDelta = { dx, dy -> vm.sendMouseDelta(dx, dy) },

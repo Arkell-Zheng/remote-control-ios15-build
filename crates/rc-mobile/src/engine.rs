@@ -686,6 +686,8 @@ impl Callback for DesktopCallback {
         on_audio_state(session_token: u64, audio_json: &str);
         on_audio_pcm(session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
         on_privacy_screen_state(token: u64, on: bool, error: &str, allowed: bool);
+        on_lock_state(token: u64, locked: bool, can_unlock: bool);
+        on_unlock_result(token: u64, ok: bool, reason: u8);
         on_gamepad_rumble(session_token: u64, slot: i32, large_motor: i32, small_motor: i32);
         on_gamepad_driver_status(session_token: u64, status: i32, error: &str);
         on_clipboard(session_token: u64, format: u8, data: &[u8]);
@@ -2267,6 +2269,15 @@ impl Engine {
             s.send_input(Msg::TextInput {
                 text: text.to_string(),
             });
+        }
+    }
+
+    pub fn send_unlock(&self, secret: String, is_pin: bool, auto: bool) {
+        if secret.is_empty() {
+            return;
+        }
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::Unlock { secret, is_pin, auto });
         }
     }
 

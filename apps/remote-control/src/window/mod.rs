@@ -73,8 +73,8 @@ pub use displays::{
 #[allow(unused_imports)]
 pub use input::{
     HOOK_TEST_MARK, captured, disconnect, enable_lock_keys, gamepad_focus_state, lock_keys_enabled,
-    release_mouse_capture, release_remote_keys, request_game_mouse, send_chord, send_sas,
-    set_inject_loop_guard,
+    release_mouse_capture, release_remote_keys, remote_can_unlock, request_game_mouse, request_manual_unlock,
+    send_chord, send_sas, set_inject_loop_guard, set_remote_lock_state,
 };
 pub use placement::{fullscreen, initial_client_size, toggle_fullscreen};
 
