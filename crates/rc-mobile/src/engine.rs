@@ -744,7 +744,8 @@ impl Inner {
     }
 
     // Serialize invalidation with scan commits and endpoint swaps under the peers lock.
-    fn invalidate_lan(&self) {
+    fn invalidate_network(&self) {
+        net_util::invalidate_ipv6_detour_cache();
         let mut peers = self.peers.lock().unwrap();
         self.network_gen.fetch_add(1, Ordering::SeqCst);
         for p in peers.values_mut() {
@@ -1048,7 +1049,7 @@ impl Engine {
     /// new addresses). Android gives native code no such signal, so the app
     /// calls this from a `ConnectivityManager` callback.
     pub fn network_changed(&self) {
-        self.inner.invalidate_lan();
+        self.inner.invalidate_network();
         if !self.inner.is_background() {
             self.rt.spawn(refresh_network(self.inner.clone(), false));
         }
@@ -1061,7 +1062,7 @@ impl Engine {
     pub fn on_foreground(&self) {
         if self.inner.is_background() {
             // A network switch while suspended need not have delivered a callback.
-            self.inner.invalidate_lan();
+            self.inner.invalidate_network();
         }
         let was_background = self.inner.bg_tx.send_replace(false);
         self.inner.background_gen.fetch_add(1, Ordering::SeqCst);
@@ -2580,7 +2581,7 @@ async fn recheck_v6(inner: &Arc<Inner>) -> bool {
         return false;
     }
     // Sample after queueing. A switch during bind also invalidates the sample at commit.
-    let now = net_util::ipv6_detour().is_some();
+    let now = net_util::ipv6_detour_async().await.is_some();
     let missing = inner.endpoint.lock().unwrap().as_ref().is_none_or(Endpoint::is_closed);
     // Defer only a downgrade. An automatic session redials on this same endpoint,
     // and network_change alone cannot restore its missing IPv6 transport.
@@ -3656,29 +3657,18 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
         if wait_foreground(&mut bg_rx).await.is_none() {
             return;
         }
-        let own_relays = own_map_urls(&inner);
-        let (ep, addrs, relays, lan_fallback, token, existing_conn, key, event) = {
+        let (ep, existing_conn, mut token, mut key, mut event) = {
             let st = inner.store.lock().unwrap();
             let peers = inner.peers.lock().unwrap();
             // Gone, or deleted and added again (that entry has its own loop).
             let Some(p) = peers.get(&id).filter(|p| Arc::ptr_eq(&p.wake, &wake)) else { return };
-            let ttl = inner.lan_ttl();
-            let relays = p.dial_relays(&own_relays);
-            let lan_fallback: Vec<SocketAddr> = if relays.is_empty() {
-                p.lan_addr_with_ttl(ttl).into_iter().collect()
-            } else {
-                Vec::new()
-            };
             (
                 inner.endpoint.lock().unwrap().clone(),
-                p.candidate_addrs_with_ttl(ttl),
-                relays,
-                lan_fallback,
-                p.token,
                 p.conn
                     .as_ref()
                     .filter(|c| c.close_reason().is_none() && own == Some(c.stable_id()))
                     .cloned(),
+                p.token,
                 p.dial_key(),
                 wish_for(&st, &id, p),
             )
@@ -3691,6 +3681,23 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
         let conn = match existing_conn {
             Some(c) => c,
             None => {
+                let own_relays = own_map_urls(&inner);
+                let (addrs, relays, lan_fallback) = {
+                    let st = inner.store.lock().unwrap();
+                    let peers = inner.peers.lock().unwrap();
+                    let Some(p) = peers.get(&id).filter(|p| Arc::ptr_eq(&p.wake, &wake)) else { return };
+                    let ttl = inner.lan_ttl();
+                    let relays = p.dial_relays(&own_relays);
+                    let lan_fallback: Vec<SocketAddr> = if relays.is_empty() {
+                        p.lan_addr_with_ttl(ttl).into_iter().collect()
+                    } else {
+                        Vec::new()
+                    };
+                    token = p.token;
+                    key = p.dial_key();
+                    event = wish_for(&st, &id, p);
+                    (p.candidate_addrs_with_ttl(ttl), relays, lan_fallback)
+                };
                 if addrs.is_empty() && relays.is_empty() {
                     // Keep a pending deletion until an authenticated reply, even off-LAN.
                     tokio::select! {
@@ -4471,7 +4478,7 @@ mod keep_tests {
         let mut peer = PeerState::new();
         peer.lan = Some(("192.168.1.2:47820".parse().unwrap(), Instant::now()));
         inner.peers.lock().unwrap().insert(id, peer);
-        inner.invalidate_lan();
+        inner.invalidate_network();
         assert!(inner.peers.lock().unwrap()[&id].lan.is_none());
         assert!(!inner.current_network(generation));
         let _guard = inner.rebuild_lock.lock().await;

@@ -10,6 +10,7 @@
 //! [`PRIMARY_BACK_AFTER`].
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque},
     net::SocketAddr,
     sync::{Mutex, RwLock},
@@ -189,47 +190,65 @@ fn apply_relay_cooldown(c: &[Candidate], pick: usize, in_cooldown: bool) -> usiz
     }
 }
 
+fn in_tier(x: &Candidate, tier: u8) -> bool {
+    match tier {
+        // Live, not public, and not a primary that failed (or did so lately and carries nothing now).
+        0 => x.way != Way::PublicRelay && !x.stale && !(x.primary && (!x.healthy || (!x.settled && !x.current))),
+        1 => x.way != Way::PublicRelay && !x.stale,
+        2 => x.way != Way::PublicRelay,
+        3 => !x.stale,
+        _ => true,
+    }
+}
+
 /// The path to carry the data: see the module docs.
 pub fn choose(c: &[Candidate]) -> Option<usize> {
-    let pick_from = |keep: &dyn Fn(&Candidate) -> bool| -> Vec<usize> { (0..c.len()).filter(|&i| keep(&c[i])).collect() };
-    // Live, not public, and not a primary that failed (or did so lately and
-    // carries nothing now); else less picky.
-    let mut pool = pick_from(&|x| {
-        x.way != Way::PublicRelay && !x.stale && !(x.primary && (!x.healthy || (!x.settled && !x.current)))
-    });
-    if pool.is_empty() {
-        pool = pick_from(&|x| x.way != Way::PublicRelay && !x.stale);
+    if c.is_empty() {
+        return None;
     }
-    if pool.is_empty() {
-        pool = pick_from(&|x| x.way != Way::PublicRelay);
+    if c.len() == 1 {
+        return Some(0);
     }
-    if pool.is_empty() {
-        pool = pick_from(&|x| !x.stale);
-    }
-    if pool.is_empty() {
-        pool = (0..c.len()).collect();
-    }
+    let tier = (0..=4u8).find(|&t| c.iter().any(|x| in_tier(x, t)))?;
     // When a healthy, settled (or current) primary relay is available, only it
     // competes as an own-relay candidate so a faster backup relay cannot beat
     // a direct path only to be replaced post-hoc by the slower primary.
-    let is_usable_primary = |i: usize| {
-        c[i].way == Way::OwnRelay
-            && c[i].primary
-            && c[i].healthy
-            && !c[i].stale
-            && (c[i].current || c[i].settled)
+    let is_usable_primary = |x: &Candidate| {
+        x.way == Way::OwnRelay
+            && x.primary
+            && x.healthy
+            && !x.stale
+            && (x.current || x.settled)
     };
-    if pool.iter().copied().any(is_usable_primary) {
-        pool.retain(|&i| c[i].way != Way::OwnRelay || is_usable_primary(i));
-    }
+    let has_usable_primary = c.iter().any(|x| in_tier(x, tier) && is_usable_primary(x));
     // An ineligible relay must not hide a faster direct path.
-    if let Some(cur) = pool.iter().copied().find(|&i| c[i].current && c[i].way == Way::Direct) {
-        pool.retain(|&i| c[i].way == Way::Direct || relay_beats_direct(c[i].score, c[cur].score));
-    }
-    let lowest = |ix: &mut dyn Iterator<Item = usize>| ix.min_by(|&a, &b| c[a].score.total_cmp(&c[b].score));
-    let mut pick = lowest(&mut pool.iter().copied())?;
+    let cur_direct_score = c
+        .iter()
+        .find_map(|x| (in_tier(x, tier) && x.current && x.way == Way::Direct).then_some(x.score));
+    let in_pool = |i: usize| {
+        let x = &c[i];
+        if !in_tier(x, tier) {
+            return false;
+        }
+        if has_usable_primary && x.way == Way::OwnRelay && !is_usable_primary(x) {
+            return false;
+        }
+        if let Some(cur_score) = cur_direct_score
+            && x.way != Way::Direct
+            && !relay_beats_direct(x.score, cur_score)
+        {
+            return false;
+        }
+        true
+    };
+    let lowest = |pred: &dyn Fn(usize) -> bool| {
+        (0..c.len())
+            .filter(|&i| in_pool(i) && pred(i))
+            .min_by(|&a, &b| c[a].score.total_cmp(&c[b].score))
+    };
+    let mut pick = lowest(&|_| true)?;
     if c[pick].way != Way::Direct
-        && let Some(d) = lowest(&mut pool.iter().copied().filter(|&i| c[i].way == Way::Direct))
+        && let Some(d) = lowest(&|i| c[i].way == Way::Direct)
         && !clearly_better(c[pick].score, c[d].score)
     {
         pick = d;
@@ -238,12 +257,12 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
     // path (e.g. ZeroTier/Tailscale overlay) unless the latter is clearly better.
     if c[pick].way == Way::Direct
         && !c[pick].on_link
-        && let Some(l) = lowest(&mut pool.iter().copied().filter(|&i| c[i].way == Way::Direct && c[i].on_link && c[i].healthy && !c[i].stale))
+        && let Some(l) = lowest(&|i| c[i].way == Way::Direct && c[i].on_link && c[i].healthy && !c[i].stale)
         && !clearly_better(c[pick].score, c[l].score)
     {
         pick = l;
     }
-    if let Some(cur) = pool.iter().copied().find(|&i| c[i].current) {
+    if let Some(cur) = (0..c.len()).find(|&i| in_pool(i) && c[i].current) {
         let to_direct = c[pick].way == Way::Direct && c[cur].way != Way::Direct && !clearly_better(c[cur].score, c[pick].score);
         let to_on_link = c[pick].way == Way::Direct
             && c[pick].on_link
@@ -371,15 +390,42 @@ struct PrimaryHistory {
     bad_at: Option<Instant>,
 }
 
+#[derive(Debug, Default)]
+struct PreferState {
+    tracks: HashMap<u64, Track>,
+    /// Failure is local to a remote and a particular primary configuration.
+    primary_history: HashMap<(u64, EndpointId), PrimaryHistory>,
+    /// When each remote last switched between two own relays, for cooldown.
+    last_relay_switch: HashMap<EndpointId, Instant>,
+}
+
+impl PreferState {
+    fn primary_settled(&mut self, generation: u64, remote: EndpointId, paths: &[Candidate], now: Instant) -> bool {
+        self.primary_history.retain(|_, h| h.seen.or(h.bad_at).is_some_and(|at| now.duration_since(at) < FORGET_AFTER));
+        let key = (generation, remote);
+        if paths.iter().any(|p| p.primary) {
+            let h = self.primary_history.entry(key).or_default();
+            h.seen = Some(now);
+            if paths.iter().any(|p| p.primary && !p.healthy) {
+                h.bad_at = Some(now);
+            }
+            h.bad_at.is_none_or(|at| now.duration_since(at) >= PRIMARY_BACK_AFTER)
+        } else {
+            // A disappearing path is one failure, not a new one on every tick.
+            if let Some(h) = self.primary_history.get_mut(&key) && h.seen.take().is_some() {
+                h.bad_at = Some(now);
+            }
+            true // No primary to rate.
+        }
+    }
+}
+
 /// The path selector set on every endpoint; see the module docs.
 pub struct Prefer {
+    primary_snapshot: Option<Vec<RelayUrl>>,
     is_public: fn(&RelayUrl) -> bool,
     classify: Box<dyn Fn(SocketAddr) -> EgressKind + Send + Sync>,
-    tracks: Mutex<HashMap<u64, Track>>,
-    /// Failure is local to a remote and a particular primary configuration.
-    primary_history: Mutex<HashMap<(u64, EndpointId), PrimaryHistory>>,
-    /// When each remote last switched between two own relays, for cooldown.
-    last_relay_switch: Mutex<HashMap<EndpointId, Instant>>,
+    state: Mutex<PreferState>,
 }
 
 impl std::fmt::Debug for Prefer {
@@ -394,37 +440,45 @@ impl Prefer {
         Self::with_classifier(is_public, egress_kind)
     }
 
+    /// A session selector never consults the node's mutable primary list.
+    pub fn with_primary_snapshot(is_public: fn(&RelayUrl) -> bool, primary: Vec<RelayUrl>) -> Self {
+        Self { primary_snapshot: Some(primary), ..Self::new(is_public) }
+    }
+
+    fn primary_config(&self) -> (u64, Cow<'_, [RelayUrl]>) {
+        if let Some(primary) = &self.primary_snapshot {
+            return (0, Cow::Borrowed(primary));
+        }
+        let current = PRIMARY.read().unwrap_or_else(|e| e.into_inner());
+        (current.0, Cow::Owned(current.1.clone()))
+    }
+
+    fn relay_kind(&self, url: &RelayUrl, primary: &[RelayUrl]) -> (Way, bool) {
+        if (self.is_public)(url) {
+            (Way::PublicRelay, false)
+        } else {
+            (Way::OwnRelay, primary.iter().any(|p| same_relay(p, url)))
+        }
+    }
+
     pub(crate) fn with_classifier(
         is_public: fn(&RelayUrl) -> bool,
         classify: impl Fn(SocketAddr) -> EgressKind + Send + Sync + 'static,
     ) -> Self {
         Prefer {
+            primary_snapshot: None,
             is_public,
             classify: Box::new(classify),
-            tracks: Mutex::new(HashMap::new()),
-            primary_history: Mutex::new(HashMap::new()),
-            last_relay_switch: Mutex::new(HashMap::new()),
+            state: Mutex::new(PreferState::default()),
         }
     }
 
+    #[cfg(test)]
     fn primary_settled(&self, generation: u64, remote: EndpointId, paths: &[Candidate], now: Instant) -> bool {
-        let mut history = self.primary_history.lock().unwrap_or_else(|e| e.into_inner());
-        history.retain(|_, h| h.seen.or(h.bad_at).is_some_and(|at| now.duration_since(at) < FORGET_AFTER));
-        let key = (generation, remote);
-        if paths.iter().any(|p| p.primary) {
-            let h = history.entry(key).or_default();
-            h.seen = Some(now);
-            if paths.iter().any(|p| p.primary && !p.healthy) {
-                h.bad_at = Some(now);
-            }
-            h.bad_at.is_none_or(|at| now.duration_since(at) >= PRIMARY_BACK_AFTER)
-        } else {
-            // A disappearing path is one failure, not a new one on every tick.
-            if let Some(h) = history.get_mut(&key) && h.seen.take().is_some() {
-                h.bad_at = Some(now);
-            }
-            true // No primary to rate.
-        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .primary_settled(generation, remote, paths, now)
     }
 }
 
@@ -432,8 +486,8 @@ impl PathSelector for Prefer {
     fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
         let now = Instant::now();
         let current = ctx.current();
-        let (generation, primary) = PRIMARY.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+        let (generation, primary) = self.primary_config();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut paths = Vec::new();
         let mut cands: Vec<Candidate> = Vec::new();
         let mut meta: Vec<(bool, u64)> = Vec::new();
@@ -447,15 +501,17 @@ impl PathSelector for Prefer {
                 continue;
             }
             let (way, is_primary, on_link) = match psd.network_path().remote() {
-                Addr::Relay(url, _) if (self.is_public)(&url) => (Way::PublicRelay, false, false),
-                Addr::Relay(url, _) => (Way::OwnRelay, primary.iter().any(|p| same_relay(p, &url)), false),
+                Addr::Relay(url, _) => {
+                    let (way, primary) = self.relay_kind(&url, &primary);
+                    (way, primary, false)
+                }
                 Addr::Ip(sa) => (Way::Direct, false, (self.classify)(sa) == EgressKind::PhysicalOnLink),
                 _ => (Way::Direct, false, false),
             };
             let sent = s.sent_packets.saturating_sub(s.sent_plpmtud_probes);
             let lost = s.lost_packets.saturating_sub(s.lost_plpmtud_probes);
             let rx = s.udp_rx.datagrams;
-            let t = tracks.entry(psd.path_key()).or_insert_with(|| Track::new(now, rx));
+            let t = state.tracks.entry(psd.path_key()).or_insert_with(|| Track::new(now, rx));
             let (loss, d_sent) = t.record(now, sent, lost, rx);
             let fast = psd.fast_failover();
             let stale_after = if fast { STALE_AFTER_SESSION } else { STALE_AFTER };
@@ -487,17 +543,15 @@ impl PathSelector for Prefer {
                 meta.push((fast, d_sent));
             }
         }
-        tracks.retain(|_, t| now.duration_since(t.seen) < FORGET_AFTER);
-        drop(tracks);
-        let settled = remote.is_none_or(|r| self.primary_settled(generation, r, &cands, now));
+        state.tracks.retain(|_, t| now.duration_since(t.seen) < FORGET_AFTER);
+        let settled = remote.is_none_or(|r| state.primary_settled(generation, r, &cands, now));
         for c in cands.iter_mut().filter(|c| c.primary) {
             c.settled = settled;
         }
         let mut selection = PathSelection::none();
-        let mut last_switch = self.last_relay_switch.lock().unwrap_or_else(|e| e.into_inner());
-        last_switch.retain(|_, t| now.duration_since(*t) < FORGET_AFTER);
+        state.last_relay_switch.retain(|_, t| now.duration_since(*t) < FORGET_AFTER);
         let in_cooldown = remote
-            .and_then(|r| last_switch.get(&r))
+            .and_then(|r| state.last_relay_switch.get(&r))
             .is_some_and(|t| now.duration_since(*t) < RELAY_SWITCH_COOLDOWN);
         if let Some(raw_pick) = choose(&cands) {
             let i = apply_relay_cooldown(&cands, raw_pick, in_cooldown);
@@ -506,12 +560,11 @@ impl PathSelector for Prefer {
                     && cands[i].way == Way::OwnRelay
                     && cands.iter().any(|c| c.current && c.way == Way::OwnRelay)
                 {
-                    last_switch.insert(r, now);
+                    state.last_relay_switch.insert(r, now);
                 }
                 selection.set(&paths[i]);
             }
         }
-        drop(last_switch);
         selection
     }
 }
@@ -526,6 +579,31 @@ mod tests {
 
     fn p(ms: f64, current: bool, healthy: bool, settled: bool) -> Candidate {
         Candidate { primary: true, healthy, settled, ..c(Way::OwnRelay, ms, current) }
+    }
+
+    #[test]
+    fn primary_snapshots_choose_independently_across_node_changes() {
+        use super::{Prefer, RelayUrl, primary, set_primary};
+        let urls: [RelayUrl; 2] = ["https://a.test/".parse().unwrap(), "https://b.test/".parse().unwrap()];
+        let previous = primary();
+        let a = Prefer::with_primary_snapshot(|_| false, vec![urls[0].clone()]);
+        let b = Prefer::with_primary_snapshot(|_| false, vec![urls[1].clone()]);
+        assert_eq!(primary(), previous);
+        let pick = |s: &Prefer| {
+            let (_, primary) = s.primary_config();
+            choose(&urls.each_ref().map(|url| {
+                let (way, primary) = s.relay_kind(url, &primary);
+                Candidate { primary, ..c(way, 20.0, false) }
+            }))
+        };
+        let node = Prefer::new(|_| false);
+        for i in [0, 1] {
+            set_primary(vec![urls[i].clone()]);
+            assert_eq!(pick(&node), Some(i));
+            assert_eq!(pick(&a), Some(0));
+            assert_eq!(pick(&b), Some(1));
+        }
+        set_primary(previous);
     }
 
     #[test]

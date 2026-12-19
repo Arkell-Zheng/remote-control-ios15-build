@@ -26,8 +26,35 @@ fn http_builder(ca: &CaTlsConfig) -> Result<reqwest::ClientBuilder> {
     Ok(reqwest::Client::builder().tls_backend_preconfigured(tls).no_proxy())
 }
 
-fn http_with_timeout(ca: &CaTlsConfig, timeout: Duration) -> Result<reqwest::Client> {
-    http_builder(ca)?.timeout(timeout).build().context("HTTP client")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HttpMode { Request(Duration), Watch }
+
+fn http_client(ca: &CaTlsConfig, mode: HttpMode, route: Option<(&str, SocketAddr)>) -> Result<reqwest::Client> {
+    let build = || {
+        let builder = http_builder(ca)?;
+        let builder = match mode {
+            HttpMode::Request(timeout) => builder.timeout(timeout),
+            HttpMode::Watch => builder.connect_timeout(TIMEOUT).read_timeout(Duration::from_secs(2 * api::WATCH_BEAT + 5)),
+        };
+        match route {
+            Some((host, addr)) => builder.resolve(host, addr),
+            None => builder,
+        }.build().context("HTTP client")
+    };
+    let Some(trust) = crate::tls::pool_key(ca) else { return build() };
+    type Key = (crate::tls::PoolKey, HttpMode, Option<(String, SocketAddr)>);
+    static CLIENTS: std::sync::Mutex<std::collections::VecDeque<(Key, reqwest::Client)>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    // Resolver overrides and timeout policies are part of client identity too.
+    let key = (trust, mode, route.map(|(h, addr)| (h.to_owned(), addr)));
+    let mut clients = CLIENTS.lock().unwrap();
+    if let Some((_, client)) = clients.iter().find(|(k, _)| k == &key) {
+        return Ok(client.clone());
+    }
+    let client = build()?;
+    if clients.len() == 64 { clients.pop_front(); }
+    clients.push_back((key, client.clone()));
+    Ok(client)
 }
 
 async fn race_dual_stack<T, F, Fut>(relay: &RelayUrl, timeout: Duration, attempt: F) -> Result<Option<T>>
@@ -79,13 +106,14 @@ where
 
 async fn ready_http(
     relay: &RelayUrl,
-    builder: impl Fn() -> Result<reqwest::ClientBuilder>,
+    ca: &CaTlsConfig,
+    mode: HttpMode,
 ) -> Result<reqwest::Client> {
     let target = api_url(relay, "/ping");
     // Only the read-only probe races. The authenticated request uses the
     // winning client and can reuse its already verified connection.
     let client = race_dual_stack(relay, TIMEOUT, |host, addr| {
-        let client = builder()?.resolve(host, addr).build().context("HTTP client")?;
+        let client = http_client(ca, mode, Some((host, addr)))?;
         let target = target.clone();
         Ok(async move {
             client.get(target).timeout(TIMEOUT).send().await?.error_for_status()?.bytes().await?;
@@ -95,7 +123,7 @@ async fn ready_http(
     .await?;
     match client {
         Some(client) => Ok(client),
-        None => builder()?.build().context("HTTP client"),
+        None => http_client(ca, mode, None),
     }
 }
 
@@ -192,7 +220,7 @@ where
 /// `Err` only if the relay could not be reached; its answer is the inner result.
 async fn call(ca: CaTlsConfig, relay: RelayUrl, path: &'static str, request: String) -> Result<Result<String, Refusal>> {
     let url = api_url(&relay, path);
-    let client = ready_http(&relay, || Ok(http_builder(&ca)?.timeout(TIMEOUT))).await?;
+    let client = ready_http(&relay, &ca, HttpMode::Request(TIMEOUT)).await?;
     let res = client.post(&url).header(api::HEADER, request).send().await.with_context(|| format!("{relay}"))?;
     let ok = res.status().is_success();
     let body = res.text().await.with_context(|| format!("{relay}"))?;
@@ -296,11 +324,7 @@ pub async fn watch(relay: &[RelayUrl], device: &SecretKey, ca: &CaTlsConfig, syn
     let open = |u: RelayUrl| {
         let (ca, req) = (ca.clone(), req.clone());
         async move {
-            let client = ready_http(&u, || {
-                Ok(http_builder(&ca)?
-                    .connect_timeout(TIMEOUT)
-                    .read_timeout(Duration::from_secs(2 * api::WATCH_BEAT + 5)))
-            })
+            let client = ready_http(&u, &ca, HttpMode::Watch)
             .await?;
             let res = client.post(api_url(&u, api::WATCH_PATH)).header(api::HEADER, req).send().await.with_context(|| format!("{u}"))?;
             if res.status().is_success() {
@@ -343,7 +367,7 @@ pub async fn ping(relay: &[RelayUrl], ca: &CaTlsConfig) -> Result<RelayUrl> {
     let probe = |u: RelayUrl| {
         let ca = ca.clone();
         async move {
-            let client = ready_http(&u, || Ok(http_builder(&ca)?.timeout(TIMEOUT))).await?;
+            let client = ready_http(&u, &ca, HttpMode::Request(TIMEOUT)).await?;
             let res = client.get(api_url(&u, "/ping")).send().await.with_context(|| format!("{u}"))?;
             if !res.status().is_success() {
                 bail!("{u}: answered {}", res.status());
@@ -383,14 +407,14 @@ pub async fn ping_rtt_url(relay: &[RelayUrl], ca: &CaTlsConfig, timeout: Duratio
         let ca = ca.clone();
         async move {
             let rtt = race_dual_stack(&u, timeout, |host, addr| {
-                let client = http_builder(&ca)?.resolve(host, addr).timeout(timeout).build().context("HTTP client")?;
+                let client = http_client(&ca, HttpMode::Request(timeout), Some((host, addr)))?;
                 Ok(ping_one_client(client, u.clone()))
             })
             .await?;
             if let Some(rtt) = rtt {
                 return Ok(Ok(rtt));
             }
-            let client = http_with_timeout(&ca, timeout)?;
+            let client = http_client(&ca, HttpMode::Request(timeout), None)?;
             Ok(Ok(ping_one_client(client, u).await?))
         }
     };
@@ -459,7 +483,28 @@ mod tests {
 
     #[test]
     fn http_with_timeout_builds() {
-        assert!(http_with_timeout(&crate::tls::ca(), Duration::from_millis(500)).is_ok());
+        assert!(http_client(&crate::tls::ca(), HttpMode::Request(Duration::from_millis(500)), None).is_ok());
+    }
+
+    #[test]
+    fn pool_requires_fixed_roots_or_the_exact_approved_factory() {
+        use crate::tls::pool_key;
+        use rustls::pki_types::CertificateDer;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let root = |b| CertificateDer::from(vec![b]);
+        assert_ne!(pool_key(&CaTlsConfig::embedded()), pool_key(&CaTlsConfig::custom_roots([])));
+        assert_ne!(pool_key(&CaTlsConfig::embedded().with_extra_roots([root(1)])),
+                   pool_key(&CaTlsConfig::embedded().with_extra_roots([root(2)])));
+        assert_eq!(pool_key(&crate::tls::ca()), Some(crate::tls::PoolKey::AppPins));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let count = builds.clone();
+        let custom = CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
+            count.fetch_add(1, Ordering::Relaxed);
+            CaTlsConfig::embedded().server_cert_verifier(provider)
+        }));
+        assert!(pool_key(&custom).is_none());
+        for _ in 0..2 { http_client(&custom, HttpMode::Request(TIMEOUT), None).unwrap(); }
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

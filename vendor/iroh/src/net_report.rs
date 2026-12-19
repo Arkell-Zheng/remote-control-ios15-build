@@ -327,9 +327,8 @@ impl Client {
     ) -> Report {
         let now = Instant::now();
 
-        let mut do_full = is_major
-            || self.reports.next_full
-            || now.duration_since(self.reports.last_full) > FULL_REPORT_INTERVAL;
+        let reset_qad = is_major || self.reports.next_full;
+        let mut do_full = reset_qad || now.duration_since(self.reports.last_full) > FULL_REPORT_INTERVAL;
 
         debug!(%do_full, "net_report starting");
 
@@ -386,7 +385,7 @@ impl Client {
             .spawn_qad_probes(
                 &if_state,
                 enough_relays,
-                do_full,
+                reset_qad,
                 shutdown_token.child_token(),
             )
             .await;
@@ -484,7 +483,7 @@ impl Client {
         &mut self,
         if_state: &IfStateDetails,
         enough_relays: usize,
-        do_full: bool,
+        reset_qad: bool,
         shutdown_token: CancellationToken,
     ) -> Vec<(ProbeReport, Instant)> {
         use tracing::{Instrument, info_span};
@@ -493,8 +492,8 @@ impl Client {
             return Vec::new();
         };
 
-        if do_full {
-            // clear out existing connections if we are doing a full reset
+        if reset_qad {
+            // A periodic full relay scan does not invalidate live address observations.
             self.qad_conns.clear();
         }
 

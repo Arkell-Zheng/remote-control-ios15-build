@@ -27,7 +27,8 @@ use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CLOSE_TAKEN_OVER, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
+        CLOSE_STOPPED, CLOSE_TAKEN_OVER, CLOSE_USER_EXIT, CLOSE_PRIVACY_REBIND, CLOSE_LAYOUT_BUSY,
+        CLOSE_REPLACED, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
         HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX,
         STREAM_CLIPBOARD,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
@@ -449,7 +450,7 @@ impl ActiveSession {
         self.cancel.store(true, Ordering::SeqCst);
         let _ = self.ctrl_tx.send(Msg::ReleaseAll);
         if let Some(c) = self.conn.lock().unwrap().take() {
-            c.close(0u32.into(), b"viewer disconnected");
+            c.close(CLOSE_USER_EXIT.into(), b"");
         }
         // The task's Line owns shutdown, including an endpoint still dialing
         // and not yet published to the network-change slot.
@@ -473,8 +474,15 @@ fn close_reason_text_for(err: &ConnectionError, en: bool) -> String {
     let ConnectionError::ApplicationClosed(ac) = err else {
         return format!("{}: {err}", tr_for(en, "连接已中断", "Connection interrupted"));
     };
-    match ac.error_code.into_inner() as u32 {
-        0 => tr_for(en, "已断开连接", "Disconnected"),
+    let raw = ac.error_code.into_inner();
+    let Ok(code) = u32::try_from(raw) else {
+        return format!("{} (code {raw})", tr_for(en, "连接已关闭", "Connection closed"));
+    };
+    match code {
+        0 | CLOSE_USER_EXIT => tr_for(en, "已断开连接", "Disconnected"),
+        CLOSE_PRIVACY_REBIND => tr_for(en, "隐私显示器正在重新绑定", "The privacy display is being rebound."),
+        CLOSE_LAYOUT_BUSY => tr_for(en, "显示布局正在切换", "The display layout is changing."),
+        CLOSE_REPLACED => tr_for(en, "连接已被新会话替换", "A newer session replaced this connection."),
         CLOSE_NOT_MET => tr_for(
             en, "对方还不认识这台手机，请先保持同一局域网或粘贴连接码",
             "The computer doesn't recognize this device. Join the same local network or paste a connection code.",
@@ -696,7 +704,7 @@ impl Peer {
         // this interruption, retaining the requested display and dial budget.
         while line.shared && matches!(result, Err(DialErr::EndpointClosed)) {
             result = tokio::time::timeout_at(deadline, async {
-                tokio::time::sleep(rejoin_backoff(1)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 let Some(ep) = (self.lobby)() else { return Err(DialErr::EndpointClosed) };
                 line.ep = ep;
                 self.dial(&line, deadline.saturating_duration_since(tokio::time::Instant::now()), display_override, rejoin).await
@@ -775,13 +783,16 @@ impl Peer {
         let conn = match outcome.result {
             rc_net::net::DialResult::Connected(c) => c,
             rc_net::net::DialResult::Failed(
-                ConnectError::Connection { source: ConnectionError::LocallyClosed, .. }
-                | ConnectError::Connecting {
-                    source: ConnectingError::ConnectionError { source: ConnectionError::LocallyClosed, .. }, ..
-                }
-                | ConnectError::Connect { source: ConnectWithOptsError::EndpointClosed { .. }, .. }
+                ConnectError::Connect { source: ConnectWithOptsError::EndpointClosed { .. }, .. }
             ) => return Err(DialErr::EndpointClosed),
-            rc_net::net::DialResult::Failed(e) => return Err(DialErr::Retry(format!("{}: {e:#}", tr("连接失败", "Connection failed")))),
+            rc_net::net::DialResult::Failed(e) => {
+                let reason = match &e {
+                    ConnectError::Connection { source, .. }
+                    | ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } => Some(source),
+                    _ => None,
+                };
+                return Err(DialErr::stream_failure(reason, format!("{}: {e:#}", tr("连接失败", "Connection failed"))));
+            }
             rc_net::net::DialResult::TimedOut => {
                 return Err(DialErr::Retry(if line.relay_only {
                     tr(
@@ -800,12 +811,11 @@ impl Peer {
         let (mut send, recv) = match tokio::time::timeout(Duration::from_secs(5), conn.open_bi()).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
-                let reason = conn.close_reason();
-                conn.close(0u32.into(), b"open_bi");
-                return Err(DialErr::stream_failure(reason.as_ref(), format!("{}: {e:#}", tr("打开控制通道失败", "Could not open the control channel"))));
+                conn.close(0u32.into(), b"");
+                return Err(DialErr::stream_failure(Some(&e), format!("{}: {e:#}", tr("打开控制通道失败", "Could not open the control channel"))));
             }
             Err(_) => {
-                conn.close(0u32.into(), b"open_bi_timeout");
+                conn.close(0u32.into(), b"");
                 return Err(DialErr::Retry(tr("打开控制通道超时", "Timed out opening the control channel.").into()));
             }
         };
@@ -826,7 +836,7 @@ impl Peer {
         };
         if let Err(e) = send.write_all(&hello.encode()).await {
             let reason = conn.close_reason();
-            conn.close(0u32.into(), b"hello");
+            conn.close(0u32.into(), b"");
             return Err(DialErr::stream_failure(reason.as_ref(), format!("{}: {e:#}", tr("发送握手失败", "Could not send the handshake"))));
         }
         if vs.watch_windows != WIN_WATCH_FULL {
@@ -851,31 +861,45 @@ impl Peer {
 
 /// Why a running session is dialed again by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rejoin {
+pub enum Rejoin {
     /// The host is moving the session to its background service (`CLOSE_HANDOFF`).
     Handoff,
     /// The host went silent or the connection broke without the host saying why.
     Lost,
 }
 
-/// Whether a session whose control stream ended (`reason`: why its
-/// connection closed, if it did) is dialed again: not when the host closed it
-/// with a reason of its own (refused, busy, locked, 断开, stopped, shutting
-/// down...), nor when this side closed it.
-fn rejoin_for(reason: Option<&ConnectionError>) -> Option<Rejoin> {
+/// Only transport loss and service handoff can redial without a platform decision.
+/// Privacy rebind/layout busy require the desktop's current, authorized display
+/// scope; neither grants an ordinary viewer permission to reconnect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseAction {
+    Retry(Rejoin),
+    PrivacyRebind,
+    LayoutBusy,
+    End(Option<u64>),
+}
+
+pub fn classify_close(reason: Option<&ConnectionError>) -> CloseAction {
     match reason {
-        // The control stream ended with the connection still up.
-        None => Some(Rejoin::Lost),
-        Some(ConnectionError::ApplicationClosed(c)) if c.error_code.into_inner() == u64::from(CLOSE_HANDOFF) => {
-            Some(Rejoin::Handoff)
+        None | Some(ConnectionError::TimedOut | ConnectionError::Reset
+            | ConnectionError::ConnectionClosed(_) | ConnectionError::TransportError(_)) => CloseAction::Retry(Rejoin::Lost),
+        Some(ConnectionError::ApplicationClosed(c)) => {
+            let raw = c.error_code.into_inner();
+            match u32::try_from(raw).ok() {
+                Some(CLOSE_HANDOFF) => CloseAction::Retry(Rejoin::Handoff),
+                Some(CLOSE_PRIVACY_REBIND) => CloseAction::PrivacyRebind,
+                Some(CLOSE_LAYOUT_BUSY) => CloseAction::LayoutBusy,
+                _ => CloseAction::End(Some(raw)),
+            }
         }
-        Some(
-            ConnectionError::TimedOut
-            | ConnectionError::Reset
-            | ConnectionError::ConnectionClosed(_)
-            | ConnectionError::TransportError(_),
-        ) => Some(Rejoin::Lost),
-        Some(_) => None,
+        Some(_) => CloseAction::End(None),
+    }
+}
+
+fn rejoin_for(reason: Option<&ConnectionError>) -> Option<Rejoin> {
+    match classify_close(reason) {
+        CloseAction::Retry(why) => Some(why),
+        _ => None,
     }
 }
 
@@ -933,7 +957,7 @@ fn host_silent(last_heard: tokio::time::Instant, now: tokio::time::Instant, live
 }
 
 /// How long a session is dialed again before it gives up.
-const REJOIN_FOR: Duration = Duration::from_secs(45);
+pub const REJOIN_FOR: Duration = Duration::from_secs(45);
 
 fn rejoin_timeout() -> &'static str {
     tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.")
@@ -948,9 +972,39 @@ fn testing_relay() -> bool {
 }
 const REDIAL_LIMIT: Duration = Duration::from_secs(5);
 
-/// Wait before redial `tries` (1-based) after the connection was lost: 0.5, 1, 2, 2... s.
-fn rejoin_backoff(tries: u32) -> Duration {
-    Duration::from_millis(500u64 << tries.saturating_sub(1).min(2))
+/// One outage has a fixed deadline even if intermediate dials briefly connect.
+/// Start a new budget only after the platform confirms a usable connection.
+pub struct RejoinAttempts {
+    why: Rejoin,
+    started: Instant,
+    deadline: Instant,
+    attempts: u32,
+}
+
+impl RejoinAttempts {
+    pub fn new(why: Rejoin, started: Instant, deadline: Instant) -> Self {
+        Self { why, started, deadline, attempts: 0 }
+    }
+
+    /// First loss redial is immediate. Handoff allows the new service 250 ms
+    /// before its first attempt, then backs off up to two seconds.
+    pub fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+        if now >= self.deadline { return None; }
+        let n = self.attempts;
+        self.attempts = n.saturating_add(1);
+        let ms = match self.why {
+            Rejoin::Lost if n == 0 => 0,
+            Rejoin::Lost => 500u64 << (n - 1).min(2),
+            Rejoin::Handoff => 250u64 << n.min(3),
+        };
+        Some(Duration::from_millis(ms).min(self.deadline - now))
+    }
+
+    /// A requested route wins. A pinned relay stays relay-only; only the
+    /// existing unpinned fallback may switch the entire endpoint to auto.
+    pub fn relay_only(&self, current: bool, requested: Option<bool>, pinned: bool, now: Instant) -> bool {
+        requested.unwrap_or(current && (pinned || now.saturating_duration_since(self.started) < RELAY_TRY))
+    }
 }
 
 /// Dials the host again until `deadline`: over the same 线路 first, then
@@ -969,35 +1023,30 @@ async fn rejoin(
     cb: &Arc<dyn Callback>,
     token: u64,
 ) -> Result<(Connection, SendStream, RecvStream), String> {
-    let started = Instant::now();
-    let mut tries = 0u32;
+    let mut attempts = RejoinAttempts::new(why, Instant::now(), deadline);
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(String::new());
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.").into());
-        }
-        let wait = match why {
-            Rejoin::Lost => rejoin_backoff(tries),
-            Rejoin::Handoff => Duration::from_secs(1),
+        let Some(wait) = attempts.next_delay(Instant::now()) else {
+            return Err(rejoin_timeout().into());
         };
-        if tries > 0 || why == Rejoin::Handoff {
+        if !wait.is_zero() {
             tokio::select! {
-                _ = tokio::time::sleep(wait.min(deadline.saturating_duration_since(now))) => {}
+                _ = tokio::time::sleep(wait) => {}
                 _ = wake.notified() => tracing::info!("rejoin: network changed, trying now"),
             }
         }
-        tries += 1;
+        let tries = attempts.attempts;
         if cancel.load(Ordering::Relaxed) {
             return Err(String::new());
         }
         if Instant::now() >= deadline {
             return Err(tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.").into());
         }
-        let fallback = line.relay_only && !testing_relay() && started.elapsed() >= RELAY_TRY;
-        let route = switch_route.take().unwrap_or(line.relay_only && !fallback);
+        let requested = switch_route.take();
+        let route = attempts.relay_only(line.relay_only, requested, testing_relay(), Instant::now());
+        let fallback = requested.is_none() && line.relay_only && !route;
         let changed = route != line.relay_only;
         line.prepare_redial(peer, route, ep_slot).await?;
         if changed {
@@ -1179,62 +1228,7 @@ async fn accept_uni_loop(
     }
 }
 
-/// Compact in place so the writer can reuse its receive buffer. Only a run of
-/// absolute moves or same-axis wheels can replace the previous event and its tick.
-fn coalesce_input_batch(mut batch: Vec<Msg>) -> Vec<Msg> {
-    if batch.len() < 2 {
-        return batch;
-    }
-    let mut written = 0;
-    let mut pending_tick = None;
-    for i in 0..batch.len() {
-        let (prefix, rest) = batch.split_at_mut(i);
-        match (prefix[..written].last(), &mut rest[0]) {
-            (_, Msg::InputTick { ms }) => {
-                pending_tick = Some(*ms);
-                continue;
-            }
-            (Some(Msg::MouseMove { .. }), Msg::MouseMove { .. }) => written -= 1,
-            (Some(Msg::Wheel { delta, horizontal }), Msg::Wheel { delta: next, horizontal: axis })
-                if horizontal == axis =>
-            {
-                // Keep a zero sum: it still separates moves and opposite-axis wheels.
-                *next = delta.saturating_add(*next);
-                written -= 1;
-            }
-            _ => {}
-        }
-        if let Some(ms) = pending_tick.take() {
-            // When the run was extended, replace its old tick with the latest.
-            if matches!(prefix[..written].last(), Some(Msg::InputTick { .. })) {
-                written -= 1;
-            }
-            prefix[written] = Msg::InputTick { ms };
-            written += 1;
-        }
-        batch.swap(written, i);
-        written += 1;
-    }
-    // recv_many can split a tick from the input at the start of the next batch.
-    if let Some(ms) = pending_tick {
-        batch[written] = Msg::InputTick { ms };
-        written += 1;
-    }
-    batch.truncate(written);
-
-    // Deduplicate only after the retained events have their final ticks. As in
-    // encode_stamped_batch, Throttle can reset the host's input guard.
-    let mut last_tick = None;
-    batch.retain(|msg| match msg {
-        Msg::InputTick { ms } => last_tick.replace(*ms) != Some(*ms),
-        Msg::Throttle { .. } => {
-            last_tick = None;
-            true
-        }
-        _ => true,
-    });
-    batch
-}
+use crate::control::coalesce_input_batch;
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_conn_tasks(
@@ -1442,7 +1436,7 @@ async fn run_session(
     };
 
     if cancel.load(Ordering::Relaxed) {
-        conn.close(0u32.into(), b"cancelled");
+        conn.close(CLOSE_USER_EXIT.into(), b"");
         line.close().await;
         return;
     }
@@ -1478,7 +1472,7 @@ async fn run_session(
         })
     {
         tracing::error!("failed to spawn rc-frame-cb thread: {err}");
-        conn.close(0u32.into(), b"frame-thread-failed");
+        conn.close(0u32.into(), b"");
         line.close().await;
         cb.on_session_state(
             token,
@@ -1602,11 +1596,11 @@ async fn run_session(
                         "nothing from the host for {:.1} s: redialing",
                         now.saturating_duration_since(last_heard).as_secs_f64()
                     );
-                    conn.close(0u32.into(), b"host silent");
+                    conn.close(0u32.into(), b"");
                     lost = Some(Rejoin::Lost);
                 } else if picture_due.is_some_and(|due| now >= due) && !tasks.first_video.received.load(Ordering::Relaxed) {
                     tasks.abort_all();
-                    conn.close(0u32.into(), b"no first video frame");
+                    conn.close(0u32.into(), b"");
                     cb.on_session_state(token, "disconnected", tr("已连接，但 18 秒内未收到完整视频帧", "Connected, but no complete video frame arrived within 18 seconds."));
                     line.close().await;
                     return;
@@ -1623,7 +1617,7 @@ async fn run_session(
                 }
                 if fail_pending_display(&initial_display) {
                     tasks.abort_all();
-                    conn.close(0u32.into(), b"display switch interrupted");
+                    conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                     cb.on_session_state(token, "disconnected", tr("所选显示器就绪前线路已切换", "The route changed before the selected display was ready."));
                     line.close().await;
                     return;
@@ -1640,7 +1634,7 @@ async fn run_session(
                 cb.on_touch_capability(token, false);
                 tasks.abort_all();
                 reset_takeover_ui(cb.as_ref(), token, &mut hint);
-                conn.close(0u32.into(), b"route");
+                conn.close(0u32.into(), b"");
                 // Closed first: a 只走中转 line's next endpoint has the same key.
                 line.close().await;
 
@@ -1672,7 +1666,7 @@ async fn run_session(
                 match parts {
                     Ok((new_line, new_conn, new_send, new_recv)) => {
                         if cancel.load(Ordering::Relaxed) {
-                            new_conn.close(0u32.into(), b"cancelled");
+                            new_conn.close(CLOSE_USER_EXIT.into(), b"");
                             new_line.close().await;
                             return;
                         }
@@ -1692,7 +1686,7 @@ async fn run_session(
                     tasks.abort_all();
                     let reason = conn.close_reason().as_ref().map(close_reason_text)
                         .unwrap_or_else(|| tr("所选显示器就绪前连接已中断", "The connection ended before the selected display was ready.").into());
-                    conn.close(0u32.into(), b"display switch interrupted");
+                    conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                     if !cancel.load(Ordering::Relaxed) {
                         cb.on_session_state(token, "disconnected", &reason);
                     }
@@ -1709,13 +1703,13 @@ async fn run_session(
                     break;
                 }
                 if reason.is_none() {
-                    conn.close(0u32.into(), b"stream ended");
+                    conn.close(0u32.into(), b"");
                 }
             }
             LoopEvent::Inbound(Some(msg)) | LoopEvent::Aux(msg) => match msg {
                 Msg::Hint { what: HINT_NO_DISPLAY } if fail_pending_display(&initial_display) => {
                     tasks.abort_all();
-                    conn.close(0u32.into(), b"display unavailable");
+                    conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                     cb.on_session_state(token, "disconnected", tr("所选显示器已不可用", "The selected display is no longer available."));
                     line.close().await;
                     return;
@@ -1760,7 +1754,7 @@ async fn run_session(
                     };
                     if display_failed {
                         tasks.abort_all();
-                        conn.close(0u32.into(), b"display unavailable");
+                        conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                         cb.on_session_state(token, "disconnected", tr("所选显示器已不可用", "The selected display is no longer available."));
                         line.close().await;
                         return;
@@ -1945,7 +1939,7 @@ async fn run_session(
             // Do not reuse a token and frame queue while that token is still proving
             // the initial display on the original connection.
             if fail_pending_display(&initial_display) {
-                conn.close(0u32.into(), b"display switch interrupted");
+                conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                 if !cancel.load(Ordering::Relaxed) {
                     cb.on_session_state(token, "disconnected", tr("所选显示器就绪前连接已中断", "The connection ended before the selected display was ready."));
                 }
@@ -1977,7 +1971,7 @@ async fn run_session(
             match rejoined {
                 Ok(parts) => {
                     if cancel.load(Ordering::Relaxed) {
-                        parts.0.close(0u32.into(), b"cancelled");
+                        parts.0.close(CLOSE_USER_EXIT.into(), b"");
                         line.close().await;
                         return;
                     }
@@ -2548,11 +2542,68 @@ mod tests {
 
     #[test]
     fn rejoin_backoff_is_short_and_bounded() {
-        let ms: Vec<u128> = (1..=6).map(|t| rejoin_backoff(t).as_millis()).collect();
-        assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
-        assert_eq!(rejoin_backoff(u32::MAX), Duration::from_secs(2));
-        assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
+        let now = Instant::now();
+        let deadline = now + REJOIN_FOR;
+        assert_eq!(REJOIN_FOR, Duration::from_secs(45));
         assert!(HOST_SILENT < REJOIN_FOR && RELAY_TRY < REJOIN_FOR);
+        for (why, expected) in [
+            (Rejoin::Lost, [0, 500, 1000, 2000, 2000, 2000, 2000]),
+            (Rejoin::Handoff, [250, 500, 1000, 2000, 2000, 2000, 2000]),
+        ] {
+            let mut state = RejoinAttempts::new(why, now, deadline);
+            for ms in expected {
+                assert_eq!(state.next_delay(now), Some(Duration::from_millis(ms)));
+            }
+            state.attempts = u32::MAX;
+            assert_eq!(state.next_delay(now), Some(Duration::from_secs(2)));
+            let last = Duration::from_millis(7);
+            assert_eq!(state.next_delay(deadline - last), Some(last));
+            assert_eq!(state.next_delay(deadline), None);
+        }
+    }
+
+    #[test]
+    fn relay_rejoin_does_not_override_a_pinned_or_explicit_route() {
+        let t = Instant::now();
+        let r = RejoinAttempts::new(Rejoin::Lost, t, t + REJOIN_FOR);
+        assert!(r.relay_only(true, None, false, t));
+        assert!(!r.relay_only(true, None, false, t + RELAY_TRY));
+        assert!(r.relay_only(true, None, true, t + RELAY_TRY));
+        assert!(r.relay_only(false, Some(true), false, t + RELAY_TRY));
+        assert!(!r.relay_only(true, Some(false), true, t));
+    }
+
+    #[test]
+    fn numeric_close_actions_ignore_reason_bytes_and_do_not_retry_terminal_codes() {
+        use CloseAction::*;
+        for (code, expected) in [
+            (CLOSE_HANDOFF, Retry(Rejoin::Handoff)),
+            (CLOSE_PRIVACY_REBIND, PrivacyRebind),
+            (CLOSE_LAYOUT_BUSY, LayoutBusy),
+            (CLOSE_USER_EXIT, End(Some(CLOSE_USER_EXIT.into()))),
+            (CLOSE_REPLACED, End(Some(CLOSE_REPLACED.into()))),
+            (CLOSE_DENIED, End(Some(CLOSE_DENIED.into()))),
+            (CLOSE_NOT_MET, End(Some(CLOSE_NOT_MET.into()))),
+            (CLOSE_DISCONNECTED, End(Some(CLOSE_DISCONNECTED.into()))),
+            (CLOSE_CAPTURE_FAILED, End(Some(CLOSE_CAPTURE_FAILED.into()))),
+        ] {
+            let err = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+                error_code: code.into(), reason: bytes::Bytes::from_static(b"privacy display rebind"),
+            });
+            assert_eq!(classify_close(Some(&err)), expected);
+            assert_eq!(crate::control::terminal_close_code(&err), match expected {
+                End(Some(_)) => Some(code), _ => None,
+            });
+            assert_eq!(rejoin_for(Some(&err)), match expected {
+                Retry(why) => Some(why), _ => None,
+            });
+        }
+        let raw = (1u64 << 32) | u64::from(CLOSE_HANDOFF);
+        let unknown = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: raw.try_into().unwrap(), reason: bytes::Bytes::new(),
+        });
+        assert_eq!(classify_close(Some(&unknown)), End(Some(raw)));
+        assert!(close_reason_text_for(&unknown, true).contains(&raw.to_string()));
     }
 
     /// 16 px wide image (one 2-byte mask row each) with the AND bits of `and_row` on every row.
