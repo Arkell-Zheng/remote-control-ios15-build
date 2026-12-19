@@ -718,6 +718,7 @@ struct Inner {
     last_lan_ifaces: Mutex<Option<Vec<(Ipv4Addr, u8)>>>,
     session: Mutex<Option<ActiveSession>>,
     session_gen: AtomicU64,
+    hevc_supported: AtomicBool,
     display_save_revision: AtomicU64,
     confirmed_display_writes: Mutex<BTreeMap<String, (u64, String)>>,
     known_virtual_ids: Mutex<HashSet<String>>,
@@ -1155,6 +1156,7 @@ impl Engine {
             last_lan_ifaces: Mutex::new(None),
             session: Mutex::new(None),
             session_gen: AtomicU64::new(0),
+            hevc_supported: AtomicBool::new(true),
             display_save_revision: AtomicU64::new(0),
             confirmed_display_writes: Mutex::new(BTreeMap::new()),
             known_virtual_ids: Mutex::new(HashSet::new()),
@@ -1869,6 +1871,7 @@ impl Engine {
             fit_h,
             fps,
             relay_only,
+            self.inner.hevc_supported.load(Ordering::Relaxed),
             lobby,
             vdisplay,
             audio,
@@ -1901,6 +1904,15 @@ impl Engine {
             let _ = ready_tx.send(());
         });
         Ok(())
+    }
+
+    pub fn set_hevc_supported(&self, supported: bool) {
+        self.inner.hevc_supported.store(supported, Ordering::Relaxed);
+    }
+
+    pub fn fallback_to_h264(&self, session_token: u64) -> bool {
+        self.inner.session.lock().unwrap().as_ref()
+            .is_some_and(|s| s.token == session_token && s.fallback_to_h264())
     }
 
     pub fn set_relay_only(&self, relay_only: bool) {
@@ -5177,6 +5189,7 @@ mod keep_tests {
             broadcasts: Mutex::new(Vec::new()),
             session: Mutex::new(None),
             session_gen: AtomicU64::new(0),
+            hevc_supported: AtomicBool::new(true),
             display_save_revision: AtomicU64::new(0),
             confirmed_display_writes: Mutex::new(BTreeMap::new()),
             known_virtual_ids: Mutex::new(HashSet::new()),
@@ -5340,6 +5353,7 @@ mod keep_tests {
             broadcasts: Mutex::new(Vec::new()),
             session: Mutex::new(None),
             session_gen: AtomicU64::new(0),
+            hevc_supported: AtomicBool::new(true),
             known_virtual_ids: Mutex::new(HashSet::new()),
             pending_vdisplay: Mutex::new(None),
             display_save_revision: AtomicU64::new(0),

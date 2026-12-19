@@ -915,6 +915,26 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetHevcSupported(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    supported: jboolean,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_hevc_supported(supported != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFallbackToH264(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    session_token: jlong,
+) -> jboolean {
+    get_engine().is_some_and(|eng| eng.fallback_to_h264(session_token as u64)) as jboolean
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetRelayOnly(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,

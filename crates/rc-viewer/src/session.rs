@@ -218,6 +218,7 @@ pub struct ActiveSession {
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     clip_tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
     route_tx: mpsc::UnboundedSender<bool>,
+    can_hevc: watch::Sender<bool>,
     view_state: Arc<Mutex<SessionViewState>>,
     cancel: Arc<AtomicBool>,
     conn: Arc<Mutex<Option<Connection>>>,
@@ -249,6 +250,7 @@ impl ActiveSession {
         fit_h: u16,
         fps: u8,
         relay_only: bool,
+        can_hevc: bool,
         lobby: LobbyEndpoint,
         vdisplay: VdisplayHook,
         audio: AudioHook,
@@ -264,6 +266,7 @@ impl ActiveSession {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
         let (route_tx, route_rx) = mpsc::unbounded_channel::<bool>();
+        let (can_hevc, hevc_rx) = watch::channel(can_hevc);
         let target_fps = if fps == 0 { 60 } else { fps };
         let view_state = Arc::new(Mutex::new(SessionViewState {
             quality: Quality {
@@ -297,6 +300,7 @@ impl ActiveSession {
             Peer {
                 device_secret,
                 session_key: SecretKey::generate(),
+                can_hevc: hevc_rx,
                 target,
                 candidates,
                 on_poisoned_addrs,
@@ -336,6 +340,7 @@ impl ActiveSession {
             ctrl_tx,
             clip_tx,
             route_tx,
+            can_hevc,
             view_state,
             cancel,
             conn: conn_slot,
@@ -398,6 +403,11 @@ impl ActiveSession {
             }
         }
         let _ = self.ctrl_tx.send(msg);
+    }
+
+    /// Re-negotiate once for this session, including any future redials.
+    pub fn fallback_to_h264(&self) -> bool {
+        self.can_hevc.send_if_modified(|supported| std::mem::replace(supported, false))
     }
 
     pub fn set_relay_only(&self, relay_only: bool) {
@@ -540,6 +550,7 @@ struct Peer {
     /// 自动), so the host can tell a redial from another device's session and
     /// end the stale one.
     session_key: SecretKey,
+    can_hevc: watch::Receiver<bool>,
     target: EndpointId,
     candidates: PeerCandidates,
     on_poisoned_addrs: Arc<dyn Fn() + Send + Sync>,
@@ -681,7 +692,7 @@ impl Peer {
 
     /// A new 线路 and the host dialed over it. The endpoint is closed (not
     /// just dropped) on failure: the next one has the same key.
-    async fn connect(&self, relay_only: bool, display_override: Option<&str>, rejoin: bool) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
+    async fn connect(&mut self, relay_only: bool, display_override: Option<&str>, rejoin: bool) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
         let mut line = self.open(relay_only).await.map_err(DialErr::Retry)?;
         let limit = if relay_only {
             Duration::from_secs(10)
@@ -710,7 +721,7 @@ impl Peer {
     }
 
     /// Dials the host over `line` and sends the hello; `line` stays open on failure.
-    async fn dial(&self, line: &Line, limit: Duration, display_override: Option<&str>, rejoin: bool) -> Result<(Connection, SendStream, RecvStream), DialErr> {
+    async fn dial(&mut self, line: &Line, limit: Duration, display_override: Option<&str>, rejoin: bool) -> Result<(Connection, SendStream, RecvStream), DialErr> {
         let (addrs, own_relays, extra_relays) = (self.candidates)();
         let (own_relays, extra_relays) = (&own_relays, &extra_relays);
         let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if line.relay_only {
@@ -816,8 +827,11 @@ impl Peer {
             // An explicit selection is not a request to create a replacement if it disappears.
             vdisplay.auto_mode = 0;
         }
+        // Mark exactly what this Hello advertises. A fallback racing another dial
+        // only restarts it if that dial still advertised HEVC.
+        let hevc = if *self.can_hevc.borrow_and_update() { CAN_HEVC } else { 0 };
         let hello = Msg::Hello {
-            caps: CAN_HEVC | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
+            caps: hevc | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay,
@@ -852,6 +866,8 @@ impl Peer {
 enum Rejoin {
     /// The host is moving the session to its background service (`CLOSE_HANDOFF`).
     Handoff,
+    /// The platform decoder rejected HEVC; retry on the same route with H.264.
+    CodecFallback,
     /// The host went silent or the connection broke without the host saying why.
     Lost,
 }
@@ -956,7 +972,7 @@ fn rejoin_backoff(tries: u32) -> Duration {
 /// ends a backoff early. An empty error: cancelled.
 #[allow(clippy::too_many_arguments)]
 async fn rejoin(
-    peer: &Peer,
+    peer: &mut Peer,
     line: &mut Line,
     why: Rejoin,
     mut switch_route: Option<bool>,
@@ -978,7 +994,7 @@ async fn rejoin(
             return Err(tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.").into());
         }
         let wait = match why {
-            Rejoin::Lost => rejoin_backoff(tries),
+            Rejoin::Lost | Rejoin::CodecFallback => rejoin_backoff(tries),
             Rejoin::Handoff => Duration::from_secs(1),
         };
         if tries > 0 || why == Rejoin::Handoff {
@@ -1388,7 +1404,7 @@ fn spawn_conn_tasks(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
-    peer: Peer,
+    mut peer: Peer,
     initial_display: DisplaySelection,
     initial_relay_only: bool,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
@@ -1538,6 +1554,7 @@ async fn run_session(
             Outbound(Option<Msg>),
             Clipboard(Option<(u8, Vec<u8>)>),
             SwitchRoute(Option<bool>),
+            CodecFallback,
             Watch,
         }
 
@@ -1554,11 +1571,12 @@ async fn run_session(
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             c = clip_rx.recv() => LoopEvent::Clipboard(c),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
+            Ok(()) = peer.can_hevc.changed() => LoopEvent::CodecFallback,
             _ = &mut silence => LoopEvent::Watch,
         };
         let mut pending_route = None;
         let ev = match ev {
-            LoopEvent::Watch if conn.close_reason().is_some() => LoopEvent::Inbound(None),
+            LoopEvent::Watch | LoopEvent::CodecFallback if conn.close_reason().is_some() => LoopEvent::Inbound(None),
             LoopEvent::SwitchRoute(Some(want)) if conn.close_reason().is_some() => {
                 pending_route = Some(want);
                 LoopEvent::Inbound(None)
@@ -1593,6 +1611,10 @@ async fn run_session(
             }
             LoopEvent::Clipboard(None) => break,
             LoopEvent::SwitchRoute(None) => break,
+            LoopEvent::CodecFallback => {
+                conn.close(0u32.into(), b"retry");
+                lost = Some(Rejoin::CodecFallback);
+            }
             LoopEvent::Watch => {
                 let now = tokio::time::Instant::now();
                 if host_silent(last_heard, now, live, consent) {
@@ -1956,6 +1978,7 @@ async fn run_session(
                 match why {
                     Rejoin::Handoff => tr("对方正在切换后台服务，重连中…", "The computer is switching background services. Reconnecting…"),
                     Rejoin::Lost => tr("连接中断，重连中…", "Connection interrupted. Reconnecting…"),
+                    Rejoin::CodecFallback => tr("正在切换至 H.264…", "Switching to H.264…"),
                 },
             );
             // Clear stale hints/host cursor after emitting "connecting" so iOS redial detection
@@ -1969,7 +1992,7 @@ async fn run_session(
             let switch_route = pending_route.filter(|&want| peer.should_switch(line.relay_only, want, cb.as_ref(), token));
             let deadline = since + REJOIN_FOR;
             let rejoined = tokio::time::timeout_at(deadline.into(), rejoin(
-                &peer, &mut line, why, switch_route, deadline, &cancel, &ep_slot, &net_change, &cb, token,
+                &mut peer, &mut line, why, switch_route, deadline, &cancel, &ep_slot, &net_change, &cb, token,
             )).await.unwrap_or_else(|_| Err(rejoin_timeout().into()));
             match rejoined {
                 Ok(parts) => {
@@ -2391,6 +2414,7 @@ mod tests {
         Peer {
             device_secret: SecretKey::generate(),
             session_key: SecretKey::generate(),
+            can_hevc: watch::channel(true).1,
             target: SecretKey::generate().public(),
             candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
             on_poisoned_addrs: Arc::new(|| {}),
@@ -2457,7 +2481,7 @@ mod tests {
         let port = host.bound_sockets().into_iter().find(|addr| addr.is_ipv4()).unwrap().port();
         let host_addr = SocketAddr::from(([127, 0, 0, 1], port));
         let vdisplay_hello = VdisplayHello { auto_mode: 1, ..VdisplayHello::default() };
-        let peer = Peer {
+        let mut peer = Peer {
             target: host.id(),
             candidates: Arc::new(move || (vec![host_addr], Vec::new(), Vec::new())),
             vdisplay: VdisplayHook {
@@ -2801,7 +2825,7 @@ mod tests {
         peer.candidates = Arc::new(|| panic!("must not dial after the deadline"));
         let mut line = peer.open(false).await.unwrap();
         let cb: Arc<dyn Callback> = Arc::new(RecordingCb::default());
-        let result = rejoin(&peer, &mut line, Rejoin::Handoff, None, Instant::now() + Duration::from_millis(20),
+        let result = rejoin(&mut peer, &mut line, Rejoin::Handoff, None, Instant::now() + Duration::from_millis(20),
             &AtomicBool::new(false), &Mutex::new(None), &tokio::sync::Notify::new(), &cb, 1).await;
         assert_eq!(result.err().as_deref(), Some(rejoin_timeout()));
         line.ep.close().await;
@@ -2829,7 +2853,7 @@ mod tests {
             };
             let cancel = AtomicBool::new(false);
             let wake = tokio::sync::Notify::new();
-            let redial = rejoin(&peer, &mut line, Rejoin::Lost, Some(false),
+            let redial = rejoin(&mut peer, &mut line, Rejoin::Lost, Some(false),
                 Instant::now() + REJOIN_FOR, &cancel, &slot, &wake, &cb, 1);
             let (dial, (remote, mut control, mut host_recv)) = tokio::join!(redial, accept);
             assert!(matches!(read_msg(&mut host_recv).await.unwrap(), Msg::Hello { vdisplay, .. } if vdisplay.rejoin));
@@ -2861,6 +2885,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hevc_caps_follow_probe_and_fallback_only_restarts_once() {
+        let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+            .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        for supported in [false, true] {
+            let lobby = local_ep().await;
+            let peer = test_peer(Arc::new(move || Some(lobby.clone())));
+            let (ready, ready_rx) = tokio::sync::oneshot::channel();
+            let session = ActiveSession::start(
+                peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![])),
+                peer.on_poisoned_addrs, 0, 0, 60, false, supported, peer.lobby, peer.vdisplay,
+                peer.audio, peer.net, Arc::new(RecordingCb::default()), WIN_WATCH_FULL,
+                99, 1, None, || {}, ready_rx,
+            );
+            ready.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                for attempt in 0..if supported { 3 } else { 1 } {
+                    let conn = host.accept().await.unwrap().await.unwrap();
+                    let (_send, mut recv) = conn.accept_bi().await.unwrap();
+                    let Msg::Hello { caps, vdisplay, .. } = read_msg(&mut recv).await.unwrap() else {
+                        panic!("expected Hello");
+                    };
+                    let offered = supported && attempt == 0;
+                    assert_eq!(caps & CAN_HEVC != 0, offered);
+                    assert_eq!(vdisplay.rejoin, attempt != 0);
+                    assert_eq!(session.fallback_to_h264(), offered);
+                    assert!(!session.fallback_to_h264());
+                    if offered {
+                        assert!(matches!(conn.closed().await, ConnectionError::ApplicationClosed(c)
+                            if c.error_code.into_inner() == 0 && c.reason.as_ref() == b"retry"));
+                    } else if attempt == 1 {
+                        // An ordinary later redial must retain the fallback.
+                        conn.close(CLOSE_HANDOFF.into(), b"handoff");
+                    } else {
+                        conn.close(CLOSE_NOT_MET.into(), b"test finished");
+                    }
+                }
+            }).await.unwrap();
+            session.close();
+        }
+        host.close().await;
+    }
+
+    #[tokio::test]
     async fn takeover_filters_stale_input_and_resyncs_config() {
 
         let lobby: LobbyEndpoint = Arc::new(|| None);
@@ -2868,6 +2938,7 @@ mod tests {
         let peer = Peer {
             device_secret: SecretKey::generate(),
             session_key: SecretKey::generate(),
+            can_hevc: watch::channel(true).1,
             target: SecretKey::generate().public(),
             candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
             on_poisoned_addrs: Arc::new(|| {}),

@@ -776,6 +776,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         onDecodeError = { token, msg ->
             mainHandler.post { if (sessionGen.get() == token) showToast(msg) }
         },
+        onHevcInitFailed = { token ->
+            sessionCtrlExecutor.execute {
+                if (sessionGen.get() == token && !RcNative.nativeFallbackToH264(token)) {
+                    mainHandler.post {
+                        if (sessionGen.get() == token) showToast(resolveRcStrings(ui.value.appLanguage).hevcRetryConnection)
+                    }
+                }
+            }
+        },
     )
 
     private var gamepadController: GamepadController? = null
@@ -1394,7 +1403,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         _hostCursor.value = HostCursor()
         val initRelayOnly = devQuality.relayOnly
         sessionCtrlExecutor.execute {
+            val supportsHevc = VideoDecoder.supportsHevcDecoding()
             if (sessionGen.get() != gen) return@execute
+            RcNative.nativeSetHevcSupported(supportsHevc)
             val err = RcNative.nativeConnect(
                 device.id,
                 initFitW,

@@ -274,6 +274,8 @@ data class RcStrings(
     val incomingAskTitleFmt: String,
     val incomingAskSubtitle: String,
 ) {
+    val hevcRetryConnection get() = if (isEn) "HEVC decoding is unavailable. Try reconnecting." else "HEVC 解码不可用，请重试连接"
+
     // Touch & Feedback Matrix
     val secTouchFeedback get() = if (isEn) "Touch & Feedback" else "触控与反馈"
     val fbColMode get() = if (isEn) "Mode" else "操作方式"
