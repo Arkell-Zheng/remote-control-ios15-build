@@ -651,7 +651,7 @@ fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u6
             }
         }
         MonPopupKind::More => {
-            (st.more_guide, st.more_mac_keys).hash(&mut h);
+            (st.more_guide, st.more_mac_keys, window::remote_can_unlock()).hash(&mut h);
             let keys = window::viewer_hotkeys();
             use crate::hotkeys::Action;
             for action in [
