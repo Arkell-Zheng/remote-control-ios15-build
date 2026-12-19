@@ -54,6 +54,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.Icons
@@ -88,9 +89,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -675,8 +680,39 @@ fun LiquidSheetButton(
     }
 }
 
+enum class PillButtonStyle {
+    Primary,
+    Secondary,
+    Danger,
+}
+
 /**
- * Compact capsule pill action button for inline rows (`32.dp` height, `14.dp` horizontal padding).
+ * Expands the interactive hit area vertically to at least [minTouchHeight] while keeping
+ * the reported layout height at [visualHeight], so compact row controls stay aligned.
+ */
+private fun Modifier.compactTouchTarget(
+    visualHeight: Dp,
+    minTouchHeight: Dp = 44.dp,
+): Modifier = layout { measurable, constraints ->
+    val touchH = minTouchHeight.roundToPx()
+    val childConstraints = constraints.copy(
+        minHeight = maxOf(constraints.minHeight, touchH),
+        maxHeight = if (constraints.maxHeight == Constraints.Infinity) {
+            Constraints.Infinity
+        } else {
+            maxOf(constraints.maxHeight, touchH)
+        },
+    )
+    val placeable = measurable.measure(childConstraints)
+    val reportedH = visualHeight.roundToPx().coerceIn(constraints.minHeight, constraints.maxHeight)
+    layout(placeable.width, reportedH) {
+        placeable.place(0, (reportedH - placeable.height) / 2)
+    }
+}
+
+/**
+ * Compact capsule pill action button for inline rows (`32.dp` visual height, `14.dp` horizontal padding,
+ * `>= 44.dp` vertical touch target without inflating row heights).
  */
 @Composable
 fun LiquidRowPillButton(
@@ -685,37 +721,48 @@ fun LiquidRowPillButton(
     primary: Boolean = false,
     enabled: Boolean = true,
     darkOverlay: Boolean = false,
+    style: PillButtonStyle = if (primary) PillButtonStyle.Primary else PillButtonStyle.Secondary,
     modifier: Modifier = Modifier,
 ) {
     val palette = if (darkOverlay) DarkRcPalette else RcThemeColors.current
-    val contentColor = if (primary) palette.onPrimary else palette.label
+    val contentColor = when (style) {
+        PillButtonStyle.Primary -> palette.onPrimary
+        PillButtonStyle.Secondary -> palette.label
+        PillButtonStyle.Danger -> palette.redText
+    }
+    val backgroundModifier = when (style) {
+        PillButtonStyle.Primary -> Modifier.background(
+            Brush.verticalGradient(listOf(palette.primaryTop, palette.primaryBottom)),
+        )
+        PillButtonStyle.Secondary -> Modifier.background(palette.bgField)
+        PillButtonStyle.Danger -> Modifier.background(palette.redTint)
+    }
 
     Box(
         modifier = modifier
-            .height(32.dp)
-            .alpha(if (enabled) 1f else 0.45f)
-            .clip(CircleShape)
-            .then(
-                if (primary) {
-                    Modifier.background(
-                        Brush.verticalGradient(listOf(palette.primaryTop, palette.primaryBottom)),
-                    )
-                } else {
-                    Modifier.background(palette.bgField)
-                },
-            )
-            .liquidPress(enabled = enabled, pressedScale = 0.94f, onClick = onClick)
-            .padding(horizontal = 14.dp),
+            .compactTouchTarget(visualHeight = 32.dp)
+            .liquidPress(enabled = enabled, pressedScale = 0.94f, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = text,
-            color = contentColor,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Box(
+            modifier = Modifier
+                .height(32.dp)
+                .alpha(if (enabled) 1f else 0.45f)
+                .clip(CircleShape)
+                .then(backgroundModifier)
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = text,
+                color = contentColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -1163,31 +1210,43 @@ object RcInk {
 }
 
 /**
- * Monochrome Apple Liquid Glass switch matching android.html `.sw`:
- * elastic white pill knob stretches horizontally while pressed, springs cleanly on toggle.
+ * Apple Liquid Glass switch:
+ * - `darkOverlay = true` (default): translucent monochrome overlay switch (`46.dp x 26.dp`) for dark HUDs.
+ * - `darkOverlay = false`: Apple iOS switch (`44.dp x 26.dp`) with `c.green` / `c.segTrack` track,
+ *   crisp white thumb with subtle shadow, and a `>= 44.dp` touch target wrapper without bloating the `44x26` visual footprint.
  */
 @Composable
 fun RcSwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    darkOverlay: Boolean = true,
 ) {
+    val c = RcThemeColors.current
     val context = LocalContext.current
     val feedbackPrefs = LocalFeedbackPrefs.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val trackW = 46.dp
+    val trackW = if (darkOverlay) 46.dp else 44.dp
     val trackH = 26.dp
     val pad = 2.dp
     val baseKnob = 22.dp
     val knobW by animateDpAsState(
-        targetValue = if (pressed) 27.dp else baseKnob,
+        targetValue = if (pressed) {
+            if (darkOverlay) 27.dp else 26.dp
+        } else {
+            baseKnob
+        },
         animationSpec = spring(dampingRatio = 0.68f, stiffness = 520f),
         label = "switchKnobW",
     )
     val track by animateColorAsState(
-        targetValue = if (checked) Color(0x66FFFFFF) else Color(0x24FFFFFF),
-        animationSpec = tween(220),
+        targetValue = if (darkOverlay) {
+            if (checked) Color(0x66FFFFFF) else Color(0x24FFFFFF)
+        } else {
+            if (checked) c.green else c.segTrack
+        },
+        animationSpec = tween(if (darkOverlay) 220 else 200),
         label = "switchTrack",
     )
     val knobX by animateDpAsState(
@@ -1195,28 +1254,52 @@ fun RcSwitch(
         animationSpec = spring(dampingRatio = 0.68f, stiffness = 440f),
         label = "switchKnobX",
     )
+    val thumbShadow = if (darkOverlay) Color(0x47000000) else c.segThumbShadow
+
     Box(
         modifier = modifier
-            .size(width = trackW, height = trackH)
-            .clip(CircleShape)
-            .background(track)
-            .border(0.65.dp, if (checked) Color(0x5EFFFFFF) else Color(0x1CFFFFFF), CircleShape)
+            .compactTouchTarget(visualHeight = trackH)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
+                role = Role.Switch,
             ) {
                 playTouchHaptic(context, feedbackPrefs.uiHaptic)
                 onCheckedChange(!checked)
-            }
-            .padding(pad),
+            },
+        contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
-                .offset(x = knobX)
-                .size(width = knobW, height = baseKnob)
-                .shadow(3.dp, CircleShape)
+                .size(width = trackW, height = trackH)
                 .clip(CircleShape)
-                .background(Color.White),
-        )
+                .background(track)
+                .then(
+                    if (darkOverlay) {
+                        Modifier.border(
+                            0.65.dp,
+                            if (checked) Color(0x5EFFFFFF) else Color(0x1CFFFFFF),
+                            CircleShape,
+                        )
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(pad),
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = knobX)
+                    .size(width = knobW, height = baseKnob)
+                    .shadow(
+                        elevation = if (darkOverlay) 3.dp else 2.dp,
+                        shape = CircleShape,
+                        ambientColor = thumbShadow,
+                        spotColor = thumbShadow,
+                    )
+                    .clip(CircleShape)
+                    .background(Color.White),
+            )
+        }
     }
 }
