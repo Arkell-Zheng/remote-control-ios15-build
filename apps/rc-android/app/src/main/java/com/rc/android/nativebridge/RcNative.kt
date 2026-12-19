@@ -76,6 +76,8 @@ object RcNative {
     external fun nativeOnForeground()
     external fun nativeOnBackground()
     external fun nativePasteCode(text: String): String
+    external fun nativeSetHevcSupported(supported: Boolean)
+    external fun nativeFallbackToH264(sessionToken: Long): Boolean
     external fun nativeConnect(
         idHex: String,
         fitW: Int,

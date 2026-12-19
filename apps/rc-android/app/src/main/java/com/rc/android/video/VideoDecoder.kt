@@ -106,6 +106,7 @@ class VideoDecoder(
     private val onRequestKeyframe: () -> Unit,
     private val onOutputSizeChanged: (Long, Int, Int) -> Unit,
     private val onDecodeError: (Long, String) -> Unit,
+    private val onHevcInitFailed: (Long) -> Unit = {},
 ) {
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "rc-video-decoder")
@@ -155,6 +156,8 @@ class VideoDecoder(
     private var waitingForKeyframe: Boolean = true
     // Reset only after the previous codec's last output pass has finished.
     private var decoderToken = 0L
+    private var hevcFallbackRequested = false
+    private var awaitingH264 = false
     private var outputFormatWidth: Int = 0
     private var outputFormatHeight: Int = 0
     private var lastReportedWidth: Int = 0
@@ -197,6 +200,8 @@ class VideoDecoder(
     }
 
     private fun waitForKeyframe() {
+        // Stream-info, a surface rebind or a queue gap can also start the retry timer.
+        if (awaitingH264) return
         // The recovery key frame went in but its chain broke before it showed: it is used
         // up, so ask for a new one now instead of on the next retry tick.
         if (recoveryPtsUs.getAndSet(Long.MAX_VALUE) != Long.MAX_VALUE) {
@@ -455,6 +460,8 @@ class VideoDecoder(
             releaseCodecLocked()
             DecodedFrameSizeLedger.clear()
             decoderToken = token
+            hevcFallbackRequested = false
+            awaitingH264 = false
             outputFormatWidth = 0
             outputFormatHeight = 0
             lastReportedWidth = 0
@@ -524,6 +531,8 @@ class VideoDecoder(
     }
 
     private fun submitFrameLocked(codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray, size: Int, hostUs: Long) {
+        if (codecType == 1 && hevcFallbackRequested) return
+        if (codecType == 0) awaitingH264 = false
         if (key && size > 0) {
             lastKeyCodec = codecType
             lastKeyW = width
@@ -773,10 +782,22 @@ class VideoDecoder(
         }
 
         Log.e(TAG, "All decoders failed for $mime ${w}x${h}: $lastError")
+        if (codecType == 1) {
+            if (!hevcFallbackRequested) {
+                hevcFallbackRequested = true
+                awaitingH264 = true
+                lastKeyData = null // A surface rebind must not replay the failed HEVC keyframe.
+                minDecoderTier = 0 // Start H.264 with its own hardware decoder.
+                stopRecovery()
+                releaseCodecLocked()
+                onHevcInitFailed(decoderToken)
+            }
+            return false
+        }
         val now = SystemClock.uptimeMillis()
         if (now - lastErrorReportedMs > 4_000L) {
             lastErrorReportedMs = now
-            onDecodeError(decoderToken, "视频解码器初始化失败（${if (codecType == 1) "HEVC" else "H.264"} ${w}x${h}）：${lastError ?: "不支持"}")
+            onDecodeError(decoderToken, "视频解码器初始化失败（H.264 ${w}x${h}）：${lastError ?: "不支持"}")
         }
         releaseCodecLocked()
         return false
@@ -1057,6 +1078,20 @@ class VideoDecoder(
     }
 
     companion object {
+        private val hevcSupported by lazy {
+            runCatching {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any {
+                    isHevcDecoder(it.name, it.isEncoder, it.supportedTypes)
+                }
+            }.getOrDefault(false)
+        }
+
+        fun supportsHevcDecoding(): Boolean = hevcSupported
+
+        internal fun isHevcDecoder(name: String, isEncoder: Boolean, supportedTypes: Array<String>): Boolean =
+            !isEncoder && !name.endsWith(".secure", ignoreCase = true) &&
+                supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }
+
         private const val TAG = "RcVideoDecoder"
         private const val MAX_POOLED_BYTES = 2 * 1024 * 1024
         private const val MAX_QUEUED_FRAMES = 4
