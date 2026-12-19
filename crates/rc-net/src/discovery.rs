@@ -172,10 +172,15 @@ pub async fn scan_ranked_ifaces(
 }
 
 fn reply_rank(socket_rank: u8, from_ip: IpAddr) -> u8 {
-    match from_ip {
+    let base = match from_ip {
         IpAddr::V4(v4) if v4.is_link_local() => socket_rank.max(3),
         IpAddr::V6(v6) if v6.is_unicast_link_local() => socket_rank.max(3),
         _ => socket_rank,
+    };
+    if crate::select::egress_kind(SocketAddr::new(from_ip, PORT)) == crate::select::EgressKind::VirtualOverlay {
+        base.max(2)
+    } else {
+        base
     }
 }
 

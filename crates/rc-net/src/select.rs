@@ -11,6 +11,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    net::SocketAddr,
     sync::{Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -52,6 +53,12 @@ const SWITCH_MIN: Duration = Duration::from_millis(5);
 /// each switch restarted the rate from 8 Mbps (ROG, 2026-12-01).
 const DIRECT_TO_RELAY_SHARE: f64 = 0.35;
 const DIRECT_TO_RELAY_MIN: Duration = Duration::from_millis(30);
+/// Asymmetric exit hysteresis for leaving a healthy verified physical on-link
+/// path in favor of a non-on-link direct path (e.g. ZeroTier/Tailscale overlay).
+/// Prevents ping-ponging when overlay RTT is steady and physical LAN hovers near
+/// the 5 ms enter threshold.
+const ON_LINK_EXIT_SHARE: f64 = 0.25;
+const ON_LINK_EXIT_MIN: Duration = Duration::from_millis(15);
 /// The primary relay counts as failed with this much loss in the window.
 const PRIMARY_BAD_LOSS: f64 = 0.2;
 /// The primary relay takes the data back after working this long again.
@@ -61,6 +68,34 @@ const FORGET_AFTER: Duration = Duration::from_secs(60);
 
 // The generation invalidates each endpoint selector's history, even on A -> B -> A.
 static PRIMARY: RwLock<(u64, Vec<RelayUrl>)> = RwLock::new((0, Vec::new()));
+
+/// Verified OS egress classification for a remote IP socket address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EgressKind {
+    /// OS routing confirms traffic leaves via a physical interface directly on-link.
+    PhysicalOnLink,
+    /// OS routing confirms traffic leaves via a virtual LAN / overlay / TUN / VM interface.
+    VirtualOverlay,
+    /// Routed WAN, cross-VLAN, unknown, or no classifier installed (e.g. mobile).
+    Other,
+}
+
+static EGRESS_CLASSIFIER: RwLock<Option<fn(SocketAddr) -> EgressKind>> = RwLock::new(None);
+
+/// Registers the process-wide egress classifier used to verify on-link physical
+/// LAN paths and separate virtual overlay routes from physical LAN cache slots.
+pub fn set_egress_classifier(classifier: fn(SocketAddr) -> EgressKind) {
+    *EGRESS_CLASSIFIER.write().unwrap_or_else(|e| e.into_inner()) = Some(classifier);
+}
+
+pub fn egress_kind(addr: SocketAddr) -> EgressKind {
+    let f = *EGRESS_CLASSIFIER.read().unwrap_or_else(|e| e.into_inner());
+    f.map_or(EgressKind::Other, |classify| classify(addr))
+}
+
+pub fn is_physical_on_link(addr: SocketAddr) -> bool {
+    egress_kind(addr) == EgressKind::PhysicalOnLink
+}
 
 /// The primary relay (its addresses), or empty for none: then every
 /// connection takes the best relay.
@@ -105,11 +140,13 @@ pub struct Candidate {
     pub healthy: bool,
     /// For the primary: no failure of it seen for `PRIMARY_BACK_AFTER`.
     pub settled: bool,
+    /// Verified physical on-link LAN direct path (confirmed via OS egress interface + prefix).
+    pub on_link: bool,
 }
 
 impl Candidate {
     pub fn new(way: Way, score: f64, current: bool) -> Self {
-        Candidate { way, score, current, stale: false, primary: false, healthy: true, settled: true }
+        Candidate { way, score, current, stale: false, primary: false, healthy: true, settled: true, on_link: false }
     }
 }
 
@@ -121,6 +158,12 @@ fn clearly_better(a: f64, b: f64) -> bool {
 /// Whether relay score `a` is good enough to leave the current direct path `b`.
 fn relay_beats_direct(a: f64, b: f64) -> bool {
     a + (b * DIRECT_TO_RELAY_SHARE).max(DIRECT_TO_RELAY_MIN.as_secs_f64()) < b
+}
+
+/// Whether a non-on-link direct score `a` is good enough to leave a healthy
+/// verified physical on-link path `b` (asymmetric exit hysteresis).
+fn direct_beats_on_link(a: f64, b: f64) -> bool {
+    a + (b * ON_LINK_EXIT_SHARE).max(ON_LINK_EXIT_MIN.as_secs_f64()) < b
 }
 
 /// Suppresses healthy `OwnRelay -> OwnRelay` switches during cooldown while
@@ -191,9 +234,35 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
     {
         pick = d;
     }
+    // Prefer a healthy verified physical on-link path over a non-on-link direct
+    // path (e.g. ZeroTier/Tailscale overlay) unless the latter is clearly better.
+    if c[pick].way == Way::Direct
+        && !c[pick].on_link
+        && let Some(l) = lowest(&mut pool.iter().copied().filter(|&i| c[i].way == Way::Direct && c[i].on_link && c[i].healthy && !c[i].stale))
+        && !clearly_better(c[pick].score, c[l].score)
+    {
+        pick = l;
+    }
     if let Some(cur) = pool.iter().copied().find(|&i| c[i].current) {
         let to_direct = c[pick].way == Way::Direct && c[cur].way != Way::Direct && !clearly_better(c[cur].score, c[pick].score);
-        if !clearly_better(c[pick].score, c[cur].score) && !to_direct {
+        let to_on_link = c[pick].way == Way::Direct
+            && c[pick].on_link
+            && c[pick].healthy
+            && !c[pick].stale
+            && c[cur].way == Way::Direct
+            && !c[cur].on_link
+            && !clearly_better(c[cur].score, c[pick].score);
+        let leaving_healthy_on_link = c[cur].way == Way::Direct
+            && c[cur].on_link
+            && c[cur].healthy
+            && !c[cur].stale
+            && c[pick].way == Way::Direct
+            && !c[pick].on_link;
+        if leaving_healthy_on_link {
+            if !direct_beats_on_link(c[pick].score, c[cur].score) {
+                pick = cur;
+            }
+        } else if !clearly_better(c[pick].score, c[cur].score) && !to_direct && !to_on_link {
             pick = cur;
         }
     }
@@ -288,6 +357,7 @@ fn merge_duplicate(
     };
     win.current = win.current || other.current;
     win.primary = win.primary || other.primary;
+    win.on_link = win.on_link || other.on_link;
     if a_fast == b_fast {
         win.healthy = win.healthy && other.healthy;
         win.score = win.score.max(other.score);
@@ -302,9 +372,9 @@ struct PrimaryHistory {
 }
 
 /// The path selector set on every endpoint; see the module docs.
-#[derive(Debug)]
 pub struct Prefer {
     is_public: fn(&RelayUrl) -> bool,
+    classify: Box<dyn Fn(SocketAddr) -> EgressKind + Send + Sync>,
     tracks: Mutex<HashMap<u64, Track>>,
     /// Failure is local to a remote and a particular primary configuration.
     primary_history: Mutex<HashMap<(u64, EndpointId), PrimaryHistory>>,
@@ -312,11 +382,25 @@ pub struct Prefer {
     last_relay_switch: Mutex<HashMap<EndpointId, Instant>>,
 }
 
+impl std::fmt::Debug for Prefer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prefer").finish_non_exhaustive()
+    }
+}
+
 impl Prefer {
     /// `is_public`: whether a relay is one of the public ones.
     pub fn new(is_public: fn(&RelayUrl) -> bool) -> Self {
+        Self::with_classifier(is_public, egress_kind)
+    }
+
+    pub(crate) fn with_classifier(
+        is_public: fn(&RelayUrl) -> bool,
+        classify: impl Fn(SocketAddr) -> EgressKind + Send + Sync + 'static,
+    ) -> Self {
         Prefer {
             is_public,
+            classify: Box::new(classify),
             tracks: Mutex::new(HashMap::new()),
             primary_history: Mutex::new(HashMap::new()),
             last_relay_switch: Mutex::new(HashMap::new()),
@@ -362,10 +446,11 @@ impl PathSelector for Prefer {
             if s.cwnd == 0 && s.rtt.is_zero() {
                 continue;
             }
-            let (way, is_primary) = match psd.network_path().remote() {
-                Addr::Relay(url, _) if (self.is_public)(&url) => (Way::PublicRelay, false),
-                Addr::Relay(url, _) => (Way::OwnRelay, primary.iter().any(|p| same_relay(p, &url))),
-                _ => (Way::Direct, false),
+            let (way, is_primary, on_link) = match psd.network_path().remote() {
+                Addr::Relay(url, _) if (self.is_public)(&url) => (Way::PublicRelay, false, false),
+                Addr::Relay(url, _) => (Way::OwnRelay, primary.iter().any(|p| same_relay(p, &url)), false),
+                Addr::Ip(sa) => (Way::Direct, false, (self.classify)(sa) == EgressKind::PhysicalOnLink),
+                _ => (Way::Direct, false, false),
             };
             let sent = s.sent_packets.saturating_sub(s.sent_plpmtud_probes);
             let lost = s.lost_packets.saturating_sub(s.lost_plpmtud_probes);
@@ -384,6 +469,7 @@ impl PathSelector for Prefer {
                 primary: is_primary,
                 healthy,
                 settled: true,
+                on_link,
             };
             if let Some(pos) = paths.iter().position(|p: &iroh::endpoint::transports::PathSelectionData<'_>| {
                 p.network_path() == psd.network_path()
@@ -586,8 +672,8 @@ mod tests {
 
     #[test]
     fn duplicate_four_tuple_prefers_active_session_over_idle_lobby() {
-        let idle_lobby = Candidate { way: Way::Direct, score: 0.040, current: false, stale: false, primary: false, healthy: true, settled: true };
-        let lossy_session = Candidate { way: Way::Direct, score: 0.160, current: true, stale: false, primary: false, healthy: false, settled: true };
+        let idle_lobby = Candidate { way: Way::Direct, score: 0.040, current: false, stale: false, primary: false, healthy: true, settled: true, on_link: false };
+        let lossy_session = Candidate { way: Way::Direct, score: 0.160, current: true, stale: false, primary: false, healthy: false, settled: true, on_link: false };
         let (merged, fast, sent) = super::merge_duplicate(idle_lobby, false, 2, lossy_session, true, 500);
         assert!(fast);
         assert_eq!(sent, 500);
@@ -648,5 +734,158 @@ mod tests {
         // 6. Settled primary relay reclaim happens immediately during cooldown.
         let v = [c(Way::OwnRelay, 40.0, true), p(200.0, false, true, true)];
         assert_eq!(apply(&v, 1, true), 1, "settled primary relay reclaims during cooldown");
+    }
+
+    #[test]
+    fn verified_on_link_prefers_physical_lan_over_overlay_without_flapping() {
+        let on_link = |ms: f64, current: bool, healthy: bool| Candidate {
+            on_link: true,
+            healthy,
+            ..c(Way::Direct, ms, current)
+        };
+
+        // 1. Overlay 2ms active, verified physical LAN 0.5ms appears -> switches immediately.
+        let v = [c(Way::Direct, 2.0, true), on_link(0.5, false, true)];
+        assert_eq!(choose(&v), Some(1), "verified on-link 0.5ms beats 2ms overlay without 5ms hysteresis");
+
+        // 2. Overlay 2ms active, physical LAN 3ms (not clearly worse) -> still prefers physical LAN.
+        let v = [c(Way::Direct, 2.0, true), on_link(3.0, false, true)];
+        assert_eq!(choose(&v), Some(1), "healthy on-link within 5ms of overlay still wins");
+
+        // 3. VPN/TUN hijacks overlapping subnet (on_link=false) at 0.5ms -> does NOT bypass 5ms hysteresis.
+        let v = [c(Way::Direct, 2.0, true), c(Way::Direct, 0.5, false)];
+        assert_eq!(choose(&v), Some(0), "unverified direct path stays behind 5ms hysteresis");
+
+        // 4. Physical LAN degrades (high RTT/loss -> 30ms) while overlay is 2ms -> falls back to overlay.
+        let v = [on_link(30.0, true, true), c(Way::Direct, 2.0, false)];
+        assert_eq!(choose(&v), Some(1), "clearly worse physical LAN falls back to healthy overlay");
+
+        // 5. Asymmetric exit hysteresis: overlay steady at 2ms while healthy LAN hovers 6.9ms -> 7.1ms -> 12ms.
+        // Once on LAN, stays on LAN without ping-ponging across the 5ms enter threshold.
+        assert_eq!(choose(&[c(Way::Direct, 2.0, true), on_link(6.9, false, true)]), Some(1));
+        assert_eq!(choose(&[c(Way::Direct, 2.0, false), on_link(7.1, true, true)]), Some(1));
+        assert_eq!(choose(&[c(Way::Direct, 2.0, false), on_link(12.0, true, true)]), Some(1));
+        assert_eq!(choose(&[c(Way::Direct, 2.0, false), on_link(20.0, true, true)]), Some(0));
+
+        // 6. Unhealthy on-link (e.g. >=20% loss) does NOT steal traffic back from healthy overlay.
+        let v = [c(Way::Direct, 2.0, true), on_link(3.0, false, false)];
+        assert_eq!(choose(&v), Some(0), "unhealthy physical LAN must not flap back");
+
+        // 7. Cold start (neither current): physical LAN wins over slightly faster overlay within 5ms.
+        let v = [c(Way::Direct, 1.5, false), on_link(2.0, false, true)];
+        assert_eq!(choose(&v), Some(1), "cold start prefers healthy physical LAN when about as good");
+    }
+
+    #[test]
+    fn quic_multipath_hot_migrates_from_overlay_to_physical_lan_on_same_connection() {
+        use super::{EgressKind, Prefer};
+        use iroh::{
+            Endpoint, EndpointAddr, TransportAddr,
+            endpoint::{RelayMode, presets},
+        };
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            const TEST_ALPN: &[u8] = b"rc/test-multipath/1";
+            // Host binds IPv4 + IPv6 loopback sockets so one simulates a virtual
+            // overlay direct path and the other simulates a verified physical LAN path.
+            let host = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .bind_addr("[::1]:0")
+                .unwrap()
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let host_id = host.id();
+            let sockets = host.bound_sockets();
+            let overlay_addr = sockets.iter().copied().find(|a| a.is_ipv4()).unwrap();
+            let lan_addr = sockets.iter().copied().find(|a| a.is_ipv6()).unwrap();
+
+            let selector = Arc::new(Prefer::with_classifier(
+                |_| false,
+                move |addr| {
+                    if addr == lan_addr {
+                        EgressKind::PhysicalOnLink
+                    } else if addr == overlay_addr {
+                        EgressKind::VirtualOverlay
+                    } else {
+                        EgressKind::Other
+                    }
+                },
+            ));
+            let client = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .bind_addr("[::1]:0")
+                .unwrap()
+                .path_selector(selector)
+                .bind()
+                .await
+                .unwrap();
+
+            let host_task = tokio::spawn(async move {
+                let conn = host.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut buf = [0u8; 4];
+                recv.read_exact(&mut buf).await.unwrap();
+                send.write_all(&buf).await.unwrap();
+                recv.read_exact(&mut buf).await.unwrap();
+                send.write_all(&buf).await.unwrap();
+                (host, conn)
+            });
+
+            // 1. Connect initially over the overlay address only.
+            let target = EndpointAddr::from_parts(host_id, [TransportAddr::Ip(overlay_addr)]);
+            let conn = tokio::time::timeout(Duration::from_secs(5), client.connect(target, TEST_ALPN))
+                .await
+                .unwrap()
+                .unwrap();
+            let initial_stable_id = conn.stable_id();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(b"ping").await.unwrap();
+            let mut reply = [0u8; 4];
+            recv.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"ping");
+
+            let selected_ip = |c: &iroh::endpoint::Connection| {
+                c.paths().iter().find(|p| p.is_selected()).and_then(|p| match p.remote_addr() {
+                    TransportAddr::Ip(sa) => Some(*sa),
+                    _ => None,
+                })
+            };
+            assert_eq!(selected_ip(&conn), Some(overlay_addr));
+
+            // 2. Trigger seamless multipath hot migration to the verified physical LAN address.
+            client.try_direct_addr(host_id, lan_addr);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while selected_ip(&conn) != Some(lan_addr) {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected hot migration from {overlay_addr} to {lan_addr}, still on {:?}",
+                    selected_ip(&conn)
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // 3. Verify the exact same QUIC connection and active stream stayed alive seamlessly.
+            assert_eq!(conn.stable_id(), initial_stable_id);
+            assert!(conn.close_reason().is_none());
+            send.write_all(b"pong").await.unwrap();
+            recv.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong");
+
+            let (host, _hconn) = tokio::time::timeout(Duration::from_secs(2), host_task).await.unwrap().unwrap();
+            client.close().await;
+            host.close().await;
+        });
     }
 }

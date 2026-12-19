@@ -7457,8 +7457,8 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
           <div class="p3m-wrow"><span>${mac ? L('导播台、胶囊与 Mac 键盘', 'Hub, capsule & Mac keyboard') : L('导播台、胶囊与键盘条', 'Hub, capsule & keyboard bar')}</span></div>
           <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
             ${mac
-              ? L('• <b>甩卡片投屏</b>：导播台长按窗口卡片拖进顶部显示器<br>• <b>悬浮胶囊</b>：长按拖动可贴边竖排，点旋转按钮随时切横竖屏<br>• <b>Mac 键盘条</b>：自动映射 ⌘/⌥/⌃/⇧ 快捷键与 ⌘Space 聚焦搜索，横屏默认 80% 宽度可自定义', '• <b>Fling cards</b>: long-press a window card in Hub and drop onto a display<br>• <b>Floating capsule</b>: long-press and drag to snap vertically; tap Rotate anytime<br>• <b>Mac keyboard bar</b>: auto-maps ⌘/⌥/⌃/⇧ shortcuts & ⌘Space Spotlight; landscape 80% width customizable')
-              : L('• <b>甩卡片投屏</b>：导播台长按窗口卡片拖进顶部显示器<br>• <b>悬浮胶囊</b>：长按拖动可贴边竖排，点旋转按钮随时切横竖屏<br>• <b>键盘条</b>：拖最右 6 点把手移位，支持粘滞修饰键，横屏默认 80% 宽度可自定义', '• <b>Fling cards</b>: long-press a window card in Hub and drop onto a display<br>• <b>Floating capsule</b>: long-press and drag to snap vertically; tap Rotate anytime<br>• <b>Keyboard bar</b>: drag 6-dot handle to move; sticky modifiers & customizable 80% landscape width')}
+              ? L('• <b>甩卡片投屏</b>：导播台按住窗口卡片拖到预览台置顶，或拖进顶部屏幕栏跨屏流转<br>• <b>悬浮胶囊</b>：长按拖动可贴边竖排，点旋转按钮随时切横竖屏<br>• <b>Mac 键盘条</b>：自动映射 ⌘/⌥/⌃/⇧ 快捷键与 ⌘Space 聚焦搜索，横屏默认 80% 宽度可自定义', '• <b>Fling cards</b>: drag a window card in Hub onto the preview stage or top display bar<br>• <b>Floating capsule</b>: long-press and drag to snap vertically; tap Rotate anytime<br>• <b>Mac keyboard bar</b>: auto-maps ⌘/⌥/⌃/⇧ shortcuts & ⌘Space Spotlight; landscape 80% width customizable')
+              : L('• <b>甩卡片投屏</b>：导播台按住窗口卡片拖到预览台置顶，或拖进顶部屏幕栏跨屏流转<br>• <b>悬浮胶囊</b>：长按拖动可贴边竖排，点旋转按钮随时切横竖屏<br>• <b>键盘条</b>：拖最右 6 点把手移位，支持粘滞修饰键，横屏默认 80% 宽度可自定义', '• <b>Fling cards</b>: drag a window card in Hub onto the preview stage or top display bar<br>• <b>Floating capsule</b>: long-press and drag to snap vertically; tap Rotate anytime<br>• <b>Keyboard bar</b>: drag 6-dot handle to move; sticky modifiers & customizable 80% landscape width')}
           </div>
         </div>
         <div class="p3m-wcard">
@@ -9007,14 +9007,71 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       afterUserDelay: 1700
     },
     {
+      id: 'android-drag-card-preview',
+      gesture: 'drag',
+      selector: '#screen .cards .card[data-k="card-w2"]',
+      target_selector: '#screen .tv-wrap',
+      ghostText() {
+        const w = C && C.wins && C.wins.find(x => x.id === 'w2');
+        return tl('甩至预览台 · ' + (w ? winTitle(w) : 'GitHub'), 'Drop on Preview · ' + (w ? winTitle(w) : 'GitHub'));
+      },
+      zh_title: '拖卡片甩到预览台',
+      zh_hint: '按住窗口卡片拖到实时预览台，直接切到当前屏置顶',
+      en_title: 'Fling Card to Preview',
+      en_hint: 'Drag a window card onto the live preview stage to bring it to front',
+      prepare() {
+        if (savedDevsForEmpty !== null) toggleEmptyMode();
+        A.sheet = null; A.scanner = false; A.settings = false; A.dmenu = null; A.vd = null;
+        if (!C || !C.dev || C.dev.id !== 'study') {
+          const d = dev('study');
+          if (d) C = makeConn(d);
+        }
+        if (!C) return;
+        C.phase = 'ok'; C.pin = null; C.cur = 0;
+        const w1 = C.wins.find(x => x.id === 'w1');
+        const w2 = C.wins.find(x => x.id === 'w2');
+        if (w1) { w1.mon = 0; w1.min = false; }
+        if (w2) { w2.mon = 1; w2.min = false; }
+        C.z = ['w1', ...C.z.filter(id => id !== 'w1')];
+        C.sel = 'w1';
+        if (A.layer !== 'hub') go('hub');
+        else render();
+      },
+      async demo(ctx) {
+        const src = document.querySelector('#screen .cards .card[data-k="card-w2"]');
+        const dst = document.querySelector('#screen .tv-wrap');
+        if (src && typeof src.scrollIntoView === 'function') {
+          try { src.scrollIntoView({ block: 'nearest', behavior: 'instant' }); } catch {}
+        }
+        if (src && dst) {
+          await ctx.animateRealDrag(src, dst);
+        }
+        const w = C && C.wins && C.wins.find(x => x.id === 'w2');
+        if (w && (w.mon !== C.cur || C.z[0] !== 'w2')) {
+          w.mon = C.cur; w.min = false;
+          C.z = [w.id, ...C.z.filter(id => id !== w.id)];
+          toast(tl('已将「' + winTitle(w) + '」移至 ' + monTitle(C.mons[C.cur]), 'Moved "' + winTitle(w) + '" to ' + monTitle(C.mons[C.cur])));
+          render();
+        }
+      },
+      checkUserDone() {
+        const w = C && C.wins && C.wins.find(x => x.id === 'w2');
+        return !!(A.layer === 'hub' && C && C.cur === 0 && w && w.mon === 0 && C.z[0] === 'w2');
+      }
+    },
+    {
       id: 'android-drag-card-monitor',
       gesture: 'drag',
       selector: '#screen .cards .card[data-k="card-w1"]',
       target_selector: '#screen .mons .m[onclick="pickMon(1)"]',
-      zh_title: '拖卡片跨屏甩窗',
-      zh_hint: '按住窗口卡片拖到屏幕 2，跨屏流转不跳出',
-      en_title: 'Drag Card Across',
-      en_hint: 'Drag a card onto Display 2 pill',
+      ghostText() {
+        const w = C && C.wins && C.wins.find(x => x.id === 'w1');
+        return tl('甩至屏幕 2 · ' + (w ? winTitle(w) : 'VS Code'), 'Drop on Display 2 · ' + (w ? winTitle(w) : 'VS Code'));
+      },
+      zh_title: '拖到顶部屏幕 2 并切屏',
+      zh_hint: '再把卡片拖到顶部「屏幕 2」，自动切换到第二屏查看',
+      en_title: 'Fling to Display 2 & Switch',
+      en_hint: 'Drag a card to Display 2 on top and switch screens',
       prepare() {
         if (savedDevsForEmpty !== null) toggleEmptyMode();
         A.sheet = null; A.scanner = false; A.settings = false; A.dmenu = null; A.vd = null;
@@ -9032,6 +9089,9 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       async demo(ctx) {
         const src = document.querySelector('#screen .cards .card[data-k="card-w1"]');
         const dst = document.querySelector('#screen .mons .m[onclick="pickMon(1)"]');
+        if (src && typeof src.scrollIntoView === 'function') {
+          try { src.scrollIntoView({ block: 'nearest', behavior: 'instant' }); } catch {}
+        }
         if (src && dst) {
           await ctx.animateRealDrag(src, dst);
         }
@@ -9042,30 +9102,39 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
           toast(tl('已将「' + winTitle(w) + '」移至 ' + monTitle(C.mons[1]), 'Moved "' + winTitle(w) + '" to ' + monTitle(C.mons[1])));
           render();
         }
+        await sleep(260);
+        if (C && C.cur !== 1) pickMon(1);
       },
       checkUserDone() {
         const w = C && C.wins && C.wins.find(x => x.id === 'w1');
-        return !!(A.layer === 'hub' && w && w.mon === 1);
+        if (A.layer === 'hub' && C && w && w.mon === 1) {
+          if (C.cur !== 1) {
+            setTimeout(() => { if (C && A.layer === 'hub' && C.cur !== 1) pickMon(1); }, 220);
+          }
+          return true;
+        }
+        return false;
       }
     },
     {
       id: 'android-switch-mon-dock',
       gesture: 'tap',
-      selector: '#screen .mons .m[onclick="pickMon(1)"]',
-      zh_title: '切换屏幕或筛选',
-      zh_hint: '点屏幕胶囊切画面，或点 Dock 筛选应用',
-      en_title: 'Switch Display',
-      en_hint: 'Tap Display 2 or Dock icon to switch',
+      selector: '#screen .dock .t[onclick="pinApp(\'chrome\')"]',
+      zh_title: '底部 Dock 筛选应用',
+      zh_hint: '点底部 Dock 图标按应用筛选卡片，或点顶部胶囊切换屏幕',
+      en_title: 'Filter Apps via Dock',
+      en_hint: 'Tap a Dock icon to filter cards, or tap a display pill to switch',
       prepare() {
         if (!C || C.phase !== 'ok') { C = makeConn(dev('study')); C.phase = 'ok'; }
+        C.pin = null;
         if (A.layer !== 'hub') go('hub');
         else render();
       },
       demo() {
-        pickMon(1);
+        pinApp('chrome');
       },
       matchUser(e) {
-        return !!(e.target.closest('#screen .mons .m[onclick="pickMon(1)"]') || e.target.closest('#screen .dock .t'));
+        return !!(e.target.closest('#screen .dock .t') || e.target.closest('#screen .mons .m'));
       },
       afterUserDelay: 620
     },
@@ -9440,8 +9509,9 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
 
     if (st.gesture === 'drag' && dstR) {
       const { p0, p1, p2 } = computeCurve(srcR, dstR);
-      const w = C && C.wins && C.wins.find(x => x.id === 'w1');
-      els.ghost.textContent = tl('拖至屏幕 2 · ' + (w ? winTitle(w) : 'VS Code'), 'Drop on Display 2 · ' + (w ? winTitle(w) : 'VS Code'));
+      els.ghost.textContent = typeof st.ghostText === 'function'
+        ? st.ghostText()
+        : tl(st.ghost_zh || st.zh_title, st.ghost_en || st.en_title);
       const cycle = 2700;
       let lastPhase = '';
 
@@ -9557,7 +9627,8 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       const dStr = `M ${p0.x.toFixed(1)} ${p0.y.toFixed(1)} Q ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
       els.path.setAttribute('d', dStr);
       els.pathGlow.setAttribute('d', dStr);
-      avoid.push(dstR);
+      const mid = bezierPt(p0, p1, p2, 0.5);
+      avoid.push(dstR, { x: mid.x - 24, y: mid.y - 24, w: 48, h: 48 });
     } else {
       els.dstRing.classList.remove('vis');
       els.path.setAttribute('d', '');
@@ -9565,7 +9636,9 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     }
 
     positionCoachmark(m, avoid);
-    const sizeKey = `${Math.round(m.w)}x${Math.round(m.h)}:${Math.round(srcR.cx)},${Math.round(srcR.cy)}`;
+    const curLang = typeof lang !== 'undefined' ? lang : 'zh';
+    const dstKey = dstR ? `${Math.round(dstR.cx)},${Math.round(dstR.cy)}` : '';
+    const sizeKey = `${st.id}:${curLang}:${Math.round(m.w)}x${Math.round(m.h)}:${Math.round(srcR.cx)},${Math.round(srcR.cy)}:${dstKey}`;
     if ((restartIdle || sizeKey !== lastSizeKey) && !playing) {
       lastSizeKey = sizeKey;
       startIdleAnimation(st, srcR, dstR);

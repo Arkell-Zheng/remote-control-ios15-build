@@ -123,7 +123,11 @@ struct SessionView: View {
                 wheels
             }
 
-            SessionToast(message: model.toast, clearsWheel: isStreaming, bottomObstruction: keyboardObstruction)
+            SessionToast(
+                message: model.toast,
+                clearsWheel: isStreaming && (model.feedbackPrefs.showScrollWheel || (screen.zoomed && model.feedbackPrefs.showPanWheel)),
+                bottomObstruction: keyboardObstruction
+            )
         }
         .ignoresSafeArea(.keyboard)
         .statusBarHidden(true)
@@ -184,8 +188,9 @@ struct SessionView: View {
     /// Bottom left: pan wheel while zoomed. Bottom right: scroll wheel. Both stay up while typing.
     private var wheels: some View {
         HStack(alignment: .bottom) {
-            if screen.zoomed {
+            if screen.zoomed && model.feedbackPrefs.showPanWheel {
                 PanWheel(
+                    hapticLevel: model.feedbackPrefs.keyboardWheelHaptic,
                     onPan: { nx, ny, dt in
                         guard isStreaming else { return }
                         dimToolbar()
@@ -197,24 +202,29 @@ struct SessionView: View {
                 .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
             }
             Spacer(minLength: 0)
-            ScrollWheel(
-                onStart: {
-                    guard isStreaming else { return }
-                    dimToolbar()
-                    screen.prepareWheel()
-                },
-                onStep: { delta, horizontal in
-                    guard isStreaming else { return }
-                    dimToolbar()
-                    model.bridge.wheel(delta, horizontal: horizontal)
-                }
-            )
-            .frame(width: Theme.Size.wheel, height: Theme.Size.wheel)
+            if model.feedbackPrefs.showScrollWheel {
+                ScrollWheel(
+                    hapticLevel: model.feedbackPrefs.keyboardWheelHaptic,
+                    onStart: {
+                        guard isStreaming else { return }
+                        dimToolbar()
+                        screen.prepareWheel()
+                    },
+                    onStep: { delta, horizontal in
+                        guard isStreaming else { return }
+                        dimToolbar()
+                        model.bridge.wheel(delta, horizontal: horizontal)
+                    }
+                )
+                .frame(width: Theme.Size.wheel, height: Theme.Size.wheel)
+            }
         }
         .padding(.horizontal, Theme.Spacing.xl)
         .padding(.bottom, Theme.Spacing.xl + keyboardObstruction)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .animation(reduceMotion ? Theme.Motion.fade : Theme.Motion.quick, value: screen.zoomed)
+        .animation(reduceMotion ? Theme.Motion.fade : Theme.Motion.quick, value: model.feedbackPrefs.showPanWheel)
+        .animation(reduceMotion ? Theme.Motion.fade : Theme.Motion.quick, value: model.feedbackPrefs.showScrollWheel)
     }
 
     /// True once the session is connected and the first video frame has arrived.

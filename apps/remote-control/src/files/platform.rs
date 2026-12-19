@@ -117,6 +117,24 @@ fn open_at(fd: &File, name: &CStr, flags: i32) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+// Pin the final component without opening a device/FIFO or following a link.
+#[cfg(linux_desktop)]
+pub(crate) fn clip_child(parent: &File, name: &str) -> Result<File> {
+    validate(name)?;
+    Ok(open_at(parent, &CString::new(name)?, libc::O_PATH)?)
+}
+
+#[cfg(linux_desktop)]
+pub(crate) fn clip_parent(path: &Path) -> Result<File> {
+    Ok(Dir::open(path, false)?.fd)
+}
+
+// Only for a live, pinned fd: procfs reopens that inode, never the source pathname.
+#[cfg(linux_desktop)]
+pub(crate) fn clip_fd_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 impl Dir {
     pub fn open(path: &Path, create: bool) -> Result<Self> {
         ensure!(path.is_absolute(), "directory must be absolute");

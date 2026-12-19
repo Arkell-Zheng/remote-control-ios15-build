@@ -30,13 +30,19 @@ object VirtualKbmGyroMath {
         deadzoneRadPerSec: Float = DEFAULT_DEADZONE_RAD_PER_SEC,
         remX: Float = 0f,
         remY: Float = 0f,
-    ): GyroDeltaResult {
+    ): GyroDeltaResult = mapDelta(gx, gy, gz, dtSec, displayRotation, sensitivity, deadzoneRadPerSec, remX, remY, ::GyroDeltaResult)
+
+    internal inline fun <T> mapDelta(
+        gx: Float, gy: Float, gz: Float, dtSec: Float, displayRotation: Int, sensitivity: Float,
+        deadzoneRadPerSec: Float = DEFAULT_DEADZONE_RAD_PER_SEC,
+        remX: Float, remY: Float, result: (Int, Int, Float, Float) -> T,
+    ): T {
         val safeRemX = if (remX.isFinite()) remX else 0f
         val safeRemY = if (remY.isFinite()) remY else 0f
         if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite() ||
             !dtSec.isFinite() || !sensitivity.isFinite() || dtSec <= 0f
         ) {
-            return GyroDeltaResult(0, 0, safeRemX, safeRemY)
+            return result(0, 0, safeRemX, safeRemY)
         }
         val dt = dtSec.coerceAtMost(MAX_DT_SEC)
         val sens = sensitivity.coerceIn(KBM_MIN_GYRO_SENSITIVITY, KBM_MAX_GYRO_SENSITIVITY)
@@ -68,7 +74,7 @@ object VirtualKbmGyroMath {
         }
 
         if (hypot(yawRate, pitchRate) < deadzone) {
-            return GyroDeltaResult(0, 0, safeRemX, safeRemY)
+            return result(0, 0, safeRemX, safeRemY)
         }
 
         val scale = dt * BASE_COUNTS_PER_RAD * sens
@@ -76,12 +82,7 @@ object VirtualKbmGyroMath {
         val totalY = safeRemY + pitchRate * scale
         val dx = totalX.toInt()
         val dy = totalY.toInt()
-        return GyroDeltaResult(
-            dx = dx,
-            dy = dy,
-            newRemX = totalX - dx,
-            newRemY = totalY - dy,
-        )
+        return result(dx, dy, totalX - dx, totalY - dy)
     }
 }
 
@@ -111,7 +112,7 @@ class VirtualKbmGyroController(
             lastTimestampNs = ts
             if (prev == 0L || ts <= prev) return
             val dtSec = (ts - prev) * 1e-9f
-            val result = VirtualKbmGyroMath.mapAngularVelocityToMouseDelta(
+            VirtualKbmGyroMath.mapDelta<Unit>(
                 gx = event.values[0],
                 gy = event.values[1],
                 gz = event.values[2],
@@ -120,11 +121,10 @@ class VirtualKbmGyroController(
                 sensitivity = sensitivity,
                 remX = remX,
                 remY = remY,
-            )
-            remX = result.newRemX
-            remY = result.newRemY
-            if (result.dx != 0 || result.dy != 0) {
-                onMouseDelta(result.dx, result.dy)
+            ) { dx, dy, nextRemX, nextRemY ->
+                remX = nextRemX
+                remY = nextRemY
+                if (dx != 0 || dy != 0) onMouseDelta(dx, dy)
             }
         }
 

@@ -30,6 +30,7 @@ fn terminal_close_code(reason: &ConnectionError) -> Option<u32> {
                 | net::CLOSE_LOCKED
                 | net::CLOSE_DISCONNECTED
                 | net::CLOSE_STOPPED
+                | net::CLOSE_TAKEN_OVER
                 | crate::proto::CLOSE_DISPLAY_UNAVAILABLE
                 | crate::proto::CLOSE_CAPTURE_FAILED
                 // Asked its user again and got no answer: asking once more
@@ -136,18 +137,22 @@ pub(super) fn run_connected(
     a: &ViewArgs,
     mut route: Route,
     initial_conn: &Connection,
-    t_start: Instant,
+    initial_dial: InitialDial,
     caps: u8,
     proof: String,
+    #[cfg(windows)] initial_gpu: super::connection::InitialGpu,
+    #[cfg(windows)] precompile: std::thread::JoinHandle<()>,
 ) -> Result<()> {
     let _timer = crate::audio::TimerPeriodGuard::enter(1);
+    #[cfg(windows)]
+    let wlan_init = std::thread::spawn(crate::wlan::LowLatency::enter);
     let mut conn = initial_conn.clone();
     if let Some(dir) = &a.cursor_dump {
         std::fs::create_dir_all(dir)?;
         window::set_cursor_dump(dir.clone());
     }
     let (k, addr, rtt) = net::selected_path(&conn);
-    log!("connected in {} ms via {} {addr} (rtt {rtt:.0} ms)", t_start.elapsed().as_millis(), net::path_label(k));
+    log!("connected in {} ms via {} {addr} (rtt {rtt:.0} ms)", initial_dial.t_start.elapsed().as_millis(), net::path_label(k));
 
     let input_epoch = Instant::now();
     let (stamped_tx, mut ctrl_rx) = mpsc::unbounded_channel::<StampedMsg>();
@@ -292,6 +297,10 @@ pub(super) fn run_connected(
     });
 
     let (caps, mut hello_caps) = watch::channel(caps);
+    #[cfg(windows)]
+    if let Some(spec) = DETACH.get() {
+        spec.caps.set(hello_caps.clone()).expect("single initial desktop session");
+    }
     let sh = Arc::new(Shared {
         ctrl: ctrl_tx.clone(),
         caps,
@@ -304,6 +313,7 @@ pub(super) fn run_connected(
         input_rtt: Mutex::default(),
         probe: Mutex::default(),
         first_present: Once::new(),
+        startup: StartupTiming::new(initial_dial),
         last_picture: Mutex::default(),
         last_heard: Mutex::new(Instant::now()),
         silent: AtomicBool::new(false),
@@ -364,7 +374,7 @@ pub(super) fn run_connected(
                 }
                 let choice = crate::quality::choice();
                 let restore = if primary { crate::quality::restore_vdisplays(&id, a.view_only) } else { Vec::new() };
-                let hello = desktop_hello(&mut hello_caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only), restore);
+                let hello = desktop_hello(&mut hello_caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only, handoff_deadline.is_some()), restore);
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
                     if primary { send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -407,6 +417,9 @@ pub(super) fn run_connected(
                 ))
                 .abort_handle();
             let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn), !a.view_only);
+            if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
+                rt.spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
+            }
             let v_handle = rt
                 .spawn(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone())));
             let asked = Instant::now();
@@ -543,7 +556,7 @@ pub(super) fn run_connected(
         let (sh, frames) = (sh.clone(), frames.clone());
         std::thread::Builder::new().name("render".into()).spawn(move || {
             #[cfg(windows)]
-            let r = render_loop(&sh, frames, HWND(hwnd_raw as *mut _));
+            let r = render_loop(&sh, frames, HWND(hwnd_raw as *mut _), initial_gpu, precompile, wlan_init);
             #[cfg(not(windows))]
             let r = render::render_loop(&sh, frames, hwnd);
             if let Err(e) = r {
@@ -814,7 +827,7 @@ pub(super) fn run_connected(
                     }
                     let quality = choice.quality(screen);
                     let restore = if primary { crate::quality::restore_vdisplays(&dev_id, view_only) } else { Vec::new() };
-                    let hello = desktop_hello(&mut hello_caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only), restore);
+                    let hello = desktop_hello(&mut hello_caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only, true), restore);
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
                         if primary { new_send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -850,6 +863,9 @@ pub(super) fn run_connected(
                     ))
                     .abort_handle();
                     let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn), !view_only);
+                    if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
+                        tokio::spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
+                    }
                     let first_video = rc_viewer::session::FirstVideo::default();
                     let start_video = || tokio::spawn(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(),
                         counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
@@ -1167,6 +1183,17 @@ mod tests {
             assert!(!park_refused_scope(&err, 5, &mut 4, &mut (4, 0)));
             assert_eq!(reconnect_refusal_action(true, &err, None), ReconnectRefusal::CloseImmediately(text.into()));
         }
+    }
+
+    #[test]
+    fn takeover_ends_startup_live_and_reconnect_even_when_silent() {
+        let code = net::CLOSE_TAKEN_OVER;
+        let err = app_close(code);
+        assert_eq!(terminal_close_code(&err), Some(code));
+        assert_eq!(rejoin_for(&err, false), None);
+        assert_eq!(rejoin_for(&err, true), None);
+        assert_eq!(why_closed(&err).as_deref(), Some(close_text(code)));
+        assert_eq!(refusal(err, None).as_deref(), Some(close_text(code)));
     }
 
     #[test]

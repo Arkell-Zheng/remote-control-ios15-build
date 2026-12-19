@@ -4,10 +4,9 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 
 internal class ClipboardPayload private constructor(val format: Int, val bytes: ByteArray, val text: String?) {
-    val digest: List<Byte> by lazy {
-        val hash = MessageDigest.getInstance("SHA-256")
-        hash.update(format.toByte())
-        hash.digest(bytes).toList()
+    val digest: ByteArray = MessageDigest.getInstance("SHA-256").run {
+        update(format.toByte())
+        digest(bytes)
     }
 
     companion object {
@@ -42,8 +41,8 @@ internal class ClipboardPayload private constructor(val format: Int, val bytes: 
 }
 
 internal class ClipboardSyncLogic {
-    private var lastLocal: List<Byte>? = null
-    private var lastRemote: List<Byte>? = null
+    private var lastLocal: ByteArray? = null
+    private var lastRemote: ByteArray? = null
     var pendingRemote: ClipboardPayload? = null
         private set
     var enabled: Boolean = true
@@ -59,13 +58,13 @@ internal class ClipboardSyncLogic {
     }
 
     fun outgoing(payload: ClipboardPayload, manual: Boolean): Boolean {
-        if (!manual && (!enabled || payload.digest == lastRemote || payload.digest == lastLocal)) return false
+        if (!manual && (!enabled || payload.digest.contentEquals(lastRemote) || payload.digest.contentEquals(lastLocal))) return false
         lastLocal = payload.digest
         return true
     }
 
     fun receive(payload: ClipboardPayload) {
-        if (enabled) pendingRemote = payload.takeUnless { it.digest == lastRemote }
+        if (enabled) pendingRemote = payload.takeUnless { it.digest.contentEquals(lastRemote) }
     }
 
     fun applied(payload: ClipboardPayload) {

@@ -60,6 +60,10 @@ use connection::{DialPlan, parse_dial_reply, run_inner};
 pub struct ViewArgs {
     /// Host device id.
     id: EndpointId,
+    /// Local Windows decoder capability hint from the launching process.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    pub hevc_caps: Option<u8>,
     /// Direct address of the host (repeatable), e.g. a LAN or EasyTier IP:port.
     #[arg(long)]
     addr: Vec<SocketAddr>,
@@ -230,6 +234,95 @@ impl PauseStatus {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct InitialDial {
+    pub(super) t_start: Instant,
+    pub(super) dial_ms: u64,
+    pub(super) connected_at: Instant,
+    pub(super) init_path: net::PathKind,
+    pub(super) init_rtt_ms: f64,
+    pub(super) funnel: net::DialFunnel,
+    pub(super) retried: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FirstFrameMetrics {
+    pub(super) dial_ms: u64,
+    pub(super) conn_to_frame_ms: u64,
+    pub(super) viewer_total_ms: u64,
+    pub(super) init_path: net::PathKind,
+    pub(super) init_rtt_ms: f64,
+}
+
+pub(super) struct StartupTiming {
+    pub(super) initial: InitialDial,
+    pub(super) first_frame: Mutex<Option<FirstFrameMetrics>>,
+    pub(super) saw_waiting: AtomicBool,
+    pub(super) saw_paused: AtomicBool,
+}
+
+impl StartupTiming {
+    pub(super) fn new(initial: InitialDial) -> Self {
+        Self {
+            initial,
+            first_frame: Mutex::new(None),
+            saw_waiting: AtomicBool::new(false),
+            saw_paused: AtomicBool::new(false),
+        }
+    }
+}
+
+pub(super) fn path_kind_code(kind: net::PathKind) -> &'static str {
+    match kind {
+        net::PathKind::None => "none",
+        net::PathKind::Direct => "direct",
+        net::PathKind::Relay => "relay",
+        net::PathKind::Public => "public",
+    }
+}
+
+pub(super) fn format_rtt_log(kind: net::PathKind, rtt_ms: f64) -> String {
+    if kind == net::PathKind::None || !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+        "pending".to_string()
+    } else if rtt_ms < 1.0 {
+        "<1 ms".to_string()
+    } else {
+        format!("{rtt_ms:.0} ms")
+    }
+}
+
+pub(super) fn format_rtt_wire(kind: net::PathKind, rtt_ms: f64) -> String {
+    if kind == net::PathKind::None || !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+        "-".to_string()
+    } else {
+        format!("{rtt_ms:.1}")
+    }
+}
+
+pub(super) fn format_dial_funnel(f: &net::DialFunnel, retried: bool) -> String {
+    let mut s = format!(
+        "lan={} overlay={} wan={} v6={} relays={} warmup={}ms primary={}ms total={}ms",
+        f.lan_v4,
+        f.overlay_v4,
+        f.wan_v4,
+        f.ipv6,
+        f.relay_count,
+        f.warmup_wait_ms,
+        f.primary_elapsed_ms,
+        f.total_elapsed_ms,
+    );
+    if let Some(reason) = f.fallback_reason {
+        s.push_str(&format!(" fallback={reason:?}"));
+    }
+    if f.clear_ip_addrs_timed_out {
+        s.push_str(" clear_ip_timeout");
+    }
+    if retried {
+        s.push_str(" retried");
+    }
+    s
+}
+
 struct Shared {
     ctrl: CtrlTx,
     caps: watch::Sender<u8>,
@@ -243,6 +336,7 @@ struct Shared {
     input_rtt: Mutex<Vec<f64>>,
     probe: Mutex<Vec<(u16, u16)>>,
     first_present: Once,
+    startup: StartupTiming,
     last_picture: Mutex<Option<Instant>>,
     /// The last control message from the host (it answers a ping every 200 ms).
     last_heard: Mutex<Instant>,
@@ -264,6 +358,59 @@ struct Shared {
     gamepad_ready: Arc<AtomicBool>,
 }
 
+impl Shared {
+    pub(super) fn on_first_frame(&self) {
+        let conn = self.active_conn.lock().unwrap().clone();
+        let (frame_path, _, frame_rtt_ms) = net::selected_path(&conn);
+        let conn_to_frame_ms = self.startup.initial.connected_at.elapsed().as_millis() as u64;
+        let viewer_total_ms = self.startup.initial.t_start.elapsed().as_millis() as u64;
+        let metrics = FirstFrameMetrics {
+            dial_ms: self.startup.initial.dial_ms,
+            conn_to_frame_ms,
+            viewer_total_ms,
+            init_path: self.startup.initial.init_path,
+            init_rtt_ms: self.startup.initial.init_rtt_ms,
+        };
+        *self.startup.first_frame.lock().unwrap() = Some(metrics);
+        let mut flags = Vec::new();
+        if self.startup.saw_waiting.load(Ordering::Relaxed) {
+            flags.push("waited_approval");
+        }
+        if self.startup.saw_paused.load(Ordering::Relaxed) {
+            flags.push("paused_public");
+        }
+        let flags_str = flags.join(",");
+        let flags_log = if flags_str.is_empty() {
+            String::new()
+        } else {
+            format!(", flags={flags_str}")
+        };
+        log!("first picture shown");
+        log!(
+            "startup summary: dial={} ms, conn_to_frame={} ms, viewer_total={} ms, init={} ({}), frame={} ({}), funnel=[{}]{flags_log}",
+            metrics.dial_ms,
+            metrics.conn_to_frame_ms,
+            metrics.viewer_total_ms,
+            path_kind_code(metrics.init_path),
+            format_rtt_log(metrics.init_path, metrics.init_rtt_ms),
+            path_kind_code(frame_path),
+            format_rtt_log(frame_path, frame_rtt_ms),
+            format_dial_funnel(&self.startup.initial.funnel, self.startup.initial.retried),
+        );
+        status(&format!(
+            "first_frame\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            metrics.dial_ms,
+            metrics.conn_to_frame_ms,
+            metrics.viewer_total_ms,
+            path_kind_code(metrics.init_path),
+            format_rtt_wire(metrics.init_path, metrics.init_rtt_ms),
+            path_kind_code(frame_path),
+            format_rtt_wire(frame_path, frame_rtt_ms),
+            flags_str,
+        ));
+    }
+}
+
 /// One line for the lobby, which reads this window's output: `@status
 /// connecting|waiting|connected|paused|resumed`, or `@status failed|closed\t<why>`.
 fn status(s: &str) {
@@ -272,12 +419,18 @@ fn status(s: &str) {
 
 /// The hello's virtual display part, asking for the display this window was
 /// popped out for (if any) instead of the last one this device watched.
-fn hello_vdisplay(device: &str, read_only: bool) -> crate::proto::VdisplayHello {
+fn hello_vdisplay(device: &str, read_only: bool, rejoin: bool) -> crate::proto::VdisplayHello {
     let mut hello = crate::quality::build_vdisp_hello(device, read_only);
+    hello.rejoin = rejoin;
     if let Some(display) = window::pinned_display() {
         hello.last_display_id = display;
     }
     hello
+}
+
+#[cfg(windows)]
+fn normalize_hevc_caps(raw: u8) -> u8 {
+    if raw & CAN_HEVC == 0 { 0 } else { raw & (CAN_HEVC | CAN_HEVC444) }
 }
 
 fn require_h264(caps: &watch::Sender<u8>) {
@@ -315,6 +468,8 @@ struct DetachSpec {
     relay_only: bool,
     read_only: bool,
     lobby_issuer: Option<EndpointId>,
+    #[cfg(windows)]
+    caps: std::sync::OnceLock<watch::Receiver<u8>>,
 }
 
 static DETACH: std::sync::OnceLock<DetachSpec> = std::sync::OnceLock::new();
@@ -592,6 +747,10 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
     }
     if window::is_closed() || cancelled() {
         bail!("{}", tr("打开副窗已取消", "Opening the display was cancelled"));
+    }
+    #[cfg(windows)]
+    if let Some(caps) = spec.caps.get() {
+        args.extend(["--hevc-caps".into(), normalize_hevc_caps(*caps.borrow()).to_string()]);
     }
     log!("a window for {title} ({label}): {}", args.join(" "));
     // The window's own output goes to `popout-<display>.log`, as the lobby's
@@ -938,6 +1097,33 @@ fn popout_picture_rejects_pre_transition_and_paused_frames_after_reopen() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn hevc_hint_keeps_only_supported_codec_combinations() {
+        for (raw, expected) in [(0, 0), (1, 1), (2, 0), (3, 3), (255, 3), (0x81, 1), (0x82, 0)] {
+            assert_eq!(normalize_hevc_caps(raw), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn view_cli_distinguishes_absent_and_explicit_hevc_caps() {
+        use clap::Parser;
+        let id = SecretKey::from_bytes(&[1; 32]).public().to_string();
+        let parse = |extra: &[&str]| {
+            let cli = crate::Cli::try_parse_from(["remote-control", "view", id.as_str()].into_iter().chain(extra.iter().copied()))?;
+            let Some(crate::Cmd::View(a)) = cli.cmd else { panic!("not a view command") };
+            Ok::<_, clap::Error>(a.hevc_caps)
+        };
+        assert_eq!(parse(&[]).unwrap(), None);
+        assert_eq!(parse(&["--hevc-caps", "0"]).unwrap(), Some(0));
+        assert_eq!(parse(&["--hevc-caps=1"]).unwrap(), Some(1));
+        assert_eq!(parse(&["--hevc-caps", "3"]).unwrap(), Some(3));
+        assert!(parse(&["--hevc-caps"]).is_err());
+        assert!(parse(&["--hevc-caps=256"]).is_err());
+        assert!(parse(&["--hevc-caps=abc"]).is_err());
+    }
 
     #[test]
     fn popout_requires_a_new_session_proof_from_the_parent_device() {

@@ -1082,77 +1082,15 @@ fn is_vm_adapter(label_lower: &str) -> bool {
 }
 
 fn is_virtual_lan_adapter(label_lower: &str) -> bool {
-    virtual_lan_brand(label_lower).is_some()
+    crate::discovery::virtual_lan_brand(label_lower).is_some()
 }
 
 fn virtual_lan_brand(label_lower: &str) -> Option<String> {
-    const BRANDS: [(&str, &str); 7] = [
-        ("tailscale", "Tailscale"),
-        ("easytier", "EasyTier"),
-        ("zerotier", "ZeroTier"),
-        ("radmin", "Radmin VPN"),
-        ("hamachi", "Hamachi"),
-        ("nebula", "Nebula"),
-        ("headscale", "Headscale"),
-    ];
-    BRANDS
-        .iter()
-        .find(|(k, _)| label_lower.contains(k))
-        .map(|(_, name)| (*name).to_string())
+    crate::discovery::virtual_lan_brand(label_lower).map(str::to_string)
 }
 
 fn is_tun_adapter(label_lower: &str, if_type: InterfaceType) -> bool {
-    const SUBSTRS: [&str; 36] = [
-        "wintun",
-        "clash",
-        "mihomo",
-        "sing-box",
-        "singbox",
-        "v2ray",
-        "xray",
-        "nekoray",
-        "flclash",
-        "clash verge",
-        "clash-verge",
-        "shadowsocks",
-        "wireguard",
-        "openvpn",
-        "tap-windows",
-        "nordlynx",
-        "mullvad",
-        "cloudflare warp",
-        "letsvpn",
-        "sangfor",
-        "easyconnect",
-        "atrust",
-        "anyconnect",
-        "globalprotect",
-        "fortinet",
-        "fortissl",
-        "softether",
-        "hillstone",
-        "sslvpn",
-        "pulse secure",
-        "ivanti",
-        "netextender",
-        "sonicwall",
-        "uu accelerator",
-        "netease uu",
-        "leigod",
-    ];
-    if SUBSTRS.iter().any(|k| label_lower.contains(k))
-        || label_lower.contains("uu加速器")
-        || label_lower.contains("biubiu")
-    {
-        return true;
-    }
-    let has_token = label_lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "tun" | "utun" | "meta" | "warp" | "mihomo" | "clash"));
-    if has_token {
-        return true;
-    }
-    matches!(if_type, InterfaceType::Tunnel | InterfaceType::ProprietaryVirtual)
+    crate::discovery::is_tun_adapter(label_lower, if_type)
 }
 
 #[cfg(windows)]
@@ -1601,13 +1539,51 @@ pub(crate) fn remove_blocking_firewall_rules_for(exe: &std::path::Path) -> Resul
     remove_blocking_firewall_rules(&my_exe)
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundBlockCleanupAction {
+    RemoveByName,
+    DisableRule,
+}
+
+/// Matches only enabled inbound Block rules for `my_exe_norm`.
+/// Outbound rules are never touched so admin-configured outbound blocks stay intact.
+#[cfg(any(windows, test))]
+fn is_target_inbound_block_rule(
+    enabled: bool,
+    is_inbound: bool,
+    is_block: bool,
+    app_norm: Option<&str>,
+    my_exe_norm: &str,
+) -> bool {
+    enabled && is_inbound && is_block && app_norm == Some(my_exe_norm)
+}
+
+/// `INetFwRules::Remove` deletes by friendly name without filtering by direction,
+/// action, or program. Only remove by name when enumeration completed and no
+/// non-target rule shares that name (case-insensitively); otherwise disable the
+/// exact matched COM rule instance.
+#[cfg(any(windows, test))]
+fn plan_inbound_block_cleanup(
+    enum_complete: bool,
+    name_key: Option<&str>,
+    non_target_name_keys: &std::collections::HashSet<String>,
+) -> InboundBlockCleanupAction {
+    if enum_complete && let Some(key) = name_key && !non_target_name_keys.contains(key) {
+        InboundBlockCleanupAction::RemoveByName
+    } else {
+        InboundBlockCleanupAction::DisableRule
+    }
+}
+
 #[cfg(windows)]
 fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<usize> {
+    use std::collections::HashSet;
     use windows::{
         Win32::{
+            Foundation::VARIANT_FALSE,
             NetworkManagement::WindowsFirewall::{
-                INetFwPolicy2, NET_FW_ACTION_BLOCK, NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT,
-                NetFwPolicy2,
+                INetFwPolicy2, NET_FW_ACTION_BLOCK, NET_FW_RULE_DIR_IN, NetFwPolicy2,
             },
             System::{
                 Com::{CLSCTX_ALL, CoCreateInstance},
@@ -1623,35 +1599,65 @@ fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<usize> {
         let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)?;
         let rules = policy.Rules()?;
         let enum_var: IEnumVARIANT = rules._NewEnum()?.cast()?;
-        let mut to_remove = Vec::new();
+        let mut targets = Vec::new();
+        let mut non_target_name_keys = HashSet::new();
+        let mut enum_complete = true;
         let mut batch: [VARIANT; 32] = std::array::from_fn(|_| VARIANT::default());
         loop {
             let mut fetched = 0u32;
             let hr = enum_var.Next(&mut batch, &mut fetched);
             if fetched == 0 {
+                if hr.is_err() {
+                    enum_complete = false;
+                }
                 break;
             }
             for item in batch.iter_mut().take(fetched as usize) {
-                if let Some(rule) = variant_to_fw_rule(&*item)
-                    && rule.Enabled().is_ok_and(|v| v.as_bool())
-                    && rule
-                        .Direction()
-                        .is_ok_and(|d| d == NET_FW_RULE_DIR_IN || d == NET_FW_RULE_DIR_OUT)
-                    && rule.Action().is_ok_and(|a| a == NET_FW_ACTION_BLOCK)
-                    && let Ok(app) = rule.ApplicationName()
-                    && normalize_exe_path(&app.to_string()) == my_exe_norm
-                    && let Ok(name) = rule.Name()
-                {
-                    to_remove.push(name);
+                if let Some(rule) = variant_to_fw_rule(&*item) {
+                    let enabled = rule.Enabled().is_ok_and(|v| v.as_bool());
+                    let is_inbound = rule.Direction().is_ok_and(|d| d == NET_FW_RULE_DIR_IN);
+                    let is_block = rule.Action().is_ok_and(|a| a == NET_FW_ACTION_BLOCK);
+                    let app_norm = rule
+                        .ApplicationName()
+                        .ok()
+                        .map(|a| normalize_exe_path(&a.to_string()));
+                    let name = rule.Name().ok();
+                    if is_target_inbound_block_rule(
+                        enabled,
+                        is_inbound,
+                        is_block,
+                        app_norm.as_deref(),
+                        my_exe_norm,
+                    ) {
+                        targets.push((rule, name));
+                    } else if let Some(name) = name {
+                        non_target_name_keys.insert(name.to_string().to_ascii_lowercase());
+                    }
                 }
                 *item = VARIANT::default();
             }
-            if hr.is_err() || fetched < batch.len() as u32 {
+            if hr.is_err() {
+                enum_complete = false;
+                break;
+            }
+            if fetched < batch.len() as u32 {
                 break;
             }
         }
-        for name in to_remove {
-            if rules.Remove(&name).is_ok() {
+        for (rule, name) in targets {
+            let name_key = name.as_ref().map(|n| n.to_string().to_ascii_lowercase());
+            let action = plan_inbound_block_cleanup(
+                enum_complete,
+                name_key.as_deref(),
+                &non_target_name_keys,
+            );
+            let cleared = match (action, name.as_ref()) {
+                (InboundBlockCleanupAction::RemoveByName, Some(name)) => {
+                    rules.Remove(name).is_ok() || rule.SetEnabled(VARIANT_FALSE).is_ok()
+                }
+                _ => rule.SetEnabled(VARIANT_FALSE).is_ok(),
+            };
+            if cleared {
                 removed += 1;
             }
         }
@@ -4088,5 +4094,49 @@ mod tests {
         let relay = rep.items.iter().find(|i| i.id == "relay-own").unwrap();
         assert_eq!(relay.level, Level::Warn);
         assert!(relay.detail.contains("290"));
+    }
+
+    #[test]
+    fn inbound_block_cleanup_targets_only_enabled_inbound_blocks_for_self() {
+        let me = r"c:\tools\remote-control.exe";
+        assert!(is_target_inbound_block_rule(true, true, true, Some(me), me));
+        // Outbound Block rules must never be touched.
+        assert!(!is_target_inbound_block_rule(true, false, true, Some(me), me));
+        // Disabled, Allow, missing-app, or other-exe rules must never be touched.
+        assert!(!is_target_inbound_block_rule(false, true, true, Some(me), me));
+        assert!(!is_target_inbound_block_rule(true, true, false, Some(me), me));
+        assert!(!is_target_inbound_block_rule(true, true, true, None, me));
+        assert!(!is_target_inbound_block_rule(
+            true,
+            true,
+            true,
+            Some(r"c:\other\app.exe"),
+            me,
+        ));
+    }
+
+    #[test]
+    fn inbound_block_cleanup_avoids_name_collision_and_partial_enum() {
+        let mut non_targets = std::collections::HashSet::new();
+        non_targets.insert("remote-control".to_string());
+
+        assert_eq!(
+            plan_inbound_block_cleanup(true, Some("remote-control-block-only"), &non_targets),
+            InboundBlockCleanupAction::RemoveByName,
+        );
+        // Same friendly name shared with a non-target (e.g. outbound or Allow) rule -> disable only.
+        assert_eq!(
+            plan_inbound_block_cleanup(true, Some("remote-control"), &non_targets),
+            InboundBlockCleanupAction::DisableRule,
+        );
+        // Incomplete enumeration or missing name -> disable exact rule instance only.
+        assert_eq!(
+            plan_inbound_block_cleanup(false, Some("remote-control-block-only"), &non_targets),
+            InboundBlockCleanupAction::DisableRule,
+        );
+        assert_eq!(
+            plan_inbound_block_cleanup(true, None, &non_targets),
+            InboundBlockCleanupAction::DisableRule,
+        );
     }
 }

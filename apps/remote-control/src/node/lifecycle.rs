@@ -313,6 +313,8 @@ impl Node {
             opts.service,
             vdisplay.clone(),
         );
+        #[cfg(win_mac_desktop)]
+        privacy.set_overlay_mode(st.settings.privacy_overlay);
         let lan_visibility = watch::channel(st.settings.lan_visible).0;
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             lan_visibility,
@@ -537,6 +539,9 @@ fn unconfirmed_privacy_restore_does_not_remove_virtual_displays() {
 }
 
 pub(super) fn on_addr_change(sh: &Shared, ips_changed: bool) {
+    if ips_changed {
+        net::invalidate_egress_cache();
+    }
     {
         let mut st = sh.st.lock().unwrap();
         for p in st.peers.values_mut() {

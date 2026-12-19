@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -42,9 +42,13 @@ pub async fn approve_files(conn: &Connection, peer: &str, preview: Option<&str>)
         tr("允许本次连接接收文件吗？", "Accept files for this connection only?")
     };
     let Ok(_exclusive) = ACTIVE.try_lock() else { return false };
-    file_approval_available() && crate::wayland::unlocked().await.unwrap_or(false)
+    let reject_on_error = |e: anyhow::Error| {
+        crate::log!("file approval: cannot verify desktop lock: {e:#}");
+        false
+    };
+    file_approval_available() && crate::wayland::unlocked().await.unwrap_or_else(reject_on_error)
         && consent::approved_with_preview(conn, peer, purpose, preview).await
-        && crate::wayland::unlocked().await.unwrap_or(false)
+        && crate::wayland::unlocked().await.unwrap_or_else(reject_on_error)
 }
 
 static FILE_CONTROL: std::sync::Mutex<Option<(usize, InputGate, Arc<AtomicBool>)>> = std::sync::Mutex::new(None);
@@ -55,19 +59,116 @@ pub fn file_control_active(sid: usize) -> bool {
     })
 }
 
-// The platform writer switches to a fresh outgoing queue only after the OS
-// accepts the write. Queued observations of the old selection die with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyStamp {
+    pub local_gen: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum LocalClip {
+    Text(String),
+    Files {
+        roots: Vec<std::path::PathBuf>,
+        observed: CopyStamp,
+    },
+}
+
+// A watch sender is never reset in place: an old receiver stays revoked even
+// when the same connection comes back from away or a public path.
+struct FileEpoch {
+    local_gen: Arc<AtomicU64>,
+    generation: u64,
+    revoked: watch::Sender<bool>,
+    recent: share::Recent,
+}
+
+impl Default for FileEpoch {
+    fn default() -> Self {
+        Self { local_gen: Arc::default(), generation: 0, revoked: watch::channel(false).0, recent: Default::default() }
+    }
+}
+
+impl FileEpoch {
+    fn revoke(&mut self) {
+        self.local_gen.fetch_add(1, Ordering::AcqRel);
+        self.revoked.send_replace(true);
+        self.generation = self.generation.checked_add(1).expect("file generation exhausted");
+        self.revoked = watch::channel(false).0;
+        self.recent.clear();
+    }
+}
+
+#[derive(Clone)]
+struct FileAccess {
+    active: Arc<dyn Fn() -> bool + Send + Sync>,
+    output: Arc<OutputFence>,
+    epoch: Arc<std::sync::Mutex<FileEpoch>>,
+}
+
+impl FileAccess {
+    fn permit(&self) -> Option<FilePermit> {
+        let epoch = self.epoch.lock().unwrap();
+        let permit = FilePermit {
+            active: self.active.clone(),
+            output: self.output.clone(),
+            generation: self.output.generation(),
+            file_gen: epoch.generation,
+            revoked: epoch.revoked.subscribe(),
+        };
+        permit.is_valid().then_some(permit)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FilePermit {
+    active: Arc<dyn Fn() -> bool + Send + Sync>,
+    output: Arc<OutputFence>,
+    generation: u64,
+    file_gen: u64,
+    revoked: watch::Receiver<bool>,
+}
+
+impl FilePermit {
+    pub(crate) fn is_valid(&self) -> bool {
+        !*self.revoked.borrow() && (self.active)() && self.output.permits(self.generation)
+    }
+
+    pub(crate) fn subscribe_revoked(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.revoked.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, tokio::sync::watch::Sender<bool>) {
+        let (tx, revoked) = watch::channel(false);
+        (Self { active: Arc::new(|| true), output: Arc::default(), generation: 0, file_gen: 0, revoked }, tx)
+    }
+}
+
+pub(crate) struct RemoteFiles {
+    pub source: Arc<crate::clipfiles::Source>,
+    pub entries: Arc<[crate::clipfiles::Entry]>,
+    pub total_bytes: u64,
+    pub permit: FilePermit,
+}
+
+pub(crate) enum IncomingClip {
+    Text(String),
+    Files(RemoteFiles),
+}
+
+// Rotate observations only after the platform actually accepts the write.
 pub(crate) struct ClipboardWrite {
-    pub text: String,
-    pub applied: tokio::sync::oneshot::Sender<mpsc::Receiver<String>>,
+    pub content: IncomingClip,
+    pub applied: tokio::sync::oneshot::Sender<mpsc::Receiver<LocalClip>>,
 }
 
 impl ClipboardWrite {
-    pub fn confirm(self, local: &mut mpsc::Sender<String>) -> String {
+    pub fn confirm(self, local: &mut mpsc::Sender<LocalClip>) -> IncomingClip {
         let (next, rx) = mpsc::channel(local.max_capacity());
-        *local = next;
-        let _ = self.applied.send(rx);
-        self.text
+        if self.applied.send(rx).is_ok() {
+            *local = next;
+        }
+        self.content
     }
 }
 
@@ -97,6 +198,7 @@ pub struct Frame {
 }
 
 struct Lease {
+    files: Arc<std::sync::Mutex<FileEpoch>>,
     conn: Connection,
     output: Arc<OutputFence>,
     stopped: Arc<AtomicBool>,
@@ -106,6 +208,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         *FILE_CONTROL.lock().unwrap() = None;
         self.stopped.store(true, Ordering::Release);
+        self.files.lock().unwrap().revoke();
         self.output.block();
         if self.conn.close_reason().is_none() {
             self.conn.close(0u32.into(), b"desktop session ended");
@@ -146,9 +249,31 @@ impl Display {
             ),
             (Self::X11, false) => tr("允许对方仅查看你的桌面吗？", "Share your entire X11 desktop (all monitors) for viewing only?"),
             (Self::X11, true) => tr(
-                "允许对方查看并控制整个 X11 桌面（所有显示器），并双向同步剪贴板文字吗？",
-                "Allow control of your entire X11 desktop (all monitors) and two-way text clipboard sync?",
+                "允许对方查看并控制整个 X11 桌面（所有显示器），并双向分享剪贴板文字以及复制的文件和文件夹内容吗？文件管理器可能在粘贴前读取文件。",
+                "Allow control of your entire X11 desktop (all monitors) and two-way sharing of clipboard text and copied files and folders? File managers may read files before paste.",
             ),
+        }
+    }
+}
+
+const SESSION_UNAVAILABLE: &str = "Cannot verify the local graphical session or its lock state.";
+
+fn require_unlocked(conn: &Connection, stage: &str, result: Result<bool>) -> Result<()> {
+    let close = |code: u32, reason: &'static str| {
+        if conn.close_reason().is_none() {
+            conn.close(code.into(), reason.as_bytes());
+        }
+    };
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let reason = "desktop locked or inactive";
+            close(net::CLOSE_LOCKED, reason);
+            bail!(reason);
+        }
+        Err(e) => {
+            close(proto::CLOSE_CAPTURE_FAILED, SESSION_UNAVAILABLE);
+            bail!("cannot verify desktop lock ({stage}): {e:#}");
         }
     }
 }
@@ -160,6 +285,7 @@ fn approval_rejection(approval: Approval) -> Option<(u32, &'static str)> {
         Approval::NoAnswer => Some((net::CLOSE_NO_ANSWER, "no answer to local approval request")),
         Approval::Busy => Some((net::CLOSE_BUSY, "another approval request is pending")),
         Approval::Locked => Some((net::CLOSE_LOCKED, "desktop locked or inactive")),
+        Approval::SessionUnavailable => Some((proto::CLOSE_CAPTURE_FAILED, SESSION_UNAVAILABLE)),
         Approval::Unavailable => Some((proto::CLOSE_CAPTURE_FAILED, "local approval requires the lobby or zenity")),
     }
 }
@@ -177,12 +303,26 @@ pub async fn session(
 ) -> Result<()> {
     // The node registered this connection under its admission mutex. The
     // contender must release that registration before returning without a lease.
-    let Ok(_exclusive) = ACTIVE.try_lock() else {
-        sessions::remove(&conn);
-        conn.close(net::CLOSE_BUSY.into(), b"another desktop session is active");
-        bail!("another desktop session is active");
+    // The previous session may still be tearing down after admission closed it.
+    let _exclusive = tokio::select! {
+        biased;
+        reason = conn.closed() => {
+            sessions::remove(&conn);
+            return Err(reason.into());
+        }
+        guard = tokio::time::timeout(Duration::from_secs(3), ACTIVE.lock()) => match guard {
+            Ok(guard) => guard,
+            Err(_) => {
+                sessions::remove(&conn);
+                if conn.close_reason().is_none() {
+                    conn.close(net::CLOSE_BUSY.into(), b"another desktop session is active");
+                }
+                bail!("another desktop session is active");
+            }
+        }
     };
     let lease = Lease {
+        files: Arc::default(),
         conn,
         output: Arc::default(),
         stopped: Arc::default(),
@@ -212,10 +352,7 @@ pub async fn session(
     }
     let can_control = matches!(display, Display::X11) || crate::wayland::can_control().await;
     let control = !hello.vdisplay.read_only && can_control;
-    if !crate::wayland::unlocked().await.unwrap_or(false) {
-        conn.close(net::CLOSE_LOCKED.into(), b"desktop locked or inactive");
-        bail!("desktop locked or inactive");
-    }
+    require_unlocked(conn, "pre-consent", crate::wayland::unlocked().await)?;
     let setup_failed = |_: &_| {
         if conn.close_reason().is_none() {
             conn.close(proto::CLOSE_CAPTURE_FAILED.into(), b"desktop setup write failed");
@@ -230,10 +367,7 @@ pub async fn session(
             }
             bail!(reason);
         }
-        if !crate::wayland::unlocked().await.unwrap_or(false) {
-            conn.close(net::CLOSE_LOCKED.into(), b"desktop locked or inactive");
-            bail!("desktop locked or inactive");
-        }
+        require_unlocked(conn, "post-consent", crate::wayland::unlocked().await)?;
     }
     if !hello.vdisplay.read_only && !can_control {
         send.write_all(
@@ -253,6 +387,7 @@ pub async fn session(
         send,
         recv,
         hello.quality,
+        hello.caps,
         floor,
         Access {
             display,
@@ -286,13 +421,16 @@ struct Access {
 /// shrink during this connection; a later upgrade needs a fresh consent flow.
 #[derive(Clone)]
 pub struct InputGate {
+    files: Arc<std::sync::Mutex<FileEpoch>>,
     control: Arc<AtomicBool>,
     response: mpsc::Sender<Msg>,
 }
 
 impl InputGate {
+    #[cfg(test)]
     pub fn new(control: bool, response: mpsc::Sender<Msg>) -> Self {
         Self {
+            files: Arc::default(),
             control: Arc::new(AtomicBool::new(control)),
             response,
         }
@@ -305,6 +443,7 @@ impl InputGate {
     #[cfg(any(feature = "wayland-host", test))]
     pub fn view_only(&self) {
         if self.control.swap(false, Ordering::AcqRel) {
+            self.files.lock().unwrap().revoke();
             self.reject("View only: the portal did not grant keyboard and pointer control.".into());
         }
     }
@@ -315,7 +454,7 @@ impl InputGate {
 }
 
 struct Channels {
-    away: AtomicBool,
+    away: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     input: mpsc::Sender<Input>,
     output: Arc<OutputFence>,
@@ -324,6 +463,7 @@ struct Channels {
     quality: watch::Sender<Quality>,
     key: Arc<AtomicBool>,
     audio: watch::Sender<bool>,
+    audio_wanted: AtomicBool,
     clips: watch::Sender<Option<share::Decision>>,
 }
 
@@ -332,6 +472,7 @@ async fn stream(
     send: SendStream,
     recv: RecvStream,
     quality: Quality,
+    caps: u8,
     floor: cc::Floor,
     access: Access,
 ) -> Result<()> {
@@ -355,21 +496,38 @@ async fn stream(
         lease.output.clone(),
     );
     let ready = Arc::new(AtomicBool::new(false));
-    let gate = InputGate::new(access.control, response.clone());
+    let gate = InputGate {
+        files: lease.files.clone(),
+        control: Arc::new(AtomicBool::new(access.control)),
+        response: response.clone(),
+    };
     *FILE_CONTROL.lock().unwrap() = Some((conn.stable_id(), gate.clone(), ready.clone()));
     let report = response.clone();
     let channels = Channels {
-        away: AtomicBool::new(false),
+        away: Arc::default(),
         ready: ready.clone(),
         input,
         response: response.clone(),
         quality: settings,
         key: key.clone(),
         audio,
+        audio_wanted: AtomicBool::new(false),
         clips,
         output: lease.output.clone(),
         gate: gate.clone(),
     };
+    let files = (access.control && access.clipboard && matches!(access.display, Display::X11)).then(|| {
+        let (conn, away, ready, stopped, control) = (conn.clone(), channels.away.clone(),
+            ready.clone(), lease.stopped.clone(), gate.control.clone());
+        FileAccess {
+            active: Arc::new(move || conn.close_reason().is_none() && !away.load(Ordering::Acquire)
+                && ready.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) && control.load(Ordering::Acquire)),
+            output: lease.output.clone(),
+            epoch: lease.files.clone(),
+        }
+    });
+    let local_gen = lease.files.lock().unwrap().local_gen.clone();
+    let observed_gen = local_gen.clone();
     // Fence the first frame before either worker can run on a public path.
     let public_since = if net::selected_path_kind_rtt(conn).0 == net::PathKind::Public {
         lease.output.block();
@@ -379,6 +537,8 @@ async fn stream(
     } else { None };
     let stopped = lease.stopped.clone();
     let clip_ready = ready.clone();
+    let target_fps = Arc::new(AtomicU32::new(60));
+    let capture_fps = target_fps.clone();
     let send_clip = access.clipboard.then_some(clipboard);
     let capture = tokio::task::spawn_blocking(move || match access.display {
         #[cfg(not(feature = "wayland-host"))]
@@ -400,11 +560,15 @@ async fn stream(
             stopped,
             send_clip,
             local_clip_tx,
+            observed_gen,
             clip_ready,
             report,
+            capture_fps,
         ),
     });
     let encoder = media::Video {
+        caps,
+        target_fps,
         tx: tx.clone(),
         key,
         ready: ready.clone(),
@@ -420,8 +584,9 @@ async fn stream(
         result = receive(recv, &access, &channels, &tx) => result,
         result = transmit(send, messages, &tx) => result,
         result = share::audio(conn, &channels, listen, tx.audio_red_level()) => result,
-        result = share::incoming(conn, decisions, incoming, access.clipboard, &channels.gate) => result,
-        result = share::clipboard(conn, &channels, transfers, clip_tx, local_clip_rx), if access.clipboard => result,
+        result = share::file_streams(conn, files.as_ref()) => result,
+        result = share::incoming(conn, decisions, incoming, access.clipboard, &channels.gate, files.as_ref()) => result,
+        result = share::clipboard(conn, &channels, transfers, clip_tx, local_clip_rx, local_gen, files.as_ref()), if access.clipboard => result,
     }
 }
 
@@ -440,6 +605,11 @@ async fn media_workers(
 
 const PAUSE_LIMIT: Duration = Duration::from_secs(10);
 
+fn pause_for_path(kind: net::PathKind, paused: bool) -> bool {
+    // Losing path selection while paused doesn't start a new grace period.
+    kind == net::PathKind::Public || (paused && kind == net::PathKind::None)
+}
+
 async fn supervise(
     conn: &Connection,
     ch: &Channels,
@@ -450,11 +620,13 @@ async fn supervise(
     let mut notice = None;
     loop {
         tick.tick().await;
-        let public = net::selected_path_kind_rtt(conn).0 == net::PathKind::Public;
+        let kind = net::selected_path_kind_rtt(conn).0;
+        let public = pause_for_path(kind, since.is_some());
         let away = ch.away.load(Ordering::Acquire);
         match (public, since) {
             (true, None) => {
                 ch.output.block();
+                ch.gate.files.lock().unwrap().revoke();
                 tx.paused.store(true, Ordering::Release);
                 since = Some(tokio::time::Instant::now());
                 notice = Some(true);
@@ -467,6 +639,7 @@ async fn supervise(
             (false, Some(_)) => {
                 since = None;
                 ch.key.store(true, Ordering::Release);
+                ch.gate.files.lock().unwrap().revoke();
                 ch.output.resume();
                 tx.paused.store(away, Ordering::Release);
                 notice = Some(false);
@@ -596,6 +769,13 @@ async fn receive(mut recv: RecvStream, access: &Access, ch: &Channels, tx: &Vide
     }
 }
 
+fn normalize_ime_up(msg: Msg) -> Msg {
+    match msg {
+        Msg::ImeTapUp { .. } => Msg::MouseButton { button: 0, down: false },
+        other => other,
+    }
+}
+
 async fn handle(
     msg: Msg,
     access: &Access,
@@ -603,6 +783,7 @@ async fn handle(
     tx: &VideoTx,
     pending: &mut Option<Motion>,
 ) -> Result<()> {
+    let msg = normalize_ime_up(msg);
     let generation = ch.output.generation();
     let active = !tx.is_paused() && ch.permitted(generation);
     match msg {
@@ -613,7 +794,10 @@ async fn handle(
         }
         Msg::Throttle { fps } => {
             let away = fps == proto::THROTTLE_AWAY;
-            ch.away.store(away, Ordering::Release);
+            {
+                let mut epoch = ch.gate.files.lock().unwrap();
+                if ch.away.swap(away, Ordering::AcqRel) != away { epoch.revoke(); }
+            }
             tx.paused.store(away || !ch.output.permits(generation), Ordering::Release);
             if away {
                 ch.audio.send_replace(false);
@@ -623,11 +807,16 @@ async fn handle(
                 }
             } else {
                 ch.key.store(true, Ordering::Release);
+                if ch.gate.enabled() && ch.audio_wanted.load(Ordering::Acquire) {
+                    ch.audio.send_replace(true);
+                }
             }
         }
         Msg::Audio(cfg) => {
+            let want = ch.gate.enabled() && cfg.enabled && !cfg.lossless && cfg.channels == 2;
+            ch.audio_wanted.store(want, Ordering::Release);
             ch.audio
-                .send_replace(active && cfg.enabled && !cfg.lossless && cfg.channels == 2);
+                .send_replace(want && !ch.away.load(Ordering::Acquire));
         }
         Msg::ClipOffer {
             seq,
@@ -636,14 +825,32 @@ async fn handle(
             bytes,
         } => {
             let offer = (seq, seen, format, bytes as usize);
-            let allowed = active && access.clipboard && share::supported(offer);
+            // A late duplicate must not revive a superseded or rejected offer.
+            if ch.clips.borrow().is_some_and(|last| last.offer.0 >= seq) {
+                return Ok(());
+            }
+            let files_allowed = matches!(access.display, Display::X11) && access.control;
+            let reason = if !active || !access.clipboard {
+                Some("Clipboard is paused or not authorized.")
+            } else if seq == 0 {
+                Some("Invalid clipboard sequence.")
+            } else if share::supported(offer, files_allowed) {
+                None
+            } else {
+                use rc_viewer::clipboard::{FORMAT_FILES, FORMAT_TEXT};
+                Some(match format {
+                    FORMAT_FILES if !files_allowed => "Wayland clipboard sharing supports text only.",
+                    FORMAT_FILES => "Invalid file list size (expected 26 bytes to 64 MiB).",
+                    FORMAT_TEXT => "Clipboard text must be between 1 byte and 1 MiB.",
+                    _ => "Unsupported clipboard format.",
+                })
+            };
             ch.clips.send_replace(Some(share::Decision {
-                offer,
-                allowed,
-                generation,
+                offer, allowed: reason.is_none(), generation,
+                file_gen: ch.gate.files.lock().unwrap().generation,
             }));
-            if !allowed {
-                ch.gate.reject("Clipboard unavailable: only UTF-8 text up to 1 MiB is accepted.".into());
+            if let Some(reason) = reason {
+                ch.gate.reject(reason.into());
             }
         }
         Msg::TextInput { ref text } if !printable(text) => {
@@ -669,8 +876,34 @@ async fn handle(
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_pair;
+
+#[cfg(test)]
+#[path = "clipfiles_transport_tests.rs"]
+mod clipfiles_transport_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losing_path_selection_keeps_the_public_pause_until_recovery() {
+        use net::PathKind::{Direct, None, Public, Relay};
+        let mut paused = false;
+        for (kind, expected) in [
+            (None, false), (Public, true), (None, true), (Public, true),
+            (Direct, false), (None, false), (Public, true), (Relay, false),
+        ] {
+            paused = pause_for_path(kind, paused);
+            assert_eq!(paused, expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn ime_target_normalizes_only_tagged_up() {
+        assert!(matches!(normalize_ime_up(Msg::ImeTapUp { seq: 1 }), Msg::MouseButton { button: 0, down: false }));
+        assert!(matches!(normalize_ime_up(Msg::MouseButton { button: 1, down: true }), Msg::MouseButton { button: 1, down: true }));
+    }
 
     #[test]
     fn only_explicit_refusal_closes_as_denied() {
@@ -684,9 +917,35 @@ mod tests {
             assert_eq!(approval_rejection(answer).unwrap().0, expected);
         }
         assert_eq!(
+            approval_rejection(Approval::SessionUnavailable),
+            Some((proto::CLOSE_CAPTURE_FAILED, "Cannot verify the local graphical session or its lock state.")),
+        );
+        assert_eq!(
             approval_rejection(Approval::Unavailable),
             Some((proto::CLOSE_CAPTURE_FAILED, "local approval requires the lobby or zenity")),
         );
+    }
+
+    #[tokio::test]
+    async fn lock_check_distinguishes_inactive_from_unverifiable() -> Result<()> {
+        for (result, code, reason, diagnostic) in [
+            (Ok(false), net::CLOSE_LOCKED, "desktop locked or inactive", "desktop locked or inactive"),
+            (Err(anyhow::anyhow!("logind timeout")), proto::CLOSE_CAPTURE_FAILED, SESSION_UNAVAILABLE,
+                "cannot verify desktop lock (post-consent): logind timeout"),
+        ] {
+            let (_host, _peer, local, remote) = test_pair(Default::default(), Default::default()).await?;
+            require_unlocked(&local, "pre-consent", Ok(true))?;
+            assert!(local.close_reason().is_none());
+            let error = require_unlocked(&local, "post-consent", result).unwrap_err();
+            assert_eq!(error.to_string(), diagnostic);
+            let closed = tokio::time::timeout(Duration::from_secs(5), remote.closed()).await?;
+            let iroh::endpoint::ConnectionError::ApplicationClosed(close) = closed else {
+                panic!("expected application close, got {closed:?}");
+            };
+            assert_eq!(close.error_code.into_inner(), u64::from(code));
+            assert_eq!(&close.reason[..], reason.as_bytes());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -719,11 +978,28 @@ mod tests {
         }
     }
 
+    pub(crate) async fn test_pair(
+        sender: iroh::endpoint::QuicTransportConfig,
+        receiver: iroh::endpoint::QuicTransportConfig,
+    ) -> Result<(iroh::Endpoint, iroh::Endpoint, Connection, Connection)> {
+        use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets::Minimal};
+        let bind = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
+        let alpn = b"test/desktop";
+        let host = bind().alpns(vec![alpn.to_vec()]).transport_config(sender).bind().await?;
+        let peer = bind().transport_config(receiver).bind().await?;
+        let addr = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (remote, local) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(peer.connect(addr, alpn), async { host.accept().await.unwrap().await })
+        }).await?;
+        Ok((host, peer, local?, remote?))
+    }
+
     pub(super) fn test_channels() -> (Channels, mpsc::Receiver<Input>) {
         let (input, rx) = mpsc::channel(1);
         let (response, _) = mpsc::channel(2);
         let channels = Channels {
-            away: AtomicBool::new(false),
+            away: Arc::default(),
             ready: Arc::new(AtomicBool::new(true)),
             input,
             output: Default::default(),
@@ -732,6 +1008,7 @@ mod tests {
             quality: watch::channel(Quality::default()).0,
             key: Default::default(),
             audio: watch::channel(false).0,
+            audio_wanted: AtomicBool::new(false),
             clips: watch::channel(None).0,
         };
         (channels, rx)
@@ -861,6 +1138,96 @@ mod tests {
         )
         .await?;
         assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initial_audio_request_before_first_frame_is_honored_and_survives_away() -> Result<()> {
+        let (_host, _peer, local, _remote) =
+            test_pair(Default::default(), Default::default()).await?;
+        let (ch, _rx) = test_channels();
+        ch.ready.store(false, Ordering::Release);
+        let audio_rx = ch.audio.subscribe();
+        let tx = VideoTx::start(
+            local,
+            cc::Floor::default(),
+            60,
+            20e6,
+            ch.key.clone(),
+            ch.output.clone(),
+        );
+        let access = Access {
+            display: Display::X11,
+            control: true,
+            clipboard: true,
+        };
+        let mut pending = None;
+
+        // Initial Msg::Audio arrives right after Hello, before frame 0 sets ch.ready.
+        handle(
+            Msg::Audio(proto::AudioCfg::default()),
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        assert!(*audio_rx.borrow(), "initial audio enable should not be swallowed before ready");
+
+        // Going away pauses audio without forgetting the viewer's audio preference.
+        handle(
+            Msg::Throttle {
+                fps: proto::THROTTLE_AWAY,
+            },
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        assert!(!*audio_rx.borrow());
+
+        // Returning from away restores audio.
+        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
+        assert!(*audio_rx.borrow());
+
+        // Explicitly disabling audio stays disabled across away/resume.
+        handle(
+            Msg::Audio(proto::AudioCfg {
+                enabled: false,
+                ..Default::default()
+            }),
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        assert!(!*audio_rx.borrow());
+        handle(
+            Msg::Throttle {
+                fps: proto::THROTTLE_AWAY,
+            },
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
+        assert!(!*audio_rx.borrow());
+
+        // View-only gate rejects audio enable.
+        ch.gate.view_only();
+        handle(
+            Msg::Audio(proto::AudioCfg::default()),
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        assert!(!*audio_rx.borrow());
         Ok(())
     }
 }

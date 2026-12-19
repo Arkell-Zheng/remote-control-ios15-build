@@ -73,6 +73,7 @@ pub fn describe(entries: &[Entry]) -> String {
     format!("{files} files, {} folders ({:.1} MB)", entries.len() - files, bytes as f64 / 1e6)
 }
 
+#[cfg(any(not(linux_desktop), test))]
 fn filetime(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
 }
@@ -84,6 +85,7 @@ fn name_ok(rel: &str) -> bool {
 
 /// The copied files and folders, with everything in the folders: the list
 /// sent, and where each entry is here. Blocking (the host's runs as its user).
+#[cfg(any(not(linux_desktop), test))]
 pub fn scan(roots: &[PathBuf]) -> Result<(Vec<Entry>, Vec<PathBuf>)> {
     const MAX_DEPTH: usize = 64;
     let (mut entries, mut paths) = (Vec::new(), Vec::new());
@@ -141,6 +143,7 @@ pub fn encode_list(entries: &[Entry]) -> Vec<u8> {
     v
 }
 
+#[cfg(any(not(linux_desktop), test))]
 pub fn decode_list(b: &[u8]) -> Result<Vec<Entry>> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8]> {
@@ -167,6 +170,142 @@ pub fn decode_list(b: &[u8]) -> Result<Vec<Entry>> {
     Ok(out)
 }
 
+#[cfg(linux_desktop)]
+pub(crate) const LINUX_MAX_STAGING_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[cfg(linux_desktop)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinuxSourceFile {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime: SystemTime,
+}
+
+#[cfg(linux_desktop)]
+#[derive(Clone, Debug)]
+pub(crate) struct LinuxScanned {
+    pub entries: Vec<Entry>,
+    pub files: Vec<Option<LinuxSourceFile>>,
+}
+
+#[cfg(linux_desktop)]
+const UNIX_FILETIME: u64 = 116_444_736_000_000_000;
+
+#[cfg(linux_desktop)]
+impl LinuxSourceFile {
+    fn stamp(path: PathBuf, meta: &std::fs::Metadata) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "not a single-link regular file");
+        Ok(Self { path, dev: meta.dev(), ino: meta.ino(), size: meta.len(), mtime: meta.modified()? })
+    }
+
+    fn reopen(self, offset: u64) -> Result<(std::fs::File, u64)> {
+        let parent = crate::files::clip_parent(self.path.parent().context("missing parent")?)?;
+        let name = self.path.file_name().and_then(|n| n.to_str()).context("invalid name")?;
+        let pin = crate::files::clip_child(&parent, name)?;
+        anyhow::ensure!(pin.metadata()?.is_file(), "source is no longer a regular file");
+        let count = self.size.checked_sub(offset).context("offset exceeds file size")?;
+        let mut file = std::fs::File::open(crate::files::clip_fd_path(&pin))?;
+        anyhow::ensure!(Self::stamp(self.path.clone(), &file.metadata()?)? == self, "source changed");
+        file.seek(SeekFrom::Start(offset))?;
+        Ok((file, count))
+    }
+}
+
+#[cfg(linux_desktop)]
+pub(crate) fn scan_linux(
+    roots: &[PathBuf],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<LinuxScanned> {
+    use std::{collections::HashSet, fs::File, sync::atomic::{AtomicBool, Ordering}};
+    struct Scan<'a> {
+        out: LinuxScanned,
+        remaining: usize,
+        cancel: &'a AtomicBool,
+    }
+    impl Scan<'_> {
+        fn walk(&mut self, parent: &File, name: &str, path: PathBuf, rel: String, depth: usize) -> Result<()> {
+            anyhow::ensure!(!self.cancel.load(Ordering::Acquire), "scan cancelled");
+            anyhow::ensure!(depth <= 64 && name_ok(&rel), "invalid or excessively nested clipboard path");
+            // Count visited children, even skipped links. Never collect a whole directory first.
+            self.remaining = self.remaining.checked_sub(1).context("too many clipboard entries")?;
+            let pin = crate::files::clip_child(parent, name)?;
+            let meta = pin.metadata()?;
+            if depth != 0 && meta.file_type().is_symlink() { return Ok(()); }
+            let dir = meta.is_dir();
+            let stamp = if dir { None } else {
+                let stamp = LinuxSourceFile::stamp(path.clone(), &meta)?;
+                File::open(crate::files::clip_fd_path(&pin))?; // Prove readable as the copying user.
+                Some(stamp)
+            };
+            let mtime = match meta.modified()?.duration_since(UNIX_EPOCH) {
+                Ok(d) => UNIX_FILETIME.checked_add((d.as_nanos() / 100).try_into()?),
+                Err(e) => UNIX_FILETIME.checked_sub(e.duration().as_nanos().div_ceil(100).try_into()?),
+            }.context("unrepresentable file time")?;
+            self.out.entries.push(Entry { rel: rel.clone(), dir, size: if dir { 0 } else { meta.len() }, mtime });
+            self.out.files.push(stamp);
+            if dir {
+                for child in std::fs::read_dir(crate::files::clip_fd_path(&pin))? {
+                    let name = child?.file_name().into_string().map_err(|_| anyhow!("non-UTF-8 file name"))?;
+                    self.walk(&pin, &name, path.join(&name), format!("{rel}/{name}"), depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+    }
+    anyhow::ensure!(!roots.is_empty() && roots.len() <= MAX_ENTRIES, "invalid clipboard root count");
+    let mut scan = Scan { out: LinuxScanned { entries: vec![], files: vec![] }, remaining: MAX_ENTRIES, cancel };
+    let mut names = HashSet::new();
+    for path in roots {
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "scan cancelled");
+        let name = path.file_name().and_then(|n| n.to_str()).context("invalid clipboard root")?;
+        anyhow::ensure!(names.insert(name), "duplicate clipboard root");
+        let parent = crate::files::clip_parent(path.parent().context("missing parent")?)?;
+        scan.walk(&parent, name, path.clone(), name.to_owned(), 0)?;
+    }
+    Ok(scan.out)
+}
+
+#[cfg(linux_desktop)]
+pub(crate) fn decode_list_strict(b: &[u8]) -> Result<(Vec<Entry>, u64)> {
+    use std::collections::HashMap;
+    let mut data = b;
+    fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+        // split_at_checked rejects truncated fields without ever adding offsets.
+        let (field, rest) = data.split_at_checked(n).context("truncated file list")?;
+        *data = rest;
+        Ok(field)
+    }
+    let count = u32::from_be_bytes(take(&mut data, 4)?.try_into()?) as usize;
+    anyhow::ensure!((1..=MAX_ENTRIES).contains(&count) && count <= data.len() / 22, "invalid file count");
+    let mut entries = Vec::with_capacity(count);
+    let mut total = 0u64;
+    for _ in 0..count {
+        let flag = take(&mut data, 1)?[0];
+        let size = u64::from_be_bytes(take(&mut data, 8)?.try_into()?);
+        anyhow::ensure!(flag == 0 || (flag == 1 && size == 0), "invalid directory entry");
+        let mtime = u64::from_be_bytes(take(&mut data, 8)?.try_into()?);
+        let len = u32::from_be_bytes(take(&mut data, 4)?.try_into()?) as usize;
+        let rel = std::str::from_utf8(take(&mut data, len)?)?;
+        anyhow::ensure!(name_ok(rel) && rel.split('/').all(|s| s.len() <= 255), "invalid clipboard name");
+        total = total.checked_add(size).context("file list size overflow")?;
+        entries.push(Entry { rel: rel.to_owned(), dir: flag == 1, size, mtime });
+    }
+    anyhow::ensure!(data.is_empty(), "trailing file list data");
+    let mut tree = HashMap::with_capacity(count);
+    for e in &entries {
+        anyhow::ensure!(tree.insert(e.rel.as_str(), e.dir).is_none(), "duplicate clipboard path");
+    }
+    for e in &entries {
+        if let Some((parent, _)) = e.rel.rsplit_once('/') {
+            anyhow::ensure!(tree.get(parent) == Some(&true), "undeclared clipboard directory");
+        }
+    }
+    Ok((entries, total))
+}
+
 /// The paths in CF_HDROP data (what Explorer puts on the clipboard): a
 /// DROPFILES header (offset of the list, point, two flags), then the paths,
 /// each ending with a NUL, and one more NUL.
@@ -189,6 +328,7 @@ pub fn dropfiles_paths(b: &[u8]) -> Vec<PathBuf> {
 
 /// Answers one file request whose kind byte was read; `path` finds the file.
 /// The number of bytes sent.
+#[cfg(not(linux_desktop))]
 pub async fn serve(mut send: SendStream, mut recv: RecvStream, path: impl FnOnce(u32, u32) -> Option<PathBuf>, service: bool) -> Result<u64> {
     let mut head = [0u8; 16];
     recv.read_exact(&mut head).await?;
@@ -260,7 +400,7 @@ pub struct Source {
     pub seq: u32,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", linux_desktop))]
 async fn open(conn: &Connection, seq: u32, index: u32, offset: u64) -> Result<(RecvStream, u64)> {
     let (mut send, mut recv) = conn.open_bi().await?;
     let mut req = vec![STREAM_FILE];
@@ -281,6 +421,157 @@ async fn open(conn: &Connection, seq: u32, index: u32, offset: u64) -> Result<(R
     let mut msg = vec![0u8; (u32::from_be_bytes(len) as usize).min(4096)];
     recv.read_exact(&mut msg).await?;
     bail!("{}", String::from_utf8_lossy(&msg))
+}
+
+// A timed-out filesystem call may still be in the kernel. Keep its slot until
+// the blocking closure exits (not merely until its async waiter disappears).
+#[cfg(linux_desktop)]
+async fn linux_disk<T: Send + 'static>(op: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let slot = SLOTS.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        op()
+    }).await?
+}
+
+#[cfg(linux_desktop)]
+async fn linux_step<T, E: Into<anyhow::Error>>(
+    deadline: tokio::time::Instant,
+    permit_ok: &impl Fn() -> bool,
+    revoked: &mut tokio::sync::watch::Receiver<bool>,
+    op: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    use tokio::time::{Instant, sleep_until};
+    anyhow::ensure!(permit_ok() && !*revoked.borrow(), "clipboard permission revoked");
+    let end = deadline.min(Instant::now() + READ_TIMEOUT);
+    let result = tokio::select! {
+        biased;
+        _ = revoked.wait_for(|lost| *lost) => bail!("clipboard permission revoked"),
+        _ = sleep_until(end) => bail!("clipboard transfer timed out"),
+        result = op => result.map_err(Into::into)?,
+    };
+    anyhow::ensure!(Instant::now() < end, "clipboard transfer timed out");
+    anyhow::ensure!(permit_ok() && !*revoked.borrow(), "clipboard permission revoked");
+    Ok(result)
+}
+
+#[cfg(linux_desktop)]
+pub(crate) async fn serve_linux<F, C>(
+    send: SendStream,
+    recv: RecvStream,
+    lookup: F,
+    permit_ok: C,
+    revoked: tokio::sync::watch::Receiver<bool>,
+) -> Result<u64>
+where
+    F: FnOnce(u32, u32) -> Option<LinuxSourceFile>,
+    C: Fn() -> bool + Send + Sync,
+{
+    let (mut send, mut recv, mut revoked) = (send, recv, revoked);
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(300);
+    let mut finished = false;
+    let result = async {
+        send.set_priority(-2)?;
+        let mut head = [0u8; 16];
+        linux_step(start + Duration::from_secs(5), &permit_ok, &mut revoked, recv.read_exact(&mut head)).await?;
+        let seq = u32::from_be_bytes(head[..4].try_into()?);
+        let index = u32::from_be_bytes(head[4..8].try_into()?);
+        let offset = u64::from_be_bytes(head[8..].try_into()?);
+        let opened = match lookup(seq, index) {
+            Some(source) => linux_step(deadline, &permit_ok, &mut revoked,
+                linux_disk(move || Ok(source.reopen(offset)))).await?,
+            None => Err(anyhow!("copy unavailable")),
+        };
+        let (mut file, size) = match opened {
+            Ok(opened) => opened,
+            Err(err) => {
+                let msg = b"File unavailable";
+                let mut reply = vec![1];
+                reply.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                reply.extend_from_slice(msg);
+                linux_step(deadline, &permit_ok, &mut revoked, send.write_all(&reply)).await?;
+                send.finish()?;
+                finished = true;
+                return Err(err);
+            }
+        };
+        let mut reply = [0u8; 9];
+        reply[1..].copy_from_slice(&size.to_be_bytes());
+        linux_step(deadline, &permit_ok, &mut revoked, send.write_all(&reply)).await?;
+        let mut left = size;
+        let mut buf = vec![0u8; CHUNK];
+        while left != 0 {
+            let want = left.min(CHUNK as u64) as usize;
+            let (f, b, n) = linux_step(deadline, &permit_ok, &mut revoked, linux_disk(move || {
+                let n = file.read(&mut buf[..want])?;
+                anyhow::ensure!(n != 0, "clipboard source shortened");
+                Ok((file, buf, n))
+            })).await?;
+            (file, buf) = (f, b);
+            linux_step(deadline, &permit_ok, &mut revoked, send.write_all(&buf[..n])).await?;
+            left -= n as u64;
+        }
+        anyhow::ensure!(permit_ok() && !*revoked.borrow(), "clipboard permission revoked");
+        send.finish()?;
+        finished = true;
+        Ok(size)
+    }.await;
+    if result.is_err() {
+        if !finished { let _ = send.reset(1u32.into()); }
+        let _ = recv.stop(1u32.into());
+    }
+    result
+}
+
+#[cfg(linux_desktop)]
+pub(crate) async fn fetch_file_linux<C>(
+    src: &Source,
+    index: u32,
+    entry: &Entry,
+    dest: std::fs::File,
+    budget_remaining: &mut u64,
+    deadline: tokio::time::Instant,
+    permit_ok: C,
+    revoked: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<u64>
+where
+    C: Fn() -> bool,
+{
+    use std::io::Write;
+    let after = budget_remaining.checked_sub(entry.size).context("clipboard staging budget exceeded")?;
+    let (mut recv, size) = linux_step(deadline, &permit_ok, revoked, open(&src.conn, src.seq, index, 0)).await?;
+    let result = async {
+        anyhow::ensure!(!entry.dir && size == entry.size, "clipboard file size mismatch");
+        let mut left = size;
+        let mut file = dest;
+        let mut buf = vec![0u8; CHUNK];
+        while left != 0 {
+            let want = left.min(CHUNK as u64) as usize;
+            let n = linux_step(deadline, &permit_ok, revoked, recv.read(&mut buf[..want])).await?
+                .filter(|&n| n != 0).context("clipboard file ended early")?;
+            (file, buf) = linux_step(deadline, &permit_ok, revoked, linux_disk(move || {
+                file.write_all(&buf[..n])?;
+                Ok((file, buf))
+            })).await?;
+            left -= n as u64;
+        }
+        anyhow::ensure!(linux_step(deadline, &permit_ok, revoked, recv.read(&mut buf[..1])).await?.is_none(),
+            "trailing clipboard file data");
+        if entry.mtime != 0 {
+            let ticks = entry.mtime.abs_diff(UNIX_FILETIME);
+            let delta = Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32);
+            let time = if entry.mtime < UNIX_FILETIME { UNIX_EPOCH.checked_sub(delta) } else { UNIX_EPOCH.checked_add(delta) }
+                .context("unrepresentable clipboard mtime")?;
+            linux_step(deadline, &permit_ok, revoked, linux_disk(move || Ok(file.set_modified(time)?))).await?;
+        }
+        anyhow::ensure!(permit_ok() && !*revoked.borrow(), "clipboard permission revoked");
+        *budget_remaining = after;
+        Ok(size)
+    }.await;
+    if result.is_err() { let _ = recv.stop(1u32.into()); }
+    result
 }
 
 /// macOS paste: the whole file `index` of the other side's copy into `dest`
@@ -718,6 +1009,60 @@ mod tests {
         assert_eq!(paths[3], root.join("top").join("sub").join("c.bin"));
         assert!(entries.iter().all(|e| e.mtime > 116_444_736_000_000_000));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(linux_desktop)]
+    #[test]
+    fn strict_manifest_preserves_indices_and_checks_the_tree() {
+        let file = |rel: &str, size| Entry { rel: rel.into(), dir: false, size, mtime: 0 };
+        let folder = |rel: &str| Entry { rel: rel.into(), dir: true, size: 0, mtime: 0 };
+        let valid = vec![file("树/a", 9), folder("树"), file("b", 3)];
+        assert_eq!(decode_list_strict(&encode_list(&valid)).unwrap(), (valid, 12));
+        let mut flag = encode_list(&[folder("a")]);
+        flag[4] = 2;
+        let mut trailing = encode_list(&[file("a", 0)]);
+        trailing.push(0);
+        for invalid in [
+            flag, trailing,
+            encode_list(&[Entry { size: 1, ..folder("a") }]),
+            encode_list(&[file("a", 0), file("a", 1)]),
+            encode_list(&[file("a/b/c", 0), folder("a/b")]),
+            encode_list(&[file("a/b", 0), file("a", 0)]),
+            encode_list(&[file("a", u64::MAX), file("b", 1)]),
+            encode_list(&[file("../a", 1)]),
+            u32::MAX.to_be_bytes().to_vec(), encode_list(&[]),
+        ] {
+            assert!(decode_list_strict(&invalid).is_err());
+        }
+    }
+
+    #[cfg(linux_desktop)]
+    #[test]
+    fn linux_scan_uses_pinned_single_link_files() -> Result<()> {
+        use std::{fs, os::unix::fs::symlink, sync::atomic::{AtomicBool, Ordering}};
+        let root = std::env::temp_dir().join(format!("rc-clip-scan-{:x}", getrandom::u64().unwrap()));
+        fs::create_dir(&root)?;
+        let top = root.join("top");
+        fs::create_dir(&top)?;
+        fs::write(top.join("note"), b"1234")?;
+        symlink(&root, top.join("skip"))?;
+        let cancel = AtomicBool::new(false);
+        let scan = scan_linux(std::slice::from_ref(&top), &cancel)?;
+        assert_eq!(scan.entries.iter().map(|e| e.rel.as_str()).collect::<Vec<_>>(), ["top", "top/note"]);
+        assert!(scan.files[0].is_none());
+        let stamp = scan.files[1].clone().unwrap();
+        assert_eq!(stamp.clone().reopen(4)?.1, 0);
+        assert!(stamp.clone().reopen(5).is_err());
+        assert!(scan_linux(&[top.join("skip")], &cancel).is_err());
+        assert!(scan_linux(&[top.clone(), top.clone()], &cancel).is_err());
+        fs::hard_link(top.join("note"), root.join("linked"))?;
+        assert!(scan_linux(std::slice::from_ref(&top), &cancel).is_err());
+        assert!(stamp.reopen(0).is_err());
+        fs::remove_file(root.join("linked"))?;
+        cancel.store(true, Ordering::Release);
+        assert!(scan_linux(&[top], &cancel).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[cfg(windows)]

@@ -2,6 +2,21 @@ package com.rc.android.update
 
 import android.content.Context
 import android.content.pm.PackageInfo
+import android.util.Log
+
+private var installedPackage: PackageInfo? = null
+
+// The installed package is unchanged for the lifetime of this app process.
+@Synchronized
+@Suppress("DEPRECATION")
+internal fun installedPackageInfo(context: Context): PackageInfo? {
+    installedPackage?.let { return it }
+    return runCatching {
+        context.packageManager.getPackageInfo(context.packageName, 0)
+    }.onFailure {
+        Log.w("AppUpdater", "Cannot read installed package info", it)
+    }.getOrNull()?.also { installedPackage = it }
+}
 
 data class ReleaseNotesPayload(
     val version: String,
@@ -64,7 +79,7 @@ object ReleaseNotesStore {
         val lastSeen = prefs.getLong(KEY_LAST_SEEN_CODE, 0L)
         val pendingCode = prefs.getLong(KEY_PENDING_CODE, 0L)
         val pendingNotes = prefs.getString(KEY_PENDING_NOTES, "").orEmpty()
-        val pkg = packageInfo(appCtx)
+        val pkg = installedPackageInfo(appCtx)
         val firstInstall = pkg?.firstInstallTime ?: 0L
         val lastUpdate = pkg?.lastUpdateTime ?: 0L
 
@@ -174,11 +189,6 @@ object ReleaseNotesStore {
         val curated = if (isEn) CURATED_EN[cleanVer] else CURATED_ZH[cleanVer]
         return curated.orEmpty()
     }
-
-    @Suppress("DEPRECATION")
-    private fun packageInfo(ctx: Context): PackageInfo? = runCatching {
-        ctx.packageManager.getPackageInfo(ctx.packageName, 0)
-    }.getOrNull()
 
     private val CURATED_ZH: Map<String, List<String>> = mapOf(
         "1.2.3" to listOf(

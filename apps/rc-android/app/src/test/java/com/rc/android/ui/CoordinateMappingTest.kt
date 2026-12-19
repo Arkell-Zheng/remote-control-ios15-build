@@ -108,25 +108,81 @@ class CoordinateMappingTest {
         val centroid = Offset(720f, 260f)
         val before = mapScreenToStream(centroid, cw, ch, sw, sh, scale, panX, panY)!!
 
-        // Simulate pinch zoom 1.0 -> 2.4 centered at `centroid` with finger shift (+40, -30)
-        val newScale = 2.4f
         val dx = 40f
         val dy = -30f
-        val scaleFactor = newScale / scale
-        val rawPanX = (panX - (centroid.x - cw * 0.5f)) * scaleFactor + (centroid.x - cw * 0.5f) + dx
-        val rawPanY = (panY - (centroid.y - ch * 0.5f)) * scaleFactor + (centroid.y - ch * 0.5f) + dy
-        val (clampedX, clampedY) = clampPanOffset(rawPanX, rawPanY, newScale, cw, ch, sw, sh)
-        scale = newScale
-        panX = clampedX
-        panY = clampedY
-
-        // Only assert exact pinning when unclamped
-        assertEquals(rawPanX, clampedX, 0.01f)
-        assertEquals(rawPanY, clampedY, 0.01f)
+        val step = computePinchPanStep(
+            scale, panX, panY, centroid, centroid + Offset(dx, dy), 100f, 240f, cw, ch, sw, sh,
+        )
+        scale = step.zoomScale
+        panX = step.panX
+        panY = step.panY
+        assertEquals(2.4f, scale, 0.0001f)
+        assertEquals(720.4f, panX, 0.01f)
+        assertEquals(362f, panY, 0.01f)
+        val pinned = mapStreamToScreen(before.first, before.second, cw, ch, sw, sh, scale, panX, panY)!!
+        assertEquals(centroid.x + dx, pinned.x, 0.1f)
+        assertEquals(centroid.y + dy, pinned.y, 0.1f)
 
         val after = mapScreenToStream(centroid + Offset(dx, dy), cw, ch, sw, sh, scale, panX, panY)!!
         assertEquals(before.first, after.first, 1e-4f)
         assertEquals(before.second, after.second, 1e-4f)
+    }
+
+    @Test
+    fun pinchRetainsSubpixelAnchorAcrossImeAndLargeSpanChanges() {
+        var step = AutoFocusViewport(1.5f, 24f, -11f)
+        var center = Offset(735f, 465f)
+        var lift = -50f
+        var span = 100f
+        val stream = mapScreenToStream(center, 1600f, 900f, 1600, 900, step.zoomScale, step.panX, step.panY + lift)!!
+        for (i in 1..48) {
+            val next = center + Offset(1.25f, -0.5f)
+            val nextLift = lift - 1.5f
+            val nextSpan = if (i % 2 == 1) 200f else 100f
+            step = computePinchPanStep(
+                step.zoomScale, step.panX, step.panY, center, next, span, nextSpan,
+                1600f, 900f, 1600, 900, prevImeLiftY = lift, imeLiftY = nextLift,
+            )
+            assertEquals(if (i % 2 == 1) 3f else 1.5f, step.zoomScale, 0.0001f)
+            val mapped = mapStreamToScreen(
+                stream.first, stream.second, 1600f, 900f, 1600, 900, step.zoomScale, step.panX, step.panY + nextLift,
+            )!!
+            assertEquals(next.x, mapped.x, 0.1f)
+            assertEquals(next.y, mapped.y, 0.1f)
+            center = next
+            lift = nextLift
+            span = nextSpan
+        }
+    }
+
+    @Test
+    fun nearUnityDoesNotSnapAndTinySpanOnlyTranslates() {
+        val center = Offset(800f, 450f)
+        val near = computePinchPanStep(
+            1f, 0f, 0f, center, center, 100f, 101f, 1600f, 900f, 1600, 900,
+        )
+        assertEquals(1.01f, near.zoomScale, 0.0001f)
+        for ((previous, current) in listOf(47f to 70f, 70f to 47f)) {
+            val step = computePinchPanStep(
+                2f, 0f, 0f, center, center + Offset(12f, -13f), previous, current,
+                1600f, 900f, 1600, 900, densityScale = 2f,
+            )
+            assertEquals(AutoFocusViewport(2f, 12f, -13f), step)
+        }
+    }
+
+    @Test
+    fun portraitLetterboxBoundsAreContinuousAndRejectBlackBarDown() {
+        // Video is 960 x 540; letterboxing disappears at exactly 3x.
+        fun limit(scale: Float) = clampPanOffset(2000f, 2000f, scale, 960f, 1620f, 1920, 1080).second
+        assertEquals(0f, limit(1f), 0.001f)
+        assertEquals(2.7f, limit(1.01f), 0.01f)
+        assertEquals(270f, limit(2f), 0.01f)
+        assertEquals(0.27f, limit(2.999f), 0.01f)
+        assertEquals(0f, limit(3f), 0.01f)
+        assertEquals(0.27f, limit(3.001f), 0.01f)
+        assertNull(mapScreenToStream(Offset(480f, 200f), 960f, 1620f, 1920, 1080, 2f, 0f, -60f, clamp = false))
+        assertNotNull(mapScreenToStream(Offset(480f, 210f), 960f, 1620f, 1920, 1080, 2f, 0f, -60f, clamp = false))
     }
 
     @Test

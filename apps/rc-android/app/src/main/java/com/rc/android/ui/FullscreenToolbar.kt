@@ -6,7 +6,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -48,7 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -91,6 +90,7 @@ import androidx.compose.ui.unit.sp
 import com.rc.android.model.RcUiState
 import com.rc.android.model.TouchMode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
@@ -106,6 +106,15 @@ internal enum class CapsuleShape(val key: String) {
 }
 
 private enum class CapsuleSnapEdge { Left, Right, Top, Bottom }
+
+private val capsuleRound = RoundedCornerShape(999.dp)
+private val guideGlassH = Brush.horizontalGradient(listOf(Color(0x28FFFFFF), Color(0x70FFFFFF), Color(0x28FFFFFF)))
+private val guideGlassV = Brush.verticalGradient(listOf(Color(0x28FFFFFF), Color(0x70FFFFFF), Color(0x28FFFFFF)))
+private val dragGlassRim = Brush.verticalGradient(listOf(Color(0xA6FFFFFF), Color(0x40FFFFFF)))
+private val tabTop = RoundedCornerShape(bottomStart = 6.dp, bottomEnd = 6.dp)
+private val tabBottom = RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp)
+private val tabLeft = RoundedCornerShape(topEnd = 6.dp, bottomEnd = 6.dp)
+private val tabRight = RoundedCornerShape(topStart = 6.dp, bottomStart = 6.dp)
 
 internal data class CapsuleLayoutState(
     val nx: Float = 0.5f,
@@ -253,32 +262,20 @@ internal fun FullscreenCapsuleOverlay(
     val baseCapX = (capState.nx * screenW - capW / 2f).coerceIn(leftSafePx, maxCapX)
     val baseCapY = (capState.ny * screenH - capH / 2f).coerceIn(topSafePx, maxCapY)
 
-    val settledCapX by animateFloatAsState(
-        targetValue = if (capDragging) capDragPos.x else baseCapX,
-        animationSpec = if (capDragging) {
-            snap()
-        } else {
-            spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMediumLow,
-            )
-        },
-        label = "capSettleX",
-    )
-    val settledCapY by animateFloatAsState(
-        targetValue = if (capDragging) capDragPos.y else baseCapY,
-        animationSpec = if (capDragging) {
-            snap()
-        } else {
-            spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMediumLow,
-            )
-        },
-        label = "capSettleY",
-    )
-    val curCapX = if (capDragging) capDragPos.x else settledCapX
-    val curCapY = if (capDragging) capDragPos.y else settledCapY
+    // Show raw drag coordinates immediately, then start the original springs at release.
+    var releaseOrigin by remember { mutableStateOf<Offset?>(null) }
+    val capPosition: () -> Offset = if (capDragging) {
+        { capDragPos }
+    } else {
+        val spec = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)
+        val settledCapX by animateFloatAsState(releaseOrigin?.x ?: baseCapX, spec, label = "capSettleX")
+        val settledCapY by animateFloatAsState(releaseOrigin?.y ?: baseCapY, spec, label = "capSettleY")
+        val position = { Offset(settledCapX, settledCapY) }
+        LaunchedEffect(releaseOrigin) {
+            if (releaseOrigin != null) releaseOrigin = null
+        }
+        position
+    }
 
     val latestCapState by rememberUpdatedState(capState)
     val latestScreenW by rememberUpdatedState(screenW)
@@ -290,8 +287,7 @@ internal fun FullscreenCapsuleOverlay(
     val latestLeftSafePx by rememberUpdatedState(leftSafePx)
     val latestRightSafePx by rememberUpdatedState(rightSafePx)
     val latestTopSafePx by rememberUpdatedState(topSafePx)
-    val latestCurCapX by rememberUpdatedState(curCapX)
-    val latestCurCapY by rememberUpdatedState(curCapY)
+    val latestCapPosition by rememberUpdatedState(capPosition)
     val latestCapDragging by rememberUpdatedState(capDragging)
     val latestUpdateCapState by rememberUpdatedState<(CapsuleLayoutState) -> Unit> { updateCapState(it) }
 
@@ -318,11 +314,13 @@ internal fun FullscreenCapsuleOverlay(
         return null
     }
 
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     fun beginCapDrag(fingerRoot: Offset) {
         onTouchCapsule()
+        val pos = latestCapPosition()
         val startTopLeft = Offset(
-            latestCurCapX.coerceIn(latestLeftSafePx, latestMaxCapX),
-            latestCurCapY.coerceIn(latestTopSafePx, latestMaxCapY),
+            pos.x.coerceIn(latestLeftSafePx, latestMaxCapX),
+            pos.y.coerceIn(latestTopSafePx, latestMaxCapY),
         )
         capDragStartFingerRoot = fingerRoot
         capDragFingerRoot = fingerRoot
@@ -330,7 +328,7 @@ internal fun FullscreenCapsuleOverlay(
         capDragPos = startTopLeft
         capDragging = true
         capSnapEdge = null
-        playTouchHaptic(context)
+        playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
     }
 
     fun updateCapDrag(fingerRoot: Offset) {
@@ -375,6 +373,7 @@ internal fun FullscreenCapsuleOverlay(
                 ny = (finalY + ch / 2f) / sh,
             )
         }
+        releaseOrigin = capDragPos
         capDragging = false
         capSnapEdge = null
         latestUpdateCapState(nextState)
@@ -383,73 +382,66 @@ internal fun FullscreenCapsuleOverlay(
     // Apple Liquid Glass bezel dock preview: sleek translucent frosted-glass hairline that follows
     // the exact release position along the target bezel (128dp × 3.5dp, soft specular glass rim).
     if (capDragging && capSnapEdge != null) {
-        val glassFillH = Brush.horizontalGradient(
-            listOf(Color(0x28FFFFFF), Color(0x70FFFFFF), Color(0x28FFFFFF)),
-        )
-        val glassFillV = Brush.verticalGradient(
-            listOf(Color(0x28FFFFFF), Color(0x70FFFFFF), Color(0x28FFFFFF)),
-        )
         val glassRim = Color(0x80FFFFFF)
         val glassBacking = Color(0x3D1C1C1E)
-        val edgeShape = RoundedCornerShape(999.dp)
         val guideLenDp = 128.dp
         val guideThickDp = 3.5.dp
         val guideLenPx = with(density) { guideLenDp.toPx() }
         val guidePadPx = with(density) { 3.dp.toPx() }
-        val guideX = (capDragPos.x + capW / 2f - guideLenPx / 2f)
+        fun guideX() = (capDragPos.x + capW / 2f - guideLenPx / 2f)
             .coerceIn(leftSafePx, (screenW - guideLenPx - rightSafePx).coerceAtLeast(leftSafePx))
-        val guideY = (capDragPos.y + capH / 2f - guideLenPx / 2f)
+        fun guideY() = (capDragPos.y + capH / 2f - guideLenPx / 2f)
             .coerceIn(topSafePx, (screenH - guideLenPx - bottomSafePx).coerceAtLeast(topSafePx))
         when (capSnapEdge) {
             CapsuleSnapEdge.Left -> Box(
                 modifier = Modifier
-                    .offset { IntOffset(guidePadPx.roundToInt(), guideY.roundToInt()) }
+                    .offset { IntOffset(guidePadPx.roundToInt(), guideY().roundToInt()) }
                     .width(guideThickDp)
                     .height(guideLenDp)
-                    .clip(edgeShape)
+                    .clip(capsuleRound)
                     .background(glassBacking)
-                    .background(glassFillV)
-                    .border(0.5.dp, glassRim, edgeShape),
+                    .background(guideGlassV)
+                    .border(0.5.dp, glassRim, capsuleRound),
             )
             CapsuleSnapEdge.Right -> Box(
                 modifier = Modifier
                     .offset {
                         IntOffset(
                             (screenW - with(density) { guideThickDp.toPx() } - guidePadPx).roundToInt(),
-                            guideY.roundToInt(),
+                            guideY().roundToInt(),
                         )
                     }
                     .width(guideThickDp)
                     .height(guideLenDp)
-                    .clip(edgeShape)
+                    .clip(capsuleRound)
                     .background(glassBacking)
-                    .background(glassFillV)
-                    .border(0.5.dp, glassRim, edgeShape),
+                    .background(guideGlassV)
+                    .border(0.5.dp, glassRim, capsuleRound),
             )
             CapsuleSnapEdge.Top -> Box(
                 modifier = Modifier
-                    .offset { IntOffset(guideX.roundToInt(), guidePadPx.roundToInt()) }
+                    .offset { IntOffset(guideX().roundToInt(), guidePadPx.roundToInt()) }
                     .width(guideLenDp)
                     .height(guideThickDp)
-                    .clip(edgeShape)
+                    .clip(capsuleRound)
                     .background(glassBacking)
-                    .background(glassFillH)
-                    .border(0.5.dp, glassRim, edgeShape),
+                    .background(guideGlassH)
+                    .border(0.5.dp, glassRim, capsuleRound),
             )
             CapsuleSnapEdge.Bottom -> Box(
                 modifier = Modifier
                     .offset {
                         IntOffset(
-                            guideX.roundToInt(),
+                            guideX().roundToInt(),
                             (screenH - with(density) { guideThickDp.toPx() } - guidePadPx).roundToInt(),
                         )
                     }
                     .width(guideLenDp)
                     .height(guideThickDp)
-                    .clip(edgeShape)
+                    .clip(capsuleRound)
                     .background(glassBacking)
-                    .background(glassFillH)
-                    .border(0.5.dp, glassRim, edgeShape),
+                    .background(guideGlassH)
+                    .border(0.5.dp, glassRim, capsuleRound),
             )
             null -> Unit
         }
@@ -515,24 +507,27 @@ internal fun FullscreenCapsuleOverlay(
         !inputBarOpen
 
     val topSafeDp = with(density) { topSafePx.toDp() }
-    val capBottomDp = with(density) { (curCapY + capH).toDp() }
-    val nextPopoverTopPadDp = when {
-        previewMorphBar -> (topSafeDp + 48.dp).coerceAtLeast(52.dp)
-        !isCollapsedEdgePill && !inputBarOpen && capState.shape == CapsuleShape.Horizontal && curCapY < with(density) { 120.dp.toPx() } ->
-            (capBottomDp + 8.dp).coerceIn(52.dp, 132.dp)
-        else -> (topSafeDp + 12.dp).coerceAtLeast(24.dp)
-    }
-    val isCapsuleAtTopCenter = !isCollapsedEdgePill &&
-        !inputBarOpen &&
-        capState.shape == CapsuleShape.Horizontal &&
-        curCapY < with(density) { 120.dp.toPx() } &&
-        capState.nx in 0.25f..0.75f
-    SideEffect {
-        if (popoverTopPadDpState.value != nextPopoverTopPadDp) {
-            popoverTopPadDpState.value = nextPopoverTopPadDp
+    val readTopPad by rememberUpdatedState {
+        val defaultPad = (topSafeDp + 12.dp).coerceAtLeast(24.dp)
+        when {
+            previewMorphBar -> (topSafeDp + 48.dp).coerceAtLeast(52.dp)
+            isCollapsedEdgePill || inputBarOpen || capState.shape != CapsuleShape.Horizontal -> defaultPad
+            else -> with(density) {
+                val y = capPosition().y
+                if (y < 120.dp.toPx()) ((y + capH).toDp() + 8.dp).coerceIn(52.dp, 132.dp) else defaultPad
+            }
         }
-        if (capsuleAtTopCenterState != null && capsuleAtTopCenterState.value != isCapsuleAtTopCenter) {
-            capsuleAtTopCenterState.value = isCapsuleAtTopCenter
+    }
+    val readTopCenter by rememberUpdatedState {
+        !isCollapsedEdgePill && !inputBarOpen && capState.shape == CapsuleShape.Horizontal &&
+            capState.nx in 0.25f..0.75f && capPosition().y < with(density) { 120.dp.toPx() }
+    }
+    LaunchedEffect(popoverTopPadDpState) {
+        snapshotFlow { readTopPad() }.collect { popoverTopPadDpState.value = it }
+    }
+    LaunchedEffect(capsuleAtTopCenterState) {
+        if (capsuleAtTopCenterState != null) {
+            snapshotFlow { readTopCenter() }.collect { capsuleAtTopCenterState.value = it }
         }
     }
 
@@ -611,10 +606,10 @@ internal fun FullscreenCapsuleOverlay(
         CapsuleSnapEdge.Bottom -> Alignment.BottomCenter
     }
     val tabShape = when (activeEdge) {
-        CapsuleSnapEdge.Top -> RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
-        CapsuleSnapEdge.Bottom -> RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 0.dp, bottomEnd = 0.dp)
-        CapsuleSnapEdge.Left -> RoundedCornerShape(topStart = 0.dp, bottomStart = 0.dp, topEnd = 6.dp, bottomEnd = 6.dp)
-        CapsuleSnapEdge.Right -> RoundedCornerShape(topStart = 6.dp, bottomStart = 6.dp, topEnd = 0.dp, bottomEnd = 0.dp)
+        CapsuleSnapEdge.Top -> tabTop
+        CapsuleSnapEdge.Bottom -> tabBottom
+        CapsuleSnapEdge.Left -> tabLeft
+        CapsuleSnapEdge.Right -> tabRight
     }
 
     // Flush Bezel Edge Tab (slides smoothly out of the bezel as the full capsule tucks away)
@@ -644,7 +639,7 @@ internal fun FullscreenCapsuleOverlay(
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
                         onUndimCapsule()
-                        playTouchHaptic(context)
+                        playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                         while (true) {
                             val ev = awaitPointerEvent()
                             ev.changes.forEach { it.consume() }
@@ -674,7 +669,7 @@ internal fun FullscreenCapsuleOverlay(
                             width = if (isVertPill) 2.5.dp else 44.dp,
                             height = if (isVertPill) 44.dp else 2.5.dp,
                         )
-                        .clip(RoundedCornerShape(999.dp))
+                        .clip(capsuleRound)
                         .background(Color(0xCCF2F2F7)),
                 )
             }
@@ -686,7 +681,10 @@ internal fun FullscreenCapsuleOverlay(
         visible = !isCollapsedEdgePill && !inputBarOpen && !previewMorphBar,
         enter = capEnter,
         exit = capExit,
-        modifier = Modifier.offset { IntOffset(curCapX.roundToInt(), curCapY.roundToInt()) },
+        modifier = Modifier.offset {
+            val pos = capPosition()
+            IntOffset(pos.x.roundToInt(), pos.y.roundToInt())
+        },
     ) {
         Box(
             modifier = Modifier
@@ -716,10 +714,8 @@ internal fun FullscreenCapsuleOverlay(
                         if (capDragging) {
                             Modifier.border(
                                 width = 1.dp,
-                                brush = Brush.verticalGradient(
-                                    listOf(Color(0xA6FFFFFF), Color(0x40FFFFFF)),
-                                ),
-                                shape = RoundedCornerShape(999.dp),
+                                brush = dragGlassRim,
+                                shape = capsuleRound,
                             )
                         } else {
                             Modifier
@@ -798,7 +794,7 @@ internal fun FullscreenCapsuleOverlay(
                             modifier = Modifier
                                 .padding(horizontal = 2.dp, vertical = if (isVertCap) 2.dp else 0.dp)
                                 .height(if (isLandCap) 28.dp else 34.dp)
-                                .clip(RoundedCornerShape(999.dp))
+                                .clip(capsuleRound)
                                 .background(RcInk.accent)
                                 .semantics { contentDescription = if (s.isEn) "Reset zoom" else "恢复全屏" }
                                 .liquidPress(pressedScale = 0.9f) {
@@ -1038,7 +1034,7 @@ private fun CapsuleItem(
                         .widthIn(min = itemMain)
                 },
             )
-            .clip(RoundedCornerShape(999.dp))
+            .clip(capsuleRound)
             .background(bg)
             .semantics { this.contentDescription = contentDescription }
             .liquidPress(pressedScale = 0.9f, onClick = onClick)

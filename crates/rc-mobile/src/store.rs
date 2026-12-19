@@ -6,6 +6,7 @@ use std::{
     io::{ErrorKind, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
 };
 
 use anyhow::{Context, Result};
@@ -110,6 +111,15 @@ pub struct StoreData {
 pub struct Store {
     dir: PathBuf,
     pub data: StoreData,
+    // Revisions are assigned under the engine's store lock. The disk lock also
+    // fences synchronous trust changes against already dispatched snapshots.
+    disk: Arc<StoreDisk>,
+}
+
+#[derive(Default)]
+struct StoreDisk {
+    latest: AtomicU64,
+    writing: Mutex<()>,
 }
 
 // Callers serialize writes to a given name, including recovery of a stale temporary file.
@@ -192,6 +202,7 @@ impl Store {
             key,
             Self {
                 dir: dir.to_path_buf(),
+                disk: Arc::default(),
                 data,
             },
         ))
@@ -205,10 +216,25 @@ impl Store {
         }
     }
 
-    // The engine holds its store mutex through the write and rename.
     fn write_atomic(&self) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(&self.data)?;
-        write_file_atomic(&self.dir, "store.json", &bytes)
+        self.disk.latest.fetch_add(1, Ordering::Relaxed);
+        let _guard = self.disk.writing.lock().unwrap();
+        write_file_atomic(&self.dir, "store.json", &serde_json::to_vec_pretty(&self.data)?)
+    }
+
+    fn metadata_snapshot(&self) -> impl FnOnce() + Send + 'static {
+        let revision = self.disk.latest.fetch_add(1, Ordering::Relaxed) + 1;
+        let (data, dir, disk) = (self.data.clone(), self.dir.clone(), self.disk.clone());
+        move || {
+            let _guard = disk.writing.lock().unwrap();
+            if disk.latest.load(Ordering::Relaxed) == revision {
+                let result = serde_json::to_vec_pretty(&data).map_err(anyhow::Error::from)
+                    .and_then(|bytes| write_file_atomic(&dir, "store.json", &bytes));
+                if let Err(err) = result {
+                    tracing::error!("Could not save {}: {err:#}", dir.join("store.json").display());
+                }
+            }
+        }
     }
 
     pub fn own_relay_urls(&self) -> Vec<RelayUrl> {
@@ -342,6 +368,14 @@ impl Store {
         remembered: Option<bool>,
         form: u8,
     ) {
+        self.update_device(id, name, direct, home, remembered, form, false);
+    }
+
+    pub(crate) fn refresh_metadata(&mut self, id: &EndpointId, name: Option<&str>, direct: Option<SocketAddr>, home: &[RelayUrl], form: u8) {
+        self.update_device(id, name, direct, home, None, form, true);
+    }
+
+    fn update_device(&mut self, id: &EndpointId, name: Option<&str>, direct: Option<SocketAddr>, home: &[RelayUrl], remembered: Option<bool>, form: u8, metadata: bool) {
         let id_str = id.to_string();
         // A new entry counts as changed.
         let (entry, before) = match self.data.devices.iter_mut().find(|d| d.id == id_str) {
@@ -391,7 +425,10 @@ impl Store {
         self.data.forgotten.retain(|x| x != &id_check);
         // An online computer reports the same details again and again: only a real
         // change rewrites (and syncs) the file.
-        if changed || self.data.forgotten.len() != forgotten_before {
+        let cleared_tombstone = self.data.forgotten.len() != forgotten_before;
+        if changed && metadata && before.is_some() && !cleared_tombstone {
+            tokio::task::spawn_blocking(self.metadata_snapshot());
+        } else if changed || cleared_tombstone {
             self.save();
         }
     }
@@ -556,6 +593,19 @@ mod tests {
         assert_eq!(rc_node::peer_book::active_url(&g, &active), Some(u_v4));
         active.insert(u_v6.to_string(), u_stale);
         assert_eq!(rc_node::peer_book::active_url(&g, &active), Some(u_v6));
+    }
+
+    #[test]
+    fn delayed_metadata_never_restores_forgotten_trust() {
+        let dir = std::env::temp_dir().join(format!("rc-store-order-{}", SecretKey::generate().public()));
+        let (secret, mut store) = Store::load(&dir).unwrap();
+        let id = secret.public();
+        store.upsert_device(&id, None, None, &[], Some(true), 0);
+        let old = store.metadata_snapshot();
+        store.remove_device(&id);
+        old();
+        assert!(!Store::load(&dir).unwrap().1.is_remembered(&id));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

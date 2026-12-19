@@ -204,9 +204,15 @@ fn decode_batch(
 }
 
 #[cfg(windows)]
-fn build_renderer(hwnd: HWND, warp_only: bool) -> Result<(Gpu, Presenter)> {
+fn build_renderer(hwnd: HWND, warp_only: bool, initial_gpu: Option<Gpu>) -> Result<(Gpu, Presenter)> {
     let with_presenter = |gpu: Gpu| Presenter::new(&gpu, hwnd).map(|p| (gpu, p));
     if !warp_only {
+        if let Some(gpu) = initial_gpu.filter(|g| g.device_removed_reason().is_none()) {
+            match with_presenter(gpu) {
+                Ok(pair) => return Ok(pair),
+                Err(e) => log!("prewarmed hardware renderer unavailable ({e:#}); retrying fresh adapter"),
+            }
+        }
         match Gpu::default_adapter().and_then(with_presenter) {
             Ok(pair) => return Ok(pair),
             Err(e) => log!("hardware renderer unavailable ({e:#}); trying WARP"),
@@ -217,10 +223,18 @@ fn build_renderer(hwnd: HWND, warp_only: bool) -> Result<(Gpu, Presenter)> {
 
 #[cfg(windows)]
 /// Decodes every frame (delta frames depend on each other) and presents the newest.
-pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
+pub(super) fn render_loop(
+    sh: &Shared,
+    frames: Arc<FrameQueue>,
+    hwnd: HWND,
+    initial_gpu: super::connection::InitialGpu,
+    precompile: std::thread::JoinHandle<()>,
+    wlan_init: std::thread::JoinHandle<Option<crate::wlan::LowLatency>>,
+) -> Result<()> {
     mf::init_thread()?;
-    let _wlan = crate::wlan::LowLatency::enter();
-    let (mut gpu, presenter) = build_renderer(hwnd, false)?;
+    let _ = precompile.join();
+    let _wlan = wlan_init.join().ok().flatten();
+    let (mut gpu, presenter) = build_renderer(hwnd, false, initial_gpu.take())?;
     let mut pres = Some(presenter);
     log!("decoding on {}", gpu.name);
     let mut dstate = DecodeState::default();
@@ -283,7 +297,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> R
             }
             // DXGI allows only one flip-model swap chain per HWND.
             drop(pres.take());
-            let (next, presenter) = build_renderer(hwnd, dstate.use_warp)?;
+            let (next, presenter) = build_renderer(hwnd, dstate.use_warp, None)?;
             gpu = next;
             pres = Some(presenter);
             dstate.use_warp = gpu.is_warp;
@@ -466,7 +480,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> R
         }
         note_first_present(shown, &sh.first_present, || {
             window::mark_frame_shown();
-            log!("first picture shown");
+            sh.on_first_frame();
         });
     }
     Ok(())

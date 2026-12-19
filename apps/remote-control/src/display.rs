@@ -297,6 +297,10 @@ impl PrivacyController {
         if let Err(recovery) = self.restore_locked(true, true) {
             return Err(e.context(format!("{}: {recovery:#}", restore_incomplete())));
         }
-        Err(e.context("无法保持隐私，已停止远程画面 / Could not keep the desktop private; streaming stopped"))
+        Err(e.context(format!(
+            "{}。{}",
+            tr("无法保持隐私，已停止远程画面", "Could not keep the desktop private; streaming stopped"),
+            driver::overlay_compat_hint()
+        )))
     }
 }

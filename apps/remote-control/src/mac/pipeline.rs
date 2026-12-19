@@ -139,24 +139,19 @@ impl PipeShared {
         self.pause_wake.0.lock().unwrap()
     }
 
-    /// Share a wake throttle across first-frame waits, retries and output switches.
-    fn wake_if_asleep(&self, tx: &VideoTx, generation: u64) {
-        if !crate::power::wake_on_connect() { return; }
-        if self.recovery().next_wake.is_some_and(|t| Instant::now() < t) { return; }
-        match crate::monitors::has_active_display() {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(e) => {
-                log!("cannot confirm sleeping displays: {e:#}");
-                return;
-            }
-        }
-        if !self.stop.load(Ordering::Relaxed) && !self.viewer_away.load(Ordering::Relaxed)
+    /// The CG probe can block. Recheck the preference and session after it,
+    /// then account and submit under the same pause lock as outer retries.
+    fn wake_if_asleep(&self, tx: &VideoTx, generation: u64) -> Result<()> {
+        if !crate::power::wake_on_connect() { return Ok(()); }
+        let asleep = !crate::monitors::has_active_display()?;
+        let mut recovery = self.recovery();
+        if !self.stop.load(Ordering::Acquire) && !self.viewer_away.load(Ordering::Acquire)
             && !tx.is_paused() && self.output.permits(generation)
+            && recovery.first_frame_wake(Instant::now(), crate::power::wake_on_connect(), asleep)
         {
-            crate::power::wake_screen();
-            self.recovery().next_wake = Some(Instant::now() + Duration::from_millis(2500));
+            crate::power::wake_display_for(Duration::from_secs(10));
         }
+        Ok(())
     }
 
     // Freeze at the actual pause edge, even during SCK calls or retry sleeps.
@@ -550,6 +545,21 @@ pub(crate) struct Recovery {
     pending_since: Option<Instant>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryReason { Empty, Pending, Sleeping, Unconfirmed }
+
+impl RetryReason {
+    fn from_error(e: &anyhow::Error, asleep: impl FnOnce() -> bool) -> Option<Self> {
+        use crate::monitors::{DisplayPending, DisplayQueryFailed, NoDisplay};
+        if e.is::<NoDisplay>() { Some(Self::Empty) }
+        else if e.is::<DisplayPending>() { Some(Self::Pending) }
+        else if e.is::<DisplayQueryFailed>() { Some(Self::Unconfirmed) }
+        else if crate::macsck::cause(e) == Cause::Topology {
+            Some(if asleep() { Self::Sleeping } else { Self::Unconfirmed })
+        } else { None }
+    }
+}
+
 impl Recovery {
     fn pause(&mut self, now: Instant) {
         self.paused_at.get_or_insert(now);
@@ -586,6 +596,14 @@ impl Recovery {
         true
     }
 
+    fn first_frame_wake(&mut self, now: Instant, automatic: bool, asleep: bool) -> bool {
+        if self.next_wake.is_some_and(|at| now < at) || !self.request_wake(now, automatic && asleep) {
+            return false;
+        }
+        self.next_wake = Some(now + Duration::from_millis(2500));
+        true
+    }
+
     fn show_no_display(&self, now: Instant, empty: bool) -> bool {
         empty && self.first_wake.is_none_or(|at| now.saturating_duration_since(at) >= WAKE_HINT_GRACE)
     }
@@ -614,10 +632,34 @@ impl Recovery {
             // No capture can make progress until a display returns. The next
             // open gets a fresh budget; pending queries alone never renew it.
             self.deadline = None;
+            self.first_wake = None;
+            self.retried_wake = false;
+            self.next_wake = None;
+            self.pending_since = None;
             return Ok(());
         }
         self.begin(generation, now);
         self.check(now)
+    }
+
+    // Returns (submit automatic wake, show viewer hint).
+    fn on_retry_with_wait(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        reason: RetryReason,
+        automatic: bool,
+        wait_empty: bool,
+    ) -> Result<(bool, bool)> {
+        let empty = reason == RetryReason::Empty;
+        self.retry(generation, wait_empty, now)?;
+        let wake = self.request_wake(now, automatic && matches!(reason, RetryReason::Pending | RetryReason::Sleeping));
+        let manual = self.manual_wake_due(now, reason == RetryReason::Pending, automatic);
+        Ok((wake, manual || self.show_no_display(now, empty)))
+    }
+
+    fn on_retry(&mut self, generation: u64, now: Instant, reason: RetryReason, automatic: bool) -> Result<(bool, bool)> {
+        self.on_retry_with_wait(generation, now, reason, automatic, reason == RetryReason::Empty)
     }
 
     fn reconfigured(&mut self, invalidated: bool, now: Instant) {
@@ -690,6 +732,79 @@ fn no_display_waits_indefinitely_but_pending_queries_share_the_next_deadline() {
     r.retry(0, false, at(180)).unwrap();
     assert!(r.retry(0, false, at(187)).is_ok());
     assert!(r.retry(0, false, at(188)).is_err());
+}
+
+#[test]
+fn capture_error_dispatch_resets_headless_only_and_preserves_query_budget() {
+    use crate::monitors::{DisplayPending, DisplayQueryFailed, NoDisplay};
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let classify = |err: anyhow::Error| RetryReason::from_error(&err, || panic!("unexpected wake probe")).unwrap();
+    let empty = classify(NoDisplay.into());
+    let pending = classify(DisplayPending.into());
+    let query = classify(anyhow!("CGGetActiveDisplayList failed").context(DisplayQueryFailed));
+    assert!(RetryReason::from_error(&anyhow!("system error"), || unreachable!()).is_none());
+
+    let mut r = Recovery::default();
+    r.begin(4, t);
+    assert_eq!(r.on_retry(4, at(1), pending, true).unwrap(), (true, false));
+    assert_eq!(r.on_retry(4, at(4), pending, true).unwrap(), (true, false));
+    for s in [5, 16, 90] {
+        r.begin(4, at(s)); // run() starts a new open after each headless wait.
+        assert_eq!(r.on_retry(4, at(s), empty, true).unwrap(), (false, true));
+        assert!(r.deadline.is_none());
+    }
+    assert_eq!(r.begin(4, at(91)), at(99));
+    assert_eq!(r.on_retry(4, at(92), query, true).unwrap(), (false, false));
+    assert_eq!(r.deadline, Some(at(99)));
+    assert!(r.check(at(93)).is_ok());
+    assert_eq!(r.submitted(SubmitOutcome::Accepted(1)), Some(1));
+    // A query failure after streaming starts a bounded attempt, not a new
+    // budget on each failed recheck. Nor does it carry over the empty hint.
+    assert_eq!(r.on_retry(4, at(100), query, true).unwrap(), (false, false));
+    assert_eq!(r.on_retry(4, at(107), query, true).unwrap(), (false, false));
+    assert!(r.on_retry(4, at(108), query, true).is_err());
+
+    assert_eq!(r.on_retry(4, at(109), empty, true).unwrap(), (false, true));
+    assert_eq!(r.on_retry(4, at(110), pending, true).unwrap(), (true, false));
+    assert_eq!(r.deadline, Some(at(125)));
+    assert!(r.on_retry(4, at(125), pending, true).is_err());
+}
+
+#[test]
+fn first_frame_wake_and_outer_retries_share_one_deadline() {
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    let mut r = Recovery::default();
+    r.begin(0, t);
+    assert!(!r.first_frame_wake(ms(500), true, false));
+    assert!(!r.first_frame_wake(ms(500), false, true));
+    assert_eq!(r.deadline, Some(ms(8000)));
+    assert!(r.check(ms(8000)).is_err());
+    assert!(!r.first_frame_wake(ms(8000), true, true));
+
+    for outer_first in [false, true] {
+        let mut r = Recovery::default();
+        r.begin(0, t);
+        if outer_first {
+            assert_eq!(r.on_retry(0, ms(500), RetryReason::Pending, true).unwrap(), (true, false));
+            assert!(r.first_frame_wake(ms(3500), true, true));
+        } else {
+            assert!(r.first_frame_wake(ms(500), true, true));
+            assert_eq!(r.on_retry(0, ms(3500), RetryReason::Pending, true).unwrap(), (true, false));
+        }
+        assert_eq!(r.deadline, Some(ms(15000)));
+        assert!(r.check(ms(9000)).is_ok());
+        assert!(!r.first_frame_wake(ms(9000), true, true));
+        assert!(r.check(ms(15000)).is_err());
+    }
+
+    let mut r = Recovery::default();
+    r.begin(0, t);
+    assert!(r.first_frame_wake(ms(500), true, true));
+    assert!(r.check(ms(9000)).is_ok());
+    assert_eq!(r.submitted(SubmitOutcome::Accepted(7)), Some(7));
+    assert!(r.check(ms(15000)).is_ok());
 }
 
 #[test]
@@ -866,26 +981,28 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notific
             return Err(sh.recovery().failure(e));
         }
         if !sh.output.permits(generation) { continue; }
-        let empty = e.is::<crate::monitors::NoDisplay>();
-        let pending = e.is::<crate::monitors::DisplayPending>();
         crate::macsck::ensure_permission().map_err(|e| sh.recovery().failure(e))?;
-        if (!pending && !empty && cause != Cause::Topology) || sh.target_window.load(Ordering::Acquire) != 0 {
-            return Err(sh.recovery().failure(e));
-        }
-        // The initial open and later topology changes take this same path.
-        // A topology-only SCK error needs corroboration before waking a display.
-        let automatic = crate::power::wake_on_connect();
-        let needed = automatic && (empty || pending || crate::monitors::all_displays_asleep());
+        if sh.target_window.load(Ordering::Acquire) != 0 { return Err(sh.recovery().failure(e)); }
+        // Query errors from open and both source rechecks retry without
+        // treating missing evidence as permission to wake or publish a hint.
+        let Some(reason) = RetryReason::from_error(&e, ||
+            crate::power::wake_on_connect() && crate::monitors::all_displays_asleep())
+        else { return Err(sh.recovery().failure(e)); };
         let mut recovery = sh.recovery();
         if tx.is_paused() || !sh.output.permits(generation) || sh.stop.load(Ordering::Acquire) { continue; }
         let now = Instant::now();
         // Confirmed empty desktop (not sleeping/pending and not a pinned/detached session)
         // waits indefinitely for a virtual display or monitor to attach.
-        let wait_empty = should_wait_empty(empty, &sh.monitors);
-        if recovery.retry(generation, wait_empty, now).is_err() { return Err(recovery.failure(e)); }
-        let wake = recovery.request_wake(now, needed);
-        let manual = recovery.manual_wake_due(now, pending, automatic);
-        sh.no_display.store(manual || recovery.show_no_display(now, empty), Ordering::Release);
+        let wait_empty = should_wait_empty(reason == RetryReason::Empty, &sh.monitors);
+        let Ok((wake, hint)) = recovery.on_retry_with_wait(
+            generation,
+            now,
+            reason,
+            crate::power::wake_on_connect(),
+            wait_empty,
+        )
+        else { return Err(recovery.failure(e)); };
+        sh.no_display.store(hint, Ordering::Release);
         if wake {
             crate::power::wake_display_for(Duration::from_secs(10));
         }
@@ -1185,7 +1302,7 @@ fn stream(
             refining = false;
         } else if !have_image && !wake_checked && stream_start.elapsed() >= Duration::from_millis(500) {
             wake_checked = true;
-            sh.wake_if_asleep(tx, generation);
+            sh.wake_if_asleep(tx, generation)?;
         }
         if should_suppress_duplicate_keyframe(sent_info, sh.want_key.load(Ordering::Relaxed), tx.key_frame_queued()) {
             sh.want_key.store(false, Ordering::Relaxed);

@@ -34,7 +34,7 @@
 - **Privacy Screen**: One click hides the remote screen and locks local input against onlookers, with optional auto-enable on connect and auto-lock on disconnect (Windows and macOS hosts).
 - **Mobile & Tablet PC Hub**: Both Android and iOS (Beta) control Windows, macOS, and Linux with a live desktop & window hub, Trackpad / Direct-Touch modes, floating keyboard, and external mouse/keyboard. Android adds two-way clipboard sync, virtual display refresh-rate selection, native multitouch, virtual gamepads, and Virtual KBM with FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, and share codes ([Android Guide](docs/guides/android.en.md)); iOS adds Picture-in-Picture and Apple Pencil ([iOS Guide](docs/guides/ios.en.md)).
 - **Xbox Gamepad**: Windows hosts support physical controller passthrough and Android on-screen virtual gamepads (up to 4 slots with rumble).
-- **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex run commands, transfer files, capture screenshots, and drive desktop apps across devices.
+- **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex do two things across your machines—**directly click and drive desktop apps like a human** (screenshots, UI element recognition, clicking & typing without needing a CLI) and **run remote shell commands & file transfers**.
 - **Lightweight & Account-Free**: One ~24 MB portable Windows exe, a native macOS app ([macOS Guide (Chinese)](docs/guides/macos.md)), and Linux `desktop` / `desktop-legacy` (`.deb`) & `headless` (`.tar.gz`) packages—no sign-in required, with custom themes and QR pairing.
 - **Steady on Weak Networks**: End-to-end encrypted over QUIC with dynamic loss recovery; when direct connections fail, self-host `rc-relay` with automatic multi-relay failover and built-in Network Diagnostics.
 
@@ -115,6 +115,14 @@ Both mobile apps control **Windows, macOS, and Linux** hosts (automatically swit
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />
 </p>
 
+<p align="center">
+  <img src="docs/images/android-gamepad.png" width="376" alt="Android On-Screen Virtual Gamepad" />
+  &nbsp;
+  <img src="docs/images/android-kbm.png" width="376" alt="Android Virtual KBM" />
+  <br />
+  <sub>Left: On-Screen Virtual Gamepad (Xbox 360 with rumble &amp; custom layout) · Right: Virtual KBM (FPS / MMO presets, radial menu, turbo, gyro &amp; share codes)</sub>
+</p>
+
 ### 3. Background Service & Auto-Start
 
 - **Windows**: Enable in **Settings → Background Service → Install** (admin) for boot auto-start, background presence, and elevated/admin windows, UAC, sign-in, and lock-screen control (lock-screen applies to **My Devices** only). Config lives in `%APPDATA%\remote-control`.
@@ -123,18 +131,26 @@ Both mobile apps control **Windows, macOS, and Linux** hosts (automatically swit
 
 ### 4. AI Agent & CLI
 
-Install via **Settings → AI Integration → AI Skills → Install** on the controller so Claude Code / Codex can write code, troubleshoot, or drive desktop apps (**My Devices** run without prompts). Windows, macOS, and Linux hosts all support `shell`, `exec`, and `cp` (`windows` is supported on Windows and macOS); screenshots (`shot`), UI Automation (`ui`), and locked/headless GUI execution are Windows-host only. For safety, even with the Windows background service installed, commands run as a standard user by default and only elevate when `--admin` is passed (disable elevation on a host with `remote-control set ai-admin off`). Every call is logged locally for auditing.
+Install via **Settings → AI Integration → AI Skills → Install** on the controller so Claude Code / Codex can work across your machines (**My Devices** run without prompts). It covers two things:
 
-On Windows the exe is not added to PATH; pass its full path on the CLI (in PowerShell: `& "D:\path\remote-control.exe" devices`):
+- **Direct desktop GUI control (no CLI needed, Windows hosts)**: AI can see the screen, read buttons and inputs inside any window, and **click, type, scroll, and switch windows** directly—handy for GUI apps that have no command-line interface, even on a locked or headless PC.
+- **Remote shell & file transfer (Windows / macOS / Linux)**: Open a remote shell, run commands, and copy files or folders both ways.
+
+For safety, actions run as a standard user by default and every call is logged locally; elevation requires `--admin` (or disable it completely with `remote-control set ai-admin off`).
+
+Common commands (on Windows, pass the full path to `remote-control.exe`):
 
 ```powershell
-remote-control devices                                  # List online devices (supports --json)
-remote-control shell laptop                             # Interactive remote shell (Win: PowerShell / Mac: zsh / Linux: login shell)
-remote-control exec laptop "git status"                 # Run a command (--shell / --stdin / --detach / --timeout)
-remote-control cp .\src laptop:Desktop --exclude target # Copy files/folders (with excludes; reverse to download)
-remote-control windows laptop --filter Notepad --wait 5 # List windows or wait for one to appear
-remote-control shot laptop                              # Capture screenshot (Win host only; JPEG by default)
-remote-control ui tree laptop --hwnd 12345              # Inspect UI tree and drive apps (Win host only)
+# 1. Direct desktop GUI control (Windows host)
+remote-control shot laptop                              # Capture the screen
+remote-control windows laptop --filter Notepad --wait 5 # Find a window
+remote-control ui tree laptop --hwnd 12345              # Inspect UI buttons/controls, then click or type directly
+
+# 2. Remote shell & file transfer (Windows / macOS / Linux)
+remote-control devices                                  # List online devices
+remote-control shell laptop                             # Open a remote shell
+remote-control exec laptop "git status"                 # Run a command
+remote-control cp .\src laptop:Desktop --exclude target # Copy files/folders (reverse to download)
 ```
 
 <details>

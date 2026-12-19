@@ -10,6 +10,7 @@ private final class FakeTrackpadHost: TrackpadCallbacks {
     var scheduledToken: Int64?
     var scheduledDelayMs: Int64?
     var buzzCount = 0
+    var tapHapticCount = 0
     var tapDragHapticCount = 0
     var pinchPanCount = 0
     var keyboardToggleCount = 0
@@ -51,6 +52,7 @@ private final class FakeTrackpadHost: TrackpadCallbacks {
     }
 
     func onTapDragArmedHaptic() { tapDragHapticCount += 1 }
+    func onTapHaptic() { tapHapticCount += 1 }
     func onLongPressRightBuzz() { buzzCount += 1 }
     func onRightClickHaptic() { events.append("rHaptic") }
     func onThreeFingerHaptic() {}
@@ -92,6 +94,7 @@ private final class FakeDirectHost: DirectCallbacks {
     var events: [String] = []
     var dragActive = false
     var buzzCount = 0
+    var tapHapticCount = 0
     var pinchPanCount = 0
     var keyboardToggleCount = 0
     var wheels: [(delta: Int, horizontal: Bool)] = []
@@ -127,6 +130,7 @@ private final class FakeDirectHost: DirectCallbacks {
     }
 
     func onHoldBuzz() { buzzCount += 1 }
+    func onTapHaptic() { tapHapticCount += 1 }
     func onThreeFingerHaptic() {}
 
     func onRipple(pos: CGPoint, isRight: Bool) {
@@ -961,5 +965,100 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertEqual(ctrl.mode, .done)
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 200))
         XCTAssertEqual(host.keyboardToggleCount, 0)
+    }
+
+    func testTrackpadTapHapticFiresOnceOnConfirmedTapAndNotOnCancelOrDrag() throws {
+        let host = FakeTrackpadHost()
+        defer { withExtendedLifetime(host) {} }
+        let ctrl = host.newController()
+
+        // Confirmed single tap fires tap haptic once on flush.
+        ctrl.onFirstDown(pos: CGPoint(x: 500, y: 500), nowMs: 100)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 140))
+        XCTAssertEqual(host.tapHapticCount, 0)
+        let token = try XCTUnwrap(host.scheduledToken)
+        ctrl.onPendingTapTimeout(token: token)
+        XCTAssertEqual(host.tapHapticCount, 1)
+
+        // Cancelled pending tap does not fire tap haptic.
+        ctrl.onFirstDown(pos: CGPoint(x: 500, y: 500), nowMs: 500)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 540))
+        ctrl.cancelPendingTap()
+        XCTAssertEqual(host.tapHapticCount, 1)
+
+        // Double-tap-and-drag consumes pending tap without firing single-tap haptic.
+        ctrl.onFirstDown(pos: CGPoint(x: 500, y: 500), nowMs: 900)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 940))
+        ctrl.onFirstDown(pos: CGPoint(x: 504, y: 502), nowMs: 1020)
+        XCTAssertEqual(ctrl.mode, .tapDragArmed)
+        XCTAssertEqual(host.tapHapticCount, 1)
+        ctrl.onPointerUpdate(pressed: [CGPoint(x: 540, y: 502)], nowMs: 1060)
+        XCTAssertEqual(ctrl.mode, .dragging)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 1120))
+        XCTAssertFalse(ctrl.leftButtonDown)
+        XCTAssertEqual(host.tapDragHapticCount, 1)
+        XCTAssertEqual(host.tapHapticCount, 1)
+    }
+
+    func testTrackpadSuppressedTapDoesNotRippleScheduleClickOrVibrate() throws {
+        let host = FakeTrackpadHost()
+        defer { withExtendedLifetime(host) {} }
+        let ctrl = host.newController()
+        let pos = CGPoint(x: 500, y: 500)
+
+        ctrl.onFirstDown(pos: pos, nowMs: 100, suppressTap: true)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 140))
+        XCTAssertEqual(ctrl.mode, .done)
+        XCTAssertFalse(ctrl.hasPendingTap())
+        XCTAssertNil(host.scheduledToken)
+        ctrl.flushPendingTap()
+        XCTAssertTrue(host.events.isEmpty)
+        XCTAssertEqual(host.tapHapticCount, 0)
+
+        ctrl.onFirstDown(pos: pos, nowMs: 200)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 240))
+        ctrl.onPendingTapTimeout(token: try XCTUnwrap(host.scheduledToken))
+        XCTAssertEqual(host.events, ["rippleL", "move(0.50,0.50)", "L:down", "L:up", "relMod"])
+        XCTAssertEqual(host.tapHapticCount, 1)
+    }
+
+    func testDirectSuppressedTapDoesNotClickRippleVibrateOrAnchorNextTap() {
+        let host = FakeDirectHost()
+        defer { withExtendedLifetime(host) {} }
+        let ctrl = host.newController()
+
+        ctrl.onFirstDown(pos: CGPoint(x: 195, y: 540), nowMs: 100, suppressTap: true)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 140))
+        XCTAssertEqual(ctrl.mode, .done)
+        XCTAssertTrue(host.events.isEmpty)
+        XCTAssertEqual(host.tapHapticCount, 0)
+
+        ctrl.onFirstDown(pos: CGPoint(x: 195, y: 520), nowMs: 200)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 240))
+        XCTAssertEqual(host.events, ["rippleL", "to(195,520)", "L:down", "L:up", "relMod"])
+        XCTAssertEqual(host.tapHapticCount, 1)
+    }
+
+    func testDirectTapHapticFiresOnceOnConfirmedTapAndNotOnDragOrHold() {
+        let host = FakeDirectHost()
+        defer { withExtendedLifetime(host) {} }
+        let ctrl = host.newController()
+
+        // Confirmed tap fires once.
+        ctrl.onFirstDown(pos: CGPoint(x: 300, y: 400), nowMs: 100)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 140))
+        XCTAssertEqual(host.tapHapticCount, 1)
+
+        // Drag does not fire tap haptic.
+        ctrl.onFirstDown(pos: CGPoint(x: 300, y: 400), nowMs: 600)
+        ctrl.onPointerUpdate(pressed: [CGPoint(x: 350, y: 400)], nowMs: 630)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 660))
+        XCTAssertEqual(host.tapHapticCount, 1)
+
+        // Long-press hold does not fire tap haptic.
+        ctrl.onFirstDown(pos: CGPoint(x: 300, y: 400), nowMs: 1000)
+        ctrl.onLongPressTimeout()
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 1400))
+        XCTAssertEqual(host.tapHapticCount, 1)
     }
 }

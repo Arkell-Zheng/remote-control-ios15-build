@@ -29,6 +29,7 @@ interface NativeCallback {
     fun onCursorHidden(sessionToken: Long)
     fun onCursorMeta(sessionToken: Long, kind: Int)
     fun onCursorPos(sessionToken: Long, visible: Boolean, x: Int, y: Int)
+    fun onImeTarget(sessionToken: Long, seq: Long, field: Long)
     fun onRelativeMouse(sessionToken: Long, active: Boolean)
     fun onTouchCapability(sessionToken: Long, supported: Boolean)
     /** The host is a Mac: the session shows the Mac keyboard, shortcuts and controls. */
@@ -40,9 +41,11 @@ interface NativeCallback {
     fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean)
     fun onVdisplayPref(sessionToken: Long, prefJson: String)
     fun onRouteChanged(sessionToken: Long, relayOnly: Boolean)
-    fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: ByteArray)
+    /** Borrowed native memory: read only, never retain after returning. */
+    fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: java.nio.ByteBuffer)
     fun onAudioState(sessionToken: Long, audioJson: String)
-    fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteArray)
+    /** Borrowed native memory: read only, never retain after returning. */
+    fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: java.nio.ByteBuffer)
 }
 
 object RcNative {
@@ -124,6 +127,7 @@ object RcNative {
     )
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)
+    external fun nativeImeTapUp(token: Long, seq: Long)
     external fun nativeSendMouseButton(button: Int, down: Boolean)
     external fun nativeSendTouchFrame(words: IntArray)
     external fun nativeSendPen(

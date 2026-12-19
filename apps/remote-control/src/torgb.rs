@@ -226,6 +226,15 @@ fn mode(ratio: f64) -> f32 {
     }
 }
 
+/// Warms `gpu::compile_hlsl`'s process-wide shader bytecode cache on a
+/// background thread (pure CPU, no HWND or D3D11 device needed).
+pub fn precompile() {
+    let _ = compile_hlsl(HLSL, s!("vs_main"), s!("vs_5_0"));
+    let _ = compile_hlsl(HLSL, s!("ps_nv12"), s!("ps_5_0"));
+    let _ = compile_hlsl(HLSL, s!("ps_ayuv"), s!("ps_5_0"));
+    let _ = compile_hlsl(HLSL, s!("ps_cursor"), s!("ps_5_0"));
+}
+
 impl ToRgb {
     pub fn new(gpu: &Gpu) -> Result<ToRgb> {
         unsafe {

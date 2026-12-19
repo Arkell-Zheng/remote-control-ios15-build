@@ -179,6 +179,94 @@ impl DirectReport {
     }
 }
 
+struct StatsPanel {
+    tone: toolbar::Tone,
+    badge: String,
+    rows: Vec<(String, String)>,
+}
+
+fn format_first_frame(english: bool, metrics: Option<FirstFrameMetrics>) -> String {
+    let tr = |zh, en| if english { en } else { zh };
+    let Some(m) = metrics else {
+        return tr("等待首帧", "Waiting for first frame").to_string();
+    };
+    let dur = if m.viewer_total_ms < 1000 {
+        format!("{} ms", m.viewer_total_ms)
+    } else {
+        format!("{:.1} s", m.viewer_total_ms as f64 / 1000.0)
+    };
+    let init = match m.init_path {
+        net::PathKind::None => return dur,
+        net::PathKind::Direct => tr("直连", "Direct"),
+        net::PathKind::Relay => tr("中转", "Relay"),
+        net::PathKind::Public => tr("公共节点", "Public relay"),
+    };
+    if english {
+        format!("{dur} · initial {init}")
+    } else {
+        format!("{dur} · 初连{init}")
+    }
+}
+
+fn stats_panel(
+    english: bool,
+    paused: bool,
+    (sw, sh): (u32, u32),
+    (fps, mbps, skipped): (u64, f64, f64),
+    (path, path_rtt): (net::PathKind, f64),
+    [host_ms, net_ms, local_ms]: [f64; 3],
+    input_ms: f64,
+    first_frame: Option<FirstFrameMetrics>,
+) -> StatsPanel {
+    use net::PathKind;
+    use toolbar::Tone;
+
+    let tr = |zh, en| if english { en } else { zh };
+    let (path_ui, tone) = match path {
+        PathKind::None => (tr("无通路", "No path"), Tone::Bad),
+        PathKind::Direct => (tr("直连", "Direct"), Tone::Good),
+        PathKind::Relay => (tr("中转", "Relay"), Tone::Fair),
+        PathKind::Public => (tr("公共节点", "Public relay"), Tone::Bad),
+    };
+    let rtt = (path != PathKind::None && path_rtt.is_finite()).then(|| {
+        if path_rtt > 0.0 && path_rtt < 1.0 {
+            "<1 ms".to_string()
+        } else {
+            format!("{path_rtt:.0} ms")
+        }
+    });
+    let route = match &rtt {
+        Some(ms) => format!("{path_ui} · {} {ms}", tr("往返", "RTT")),
+        None => path_ui.to_string(),
+    };
+    let (tone, badge) = match (path, &rtt) {
+        _ if paused => (Tone::Bad, tr("正在找直连…", "Finding direct path…").to_string()),
+        (PathKind::Direct | PathKind::Relay, Some(ms)) => (tone, format!("{path_ui} · {ms}")),
+        _ => (tone, path_ui.to_string()),
+    };
+
+    // selected_path reports zero when absent; that is not a measured network delay.
+    let net_ms = if rtt.is_some() { net_ms } else { f64::NAN };
+    let ms = |v: f64| if v.is_finite() { format!("{v:.0} ms") } else { "—".to_string() };
+    let part = |v: f64| if v.is_finite() { format!("{v:.1}") } else { "—".to_string() };
+    let rows = vec![
+        (
+            tr("画面", "Display").to_string(),
+            format!("{sw}×{sh} · {fps} {} · {mbps:.1} Mbps", tr("帧/秒", "fps")),
+        ),
+        (tr("会话线路", "Session route").to_string(), route),
+        (tr("画面延迟约", "Display latency").to_string(), ms(host_ms + net_ms + local_ms)),
+        (
+            tr("被控端 + 网络 + 本机", "Host + Net + Local").to_string(),
+            format!("{} + {} + {} ms", part(host_ms), part(net_ms), part(local_ms)),
+        ),
+        (tr("键鼠往返", "Input RTT").to_string(), ms(input_ms)),
+        (tr("跳帧", "Skipped frames").to_string(), format!("{skipped:.1}%")),
+        (tr("打开会话到首帧", "Session to first frame").to_string(), format_first_frame(english, first_frame)),
+    ];
+    StatsPanel { tone, badge, rows }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn stats_loop(
     sh: Arc<Shared>,
@@ -204,6 +292,7 @@ pub(super) async fn stats_loop(
     };
     let mut probe_done = !probe;
     let mut last_path = String::new();
+    let mut last_reported_route: Option<(net::PathKind, Option<u64>)> = None;
     let mut direct_report = from_lobby.then(DirectReport::default);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.tick().await;
@@ -233,6 +322,18 @@ pub(super) async fn stats_loop(
             log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
             last_path = path_addr;
         }
+        let rtt_bucket = if path == net::PathKind::None || !path_rtt.is_finite() || path_rtt <= 0.0 {
+            None
+        } else if path_rtt < 1.0 {
+            Some(0)
+        } else {
+            Some(path_rtt.round() as u64)
+        };
+        let route_key = (path, rtt_bucket);
+        if last_reported_route != Some(route_key) {
+            last_reported_route = Some(route_key);
+            status(&format!("route\t{}\t{}", path_kind_code(path), format_rtt_wire(path, path_rtt)));
+        }
         if let Some(report) = &mut direct_report {
             report.observe(&conn);
         }
@@ -247,48 +348,22 @@ pub(super) async fn stats_loop(
         let mbps = k.bytes as f64 * 8.0 / 1e6;
         let rate_mbps = host.rate_kbps as f64 / 1000.0;
         let decode_ms = percentile(&r.decode_ms, 50.0);
-        let (sw, sh_) = *wstate.stream.lock().unwrap();
-        let path_ui = match path {
-            net::PathKind::None => tr("无通路", "No path"),
-            net::PathKind::Direct => tr("直连", "Direct"),
-            net::PathKind::Relay => tr("中转", "Relay"),
-            net::PathKind::Public => tr("公共节点", "Public relay"),
-        };
-        let rows = vec![
-            (
-                tr("画面", "Display").to_string(),
-                if is_en() {
-                    format!("{sw}×{sh_} · {} fps · {mbps:.1} Mbps", r.presented)
-                } else {
-                    format!("{sw}×{sh_} · {} 帧/秒 · {mbps:.1} Mbps", r.presented)
-                },
-            ),
-            (
-                tr("线路", "Route").to_string(),
-                if is_en() {
-                    format!("{path_ui} · RTT {path_rtt:.0} ms")
-                } else {
-                    format!("{path_ui} · 往返 {path_rtt:.0} ms")
-                },
-            ),
-            (tr("画面延迟约", "Display latency").to_string(), format!("{total:.0} ms")),
-            (
-                tr("被控端 + 网络 + 本机", "Host + Net + Local").to_string(),
-                format!("{host_ms:.1} + {net_ms:.1} + {local_ms:.1} ms"),
-            ),
-            (tr("键鼠往返", "Input RTT").to_string(), format!("{in50:.0} ms")),
-            (tr("跳帧", "Skipped frames").to_string(), format!("{skipped:.1}%")),
-        ];
+        let stream = *wstate.stream.lock().unwrap();
         let paused = sh.paused.load(Ordering::Relaxed);
+        let first_frame = *sh.startup.first_frame.lock().unwrap();
+        let StatsPanel { tone, badge, rows } = stats_panel(
+            is_en(),
+            paused,
+            stream,
+            (r.presented, mbps, skipped),
+            (path, path_rtt),
+            [host_ms, net_ms, local_ms],
+            in50,
+            first_frame,
+        );
         let raw_hint = sh.hint.load(Ordering::Relaxed);
         let hint = hint_text(raw_hint);
         let no_sas = sh.no_sas.lock().unwrap().is_some_and(|t| t.elapsed() < NO_SAS_SHOWN);
-        let (tone, badge) = match path {
-            _ if paused => (toolbar::Tone::Bad, tr("正在找直连…", "Finding direct path…").to_string()),
-            net::PathKind::Direct => (toolbar::Tone::Good, format!("{} · {path_rtt:.0} ms", tr("直连", "Direct"))),
-            net::PathKind::Relay => (toolbar::Tone::Fair, format!("{} · {path_rtt:.0} ms", tr("中转", "Relay"))),
-            _ => (toolbar::Tone::Bad, path_ui.to_string()),
-        };
         let shown = if no_sas && matches!(raw_hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED) {
             hint_text(crate::proto::HINT_NO_SAS)
         } else {
@@ -505,4 +580,123 @@ async fn script_line(sh: &Shared, line: &str) {
         _ => false,
     };
     log!("script: {line}{}", if ok { "" } else { " (not understood)" });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use net::PathKind;
+
+    #[test]
+    fn paused_public_relay_without_frames_keeps_the_network_estimate() {
+        let empty = percentile(&[], 50.0);
+        let panel = stats_panel(
+            false,
+            true,
+            (1920, 1080),
+            (0, 0.0, 0.0),
+            (PathKind::Public, 375.2),
+            [empty, 187.6, empty],
+            empty,
+            None,
+        );
+        assert_eq!(panel.badge, "正在找直连…");
+        assert!(panel.rows.iter().all(|(_, value)| !value.contains("NaN")));
+        assert_eq!(panel.rows[0].1, "1920×1080 · 0 帧/秒 · 0.0 Mbps");
+        assert_eq!(panel.rows[1].0, "会话线路");
+        assert_eq!(panel.rows[1].1, "公共节点 · 往返 375 ms");
+        assert_eq!(panel.rows[2].1, "—");
+        assert_eq!(panel.rows[3].1, "— + 187.6 + — ms");
+        assert_eq!(panel.rows[4].1, "—");
+        assert_eq!(panel.rows[6], ("打开会话到首帧".to_string(), "等待首帧".to_string()));
+    }
+
+    #[test]
+    fn no_pong_does_not_hide_valid_frame_latency() {
+        let panel = stats_panel(
+            true,
+            false,
+            (1280, 720),
+            (60, 8.1, 2.3),
+            (PathKind::Relay, 20.0),
+            [3.2, 10.0, 2.6],
+            percentile(&[], 50.0),
+            Some(FirstFrameMetrics {
+                dial_ms: 820,
+                conn_to_frame_ms: 980,
+                viewer_total_ms: 1800,
+                init_path: PathKind::Relay,
+                init_rtt_ms: 120.0,
+            }),
+        );
+        assert_eq!(panel.badge, "Relay · 20 ms");
+        assert_eq!(panel.rows[0].1, "1280×720 · 60 fps · 8.1 Mbps");
+        assert_eq!(panel.rows[1].0, "Session route");
+        assert_eq!(panel.rows[2].1, "16 ms");
+        assert_eq!(panel.rows[3].1, "3.2 + 10.0 + 2.6 ms");
+        assert_eq!(panel.rows[4].1, "—");
+        assert_eq!(panel.rows[5].1, "2.3%");
+        assert_eq!(panel.rows[6], ("Session to first frame".to_string(), "1.8 s · initial Relay".to_string()));
+    }
+
+    #[test]
+    fn missing_path_or_invalid_rtt_has_no_route_timing() {
+        for (path, rtt, label) in [
+            (PathKind::None, 0.0, "无通路"),
+            (PathKind::None, 8.0, "无通路"),
+            (PathKind::Direct, f64::NAN, "直连"),
+            (PathKind::Relay, f64::INFINITY, "中转"),
+        ] {
+            let panel = stats_panel(
+                false, false, (0, 0), (0, 0.0, 0.0), (path, rtt), [f64::NAN, 0.0, f64::NAN], 3.0, None,
+            );
+            assert_eq!(panel.badge, label);
+            assert_eq!(panel.rows[1].1, label);
+            assert_eq!(panel.rows[2].1, "—");
+            assert_eq!(panel.rows[3].1, "— + — + — ms");
+        }
+    }
+
+    #[test]
+    fn missing_components_only_hide_their_own_value_and_total() {
+        for (parts, expected) in [
+            ([f64::INFINITY, 2.0, 3.0], "— + 2.0 + 3.0 ms"),
+            ([1.0, f64::NAN, 3.0], "1.0 + — + 3.0 ms"),
+            ([1.0, 2.0, f64::NEG_INFINITY], "1.0 + 2.0 + — ms"),
+        ] {
+            let panel = stats_panel(
+                true, false, (800, 600), (1, 1.0, 0.0), (PathKind::Direct, 4.0), parts, f64::INFINITY, None,
+            );
+            assert_eq!(panel.rows[2].1, "—");
+            assert_eq!(panel.rows[3].1, expected);
+            assert_eq!(panel.rows[4].1, "—");
+        }
+    }
+
+    #[test]
+    fn direct_frame_and_input_samples_with_short_rtt() {
+        for (rtt, expected) in [(0.1, "<1 ms"), (0.9, "<1 ms"), (1.0, "1 ms"), (2.7, "3 ms")] {
+            let panel = stats_panel(
+                true, false, (800, 600), (30, 2.0, 0.0), (PathKind::Direct, rtt), [1.0, 2.0, 3.0], 4.8, None,
+            );
+            assert_eq!(panel.badge, format!("Direct · {expected}"));
+            assert_eq!(panel.rows[1].1, format!("Direct · RTT {expected}"));
+            assert_eq!(panel.rows[2].1, "6 ms");
+            assert_eq!(panel.rows[3].1, "1.0 + 2.0 + 3.0 ms");
+            assert_eq!(panel.rows[4].1, "5 ms");
+        }
+    }
+
+    #[test]
+    fn first_frame_formats_subsecond_and_initial_path() {
+        let sub = FirstFrameMetrics {
+            dial_ms: 120,
+            conn_to_frame_ms: 410,
+            viewer_total_ms: 530,
+            init_path: PathKind::Direct,
+            init_rtt_ms: 2.0,
+        };
+        assert_eq!(format_first_frame(false, Some(sub)), "530 ms · 初连直连");
+        assert_eq!(format_first_frame(true, Some(sub)), "530 ms · initial Direct");
+    }
 }

@@ -241,6 +241,16 @@ impl std::fmt::Display for DisplayPending {
 }
 impl std::error::Error for DisplayPending {}
 
+// A failed CG query is not evidence of a sleeping (or absent) display.
+// Keep the underlying error in the anyhow chain for diagnostics.
+#[derive(Debug)]
+pub(crate) struct DisplayQueryFailed;
+impl std::fmt::Display for DisplayQueryFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot query display topology")
+    }
+}
+
 /// Clamps odd refresh rates (59.94) to the usual ones.
 pub(crate) fn normalize_refresh_hz(raw: u32) -> u16 {
     match raw {
@@ -312,7 +322,15 @@ fn active(d: CGDirectDisplayID) -> bool {
 
 /// Only a successful query can authorize a display wake.
 pub(crate) fn has_active_display() -> Result<bool> {
-    Ok(macsys::try_online_displays().context(DisplayPending)?.into_iter().any(active))
+    let ids = macsys::try_online_displays().context(DisplayQueryFailed)?;
+    if ids.is_empty() {
+        // A display can disappear between opening the stream and its first
+        // frame. Do not spend a wake on a confirmed headless desktop.
+        let active_ids = macsys::try_active_displays().context(DisplayQueryFailed)?;
+        if active_ids.is_empty() { return Err(NoDisplay.into()); }
+        return Err(anyhow::anyhow!("online and active display lists disagree").context(DisplayQueryFailed));
+    }
+    Ok(ids.into_iter().any(active))
 }
 
 fn asleep(d: CGDirectDisplayID) -> bool {
@@ -384,9 +402,9 @@ fn enumerate_snapshot_with(
     mut describe: impl FnMut(CGDirectDisplayID) -> MonitorDesc,
     vdisplays: &[crate::vdisplay::VirtualDisplayInfo],
 ) -> Result<Vec<MonitorDesc>> {
-    let ids = ids?;
+    let ids = ids.context(DisplayQueryFailed)?;
     if ids.is_empty() {
-        return if online()? { Err(DisplayPending.into()) } else { Ok(Vec::new()) };
+        return if online().context(DisplayQueryFailed)? { Err(DisplayPending.into()) } else { Ok(Vec::new()) };
     }
     // The automatic wake preference affects requests, never detection.
     let mut list: Vec<_> = ids
@@ -654,10 +672,30 @@ mod tests {
         let empty = |online| enumerate_snapshot(Ok(vec![]), || online, |_| unreachable!(), |_| unreachable!());
         assert!(empty(Ok(false)).unwrap().is_empty());
         assert!(empty(Ok(true)).unwrap_err().is::<DisplayPending>());
-        assert!(!empty(Err(anyhow::anyhow!("online query failed"))).unwrap_err().is::<DisplayPending>());
+        let online = empty(Err(anyhow::anyhow!("online query failed"))).unwrap_err();
+        assert!(!online.is::<DisplayPending>());
+        assert!(online.is::<DisplayQueryFailed>());
+        assert_eq!(online.root_cause().to_string(), "online query failed");
         let failed = enumerate_snapshot(Err(anyhow::anyhow!("active query failed")), || unreachable!(),
             |_| unreachable!(), |_| unreachable!());
-        assert!(!failed.unwrap_err().is::<DisplayPending>());
+        let active = failed.unwrap_err();
+        assert!(!active.is::<DisplayPending>());
+        assert!(active.is::<DisplayQueryFailed>());
+        assert_eq!(active.root_cause().to_string(), "active query failed");
+    }
+
+    #[test]
+    fn a_failed_query_does_not_select_or_pin_a_stale_source() {
+        let mut state = State::default();
+        let mut open = |ids| {
+            let list = enumerate_snapshot(ids, || unreachable!(), |_| false, |d| monitor("screen", &d.to_string()))?;
+            state.select_source(&list)
+        };
+        let failed = open(Err(anyhow::anyhow!("transient CG error"))).unwrap_err();
+        assert!(failed.is::<DisplayQueryFailed>());
+        assert!(!failed.is::<DisplayPending>());
+        assert_eq!(open(Ok(vec![3])).unwrap(), (0, false));
+        assert_eq!(state.wanted_name.as_deref(), Some("3"));
     }
 
     #[test]

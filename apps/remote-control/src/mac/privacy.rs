@@ -513,6 +513,10 @@ impl PrivacyController {
         state
     }
 
+    pub fn set_overlay_mode(&self, _on: bool) {}
+
+    pub fn overlay_mode(&self) -> bool { false }
+
     pub fn is_active(&self) -> bool {
         matches!(self.checked(None).cover, Cover::Active(_))
     }
@@ -520,6 +524,30 @@ impl PrivacyController {
     pub(crate) fn is_recovering(&self) -> bool {
         matches!(self.checked(None).cover,
             Cover::Stopping | Cover::Unconfirmed { .. } | Cover::Starting { cancelled: true, .. })
+    }
+
+    /// Transfers active/pending privacy ownership during an authorized desktop takeover.
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+        if from == to { return; }
+        let mut state = self.checked(None);
+        match &mut state.cover {
+            Cover::Active(a) if a.owner_peer_id == from => {
+                a.owner_peer_id = to.to_owned();
+                state.invalidate(); // Keep the helper epoch, supersede disconnect tokens.
+            }
+            Cover::Starting { owner, cancelled, .. } if owner == from => {
+                *cancelled = true;
+                let generation = state.generation;
+                let done = state.start_finished.clone();
+                let _ = done.wait_timeout_while(state, STOP_BUDGET, |s| {
+                    s.generation == generation && matches!(s.cover, Cover::Starting { .. })
+                }).unwrap();
+            }
+            Cover::Idle => {
+                if state.pending_lock_peer.as_deref() == Some(from) { state.invalidate(); }
+            }
+            _ => {}
+        }
     }
 
     /// Only a confirmed active cover can be reused by its authorized owner.
@@ -657,7 +685,19 @@ impl PrivacyController {
         _request: PrivacyRequest,
         _close_detached: impl FnOnce(),
     ) -> Result<Option<String>> {
-        self.cover(peer_id, peer_name).map(Some)
+        self.cover(None, peer_id, peer_name).map(Some)
+    }
+
+    pub(crate) fn enable_for_session(
+        &self,
+        session_id: usize,
+        peer_id: &str,
+        peer_name: &str,
+        _preferred: Option<VdisplaySpec>,
+        _request: PrivacyRequest,
+        _close_detached: impl FnOnce(),
+    ) -> Result<Option<String>> {
+        self.cover(Some(session_id), peer_id, peer_name).map(Some)
     }
 
     pub(crate) fn resume_failed_cover(&self, err: &anyhow::Error, epoch: u64,
@@ -669,9 +709,14 @@ impl PrivacyController {
         }
     }
 
-    fn cover(&self, peer_id: &str, peer_name: &str) -> Result<String> {
+    fn cover(&self, session_id: Option<usize>, peer_id: &str, peer_name: &str) -> Result<String> {
         {
             let mut state = self.checked(None);
+            if let Some(sid) = session_id
+                && (crate::sessions::is_taken_over_id(sid) || !crate::host::unique_primary(peer_id, sid))
+            {
+                return Err(anyhow!("{}", tr("会话已结束，已取消开启隐私屏", "Session ended; cancelled enabling privacy screen")).context(CoverNotStarted));
+            }
             match &state.cover {
                 Cover::Active(a) if a.owner_peer_id == peer_id => {
                     state.invalidate();
@@ -840,16 +885,16 @@ impl PrivacyController {
     }
 
     fn schedule(&self, peer: &str, grace: Duration, cover: bool) {
-        self.schedule_with(peer, grace, cover, |job| {
+        self.schedule_with(peer, grace, cover, lock_screen, |job| {
             thread::Builder::new().name("privacy-grace".into()).spawn(job).map(drop)
         });
     }
 
-    fn schedule_with(&self, peer: &str, grace: Duration, cover: bool,
+    fn schedule_with(&self, peer: &str, grace: Duration, cover: bool, lock: fn(),
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>) {
         let epoch = {
             let mut state = self.op_lock.lock().unwrap();
-            if crate::host::peer_has_desktop(peer) { return; }
+            if if cover { crate::host::peer_has_desktop(peer) } else { crate::host::any_desktop_active() } { return; }
             let Some(epoch) = state.reserve_grace(peer, cover) else { return; };
             epoch
         };
@@ -859,7 +904,7 @@ impl PrivacyController {
             if cover {
                 ctrl.finish_cover_grace(&owner, epoch);
             } else {
-                ctrl.finish_idle_grace(&owner, epoch, lock_screen);
+                ctrl.finish_idle_grace(&owner, epoch, lock);
             }
         }));
         if let Err(e) = task {
@@ -868,7 +913,7 @@ impl PrivacyController {
                 // a reconnect or a replacement may already own the cover.
                 self.finish_cover_grace(peer, epoch);
             } else {
-                self.op_lock.lock().unwrap().take_idle_grace(peer, epoch, true);
+                self.finish_idle_grace(peer, epoch, lock);
             }
             log!("privacy: could not schedule cleanup: {e}");
         }
@@ -881,18 +926,11 @@ impl PrivacyController {
     }
 
     fn finish_idle_grace(&self, peer: &str, epoch: u64, action: impl FnOnce()) {
-        // None runs the callback only for an empty SESSIONS list. A skipped callback
-        // also returns Ok; session_count() inside would relock the same mutex.
-        let mut idle = false;
-        let check = crate::host::with_dpi_session(None, || {
-            idle = !crate::host::peer_has_desktop(peer);
-            Ok(())
-        });
-        // The owner's file sessions are checked under the controller lock: they defer, not veto.
-        let proceed = self.op_lock.lock().unwrap().take_idle_grace(peer, epoch, check.is_err() || !idle);
-        // Recheck after the timer claim in case a new session arrived meanwhile.
-        // The OS operation must run outside both SESSIONS and the controller lock.
-        if proceed && crate::host::session_count() == 0 && !crate::host::peer_has_desktop(peer) {
+        // Serialize both the decision and the lock with transfer_owner. The host
+        // queries release their own locks before the OS action begins.
+        let mut state = self.op_lock.lock().unwrap();
+        let busy = crate::host::session_count() != 0 || crate::host::any_desktop_active();
+        if state.take_idle_grace(peer, epoch, busy) {
             action();
         }
     }
@@ -1020,6 +1058,26 @@ mod exit_tests {
     }
 
     #[test]
+    fn takeover_invalidates_matching_idle_grace_and_cancels_only_the_matching_start() {
+        let ctrl = PrivacyController::default();
+        let old = ctrl.op_lock.lock().unwrap().reserve_grace("old", false).unwrap();
+        ctrl.transfer_owner("other", "new");
+        ctrl.transfer_owner("old", "old");
+        assert!(ctrl.op_lock.lock().unwrap().expired("old", old));
+        ctrl.transfer_owner("old", "new");
+        assert!(!ctrl.op_lock.lock().unwrap().expired("old", old));
+
+        ctrl.op_lock.lock().unwrap().cover = Cover::Starting {
+            owner: "old".into(), cancelled: false, lock_first: true,
+        };
+        ctrl.transfer_owner("other", "new");
+        assert!(!ctrl.is_recovering());
+        ctrl.transfer_owner("old", "new");
+        assert!(matches!(&ctrl.op_lock.lock().unwrap().cover,
+            Cover::Starting { owner, cancelled: true, lock_first: true } if owner == "old"));
+    }
+
+    #[test]
     fn stale_host_disconnect_preserves_new_idle_grace() {
         let ctrl = PrivacyController::default();
         let old_epoch = ctrl.op_lock.lock().unwrap().invalidate();
@@ -1056,7 +1114,7 @@ mod exit_tests {
         // Reserve without arming a real screen lock or starting a helper.
         let epoch = ctrl.op_lock.lock().unwrap().reserve_grace("owner", false).unwrap();
         assert!(!ctrl.prepare_primary("other", true).unwrap());
-        assert!(ctrl.cover("other", "Other").unwrap_err().is::<CoverNotStarted>());
+        assert!(ctrl.cover(None, "other", "Other").unwrap_err().is::<CoverNotStarted>());
         assert!(ctrl.op_lock.lock().unwrap().expired("owner", epoch));
         ctrl.stop(Some("other"), None, false).unwrap();
         assert!(ctrl.op_lock.lock().unwrap().expired("owner", epoch));
@@ -1106,22 +1164,40 @@ mod exit_tests {
     }
 
     #[test]
-    fn failed_grace_spawn_releases_only_its_own_reservation() {
+    fn failed_idle_spawn_locks_once_unless_replaced_or_deferred() {
+        static LOCKS: AtomicU32 = AtomicU32::new(0);
+        fn lock() { LOCKS.fetch_add(1, Ordering::SeqCst); }
+        let _guard = TEST_IDLE_GRACE.lock().unwrap();
         let ctrl = PrivacyController::default();
         let failed = || Err(std::io::Error::other("synthetic spawn failure"));
-        ctrl.schedule_with("first", Duration::ZERO, false, |_| failed());
+        ctrl.schedule_with("first", Duration::ZERO, false, lock, |_| failed());
+        assert_eq!(LOCKS.load(Ordering::SeqCst), 1);
         assert!(ctrl.op_lock.lock().unwrap().pending_lock_peer.is_none());
         for replacement in ["first", "other"] {
-            ctrl.schedule_with("first", Duration::ZERO, false, |_| {
+            let mut next = None;
+            ctrl.schedule_with("first", Duration::ZERO, false, lock, |_| {
                 let mut state = ctrl.op_lock.lock().unwrap();
                 state.connected("first");
-                assert!(state.reserve_grace(replacement, false).is_some());
+                next = state.reserve_grace(replacement, false);
                 failed()
             });
             let mut state = ctrl.op_lock.lock().unwrap();
-            assert!(state.expired(replacement, state.generation));
+            assert!(state.expired(replacement, next.unwrap()));
+            assert_eq!(LOCKS.load(Ordering::SeqCst), 1);
             state.invalidate();
         }
+
+        let file = ctrl.file_session_with("first", lock);
+        ctrl.schedule_with("first", Duration::ZERO, false, lock, |_| failed());
+        assert!(ctrl.op_lock.lock().unwrap().lock_deferred);
+        assert_eq!(LOCKS.load(Ordering::SeqCst), 1);
+        drop(file);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while LOCKS.load(Ordering::SeqCst) == 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(LOCKS.load(Ordering::SeqCst), 2);
+        assert!(ctrl.op_lock.lock().unwrap().pending_lock_peer.is_none());
     }
 
     struct FakeScreenLocked;
@@ -1151,7 +1227,7 @@ mod exit_tests {
             epoch: 0, owner_peer_id: owner.into(), child, stop,
         });
         let failure = || Err(std::io::Error::other("synthetic spawn failure"));
-        ctrl.schedule_with(owner, RECONNECT_GRACE, true, |_| {
+        ctrl.schedule_with(owner, RECONNECT_GRACE, true, || panic!("unexpected idle lock"), |_| {
             assert!(ctrl.op_lock.lock().unwrap().connected(owner));
             failure()
         });
@@ -1164,7 +1240,7 @@ mod exit_tests {
             request.written.send(Ok(())).unwrap();
             request.lock_first
         });
-        ctrl.schedule_with(owner, RECONNECT_GRACE, true, |_| failure());
+        ctrl.schedule_with(owner, RECONNECT_GRACE, true, || panic!("unexpected idle lock"), |_| failure());
         assert!(writer.join().unwrap());
         assert!(matches!(ctrl.op_lock.lock().unwrap().cover, Cover::Idle));
     }
@@ -1172,7 +1248,7 @@ mod exit_tests {
     static TEST_IDLE_GRACE: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn idle_grace_action_is_once_only_and_outside_both_locks() {
+    fn idle_grace_action_runs_once_under_op_lock_without_sessions_lock() {
         let _guard = TEST_IDLE_GRACE.lock().unwrap();
         let ctrl = PrivacyController::default();
         let reserve = || ctrl.op_lock.lock().unwrap().reserve_grace("test-owner", false).unwrap();
@@ -1183,11 +1259,44 @@ mod exit_tests {
         let mut ran = false;
         ctrl.finish_idle_grace("test-owner", current, || {
             assert!(crate::sessions::SESSIONS.try_lock().is_ok());
-            assert!(ctrl.op_lock.try_lock().is_ok());
+            assert!(ctrl.op_lock.try_lock().is_err());
             ran = true;
         });
         assert!(ran);
         ctrl.finish_idle_grace("test-owner", current, || panic!("duplicate"));
+    }
+
+    #[test]
+    fn takeover_and_idle_action_serialize_in_either_order() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let _guard = TEST_IDLE_GRACE.lock().unwrap();
+        let ctrl = PrivacyController::default();
+        let reserve = || ctrl.op_lock.lock().unwrap().reserve_grace("old", false).unwrap();
+        let stale = reserve();
+        ctrl.transfer_owner("old", "new");
+        ctrl.finish_idle_grace("old", stale, || panic!("takeover already finished"));
+
+        let epoch = reserve();
+        let (start, started) = channel();
+        let (attempt, attempting) = channel();
+        let (done, returned) = channel();
+        let timeout = Duration::from_secs(5);
+        thread::scope(|scope| {
+            let ctrl_ref = &ctrl;
+            scope.spawn(move || {
+                started.recv_timeout(timeout).unwrap();
+                assert!(ctrl_ref.op_lock.try_lock().is_err());
+                attempt.send(()).unwrap();
+                ctrl_ref.transfer_owner("old", "new");
+                done.send(()).unwrap();
+            });
+            ctrl.finish_idle_grace("old", epoch, || {
+                start.send(()).unwrap();
+                attempting.recv_timeout(timeout).unwrap();
+                assert_eq!(returned.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
+            });
+            returned.recv_timeout(timeout).unwrap();
+        });
     }
 
     #[test]

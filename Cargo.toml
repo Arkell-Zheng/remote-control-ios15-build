@@ -6,7 +6,7 @@ exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch
 [workspace.package]
 edition = "2024"
 license = "AGPL-3.0-only"
-version = "1.3.4"
+version = "1.3.6"
 publish = false
 
 [profile.release]
@@ -50,13 +50,13 @@ strip = "symbols"
 opt-level = "z"
 
 [profile.android-dist.package.rc-android]
-opt-level = "s"
+opt-level = 2
 # rc-android becomes librc_android.so; an override for it drops the profile's
 # strip setting, so it is repeated here.
 strip = "symbols"
 
 [profile.android-dist.package.rc-viewer]
-opt-level = "s"
+opt-level = 2
 
 [profile.android-dist.package.rc-mobile]
 opt-level = "s"
@@ -68,7 +68,7 @@ opt-level = "s"
 opt-level = 3
 
 [profile.android-dist.package.rc-proto]
-opt-level = "s"
+opt-level = 2
 
 [profile.android-dist.package.rc-audio]
 opt-level = 3
@@ -81,6 +81,27 @@ opt-level = 3
 
 [profile.android-dist.package.rusty-opus]
 opt-level = 3
+
+[profile.android-dist.package.iroh]
+opt-level = 2
+
+[profile.android-dist.package.noq]
+opt-level = 2
+
+[profile.android-dist.package.rustls]
+opt-level = 2
+
+[profile.android-dist.package.tokio]
+opt-level = 2
+
+[profile.android-dist.package.bytes]
+opt-level = 2
+
+[profile.android-dist.package.jni]
+opt-level = 2
+
+[profile.android-dist.package.rc-net]
+opt-level = 2
 
 # iOS static library `librc_ios.a` (apps/rc-ios). Xcode links and strips the app, so symbols
 # stay in the archive (`strip` on a static library would remove what the linker needs).

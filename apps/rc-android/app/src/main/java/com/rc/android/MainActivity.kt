@@ -1,5 +1,8 @@
 package com.rc.android
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.map
 import android.Manifest
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -53,6 +56,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.Lifecycle
@@ -97,12 +101,14 @@ import com.rc.android.update.ReleaseNotesPayload
 import com.rc.android.update.ReleaseNotesStore
 import com.rc.android.ui.RcTheme
 import com.rc.android.ui.RcThemeColors
+import com.rc.android.ui.LocalFeedbackPrefs
 import com.rc.android.ui.SettingsScreen
 import com.rc.android.ui.liquidPress
 import com.rc.android.ui.resolveRcStrings
 
 class MainActivity : ComponentActivity() {
     private val vm: RcViewModel by viewModels()
+    private var invalidateImeInteraction: (() -> Unit)? = null
     private val gameMouse by lazy { GameMouseCapture(vm) }
     private var localEscapeDownTime = -1L
     private var lostWindowFocus = false
@@ -155,12 +161,14 @@ class MainActivity : ComponentActivity() {
             }
             val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
             LaunchedEffect(Unit) {
-                postUpdateNotes = ReleaseNotesStore.pendingOnLaunch(
-                    context = this@MainActivity,
-                    currentVersion = updater.currentVersion,
-                    currentCode = updater.currentCode,
-                    isEn = strings.isEn,
-                )
+                postUpdateNotes = withContext(Dispatchers.IO) {
+                    ReleaseNotesStore.pendingOnLaunch(
+                        context = this@MainActivity,
+                        currentVersion = updater.currentVersion,
+                        currentCode = updater.currentCode,
+                        isEn = strings.isEn,
+                    )
+                }
             }
             var fullscreenMenuOpen by remember { mutableStateOf(false) }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
@@ -320,6 +328,7 @@ class MainActivity : ComponentActivity() {
                 vm.dismissCreateVirtualDisplay()
             }
 
+            CompositionLocalProvider(LocalFeedbackPrefs provides state.feedbackPrefs) {
             RcTheme(darkTheme = isDark, strings = strings) {
                 val receivedTexts by RcViewModel.receivedTexts.collectAsState()
                 val textPreview by vm.textPreview.collectAsState()
@@ -482,6 +491,8 @@ class MainActivity : ComponentActivity() {
                                     onToggleOrientation = { toggleOrientation() },
                                     onSetTouchMode = { vm.setTouchMode(it) },
                                     onNativeMultiTouchChange = vm::setNativeMultiTouch,
+                                    onUpdateFeedbackPrefs = vm::updateFeedbackPrefs,
+                                    onResetFeedbackPrefs = vm::resetFeedbackPrefs,
                                     onTouchFrame = vm::sendTouchFrame,
                                     onUpdateQuality = { vm.setQuality(it) },
                                     onToggleAudioEnabled = { vm.toggleAudioEnabled() },
@@ -501,6 +512,9 @@ class MainActivity : ComponentActivity() {
                                     onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
+                                    onImeTapUp = vm::sendImeTapUp,
+                                    imeTargets = vm.imeTargets,
+                                    onRegisterImeInvalidation = { invalidateImeInteraction = it },
                                     onMouseDelta = { dx, dy -> vm.sendMouseDelta(dx, dy) },
                                     onReleaseAllInput = { vm.releaseAllInput() },
                                     externalMouseState = vm.externalMouseState,
@@ -548,7 +562,9 @@ class MainActivity : ComponentActivity() {
                     }
 
                     val incomingAsk = if (state.layer != AppLayer.Devices) {
-                        state.devices.firstOrNull { it.ask == "in" }
+                        remember(vm) {
+                            vm.devices.map { devices -> devices.firstOrNull { it.ask == "in" } }
+                        }.collectAsState(initial = vm.devices.value.firstOrNull { it.ask == "in" }).value
                     } else {
                         null
                     }
@@ -661,7 +677,7 @@ class MainActivity : ComponentActivity() {
                     }
                     IncomingTextBanner(
                         item = bannerText,
-                        devices = state.devices,
+                        devices = vm.devices,
                         darkOverlay = isFullscreenOverlay,
                         onPreview = { vm.textPreview.value = it },
                         onAction = { vm.useText(this@MainActivity, it, open = it.isLink) },
@@ -682,13 +698,12 @@ class MainActivity : ComponentActivity() {
 
                     FileReceiveConsent(
                         vm = vm,
-                        devices = state.devices,
                         darkOverlay = isFullscreenOverlay,
                     )
 
                     TextPreviewSheet(
                         item = textPreview,
-                        devices = state.devices,
+                        devices = vm.devices,
                         darkOverlay = isFullscreenOverlay,
                         onCopy = { vm.useText(this@MainActivity, it, open = false) },
                         onOpenLink = { vm.useText(this@MainActivity, it, open = true) },
@@ -727,6 +742,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            }
         }
         // Android broadcasts capture changes down the View tree. The observer never receives
         // focus or input, and remains present to release a late grant after leaving Fullscreen.
@@ -744,6 +760,11 @@ class MainActivity : ComponentActivity() {
         ThemeMode.Light -> false
         ThemeMode.Dark -> true
         ThemeMode.System -> isNightMode()
+    }
+
+    override fun onDestroy() {
+        vm.askNotificationPermission = null
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -804,7 +825,17 @@ class MainActivity : ComponentActivity() {
         gameMouse.onCaptureChanged(hasCapture, window.decorView)
     }
 
+    // Observe new interactions before any Compose, native-touch or hardware handler consumes them.
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+            invalidateImeInteraction?.invoke()
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_SCROLL || ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
+            ev.isFromSource(InputDevice.SOURCE_JOYSTICK)) invalidateImeInteraction?.invoke()
         if (vm.handleGamepadMotionEvent(ev)) {
             return true
         }
@@ -844,6 +875,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) invalidateImeInteraction?.invoke()
         if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && (gameMouse.armed || event.downTime == localEscapeDownTime)) {
             localEscapeDownTime = if (event.action == KeyEvent.ACTION_UP) -1L else event.downTime
             gameMouse.releaseByUser()

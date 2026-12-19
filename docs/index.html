@@ -1109,7 +1109,8 @@
   }
 
   const autoTourDefault = qs.get('tour') !== '0';
-  let tourDismissed = false;
+  const tourDismissed = { pc: false, macos: false, phone: false, ios: false };
+  const demoTourActive = { pc: false, macos: false, phone: false, ios: false };
 
   function ensureLoaded(which) {
     if (loaded[which]) return false;
@@ -1129,9 +1130,9 @@
         suppressAutoTourOnce[which] = false;
         return;
       }
-      if (autoTourDefault && !tourDismissed && which === curDemo) {
+      if (autoTourDefault && !tourDismissed[which] && which === curDemo) {
         setTimeout(() => {
-          if (!tourDismissed && curDemo === which && !st.tourActive) postTour('start', which);
+          if (!tourDismissed[which] && curDemo === which && !st.tourActive) postTour('start', which);
         }, 320);
       }
     });
@@ -1190,7 +1191,7 @@
   window.toggleTour = () => {
     if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
     if (st.tipsOpen) { st.tipsOpen = false; renderTips(); }
-    tourDismissed = st.tourActive;
+    tourDismissed[curDemo] = st.tourActive;
     postTour('toggle');
   };
 
@@ -1221,6 +1222,13 @@
         active.contentWindow?.postMessage({ rc: 'lang', lang: curLang }, '*');
         active.contentWindow?.dispatchEvent(new Event('resize'));
       } catch {}
+      if (suppressAutoTourOnce[curDemo]) {
+        suppressAutoTourOnce[curDemo] = false;
+      } else if (autoTourDefault && !tourDismissed[curDemo]) {
+        setTimeout(() => {
+          if (!tourDismissed[curDemo] && curDemo === next && !st.tourActive) postTour('start', next);
+        }, 320);
+      }
     }
     try {
       const u = new URL(location.href);
@@ -1288,7 +1296,7 @@
       if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
       if (st.tipsOpen) { st.tipsOpen = false; renderTips(); }
       if (!hadPopup && st.tourActive) {
-        tourDismissed = true;
+        tourDismissed[curDemo] = true;
         postTour('stop');
       }
     }
@@ -1343,19 +1351,24 @@
       }
       if (st.menuOpen) renderMenu();
     } else if (m.rc === 'tour-state') {
-      if (e.source !== frames[curDemo].contentWindow) return;
-      const wasActive = st.tourActive;
-      st.tourActive = !!m.active;
-      if (st.tourActive) {
-        pendingStopCount[curDemo] = 0;
-        tourDismissed = false;
-      } else if (pendingStopCount[curDemo] > 0) {
-        pendingStopCount[curDemo]--;
+      const senderDemo = DEMOS.find(k => e.source === frames[k].contentWindow);
+      if (!senderDemo) return;
+      const wasActive = demoTourActive[senderDemo];
+      const isActive = !!m.active;
+      demoTourActive[senderDemo] = isActive;
+      if (isActive) {
+        pendingStopCount[senderDemo] = 0;
+        tourDismissed[senderDemo] = false;
+      } else if (pendingStopCount[senderDemo] > 0) {
+        pendingStopCount[senderDemo]--;
       } else if (wasActive) {
-        tourDismissed = true;
+        tourDismissed[senderDemo] = true;
       }
-      renderTourBtn();
-      if (st.menuOpen) renderMenu();
+      if (senderDemo === curDemo) {
+        st.tourActive = isActive;
+        renderTourBtn();
+        if (st.menuOpen) renderMenu();
+      }
     } else if (m.rc === 'switch') {
       if (m.theme) syncTheme(m.theme, e.source);
       if (m.lang) syncLang(m.lang, e.source);

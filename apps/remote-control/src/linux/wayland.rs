@@ -11,7 +11,7 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 #[cfg(feature = "wayland-host")]
 use tokio::sync::mpsc;
 #[cfg(feature = "wayland-host")]
-use crate::host::{ClipboardWrite, Frame, Input, InputGate};
+use crate::host::{ClipboardWrite, Frame, Input, InputGate, LocalClip};
 
 #[cfg(feature = "wayland-host")]
 #[path = "capture.rs"]
@@ -74,37 +74,74 @@ pub(crate) async fn can_control() -> bool { false }
 #[cfg(not(feature = "wayland-host"))]
 pub(crate) async fn clipboard_supported() -> bool { false }
 
+const LOGIN_SERVICE: &str = "org.freedesktop.login1";
+const LOGIN_SESSION: &str = "org.freedesktop.login1.Session";
+
+fn is_no_session_for_pid(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::MethodError(name, _, _) if name.as_str() == "org.freedesktop.login1.NoSessionForPID")
+}
+
+fn explicit_session_id(raw: &std::ffi::OsStr) -> Result<&str> {
+    let id = raw.to_str().context("XDG_SESSION_ID is not UTF-8")?;
+    ensure!(!matches!(id, "" | "auto" | "self"), "invalid explicit login session ID");
+    Ok(id)
+}
+
+async fn local_session_probe(
+    bus: &zbus::Connection, path: zbus::wire::OwnedObjectPath, euid: u32, declared: Option<&str>,
+) -> Result<Option<zbus::Proxy<'static>>> {
+    let probe: zbus::Proxy<'static> = zbus::proxy::Builder::new(bus)
+        .destination(LOGIN_SERVICE).path(path).interface(LOGIN_SESSION)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build().await?;
+    let (uid, _): (u32, zbus::wire::OwnedObjectPath) = probe.get_property("User").await?;
+    let kind: String = probe.get_property("Type").await?;
+    let remote: bool = probe.get_property("Remote").await?;
+    let local = uid == euid && !remote && matches!(kind.as_str(), "x11" | "wayland")
+        && declared.is_none_or(|ty| ty.eq_ignore_ascii_case(&kind));
+    Ok(local.then_some(probe))
+}
+
+async fn resolve_session(bus: &zbus::Connection) -> Result<zbus::Proxy<'static>> {
+    let manager = zbus::Proxy::new(bus, LOGIN_SERVICE, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await?;
+    let path = match manager.call("GetSessionByPID", &(std::process::id(),)).await {
+        Ok(path) => Some(path),
+        Err(e) if is_no_session_for_pid(&e) => match std::env::var_os("XDG_SESSION_ID") {
+            Some(raw) => Some(manager.call("GetSession", &(explicit_session_id(&raw)?,)).await.context("GetSession")?),
+            None => None,
+        },
+        Err(e) => return Err(e).context("GetSessionByPID"),
+    };
+    let euid = unsafe { libc::geteuid() };
+    let declared = std::env::var_os("XDG_SESSION_TYPE")
+        .map(|raw| raw.into_string().map_err(|_| anyhow::anyhow!("XDG_SESSION_TYPE is not UTF-8")))
+        .transpose()?;
+    if let Some(path) = path {
+        return local_session_probe(bus, path, euid, declared.as_deref()).await?
+            .context("sharing requires this user's matching local graphical login");
+    }
+
+    // A user service may have neither a PID-bound session nor an inherited ID.
+    // Establish identity before checking lock state; never prefer the unlocked session.
+    let rows: Vec<(String, u32, String, String, zbus::wire::OwnedObjectPath)> =
+        manager.call("ListSessions", &()).await.context("ListSessions")?;
+    let mut candidate = None;
+    for (_, row_uid, _, _, path) in rows {
+        if row_uid != euid { continue; }
+        if let Some(probe) = local_session_probe(bus, path, euid, declared.as_deref()).await? {
+            ensure!(candidate.is_none(), "multiple local graphical login sessions");
+            candidate = Some(probe);
+        }
+    }
+    candidate.context("no graphical login session")
+}
+
 impl Login {
     pub(crate) async fn connect() -> Result<Self> {
-        const SERVICE: &str = "org.freedesktop.login1";
         let bus = zbus::Connection::system().await?;
-        let manager = zbus::Proxy::new(&bus, SERVICE, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await?;
-        // systemd --user can place this program outside the session's scope.
-        // In that case resolve only the explicitly inherited login ID.
-        let path: zbus::wire::OwnedObjectPath = match manager.call("GetSessionByPID", &(std::process::id(),)).await {
-            Ok(path) => path,
-            Err(_) => {
-                let id = std::env::var("XDG_SESSION_ID").context("no graphical login session")?;
-                ensure!(!id.is_empty(), "missing login id");
-                manager.call("GetSession", &(id,)).await?
-            }
-        };
-        // Property change streams require the cached proxy. The health check
-        // must make actual Get calls even when its last values are cached.
-        const SESSION: &str = "org.freedesktop.login1.Session";
-        let probe = zbus::proxy::Builder::new(&bus)
-            .destination(SERVICE).path(path.clone()).interface(SESSION)
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build().await?;
-        let session = zbus::Proxy::new(&bus, SERVICE, path, SESSION).await?;
-        let (uid, _): (u32, zbus::wire::OwnedObjectPath) = session.get_property("User").await?;
-        let kind: String = session.get_property("Type").await?;
-        let remote: bool = session.get_property("Remote").await?;
-        ensure!(uid == unsafe { libc::geteuid() } && !remote && matches!(kind.as_str(), "x11" | "wayland"),
-            "sharing requires this user's local graphical login");
-        if let Ok(declared) = std::env::var("XDG_SESSION_TYPE") {
-            ensure!(declared.eq_ignore_ascii_case(&kind), "login session does not match the requested desktop");
-        }
+        let probe = resolve_session(&bus).await?;
+        // Watch changes on a cached proxy; active() uses the uncached identity probe.
+        let session = zbus::Proxy::new(&bus, LOGIN_SERVICE, probe.path().clone(), LOGIN_SESSION).await?;
         let screen = if desktop_is("GNOME") {
             Some(("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"))
         } else if desktop_is("KDE") {
@@ -180,6 +217,58 @@ impl Login {
     }
 }
 
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    #[test]
+    fn only_no_session_for_pid_allows_fallback() {
+        let call = zbus::Message::method_call("/org/freedesktop/login1", "GetSessionByPID")
+            .build(&(123u32,)).unwrap();
+        let error = |name: &str| zbus::Error::from(zbus::Message::error(&call.header(), name)
+            .build(&"org.freedesktop.login1.NoSessionForPID").unwrap());
+        assert!(is_no_session_for_pid(&error("org.freedesktop.login1.NoSessionForPID")));
+        for name in ["org.freedesktop.login1.NoSuchSession", "org.freedesktop.DBus.Error.AccessDenied",
+                     "org.freedesktop.DBus.Error.NoReply", "org.freedesktop.DBus.Error.ServiceUnknown"] {
+            assert!(!is_no_session_for_pid(&error(name)), "{name}");
+        }
+        assert!(!is_no_session_for_pid(&zbus::Error::InvalidReply));
+    }
+
+    #[test]
+    fn explicit_id_must_be_literal_and_utf8() {
+        for id in ["2", "c1"] { assert_eq!(explicit_session_id(OsStr::new(id)).unwrap(), id); }
+        for id in ["", "auto", "self"] { assert!(explicit_session_id(OsStr::new(id)).is_err()); }
+        assert!(explicit_session_id(OsStr::from_bytes(&[0xff])).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a private login1 D-Bus fixture"]
+    async fn private_dbus_login_probe() -> Result<()> {
+        let result = timeout(Duration::from_secs(5), async {
+            let login = Login::connect().await?;
+            Ok::<_, anyhow::Error>((login.active().await?, login))
+        }).await?;
+        let state = match &result {
+            Ok((true, _)) => "unlocked",
+            Ok((false, _)) => "locked",
+            Err(e) => { eprintln!("login probe: {e:#}"); "err" }
+        };
+        println!("PROBE_RESULT={state}");
+        if let Some(expect) = std::env::var_os("RC_TEST_EXPECT") {
+            assert_eq!(expect, OsStr::new(state));
+        }
+        if std::env::var_os("RC_TEST_REVOKE").is_some() {
+            let (active, login) = result?;
+            ensure!(active, "revocation test must start unlocked");
+            let err = timeout(Duration::from_secs(10), login.revoked()).await?.unwrap_err();
+            ensure!(err.is::<Locked>(), "unexpected revocation reason: {err:#}");
+        }
+        Ok(())
+    }
+}
+
 /// The host checks the session before presenting a local consent dialog.
 pub(crate) async fn unlocked() -> Result<bool> {
     timeout(Duration::from_secs(5), async { Login::connect().await?.active().await }).await?
@@ -191,7 +280,7 @@ struct Job {
     frames: mpsc::Sender<Frame>,
     input: mpsc::Receiver<Input>,
     clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
-    outbound: Option<mpsc::Sender<String>>,
+    outbound: Option<mpsc::Sender<LocalClip>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -224,7 +313,7 @@ pub(crate) fn run(
     input: mpsc::Receiver<Input>,
     stopped: Arc<AtomicBool>,
     clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
-    local_clip_tx: mpsc::Sender<String>,
+    local_clip_tx: mpsc::Sender<LocalClip>,
     gate: InputGate,
 ) -> Result<()> {
     let outbound = clipboard.is_some().then_some(local_clip_tx);
@@ -256,12 +345,12 @@ mod tests {
         let (pause, mut ack) = tokio::sync::oneshot::channel();
         let (applied, mut reply) = tokio::sync::oneshot::channel();
         assert!(tx.try_send(Input::Pause(pause)).is_ok());
-        assert!(clipboard.try_send(ClipboardWrite { text: "pending".into(), applied }).is_ok());
-        assert!(job.outbound.as_ref().unwrap().try_send("pending".into()).is_ok());
+        assert!(clipboard.try_send(ClipboardWrite { content: crate::host::IncomingClip::Text("pending".into()), applied }).is_ok());
+        assert!(job.outbound.as_ref().unwrap().try_send(LocalClip::Text("pending".into())).is_ok());
         job.revoke();
         assert!(job.stopped.load(Ordering::Acquire));
         assert!(tx.is_closed() && clipboard.is_closed() && requests.is_closed());
-        assert_eq!(requests.try_recv().unwrap(), "pending");
+        assert!(matches!(requests.try_recv().unwrap(), LocalClip::Text(s) if s == "pending"));
         assert!(job.input.is_empty());
         use tokio::sync::oneshot::error::TryRecvError;
         assert_eq!(ack.try_recv(), Err(TryRecvError::Closed));

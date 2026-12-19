@@ -126,6 +126,39 @@ impl Decoder {
         Decoder::new(device, 1920, 1080, codec).map(drop)
     }
 
+    /// Fast startup probe for Windows HEVC hardware decoding: checks that the
+    /// GPU exposes `D3D11_DECODER_PROFILE_HEVC_VLD_MAIN` with NV12 and that the
+    /// Store "HEVC Video Extensions" MFT activates and reports D3D11 awareness,
+    /// without allocating 1080p DXVA surfaces or starting a dummy stream.
+    pub fn probe_hevc(device: &ID3D11Device) -> Result<()> {
+        const HEVC_VLD_MAIN: GUID = GUID::from_u128(0x5b11d51b_2f4c_4452_bcc3_09f2a1160cc0);
+        mf::init_thread()?;
+        unsafe {
+            let vd = device.cast::<ID3D11VideoDevice>().context("ID3D11VideoDevice unavailable")?;
+            let has_profile = (0..vd.GetVideoDecoderProfileCount())
+                .any(|i| vd.GetVideoDecoderProfile(i).is_ok_and(|g| g == HEVC_VLD_MAIN));
+            if !has_profile || !vd.CheckVideoDecoderFormat(&HEVC_VLD_MAIN, DXGI_FORMAT_NV12).is_ok_and(|b| b.as_bool()) {
+                bail!("GPU does not support HEVC hardware decoding");
+            }
+            let mft = create_mft(Codec::Hevc)?;
+            let aware = mft.GetAttributes().and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE)).unwrap_or(0);
+            if let Ok(s) = mft.cast::<IMFShutdown>() {
+                let _ = s.Shutdown();
+            }
+            if aware == 0 {
+                bail!("the HEVC decoder cannot use D3D11");
+            }
+        }
+        Ok(())
+    }
+
+    /// Codec bits advertised by a viewer on this device.
+    pub fn probe_hevc_caps(device: &ID3D11Device) -> Result<u8> {
+        use crate::proto::{CAN_HEVC, CAN_HEVC444};
+        Self::probe_hevc(device)?;
+        Ok(CAN_HEVC | if Self::can_444(device) { CAN_HEVC444 } else { 0 })
+    }
+
     /// Whether the graphics card decodes HEVC Main 4:4:4 into AYUV and its
     /// video processor draws AYUV (the HEVC decoder itself must be there too).
     pub fn can_444(device: &ID3D11Device) -> bool {

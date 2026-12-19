@@ -152,12 +152,26 @@ class GamepadPipeline(
             dirtyAnalog = false
         }
 
+        val buttons get() = (keyButtons or hatButtons) and 0xFFFF
+        val lt get() = if (digitalLt) 255 else analogLt
+        val rt get() = if (digitalRt) 255 else analogRt
+
+        fun matches(prev: GamepadState?, mask: Int): Boolean =
+            prev != null && prev.activeMask == mask && prev.buttons == buttons &&
+                prev.lt == lt && prev.rt == rt && prev.lx == lx && prev.ly == ly && prev.rx == rx && prev.ry == ry
+
+        fun releasedFrom(prev: GamepadState?): Boolean = prev != null && (
+            ((prev.lx != 0 || prev.ly != 0) && lx == 0 && ly == 0) ||
+                ((prev.rx != 0 || prev.ry != 0) && rx == 0 && ry == 0) ||
+                (prev.lt != 0 && lt == 0) || (prev.rt != 0 && rt == 0)
+        )
+
         fun snapshot(slot: Int, activeMask: Int): GamepadState = GamepadState(
             slot = slot,
             activeMask = activeMask,
-            buttons = (keyButtons or hatButtons) and 0xFFFF,
-            lt = if (digitalLt) 255 else analogLt,
-            rt = if (digitalRt) 255 else analogRt,
+            buttons = buttons,
+            lt = lt,
+            rt = rt,
             lx = lx,
             ly = ly,
             rx = rx,
@@ -167,7 +181,7 @@ class GamepadPipeline(
 
     private val slots = Array(MAX_GAMEPAD_SLOTS) { SlotState() }
     private var virtualActive: Boolean = false
-    private var virtualState: GamepadState = GamepadState(slot = 0, activeMask = 0)
+    private val virtualState = SlotState()
     private var lastVirtualEmitted: GamepadState? = null
     private var lastVirtualEmitMs: Long = Long.MIN_VALUE / 4
     private var lastReportedActiveMask: Int = 0
@@ -291,7 +305,7 @@ class GamepadPipeline(
         for (i in 0 until MAX_GAMEPAD_SLOTS) {
             if (slots[i].deviceId != NO_DEVICE && slots[i].dirtyAnalog) return true
         }
-        return virtualActive && lastVirtualEmitted != virtualState
+        return virtualActive && virtualState.dirtyAnalog
     }
 
     /** Flushes any analog state held back by the 125 Hz coalescer once the interval has elapsed. */
@@ -303,10 +317,10 @@ class GamepadPipeline(
                 emitPhysical(i, immediate = true)
             }
         }
-        if (virtualActive && lastVirtualEmitted != virtualState && now - lastVirtualEmitMs >= coalesceIntervalMs) {
+        if (virtualActive && virtualState.dirtyAnalog && now - lastVirtualEmitMs >= coalesceIntervalMs) {
             val mask = activeMask()
-            val out = virtualState.copy(slot = 0, activeMask = mask)
-            virtualState = out // A hotplug may have changed the mask while the axes were pending.
+            val out = virtualState.snapshot(0, mask)
+            virtualState.dirtyAnalog = false
             lastVirtualEmitted = out
             lastVirtualEmitMs = now
             lastReportedActiveMask = mask
@@ -318,7 +332,8 @@ class GamepadPipeline(
     fun setVirtualActive(active: Boolean) {
         if (virtualActive == active) return
         virtualActive = active
-        virtualState = GamepadState(slot = 0, activeMask = activeMask())
+        virtualState.reset()
+        virtualState.dirtyAnalog = active
         lastVirtualEmitted = null
         val mask = activeMask()
         lastReportedActiveMask = mask
@@ -337,24 +352,22 @@ class GamepadPipeline(
     ) {
         if (!virtualActive) return
         val mask = activeMask()
-        val next = GamepadState(
-            slot = 0,
-            activeMask = mask,
-            buttons = buttons and 0xFFFF,
-            lt = lt.coerceIn(0, 255),
-            rt = rt.coerceIn(0, 255),
-            lx = lx.coerceIn(-32767, 32767),
-            ly = ly.coerceIn(-32767, 32767),
-            rx = rx.coerceIn(-32767, 32767),
-            ry = ry.coerceIn(-32767, 32767),
-        )
+        virtualState.keyButtons = buttons and 0xFFFF
+        virtualState.analogLt = lt.coerceIn(0, 255)
+        virtualState.analogRt = rt.coerceIn(0, 255)
+        virtualState.lx = lx.coerceIn(-32767, 32767)
+        virtualState.ly = ly.coerceIn(-32767, 32767)
+        virtualState.rx = rx.coerceIn(-32767, 32767)
+        virtualState.ry = ry.coerceIn(-32767, 32767)
         val prev = lastVirtualEmitted
-        virtualState = next // The newest sample replaces even a pending move back to the sent state.
-        if (prev == next) return
-        val buttonsChanged = prev == null || prev.buttons != next.buttons || prev.activeMask != next.activeMask
-        val releasedToZero = isAnalogRelease(prev, next)
+        virtualState.dirtyAnalog = !virtualState.matches(prev, mask)
+        if (!virtualState.dirtyAnalog) return
+        val buttonsChanged = prev == null || prev.buttons != virtualState.buttons || prev.activeMask != mask
+        val releasedToZero = virtualState.releasedFrom(prev)
         val now = clockMs()
         if (buttonsChanged || releasedToZero || now - lastVirtualEmitMs >= coalesceIntervalMs) {
+            val next = virtualState.snapshot(0, mask)
+            virtualState.dirtyAnalog = false
             lastVirtualEmitted = next
             lastVirtualEmitMs = now
             lastReportedActiveMask = mask
@@ -372,7 +385,7 @@ class GamepadPipeline(
             slots[i].reset()
         }
         virtualActive = false
-        virtualState = GamepadState(slot = 0, activeMask = 0)
+        virtualState.reset()
         lastVirtualEmitted = null
         lastReportedActiveMask = 0
         if (hadAny) {
@@ -383,16 +396,16 @@ class GamepadPipeline(
     private fun emitPhysical(slot: Int, immediate: Boolean) {
         val st = slots[slot]
         val mask = activeMask()
-        val snap = st.snapshot(slot, mask)
         val prev = st.lastEmitted
-        if (prev == snap) {
+        if (st.matches(prev, mask)) {
             st.dirtyAnalog = false
             return
         }
-        val maskChanged = prev == null || prev.activeMask != snap.activeMask
-        val releasedToZero = isAnalogRelease(prev, snap)
+        val maskChanged = prev == null || prev.activeMask != mask
+        val releasedToZero = st.releasedFrom(prev)
         val now = clockMs()
         if (immediate || maskChanged || releasedToZero || now - st.lastEmitMs >= coalesceIntervalMs) {
+            val snap = st.snapshot(slot, mask)
             st.lastEmitted = snap
             st.lastEmitMs = now
             st.dirtyAnalog = false
@@ -401,15 +414,6 @@ class GamepadPipeline(
         } else {
             st.dirtyAnalog = true
         }
-    }
-
-    private fun isAnalogRelease(prev: GamepadState?, next: GamepadState): Boolean {
-        if (prev == null) return false
-        val leftStickReleased = (prev.lx != 0 || prev.ly != 0) && next.lx == 0 && next.ly == 0
-        val rightStickReleased = (prev.rx != 0 || prev.ry != 0) && next.rx == 0 && next.ry == 0
-        val ltReleased = prev.lt != 0 && next.lt == 0
-        val rtReleased = prev.rt != 0 && next.rt == 0
-        return leftStickReleased || rightStickReleased || ltReleased || rtReleased
     }
 
     companion object {
@@ -459,11 +463,21 @@ class GamepadController(
         }
     }
 
+    // The first key or motion can register a controller before the hotplug notification.
+    private inline fun <T> withDeviceRegistration(block: () -> T): T = synchronized(lock) {
+        val wasVirtual = pipeline.isVirtualActive() && pipeline.deviceIdForSlot(0) == GamepadPipeline.NO_DEVICE
+        val result = block()
+        if (wasVirtual && pipeline.deviceIdForSlot(0) != GamepadPipeline.NO_DEVICE) {
+            VirtualGamepadHaptics.stopGameRumble(appContext)
+        }
+        result
+    }
+
     private val deviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {
             val dev = InputDevice.getDevice(deviceId) ?: return
             if (!GamepadNormalizer.isGamepadSource(dev.sources)) return
-            val count = synchronized(lock) {
+            val count = withDeviceRegistration {
                 pipeline.registerDevice(deviceId)
                 pipeline.physicalCount()
             }
@@ -499,7 +513,7 @@ class GamepadController(
 
     fun scanConnectedDevices() {
         val ids = runCatching { InputDevice.getDeviceIds() }.getOrNull() ?: return
-        val count = synchronized(lock) {
+        val count = withDeviceRegistration {
             for (id in ids) {
                 val dev = InputDevice.getDevice(id) ?: continue
                 if (GamepadNormalizer.isGamepadSource(dev.sources)) {
@@ -521,7 +535,7 @@ class GamepadController(
             KeyEvent.ACTION_UP -> false
             else -> return false
         }
-        val (consumed, count) = synchronized(lock) {
+        val (consumed, count) = withDeviceRegistration {
             val ok = pipeline.onKey(event.deviceId, event.keyCode, isDown)
             ok to pipeline.physicalCount()
         }
@@ -532,7 +546,7 @@ class GamepadController(
     fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (!GamepadNormalizer.isGamepadSource(event.source)) return false
         if (event.action != MotionEvent.ACTION_MOVE) return false
-        val (consumed, count) = synchronized(lock) {
+        val (consumed, count) = withDeviceRegistration {
             val ok = pipeline.onAxes(
                 deviceId = event.deviceId,
                 axisX = event.getAxisValue(MotionEvent.AXIS_X),
@@ -558,6 +572,7 @@ class GamepadController(
     fun setVirtualActive(active: Boolean) {
         synchronized(lock) {
             pipeline.setVirtualActive(active)
+            if (!active) VirtualGamepadHaptics.stopGameRumble(appContext)
         }
     }
 
@@ -580,6 +595,7 @@ class GamepadController(
         val count = synchronized(lock) {
             cancelFlushLocked()
             pipeline.disconnectAll()
+            VirtualGamepadHaptics.stopGameRumble(appContext)
             pipeline.physicalCount()
         }
         onPhysicalCountChanged(count)
@@ -592,9 +608,13 @@ class GamepadController(
      */
     fun onRumble(slot: Int, largeMotor: Int, smallMotor: Int) {
         val amp = maxOf(largeMotor, smallMotor).coerceIn(0, 255)
-        val (deviceId, useVirtualFallback) = synchronized(lock) {
+        val deviceId = synchronized(lock) {
             val id = pipeline.deviceIdForSlot(slot)
-            id to (id == GamepadPipeline.NO_DEVICE && slot == 0 && pipeline.isVirtualActive())
+            // Keep the fallback decision and playback atomic with stop and slot-0 takeover.
+            if (id == GamepadPipeline.NO_DEVICE && slot == 0 && pipeline.isVirtualActive()) {
+                VirtualGamepadHaptics.playGameRumble(appContext, largeMotor, smallMotor)
+            }
+            id
         }
 
         if (deviceId != GamepadPipeline.NO_DEVICE) {
@@ -610,11 +630,6 @@ class GamepadController(
                     }
                 }
             }
-            return
-        }
-
-        if (useVirtualFallback) {
-            VirtualGamepadHaptics.playGameRumble(appContext, largeMotor, smallMotor)
         }
     }
 

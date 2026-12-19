@@ -274,6 +274,34 @@ data class RcStrings(
     val incomingAskTitleFmt: String,
     val incomingAskSubtitle: String,
 ) {
+    // Touch & Feedback Matrix
+    val secTouchFeedback get() = if (isEn) "Touch & Feedback" else "触控与反馈"
+    val fbColMode get() = if (isEn) "Mode" else "操作方式"
+    val fbColRipple get() = if (isEn) "Ripple" else "波纹"
+    val fbColHoldRing get() = if (isEn) "Hold Ring" else "长按圈"
+    val fbColHaptic get() = if (isEn) "Haptic" else "震动"
+    val fbRowTrackpad get() = if (isEn) "Trackpad" else "触控板"
+    val fbRowDirect get() = if (isEn) "Direct Touch" else "模拟直触"
+    val fbRowNative get() = if (isEn) "Native Touch" else "原生多点"
+    val fbRowKeysWheel get() = if (isEn) "Keys & Wheel" else "键盘与滚轮"
+    val fbRowUi get() = if (isEn) "UI Controls" else "界面按钮"
+    val fbToggleOn get() = if (isEn) "On" else "开"
+    val fbToggleOff get() = if (isEn) "Off" else "关"
+    val fbHapticOff get() = if (isEn) "Off" else "无"
+    val fbHapticLight get() = if (isEn) "Light" else "轻"
+    val fbHapticMedium get() = if (isEn) "Med" else "中"
+    val fbHapticStrong get() = if (isEn) "Strong" else "强"
+    val fbNativeNote get() = if (isEn) "Native multi-touch circles are drawn by Windows and are not controlled here." else "原生多点触控的画面圆圈由 Windows 系统绘制，不受此处控制"
+    val fbHoldCueWarning get() = if (isEn) "Long-press right-click currently has no visual or haptic cue." else "长按右键当前无视觉和震动提示"
+    val fbResetDefault get() = if (isEn) "Reset" else "恢复默认"
+    val fbNavSubtitle get() = if (isEn) "Ripple · hold ring · haptic strength" else "波纹 · 长按圈 · 震动强度"
+    val fbScrollWheelTitle get() = if (isEn) "Floating Scroll Wheel" else "悬浮滚轮"
+    val fbScrollWheelSubtitle get() = if (isEn) "Bottom-right one-handed scroll wheel" else "右下角单手滚动轮盘"
+    val fbPanWheelTitle get() = if (isEn) "Zoom Pan Wheel" else "缩放平移轮盘"
+    val fbPanWheelSubtitle get() = if (isEn) "Bottom-left pan joystick when zoomed in Trackpad mode" else "触控板放大时显示左下角平移摇杆"
+    val fbThreeFingerAutoImeTitle get() = if (isEn) "3/4-Finger Tap System Keyboard" else "三指 / 四指轻点弹出系统键盘"
+    val fbThreeFingerAutoImeSubtitle get() = if (isEn) "Also open system keyboard in Direct & Trackpad modes (4-finger avoids system screenshot; off: toolbar only)" else "直触与触控板模式下同步弹出系统键盘，支持四指避开系统截屏（关闭仅展开工具栏）"
+
     // File transfer
     fun fileSendTo(count: Int) = if (isEn) "Send to a computer ($count)" else "发送 $count 项到电脑"
     val fileOffline get() = if (isEn) "No online computers found yet" else "暂未发现在线电脑"

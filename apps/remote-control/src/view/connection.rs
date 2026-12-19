@@ -244,7 +244,7 @@ pub(super) fn testing_relay() -> bool {
 }
 
 
-async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Duration) -> net::DialResult {
+async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Duration) -> (net::DialResult, net::DialFunnel) {
     let (addrs, relays) = link.dial_parts(relay_only);
     rc_relay::tls::learn_all(&relays);
     let outcome = net::connect_with_fallback(ep, link.id, &addrs, &relays, &[], crate::proto::ALPN, limit, || None).await;
@@ -254,7 +254,7 @@ async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Dura
         log!("stale direct address caused handshake abort; cleared this viewer's cached addresses");
         link.addrs.clear();
     }
-    outcome.result
+    (outcome.result, outcome.funnel)
 }
 
 /// Named-pipe I/O is blocking; never run it on the control/media reader.
@@ -303,6 +303,35 @@ async fn refresh_link_from_node(ep: &Endpoint, link: &mut Link, relay_only: bool
     }
 }
 
+// merge_dial keeps fallbacks. Only a new port on the same WAN IP supersedes
+// a failed candidate; a reordering of previously tried ports does not.
+fn prune_replaced_wan(addrs: &mut Vec<SocketAddr>, tried: &[SocketAddr]) {
+    let fresh: Vec<_> = addrs.iter().copied().filter(|a| a.port() != 0 && !tried.contains(a)).collect();
+    addrs.retain(|a| {
+        net::is_lan(a.ip()) || !tried.contains(a)
+            || !fresh.iter().any(|b| b.ip() == a.ip() && b.port() != a.port())
+    });
+}
+
+#[cfg(windows)]
+pub(super) enum InitialGpu {
+    Ready(Option<Gpu>),
+    Pending(std::thread::JoinHandle<Option<Gpu>>),
+}
+
+#[cfg(windows)]
+impl InitialGpu {
+    pub(super) fn take(self) -> Option<Gpu> {
+        match self {
+            Self::Ready(gpu) => gpu,
+            Self::Pending(worker) => worker.join().unwrap_or_else(|_| {
+                log!("viewer GPU initialization panicked; retrying in renderer");
+                None
+            }),
+        }
+    }
+}
+
 pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let t_start = Instant::now();
@@ -319,6 +348,8 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         window::set_detached(&display);
     } else {
         let _ = DETACH.set(DetachSpec {
+            #[cfg(windows)]
+            caps: Default::default(),
             device: a.id.to_string(),
             key: a.key.clone().unwrap_or_else(net::default_key_path),
             addr: a.addr.clone(),
@@ -338,12 +369,32 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
     crate::quality::follow_shared(a.id.to_string());
     // Whether HEVC (and its 4:4:4) decodes here, found out while connecting.
     #[cfg(windows)]
-    let hevc = std::thread::spawn(|| -> Result<u8> {
-        mf::init_thread()?;
-        let gpu = Gpu::default_adapter()?;
-        Decoder::available(&gpu.device, Codec::Hevc)?;
-        Ok(CAN_HEVC | if Decoder::can_444(&gpu.device) { CAN_HEVC444 } else { 0 })
-    });
+    enum HevcStartup {
+        Hinted(u8, InitialGpu),
+        Probing(std::thread::JoinHandle<(Result<u8>, Option<Gpu>)>),
+    }
+    #[cfg(windows)]
+    let hevc = {
+        let init_gpu = || mf::init_thread().and_then(|()| Gpu::default_adapter());
+        match a.hevc_caps {
+            Some(raw) => {
+                let worker = std::thread::spawn(move || match init_gpu() {
+                    Ok(gpu) => Some(gpu),
+                    Err(e) => {
+                        log!("viewer GPU initialization failed ({e:#}); retrying in renderer");
+                        None
+                    }
+                });
+                HevcStartup::Hinted(normalize_hevc_caps(raw), InitialGpu::Pending(worker))
+            }
+            None => HevcStartup::Probing(std::thread::spawn(move || match init_gpu() {
+                Ok(gpu) => (Decoder::probe_hevc_caps(&gpu.device), Some(gpu)),
+                Err(e) => (Err(e), None),
+            })),
+        }
+    };
+    #[cfg(windows)]
+    let precompile = std::thread::spawn(crate::torgb::precompile);
     #[cfg(not(windows))]
     let hevc = std::thread::spawn(|| -> Result<u8> {
         let _ = CAN_HEVC444;
@@ -365,7 +416,8 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         init_parts.1.len()
     );
     let dial_start = Instant::now();
-    let mut first = rt.block_on(dial_link(&ep, &mut link, relay_only, first_limit));
+    let (mut first, mut funnel) = rt.block_on(dial_link(&ep, &mut link, relay_only, first_limit));
+    let mut retried = false;
     log!("viewer startup: first dial took {} ms", dial_start.elapsed().as_millis());
     if relay_only && !a.relay_only && !testing_relay() && !matches!(first, net::DialResult::Connected(_)) {
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
@@ -373,15 +425,17 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
             let _ = tokio::time::timeout(Duration::from_millis(1500), ep.close()).await;
         });
         relay_only = false;
+        retried = true;
         (ep, _) = rt.block_on(link.open(false))?;
-        first = rt.block_on(dial_link(&ep, &mut link, false, Duration::from_secs(15)));
+        (first, funnel) = rt.block_on(dial_link(&ep, &mut link, false, Duration::from_secs(15)));
     } else if !relay_only && link.from_lobby && !matches!(first, net::DialResult::Connected(_)) {
         // Cold-start recovery: if the first attempt raced relay/QAD startup or
         // hit a stale direct address, refresh candidates from the local node,
         // clear inactive IP paths in memory, and perform one fast retry.
-        let tried_addrs = link.addrs.clone();
+        let tried_addrs = init_parts.0;
+        retried = true;
         log!("initial dial did not connect; refreshing candidates from local node and retrying once");
-        first = rt.block_on(async {
+        (first, funnel) = rt.block_on(async {
             ep.clear_ip_addrs(link.id).await;
             refresh_link_from_node(&ep, &mut link, false).await;
             let (_, relays) = link.dial_parts(false);
@@ -393,6 +447,8 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
             // so the handshake succeeds via relay and upgrades via QNT.
             if link.addrs == tried_addrs && !relays.is_empty() {
                 link.addrs.retain(|a| net::is_lan(a.ip()));
+            } else {
+                prune_replaced_wan(&mut link.addrs, &tried_addrs);
             }
             dial_link(&ep, &mut link, false, Duration::from_secs(10)).await
         });
@@ -410,13 +466,43 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         net::DialResult::TimedOut => Err(anyhow!(no_answer)),
     };
     let r = connected.and_then(|conn| {
-        let caps = match hevc.join() {
-            Ok(Ok(caps)) => caps,
-            Ok(Err(e)) => {
+        let connected_at = Instant::now();
+        let dial_ms = connected_at.duration_since(t_start).as_millis() as u64;
+        let (init_path, _, init_rtt_ms) = net::selected_path(&conn);
+        log!(
+            "viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",
+            net::path_label(init_path),
+            format_rtt_log(init_path, init_rtt_ms),
+            format_dial_funnel(&funnel, retried),
+        );
+        let initial_dial = InitialDial {
+            t_start,
+            dial_ms,
+            connected_at,
+            init_path,
+            init_rtt_ms,
+            funnel,
+            retried,
+        };
+        #[cfg(windows)]
+        let (hevc_res, initial_gpu) = match hevc {
+            HevcStartup::Hinted(caps, pending_gpu) => (Ok(caps), pending_gpu),
+            HevcStartup::Probing(worker) => {
+                let (caps, gpu) = worker.join().unwrap_or_else(|_| (Err(anyhow!("HEVC probe panicked")), None));
+                (caps, InitialGpu::Ready(gpu))
+            }
+        };
+        #[cfg(not(windows))]
+        let hevc_res = match hevc.join() {
+            Ok(res) => res,
+            Err(_) => Ok(0),
+        };
+        let caps = match hevc_res {
+            Ok(caps) => caps,
+            Err(e) => {
                 log!("no HEVC decoding here ({e:#}); asking for H.264");
                 0
             }
-            Err(_) => 0,
         } | crate::proto::CAN_NO_WINDOWS
             | if a.view_only { 0 } else { crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS }
             | if a.display.is_some() {
@@ -429,7 +515,19 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
         #[cfg(not(windows))]
         let caps = caps & !(crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS
             | crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT | crate::proto::CAN_VDISPLAY_MEMORY);
-        run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
+        run_connected(
+            &rt,
+            a,
+            Route { link, ep: ep.clone(), target, relay_only },
+            &conn,
+            initial_dial,
+            caps,
+            proof,
+            #[cfg(windows)]
+            initial_gpu,
+            #[cfg(windows)]
+            precompile,
+        )
     });
     rt.block_on(async {
         let _ = tokio::time::timeout(Duration::from_secs(2), ep.close()).await;
@@ -452,6 +550,12 @@ impl Route {
             .then(|| (self.ep.clone(), conn.clone()))
     }
 
+    /// Eligible for seamless physical-LAN hot migration (lobby sessions that allow direct IP).
+    pub(super) fn lan_upgrade_route(&self, conn: &Connection) -> Option<(Endpoint, Connection)> {
+        (self.link.from_lobby && !self.relay_only)
+            .then(|| (self.ep.clone(), conn.clone()))
+    }
+
     /// Over to `relay_only`: the old endpoint goes first, so the relays never
     /// see this session key twice.
     pub(super) async fn switch(&mut self, relay_only: bool) -> Result<()> {
@@ -462,7 +566,7 @@ impl Route {
     }
 
     pub(super) async fn dial(&mut self, limit: Duration) -> net::DialResult {
-        let res = dial_link(&self.ep, &mut self.link, self.relay_only, limit).await;
+        let (res, _) = dial_link(&self.ep, &mut self.link, self.relay_only, limit).await;
         self.target = self.link.dial_target(self.relay_only);
         res
     }
@@ -503,20 +607,25 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
     // A rapid resume -> pause can coalesce in a watch channel. Keep an episode ID
     // so the second pause still gets a fresh budget even when we never saw false.
     loop {
-        episode = match paused.wait_for(|&(on, n)| on && n != episode).await {
-            Ok(state) => state.1,
-            Err(_) => return,
+        episode = tokio::select! {
+            _ = conn.closed() => return,
+            state = paused.wait_for(|&(on, n)| on && n != episode) => match state {
+                Ok(state) => state.1,
+                Err(_) => return,
+            },
         };
         let probe = async {
             let mut seen = Vec::new();
             let started = tokio::time::Instant::now();
             for delay in [0, 2, 5, 8] {
                 tokio::time::sleep_until(next_lookup.max(started + Duration::from_secs(delay))).await;
-                if conn.close_reason().is_some() {
-                    break;
+                // The host can notice the pause before our selected path catches up.
+                // Wait within the episode deadline without spending a lookup slot.
+                while net::selected_path_kind_rtt(&conn).0 != net::PathKind::Public {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                if net::selected_path_kind_rtt(&conn).0 != net::PathKind::Public {
-                    continue;
+                if conn.close_reason().is_some() {
+                    return;
                 }
                 next_lookup = tokio::time::Instant::now() + Duration::from_secs(1);
                 let Some(reply) = local_node_reply(format!("dial-live-wan\t{id}")).await else { continue };
@@ -537,7 +646,137 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
             biased;
             _ = conn.closed() => return,
             changed = paused.wait_for(|&(on, n)| !on || n != episode) => if changed.is_err() { return },
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
             _ = probe => {}
+        }
+    }
+}
+
+fn parse_live_lan(reply: &str) -> Option<SocketAddr> {
+    let raw = reply.strip_prefix("ok\t")?.trim();
+    if raw.is_empty() || raw.contains('\t') {
+        return None;
+    }
+    let addr: SocketAddr = raw.parse().ok()?;
+    (addr.port() != 0).then_some(addr)
+}
+
+/// Returns `(sent, lost, rtt)` for the currently selected physical on-link IP
+/// path, if any.
+fn selected_physical_stats(conn: &Connection) -> Option<(SocketAddr, u64, u64, Duration)> {
+    for p in conn.paths().iter() {
+        if !p.is_selected() {
+            continue;
+        }
+        let iroh::TransportAddr::Ip(sa) = p.remote_addr() else {
+            return None;
+        };
+        if !rc_net::select::is_physical_on_link(*sa) {
+            return None;
+        }
+        let s = p.stats();
+        let sent = s.sent_packets.saturating_sub(s.sent_plpmtud_probes);
+        let lost = s.lost_packets.saturating_sub(s.lost_plpmtud_probes);
+        return Some((*sa, sent, lost, s.rtt));
+    }
+    None
+}
+
+async fn local_node_reply_or_closed(conn: &Connection, cmd: String) -> Option<String> {
+    tokio::select! {
+        biased;
+        _ = conn.closed() => None,
+        r = local_node_reply(cmd) => r,
+    }
+}
+
+/// Seamless physical-LAN hot migration and degraded-LAN fallback for an active
+/// lobby Viewer session:
+/// - While off physical LAN (overlay/WAN/relay), asks the local node for a fresh
+///   verified physical LAN address and probes it via QUIC multipath (`try_direct_addr`).
+/// - While on physical LAN, keeps monitoring at low cadence (so remote LAN loss or
+///   fallback to relay is noticed promptly) and, if the physical LAN path degrades
+///   (sustained loss >= 15% or RTT >= 40 ms), re-probes the previous or saved
+///   non-physical direct/overlay address so `Prefer` can fall back cleanly.
+pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
+    use iroh::Watcher;
+    const POLL_INTERVAL: Duration = Duration::from_secs(10);
+    const PROBE_COOLDOWN: Duration = Duration::from_secs(60);
+    const DEGRADED_MIN_PACKETS: u64 = 20;
+    const DEGRADED_LOSS_RATIO: f64 = 0.15;
+    const DEGRADED_RTT: Duration = Duration::from_millis(40);
+
+    let id = conn.remote_id();
+    let mut addr_watch = ep.watch_addr();
+    let mut net_gen: u64 = 0;
+    let mut last_lan_probe: Option<(SocketAddr, u64, std::time::Instant)> = None;
+    let mut last_alt_probe: Option<(SocketAddr, u64, std::time::Instant)> = None;
+    let mut last_alt_direct: Option<SocketAddr> = None;
+    let mut prev_phys: Option<(SocketAddr, u64, u64)> = None;
+
+    loop {
+        if conn.close_reason().is_some() {
+            return;
+        }
+        if let Some((phys_addr, sent, lost, rtt)) = selected_physical_stats(&conn) {
+            let degraded = match prev_phys {
+                Some((prev_addr, prev_sent, prev_lost)) if prev_addr == phys_addr => {
+                    let d_sent = sent.saturating_sub(prev_sent);
+                    let d_lost = lost.saturating_sub(prev_lost).min(d_sent);
+                    let high_loss = d_sent >= DEGRADED_MIN_PACKETS
+                        && (d_lost as f64 / d_sent as f64) >= DEGRADED_LOSS_RATIO;
+                    high_loss || rtt >= DEGRADED_RTT
+                }
+                _ => rtt >= DEGRADED_RTT,
+            };
+            prev_phys = Some((phys_addr, sent, lost));
+            if degraded {
+                let alt = match last_alt_direct.filter(|a| *a != phys_addr) {
+                    Some(a) => Some(a),
+                    None => local_node_reply_or_closed(&conn, format!("dial-live-alt\t{id}"))
+                        .await
+                        .and_then(|r| parse_live_lan(&r))
+                        .filter(|a| *a != phys_addr && !rc_net::select::is_physical_on_link(*a)),
+                };
+                if let Some(alt_addr) = alt {
+                    let cooled_down = last_alt_probe.is_none_or(|(prev_addr, prev_gen, at)| {
+                        prev_addr != alt_addr || prev_gen != net_gen || at.elapsed() >= PROBE_COOLDOWN
+                    });
+                    if cooled_down && conn.close_reason().is_none() {
+                        last_alt_probe = Some((alt_addr, net_gen, std::time::Instant::now()));
+                        ep.try_direct_addr(id, alt_addr);
+                    }
+                }
+            }
+        } else {
+            prev_phys = None;
+            if let Some(cur) = net::direct_addr(&conn)
+                && !rc_net::select::is_physical_on_link(cur)
+            {
+                last_alt_direct = Some(cur);
+            }
+            if let Some(reply) = local_node_reply_or_closed(&conn, format!("dial-live-lan\t{id}")).await
+                && let Some(lan) = parse_live_lan(&reply)
+                && rc_net::select::is_physical_on_link(lan)
+                && net::direct_addr(&conn) != Some(lan)
+            {
+                let cooled_down = last_lan_probe.is_none_or(|(prev_addr, prev_gen, at)| {
+                    prev_addr != lan || prev_gen != net_gen || at.elapsed() >= PROBE_COOLDOWN
+                });
+                if cooled_down && conn.close_reason().is_none() {
+                    last_lan_probe = Some((lan, net_gen, std::time::Instant::now()));
+                    ep.try_direct_addr(id, lan);
+                }
+            }
+        }
+        tokio::select! {
+            _ = conn.closed() => return,
+            r = addr_watch.updated() => {
+                if r.is_err() { return; }
+                net::invalidate_egress_cache();
+                net_gen = net_gen.wrapping_add(1);
+            }
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
         }
     }
 }
@@ -568,6 +807,29 @@ mod tests {
         let cli = crate::Cli::try_parse_from(cmd.into_iter().chain(flags.iter().copied())).unwrap();
         let Some(crate::Cmd::View(args)) = cli.cmd else { unreachable!() };
         Link::new(&args, SecretKey::from_bytes(&[7; 32]), "proof".into())
+    }
+
+    #[test]
+    fn cold_retry_prunes_only_replaced_wan_ports_after_merge() {
+        let mut link = cli_link(&["--proof-stdin", "--addr", "8.8.8.8:1111", "--addr", "9.9.9.9:1111"]);
+        let tried = link.addrs.clone();
+        let [lan, old, other] = tried[..] else { unreachable!() };
+        let new = SocketAddr::new(old.ip(), 2222);
+        let second = SocketAddr::new(old.ip(), 3333);
+        let new_lan = SocketAddr::new(lan.ip(), 2222);
+        link.merge_dial(parse_dial_reply(&format!("ok\t{new},{second},{new_lan}\t\t\t0")).unwrap());
+        assert_eq!(link.addrs, [new, second, new_lan, lan, old, other]);
+        prune_replaced_wan(&mut link.addrs, &tried);
+        assert_eq!(link.addrs, [new, second, new_lan, lan, other]);
+    }
+
+    #[test]
+    fn cold_retry_keeps_reordered_ports_without_a_new_mapping() {
+        let first: SocketAddr = "[2001:db8::1]:1234".parse().unwrap();
+        let second = SocketAddr::new(first.ip(), 5678);
+        let mut merged = vec![second, first];
+        prune_replaced_wan(&mut merged, &[first, second]);
+        assert_eq!(merged, [second, first]);
     }
 
     #[test]

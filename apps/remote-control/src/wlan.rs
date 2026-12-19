@@ -77,6 +77,11 @@ pub(crate) struct LowLatency {
     ifaces: Vec<GUID>,
 }
 
+// SAFETY: Win32 WLAN client handles (`WlanOpenHandle`) are process-wide RPC
+// handles with no thread affinity, and `WlanApi::get` keeps `wlanapi.dll`
+// loaded for the process lifetime.
+unsafe impl Send for LowLatency {}
+
 impl LowLatency {
     /// Enables media streaming mode on all currently connected Wi-Fi adapters.
     /// Returns `None` quietly if `wlanapi.dll` or the WLAN service is

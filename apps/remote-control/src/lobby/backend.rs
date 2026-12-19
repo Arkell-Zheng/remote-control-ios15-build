@@ -36,6 +36,7 @@ pub struct Snap {
     pub lock: bool,
     pub awake: bool,
     pub wake_display_on_connect: bool,
+    pub privacy_overlay: bool,
     pub language: crate::i18n::LangPref,
     pub theme: crate::theme::ThemePref,
     pub theme_axes: crate::theme::ThemeAxes,
@@ -282,6 +283,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 relay_primary = f.get(15).map(|&v| v == "1");
                 // Older nodes omit this field. Only an explicit 0 opts out.
                 s.wake_display_on_connect = f.get(16) != Some(&"0");
+                s.privacy_overlay = on(17);
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "files-active" => s.files_active = true,
@@ -382,15 +384,24 @@ pub enum SessionState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionRoute {
+    pub path: PathKind,
+    /// Measured RTT in tenths of a millisecond (None when unmeasured/pending).
+    pub rtt_tenths_ms: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     pub state: SessionState,
     pub since: Instant,
+    pub route: Option<SessionRoute>,
 }
 
 struct SessionEntry {
     name: String,
     state: SessionState,
     since: Instant,
+    route: Option<SessionRoute>,
     child_pid: Option<u32>,
     cancelled: bool,
 }
@@ -432,6 +443,8 @@ struct Sh {
     /// The node always runs here, never the service's (tests).
     own_node: bool,
     view_args: Vec<String>,
+    #[cfg(windows)]
+    hevc_caps: Arc<std::sync::OnceLock<u8>>,
     rt: tokio::runtime::Runtime,
     mode: Mutex<Mode>,
     file_events: Mutex<Vec<FileUiEvent>>,
@@ -864,6 +877,8 @@ impl Backend {
             lan,
             own_node,
             view_args,
+            #[cfg(windows)]
+            hevc_caps: Arc::default(),
             rt,
             mode: Mutex::new(Mode::Off),
             file_events: Mutex::default(),
@@ -895,7 +910,7 @@ impl Backend {
                 // 笔记本 controlled, 台式机 waiting for its user; 无头服务器
                 // controlled, dropping into a reconnect after 3 s.
                 let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
-                let entry = |name: &str, state| SessionEntry { name: name.into(), state, since: Instant::now(), child_pid: None, cancelled: false };
+                let entry = |name: &str, state| SessionEntry { name: name.into(), state, since: Instant::now(), route: None, child_pid: None, cancelled: false };
                 let mut s = sh.sessions.lock().unwrap();
                 s.insert(id(1), entry("笔记本", SessionState::Connected));
                 s.insert(id(3), entry("无头服务器", SessionState::Connected));
@@ -913,6 +928,8 @@ impl Backend {
             log!("lobby: preview: made-up devices, no node, no service");
             return Ok(Backend { sh });
         }
+        #[cfg(windows)]
+        start_hevc_probe(sh.hevc_caps.clone());
         if !own_node && service_up() {
             log!("lobby: the service runs: talking to it");
             sh.start_remote();
@@ -1039,7 +1056,7 @@ impl Backend {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, e)| (*id, (e.name.clone(), SessionInfo { state: e.state, since: e.since })))
+            .map(|(id, e)| (*id, (e.name.clone(), SessionInfo { state: e.state, since: e.since, route: e.route })))
             .collect()
     }
 
@@ -1264,6 +1281,7 @@ impl Backend {
             }
             return;
         }
+        let click_at = Instant::now();
         {
             let mut s = self.sh.sessions.lock().unwrap();
             if s.contains_key(&id) {
@@ -1274,7 +1292,8 @@ impl Backend {
                 SessionEntry {
                     name: name.to_string(),
                     state: SessionState::Connecting,
-                    since: Instant::now(),
+                    since: click_at,
+                    route: None,
                     child_pid: None,
                     cancelled: false,
                 },
@@ -1284,7 +1303,7 @@ impl Backend {
         let sh = self.sh.clone();
         let name = name.to_string();
         let r = std::thread::Builder::new().name("session".into()).spawn(move || {
-            if let Err(e) = session(&sh, id, &name) {
+            if let Err(e) = session(&sh, id, &name, click_at) {
                 let msg = if crate::i18n::is_en() {
                     format!("Could not control \"{name}\": {e:#}")
                 } else {
@@ -1483,8 +1502,11 @@ impl Backend {
             let res = if cfg!(target_os = "macos") || service_running || crate::vdisplay_driver::is_elevated() {
                 let cmd = if install { "vdisplay-install" } else { "vdisplay-uninstall" };
                 b.sh.request(cmd).map(|_| ())
+            } else if install {
+                crate::vdisplay_driver::check_install_supported()
+                    .and_then(|()| run_elevated_vdisplay(true, &b.sh.key))
             } else {
-                run_elevated_vdisplay(install, &b.sh.key)
+                run_elevated_vdisplay(false, &b.sh.key)
             };
             match res {
                 Ok(()) => {
@@ -1645,9 +1667,83 @@ fn open_session_log(latest: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::create_new(latest)
 }
 
+fn parse_session_route(text: &str) -> Option<SessionRoute> {
+    let (kind_str, rtt_str) = text.split_once('\t')?;
+    let path = match kind_str {
+        "none" => PathKind::None,
+        "direct" => PathKind::Direct,
+        "relay" => PathKind::Relay,
+        "public" => PathKind::Public,
+        _ => return None,
+    };
+    let rtt_tenths_ms = if path == PathKind::None || rtt_str == "-" {
+        None
+    } else {
+        rtt_str
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 10.0).round().max(1.0) as u32)
+    };
+    Some(SessionRoute { path, rtt_tenths_ms })
+}
+
+fn format_startup_ledger(name: &str, text: &str, click_to_frame_ms: u64) -> Option<String> {
+    let f: Vec<&str> = text.split('\t').collect();
+    if f.len() < 7 {
+        return None;
+    }
+    let dial_ms: u64 = f[0].parse().ok()?;
+    let conn_to_frame_ms: u64 = f[1].parse().ok()?;
+    let viewer_total_ms: u64 = f[2].parse().ok()?;
+    let init_path = f[3];
+    let init_rtt = if f[4] == "-" { "pending".to_string() } else { format!("{} ms", f[4]) };
+    let frame_path = f[5];
+    let frame_rtt = if f[6] == "-" { "pending".to_string() } else { format!("{} ms", f[6]) };
+    let flags = f.get(7).copied().unwrap_or("");
+    let launch_est_ms = click_to_frame_ms.saturating_sub(viewer_total_ms);
+    let flags_part = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(", flags={flags}")
+    };
+    Some(format!(
+        "lobby: startup ledger for {name}: launch_est={launch_est_ms} ms, dial={dial_ms} ms, conn_to_frame={conn_to_frame_ms} ms, click_to_frame={click_to_frame_ms} ms, init={init_path} ({init_rtt}), frame={frame_path} ({frame_rtt}){flags_part}"
+    ))
+}
+
+#[cfg(windows)]
+fn start_hevc_probe(cache: Arc<std::sync::OnceLock<u8>>) {
+    let worker = std::thread::Builder::new().name("lobby-hevc-probe".into()).spawn(move || {
+        let result = std::panic::catch_unwind(|| {
+            crate::mf::init_thread()?;
+            let gpu = crate::gpu::Gpu::default_adapter()?;
+            crate::decode::Decoder::probe_hevc_caps(&gpu.device)
+        });
+        match result {
+            Ok(Ok(caps)) if caps > 0 => { cache.set(caps).expect("single lobby HEVC probe"); }
+            Ok(Ok(_)) => log!("lobby: no HEVC capabilities to cache"),
+            Ok(Err(e)) => log!("lobby: HEVC probe unavailable ({e:#}); viewers will probe"),
+            Err(_) => log!("lobby: HEVC probe panicked; viewers will probe"),
+        }
+    });
+    if let Err(e) = worker {
+        log!("lobby: couldn't start HEVC probe ({e}); viewers will probe");
+    }
+}
+
+#[cfg(windows)]
+fn cached_hevc_hint(caps: Option<&u8>, extra: &[String]) -> Option<u8> {
+    if extra.iter().any(|a| a == "--hevc-caps" || a.starts_with("--hevc-caps=")) {
+        None
+    } else {
+        caps.copied()
+    }
+}
+
 /// Runs `view` with a session key of its own and the node's proof for it,
 /// following its `@status` lines. Errors are what the user is told.
-fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
+fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     let dial = sh.request(&format!("dial\t{id}"))?;
@@ -1672,6 +1768,10 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     }
     if !public {
         args.push("--no-public".into());
+    }
+    #[cfg(windows)]
+    if let Some(caps) = cached_hevc_hint(sh.hevc_caps.get(), &sh.view_args) {
+        args.extend(["--hevc-caps".into(), caps.to_string()]);
     }
     args.extend(sh.view_args.iter().cloned());
     let log_path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
@@ -1727,6 +1827,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     let out = child.stdout.take().expect("piped");
     let t = Instant::now();
     let mut ending: Option<Result<(), String>> = None;
+    let mut first_frame_logged = false;
     for line in std::io::BufReader::new(out).lines() {
         let Ok(line) = line else { break };
         if let Some(file) = &mut log_file {
@@ -1734,6 +1835,33 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
         }
         let Some(st) = line.strip_prefix("@status ") else { continue };
         let (word, text) = st.split_once('\t').unwrap_or((st, ""));
+        if word == "first_frame" {
+            if !first_frame_logged {
+                first_frame_logged = true;
+                if let Some(ledger) = format_startup_ledger(name, text, click_at.elapsed().as_millis() as u64) {
+                    log!("{ledger}");
+                    if let Some(file) = &mut log_file {
+                        let _ = writeln!(file, "{ledger}");
+                    }
+                }
+            }
+            continue;
+        }
+        if word == "route" {
+            if let Some(route) = parse_session_route(text) {
+                let mut changed = false;
+                if let Some(e) = sh.sessions.lock().unwrap().get_mut(&id)
+                    && e.route != Some(route)
+                {
+                    e.route = Some(route);
+                    changed = true;
+                }
+                if changed {
+                    sh.changed();
+                }
+            }
+            continue;
+        }
         let state = match word {
             "connecting" => Some(SessionState::Connecting),
             "waiting" => Some(SessionState::Waiting),
@@ -1761,6 +1889,9 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
             if let Some(e) = sh.sessions.lock().unwrap().get_mut(&id) {
                 e.state = s;
                 e.since = Instant::now();
+                if s == SessionState::Connecting {
+                    e.route = None;
+                }
             }
             sh.changed();
         }
@@ -1943,6 +2074,53 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn lobby_hevc_hint_needs_a_ready_cache_and_no_user_override() {
+        assert_eq!(cached_hevc_hint(None, &[]), None);
+        assert_eq!(cached_hevc_hint(Some(&3), &[]), Some(3));
+        assert_eq!(cached_hevc_hint(Some(&3), &["--hevc-caps".into(), "1".into()]), None);
+        assert_eq!(cached_hevc_hint(Some(&3), &["--hevc-caps=1".into()]), None);
+    }
+
+    #[test]
+    fn parse_session_route_handles_valid_and_pending_samples() {
+        assert_eq!(
+            parse_session_route("direct\t3.2"),
+            Some(SessionRoute { path: PathKind::Direct, rtt_tenths_ms: Some(32) })
+        );
+        assert_eq!(
+            parse_session_route("relay\t0.4"),
+            Some(SessionRoute { path: PathKind::Relay, rtt_tenths_ms: Some(4) })
+        );
+        assert_eq!(
+            parse_session_route("public\t-"),
+            Some(SessionRoute { path: PathKind::Public, rtt_tenths_ms: None })
+        );
+        assert_eq!(
+            parse_session_route("none\t12.0"),
+            Some(SessionRoute { path: PathKind::None, rtt_tenths_ms: None })
+        );
+        assert_eq!(parse_session_route("unknown\t5.0"), None);
+    }
+
+    #[test]
+    fn format_startup_ledger_computes_estimated_launch_and_flags() {
+        let line = format_startup_ledger(
+            "PC",
+            "2460\t3550\t6010\trelay\t1200.0\tdirect\t3.0\twaited_approval",
+            6350,
+        )
+        .unwrap();
+        assert!(line.contains("launch_est=340 ms"));
+        assert!(line.contains("dial=2460 ms"));
+        assert!(line.contains("conn_to_frame=3550 ms"));
+        assert!(line.contains("click_to_frame=6350 ms"));
+        assert!(line.contains("init=relay (1200.0 ms)"));
+        assert!(line.contains("frame=direct (3.0 ms)"));
+        assert!(line.contains("flags=waited_approval"));
+    }
 
     #[test]
     fn text_send_follows_online_and_trust_changes() {

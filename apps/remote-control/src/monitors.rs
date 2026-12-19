@@ -21,7 +21,7 @@ use windows::{
                     DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
                     DXGI_MODE_ROTATION_ROTATE270,
                 },
-                CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1, IDXGIOutput1,
+                CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
             },
             Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
         },
@@ -72,6 +72,26 @@ impl Selection {
 
     pub(crate) fn request_reopen(&self) {
         self.0.lock().unwrap().switch = true;
+    }
+
+    /// Only a new, explicit selection may restart an expired capture. A menu
+    /// refresh also sets switch, including on the default display (no wanted_id).
+    pub(crate) fn take_expired_switch(&self) -> bool {
+        let mut s = self.0.lock().unwrap();
+        if !s.switch { return false; }
+        if s.private_id.is_none() && let Some(id) = s.wanted_id.as_deref()
+            && s.list.get(s.current).is_none_or(|m| m.id != id && m.name != id) {
+            return true;
+        }
+        s.switch = false;
+        false
+    }
+
+    pub(crate) fn is_plain_detached(&self) -> bool {
+        // An unguarded private sibling also has neither a private_primary nor a bound capture.
+        if !self.is_detached() { return false; }
+        let s = self.0.lock().unwrap();
+        s.private_id.is_none() && s.sibling.is_none() && !s.guarded_primary
     }
 
     /// A private primary window keeps its normal services, but like a detached window
@@ -161,24 +181,91 @@ impl Selection {
     /// Check the actual opened capture's source after GPU setup, and again
     /// before processing resumed frames. Ordinary sessions take no driver trip.
     pub fn verify_private_sibling_output(&self, name: &str) -> Result<(), DisplayUnavailable> {
+        self.verify_private_output_reason(name).map_err(|_| DisplayUnavailable)
+    }
+
+    pub(crate) fn verify_private_output_reason(&self, name: &str) -> Result<(), &'static str> {
         if !self.is_detached() {
             let (vd, id, handoff) = {
                 let s = self.0.lock().unwrap();
                 let Some(id) = &s.private_id else { return Ok(()) };
                 (s.vdisp.clone(), id.clone(), s.bind_receipt.is_some())
             };
-            if !handoff { return confirm_private_source(vd.as_ref(), &id, name); }
-            return check_private_source(crate::privacy::confirmed_handoff_source(
-                vd.as_ref().ok_or(DisplayUnavailable)?, &id), name);
+            let vd = vd.as_ref().ok_or("no_vdisp")?;
+            if handoff {
+                return check_private_source(crate::privacy::confirmed_handoff_source(vd, &id), name)
+                    .map_err(|_| "handoff_source");
+            }
+            let (paths, _) = crate::ccd::query_active_config().map_err(|e| {
+                log!("privacy: CCD source verification failed: {e:#}");
+                "ccd_query"
+            })?;
+            let (live, fresh) = private_displays(vd, &paths, &id)?;
+            if !fresh || !live.iter().any(|v| v.id == id && v.device_name.eq_ignore_ascii_case(name)) {
+                log!("privacy: missing, duplicate or changed CCD source name");
+                return Err(if !fresh { "ccd_not_fresh" } else { "ccd_source_mismatch" });
+            }
+            return Ok(());
         }
         let (vd, id, primary, owner) = {
             let s = self.0.lock().unwrap();
             let Some(id) = &s.private_id else { return Ok(()) };
-            let pin = s.sibling.as_ref().ok_or(DisplayUnavailable)?;
+            let pin = s.sibling.as_ref().ok_or("sibling_pin_missing")?;
             (s.vdisp.clone(), id.clone(), pin.primary.clone(), pin.owner.clone())
         };
         check_private_source(crate::privacy::confirmed_private_sibling(
-            vd.as_ref().ok_or(DisplayUnavailable)?, &primary, &id, &owner), name)
+            vd.as_ref().ok_or("no_vdisp")?, &primary, &id, &owner), name)
+            .map_err(|_| "sibling_source")
+    }
+
+    /// A detached request alone is not a capture target. Only a committed
+    /// selection matching its pin can be retried on the same output.
+    pub(crate) fn detached_output(&self) -> Option<(String, String)> {
+        if !self.is_detached() { return None; }
+        let s = self.0.lock().unwrap();
+        let pin = s.private_id.as_ref().or(s.wanted_id.as_ref())?;
+        let m = s.list.get(s.current)?;
+        (!s.switch && &m.id == pin).then(|| (m.id.clone(), m.name.clone()))
+    }
+
+    /// Reuse a capture handle only while both the live privacy witness and
+    /// the original DXGI output agree. An ordinary unplug just needs reselection.
+    pub(crate) fn reverify_output(&self, output: &IDXGIOutput1, name: &str,
+        expected_monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Result<bool> {
+        let (private_id, receipt) = {
+            let s = self.0.lock().unwrap();
+            (s.private_id.clone(), s.bind_receipt.clone())
+        };
+        let (valid, reason) = match self.verify_private_output_reason(name) {
+            Ok(()) => {
+                if output_matches(unsafe { output.GetDesc()? }, name, Some(expected_monitor)) {
+                    (true, "")
+                } else {
+                    (false, "output_mismatch")
+                }
+            }
+            Err(_) if private_id.is_none() => return Err(DisplayUnavailable.into()),
+            Err(reason) => (false, reason),
+        };
+        match self.finish_reverify(private_id.as_deref(), receipt.as_ref(), valid) {
+            Ok(v) => Ok(v),
+            Err(e) if !reason.is_empty() => Err(e.context(reason).context("reverify")),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn finish_reverify(&self, id: Option<&str>, receipt: Option<&Arc<AtomicBool>>, valid: bool) -> Result<bool> {
+        if valid {
+            // A GDI name may have moved to a different physical target. A plain
+            // detached window must resolve its wanted ID again through open_with_gpu.
+            return Ok(!self.is_detached() || id.is_some());
+        }
+        if id.is_some() {
+            let mut s = self.0.lock().unwrap();
+            if s.same_pin(id, receipt) { s.private_lost(); }
+        }
+        if id.is_some() || self.is_detached() { return Err(DisplayUnavailable.into()); }
+        Ok(false)
     }
 
     /// Ignore stale capture work after rapid A/B/A selection. Prove the source again
@@ -186,9 +273,12 @@ impl Selection {
     pub(crate) fn confirm_handoff(&self, receipt: &Arc<AtomicBool>, name: &str) -> Result<bool> {
         let s = self.0.lock().unwrap();
         if !s.bind_receipt.as_ref().is_some_and(|r| Arc::ptr_eq(r, receipt)) { return Ok(false); }
-        let id = s.private_id.as_deref().ok_or(DisplayUnavailable)?;
-        check_private_source(crate::privacy::confirmed_handoff_source(
-            s.vdisp.as_ref().ok_or(DisplayUnavailable)?, id), name)?;
+        let id = s.private_id.as_deref()
+            .ok_or_else(|| anyhow::Error::new(DisplayUnavailable).context("confirm_handoff:no_private_id"))?;
+        let vd = s.vdisp.as_ref()
+            .ok_or_else(|| anyhow::Error::new(DisplayUnavailable).context("confirm_handoff:no_vdisp"))?;
+        check_private_source(crate::privacy::confirmed_handoff_source(vd, id), name)
+            .map_err(|e| anyhow::Error::new(e).context("confirm_handoff:source"))?;
         receipt.store(true, std::sync::atomic::Ordering::Release);
         Ok(true)
     }
@@ -283,11 +373,33 @@ struct State {
     vdisp: Option<VirtualDisplayManager>,
 }
 
+impl State {
+    fn same_pin(&self, id: Option<&str>, receipt: Option<&Arc<AtomicBool>>) -> bool {
+        self.private_id.as_deref() == id && self.bind_receipt.as_ref().map(Arc::as_ptr) == receipt.map(Arc::as_ptr)
+    }
+
+    // Consume only this pin's failed switch. Otherwise a concurrent mixed
+    // menu refresh can hide the isolation loss from the capture loop.
+    fn private_lost(&mut self) {
+        self.switch = false;
+        self.list.clear();
+        self.current = 0;
+    }
+}
+
 struct Found {
     desc: MonitorDesc,
     monitor: windows::Win32::Graphics::Gdi::HMONITOR,
-    adapter: u32,
-    output: u32,
+    factory: IDXGIFactory1,
+    adapter: IDXGIAdapter1,
+    output: IDXGIOutput1,
+}
+
+fn output_matches(d: windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC, name: &str,
+    monitor: Option<windows::Win32::Graphics::Gdi::HMONITOR>) -> bool {
+    d.AttachedToDesktop.as_bool() && !d.Monitor.is_invalid()
+        && monitor.is_none_or(|m| m == d.Monitor)
+        && d.DeviceName.into_iter().take_while(|&c| c != 0).eq(name.encode_utf16())
 }
 
 pub fn rotation_degrees(r: DXGI_MODE_ROTATION) -> u16 {
@@ -435,8 +547,9 @@ fn enumerate_outputs(vlist: &[crate::vdisplay::VirtualDisplayInfo], paths: &[Act
                     found.push(Found {
                         desc,
                         monitor: d.Monitor,
-                        adapter: i,
-                        output: j,
+                        factory: factory.clone(),
+                        adapter: adapter.clone(),
+                        output: output.cast()?,
                     });
                 }
                 j += 1;
@@ -582,35 +695,43 @@ fn classify_recovery(list: Result<Vec<MonitorDesc>>, fresh: bool, id: &str) -> R
     Ready(list[i].name.clone())
 }
 
+fn unique_private_source(name: Option<String>, live: &[vdisplay::VirtualDisplayInfo]) -> Option<String> {
+    name.filter(|name| !name.is_empty() && !live.iter().any(|d| d.device_name.eq_ignore_ascii_case(name)))
+}
+
+/// Resolve the complete raw CCD snapshot, including targets missing a GDI
+/// name. A filtered ActivePath list cannot prove that a physical clone is off.
+fn private_displays(vd: &VirtualDisplayManager, paths: &[windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO],
+    id: &str) -> Result<(Vec<vdisplay::VirtualDisplayInfo>, bool), &'static str> {
+    let managed = vd.list();
+    if !crate::privacy::only_managed_virtual_outputs(paths, &managed) {
+        return Err("ccd_unmanaged_output");
+    }
+    let mut live = Vec::new();
+    let mut fresh = true;
+    for p in paths {
+        let v = managed.iter().find(|v| v.target_id == p.targetInfo.id
+            && crate::ccd::same_luid(v.adapter_luid, p.targetInfo.adapterId)).ok_or("ccd_unmatched_target")?;
+        if let Some(name) = unique_private_source(crate::ccd::source_device_name(p), &live) {
+            live.push(vdisplay::VirtualDisplayInfo { device_name: name, ..v.clone() });
+        } else {
+            fresh = false;
+        }
+    }
+    if fresh && !live.iter().any(|d| d.id == id) { return Err("ccd_pin_missing"); }
+    Ok((live, fresh))
+}
+
 /// Never authorize from cached device names, a retained menu, or an enumeration
 /// that filtered an attaching output. A separate CCD check still guards each poll.
 pub(crate) fn observe_for_private_recovery(sel: &Selection, id: &str) -> Result<RecoveryObservation, DisplayUnavailable> {
     let vd = sel.0.lock().unwrap().vdisp.clone().ok_or(DisplayUnavailable)?;
     // The menu's list_live_with_paths updates and logs cached device names.
     // Resolve only this poll's local copies; stale names never label a DXGI output.
-    let mut live = Vec::new();
-    let mut fresh = false;
-    if let Ok((paths, _)) = crate::ccd::query_active_config() {
-        let managed = vd.list();
-        // An affirmative loss here is already terminal, even if a later CCD
-        // query would catch the desktop bouncing back to a private layout.
-        if !crate::privacy::only_managed_virtual_outputs(&paths, &managed) {
-            return Err(DisplayUnavailable);
-        }
-        fresh = true;
-        for p in paths {
-            let v = managed.iter().find(|v| v.target_id == p.targetInfo.id
-                && crate::ccd::same_luid(v.adapter_luid, p.targetInfo.adapterId)).ok_or(DisplayUnavailable)?;
-            let name = crate::ccd::source_device_name(&p).filter(|name| !name.is_empty());
-            if let Some(name) = name
-                && !live.iter().any(|d: &vdisplay::VirtualDisplayInfo| d.device_name.eq_ignore_ascii_case(&name)) {
-                live.push(vdisplay::VirtualDisplayInfo { device_name: name, ..v.clone() });
-            } else {
-                fresh = false;
-            }
-        }
-        if fresh && !live.iter().any(|d| d.id == id) { return Err(DisplayUnavailable); }
-    }
+    let (live, fresh) = match crate::ccd::query_active_config() {
+        Ok((paths, _)) => private_displays(&vd, &paths, id).map_err(|_| DisplayUnavailable)?,
+        Err(_) => (Vec::new(), false),
+    };
     let list = enumerate_outputs(&live, &[], &[])
         .map(|found| found.into_iter().map(|f| f.desc).collect());
     Ok(classify_recovery(list, fresh, id))
@@ -665,22 +786,61 @@ fn apply_refreshed_list(sel: &Selection, paths: &[ActivePath], list: Vec<Monitor
     }
 }
 
+// Use one unfiltered CCD query for both isolation and live ID/name mapping.
+// Handoff and resume still obtain their own, later witnesses.
+fn enumerate_private(vd: Option<&VirtualDisplayManager>, id: &str) -> Result<Vec<Found>> {
+    let vd = vd.ok_or_else(|| anyhow::Error::new(DisplayUnavailable).context("open:no_vdisp"))?;
+    let (paths, _modes) = crate::ccd::query_active_config()
+        .context(DisplayUnavailable)
+        .context("open:ccd_query")?;
+    let (live, fresh) = private_displays(vd, &paths, id)
+        .map_err(|reason| anyhow::Error::new(DisplayUnavailable).context(reason).context("open:confirm_private"))?;
+    if !fresh {
+        return Err(anyhow::Error::new(DisplayUnavailable).context("open:ccd_not_fresh"));
+    }
+    let mut found = enumerate_outputs(&live, &[], &[])?;
+    // A fresh mapping has exactly one named entry per path, in CCD order.
+    for (display, path) in live.iter().zip(&paths) {
+        if let Some(f) = found.iter_mut().find(|f| f.desc.id == display.id) {
+            let src = path.sourceInfo;
+            (f.desc.dpi_percent, f.desc.dpi_min_percent, f.desc.dpi_max_percent) =
+                crate::ccd::query_monitor_dpi_info(src.adapterId, src.id).unwrap_or_default();
+        }
+    }
+    Ok(found)
+}
+
 /// Opens the display to stream, reusing `cached_gpu` when the target display is
 /// driven by the same graphics adapter (saves ~120-200 ms of D3D11 device creation
 /// when switching between monitors on the same GPU).
 pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(IDXGIOutput1, RECT, Option<Arc<AtomicBool>>)> {
-    let vdisp = sel.0.lock().unwrap().vdisp.clone();
-    let (found, paths) = enumerate(vdisp.as_ref())?;
-    let list: Vec<MonitorDesc> = found.iter().map(|f| f.desc.clone()).collect();
+    let (vdisp, private_id, bind_receipt) = {
+        let s = sel.0.lock().unwrap();
+        (s.vdisp.clone(), s.private_id.clone(), s.bind_receipt.clone())
+    };
+    let displays = match &private_id {
+        Some(id) => enumerate_private(vdisp.as_ref(), id).map(|found| (found, Vec::new())),
+        None => enumerate(vdisp.as_ref()),
+    };
     let mut s = sel.0.lock().unwrap();
-    let private_id = s.private_id.clone();
+    if !s.same_pin(private_id.as_deref(), bind_receipt.as_ref()) {
+        return Err(anyhow::Error::msg(DisplayPending));
+    }
+    let (mut found, paths) = displays.inspect_err(|e| {
+        if e.is::<DisplayUnavailable>() { s.private_lost(); }
+    })?;
+    let list: Vec<MonitorDesc> = found.iter().map(|f| f.desc.clone()).collect();
     let selected = if let Some(id) = &private_id {
-        let index = private_index(&list, id).inspect_err(|_| {
-            if list.iter().any(|m| !m.is_virtual) {
+        let index = private_index(&list, id).map_err(|e| {
+            s.private_lost();
+            let reason = if list.iter().any(|m| !m.is_virtual) {
                 log!("privacy: unmanaged display in active DXGI outputs");
+                "open:dxgi_unmanaged"
             } else {
                 log!("privacy: pinned virtual display missing from DXGI outputs");
-            }
+                "open:dxgi_pin_missing"
+            };
+            anyhow::Error::new(e).context(reason)
         })?;
         Some((index, false))
     } else if sel.1 {
@@ -729,43 +889,36 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
         bottom: m.y + m.height as i32,
     };
     log!("streaming display {}/{} ({})", i + 1, list.len(), m.name);
-    let reprobe = s.switch || s.list != list || s.warp_factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool());
+    let reprobe = s.switch || s.list != list;
+    let warp_factory = s.warp_factory.clone();
     s.list = list;
     s.current = i;
     s.switch = false;
     s.checked = Some(Instant::now());
-    let f = &found[i];
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-        let adapter = factory
-            .EnumAdapters1(f.adapter)
-            .context("display adapter went away")?;
-        let output = adapter.EnumOutputs(f.output).context("display went away")?;
+    drop(s);
+
+    let f = found.swap_remove(i);
+    if !output_matches(unsafe { f.output.GetDesc()? }, &f.desc.name, Some(f.monitor)) {
+        log!("capture: output detached or its name/monitor handle changed");
         if sel.is_detached() || private_id.is_some() {
-            // Adapter/output indices can change between the two enumerations.
-            let desc = output.GetDesc()?;
-            if !desc.AttachedToDesktop.as_bool() || desc.Monitor.is_invalid() || desc.Monitor != f.monitor ||
-                crate::capture::device_name(&output.cast()?)? != f.desc.name {
-                log!("capture: pinned output detached or its name/monitor handle changed");
-                return Err(DisplayUnavailable.into());
-            }
+            return Err(anyhow::Error::new(DisplayUnavailable).context("open:output_mismatch"));
         }
-        if let Some(id) = &private_id {
-            confirm_private_source(vdisp.as_ref(), id, &f.desc.name)?;
-        }
-        let bind_receipt = s.bind_receipt.clone();
-        drop(s);
-        let target_luid = adapter.GetDesc1()?.AdapterLuid;
+        return Err(anyhow::Error::msg(DisplayPending));
+    }
+    unsafe {
+        let reprobe = reprobe || warp_factory.is_some_and(|factory| !factory.IsCurrent().as_bool());
+        let target_luid = f.adapter.GetDesc1()?.AdapterLuid;
         let can_reuse = cached_gpu.as_ref().is_some_and(|g| {
             g.target_luid == target_luid && !(g.is_warp && reprobe)
                 && g.device.GetDeviceRemovedReason().is_ok()
         });
         if !can_reuse {
-            let gpu = Gpu::new_or_warp(adapter)?;
-            sel.0.lock().unwrap().warp_factory = gpu.is_warp.then_some(factory);
+            let gpu = Gpu::new_or_warp(f.adapter)?;
+            let factory = gpu.is_warp.then_some(f.factory);
+            let _old = std::mem::replace(&mut sel.0.lock().unwrap().warp_factory, factory);
             *cached_gpu = Some(gpu);
         }
-        Ok((output.cast()?, rect, bind_receipt))
+        Ok((f.output, rect, bind_receipt))
     }
 }
 
@@ -962,7 +1115,7 @@ pub fn switch_pending(sel: &Selection) -> bool {
 pub enum ReopenCheck {
     None,
     Changed,
-    PrivateSourceLost,
+    PrivateSourceLost(&'static str),
 }
 
 /// Called often by the capture loop: reports whether it should reopen because
@@ -983,8 +1136,8 @@ pub fn should_reopen(sel: &Selection) -> ReopenCheck {
         (s.vdisp.clone(), verify)
     };
     // A clone can change CCD topology while leaving DXGI's display list unchanged.
-    if let Some(name) = &verify_source && sel.verify_private_sibling_output(name).is_err() {
-        return ReopenCheck::PrivateSourceLost;
+    if let Some(name) = &verify_source && let Err(reason) = sel.verify_private_output_reason(name) {
+        return ReopenCheck::PrivateSourceLost(reason);
     }
     if vdisp.as_ref().is_some_and(|m| m.is_attaching()) {
         return ReopenCheck::None;
@@ -1113,6 +1266,18 @@ mod tests {
     }
 
     #[test]
+    fn issue68_detached_retry_requires_the_committed_pin_not_a_pending_request() {
+        let sel = Selection::detached("a".into());
+        assert_eq!(sel.detached_output(), None);
+        sel.0.lock().unwrap().list = vec![vmon("DISPLAY1", "a", 1)];
+        assert_eq!(sel.detached_output(), Some(("a".into(), "DISPLAY1".into())));
+        sel.protect_sibling("a", "main", "owner", true);
+        assert_eq!(sel.detached_output(), Some(("a".into(), "DISPLAY1".into())));
+        sel.request_reopen();
+        assert_eq!(sel.detached_output(), None);
+    }
+
+    #[test]
     fn issue68_recovery_rejects_stale_mapping_and_distinguishes_pending_from_empty() {
         use RecoveryObservation::*;
         let target = vmon("DISPLAY1", "pinned", 1);
@@ -1123,6 +1288,101 @@ mod tests {
         assert!(matches!(classify(Ok(vec![vmon("DISPLAY1", "different", 1)])), PinMissing));
         assert!(matches!(classify_recovery(Ok(vec![target.clone()]), false, "pinned"), StaleMapping));
         assert!(matches!(classify(Ok(vec![target])), Ready(name) if name == "DISPLAY1"));
+    }
+
+    #[test]
+    fn issue68_reverify_revokes_only_the_failed_pin_even_after_a_mixed_refresh() {
+        let sel = Selection::default();
+        let a = vmon("DISPLAY1", "a", 1);
+        let b = vmon("DISPLAY2", "b", 2);
+        apply_refreshed_list(&sel, &[], vec![a.clone(), b.clone()]);
+        sel.protect("a".into(), false);
+        sel.switch_private_primary(1, |_, _, _| Ok(true)).unwrap();
+        let receipt = sel.0.lock().unwrap().bind_receipt.clone().unwrap();
+        sel.switch_private_primary(0, |_, _, _| Ok(true)).unwrap();
+        sel.switch_private_primary(1, |_, _, _| Ok(true)).unwrap();
+        assert!(sel.finish_reverify(Some("b"), Some(&receipt), false).unwrap_err().is::<DisplayUnavailable>());
+        assert!(switch_pending(&sel));
+        assert_eq!(sel.0.lock().unwrap().list.len(), 2);
+        let current = {
+            let mut s = sel.0.lock().unwrap();
+            s.switch = false;
+            s.bind_receipt.clone()
+        };
+        apply_refreshed_list(&sel, &[], vec![a, b]);
+        apply_refreshed_list(&sel, &[], vec![mon("physical", 0, true)]);
+        assert!(switch_pending(&sel));
+        let witness = sel.verify_private_sibling_output("DISPLAY2");
+        assert!(witness.is_err(), "no display manager, so no valid witness");
+        assert!(sel.finish_reverify(Some("b"), current.as_ref(), witness.is_ok()).unwrap_err().is::<DisplayUnavailable>());
+        let s = sel.0.lock().unwrap();
+        assert!(!s.switch && s.list.is_empty() && s.current == 0);
+        assert!(s.same_pin(Some("b"), current.as_ref()));
+    }
+
+    #[test]
+    fn issue68_private_mapping_rejects_unnamed_and_cloned_sources() {
+        let live = [vdisplay::VirtualDisplayInfo {
+            slot: 1, id: "a".into(), guid: Default::default(), device_name: "DISPLAY1".into(),
+            adapter_luid: Default::default(), target_id: 1, width: 1920, height: 1080, hz: 60,
+            dpi_percent: 100, kind: vdisplay::DisplayKind::Temporary, source: vdisplay::DisplaySource::Local,
+            peer_slot: 0, expires_at: None,
+        }];
+        for name in [None, Some(""), Some("DISPLAY1"), Some("display1")] {
+            assert!(unique_private_source(name.map(str::to_owned), &live).is_none());
+        }
+        assert_eq!(unique_private_source(Some("DISPLAY2".into()), &live).as_deref(), Some("DISPLAY2"));
+    }
+
+    #[test]
+    fn issue68_same_gdi_name_cannot_replace_the_opened_monitor_handle() {
+        use windows::Win32::Graphics::{Dxgi::DXGI_OUTPUT_DESC, Gdi::HMONITOR};
+        let original = HMONITOR(1usize as *mut _);
+        let mut d = DXGI_OUTPUT_DESC { AttachedToDesktop: true.into(), Monitor: original, ..Default::default() };
+        for (c, value) in d.DeviceName.iter_mut().zip("DISPLAY1".encode_utf16()) { *c = value; }
+        assert!(output_matches(d, "DISPLAY1", Some(original)));
+        d.Monitor = HMONITOR(2usize as *mut _);
+        assert!(!output_matches(d, "DISPLAY1", Some(original)));
+    }
+
+    #[test]
+    fn issue68_plain_detached_needs_fresh_id_selection_even_when_dxgi_matches() {
+        let sel = Selection::detached("a".into());
+        assert!(!sel.finish_reverify(None, None, true).unwrap());
+        assert!(sel.finish_reverify(None, None, false).unwrap_err().is::<DisplayUnavailable>());
+        sel.protect_sibling("a", "main", "owner", false);
+        assert!(!sel.is_plain_detached());
+        assert!(sel.finish_reverify(Some("a"), None, true).unwrap());
+        assert!(sel.finish_reverify(Some("a"), None, false).unwrap_err().is::<DisplayUnavailable>());
+    }
+
+    #[test]
+    fn issue68_expired_switch_requires_a_different_explicit_selection() {
+        let sel = Selection::default();
+        apply_refreshed_list(&sel, &[], vec![mon("a", 0, true), mon("b", 1920, false)]);
+        assert!(!sel.take_expired_switch());
+        assert!(!switch_pending(&sel));
+        assert!(select(&sel, 1).unwrap());
+        assert!(sel.take_expired_switch());
+        assert!(switch_pending(&sel));
+        assert!(!select(&sel, 0).unwrap());
+        assert!(!sel.take_expired_switch());
+        assert!(!switch_pending(&sel));
+        sel.protect("private".into(), true);
+        assert!(!sel.take_expired_switch());
+        assert!(!switch_pending(&sel));
+    }
+
+    #[test]
+    fn issue68_missing_private_witness_consumes_only_the_failed_switch() {
+        let sel = Selection::default();
+        sel.protect("a".into(), true);
+        let mut gpu = None;
+        let error = open_with_gpu(&sel, &mut gpu).unwrap_err();
+        assert!(error.is::<DisplayUnavailable>());
+        assert_eq!(sel.private_primary().as_deref(), Some("a"));
+        assert!(!switch_pending(&sel));
+        assert!(!sel.touch_output_ready(RECT::default(), true));
     }
 
     #[test]
@@ -1406,5 +1666,21 @@ mod tests {
         assert!(is_attaching_unregistered_output(false, r"\\.\display2", &attaching));
         assert!(!is_attaching_unregistered_output(false, r"\\.\DISPLAY1", &attaching));
         assert!(!is_attaching_unregistered_output(true, r"\\.\DISPLAY2", &attaching));
+    }
+
+    #[test]
+    fn issue68_private_error_context_preserves_display_unavailable_and_reason() {
+        let err = anyhow::Error::new(DisplayUnavailable)
+            .context("ccd_pin_missing")
+            .context("should_reopen");
+        assert!(err.is::<DisplayUnavailable>());
+        let formatted = format!("{err:#}");
+        assert!(formatted.contains("should_reopen") && formatted.contains("ccd_pin_missing"),
+            "missing diagnostic context: {formatted}");
+
+        let sel = Selection::default();
+        sel.0.lock().unwrap().private_id = Some("uuid-priv".into());
+        assert_eq!(sel.verify_private_output_reason(r"\\.\DISPLAY1"), Err("no_vdisp"));
+        assert!(matches!(sel.verify_private_sibling_output(r"\\.\DISPLAY1"), Err(DisplayUnavailable)));
     }
 }

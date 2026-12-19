@@ -118,6 +118,7 @@ struct SessionToolbar: View {
 
     private var backButton: some View {
         Button {
+            playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
             onTouch()
             model.returnToHub()
         } label: {
@@ -154,6 +155,7 @@ struct SessionToolbar: View {
 
     private var keyboardButton: some View {
         Button {
+            playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
             onTouch()
             onKeyboard()
         } label: {
@@ -167,6 +169,7 @@ struct SessionToolbar: View {
 
     private var moreMenu: some View {
         Button {
+            playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
             onTouch()
             model.setSessionSheetPresented(true)
             showingOptions = true
@@ -225,6 +228,15 @@ struct SessionToolbar: View {
                     Toggle("只走中转", isOn: relayOnlyBinding)
                 }
                 Toggle("显示帧率与延迟", isOn: statsHudBinding)
+                NavigationLink {
+                    Form {
+                        TouchFeedbackSection(model: model)
+                    }
+                    .navigationTitle(model.tr("触控与反馈", "Touch & Feedback"))
+                    .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    Label(model.tr("触控与反馈", "Touch & Feedback"), systemImage: "hand.tap")
+                }
                 Button {
                     rotateAfterDismiss = true
                     showingOptions = false
@@ -389,11 +401,13 @@ struct SessionToolbar: View {
     }
 
     private func toggleTouchMode() {
+        playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
         onTouch()
         model.setTouchMode(model.touchMode == .trackpad ? .direct : .trackpad)
     }
 
     private func resetZoom() {
+        playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
         onTouch()
         screen.resetZoom()
     }

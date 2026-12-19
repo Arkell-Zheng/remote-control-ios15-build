@@ -18,14 +18,16 @@ use iroh::{
 };
 use rc_ident::proof::{DeviceProof, unix_now};
 use rc_net::net::{FastRtt, PathKind, has_self_hosted_relay, public_index, public_relays, selected_path, self_hosted_relays, transport_config};
+#[cfg(test)]
 use rc_net::read_msg;
+use rc_net::frame::read_msg_into;
 use rc_net::select::same_relay;
 use rc_proto::{
     i18n::{is_english, tr, tr_for},
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
+        CLOSE_STOPPED, CLOSE_TAKEN_OVER, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
         HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX,
         STREAM_CLIPBOARD,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
@@ -67,6 +69,8 @@ pub trait Callback: Send + Sync + 'static {
     fn on_cursor_use(&self, session_token: u64, id: i32);
     fn on_cursor_hidden(&self, session_token: u64);
     fn on_cursor_meta(&self, session_token: u64, kind: i32);
+    /// A reply for a tap, or (seq, field) = (0, 0) to clear state on same-token takeover.
+    fn on_ime_target(&self, _token: u64, _seq: u32, _field: u32) {}
     fn on_cursor_pos(&self, session_token: u64, visible: bool, x: i32, y: i32);
     // Optional on platforms that do not implement game mouse (e.g. the iOS C callback).
     fn on_relative_mouse(&self, _session_token: u64, _active: bool) {}
@@ -481,6 +485,7 @@ fn close_reason_text_for(err: &ConnectionError, en: bool) -> String {
         ),
         CLOSE_SHUTDOWN => tr_for(en, "对方电脑正在关机或重启", "The computer is shutting down or restarting."),
         CLOSE_STOPPED => tr_for(en, "对方电脑的远控程序已关闭", "Remote Control is closed on the computer."),
+        CLOSE_TAKEN_OVER => tr_for(en, "已被另一台设备接管", "Taken over by another device."),
         CLOSE_DENIED => tr_for(en, "电脑端未允许此连接", "The computer denied this connection."),
         CLOSE_NO_ANSWER => tr_for(en, "电脑端未确认连接请求", "The computer did not confirm the connection request."),
         CLOSE_LOCKED => tr_for(
@@ -678,7 +683,7 @@ impl Peer {
 
     /// A new 线路 and the host dialed over it. The endpoint is closed (not
     /// just dropped) on failure: the next one has the same key.
-    async fn connect(&self, relay_only: bool, display_override: Option<&str>) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
+    async fn connect(&self, relay_only: bool, display_override: Option<&str>, rejoin: bool) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
         let mut line = self.open(relay_only).await.map_err(DialErr::Retry)?;
         let limit = if relay_only {
             Duration::from_secs(10)
@@ -686,7 +691,7 @@ impl Peer {
             Duration::from_secs(12)
         };
         let deadline = tokio::time::Instant::now() + limit;
-        let mut result = self.dial(&line, limit, display_override).await;
+        let mut result = self.dial(&line, limit, display_override, rejoin).await;
         // The lobby can be rebuilt even during the first Hello. Retry only
         // this interruption, retaining the requested display and dial budget.
         while line.shared && matches!(result, Err(DialErr::EndpointClosed)) {
@@ -694,7 +699,7 @@ impl Peer {
                 tokio::time::sleep(rejoin_backoff(1)).await;
                 let Some(ep) = (self.lobby)() else { return Err(DialErr::EndpointClosed) };
                 line.ep = ep;
-                self.dial(&line, deadline.saturating_duration_since(tokio::time::Instant::now()), display_override).await
+                self.dial(&line, deadline.saturating_duration_since(tokio::time::Instant::now()), display_override, rejoin).await
             }).await.map_err(|_| DialErr::Retry(tr("线路重建超时", "Route rebuild timed out.").into()))?;
         }
         match result {
@@ -707,7 +712,7 @@ impl Peer {
     }
 
     /// Dials the host over `line` and sends the hello; `line` stays open on failure.
-    async fn dial(&self, line: &Line, limit: Duration, display_override: Option<&str>) -> Result<(Connection, SendStream, RecvStream), DialErr> {
+    async fn dial(&self, line: &Line, limit: Duration, display_override: Option<&str>, rejoin: bool) -> Result<(Connection, SendStream, RecvStream), DialErr> {
         let (addrs, own_relays, extra_relays) = (self.candidates)();
         let (own_relays, extra_relays) = (&own_relays, &extra_relays);
         let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if line.relay_only {
@@ -807,6 +812,7 @@ impl Peer {
 
         let vs = self.view_state.lock().unwrap().clone();
         let mut vdisplay = (self.vdisplay.build_hello)();
+        vdisplay.rejoin = rejoin;
         if let Some(id) = display_override {
             vdisplay.last_display_id = id.to_owned();
             // An explicit selection is not a request to create a replacement if it disappears.
@@ -892,7 +898,7 @@ const HOST_SILENT: Duration = Duration::from_secs(6);
 /// 18 s covers the macOS host's 15 s wake-recovery budget plus connection margin.
 const REJOIN_INFO_WAIT: Duration = Duration::from_secs(18);
 /// How long to wait once the host sent `Waiting` (asking its user to accept).
-const WAITING_INFO_WAIT: Duration = Duration::from_secs(40);
+const WAITING_INFO_WAIT: Duration = Duration::from_secs(55);
 
 /// Per transport, not per window: old queued pixels and control traffic cannot prove video.
 #[derive(Default)]
@@ -921,6 +927,11 @@ fn silence_limit(live: bool, consent: bool) -> Duration {
         REJOIN_INFO_WAIT
     }
 }
+
+fn host_silent(last_heard: tokio::time::Instant, now: tokio::time::Instant, live: bool, consent: bool) -> bool {
+    now.duration_since(last_heard) >= silence_limit(live, consent)
+}
+
 /// How long a session is dialed again before it gives up.
 const REJOIN_FOR: Duration = Duration::from_secs(45);
 
@@ -999,7 +1010,7 @@ async fn rejoin(
         if remaining.is_zero() {
             return Err(tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.").into());
         }
-        match peer.dial(line, REDIAL_LIMIT.min(remaining), None).await {
+        match peer.dial(line, REDIAL_LIMIT.min(remaining), None, true).await {
             Ok(parts) => return Ok(parts),
             Err(DialErr::Fatal(e)) => return Err(e),
             Err(DialErr::EndpointClosed) => tracing::info!("rejoin try {tries}: endpoint closed"),
@@ -1122,7 +1133,9 @@ impl Drop for FrameQueueCloseGuard {
 /// the control stream (`STREAM_AUX`). Only the control reader signals liveness.
 async fn accept_uni_loop(
     conn: Connection,
-    audio_tx: std::sync::mpsc::Sender<crate::audio::AudioPacket>,
+    audio_tx: std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
+    audio_runtime: Arc<crate::audio::AudioRuntime>,
+    audio_gen: u64,
     aux_in_tx: mpsc::UnboundedSender<Msg>,
     clip: Arc<crate::clipboard::ClipSession>,
     cb: Arc<dyn Callback>,
@@ -1132,6 +1145,7 @@ async fn accept_uni_loop(
     while let Ok(mut recv) = conn.accept_uni().await {
         while children.try_join_next().is_some() {}
         let audio_tx = audio_tx.clone();
+        let audio_runtime = audio_runtime.clone();
         let aux_in_tx = aux_in_tx.clone();
         let clip = clip.clone();
         let cb = cb.clone();
@@ -1142,9 +1156,12 @@ async fn accept_uni_loop(
             }
             match kind[0] {
                 STREAM_CLIPBOARD => clip.receive_stream(recv, cb, token).await,
-                STREAM_AUDIO => crate::audio::recv_lossless_stream(recv, audio_tx).await,
+                STREAM_AUDIO => {
+                    crate::audio::recv_bounded_lossless(recv, audio_tx, audio_runtime, audio_gen).await
+                }
                 STREAM_AUX => {
-                    while let Ok(msg) = read_msg(&mut recv).await {
+                    let mut scratch = Vec::new();
+                    while let Ok(msg) = read_msg_into(&mut recv, &mut scratch).await {
                         if !matches!(msg, Msg::AppIcon { .. } | Msg::WindowThumb { .. }) {
                             tracing::warn!("unexpected message on auxiliary stream");
                             break;
@@ -1162,6 +1179,63 @@ async fn accept_uni_loop(
     }
 }
 
+/// Compact in place so the writer can reuse its receive buffer. Only a run of
+/// absolute moves or same-axis wheels can replace the previous event and its tick.
+fn coalesce_input_batch(mut batch: Vec<Msg>) -> Vec<Msg> {
+    if batch.len() < 2 {
+        return batch;
+    }
+    let mut written = 0;
+    let mut pending_tick = None;
+    for i in 0..batch.len() {
+        let (prefix, rest) = batch.split_at_mut(i);
+        match (prefix[..written].last(), &mut rest[0]) {
+            (_, Msg::InputTick { ms }) => {
+                pending_tick = Some(*ms);
+                continue;
+            }
+            (Some(Msg::MouseMove { .. }), Msg::MouseMove { .. }) => written -= 1,
+            (Some(Msg::Wheel { delta, horizontal }), Msg::Wheel { delta: next, horizontal: axis })
+                if horizontal == axis =>
+            {
+                // Keep a zero sum: it still separates moves and opposite-axis wheels.
+                *next = delta.saturating_add(*next);
+                written -= 1;
+            }
+            _ => {}
+        }
+        if let Some(ms) = pending_tick.take() {
+            // When the run was extended, replace its old tick with the latest.
+            if matches!(prefix[..written].last(), Some(Msg::InputTick { .. })) {
+                written -= 1;
+            }
+            prefix[written] = Msg::InputTick { ms };
+            written += 1;
+        }
+        batch.swap(written, i);
+        written += 1;
+    }
+    // recv_many can split a tick from the input at the start of the next batch.
+    if let Some(ms) = pending_tick {
+        batch[written] = Msg::InputTick { ms };
+        written += 1;
+    }
+    batch.truncate(written);
+
+    // Deduplicate only after the retained events have their final ticks. As in
+    // encode_stamped_batch, Throttle can reset the host's input guard.
+    let mut last_tick = None;
+    batch.retain(|msg| match msg {
+        Msg::InputTick { ms } => last_tick.replace(*ms) != Some(*ms),
+        Msg::Throttle { .. } => {
+            last_tick = None;
+            true
+        }
+        _ => true,
+    });
+    batch
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_conn_tasks(
     conn: &Connection,
@@ -1169,7 +1243,8 @@ fn spawn_conn_tasks(
     mut recv: RecvStream,
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     frame_q: &Arc<FrameQueue>,
-    audio_tx: &std::sync::mpsc::Sender<crate::audio::AudioPacket>,
+    audio_tx: &std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
+    audio_runtime: &Arc<crate::audio::AudioRuntime>,
     away: &Arc<watch::Sender<bool>>,
     cb: &Arc<dyn Callback>,
     token: u64,
@@ -1184,6 +1259,7 @@ fn spawn_conn_tasks(
         let mut wire = Vec::with_capacity(256);
         // Mobile already enqueues InputTick; batch only ready messages, without retiming them.
         while out_rx.recv_many(&mut batch, 16).await > 0 {
+            batch = coalesce_input_batch(batch);
             wire.clear();
             encode_stamped_batch(&mut wire, batch.drain(..).map(StampedMsg::plain));
             if send.write_all(&wire).await.is_err() {
@@ -1193,7 +1269,8 @@ fn spawn_conn_tasks(
     });
 
     let reader = tokio::spawn(async move {
-        while let Ok(msg) = read_msg(&mut recv).await {
+        let mut scratch = Vec::new();
+        while let Ok(msg) = read_msg_into(&mut recv, &mut scratch).await {
             if inbound_tx.send(msg).is_err() {
                 break;
             }
@@ -1259,9 +1336,19 @@ fn spawn_conn_tasks(
             result
         },
         move |d| {
-            if let Some(frames) = rc_audio::decode_audio_datagram(&d) {
+            if let Some(frames) = rc_audio::audio_frames(&d) {
+                let mut ordered = [None, None, None];
+                let mut len = 0;
                 for f in frames {
-                    let _ = audio.send(crate::audio::AudioPacket::Opus {
+                    if len < ordered.len() {
+                        ordered[len] = Some(f);
+                        len += 1;
+                    }
+                }
+                // Enqueue newest/primary first so a tight queue never drops it for older RED copies.
+                for f in ordered[..len].iter_mut().rev().filter_map(Option::take) {
+                    // A late datagram is disposable; never stall video ACKs for audio.
+                    let _ = audio.try_send(crate::audio::AudioPacket::Opus {
                         seq: f.seq,
                         ch: f.ch,
                         payload: f.payload,
@@ -1274,9 +1361,12 @@ fn spawn_conn_tasks(
         |_| {},
     ));
 
+    let audio_gen = audio_runtime.generation();
     let uni_tasks = tokio::spawn(accept_uni_loop(
         conn.clone(),
         audio_tx.clone(),
+        audio_runtime.clone(),
+        audio_gen,
         aux_in_tx,
         clip.clone(),
         cb.clone(),
@@ -1324,7 +1414,7 @@ async fn run_session(
     // The explicit target applies to this first connection (including its dial fallback),
     // not to normal route changes or redials after the picture is confirmed.
     let display_override = initial_display.lock().unwrap().as_ref().map(|d| d.id.clone());
-    let first = peer.connect(cur_relay_only, display_override.as_deref()).await;
+    let first = peer.connect(cur_relay_only, display_override.as_deref(), false).await;
 
     let (mut line, mut conn, send, recv) = match first {
         Ok(parts) => parts,
@@ -1333,7 +1423,7 @@ async fn run_session(
             // fall back automatically to Auto route so the user is never locked out.
             cb.on_route_changed(token, false);
             cb.on_notice(token, tr("中转连接失败，已自动切回自动线路", "Relay connection failed. Switched back to automatic routing."));
-            match peer.connect(false, display_override.as_deref()).await {
+            match peer.connect(false, display_override.as_deref(), false).await {
                 Ok(parts) => parts,
                 Err(err2) => {
                     if !cancel.load(Ordering::Relaxed) {
@@ -1368,6 +1458,8 @@ async fn run_session(
     if let Err(err) = std::thread::Builder::new()
         .name("rc-frame-cb".into())
         .spawn(move || {
+            #[cfg(target_os = "android")]
+            crate::audio::set_thread_nice(-4);
             while let Some(d) = frame_q_rx.pop() {
                 if cancel_frame.load(Ordering::Relaxed) {
                     break;
@@ -1397,7 +1489,7 @@ async fn run_session(
     }
 
     // Dedicated OS audio decode/jitter/output worker so platform audio output never stalls QUIC.
-    let (audio_tx, audio_rx) = std::sync::mpsc::channel::<crate::audio::AudioPacket>();
+    let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<crate::audio::AudioPacket>(32);
     crate::audio::spawn_audio_worker(
         audio_rx,
         peer.audio.runtime.clone(),
@@ -1414,6 +1506,7 @@ async fn run_session(
         &ctrl_tx,
         &frame_q,
         &audio_tx,
+        &peer.audio.runtime,
         &peer.away,
         &cb,
         token,
@@ -1504,8 +1597,7 @@ async fn run_session(
             LoopEvent::SwitchRoute(None) => break,
             LoopEvent::Watch => {
                 let now = tokio::time::Instant::now();
-                let deadline = last_heard + silence_limit(live, consent);
-                if now >= deadline {
+                if host_silent(last_heard, now, live, consent) {
                     tracing::info!(
                         "nothing from the host for {:.1} s: redialing",
                         now.saturating_duration_since(last_heard).as_secs_f64()
@@ -1519,7 +1611,7 @@ async fn run_session(
                     line.close().await;
                     return;
                 } else {
-                    silence.as_mut().reset(deadline);
+                    silence.as_mut().reset(last_heard + silence_limit(live, consent));
                 }
             }
             LoopEvent::SwitchRoute(Some(mut want)) => {
@@ -1552,7 +1644,7 @@ async fn run_session(
                 // Closed first: a 只走中转 line's next endpoint has the same key.
                 line.close().await;
 
-                let parts = match peer.connect(want, None).await {
+                let parts = match peer.connect(want, None, true).await {
                     Ok(parts) => {
                         cb.on_route_changed(token, want);
                         cb.on_notice(token, if want {
@@ -1574,7 +1666,7 @@ async fn run_session(
                         let fallback = !want;
                         cb.on_route_changed(token, fallback);
                         cb.on_notice(token, tr("切换线路失败，正在恢复原线路…", "Route switch failed. Restoring the previous route…"));
-                        peer.connect(fallback, None).await
+                        peer.connect(fallback, None, true).await
                     }
                 };
                 match parts {
@@ -1789,6 +1881,7 @@ async fn run_session(
                 Msg::CursorHidden => {
                     cb.on_cursor_hidden(token);
                 }
+                Msg::ImeTarget { seq, field } => cb.on_ime_target(token, seq, field),
                 Msg::CursorMeta { kind } => {
                     cb.on_cursor_meta(token, kind as i32);
                 }
@@ -1902,9 +1995,12 @@ async fn run_session(
 
         // A new connection (redialed or another line).
         let Some((new_conn, new_send, new_recv)) = fresh else { continue };
-        // Abort is asynchronous: wait for the old producer before clearing its frames.
+        // Abort is asynchronous: wait for the old producers before clearing their queues.
         if let Err(err) = (&mut tasks.video).await && !err.is_cancelled() {
             tracing::error!(%err, "old video receiver failed during takeover");
+        }
+        if let Err(err) = (&mut tasks.uni_tasks).await && !err.is_cancelled() {
+            tracing::error!(%err, "old uni-stream receiver failed during takeover");
         }
         frame_q.clear();
         reset_takeover_ui(cb.as_ref(), token, &mut hint);
@@ -1920,7 +2016,7 @@ async fn run_session(
         last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
-        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away, &cb, token);
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -1951,6 +2047,7 @@ fn reset_takeover_ui(cb: &dyn Callback, token: u64, hint: &mut u8) {
         cb.on_hint(token, HINT_NONE as i32, "");
     }
     cb.on_cursor_pos(token, false, 0, 0);
+    cb.on_ime_target(token, 0, 0);
 }
 
 /// Throttle messages in the mobile command queue wake the writer; their
@@ -2139,6 +2236,93 @@ fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn coalesce_same_axis_wheels_under_the_latest_tick() {
+        use Msg::{InputTick, Wheel};
+        let batch = vec![
+            InputTick { ms: 1 }, Wheel { delta: 2, horizontal: false },
+            InputTick { ms: 2 }, Wheel { delta: -1, horizontal: false },
+            InputTick { ms: 3 }, Wheel { delta: 4, horizontal: false },
+        ];
+        assert_eq!(coalesce_input_batch(batch), vec![
+            InputTick { ms: 3 }, Wheel { delta: 5, horizontal: false },
+        ]);
+    }
+
+    #[test]
+    fn coalesce_preserves_axis_changes_and_cancelled_wheel_barriers() {
+        use Msg::{InputTick, Wheel};
+        let batch = vec![
+            Wheel { delta: 1, horizontal: false },
+            InputTick { ms: 2 }, Wheel { delta: 2, horizontal: true },
+            InputTick { ms: 3 }, Wheel { delta: -2, horizontal: true },
+            InputTick { ms: 4 }, Wheel { delta: 3, horizontal: false },
+        ];
+        assert_eq!(coalesce_input_batch(batch), vec![
+            Wheel { delta: 1, horizontal: false },
+            InputTick { ms: 3 }, Wheel { delta: 0, horizontal: true },
+            InputTick { ms: 4 }, Wheel { delta: 3, horizontal: false },
+        ]);
+    }
+
+    #[test]
+    fn coalesce_never_crosses_other_input_or_control_messages() {
+        use Msg::{InputTick, MouseMove, Wheel};
+        for barrier in [
+            Msg::MouseButton { button: 1, down: true }, Msg::Key { scan: 29, down: false },
+            Msg::MouseDelta { dx: 1, dy: 2 }, Msg::ReleaseAll, Msg::Ping { t_us: 4 },
+        ] {
+            for event in [Wheel { delta: 1, horizontal: false }, MouseMove { x: 8, y: 9 }] {
+                let batch = vec![
+                    InputTick { ms: 1 }, event.clone(),
+                    InputTick { ms: 2 }, barrier.clone(),
+                    InputTick { ms: 3 }, event,
+                ];
+                assert_eq!(coalesce_input_batch(batch.clone()), batch);
+            }
+        }
+    }
+
+    #[test]
+    fn coalesce_moves_keep_last_position_and_a_split_trailing_tick() {
+        use Msg::{InputTick, MouseMove, Wheel};
+        let batch = vec![
+            InputTick { ms: u32::MAX }, MouseMove { x: 1, y: 2 },
+            InputTick { ms: 0 }, MouseMove { x: 3, y: 4 },
+            Wheel { delta: 1, horizontal: true },
+            MouseMove { x: 5, y: 6 }, MouseMove { x: 7, y: 8 },
+            InputTick { ms: 1 },
+        ];
+        assert_eq!(coalesce_input_batch(batch), vec![
+            InputTick { ms: 0 }, MouseMove { x: 3, y: 4 },
+            Wheel { delta: 1, horizontal: true }, MouseMove { x: 7, y: 8 },
+            InputTick { ms: 1 },
+        ]);
+    }
+
+    #[test]
+    fn coalesce_deduplicates_ticks_until_throttle_resets_the_guard() {
+        use Msg::{InputTick, MouseButton, MouseMove, Throttle};
+        let batch = vec![
+            InputTick { ms: 7 }, InputTick { ms: 7 }, MouseMove { x: 1, y: 2 },
+            InputTick { ms: 7 }, MouseButton { button: 0, down: true },
+            Throttle { fps: 0 }, InputTick { ms: 7 }, MouseButton { button: 0, down: false },
+        ];
+        assert_eq!(coalesce_input_batch(batch), vec![
+            InputTick { ms: 7 }, MouseMove { x: 1, y: 2 }, MouseButton { button: 0, down: true },
+            Throttle { fps: 0 }, InputTick { ms: 7 }, MouseButton { button: 0, down: false },
+        ]);
+    }
+
+    #[test]
+    fn coalesce_wheels_saturate_in_arrival_order() {
+        let wheel = |delta| Msg::Wheel { delta, horizontal: true };
+        for (limit, step) in [(i16::MAX, 1), (i16::MIN, -1)] {
+            let batch = vec![wheel(limit), wheel(step), wheel(-step)];
+            assert_eq!(coalesce_input_batch(batch), vec![wheel(limit - step)]);
+        }
+    }
+
     fn test_net_hook() -> NetHook {
         NetHook {
             create_session_endpoint: Arc::new(|secret, _own, _extra, relay_only, _proof| {
@@ -2294,7 +2478,7 @@ mod tests {
             let conn = host.accept().await.unwrap().await.unwrap();
             let (_, mut recv) = conn.accept_bi().await.unwrap();
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, .. }
-                if vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
+                if !vdisplay.rejoin && vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::WatchWindows { mode: 0 }));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Audio(_)));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Throttle { fps: THROTTLE_AWAY }));
@@ -2303,7 +2487,7 @@ mod tests {
         };
         peer.throttle.store(THROTTLE_AWAY, Ordering::Relaxed);
         let (dial, (_host_conn, mut recv)) = tokio::time::timeout(Duration::from_secs(12), async {
-            tokio::join!(peer.connect(false, Some("screen-B")), read_initial)
+            tokio::join!(peer.connect(false, Some("screen-B"), false), read_initial)
         }).await.unwrap();
         let (_line, _conn, mut send, _recv) = dial.unwrap();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -2351,6 +2535,7 @@ mod tests {
             CLOSE_BUSY,
             CLOSE_LOCKED,
             CLOSE_DISCONNECTED,
+            CLOSE_TAKEN_OVER,
             CLOSE_STOPPED,
             CLOSE_SHUTDOWN,
             CLOSE_NO_ANSWER,
@@ -2448,6 +2633,9 @@ mod tests {
             error_code: CLOSE_CAPTURE_FAILED.into(),
             reason: b"detail".as_slice().into(),
         });
+        let takeover = app_close(CLOSE_TAKEN_OVER);
+        assert_eq!(close_reason_text_for(&takeover, false), "已被另一台设备接管");
+        assert_eq!(close_reason_text_for(&takeover, true), "Taken over by another device.");
         for (en, locked, capture, unknown) in [
             (false, "已锁屏", "无法采集画面", "暂时无法发送画面"),
             (true, "is locked", "capture the screen", "can't send video"),
@@ -2506,10 +2694,25 @@ mod tests {
         assert_eq!(silence_limit(true, true), HOST_SILENT);
     }
 
+    #[test]
+    fn waiting_silence_expires_55_seconds_after_the_last_control_message() {
+        let waiting = tokio::time::Instant::now();
+        let at = |seconds| waiting + Duration::from_secs(seconds);
+        let silent = |last_control, now| host_silent(last_control, now, false, true);
+        assert!(!silent(waiting, at(40)));
+        assert!(silent(waiting, at(55)));
+
+        let control = at(40);
+        assert!(!silent(control, at(55)));
+        assert!(!silent(control, at(95) - Duration::from_nanos(1)));
+        assert!(silent(control, at(95)));
+    }
+
     #[derive(Default)]
     struct RecordingCb {
         hints: Mutex<Vec<(u64, i32, String)>>,
         positions: Mutex<Vec<(u64, bool, i32, i32)>>,
+        ime_targets: Mutex<Vec<(u64, u32, u32)>>,
         errors: Mutex<Vec<(u64, String)>>,
         driver_statuses: Mutex<Vec<(u64, i32, String)>>,
     }
@@ -2530,6 +2733,9 @@ mod tests {
         fn on_cursor_use(&self, _: u64, _: i32) {}
         fn on_cursor_hidden(&self, _: u64) {}
         fn on_cursor_meta(&self, _: u64, _: i32) {}
+        fn on_ime_target(&self, token: u64, seq: u32, field: u32) {
+            self.ime_targets.lock().unwrap().push((token, seq, field));
+        }
         fn on_cursor_pos(&self, token: u64, visible: bool, x: i32, y: i32) {
             self.positions.lock().unwrap().push((token, visible, x, y));
         }
@@ -2589,7 +2795,7 @@ mod tests {
                 Ok(ep)
             })
         });
-        let task = tokio::spawn(async move { peer.connect(false, None).await });
+        let task = tokio::spawn(async move { peer.connect(false, None, false).await });
         let ep = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
         task.abort();
         assert!(task.await.err().unwrap().is_cancelled());
@@ -2633,12 +2839,13 @@ mod tests {
             let wake = tokio::sync::Notify::new();
             let redial = rejoin(&peer, &mut line, Rejoin::Lost, Some(false),
                 Instant::now() + REJOIN_FOR, &cancel, &slot, &wake, &cb, 1);
-            let (dial, (remote, mut control, _recv)) = tokio::join!(redial, accept);
+            let (dial, (remote, mut control, mut host_recv)) = tokio::join!(redial, accept);
+            assert!(matches!(read_msg(&mut host_recv).await.unwrap(), Msg::Hello { vdisplay, .. } if vdisplay.rejoin));
             let (conn, send, recv) = dial.unwrap();
             assert!(line.shared && !line.relay_only && slot.lock().unwrap().is_none());
             let (ctrl, _ctrl_rx) = mpsc::unbounded_channel();
-            let (audio, _audio_rx) = std::sync::mpsc::channel();
-            let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl, &Arc::new(FrameQueue::new()), &audio, &peer.away, &cb, 1);
+            let (audio, _audio_rx) = std::sync::mpsc::sync_channel(32);
+            let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
             let mut aux = remote.open_uni().await.unwrap();
             aux.write_all(&[STREAM_AUX]).await.unwrap();
             let icon = Msg::AppIcon { app_key: "app".into(), png: vec![1] }.encode();
@@ -2657,6 +2864,40 @@ mod tests {
             assert!(matches!(reason, ConnectionError::LocallyClosed));
             assert_eq!(active_rejoin(Some(&reason), false), Some(Rejoin::Lost));
             closing.await.unwrap();
+        }).await.unwrap();
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn ime_target_reaches_the_active_session_callback() {
+        let lobby = local_ep().await;
+        let mut peer = test_peer(Arc::new(move || Some(lobby.clone())));
+        let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+            .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        peer.target = host.id();
+        peer.candidates = Arc::new(move || (vec![addr], vec![], vec![]));
+        let cb = Arc::new(RecordingCb::default());
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (_route_tx, route_rx) = mpsc::unbounded_channel();
+        let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, clip_rx,
+            route_rx, Default::default(), Default::default(), Default::default(), Default::default(), cb.clone(), 99);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(session, async {
+                let conn = host.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { .. }));
+                for msg in [Msg::ImeTarget { seq: 12, field: 48 }, Msg::ImeTarget { seq: 13, field: 0 }, Msg::Ping { t_us: 42 }] {
+                    send.write_all(&msg.encode()).await.unwrap();
+                }
+                // Pong is ordered after both callbacks; no timing sleeps.
+                while read_msg(&mut recv).await.unwrap() != (Msg::Pong { t_us: 42 }) {}
+                assert_eq!(*cb.ime_targets.lock().unwrap(), [(99, 12, 48), (99, 13, 0)]);
+                conn.close(CLOSE_NOT_MET.into(), b"test finished");
+            });
         }).await.unwrap();
         host.close().await;
     }
@@ -2704,6 +2945,7 @@ mod tests {
         ctrl_tx.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl_tx.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl_tx.send(Msg::TextInput { text: "stale".into() }).unwrap();
+        ctrl_tx.send(Msg::ImeTapUp { seq: 7 }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayCreate { width: 1920, height: 1080, hz: 60, dpi_percent: 100, auto: false }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayDriverInstall).unwrap();
         ctrl_tx.send(Msg::SetMonitorDpi { monitor_id: "screen".into(), dpi_percent: 150 }).unwrap();
@@ -2711,12 +2953,7 @@ mod tests {
         ctrl_tx.send(Msg::Quality(quality.clone())).unwrap();
         ctrl_tx.send(Msg::WatchWindows { mode: 1 }).unwrap();
 
-        let rec = Arc::new(RecordingCb {
-            hints: Mutex::new(Vec::new()),
-            positions: Mutex::new(Vec::new()),
-            errors: Mutex::new(Vec::new()),
-            driver_statuses: Mutex::new(Vec::new()),
-        });
+        let rec = Arc::new(RecordingCb::default());
         let cb: Arc<dyn Callback> = rec.clone();
         let mut hint = HINT_NO_DISPLAY;
         reset_takeover_ui(cb.as_ref(), 99, &mut hint);
@@ -2727,6 +2964,7 @@ mod tests {
         reset_takeover_ui(cb.as_ref(), 99, &mut hint);
         assert_eq!(rec.hints.lock().unwrap().len(), 1);
         assert_eq!(rec.positions.lock().unwrap().as_slice(), &[(99, false, 0, 0); 2]);
+        assert_eq!(*rec.ime_targets.lock().unwrap(), [(99, 0, 0); 2]);
 
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
 
@@ -2735,7 +2973,7 @@ mod tests {
             sent.push(m);
         }
         assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. })));
-        assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll)));
+        assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll | Msg::ImeTapUp { .. })));
         assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));
         assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));

@@ -106,7 +106,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
             *sh.last_picture.lock().unwrap() = last_shown;
             drop(rs);
             super::note_first_present(true, &sh.first_present, || {
-                log!("first picture shown");
+                sh.on_first_frame();
             });
         }
     }

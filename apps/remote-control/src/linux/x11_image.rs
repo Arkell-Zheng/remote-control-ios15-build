@@ -62,8 +62,8 @@ impl<'a> Image<'a> {
         let reply = self.conn.shm_get_image(self.root, 0, 0, self.width, self.height,
             u32::MAX, ImageFormat::Z_PIXMAP.into(), self.segment, 0)?.reply()?;
         ensure!(reply.size as usize == len, "unexpected MIT-SHM row layout");
-        let mut bgra = vec![0; len];
-        self.file.read_exact_at(&mut bgra, 0)?;
+        let mut bgra = vec![0; len + 16];
+        self.file.read_exact_at(&mut bgra[..len], 0)?;
         Ok(Frame { width, height, stride, bgra })
     }
 }

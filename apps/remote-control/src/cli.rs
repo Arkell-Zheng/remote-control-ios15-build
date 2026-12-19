@@ -559,6 +559,9 @@ fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
         if state == "failed" && !err.is_empty() {
             println!("失败原因:   {err}");
         }
+        if state == "not_installed" || state == "failed" {
+            print_vdisplay_variant();
+        }
         println!("当前虚拟屏: {count} / {}", vdisplay::MAX_VIRTUAL_DISPLAYS);
         return Ok(());
     }
@@ -569,6 +572,9 @@ fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
         "虚拟屏驱动: {}",
         if installed { vdisplay_installed_label() } else { "未安装" }
     );
+    if !installed {
+        print_vdisplay_variant();
+    }
     println!("当前虚拟屏: 0 / {}（后台服务或主程序未运行）", vdisplay::MAX_VIRTUAL_DISPLAYS);
     if !cfg.displays.is_empty() {
         println!("已保存常驻屏: {} 块（启动后自动恢复）", cfg.displays.len());
@@ -576,7 +582,15 @@ fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn print_vdisplay_variant() {
+    match vdisplay_driver::selected_variant_label() {
+        Ok(label) => println!("适用驱动:   {label}"),
+        Err(e) => println!("驱动不可用: {e:#}"),
+    }
+}
+
 fn vdisplay_install() -> Result<()> {
+    vdisplay_driver::check_install_supported()?;
     let tag = vdisplay_driver_tag();
     if vdisplay_driver::driver_installed() {
         let _ = node::call("vdisplay-status");
