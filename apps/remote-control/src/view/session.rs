@@ -156,11 +156,12 @@ pub(super) fn run_connected(
 
     let input_epoch = Instant::now();
     let (stamped_tx, mut ctrl_rx) = mpsc::unbounded_channel::<StampedMsg>();
-    let ctrl_tx = CtrlTx::new(stamped_tx.clone(), input_epoch);
+    let ctrl_tx = CtrlTx::new(stamped_tx, input_epoch);
+    let plain_ctrl = ctrl_tx.clone();
     let (plain_tx, mut plain_rx) = mpsc::unbounded_channel::<Msg>();
     rt.spawn(async move {
         while let Some(m) = plain_rx.recv().await {
-            if stamped_tx.send(StampedMsg::plain(m)).is_err() {
+            if plain_ctrl.send_plain(m).is_err() {
                 break;
             }
         }

@@ -37,7 +37,8 @@ mod gpu;
 #[cfg(windows)]
 mod hdr;
 mod host;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(target_os = "macos", path = "mac/ime_target.rs")]
 mod ime_target;
 #[cfg_attr(target_os = "macos", path = "mac/inject.rs")]
 mod inject;

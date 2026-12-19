@@ -306,6 +306,7 @@ impl Control {
 #[derive(Clone, Default)]
 pub struct PrivacyController {
     op_lock: Arc<Mutex<Control>>,
+    vdisplay: Option<VirtualDisplayManager>,
 }
 
 /// An authorized inbound file session (an admitted upload, or text after
@@ -472,7 +473,7 @@ fn start_ping(control: &Arc<Mutex<Control>>, epoch: u64, mut stdin: std::process
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 let broken = stdin.write_all(b"ping\n").is_err();
                 let Some(op_lock) = control.upgrade() else { break; };
-                drop(PrivacyController { op_lock }.checked(Some((epoch, broken))));
+                drop(PrivacyController { op_lock, vdisplay: None }.checked(Some((epoch, broken))));
                 if broken { break; }
             }
             Err(_) => break,
@@ -482,8 +483,8 @@ fn start_ping(control: &Arc<Mutex<Control>>, epoch: u64, mut stdin: std::process
 }
 
 impl PrivacyController {
-    pub fn new(_key_path: PathBuf, _service: bool, _vdisplay: Option<VirtualDisplayManager>) -> Self {
-        PrivacyController::default()
+    pub fn new(_key_path: PathBuf, _service: bool, vdisplay: Option<VirtualDisplayManager>) -> Self {
+        PrivacyController { op_lock: Arc::default(), vdisplay }
     }
 
     // The first observer of a dead helper reserves Stopping. Reap outside
@@ -529,24 +530,29 @@ impl PrivacyController {
     /// Transfers active/pending privacy ownership during an authorized desktop takeover.
     pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
         if from == to { return; }
-        let mut state = self.checked(None);
-        match &mut state.cover {
-            Cover::Active(a) if a.owner_peer_id == from => {
-                a.owner_peer_id = to.to_owned();
-                state.invalidate(); // Keep the helper epoch, supersede disconnect tokens.
+        {
+            let mut state = self.checked(None);
+            match &mut state.cover {
+                Cover::Active(a) if a.owner_peer_id == from => {
+                    a.owner_peer_id = to.to_owned();
+                    state.invalidate(); // Keep the helper epoch, supersede disconnect tokens.
+                }
+                Cover::Starting { owner, cancelled, .. } if owner == from => {
+                    *cancelled = true;
+                    let generation = state.generation;
+                    let done = state.start_finished.clone();
+                    let _ = done.wait_timeout_while(state, STOP_BUDGET, |s| {
+                        s.generation == generation && matches!(s.cover, Cover::Starting { .. })
+                    }).unwrap();
+                }
+                Cover::Idle => {
+                    if state.pending_lock_peer.as_deref() == Some(from) { state.invalidate(); }
+                }
+                _ => {}
             }
-            Cover::Starting { owner, cancelled, .. } if owner == from => {
-                *cancelled = true;
-                let generation = state.generation;
-                let done = state.start_finished.clone();
-                let _ = done.wait_timeout_while(state, STOP_BUDGET, |s| {
-                    s.generation == generation && matches!(s.cover, Cover::Starting { .. })
-                }).unwrap();
-            }
-            Cover::Idle => {
-                if state.pending_lock_peer.as_deref() == Some(from) { state.invalidate(); }
-            }
-            _ => {}
+        }
+        if let Some(vd) = &self.vdisplay {
+            vd.transfer_owner(from, to);
         }
     }
 
@@ -1075,6 +1081,12 @@ mod exit_tests {
         ctrl.transfer_owner("old", "new");
         assert!(matches!(&ctrl.op_lock.lock().unwrap().cover,
             Cover::Starting { owner, cancelled: true, lock_first: true } if owner == "old"));
+
+        // Verify PrivacyController::new retains vdisplay and forwards transfer_owner without deadlocking.
+        let vd = VirtualDisplayManager::new("test".into(), PathBuf::new(), None);
+        let with_vd = PrivacyController::new(PathBuf::new(), false, Some(vd));
+        assert!(with_vd.vdisplay.is_some());
+        with_vd.transfer_owner("old", "new");
     }
 
     #[test]

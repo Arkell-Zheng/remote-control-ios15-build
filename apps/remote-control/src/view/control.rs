@@ -46,6 +46,15 @@ impl DpiRestore {
     }
 }
 
+// Info marks a new capture even if the host reused every stream parameter.
+// Serialize against reader replacement so a late Info cannot reset its successor.
+pub(super) fn reset_key_on_stream_info(ctrl: &CtrlTx, readers: &PauseStatus, reader: u64) {
+    let current = readers.reader.lock().unwrap();
+    if *current == reader {
+        *ctrl.key_stream.lock().unwrap() = None;
+    }
+}
+
 pub(super) fn spawn_ctrl_read(
     rt: &tokio::runtime::Handle,
     sh: Arc<Shared>,
@@ -91,6 +100,7 @@ pub(super) fn spawn_ctrl_read(
                         if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
                     );
                     crate::quality::set_streaming((width as u32, height as u32), s);
+                    reset_key_on_stream_info(&sh.ctrl, &sh.paused, reader);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),

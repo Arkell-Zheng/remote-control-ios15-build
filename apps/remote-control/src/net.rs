@@ -477,6 +477,11 @@ pub fn invalidate_egress_cache() {
     EGRESS_RESULT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+fn virtual_egress_label(label: &str, is_tunnel_type: bool) -> bool {
+    crate::discovery::is_virtual_adapter_label(label)
+        || crate::discovery::is_overlay_or_tun_with_tunnel(label, is_tunnel_type)
+}
+
 fn egress_snapshot() -> Vec<EgressIface> {
     let mut guard = EGRESS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, ref list)) = *guard
@@ -509,8 +514,7 @@ fn egress_snapshot() -> Vec<EgressIface> {
                 netdev::interface::types::InterfaceType::Tunnel
                     | netdev::interface::types::InterfaceType::ProprietaryVirtual
             );
-            let is_virtual = crate::discovery::is_virtual_adapter_label(&label)
-                || crate::discovery::is_overlay_or_tun_with_tunnel(&label, is_tunnel_type);
+            let is_virtual = virtual_egress_label(&label, is_tunnel_type);
             #[cfg(any(test, not(windows)))]
             let ipv4 = i.ipv4.into_iter().map(|n| (n.addr(), n.prefix_len())).collect();
             #[cfg(any(test, not(windows)))]
@@ -740,6 +744,24 @@ pub fn dial_addr(id: EndpointId, ips: &[SocketAddr], relays: &[RelayUrl]) -> End
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_named_egress_does_not_promote_virtual_interfaces() {
+        use rc_net::select::EgressKind;
+        let local = std::net::Ipv4Addr::new(192, 0, 2, 1);
+        let remote = std::net::Ipv4Addr::new(192, 0, 2, 2);
+        for name in ["en0", "utun4", "awdl0", "llw0", "anpi0", "bridge0", "ipsec0"] {
+            let label = crate::discovery::format_interface_label(name, None, None);
+            let ifaces = [EgressIface {
+                index: 1,
+                is_virtual: virtual_egress_label(&label, false),
+                ipv4: vec![(local, 24)],
+                ipv6: vec![],
+            }];
+            let expected = if name == "en0" { EgressKind::PhysicalOnLink } else { EgressKind::VirtualOverlay };
+            assert_eq!(classify_egress(local.into(), remote.into(), 0, &ifaces), expected, "{name}");
+        }
+    }
 
     #[test]
     fn egress_classifier_distinguishes_physical_on_link_overlay_and_hijacked_routes() {

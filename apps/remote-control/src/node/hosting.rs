@@ -104,6 +104,28 @@ fn wake_on_admission_is_only_for_a_new_interactive_primary() {
     assert!(!wake_on_admission(true, false, proto::CAN_DETACHED_DISPLAY));
 }
 
+#[cfg(win_mac_desktop)]
+fn restore_idle_desktop_resources(sh: &Shared, peer_id: &str) {
+    sh.privacy.restore_dpi_if_idle();
+    // Preserve any displays still needed for layout recovery.
+    if let Some(vd) = &sh.vdisplay {
+        vd.on_peer_disconnected(peer_id, &sh.privacy.restore_targets(vd));
+    }
+}
+
+#[cfg(win_mac_desktop)]
+fn finish_revoked_desktop_handoff(sh: &Shared, device: EndpointId) {
+    let peer_id = device.to_string();
+    #[cfg(windows)]
+    let result = sh.privacy.disconnect_generation(sh.privacy.session_generation(), Some(&peer_id));
+    #[cfg(target_os = "macos")]
+    let result = sh.privacy.disable_from_peer(&peer_id, true);
+    if let Err(e) = result {
+        log!("privacy: revoked takeover cleanup failed: {e:#}");
+    }
+    restore_idle_desktop_resources(sh, &peer_id);
+}
+
 #[cfg(feature = "desktop")]
 /// A desktop session request: who it is (its proof), whether it may, then the session.
 pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floor) {
@@ -144,6 +166,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         }
     };
     let (hello, allow_privacy) = admitted_desktop(hello.0, auto_accept);
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    let primary = hello.private_grant.is_none() && hello.caps & proto::CAN_DETACHED_DISPLAY == 0;
     #[cfg(linux_desktop)]
     let _ = (allow_privacy, new_slot);
     #[cfg(linux_desktop)]
@@ -159,7 +183,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             drop(st);
             conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
             #[cfg(win_mac_desktop)]
-            sh.privacy.restore_dpi_if_idle();
+            restore_idle_desktop_resources(&sh, &peer_id);
             sh.changed();
             return;
         }
@@ -211,6 +235,13 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     .await;
     #[cfg(linux_desktop)]
     crate::sessions::take_taken_over(&conn);
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    if primary && token.load(std::sync::atomic::Ordering::SeqCst) && let Some(vd) = &sh.vdisplay {
+        // The session skips normal teardown on takeover. Once actually gone,
+        // expire the old peer's remaining ordinary temporary displays. The
+        // manager rechecks live sessions and never extends an existing timer.
+        vd.on_peer_disconnected(&device.to_string(), &[]);
+    }
     sh.files.desktops.lock().unwrap().remove(&conn.stable_id());
     match r {
         Ok(()) => log!("{name} left"),
@@ -1370,6 +1401,10 @@ async fn admit_inner(
                 #[cfg(win_mac_desktop)]
                 if access == Access::Desktop {
                     sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string());
+                    if token.load(std::sync::atomic::Ordering::SeqCst) {
+                        finish_revoked_desktop_handoff(sh, device);
+                        return Err(net::CLOSE_DISCONNECTED);
+                    }
                 }
                 #[cfg(not(win_mac_desktop))]
                 let _ = old_id;
@@ -1384,16 +1419,8 @@ async fn admit_inner(
                 // for the old privacy operation, before its disconnect snapshot
                 // sees the new owner. Honor that revoke against the transferred owner.
                 if token.load(std::sync::atomic::Ordering::SeqCst) {
-                    #[cfg(all(win_mac_desktop, windows))]
-                    if let Err(e) = sh.privacy.disconnect_generation(sh.privacy.session_generation(), Some(&device.to_string())) {
-                        log!("privacy: revoked takeover cleanup failed: {e:#}");
-                    }
-                    #[cfg(all(win_mac_desktop, not(windows)))]
-                    if let Err(e) = sh.privacy.disable_from_peer(&device.to_string(), true) {
-                        log!("privacy: revoked takeover cleanup failed: {e:#}");
-                    }
                     #[cfg(win_mac_desktop)]
-                    sh.privacy.restore_dpi_if_idle();
+                    finish_revoked_desktop_handoff(sh, device);
                     return Err(net::CLOSE_DISCONNECTED);
                 }
             }

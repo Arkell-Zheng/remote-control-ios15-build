@@ -1853,7 +1853,7 @@ enum InjectCmd {
     Move { display: DisplayRect, x: u16, y: u16 },
     MouseDelta { display: DisplayRect, dx: i16, dy: i16 },
     Button { display: DisplayRect, button: u8, down: bool,
-        #[cfg(windows)] seq: Option<u32>, #[cfg(windows)] screen: Option<crate::ime_target::Screen> },
+        #[cfg(any(windows, target_os = "macos"))] seq: Option<u32>, #[cfg(any(windows, target_os = "macos"))] screen: Option<crate::ime_target::Screen> },
     Touch { display: DisplayRect, frame: crate::proto::TouchFrame, rejection: Option<&'static str> },
     CancelTouch(&'static str),
     Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
@@ -1901,7 +1901,7 @@ fn mac_input_ready(sh: &PipeShared, generation: u64, revision: Option<u64>) -> b
         && crate::monitors::ready(&sh.monitors, generation) == revision
 }
 
-// Non-Windows hosts discard the ticket but still authorize and inject the real up.
+// Authorize and inject the real up even when the optional keyboard hint is unavailable.
 fn normalize_ime_up(msg: Msg) -> (Msg, Option<u32>) {
     match msg {
         Msg::ImeTapUp { seq } => (Msg::MouseButton { button: 0, down: false }, Some(seq)),
@@ -1964,9 +1964,11 @@ async fn control_loop(
     let touch_output = sh.clone();
     #[cfg(windows)]
     let inject_tag = crate::keys::inject_tag(peer_id, conn.remote_id().as_bytes());
-    #[cfg(windows)]
-    let ime_session = Arc::new(crate::ime_target::Session::new(conn.clone(), sh.clone(), privacy.clone(), sampled.clone()));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
+    let ime_session = Arc::new(crate::ime_target::Session::new(
+        conn.clone(), sh.clone(), privacy.clone(), sampled.clone(), #[cfg(target_os = "macos")] read_only,
+    ));
+    #[cfg(any(windows, target_os = "macos"))]
     let ime = Arc::downgrade(&ime_session);
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         #[cfg(windows)]
@@ -1989,7 +1991,7 @@ async fn control_loop(
         let mut last_touch_check = Instant::now();
         #[cfg(windows)]
         let mut input_generation = touch_output.output.generation();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let mut left_down = None;
         loop {
             // While fingers are held Windows may switch desktops with no more packets from the tablet.
@@ -2038,6 +2040,7 @@ async fn control_loop(
             if !matches!(cmd, InjectCmd::ReleaseAll { .. } | InjectCmd::CancelTouch(_) | InjectCmd::GamepadResetNotice)
                 && !mac_input_ready(&touch_output, generation, revision)
             {
+                left_down = None;
                 inj.release_all("display_changed");
                 if let Some(gp) = &mut gamepad_host { gp.release_all(); }
                 continue;
@@ -2065,7 +2068,7 @@ async fn control_loop(
                     inj.set_display(display);
                     inj.move_delta(dx, dy);
                 }
-                InjectCmd::Button { display, button, down, #[cfg(windows)] seq, #[cfg(windows)] screen } => {
+                InjectCmd::Button { display, button, down, #[cfg(any(windows, target_os = "macos"))] seq, #[cfg(any(windows, target_os = "macos"))] screen } => {
                     inj.set_display(display);
                     // A tap from a touch viewer (one that watches windows) moves the
                     // pointer and clicks at once: let the app see the hover first.
@@ -2073,7 +2076,7 @@ async fn control_loop(
                     if want_windows && button == 0 && down && last_move_at.elapsed() < Duration::from_millis(8) {
                         std::thread::sleep(Duration::from_millis(6));
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
                         // The real up is unconditional; probe failures can only suppress the IME hint.
                         let before = seq.and(left_down.as_ref()).filter(|held| Some(*held) == screen.as_ref())
@@ -2091,7 +2094,7 @@ async fn control_loop(
                             }
                         }
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     inj.button(button, down);
                 }
                 InjectCmd::Pen { display, phase, x, y, pressure, tilt_x, tilt_y, flags } => {
@@ -2124,7 +2127,7 @@ async fn control_loop(
                     let _ = reply.send(crate::winlist::enumerate(&monitors));
                 }
                 InjectCmd::ReleaseAll { display, reason } => {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     { left_down = None; }
                     inj.set_display(display);
                     inj.release_all(reason);
@@ -2196,7 +2199,7 @@ async fn control_loop(
         // A queued input command cannot cross a privacy fence, even if the
         // injector wakes only after the display is visible again.
         let send_input = |cmd| {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if matches!(cmd, InjectCmd::CancelTouch(_) | InjectCmd::ReleaseAll { .. }) {
                 ime_session.invalidate();
             }
@@ -2243,8 +2246,8 @@ async fn control_loop(
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
                     let _ = send_input(InjectCmd::Button { display, button, down,
-                        #[cfg(windows)] seq: _ime_seq,
-                        #[cfg(windows)] screen: (button == 0 && (down || _ime_seq.is_some()))
+                        #[cfg(any(windows, target_os = "macos"))] seq: _ime_seq,
+                        #[cfg(any(windows, target_os = "macos"))] screen: (button == 0 && (down || _ime_seq.is_some()))
                             .then(|| ime_session.screen(generation, display)).flatten(),
                     });
                 }
@@ -2845,7 +2848,7 @@ async fn control_loop(
             _ => {}
         }
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     ime_session.close();
     drop(inj_tx);
     let _ = tokio::task::spawn_blocking(move || inj_thread.join()).await;

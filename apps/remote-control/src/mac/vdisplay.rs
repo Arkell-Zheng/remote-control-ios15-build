@@ -433,15 +433,59 @@ fn next_free_remote_slot(
 
 fn next_free_peer_slot(displays: &[VirtualDisplayInfo], peer_id: &str) -> u8 {
     for idx in 0..MAX_VIRTUAL_DISPLAYS as u8 {
-        let used = displays.iter().any(|d| {
-            d.peer_slot == idx
-                && matches!(&d.source, DisplaySource::Remote { peer_id: owner, .. } if owner == peer_id)
-        });
+        // A transferred display keeps its live CoreGraphics identity. Don't reuse
+        // the original creator's ID while that display still exists.
+        let (id, _) = derive_remote_identity(peer_id, idx);
+        let used = displays.iter().any(|d| d.id == id);
         if !used {
             return idx;
         }
     }
     0
+}
+
+/// Metadata only. The caller is responsible for authorizing the handoff.
+fn transfer_remote_infos<'a>(
+    displays: impl Iterator<Item = &'a mut VirtualDisplayInfo>,
+    from: &str,
+    to: &str,
+) -> bool {
+    if from.is_empty() || to.is_empty() || from == to { return false; }
+    let mut changed = false;
+    for d in displays {
+        if d.kind != DisplayKind::Persistent
+            && let DisplaySource::Remote { peer_id, peer_name } = &mut d.source
+            && peer_id == from
+        {
+            to.clone_into(peer_id);
+            // Never attribute the successor's display to the former peer's name.
+            to.clone_into(peer_name);
+            d.expires_at = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Set a single disconnect deadline without extending it on repeated notices.
+fn schedule_remote_expiry<'a>(
+    displays: impl Iterator<Item = &'a mut VirtualDisplayInfo>,
+    peer_id: &str,
+    protected: &[String],
+    deadline: Instant,
+) -> bool {
+    let mut changed = false;
+    for d in displays {
+        if d.kind != DisplayKind::Persistent
+            && d.expires_at.is_none()
+            && matches!(&d.source, DisplaySource::Remote { peer_id: owner, .. } if owner == peer_id)
+            && !protected.contains(&d.id)
+        {
+            d.expires_at = Some(deadline);
+            changed = true;
+        }
+    }
+    changed
 }
 
 struct LiveDisplay {
@@ -1274,28 +1318,28 @@ impl VirtualDisplayManager {
         }
     }
 
+    /// After an authorized handoff, invalidate even a reaper deadline it already
+    /// collected. close_if_grace_expired checks it under the same operation lock.
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+        let changed = {
+            let _op = self.inner.op_lock.lock().unwrap();
+            let mut st = self.inner.state.lock().unwrap();
+            transfer_remote_infos(st.displays.iter_mut().map(|d| &mut d.info), from, to)
+        };
+        if changed { self.notify(); }
+    }
+
     /// Starts the 2-minute deletion grace timer for temporary/auto displays owned by `peer_id`.
     pub fn on_peer_disconnected(&self, peer_id: &str, protected: &[String]) {
-        let mut changed = false;
-        {
+        let changed = {
             let _op = self.inner.op_lock.lock().unwrap();
             if crate::host::peer_has_desktop(peer_id) {
                 return;
             }
             let deadline = Instant::now() + TEMP_GRACE_DURATION;
             let mut st = self.inner.state.lock().unwrap();
-            for d in &mut st.displays {
-                if d.info.kind != DisplayKind::Persistent
-                    && d.info.expires_at.is_none()
-                    && let DisplaySource::Remote { peer_id: owner, .. } = &d.info.source
-                    && owner == peer_id
-                    && !protected.iter().any(|id| id == &d.info.id)
-                {
-                    d.info.expires_at = Some(deadline);
-                    changed = true;
-                }
-            }
-        }
+            schedule_remote_expiry(st.displays.iter_mut().map(|d| &mut d.info), peer_id, protected, deadline)
+        };
         if changed {
             log!(
                 "vdisplay: started {}s grace timer for peer {peer_id}",
@@ -1403,6 +1447,91 @@ fn remove_persistent_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn remote_info(peer: &str, idx: u8, kind: DisplayKind, expires_at: Option<Instant>) -> VirtualDisplayInfo {
+        VirtualDisplayInfo {
+            slot: idx + 1, id: derive_remote_identity(peer, idx).0,
+            device_name: format!("display:{idx}"), target_id: u32::from(idx),
+            width: 1920, height: 1080, hz: 60, dpi_percent: 100, kind,
+            source: DisplaySource::Remote { peer_id: peer.into(), peer_name: format!("name-{peer}") },
+            peer_slot: idx, expires_at,
+        }
+    }
+
+    #[test]
+    fn transfer_owner_preserves_identity_and_other_displays() {
+        let expiry = Some(Instant::now());
+        let mut displays = vec![
+            remote_info("old", 0, DisplayKind::Temporary, expiry),
+            remote_info("old", 1, DisplayKind::Auto, None),
+            remote_info("old", 2, DisplayKind::Persistent, expiry),
+            remote_info("other", 0, DisplayKind::Temporary, expiry),
+            remote_info("local", 0, DisplayKind::Auto, expiry),
+        ];
+        displays[4].source = DisplaySource::Local;
+        let before = displays.clone();
+        assert!(transfer_remote_infos(displays.iter_mut(), "old", "new"));
+        for i in 0..displays.len() {
+            assert_eq!(displays[i].id, before[i].id);
+            assert_eq!(displays[i].target_id, before[i].target_id);
+            if i < 2 {
+                assert_eq!(displays[i].source, DisplaySource::Remote {
+                    peer_id: "new".into(), peer_name: "new".into(),
+                });
+                assert_eq!(displays[i].expires_at, None);
+            } else {
+                assert_eq!(displays[i].source, before[i].source);
+                assert_eq!(displays[i].expires_at, before[i].expires_at);
+            }
+        }
+        assert!(!transfer_remote_infos(displays.iter_mut(), "old", "new"));
+        assert_eq!(next_free_peer_slot(&displays, "old"), 3);
+        // Those immutable IDs are the former creator's, not the successor's.
+        assert_eq!(next_free_peer_slot(&displays, "new"), 0);
+    }
+
+    #[test]
+    fn revoked_peer_expiry_only_schedules_owned_unprotected_temporary_displays_once() {
+        let prior = Instant::now();
+        let expiry = prior + TEMP_GRACE_DURATION;
+        let mut displays = [
+            remote_info("revoked", 0, DisplayKind::Temporary, None),
+            remote_info("revoked", 1, DisplayKind::Auto, None),
+            remote_info("revoked", 2, DisplayKind::Persistent, None),
+            remote_info("other", 0, DisplayKind::Temporary, None),
+            remote_info("revoked", 3, DisplayKind::Temporary, None),
+            remote_info("revoked", 4, DisplayKind::Auto, None),
+            remote_info("revoked", 5, DisplayKind::Temporary, Some(prior)),
+        ];
+        displays[4].source = DisplaySource::Local;
+        let protected = [displays[5].id.clone()];
+        assert!(schedule_remote_expiry(displays.iter_mut(), "revoked", &protected, expiry));
+        assert!(!schedule_remote_expiry(displays.iter_mut(), "revoked", &protected, expiry + TEMP_GRACE_DURATION));
+        assert_eq!(displays.map(|d| d.expires_at),
+            [Some(expiry), Some(expiry), None, None, None, None, Some(prior)]);
+    }
+
+    #[test]
+    fn transfer_owner_noop_preserves_grace_without_notification() {
+        let expiry = Some(Instant::now());
+        let mut entry = remote_info("old", 0, DisplayKind::Temporary, expiry);
+        let original = entry.source.clone();
+        for (from, to) in [("old", "old"), ("", "new"), ("old", ""), ("unknown", "new")] {
+            assert!(!transfer_remote_infos(std::iter::once(&mut entry), from, to));
+            assert_eq!(entry.expires_at, expiry);
+            assert_eq!(entry.source, original);
+        }
+
+        // Exercise the manager entry point: no display handles, no native display.
+        let notified = Arc::new(AtomicBool::new(false));
+        let flag = notified.clone();
+        let manager = VirtualDisplayManager::new("test".into(), PathBuf::new(), Some(Arc::new(
+            move || { flag.store(true, Ordering::SeqCst); }
+        )));
+        manager.transfer_owner("missing", "new");
+        manager.shutdown(false);
+        assert!(!notified.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn builtin_driver_is_detected_and_identity_is_deterministic() {

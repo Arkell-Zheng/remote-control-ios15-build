@@ -177,18 +177,36 @@ pub fn is_input_msg(m: &Msg) -> bool {
 pub struct CtrlTx {
     tx: mpsc::UnboundedSender<StampedMsg>,
     epoch: Instant,
+    key_stream: Arc<Mutex<Option<KeyframeStream>>>,
 }
 
 impl CtrlTx {
     pub fn new(tx: mpsc::UnboundedSender<StampedMsg>, epoch: Instant) -> Self {
-        Self { tx, epoch }
+        Self { tx, epoch, key_stream: Arc::default() }
     }
 
     pub fn elapsed_ms(&self) -> u64 { self.epoch.elapsed().as_millis() as u64 }
 
     pub fn send(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
         let tick_ms = is_input_msg(&msg).then(|| self.epoch.elapsed().as_millis() as u32);
-        self.tx.send(StampedMsg { msg, tick_ms })
+        self.enqueue(StampedMsg { msg, tick_ms })
+    }
+
+    /// Preserve the timestamp policy of the toolbar's plain control channel.
+    pub fn send_plain(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
+        self.enqueue(StampedMsg::plain(msg))
+    }
+
+    fn enqueue(&self, stamped: StampedMsg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
+        // Serialize an explicit stream switch with decoder requests from either
+        // platform. Never hold this lock on the ordinary input path.
+        let mut switching = matches!(&stamped.msg, Msg::SelectMonitor { .. } | Msg::Quality(_))
+            .then(|| self.key_stream.lock().unwrap());
+        self.tx.send(stamped)?;
+        if let Some(scope) = switching.as_deref_mut() {
+            *scope = None;
+        }
+        Ok(())
     }
 }
 
@@ -829,11 +847,12 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     window::set_preview_mode();
 
     let (stamped_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StampedMsg>();
-    let ctrl_tx = CtrlTx::new(stamped_tx.clone(), Instant::now());
+    let ctrl_tx = CtrlTx::new(stamped_tx, Instant::now());
+    let plain_ctrl = ctrl_tx.clone();
     let (plain_tx, mut plain_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
     std::thread::Builder::new().name("preview-plain-fwd".into()).spawn(move || {
         while let Some(m) = plain_rx.blocking_recv() {
-            if stamped_tx.send(StampedMsg::plain(m)).is_err() {
+            if plain_ctrl.send_plain(m).is_err() {
                 break;
             }
         }
@@ -1052,11 +1071,35 @@ fn note_first_present(shown: bool, first: &Once, on_first: impl FnOnce()) {
     }
 }
 
-fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Instant) {
-    if last_key_req.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300)) {
-        *last_key_req = Some(now);
-        let _ = sh.ctrl.send(Msg::RequestKeyframe);
+const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeyframeStream {
+    connection: usize,
+    monitor: usize,
+    format: Option<((u32, u32), crate::proto::Streaming)>,
+}
+
+impl CtrlTx {
+    fn request_key(&self, stream: KeyframeStream, last: &mut Option<Instant>, now: Instant) {
+        let mut current = self.key_stream.lock().unwrap();
+        if *current != Some(stream) {
+            *current = Some(stream);
+            *last = None;
+        }
+        if last.is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_COOLDOWN)
+            && self.tx.send(StampedMsg::plain(Msg::RequestKeyframe)).is_ok()
+        {
+            *last = Some(now);
+        }
     }
+}
+
+fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Instant) {
+    let connection = sh.active_conn.lock().unwrap().stable_id();
+    let monitor = window::monitors().0;
+    let format = crate::quality::streaming();
+    sh.ctrl.request_key(KeyframeStream { connection, monitor, format }, last_key_req, now);
 }
 
 // A detached window survives a privacy transition, but none of its old pixels may.
@@ -1097,6 +1140,104 @@ fn popout_picture_rejects_pre_transition_and_paused_frames_after_reopen() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyframe_cooldown_tracks_connection_monitor_and_stream_format() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t = Instant::now();
+        let ctrl = CtrlTx::new(tx, t);
+        let mut last = None;
+        let mut stream = KeyframeStream { connection: 1, monitor: 0, format: None };
+        let mut request = |stream, ms| {
+            ctrl.request_key(stream, &mut last, t + Duration::from_millis(ms));
+            rx.try_recv().is_ok_and(|m| matches!(m.msg, Msg::RequestKeyframe))
+        };
+        assert!(request(stream, 0));
+        assert!(!request(stream, 499));
+        assert!(request(stream, 500));
+        stream.connection += 1;
+        assert!(request(stream, 501));
+        stream.monitor += 1;
+        assert!(request(stream, 502));
+        stream.format = Some(((1920, 1080), Default::default()));
+        assert!(request(stream, 503));
+        assert!(!request(stream, 504));
+    }
+
+    #[test]
+    fn same_format_host_reopen_allows_one_immediate_keyframe_request() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t = Instant::now();
+        let ctrl = CtrlTx::new(tx, t);
+        let readers = PauseStatus::default();
+        let old = readers.begin_reader();
+        let reader = readers.begin_reader();
+        let stream = KeyframeStream {
+            connection: 1, monitor: 0, format: Some(((1920, 1080), Default::default())),
+        };
+        let mut last = None;
+        let mut request = |ms| {
+            ctrl.request_key(stream, &mut last, t + Duration::from_millis(ms));
+            rx.try_recv().is_ok_and(|m| matches!(m.msg, Msg::RequestKeyframe))
+        };
+
+        assert!(request(0));
+        control::reset_key_on_stream_info(&ctrl, &readers, old);
+        assert!(!request(1)); // A replaced reader must not reset this stream.
+        control::reset_key_on_stream_info(&ctrl, &readers, reader);
+        assert!(request(1)); // Same connection, monitor, format and timestamp.
+        assert!(!request(500));
+        assert!(request(501));
+    }
+
+    #[test]
+    fn plain_quality_is_unstamped_and_resets_shared_keyframe_cooldown() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t = Instant::now();
+        let ctrl = CtrlTx::new(tx, t);
+        let toolbar = ctrl.clone();
+        let stream = KeyframeStream { connection: 1, monitor: 0, format: None };
+        let mut last = None;
+        ctrl.request_key(stream, &mut last, t);
+        assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
+        ctrl.request_key(stream, &mut last, t);
+        assert!(rx.try_recv().is_err());
+
+        toolbar.send_plain(Msg::Quality(Default::default())).unwrap();
+        let quality = rx.try_recv().unwrap();
+        assert!(matches!(quality.msg, Msg::Quality(_)));
+        assert_eq!(quality.tick_ms, None);
+        ctrl.request_key(stream, &mut last, t);
+        assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
+        ctrl.request_key(stream, &mut last, t + Duration::from_millis(499));
+        assert!(rx.try_recv().is_err());
+        ctrl.request_key(stream, &mut last, t + Duration::from_millis(500));
+        assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
+    }
+
+    #[test]
+    fn explicit_monitor_and_quality_switch_reset_keyframe_cooldown_across_ctrl_clones() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t = Instant::now();
+        let ctrl = CtrlTx::new(tx, t);
+        let ui = ctrl.clone();
+        let stream = KeyframeStream { connection: 1, monitor: 0, format: None };
+        let mut last = None;
+        ctrl.request_key(stream, &mut last, t);
+        assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
+        for change in [Msg::SelectMonitor { index: 1 }, Msg::Quality(Default::default())] {
+            ui.send(change).unwrap();
+            let _changed = rx.try_recv().unwrap();
+            ctrl.request_key(stream, &mut last, t);
+            assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
+            ctrl.request_key(stream, &mut last, t);
+            assert!(rx.try_recv().is_err());
+        }
+        // A renderer starting a new epoch also explicitly clears its own timestamp.
+        last = None;
+        ctrl.request_key(stream, &mut last, t);
+        assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
+    }
 
     #[cfg(windows)]
     #[test]

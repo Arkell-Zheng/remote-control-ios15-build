@@ -159,14 +159,18 @@ fn post(e: CGEventRef) {
 
 /// The pointer's place on the desktop, in points.
 pub fn cursor_location() -> (f64, f64) {
+    checked_cursor_location().unwrap_or((0.0, 0.0))
+}
+
+fn checked_cursor_location() -> Option<(f64, f64)> {
     unsafe {
         let e = CGEventCreate(std::ptr::null_mut());
         if e.is_null() {
-            return (0.0, 0.0);
+            return None;
         }
         let p = CGEventGetLocation(e);
         CFRelease(e);
-        (p.x, p.y)
+        (p.x.is_finite() && p.y.is_finite()).then_some((p.x, p.y))
     }
 }
 
@@ -513,15 +517,12 @@ impl Injector {
         self.move_abs((nx, ny), Some((dx, dy)));
     }
 
-    pub fn button(&mut self, button: u8, down: bool) {
-        let bit = 1u8 << button.min(4);
-        if down == (self.buttons & bit != 0) {
-            // Already so: a repeated down or a stray up.
-            if !down {
-                return;
-            }
-        }
-        let pos = cursor_location();
+    /// True means submitted to CoreGraphics, not acknowledged by the target app.
+    pub fn button(&mut self, button: u8, down: bool) -> bool {
+        if button > 4 { return false; }
+        let bit = 1u8 << button;
+        if (!down && self.buttons & bit == 0) || !crate::macsys::can_post_events() { return false; }
+        let Some(pos) = checked_cursor_location() else { return false; };
         let (kind, cg_button) = match (button, down) {
             (0, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, 0),
             (0, false) => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
@@ -534,6 +535,8 @@ impl Injector {
             (_, true) => (K_CG_EVENT_OTHER_MOUSE_DOWN, 4),
             (_, false) => (K_CG_EVENT_OTHER_MOUSE_UP, 4),
         };
+        let e = self.mouse_event(kind, cg_button, pos);
+        if e.is_null() { return false; }
         // macOS counts clicks itself only for real hardware: a double click
         // needs the click state set on both presses and releases.
         let clicks = if down {
@@ -558,11 +561,9 @@ impl Injector {
         } else {
             self.buttons &= !bit;
         }
-        let e = self.mouse_event(kind, cg_button, pos);
-        if !e.is_null() {
-            unsafe { CGEventSetIntegerValueField(e, K_CG_MOUSE_EVENT_CLICK_STATE, clicks) };
-        }
+        unsafe { CGEventSetIntegerValueField(e, K_CG_MOUSE_EVENT_CLICK_STATE, clicks) };
         post(e);
+        true
     }
 
     /// A pen as the left button with pressure (macOS takes tablet events only

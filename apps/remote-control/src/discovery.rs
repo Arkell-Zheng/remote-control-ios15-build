@@ -83,9 +83,15 @@ pub fn respond(ep: Endpoint, answer: Answerer) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Whether an adapter label looks like a local host-only / VM virtual switch
-/// (WSL, Hyper-V, VMware, VirtualBox, Docker) that should never shadow a
-/// physical LAN reply from the same peer.
+/// Match the OS interface name, not a substring of its friendly name or description.
+fn numbered_interface(name: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|&prefix| {
+        name.strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// Host-only, VM and local peer-to-peer adapters should not shadow physical LAN replies.
 pub(crate) fn is_virtual_adapter_label(label: &str) -> bool {
     let lower = label.to_lowercase();
     let name = lower.split_whitespace().next().unwrap_or_default();
@@ -93,7 +99,7 @@ pub(crate) fn is_virtual_adapter_label(label: &str) -> bool {
         .iter().any(|k| lower.contains(k))
         || ["veth", "virbr", "vmnet", "vboxnet", "br-", "lxcbr", "podman"]
             .iter().any(|prefix| name.starts_with(prefix))
-        || name.strip_prefix("bridge").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        || numbered_interface(name, &["bridge", "awdl", "llw", "anpi", "feth", "ap"])
 }
 
 /// Known virtual LAN / overlay VPN brands (ZeroTier, Tailscale, EasyTier, etc.).
@@ -162,7 +168,8 @@ pub(crate) fn is_tun_adapter_with_tunnel(label_lower: &str, is_tunnel_type: bool
     let has_token = label_lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| matches!(tok, "tun" | "utun" | "meta" | "warp" | "mihomo" | "clash"));
-    has_token || is_tunnel_type
+    let name = label_lower.split_whitespace().next().unwrap_or_default();
+    has_token || is_tunnel_type || numbered_interface(name, &["utun", "tun", "wg", "ipsec", "ppp", "gif", "stf"])
 }
 
 pub(crate) fn is_tun_adapter(label_lower: &str, if_type: netdev::interface::types::InterfaceType) -> bool {
@@ -326,6 +333,28 @@ pub(crate) async fn saved_port_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn macos_adapter_names_and_rank_use_the_complete_os_name() {
+        use netdev::interface::types::InterfaceType;
+        for name in ["utun0", "utun4", "tun0", "wg0", "ipsec0", "ppp0", "gif0", "stf0"] {
+            let label = format_interface_label(name, None, Some("Interface"));
+            assert!(is_overlay_or_tun_with_tunnel(&label, false), "{name}");
+            assert!(!is_virtual_adapter_label(&label), "{name}: tunnel remains discoverable");
+            assert_eq!(interface_rank(&label, InterfaceType::Ethernet, true), 2, "{name}");
+        }
+        for name in ["awdl0", "llw0", "anpi0", "feth12", "ap2", "bridge0"] {
+            assert!(is_virtual_adapter_label(name), "{name}");
+            assert!(!is_overlay_or_tun_with_tunnel(name, false), "{name}");
+            assert_eq!(interface_rank(name, InterfaceType::Ethernet, true), 2, "{name}");
+        }
+        for label in ["en0 Wi-Fi", "en0 description mentions utun4 or awdl0", "apple0", "ap",
+                      "backup-utun4", "utun4x", "wg0-port", "awg0", "stf", "gifboard0"] {
+            assert!(!is_virtual_adapter_label(label), "{label}");
+            assert!(!is_overlay_or_tun_with_tunnel(label, false), "{label}");
+            assert_eq!(interface_rank(label, InterfaceType::Ethernet, true), 0, "{label}");
+        }
+    }
+
     #[test]
     fn saved_refresh_queries_only_distinct_saved_private_v4() {
         let addrs: Vec<SocketAddr> = ["100.63.255.255:1", "100.64.0.1:0", "100.64.0.2:1",
