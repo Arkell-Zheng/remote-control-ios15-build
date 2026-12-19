@@ -7,6 +7,8 @@
 //! Two lightweight fullscreen-triangle passes (R8 Y plane + R8G8 UV plane) run
 //! in sub-millisecond time on any D3D11 GPU while freeing VEBOX completely.
 
+use std::sync::OnceLock;
+
 use anyhow::{Context, Result};
 use windows::{
     Win32::Graphics::{
@@ -209,15 +211,9 @@ pub struct Nv12Views {
 }
 
 pub struct ToNv12 {
-    vs: ID3D11VertexShader,
-    ps_y: ID3D11PixelShader,
-    ps_uv: ID3D11PixelShader,
-    ps_y_down: ID3D11PixelShader,
-    ps_uv_down: ID3D11PixelShader,
-    ps_y_hdr: ID3D11PixelShader,
-    ps_uv_hdr: ID3D11PixelShader,
-    ps_y_down_hdr: ID3D11PixelShader,
-    ps_uv_down_hdr: ID3D11PixelShader,
+    vs: OnceLock<ID3D11VertexShader>,
+    /// Lazily compiled `(ps_y, ps_uv)` pairs indexed by `(hdr << 1) | downscale`.
+    variants: [OnceLock<(ID3D11PixelShader, ID3D11PixelShader)>; 4],
     sampler: ID3D11SamplerState,
     rast: ID3D11RasterizerState,
     consts: ID3D11Buffer,
@@ -226,30 +222,24 @@ pub struct ToNv12 {
     vp_uv: D3D11_VIEWPORT,
 }
 
+fn variant_idx(hdr: bool, downscale: bool) -> usize {
+    (usize::from(hdr) << 1) | usize::from(downscale)
+}
+
+fn compile_ps(gpu: &Gpu, entry: PCSTR, label: &str) -> Result<ID3D11PixelShader> {
+    let bytes = compile_hlsl(HLSL, entry, s!("ps_5_0"))?;
+    let mut ps = None;
+    unsafe {
+        gpu.device
+            .CreatePixelShader(&bytes, None, Some(&mut ps))
+            .with_context(|| format!("CreatePixelShader({label})"))?;
+    }
+    ps.with_context(|| format!("no {label}"))
+}
+
 impl ToNv12 {
     pub fn new_with_hdr(gpu: &Gpu, out: (u32, u32), inv_sdr_white: f32) -> Result<ToNv12> {
         unsafe {
-            let create_ps = |entry: PCSTR, label: &str| -> Result<ID3D11PixelShader> {
-                let bytes = compile_hlsl(HLSL, entry, s!("ps_5_0"))?;
-                let mut ps = None;
-                gpu.device
-                    .CreatePixelShader(&bytes, None, Some(&mut ps))
-                    .with_context(|| format!("CreatePixelShader({label})"))?;
-                ps.with_context(|| format!("no {label}"))
-            };
-            let vs_bytes = compile_hlsl(HLSL, s!("vs_main"), s!("vs_5_0"))?;
-            let mut vs = None;
-            gpu.device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)).context("CreateVertexShader")?;
-
-            let ps_y = create_ps(s!("ps_y"), "Y")?;
-            let ps_uv = create_ps(s!("ps_uv"), "UV")?;
-            let ps_y_down = create_ps(s!("ps_y_down"), "Y down")?;
-            let ps_uv_down = create_ps(s!("ps_uv_down"), "UV down")?;
-            let ps_y_hdr = create_ps(s!("ps_y_hdr"), "Y HDR")?;
-            let ps_uv_hdr = create_ps(s!("ps_uv_hdr"), "UV HDR")?;
-            let ps_y_down_hdr = create_ps(s!("ps_y_down_hdr"), "Y down HDR")?;
-            let ps_uv_down_hdr = create_ps(s!("ps_uv_down_hdr"), "UV down HDR")?;
-
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -287,15 +277,8 @@ impl ToNv12 {
             gpu.device.CreateBuffer(&bd, Some(&sub), Some(&mut consts)).context("CreateBuffer(nv12 consts)")?;
 
             Ok(ToNv12 {
-                vs: vs.context("no vs")?,
-                ps_y,
-                ps_uv,
-                ps_y_down,
-                ps_uv_down,
-                ps_y_hdr,
-                ps_uv_hdr,
-                ps_y_down_hdr,
-                ps_uv_down_hdr,
+                vs: OnceLock::new(),
+                variants: std::array::from_fn(|_| OnceLock::new()),
                 sampler: sampler.context("no sampler")?,
                 rast: rast.context("no rast")?,
                 consts: consts.context("no consts")?,
@@ -320,12 +303,47 @@ impl ToNv12 {
         }
     }
 
+    fn ensure_shaders(
+        &self,
+        gpu: &Gpu,
+        hdr: bool,
+        downscale: bool,
+    ) -> Result<(&ID3D11VertexShader, &(ID3D11PixelShader, ID3D11PixelShader))> {
+        let vs = if let Some(vs) = self.vs.get() {
+            vs
+        } else {
+            let vs_bytes = compile_hlsl(HLSL, s!("vs_main"), s!("vs_5_0"))?;
+            let mut vs = None;
+            unsafe {
+                gpu.device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)).context("CreateVertexShader")?;
+            }
+            let _ = self.vs.set(vs.context("no vs")?);
+            self.vs.get().expect("vs initialized")
+        };
+        let slot = &self.variants[variant_idx(hdr, downscale)];
+        let ps = if let Some(ps) = slot.get() {
+            ps
+        } else {
+            let (ey, ly, euv, luv) = match (hdr, downscale) {
+                (false, false) => (s!("ps_y"), "Y", s!("ps_uv"), "UV"),
+                (false, true) => (s!("ps_y_down"), "Y down", s!("ps_uv_down"), "UV down"),
+                (true, false) => (s!("ps_y_hdr"), "Y HDR", s!("ps_uv_hdr"), "UV HDR"),
+                (true, true) => (s!("ps_y_down_hdr"), "Y down HDR", s!("ps_uv_down_hdr"), "UV down HDR"),
+            };
+            let pair = (compile_ps(gpu, ey, ly)?, compile_ps(gpu, euv, luv)?);
+            let _ = slot.set(pair);
+            slot.get().expect("nv12 ps variant initialized")
+        };
+        Ok((vs, ps))
+    }
+
     pub fn make_views(&self, gpu: &Gpu, src: &ID3D11Texture2D, dst_nv12: &ID3D11Texture2D) -> Result<Nv12Views> {
         unsafe {
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             src.GetDesc(&mut src_desc);
             let downscale = src_desc.Width > self.out.0 || src_desc.Height > self.out.1;
             let hdr = src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            self.ensure_shaders(gpu, hdr, downscale)?;
 
             let mut srv = None;
             gpu.device.CreateShaderResourceView(src, None, Some(&mut srv)).context("NV12 src SRV")?;
@@ -357,17 +375,12 @@ impl ToNv12 {
     }
 
     pub fn run(&self, gpu: &Gpu, views: &Nv12Views) {
+        let (vs, (ps_y, ps_uv)) = self.ensure_shaders(gpu, views.hdr, views.downscale).expect("nv12 shader compile");
         unsafe {
             let c = &gpu.ctx;
-            let (ps_y, ps_uv) = match (views.hdr, views.downscale) {
-                (false, false) => (&self.ps_y, &self.ps_uv),
-                (false, true) => (&self.ps_y_down, &self.ps_uv_down),
-                (true, false) => (&self.ps_y_hdr, &self.ps_uv_hdr),
-                (true, true) => (&self.ps_y_down_hdr, &self.ps_uv_down_hdr),
-            };
             c.IASetInputLayout(None);
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            c.VSSetShader(&self.vs, None);
+            c.VSSetShader(vs, None);
             c.RSSetState(&self.rast);
             c.OMSetBlendState(None, None, u32::MAX);
             c.OMSetDepthStencilState(None, 0);

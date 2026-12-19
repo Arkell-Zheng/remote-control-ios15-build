@@ -1,10 +1,10 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -27,7 +27,7 @@ use crate::{
     vp::letterbox,
 };
 
-use super::{PICTURE, STATE, WM_APP_CURSOR, active, current_monitor_wh, fullscreen, game_mouse, picture};
+use super::{WM_APP_CURSOR, active, current_monitor_wh, fullscreen, game_mouse, picture};
 
 /// Maximum cached cursor images kept on the viewer (LRU).
 const MAX_CURSORS: usize = 512;
@@ -44,8 +44,15 @@ enum Shown {
     Remote(u32),
 }
 
+struct CursorEntry {
+    image: CursorImage,
+    revision: u64,
+    last_used: u64,
+    bgra: Option<Arc<Vec<u8>>>,
+}
+
 struct CursorStore {
-    images: HashMap<u32, (CursorImage, u64)>,
+    images: HashMap<u32, CursorEntry>,
     tick: u64,
     shown: Shown,
     evicted: Vec<u32>,
@@ -62,34 +69,30 @@ impl CursorStore {
         if self.images.contains_key(&id) {
             self.evicted.push(id);
         } else if self.images.len() >= MAX_CURSORS
-            && let Some(old_id) = self.images.iter().min_by_key(|(_, (_, tk))| *tk).map(|(k, _)| *k)
+            && let Some(old_id) = self.images.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| *k)
         {
             self.images.remove(&old_id);
             self.evicted.push(old_id);
         }
-        self.images.insert(id, (image, t));
+        self.images.insert(id, CursorEntry { image, revision: t, last_used: t, bgra: None });
         self.shown = Shown::Remote(id);
     }
 
     fn set_cursor_use(&mut self, id: u32) {
         self.tick += 1;
         let t = self.tick;
-        if let Some((_, tk)) = self.images.get_mut(&id) {
-            *tk = t;
+        if let Some(e) = self.images.get_mut(&id) {
+            e.last_used = t;
         }
         self.shown = Shown::Remote(id);
     }
 }
-
-type CachedBgra = (u32, u16, u16, u16, u16, u16, u16, Arc<Vec<u8>>);
 
 struct HostCursorState {
     /// Host-local cursor position in normalized stream coordinates (0..=65535), when not driven by controller.
     pos: Mutex<Option<(u16, u16)>>,
     dirty: AtomicBool,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Cached BGRA pixels for the currently active remote cursor shape `(shape_id, w, h, dw, dh, hx, hy, bgra)`.
-    bgra_cache: Mutex<Option<CachedBgra>>,
 }
 
 impl HostCursorState {
@@ -98,26 +101,42 @@ impl HostCursorState {
             pos: Mutex::new(None),
             dirty: AtomicBool::new(false),
             wake: Mutex::new(None),
-            bgra_cache: Mutex::new(None),
         }
     }
 }
 
-/// Where `--cursor-dump` saves a picture of each cursor built (for tests).
-static CURSOR_DUMP: OnceLock<PathBuf> = OnceLock::new();
-/// The host's cursor images by id, filled from the network thread.
-static CURSORS: LazyLock<Mutex<CursorStore>> = LazyLock::new(|| Mutex::new(CursorStore::new()));
-static HOST_CURSOR_STATE: HostCursorState = HostCursorState::new();
+#[derive(Clone, Copy)]
+struct CachedCursor {
+    generation: u64,
+    client: (u32, u32),
+    fullscreen: bool,
+    manual_off: bool,
+    hidden: bool,
+    top_safe_px: i32,
+    resolved: Option<Option<HCURSOR>>,
+}
 
-thread_local! {
+pub(crate) struct CursorUi {
     /// Cursors built from the host's images, by id (`(scaled_w, scaled_h, HCURSOR)`).
-    static BUILT: RefCell<HashMap<u32, (u16, u16, HCURSOR)>> = RefCell::default();
+    built: RefCell<HashMap<u32, (u16, u16, HCURSOR)>>,
+    /// Cached resolved cursor for zero-lock `WM_SETCURSOR` hot path.
+    cached: Cell<Option<CachedCursor>>,
+}
+
+impl CursorUi {
+    pub(crate) fn new() -> Self {
+        Self {
+            built: RefCell::default(),
+            cached: Cell::new(None),
+        }
+    }
 }
 
 pub struct HostCursorOverlay {
     pub x_norm: u16,
     pub y_norm: u16,
     pub shape_id: u32,
+    pub revision: u64,
     pub width: u16,
     pub height: u16,
     pub disp_w: u16,
@@ -129,17 +148,25 @@ pub struct HostCursorOverlay {
 }
 
 pub fn set_cursor_dump(dir: PathBuf) {
-    let _ = CURSOR_DUMP.set(dir);
+    let win = crate::window::current_instance();
+    let _ = win.cursor.cursor_dump.set(dir);
+}
+
+pub(super) fn clear_cursor_wake() {
+    let win = crate::window::current_instance();
+    win.cursor.host_cursor_state.wake.lock().unwrap().take();
 }
 
 /// Registers a callback invoked when the host-local cursor moves.
 pub fn set_cursor_wake(cb: Arc<dyn Fn() + Send + Sync>) {
-    *HOST_CURSOR_STATE.wake.lock().unwrap() = Some(cb);
+    let win = crate::window::current_instance();
+    *win.cursor.host_cursor_state.wake.lock().unwrap() = Some(cb);
 }
 
 pub fn set_host_cursor(pos: Option<(u16, u16)>) {
+    let win = crate::window::current_instance();
     let changed = {
-        let mut g = HOST_CURSOR_STATE.pos.lock().unwrap();
+        let mut g = win.cursor.host_cursor_state.pos.lock().unwrap();
         if *g == pos {
             false
         } else {
@@ -148,68 +175,36 @@ pub fn set_host_cursor(pos: Option<(u16, u16)>) {
         }
     };
     if changed {
-        HOST_CURSOR_STATE.dirty.store(true, Ordering::Relaxed);
-        if let Some(cb) = HOST_CURSOR_STATE.wake.lock().unwrap().clone() {
+        win.cursor.host_cursor_state.dirty.store(true, Ordering::Relaxed);
+        if let Some(cb) = win.cursor.host_cursor_state.wake.lock().unwrap().clone() {
             cb();
         }
     }
 }
 
 pub fn take_host_cursor_dirty() -> bool {
-    HOST_CURSOR_STATE.dirty.swap(false, Ordering::Relaxed)
+    let win = crate::window::current_instance();
+    win.cursor.host_cursor_state.dirty.swap(false, Ordering::Relaxed)
 }
 
 pub fn host_cursor_overlay() -> Option<HostCursorOverlay> {
+    let win = crate::window::current_instance();
     if game_mouse::active() {
         return None;
     }
-    let (x_norm, y_norm) = (*HOST_CURSOR_STATE.pos.lock().unwrap())?;
-    let (shown_id, img_opt) = {
-        let c = CURSORS.lock().unwrap();
-        match c.shown {
-            Shown::Hidden => return None,
-            Shown::Local => (0u32, None),
-            Shown::Remote(id) => (id, c.images.get(&id).map(|(img, _)| img.clone())),
-        }
-    };
-    if let Some(img) = img_opt {
-        let monitor_wh = current_monitor_wh();
-        let mut cache = HOST_CURSOR_STATE.bgra_cache.lock().unwrap();
-        if let Some((cid, w, h, dw, dh, hx, hy, ref px)) = *cache
-            && cid == shown_id
-        {
-            return Some(HostCursorOverlay {
-                x_norm,
-                y_norm,
-                shape_id: cid,
-                width: w,
-                height: h,
-                disp_w: dw,
-                disp_h: dh,
-                hot_x: hx,
-                hot_y: hy,
-                monitor_wh,
-                bgra: px.clone(),
-            });
-        }
-        let (disp_w, disp_h) = img.display_size();
-        let px = Arc::new(cursor::to_bgra(&img));
-        *cache = Some((shown_id, img.width, img.height, disp_w, disp_h, img.hot_x, img.hot_y, px.clone()));
-        return Some(HostCursorOverlay {
-            x_norm,
-            y_norm,
-            shape_id: shown_id,
-            width: img.width,
-            height: img.height,
-            disp_w,
-            disp_h,
-            hot_x: img.hot_x,
-            hot_y: img.hot_y,
-            monitor_wh,
-            bgra: px,
-        });
-    }
-    None
+    let (x_norm, y_norm) = (*win.cursor.host_cursor_state.pos.lock().unwrap())?;
+    let monitor_wh = current_monitor_wh();
+    let mut store = win.cursor.cursors.lock().unwrap();
+    let Shown::Remote(id) = store.shown else { return None };
+    let e = store.images.get_mut(&id)?;
+    let img = &e.image;
+    let (disp_w, disp_h) = img.display_size();
+    let bgra = e.bgra.get_or_insert_with(|| Arc::new(cursor::to_bgra(img))).clone();
+    Some(HostCursorOverlay {
+        x_norm, y_norm, shape_id: id, revision: e.revision,
+        width: img.width, height: img.height, disp_w, disp_h,
+        hot_x: img.hot_x, hot_y: img.hot_y, monitor_wh, bgra,
+    })
 }
 
 /// Target viewer cursor size in physical pixels so the cursor keeps the exact
@@ -241,9 +236,10 @@ pub fn viewer_cursor_target_size(
 
 /// A cursor message from the host (any thread).
 pub fn remote_cursor(m: Msg) {
+    let win = crate::window::current_instance();
     let hidden = matches!(m, Msg::CursorHidden);
     {
-        let mut c = CURSORS.lock().unwrap();
+        let mut c = win.cursor.cursors.lock().unwrap();
         match m {
             Msg::CursorShape { id, image } => {
                 let (dw, dh) = image.display_size();
@@ -269,10 +265,11 @@ pub fn remote_cursor(m: Msg) {
             _ => return,
         }
     }
+    win.cursor.generation.fetch_add(1, Ordering::Release);
     if hidden {
         set_host_cursor(None);
     }
-    let h = PICTURE.load(Ordering::Relaxed);
+    let h = win.picture.load(Ordering::Relaxed);
     if h != 0 {
         unsafe {
             let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_CURSOR, WPARAM(0), LPARAM(0));
@@ -298,17 +295,19 @@ fn hide_remote_cursor(is_fullscreen: bool, cursor_y: Option<i32>, safe_px: i32, 
 }
 
 fn drain_evicted_built(evicted: &[u32]) -> Vec<HCURSOR> {
+    let native_ctx = crate::window::ui_ctx();
     if evicted.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    BUILT.with_borrow_mut(|built| {
+    {
+        let mut built = native_ctx.cursor.built.borrow_mut();
         for id in evicted {
             if let Some((_, _, h)) = built.remove(id) {
                 out.push(h);
             }
         }
-    });
+    };
     out
 }
 
@@ -320,53 +319,71 @@ fn destroy_cursors(list: Vec<HCURSOR>) {
     }
 }
 
-/// The cursor to show over the picture: None for the local arrow, Some(None) for no cursor.
-/// Scaled strictly to the host's physical screen proportion inside the displayed video frame.
-fn remote_hcursor() -> (Option<Option<HCURSOR>>, Vec<HCURSOR>) {
-    let mut c = CURSORS.lock().unwrap();
-    let evicted = std::mem::take(&mut c.evicted);
-    let mut to_destroy = drain_evicted_built(&evicted);
-    let id = match c.shown {
-        Shown::Local => return (None, to_destroy),
-        Shown::Hidden => {
-            let pic = picture();
-            let (cursor_y, safe_px) = if !pic.is_invalid() {
-                let mut pt = POINT::default();
-                let y = unsafe {
-                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(pic, &mut pt).as_bool() {
-                        Some(pt.y)
-                    } else {
-                        None
-                    }
-                };
-                let dpi = unsafe { GetDpiForWindow(pic) }.max(96) as i32;
-                (y, FULLSCREEN_TOP_CURSOR_SAFE_PX * dpi / 96)
-            } else {
-                (None, FULLSCREEN_TOP_CURSOR_SAFE_PX)
-            };
-            return (
-                if hide_remote_cursor(fullscreen(), cursor_y, safe_px, game_mouse::show_arrow_after_manual_off()) {
-                    Some(None)
-                } else {
-                    None
-                },
-                to_destroy,
-            );
-        }
-        Shown::Remote(id) => id,
-    };
-    let stream = STATE.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
+fn picture_client_size(pic: HWND) -> (u32, u32) {
     let mut pic_rect = RECT::default();
-    let pic = picture();
     if !pic.is_invalid() {
         unsafe {
             let _ = GetClientRect(pic, &mut pic_rect);
         }
     }
-    let client = (pic_rect.right.max(1) as u32, pic_rect.bottom.max(1) as u32);
+    (pic_rect.right.max(1) as u32, pic_rect.bottom.max(1) as u32)
+}
+
+fn cursor_y_in_picture(pic: HWND) -> Option<i32> {
+    if pic.is_invalid() {
+        return None;
+    }
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_ok() && ScreenToClient(pic, &mut pt).as_bool() {
+            Some(pt.y)
+        } else {
+            None
+        }
+    }
+}
+
+/// The cursor to show over the picture: None for the local arrow, Some(None) for no cursor.
+/// Scaled strictly to the host's physical screen proportion inside the displayed video frame.
+fn remote_hcursor(
+    pic: HWND,
+    client: (u32, u32),
+    is_fullscreen: bool,
+    manual_off: bool,
+) -> (Option<Option<HCURSOR>>, bool, i32, Vec<HCURSOR>) {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
+    let mut c = win.cursor.cursors.lock().unwrap();
+    let evicted = std::mem::take(&mut c.evicted);
+    let mut to_destroy = drain_evicted_built(&evicted);
+    let id = match c.shown {
+        Shown::Local => return (None, false, FULLSCREEN_TOP_CURSOR_SAFE_PX, to_destroy),
+        Shown::Hidden => {
+            let safe_px = if !pic.is_invalid() {
+                let dpi = unsafe { GetDpiForWindow(pic) }.max(96) as i32;
+                FULLSCREEN_TOP_CURSOR_SAFE_PX * dpi / 96
+            } else {
+                FULLSCREEN_TOP_CURSOR_SAFE_PX
+            };
+            let cursor_y = cursor_y_in_picture(pic);
+            return (
+                if hide_remote_cursor(is_fullscreen, cursor_y, safe_px, manual_off) {
+                    Some(None)
+                } else {
+                    None
+                },
+                true,
+                safe_px,
+                to_destroy,
+            );
+        }
+        Shown::Remote(id) => id,
+    };
+    let stream = win.state.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
     let mon_wh = current_monitor_wh();
-    let res = BUILT.with_borrow_mut(|built| {
-        let (img, _) = c.images.get(&id)?;
+    let res = (|| {
+        let mut built = native_ctx.cursor.built.borrow_mut();
+        let img = &c.images.get(&id)?.image;
         let (disp_w, disp_h) = img.display_size();
         let (tw, th) = viewer_cursor_target_size(disp_w, disp_h, stream, client, mon_wh);
         if let Some(&(cw, ch, h)) = built.get(&id)
@@ -376,7 +393,7 @@ fn remote_hcursor() -> (Option<Option<HCURSOR>>, Vec<HCURSOR>) {
         }
         match cursor::build_scaled(img, tw, th) {
             Ok(h) => {
-                if let Some(dir) = CURSOR_DUMP.get() {
+                if let Some(dir) = win.cursor.cursor_dump.get() {
                     let scaled = cursor::scale_image(img, tw, th);
                     match cursor::dump(h, &scaled, &dir.join(format!("cursor-{id}.png"))) {
                         Ok(()) => log!("cursor {id} built at {}x{}, saved", scaled.width, scaled.height),
@@ -393,13 +410,14 @@ fn remote_hcursor() -> (Option<Option<HCURSOR>>, Vec<HCURSOR>) {
                 None
             }
         }
-    });
-    (res, to_destroy)
+    })();
+    (res, false, FULLSCREEN_TOP_CURSOR_SAFE_PX, to_destroy)
 }
 
 /// Shows the current cursor now if the pointer is over the window, instead
 /// of waiting for the next mouse move.
 pub(super) fn refresh_cursor(hwnd: HWND) {
+    crate::window::ui_ctx().cursor.cached.set(None);
     let mut p = Default::default();
     unsafe {
         if GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == hwnd {
@@ -414,9 +432,10 @@ pub(super) fn refresh_cursor(hwnd: HWND) {
 }
 
 pub(super) fn set_cursor(lparam: LPARAM) -> bool {
+    let win = crate::window::current_instance();
     // Inactive or released input means the pointer is the local one again; watching
     // only (no input) still shows the host's cursor.
-    let local = STATE.get().is_some_and(|s| s.input) && !active();
+    let local = win.state.get().is_some_and(|s| s.input) && !active();
     if (lparam.0 & 0xffff) as u32 != HTCLIENT
         || local
         || crate::toolbar::has_modal_popup()
@@ -430,7 +449,43 @@ pub(super) fn set_cursor(lparam: LPARAM) -> bool {
         }
         return true;
     }
-    let (res, to_destroy) = remote_hcursor();
+    let generation = win.cursor.generation.load(Ordering::Acquire);
+    let pic = picture();
+    let client = picture_client_size(pic);
+    let is_full = fullscreen();
+    let manual_off = game_mouse::show_arrow_after_manual_off();
+    let native_ctx = crate::window::ui_ctx();
+    if let Some(c) = native_ctx.cursor.cached.get()
+        && c.generation == generation
+        && c.client == client
+        && c.fullscreen == is_full
+        && c.manual_off == manual_off
+    {
+        if c.hidden {
+            if hide_remote_cursor(is_full, cursor_y_in_picture(pic), c.top_safe_px, manual_off) {
+                unsafe { SetCursor(None) };
+                return true;
+            }
+            return false;
+        }
+        return match c.resolved {
+            Some(h) => {
+                unsafe { SetCursor(h) };
+                true
+            }
+            None => false,
+        };
+    }
+    let (res, hidden, top_safe_px, to_destroy) = remote_hcursor(pic, client, is_full, manual_off);
+    native_ctx.cursor.cached.set(Some(CachedCursor {
+        generation,
+        client,
+        fullscreen: is_full,
+        manual_off,
+        hidden,
+        top_safe_px,
+        resolved: res,
+    }));
     let handled = match res {
         Some(h) => {
             unsafe { SetCursor(h) };
@@ -443,26 +498,39 @@ pub(super) fn set_cursor(lparam: LPARAM) -> bool {
 }
 
 pub(super) fn handle_app_cursor(hwnd: HWND) {
-    if CURSOR_DUMP.get().is_some() {
-        let (_, to_destroy) = remote_hcursor();
+    let win = crate::window::current_instance();
+    crate::window::ui_ctx().cursor.cached.set(None);
+    if win.cursor.cursor_dump.get().is_some() {
+        let pic = picture();
+        let (_, _, _, to_destroy) = remote_hcursor(
+            pic,
+            picture_client_size(pic),
+            fullscreen(),
+            game_mouse::show_arrow_after_manual_off(),
+        );
         destroy_cursors(to_destroy);
     }
     refresh_cursor(hwnd);
     let leftover = {
-        let mut c = CURSORS.lock().unwrap();
+        let mut c = win.cursor.cursors.lock().unwrap();
         std::mem::take(&mut c.evicted)
     };
     destroy_cursors(drain_evicted_built(&leftover));
 }
 
 pub(super) fn clear_built_cursors() {
-    BUILT.with_borrow_mut(|built| {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
+    native_ctx.cursor.cached.set(None);
+    win.cursor.generation.fetch_add(1, Ordering::Release);
+    {
+        let mut built = native_ctx.cursor.built.borrow_mut();
         for (_, (_, _, h)) in built.drain() {
             unsafe {
                 let _ = DestroyCursor(h);
             }
         }
-    });
+    };
 }
 
 #[cfg(test)]
@@ -512,5 +580,26 @@ mod tests {
         assert!(!should_hide_cursor_at(true, Some(20), 20));
         assert!(should_hide_cursor_at(true, Some(21), 20));
         assert!(should_hide_cursor_at(true, None, 20));
+    }
+}
+
+pub(crate) struct CursorState {
+    /// Where `--cursor-dump` saves a picture of each cursor built (for tests).
+    cursor_dump: OnceLock<PathBuf>,
+    /// The host's cursor images by id, filled from the network thread.
+    cursors: Mutex<CursorStore>,
+    /// Monotonic counter bumped on every cursor shape/visibility change for lock-free `WM_SETCURSOR`.
+    generation: AtomicU64,
+    host_cursor_state: HostCursorState,
+}
+
+impl CursorState {
+    pub(crate) fn new() -> Self {
+        Self {
+            cursor_dump: OnceLock::new(),
+            cursors: Mutex::new(CursorStore::new()),
+            generation: AtomicU64::new(1),
+            host_cursor_state: HostCursorState::new(),
+        }
     }
 }

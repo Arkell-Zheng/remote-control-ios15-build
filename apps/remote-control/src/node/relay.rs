@@ -6,6 +6,7 @@ const FALLBACK_AFTER: Duration = Duration::from_secs(10);
 /// How often each own relay is asked for its round trip (`fallback_loop`),
 /// and how long it has to answer.
 const RELAY_PROBE_EVERY: Duration = Duration::from_secs(5);
+const HEALTHY_PROBE_EVERY: Duration = Duration::from_secs(30);
 const RELAY_PROBE_WAIT: Duration = Duration::from_secs(3);
 /// How often `keep_loop` looks at the devices.
 const KEEP_EVERY: Duration = Duration::from_secs(5);
@@ -380,7 +381,9 @@ pub(super) async fn guests_loop(sh: Arc<Shared>) {
                 let r = sh.send_guests(relay, &guests).await;
                 let dropped = r.as_ref().ok().cloned().unwrap_or_default();
                 let ok = g.note(r.map(|_| ()).map_err(relay_error), relay, "guest list", &guests);
-                sh.st.lock().unwrap().relay_ok.insert(relay[0].to_string(), ok);
+                if sh.st.lock().unwrap().relay_ok.insert(relay[0].to_string(), ok) != Some(false) && !ok {
+                    sh.fallback_wake.notify_one();
+                }
                 if !dropped.is_empty() {
                     let mut changed = false;
                     for id in dropped {
@@ -398,7 +401,9 @@ pub(super) async fn guests_loop(sh: Arc<Shared>) {
                         };
                         let r2 = sh.send_guests(relay, &guests).await;
                         let ok2 = g.note(r2.map(|_| ()).map_err(relay_error), relay, "guest list", &guests);
-                        sh.st.lock().unwrap().relay_ok.insert(relay[0].to_string(), ok2);
+                        if sh.st.lock().unwrap().relay_ok.insert(relay[0].to_string(), ok2) != Some(false) && !ok2 {
+                            sh.fallback_wake.notify_one();
+                        }
                     }
                 }
                 sh.changed();
@@ -467,7 +472,14 @@ async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>) {
 
 /// Race complete paths, not just /ping: a fast reverse proxy may reject /relay.
 /// Keep the relay client's existing IPv6 head start and address ordering.
-async fn probe_group(urls: &[RelayUrl], wait: Duration) -> Option<(RelayUrl, Duration)> {
+async fn probe_group(urls: &[RelayUrl], wait: Duration, known: Option<&RelayUrl>) -> Option<(RelayUrl, Duration)> {
+    if let Some(known) = known {
+        let ca = rc_relay::tls::ca();
+        let ping = rc_relay::client::ping_rtt_url(urls, &ca, wait);
+        let (winner, rtt) = tokio::time::timeout(wait, ping).await.ok()?.ok()?;
+        if &winner == known { return Some((winner, rtt)); }
+        // Address changed: race complete paths before publishing the new winner.
+    }
     let probe = rc_relay::client::race(urls, |url| async move {
         let urls = std::slice::from_ref(&url);
         let rtt = rc_relay::client::ping_rtt(urls, &rc_relay::tls::ca(), wait).await?;
@@ -501,7 +513,34 @@ async fn ping_only_proxy_does_not_count_as_a_working_relay() {
             io.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
         }
     });
-    assert!(probe_group(&[url], RELAY_PROBE_WAIT).await.is_none());
+    assert!(probe_group(&[url], RELAY_PROBE_WAIT, None).await.is_none());
+    tokio::time::timeout(RELAY_PROBE_WAIT, server).await.unwrap().unwrap();
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[tokio::test]
+async fn healthy_group_reuses_the_socket_and_skips_repeated_ws_upgrades() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url: RelayUrl = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+    let server = tokio::spawn(async move {
+        let mut io = BufReader::new(listener.accept().await.unwrap().0);
+        for _ in 0..4 {
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /ping "), "{line}");
+            loop {
+                line.clear();
+                assert!(io.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" { break; }
+            }
+            io.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        }
+    });
+    for _ in 0..2 {
+        let (winner, _) = probe_group(std::slice::from_ref(&url), RELAY_PROBE_WAIT, Some(&url)).await.unwrap();
+        assert_eq!(winner, url);
+    }
     tokio::time::timeout(RELAY_PROBE_WAIT, server).await.unwrap().unwrap();
 }
 
@@ -538,6 +577,7 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
     const FAIL_RESYNC_COOLDOWN: Duration = Duration::from_secs(15);
     let mut down_since: Option<Instant> = None;
     let mut last_groups = Vec::new();
+    let mut verified = BTreeMap::<String, RelayUrl>::new();
     let mut pending_switch: BTreeMap<String, RelayUrl> = BTreeMap::new();
     let mut last_fail_resync: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
@@ -551,6 +591,7 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
         if last_groups != groups {
             down_since = None;
             pending_switch.clear();
+            verified.clear();
             last_groups.clone_from(&groups);
         }
         if groups.is_empty() {
@@ -565,23 +606,28 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             let key = g[0].to_string();
             let cur = rc_node::peer_book::active_url(&g, &cur_active).unwrap_or_else(|| g[0].clone());
             let was_up = prev_up.get(&key).copied().flatten().is_some();
+            let known = verified.get(&key).cloned();
             probes.spawn(async move {
-                let res = probe_group(&g, RELAY_PROBE_WAIT).await;
+                let res = probe_group(&g, RELAY_PROBE_WAIT, known.as_ref()).await;
                 let switch = if let Some((winner, _)) = &res && *winner != cur {
                     let cur_dead = !was_up
-                        || probe_group(std::slice::from_ref(&cur), Duration::from_secs(2)).await.is_none();
+                        || probe_group(std::slice::from_ref(&cur), Duration::from_secs(2), None).await.is_none();
                     Some((cur, winner.clone(), cur_dead))
                 } else {
                     None
                 };
-                let ms = res.map(|(_, d)| d.as_millis().clamp(1, u32::MAX as u128) as u32);
-                (key, ms, switch)
+                (key, res, switch)
             });
         }
         let mut seen = BTreeMap::new();
         let mut switches = Vec::new();
         while let Some(r) = probes.join_next().await {
-            let (k, v, sw) = r.expect("relay group task failed");
+            let (k, result, sw) = r.expect("relay group task failed");
+            let v = result.map(|(url, d)| {
+                verified.insert(k.clone(), url);
+                d.as_millis().clamp(1, u32::MAX as u128) as u32
+            });
+            if v.is_none() { verified.remove(&k); }
             if let Some((cur, winner)) = relay_switch(&mut pending_switch, &k, sw) {
                 switches.push((k.clone(), cur, winner));
             }
@@ -590,11 +636,12 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
         pending_switch.retain(|k, _| seen.contains_key(k));
         let any_up = seen.values().any(Option::is_some);
         let mut resync_relays: Vec<Vec<RelayUrl>> = Vec::new();
-        let map_changed = {
+        let (map_changed, healthy) = {
             let mut st = sh.st.lock().unwrap();
             // An old probe must not publish health, change addresses, or override policy.
             if st.settings.relays != groups || st.relay_active != cur_active {
                 pending_switch.clear();
+                verified.clear();
                 continue;
             }
             let was: Vec<bool> = st.relay_up.values().map(Option::is_some).collect();
@@ -646,7 +693,9 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             if changed || was != st.relay_up.values().map(Option::is_some).collect::<Vec<_>>() {
                 sh.changed();
             }
-            changed
+            let healthy = !changed && pending_switch.is_empty() && st.relay_up.iter().all(|(key, up)|
+                up.is_some() && st.relay_ok.get(key) != Some(&false));
+            (changed, healthy)
         };
         if !resync_relays.is_empty() {
             let mut resync = sh.resync.lock().unwrap();
@@ -660,8 +709,8 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             sh.sync_relays().await;
         }
         tokio::select! {
-            _ = tokio::time::sleep(RELAY_PROBE_EVERY) => {}
-            _ = sh.fallback_wake.notified() => {}
+            _ = tokio::time::sleep(if healthy { HEALTHY_PROBE_EVERY } else { RELAY_PROBE_EVERY }) => {}
+            _ = sh.fallback_wake.notified() => verified.clear(),
         }
     }
 }

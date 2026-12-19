@@ -91,9 +91,13 @@ const LOSS_WINDOW_MIN_BYTES: u64 = 16 * 1024;
 /// Pacing floor over the chosen rate, in percent; 0 turns the floor off.
 static PACING_PCT: AtomicU64 = AtomicU64::new(400);
 
+fn pacing_pct(gain: f64) -> u64 {
+    (gain.max(0.0) * 100.0) as u64
+}
+
 /// Pacing floor as a multiple of the chosen rate (0 = no floor at all, plain BBR).
 pub fn set_pacing_gain(gain: f64) {
-    PACING_PCT.store((gain.max(0.0) * 100.0) as u64, Ordering::Relaxed);
+    PACING_PCT.store(pacing_pct(gain), Ordering::Relaxed);
 }
 
 /// Per-connection video bitrate floor (bytes/s) shared between the video sender
@@ -122,12 +126,17 @@ pub fn factory() -> Arc<Factory> {
 }
 
 pub fn factory_with_floor(floor: Floor) -> Arc<Factory> {
-    Arc::new(Factory { inner: Arc::new(Bbr3Config::default()), floor })
+    Arc::new(Factory { inner: Arc::new(Bbr3Config::default()), floor, pacing_pct: None })
+}
+
+pub(crate) fn factory_with_pacing_gain(gain: f64) -> Arc<Factory> {
+    Arc::new(Factory { inner: Arc::new(Bbr3Config::default()), floor: Floor::new(), pacing_pct: Some(pacing_pct(gain)) })
 }
 
 pub struct Factory {
     inner: Arc<Bbr3Config>,
     floor: Floor,
+    pacing_pct: Option<u64>,
 }
 
 impl ControllerFactory for Factory {
@@ -135,6 +144,7 @@ impl ControllerFactory for Factory {
         Box::new(Floored {
             inner: self.inner.clone().build(now, current_mtu),
             floor: self.floor.clone(),
+            pacing_pct: self.pacing_pct,
             min_rtt: None,
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: None,
@@ -188,6 +198,7 @@ impl MinRttWindow {
 struct Floored {
     inner: Box<dyn Controller>,
     floor: Floor,
+    pacing_pct: Option<u64>,
     min_rtt: Option<Duration>,
     min_rtt_window: MinRttWindow,
     latest_rtt: Option<Duration>,
@@ -248,7 +259,7 @@ impl Floored {
 
     /// (window bytes, pacing bytes/s) the chosen video rate needs.
     fn floor(&self) -> (u64, u64) {
-        let pct = PACING_PCT.load(Ordering::Relaxed);
+        let pct = self.pacing_pct.unwrap_or_else(|| PACING_PCT.load(Ordering::Relaxed));
         if pct == 0 {
             return (0, 0);
         }
@@ -364,6 +375,7 @@ impl Controller for Floored {
         Box::new(Floored {
             inner: self.inner.clone_box(),
             floor: self.floor.clone(),
+            pacing_pct: self.pacing_pct,
             min_rtt: self.min_rtt,
             min_rtt_window: self.min_rtt_window.clone(),
             latest_rtt: self.latest_rtt,
@@ -452,6 +464,7 @@ mod tests {
         let wild = |window, bits, rtt_ms| Floored {
             inner: Box::new(Runaway { window, bits }),
             floor: floor.clone(),
+            pacing_pct: None,
             min_rtt: Some(Duration::from_millis(rtt_ms)),
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: None,
@@ -498,6 +511,7 @@ mod tests {
         let mut cross_border = Floored {
             inner: Box::new(Runaway { window: 5_000, bits: 12_000_000 }),
             floor: floor.clone(),
+            pacing_pct: None,
             min_rtt: Some(Duration::from_millis(211)),
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: Some(Duration::from_millis(220)),
@@ -519,6 +533,7 @@ mod tests {
         let mut hotspot = Floored {
             inner: Box::new(Runaway { window: 5_000, bits: 4_000_000 }),
             floor: floor.clone(),
+            pacing_pct: None,
             min_rtt: Some(Duration::from_millis(24)),
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: Some(Duration::from_millis(100)),
@@ -535,6 +550,7 @@ mod tests {
         let mut policed = Floored {
             inner: Box::new(Runaway { window: 5_000, bits: 4_000_000 }),
             floor: floor.clone(),
+            pacing_pct: None,
             min_rtt: Some(Duration::from_millis(211)),
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: Some(Duration::from_millis(215)),
@@ -550,6 +566,18 @@ mod tests {
     }
 
     #[test]
+    fn explicit_pacing_is_local_to_each_controller_and_its_clones() {
+        let controller = |gain| factory_with_pacing_gain(gain).build(Instant::now(), 1200);
+        let off = controller(0.0);
+        let on = controller(4.0);
+        let floor = |c: Box<dyn Controller>| c.into_any().downcast::<Floored>().unwrap().floor();
+        assert_eq!(floor(off.clone_box()), (0, 0));
+        assert_eq!(floor(on.clone_box()).1, 4 * MIN_RATE);
+        assert_eq!(floor(off), (0, 0));
+        assert_eq!(floor(on).1, 4 * MIN_RATE);
+    }
+
+    #[test]
     fn independent_floors_do_not_interfere() {
         let _guard = PACING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_pacing_gain(4.0);
@@ -558,6 +586,7 @@ mod tests {
         let make = |floor: &Floor| Floored {
             inner: Box::new(Runaway { window: 5_000, bits: 40_000_000 }),
             floor: floor.clone(),
+            pacing_pct: None,
             min_rtt: Some(Duration::from_millis(10)),
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: None,
@@ -599,6 +628,7 @@ mod tests {
         let mut c = Floored {
             inner: Box::new(Runaway { window: 5_000, bits: 16_000_000 }),
             floor: Floor::new(),
+            pacing_pct: None,
             min_rtt: None,
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: None,

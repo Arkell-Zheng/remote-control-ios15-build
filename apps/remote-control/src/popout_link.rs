@@ -21,41 +21,72 @@ pub(crate) struct Scope {
 struct Update { revision: u64, scope: Scope }
 const MAX_RECORD: usize = 64 * 1024;
 
+type PipeTx = mpsc::Sender<Option<Update>>;
 #[derive(Default)]
-struct Parent { last: Update, pipes: Vec<Weak<mpsc::Sender<Update>>> }
-static PARENT: LazyLock<Mutex<Parent>> = LazyLock::new(Default::default);
+struct Parent { last: Update, pipes: Vec<Weak<PipeTx>>, closed: bool }
+
+/// Latest scope and subscriptions for one outbound viewer.
+#[derive(Default)]
+pub(crate) struct ParentHub(Mutex<Parent>);
 static CHILD: LazyLock<Mutex<Option<Update>>> = LazyLock::new(Default::default);
 static CHILD_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn ended() -> bool { CHILD_ENDED.load(std::sync::atomic::Ordering::Acquire) }
 
 // Keep the pipe alive exactly as long as the tracked child. The UI never writes/block-waits on a pipe.
-pub(crate) struct Pipe(#[allow(dead_code)] Arc<mpsc::Sender<Update>>);
-pub(crate) fn writer(mut stdin: ChildStdin) -> Result<Pipe> {
-    let (tx, rx) = mpsc::channel::<Update>();
-    std::thread::Builder::new().name("popout-state-writer".into()).spawn(move || {
-        for update in rx {
-            let Ok(record) = serde_json::to_vec(&update) else { break };
-            if record.len() >= MAX_RECORD || stdin.write_all(&record).and_then(|()| stdin.write_all(b"\n")).is_err() { break; }
+pub(crate) struct Pipe(#[allow(dead_code)] Arc<PipeTx>);
+
+impl ParentHub {
+    pub(crate) fn writer(&self, mut stdin: ChildStdin) -> Result<Pipe> {
+        let (tx, rx) = mpsc::channel();
+        let pipe = self.attach(tx)?;
+        std::thread::Builder::new().name("popout-state-writer".into()).spawn(crate::session_log::log_worker(move || {
+            while let Ok(Some(update)) = rx.recv() {
+                let Ok(record) = serde_json::to_vec(&update) else { break };
+                if record.len() >= MAX_RECORD || stdin.write_all(&record).and_then(|()| stdin.write_all(b"\n")).is_err() { break; }
+            }
+        }))?;
+        Ok(pipe)
+    }
+
+    fn attach(&self, tx: PipeTx) -> Result<Pipe> {
+        let mut p = self.0.lock().unwrap();
+        anyhow::ensure!(!p.closed, "popout parent closed");
+        let tx = Arc::new(tx);
+        tx.send(Some(p.last.clone())).map_err(|_| anyhow::anyhow!("popout receiver closed"))?;
+        p.pipes.push(Arc::downgrade(&tx));
+        Ok(Pipe(tx))
+    }
+
+    pub(crate) fn publish(&self, scope: Scope, confirmation: bool) {
+        let mut p = self.0.lock().unwrap();
+        if p.closed || (!confirmation && p.last.scope == scope) { return; }
+        p.last.revision += 1;
+        p.last.scope = scope;
+        let Parent { last, pipes, .. } = &mut *p;
+        pipes.retain(|w| w.upgrade().is_some_and(|tx| tx.send(Some(last.clone())).is_ok()));
+    }
+
+    /// Withdraw scope while leaving children attached.
+    pub(crate) fn clear(&self) { self.publish(Scope::default(), false); }
+
+    /// Terminal: end child stdin even if the window tracker still owns its Pipe.
+    pub(crate) fn close(&self) {
+        let mut p = self.0.lock().unwrap();
+        p.closed = true;
+        p.last = Update::default();
+        for tx in p.pipes.drain(..).filter_map(|w| w.upgrade()) {
+            let _ = tx.send(None); // A disconnected child is already closed.
         }
-    })?;
-    let tx = Arc::new(tx);
-    let mut p = PARENT.lock().unwrap();
-    let _ = tx.send(p.last.clone());
-    p.pipes.push(Arc::downgrade(&tx));
-    Ok(Pipe(tx))
+    }
 }
 
-pub(crate) fn publish(scope: Scope, confirmation: bool) {
-    let mut p = PARENT.lock().unwrap();
-    if !confirmation && p.last.scope == scope { return; }
-    p.last.revision += 1;
-    p.last.scope = scope;
-    let update = p.last.clone();
-    p.pipes.retain(|w| w.upgrade().is_some_and(|tx| tx.send(update.clone()).is_ok()));
+impl Drop for ParentHub {
+    fn drop(&mut self) { self.close(); }
 }
+
 
 pub(crate) fn start_reader() -> Result<()> {
-    std::thread::Builder::new().name("popout-state-reader".into()).spawn(|| {
+    std::thread::Builder::new().name("popout-state-reader".into()).spawn(crate::session_log::log_worker(|| {
         let mut input = std::io::stdin().lock();
         let mut record = Vec::new();
         loop {
@@ -70,7 +101,7 @@ pub(crate) fn start_reader() -> Result<()> {
         // Never interpret a broken parent pipe as permission to use an ordinary session.
         *CHILD.lock().unwrap() = None;
         CHILD_ENDED.store(true, std::sync::atomic::Ordering::Release);
-    })?;
+    }))?;
     Ok(())
 }
 
@@ -91,6 +122,42 @@ pub(crate) fn next(after: u64, target: &str) -> Option<(u64, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn subscribe(hub: &ParentHub) -> (Pipe, mpsc::Receiver<Option<Update>>) {
+        let (tx, rx) = mpsc::channel();
+        (hub.attach(tx).unwrap(), rx)
+    }
+
+    fn single(id: &str) -> Scope { Scope { mode: Mode::Ordinary, targets: vec![id.into()] } }
+
+    #[test]
+    fn parent_scopes_never_cross_sessions_including_late_subscribers() {
+        let a = ParentHub::default();
+        let b = ParentHub::default();
+        let (_ap, ar) = subscribe(&a);
+        assert_eq!(ar.try_recv().unwrap().unwrap().revision, 0);
+        a.publish(single("A"), false);
+        b.publish(single("B"), false);
+        assert!(ar.try_recv().unwrap().unwrap().scope == single("A"));
+        assert!(matches!(ar.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let (_late_a, la) = subscribe(&a);
+        let (_late_b, lb) = subscribe(&b);
+        assert!(la.try_recv().unwrap().unwrap().scope == single("A"));
+        assert!(lb.try_recv().unwrap().unwrap().scope == single("B"));
+        b.clear();
+        let cleared = lb.try_recv().unwrap().unwrap();
+        assert!(cleared.scope == Scope::default());
+        assert_eq!(cleared.revision, 2);
+        b.close();
+        assert!(lb.try_recv().unwrap().is_none());
+        assert!(b.attach(mpsc::channel().0).is_err());
+        a.publish(single("A"), true);
+        for rx in [ar, la] {
+            let update = rx.try_recv().unwrap().unwrap();
+            assert!(update.scope == single("A"));
+            assert_eq!(update.revision, 2);
+        }
+    }
+
     #[test]
     fn popout_one_child_receives_private_and_ordinary_authorizations_on_the_same_pipe() {
         const NAME: &str = "popout_link::tests::popout_one_child_receives_private_and_ordinary_authorizations_on_the_same_pipe";
@@ -115,7 +182,8 @@ mod tests {
         use std::process::{Command, Stdio};
         let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"])
             .env(CHILD_TEST, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let pipe = writer(child.stdin.take().unwrap()).unwrap();
+        let hub = ParentHub::default();
+        let pipe = hub.writer(child.stdin.take().unwrap()).unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -125,7 +193,7 @@ mod tests {
         });
         let ticket = iroh::SecretKey::generate().public().to_string();
         for mode in [Mode::Private(ticket), Mode::Ordinary] {
-            publish(Scope { mode, targets: vec!["v2".into()] }, true);
+            hub.publish(Scope { mode, targets: vec!["v2".into()] }, true);
             assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), child.id().to_string());
         }
         drop(pipe);

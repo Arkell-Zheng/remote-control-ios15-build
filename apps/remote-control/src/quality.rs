@@ -112,7 +112,48 @@ struct State {
     streaming: Option<((u32, u32), Streaming)>,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+struct VdispCache {
+    device: String,
+    pref: VdisplayPref,
+}
+
+pub struct QualitySession {
+    pub(crate) prefs: PathBuf,
+    state: Mutex<Option<State>>,
+    vdisp_cache: Mutex<Option<VdispCache>>,
+    #[cfg(windows)]
+    pub(crate) toolbar: Mutex<std::sync::Weak<crate::toolbar::ToolbarInstance>>,
+}
+
+impl QualitySession {
+    pub(crate) fn empty() -> Self { Self::empty_at(path()) }
+
+    fn empty_at(prefs: PathBuf) -> Self {
+        Self {
+            prefs,
+            state: Mutex::new(None),
+            vdisp_cache: Mutex::new(None),
+            #[cfg(windows)] toolbar: Default::default(),
+
+        }
+    }
+
+    fn refresh(&self) {
+        #[cfg(windows)]
+        if let Some(bar) = self.toolbar.lock().unwrap().upgrade() { bar.refresh(); }
+        #[cfg(not(windows))]
+        crate::toolbar::refresh();
+    }
+}
+
+static PRIMARY: std::sync::LazyLock<std::sync::RwLock<std::sync::Arc<QualitySession>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(std::sync::Arc::new(QualitySession::empty())));
+
+pub(crate) fn current() -> std::sync::Arc<QualitySession> {
+    #[cfg(windows)]
+    if let Some(window) = crate::window::bound_instance() { return window.quality(); }
+    PRIMARY.read().unwrap().clone()
+}
 
 impl Choice {
     /// The frame rate to ask for on `screen`.
@@ -180,17 +221,16 @@ fn path() -> PathBuf {
     crate::net::default_key_path().with_file_name("quality.txt")
 }
 
-fn load(device: &str) -> Option<Choice> {
-    let text = std::fs::read_to_string(path()).ok()?;
+fn load(path: &std::path::Path, device: &str) -> Option<Choice> {
+    let text = std::fs::read_to_string(path).ok()?;
     text.lines().filter_map(Choice::parse).find(|(d, _)| *d == device).map(|(_, c)| c)
 }
 
-fn store(device: &str, choice: &Choice) -> anyhow::Result<()> {
+fn store(path: &std::path::Path, device: &str, choice: &Choice) -> anyhow::Result<()> {
     if cfg!(feature = "preview") {
         return Ok(());
     }
-    let path = path();
-    crate::store::update_locked(&path, |current| {
+    crate::store::update_locked(path, |current| {
         let text = current.unwrap_or_default();
         let mut out: String = text
             .lines()
@@ -231,25 +271,15 @@ fn screen_of(m: HMONITOR) -> Screen {
 
 /// The saved choice for `device` (before connecting: its 线路).
 pub fn saved(device: &str) -> Choice {
-    load(device).unwrap_or_default()
+    load(&path(), device).unwrap_or_default()
 }
 
 /// The session with `device` starts: its saved choice, or the command
 /// line's frame rate and bitrate (not saved). Before the window exists the
 /// screen is the one under the pointer.
 pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) {
-    let mut choice = load(device).unwrap_or_default();
-    let save = fps.is_none() && mbps.is_none();
-    if let Some(f) = fps {
-        choice.fps = f;
-    }
-    if let Some(m) = mbps {
-        choice.mbps = m.clamp(1.0, 1000.0).round() as u16;
-    }
-    let screen = screen_at_pointer();
-    log!("picture: {choice:?} on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
-    *STATE.lock().unwrap() =
-        Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None });
+    let session = QualitySession::new(device, fps, mbps);
+    *PRIMARY.write().unwrap() = session;
 }
 
 /// The screen under the pointer.
@@ -286,51 +316,28 @@ fn screen_at_pointer() -> Screen {
     }
 }
 
-/// Where to send later choices.
 pub fn connect(ctrl: UnboundedSender<Msg>) {
-    if let Some(s) = STATE.lock().unwrap().as_mut() {
-        s.ctrl = Some(ctrl);
-    }
+    current().connect(ctrl)
 }
 
-/// The menu offers 线路; its choices go to `line`.
 pub fn connect_line(line: UnboundedSender<bool>) {
-    if let Some(s) = STATE.lock().unwrap().as_mut() {
-        s.line = Some(line);
-    }
+    current().connect_line(line)
 }
 
 pub fn line_offered() -> bool {
-    STATE.lock().unwrap().as_ref().is_some_and(|s| s.line.is_some())
+    current().line_offered()
 }
 
 pub fn choice() -> Choice {
-    STATE.lock().unwrap().as_ref().map(|s| s.choice).unwrap_or_default()
+    current().choice()
 }
 
-/// The screen the session window is on (the one under the pointer before it opens).
 pub fn screen() -> Screen {
-    STATE.lock().unwrap().as_ref().map_or(Screen { size: (0, 0), hz: 0, dpi_percent: 100 }, |s| s.screen)
+    current().screen()
 }
 
-/// "Follow controller" virtual display spec matching the monitor holding the viewer window
-/// (clamped to 1280..=3840 long side, 720..=2160 short side, 60..=240 Hz, even pixels).
 pub fn follow_vdisplay_spec() -> VdisplaySpec {
-    let s = screen();
-    let (mut w, mut h) = if s.size.0 >= 640 && s.size.1 >= 480 { s.size } else { (1920, 1080) };
-    if w >= h {
-        w = (w.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
-        h = (h.clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)) & !1;
-    } else {
-        w = (w.clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)) & !1;
-        h = (h.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
-    }
-    let hz = if s.hz >= crate::vdisplay::MIN_HZ {
-        s.hz.clamp(crate::vdisplay::MIN_HZ, crate::vdisplay::MAX_HZ)
-    } else {
-        60
-    };
-    VdisplaySpec { width: w, height: h, hz, dpi_percent: s.dpi_percent.clamp(100, 300) }
+    current().follow_vdisplay_spec()
 }
 
 /// Per-host virtual display preferences saved on the Windows controller.
@@ -369,8 +376,40 @@ impl Default for VdisplayPref {
     }
 }
 
-fn vdisp_pref_path() -> PathBuf {
-    crate::net::default_key_path().with_file_name("vdisplay-view.txt")
+impl QualitySession {
+    fn with_display_pref<R>(&self, f: impl FnOnce(&VdisplayPref) -> R) -> Option<R> {
+        let dev = self.device_id()?;
+        let mut cache = self.vdisp_cache.lock().unwrap();
+        if cache.as_ref().is_none_or(|c| c.device != dev) {
+            let pref = read_vdisp_pref(&self.vdisp_pref_path(), &dev);
+            *cache = Some(VdispCache { device: dev, pref });
+        }
+        Some(f(&cache.as_ref().unwrap().pref))
+    }
+
+    pub(crate) fn display_pref(&self) -> VdisplayPref {
+        self.with_display_pref(Clone::clone).unwrap_or_default()
+    }
+
+    pub(crate) fn update_display_pref(&self, f: impl FnOnce(&mut VdisplayPref)) {
+        if let Some(device) = self.device_id() {
+            if let Some(pref) = write_vdisp_pref(&self.vdisp_pref_path(), &device, f) {
+                *self.vdisp_cache.lock().unwrap() = Some(VdispCache { device, pref });
+            } else {
+                *self.vdisp_cache.lock().unwrap() = None;
+            }
+        }
+    }
+
+    fn invalidate_display_pref(&self) {
+        *self.vdisp_cache.lock().unwrap() = None;
+    }
+
+    fn saves_prefs(&self) -> bool {
+        self.state.lock().unwrap().as_ref().is_some_and(|s| s.save)
+    }
+
+    fn vdisp_pref_path(&self) -> PathBuf { self.prefs.with_file_name("vdisplay-view.txt") }
 }
 
 fn parse_remembered_vdisplays(s: &str) -> Vec<VdisplaySpec> {
@@ -446,7 +485,16 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
 }
 
 pub fn vdisp_pref(device: &str) -> VdisplayPref {
-    let Ok(text) = std::fs::read_to_string(vdisp_pref_path()) else {
+    let session = current();
+    if session.device_id().as_deref() == Some(device) {
+        session.display_pref()
+    } else {
+        read_vdisp_pref(&session.vdisp_pref_path(), device)
+    }
+}
+
+fn read_vdisp_pref(path: &std::path::Path, device: &str) -> VdisplayPref {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return VdisplayPref::default();
     };
     text.lines()
@@ -457,15 +505,24 @@ pub fn vdisp_pref(device: &str) -> VdisplayPref {
 }
 
 pub fn current_device_id() -> Option<String> {
-    STATE.lock().unwrap().as_ref().map(|s| s.device.clone())
+    current().device_id()
 }
 
 pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
-    if cfg!(feature = "preview") {
-        return;
+    let session = current();
+    if session.device_id().as_deref() == Some(device) {
+        session.update_display_pref(f);
+    } else {
+        write_vdisp_pref(&session.vdisp_pref_path(), device, f);
     }
-    let path = vdisp_pref_path();
-    let _ = crate::store::update_locked(&path, |current| {
+}
+
+fn write_vdisp_pref(path: &std::path::Path, device: &str, f: impl FnOnce(&mut VdisplayPref)) -> Option<VdisplayPref> {
+    if cfg!(feature = "preview") {
+        return None;
+    }
+    let mut saved: Option<VdisplayPref> = None;
+    let result = crate::store::update_locked(path, |current| {
         let text = current.unwrap_or_default();
         let mut p = text
             .lines()
@@ -475,6 +532,7 @@ pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
             .unwrap_or_default();
         let before = p.clone();
         f(&mut p);
+        saved = Some(p.clone());
         if p == before {
             return None;
         }
@@ -486,6 +544,11 @@ pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
         out += &format!("{}\n", format_vdisp_pref_line(device, &p));
         Some(out.into_bytes())
     });
+    if let Err(e) = result {
+        log!("virtual display preference not saved: {e:#}");
+        return None;
+    }
+    saved
 }
 
 fn vdisplay_hello_mode(pref: &VdisplayPref) -> u8 {
@@ -519,59 +582,34 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
     }
 }
 
+#[cfg(not(windows))]
 pub fn toggle_auto_privacy() -> bool {
-    let Some(dev) = current_device_id() else {
-        return false;
-    };
-    let mut next = false;
-    save_vdisp_pref(&dev, |p| {
-        p.auto_privacy = !p.auto_privacy;
-        next = p.auto_privacy;
-    });
-    next
+    current().toggle_auto_privacy()
 }
 
 pub fn lock_on_disconnect() -> bool {
-    current_device_id().is_some_and(|dev| vdisp_pref(&dev).lock_on_disconnect)
+    current().lock_on_disconnect()
 }
 
+#[cfg(not(windows))]
 pub fn toggle_lock_on_disconnect() -> bool {
-    let Some(dev) = current_device_id() else {
-        return false;
-    };
-    let mut next = false;
-    save_vdisp_pref(&dev, |p| {
-        p.lock_on_disconnect = !p.lock_on_disconnect;
-        next = p.lock_on_disconnect;
-    });
-    next
+    current().toggle_lock_on_disconnect()
 }
 
 pub fn remember_vdisplays() -> bool {
-    current_device_id().is_some_and(|dev| vdisp_pref(&dev).remember_vdisplays)
+    current().remember_vdisplays()
 }
 
 pub fn remembered_vdisplays() -> Vec<VdisplaySpec> {
-    current_device_id().map(|dev| vdisp_pref(&dev).remembered_vdisplays).unwrap_or_default()
+    current().remembered_vdisplays()
 }
 
 pub fn set_remember_vdisplays(on: bool, specs: Option<Vec<VdisplaySpec>>) {
-    let Some(dev) = current_device_id() else { return };
-    save_vdisp_pref(&dev, |p| {
-        p.remember_vdisplays = on;
-        if let Some(mut list) = specs {
-            list.truncate(crate::proto::MAX_REMEMBERED_VDISPLAYS);
-            p.remembered_vdisplays = list;
-        }
-    });
+    current().set_remember_vdisplays(on, specs)
 }
 
-pub fn set_remembered_vdisplays(mut specs: Vec<VdisplaySpec>) {
-    let Some(dev) = current_device_id() else { return };
-    specs.truncate(crate::proto::MAX_REMEMBERED_VDISPLAYS);
-    save_vdisp_pref(&dev, |p| {
-        p.remembered_vdisplays = specs;
-    });
+pub fn set_remembered_vdisplays(specs: Vec<VdisplaySpec>) {
+    current().set_remembered_vdisplays(specs)
 }
 
 pub fn restore_vdisplays(device: &str, read_only: bool) -> Vec<VdisplaySpec> {
@@ -585,49 +623,12 @@ pub fn restore_vdisplays(device: &str, read_only: bool) -> Vec<VdisplaySpec> {
     pref.remembered_vdisplays.into_iter().take(crate::proto::MAX_REMEMBERED_VDISPLAYS).collect()
 }
 
-/// The menu changed the choice: keep it and tell the host, or for 线路 the
-/// connection.
 pub fn choose(f: impl FnOnce(&mut Choice)) {
-    let mut g = STATE.lock().unwrap();
-    let Some(s) = g.as_mut() else { return };
-    let before = s.choice;
-    f(&mut s.choice);
-    if s.choice == before {
-        return;
-    }
-    log!("picture: {:?}", s.choice);
-    if s.save
-        && let Err(e) = store(&s.device, &s.choice)
-    {
-        log!("picture choice not saved: {e}");
-    }
-    if s.choice.relay_only != before.relay_only {
-        if let Some(l) = &s.line {
-            let _ = l.send(s.choice.relay_only);
-        }
-    } else {
-        send(s);
-    }
+    current().choose(f)
 }
 
-/// The 线路 the connection uses, when not the one chosen: the relay did not
-/// answer (saved, so the menu and the next session show what is in use), or
-/// the command line's (`save` false, for tests).
 pub fn line_used(relay_only: bool, save: bool) {
-    let mut g = STATE.lock().unwrap();
-    let Some(s) = g.as_mut() else { return };
-    if s.choice.relay_only == relay_only {
-        return;
-    }
-    s.choice.relay_only = relay_only;
-    if save
-        && s.save
-        && let Err(e) = store(&s.device, &s.choice)
-    {
-        log!("picture choice not saved: {e}");
-    }
-    drop(g);
-    crate::toolbar::refresh();
+    current().line_used(relay_only, save)
 }
 
 fn send(s: &State) {
@@ -636,64 +637,57 @@ fn send(s: &State) {
     }
 }
 
-/// The session window moved or changed size, or a display changed (its
-/// thread): with 自动, another screen size or refresh rate asks the host for
-/// another picture.
 #[cfg(windows)]
 pub fn follow_window(hwnd: HWND) {
-    follow_screen(screen_of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }));
+    current().follow_window(hwnd)
 }
 
-/// The session window is on another screen now (the Mac viewer: the screen
-/// under the pointer when the window moved).
 #[cfg(not(windows))]
 pub fn follow_window() {
-    follow_screen(screen_at_pointer());
-}
-
-fn follow_screen(screen: Screen) {
-    if screen.size.0 == 0 {
-        return;
-    }
-    let mut g = STATE.lock().unwrap();
-    let Some(s) = g.as_mut() else { return };
-    if s.screen == screen {
-        return;
-    }
-    let before = s.choice.quality(s.screen);
-    s.screen = screen;
-    if s.choice.quality(screen) != before {
-        log!("picture: now on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
-        send(s);
-    }
+    current().follow_window()
 }
 
 /// Every window of a device takes the picture its siblings chose: the choice
 /// is kept in the device's line, so a window only has to watch that file and
 /// ask its own host session for the same picture.
 pub fn follow_shared(device: String) {
-    std::thread::Builder::new()
-        .name("follow-picture".into())
-        .spawn(move || {
-            let mut seen = stamp();
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(1200));
-                let now = stamp();
-                if now == seen {
-                    continue;
-                }
+    let session = current();
+    if session.device_id().as_deref() == Some(&device) { follow_shared_for(session); }
+}
+
+pub fn follow_shared_for(session: std::sync::Arc<QualitySession>) {
+    if !session.saves_prefs() {
+        return;
+    }
+    let prefs = session.prefs.clone();
+    let vdisp_prefs = session.vdisp_pref_path();
+    let session = std::sync::Arc::downgrade(&session);
+    if let Err(e) = std::thread::Builder::new().name("follow-picture".into()).spawn(crate::session_log::log_worker(move || {
+        let mut seen = stamp(&prefs);
+        let mut vdisp_seen = stamp(&vdisp_prefs);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let Some(session) = session.upgrade() else { break };
+            let mut changed = false;
+            let now = stamp(&prefs);
+            if now != seen {
                 seen = now;
-                if reload(&device) {
-                    crate::toolbar::refresh();
-                }
+                if session.reload() { changed = true; }
             }
-        })
-        .ok();
+            let vdisp_now = stamp(&vdisp_prefs);
+            if vdisp_now != vdisp_seen {
+                vdisp_seen = vdisp_now;
+                session.invalidate_display_pref();
+                changed = true;
+            }
+            if changed { session.refresh(); }
+        }
+    })) { log!("picture watcher not started: {e}"); }
 }
 
 /// When the file last changed, to notice a choice made in another window.
-fn stamp() -> Option<std::time::SystemTime> {
-    std::fs::metadata(path()).and_then(|m| m.modified()).ok()
+fn stamp(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// The file's picture is not this window's: one of the four settings the
@@ -702,56 +696,267 @@ fn takes(now: &Choice, file: &Choice) -> bool {
     now.res != file.res || now.fps != file.fps || now.mbps != file.mbps || now.sharp != file.sharp
 }
 
-/// Take the file's picture and ask the host for it. A device without a line is
-/// back at the defaults, which is a choice too.
-fn reload(device: &str) -> bool {
-    let want = load(device).unwrap_or_default();
-    let mut g = STATE.lock().unwrap();
-    let Some(s) = g.as_mut() else { return false };
-    // The command line said what this window shows: it is not in the file.
-    if !s.save {
-        return false;
-    }
-    if !takes(&s.choice, &want) {
-        return false;
-    }
-    s.choice.res = want.res;
-    s.choice.fps = want.fps;
-    s.choice.mbps = want.mbps;
-    s.choice.sharp = want.sharp;
-    log!("picture: the same as the other windows: {:?}", s.choice);
-    send(s);
-    true
-}
-
-/// The host said what it streams now (`Msg::Info`).
 pub fn set_streaming(size: (u32, u32), streaming: Streaming) {
-    if let Some(s) = STATE.lock().unwrap().as_mut() {
-        s.streaming = Some((size, streaming));
-    }
-    crate::toolbar::refresh();
+    current().set_streaming(size, streaming)
 }
 
-/// For the menu's last line: what the host streams now, if it said.
 pub fn streaming() -> Option<((u32, u32), Streaming)> {
-    STATE.lock().unwrap().as_ref().and_then(|s| s.streaming)
+    current().streaming()
 }
 
-/// The host is a Mac (it said so in `Msg::Info`).
 pub fn host_mac() -> bool {
-    streaming().is_some_and(|(_, s)| s.host_mac)
+    current().host_mac()
 }
 
-/// Frames come no faster than the screen the session window is on shows
-/// them: what the host said it streams, else what was asked for.
-pub fn frames_fit_screen() -> bool {
-    let g = STATE.lock().unwrap();
-    let Some(s) = g.as_ref() else { return false };
-    let fps = match s.streaming {
-        Some((_, st)) => st.fps,
-        None => s.choice.fps_on(s.screen),
-    };
-    s.screen.hz > 1 && u16::from(fps) <= s.screen.hz
+impl QualitySession {
+    pub fn new(device: &str, fps: Option<u8>, mbps: Option<f64>) -> std::sync::Arc<Self> {
+        Self::at(path(), device, fps, mbps)
+    }
+
+    pub(crate) fn at(prefs: PathBuf, device: &str, fps: Option<u8>, mbps: Option<f64>) -> std::sync::Arc<Self> {
+        let session = std::sync::Arc::new(Self::empty_at(prefs));
+        let mut choice = load(&session.prefs, device).unwrap_or_default();
+        let save = fps.is_none() && mbps.is_none();
+        if let Some(f) = fps {
+            choice.fps = f;
+        }
+        if let Some(m) = mbps {
+            choice.mbps = m.clamp(1.0, 1000.0).round() as u16;
+        }
+        let screen = screen_at_pointer();
+        log!("picture: {choice:?} on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
+        *session.state.lock().unwrap() =
+            Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None });
+        session
+    }
+
+    /// Where to send later choices.
+    pub fn connect(&self, ctrl: UnboundedSender<Msg>) {
+        if let Some(s) = self.state.lock().unwrap().as_mut() {
+            s.ctrl = Some(ctrl);
+        }
+    }
+
+    /// The menu offers 线路; its choices go to `line`.
+    pub fn connect_line(&self, line: UnboundedSender<bool>) {
+        if let Some(s) = self.state.lock().unwrap().as_mut() {
+            s.line = Some(line);
+        }
+    }
+
+    pub fn line_offered(&self) -> bool {
+        self.state.lock().unwrap().as_ref().is_some_and(|s| s.line.is_some())
+    }
+
+    pub fn choice(&self) -> Choice {
+        self.state.lock().unwrap().as_ref().map(|s| s.choice).unwrap_or_default()
+    }
+
+    /// The screen the session window is on (the one under the pointer before it opens).
+    pub fn screen(&self) -> Screen {
+        self.state.lock().unwrap().as_ref().map_or(Screen { size: (0, 0), hz: 0, dpi_percent: 100 }, |s| s.screen)
+    }
+
+    /// "Follow controller" virtual display spec matching the monitor holding the viewer window
+    /// (clamped to 1280..=3840 long side, 720..=2160 short side, 60..=240 Hz, even pixels).
+    pub fn follow_vdisplay_spec(&self) -> VdisplaySpec {
+        let s = self.screen();
+        let (mut w, mut h) = if s.size.0 >= 640 && s.size.1 >= 480 { s.size } else { (1920, 1080) };
+        if w >= h {
+            w = (w.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
+            h = (h.clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)) & !1;
+        } else {
+            w = (w.clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)) & !1;
+            h = (h.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
+        }
+        let hz = if s.hz >= crate::vdisplay::MIN_HZ {
+            s.hz.clamp(crate::vdisplay::MIN_HZ, crate::vdisplay::MAX_HZ)
+        } else {
+            60
+        };
+        VdisplaySpec { width: w, height: h, hz, dpi_percent: s.dpi_percent.clamp(100, 300) }
+    }
+
+    pub fn device_id(&self) -> Option<String> {
+        self.state.lock().unwrap().as_ref().map(|s| s.device.clone())
+    }
+
+    pub fn toggle_auto_privacy(&self) -> bool {
+        let mut next = false;
+        self.update_display_pref(|p| {
+            p.auto_privacy = !p.auto_privacy;
+            next = p.auto_privacy;
+        });
+        next
+    }
+
+    pub fn lock_on_disconnect(&self) -> bool {
+        self.with_display_pref(|p| p.lock_on_disconnect).unwrap_or(false)
+    }
+
+    pub fn toggle_lock_on_disconnect(&self) -> bool {
+        let mut next = false;
+        self.update_display_pref(|p| {
+            p.lock_on_disconnect = !p.lock_on_disconnect;
+            next = p.lock_on_disconnect;
+        });
+        next
+    }
+
+    pub fn remember_vdisplays(&self) -> bool {
+        self.with_display_pref(|p| p.remember_vdisplays).unwrap_or(false)
+    }
+
+    pub fn remembered_vdisplays(&self) -> Vec<VdisplaySpec> {
+        self.with_display_pref(|p| p.remembered_vdisplays.clone()).unwrap_or_default()
+    }
+
+    pub fn set_remember_vdisplays(&self, on: bool, specs: Option<Vec<VdisplaySpec>>) {
+        self.update_display_pref(|p| {
+            p.remember_vdisplays = on;
+            if let Some(mut list) = specs {
+                list.truncate(crate::proto::MAX_REMEMBERED_VDISPLAYS);
+                p.remembered_vdisplays = list;
+            }
+        });
+    }
+
+    pub fn set_remembered_vdisplays(&self, mut specs: Vec<VdisplaySpec>) {
+        specs.truncate(crate::proto::MAX_REMEMBERED_VDISPLAYS);
+        self.update_display_pref(|p| {
+            p.remembered_vdisplays = specs;
+        });
+    }
+
+    /// The menu changed the choice: keep it and tell the host, or for 线路 the
+    /// connection.
+    pub fn choose(&self, f: impl FnOnce(&mut Choice)) {
+        let mut g = self.state.lock().unwrap();
+        let Some(s) = g.as_mut() else { return };
+        let before = s.choice;
+        f(&mut s.choice);
+        if s.choice == before {
+            return;
+        }
+        log!("picture: {:?}", s.choice);
+        if s.save
+            && let Err(e) = store(&self.prefs, &s.device, &s.choice)
+        {
+            log!("picture choice not saved: {e}");
+        }
+        if s.choice.relay_only != before.relay_only {
+            if let Some(l) = &s.line {
+                let _ = l.send(s.choice.relay_only);
+            }
+        } else {
+            send(s);
+        }
+    }
+
+    /// The 线路 the connection uses, when not the one chosen: the relay did not
+    /// answer (saved, so the menu and the next session show what is in use), or
+    /// the command line's (`save` false, for tests).
+    pub fn line_used(&self, relay_only: bool, save: bool) {
+        let mut g = self.state.lock().unwrap();
+        let Some(s) = g.as_mut() else { return };
+        if s.choice.relay_only == relay_only {
+            return;
+        }
+        s.choice.relay_only = relay_only;
+        if save
+            && s.save
+            && let Err(e) = store(&self.prefs, &s.device, &s.choice)
+        {
+            log!("picture choice not saved: {e}");
+        }
+        drop(g);
+        self.refresh();
+    }
+
+    /// The session window moved or changed size, or a display changed (its
+    /// thread): with 自动, another screen size or refresh rate asks the host for
+    /// another picture.
+    #[cfg(windows)]
+    pub fn follow_window(&self, hwnd: HWND) {
+        self.follow_screen(screen_of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }));
+    }
+
+    /// The session window is on another screen now (the Mac viewer: the screen
+    /// under the pointer when the window moved).
+    #[cfg(not(windows))]
+    pub fn follow_window(&self) {
+        self.follow_screen(screen_at_pointer());
+    }
+
+    fn follow_screen(&self, screen: Screen) {
+        if screen.size.0 == 0 {
+            return;
+        }
+        let mut g = self.state.lock().unwrap();
+        let Some(s) = g.as_mut() else { return };
+        if s.screen == screen {
+            return;
+        }
+        let before = s.choice.quality(s.screen);
+        s.screen = screen;
+        if s.choice.quality(screen) != before {
+            log!("picture: now on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
+            send(s);
+        }
+    }
+
+    /// Take the file's picture and ask the host for it. A device without a line is
+    /// back at the defaults, which is a choice too.
+    fn reload(&self) -> bool {
+
+        let mut g = self.state.lock().unwrap();
+        let Some(s) = g.as_mut() else { return false };
+        let want = load(&self.prefs, &s.device).unwrap_or_default();
+        // The command line said what this window shows: it is not in the file.
+        if !s.save {
+            return false;
+        }
+        if !takes(&s.choice, &want) {
+            return false;
+        }
+        s.choice.res = want.res;
+        s.choice.fps = want.fps;
+        s.choice.mbps = want.mbps;
+        s.choice.sharp = want.sharp;
+        log!("picture: the same as the other windows: {:?}", s.choice);
+        send(s);
+        true
+    }
+
+    /// The host said what it streams now (`Msg::Info`).
+    pub fn set_streaming(&self, size: (u32, u32), streaming: Streaming) {
+        if let Some(s) = self.state.lock().unwrap().as_mut() {
+            s.streaming = Some((size, streaming));
+        }
+        self.refresh();
+    }
+
+    /// For the menu's last line: what the host streams now, if it said.
+    pub fn streaming(&self) -> Option<((u32, u32), Streaming)> {
+        self.state.lock().unwrap().as_ref().and_then(|s| s.streaming)
+    }
+
+    /// The host is a Mac (it said so in `Msg::Info`).
+    pub fn host_mac(&self) -> bool {
+        self.streaming().is_some_and(|(_, s)| s.host_mac)
+    }
+
+    /// Frames come no faster than the screen the session window is on shows
+    /// them: what the host said it streams, else what was asked for.
+    pub fn frames_fit_screen(&self) -> bool {
+        let g = self.state.lock().unwrap();
+        let Some(s) = g.as_ref() else { return false };
+        let fps = match s.streaming {
+            Some((_, st)) => st.fps,
+            None => s.choice.fps_on(s.screen),
+        };
+        s.screen.hz > 1 && u16::from(fps) <= s.screen.hz
+    }
 }
 
 #[cfg(test)]

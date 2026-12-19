@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -23,7 +23,7 @@ use windows::{
 use crate::{log, proto::Msg};
 
 use super::{
-    WINDOW, WM_APP_POINT, game_mouse, input, is_closed, outside, picture, send, set_host_cursor,
+    WM_APP_POINT, game_mouse, input, is_closed, outside, picture, send, set_host_cursor,
     set_vdisplay_error, to_stream,
 };
 
@@ -57,7 +57,7 @@ pub(super) const SESSION_CLASS: &str = crate::hotkeys::win::SESSION_CLASS;
 /// and sibling focus checks when controlling multiple hosts simultaneously.
 const SESSION_GROUP_PROP: PCWSTR = w!("remote-control.session-group");
 
-struct DetachedManager {
+pub(super) struct DetachedManager {
     /// Set in a window popped out for one host display: it shows that display
     /// alone, offers no display menu of its own, and keeps its placement apart
     /// from the window it came from.
@@ -65,6 +65,8 @@ struct DetachedManager {
     /// Windows this process opened for other displays; the job below ends them
     /// when this process exits, whether it closes or crashes.
     children: Mutex<Vec<Detached>>,
+    /// Lock-free fast-path mirror of `!children.is_empty()` for WM_MOUSEMOVE.
+    has_children: AtomicBool,
     /// Displays whose viewer never showed a window, and when that was seen: the
     /// menu says so for a moment instead of quietly offering another one.
     failed: Mutex<Vec<(String, Instant)>>,
@@ -74,10 +76,11 @@ struct DetachedManager {
 }
 
 impl DetachedManager {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             pinned: Mutex::new(None),
             children: Mutex::new(Vec::new()),
+            has_children: AtomicBool::new(false),
             failed: Mutex::new(Vec::new()),
             job: OnceLock::new(),
             parent: AtomicIsize::new(0),
@@ -85,22 +88,22 @@ impl DetachedManager {
     }
 }
 
-static DETACHED_MGR: DetachedManager = DetachedManager::new();
-
 pub(super) fn parent_hwnd() -> isize {
-    DETACHED_MGR.parent.load(Ordering::Relaxed)
+    let win = crate::window::current_instance();
+    win.detached.parent.load(Ordering::Relaxed)
 }
 
 /// Whether `w` is a session window of this program, whichever process runs it.
 fn is_session_window(w: HWND) -> bool {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(w, &mut buf) };
-    n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == SESSION_CLASS
+    n > 0 && buf[..n as usize].iter().copied().eq(SESSION_CLASS.encode_utf16())
 }
 
 fn session_group_root() -> isize {
+    let win = crate::window::current_instance();
     let parent = parent_hwnd();
-    if parent != 0 { parent } else { WINDOW.load(Ordering::Relaxed) }
+    if parent != 0 { parent } else { win.window.load(Ordering::Relaxed) }
 }
 
 fn window_session_group(w: HWND) -> isize {
@@ -146,24 +149,27 @@ fn set_display_prop(hwnd: HWND, old: Option<&str>, new: Option<&str>) {
 }
 
 pub(super) fn init_window_props(hwnd: HWND) {
-    let pin = DETACHED_MGR.pinned.lock().unwrap_or_else(|e| e.into_inner());
+    let win = crate::window::current_instance();
+    let pin = win.detached.pinned.lock().unwrap_or_else(|e| e.into_inner());
     set_display_prop(hwnd, None, pin.as_deref());
     set_session_group(hwnd, session_group_root());
 }
 
 pub(super) fn clear_window_props(hwnd: HWND) {
-    let pin = DETACHED_MGR.pinned.lock().unwrap_or_else(|e| e.into_inner());
-    WINDOW.store(0, Ordering::Relaxed);
+    let win = crate::window::current_instance();
+    let pin = win.detached.pinned.lock().unwrap_or_else(|e| e.into_inner());
+    win.window.store(0, Ordering::Relaxed);
     clear_session_group(hwnd);
     set_display_prop(hwnd, pin.as_deref(), None);
 }
 
 pub fn set_detached(display: &str) {
-    let mut pin = DETACHED_MGR.pinned.lock().unwrap_or_else(|e| e.into_inner());
+    let win = crate::window::current_instance();
+    let mut pin = win.detached.pinned.lock().unwrap_or_else(|e| e.into_inner());
     if pin.as_deref() == Some(display) {
         return;
     }
-    let h = WINDOW.load(Ordering::Relaxed);
+    let h = win.window.load(Ordering::Relaxed);
     if h != 0 {
         set_display_prop(HWND(h as _), pin.as_deref(), Some(display));
     }
@@ -171,26 +177,31 @@ pub fn set_detached(display: &str) {
 }
 
 pub fn detached() -> bool {
-    DETACHED_MGR.pinned.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    let win = crate::window::current_instance();
+    win.detached.pinned.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// The window that opened this one, or 0 for a window opened on its own.
 pub fn set_parent(parent: isize) {
-    DETACHED_MGR.parent.store(parent, Ordering::Relaxed);
+    let win = crate::window::current_instance();
+    win.detached.parent.store(parent, Ordering::Relaxed);
 }
 
 /// This window's handle, for the windows it opens from here.
 pub fn this_window() -> isize {
-    WINDOW.load(Ordering::Relaxed)
+    let win = crate::window::current_instance();
+    win.window.load(Ordering::Relaxed)
 }
 
 /// The one display this window shows, if it was popped out for a display.
 pub fn pinned_display() -> Option<String> {
-    DETACHED_MGR.pinned.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let win = crate::window::current_instance();
+    win.detached.pinned.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Keeps `child` (a viewer for another display) with this process.
 pub fn track_detached(display: String, mut child: std::process::Child, pipe: crate::popout_link::Pipe) {
+    let win = crate::window::current_instance();
     if is_closed() {
         let _ = child.kill();
         return;
@@ -209,11 +220,12 @@ pub fn track_detached(display: String, mut child: std::process::Child, pipe: cra
         }
     }
     let since = Instant::now();
-    DETACHED_MGR
+    win.detached
         .children
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(Detached { display, child, _state_pipe: pipe, since, shown: false });
+    win.detached.has_children.store(true, Ordering::Release);
 }
 
 /// A native, nonmodal waiting window on the existing pop-out worker. The main
@@ -262,7 +274,8 @@ pub fn show_popout_error(label: &str, message: String) {
 }
 
 pub fn starting_child_shown(pid: u32) -> Option<bool> {
-    let mut windows = DETACHED_MGR.children.lock().unwrap_or_else(|e| e.into_inner());
+    let win = crate::window::current_instance();
+    let mut windows = win.detached.children.lock().unwrap_or_else(|e| e.into_inner());
     let d = windows.iter_mut().find(|d| d.child.id() == pid)?;
     if !matches!(d.child.try_wait(), Ok(None)) {
         return None;
@@ -272,9 +285,11 @@ pub fn starting_child_shown(pid: u32) -> Option<bool> {
 }
 
 pub fn cancel_starting_child(pid: u32) {
-    let mut windows = DETACHED_MGR.children.lock().unwrap_or_else(|e| e.into_inner());
+    let win = crate::window::current_instance();
+    let mut windows = win.detached.children.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(i) = windows.iter().position(|d| d.child.id() == pid) {
         let mut d = windows.swap_remove(i);
+        win.detached.has_children.store(!windows.is_empty(), Ordering::Release);
         drop(windows);
         if !matches!(d.child.try_wait(), Ok(None)) {
             return;
@@ -292,10 +307,12 @@ pub fn cancel_starting_child(pid: u32) {
 /// saves its window placement and sends `bye` to the host, waiting up to
 /// `timeout` before falling back to process termination (and the job object).
 pub fn close_all_detached(timeout: Duration) {
+    let win = crate::window::current_instance();
     if detached() {
         return;
     }
-    let children = std::mem::take(&mut *DETACHED_MGR.children.lock().unwrap_or_else(|e| e.into_inner()));
+    let children = std::mem::take(&mut *win.detached.children.lock().unwrap_or_else(|e| e.into_inner()));
+    win.detached.has_children.store(false, Ordering::Release);
     if children.is_empty() {
         return;
     }
@@ -360,8 +377,9 @@ pub fn focus_tracked_child(pid: u32, display: &str) {
 /// The displays whose window was opened but has not shown itself yet: for the
 /// moment it takes to connect there is nothing to bring forward.
 pub fn opening_ids() -> Vec<String> {
+    let win = crate::window::current_instance();
     let _ = live_children();
-    let mut g = DETACHED_MGR.children.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = win.detached.children.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for d in g.iter_mut() {
         if d.shown {
@@ -384,7 +402,8 @@ pub fn mark_failed(display: &str) {
 
 /// The same, for the places that already hold a display name.
 fn failed(display: &str) {
-    DETACHED_MGR
+    let win = crate::window::current_instance();
+    win.detached
         .failed
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -393,7 +412,8 @@ fn failed(display: &str) {
 
 /// The displays whose window could not be opened a moment ago.
 pub fn failed_ids() -> Vec<String> {
-    let mut g = DETACHED_MGR.failed.lock().unwrap_or_else(|e| e.into_inner());
+    let win = crate::window::current_instance();
+    let mut g = win.detached.failed.lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|(_, at)| at.elapsed() < FAILED_SHOW);
     g.iter().map(|(d, _)| d.clone()).collect()
 }
@@ -404,7 +424,8 @@ pub fn failed_ids() -> Vec<String> {
 /// before it opens one, so past the grace it is stuck, its display is free
 /// again, and this is the one place that decides it.
 fn live_children() -> Vec<(String, u32, Instant)> {
-    let mut g = DETACHED_MGR.children.lock().unwrap_or_else(|e| e.into_inner());
+    let win = crate::window::current_instance();
+    let mut g = win.detached.children.lock().unwrap_or_else(|e| e.into_inner());
     g.retain_mut(|d| {
         // A window closed by hand leaves the way it came: exit code 0. One that
         // never came up leaves a failure code behind, and that is the only case
@@ -435,16 +456,29 @@ fn live_children() -> Vec<(String, u32, Instant)> {
         // it leaves whatever it is stuck in. The handle closes with the child.
         false
     });
+    win.detached.has_children.store(!g.is_empty(), Ordering::Release);
     g.iter().map(|d| (d.display.clone(), d.child.id(), d.since)).collect()
+}
+
+/// Fast PID membership check for the `WM_MOUSEMOVE` hot path: skips mutex/syscalls
+/// when no detached windows exist, and avoids `Child::try_wait()` and heap allocations.
+fn has_child_pid(pid: u32) -> bool {
+    let win = crate::window::current_instance();
+    if !win.detached.has_children.load(Ordering::Acquire) {
+        return false;
+    }
+    let g = win.detached.children.lock().unwrap_or_else(|e| e.into_inner());
+    g.iter().any(|d| d.child.id() == pid)
 }
 
 /// A drag that leaves this window's picture goes to the window under the mouse:
 /// its own when this window opened no others, the window that opened it
 /// otherwise, which passes the point on to the display windows it owns.
 pub(super) fn hand_off(x: i32, y: i32) {
+    let win = crate::window::current_instance();
     let parent = parent_hwnd();
     let target = if parent == 0 {
-        WINDOW.load(Ordering::Relaxed)
+        win.window.load(Ordering::Relaxed)
     } else if is_same_session_group(HWND(parent as *mut _)) {
         parent
     } else {
@@ -461,6 +495,9 @@ pub(super) fn hand_off(x: i32, y: i32) {
 /// The screen point, offered to every display window this one opened: the one
 /// whose picture holds it takes it.
 fn relay_pointer(x: i32, y: i32) {
+    if !crate::window::current_instance().detached.has_children.load(Ordering::Acquire) {
+        return;
+    }
     let Some(top) = top_window_at(x, y) else {
         return;
     };
@@ -468,7 +505,7 @@ fn relay_pointer(x: i32, y: i32) {
     unsafe {
         GetWindowThreadProcessId(top, Some(&mut pid));
     }
-    if !live_children().iter().any(|(_, p, _)| *p == pid) {
+    if !has_child_pid(pid) {
         return;
     }
     unsafe {
@@ -494,6 +531,7 @@ fn top_window_at(x: i32, y: i32) -> Option<HWND> {
 /// pointer on the same point of the display this window shows, so the window
 /// being dragged is under the mouse and not off by the gap it crossed.
 pub(super) fn hand_pointer_in(x: i32, y: i32) {
+    let win = crate::window::current_instance();
     if game_mouse::active() {
         return;
     }
@@ -506,7 +544,7 @@ pub(super) fn hand_pointer_in(x: i32, y: i32) {
         }
         return;
     }
-    let me = WINDOW.load(Ordering::Relaxed);
+    let me = win.window.load(Ordering::Relaxed);
     if me == 0 {
         return;
     }
@@ -552,25 +590,26 @@ pub(super) fn hands_off_to(x: i32, y: i32, mine: HWND) -> bool {
     if parent_hwnd() != 0 && is_same_session_group(top) {
         return true;
     }
+    if !crate::window::current_instance().detached.has_children.load(Ordering::Acquire) {
+        return false;
+    }
     let mut pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(top, Some(&mut pid));
     }
-    live_children().iter().any(|(_, p, _)| *p == pid)
+    has_child_pid(pid)
 }
 
 /// Checks whether the OS foreground window currently belongs to one of this
 /// primary window's live popped-out display windows, returning
 /// `(sibling_is_foreground, has_detached_windows)`.
 pub(super) fn sibling_foreground_state(input_ok: bool) -> (bool, bool) {
+    let win = crate::window::current_instance();
     if parent_hwnd() != 0 {
         return (false, false);
     }
-    let my_hwnd = WINDOW.load(Ordering::Relaxed);
-    let has_siblings = {
-        let g = DETACHED_MGR.children.lock().unwrap_or_else(|e| e.into_inner());
-        !g.is_empty()
-    };
+    let my_hwnd = win.window.load(Ordering::Relaxed);
+    let has_siblings = win.detached.has_children.load(Ordering::Acquire);
     if !input_ok || !has_siblings || my_hwnd == 0 {
         return (false, has_siblings);
     }
@@ -588,7 +627,7 @@ pub(super) fn sibling_foreground_state(input_ok: bool) -> (bool, bool) {
     if pid == 0 {
         return (false, true);
     }
-    let mut g = DETACHED_MGR.children.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = win.detached.children.lock().unwrap_or_else(|e| e.into_inner());
     let alive = g.iter_mut().any(|d| d.child.id() == pid && matches!(d.child.try_wait(), Ok(None)));
     (alive, !g.is_empty())
 }
@@ -617,7 +656,8 @@ unsafe extern "system" fn own_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// A job that ends its processes when this process exits: when this process
 /// goes away its last handle closes, which kills them all.
 fn job() -> isize {
-    *DETACHED_MGR.job.get_or_init(|| unsafe {
+    let win = crate::window::current_instance();
+    *win.detached.job.get_or_init(|| unsafe {
         let Ok(h) = CreateJobObjectW(None, None) else {
             return 0;
         };
@@ -640,7 +680,7 @@ fn job() -> isize {
 #[cfg(test)]
 mod tests {
     use super::{
-        DETACHED_MGR, FAILED_SHOW, clear_session_group, display_prop, failed, failed_ids,
+        FAILED_SHOW, clear_session_group, display_prop, failed, failed_ids,
         preparing_display, set_display_prop, set_session_group, window_session_group,
     };
     use std::time::{Duration, Instant};
@@ -678,10 +718,11 @@ mod tests {
 
     #[test]
     fn a_window_that_could_not_be_opened_is_said_so_for_a_moment() {
+        let win = crate::window::current_instance();
         let just = "test-display-failed-now";
         let stale = "test-display-failed-long-ago";
         failed(just);
-        DETACHED_MGR
+        win.detached
             .failed
             .lock()
             .unwrap_or_else(|e| e.into_inner())

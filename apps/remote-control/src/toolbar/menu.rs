@@ -59,7 +59,14 @@ fn menu_footer() -> String {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
+    let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.pop_bg));
+    let f = c.font(px(13), false);
+    menu_layout_with_dc(&c, f, px)
+}
+
+pub(super) fn menu_layout_with_dc(c: &Canvas, f: HFONT, px: &dyn Fn(i32) -> i32) -> Menu {
     let auto = tr("自动", "Auto");
     let mut rows: Vec<(&'static str, Vec<(Chip, String)>)> = vec![
         (
@@ -98,7 +105,7 @@ pub(super) fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
             vec![(Chip::RelayOnly(false), auto.into()), (Chip::RelayOnly(true), tr("只走中转", "Relay only").into())],
         ));
     }
-    build_menu(px, Vec::new(), Vec::new(), rows, menu_footer())
+    build_menu(c, f, px, Vec::new(), Vec::new(), rows, menu_footer())
 }
 
 fn audio_menu_footer() -> String {
@@ -123,7 +130,14 @@ fn audio_menu_footer() -> String {
     format!("{q} · {ch} · {rate_str}{mute}")
 }
 
+#[allow(dead_code)]
 pub(super) fn audio_menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
+    let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.pop_bg));
+    let f = c.font(px(13), false);
+    audio_menu_layout_with_dc(&c, f, px)
+}
+
+pub(super) fn audio_menu_layout_with_dc(c: &Canvas, f: HFONT, px: &dyn Fn(i32) -> i32) -> Menu {
     let top_rows = vec![(
         tr("传回本机", "Remote audio"),
         vec![
@@ -151,18 +165,18 @@ pub(super) fn audio_menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
             ],
         ),
     ];
-    build_menu(px, top_rows, sliders, rows, audio_menu_footer())
+    build_menu(c, f, px, top_rows, sliders, rows, audio_menu_footer())
 }
 
 fn build_menu(
+    c: &Canvas,
+    f: HFONT,
     px: &dyn Fn(i32) -> i32,
     top_rows: Vec<(&'static str, Vec<(Chip, String)>)>,
     slider_specs: Vec<(SliderId, &'static str)>,
     rows: Vec<(&'static str, Vec<(Chip, String)>)>,
     footer_text: String,
 ) -> Menu {
-    let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.pop_bg));
-    let f = c.font(px(13), false);
     let pad = px(16);
     let max_label_w = top_rows
         .iter()

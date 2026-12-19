@@ -3,11 +3,12 @@
 
 use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
-    time::Duration,
+    sync::{Mutex, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant},
 };
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayUrl, TransportAddr,
     endpoint::{ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError, IdleTimeout, QuicTransportConfig},
 };
 
@@ -100,6 +101,93 @@ pub fn self_hosted_relays(own: &[RelayUrl], extra: &[RelayUrl]) -> Vec<RelayUrl>
     if only.is_empty() { out } else { only }
 }
 
+/// Builds a [`RelayConfig`] with optional persistent connection and auth token.
+pub fn relay_config(url: RelayUrl, keep: bool, token: Option<&str>) -> RelayConfig {
+    let c = RelayConfig::from(url);
+    let c = if keep { c.keep_connected() } else { c };
+    match token {
+        Some(t) => c.with_auth_token(t.to_string()),
+        None => c,
+    }
+}
+
+/// Builds a lobby/general [`RelayMap`] from own relays, optional extra peer relays, and `keep_own`.
+/// Callers with TLS certificate pinning should call `rc_relay::tls::learn_all` beforehand.
+pub fn build_relay_map_no_learn(own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool) -> RelayMap {
+    let mut configs: Vec<RelayConfig> = Vec::new();
+    if !own.is_empty() {
+        configs.extend(own.iter().cloned().map(|u| relay_config(u, keep_own, None)));
+    } else {
+        configs.extend(public_relays().into_iter().map(RelayConfig::from));
+    }
+    for u in extra {
+        if public_index(u).is_none() && !own.iter().any(|o| same_relay(o, u)) {
+            configs.push(RelayConfig::from(u.clone()));
+        }
+    }
+    if configs.is_empty() {
+        RelayMap::empty()
+    } else {
+        RelayMap::from_iter(configs)
+    }
+}
+
+/// Builds a session [`RelayMap`] attaching `token` to self-hosted relays, deduplicating by host+port.
+/// Callers with TLS certificate pinning should call `rc_relay::tls::learn_all` beforehand.
+pub fn build_session_relay_map_no_learn(
+    own: &[RelayUrl],
+    extra: &[RelayUrl],
+    relay_only: bool,
+    token: &str,
+) -> RelayMap {
+    let add = |configs: &mut Vec<RelayConfig>, u: &RelayUrl| {
+        if !configs.iter().any(|c| same_relay(&c.url, u)) {
+            configs.push(relay_config(u.clone(), false, Some(token)));
+        }
+    };
+    let mut configs = Vec::new();
+    if relay_only {
+        for u in self_hosted_relays(own, extra) {
+            add(&mut configs, &u);
+        }
+    }
+    if configs.is_empty() {
+        if own.is_empty() {
+            configs.extend(public_relays().into_iter().map(RelayConfig::from));
+        }
+        for u in own.iter().chain(extra.iter().filter(|u| public_index(u).is_none())) {
+            add(&mut configs, u);
+        }
+    }
+    if configs.is_empty() {
+        RelayMap::empty()
+    } else {
+        RelayMap::from_iter(configs)
+    }
+}
+
+/// Constructs an [`EndpointAddr`] from direct socket addresses and relay URLs.
+pub fn endpoint_addr_parts(id: EndpointId, addrs: &[SocketAddr], relays: &[RelayUrl]) -> EndpointAddr {
+    let transport = addrs
+        .iter()
+        .copied()
+        .map(TransportAddr::Ip)
+        .chain(relays.iter().cloned().map(TransportAddr::Relay));
+    EndpointAddr::from_parts(id, transport)
+}
+
+pub fn url_list(urls: &[RelayUrl]) -> String {
+    urls.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+}
+
+pub fn parse_relay_urls(s: &str) -> Vec<RelayUrl> {
+    s.split([',', ' '])
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .filter_map(|x| x.parse::<RelayUrl>().ok())
+        .collect()
+}
+
 /// A peer whose home is a self-hosted relay is looked for at the public
 /// relays too only every this many failed tries.
 pub const PUBLIC_EVERY_SELF_HOSTED: u32 = 4;
@@ -148,7 +236,12 @@ const MEET_KEEP_ALIVE: Duration = Duration::from_secs(12);
 /// get fast direct-path failover, so a dead direct path hands over to the
 /// relay in about 2 s (see `vendor/iroh/PATCHES.md`).
 pub fn transport_config() -> QuicTransportConfig {
-    transport(IDLE_TIMEOUT, KEEP_ALIVE, crate::cc::Floor::new())
+    transport(IDLE_TIMEOUT, KEEP_ALIVE, crate::cc::factory())
+}
+
+/// Session transport whose pacing is independent of the node's live setting.
+pub fn transport_config_with_pacing_gain(gain: f64) -> QuicTransportConfig {
+    transport(IDLE_TIMEOUT, KEEP_ALIVE, crate::cc::factory_with_pacing_gain(gain))
 }
 
 /// For the lobby endpoint, see [`MEET_IDLE_TIMEOUT`].
@@ -158,14 +251,14 @@ pub fn meet_transport_config() -> QuicTransportConfig {
 
 /// For the lobby endpoint, sharing an explicit per-endpoint congestion floor handle.
 pub fn meet_transport_config_with_floor(floor: crate::cc::Floor) -> QuicTransportConfig {
-    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE, floor)
+    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE, crate::cc::factory_with_floor(floor))
 }
 
-fn transport(idle: Duration, keep_alive: Duration, floor: crate::cc::Floor) -> QuicTransportConfig {
+fn transport(idle: Duration, keep_alive: Duration, factory: std::sync::Arc<crate::cc::Factory>) -> QuicTransportConfig {
     iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
     QuicTransportConfig::builder()
         .initial_rtt(Duration::from_millis(150))
-        .congestion_controller_factory(crate::cc::factory_with_floor(floor))
+        .congestion_controller_factory(factory)
         .datagram_send_buffer_size(SEND_BUFFER)
         .max_idle_timeout(Some(IdleTimeout::try_from(idle).expect("a few seconds fit")))
         .keep_alive_interval(keep_alive)
@@ -273,14 +366,11 @@ pub fn remember_direct_addr(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) -> bo
     remember_direct_addr_with(addrs, addr, crate::select::egress_kind)
 }
 
-// Do not hold a potentially fast LAN/overlay path behind relay startup.
-// Stale cached routes still get only the primary part of the dial budget.
-fn has_fast_local_addr(addrs: &[SocketAddr]) -> bool {
-    addrs.iter().any(|a| match a.ip() {
-        IpAddr::V4(v4) => {
-            v4.is_private() || v4.is_loopback() || matches!(v4.octets(), [100, 64..=127, _, _])
-        }
-        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+// Target routes can be dialed while the local relay connection comes up.
+fn needs_relay_warmup(addrs: &[SocketAddr], relays: &[RelayUrl]) -> bool {
+    relays.is_empty() && !addrs.iter().any(|a| {
+        a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast()
+            && !matches!(a.ip(), IpAddr::V4(v4) if v4.is_broadcast())
     })
 }
 
@@ -379,16 +469,16 @@ pub struct DialOutcome {
     pub funnel: DialFunnel,
 }
 
-const RELAY_WARMUP_MAX: Duration = Duration::from_millis(1200);
+const RELAY_WARMUP_MAX: Duration = Duration::from_millis(200);
 const CLEAR_IP_MAX: Duration = Duration::from_millis(100);
 
-fn retry_or_cleanup_budget(limit: Duration, has_addrs: bool, alternate: bool) -> Duration {
+fn primary_dial_budget(limit: Duration, has_addrs: bool, alternate: bool) -> Duration {
     if alternate {
-        (limit / 4).min(Duration::from_secs(3))
+        (limit / 2).min(Duration::from_secs(4))
     } else if has_addrs && limit > Duration::from_millis(500) {
-        CLEAR_IP_MAX
+        limit - CLEAR_IP_MAX
     } else {
-        Duration::ZERO
+        limit
     }
 }
 
@@ -429,7 +519,8 @@ async fn dial_once(
     deadline: tokio::time::Instant,
     funnel: &mut DialFunnel,
 ) -> DialResult {
-    if !relays.is_empty() && !has_fast_local_addr(addrs) {
+    // Endpoint::online checks the current relay state before waiting for updates.
+    if needs_relay_warmup(addrs, relays) {
         let now = tokio::time::Instant::now();
         let warmup = (deadline.saturating_duration_since(now) / 4).min(RELAY_WARMUP_MAX);
         if !warmup.is_zero() {
@@ -472,7 +563,7 @@ pub async fn connect_with_fallback(
     let deadline = start + limit;
     let alternate = !addrs.is_empty() && (!relays.is_empty()
         || (!fallback_addrs.is_empty() && fallback_addrs != addrs));
-    let primary_deadline = deadline - retry_or_cleanup_budget(limit, !addrs.is_empty(), alternate);
+    let primary_deadline = start + primary_dial_budget(limit, !addrs.is_empty(), alternate);
     let mut funnel = DialFunnel { relay_count: relays.len(), ..Default::default() };
     for &addr in addrs {
         match addr_bucket(addr) {
@@ -692,10 +783,129 @@ pub fn direct_addr(conn: &Connection) -> Option<SocketAddr> {
     })
 }
 
+/// Whether `ip` is a local LAN address (RFC1918, IPv4 link-local, or IPv6 ULA / link-local).
+pub fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.is_unique_local(),
+    }
+}
+
+/// Alias of [`is_lan_ip`] for desktop callers.
+pub fn is_lan(ip: IpAddr) -> bool {
+    is_lan_ip(ip)
+}
+
+/// A live direct LAN address on `conn` matching `is_lan_fn`, preferring the selected path
+/// and falling back to any open direct path with `cwnd > 0`.
+pub fn lan_addr_with(conn: &Connection, mut is_lan_fn: impl FnMut(IpAddr) -> bool) -> Option<SocketAddr> {
+    let paths = conn.paths();
+    let mut fallback = None;
+    for p in paths.iter() {
+        if let TransportAddr::Ip(sa) = p.remote_addr() && is_lan_fn(sa.ip()) {
+            if p.is_selected() {
+                return Some(*sa);
+            }
+            if fallback.is_none() && p.stats().cwnd > 0 {
+                fallback = Some(*sa);
+            }
+        }
+    }
+    fallback
+}
+
+/// A live direct LAN address on `conn` (RFC1918, IPv4 link-local, or IPv6 ULA / link-local).
+pub fn lan_addr(conn: &Connection) -> Option<SocketAddr> {
+    lan_addr_with(conn, is_lan_ip)
+}
+
+/// Waits up to `limit` for `conn` to expose a LAN path matching `is_lan_fn`,
+/// returning `None` immediately when `conn` closes.
+pub async fn wait_lan_addr_with(
+    conn: &Connection,
+    limit: Duration,
+    mut is_lan_fn: impl FnMut(IpAddr) -> bool,
+) -> Option<SocketAddr> {
+    if let Some(a) = lan_addr_with(conn, &mut is_lan_fn) {
+        return Some(a);
+    }
+    if limit.is_zero() || conn.close_reason().is_some() {
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + limit;
+    let closed = std::pin::pin!(conn.closed());
+    let mut closed = closed;
+    let deadline_sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
+    let mut deadline_sleep = deadline_sleep;
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut closed => return None,
+            _ = &mut deadline_sleep => return lan_addr_with(conn, &mut is_lan_fn),
+            _ = tick.tick() => {
+                if let Some(a) = lan_addr_with(conn, &mut is_lan_fn) {
+                    return Some(a);
+                }
+            }
+        }
+    }
+}
+
+/// Waits up to `limit` for `conn` to open a direct LAN path.
+pub async fn wait_lan_addr(conn: &Connection, limit: Duration) -> Option<SocketAddr> {
+    wait_lan_addr_with(conn, limit, is_lan_ip).await
+}
+
 /// Whether `ip` is a global unicast IPv6 address (2000::/3). ULA (`fc00::/7`),
 /// link-local and the like are not.
 pub fn is_public_v6(ip: &Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xe000) == 0x2000
+}
+
+const IPV6_DETOUR_TTL: Duration = Duration::from_secs(30);
+
+struct DetourCache {
+    sample: Mutex<Option<(Instant, Option<Ipv6Addr>)>>,
+    // A network callback must not wait behind a route probe. Invalidation
+    // during a probe remains set for the next reader.
+    invalidated: AtomicBool,
+}
+
+impl DetourCache {
+    const fn new() -> Self {
+        Self { sample: Mutex::new(None), invalidated: AtomicBool::new(false) }
+    }
+
+    fn get_or_probe(&self, probe: impl FnOnce() -> Option<Ipv6Addr>) -> Option<Ipv6Addr> {
+        let mut sample = self.sample.lock().unwrap();
+        if !self.invalidated.swap(false, Ordering::AcqRel)
+            && let Some((at, value)) = *sample
+            && at.elapsed() < IPV6_DETOUR_TTL
+        {
+            return value;
+        }
+        let value = probe();
+        *sample = Some((Instant::now(), value));
+        value
+    }
+
+    fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+}
+
+static IPV6_DETOUR: DetourCache = DetourCache::new();
+
+pub fn invalidate_ipv6_detour_cache() {
+    IPV6_DETOUR.invalidate();
+}
+
+/// Never run a cold route lookup (or wait for one) on the async worker.
+pub async fn ipv6_detour_async() -> Option<Ipv6Addr> {
+    tokio::task::spawn_blocking(ipv6_detour).await.expect("IPv6 route probe task failed")
 }
 
 /// The address IPv6 traffic to the internet would leave from, when that is
@@ -711,6 +921,10 @@ pub fn is_public_v6(ip: &Ipv6Addr) -> bool {
 /// again when the network changes: a laptop started at home behind such a
 /// router has IPv6 of its own on mobile data.
 pub fn ipv6_detour() -> Option<Ipv6Addr> {
+    IPV6_DETOUR.get_or_probe(probe_ipv6_detour)
+}
+
+fn probe_ipv6_detour() -> Option<Ipv6Addr> {
     // Check two distinct global IPv6 destinations (international + domestic) so a
     // split-tunnel proxy that only routes Google's prefix through a TUN interface
     // does not falsely disable native public IPv6 direct connections.
@@ -953,27 +1167,52 @@ mod tests {
     }
 
     #[test]
-    fn lan_overlay_and_loopback_never_wait_for_relay_prewarm() {
+    fn only_targets_without_a_usable_route_warm_up_the_relay() {
         for addr in [
             "10.0.0.1:7", "172.16.0.1:7", "192.168.1.10:7", "100.64.0.7:7",
             "100.127.255.254:7", "127.0.0.1:7", "[::1]:7", "[fc00::1]:7", "[fd00::1]:7",
+            "203.0.113.5:7", "100.63.255.254:7", "100.128.0.1:7", "[2001:db8::1]:7",
         ] {
-            assert!(has_fast_local_addr(&[addr.parse().unwrap()]), "{addr}");
+            assert!(!needs_relay_warmup(&[addr.parse().unwrap()], &[]), "{addr}");
         }
-        for addr in ["203.0.113.5:7", "100.63.255.254:7", "100.128.0.1:7", "[2001:db8::1]:7"] {
-            assert!(!has_fast_local_addr(&[addr.parse().unwrap()]), "{addr}");
+        assert!(needs_relay_warmup(&[], &[]));
+        for addr in ["0.0.0.0:7", "[::]:7", "224.0.0.1:7", "255.255.255.255:7", "[::1]:0"] {
+            assert!(needs_relay_warmup(&[addr.parse().unwrap()], &[]), "{addr}");
         }
-        assert!(!has_fast_local_addr(&[]));
+        assert!(!needs_relay_warmup(&[], &public_relays()));
     }
 
     #[test]
-    fn fallback_budget_is_capped_and_direct_only_reserves_cleanup() {
-        assert_eq!(retry_or_cleanup_budget(Duration::from_secs(15), true, true), Duration::from_secs(3));
-        assert_eq!(retry_or_cleanup_budget(Duration::from_secs(2), true, true), Duration::from_millis(500));
-        assert_eq!(retry_or_cleanup_budget(Duration::from_secs(15), false, false), Duration::ZERO);
-        assert_eq!(retry_or_cleanup_budget(Duration::from_millis(500), true, false), Duration::ZERO);
-        assert_eq!(retry_or_cleanup_budget(Duration::from_millis(501), true, false), Duration::from_millis(100));
-        assert_eq!(retry_or_cleanup_budget(Duration::from_secs(15), true, false), Duration::from_millis(100));
+    fn primary_budget_is_capped_and_direct_only_reserves_cleanup() {
+        let ms = Duration::from_millis;
+        for (total, primary) in [(0, 0), (200, 100), (2_000, 1_000), (8_000, 4_000), (15_000, 4_000)] {
+            assert_eq!(primary_dial_budget(ms(total), true, true), ms(primary));
+        }
+        assert_eq!(primary_dial_budget(ms(15_000), false, false), ms(15_000));
+        assert_eq!(primary_dial_budget(ms(500), true, false), ms(500));
+        assert_eq!(primary_dial_budget(ms(501), true, false), ms(401));
+        assert_eq!(primary_dial_budget(ms(15_000), true, false), ms(14_900));
+    }
+
+    #[test]
+    fn detour_cache_probes_on_cold_start_expiry_and_network_change() {
+        let cache = DetourCache::new();
+        let ula = Some("fd00::1".parse().unwrap());
+        assert_eq!(cache.get_or_probe(|| ula), ula);
+        assert_eq!(cache.get_or_probe(|| panic!("unexpected warm probe")), ula);
+        cache.invalidate();
+        assert_eq!(cache.get_or_probe(|| None), None);
+        assert_eq!(cache.get_or_probe(|| panic!("negative result was not cached")), None);
+        cache.sample.lock().unwrap().as_mut().unwrap().0 -= IPV6_DETOUR_TTL;
+        assert_eq!(cache.get_or_probe(|| ula), ula);
+    }
+
+    #[test]
+    fn network_change_during_route_probe_is_not_lost() {
+        let cache = DetourCache::new();
+        let ula = Some("fd00::1".parse().unwrap());
+        assert_eq!(cache.get_or_probe(|| { cache.invalidate(); ula }), ula);
+        assert_eq!(cache.get_or_probe(|| None), None);
     }
 
     #[test]
@@ -987,6 +1226,15 @@ mod tests {
 
     #[test]
     fn cold_dial_timeout_preserves_budget_for_real_loopback_fallback() {
+        check_loopback_fallback(Duration::from_secs(4), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn fifteen_second_dial_reaches_live_fallback_before_old_twelve_second_timeout() {
+        check_loopback_fallback(Duration::from_secs(15), Duration::from_secs(7));
+    }
+
+    fn check_loopback_fallback(limit: Duration, max_elapsed: Duration) {
         use iroh::endpoint::{RelayMode, presets};
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let builder = || Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
@@ -1001,8 +1249,8 @@ mod tests {
                 let conn = peer.accept().await.unwrap().await.unwrap();
                 (peer, conn)
             });
-            let out = tokio::time::timeout(Duration::from_secs(5),
-                connect_with_fallback(&ep, id, &[stale], &[], &[target], ALPN, Duration::from_secs(4), || None))
+            let out = tokio::time::timeout(max_elapsed,
+                connect_with_fallback(&ep, id, &[stale], &[], &[target], ALPN, limit, || None))
                 .await.unwrap();
             assert!(matches!(out.result, DialResult::Connected(_)));
             assert!(!out.poisoned_addrs);

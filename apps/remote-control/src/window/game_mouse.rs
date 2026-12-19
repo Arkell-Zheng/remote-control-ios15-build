@@ -6,10 +6,11 @@ use windows::Win32::UI::Input::{
     RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 
+// Windows has one raw mouse registration per process, not per UI thread.
+static RAW_MOUSE_OWNER: Mutex<isize> = Mutex::new(0);
+
 pub(super) const TIMER: usize = 0x524d;
-static CONNECTED: AtomicBool = AtomicBool::new(false);
-// Upper bits: last capture transition in local InputTick milliseconds. Low bit: relative mode.
-static MODE: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AutoAction {
     #[default]
@@ -83,37 +84,54 @@ impl AutoState {
     }
 }
 
-thread_local! {
-    static LOCK: Cell<Option<RECT>> = const { Cell::new(None) };
-    static BUTTONS: Cell<u8> = const { Cell::new(0) };
+pub(crate) struct GameMouseUi {
+    lock: Cell<Option<RECT>>,
+    buttons: Cell<u8>,
     // A physical Up can arrive after focus/keyboard capture has been reset.
-    static RELEASED_BUTTONS: Cell<u8> = const { Cell::new(0) };
-    static MOTION: Cell<Motion> = const { Cell::new(Motion::EMPTY) };
-    static AUTO: Cell<AutoState> = const { Cell::new(AutoState::DEFAULT) };
-    static ESC: Cell<EscHold> = const { Cell::new(EscHold { since: None, fired: false }) };
+    released_buttons: Cell<u8>,
+    motion: Cell<Motion>,
+    auto: Cell<AutoState>,
+    esc: Cell<EscHold>,
     /// An automatic start (the host's game hid its cursor) told how to leave once.
-    static AUTO_NOTICE_SHOWN: Cell<bool> = const { Cell::new(false) };
+    auto_notice_shown: Cell<bool>,
     /// Persistent banner shown while game mouse is manually off but the host game still locks the cursor.
-    static LOCK_NOTICE_SHOWN: Cell<bool> = const { Cell::new(false) };
+    lock_notice_shown: Cell<bool>,
+}
+
+impl GameMouseUi {
+    pub(crate) fn new() -> Self {
+        Self {
+            lock: Cell::new(None),
+            buttons: Cell::new(0),
+            released_buttons: Cell::new(0),
+            motion: Cell::new(Motion::EMPTY),
+            auto: Cell::new(AutoState::DEFAULT),
+            esc: Cell::new(EscHold { since: None, fired: false }),
+            auto_notice_shown: Cell::new(false),
+            lock_notice_shown: Cell::new(false),
+        }
+    }
 }
 
 /// From the keyboard hook: an Esc event. True when Esc has been held long
 /// enough to leave game mouse.
 pub(super) fn esc_held(down: bool, time: u32) -> bool {
+    let native_ctx = crate::window::ui_ctx();
     // Only a press while game mouse is on counts (not one held as it started).
     if !active() {
-        ESC.set(EscHold::default());
+        native_ctx.game.esc.set(EscHold::default());
         return false;
     }
-    ESC.with(|e| {
-        let mut s = e.get();
+    {
+        let mut s = native_ctx.game.esc.get();
         let fired = s.on_esc(down, time);
-        e.set(s);
+        native_ctx.game.esc.set(s);
         fired
-    })
+    }
 }
 
-pub(super) fn active() -> bool { MODE.load(Ordering::Acquire) & 1 != 0 }
+pub(super) fn active() -> bool {
+    let win = crate::window::current_instance(); win.game.mode.load(Ordering::Acquire) & 1 != 0 }
 
 /// How long the notice "game mouse is on, here is how to leave" stays up.
 const NOTICE_SHOWN: Duration = Duration::from_secs(5);
@@ -173,14 +191,16 @@ impl EscHold {
 }
 
 fn set_active(on: bool) {
-    if let Some(s) = STATE.get() {
-        MODE.store((s.ctrl.elapsed_ms() << 1) | u64::from(on), Ordering::Release);
+    let win = crate::window::current_instance();
+    if let Some(s) = win.state.get() {
+        win.game.mode.store((s.ctrl.elapsed_ms() << 1) | u64::from(on), Ordering::Release);
     }
 }
 
 /// Discard queued motion from the previous capture and stale game turns, not buttons/keys.
 pub(crate) fn accepts_motion(relative: bool, tick: Option<u32>, now: u64) -> bool {
-    (!relative || CONNECTED.load(Ordering::Acquire)) && permits(MODE.load(Ordering::Acquire), relative, tick, now)
+    let win = crate::window::current_instance();
+    (!relative || win.game.connected.load(Ordering::Acquire)) && permits(win.game.mode.load(Ordering::Acquire), relative, tick, now)
 }
 
 fn permits(mode: u64, relative: bool, tick: Option<u32>, now: u64) -> bool {
@@ -191,7 +211,8 @@ fn permits(mode: u64, relative: bool, tick: Option<u32>, now: u64) -> bool {
 }
 
 pub(crate) fn connected(on: bool) {
-    CONNECTED.store(on, Ordering::Release);
+    let win = crate::window::current_instance();
+    win.game.connected.store(on, Ordering::Release);
     if on { replay_hint(); } else { begin_hint_stream(); }
 }
 
@@ -200,7 +221,7 @@ pub(crate) fn connected(on: bool) {
 #[derive(Default)]
 // Suppression is captured at receipt time: an old queued off/on must not unlock a manual release.
 struct Hint { stream: u32, want: bool, suppressed: bool }
-static HINT: Mutex<Hint> = Mutex::new(Hint { stream: 0, want: false, suppressed: false });
+
 impl Hint {
     fn next(&mut self) -> u32 {
         self.stream = self.stream.wrapping_add(1);
@@ -225,29 +246,34 @@ fn post(action: usize, stream: u32) {
     }
 }
 pub(crate) fn begin_hint_stream() -> u32 {
-    let mut hint = HINT.lock().unwrap();
+    let win = crate::window::current_instance();
+    let mut hint = win.game.hint.lock().unwrap();
     let stream = hint.next();
     post(0, stream);
     stream
 }
 pub(crate) fn remote_hint(stream: u32, want: bool) {
-    let mut hint = HINT.lock().unwrap();
+    let win = crate::window::current_instance();
+    let mut hint = win.game.hint.lock().unwrap();
     if hint.update(stream, want) { post(if want { 2 } else { 3 }, stream); }
 }
 pub(super) fn replay_hint() {
-    let hint = HINT.lock().unwrap();
+    let win = crate::window::current_instance();
+    let hint = win.game.hint.lock().unwrap();
     if hint.want { post(2, hint.stream); }
 }
 pub(super) fn apply_hint(stream: u32, want: bool) {
-    let suppressed = HINT.lock().unwrap().current(stream, want);
+    let win = crate::window::current_instance();
+    let suppressed = win.game.hint.lock().unwrap().current(stream, want);
     if let Some(suppressed) = suppressed { set_remote(want, suppressed); }
 }
 pub(super) fn request_stop() {
+    let win = crate::window::current_instance();
     let owner = hwnd();
     let on_ui = !owner.is_invalid() && unsafe {
         GetWindowThreadProcessId(owner, None) == windows::Win32::System::Threading::GetCurrentThreadId()
     };
-    let mut hint = HINT.lock().unwrap();
+    let mut hint = win.game.hint.lock().unwrap();
     hint.want = false;
     hint.suppressed = false;
     if on_ui {
@@ -268,6 +294,8 @@ fn register(target: Option<HWND>) -> windows::core::Result<()> {
 }
 
 pub(super) fn start_manual(from_menu: bool) {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     // The no-activate popup has closed by the time this message reaches the viewer.
     if from_menu {
         unsafe { let _ = SetForegroundWindow(hwnd()); }
@@ -277,12 +305,10 @@ pub(super) fn start_manual(from_menu: bool) {
         return;
     }
     if !captured() { super::capture(); }
-    HINT.lock().unwrap().suppressed = false;
-    AUTO.with(|a| {
-        let mut s = a.get();
-        s.on_manual_start(active());
-        a.set(s);
-    });
+    win.game.hint.lock().unwrap().suppressed = false;
+    let mut s = native_ctx.game.auto.get();
+    s.on_manual_start(active());
+    native_ctx.game.auto.set(s);
     if !start_with(true) {
         start_failed();
         return;
@@ -304,18 +330,20 @@ fn start_failed() {
 }
 
 fn start_auto() {
-    let allowed = { let h = HINT.lock().unwrap(); h.want && !h.suppressed };
+    let win = crate::window::current_instance();
+    let allowed = { let h = win.game.hint.lock().unwrap(); h.want && !h.suppressed };
     if allowed { start_with(false); }
 }
 
 fn set_remote(want: bool, suppressed: bool) {
-    let action = AUTO.with(|a| {
-        let mut s = a.get();
+    let native_ctx = crate::window::ui_ctx();
+    let action = {
+        let mut s = native_ctx.game.auto.get();
         s.auto_suppressed = suppressed;
         let act = s.on_remote(want, active());
-        a.set(s);
+        native_ctx.game.auto.set(s);
         act
-    });
+    };
     if !want {
         hide_lock_notice();
     }
@@ -344,20 +372,23 @@ fn remote_lock_notice_line() -> String {
 }
 
 fn show_lock_notice() {
-    LOCK_NOTICE_SHOWN.set(true);
+    let native_ctx = crate::window::ui_ctx();
+    native_ctx.game.lock_notice_shown.set(true);
     super::notice::show_persistent(tr("游戏鼠标已关闭", "Game mouse is off"), &remote_lock_notice_line());
 }
 
 pub(super) fn hide_lock_notice() {
-    if LOCK_NOTICE_SHOWN.replace(false) {
+    let native_ctx = crate::window::ui_ctx();
+    if native_ctx.game.lock_notice_shown.replace(false) {
         super::notice::hide();
     }
 }
 
 pub(super) fn sync_lock_notice() {
+    let win = crate::window::current_instance();
     let visible = !active()
         && captured()
-        && CONNECTED.load(Ordering::Acquire)
+        && win.game.connected.load(Ordering::Acquire)
         && !no_display()
         && !super::boss_hidden()
         && show_arrow_after_manual_off()
@@ -378,16 +409,18 @@ pub(super) fn sync_lock_notice() {
 /// Only Release hands control to the local PC until the next picture click.
 /// A toggle-off, long Esc or hidden session must not arm a future capture.
 pub(super) fn manual_release(release_input: bool) {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     let was_active = active();
-    let remote_locked = AUTO.with(|a| {
-        let mut s = a.get();
-        let mut hint = HINT.lock().unwrap();
+    let remote_locked = {
+        let mut s = native_ctx.game.auto.get();
+        let mut hint = win.game.hint.lock().unwrap();
         hint.suppressed = hint.want;
         s.remote_want |= hint.want;
         s.on_manual_release(release_input, was_active);
-        a.set(s);
+        native_ctx.game.auto.set(s);
         hint.want
-    });
+    };
     stop("manual release");
     if show_remote_lock_notice(was_active, remote_locked, release_input, super::boss_hidden()) {
         show_lock_notice();
@@ -401,16 +434,20 @@ fn show_remote_lock_notice(was_active: bool, remote_locked: bool, release_input:
 }
 
 pub(super) fn show_arrow_after_manual_off() -> bool {
-    let state = AUTO.get();
-    state.auto_suppressed && !state.rearm_on_click && HINT.lock().unwrap().want
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
+    let state = native_ctx.game.auto.get();
+    state.auto_suppressed && !state.rearm_on_click && win.game.hint.lock().unwrap().want
 }
 
 pub(super) fn rearm_on_click() -> bool {
-    let mut state = AUTO.get();
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
+    let mut state = native_ctx.game.auto.get();
     if !state.take_rearm() { return false; }
-    AUTO.set(state);
+    native_ctx.game.auto.set(state);
     let want = {
-        let mut hint = HINT.lock().unwrap();
+        let mut hint = win.game.hint.lock().unwrap();
         hint.suppressed = false;
         hint.want
     };
@@ -431,26 +468,28 @@ pub(super) fn rearm_on_click() -> bool {
 }
 
 pub(super) fn reset(reason: &'static str) {
-    AUTO.with(|a| {
-        let mut s = a.get();
-        s.on_reset();
-        a.set(s);
-    });
+    let native_ctx = crate::window::ui_ctx();
+    let mut s = native_ctx.game.auto.get();
+    s.on_reset();
+    native_ctx.game.auto.set(s);
     stop(reason);
     hide_lock_notice();
 }
 
 pub(super) fn sync_auto() {
-    if AUTO.with(|a| a.get().should_sync_auto(active())) {
+    let native_ctx = crate::window::ui_ctx();
+    if native_ctx.game.auto.get().should_sync_auto(active()) {
         start_auto();
     }
 }
 
 fn start_with(manual: bool) -> bool {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     if active() { return true; }
     let pic = picture();
-    if !CONNECTED.load(Ordering::Acquire) || !captured() || no_display()
-        || !HAS_FRAME.load(Ordering::Acquire) || crate::toolbar::has_popup()
+    if !win.game.connected.load(Ordering::Acquire) || !captured() || no_display()
+        || !win.has_frame.load(Ordering::Acquire) || crate::toolbar::has_popup()
         || crate::toolbar::has_modal_popup()
         || unsafe { GetForegroundWindow() } != hwnd() || pic.is_invalid()
     { return false; }
@@ -466,7 +505,11 @@ fn start_with(manual: bool) -> bool {
         }
         // SetFocus can synchronously trigger WM_SETFOCUS -> sync_auto.
         if active() {
-            if manual { AUTO.with(|a| { let mut s = a.get(); s.on_manual_start(true); a.set(s); }); }
+            if manual {
+                let mut s = native_ctx.game.auto.get();
+                s.on_manual_start(true);
+                native_ctx.game.auto.set(s);
+            }
             return true;
         }
         let mut r = RECT::default();
@@ -475,22 +518,27 @@ fn start_with(manual: bool) -> bool {
         let y = r.top + (r.bottom - r.top) / 2;
         let anchor = RECT { left: x, top: y, right: x + 1, bottom: y + 1 };
         // Never trap the pointer if registration fails; never recenter it per event.
+        let mut owner = RAW_MOUSE_OWNER.lock().unwrap();
+        if GetForegroundWindow() != hwnd() || GetFocus() != pic { return false; }
         if let Err(e) = register(Some(pic)) { log!("game mouse: raw input unavailable: {e}"); return false; }
         if let Err(e) = ClipCursor(Some(&anchor)) {
-            let _ = register(None);
+            if let Err(err) = register(None) { log!("game mouse: raw input rollback: {err}"); }
+            *owner = 0;
             log!("game mouse: cursor confinement unavailable: {e}"); return false;
         }
+        *owner = pic.0 as isize;
+        drop(owner);
         let mut applied = anchor;
         let _ = GetClipCursor(&mut applied);
-        LOCK.set(Some(applied));
-        AUTO.with(|a| {
-            let mut s = a.get();
+        native_ctx.game.lock.set(Some(applied));
+        {
+            let mut s = native_ctx.game.auto.get();
             s.manual = manual;
             if manual {
                 s.auto_suppressed = false;
             }
-            a.set(s);
-        });
+            native_ctx.game.auto.set(s);
+        }
         set_active(true);
         SetCursor(None);
     }
@@ -499,7 +547,7 @@ fn start_with(manual: bool) -> bool {
     log!("game mouse: started ({})", if manual { "manual" } else { "auto" });
     show_title(hwnd());
     // The pointer is gone now; say how to get it back (an automatic start, once a session).
-    if !manual && !AUTO_NOTICE_SHOWN.replace(true) {
+    if !manual && !native_ctx.game.auto_notice_shown.replace(true) {
         super::notice::show(tr("游戏鼠标已开启", "Game mouse is on"), &how_to_leave(), NOTICE_SHOWN);
     }
     true
@@ -508,38 +556,41 @@ fn start_with(manual: bool) -> bool {
 pub(super) fn stop(reason: &'static str) { end_capture(true, reason); }
 
 fn end_capture(release_buttons: bool, reason: &'static str) {
-    AUTO.with(|a| {
-        let mut s = a.get();
-        s.on_stop();
-        a.set(s);
-    });
+    let native_ctx = crate::window::ui_ctx();
+    let mut s = native_ctx.game.auto.get();
+    s.on_stop();
+    native_ctx.game.auto.set(s);
     // Focus, capture, popup and session resets also end ordinary absolute ownership.
     invalidate_absolute_position();
-    let Some(ours) = LOCK.take() else { return };
+    let Some(ours) = native_ctx.game.lock.take() else { return };
     set_active(false);
-    LOCK_NOTICE_SHOWN.set(false);
+    native_ctx.game.lock_notice_shown.set(false);
     super::notice::hide();
     // A press that was going on belongs to this capture, not the next one.
-    ESC.set(EscHold::default());
+    native_ctx.game.esc.set(EscHold::default());
     unsafe {
         // Don't undo a *different* app's clip after it has taken foreground.
-        let mut current = RECT::default();
-        let release = match GetClipCursor(&mut current) {
-            Ok(()) => current == ours,
-            Err(_) => GetForegroundWindow() == hwnd(),
-        };
-        if release { let _ = ClipCursor(None); }
-        let _ = register(None);
-        let _ = KillTimer(Some(picture()), TIMER);
+        let mut owner = RAW_MOUSE_OWNER.lock().unwrap();
+        if *owner == picture().0 as isize {
+            let mut current = RECT::default();
+            let release = match GetClipCursor(&mut current) {
+                Ok(()) => current == ours,
+                Err(_) => GetForegroundWindow() == hwnd(),
+            };
+            if release { let _ = ClipCursor(None); }
+            if let Err(e) = register(None) { log!("game mouse: raw input unregister: {e}"); }
+            *owner = 0;
+        }
+        drop(owner);
     }
-    MOTION.set(Motion::EMPTY);
+    native_ctx.game.motion.set(Motion::EMPTY);
     if release_buttons {
-        let held = BUTTONS.replace(0);
-        RELEASED_BUTTONS.set(RELEASED_BUTTONS.get() | held);
+        let held = native_ctx.game.buttons.replace(0);
+        native_ctx.game.released_buttons.set(native_ctx.game.released_buttons.get() | held);
         for button in 0..5 {
             if held & (1 << button) != 0 { send(Msg::MouseButton { button, down: false }); }
         }
-    } else if BUTTONS.get() != 0 && super::active() {
+    } else if native_ctx.game.buttons.get() != 0 && super::active() {
         // Switching to desktop mode mid-drag is not a physical button release.
         unsafe { SetCapture(picture()); }
     }
@@ -549,23 +600,26 @@ fn end_capture(release_buttons: bool, reason: &'static str) {
 }
 
 pub(super) fn stale_button_up(bit: u8, down: bool) -> bool {
-    skip_button_up(&RELEASED_BUTTONS, bit, down)
+    let native_ctx = crate::window::ui_ctx();
+    skip_button_up(&native_ctx.game.released_buttons, bit, down)
 }
 
 // One pressed set across both modes: a desktop RMB-down may itself cause a game
 // to hide the cursor. The matching Up then arrives as relative input.
 pub(super) fn record_sent(msg: &Msg) {
+    let native_ctx = crate::window::ui_ctx();
     match *msg {
         Msg::MouseButton { button, down } if button < 5 => {
             let bit = 1u8 << button;
-            BUTTONS.set(if down { BUTTONS.get() | bit } else { BUTTONS.get() & !bit });
+            native_ctx.game.buttons.set(if down { native_ctx.game.buttons.get() | bit } else { native_ctx.game.buttons.get() & !bit });
         }
-        Msg::ReleaseAll => BUTTONS.set(0),
+        Msg::ReleaseAll => native_ctx.game.buttons.set(0),
         _ => {}
     }
 }
 fn button_changed(button: u8, down: bool) -> bool {
-    (BUTTONS.get() & (1 << button) != 0) != down
+    let native_ctx = crate::window::ui_ctx();
+    (native_ctx.game.buttons.get() & (1 << button) != 0) != down
 }
 pub(super) fn button(button: u8, down: bool) {
     if button_changed(button, down) { send(Msg::MouseButton { button, down }); }
@@ -574,10 +628,10 @@ pub(super) fn button(button: u8, down: bool) {
 #[derive(Clone, Copy)]
 struct Motion {
     dx: i16, dy: i16,
-    last: Option<Instant>,
 }
 impl Motion {
-    const EMPTY: Self = Self { dx: 0, dy: 0, last: None };
+    const EMPTY: Self = Self { dx: 0, dy: 0 };
+    #[allow(dead_code)]
     fn add(&mut self, x: i16, y: i16) -> bool {
         let (Some(dx), Some(dy)) = (self.dx.checked_add(x), self.dy.checked_add(y)) else { return false };
         (self.dx, self.dy) = (dx, dy);
@@ -585,21 +639,23 @@ impl Motion {
     }
 }
 
-/// One tail timer during movement only. First motion is immediate; don't overwrite
-/// deltas like absolute positions. Flush before each click, wheel or key.
+/// Flushes any buffered relative motion before clicks, wheels, or keys.
+/// Raw mouse deltas are now sent directly on `WM_INPUT` without `SetTimer`.
 pub(super) fn flush() {
-    let m = MOTION.get();
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
+    let m = native_ctx.game.motion.get();
     if (m.dx, m.dy) != (0, 0) {
-        MOTION.set(Motion { last: Some(Instant::now()), ..Motion::EMPTY });
-        unsafe { let _ = KillTimer(Some(picture()), TIMER); }
-        if CONNECTED.load(Ordering::Acquire) && super::active() && let Some(s) = STATE.get() {
+        native_ctx.game.motion.set(Motion::EMPTY);
+        if win.game.connected.load(Ordering::Acquire) && super::active() && let Some(s) = win.state.get() {
             let _ = s.ctrl.send(Msg::MouseDelta { dx: m.dx, dy: m.dy });
         }
     }
 }
 
 pub(super) fn raw(lp: LPARAM) {
-    if !active() || !CONNECTED.load(Ordering::Acquire) || !super::active() { return; }
+    let win = crate::window::current_instance();
+    if !active() || !win.game.connected.load(Ordering::Acquire) || !super::active() { return; }
     let mut r = RAWINPUT::default();
     let mut n = size_of::<RAWINPUT>() as u32;
     let m = unsafe {
@@ -612,21 +668,8 @@ pub(super) fn raw(lp: LPARAM) {
     let cap = |x: i32| x.clamp(i16::MIN as _, i16::MAX as _) as i16;
     let (x, y) = (cap(m.lLastX), cap(m.lLastY));
     if (x, y) == (0, 0) { return; }
-    let mut pending = MOTION.get();
-    let mut needs_timer = (pending.dx, pending.dy) == (0, 0);
-    if !pending.add(x, y) {
-        needs_timer = true;
-        flush();
-        pending = MOTION.get();
-        pending.add(x, y);
-    }
-    MOTION.set(pending);
-    if (pending.dx, pending.dy) == (0, 0) {
-        unsafe { let _ = KillTimer(Some(picture()), TIMER); }
-    } else if pending.last.is_none_or(|last| last.elapsed() >= Duration::from_millis(4)) {
-        flush();
-    } else if needs_timer && unsafe { SetTimer(Some(picture()), TIMER, 4, None) } == 0 {
-        flush();
+    if let Some(s) = win.state.get() {
+        let _ = s.ctrl.send(Msg::MouseDelta { dx: x, dy: y });
     }
 }
 
@@ -664,10 +707,11 @@ mod tests {
 
     #[test]
     fn game_mouse_absolute_press_has_relative_release() {
+        let native_ctx = crate::window::ui_ctx();
         record_sent(&Msg::ReleaseAll);
-        SKIP_UP.set(2); // recapture click lost its Up outside the picture
-        assert!(!skip_button_up(&SKIP_UP, 2, true)); // this Down starts a new gesture
-        assert!(!skip_button_up(&SKIP_UP, 2, false));
+        native_ctx.input.skip_up.set(2); // recapture click lost its Up outside the picture
+        assert!(!skip_button_up(&native_ctx.input.skip_up, 2, true)); // this Down starts a new gesture
+        assert!(!skip_button_up(&native_ctx.input.skip_up, 2, false));
         record_sent(&Msg::MouseButton { button: 1, down: true }); // absolute: hold to look
         assert!(button_changed(1, false)); // release after auto-capture
         record_sent(&Msg::MouseButton { button: 1, down: false });
@@ -814,5 +858,22 @@ mod tests {
         assert!(s.auto_suppressed);
         s.on_reset();
         assert_eq!(s, AutoState::DEFAULT);
+    }
+}
+
+pub(crate) struct GameMouseState {
+    connected: AtomicBool,
+    // Upper bits: last capture transition in local InputTick milliseconds. Low bit: relative mode.
+    mode: AtomicU64,
+    hint: Mutex<Hint>,
+}
+
+impl GameMouseState {
+    pub(crate) fn new() -> Self {
+        Self {
+            connected: AtomicBool::new(false),
+            mode: AtomicU64::new(0),
+            hint: Mutex::new(Hint { stream: 0, want: false, suppressed: false }),
+        }
     }
 }

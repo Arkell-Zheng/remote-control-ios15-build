@@ -63,16 +63,112 @@ pub mod audio {
 #[path = "linux/headless.rs"]
 mod headless;
 
+pub(crate) mod session_log {
+    use std::{cell::RefCell, fs::File, future::Future, io::Write, sync::{Arc, Mutex}};
+    #[derive(Clone)]
+    pub(crate) enum Sink { File(Arc<Mutex<File>>), Stderr }
+
+    tokio::task_local! { static TASK: Option<Sink>; }
+    thread_local! { static THREAD: RefCell<Option<Sink>> = const { RefCell::new(None) }; }
+
+    impl Sink {
+        pub(crate) fn new(file: File) -> Self { Self::File(Arc::new(Mutex::new(file))) }
+    }
+
+    pub(crate) fn current() -> Option<Sink> {
+        TASK.try_with(Clone::clone).unwrap_or_else(|_| THREAD.with_borrow(Clone::clone))
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    pub(crate) fn root<R>(sink: Sink, f: impl FnOnce() -> R) -> R {
+        TASK.sync_scope(Some(sink.clone()), || thread(Some(sink), f))
+    }
+
+    pub(crate) fn thread<R>(sink: Option<Sink>, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<Sink>);
+        impl Drop for Restore {
+            fn drop(&mut self) { THREAD.set(self.0.take()); }
+        }
+        let _restore = Restore(THREAD.replace(sink));
+        f()
+    }
+
+    /// File watchers and pipe workers must not keep the window that owns them alive.
+    #[cfg(win_mac_desktop)]
+    pub(crate) fn log_worker<F: FnOnce() -> R, R>(f: F) -> impl FnOnce() -> R {
+        let sink = current();
+        move || thread(sink, f)
+    }
+
+    #[cfg(win_mac_desktop)]
+    pub(crate) fn worker<F: FnOnce() -> R, R>(f: F) -> impl FnOnce() -> R {
+        let sink = current();
+        #[cfg(all(windows, feature = "desktop"))]
+        let window = crate::window::bound_handle();
+        move || thread(sink, || {
+            #[cfg(all(windows, feature = "desktop"))]
+            if let Some(window) = window { return window.with(f); }
+            f()
+        })
+    }
+
+    pub(crate) fn task<F: Future>(f: F) -> impl Future<Output = F::Output> {
+        #[cfg(all(windows, feature = "desktop"))]
+        let f = crate::window::task(f);
+        TASK.scope(current(), f)
+    }
+
+    pub(crate) fn write(line: &str) -> bool {
+        let Some(sink) = current() else { return false };
+        let Sink::File(file) = sink else { eprintln!("{line}"); return true; };
+        if let Err(e) = writeln!(file.lock().unwrap(), "{line}") {
+            eprintln!("session log write failed: {e}");
+        }
+        true
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn isolated_on_nested_workers() -> anyhow::Result<()> {
+            let dir = std::env::temp_dir().join(format!("rc-log-{}", iroh::SecretKey::generate().public().fmt_short()));
+            std::fs::create_dir(&dir)?;
+            let mut jobs = Vec::new();
+            for id in ["A", "B"] {
+                let file = Sink::new(File::create(dir.join(id))?);
+                jobs.push(thread(Some(file), || tokio::spawn(task(async move {
+                    crate::log!("session {id} async");
+                    let sink = current();
+                    std::thread::spawn(move || thread(sink, || crate::log!("session {id} thread"))).join().unwrap();
+                    tokio::spawn(task(async move { crate::log!("session {id} nested"); })).await.unwrap();
+                }))));
+            }
+            for job in jobs { job.await?; }
+            assert!(current().is_none());
+            for id in ["A", "B"] {
+                let contents = std::fs::read_to_string(dir.join(id))?;
+                let texts: Vec<_> = contents.lines().map(|l| l.split_once("] ").unwrap().1.to_owned()).collect();
+                assert_eq!(texts, ["async", "thread", "nested"].map(|worker| format!("session {id} {worker}")));
+                std::fs::remove_file(dir.join(id))?;
+            }
+            std::fs::remove_dir(dir)?;
+            Ok(())
+        }
+    }
+}
+
 /// `log!(...)`: one timestamped line to stderr in audio-agent mode, otherwise to the log file or stdout.
 #[macro_export]
 macro_rules! log {
     ($($t:tt)*) => {{
         if !$crate::stats::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
-            let line = format!("[{:>8.3}] {}", $crate::stats::now_us() as f64 / 1e6, format!($($t)*));
-            if $crate::stats::LOG_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
-                eprintln!("{line}");
-            } else if !$crate::service::write_log_line(&line) {
-                println!("{line}");
+            let line = format!("[{:>8.3}] {}", $crate::stats::now_us() as f64 / 1e6, format_args!($($t)*));
+            if !$crate::session_log::write(&line) {
+                if $crate::stats::LOG_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("{line}");
+                } else if !$crate::service::write_log_line(&line) {
+                    println!("{line}");
+                }
             }
         }
     }};

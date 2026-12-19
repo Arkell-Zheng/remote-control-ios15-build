@@ -27,6 +27,26 @@ pub fn parity_count(data: usize, parity_pct: u32, min_parity: u16) -> usize {
     (data * parity_pct as usize).div_ceil(100).max(min_parity as usize).min(MAX_DATA_SHARDS)
 }
 
+/// Equal-length wire datagrams in frame order, all backed by one allocation.
+pub struct EncodedFrame {
+    pub slab: Vec<u8>,
+    pub pkt_len: usize,
+}
+
+impl EncodedFrame {
+    pub fn iter(&self) -> std::slice::ChunksExact<'_, u8> {
+        self.slab.chunks_exact(self.pkt_len)
+    }
+}
+
+impl std::ops::Index<usize> for EncodedFrame {
+    type Output = [u8];
+
+    fn index(&self, index: usize) -> &[u8] {
+        self.iter().nth(index).expect("shard index out of range")
+    }
+}
+
 /// Reusable Reed-Solomon frame encoder that caches its working buffers across
 /// frames and writes each shard directly into its outgoing datagram buffer.
 #[derive(Default)]
@@ -53,6 +73,7 @@ impl FrameEncoder {
         min_parity: u16,
     ) -> Vec<Vec<u8>> {
         self.encode_frame_parts(frame, &[], data, max_datagram, parity_pct, min_parity)
+            .iter().map(<[u8]>::to_vec).collect()
     }
 
     /// Splits the logical concatenation of `header` and `body` into datagrams of
@@ -69,7 +90,7 @@ impl FrameEncoder {
         max_datagram: usize,
         parity_pct: u32,
         min_parity: u16,
-    ) -> Vec<Vec<u8>> {
+    ) -> EncodedFrame {
         assert!(max_datagram >= SHARD_HDR + 2, "datagram too small");
         let total_len = header.len().checked_add(body.len()).expect("frame length overflow");
         // The Reed-Solomon library needs shard sizes that are a multiple of 2.
@@ -88,9 +109,9 @@ impl FrameEncoder {
             None
         };
 
-        let mut datagrams = Vec::with_capacity(k + m);
+        let pkt_len = SHARD_HDR + shard_len;
+        let mut slab = Vec::with_capacity((k + m) * pkt_len);
         for i in 0..k {
-            let mut d = Vec::with_capacity(SHARD_HDR + shard_len);
             ShardHeader {
                 frame,
                 index: i as u16,
@@ -98,26 +119,24 @@ impl FrameEncoder {
                 parity: m as u16,
                 frame_len: total_len as u32,
             }
-            .write(&mut d);
+            .write(&mut slab);
             let start = (i * shard_len).min(total_len);
             let end = (start + shard_len).min(total_len);
             if start < header.len() {
-                d.extend_from_slice(&header[start..end.min(header.len())]);
+                slab.extend_from_slice(&header[start..end.min(header.len())]);
             }
             if end > header.len() {
-                d.extend_from_slice(&body[start.saturating_sub(header.len())..end - header.len()]);
+                slab.extend_from_slice(&body[start.saturating_sub(header.len())..end - header.len()]);
             }
-            d.resize(SHARD_HDR + shard_len, 0);
+            slab.resize((i + 1) * pkt_len, 0);
             if let Some(rs) = rs.as_mut() {
-                rs.add_original_shard(&d[SHARD_HDR..]).expect("shard count and size are valid");
+                rs.add_original_shard(&slab[i * pkt_len + SHARD_HDR..]).expect("shard count and size are valid");
             }
-            datagrams.push(d);
         }
 
         if let Some(rs) = rs {
             let result = rs.encode().expect("shard counts and sizes are valid");
             for (j, parity_shard) in result.recovery_iter().enumerate() {
-                let mut d = Vec::with_capacity(SHARD_HDR + shard_len);
                 ShardHeader {
                     frame,
                     index: u16::try_from(k + j).expect("total shards fit in u16"),
@@ -125,13 +144,12 @@ impl FrameEncoder {
                     parity: m as u16,
                     frame_len: total_len as u32,
                 }
-                .write(&mut d);
-                d.extend_from_slice(parity_shard);
-                datagrams.push(d);
+                .write(&mut slab);
+                slab.extend_from_slice(parity_shard);
             }
         }
 
-        datagrams
+        EncodedFrame { slab, pkt_len }
     }
 }
 
@@ -676,8 +694,9 @@ mod tests {
 
             let by_parts = enc_parts.encode_frame_parts(frame, &header, &body, max_datagram, parity_pct, min_parity);
             let flat = enc_flat.encode_frame(frame, &combined, max_datagram, parity_pct, min_parity);
+            assert_eq!(by_parts.slab.len(), by_parts.pkt_len * flat.len());
             assert_eq!(
-                by_parts, flat,
+                by_parts.iter().collect::<Vec<_>>(), flat,
                 "mismatch on frame {frame} (hdr={hdr_len}, body={body_len}, max_dgram={max_datagram})"
             );
 

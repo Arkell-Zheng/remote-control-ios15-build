@@ -75,6 +75,14 @@ pub const CLOSE_DISPLAY_UNAVAILABLE: u32 = 11;
 pub const CLOSE_CAPTURE_FAILED: u32 = 12;
 /// Another auto-accept authorized device manually took over this remote session.
 pub const CLOSE_TAKEN_OVER: u32 = 13;
+/// The viewer closed the window or ended the session intentionally.
+pub const CLOSE_USER_EXIT: u32 = 14;
+/// The host is rebinding the privacy screen and the viewer should reconnect.
+pub const CLOSE_PRIVACY_REBIND: u32 = 15;
+/// The host's display layout is transiently busy; the viewer should retry shortly.
+pub const CLOSE_LAYOUT_BUSY: u32 = 16;
+/// A newer generation of the same logical session replaced this connection.
+pub const CLOSE_REPLACED: u32 = 17;
 
 
 /// Largest control message accepted. Bulk data (clipboard) goes on its own streams.
@@ -689,6 +697,9 @@ pub enum Msg {
     LockState { locked: bool, can_unlock: bool },
     /// Host -> viewer: outcome of a remote unlock request (`UNLOCK_*`).
     UnlockResult { ok: bool, reason: u8 },
+    /// Viewer -> host: in-band codec preference/fallback switch without tearing down the QUIC session.
+    /// `epoch` is monotonic per viewer session so out-of-order/stale requests can be ignored.
+    SetCodec { hevc: bool, yuv444: bool, epoch: u32 },
 }
 
 pub const UNLOCK_OK: u8 = 0;
@@ -1055,6 +1066,7 @@ impl Msg {
             Msg::Unlock { .. } => 96,
             Msg::LockState { .. } => 97,
             Msg::UnlockResult { .. } => 98,
+            Msg::SetCodec { .. } => 99,
         }
     }
 
@@ -1065,18 +1077,19 @@ impl Msg {
         frame
     }
 
-    /// Appends one complete frame, avoiding a temporary Vec for high-rate mouse moves and ticks.
+    /// Appends one complete frame directly into `dst` without a temporary Vec.
     pub fn append_encoded(&self, dst: &mut Vec<u8>) {
-        if matches!(self, Msg::MouseMove { .. } | Msg::InputTick { .. }) {
-            // Reserve the whole frame at once, just as extending by the encoded slice did.
-            dst.reserve(9);
-            self.encode_at_end(dst);
-        } else if let Msg::TouchFrame(frame) = self {
-            dst.reserve(6 + frame.0.len() * 6);
-            self.encode_at_end(dst);
-        } else {
-            dst.extend_from_slice(&self.encode());
-        }
+        let reserve = match self {
+            Msg::MouseMove { .. } | Msg::MouseDelta { .. } | Msg::InputTick { .. } => 9,
+            Msg::Key { .. } | Msg::Wheel { .. } => 8,
+            Msg::MouseButton { .. } => 7,
+            Msg::Pen { .. } => 15,
+            Msg::GamepadState(_) => 20,
+            Msg::TouchFrame(frame) => 6 + frame.0.len() * 6,
+            _ => 5,
+        };
+        dst.reserve(reserve);
+        self.encode_at_end(dst);
     }
 
     fn encode_at_end(&self, dst: &mut Vec<u8>) {
@@ -1341,6 +1354,9 @@ impl Msg {
             Msg::UnlockResult { ok, reason } => {
                 w.u8(*ok as u8).u8(*reason);
             }
+            Msg::SetCodec { hevc, yuv444, epoch } => {
+                w.u8(*hevc as u8).u8(*yuv444 as u8).u32(*epoch);
+            }
         }
         let len = (w.0.len() - start - 4) as u32;
         w.0[start..start + 4].copy_from_slice(&len.to_be_bytes());
@@ -1592,6 +1608,11 @@ impl Msg {
             96 => Msg::Unlock { secret: r.str()?, is_pin: r.u8()? != 0, auto: r.u8()? != 0 },
             97 => Msg::LockState { locked: r.u8()? != 0, can_unlock: r.u8()? != 0 },
             98 => Msg::UnlockResult { ok: r.u8()? != 0, reason: r.u8()? },
+            99 => Msg::SetCodec {
+                hevc: r.u8()? != 0,
+                yuv444: r.u8()? != 0,
+                epoch: r.u32()?,
+            },
             t => bail!("unknown message type {t}"),
         })
     }

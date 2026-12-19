@@ -24,6 +24,13 @@ pub struct CaTlsConfig {
     extra_roots: Vec<CertificateDer<'static>>,
 }
 
+/// Identity of a fixed trust policy, including all configured trust anchors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedTrustKey {
+    embedded_roots: bool,
+    roots: Vec<CertificateDer<'static>>,
+}
+
 /// Renamed to [`CaTlsConfig`].
 #[deprecated(since = "1.0.0", note = "Renamed to `CaTlsConfig`")]
 pub type CaRootsConfig = CaTlsConfig;
@@ -63,6 +70,21 @@ impl Default for CaTlsConfig {
 }
 
 impl CaTlsConfig {
+    /// Only fixed built-in policies can be pooled without application approval.
+    pub fn fixed_trust_key(&self) -> Option<FixedTrustKey> {
+        let embedded_roots = match self.mode {
+            Mode::EmbeddedWebPki => true,
+            Mode::ExtraRootsOnly => false,
+            _ => return None,
+        };
+        Some(FixedTrustKey { embedded_roots, roots: self.extra_roots.clone() })
+    }
+
+    /// Tests exact factory identity; callers can opt in only their own known factory.
+    pub fn uses_verifier_factory(&self, factory: &ServerCertVerifierBuilder) -> bool {
+        matches!(&self.mode, Mode::CustomServerCertVerifier { builder } if Arc::ptr_eq(builder, factory))
+    }
+
     /// Uses the operating system's certificate facilities for verifying the validity of TLS certificates.
     ///
     /// See [`rustls_platform_verifier`] for details how trust anchors are retrieved on different platforms.

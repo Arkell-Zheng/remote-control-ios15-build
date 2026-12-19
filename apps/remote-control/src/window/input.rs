@@ -10,7 +10,7 @@ use windows::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
+            GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
             SetCapture, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON,
             VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_RBUTTON, VK_RWIN, VK_SCROLL, VK_SHIFT,
         },
@@ -27,13 +27,10 @@ use crate::{
 };
 
 use super::{
-    LastPos, STATE, WM_APP_GAME_MOUSE, WM_APP_LOCK_KEYS, close, fullscreen, game_mouse, hand_off,
+    LastPos, WM_APP_GAME_MOUSE, WM_APP_LOCK_KEYS, close, fullscreen, game_mouse, hand_off,
     hands_off_to, hwnd, invalidate_caption, pick_monitor, picture, refresh_cursor, send,
     show_title, sibling_foreground_state,
 };
-
-#[cfg(feature = "preview")]
-use super::PREVIEW_MODE;
 
 /// `dwExtraInfo` of injected key events that `--hook-test` treats as real ones.
 pub const HOOK_TEST_MARK: usize = 0x5243_4B54;
@@ -42,13 +39,9 @@ pub const HOOK_TEST_MARK: usize = 0x5243_4B54;
 /// MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2`).
 const MOUSE_BUTTONS_MASK: usize = 0x73;
 
-// 0: old/disconnected host; 1: needs initial snapshot; 2: snapshot queued.
-static LOCK_KEYS: AtomicU8 = AtomicU8::new(0);
-static GAMEPAD_RESYNC_EPOCH: AtomicU64 = AtomicU64::new(0);
-static INJECT_LOOP_GUARD: AtomicUsize = AtomicUsize::new(0);
-
 pub fn set_inject_loop_guard(tag: usize) {
-    INJECT_LOOP_GUARD.store(tag, Ordering::Relaxed);
+    let win = crate::window::current_instance();
+    win.input.inject_loop_guard.store(tag, Ordering::Relaxed);
 }
 
 #[derive(Default)]
@@ -62,23 +55,35 @@ struct UiInputState {
 }
 
 // The hook runs on the window's thread, inside its message loop.
-thread_local! {
-    static UI_INPUT: RefCell<UiInputState> = RefCell::default();
+pub(crate) struct InputUi {
+    events: RefCell<UiInputState>,
     /// Buttons whose press recaptured input; their release is not sent either.
-    pub(super) static SKIP_UP: Cell<u8> = const { Cell::new(0) };
+    pub(crate) skip_up: Cell<u8>,
+}
+
+impl InputUi {
+    pub(crate) fn new() -> Self {
+        Self {
+            events: RefCell::default(),
+            skip_up: Cell::new(0),
+        }
+    }
 }
 
 pub fn lock_keys_enabled() -> bool {
-    LOCK_KEYS.load(Ordering::Acquire) != 0
+    let win = crate::window::current_instance();
+    win.input.lock_keys.load(Ordering::Acquire) != 0
 }
 
 pub(super) fn lock_keys_pending() -> bool {
-    LOCK_KEYS.load(Ordering::Acquire) == 1
+    let win = crate::window::current_instance();
+    win.input.lock_keys.load(Ordering::Acquire) == 1
 }
 
 /// Only the selected control writer enables this after draining its old input queue.
 pub fn enable_lock_keys(enabled: bool) {
-    LOCK_KEYS.store(u8::from(enabled), Ordering::Release);
+    let win = crate::window::current_instance();
+    win.input.lock_keys.store(u8::from(enabled), Ordering::Release);
     if enabled && !hwnd().is_invalid() {
         unsafe {
             let _ = PostMessageW(Some(hwnd()), WM_APP_LOCK_KEYS, WPARAM(0), LPARAM(0));
@@ -88,14 +93,15 @@ pub fn enable_lock_keys(enabled: bool) {
 
 /// On the picture UI thread: GetKeyState belongs to the thread's input queue.
 pub(super) fn sync_lock_keys() {
+    let win = crate::window::current_instance();
     if lock_keys_enabled()
         && active()
         && unsafe { GetFocus() } == picture()
         && !crate::toolbar::has_popup()
         && !crate::toolbar::has_modal_popup()
     {
-        let _ = LOCK_KEYS.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
-        if let Some(s) = STATE.get() {
+        let _ = win.input.lock_keys.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+        if let Some(s) = win.state.get() {
             let _ = s.ctrl.send(Msg::LockKeys { mask: keys::lock_keys() });
         }
     }
@@ -113,10 +119,12 @@ pub fn request_game_mouse() {
 }
 
 pub(super) fn clear_router() {
-    UI_INPUT.with_borrow_mut(|ui| {
+    let native_ctx = crate::window::ui_ctx();
+    {
+        let mut ui = native_ctx.input.events.borrow_mut();
         ui.router.clear();
         ui.pending_surrogate = None;
-    });
+    };
 }
 
 static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
@@ -177,7 +185,8 @@ pub fn disconnect() {
 }
 
 pub fn captured() -> bool {
-    STATE.get().is_some_and(|s| s.input && s.captured.load(Ordering::Relaxed))
+    let win = crate::window::current_instance();
+    win.state.get().is_some_and(|s| s.input && s.captured.load(Ordering::Relaxed))
 }
 
 pub(super) fn active() -> bool {
@@ -185,7 +194,8 @@ pub(super) fn active() -> bool {
 }
 
 fn hook_on() -> bool {
-    UI_INPUT.with_borrow(|ui| ui.hook.is_some())
+    let native_ctx = crate::window::ui_ctx();
+    native_ctx.input.events.borrow().hook.is_some()
 }
 
 /// Low-level keyboard hook is active whenever input is captured and the viewer
@@ -200,11 +210,12 @@ pub(super) fn should_release_mouse_capture(has_capture: bool, buttons_mask: usiz
 }
 
 pub(super) fn install_hook() {
+    let native_ctx = crate::window::ui_ctx();
     #[cfg(feature = "preview")]
-    if PREVIEW_MODE.load(Ordering::Relaxed) {
+    if crate::window::current_instance().preview_mode.load(Ordering::Relaxed) {
         return;
     }
-    if hook_on() || !should_install_hook(captured(), fullscreen()) {
+    if hook_on() || !active() || unsafe { GetFocus() } != picture() || !should_install_hook(captured(), fullscreen()) {
         return;
     }
     let r = unsafe {
@@ -212,17 +223,19 @@ pub(super) fn install_hook() {
             .and_then(|m| SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(m.into()), 0))
     };
     match r {
-        Ok(h) => UI_INPUT.with_borrow_mut(|ui| ui.hook = Some(h)),
+        Ok(h) => native_ctx.input.events.borrow_mut().hook = Some(h),
         Err(e) => log!("keyboard hook not installed, system keys stay local: {e}"),
     }
 }
 
 pub(super) fn remove_hook() {
-    if let Some(h) = UI_INPUT.with_borrow_mut(|ui| {
+    let native_ctx = crate::window::ui_ctx();
+    if let Some(h) = {
+        let mut ui = native_ctx.input.events.borrow_mut();
         ui.router.reset_shortcuts();
         ui.pending_surrogate = None;
         ui.hook.take()
-    }) {
+    } {
         unsafe {
             let _ = UnhookWindowsHookEx(h);
         }
@@ -231,8 +244,9 @@ pub(super) fn remove_hook() {
 
 /// Input goes to the host again (a click on the picture).
 pub(super) fn capture() {
+    let win = crate::window::current_instance();
     let pic = picture();
-    if let Some(s) = STATE.get() {
+    if let Some(s) = win.state.get() {
         s.invalidate_absolute_position();
         s.captured.store(true, Ordering::Relaxed);
     }
@@ -249,26 +263,32 @@ pub(super) fn capture() {
 }
 
 pub fn release_mouse_capture() {
-    UI_INPUT.with_borrow_mut(|ui| ui.releasing_capture = true);
+    let captured = unsafe { GetCapture() };
+    if captured.is_invalid() || unsafe { GetAncestor(captured, GA_ROOTOWNER) } != hwnd() { return; }
+    let native_ctx = crate::window::ui_ctx();
+    native_ctx.input.events.borrow_mut().releasing_capture = true;
     unsafe {
         let _ = ReleaseCapture();
     }
-    UI_INPUT.with_borrow_mut(|ui| ui.releasing_capture = false);
+    native_ctx.input.events.borrow_mut().releasing_capture = false;
 }
 
 pub(super) fn releasing_capture() -> bool {
-    UI_INPUT.with_borrow(|ui| ui.releasing_capture)
+    let native_ctx = crate::window::ui_ctx();
+    native_ctx.input.events.borrow().releasing_capture
 }
 
 /// Ctrl+Alt+Shift+Z: the host lets go of everything, the local system gets keys and mouse back.
 pub(super) fn release() {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     game_mouse::manual_release(true);
-    if let Some(s) = STATE.get() {
+    if let Some(s) = win.state.get() {
         s.captured.store(false, Ordering::Relaxed);
     }
     send(Msg::ReleaseAll);
     clear_router();
-    SKIP_UP.set(0);
+    native_ctx.input.skip_up.set(0);
     remove_hook();
     release_mouse_capture();
     log!("input released");
@@ -286,7 +306,8 @@ pub fn release_remote_keys() {
 }
 
 pub(super) fn bump_gamepad_resync() {
-    GAMEPAD_RESYNC_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let win = crate::window::current_instance();
+    win.input.gamepad_resync_epoch.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Live gamepad focus query for the primary window's `GamepadViewer`:
@@ -297,15 +318,17 @@ pub(super) fn bump_gamepad_resync() {
 /// between displays keeps the shared gamepad active without ever getting stuck
 /// if a child window crashes or is terminated.
 pub fn gamepad_focus_state(self_focused: &AtomicBool) -> (bool, bool, u64) {
-    let epoch = GAMEPAD_RESYNC_EPOCH.load(Ordering::Acquire);
-    let input_ok = STATE.get().is_none_or(|s| s.input);
+    let win = crate::window::current_instance();
+    let epoch = win.input.gamepad_resync_epoch.load(Ordering::Acquire);
+    let input_ok = win.state.get().is_none_or(|s| s.input);
     let self_on = input_ok && self_focused.load(Ordering::Acquire);
     let (sibling_on, has_siblings) = sibling_foreground_state(input_ok);
     (self_on || sibling_on, has_siblings, epoch)
 }
 
 pub(super) fn set_focused(on: bool) {
-    if let Some(s) = STATE.get() {
+    let win = crate::window::current_instance();
+    if let Some(s) = win.state.get() {
         s.focused.store(on && s.input, Ordering::Release);
     }
 }
@@ -315,9 +338,10 @@ pub(super) fn set_focused(on: bool) {
 /// tracked keyboard keys instead of sending `Msg::ReleaseAll`, which would
 /// unplug the shared virtual gamepad on the host.
 pub(super) fn release_on_focus_loss() {
+    let native_ctx = crate::window::ui_ctx();
     game_mouse::stop("focus lost");
     if sibling_foreground_state(true).0 {
-        let held = UI_INPUT.with_borrow_mut(|ui| ui.router.drain_remote());
+        let held = native_ctx.input.events.borrow_mut().router.drain_remote();
         for scan in held {
             send(Msg::Key { scan, down: false });
         }
@@ -333,13 +357,15 @@ pub(super) fn release_on_focus_loss() {
 /// Toolbar popups stay open (they are owned non-topmost windows, so other apps
 /// cover them naturally while local screenshot tools can capture them cleanly).
 pub(super) fn deactivate() {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     set_focused(false);
     release_on_focus_loss();
     game_mouse::hide_lock_notice();
-    SKIP_UP.set(0);
+    native_ctx.input.skip_up.set(0);
     remove_hook();
     release_mouse_capture();
-    if let Some(s) = STATE.get()
+    if let Some(s) = win.state.get()
         && s.input
     {
         s.captured.store(true, Ordering::Relaxed);
@@ -381,13 +407,14 @@ pub(super) fn outside(x: i32, y: i32, c: RECT) -> bool {
 /// whether the pointer has left the window altogether (as it does while the
 /// drag it started is captured).
 pub(super) fn to_stream(hwnd: HWND, lparam: LPARAM) -> (u16, u16, bool) {
+    let win = crate::window::current_instance();
     let x = (lparam.0 & 0xffff) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
     let mut c = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut c);
     }
-    let stream = STATE.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
+    let stream = win.state.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
     let r = letterbox(stream, (c.right.max(1) as u32, c.bottom.max(1) as u32));
     let norm = |v: i32, a: i32, b: i32| -> u16 {
         let span = (b - a - 1).max(1) as i64;
@@ -440,24 +467,26 @@ fn decode_vk_packet(pending_surrogate: &mut Option<u16>, scan_code: u32, down: b
 
 /// True to keep the event from the local system.
 fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() {
         return false;
     }
-    let hook_test = STATE.get().is_some_and(|s| s.hook_test);
-    if should_skip_hook_event(kb.flags.0, kb.dwExtraInfo, INJECT_LOOP_GUARD.load(Ordering::Relaxed), hook_test)
+    let hook_test = win.state.get().is_some_and(|s| s.hook_test);
+    if should_skip_hook_event(kb.flags.0, kb.dwExtraInfo, win.input.inject_loop_guard.load(Ordering::Relaxed), hook_test)
         || !active()
     {
         return false;
     }
     let down = kb.flags.0 & LLKHF_UP.0 == 0;
     if kb.vkCode == u32::from(VK_PACKET.0) {
-        let text = UI_INPUT.with_borrow_mut(|ui| decode_vk_packet(&mut ui.pending_surrogate, kb.scanCode, down));
+        let text = decode_vk_packet(&mut native_ctx.input.events.borrow_mut().pending_surrogate, kb.scanCode, down);
         if let Some(text) = text {
             send(Msg::TextInput { text });
         }
         return true;
     }
-    UI_INPUT.with_borrow_mut(|ui| ui.pending_surrogate = None);
+    native_ctx.input.events.borrow_mut().pending_surrogate = None;
     let hwnd = hwnd();
     // Esc still goes to the host; held long enough, it also ends game mouse.
     if kb.vkCode == u32::from(VK_ESCAPE.0) && game_mouse::esc_held(down, kb.time) {
@@ -476,7 +505,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     if !super::boss_available() {
         bindings = bindings.with(Action::Boss, None).unwrap_or(bindings);
     }
-    let route = UI_INPUT.with_borrow_mut(|ui| ui.router.route(kb.vkCode, scan, down, local, bindings));
+    let route = native_ctx.input.events.borrow_mut().router.route(kb.vkCode, scan, down, local, bindings);
     if hook_test {
         log!(
             "hook: vk {:#04x} scan {scan:#06x} {} -> {route:?}",
@@ -503,7 +532,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
         }
         Route::Shortcut(action) => {
             // Do not close a window, switch fullscreen or contact the tray inside the hook.
-            if action == Action::Release && let Some(s) = STATE.get() {
+            if action == Action::Release && let Some(s) = win.state.get() {
                 s.captured.store(false, Ordering::Relaxed);
             }
             if let Err(err) = unsafe {
@@ -541,13 +570,15 @@ pub(super) fn mouse_move(hwnd: HWND, lparam: LPARAM) -> LastPos {
 
 // A Down whose matching Up was delivered outside the window must not consume
 // the Up of the next gesture (e.g. after dismissing a popup or recapturing).
-pub(super) fn skip_button_up(mask: &'static std::thread::LocalKey<Cell<u8>>, bit: u8, down: bool) -> bool {
+pub(super) fn skip_button_up(mask: &Cell<u8>, bit: u8, down: bool) -> bool {
     let was = mask.get();
     mask.set(was & !bit);
     !down && was & bit != 0
 }
 
 pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     let x = ((wparam.0 >> 16) & 0xffff) as u16;
     let (b, pressed) = match msg {
         WM_LBUTTONDOWN => (0, true),
@@ -564,7 +595,7 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     if game_mouse::stale_button_up(bit, pressed) {
         return;
     }
-    if skip_button_up(&SKIP_UP, bit, pressed) {
+    if skip_button_up(&native_ctx.input.skip_up, bit, pressed) {
         return;
     }
     if unsafe { GetForegroundWindow() } != hwnd() {
@@ -577,12 +608,12 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         return;
     }
     let was_captured = captured();
-    if pressed && STATE.get().is_some_and(|s| s.input) {
+    if pressed && win.state.get().is_some_and(|s| s.input) {
         // Deactivation restores ordinary capture on Alt+Tab, not the game capture.
         if !was_captured { capture(); }
         let restarted = game_mouse::rearm_on_click();
         if !was_captured || restarted {
-            SKIP_UP.set(SKIP_UP.get() | bit);
+            native_ctx.input.skip_up.set(native_ctx.input.skip_up.get() | bit);
             return;
         }
     }
@@ -595,7 +626,7 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
             release_mouse_capture();
         }
     }
-    if let Some(s) = STATE.get() {
+    if let Some(s) = win.state.get() {
         s.queue_pointer(mouse_move(pic, lparam), Some(Msg::MouseButton { button: b, down: pressed }));
     }
 }
@@ -615,16 +646,19 @@ fn event_scan(vk: u32, raw: u32, extended: bool) -> u16 {
 /// Keys that reach the window: all of them when the hook is not installed,
 /// none while it is (it swallows what it sends). False to let Windows handle the key.
 pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     let vk = wparam.0 as u32;
     let repeated = pressed && (lparam.0 & (1 << 30)) != 0;
-    let was_shortcut = UI_INPUT.with_borrow_mut(|ui| {
+    let was_shortcut = {
+        let mut ui = native_ctx.input.events.borrow_mut();
         if repeated {
             ui.ordinary_shortcuts.contains(&vk)
         } else {
             let consumed = ui.ordinary_shortcuts.remove(&vk);
             !pressed && consumed
         }
-    });
+    };
     if was_shortcut {
         return true;
     }
@@ -635,7 +669,7 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
         return false;
     }
     let extra = unsafe { GetMessageExtraInfo().0 as usize };
-    if keys::is_self_loop_inject(extra, INJECT_LOOP_GUARD.load(Ordering::Relaxed)) {
+    if keys::is_self_loop_inject(extra, win.input.inject_loop_guard.load(Ordering::Relaxed)) {
         return false;
     }
     let mods = Mods {
@@ -644,7 +678,7 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     };
     if pressed && let Some(action) = keys::shortcut(super::viewer_hotkeys(), vk, mods, false) {
         if !repeated {
-            UI_INPUT.with_borrow_mut(|ui| ui.ordinary_shortcuts.insert(vk));
+            native_ctx.input.events.borrow_mut().ordinary_shortcuts.insert(vk);
             run_shortcut(action);
         }
         return true;
@@ -776,6 +810,7 @@ mod tests {
 
     #[test]
     fn ordinary_pointer_boundaries_restore_the_next_click() {
+        let win = crate::window::current_instance();
         use crate::{proto::MonitorDesc, window};
         // A viewer owns one process-wide WindowState. Isolate it from the other tests.
         const CHILD: &str = "RC_TEST_POINTER_BOUNDARIES";
@@ -790,7 +825,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ctrl = crate::view::CtrlTx::new(tx, std::time::Instant::now());
         let s = window::WindowState::new(ctrl, (800, 600), true, false);
-        assert!(window::STATE.set(s.clone()).is_ok());
+        assert!(win.state.set(s.clone()).is_ok());
         let point = super::LastPos::Stream(27, 43);
         let reanchor = || {
             assert!(s.queue_pointer(point, None));
@@ -830,7 +865,9 @@ mod tests {
             use std::sync::atomic::Ordering;
             let pic = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), None, WS_POPUP,
                 0, 0, 800, 600, None, None, None, None).unwrap();
-            window::WINDOW.store(pic.0 as isize, Ordering::Relaxed);
+            win.window.store(pic.0 as isize, Ordering::Relaxed);
+            assert!(window::ui_ctx().owner.set(win.clone()).is_ok());
+            assert!(window::ui_message(pic, WM_NCCREATE));
             window::picture_proc(pic, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
             reanchor();
             let inside = LPARAM(300 << 16 | 400);
@@ -842,7 +879,7 @@ mod tests {
                 assert!(PeekMessageW(&mut msg, Some(pic), window::WM_APP_POINT, window::WM_APP_POINT, PM_REMOVE).as_bool());
             }
             assert!(s.queue_pointer(super::mouse_move(pic, inside), None));
-            window::WINDOW.store(0, Ordering::Relaxed);
+            win.window.store(0, Ordering::Relaxed);
             DestroyWindow(pic).unwrap();
         }
         window::reset_pointer_and_drain(|| {
@@ -891,6 +928,7 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop (sends real SendInput to a focused viewer window)"]
     fn nested_send_input_reaches_viewer_without_self_loop() {
+        let win = crate::window::current_instance();
         use crate::{inject::Injector, proto::Msg};
         use std::time::{Duration, Instant};
         use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
@@ -922,7 +960,7 @@ mod tests {
             unsafe {
                 let _ = SetForegroundWindow(viewer);
             }
-            let focused = super::STATE
+            let focused = win.state
                 .get()
                 .is_some_and(|s| s.focused.load(std::sync::atomic::Ordering::Acquire));
             if unsafe { GetForegroundWindow() } == viewer && focused {
@@ -936,7 +974,7 @@ mod tests {
             "viewer window failed to become foreground on interactive desktop"
         );
         assert!(
-            super::STATE
+            win.state
                 .get()
                 .is_some_and(|s| s.focused.load(std::sync::atomic::Ordering::Acquire)),
             "viewer picture window did not process WM_SETFOCUS and install hook"
@@ -1010,5 +1048,22 @@ mod tests {
             "only A, F1, F2 and nested B should reach CtrlTx as keys, never C, D or VK_PACKET"
         );
         assert_eq!(text, "A中👋");
+    }
+}
+
+pub(crate) struct InputState {
+    // 0: old/disconnected host; 1: needs initial snapshot; 2: snapshot queued.
+    pub(crate) lock_keys: AtomicU8,
+    pub(crate) gamepad_resync_epoch: AtomicU64,
+    pub(crate) inject_loop_guard: AtomicUsize,
+}
+
+impl InputState {
+    pub(crate) fn new() -> Self {
+        Self {
+            lock_keys: AtomicU8::new(0),
+            gamepad_resync_epoch: AtomicU64::new(0),
+            inject_loop_guard: AtomicUsize::new(0),
+        }
     }
 }

@@ -3,16 +3,12 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
-    time::Duration,
 };
 
 use anyhow::{Result, anyhow};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
-    TransportAddr,
-    endpoint::{
-        Connection, presets,
-    },
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
+    endpoint::presets,
 };
 use rc_proto::proto::{ALPN, MEET_ALPN};
 
@@ -27,25 +23,7 @@ fn selector() -> Arc<rc_net::select::Prefer> {
 
 pub fn build_relay_map(own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool) -> RelayMap {
     rc_relay::tls::learn_all(own.iter().chain(extra));
-    let mut configs: Vec<RelayConfig> = Vec::new();
-    if !own.is_empty() {
-        configs.extend(own.iter().cloned().map(|u| {
-            let c = RelayConfig::from(u);
-            if keep_own { c.keep_connected() } else { c }
-        }));
-    } else {
-        configs.extend(public_relays().into_iter().map(RelayConfig::from));
-    }
-    for u in extra {
-        if public_index(u).is_none() && !own.iter().any(|o| same_relay(o, u)) {
-            configs.push(RelayConfig::from(u.clone()));
-        }
-    }
-    if configs.is_empty() {
-        RelayMap::empty()
-    } else {
-        RelayMap::from_iter(configs)
-    }
+    build_relay_map_no_learn(own, extra, keep_own)
 }
 
 pub fn build_session_relay_map(
@@ -55,30 +33,7 @@ pub fn build_session_relay_map(
     token: &str,
 ) -> RelayMap {
     rc_relay::tls::learn_all(own.iter().chain(extra));
-    let add = |configs: &mut Vec<RelayConfig>, u: &RelayUrl| {
-        if !configs.iter().any(|c| same_relay(&c.url, u)) {
-            configs.push(RelayConfig::from(u.clone()).with_auth_token(token.to_string()));
-        }
-    };
-    let mut configs = Vec::new();
-    if relay_only {
-        for u in self_hosted_relays(own, extra) {
-            add(&mut configs, &u);
-        }
-    }
-    if configs.is_empty() {
-        if own.is_empty() {
-            configs.extend(public_relays().into_iter().map(RelayConfig::from));
-        }
-        for u in own.iter().chain(extra.iter().filter(|u| public_index(u).is_none())) {
-            add(&mut configs, u);
-        }
-    }
-    if configs.is_empty() {
-        RelayMap::empty()
-    } else {
-        RelayMap::from_iter(configs)
-    }
+    build_session_relay_map_no_learn(own, extra, relay_only, token)
 }
 
 /// The address this phone's traffic toward `probe` leaves from (no packet is sent).
@@ -91,47 +46,6 @@ fn source_toward(probe: &str, bind: &str) -> Option<IpAddr> {
 fn is_private_v4(ip: &Ipv4Addr) -> bool {
     // 100.64/10 is a separate overlay bucket: split tunnels need not share a LAN prefix.
     ip.is_private() || ip.is_link_local()
-}
-
-/// Whether `ip` is a local LAN address (RFC1918, IPv4 link-local, or IPv6 ULA / link-local).
-pub fn is_lan_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.is_unique_local(),
-    }
-}
-
-/// A live direct LAN address on `conn`, preferring the selected path (matching Windows `net::lan_addr`).
-pub fn lan_addr(conn: &Connection) -> Option<SocketAddr> {
-    let paths = conn.paths();
-    let lan = |a: &TransportAddr| match a {
-        TransportAddr::Ip(sa) if is_lan_ip(sa.ip()) => Some(*sa),
-        _ => None,
-    };
-    paths
-        .iter()
-        .filter(|p| p.is_selected())
-        .find_map(|p| lan(p.remote_addr()))
-        .or_else(|| {
-            paths
-                .iter()
-                .filter(|p| p.stats().cwnd > 0)
-                .find_map(|p| lan(p.remote_addr()))
-        })
-}
-
-/// Waits up to `limit` for `conn` to open a direct LAN path (matching Windows `net::wait_lan_addr`).
-pub async fn wait_lan_addr(conn: &Connection, limit: Duration) -> Option<SocketAddr> {
-    let until = tokio::time::Instant::now() + limit;
-    loop {
-        if let Some(a) = lan_addr(conn) {
-            return Some(a);
-        }
-        if tokio::time::Instant::now() >= until || conn.close_reason().is_some() {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 /// Whether a Linux/Android interface name can carry local LAN / hotspot / USB-tether traffic
@@ -330,7 +244,7 @@ pub async fn create_session_endpoint(
         .relay_mode(RelayMode::Custom(map));
     if relay_only {
         builder = builder.clear_ip_transports();
-    } else if ipv6_detour().is_some() {
+    } else if ipv6_detour_async().await.is_some() {
         builder = without_v6(builder);
     }
     builder
@@ -345,29 +259,7 @@ pub fn endpoint_addr(
     relays: &[RelayUrl],
 ) -> EndpointAddr {
     rc_relay::tls::learn_all(relays);
-    let mut ea = EndpointAddr::new(id);
-    for &a in addrs {
-        ea = ea.with_ip_addr(a);
-    }
-    for r in relays {
-        ea = ea.with_relay_url(r.clone());
-    }
-    ea
-}
-
-pub fn url_list(urls: &[RelayUrl]) -> String {
-    urls.iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-pub fn parse_relay_urls(s: &str) -> Vec<RelayUrl> {
-    s.split([',', ' '])
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-        .filter_map(|x| x.parse::<RelayUrl>().ok())
-        .collect()
+    endpoint_addr_parts(id, addrs, relays)
 }
 
 #[cfg(test)]

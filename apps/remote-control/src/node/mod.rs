@@ -78,6 +78,8 @@ pub use lifecycle::run_headless;
 pub(crate) use lifecycle::start_local;
 pub use request::call;
 #[cfg(win_mac_desktop)]
+pub(crate) use request::request_timeout;
+#[cfg(win_mac_desktop)]
 pub use request::{PIPE, call_here, call_here_with_wait, serve_pipe};
 
 pub struct Options {
@@ -260,6 +262,26 @@ struct St {
     handoff_host: Option<(EndpointId, String, Instant)>,
 }
 
+struct TermEntry {
+    conn: tokio::sync::Mutex<Option<Connection>>,
+    usage: Mutex<TermUsage>,
+}
+
+struct TermUsage {
+    active_streams: usize,
+    last_idle: Instant,
+}
+
+struct TermLease(Arc<TermEntry>);
+
+impl Drop for TermLease {
+    fn drop(&mut self) {
+        let mut usage = self.0.usage.lock().unwrap();
+        usage.active_streams -= 1;
+        if usage.active_streams == 0 { usage.last_idle = Instant::now(); }
+    }
+}
+
 struct Shared {
     opts: Options,
     #[cfg(all(windows, feature = "desktop"))]
@@ -275,6 +297,7 @@ struct Shared {
     detoured: std::sync::atomic::AtomicBool,
     /// Meet connections open in either direction, to say goodbye on.
     meets: Mutex<Vec<Connection>>,
+    generation: watch::Sender<u64>,
     lan_visibility: watch::Sender<bool>,
     st: Mutex<St>,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -310,8 +333,10 @@ struct Shared {
     privacy: crate::privacy::PrivacyController,
     /// Local loopback proxy for pooled `rc/term/1` CLI connections (`(addr, token)`).
     term_proxy: Mutex<Option<(SocketAddr, [u8; 32])>>,
-    /// Pooled outbound `rc/term/1` QUIC connections keyed by target device, with last-used timestamp.
-    term_pool: Arc<tokio::sync::Mutex<HashMap<EndpointId, (Connection, Instant)>>>,
+    /// Only membership is globally locked; cold dials serialize per target.
+    term_pool: Mutex<HashMap<EndpointId, Arc<TermEntry>>>,
+    /// One additional reference per outbound file dial, held until its connection closes.
+    outbound_files: Arc<()>,
 }
 
 #[derive(Clone)]

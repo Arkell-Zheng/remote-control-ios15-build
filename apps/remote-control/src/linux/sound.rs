@@ -241,7 +241,7 @@ pub fn playback(
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             let running = || switch.ticket() == Some(ticket);
-            let Some(frames) = rc_audio::decode_audio_datagram(&packet) else { continue };
+            let Some(frames) = rc_audio::audio_frames(&packet) else { continue };
             for f in frames {
                 if !running() || last.is_some_and(|n| !matches!(f.seq.wrapping_sub(n), 1..=32767)) {
                     continue;

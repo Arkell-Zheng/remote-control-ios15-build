@@ -5,7 +5,7 @@
 //! shared with Windows (`codec`, `red`, `rc_audio`).
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     ffi::c_void,
     sync::{
         Arc, Mutex,
@@ -18,13 +18,16 @@ use std::{
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use iroh::endpoint::RecvStream;
-use rc_audio::{JitterCtrl, volume_gain};
-use rc_stream::wire::{T_AUDIO, T_AUDIO_PCM24};
+use rc_audio::{
+    AudioPlayout, DecodedFrame, PushEvent, gain_step_15ms, next_gain, parse_wire_packets,
+    volume_gain,
+};
+use rc_stream::wire::T_AUDIO_PCM24;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError};
 
 use super::codec::{
-    CODEC_OPUS, CODEC_PCM24, Decoder, DownmixResampler, Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES, SAMPLE_RATE,
-    SilenceGate, decode_pcm24, encode_pcm24, normalize_lossless_rate,
+    CODEC_OPUS, CODEC_PCM24, DownmixResampler, Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES,
+    SAMPLE_RATE, SilenceGate, decode_pcm24, encode_pcm24, normalize_lossless_rate,
 };
 use crate::{log, proto::HOST_VOL_UNCHANGED};
 
@@ -163,11 +166,6 @@ fn device_rate(dev: u32) -> Option<u32> {
 fn default_render_rate() -> Option<(u32, u32)> {
     let dev = default_output_device()?;
     Some((dev, normalize_lossless_rate(device_rate(dev)?)))
-}
-
-/// Probes the local default output device's native sample rate (0 if unavailable).
-pub fn local_render_rate() -> u32 {
-    default_render_rate().map(|(_, r)| r).unwrap_or(0)
 }
 
 fn effective_lossless_rate(host_rate: u32, viewer_max_rate: u32) -> u32 {
@@ -369,6 +367,8 @@ impl CaptureState {
             red_level,
         }
     }
+
+    pub fn notify(&self) {}
 }
 
 pub enum CaptureEvent<'a> {
@@ -711,48 +711,6 @@ pub async fn recv_lossless_stream(mut r: RecvStream, tx: UnboundedSender<Bytes>)
     }
 }
 
-struct ParsedPkt {
-    codec: u8,
-    seq: u16,
-    ch: u8,
-    rate: u32,
-    payload: Bytes,
-    is_redundant: bool,
-}
-
-fn parse_incoming_pkts(d: Bytes) -> Option<Vec<ParsedPkt>> {
-    match *d.first()? {
-        T_AUDIO | rc_stream::wire::T_AUDIO_RED => {
-            let frames = super::red::decode_audio_datagram(&d)?;
-            Some(
-                frames
-                    .into_iter()
-                    .map(|f| ParsedPkt {
-                        codec: CODEC_OPUS,
-                        seq: f.seq,
-                        ch: f.ch,
-                        rate: SAMPLE_RATE,
-                        payload: f.payload,
-                        is_redundant: f.is_redundant,
-                    })
-                    .collect(),
-            )
-        }
-        T_AUDIO_PCM24 if d.len() >= 8 => {
-            let rate = normalize_lossless_rate(u32::from_be_bytes([d[4], d[5], d[6], d[7]]));
-            Some(vec![ParsedPkt {
-                codec: CODEC_PCM24,
-                seq: u16::from_be_bytes([d[1], d[2]]),
-                ch: d[3].clamp(1, 2),
-                rate,
-                payload: d.slice(8..),
-                is_redundant: false,
-            }])
-        }
-        _ => None,
-    }
-}
-
 fn drain_rx(rx: &mut UnboundedReceiver<Bytes>) -> bool {
     loop {
         match rx.try_recv() {
@@ -815,9 +773,18 @@ unsafe extern "C" fn render(
     let n = (frames as usize * 2).min(b.size as usize / 4);
     let out = unsafe { std::slice::from_raw_parts_mut(b.data as *mut f32, n) };
     let mut q = ring.q.lock().unwrap_or_else(|e| e.into_inner());
-    for s in out.iter_mut() {
-        *s = q.pop_front().unwrap_or(0.0);
+    let (s1, s2) = q.as_slices();
+    let take1 = s1.len().min(n);
+    out[..take1].copy_from_slice(&s1[..take1]);
+    let take2 = s2.len().min(n - take1);
+    if take2 > 0 {
+        out[take1..take1 + take2].copy_from_slice(&s2[..take2]);
     }
+    let total = take1 + take2;
+    if total < n {
+        out[total..n].fill(0.0);
+    }
+    q.drain(..total);
     0
 }
 
@@ -927,42 +894,27 @@ pub struct Player;
 impl Player {
     /// Runs the audio player with an explicit `reset` signal (set on reconnect or
     /// host handoff so sequence numbers restarting from 0 are accepted immediately).
-    pub fn run_with_reset(mut rx: UnboundedReceiver<Bytes>, stop: Arc<AtomicBool>, reset: Arc<AtomicBool>) {
-        if let Err(e) = Self::run_inner(&mut rx, &stop, &reset) {
+    pub fn run_with_reset(mut rx: UnboundedReceiver<Bytes>, signal: Arc<super::PlayerSignal>) {
+        if let Err(e) = Self::run_inner(&mut rx, &signal.stop, &signal.reset) {
             log!("audio playback ended: {e:#}");
         }
     }
 
     fn run_inner(rx: &mut UnboundedReceiver<Bytes>, stop: &AtomicBool, reset: &AtomicBool) -> Result<()> {
-        let mut decoder = Decoder::new(2)?;
+        let mut playout = AudioPlayout::new(false)?;
         let mut resampler = DownmixResampler::new();
-        let mut pending: BTreeMap<i64, (u8, u8, Bytes)> = BTreeMap::new();
         let mut pcm_queue: VecDeque<f32> = VecDeque::new();
-        let mut decode_buf = vec![0.0f32; FRAME_SAMPLES * 2];
         let mut pcm24_f32: Vec<f32> = Vec::new();
         let mut resampled_buf: Vec<f32> = Vec::new();
-        let mut last_rx: Option<(u16, i64)> = None;
-        let mut expected_seq: Option<i64> = None;
-        let mut last_rx_at: Option<Instant> = None;
-        let mut desired_rate: u32 = SAMPLE_RATE;
-        let mut cur_codec: u8 = CODEC_OPUS;
-        let mut jitter = JitterCtrl::new();
 
         while !stop.load(Ordering::Relaxed) {
             if reset.swap(false, Ordering::AcqRel) {
-                pending.clear();
+                playout.reset();
                 pcm_queue.clear();
-                expected_seq = None;
-                last_rx = None;
-                last_rx_at = None;
-                jitter.reset_stream();
                 resampler.reset();
             }
-            if let Some((_, r)) = default_render_rate() {
-                super::config::set_viewer_rate_hz(r);
-            }
             // The unit plays our rate; CoreAudio converts to the device's.
-            let active_rate = desired_rate;
+            let active_rate = playout.active_rate();
             let mut out = match Output::open(active_rate) {
                 Ok(o) => o,
                 Err(e) => {
@@ -974,6 +926,9 @@ impl Player {
                     continue;
                 }
             };
+            if let Some((_, r)) = default_render_rate() {
+                super::config::set_viewer_rate_hz(r);
+            }
             log!("audio playback: {active_rate} Hz, 2 ch (F32, default output)");
             super::config::set_active_rate_hz(active_rate);
             let fmt_rate = out.rate;
@@ -985,10 +940,7 @@ impl Player {
 
             resampler.reset();
             pcm_queue.clear();
-            jitter.reset_stream();
-            let mut primed = false;
-            let mut first_pending_at: Option<Instant> = None;
-            let mut underrun_armed = false;
+            playout.on_device_reopened();
             let mut last_dev_check = Instant::now();
             let mut cur_gain = if out.running { volume_gain(super::config::viewer_volume()) } else { 0.0 };
             let dev_10ms_floats = (fmt_rate as usize / 100).max(1) * dev_ch;
@@ -996,15 +948,8 @@ impl Player {
 
             'reopen: while !stop.load(Ordering::Relaxed) {
                 if reset.swap(false, Ordering::AcqRel) {
-                    pending.clear();
+                    playout.reset();
                     pcm_queue.clear();
-                    expected_seq = None;
-                    last_rx = None;
-                    last_rx_at = None;
-                    primed = false;
-                    first_pending_at = None;
-                    underrun_armed = false;
-                    jitter.reset_stream();
                     resampler.reset();
                 }
 
@@ -1014,15 +959,8 @@ impl Player {
                     }
                     out.stop();
                     cur_gain = 0.0;
-                    pending.clear();
+                    playout.reset();
                     pcm_queue.clear();
-                    expected_seq = None;
-                    last_rx = None;
-                    last_rx_at = None;
-                    primed = false;
-                    first_pending_at = None;
-                    underrun_armed = false;
-                    jitter.reset_stream();
                     resampler.reset();
                     std::thread::sleep(Duration::from_millis(40));
                     continue 'reopen;
@@ -1039,100 +977,28 @@ impl Player {
                 loop {
                     match rx.try_recv() {
                         Ok(d) => {
-                            let Some(pkts) = parse_incoming_pkts(d) else {
+                            let Some(pkts) = parse_wire_packets(&d) else {
                                 continue;
                             };
                             if !super::config::viewer_enabled() {
                                 continue;
                             }
-                            if pcm_queue.is_empty()
-                                && pending.is_empty()
-                                && last_rx_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(250))
-                            {
-                                expected_seq = None;
-                                last_rx = None;
-                                primed = false;
-                                first_pending_at = None;
-                                underrun_armed = false;
-                                jitter.reset_stream();
-                            }
-                            last_rx_at = Some(Instant::now());
+                            let now = Instant::now();
                             for pkt in pkts {
-                                if pkt.codec != cur_codec
-                                    && let Some((prev_u16, _)) = last_rx
-                                    && (pkt.seq.wrapping_sub(prev_u16) as i16) <= 0
-                                {
-                                    continue;
-                                }
-                                if pkt.rate != active_rate {
-                                    desired_rate = pkt.rate;
-                                    cur_codec = pkt.codec;
-                                    pending.clear();
-                                    pcm_queue.clear();
-                                    resampler.reset();
-                                    jitter.reset_stream();
-                                    last_rx = Some((pkt.seq, pkt.seq as i64));
-                                    expected_seq = Some(pkt.seq as i64);
-                                    pending.insert(pkt.seq as i64, (pkt.codec, pkt.ch, pkt.payload));
-                                    break 'reopen;
-                                }
-                                if pkt.codec != cur_codec {
-                                    cur_codec = pkt.codec;
-                                    pending.clear();
-                                    fade_out_tail(&mut pcm_queue, fmt_rate, dev_ch);
-                                    resampler.reset();
-                                    last_rx = None;
-                                    expected_seq = None;
-                                    primed = false;
-                                    first_pending_at = Some(Instant::now());
-                                    underrun_armed = false;
-                                    jitter.reset_stream();
-                                }
-                                let u_seq = match last_rx {
-                                    None => {
-                                        last_rx = Some((pkt.seq, pkt.seq as i64));
-                                        pkt.seq as i64
-                                    }
-                                    Some((prev_u16, prev_u)) => {
-                                        let diff = pkt.seq.wrapping_sub(prev_u16) as i16 as i64;
-                                        let val = prev_u + diff;
-                                        if diff > 0 {
-                                            last_rx = Some((pkt.seq, val));
-                                        }
-                                        val
-                                    }
-                                };
-                                match expected_seq {
-                                    None => {
-                                        expected_seq = Some(u_seq);
-                                        primed = false;
-                                        first_pending_at = Some(Instant::now());
-                                        jitter.reset_stream();
-                                    }
-                                    Some(e) if (u_seq - e).abs() > 100 => {
-                                        pending.clear();
+                                match playout.push_packet(pkt, now, pcm_queue.is_empty()) {
+                                    PushEvent::None | PushEvent::StaleReset | PushEvent::ChannelChanged(_) => {}
+                                    PushEvent::RateChanged(_) => {
                                         pcm_queue.clear();
                                         resampler.reset();
-                                        expected_seq = Some(u_seq);
-                                        primed = false;
-                                        first_pending_at = Some(Instant::now());
-                                        underrun_armed = false;
-                                        jitter.reset_stream();
+                                        break 'reopen;
                                     }
-                                    _ => {}
-                                }
-                                if underrun_armed && !pkt.is_redundant {
-                                    jitter.on_jitter_event(Instant::now());
-                                    underrun_armed = false;
-                                }
-                                if let Some(e) = expected_seq {
-                                    if u_seq >= e {
-                                        pending.entry(u_seq).or_insert((pkt.codec, pkt.ch, pkt.payload));
-                                        if !primed && first_pending_at.is_none() {
-                                            first_pending_at = Some(Instant::now());
-                                        }
-                                    } else if !pkt.is_redundant {
-                                        jitter.on_jitter_event(Instant::now());
+                                    PushEvent::CodecChanged => {
+                                        fade_out_tail(&mut pcm_queue, fmt_rate, dev_ch);
+                                        resampler.reset();
+                                    }
+                                    PushEvent::SeqJump => {
+                                        pcm_queue.clear();
+                                        resampler.reset();
                                     }
                                 }
                             }
@@ -1144,118 +1010,74 @@ impl Player {
 
                 let padding = out.padding();
                 let now = Instant::now();
-                jitter.tick(now);
-                let frame_ms = if cur_codec == CODEC_PCM24 { 10 } else { 20 };
-                let (prime_packets, prime_timeout) = jitter.prime_params(frame_ms);
-                let max_pending = jitter.max_pending(cur_codec);
+                playout.tick_and_prime(now);
                 let target_frames =
-                    ((fmt_rate as usize * (jitter.target_ms() + OUTPUT_HEADROOM_MS) as usize) / 1000).min(buffer_frames);
+                    ((fmt_rate as usize * (playout.target_ms() + OUTPUT_HEADROOM_MS) as usize) / 1000).min(buffer_frames);
 
-                if !primed && (pending.len() >= prime_packets || first_pending_at.is_some_and(|t| t.elapsed() >= prime_timeout)) {
-                    primed = true;
-                }
-                if primed {
-                    while pending.len() > max_pending {
-                        if let Some((&k, _)) = pending.first_key_value() {
-                            pending.remove(&k);
-                            expected_seq = Some(k + 1);
-                            jitter.clear_gap();
-                        }
-                    }
+                if playout.is_primed() {
                     while (padding + (pcm_queue.len() / dev_ch)) < target_frames && pcm_queue.len() < max_queue_floats {
-                        let Some(exp) = expected_seq else { break };
-                        if let Some((codec, ch, payload)) = pending.remove(&exp) {
-                            jitter.clear_gap();
-                            if codec == CODEC_PCM24 {
+                        let sw_frames = pcm_queue.len() / dev_ch;
+                        let buffered_ms = (((padding + sw_frames) as u64 * 1000) / fmt_rate as u64) as u32;
+                        let Some(frame) = playout.next_frame(now, buffered_ms) else {
+                            break;
+                        };
+                        match frame {
+                            DecodedFrame::Pcm24 { ch, rate, payload } => {
                                 decode_pcm24(&payload, &mut pcm24_f32);
-                                if ch as usize == dev_ch && active_rate == fmt_rate {
+                                if ch as usize == dev_ch && rate == fmt_rate {
                                     pcm_queue.extend(pcm24_f32.iter().copied());
                                 } else {
                                     resampled_buf.clear();
-                                    resampler.process_f32(&pcm24_f32, active_rate, ch as usize, fmt_rate, dev_ch, &mut resampled_buf);
+                                    resampler.process_f32(&pcm24_f32, rate, ch as usize, fmt_rate, dev_ch, &mut resampled_buf);
                                     pcm_queue.extend(resampled_buf.iter().copied());
                                 }
-                            } else if let Ok(n) = decoder.decode(ch, &payload, &mut decode_buf) {
-                                resampled_buf.clear();
-                                resampler.process_f32(&decode_buf[..n * ch as usize], SAMPLE_RATE, ch as usize, fmt_rate, dev_ch, &mut resampled_buf);
-                                pcm_queue.extend(resampled_buf.iter().copied());
                             }
-                            expected_seq = Some(exp + 1);
-                        } else if let Some(&next_k) = pending.keys().next() {
-                            let gap = next_k - exp;
-                            if gap <= 0 {
-                                pending.remove(&next_k);
-                                continue;
-                            }
-                            let sw_frames = pcm_queue.len() / dev_ch;
-                            let buffered_ms = (((padding + sw_frames) as u64 * 1000) / fmt_rate as u64) as u32;
-                            if jitter.should_wait_gap(now, buffered_ms) {
-                                break;
-                            }
-                            jitter.on_jitter_event(now);
-                            if cur_codec == CODEC_OPUS && (1..=3).contains(&gap) {
-                                if decoder.decode_plc(&mut decode_buf).is_ok() {
-                                    let ch = decoder.channels();
+                            DecodedFrame::Opus { ch, samples } => {
+                                if ch as usize == dev_ch && SAMPLE_RATE == fmt_rate {
+                                    pcm_queue.extend(samples.iter().copied());
+                                } else {
                                     resampled_buf.clear();
-                                    resampler.process_f32(
-                                        &decode_buf[..FRAME_SAMPLES * ch as usize],
-                                        SAMPLE_RATE,
-                                        ch as usize,
-                                        fmt_rate,
-                                        dev_ch,
-                                        &mut resampled_buf,
-                                    );
+                                    resampler.process_f32(samples, SAMPLE_RATE, ch as usize, fmt_rate, dev_ch, &mut resampled_buf);
                                     pcm_queue.extend(resampled_buf.iter().copied());
                                 }
-                                expected_seq = Some(exp + 1);
-                            } else {
-                                expected_seq = Some(next_k);
                             }
-                        } else {
-                            break;
                         }
                     }
                     if pcm_queue.len() > max_queue_floats {
                         let drop_n = ((pcm_queue.len() - max_queue_floats) / dev_ch) * dev_ch;
                         pcm_queue.drain(..drop_n);
                     }
-                    if pcm_queue.is_empty() && pending.is_empty() {
-                        if last_rx_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(250)) {
-                            expected_seq = None;
-                            last_rx = None;
-                            primed = false;
-                            first_pending_at = None;
-                            underrun_armed = false;
-                            jitter.reset_stream();
-                        } else if padding == 0 && last_rx_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(120)) {
-                            primed = false;
-                            first_pending_at = None;
-                            underrun_armed = false;
-                            jitter.reset_stream();
-                        }
-                    }
+                    let _ = playout.check_idle(now, pcm_queue.is_empty(), padding == 0);
                 }
 
                 let avail = target_frames.saturating_sub(padding);
                 let frames_to_write = avail.min(pcm_queue.len() / dev_ch);
                 if frames_to_write > 0 {
+                    let n_floats = frames_to_write * dev_ch;
                     let target_gain = volume_gain(super::config::viewer_volume());
-                    let gain_step = 1.0 / (fmt_rate as f32 * 0.015).max(1.0);
+                    let (s1, s2) = pcm_queue.as_slices();
+                    let take1 = s1.len().min(n_floats);
+                    let take2 = n_floats - take1;
                     let mut q = out.ring().q.lock().unwrap();
-                    for _ in 0..frames_to_write {
-                        if (cur_gain - target_gain).abs() <= gain_step {
-                            cur_gain = target_gain;
-                        } else if cur_gain < target_gain {
-                            cur_gain += gain_step;
-                        } else {
-                            cur_gain -= gain_step;
+                    if cur_gain == 1.0 && target_gain == 1.0 {
+                        q.extend(&s1[..take1]);
+                        if take2 > 0 {
+                            q.extend(&s2[..take2]);
                         }
-                        for _ in 0..dev_ch {
-                            q.push_back(pcm_queue.pop_front().unwrap_or(0.0) * cur_gain);
+                    } else {
+                        let step = gain_step_15ms(fmt_rate);
+                        let mut src = s1[..take1].iter().chain(&s2[..take2]);
+                        for _ in 0..frames_to_write {
+                            let g = next_gain(&mut cur_gain, target_gain, step);
+                            for _ in 0..dev_ch {
+                                q.push_back(*src.next().unwrap_or(&0.0) * g);
+                            }
                         }
                     }
-                } else if primed && padding == 0 && pcm_queue.is_empty() {
-                    underrun_armed = true;
+                    drop(q);
+                    pcm_queue.drain(..n_floats);
+                } else if playout.is_primed() && padding == 0 && pcm_queue.is_empty() {
+                    playout.arm_underrun();
                 }
 
                 if last_dev_check.elapsed() >= Duration::from_secs(1) {

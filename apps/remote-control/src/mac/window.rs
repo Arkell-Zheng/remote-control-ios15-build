@@ -311,7 +311,7 @@ pub(crate) fn other_displays_selectable(list: &[MonitorDesc]) -> bool {
         crate::quality::host_mac(),
         input(),
         privacy_allowed(),
-        crate::view::HOST_PRIVATE_SWITCH.load(Ordering::Acquire),
+        crate::view::local().private_switch.load(Ordering::Acquire),
     )
 }
 

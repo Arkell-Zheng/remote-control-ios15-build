@@ -5,7 +5,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -17,6 +16,10 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use iroh::{EndpointId, SecretKey};
 
+#[cfg(not(windows))]
+use std::io::BufRead;
+#[cfg(any(not(windows), test))]
+use std::io::Write;
 use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, host::HostArgs, install, log, net::{self, PathKind}, node};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -204,7 +207,7 @@ pub const PREVIEW: bool = cfg!(feature = "preview");
 fn preview_snap() -> String {
     let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
     let mut t = format!("me\t{}\t0\t{}\n", id(9), crate::discovery::local_device_form());
-    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\n");
+    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\t0\t\t0\t\t0\t1\t0\t0\n");
     t.push_str("easytier\t运行中 · 2 个节点，其中 1 个直连\t1\n");
     t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
     t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
@@ -223,12 +226,12 @@ fn preview_snap() -> String {
         return t;
     }
     for (n, listed, auto, st, rtt, path, lan, name, ask, phone, form) in devs {
-        t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\n", id(n)));
+        t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t\t0\n", id(n)));
     }
-    t.push_str(&format!("dev\t{}\t0\t0\troom\tonline\t18.0\t1\t0\t客厅电脑\t-\t0\t1\n", id(10)));
+    t.push_str(&format!("dev\t{}\t0\t0\troom\tonline\t18.0\t1\t0\t客厅电脑\t-\t0\t1\t\t0\n", id(10)));
     if std::env::var_os("RC_PREVIEW_STATES").is_some() {
-        t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\t1\n", id(7)));
-        t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\t2\n", id(8)));
+        t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\t1\t\t0\n", id(7)));
+        t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\t2\t\t0\n", id(8)));
         t.push_str("asking\t台式机\n");
         let (tok_a, txt_a) = preview_make_code([0xA1; 8]);
         let (tok_b, txt_b) = preview_make_code([0xB2; 8]);
@@ -255,77 +258,79 @@ fn preview_make_code(token: [u8; 8]) -> (String, String) {
     (tok_hex, code.encode())
 }
 
-fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
+fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
     let mut s = Snap { wake_display_on_connect: true, ..Snap::default() };
     let mut has_lang = false;
     let mut has_theme = false;
     let mut has_axes = false;
-    let mut relay_primary = None;
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
-        let g = |i: usize| f.get(i).copied().unwrap_or("").to_string();
+        let width = match f[0] {
+            "me" | "code" => 4, "settings" => 19, "dev" => 15, "batch" | "relay" => 5,
+            "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" => 2,
+            "files-supported" | "files-active" | "file-text" | "vdisplay-recovery" => 1,
+            "vdriver" => 6, "vdisp" => 12,
+            tag => anyhow::bail!("unknown snapshot record: {tag}"),
+        };
+        anyhow::ensure!(f.len() == width && !line.contains('\r'), "invalid {} snapshot row", f[0]);
+        let g = |i: usize| f[i].to_owned();
         match f[0] {
             "me" => {
                 s.me = g(1);
-                s.service = g(2) == "1";
-                s.form = g(3).parse().unwrap_or(0);
+                s.service = f[2] == "1";
+                s.form = f[3].parse().unwrap_or(0);
             }
             #[cfg(windows)]
             "easytier" => {s.easytier = g(1); s.easytier_available = g(2) == "1";}
             "settings" => {
                 s.name = g(1);
                 s.set_name = g(2);
-                let on = |i: usize| g(i) == "1";
+                let on = |i: usize| f[i] == "1";
                 (s.public, s.lan) = (on(3), on(4));
                 (s.boot, s.lock, s.awake) = (on(5), on(6), on(7));
-                let lang_field = g(8);
-                if !lang_field.is_empty() {
-                    s.language = crate::i18n::LangPref::parse(&lang_field);
+                if !f[8].is_empty() {
+                    s.language = crate::i18n::LangPref::parse(f[8]);
                     has_lang = true;
                 }
                 s.host_only = on(9);
-                let theme_field = g(10);
-                if !theme_field.is_empty() {
-                    s.theme = crate::theme::ThemePref::parse(&theme_field);
+                if !f[10].is_empty() {
+                    s.theme = crate::theme::ThemePref::parse(f[10]);
                     has_theme = true;
                 }
                 s.hide_trans_tip = on(11);
-                let axes_field = g(12);
-                if let Some(a) = crate::theme::ThemeAxes::parse(&axes_field) {
+                if let Some(a) = crate::theme::ThemeAxes::parse(f[12]) {
                     s.theme_axes = a;
                     has_axes = true;
                 }
                 s.fleet_mode = on(13);
                 s.file_save_dir = g(14);
-                relay_primary = f.get(15).map(|&v| v == "1");
-                // Older nodes omit this field. Only an explicit 0 opts out.
-                s.wake_display_on_connect = f.get(16) != Some(&"0");
+                s.relay_primary = on(15);
+                s.wake_display_on_connect = on(16);
                 s.privacy_overlay = on(17);
                 s.allow_remote_unlock = on(18);
             }
-            "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
+            "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: f[4].parse().ok() }),
             "files-active" => s.files_active = true,
             "files-supported" => s.files_supported = true,
             "hosting" => s.hosting = Some(g(2)),
             "asking" => s.asking = Some(g(1)),
             "notice" => s.notice = Some((g(1), g(2))),
             "suggest" => s.suggest = Some(g(1)),
-            "code" => s.codes.push(Code { token: g(1), age_s: g(2).parse().unwrap_or(0), text: g(3) }),
+            "code" => s.codes.push(Code { token: g(1), age_s: f[2].parse().unwrap_or(0), text: g(3) }),
             "batch" => {
                 s.batch = Some(BatchSnap {
-                    enrolled: g(1).parse().unwrap_or(0),
-                    max_devices: g(2).parse().unwrap_or(0),
-                    remaining_secs: g(3).parse().unwrap_or(0),
-                    usable: g(4) == "1",
+                    enrolled: f[1].parse().unwrap_or(0),
+                    max_devices: f[2].parse().unwrap_or(0),
+                    remaining_secs: f[3].parse().unwrap_or(0),
+                    usable: f[4] == "1",
                 });
             }
             "dev" => {
-                let Ok(id) = g(1).parse() else { continue };
-                let st = g(5);
-                let status = match st.as_str() {
+                let Ok(id) = f[1].parse() else { continue };
+                let status = match f[5] {
                     "online" => Status::Online {
-                        rtt_ms: g(6).parse().unwrap_or(0.0),
-                        path: PathKind::from_code(g(7).parse().unwrap_or(0)),
+                        rtt_ms: f[6].parse().unwrap_or(0.0),
+                        path: PathKind::from_code(f[7].parse().unwrap_or(0)),
                     },
                     "offline" => Status::Offline,
                     "unreachable" => Status::Unreachable,
@@ -334,30 +339,30 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 };
                 s.devs.push(Dev {
                     id,
-                    listed: g(2) == "1",
-                    auto: g(3) == "1",
+                    listed: f[2] == "1",
+                    auto: f[3] == "1",
                     met: g(4),
                     status,
-                    on_lan: g(8) == "1",
+                    on_lan: f[8] == "1",
                     name: g(9),
-                    ask: match g(10).as_str() {
+                    ask: match f[10] {
                         "out" => Ask::Out,
                         "in" => Ask::In,
                         _ => Ask::None,
                     },
-                    phone: g(11) == "1",
-                    form: g(12).parse().unwrap_or(0),
+                    phone: f[11] == "1",
+                    form: f[12].parse().unwrap_or(0),
                     version: g(13),
-                    platform: g(14).parse().unwrap_or(rc_proto::proto::PLATFORM_PC),
+                    platform: f[14].parse().unwrap_or(rc_proto::proto::PLATFORM_PC),
                 });
             }
             "vdisplay-recovery" => s.vdisplay_recovery = true,
             "vdriver" => {
                 s.vdriver = Some(VDriverSnap {
                     status: g(1),
-                    last_width: g(2).parse().unwrap_or(crate::vdisplay::DEFAULT_WIDTH),
-                    last_height: g(3).parse().unwrap_or(crate::vdisplay::DEFAULT_HEIGHT),
-                    last_hz: g(4).parse().unwrap_or(crate::vdisplay::DEFAULT_HZ),
+                    last_width: f[2].parse().unwrap_or(crate::vdisplay::DEFAULT_WIDTH),
+                    last_height: f[3].parse().unwrap_or(crate::vdisplay::DEFAULT_HEIGHT),
+                    last_hz: f[4].parse().unwrap_or(crate::vdisplay::DEFAULT_HZ),
                     error: g(5),
                 });
             }
@@ -368,15 +373,15 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 });
             }
             "vdisp" => {
-                let Ok(slot) = g(1).parse::<u8>() else { continue };
+                let Ok(slot) = f[1].parse::<u8>() else { continue };
                 s.vdisplays.push(VDispSnap {
                     slot,
                     id: g(2),
                     device_name: g(3),
-                    width: g(4).parse().unwrap_or(0),
-                    height: g(5).parse().unwrap_or(0),
-                    hz: g(6).parse().unwrap_or(60),
-                    dpi_percent: g(7).parse().unwrap_or(100),
+                    width: f[4].parse().unwrap_or(0),
+                    height: f[5].parse().unwrap_or(0),
+                    hz: f[6].parse().unwrap_or(60),
+                    dpi_percent: f[7].parse().unwrap_or(100),
                     kind: g(8),
                     source_kind: g(9),
                     source_name: g(10),
@@ -386,15 +391,12 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
             _ => {}
         }
     }
-    s.relay_primary = relay_primary.unwrap_or_else(|| {
-        s.relays.first().is_some_and(|r| matches!(r.state.as_str(), "home" | "pdown"))
-    });
-    (s, has_lang, has_theme, has_axes)
+    Ok((s, has_lang, has_theme, has_axes))
 }
 
 #[allow(dead_code)]
 fn parse(text: &str) -> Snap {
-    parse_snap(text).0
+    parse_snap(text).expect("valid snapshot fixture").0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,14 +428,222 @@ struct SessionEntry {
     state: SessionState,
     since: Instant,
     route: Option<SessionRoute>,
+    #[cfg(not(windows))]
     child_pid: Option<u32>,
+    #[cfg(windows)]
+    viewer: Option<crate::window::ViewerWindowHandle>,
     cancelled: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ViewerUpdate { Changed, Unchanged, Closed(String) }
+
+impl SessionEntry {
+    fn apply(&mut self, event: crate::view::ViewEvent) -> ViewerUpdate {
+        use crate::view::ViewEvent::*;
+        if self.cancelled { return ViewerUpdate::Unchanged; }
+        match event {
+            Route(path, rtt_tenths_ms) => {
+                let route = Some(SessionRoute { path, rtt_tenths_ms });
+                if self.route == route { return ViewerUpdate::Unchanged; }
+                self.route = route;
+            }
+            Closed(why) => return ViewerUpdate::Closed(why),
+            state => {
+                self.state = match state {
+                    Connecting => { self.route = None; SessionState::Connecting }
+                    Waiting => SessionState::Waiting, Connected => SessionState::Connected, Paused => SessionState::Paused,
+                    Route(..) | Closed(_) => unreachable!(),
+                };
+                self.since = Instant::now();
+            }
+        }
+        ViewerUpdate::Changed
+    }
 }
 
 /// A deletion that waits for its toast to go (or for the window/app to close).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Undoable {
     Relay(String),
+}
+
+#[derive(Clone)]
+struct WarmKey {
+    device: EndpointId,
+    policy: net::Relays,
+    primary: Vec<iroh::RelayUrl>,
+}
+
+impl WarmKey {
+    fn matches(&self, other: &Self) -> bool {
+        self.device == other.device && self.policy == other.policy && self.primary == other.primary
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct OutboundEndpoint {
+    pub(crate) endpoint: iroh::Endpoint,
+    pub(crate) proof: String,
+    pub(crate) borrowed: bool,
+    pub(crate) reused: bool,
+}
+
+impl OutboundEndpoint {
+    pub(crate) async fn close_owned(&self) {
+        if !self.borrowed {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.close()).await;
+        }
+    }
+}
+
+struct WarmClientEndpoint {
+    key: WarmKey,
+    endpoint: iroh::Endpoint,
+    proof: String,
+    renewed: Instant,
+}
+
+const PROOF_RENEW: Duration = Duration::from_secs(10 * 3600);
+
+impl WarmClientEndpoint {
+    fn needs_renew_at(&self, now: Instant) -> bool { now.duration_since(self.renewed) >= PROOF_RENEW }
+
+    fn uses_relay_proof(&self) -> bool {
+        let mut policy = self.key.policy.clone();
+        policy.token = Some(self.proof.clone());
+        policy.has_auth_token_relays()
+    }
+
+    fn reusable(&self, key: &WarmKey, now: Instant) -> bool {
+        self.key.matches(key) && !self.endpoint.is_closed() && !(self.needs_renew_at(now) && self.uses_relay_proof())
+    }
+
+    fn renew(&mut self, proof: String) -> Result<()> {
+        anyhow::ensure!(!self.uses_relay_proof(), "relay credentials require a fresh endpoint");
+        verify_issuer(self.endpoint.id(), &proof, self.key.device)?;
+        self.proof = proof;
+        self.renewed = Instant::now();
+        Ok(())
+    }
+
+    fn borrow(&self, reused: bool) -> OutboundEndpoint {
+        OutboundEndpoint { endpoint: self.endpoint.clone(), proof: self.proof.clone(), borrowed: true, reused }
+    }
+}
+
+async fn bind_outbound<S, B>(
+    key: &WarmKey,
+    sign: impl Fn(EndpointId) -> S,
+    bind: impl FnOnce(SecretKey, net::Relays, Vec<iroh::RelayUrl>) -> B,
+) -> Result<(iroh::Endpoint, String)>
+where
+    S: std::future::Future<Output = Result<String>>,
+    B: std::future::Future<Output = Result<iroh::Endpoint>>,
+{
+    let secret = SecretKey::generate();
+    let proof = sign(secret.public()).await?;
+    verify_issuer(secret.public(), &proof, key.device)?;
+    let mut signed = key.policy.clone();
+    signed.token = Some(proof.clone());
+    let endpoint = bind(secret, signed, key.primary.clone()).await?;
+    Ok((endpoint, proof))
+}
+
+async fn resolve_outbound<S, B>(
+    cache: &mut Option<WarmClientEndpoint>, key: WarmKey, reusable: bool, now: Instant,
+    sign: impl Fn(EndpointId) -> S, bind: impl FnOnce(SecretKey, net::Relays, Vec<iroh::RelayUrl>) -> B,
+) -> Result<OutboundEndpoint>
+where S: std::future::Future<Output = Result<String>>, B: std::future::Future<Output = Result<iroh::Endpoint>> {
+    if reusable && let Some(w) = cache.as_mut().filter(|w| w.reusable(&key, now)) {
+        if w.needs_renew_at(now) {
+            let proof = sign(w.endpoint.id()).await?;
+            w.renew(proof)?;
+        }
+        return Ok(w.borrow(true));
+    }
+
+    let (endpoint, proof) = bind_outbound(&key, sign, bind).await?;
+    if reusable {
+        let w = WarmClientEndpoint { key, endpoint, proof, renewed: Instant::now() };
+        let link = w.borrow(false);
+        *cache = Some(w);
+        Ok(link)
+    } else {
+        Ok(OutboundEndpoint { endpoint, proof, borrowed: false, reused: false })
+    }
+}
+
+fn verify_issuer(session: EndpointId, proof: &str, device: EndpointId) -> Result<()> {
+    anyhow::ensure!(!proof.is_empty() && crate::ident::identify(session, proof)? == device, "device identity changed");
+    Ok(())
+}
+
+fn prewarm_policy(snap: &Snap) -> net::Relays {
+    let own = snap_own_relays(snap);
+    // Match `DialPlan::policy` / `Link::open`: public relays are omitted from
+    // `theirs` (covered by `public: true`), so the pre-warmed `WarmKey` hits on
+    // first dial in default public-relay mode.
+    let theirs = own.clone();
+    net::Relays { own, public: snap.public, theirs, token: None, keep: false }
+}
+
+fn snap_own_relays(snap: &Snap) -> Vec<iroh::RelayUrl> {
+    let mut out = Vec::new();
+    for group in &snap.relays {
+        for raw in group.url.split(',') {
+            if let Ok(url) = raw.trim().parse::<iroh::RelayUrl>()
+                && !out.contains(&url)
+            {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
+fn snap_primary_relays(snap: &Snap) -> Vec<iroh::RelayUrl> {
+    if !snap.relay_primary {
+        return Vec::new();
+    }
+    snap.relays
+        .first()
+        .map(|g| g.url.split(',').filter_map(|s| s.trim().parse::<iroh::RelayUrl>().ok()).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct ViewerSource {
+    sh: Arc<Sh>,
+    device: EndpointId,
+}
+
+#[cfg(windows)]
+fn viewer_cacheable(confirmed: bool, relay_only: bool, pacing: f64) -> bool {
+    confirmed && !relay_only && pacing == crate::view::DEFAULT_FLOOR_PACING
+}
+
+#[cfg(windows)]
+impl ViewerSource {
+    pub(crate) async fn open(&self, policy: net::Relays, primary: Vec<iroh::RelayUrl>, relay_only: bool, pacing: f64, confirmed: bool) -> Result<OutboundEndpoint> {
+        let key = WarmKey { device: self.device, policy, primary };
+        self.sh.outbound(key, !relay_only, pacing, viewer_cacheable(confirmed, relay_only, pacing)).await
+    }
+
+    pub(crate) async fn plan(&self, peer: EndpointId) -> Result<crate::view::DialPlan> {
+        crate::view::DialPlan::from_node(&self.sh.request_async(format!("dial\t{peer}")).await?)
+    }
+
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime { &self.sh.rt }
+    pub(crate) fn primary_relays(&self) -> Vec<iroh::RelayUrl> {
+        snap_primary_relays(&self.sh.snap.lock().unwrap())
+    }
+    pub(crate) fn device(&self) -> EndpointId { self.device }
+    pub(crate) fn local_reply(&self, request: &str) -> Result<String> {
+        self.sh.request(request).map(|body| format!("ok\t{body}"))
+    }
+    pub(crate) fn confirms(&self, plan: &crate::view::DialPlan) -> bool { self.sh.confirms(plan, self.device) }
 }
 
 enum Mode {
@@ -469,11 +679,13 @@ struct Sh {
     view_args: Vec<String>,
     #[cfg(windows)]
     hevc_caps: Arc<std::sync::OnceLock<u8>>,
-    rt: tokio::runtime::Runtime,
+    rt: Arc<tokio::runtime::Runtime>,
     mode: Mutex<Mode>,
+    warm: tokio::sync::Mutex<Option<WarmClientEndpoint>>,
+    warm_prewarmed: AtomicBool,
     file_events: Mutex<Vec<FileUiEvent>>,
     file_task_peers: Mutex<BTreeSet<EndpointId>>,
-    snap: Mutex<Snap>,
+    snap: Mutex<Arc<Snap>>,
     /// Bumped before mutations and explicit refreshes so older in-flight polls
     /// never overwrite fresher snapshots.
     snap_gen: AtomicU64,
@@ -518,6 +730,13 @@ pub struct Backend {
     sh: Arc<Sh>,
 }
 
+#[cfg(not(windows))]
+fn dial_proof_reply(reply: &str, session: EndpointId) -> Result<(&str, &str, EndpointId)> {
+    let (proof, plan) = reply.split_once('\t').context("missing dial-proof plan")?;
+    anyhow::ensure!(!proof.is_empty(), "missing service device proof");
+    Ok((proof, plan, crate::ident::identify(session, proof)?))
+}
+
 fn parse_node_reply(answer: &str) -> Result<String> {
     // Admin replies use a newline before the payload, which can contain tabs.
     if let Some(payload) = answer.strip_prefix("ok\n") {
@@ -534,6 +753,147 @@ fn parse_node_reply(answer: &str) -> Result<String> {
 #[cfg(test)]
 mod admin_reply_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn warm_proof_renewal_keeps_endpoint_and_verifies_issuer() -> Result<()> {
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled).clear_ip_transports().bind_addr("127.0.0.1:0")?.bind().await?;
+        let device = SecretKey::generate();
+        let session = endpoint.id();
+        let mut warm = WarmClientEndpoint {
+            endpoint, key: WarmKey { device: device.public(), policy: Default::default(), primary: Vec::new() },
+            proof: String::new(), renewed: Instant::now(),
+        };
+        let expiry = warm.renewed + PROOF_RENEW;
+        assert!(!warm.needs_renew_at(expiry - Duration::from_millis(1)));
+        assert!(warm.needs_renew_at(expiry));
+        let valid = crate::ident::issue(&device, session);
+        warm.renew(valid.clone())?;
+        assert!(warm.renewed.elapsed() < PROOF_RENEW);
+        assert!(warm.renew(crate::ident::issue(&SecretKey::generate(), session)).is_err());
+        assert_eq!(warm.proof, valid);
+        assert_eq!(warm.endpoint.id(), session);
+        assert!(!warm.endpoint.is_closed());
+        warm.endpoint.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn typed_viewer_updates_affect_only_the_live_entry() {
+        use crate::view::ViewEvent::*;
+        let mut e = SessionEntry {
+            name: "B".into(), state: SessionState::Connecting, since: Instant::now(), route: None,
+            #[cfg(not(windows))] child_pid: None,
+            #[cfg(windows)] viewer: None,
+            cancelled: false,
+        };
+        for (event, expected) in [(Waiting, SessionState::Waiting), (Connected, SessionState::Connected), (Paused, SessionState::Paused)] {
+            assert_eq!(e.apply(event), ViewerUpdate::Changed);
+            assert_eq!(e.state, expected);
+        }
+        assert_eq!(e.apply(Route(PathKind::Direct, Some(12))), ViewerUpdate::Changed);
+        assert_eq!(e.apply(Route(PathKind::Direct, Some(12))), ViewerUpdate::Unchanged);
+        assert_eq!(e.apply(Connecting), ViewerUpdate::Changed);
+        assert_eq!(e.route, None);
+        assert_eq!(e.apply(Closed("bye".into())), ViewerUpdate::Closed("bye".into()));
+        e.cancelled = true;
+        assert_eq!(e.apply(Connected), ViewerUpdate::Unchanged);
+        assert_eq!(e.state, SessionState::Connecting);
+    }
+
+    async fn loopback_lease(cache: &mut Option<WarmClientEndpoint>, key: WarmKey, reusable: bool, now: Instant, issuer: &SecretKey) -> Result<OutboundEndpoint> {
+        resolve_outbound(cache, key, reusable, now,
+            |id| std::future::ready(Ok(crate::ident::issue(issuer, id))),
+            |secret, signed, _primary| async move {
+                verify_issuer(secret.public(), signed.token.as_deref().unwrap(), issuer.public())?;
+                Ok(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(secret).alpns(Vec::new())
+                    .relay_mode(iroh::RelayMode::Disabled).clear_ip_transports().bind_addr("127.0.0.1:0")?.bind().await?)
+            }).await
+    }
+
+    #[test]
+    fn prewarm_policy_matches_public_relay_dial_plan() {
+        let snap = Snap { public: true, ..Snap::default() };
+        let policy = prewarm_policy(&snap);
+        assert!(policy.public);
+        assert!(policy.own.is_empty());
+        assert!(policy.theirs.is_empty(), "public relays must stay out of `theirs` to match `Link::open`");
+    }
+
+    #[tokio::test]
+    async fn immutable_generations_keep_borrowers_and_rotate_policy_primary_and_both_private_leases() -> Result<()> {
+        let device = SecretKey::generate();
+        let url: iroh::RelayUrl = "https://relay.example.invalid/".parse()?;
+        let mut key = WarmKey { device: device.public(), policy: Default::default(), primary: vec![] };
+        key.policy.public = true;
+        let mut cache = None;
+        let a = loopback_lease(&mut cache, key.clone(), true, Instant::now(), &device).await?;
+        let b = loopback_lease(&mut cache, key.clone(), true, Instant::now(), &device).await?;
+        assert!(a.borrowed && !a.reused);
+        assert!(b.borrowed && b.reused);
+        assert_eq!(a.endpoint.id(), b.endpoint.id());
+        b.close_owned().await;
+        assert!(!a.endpoint.is_closed());
+        let expiry = cache.as_ref().unwrap().renewed + PROOF_RENEW;
+        assert!(loopback_lease(&mut cache, key.clone(), true, expiry, &SecretKey::generate()).await.is_err());
+        assert_eq!(cache.as_ref().unwrap().proof, a.proof);
+        let public = loopback_lease(&mut cache, key.clone(), true, expiry, &device).await?;
+        assert!(public.borrowed && public.reused);
+        assert_eq!(public.endpoint.id(), a.endpoint.id());
+        verify_issuer(public.endpoint.id(), &public.proof, device.public())?;
+        let mut previous = public;
+        for own in [true, false] {
+            key.policy.own = if own { vec![url.clone()] } else { vec![] };
+            key.policy.theirs = if own { vec![] } else { vec![url.clone()] };
+            let next = loopback_lease(&mut cache, key.clone(), true, Instant::now(), &device).await?;
+            assert!(next.borrowed && !next.reused);
+            assert_ne!(previous.endpoint.id(), next.endpoint.id());
+            assert!(!previous.endpoint.is_closed());
+            let expiry = cache.as_ref().unwrap().renewed + PROOF_RENEW;
+            let fresh = loopback_lease(&mut cache, key.clone(), true, expiry, &device).await?;
+            assert!(fresh.borrowed && !fresh.reused);
+            assert_ne!(fresh.endpoint.id(), next.endpoint.id());
+            verify_issuer(next.endpoint.id(), &next.proof, device.public())?;
+            verify_issuer(fresh.endpoint.id(), &fresh.proof, device.public())?;
+            assert!(!next.endpoint.is_closed());
+            previous = fresh;
+        }
+        key.primary.push(url);
+        let primary = loopback_lease(&mut cache, key.clone(), true, Instant::now(), &device).await?;
+        assert!(primary.borrowed && !primary.reused);
+        assert_ne!(primary.endpoint.id(), previous.endpoint.id());
+        assert!(!previous.endpoint.is_closed());
+        let dedicated = loopback_lease(&mut cache, key, false, Instant::now(), &device).await?;
+        assert!(!dedicated.borrowed && !dedicated.reused);
+        assert_ne!(dedicated.endpoint.id(), primary.endpoint.id());
+        dedicated.close_owned().await;
+        assert!(dedicated.endpoint.is_closed());
+        assert!(!primary.endpoint.is_closed());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_only_confirmed_full_plans_with_default_pacing_are_shareable() -> Result<()> {
+        use crate::view::DialPlan;
+        let mut plan = DialPlan::from_node("\t\t\t0")?;
+        assert!(plan.cacheable()); // authoritative LAN-only plan
+        plan.public = true;
+        assert!(!plan.cacheable()); // unspecified/empty or narrowed public candidates
+        plan.via = net::public_relays();
+        assert!(plan.cacheable());
+        plan.via.pop();
+        assert!(!plan.cacheable());
+        plan.via.push("https://peer.example.invalid/".parse()?);
+        assert!(!plan.cacheable());
+        plan.via = vec!["https://peer.example.invalid/".parse()?];
+        assert!(plan.cacheable()); // peer-only self-hosted relay
+        for (confirmed, relay_only, pacing) in [(false,false,4.0),(true,true,4.0),(true,false,2.5)] {
+            assert!(!viewer_cacheable(confirmed, relay_only, pacing));
+        }
+        assert!(viewer_cacheable(true, false, 4.0));
+        Ok(())
+    }
 
     #[test]
     fn remote_update_service_reply_preserves_tabbed_and_multiline_payload() {
@@ -587,8 +947,11 @@ impl Sh {
         let answer = match local {
             Some(n) => n.request(line),
             None => {
-                let seconds = if line == "vdisplay-recover" || line.starts_with("vdisplay-recover\t") || line.starts_with("vdisplay-close\t") { 30 } else { 1 };
-                crate::pipe::call(node::PIPE, line, Duration::from_secs(seconds))?
+                let call = |req: &str| crate::pipe::call(node::PIPE, req, node::request_timeout(req, Duration::from_secs(1)));
+                if matches!(line, "batch-revoke" | "batch-code-reuse") {
+                    node::Node::check_local_ipc_version(call)?;
+                }
+                call(line)?
             }
         };
         parse_node_reply(&answer)
@@ -645,6 +1008,53 @@ impl Sh {
         self.changed();
     }
 
+    async fn request_async(self: &Arc<Self>, cmd: String) -> Result<String> {
+        let sh = self.clone();
+        tokio::task::spawn_blocking(crate::session_log::worker(move || sh.request(&cmd))).await?
+    }
+
+    fn confirms(&self, plan: &crate::view::DialPlan, device: EndpointId) -> bool {
+        let snap = self.snap.lock().unwrap();
+        if !plan.cacheable() || snap.public != plan.public || snap.me.parse::<EndpointId>().ok() != Some(device) { return false; }
+        let in_group = |group: &Relay, url: &iroh::RelayUrl| group.url.split(',').any(|s| s.parse::<iroh::RelayUrl>().ok().as_ref() == Some(url));
+        snap.relays.iter().all(|group| plan.own.iter().any(|url| in_group(group, url)))
+            && plan.own.iter().all(|url| snap.relays.iter().any(|group| in_group(group, url)))
+    }
+
+    /// The cache owns the bind runtime. A viewer runtime is free to stop at window close.
+    async fn outbound(self: &Arc<Self>, key: WarmKey, ip: bool, pacing: f64, reusable: bool) -> Result<OutboundEndpoint> {
+        let sign = |id| self.request_async(format!("proof\t{id}"));
+        let bind = |secret, signed, primary| async move {
+            self.rt.spawn(crate::session_log::task(async move {
+                net::viewer_endpoint(secret, &signed, ip, Some(pacing), Some(primary)).await
+            })).await?
+        };
+        if !reusable {
+            let (endpoint, proof) = bind_outbound(&key, sign, bind).await?;
+            return Ok(OutboundEndpoint { endpoint, proof, borrowed: false, reused: false });
+        }
+        let mut cache = self.warm.lock().await;
+        resolve_outbound(&mut cache, key, true, Instant::now(), sign, bind).await
+    }
+
+    fn maybe_prewarm_outbound(self: &Arc<Self>, snap: &Snap) {
+        if snap.me.is_empty() || snap.host_only || self.warm_prewarmed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(device) = snap.me.parse::<EndpointId>() else {
+            self.warm_prewarmed.store(false, Ordering::SeqCst);
+            return;
+        };
+        let policy = prewarm_policy(snap);
+        let key = WarmKey { device, policy, primary: snap_primary_relays(snap) };
+        let sh = self.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = sh.outbound(key, true, crate::view::DEFAULT_FLOOR_PACING, true).await {
+                log!("lobby: warm outbound pre-warm skipped: {e:#}");
+            }
+        });
+    }
+
     fn start_remote(self: &Arc<Self>) {
         let (handle, rx) = FileTransferHandle::channel();
         let events = Arc::downgrade(self);
@@ -656,10 +1066,7 @@ impl Sh {
             },
             move |peer| {
                 let dial = dial.clone();
-                async move {
-                    let sh = dial.upgrade().context("lobby closed")?;
-                    sh.dial_service_files(peer).await
-                }
+                async move { dial.upgrade().context("lobby closed")?.dial_service_files(peer).await }
             },
             crate::files::client::service_policy,
         ));
@@ -667,40 +1074,31 @@ impl Sh {
     }
 
     async fn dial_service_files(self: Arc<Self>, peer: EndpointId) -> Result<crate::files::client::FileLink> {
-        // Reuse the same signed identity as a lobby-launched viewer without giving the
-        // service any local pathname or reading its long-lived device key.
-        let secret = SecretKey::generate();
-        let session = secret.public();
-        let (plan, proof) = tokio::task::spawn_blocking(move || {
-            anyhow::ensure!(
-                self.file_transfer().is_some() && matches!(*self.mode.lock().unwrap(), Mode::Remote(_)),
-                "file transfer is not available in this lobby"
-            );
-            let plan = self.request(&format!("dial\t{peer}"))?;
-            let proof = self.request(&format!("proof\t{session}"))?;
-            anyhow::ensure!(!proof.is_empty(), "missing service device proof");
-            Ok::<_, anyhow::Error>((plan, proof))
-        }).await??;
-        let mut f = plan.split('\t');
-        let addrs: Vec<_> = f.next().unwrap_or("").split(',').filter_map(|s| s.parse().ok()).collect();
-        let mut via: Vec<_> = f.next().unwrap_or("").split(',').filter_map(|s| s.parse().ok()).collect();
-        let own: Vec<_> = f.next().unwrap_or("").split(',').filter_map(|s| s.parse().ok()).collect();
-        let public = f.next() == Some("1");
-        if via.is_empty() {
-            via = own.clone();
-            if public && via.is_empty() { via.extend(net::public_relays()); }
-        }
-        let relays = net::Relays { own: own.clone(), public, theirs: via.clone(), token: Some(proof.clone()), keep: false };
-        let endpoint = net::endpoint(secret, &relays, true).await?;
+        anyhow::ensure!(self.file_transfer().is_some() && matches!(*self.mode.lock().unwrap(), Mode::Remote(_)),
+            "file transfer is not available in this lobby");
+        let (device, primary) = {
+            let snap = self.snap.lock().unwrap();
+            (snap.me.parse().context("missing service identity")?, snap_primary_relays(&snap))
+        };
+        let plan = self.request_async(format!("dial\t{peer}")).await?;
+        let plan = crate::view::DialPlan::from_node(&plan)?;
+        let key = WarmKey { device, policy: plan.policy(), primary };
+        let link = self.outbound(key, true, crate::view::DEFAULT_FLOOR_PACING, self.confirms(&plan, device)).await?;
         let result = net::connect_with_fallback(
-            &endpoint, peer, &addrs, &via, &[], rc_proto::files::FILES_ALPN, Duration::from_secs(15), || None,
+            &link.endpoint, peer, &plan.addrs, &plan.via, &[], rc_proto::files::FILES_ALPN, Duration::from_secs(15), || None,
         ).await;
         let conn = match result.result {
             net::DialResult::Connected(conn) => conn,
-            net::DialResult::Failed(e) => return Err(e.into()),
-            _ => anyhow::bail!("could not reach the file peer"),
+            net::DialResult::Failed(e) => {
+                link.close_owned().await;
+                return Err(e.into());
+            }
+            _ => {
+                link.close_owned().await;
+                anyhow::bail!("could not reach the file peer");
+            }
         };
-        Ok(crate::files::client::FileLink::delegated(conn, endpoint, proof))
+        Ok(crate::files::client::FileLink::delegated(conn, link.endpoint, link.proof))
     }
 
     fn stop_local(&self) {
@@ -791,6 +1189,7 @@ impl Sh {
     /// Keeps the mode in line with the service (also when it is installed or
     /// removed from the command line) and the snapshot fresh.
     fn poll(self: &Arc<Self>) {
+        let mut generation = None;
         let mut next_files = Instant::now();
         let mut files_shown = self.shown.load(Ordering::SeqCst);
         let mut last_mode_check = Instant::now() - Duration::from_secs(10);
@@ -833,10 +1232,25 @@ impl Sh {
                 }
             }
             // Hidden in the tray, the window does not count as open (`node::lobby_open`).
-            let ask = self.snapshot_query();
             let seq = self.snap_gen.load(Ordering::SeqCst);
-            match self.request(&ask) {
-                Ok(text) => {
+            let ask = match generation {
+                Some(n) => {
+                    let tray = if self.visible.load(Ordering::SeqCst) { "" } else { "\ttray" };
+                    format!("wait-snapshot\t{n}\t{}\tfile-text{tray}", self.window_id())
+                }
+                None => self.snapshot_query(),
+            };
+            match self.request(&ask).and_then(|text| {
+                let n = text.lines().find_map(|s| s.strip_prefix("gen\t"))
+                    .context("snapshot without generation")?.parse::<u64>()?;
+                Ok((n, parse_snap(&text)?, text))
+            }) {
+                Ok((n, (s, has_lang, has_theme, has_axes), text)) => {
+                    if self.snap_gen.load(Ordering::SeqCst) != seq {
+                        generation = None;
+                        continue;
+                    }
+                    generation = Some(n);
                     remote_failing = None;
                     *self.trouble.lock().unwrap() = None;
                     if text.lines().any(|line| line == "file-text")
@@ -848,7 +1262,6 @@ impl Sh {
                             Err(e) => log!("lobby: receive text: {e}"),
                         }
                     }
-                    let (s, has_lang, has_theme, has_axes) = parse_snap(&text);
                     let shown = self.shown.load(Ordering::SeqCst);
                     if self.visible.load(Ordering::SeqCst)
                         && (shown != files_shown || Instant::now() >= next_files)
@@ -878,13 +1291,15 @@ impl Sh {
                         if has_axes {
                             crate::theme::set_axes(s.theme_axes);
                         }
-                        if *cur != s {
+                        if **cur != s {
                             // This edge is a transfer session, not proof that a file was saved.
                             #[cfg(target_os = "macos")]
                             let transfer_started = !cur.files_active && s.files_active
                                 && !text.lines().any(|line| line == "file-text");
-                            *cur = s;
+                            let next = Arc::new(s);
+                            *cur = Arc::clone(&next);
                             drop(cur);
+                            self.maybe_prewarm_outbound(&next);
                             #[cfg(target_os = "macos")]
                             if transfer_started { super::tray::notify_transfer(); }
                             self.changed();
@@ -892,6 +1307,7 @@ impl Sh {
                     }
                 }
                 Err(e) => {
+                    generation = None;
                     let first = remote_failing.is_none();
                     remote_failing.get_or_insert_with(Instant::now);
                     if first {
@@ -906,10 +1322,8 @@ impl Sh {
                     }
                 }
             }
-            // Hidden in the tray, nothing shows the snapshot (`set_visible`
-            // refreshes it when the window shows): look once a second.
-            let visible = self.visible.load(Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(if visible { 250 } else { 1000 }));
+            // The next healthy request waits in the node, not on a polling timer.
+            if generation.is_none() { std::thread::sleep(Duration::from_millis(250)); }
         }
     }
 }
@@ -924,8 +1338,10 @@ impl Backend {
             view_args,
             #[cfg(windows)]
             hevc_caps: Arc::default(),
-            rt,
+            rt: Arc::new(rt),
             mode: Mutex::new(Mode::Off),
+            warm: Default::default(),
+            warm_prewarmed: AtomicBool::new(false),
             file_events: Mutex::default(),
             file_task_peers: Mutex::default(),
             snap: Mutex::default(),
@@ -949,14 +1365,14 @@ impl Backend {
         });
         if PREVIEW {
             *sh.trouble.lock().unwrap() = None;
-            let mut snap = parse_snap(&preview_snap()).0;
+            let mut snap = parse(&preview_snap());
             snap.theme = crate::theme::pref();
-            *sh.snap.lock().unwrap() = snap;
+            *sh.snap.lock().unwrap() = Arc::new(snap);
             if std::env::var_os("RC_PREVIEW_STATES").is_some() {
                 // 笔记本 controlled, 台式机 waiting for its user; 无头服务器
                 // controlled, dropping into a reconnect after 3 s.
                 let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
-                let entry = |name: &str, state| SessionEntry { name: name.into(), state, since: Instant::now(), route: None, child_pid: None, cancelled: false };
+                let entry = |name: &str, state| SessionEntry { name: name.into(), state, since: Instant::now(), route: None, #[cfg(not(windows))] child_pid: None, #[cfg(windows)] viewer: None, cancelled: false };
                 let mut s = sh.sessions.lock().unwrap();
                 s.insert(id(1), entry("笔记本", SessionState::Connected));
                 s.insert(id(3), entry("无头服务器", SessionState::Connected));
@@ -990,7 +1406,7 @@ impl Backend {
             return Ok(Backend { sh });
         }
         let s3 = sh.clone();
-        let pipe = format!(r"\\.\pipe\remote-control-node-s{}", my_session());
+        let pipe = node::Node::current_user_pipe();
         std::thread::Builder::new().name("lobby-pipe".into()).spawn(move || {
             let b = Backend { sh: s3 };
             let r = crate::pipe::serve(&pipe, crate::pipe::Access::Owner, move |req| {
@@ -1028,13 +1444,13 @@ impl Backend {
             crate::consent::peek();
             return;
         }
-        self.sh.snap.lock().unwrap().asking = Some(name.to_string());
+        Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).asking = Some(name.to_string());
         self.sh.changed();
         let asking = crate::consent::ask(name, crate::consent::Kind::Trusted, Duration::from_secs(30));
         let sh = self.sh.clone();
         let _ = std::thread::Builder::new().name("preview-ask".into()).spawn(move || {
             let answer = asking.rx.blocking_recv().unwrap_or(crate::consent::Answer::Cancelled);
-            sh.snap.lock().unwrap().asking = None;
+            Arc::make_mut(&mut *sh.snap.lock().unwrap()).asking = None;
             sh.note(Tone::Info, format!("{}: {answer:?}", crate::i18n::tr("预览：弹窗的回答", "Preview: the popup said")));
         });
     }
@@ -1045,24 +1461,24 @@ impl Backend {
         static BAR: Mutex<Option<crate::ctlbar::Bar>> = Mutex::new(None);
         let mut slot = BAR.lock().unwrap();
         if slot.take().is_some() {
-            self.sh.snap.lock().unwrap().hosting = None;
+            Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).hosting = None;
             self.sh.changed();
             return;
         }
-        self.sh.snap.lock().unwrap().hosting = Some(name.to_string());
+        Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).hosting = Some(name.to_string());
         self.sh.changed();
         let sh = self.sh.clone();
         *slot = Some(crate::ctlbar::show(name, move || {
             if let Ok(mut g) = BAR.lock() {
                 g.take();
             }
-            sh.snap.lock().unwrap().hosting = None;
+            Arc::make_mut(&mut *sh.snap.lock().unwrap()).hosting = None;
             sh.note(Tone::Info, crate::i18n::tr("预览：已断开被控", "Preview: host session ended"));
         }));
     }
 
-    pub fn snap(&self) -> Snap {
-        self.sh.snap.lock().unwrap().clone()
+    pub fn snap(&self) -> Arc<Snap> {
+        Arc::clone(&self.sh.snap.lock().unwrap())
     }
 
     pub(super) fn text_target_online(&self, id: EndpointId) -> Option<bool> {
@@ -1111,7 +1527,7 @@ impl Backend {
         if PREVIEW
             && let Some(tok) = line.strip_prefix("revoke\t")
         {
-            self.sh.snap.lock().unwrap().codes.retain(|c| c.token != tok);
+            Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).codes.retain(|c| c.token != tok);
             self.sh.changed();
             return;
         }
@@ -1171,7 +1587,7 @@ impl Backend {
             let mut token = [0u8; 8];
             let _ = getrandom::fill(&mut token);
             let (tok_hex, text) = preview_make_code(token);
-            self.sh.snap.lock().unwrap().codes.push(Code { token: tok_hex, age_s: 0, text: text.clone() });
+            Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).codes.push(Code { token: tok_hex, age_s: 0, text: text.clone() });
             self.sh.changed();
             return Ok(text);
         }
@@ -1250,7 +1666,7 @@ impl Backend {
     #[cfg(target_os = "macos")]
     pub(super) fn set_wake_display_on_connect(&self, on: bool) {
         if PREVIEW {
-            self.sh.snap.lock().unwrap().wake_display_on_connect = on;
+            Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).wake_display_on_connect = on;
             self.sh.changed();
             return;
         }
@@ -1260,7 +1676,7 @@ impl Backend {
     pub fn set_language(&self, lang: crate::i18n::LangPref) {
         crate::i18n::set_pref(lang);
         if PREVIEW {
-            self.sh.snap.lock().unwrap().language = lang;
+            Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).language = lang;
             self.sh.changed();
             return;
         }
@@ -1272,7 +1688,7 @@ impl Backend {
             super::host::refresh_frame();
         }
         if PREVIEW {
-            self.sh.snap.lock().unwrap().theme = pref;
+            Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).theme = pref;
             self.sh.changed();
             return;
         }
@@ -1282,7 +1698,7 @@ impl Backend {
     pub fn set_theme_axes(&self, axes: crate::theme::ThemeAxes) {
         crate::theme::set_axes(axes);
         if PREVIEW {
-            self.sh.snap.lock().unwrap().theme_axes = axes;
+            Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).theme_axes = axes;
             self.sh.changed();
             return;
         }
@@ -1293,8 +1709,7 @@ impl Backend {
     fn refresh(&self) {
         let seq = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ask = self.sh.snapshot_query();
-        if let Ok(t) = self.sh.request(&ask) {
-            let (s, has_lang, has_theme, has_axes) = parse_snap(&t);
+        if let Ok((s, has_lang, has_theme, has_axes)) = self.sh.request(&ask).and_then(|t| parse_snap(&t)) {
             let mut cur = self.sh.snap.lock().unwrap();
             if self.sh.snap_gen.load(Ordering::SeqCst) == seq {
                 if has_lang {
@@ -1306,7 +1721,7 @@ impl Backend {
                 if has_axes {
                     crate::theme::set_axes(s.theme_axes);
                 }
-                *cur = s;
+                *cur = Arc::new(s);
             }
         }
         self.sh.changed();
@@ -1340,7 +1755,7 @@ impl Backend {
                     state: SessionState::Connecting,
                     since: click_at,
                     route: None,
-                    child_pid: None,
+                    #[cfg(not(windows))] child_pid: None, #[cfg(windows)] viewer: None,
                     cancelled: false,
                 },
             );
@@ -1368,29 +1783,14 @@ impl Backend {
     }
 
     pub fn cancel_control(&self, id: EndpointId) {
-        let pid = {
-            let mut s = self.sh.sessions.lock().unwrap();
-            let Some(e) = s.get_mut(&id) else { return };
-            e.cancelled = true;
-            e.child_pid.take()
-        };
+        let mut sessions = self.sh.sessions.lock().unwrap();
+        let Some(e) = sessions.get_mut(&id) else { return };
+        e.cancelled = true;
         #[cfg(windows)]
-        if let Some(pid) = pid {
-            use windows::Win32::{
-                Foundation::CloseHandle,
-                System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
-            };
-            unsafe {
-                if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                    let _ = TerminateProcess(h, 0);
-                    let _ = CloseHandle(h);
-                }
-            }
-        }
+        if let Some(viewer) = e.viewer.as_ref() { viewer.close(); }
         #[cfg(not(windows))]
-        if let Some(pid) = pid {
-            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-        }
+        if let Some(pid) = e.child_pid.take() { unsafe { libc::kill(pid as i32, libc::SIGTERM) }; }
+        drop(sessions);
         self.sh.changed();
     }
 
@@ -1718,24 +2118,7 @@ fn service_up() -> bool {
     }
 }
 
-#[cfg(windows)]
-fn my_session() -> u32 {
-    let mut s = 0u32;
-    unsafe {
-        let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
-            windows::Win32::System::Threading::GetCurrentProcessId(),
-            &mut s,
-        );
-    }
-    s
-}
-
-/// macOS: the node's socket is named after the user (as `node::my_session`).
 #[cfg(not(windows))]
-fn my_session() -> u32 {
-    unsafe { libc::getuid() }
-}
-
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -1766,27 +2149,15 @@ fn open_session_log(latest: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::create_new(latest)
 }
 
+#[cfg(test)]
 fn parse_session_route(text: &str) -> Option<SessionRoute> {
-    let (kind_str, rtt_str) = text.split_once('\t')?;
-    let path = match kind_str {
-        "none" => PathKind::None,
-        "direct" => PathKind::Direct,
-        "relay" => PathKind::Relay,
-        "public" => PathKind::Public,
-        _ => return None,
-    };
-    let rtt_tenths_ms = if path == PathKind::None || rtt_str == "-" {
-        None
-    } else {
-        rtt_str
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| (v * 10.0).round().max(1.0) as u32)
-    };
-    Some(SessionRoute { path, rtt_tenths_ms })
+    match crate::view::ViewEvent::parse_status("route", text)? {
+        crate::view::ViewEvent::Route(path, rtt_tenths_ms) => Some(SessionRoute { path, rtt_tenths_ms }),
+        _ => None,
+    }
 }
 
+#[cfg(any(not(windows), test))]
 fn format_startup_ledger(name: &str, text: &str, click_to_frame_ms: u64) -> Option<String> {
     let f: Vec<&str> = text.split('\t').collect();
     if f.len() < 7 {
@@ -1840,12 +2211,87 @@ fn cached_hevc_hint(caps: Option<&u8>, extra: &[String]) -> Option<u8> {
     }
 }
 
+#[cfg(windows)]
+fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
+    let path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
+    let sink = match open_session_log(&path) {
+        Ok(file) => crate::session_log::Sink::new(file),
+        Err(e) => { log!("lobby: could not open {}: {e}", path.display()); crate::session_log::Sink::Stderr }
+    };
+    crate::session_log::root(sink, || session_in_process(sh, id, name, click_at))
+}
+
+#[cfg(windows)]
+fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
+    let device = sh.snap.lock().unwrap().me.parse().context("missing local device identity")?;
+    let source = ViewerSource { sh: sh.clone(), device };
+    let plan = sh.rt.block_on(source.plan(id))?;
+    let view = if sh.view_args.is_empty() {
+        crate::view::ViewArgs::from_lobby(
+            id,
+            name.to_string(),
+            &plan,
+            sh.hevc_caps.get().copied(),
+            Some(sh.key.clone()),
+        )
+    } else {
+        use clap::Parser;
+        let mut args = vec!["remote-control".to_owned(), "view".into(), id.to_string(), "--name".into(), name.into()];
+        for addr in &plan.addrs { args.extend(["--addr".into(), addr.to_string()]); }
+        for url in &plan.via { args.extend(["--via".into(), url.to_string()]); }
+        for url in &plan.own { args.extend(["--relay".into(), url.to_string()]); }
+        if !plan.public { args.push("--no-public".into()); }
+        if let Some(caps) = cached_hevc_hint(sh.hevc_caps.get(), &sh.view_args) { args.extend(["--hevc-caps".into(), caps.to_string()]); }
+        args.extend(sh.view_args.iter().cloned());
+        if !sh.view_args.iter().any(|x| x == "--key" || x.starts_with("--key=")) {
+            args.extend(["--key".into(), sh.key.display().to_string()]);
+        }
+        let Some(crate::Cmd::View(view)) = crate::Cli::try_parse_from(args)?.cmd else { unreachable!() };
+        view
+    };
+    let current = Arc::downgrade(sh);
+    let report = Arc::new(move |event| {
+        let Some(sh) = current.upgrade() else { return };
+        let mut sessions = sh.sessions.lock().unwrap();
+        let Some(entry) = sessions.get_mut(&id) else { return };
+        match entry.apply(event) {
+            ViewerUpdate::Unchanged => return,
+            ViewerUpdate::Closed(why) => {
+                let name = entry.name.clone();
+                drop(sessions);
+                if !why.is_empty() {
+                    let text = if crate::i18n::is_en() { format!("Disconnected from \"{name}\": {why}") }
+                        else { format!("已和「{name}」断开：{why}") };
+                    sh.note(Tone::Warn, text);
+                }
+                return;
+            }
+            ViewerUpdate::Changed => {}
+        }
+        drop(sessions);
+        sh.changed();
+    });
+    let current = Arc::downgrade(sh);
+    let register = Box::new(move |window: crate::window::ViewerWindowHandle| {
+        if let Some(sh) = current.upgrade() && let Some(e) = sh.sessions.lock().unwrap().get_mut(&id) && !e.cancelled {
+            e.viewer = Some(window);
+            return true;
+        }
+        window.close();
+        false
+    });
+    let launch = crate::view::LobbyLaunch { source, plan, click_at, report, register };
+    let result = crate::view::run_lobby(view, launch);
+    if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) { Ok(()) } else { result }
+}
+
+#[cfg(not(windows))]
 /// Runs `view` with a session key of its own and the node's proof for it,
 /// following its `@status` lines. Errors are what the user is told.
 fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
-    #[cfg(windows)]
-    use std::os::windows::process::CommandExt;
-    let dial = sh.request(&format!("dial\t{id}"))?;
+    let session_key = SecretKey::generate();
+    let reply = sh.request(&format!("dial-proof\t{id}\t{}", session_key.public()))?;
+    let (proof, dial, _) = dial_proof_reply(&reply, session_key.public())?;
     let f: Vec<&str> = dial.split('\t').collect();
     let list = |i: usize| -> Vec<String> {
         f.get(i).map_or(Vec::new(), |s| s.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
@@ -1853,8 +2299,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
     let (addrs, via) = (list(0), list(1));
     let own = f.get(2).copied().unwrap_or("");
     let public = f.get(3) != Some(&"0");
-    let session_key = SecretKey::generate();
-    let proof = sh.request(&format!("proof\t{}", session_key.public()))?;
+
     let mut args: Vec<String> = vec!["view".into(), id.to_string(), "--name".into(), name.into(), "--proof-stdin".into()];
     for a in &addrs {
         args.extend(["--addr".into(), a.clone()]);
@@ -1867,10 +2312,6 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
     }
     if !public {
         args.push("--no-public".into());
-    }
-    #[cfg(windows)]
-    if let Some(caps) = cached_hevc_hint(sh.hevc_caps.get(), &sh.view_args) {
-        args.extend(["--hevc-caps".into(), caps.to_string()]);
     }
     args.extend(sh.view_args.iter().cloned());
     let log_path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
@@ -1890,8 +2331,6 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
             (None, std::process::Stdio::null())
         }
     };
-    #[cfg(windows)]
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = std::process::Command::new(install::live_exe()?);
     cmd.args(&args);
     if !sh.view_args.iter().any(|x| x == "--key" || x.starts_with("--key=")) {
@@ -1900,8 +2339,6 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(child_stderr);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd.spawn()?;
     {
         let mut s = sh.sessions.lock().unwrap();
@@ -1914,10 +2351,6 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
             }
             e.child_pid = Some(child.id());
         }
-    }
-    #[cfg(windows)]
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
     }
     {
         let mut stdin = child.stdin.take().expect("piped");
@@ -1946,53 +2379,30 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
             }
             continue;
         }
-        if word == "route" {
-            if let Some(route) = parse_session_route(text) {
-                let mut changed = false;
-                if let Some(e) = sh.sessions.lock().unwrap().get_mut(&id)
-                    && e.route != Some(route)
-                {
-                    e.route = Some(route);
-                    changed = true;
-                }
-                if changed {
-                    sh.changed();
-                }
-            }
+        if word == "failed" {
+            ending = Some(Err(text.to_string()));
             continue;
         }
-        let state = match word {
-            "connecting" => Some(SessionState::Connecting),
-            "waiting" => Some(SessionState::Waiting),
-            "connected" | "resumed" => Some(SessionState::Connected),
-            "paused" => Some(SessionState::Paused),
-            "failed" => {
-                ending = Some(Err(text.to_string()));
-                None
-            }
-            "closed" => {
-                ending = Some(Ok(()));
-                if !text.is_empty() {
-                    let msg = if crate::i18n::is_en() {
-                        format!("Disconnected from \"{name}\": {text}")
-                    } else {
-                        format!("已和「{name}」断开：{text}")
-                    };
-                    sh.note(Tone::Warn, msg);
+        if let Some(event) = crate::view::ViewEvent::parse_status(word, text) {
+            let update = {
+                let mut sessions = sh.sessions.lock().unwrap();
+                sessions.get_mut(&id).map(|e| e.apply(event))
+            };
+            match update {
+                Some(ViewerUpdate::Closed(why)) => {
+                    ending = Some(Ok(()));
+                    if !why.is_empty() {
+                        let msg = if crate::i18n::is_en() {
+                            format!("Disconnected from \"{name}\": {why}")
+                        } else {
+                            format!("已和「{name}」断开：{why}")
+                        };
+                        sh.note(Tone::Warn, msg);
+                    }
                 }
-                None
+                Some(ViewerUpdate::Changed) => sh.changed(),
+                Some(ViewerUpdate::Unchanged) | None => {}
             }
-            _ => None,
-        };
-        if let Some(s) = state {
-            if let Some(e) = sh.sessions.lock().unwrap().get_mut(&id) {
-                e.state = s;
-                e.since = Instant::now();
-                if s == SessionState::Connecting {
-                    e.route = None;
-                }
-            }
-            sh.changed();
         }
     }
     let status = child.wait()?;
@@ -2235,7 +2645,7 @@ mod tests {
     #[test]
     fn text_send_follows_online_and_trust_changes() {
         let peer = SecretKey::generate().public();
-        let mut snap = parse(&format!("dev\t{peer}\t1\t0\tlan\tonline\t0\t0\t0\tPC\t-\n"));
+        let mut snap = parse(&format!("dev\t{peer}\t1\t0\tlan\tonline\t0\t0\t0\tPC\t-\t0\t0\t\t0\n"));
         let device = &mut snap.devs[0];
         assert_eq!(device.send_online(), Some(true));
         device.status = Status::Offline;
@@ -2311,54 +2721,42 @@ mod tests {
     }
 
     #[test]
-    fn parse_snap_relay_primary_uses_probe_state_only_when_field_is_absent() {
-        let row = "settings\tPC\t\t1\t1\t1\t1\t1\tauto\t0\tauto\t0\t\t1\tfolder";
-        for (field, state, expected) in [
-            ("\t1", "wait", true), ("\t1", "fail", true), ("\t0", "home", false),
-            ("\t0", "pdown", false), ("", "home", true), ("", "pdown", true), ("", "wait", false),
-        ] {
-            let s = parse(&format!("{row}{field}\nrelay\thttps://a.test/\t{state}\n"));
-            assert_eq!(s.file_save_dir, "folder");
-            assert_eq!(s.relay_primary, expected, "{field:?}/{state}");
+    fn current_settings_do_not_infer_primary_from_probe_and_reject_missing_columns() {
+        let row = "settings\tPC\t\t1\t1\t0\t1\t0\ten\t0\tauto\t0\t\t1\tfolder";
+        for primary in [false, true] {
+            for wake in [false, true] {
+                for state in ["home", "pdown", "wait", "fail"] {
+                    let snap = parse(&format!("{row}\t{}\t{}\t0\t0\nrelay\thttps://a.test/\t{state}\t\t\n", primary as u8, wake as u8));
+                    assert_eq!(snap.file_save_dir, "folder");
+                    assert!(snap.fleet_mode && !snap.awake);
+                    assert_eq!((snap.relay_primary, snap.wake_display_on_connect), (primary, wake));
+                }
+            }
         }
-        assert!(!parse(row).relay_primary);
+        for suffix in ["", "\t0", "\t0\t1", "\t0\t1\t0", "\t0\t1\t0\t0\textra"] {
+            assert!(parse_snap(&format!("{row}{suffix}")).is_err());
+        }
     }
 
     #[test]
-    fn parse_snap_reads_wake_display_after_relay_primary_and_defaults_on_for_older_helpers() {
-        let old = "settings\tHost\t\t1\t1\t0\t1\t0\ten\t0\tauto\t0\t\t1\t/tmp/files\t0";
-        for (suffix, wake) in [("", true), ("\t", true), ("\tbad", true), ("\t0", false), ("\t1", true)] {
-            let snap = parse(&format!("{old}{suffix}\n"));
-            assert!(!snap.awake);
-            assert!(snap.fleet_mode);
-            assert_eq!(snap.file_save_dir, "/tmp/files");
-            assert_eq!(snap.wake_display_on_connect, wake);
+    fn current_device_row_requires_all_fields_and_preserves_explicit_unknowns() {
+        let id = SecretKey::generate().public();
+        let base = format!("dev\t{id}\t1\t0\tlan\tonline\t2.0\t1\t1\tLaptop\t-");
+        for phone in [false, true] {
+            let s = parse(&format!("{base}\t{}\t0\t\t0", phone as u8));
+            assert_eq!(s.devs.len(), 1);
+            assert_eq!(s.devs[0].phone, phone);
+            assert!(s.devs[0].version.is_empty());
         }
-        assert!(parse("settings\tHost\t\t1\t1\t0\t1\t0\ten\t0\tauto\t0\t\t1\t/tmp/files\n").wake_display_on_connect);
-        assert!(!parse("settings\tHost\t\t1\t1\t0\t1\t1\ten\t0\tauto\t0\t\t0\t\t0\t0\n").wake_display_on_connect);
-    }
-
-    #[test]
-    fn parse_snap_reads_phone_flag_and_defaults_false_for_older_helpers() {
-        let id_phone = SecretKey::from_bytes(&[1u8; 32]).public();
-        let id_pc = SecretKey::from_bytes(&[2u8; 32]).public();
-        let id_legacy = SecretKey::from_bytes(&[3u8; 32]).public();
-        let text = format!(
-            "dev\t{id_phone}\t1\t1\t-\tonline\t7.0\t1\t1\tPFEM10\t-\t1\n\
-             dev\t{id_pc}\t1\t0\tlan\tonline\t2.0\t1\t1\tLaptop\t-\t0\n\
-             dev\t{id_legacy}\t0\t0\tcode\toffline\t0.0\t0\t0\tOldPC\t-\n"
-        );
-        let snap = parse(&text);
-        assert_eq!(snap.devs.len(), 3);
-        assert!(snap.devs[0].phone);
-        assert!(!snap.devs[1].phone);
-        assert!(!snap.devs[2].phone);
+        for suffix in ["", "\t1", "\t1\t0", "\t1\t0\t", "\t1\t0\t\t0\textra"] {
+            assert!(parse_snap(&format!("{base}{suffix}")).is_err());
+        }
     }
 
     #[test]
     fn recovery_action_requires_pending_layout() {
-        assert!(!parse_snap("").0.vdisplay_recovery);
-        assert!(parse_snap("vdisplay-recovery\n").0.vdisplay_recovery);
+        assert!(!parse("").vdisplay_recovery);
+        assert!(parse("vdisplay-recovery\n").vdisplay_recovery);
     }
 
     #[test]
@@ -2368,8 +2766,7 @@ mod tests {
         assert_eq!(with_form.form, rc_proto::proto::FORM_LAPTOP);
         assert!(with_form.service);
 
-        let legacy = parse(&format!("me\t{me}\t0\n"));
-        assert_eq!(legacy.form, rc_proto::proto::FORM_UNKNOWN);
-        assert!(!legacy.service);
+        assert!(parse_snap(&format!("me\t{me}\t0\n")).is_err());
+        assert_eq!(parse(&format!("me\t{me}\t0\t\n")).form, rc_proto::proto::FORM_UNKNOWN);
     }
 }

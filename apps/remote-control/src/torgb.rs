@@ -197,13 +197,15 @@ pub struct ToRgb {
     sampler: ID3D11SamplerState,
     rast: ID3D11RasterizerState,
     blend_alpha: ID3D11BlendState,
-    consts: ID3D11Buffer,
-    last: Option<Consts>,
+    video_consts: ID3D11Buffer,
+    cursor_consts: ID3D11Buffer,
+    last_video: Option<Consts>,
+    last_cursor: Option<Consts>,
     /// Views of the decoder's textures: (texture, slice, the draw that last used them, views).
     cache: Vec<(usize, u32, u64, Views)>,
     draws: u64,
     copy: Option<Readable>,
-    cursor_tex: Option<(u32, u16, u16, ID3D11ShaderResourceView)>,
+    cursor_tex: Vec<((u32, u64, u16, u16), ID3D11ShaderResourceView)>,
 }
 
 /// Views unused for this many draws go: the decoder that made the texture is
@@ -287,8 +289,11 @@ impl ToRgb {
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 ..Default::default()
             };
-            let mut consts = None;
-            gpu.device.CreateBuffer(&bd, None, Some(&mut consts)).context("CreateBuffer")?;
+            let constants = || -> Result<ID3D11Buffer> {
+                let mut buffer = None;
+                gpu.device.CreateBuffer(&bd, None, Some(&mut buffer)).context("CreateBuffer")?;
+                buffer.context("no constant buffer")
+            };
             Ok(ToRgb {
                 vs: vs.context("no vs")?,
                 ps_nv12: ps_nv12.context("no ps")?,
@@ -297,12 +302,14 @@ impl ToRgb {
                 sampler: sampler.context("no sampler")?,
                 rast: rast.context("no rast")?,
                 blend_alpha: blend_alpha.context("no blend")?,
-                consts: consts.context("no buffer")?,
-                last: None,
+                video_consts: constants()?,
+                cursor_consts: constants()?,
+                last_video: None,
+                last_cursor: None,
                 cache: Vec::new(),
                 draws: 0,
                 copy: None,
-                cursor_tex: None,
+                cursor_tex: Vec::with_capacity(8),
             })
         }
     }
@@ -372,6 +379,8 @@ impl ToRgb {
     /// Drops cached SRVs of decoder textures (e.g. when the decoder is rebuilt).
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.copy = None;
+        self.cursor_tex.clear();
     }
 
     /// Draws the top-left `stream` pixels of `pic` into `dest` of the target;
@@ -417,9 +426,9 @@ impl ToRgb {
             mode: mode((dw / sw).min(dh / sh) as f64),
             pad: [0.0; 3],
         };
-        if self.last != Some(consts) {
-            unsafe { gpu.ctx.UpdateSubresource(&self.consts, 0, None, &consts as *const _ as *const _, 0, 0) };
-            self.last = Some(consts);
+        if self.last_video != Some(consts) {
+            unsafe { gpu.ctx.UpdateSubresource(&self.video_consts, 0, None, &consts as *const _ as *const _, 0, 0) };
+            self.last_video = Some(consts);
         }
         let (nv12, srvs, count) = match self.views_for(gpu, pic, &desc)? {
             Views::Nv12(y, uv) => (true, [Some(y.clone()), Some(uv.clone())], 2),
@@ -448,7 +457,7 @@ impl ToRgb {
             c.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             c.PSSetShader(ps, None);
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            c.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
+            c.PSSetConstantBuffers(0, Some(&[Some(self.video_consts.clone())]));
             c.PSSetShaderResources(first, Some(&srvs[..count]));
             c.Draw(3, 0);
             // Let go of the picture, so the decoder may write it again.
@@ -466,6 +475,7 @@ impl ToRgb {
         gpu: &Gpu,
         rtv: &ID3D11RenderTargetView,
         shape_id: u32,
+        revision: u64,
         src_w: u16,
         src_h: u16,
         bgra: &[u8],
@@ -485,11 +495,10 @@ impl ToRgb {
         if vx1 <= vx0 || vy1 <= vy0 {
             return Ok(());
         }
-        let need_new = self
-            .cursor_tex
-            .as_ref()
-            .is_none_or(|(id, w, h, _)| *id != shape_id || *w != src_w || *h != src_h);
-        if need_new {
+        let key = (shape_id, revision, src_w, src_h);
+        let at = if let Some(i) = self.cursor_tex.iter().position(|e| e.0 == key) {
+            i
+        } else {
             let td = D3D11_TEXTURE2D_DESC {
                 Width: src_w as u32,
                 Height: src_h as u32,
@@ -518,9 +527,14 @@ impl ToRgb {
             };
             let mut srv = None;
             unsafe { gpu.device.CreateShaderResourceView(&tex, Some(&sdesc), Some(&mut srv)) }.context("cursor SRV")?;
-            self.cursor_tex = Some((shape_id, src_w, src_h, srv.context("no cursor SRV")?));
-        }
-        let srv = &self.cursor_tex.as_ref().expect("set above").3;
+            let srv = srv.context("no cursor SRV")?;
+            if self.cursor_tex.len() == 8 {
+                self.cursor_tex.remove(0);
+            }
+            self.cursor_tex.push((key, srv));
+            self.cursor_tex.len() - 1
+        };
+        let srv = &self.cursor_tex[at].1;
         let consts = Consts {
             src_px: [src_w as f32, src_h as f32],
             inv_tex: [1.0, 1.0],
@@ -529,9 +543,9 @@ impl ToRgb {
             mode: 0.0,
             pad: [0.0; 3],
         };
-        if self.last != Some(consts) {
-            unsafe { gpu.ctx.UpdateSubresource(&self.consts, 0, None, &consts as *const _ as *const _, 0, 0) };
-            self.last = Some(consts);
+        if self.last_cursor != Some(consts) {
+            unsafe { gpu.ctx.UpdateSubresource(&self.cursor_consts, 0, None, &consts as *const _ as *const _, 0, 0) };
+            self.last_cursor = Some(consts);
         }
         const NONE_SRV: [Option<ID3D11ShaderResourceView>; 1] = [None];
         unsafe {
@@ -553,7 +567,7 @@ impl ToRgb {
             c.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             c.PSSetShader(&self.ps_cursor, None);
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            c.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
+            c.PSSetConstantBuffers(0, Some(&[Some(self.cursor_consts.clone())]));
             c.PSSetShaderResources(3, Some(&[Some(srv.clone())]));
             c.Draw(3, 0);
             c.PSSetShaderResources(3, Some(&NONE_SRV));

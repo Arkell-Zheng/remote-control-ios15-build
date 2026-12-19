@@ -146,19 +146,25 @@ pub fn sample_from_texture(tex: &ID3D11Texture2D, time_100ns: i64, dur_100ns: i6
     }
 }
 
-pub fn sample_from_bytes(data: &[u8], time_100ns: i64) -> Result<IMFSample> {
+/// Creates an MF sample with a `len`-byte memory buffer and lets `fill` write
+/// directly into the locked buffer, avoiding an intermediate CPU copy.
+pub fn sample_from_writer(len: usize, time_100ns: i64, fill: impl FnOnce(&mut [u8])) -> Result<IMFSample> {
     unsafe {
-        let buf: IMFMediaBuffer = create_memory_buffer(data.len() as u32)?;
+        let buf: IMFMediaBuffer = create_memory_buffer(len as u32)?;
         let mut p = std::ptr::null_mut();
         buf.Lock(&mut p, None, None)?;
-        std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+        fill(std::slice::from_raw_parts_mut(p, len));
         buf.Unlock()?;
-        buf.SetCurrentLength(data.len() as u32)?;
+        buf.SetCurrentLength(len as u32)?;
         let s = create_sample()?;
         s.AddBuffer(&buf)?;
         s.SetSampleTime(time_100ns)?;
         Ok(s)
     }
+}
+
+pub fn sample_from_bytes(data: &[u8], time_100ns: i64) -> Result<IMFSample> {
+    sample_from_writer(data.len(), time_100ns, |dst| dst.copy_from_slice(data))
 }
 
 pub fn bytes_from_sample(s: &IMFSample) -> Result<Vec<u8>> {
@@ -266,55 +272,45 @@ pub fn friendly_name(a: &IMFActivate) -> String {
 
 /// Removes CBR filler data NAL units (H.264 type 12, HEVC type 38) from an Annex B
 /// stream in-place, returning the number of bytes removed (start codes included).
-/// Fast path does zero allocations when no filler NAL unit is present.
+/// Performs zero allocations, and zero byte moves when filler is absent or trailing.
 pub fn strip_filler_nalus(data: &mut Vec<u8>, codec: Codec) -> usize {
-    let b = data.as_slice();
-    let mut has_filler = false;
-    let mut i = 0;
-    while i + 3 < b.len() {
-        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
-            if codec.is_filler(codec.nal_type(b[i + 3])) {
-                has_filler = true;
-                break;
+    let old_len = data.len();
+    let mut write = 0usize;
+    let mut keep_from = 0usize;
+    let mut in_filler = false;
+    let mut prev_body = 0usize;
+    let mut i = 0usize;
+    while i + 3 < old_len {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let sc_start = if i > prev_body && data[i - 1] == 0 { i - 1 } else { i };
+            let is_filler = codec.is_filler(codec.nal_type(data[i + 3]));
+            if !in_filler && is_filler {
+                if write != keep_from {
+                    data.copy_within(keep_from..sc_start, write);
+                }
+                write += sc_start - keep_from;
+                in_filler = true;
+            } else if in_filler && !is_filler {
+                keep_from = sc_start;
+                in_filler = false;
             }
             i += 3;
+            prev_body = i;
         } else {
             i += 1;
         }
     }
-    if !has_filler {
-        return 0;
-    }
-    // Collect `(start_code_begin, header_byte)` for each NAL unit.
-    let mut units: Vec<(usize, u8)> = Vec::new();
-    let mut prev_body = 0usize;
-    let mut j = 0;
-    while j + 3 < b.len() {
-        if b[j] == 0 && b[j + 1] == 0 && b[j + 2] == 1 {
-            let sc_start = if j > prev_body && b[j - 1] == 0 { j - 1 } else { j };
-            units.push((sc_start, b[j + 3]));
-            j += 3;
-            prev_body = j;
-        } else {
-            j += 1;
+    if !in_filler {
+        if write == 0 && keep_from == 0 {
+            return 0;
         }
-    }
-    let old_len = b.len();
-    let mut out = Vec::with_capacity(old_len);
-    if let Some(&(first_sc, _)) = units.first()
-        && first_sc > 0
-    {
-        out.extend_from_slice(&b[..first_sc]);
-    }
-    for (idx, &(sc_start, hdr)) in units.iter().enumerate() {
-        let end = units.get(idx + 1).map_or(old_len, |&(next_sc, _)| next_sc);
-        if !codec.is_filler(codec.nal_type(hdr)) {
-            out.extend_from_slice(&b[sc_start..end]);
+        if write != keep_from {
+            data.copy_within(keep_from..old_len, write);
         }
+        write += old_len - keep_from;
     }
-    let removed = old_len.saturating_sub(out.len());
-    *data = out;
-    removed
+    data.truncate(write);
+    old_len - write
 }
 
 /// Bytes taken by filler data NAL units (type 12), start codes included.
@@ -325,27 +321,19 @@ pub fn filler_bytes(b: &[u8]) -> usize {
 
 /// The NAL units of an Annex B stream, without start codes.
 pub fn nal_units(b: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 2 < b.len() {
-        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let ends: Vec<usize> = starts
-        .iter()
-        .skip(1)
-        .map(|&s| {
-            // A four-byte start code leaves one more zero at the end of the unit before.
-            let e = s - 3;
-            if e > 0 && b[e - 1] == 0 { e - 1 } else { e }
+    let prefix = |bytes: &[u8]| bytes.windows(3).position(|p| p == [0, 0, 1]);
+    let mut remaining = prefix(b).map(|i| &b[i + 3..]);
+    std::iter::from_fn(move || {
+        let unit = remaining.take()?;
+        Some(match prefix(unit) {
+            Some(i) => {
+                remaining = Some(&unit[i + 3..]);
+                let end = i - usize::from(i > 0 && unit[i - 1] == 0);
+                &unit[..end]
+            }
+            None => unit,
         })
-        .chain(std::iter::once(b.len()))
-        .collect();
-    starts.into_iter().zip(ends).map(move |(s, e)| &b[s..e.max(s)])
+    })
 }
 
 /// Types of the NAL units in an Annex B byte stream.
@@ -462,6 +450,13 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_adjacent_annex_b_units() {
+        assert_eq!(super::nal_units(&[2, 3]).count(), 0);
+        let b = [9, 0, 0, 1, 0, 0, 0, 1, 5, 0, 0, 1];
+        assert_eq!(super::nal_units(&b).collect::<Vec<_>>(), [&[][..], &[5], &[]]);
+    }
+
+    #[test]
     fn counts_filler() {
         let b = [0, 0, 0, 1, 0x65, 9, 9, 0, 0, 0, 1, 0x0c, 0xff, 0xff, 0x80];
         let units: Vec<&[u8]> = super::nal_units(&b).collect();
@@ -491,6 +486,25 @@ mod tests {
         let removed = super::strip_filler_nalus(&mut hevc, Codec::Hevc);
         assert_eq!(removed, 9);
         assert_eq!(hevc, vec![0, 0, 0, 1, 0x40, 0x01, 0xaa, 0, 0, 1, 0x26, 0x01, 0xbb]);
+
+        // Trailing-only filler: truncates in-place with zero moves.
+        let mut trailing = vec![0, 0, 0, 1, 0x65, 9, 8, 0, 0, 0, 1, 0x0c, 0xff, 0x80];
+        assert_eq!(super::strip_filler_nalus(&mut trailing, Codec::H264), 7);
+        assert_eq!(trailing, vec![0, 0, 0, 1, 0x65, 9, 8]);
+
+        // Leading + consecutive fillers.
+        let mut leading = vec![
+            0, 0, 0, 1, 0x0c, 0xff,
+            0, 0, 1, 0x0c, 0x80,
+            0, 0, 0, 1, 0x65, 7,
+        ];
+        assert_eq!(super::strip_filler_nalus(&mut leading, Codec::H264), 11);
+        assert_eq!(leading, vec![0, 0, 0, 1, 0x65, 7]);
+
+        // All filler.
+        let mut all_filler = vec![0, 0, 0, 1, 0x0c, 0xff, 0x80];
+        assert_eq!(super::strip_filler_nalus(&mut all_filler, Codec::H264), 7);
+        assert!(all_filler.is_empty());
     }
 
     #[test]

@@ -171,11 +171,20 @@ impl DirectReport {
         };
         self.next = Some(now + delay);
         let req = format!("direct-seen\t{}\t{addr}", conn.remote_id());
-        self.pending = std::thread::Builder::new().name("view-direct-seen".into()).spawn(move || {
-            let accepted = crate::node::call_here_with_wait(&req, Duration::from_millis(250))
-                .is_ok_and(|reply| reply == "ok\t");
+        #[cfg(windows)]
+        let source = local().node.get().cloned();
+        self.pending = std::thread::Builder::new().name("view-direct-seen".into()).spawn(crate::session_log::worker(move || {
+            #[cfg(windows)]
+            let reply = if let Some(source) = source {
+                source.local_reply(&req)
+            } else {
+                crate::node::call_here_with_wait(&req, Duration::from_millis(250))
+            };
+            #[cfg(not(windows))]
+            let reply = crate::node::call_here_with_wait(&req, Duration::from_millis(250));
+            let accepted = reply.is_ok_and(|reply| reply == "ok\t");
             (addr, accepted)
-        }).ok();
+        })).ok();
     }
 }
 
@@ -332,7 +341,7 @@ pub(super) async fn stats_loop(
         let route_key = (path, rtt_bucket);
         if last_reported_route != Some(route_key) {
             last_reported_route = Some(route_key);
-            status(&format!("route\t{}\t{}", path_kind_code(path), format_rtt_wire(path, path_rtt)));
+            route_status(path, path_rtt);
         }
         if let Some(report) = &mut direct_report {
             report.observe(&conn);
@@ -374,7 +383,7 @@ pub(super) async fn stats_loop(
             None => toolbar::update(tone, badge, rows, paused),
         }
         let my_window = net::path_congestion(&conn).map_or(0, |c| c.0 / 1000);
-        println!(
+        let stats_line = format!(
             "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
             r.presented,
             net::path_label(path),
@@ -390,6 +399,13 @@ pub(super) async fn stats_loop(
             k.failed,
             r.max_gap_ms,
         );
+        if !crate::session_log::write(&stats_line) {
+            if cfg!(target_os = "macos") && from_lobby {
+                eprintln!("{stats_line}");
+            } else {
+                println!("{stats_line}");
+            }
+        }
         if let Some(f) = file.as_mut() {
             writeln!(
                 f,

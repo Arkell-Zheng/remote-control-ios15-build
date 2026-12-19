@@ -18,7 +18,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     process::{Child, Command},
-    sync::mpsc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc},
     time::{Duration, Instant},
 };
 use winit::{event_loop::EventLoopProxy, window::Window};
@@ -88,6 +88,17 @@ pub fn run(args: LobbyArgs) -> Result<()> {
         // GNOME may not have a StatusNotifier watcher. Never hide the only
         // available control surface on close when the tray is unavailable.
         tray = Tray(proxy.clone()).spawn().ok();
+        if let Some(at) = deadline { let _ = proxy.send_event(Wake::Deadline(at)); }
+        let dirty = Arc::new(AtomicBool::new(true));
+        let changed = dirty.clone();
+        let wake = proxy.clone();
+        node.on_change(move || {
+            if !changed.swap(true, Ordering::AcqRel) {
+                let _ = wake.send_event(Wake::Repaint);
+            }
+        });
+        let wake = proxy.clone();
+        host::on_prompt(Some(Box::new(move || { let _ = wake.send_event(Wake::Repaint); })));
         host::lobby_visible(true);
         let (tx, file_events) = mpsc::channel();
         let repaint = proxy;
@@ -103,7 +114,7 @@ pub fn run(args: LobbyArgs) -> Result<()> {
             incoming: String::new(),
             message: String::new(),
             snapshot: String::new(),
-            refresh: Instant::now(),
+            dirty,
             children: Vec::new(),
             file_worker,
             file_events,
@@ -116,6 +127,7 @@ pub fn run(args: LobbyArgs) -> Result<()> {
         }))
     });
     host::lobby_visible(false);
+    host::on_prompt(None);
     drop(tray);
     runtime.block_on(node.stop());
     runtime.shutdown_timeout(Duration::from_secs(2));
@@ -131,7 +143,7 @@ struct Lobby {
     incoming: String,
     message: String,
     snapshot: String,
-    refresh: Instant,
+    dirty: Arc<AtomicBool>,
     children: Vec<Child>,
     file_worker: FileTransferHandle,
     file_events: mpsc::Receiver<FileUiEvent>,
@@ -258,7 +270,7 @@ impl Lobby {
             Ok(_) => tr("已更新", "Request accepted by the local node").into(),
             Err(e) => e.to_string(),
         };
-        self.refresh = Instant::now();
+        self.dirty.store(true, Ordering::Release);
     }
     fn answer(&mut self, allow: bool) {
         if let Some((r, _)) = self.request.take() {
@@ -329,8 +341,7 @@ impl gui::App for Lobby {
             w.request_user_attention(Some(winit::window::UserAttentionType::Critical));
             w.request_redraw();
         }
-        if Instant::now() >= self.refresh {
-            self.refresh = Instant::now() + Duration::from_millis(600);
+        if self.dirty.swap(false, Ordering::AcqRel) {
             self.snapshot = self.node.request("snapshot");
             if !self.code.is_empty()
                 && self.snapshot.starts_with("ok\t")
@@ -356,6 +367,9 @@ impl gui::App for Lobby {
                 "仅在确认是你的设备且预期本次连接时允许。",
                 "Allow only if you recognize this device and expected this request.",
             ));
+            if let Some(wait) = Duration::from_millis(800).checked_sub(since.elapsed()) {
+                ui.ctx().request_repaint_after(wait);
+            }
             let enabled = since.elapsed() >= Duration::from_millis(800) && !r.reply.is_closed();
             let peer_id = r.peer_id;
             ui.horizontal(|ui| {
@@ -377,7 +391,7 @@ impl gui::App for Lobby {
                         .clicked()
                 {
                     let _ = self.node.request(&format!("auto\t{id}\t1"));
-                    self.refresh = Instant::now();
+                    self.dirty.store(true, Ordering::Release);
                     self.answer(true);
                 }
             });
@@ -492,7 +506,7 @@ impl gui::App for Lobby {
                 match response(&reply) {
                     Ok(s) => {
                         self.code = s.into();
-                        self.refresh = Instant::now();
+                        self.dirty.store(true, Ordering::Release);
                         self.message = tr("仅分享给你要配对的设备。", "Share only with the intended peer.").into();
                     }
                     Err(e) => self.message = e.to_string(),
@@ -559,6 +573,9 @@ impl gui::App for Lobby {
                 let own = fields[2] == "1" && fields[3] == "1";
                 let eligible = online || own;
                 let phone = fields.get(11) == Some(&"1");
+                if self.file_jobs.get(&id).is_some_and(|jobs| jobs.iter().any(|j| matches!(j.state, TransferState::Queued | TransferState::Running))) {
+                    ui.ctx().request_repaint_after(self.next_files.saturating_duration_since(Instant::now()));
+                }
                 if refresh && (eligible || self.file_jobs.get(&id).is_some_and(|jobs| jobs.iter().any(|job| {
                     matches!(job.state, TransferState::Queued | TransferState::Running | TransferState::Interrupted)
                 }))) {

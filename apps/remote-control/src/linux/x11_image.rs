@@ -54,7 +54,7 @@ impl<'a> Image<'a> {
         Ok(Self { conn, root, width, height, segment, file: reply.shm_fd.into() })
     }
 
-    pub fn capture(&self) -> Result<Frame> {
+    pub fn capture(&self, buffer: Vec<u8>) -> Result<Frame> {
         let width = u32::from(self.width);
         let height = u32::from(self.height);
         let stride = width as usize * 4;
@@ -62,7 +62,7 @@ impl<'a> Image<'a> {
         let reply = self.conn.shm_get_image(self.root, 0, 0, self.width, self.height,
             u32::MAX, ImageFormat::Z_PIXMAP.into(), self.segment, 0)?.reply()?;
         ensure!(reply.size as usize == len, "unexpected MIT-SHM row layout");
-        let mut bgra = vec![0; len + 16];
+        let mut bgra = crate::host::CaptureSink::pixels(buffer, len);
         self.file.read_exact_at(&mut bgra[..len], 0)?;
         Ok(Frame { width, height, stride, bgra })
     }

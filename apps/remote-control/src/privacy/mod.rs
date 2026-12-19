@@ -423,19 +423,15 @@ impl PrivacyController {
         let Some(vd) = self.inner.vdisplay.clone() else {
             return prepared(true);
         };
-        let (target_id, had_physical, old_created_id, saved_paths, saved_modes, icon_snap) = {
-            let state = self.inner.state.lock().unwrap();
-            let Some(a) = state.as_ref() else {
-                return prepared(false);
-            };
-            (
-                a.target_vdisp_id.clone(),
-                a.had_physical,
-                a.created_vdisp_id.clone(),
-                a.saved_paths.clone(),
-                a.saved_modes.clone(),
-                a.icon_snap.clone(),
-            )
+        let Some(target_id) = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| a.target_vdisp_id.clone())
+        else {
+            return prepared(false);
         };
         if confirmed_private_source(&vd, &target_id).is_ok() {
             return prepared(true);
@@ -446,19 +442,30 @@ impl PrivacyController {
             self.refresh_reconciled_target_device_path(&vd, &target_id);
             return prepared(true);
         }
-        if vd.driver_state(true) == DriverState::Installed
-            && self.try_self_heal_active_privacy(
-                &vd,
-                peer,
-                &target_id,
-                had_physical,
-                old_created_id.as_deref(),
-                &saved_paths,
-                &saved_modes,
-                &icon_snap,
-            )
-        {
-            return prepared(true);
+        if vd.driver_state(true) == DriverState::Installed {
+            let heal_snap = self.inner.state.lock().unwrap().as_ref().map(|a| {
+                (
+                    a.had_physical,
+                    a.created_vdisp_id.clone(),
+                    a.saved_paths.clone(),
+                    a.saved_modes.clone(),
+                    a.icon_snap.clone(),
+                )
+            });
+            if let Some((had_physical, old_created_id, saved_paths, saved_modes, icon_snap)) = heal_snap
+                && self.try_self_heal_active_privacy(
+                    &vd,
+                    peer,
+                    &target_id,
+                    had_physical,
+                    old_created_id.as_deref(),
+                    &saved_paths,
+                    &saved_modes,
+                    &icon_snap,
+                )
+            {
+                return prepared(true);
+            }
         }
         log!("privacy: could not recover virtual display {target_id} on reconnect; disabling privacy screen");
         self.disable_locked(true)?;
@@ -599,11 +606,6 @@ impl PrivacyController {
                 Some(active) if active.owner_peer_id == peer_id => Some((
                     active.overlay_guard.is_some(),
                     active.target_vdisp_id.clone(),
-                    active.had_physical,
-                    active.created_vdisp_id.clone(),
-                    active.saved_paths.clone(),
-                    active.saved_modes.clone(),
-                    active.icon_snap.clone(),
                 )),
                 Some(_) => bail!(
                     "{}",
@@ -612,7 +614,7 @@ impl PrivacyController {
                 None => None,
             }
         };
-        if let Some((is_overlay, target_id, had_physical, old_created_id, saved_paths, saved_modes, icon_snap)) = existing_active {
+        if let Some((is_overlay, target_id)) = existing_active {
             let reenabled = |id| {
                 self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
                 Ok(Some(id))
@@ -642,23 +644,34 @@ impl PrivacyController {
                     self.refresh_reconciled_target_device_path(vd, &target_id);
                     return reenabled(target_id);
                 }
-                if vd.driver_state(true) == DriverState::Installed
-                    && self.try_self_heal_active_privacy(
-                        vd,
-                        peer_id,
-                        &target_id,
-                        had_physical,
-                        old_created_id.as_deref(),
-                        &saved_paths,
-                        &saved_modes,
-                        &icon_snap,
-                    )
-                {
-                    let healed_id = self.inner.state.lock().unwrap()
-                        .as_ref()
-                        .map(|a| a.target_vdisp_id.clone())
-                        .unwrap_or(target_id);
-                    return reenabled(healed_id);
+                if vd.driver_state(true) == DriverState::Installed {
+                    let heal_snap = self.inner.state.lock().unwrap().as_ref().map(|a| {
+                        (
+                            a.had_physical,
+                            a.created_vdisp_id.clone(),
+                            a.saved_paths.clone(),
+                            a.saved_modes.clone(),
+                            a.icon_snap.clone(),
+                        )
+                    });
+                    if let Some((had_physical, old_created_id, saved_paths, saved_modes, icon_snap)) = heal_snap
+                        && self.try_self_heal_active_privacy(
+                            vd,
+                            peer_id,
+                            &target_id,
+                            had_physical,
+                            old_created_id.as_deref(),
+                            &saved_paths,
+                            &saved_modes,
+                            &icon_snap,
+                        )
+                    {
+                        let healed_id = self.inner.state.lock().unwrap()
+                            .as_ref()
+                            .map(|a| a.target_vdisp_id.clone())
+                            .unwrap_or(target_id);
+                        return reenabled(healed_id);
+                    }
                 }
                 log!("privacy: could not recover virtual display {target_id} on enable; disabling privacy screen");
                 self.disable_locked(true)?;

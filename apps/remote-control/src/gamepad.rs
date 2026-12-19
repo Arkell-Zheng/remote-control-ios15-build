@@ -45,8 +45,16 @@ pub const STICK_DEADZONE: f32 = 0.05;
 /// Minimum interval for strength changes while the motors are running (~30 Hz).
 const RUMBLE_THROTTLE: Duration = Duration::from_millis(33);
 
-/// Viewer gamepad polling interval (~125 Hz).
+/// Viewer gamepad polling interval (~125 Hz) while focused with a connected gamepad.
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Slow backoff interval when unfocused or no physical gamepad is connected.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+enum ViewerCmd {
+    Rumble(u8, u8, u8),
+    Stop,
+}
 
 /// Brief grace before unplugging virtual controllers on focus loss while sibling
 /// display windows exist, absorbing cross-process focus transitions.
@@ -804,22 +812,46 @@ impl Drop for GamepadHost {
 /// Polls physical gamepads on the viewer and forwards changes as `Msg::GamepadState`.
 pub struct GamepadViewer {
     stop: Arc<AtomicBool>,
-    rumble_tx: std::sync::mpsc::Sender<(u8, u8, u8)>,
+    rumble_tx: std::sync::mpsc::Sender<ViewerCmd>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl GamepadViewer {
     /// Starts the background gamepad polling thread (~125 Hz, active only while `focused` and `host_ready` are true).
+    #[cfg(not(windows))]
     pub fn start(ctrl_tx: CtrlTx, focused: Arc<AtomicBool>, host_ready: Arc<AtomicBool>) -> Self {
+        Self::start_with_focus(ctrl_tx, host_ready, move || crate::window::gamepad_focus_state(&focused))
+    }
+
+    /// The polling thread must not resolve its own unbound thread-local primary.
+    pub fn start_with_window(
+        ctrl_tx: CtrlTx, focused: Arc<AtomicBool>, host_ready: Arc<AtomicBool>,
+        window: crate::window::ViewerWindowHandle,
+    ) -> Self {
+        Self::start_with_focus(ctrl_tx, host_ready, Self::window_focus(window, focused))
+    }
+
+    fn window_focus(
+        window: crate::window::ViewerWindowHandle, focused: Arc<AtomicBool>,
+    ) -> impl Fn() -> (bool, bool, u64) {
+        move || window.with(|| crate::window::gamepad_focus_state(&focused))
+    }
+
+    fn start_with_focus(
+        ctrl_tx: CtrlTx,
+        host_ready: Arc<AtomicBool>,
+        focus: impl Fn() -> (bool, bool, u64) + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let (rumble_tx, rumble_rx) = std::sync::mpsc::channel::<(u8, u8, u8)>();
+        let (rumble_tx, rumble_rx) = std::sync::mpsc::channel::<ViewerCmd>();
         let stop_bg = stop.clone();
 
         let thread = std::thread::Builder::new()
             .name("gamepad-poll".into())
-            .spawn(move || {
-                Self::poll_loop(ctrl_tx, focused, host_ready, stop_bg, rumble_rx);
-            })
+            .spawn(crate::session_log::worker(move || {
+                Self::poll_loop(ctrl_tx, focus, host_ready, stop_bg, rumble_rx);
+            }))
+            .inspect_err(|e| log!("gamepad-viewer: cannot start poll thread ({e}); forwarding disabled"))
             .ok();
 
         Self {
@@ -831,11 +863,12 @@ impl GamepadViewer {
 
     /// Forwards an incoming `Msg::GamepadRumble` from the host to the local physical gamepad.
     pub fn rumble(&self, slot: u8, large_motor: u8, small_motor: u8) {
-        let _ = self.rumble_tx.send((slot, large_motor, small_motor));
+        let _ = self.rumble_tx.send(ViewerCmd::Rumble(slot, large_motor, small_motor));
     }
 
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = self.rumble_tx.send(ViewerCmd::Stop);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -843,10 +876,10 @@ impl GamepadViewer {
 
     fn poll_loop(
         ctrl_tx: CtrlTx,
-        focused: Arc<AtomicBool>,
+        focus: impl Fn() -> (bool, bool, u64),
         host_ready: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
-        rumble_rx: std::sync::mpsc::Receiver<(u8, u8, u8)>,
+        rumble_rx: std::sync::mpsc::Receiver<ViewerCmd>,
     ) {
         let mut gilrs = match Gilrs::new() {
             Ok(g) => g,
@@ -859,8 +892,16 @@ impl GamepadViewer {
         let mut slots: [Option<GamepadId>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
         let mut last_sent: [Option<GamepadState>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
         let mut active_effects: [Option<Effect>; MAX_GAMEPAD_SLOTS] = [None, None, None, None];
+        let mut connected_ids: Vec<GamepadId> = Vec::with_capacity(MAX_GAMEPAD_SLOTS);
+        let mut pending_rumble: Option<(u8, u8, u8)> = None;
         let mut sent_any_active = false;
         let mut focus_gate = FocusGate::default();
+
+        let wait_next = |dur: Duration, pending: &mut Option<(u8, u8, u8)>| {
+            if let Ok(ViewerCmd::Rumble(slot, large, small)) = rumble_rx.recv_timeout(dur) {
+                *pending = Some((slot, large, small));
+            }
+        };
 
         while !stop.load(Ordering::Acquire) {
             // Drain all pending gilrs events to keep internal state fresh.
@@ -878,13 +919,15 @@ impl GamepadViewer {
                 }
             }
 
-            // 2. Assign newly connected gamepads to free slots.
-            let connected_ids: Vec<GamepadId> = gilrs
-                .gamepads()
-                .filter(|(_, gp)| gp.is_connected())
-                .map(|(id, _)| id)
-                .collect();
-            for gid in connected_ids {
+            // 2. Assign newly connected gamepads to free slots (reusing buffer).
+            connected_ids.clear();
+            connected_ids.extend(
+                gilrs
+                    .gamepads()
+                    .filter(|(_, gp)| gp.is_connected())
+                    .map(|(id, _)| id),
+            );
+            for &gid in &connected_ids {
                 if slots.contains(&Some(gid)) {
                     continue;
                 }
@@ -895,7 +938,26 @@ impl GamepadViewer {
                 }
             }
 
-            let (is_focused, has_siblings, resync_epoch) = crate::window::gamepad_focus_state(&focused);
+            let mut active_mask = 0u8;
+            for (i, s) in slots.iter().enumerate() {
+                if s.is_some() {
+                    active_mask |= 1u8 << i;
+                }
+            }
+
+            // Back off cleanly when no gamepad is connected (skip focus/detached queries).
+            if active_mask == 0 && !sent_any_active {
+                pending_rumble = None;
+                while let Ok(cmd) = rumble_rx.try_recv() {
+                    if matches!(cmd, ViewerCmd::Stop) {
+                        break;
+                    }
+                }
+                wait_next(IDLE_POLL_INTERVAL, &mut pending_rumble);
+                continue;
+            }
+
+            let (is_focused, has_siblings, resync_epoch) = focus();
             let decision = focus_gate.step(
                 is_focused,
                 host_ready.load(Ordering::Acquire),
@@ -906,20 +968,31 @@ impl GamepadViewer {
             let allow_rumble = matches!(decision, FocusDecision::Forward { .. });
 
             // 3. Process incoming rumble commands.
-            while let Ok((slot, large_motor, small_motor)) = rumble_rx.try_recv() {
+            let mut apply_rumble = |slot: u8, large_motor: u8, small_motor: u8| {
                 let idx = slot as usize;
                 if idx >= MAX_GAMEPAD_SLOTS {
-                    continue;
+                    return;
                 }
                 // Stop previous effect on this slot.
                 active_effects[idx] = None;
                 if !allow_rumble || (large_motor == 0 && small_motor == 0) {
-                    continue;
+                    return;
                 }
                 if let Some(gid) = slots[idx]
                     && gilrs.gamepad(gid).is_ff_supported()
                 {
                     active_effects[idx] = start_rumble_effect(&mut gilrs, gid, large_motor, small_motor);
+                }
+            };
+            if let Some((slot, large_motor, small_motor)) = pending_rumble.take() {
+                apply_rumble(slot, large_motor, small_motor);
+            }
+            while let Ok(cmd) = rumble_rx.try_recv() {
+                match cmd {
+                    ViewerCmd::Rumble(slot, large_motor, small_motor) => {
+                        apply_rumble(slot, large_motor, small_motor);
+                    }
+                    ViewerCmd::Stop => break,
                 }
             }
 
@@ -934,11 +1007,15 @@ impl GamepadViewer {
                         last_sent = [None; MAX_GAMEPAD_SLOTS];
                         sent_any_active = false;
                     }
-                    std::thread::sleep(POLL_INTERVAL);
+                    wait_next(IDLE_POLL_INTERVAL, &mut pending_rumble);
                     continue;
                 }
-                FocusDecision::Hold | FocusDecision::Idle => {
-                    std::thread::sleep(POLL_INTERVAL);
+                FocusDecision::Idle => {
+                    wait_next(IDLE_POLL_INTERVAL, &mut pending_rumble);
+                    continue;
+                }
+                FocusDecision::Hold => {
+                    wait_next(POLL_INTERVAL, &mut pending_rumble);
                     continue;
                 }
                 FocusDecision::Forward { force_resync } => {
@@ -948,20 +1025,14 @@ impl GamepadViewer {
                 }
             }
 
-            // 5. Compute active_mask and emit change-triggered state snapshots.
-            let mut active_mask = 0u8;
-            for (i, s) in slots.iter().enumerate() {
-                if s.is_some() {
-                    active_mask |= 1u8 << i;
-                }
-            }
-
+            // 5. Emit change-triggered state snapshots.
             if active_mask == 0 {
                 if sent_any_active {
                     let _ = ctrl_tx.send(Msg::GamepadState(GamepadState::default()));
                     last_sent = [None; MAX_GAMEPAD_SLOTS];
                     sent_any_active = false;
                 }
+                wait_next(IDLE_POLL_INTERVAL, &mut pending_rumble);
             } else {
                 for slot_idx in 0..MAX_GAMEPAD_SLOTS {
                     let Some(gid) = slots[slot_idx] else {
@@ -974,9 +1045,8 @@ impl GamepadViewer {
                         sent_any_active = true;
                     }
                 }
+                wait_next(POLL_INTERVAL, &mut pending_rumble);
             }
-
-            std::thread::sleep(POLL_INTERVAL);
         }
 
         // Clean shutdown: stop rumble and clear any active virtual controllers on host.
@@ -1381,6 +1451,103 @@ mod tests {
         }
         assert!(disconnected, "Virtual XInput controller remained connected after release_all()");
         eprintln!("[E2E] Confirmed XInput user_index={user_idx} cleanly unplugged!");
+    }
+
+    // Exercise the same query moved into poll_loop without needing a physical controller.
+    #[test]
+    fn two_window_poll_queries_isolate_detached_focus_release_and_close() {
+        use crate::{audio::config::AudioSession, quality::QualitySession, window};
+        use std::process::{Command, Stdio};
+        use windows::Win32::{Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SendMessageW, SetForegroundWindow, WM_CAPTURECHANGED}};
+        const NAME: &str = "gamepad::tests::two_window_poll_queries_isolate_detached_focus_release_and_close";
+        const CHILD: &str = "RC_TEST_GAMEPAD_PARENT_HWND";
+        let state = |input| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (window::WindowState::new(CtrlTx::new(tx, Instant::now()), (160, 100), input, false), rx)
+        };
+        if let Ok(root) = std::env::var(CHILD) {
+            window::set_parent(root.parse().unwrap());
+            window::set_detached("secondary");
+            window::create(state(false).0, "Gamepad test child", (160, 100)).unwrap();
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(12));
+                window::close();
+            });
+            window::run_loop();
+            return;
+        }
+        struct Owned(window::ViewerWindowHandle, GamepadViewer);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                self.1.stop_inner();
+                self.0.with(|| window::close_all_detached(Duration::from_millis(500)));
+                self.0.close();
+            }
+        }
+        let open = |name| {
+            let (s, rx) = state(true);
+            let dir = std::env::temp_dir().join(format!("rc-gamepad-test-{}", std::process::id()));
+            let w = window::create_instance(s.clone(),
+                QualitySession::at(dir.join("q"), name, None, None),
+                AudioSession::at(dir.join("a"), name), name, (160, 100), true, || {}).unwrap();
+            w.ready().unwrap();
+            let poll = GamepadViewer::start_with_window(s.ctrl.clone(), s.focused.clone(),
+                Arc::new(AtomicBool::new(true)), w.clone());
+            (Owned(w, poll), s, rx)
+        };
+        let (b, bs, mut br) = open("Gamepad test B");
+        let (a, a_state, mut ar) = open("Gamepad test A");
+        let fh_a = a.0.with(window::this_window);
+        let fh_b = b.0.with(window::this_window);
+        let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME])
+            .env(CHILD, fh_a.to_string()).stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let hub = crate::popout_link::ParentHub::default();
+        let pipe = hub.writer(child.stdin.take().unwrap()).unwrap();
+        a.0.with(|| window::track_detached("secondary".into(), child, pipe));
+
+        let qa = GamepadViewer::window_focus(a.0.clone(), a_state.focused.clone());
+        let qb = GamepadViewer::window_focus(b.0.clone(), bs.focused.clone());
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                a.0.with(|| window::focus_tracked_child(pid, "secondary"));
+                if !a_state.focused.load(Ordering::Acquire) && qa().0 && !qb().0 { break; }
+                assert!(Instant::now() < deadline, "A's detached child did not obtain group focus");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let ((_, siblings, epoch), before_b) = (qa(), qb());
+            assert!(siblings && !before_b.1);
+            while ar.try_recv().is_ok() {}
+            // Dispatch the real capture-loss handler on A's UI thread.
+            unsafe { SendMessageW(a.0.picture(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0))); }
+            assert!(std::iter::from_fn(|| ar.try_recv().ok()).any(|m| matches!(m.msg, Msg::ReleaseAll)));
+            assert_eq!(qa(), (true, true, epoch + 1));
+            assert_eq!(qb(), before_b);
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !qb().0 {
+                let _ = unsafe { SetForegroundWindow(HWND(fh_b as _)) };
+                assert!(Instant::now() < deadline, "B did not obtain focus");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let active_b = qb();
+            while br.try_recv().is_ok() {}
+            drop(a);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !a_state.closed.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "A did not close");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!bs.closed.load(Ordering::Acquire));
+            assert_eq!(qb(), active_b);
+            assert!(!std::iter::from_fn(|| br.try_recv().ok()).any(|m| matches!(m.msg, Msg::ReleaseAll)));
+            assert!(b.0.with(|| window::try_send_ctrl(Msg::Key { scan: 0x1d, down: false })));
+            assert!(std::iter::from_fn(|| br.try_recv().ok())
+                .any(|m| matches!(m.msg, Msg::Key { scan: 0x1d, down: false })));
+            drop(b);
+        }).join().unwrap();
     }
 
     #[test]

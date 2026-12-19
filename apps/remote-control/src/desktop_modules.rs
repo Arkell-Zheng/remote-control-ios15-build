@@ -55,6 +55,7 @@ mod monitors;
 mod nv12;
 #[cfg_attr(target_os = "macos", path = "mac/pipeline.rs")]
 mod pipeline;
+mod pipeline_core;
 #[cfg_attr(target_os = "macos", path = "mac/power.rs")]
 mod power;
 #[cfg(windows)]

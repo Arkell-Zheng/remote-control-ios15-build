@@ -196,12 +196,19 @@ fn find_software_h264_encoders() -> Result<Vec<IMFActivate>> {
 
 /// The name of the hardware encoder for `codec` on that adapter, if it has one.
 pub fn encoder_name(luid: LUID, codec: Codec) -> Option<String> {
-    if crate::qsv::is_available(luid) {
-        return Some(format!("Intel QSV {} (oneVPL)", codec.name()));
+    static NAMES: std::sync::Mutex<Vec<(LUID, Codec, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+    if let Some((_, _, name)) = NAMES.lock().unwrap().iter().find(|(id, c, _)| *id == luid && *c == codec) {
+        return name.clone();
     }
-    mf::init_thread().ok()?;
-    let mf_name = find_encoders(luid, codec).ok()?.first().map(mf::friendly_name)?;
-    Some(mf_name)
+    let name = if crate::qsv::is_available(luid) {
+        Some(format!("Intel QSV {} (oneVPL)", codec.name()))
+    } else {
+        mf::init_thread().ok()?;
+        find_encoders(luid, codec).ok()?.first().map(mf::friendly_name)
+    };
+    let mut names = NAMES.lock().unwrap();
+    if !names.iter().any(|(id, c, _)| *id == luid && *c == codec) { names.push((luid, codec, name.clone())); }
+    name
 }
 
 /// Settings that can be tried per machine.
@@ -637,6 +644,16 @@ impl Encoder {
             _ => bail!("encode_nv12 is only supported on the software H.264 backend"),
         }
     }
+
+    /// Encodes one NV12 CPU frame by letting `fill` write tightly-packed NV12
+    /// (`width * height * 3 / 2` bytes) directly into the locked Media Foundation
+    /// input buffer, avoiding an intermediate packed `Vec<u8>` copy.
+    pub fn encode_nv12_with(&mut self, fill: impl FnOnce(&mut [u8])) -> Result<Option<Encoded>> {
+        match &mut self.backend {
+            Backend::SwMf(s) => s.encode_with(fill),
+            _ => bail!("encode_nv12_with is only supported on the software H.264 backend"),
+        }
+    }
 }
 
 impl MfEncoder {
@@ -812,8 +829,13 @@ impl SwMfEncoder {
         if nv12_packed.len() < expected {
             bail!("NV12 buffer too small: got {}, need {expected}", nv12_packed.len());
         }
+        self.encode_with(|dst| dst.copy_from_slice(&nv12_packed[..expected]))
+    }
+
+    fn encode_with(&mut self, fill: impl FnOnce(&mut [u8])) -> Result<Option<Encoded>> {
+        let expected = (self.width as usize) * (self.height as usize) * 3 / 2;
         let dur = 10_000_000 / self.fps as i64;
-        let sample = mf::sample_from_bytes(&nv12_packed[..expected], self.index * dur)?;
+        let sample = mf::sample_from_writer(expected, self.index * dur, fill)?;
         unsafe {
             sample.SetSampleDuration(dur)?;
         }

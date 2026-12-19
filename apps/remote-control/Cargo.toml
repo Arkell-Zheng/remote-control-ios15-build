@@ -44,6 +44,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 egui = { version = "0.35", default-features = false, features = [], optional = true }
 egui-winit = { version = "0.35", default-features = false, features = [], optional = true }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"], optional = true }
+futures-util = { version = "0.3", optional = true }
 getrandom = "0.4"
 # unstable-custom-transports: only for `path_selector` (see `net::Prefer`).
 # unstable-net-report: only for `doctor` network diagnostics (`Endpoint::net_report`).
@@ -82,7 +83,6 @@ egui-winit = { version = "0.35", default-features = false, features = ["clipboar
 ashpd = { version = "=0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast", "clipboard"], optional = true }
 pipewire = { version = "=0.10.1", features = ["v0_3_65"], optional = true }
 zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "proxy"], optional = true }
-futures-util = { version = "0.3", optional = true }
 x11rb = { version = "0.13", features = ["randr", "xtest", "shm", "screensaver", "xkb", "xfixes"], optional = true }
 egui = { version = "0.35", default-features = false, features = ["default_fonts"], optional = true }
 winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen"], optional = true }

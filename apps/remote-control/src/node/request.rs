@@ -40,14 +40,137 @@ static TEXT_LOBBY: Mutex<Option<TextLobby>> = Mutex::new(None);
 #[cfg(win_mac_desktop)]
 pub(super) fn text_lobby_active(sh: &Shared) -> bool {
     TEXT_LOBBY.lock().unwrap().as_ref().is_some_and(|poll| {
-        std::ptr::eq(poll.node.as_ptr(), sh) && poll.alive()
+        poll.node.upgrade().is_some_and(|n| n.generation.same_channel(&sh.generation)) && poll.alive()
     })
 }
 
+#[cfg(test)]
+#[test]
+fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
+    let dir = super::handoff_tests::temp_dir("snapshot-generation");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut options = super::test_options();
+    options.key = dir.join("device.key");
+    options.lan = false;
+    #[cfg(win_mac_desktop)]
+    { options.manage_vdisplays = false; }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let node = rt.block_on(Node::start(options))?;
+    rt.block_on(async {
+        let wait = node.wait_generation(node.state_generation(), Duration::from_secs(2));
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("unchanged generation returned early"),
+            _ = std::future::ready(()) => {}
+        }
+        node.sh.changed();
+        tokio::time::timeout(Duration::from_millis(500), wait).await.unwrap();
+    });
+    let before = node.state_generation();
+    Node::check_local_ipc_version(|req| Ok(node.request(req)))?;
+    assert_eq!(node.state_generation(), before, "version queries must not wake lobby polling");
+    assert!(node.request("ipc-version\textra").starts_with("err\t"));
+    node.sh.changed();
+    let snapshot = node.request(&format!("wait-snapshot\t{before}\t{}-1\tfile-text\ttray", std::process::id()));
+    assert!(snapshot.lines().any(|s| s == format!("gen\t{}", node.state_generation())));
+    assert!(node.sh.st.lock().unwrap().lobby_seen.is_none());
+    assert!(node.request("wait-snapshot\tbad").starts_with("err\t"));
+    let session = SecretKey::generate().public();
+    let before_dial = node.state_generation();
+    let reply = node.request(&format!("dial-proof\t{}\t{session}", node.sh.me));
+    let (signed, plan) = reply.strip_prefix("ok\t").unwrap().split_once('\t').unwrap();
+    assert_eq!(ident::identify(session, signed)?, node.sh.me);
+    assert_eq!(plan, node.dial(node.sh.me));
+    assert!(node.request("dial-proof\tbad").starts_with("err\t"));
+    for q in [
+        format!("dial\t{}", node.sh.me),
+        format!("dial-live-wan\t{}", node.sh.me),
+        format!("dial-live-lan\t{}", node.sh.me),
+        format!("dial-live-alt\t{}", node.sh.me),
+    ] {
+        assert!(node.request(&q).starts_with("ok\t"), "{q} should succeed");
+    }
+    assert_eq!(node.state_generation(), before_dial, "read-only dial queries must not wake lobby polling");
+    assert!(node.request("set-name\ttest-host").starts_with("ok\t"));
+    assert_ne!(node.state_generation(), before_dial, "mutating requests must still bump generation");
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        for (input, expected) in [("1.3.5", "1.3.5"), ("a\tb", ""), ("a\rb", ""), ("a\nb", "")] {
+            st.peers.entry(session).or_insert_with(Peer::new).version = input.into();
+            let mut r = String::new();
+            write_row(&mut r, &session, st.store.get(&session), st.peers.get(&session), false, false, input);
+            let fields: Vec<_> = r.strip_suffix('\n').unwrap().split('\t').collect();
+            assert_eq!(fields.len(), 15);
+            assert_eq!((fields[9], fields[13]), (expected, expected));
+        }
+    }
+    rt.block_on(node.stop());
+    drop((node, rt));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 impl Node {
+    /// Version of the local node command protocol, independent of the release version.
+    pub(crate) const LOCAL_IPC_VERSION: u32 = 1;
+
+    #[cfg(any(test, win_mac_desktop))]
+    pub(crate) fn check_local_ipc_version(request: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+        let reply = request("ipc-version").context("could not check the running node's local IPC version")?;
+        if reply != format!("ok\t{}", Self::LOCAL_IPC_VERSION) {
+            // A malformed reply may contain a credential. Do not print it.
+            bail!("local IPC version mismatch (expected {}); update and restart the running Remote Control service, lobby, or host", Self::LOCAL_IPC_VERSION);
+        }
+        Ok(())
+    }
+
     /// One request from the lobby (see the module comment and `lobby`).
     pub fn request(&self, line: &str) -> String {
-        let f: Vec<&str> = line.split('\t').collect();
+        let mut f: Vec<&str> = line.split('\t').collect();
+        if f[0] == "wait-snapshot" {
+            let Some(last) = f.get(1).and_then(|n| n.parse::<u64>().ok()) else {
+                return "err\tbad snapshot generation".into();
+            };
+            let tray = match &f[2..] {
+                [] | [_] | [_, "file-text"] => false,
+                [_, "file-text", "tray"] => true,
+                _ => return "err\tbad wait-snapshot arguments".into(),
+            };
+            // Record the requesting window now. A long poll returning after a hide/show
+            // must not revive an older window or overwrite a newer tray heartbeat.
+            #[cfg(win_mac_desktop)]
+            if f.get(3) == Some(&"file-text") { self.text_heartbeat(f[2]); }
+            if !tray && self.lobby_heartbeat(&mut self.sh.st.lock().unwrap(), f.get(2).copied()) {
+                self.sh.changed();
+            }
+            if self.state_generation() == last {
+                self.sh.rt.block_on(self.wait_generation(last, Duration::from_millis(2500)));
+            }
+            // Refresh the heartbeat on return without reviving a closed or superseded
+            // window so an idle 2.5 s long poll does not consume the LOBBY_GONE budget.
+            let window = f.get(2).copied();
+            #[cfg(win_mac_desktop)]
+            if f.get(3) == Some(&"file-text") {
+                if let Some(poll) = TEXT_LOBBY.lock().unwrap().as_mut()
+                    && poll.node.upgrade().is_some_and(|n| n.generation.same_channel(&self.sh.generation))
+                    && poll.window == f[2]
+                {
+                    poll.seen = Instant::now();
+                }
+            }
+            if !tray {
+                let mut st = self.sh.st.lock().unwrap();
+                if st.lobby_seen.is_some()
+                    && st.lobby_window.as_deref() == window
+                    && !(window.is_some() && window == st.closed_window.as_deref())
+                {
+                    st.lobby_seen = Some(Instant::now());
+                }
+            }
+            f.truncate(1);
+            f[0] = "peek";
+        }
         let parse_id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         match f[0] {
             #[cfg(feature = "desktop")]
@@ -72,6 +195,7 @@ impl Node {
                 return match r { Ok(()) => "ok\t".into(), Err(e) => format!("err\t{e}") };
             }
             "version" => return format!("ok\n{}\n", crate::release::APP_VERSION),
+            "ipc-version" if f.len() == 1 => return format!("ok\t{}", Self::LOCAL_IPC_VERSION),
             #[cfg(not(win_mac_desktop))]
             "prepare-update" | "admin-check-update" | "admin-trigger-update" => {
                 return "err\tself-update is not supported on Linux\n".into();
@@ -123,14 +247,20 @@ impl Node {
         let _rt = self.sh.rt.enter();
         #[cfg(win_mac_desktop)]
         if let ["snapshot" | "peek", window, "file-text"] = f.as_slice() {
-            *TEXT_LOBBY.lock().unwrap() = Some(TextLobby {
-                node: Arc::downgrade(&self.sh), window: window.to_string(), seen: Instant::now(),
-            });
+            self.text_heartbeat(window);
         }
         let id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
+        let mut notify = true;
         let r = match f[0] {
-            "snapshot" => Ok(self.snapshot(true, f.get(1).copied())),
-            "peek" => Ok(self.snapshot(false, None)),
+            "snapshot" => {
+                let (snap, changed) = self.snapshot(true, f.get(1).copied());
+                notify = changed;
+                Ok(snap)
+            }
+            "peek" => {
+                notify = false;
+                Ok(self.snapshot(false, None).0)
+            }
             #[cfg(win_mac_desktop)]
             "file-text" => {
                 let item = if super::hosting::text_access(&self.sh).is_ok() {
@@ -160,9 +290,11 @@ impl Node {
                 Ok(String::new())
             }
             "lobby-closed" => Ok(self.lobby_closing(f.get(1).copied().unwrap_or(""))),
-            "log" => self.log_tail(f.get(1).and_then(|n| n.parse().ok()).unwrap_or(200)),
-            // A new CLI must not fall back to the old, unguarded `code` request.
-            "code" | "code-cli" => self.issue_code(),
+            "log" => {
+                notify = false;
+                self.log_tail(f.get(1).and_then(|n| n.parse().ok()).unwrap_or(200))
+            }
+            "code" => self.issue_code(),
             "batch-code" => (|| -> Result<String> {
                 let ttl_hours: u64 = f
                     .get(1)
@@ -184,7 +316,6 @@ impl Node {
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
             "remove" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remove(i)),
-            "batch-capable" => Ok(String::new()),
             "allow-batch" if f.len() == 2 => self.allow_batch(f[1]),
             "allow-device" if f.len() <= 4 => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i|
                 self.allow_device(i, f.get(2).copied().unwrap_or(""), f.get(3).copied().unwrap_or(""))
@@ -196,39 +327,58 @@ impl Node {
             "refuse" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.refuse(i)),
             "cancel-remember" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.cancel_remember(i)),
             "retry" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.retry(i)),
+            "dial-proof" => {
+                notify = false;
+                match (id(1), id(2), f.len()) {
+                    (Some(peer), Some(session), 3) => Ok(format!("{}\t{}", ident::issue(&self.sh.secret, session), self.dial(peer))),
+                    _ => Err(anyhow!("expected peer and session public keys")),
+                }
+            }
             "proof" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| ident::issue(&self.sh.secret, i)),
-            "dial" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i)),
-            "dial-live-wan" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
-                let st = self.sh.st.lock().unwrap();
-                fresh_wan_hints(&st, &i).iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
-            }),
-            "dial-live-lan" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
-                let candidate = {
+            "dial" => {
+                notify = false;
+                id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i))
+            }
+            "dial-live-wan" => {
+                notify = false;
+                id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
                     let st = self.sh.st.lock().unwrap();
-                    st.peers
-                        .get(&i)
-                        .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
-                };
-                candidate
-                    .filter(|a| rc_net::select::is_physical_on_link(*a))
-                    .map(|a| a.to_string())
-                    .unwrap_or_default()
-            }),
-            "dial-live-alt" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
-                let saved: Vec<SocketAddr> = {
-                    let st = self.sh.st.lock().unwrap();
-                    st.store.get(&i).map(|d| d.addrs.clone()).unwrap_or_default()
-                };
-                // Prefer a known virtual overlay address, else any non-physical direct address.
-                let overlay = saved
-                    .iter()
-                    .copied()
-                    .find(|a| rc_net::select::egress_kind(*a) == rc_net::select::EgressKind::VirtualOverlay);
-                let fallback = overlay.or_else(|| {
-                    saved.into_iter().find(|a| !rc_net::select::is_physical_on_link(*a))
-                });
-                fallback.map(|a| a.to_string()).unwrap_or_default()
-            }),
+                    fresh_wan_hints(&st, &i).iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+                })
+            }
+            "dial-live-lan" => {
+                notify = false;
+                id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
+                    let candidate = {
+                        let st = self.sh.st.lock().unwrap();
+                        st.peers
+                            .get(&i)
+                            .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
+                    };
+                    candidate
+                        .filter(|a| rc_net::select::is_physical_on_link(*a))
+                        .map(|a| a.to_string())
+                        .unwrap_or_default()
+                })
+            }
+            "dial-live-alt" => {
+                notify = false;
+                id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
+                    let saved: Vec<SocketAddr> = {
+                        let st = self.sh.st.lock().unwrap();
+                        st.store.get(&i).map(|d| d.addrs.clone()).unwrap_or_default()
+                    };
+                    // Prefer a known virtual overlay address, else any non-physical direct address.
+                    let overlay = saved
+                        .iter()
+                        .copied()
+                        .find(|a| rc_net::select::egress_kind(*a) == rc_net::select::EgressKind::VirtualOverlay);
+                    let fallback = overlay.or_else(|| {
+                        saved.into_iter().find(|a| !rc_net::select::is_physical_on_link(*a))
+                    });
+                    fallback.map(|a| a.to_string()).unwrap_or_default()
+                })
+            }
             "direct-seen" => match (id(1), f.get(2).and_then(|s| s.parse::<SocketAddr>().ok())) {
                 (Some(i), Some(addr)) => self.direct_seen(i, addr),
                 (None, _) => Err(anyhow!("bad id")),
@@ -283,7 +433,6 @@ impl Node {
                     s.theme_axes = a;
                 }
             })),
-            "set-public" => Ok(self.settings(|s| s.public_relays = f.get(1) == Some(&"1"))),
             "relay-claim" => self.claim_relay(f.get(1).copied().unwrap_or("")),
             "relay-use" => self.use_relay(f.get(1).copied().unwrap_or("")),
             "relay-no-primary" => Ok(self.no_primary()),
@@ -354,7 +503,9 @@ impl Node {
             "gamepad-uninstall" => self.gamepad_uninstall(),
             other => Err(anyhow!("unknown request {other}")),
         };
-        self.sh.changed();
+        if notify {
+            self.sh.changed();
+        }
         match r {
             Ok(s) => format!("ok\t{s}"),
             Err(e) => format!("err\t{e:#}"),
@@ -386,24 +537,38 @@ impl Node {
         String::new()
     }
 
+    #[cfg(win_mac_desktop)]
+    fn text_heartbeat(&self, window: &str) {
+        *TEXT_LOBBY.lock().unwrap() = Some(TextLobby {
+            node: Arc::downgrade(&self.sh), window: window.to_string(), seen: Instant::now(),
+        });
+    }
+
+    fn lobby_heartbeat(&self, st: &mut St, window: Option<&str>) -> bool {
+        let sh = &self.sh;
+        if window.is_some() && window == st.closed_window.as_deref() { return false; }
+        let mut changed = false;
+        if let Some(w) = window {
+            if st.lobby_window.as_deref().is_some_and(|old| old != w && !process_alive(old)) && sh.lobby_open(st) {
+                log!("the lobby window was opened again: connection codes void, temporary devices forgotten");
+                sh.forget_strangers(st);
+                changed = true;
+            }
+            st.lobby_window = Some(w.to_string());
+        }
+        st.lobby_seen = Some(Instant::now());
+        sh.lobby_check(st) || changed
+    }
+
     /// Everything the lobby shows. `seen`: from the lobby window, which is
     /// open then; `window` names that window (its process and showing,
     /// `pid-n`), so a window closed and opened again within `LOBBY_GONE`
     /// still counts as closed.
-    fn snapshot(&self, seen: bool, window: Option<&str>) -> String {
+    fn snapshot(&self, seen: bool, window: Option<&str>) -> (String, bool) {
         let sh = &self.sh;
         let mut st = sh.st.lock().unwrap();
-        if seen && (window.is_none() || window != st.closed_window.as_deref()) {
-            if let Some(w) = window {
-                if st.lobby_window.as_deref().is_some_and(|old| old != w && !process_alive(old)) && sh.lobby_open(&st) {
-                    log!("the lobby window was opened again: connection codes void, temporary devices forgotten");
-                    sh.forget_strangers(&mut st);
-                }
-                st.lobby_window = Some(w.to_string());
-            }
-            st.lobby_seen = Some(Instant::now());
-            sh.lobby_check(&mut st);
-        }
+        let generation = self.state_generation();
+        let changed = seen && self.lobby_heartbeat(&mut st, window);
         let mut out = String::new();
         out += &format!(
             "me\t{}\t{}\t{}\n",
@@ -468,7 +633,7 @@ impl Node {
             out += &format!("asking\t{a}\n");
         }
         if let Some((n, t)) = &st.notice {
-            out += &format!("notice\t{n}\t{}\n", t.replace(['\t', '\n'], " "));
+            out += &format!("notice\t{n}\t{}\n", t.replace(['\t', '\r', '\n'], " "));
         }
         if let Some(n) = &st.suggest {
             out += &format!("suggest\t{n}\n");
@@ -487,26 +652,44 @@ impl Node {
             );
         }
         let open = sh.lobby_open(&st);
-        let mut rows: Vec<String> = Vec::new();
         for d in st.store.listed() {
-            rows.push(row(&st, &d.id, true, d.auto_accept, &self.sh.shown_name(&st, &d.id)));
-        }
-        for (id, p) in &st.peers {
-            if st.store.get(id).is_some() || st.store.is_forgotten(id) || !open {
-                continue;
-            }
-            let shown = match p.met {
-                Some(Met::Code) => !matches!(p.status, Status::Refused(_)),
-                Some(Met::Lan) => sh.lan_open(&st) && p.lan_active(),
-                Some(Met::Room) => sh.easytier_has_peer(*id),
-                None => false,
+            let p = st.peers.get(&d.id);
+            let fallback;
+            let name = if !d.name.is_empty() {
+                d.name.as_str()
+            } else if let Some(p) = p
+                && !p.name.is_empty()
+            {
+                p.name.as_str()
+            } else {
+                fallback = format!("{} {}", crate::i18n::tr("设备", "Device"), &d.id.to_string()[..6]);
+                fallback.as_str()
             };
-            if shown {
-                rows.push(row(&st, id, false, false, &self.sh.shown_name(&st, id)));
-            }
+            write_row(&mut out, &d.id, Some(d), p, true, d.auto_accept, name);
         }
-        for r in rows {
-            out += &r;
+        if open {
+            let saved_ids: std::collections::HashSet<EndpointId> = st.store.devices.iter().map(|d| d.id).collect();
+            for (id, p) in &st.peers {
+                if saved_ids.contains(id) || st.store.is_forgotten(id) {
+                    continue;
+                }
+                let shown = match p.met {
+                    Some(Met::Code) => !matches!(p.status, Status::Refused(_)),
+                    Some(Met::Lan) => sh.lan_open(&st) && p.lan_active(),
+                    Some(Met::Room) => sh.easytier_has_peer(*id),
+                    None => false,
+                };
+                if shown {
+                    let fallback;
+                    let name = if !p.name.is_empty() {
+                        p.name.as_str()
+                    } else {
+                        fallback = format!("{} {}", crate::i18n::tr("设备", "Device"), &id.to_string()[..6]);
+                        fallback.as_str()
+                    };
+                    write_row(&mut out, id, None, Some(p), false, false, name);
+                }
+            }
         }
         #[cfg(win_mac_desktop)]
         if sh.privacy.is_recovering() {
@@ -534,7 +717,8 @@ impl Node {
             };
             out += &format!("gdriver\t{state}\t{err}\n");
         }
-        out
+        out += &format!("gen\t{generation}\n");
+        (out, changed)
     }
 
 }
@@ -649,14 +833,7 @@ impl Node {
                 if sh_reap.is_stopped() {
                     return;
                 }
-                let mut pool = sh_reap.term_pool.lock().await;
-                pool.retain(|_, (conn, last)| {
-                    let alive = conn.close_reason().is_none() && last.elapsed() < Duration::from_secs(180);
-                    if !alive {
-                        conn.close(0u32.into(), b"idle");
-                    }
-                    alive
-                });
+                sh_reap.reap_idle_terms(Instant::now());
             }
         });
         Ok(format!("{addr}\t{}", term::encode_hex_32(&token)))
@@ -1143,15 +1320,23 @@ fn format_vdisp_row(d: &crate::vdisplay::VirtualDisplayInfo) -> String {
     )
 }
 
-/// One `dev` line of the snapshot.
-fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String {
-    let p = st.peers.get(id);
-    let (status, rtt, path) = match p.map_or(Status::Checking, |p| p.status) {
-        Status::Checking => ("checking".to_string(), 0.0, 0),
-        Status::Online { rtt_ms, path } => ("online".to_string(), rtt_ms, path.code()),
-        Status::Offline => ("offline".to_string(), 0.0, 0),
-        Status::Unreachable => ("unreachable".to_string(), 0.0, 0),
-        Status::Refused(r) => (format!("refused:{r}"), 0.0, 0),
+/// Writes one `dev` line of the snapshot directly into `out`.
+fn write_row(
+    out: &mut String,
+    id: &EndpointId,
+    saved: Option<&store::Device>,
+    p: Option<&Peer>,
+    listed: bool,
+    auto: bool,
+    name: &str,
+) {
+    use std::fmt::Write;
+    let (status_tag, refused, rtt, path) = match p.map_or(Status::Checking, |p| p.status) {
+        Status::Checking => ("checking", None, 0.0, 0),
+        Status::Online { rtt_ms, path } => ("online", None, rtt_ms, path.code()),
+        Status::Offline => ("offline", None, 0.0, 0),
+        Status::Unreachable => ("unreachable", None, 0.0, 0),
+        Status::Refused(r) => ("refused:", Some(r), 0.0, 0),
     };
     let met = match p.and_then(|p| p.met) {
         Some(Met::Lan) => "lan",
@@ -1165,16 +1350,25 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
         Ask::In => "in",
         Ask::None => "-",
     };
-    let phone = (st.store.get(id).is_some_and(|d| d.phone) || p.is_some_and(|p| p.phone)) as u8;
+    let phone = (saved.is_some_and(|d| d.phone) || p.is_some_and(|p| p.phone)) as u8;
     let form = p
         .map(|p| p.form)
         .filter(|&f| f != proto::FORM_UNKNOWN)
-        .or_else(|| st.store.get(id).map(|d| d.form))
+        .or_else(|| saved.map(|d| d.form))
         .unwrap_or(proto::FORM_UNKNOWN);
-    let version = p.map(|p| p.version.as_str()).unwrap_or("");
-    let platform = p.map(|p| p.platform).filter(|&platform| platform != proto::PLATFORM_PC)
-        .or_else(|| st.store.get(id).map(|d| d.platform)).unwrap_or(proto::PLATFORM_PC);
-    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\n", listed as u8, auto as u8)
+    fn field(s: &str) -> &str { if s.contains(['\t', '\r', '\n']) { "" } else { s } }
+    let name = field(name);
+    let version = field(p.map_or("", |p| p.version.as_str()));
+    let platform = p
+        .map(|p| p.platform)
+        .filter(|&platform| platform != proto::PLATFORM_PC)
+        .or_else(|| saved.map(|d| d.platform))
+        .unwrap_or(proto::PLATFORM_PC);
+    let _ = write!(out, "dev\t{id}\t{}\t{}\t{met}\t{status_tag}", listed as u8, auto as u8);
+    if let Some(r) = refused {
+        let _ = write!(out, "{r}");
+    }
+    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}");
 }
 
 /// The pipe the lobby uses to reach the node in the service's helper.
@@ -1184,6 +1378,14 @@ pub const PIPE: &str = r"\\.\pipe\remote-control-node";
 /// Windows session `session`, for `remote-control ctl`.
 fn user_pipe(session: u32) -> String {
     format!(r"\\.\pipe\remote-control-node-s{session}")
+}
+
+#[cfg(win_mac_desktop)]
+impl Node {
+    /// The local IPC pipe/socket name for a non-service node in the current session.
+    pub(crate) fn current_user_pipe() -> String {
+        user_pipe(my_session())
+    }
 }
 
 /// `RC_NODE_PIPE` (tests): a second node with its own device key next to
@@ -1237,15 +1439,33 @@ pub fn serve_pipe(node: &Node) {
     }
 }
 
+// Allow the node's bounded network/driver operations to deliver their authoritative
+// response rather than reporting an IPC timeout on an operation still running.
+pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
+    let seconds = match req.split('\t').next().unwrap() {
+        "wait-snapshot" => 4,
+        "admin-trigger-update" => 200,
+        "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
+        "code" | "batch-code" | "batch-code-reuse" | "batch-revoke" | "revoke" |
+        "paste" | "allow-batch" | "relay-claim" | "relay-use" | "vdisplay-install" | "vdisplay-uninstall" |
+        "vdisplay-recover" | "vdisplay-add" | "vdisplay-close" => 60,
+        _ => 0,
+    };
+    default.max(Duration::from_secs(seconds))
+}
+
 /// One request to the running node: the service's, else the one in this
 /// session (or, from a session without a desktop such as ssh, the console's).
 pub fn call(req: &str) -> Result<String> {
-    let wait = Duration::from_secs(2);
+    let wait = request_timeout(req, Duration::from_secs(2));
     if let Some(p) = test_pipe() {
         return crate::pipe::call(&p, req, wait);
     }
-    if let Ok(a) = crate::pipe::call(PIPE, req, wait) {
-        return Ok(a);
+    match crate::pipe::call(PIPE, req, wait) {
+        Ok(a) => return Ok(a),
+        #[cfg(windows)]
+        Err(e) if e.is::<crate::pipe::Connected>() => return Err(e),
+        Err(_) => {}
     }
     #[allow(unused_mut)]
     let mut sessions = vec![my_session()];
@@ -1260,6 +1480,8 @@ pub fn call(req: &str) -> Result<String> {
     for s in sessions {
         match crate::pipe::call(&user_pipe(s), req, wait) {
             Ok(a) => return Ok(a),
+            #[cfg(windows)]
+            Err(e) if e.is::<crate::pipe::Connected>() => return Err(e),
             Err(e) => last = e,
         }
     }
@@ -1270,7 +1492,7 @@ pub fn call(req: &str) -> Result<String> {
 /// else the one in this Windows session, never another session's.
 #[cfg(win_mac_desktop)]
 pub fn call_here(req: &str) -> Result<String> {
-    call_here_with_wait(req, Duration::from_secs(2))
+    call_here_with_wait(req, request_timeout(req, Duration::from_secs(2)))
 }
 
 /// Like [`call_here`], with a custom pipe connect/reply timeout.
@@ -1279,5 +1501,10 @@ pub fn call_here_with_wait(req: &str, wait: Duration) -> Result<String> {
     if let Some(p) = test_pipe() {
         return crate::pipe::call(&p, req, wait);
     }
-    crate::pipe::call(PIPE, req, wait).or_else(|_| crate::pipe::call(&user_pipe(my_session()), req, wait))
+    match crate::pipe::call(PIPE, req, wait) {
+        Ok(a) => Ok(a),
+        #[cfg(windows)]
+        Err(e) if e.is::<crate::pipe::Connected>() => Err(e),
+        Err(_) => crate::pipe::call(&user_pipe(my_session()), req, wait),
+    }
 }
