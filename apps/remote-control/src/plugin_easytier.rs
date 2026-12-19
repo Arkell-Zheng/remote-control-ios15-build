@@ -1,4 +1,5 @@
-//! Optional per-user transport. No secrets, executable paths or download URLs in node IPC status.
+//! Optional EasyTier mesh transport (per-user in normal mode, ACL-hardened ProgramData in service/elevated mode).
+//! No secrets, executable paths or download URLs in node IPC status.
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,10 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs,
     net::SocketAddr,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::{
+        fs::MetadataExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -20,16 +24,27 @@ use tokio::{
     sync::{mpsc, watch},
     time::timeout,
 };
-use windows::Win32::{
-    Foundation::HANDLE,
-    Security::{
-        GetTokenInformation, IsWellKnownSid, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
-        TokenElevation, TokenUser, WinLocalSystemSid,
+use windows::{
+    Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, LocalFree},
+        Security::{
+            ACL,
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+                SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+            },
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+            IsWellKnownSid, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
+            TOKEN_USER, TokenElevation, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        },
+        Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
+        System::{
+            JobObjects::*,
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
     },
-    System::{
-        JobObjects::*,
-        Threading::{GetCurrentProcess, OpenProcessToken},
-    },
+    core::{BOOL, HSTRING},
 };
 
 const MANIFESTS: &[&str] = &[
@@ -38,10 +53,23 @@ const MANIFESTS: &[&str] = &[
 ];
 const EXE: &str = "rc-easytier.exe";
 const PIN: &str = "verified.json";
+// Protected DACL: SYSTEM and Administrators full control, Built-in Users read-only
+// (so a non-elevated lobby can display saved room settings without being able to tamper).
+const PRIVILEGED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
 
-fn user_dir() -> Result<PathBuf> {
-    // A failed token query is not evidence that we aren't SYSTEM. Never load a
-    // per-user executable at high integrity either, even in an interactive lobby.
+struct LocalSd(PSECURITY_DESCRIPTOR);
+impl Drop for LocalSd {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
+            }
+        }
+    }
+}
+
+fn is_privileged() -> Result<bool> {
+    // A failed token query is not evidence that we aren't SYSTEM or elevated.
     unsafe {
         let mut tok = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok)?;
@@ -55,14 +83,14 @@ fn user_dir() -> Result<PathBuf> {
             size_of_val(&user) as u32,
             &mut len,
         )?;
-        ensure!(
-            !IsWellKnownSid(
-                (*(user.as_ptr().cast::<TOKEN_USER>())).User.Sid,
-                WinLocalSystemSid
-            )
-            .as_bool(),
-            "SYSTEM: 已禁止运行用户目录插件"
-        );
+        if IsWellKnownSid(
+            (*(user.as_ptr().cast::<TOKEN_USER>())).User.Sid,
+            WinLocalSystemSid,
+        )
+        .as_bool()
+        {
+            return Ok(true);
+        }
         let mut e = TOKEN_ELEVATION::default();
         GetTokenInformation(
             tok,
@@ -71,12 +99,151 @@ fn user_dir() -> Result<PathBuf> {
             size_of_val(&e) as u32,
             &mut len,
         )?;
-        ensure!(e.TokenIsElevated == 0, "管理员进程：已禁止运行用户目录插件");
+        Ok(e.TokenIsElevated != 0)
     }
+}
+
+fn user_local_dir() -> Result<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("缺少 LOCALAPPDATA")?);
     ensure!(dir.is_absolute(), "无效的用户目录");
     Ok(dir.join("RemoteControl").join("plugins").join("easytier"))
 }
+
+fn program_data_base() -> Result<PathBuf> {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    ensure!(base.is_absolute(), "无效的系统数据目录");
+    Ok(base)
+}
+
+fn program_data_dir() -> Result<PathBuf> {
+    Ok(program_data_base()?
+        .join("RemoteControl")
+        .join("plugins")
+        .join("easytier"))
+}
+
+fn plugin_dir() -> Result<(PathBuf, bool)> {
+    if is_privileged()? {
+        Ok((program_data_dir()?, true))
+    } else {
+        Ok((user_local_dir()?, false))
+    }
+}
+
+fn check_not_reparse(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+        "插件路径不能是符号链接或挂载点"
+    );
+    Ok(())
+}
+
+fn check_privileged_owner(path: &Path) -> Result<()> {
+    let wpath = HSTRING::from(path.as_os_str());
+    let mut owner = PSID::default();
+    let mut raw_sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        let err = GetNamedSecurityInfoW(
+            &wpath,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut raw_sd,
+        );
+        let _guard = LocalSd(raw_sd);
+        ensure!(err.is_ok(), "读取插件路径所有者失败");
+        let trusted = !owner.is_invalid()
+            && (IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool());
+        ensure!(trusted, "插件目录所有者不是 SYSTEM 或管理员");
+    }
+    Ok(())
+}
+
+fn ensure_privileged_dir(create: bool) -> Result<PathBuf> {
+    let base = program_data_base()?;
+    let mut raw_sd = PSECURITY_DESCRIPTOR::default();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let _sd_guard = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(PRIVILEGED_DIR_SDDL),
+            SDDL_REVISION_1,
+            &mut raw_sd,
+            None,
+        )
+        .context("构造插件目录安全描述符失败")?;
+        let guard = LocalSd(raw_sd);
+        let (mut present, mut defaulted) = (BOOL(0), BOOL(0));
+        GetSecurityDescriptorDacl(raw_sd, &mut present, &mut dacl, &mut defaulted)
+            .context("读取插件目录 DACL 失败")?;
+        ensure!(present.as_bool() && !dacl.is_null(), "插件目录 DACL 无效");
+        guard
+    };
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: raw_sd.0,
+        bInheritHandle: false.into(),
+    };
+    let mut cur = base;
+    for part in ["RemoteControl", "plugins", "easytier"] {
+        cur.push(part);
+        let wcur = HSTRING::from(cur.as_os_str());
+        if cur.symlink_metadata().is_ok() {
+            check_not_reparse(&cur)?;
+            ensure!(fs::symlink_metadata(&cur)?.is_dir(), "插件目录路径不是文件夹");
+            check_privileged_owner(&cur)?;
+            if create {
+                let err = unsafe {
+                    SetNamedSecurityInfoW(
+                        &wcur,
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        None,
+                        None,
+                        Some(dacl),
+                        None,
+                    )
+                };
+                ensure!(err.is_ok(), "锁定插件目录权限失败");
+            }
+        } else if create {
+            let res = unsafe { CreateDirectoryW(&wcur, Some(&sa)) };
+            if let Err(e) = res {
+                if e.code() == ERROR_ALREADY_EXISTS.to_hresult() {
+                    check_not_reparse(&cur)?;
+                    ensure!(fs::symlink_metadata(&cur)?.is_dir(), "插件目录路径不是文件夹");
+                    check_privileged_owner(&cur)?;
+                } else {
+                    return Err(e).context("创建受保护插件目录失败");
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn ensure_dir(dir: &Path, privileged: bool) -> Result<()> {
+    if privileged {
+        let hardened = ensure_privileged_dir(true)?;
+        ensure!(hardened == dir, "插件目录不匹配");
+    } else {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+pub(crate) const PUBLIC_PEERS: &[(&str, &str, &str)] = &[
+    ("浙江电信", "ZJ Telecom", "tcp://ros.scpsl.com.cn:11010"),
+    ("张家口", "Zhangjiakou", "tcp://boi.de5.net:11010"),
+    ("厦门唯爱", "Xiamen", "tcp://easytier.weiai.org.cn:11010"),
+    ("海波", "Haibo", "tcp://225284.xyz:11010"),
+];
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,10 +259,7 @@ impl Default for Room {
             enabled: false,
             room_name: String::new(),
             room_secret: String::new(),
-            peers: vec![
-                "tcp://easytier.weiai.org.cn:11010".into(),
-                "tcp://225284.xyz:11010".into(),
-            ],
+            peers: PUBLIC_PEERS.iter().map(|(_, _, u)| (*u).into()).collect(),
         }
     }
 }
@@ -116,8 +280,13 @@ impl Room {
             Err(e) => Err(e.into()),
         }
     }
-    pub fn local(me: EndpointId) -> Result<Self> {
-        Self::read(&user_dir()?, me)
+    pub fn local(me: EndpointId, service: bool) -> Result<Self> {
+        let dir = if service || is_privileged()? {
+            program_data_dir()?
+        } else {
+            user_local_dir()?
+        };
+        Self::read(&dir, me)
     }
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -240,6 +409,7 @@ async fn fetch_manifest(client: &reqwest::Client) -> Result<Asset> {
 async fn download_and_commit(
     client: &reqwest::Client,
     dir: &Path,
+    privileged: bool,
     a: &Asset,
     url: &str,
 ) -> Result<()> {
@@ -252,7 +422,7 @@ async fn download_and_commit(
         response.content_length().is_none_or(|n| n == a.size as u64),
         "插件长度不匹配"
     );
-    fs::create_dir_all(dir)?;
+    ensure_dir(dir, privileged)?;
     let nonce = getrandom::u64().map_err(|_| anyhow!("随机数不可用"))?;
     let tmp = dir.join(format!(".download-{nonce:016x}.tmp"));
     let file = fs::OpenOptions::new()
@@ -284,7 +454,7 @@ async fn download_and_commit(
     .await??;
     Ok(())
 }
-async fn install(dir: &Path) -> Result<()> {
+async fn install(dir: &Path, privileged: bool) -> Result<()> {
     ensure!(cfg!(target_arch = "x86_64"), "此插件仅支持 Windows x64");
     let tls = iroh_relay::tls::CaTlsConfig::embedded()
         .client_config(iroh_relay::tls::default_provider())?;
@@ -306,7 +476,7 @@ async fn install(dir: &Path) -> Result<()> {
     ensure!(!urls.is_empty(), "清单缺少下载地址");
     let mut last_err = None;
     for url in &urls {
-        match download_and_commit(&client, dir, &a, url).await {
+        match download_and_commit(&client, dir, privileged, &a, url).await {
             Ok(()) => return Ok(()),
             Err(err) => last_err = Some(err),
         }
@@ -315,17 +485,28 @@ async fn install(dir: &Path) -> Result<()> {
 }
 
 // Hold a non-writable, non-deletable read handle from verification through
-// CreateProcess. The pin belongs to this non-elevated Windows user, not SYSTEM.
-fn verified_image(dir: &Path) -> Result<fs::File> {
+// CreateProcess. In service/elevated mode, also verify directory and files are
+// non-reparse and owned by SYSTEM/Administrators.
+fn verified_image(dir: &Path, privileged: bool) -> Result<fs::File> {
     use std::{io::Read, os::windows::fs::OpenOptionsExt};
-    let record = fs::File::open(dir.join(PIN)).context("缺少校验记录，请重新下载插件")?;
+    let exe_path = dir.join(EXE);
+    let pin_path = dir.join(PIN);
+    if privileged {
+        let hardened = ensure_privileged_dir(false)?;
+        ensure!(hardened == dir, "插件目录不匹配");
+        check_not_reparse(&pin_path)?;
+        check_privileged_owner(&pin_path)?;
+        check_not_reparse(&exe_path)?;
+        check_privileged_owner(&exe_path)?;
+    }
+    let record = fs::File::open(&pin_path).context("缺少校验记录，请重新下载插件")?;
     let pin: Asset = serde_json::from_reader(record.take(4096))
         .map_err(|_| anyhow!("校验记录无效，请重新下载插件"))?;
     ensure!((1..=128 * 1024 * 1024).contains(&pin.size), "校验记录无效");
     let mut file = fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
-        .open(dir.join(EXE))?;
+        .open(&exe_path)?;
     verify(&pin, &mut file)?;
     Ok(file)
 }
@@ -422,6 +603,7 @@ struct State {
 }
 pub(super) struct Plugin {
     dir: Option<PathBuf>,
+    privileged: bool,
     me: EndpointId,
     rt: tokio::runtime::Handle,
     state: Arc<Mutex<State>>,
@@ -429,14 +611,19 @@ pub(super) struct Plugin {
 }
 impl Plugin {
     pub fn new(me: EndpointId) -> Self {
-        let dir = user_dir();
-        let status = dir
+        let resolved = plugin_dir();
+        let status = resolved
             .as_ref()
             .err()
             .map_or_else(|| "已停用".into(), |e| e.to_string());
+        let (dir, privileged) = match resolved {
+            Ok((d, p)) => (Some(d), p),
+            Err(_) => (None, false),
+        };
         Self {
             me,
-            dir: dir.ok(),
+            dir,
+            privileged,
             rt: tokio::runtime::Handle::current(),
             state: Arc::new(Mutex::new(State {
                 generation: 0,
@@ -516,6 +703,7 @@ impl Plugin {
         let epoch = s.generation;
         let relay = s.relay;
         let me = self.me;
+        let privileged = self.privileged;
         let shared = self.state.clone();
         let peers_tx = self.peers_tx.clone();
         let (tx, rx) = mpsc::channel(64);
@@ -524,7 +712,7 @@ impl Plugin {
         s.tx = Some(tx);
         s.status = "正在检查插件".into();
         self.rt.spawn(async move {
-            let result = run(&shared, &peers_tx, epoch, &dir, me, port, relay, rx).await;
+            let result = run(&shared, &peers_tx, epoch, &dir, privileged, me, port, relay, rx).await;
             let mut s = shared.lock().unwrap();
             if s.generation == epoch {
                 Self::retire(&mut s, &peers_tx);
@@ -566,7 +754,7 @@ impl Plugin {
             .map(|p| ([127, 0, 0, 1], *p).into())
     }
     pub fn configure(self: &Arc<Self>, mut room: Room) -> Result<()> {
-        let dir = self.dir.clone().context("当前进程不能管理用户目录插件")?;
+        let dir = self.dir.clone().context("当前进程不能管理插件目录")?;
         if room.peers.is_empty() {
             room.peers = Room::default().peers;
         }
@@ -587,9 +775,14 @@ impl Plugin {
         }
         .into();
         let path = Room::path(&dir, self.me);
+        let privileged = self.privileged;
         let plugin = self.clone();
         self.rt.spawn(async move {
-            let save_res = tokio::task::spawn_blocking(move || crate::store::write_atomic(&path, &data))
+            let dir_for_save = dir.clone();
+            let save_res = tokio::task::spawn_blocking(move || {
+                ensure_dir(&dir_for_save, privileged)?;
+                crate::store::write_atomic(&path, &data)
+            })
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r);
@@ -599,7 +792,7 @@ impl Plugin {
                 s.status = "插件设置保存失败".into();
                 return;
             }
-            if need_install && install(&dir).await.is_err() {
+            if need_install && install(&dir, privileged).await.is_err() {
                 let mut s = plugin.state.lock().unwrap();
                 s.busy = false;
                 s.status = "插件下载或校验失败".into();
@@ -612,7 +805,7 @@ impl Plugin {
         Ok(())
     }
     pub fn manage(self: &Arc<Self>, download: bool) -> Result<()> {
-        let dir = self.dir.clone().context("当前进程不能管理用户目录插件")?;
+        let dir = self.dir.clone().context("当前进程不能管理插件目录")?;
         let mut s = self.state.lock().unwrap();
         ensure!(!s.busy && !s.closed, "插件正忙或节点已停止");
         s.busy = true;
@@ -623,10 +816,11 @@ impl Plugin {
             "正在删除"
         }
         .into();
+        let privileged = self.privileged;
         let plugin = self.clone();
         self.rt.spawn(async move {
             let r = if download {
-                install(&dir).await
+                install(&dir, privileged).await
             } else {
                 [EXE, PIN]
                     .into_iter()
@@ -657,6 +851,7 @@ async fn run(
     peers_tx: &watch::Sender<Vec<EndpointId>>,
     epoch: u64,
     dir: &Path,
+    privileged: bool,
     me: EndpointId,
     port: u16,
     relay: bool,
@@ -673,7 +868,7 @@ async fn run(
     // CreateProcess can block (e.g. antivirus). Never hold the fast-path
     // mutex there. A superseded child gets no configuration, and its job dies.
     let path = dir.to_owned();
-    let locked = tokio::task::spawn_blocking(move || verified_image(&path)).await??;
+    let locked = tokio::task::spawn_blocking(move || verified_image(&path, privileged)).await??;
     let (mut session, job) = Session::spawn(dir)?;
     drop(locked);
     {
@@ -812,6 +1007,7 @@ mod tests {
         let id = iroh::SecretKey::generate().public();
         let mut plugin = Plugin::new(id);
         plugin.dir = Some(std::env::temp_dir().join(format!("rc-et-test-{id}")));
+        plugin.privileged = false;
         for (port, relay) in [(38100, true), (38101, false)] {
             plugin.sync(Some(port), relay, true);
             timeout(Duration::from_secs(5), async {
@@ -841,13 +1037,13 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let exe = root.join(EXE);
         fs::write(&exe, b"abc").unwrap(); // inert bytes; never executed
-        assert!(verified_image(&root).is_err(), "untracked binary");
+        assert!(verified_image(&root, false).is_err(), "untracked binary");
         fs::write(root.join(PIN), br#"{"size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#).unwrap();
-        let guard = verified_image(&root).unwrap();
+        let guard = verified_image(&root, false).unwrap();
         assert!(fs::OpenOptions::new().write(true).open(&exe).is_err());
         drop(guard);
         fs::write(&exe, b"abd").unwrap();
-        assert!(verified_image(&root).is_err(), "replaced bytes");
+        assert!(verified_image(&root, false).is_err(), "replaced bytes");
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -873,5 +1069,19 @@ mod tests {
         assert!(verify(&a, &b"abd"[..]).is_err());
         a.size = 2;
         assert!(verify(&a, &data[..]).is_err());
+    }
+    #[test]
+    fn easytier_default_public_peers_fit_room_code() {
+        let room = Room {
+            enabled: true,
+            room_name: "my-home-mesh".into(),
+            room_secret: "secret-passphrase-1234".into(),
+            ..Default::default()
+        };
+        assert_eq!(room.peers.len(), 4);
+        assert_eq!(room.peers.len(), PUBLIC_PEERS.len());
+        let code = room.code().unwrap();
+        assert!(code.starts_with("rcet1:"));
+        assert!(code.len() <= 512, "code too long: {}", code.len());
     }
 }

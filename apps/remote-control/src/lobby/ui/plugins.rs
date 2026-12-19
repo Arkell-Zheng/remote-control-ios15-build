@@ -65,8 +65,10 @@ const VIGEMBUS_REPO_URL: &str = crate::gamepad::VIGEMBUS_REPO_URL;
 #[cfg(windows)]
 pub(super) struct RoomEditor {
     id: iroh::EndpointId,
+    service: bool,
     room: crate::plugin_easytier::Room,
-    peers: String,
+    public_peers: Vec<bool>,
+    custom_peers: String,
     qr: Option<qr::QrCode>,
     expanded: bool,
     info_open: bool,
@@ -83,8 +85,44 @@ impl RoomEditor {
         self.qr = None;
     }
 
+    fn split_peers(peers: &[String]) -> (Vec<bool>, String) {
+        let presets = crate::plugin_easytier::PUBLIC_PEERS;
+        let selected = presets
+            .iter()
+            .map(|(_, _, url)| peers.iter().any(|p| p == url))
+            .collect();
+        let custom = peers
+            .iter()
+            .filter(|p| !presets.iter().any(|(_, _, url)| p.as_str() == *url))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        (selected, custom)
+    }
+
     fn sync_peers(&mut self) {
-        self.room.peers = self.peers.split_whitespace().map(str::to_owned).collect();
+        let mut out = Vec::new();
+        for ((_, _, url), &on) in crate::plugin_easytier::PUBLIC_PEERS
+            .iter()
+            .zip(&self.public_peers)
+        {
+            if on {
+                out.push((*url).to_owned());
+            }
+        }
+        for tok in self.custom_peers.split_whitespace() {
+            if !out.iter().any(|p| p == tok) {
+                out.push(tok.to_owned());
+            }
+        }
+        self.room.peers = out;
+    }
+
+    fn reset_default_peers(&mut self) {
+        self.public_peers.fill(true);
+        self.custom_peers.clear();
+        self.dirty = true;
+        self.qr = None;
     }
 }
 
@@ -277,7 +315,7 @@ impl App {
                 return;
             };
 
-            if self.easytier.as_ref().is_none_or(|e| e.id != id) {
+            if self.easytier.as_ref().is_none_or(|e| e.id != id || e.service != snap.service) {
                 let room = if super::backend::PREVIEW {
                     let mut preview_room = crate::plugin_easytier::Room::default();
                     preview_room.enabled = true;
@@ -285,7 +323,7 @@ impl App {
                     preview_room.room_secret = "preview-secret".into();
                     preview_room
                 } else {
-                    match crate::plugin_easytier::Room::local(id) {
+                    match crate::plugin_easytier::Room::local(id, snap.service) {
                         Ok(room) => room,
                         Err(e) => {
                             let msg = e.to_string();
@@ -298,9 +336,12 @@ impl App {
                         }
                     }
                 };
+                let (public_peers, custom_peers) = RoomEditor::split_peers(&room.peers);
                 self.easytier = Some(RoomEditor {
                     id,
-                    peers: room.peers.join(" "),
+                    service: snap.service,
+                    public_peers,
+                    custom_peers,
                     room,
                     qr: None,
                     expanded: false,
@@ -532,13 +573,20 @@ impl App {
                             .clicked()
                         {
                             editor.sync_peers();
-                            match serde_json::to_string(&editor.room) {
-                                Ok(json) => {
-                                    editor.dirty = false;
-                                    editor.pending_save_at = Some(Instant::now());
-                                    save_json = Some(json);
+                            if editor.room.peers.is_empty() {
+                                toast_msg = Some((
+                                    Tone::Err,
+                                    tr("请至少选择一个公共节点或填写自定义节点", "Select at least one public peer or enter a custom peer").into(),
+                                ));
+                            } else {
+                                match serde_json::to_string(&editor.room) {
+                                    Ok(json) => {
+                                        editor.dirty = false;
+                                        editor.pending_save_at = Some(Instant::now());
+                                        save_json = Some(json);
+                                    }
+                                    Err(_) => toast_msg = Some((Tone::Err, tr("设置无效", "Invalid settings").into())),
                                 }
-                                Err(_) => toast_msg = Some((Tone::Err, tr("设置无效", "Invalid settings").into())),
                             }
                         }
                     });
@@ -546,17 +594,49 @@ impl App {
 
                 reveal(ui, Id::new("et-advanced"), editor.advanced_open, 0.0, |ui| {
                     drawer_section(ui, Margin { left: 48, right: 16, top: 10, bottom: 14 }, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr("公共节点（多选）", "Public peers"))
+                                    .font(font(12.0))
+                                    .color(c.text2),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if Btn::new(tr("恢复默认", "Reset"))
+                                    .look(Look::Ghost)
+                                    .height(22.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    editor.reset_default_peers();
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for (i, &(zh, en, url)) in crate::plugin_easytier::PUBLIC_PEERS.iter().enumerate() {
+                                let on = editor.public_peers.get(i).copied().unwrap_or(false);
+                                if set_chip(ui, tr(zh, en), on).on_hover_text(url).clicked() {
+                                    if let Some(slot) = editor.public_peers.get_mut(i) {
+                                        *slot = !*slot;
+                                    }
+                                    editor.dirty = true;
+                                    editor.qr = None;
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new(tr(
-                                "节点（空格分隔，留空使用默认公共节点）",
-                                "Peers (space-separated, leave blank for default public peers)",
+                                "自定义节点（可选，空格分隔，支持 tcp:// 或 udp://）",
+                                "Custom peers (optional, space-separated tcp:// or udp://)",
                             ))
                             .font(font(12.0))
                             .color(c.text2),
                         );
                         ui.add_space(6.0);
-                        let peers_edit = TextEdit::singleline(&mut editor.peers)
-                            .hint_text("tcp://public.easytier.top:11010");
+                        let peers_edit = TextEdit::singleline(&mut editor.custom_peers)
+                            .hint_text("tcp://your-node.example:11010");
                         if set_field(ui, peers_edit, vec2(ui.available_width(), 32.0), 12, font(13.0), true).changed() {
                             editor.dirty = true;
                             editor.qr = None;
@@ -579,11 +659,7 @@ impl App {
                                     ));
                                 } else {
                                     editor.sync_peers();
-                                    let mut qr_room = editor.room.clone();
-                                    if qr_room.peers.is_empty() {
-                                        qr_room.peers = crate::plugin_easytier::Room::default().peers;
-                                    }
-                                    match qr_room.code() {
+                                    match editor.room.code() {
                                         Ok(code) => editor.qr = qr::QrCode::encode(&code),
                                         Err(e) => toast_msg = Some((Tone::Err, e.to_string())),
                                     }

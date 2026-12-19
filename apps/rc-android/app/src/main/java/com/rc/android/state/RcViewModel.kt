@@ -116,6 +116,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.update
 import org.json.JSONArray
+import com.rc.android.model.EasyTierOp
 import com.rc.android.model.EasyTierRoom
 import com.rc.android.model.EasyTierState
 import org.json.JSONObject
@@ -125,6 +126,19 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+internal data class EasyTierPublicPeer(
+    val labelZh: String,
+    val labelEn: String,
+    val url: String,
+)
+
+internal val EASYTIER_PUBLIC_PEERS = listOf(
+    EasyTierPublicPeer("浙江电信", "ZJ Telecom", "tcp://ros.scpsl.com.cn:11010"),
+    EasyTierPublicPeer("张家口", "Zhangjiakou", "tcp://boi.de5.net:11010"),
+    EasyTierPublicPeer("厦门唯爱", "Xiamen", "tcp://easytier.weiai.org.cn:11010"),
+    EasyTierPublicPeer("海波", "Haibo", "tcp://225284.xyz:11010"),
+)
 
 internal data class PendingFiles(
     val batch: String, val count: Int, val bytes: Long, val confirm: Boolean,
@@ -1198,10 +1212,9 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun saveRoom(room: EasyTierRoom, enable: Boolean): Boolean {
         val ctx = appContext ?: return false
-        val defaultPeers = listOf("tcp://easytier.weiai.org.cn:11010", "tcp://225284.xyz:11010")
         val normalized = room.copy(
             name = room.name.trim(),
-            peers = room.peers.map(String::trim).filter(String::isNotEmpty).ifEmpty { defaultPeers },
+            peers = room.peers.map(String::trim).filter(String::isNotEmpty).distinct(),
         )
         val json = JSONObject().put("n", normalized.name).put("s", normalized.password)
             .put("p", org.json.JSONArray(normalized.peers)).toString()
@@ -1226,19 +1239,20 @@ class RcViewModel : ViewModel(), NativeCallback {
             return true
         }
         if (_ui.value.easyTier.busy) return true
-        _ui.update { it.copy(easyTier = it.easyTier.copy(busy = true, room = normalized)) }
+        _ui.update { it.copy(easyTier = it.easyTier.copy(op = EasyTierOp.Installing, error = null, room = normalized)) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 EasyTierPluginInstaller.install(ctx.filesDir)
                 check(RcNative.nativeSetEasyTier(code))
                 prefs.edit().putBoolean("et_enabled", true).apply()
-                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = true, enabled = true, busy = false, room = normalized)) }
+                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = true, enabled = true, op = EasyTierOp.Idle, error = null, room = normalized)) }
             } catch (e: Exception) {
                 prefs.edit().putBoolean("et_enabled", false).apply()
                 val exists = EasyTierPluginInstaller.installed(ctx.filesDir)
-                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = exists, enabled = false, busy = false)) }
-                showToast(if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
-                    "EasyTier download or verification failed." else "EasyTier 插件下载或校验失败，请检查网络。")
+                val msg = if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
+                    "EasyTier download or verification failed." else "EasyTier 插件下载或校验失败，请检查网络。"
+                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = exists, enabled = false, op = EasyTierOp.Idle, error = msg)) }
+                showToast(msg)
             }
         }
         return true
@@ -1247,22 +1261,32 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun installRoomPlugin(install: Boolean) {
         val ctx = appContext ?: return
         if (_ui.value.easyTier.busy) return
-        _ui.update { it.copy(easyTier = it.easyTier.copy(busy = true)) }
+        val op = if (install) EasyTierOp.Installing else EasyTierOp.Uninstalling
+        _ui.update { it.copy(easyTier = it.easyTier.copy(op = op, error = null)) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                if (install) EasyTierPluginInstaller.install(ctx.filesDir)
-                else {
+                if (install) {
+                    EasyTierPluginInstaller.install(ctx.filesDir)
+                    showToast(if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
+                        "EasyTier plugin installed" else "EasyTier 插件已安装")
+                } else {
                     check(RcNative.nativeSetEasyTier(""))
                     ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).edit().putBoolean("et_enabled", false).apply()
                     _ui.update { it.copy(easyTier = it.easyTier.copy(enabled = false)) }
                     EasyTierPluginInstaller.uninstall(ctx.filesDir)
+                    showToast(if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
+                        "EasyTier plugin uninstalled" else "EasyTier 插件已卸载")
                 }
             } catch (e: Exception) {
-                showToast(if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
-                    "EasyTier installation change failed." else "EasyTier 插件操作失败，请检查网络和文件校验。")
+                val msg = if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
+                    if (install) "EasyTier download or verification failed." else "EasyTier uninstall failed."
+                else
+                    if (install) "EasyTier 插件下载或校验失败，请检查网络。" else "EasyTier 插件卸载失败。"
+                _ui.update { it.copy(easyTier = it.easyTier.copy(error = msg)) }
+                showToast(msg)
             } finally {
                 val exists = EasyTierPluginInstaller.installed(ctx.filesDir)
-                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = exists, busy = false)) }
+                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = exists, op = EasyTierOp.Idle)) }
             }
         }
     }
