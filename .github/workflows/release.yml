@@ -296,6 +296,10 @@ jobs:
         with:
           key: macos-${{ matrix.arch }}
 
+      - name: Test native macOS updater
+        if: matrix.arch == 'arm64'
+        run: cargo test --locked -p remote-control --bin remote-control update::tests
+
       - name: Build remote-control (macOS ${{ matrix.arch }})
         env:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
@@ -618,19 +622,30 @@ jobs:
           name: remote-control-ios-unsigned
           path: release-dist
 
-      - name: Generate and sign latest.json
-        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
+      - name: Test release scripts offline
+        run: node --test .github/scripts/publish-release.test.mjs
+
+      - name: Generate and verify update manifests
+        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true'
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
           APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
+          MACOS_ARM64_PATH: ${{ needs.plan.outputs.build_macos == 'true' && 'release-dist/remote-control-macos-arm64.zip' || '' }}
+          MACOS_X86_64_PATH: ${{ needs.plan.outputs.build_macos == 'true' && 'release-dist/remote-control-macos-x86_64.zip' || '' }}
+          INHERIT_MACOS: ${{ needs.plan.outputs.build_macos == 'true' && '0' || '1' }}
+          REQUIRE_MACOS_ARCHES: ${{ needs.plan.outputs.build_macos == 'true' && 'arm64,x86_64' || '' }}
           INHERIT_PC: ${{ needs.plan.outputs.build_windows == 'true' && '0' || '1' }}
           INHERIT_ANDROID: ${{ needs.plan.outputs.build_android == 'true' && '0' || '1' }}
           OUT_MANIFEST: release-dist/latest.json
+          OUT_MACOS_MANIFEST: release-dist/latest-macos.json
           GITHUB_REPO: ${{ github.repository }}
           CNB_REPO: peteroooooooo/remote-control
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: node .github/scripts/publish-release.mjs --manifest
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          node .github/scripts/publish-release.mjs --manifest
+          node .github/scripts/publish-release.mjs --verify-manifests
 
       - name: Prepare release notes header
         id: notes
@@ -657,13 +672,28 @@ jobs:
           files: release-dist/*
           body: ${{ steps.notes.outputs.body }}
           generate_release_notes: true
-          make_latest: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'true' || 'false' }}
+          make_latest: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true') && 'true' || 'false' }}
 
       - name: Sync release to CNB
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           ASSETS_DIR: release-dist
-          OUT_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'release-dist/latest.json' || '' }}
+          OUT_MACOS_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true') && 'release-dist/latest-macos.json' || '' }}
+          OUT_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true') && 'release-dist/latest.json' || '' }}
           CNB_REPO: peteroooooooo/remote-control
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: node .github/scripts/publish-release.mjs --sync-cnb
+
+      - name: Verify published macOS manifests
+        if: >-
+          needs.plan.outputs.build_macos == 'true' ||
+          ((needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') &&
+          hashFiles('release-dist/latest-macos.json') != '')
+        env:
+          REQUIRE_EXACT_TAG_VERSION: ${{ needs.plan.outputs.build_macos == 'true' && '1' || '0' }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          GITHUB_REPO: ${{ github.repository }}
+          OUT_MACOS_MANIFEST: release-dist/latest-macos.json
+          CNB_REPO: peteroooooooo/remote-control
+          CHECK_CNB: ${{ secrets.CNB_TOKEN != '' && '1' || '0' }}
+        run: node .github/scripts/publish-release.mjs --verify-remote-macos

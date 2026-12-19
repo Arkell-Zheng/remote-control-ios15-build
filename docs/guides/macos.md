@@ -137,13 +137,19 @@ Mac 上没有 Windows 那样的系统服务，大厅本身就是被控端。设�
 
 设备密钥、设备列表、设置和日志都在 `~/Library/Application Support/remote-control`。本机进程间通信（大厅 ↔ CLI ↔ 节点）用用户临时目录里的 Unix 套接字，只有本用户能访问。
 
+## 检查与安装更新
+
+在大厅设置中选择「检查更新」。macOS 发版流程为 Apple Silicon（`arm64`）和 Intel（`x86_64`）的压缩包分别签名，将签名写入 `latest-macos.json`，随 GitHub Release 发布；配置了 CNB 同步时，两处都能取得这份清单。客户端按本机架构选择 `.zip`，核对 SHA-256 和更新签名后才交给你安装。
+
+下载后，在访达中解压 `.zip`，退出正在运行的旧版，再将 `Remote Control.app` 拖入「应用程序」替换。旧发布若缺少 Mac 清单，客户端可参考 `latest.json` 对比版本，或引导你到 Releases 手动选择 Mac 安装包；不会把 Windows 程序当作 Mac 更新。
+
 ## 暂不支持
 
 - 首次登录前、登录窗口不能被控（见「后台运行」）。
 - 虚拟屏、虚拟 Xbox 手柄（被控端）不支持；Mac 主控暂不转发手柄（手柄主要是手机端的功能）。
 - HEVC 4:4:4 编码只用 Apple 芯片的硬件编码器（非低延迟模式），首个关键帧会检查码流确实是 4:4:4，不是就自动退回 4:2:0；Intel Mac 为 4:2:0。
 - Agent 的 `shot` 与 `ui`（Windows UI Automation）在 Mac 被控端暂未支持。
-- 自动更新：Mac 版检查的是发布附件 `latest-macos.json`（与 Windows 的 `latest.json` 分开），发版流程还没有产出它，所以目前只能手动更新。
+- 静默原地更新：CI 尚未使用 Apple Developer ID 签名并公证；更新包验签不能替代公证，安装时仍需手动替换应用。
 
 ## 测试情况
 

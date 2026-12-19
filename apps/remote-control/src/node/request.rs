@@ -891,6 +891,7 @@ impl Shared {
         let manifest = match crate::update::check().await? {
             crate::update::CheckResult::UpToDate { current } => return Ok(format!("up_to_date\t{current}")),
             crate::update::CheckResult::Available(m) => m,
+            crate::update::CheckResult::ManualUpdate { .. } => bail!("unexpected manual update on Windows"),
         };
         // A newer release may have appeared after the controller's preflight.
         crate::update::check_controller_version(controller_version, &manifest.version)?;
@@ -957,6 +958,8 @@ impl Shared {
                 Ok(crate::update::CheckResult::UpToDate { current }) => {
                     Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
                 }
+                Ok(crate::update::CheckResult::ManualUpdate { .. }) =>
+                    Msg::AdminResp { ok: false, payload: "unexpected manual update on Windows".into() },
                 Ok(crate::update::CheckResult::Available(m)) => {
                     let note = m.notes.lines().next().unwrap_or("").trim();
                     Msg::AdminResp { ok: true, payload: format!("available\t{}\t{note}", m.version) }

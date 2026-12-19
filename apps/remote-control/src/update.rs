@@ -1,6 +1,6 @@
 use std::{
     ffi::OsString,
-    io::{self, IsTerminal as _, Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -29,12 +29,66 @@ pub struct Manifest {
     pub notes: String,
     pub urls: Vec<String>,
     pub sig: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_arch: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MacosManifest {
+    version: String,
+    #[serde(default)]
+    notes: String,
+    platforms: std::collections::BTreeMap<String, MacosPlatformAsset>,
+}
+
+#[derive(Deserialize)]
+struct MacosPlatformAsset {
+    sha256: String,
+    #[serde(rename = "size")]
+    _size: u64,
+    urls: Vec<String>,
+    sig: String,
+}
+
+fn mac_arch(cpu: &str) -> Result<&'static str> {
+    match cpu {
+        "aarch64" => Ok("arm64"),
+        "x86_64" => Ok("x86_64"),
+        _ => bail!("unsupported macOS architecture: {cpu}"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ManifestKind {
+    Legacy,
+    Macos(&'static str),
+}
+
+impl ManifestKind {
+    fn parse(self, bytes: &[u8]) -> Result<Manifest> {
+        match self {
+            Self::Legacy => {
+                let m: Manifest = serde_json::from_slice(bytes).context("parse manifest json")?;
+                if m.target_arch.is_some() {
+                    bail!("unexpected macOS architecture in legacy update manifest");
+                }
+                Ok(m)
+            }
+            Self::Macos(arch) => {
+                let mut mac: MacosManifest = serde_json::from_slice(bytes).context("parse macOS manifest json")?;
+                let asset = mac.platforms.remove(arch).with_context(|| format!("missing macOS asset for {arch}"))?;
+                Ok(Manifest { version: mac.version, notes: mac.notes, sha256: asset.sha256,
+                    urls: asset.urls, sig: asset.sig, target_arch: Some(arch.to_owned()) })
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum CheckResult {
     UpToDate { current: String },
     Available(Manifest),
+    ManualUpdate { version: String, notes: String, release_url: String },
 }
 
 #[derive(Args)]
@@ -98,7 +152,7 @@ fn canonical_payload(version: &str, sha256: &str) -> Vec<u8> {
 
 fn decode_hex(s: &str, out: &mut [u8]) -> Result<()> {
     let s = s.trim();
-    if s.len() != out.len() * 2 {
+    if !s.is_ascii() || s.len() != out.len() * 2 {
         bail!("unexpected hex length: expected {}, got {}", out.len() * 2, s.len());
     }
     for (i, slot) in out.iter_mut().enumerate() {
@@ -178,7 +232,23 @@ fn verify_manifest_with_key(manifest: &Manifest, pubkey_hex: &str) -> Result<()>
     let mut sig_bytes = [0u8; 64];
     decode_hex(&manifest.sig, &mut sig_bytes).context("invalid manifest signature format")?;
     let sig = Signature::from_bytes(&sig_bytes);
-    pk.verify(&canonical_payload(&manifest.version, &manifest.sha256), &sig)
+    let payload = match manifest.target_arch.as_deref() {
+        None => canonical_payload(&manifest.version, &manifest.sha256),
+        Some(arch @ ("arm64" | "x86_64")) => {
+            let version = &manifest.version;
+            let hash = &manifest.sha256;
+            // Also used as one filename component. Never normalize a path or sign a different string.
+            if version.starts_with('v') || version.contains("..") || version.len() > 128 ||
+                !version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)) ||
+                !hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) || hash.len() != 64
+            {
+                bail!("invalid canonical macOS version or sha256");
+            }
+            format!("remote-control-update-macos-v1\n{arch}\n{version}\n{hash}\n").into_bytes()
+        }
+        Some(arch) => bail!("unsupported macOS update architecture: {arch}"),
+    };
+    pk.verify(&payload, &sig)
         .map_err(|_| anyhow!("manifest signature verification failed"))
 }
 
@@ -195,10 +265,10 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client> {
         .context("HTTP client")
 }
 
-async fn fetch_manifest(client: &reqwest::Client, url: &str) -> Result<Manifest> {
+async fn fetch_manifest(client: &reqwest::Client, url: &str, kind: ManifestKind) -> Result<Manifest> {
     let resp = client.get(url).send().await?.error_for_status()?;
     let bytes = resp.bytes().await?;
-    let manifest: Manifest = serde_json::from_slice(&bytes).context("parse manifest json")?;
+    let manifest = kind.parse(&bytes)?;
     verify_manifest(&manifest)?;
     Ok(manifest)
 }
@@ -208,7 +278,14 @@ fn select_newest_manifest(manifests: Vec<Manifest>) -> Option<Manifest> {
 }
 
 pub async fn check() -> Result<CheckResult> {
-    let manifest = latest_manifest(manifest_urls()).await?;
+    if cfg!(target_os = "macos") {
+        return mac_check(
+            latest_manifest(manifest_urls(), ManifestKind::Macos(mac_arch(std::env::consts::ARCH)?)).await,
+            latest_manifest(crate::release::manifest_urls_for("latest.json"), ManifestKind::Legacy),
+            APP_VERSION,
+        ).await;
+    }
+    let manifest = latest_manifest(manifest_urls(), ManifestKind::Legacy).await?;
     if is_newer(&manifest.version, APP_VERSION) {
         Ok(CheckResult::Available(manifest))
     } else {
@@ -216,8 +293,42 @@ pub async fn check() -> Result<CheckResult> {
     }
 }
 
+#[derive(Debug)]
+struct AllNotFound;
+impl std::fmt::Display for AllNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("all update manifest sources returned HTTP 404")
+    }
+}
+impl std::error::Error for AllNotFound {}
+
+fn mac_release_url() -> String { format!("{GITHUB_URL}/releases/latest") }
+
+async fn mac_check(
+    primary: Result<Manifest>,
+    fallback: impl std::future::Future<Output = Result<Manifest>>,
+    current: &str,
+) -> Result<CheckResult> {
+    let current_result = || CheckResult::UpToDate { current: current.to_owned() };
+    match primary {
+        Ok(m) if is_newer(&m.version, current) => Ok(CheckResult::Available(m)),
+        Ok(_) => Ok(current_result()),
+        Err(e) if e.is::<AllNotFound>() => match fallback.await {
+            Ok(m) if is_newer(&m.version, current) => Ok(CheckResult::ManualUpdate {
+                version: m.version, notes: m.notes, release_url: mac_release_url(),
+            }),
+            Ok(_) => Ok(current_result()),
+            Err(_) => bail!("{}: {}", crate::i18n::tr(
+                "当前发布尚未提供 macOS 更新清单，也无法确认最新版本。请前往发布页手动查看",
+                "This release has no macOS update manifest and the latest version could not be verified. Check Releases manually",
+            ), mac_release_url()),
+        },
+        Err(e) => Err(e),
+    }
+}
+
 pub async fn ensure_controller_current() -> Result<()> {
-    let latest = latest_manifest(crate::release::manifest_urls_for("latest.json"))
+    let latest = latest_manifest(crate::release::manifest_urls_for("latest.json"), ManifestKind::Legacy)
         .await
         .context(crate::i18n::tr(
             "无法核对线上签名版本，未发起远程升级",
@@ -238,12 +349,14 @@ pub fn check_controller_version(controller: &str, latest: &str) -> Result<()> {
     Ok(())
 }
 
-async fn latest_manifest(urls: Vec<String>) -> Result<Manifest> {
+async fn latest_manifest(urls: Vec<String>, kind: ManifestKind) -> Result<Manifest> {
+    let source_count = urls.len();
+    let mut not_found = 0;
     let client = http_client(CHECK_TIMEOUT)?;
     let mut set = tokio::task::JoinSet::new();
     for url in urls {
         let c = client.clone();
-        set.spawn(async move { (url.clone(), fetch_manifest(&c, &url).await) });
+        set.spawn(async move { (url.clone(), fetch_manifest(&c, &url, kind).await) });
     }
     let mut valid = Vec::new();
     let mut errors = Vec::new();
@@ -267,9 +380,17 @@ async fn latest_manifest(urls: Vec<String>) -> Result<Manifest> {
                     grace_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
                 }
             }
-            Ok((url, Err(e))) => errors.push(format!("{url}: {e:#}")),
+            Ok((url, Err(e))) => {
+                if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()) == Some(reqwest::StatusCode::NOT_FOUND) {
+                    not_found += 1;
+                }
+                errors.push(format!("{url}: {e:#}"));
+            }
             Err(e) => errors.push(format!("task failed: {e}")),
         }
+    }
+    if matches!(kind, ManifestKind::Macos(_)) && source_count > 0 && not_found == source_count {
+        return Err(AllNotFound.into());
     }
     select_newest_manifest(valid).ok_or_else(|| anyhow!("all update sources failed: {}", errors.join("; ")))
 }
@@ -367,9 +488,18 @@ fn verify_pe_header(path: &Path) -> Result<()> {
 /// same volume. Never writes a temporary `.exe` or executes downloaded bytes.
 pub async fn download_and_stage(
     manifest: &Manifest,
-    mut on_progress: impl FnMut(u64, Option<u64>),
+    on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf> {
     verify_manifest(manifest)?;
+    #[cfg(target_os = "macos")]
+    { return download_macos_package(manifest, on_progress).await; }
+    #[cfg(not(target_os = "macos"))]
+    { download_executable(manifest, on_progress).await }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn download_executable(manifest: &Manifest, mut on_progress: impl FnMut(u64, Option<u64>)) -> Result<PathBuf> {
+    if manifest.target_arch.is_some() { bail!("expected an executable update manifest, not a macOS package"); }
     let target = crate::install::live_exe()?;
     let state_dir = canonical_state_dir(None, &target, service_uses_current_exe());
     let _lock = acquire_update_lock(&state_dir)?;
@@ -408,6 +538,7 @@ pub async fn download_and_stage(
     bail!("download failed from all sources: {}", errors.join("; "))
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn download_one(
     client: &reqwest::Client,
     url: &str,
@@ -415,9 +546,16 @@ async fn download_one(
     expected_sha256: &str,
     on_progress: &mut impl FnMut(u64, Option<u64>),
 ) -> Result<()> {
-    let mut resp = client.get(url).send().await?.error_for_status()?;
-    let total = resp.content_length();
+    let resp = client.get(url).send().await?.error_for_status()?;
     let mut file = std::fs::File::create(dest).with_context(|| format!("create {}", dest.display()))?;
+    write_download(resp, &mut file, expected_sha256, on_progress).await
+}
+
+async fn write_download(
+    mut resp: reqwest::Response, file: &mut std::fs::File, expected_sha256: &str,
+    on_progress: &mut impl FnMut(u64, Option<u64>),
+) -> Result<()> {
+    let total = resp.content_length();
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
     on_progress(0, total);
@@ -429,13 +567,127 @@ async fn download_one(
         on_progress(downloaded, total);
     }
     file.sync_all()?;
-    drop(file);
 
     let actual = encode_hex(&hasher.finalize());
     if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
         bail!("sha256 mismatch: expected {}, got {}", expected_sha256.trim(), actual);
     }
     Ok(())
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn verify_zip_header(reader: &mut impl io::Read) -> Result<()> {
+    let mut header = [0; 4];
+    reader.read_exact(&mut header).context("incomplete ZIP header")?;
+    if &header != b"PK\x03\x04" { bail!("invalid ZIP local file header"); }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+struct PackagePart {
+    path: PathBuf,
+    file: std::fs::File,
+    private_temp_dir: Option<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PackagePart {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        // Only the directory we created is disposable. remove_dir preserves a completed package.
+        if let Some(parent) = &self.private_temp_dir { let _ = std::fs::remove_dir(parent); }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn package_nonce() -> Result<String> {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow!("create temporary package name: {e}"))?;
+    Ok(encode_hex(&nonce))
+}
+
+#[cfg(target_os = "macos")]
+fn package_destination(name: &str) -> Result<(PathBuf, PackagePart)> {
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let make_part = |dir: &Path| -> Result<(PathBuf, PackagePart)> {
+        let path = dir.join(format!(".remote-control-{}.part", package_nonce()?));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
+        Ok((dir.join(name), PackagePart { path, file, private_temp_dir: None }))
+    };
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        let downloads = home.join("Downloads");
+        if let Ok(dest) = make_part(&downloads) { return Ok(dest); }
+        let cache = home.join("Library/Caches/Remote Control/Updates");
+        if std::fs::create_dir_all(&cache).is_ok() && let Ok(dest) = make_part(&cache) { return Ok(dest); }
+    }
+    // Never put a predictable final filename directly in a shared temp directory.
+    let tmp = std::env::temp_dir();
+    let base = if tmp.is_absolute() { tmp } else { PathBuf::from("/tmp") };
+    let dir = base.join(format!("remote-control-update-{}", package_nonce()?));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    match make_part(&dir) {
+        Ok((dest, mut part)) => {
+            part.private_temp_dir = Some(dir);
+            Ok((dest, part))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir(&dir);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cached_package_matches(dest: &Path, expected_sha256: &str) -> Result<bool> {
+    use std::io::Seek as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(dest)?;
+    if !file.metadata()?.is_file() { return Ok(false); }
+    verify_zip_header(&mut file)?;
+    file.rewind()?;
+    Ok(reader_sha256(&mut file)? == expected_sha256)
+}
+
+#[cfg(target_os = "macos")]
+async fn download_macos_package(manifest: &Manifest, mut on_progress: impl FnMut(u64, Option<u64>)) -> Result<PathBuf> {
+    use std::io::Seek as _;
+    let arch = mac_arch(std::env::consts::ARCH)?;
+    if manifest.target_arch.as_deref() != Some(arch) {
+        bail!("expected a verified macOS package for {arch}");
+    }
+    let _lock = acquire_update_lock(&crate::service::data_dir())?;
+    let name = format!("remote-control-macos-{arch}-v{}.zip", manifest.version);
+    let (dest, mut part) = package_destination(&name)?;
+    if cached_package_matches(&dest, &manifest.sha256).unwrap_or(false) {
+        return Ok(dest);
+    }
+
+    let deadline = Instant::now() + TOTAL_DOWNLOAD_BUDGET;
+    let mut errors = Vec::new();
+    for url in manifest.urls.iter().filter(|u| u.starts_with("https://")) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_secs(5) { errors.push("download time budget exceeded".into()); break; }
+        part.file.set_len(0)?;
+        part.file.rewind()?;
+        let client = http_client(remaining)?;
+        let attempt: Result<()> = async {
+            let resp = client.get(url).send().await?.error_for_status()?;
+            write_download(resp, &mut part.file, &manifest.sha256, &mut on_progress).await?;
+            part.file.rewind()?;
+            verify_zip_header(&mut part.file)?;
+            Ok(())
+        }.await;
+        match attempt {
+            Ok(()) => {
+                std::fs::rename(&part.path, &dest).with_context(|| format!("finalize {}", dest.display()))?;
+                return Ok(dest);
+            }
+            Err(e) => errors.push(format!("{url}: {e:#}")),
+        }
+    }
+    bail!("download failed from all sources: {}", errors.join("; "))
 }
 
 pub fn service_uses_current_exe() -> bool {
@@ -628,8 +880,11 @@ fn write_update_result(
 }
 
 fn file_sha256(path: &Path) -> io::Result<String> {
+    reader_sha256(&mut std::fs::File::open(path)?)
+}
+
+fn reader_sha256(f: &mut impl io::Read) -> io::Result<String> {
     let mut sum = Sha256::new();
-    let mut f = std::fs::File::open(path)?;
     let mut buf = [0u8; 32 * 1024];
     loop {
         let n = f.read(&mut buf)?;
@@ -714,6 +969,7 @@ fn restore_original(target: &Path, backup: &Path, old_sha: &str) -> Result<()> {
 
 #[cfg(windows)]
 fn is_interactive_console() -> bool {
+    use std::io::IsTerminal as _;
     use windows::Win32::System::{
         RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
     };
@@ -998,6 +1254,9 @@ fn confirm_interrupted_start(target: &Path, state: &UpdateState, state_dir: &Pat
 }
 
 pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        bail!("{}", crate::i18n::tr("macOS 不支持原地更新。请解压 .zip，将 Remote Control.app 拖入「应用程序」替换旧版。", "macOS does not support in-place updates. Unzip the package and replace Remote Control.app in Applications."));
+    }
     let target = resolve_apply_target(&args)?;
     let state_dir = canonical_state_dir(args.state_dir.as_deref(), &target, args.service);
     let _ = std::fs::create_dir_all(&state_dir);
@@ -1295,6 +1554,12 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
             println!("Already up to date (v{current}).");
             Ok(())
         }
+        CheckResult::ManualUpdate { version, notes, release_url } => {
+            println!("v{version}: {} {release_url}", crate::i18n::tr(
+                "暂无 macOS 更新清单，请前往发布页手动下载。", "No macOS update manifest yet. Download manually from Releases."));
+            if !notes.trim().is_empty() { println!("{}", notes.trim()); }
+            Ok(())
+        }
         CheckResult::Available(manifest) => {
             let next = manifest.version.trim().trim_start_matches('v').to_string();
             println!("New version available: v{next}");
@@ -1305,7 +1570,11 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
                 return Ok(());
             }
             if !args.yes {
-                print!("Download and install v{next}? [y/N]: ");
+                if cfg!(target_os = "macos") {
+                    print!("{} v{next}? [y/N]: ", crate::i18n::tr("下载并校验安装包", "Download and verify package"));
+                } else {
+                    print!("Download and install v{next}? [y/N]: ");
+                }
                 io::stdout().flush()?;
                 let mut line = String::new();
                 io::stdin().read_line(&mut line)?;
@@ -1315,6 +1584,22 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
                 }
             }
 
+            let mut last_pct: Option<u64> = None;
+            let on_progress = |done: u64, total: Option<u64>| {
+                if let Some(t) = total.filter(|&v| v > 0) {
+                    let pct = done.saturating_mul(100) / t;
+                    if last_pct.is_none_or(|prev| pct >= prev.saturating_add(10) || (done == t && prev != pct)) {
+                        last_pct = Some(pct);
+                        println!("Downloading... {pct}% ({:.1} / {:.1} MB)", done as f64 / 1e6, t as f64 / 1e6);
+                    }
+                }
+            };
+            if cfg!(target_os = "macos") {
+                let path = rt.block_on(download_and_stage(&manifest, on_progress))?;
+                println!("{}: {}", crate::i18n::tr("安装包已下载并校验", "Downloaded and verified"), path.display());
+                println!("{}", crate::i18n::tr("请解压 .zip，将 Remote Control.app 拖入「应用程序」替换旧版。", "Unzip the package and drag Remote Control.app into Applications to replace the old version."));
+                return Ok(());
+            }
             let service = service_uses_current_exe();
             let target = if service {
                 crate::install::service_exe().context("read configured service executable")?
@@ -1338,16 +1623,7 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
                 return Err(e).with_context(|| format!("check write access to {}", target.display()));
             }
 
-            let mut last_pct = 200u64;
-            let staged = rt.block_on(download_and_stage(&manifest, |done, total| {
-                if let Some(t) = total.filter(|&v| v > 0) {
-                    let pct = done.saturating_mul(100) / t;
-                    if pct >= last_pct.wrapping_add(10) || last_pct == 200 || done == t {
-                        last_pct = pct;
-                        println!("Downloading... {pct}% ({:.1} / {:.1} MB)", done as f64 / 1e6, t as f64 / 1e6);
-                    }
-                }
-            }))?;
+            let staged = rt.block_on(download_and_stage(&manifest, on_progress))?;
 
             println!("Applying update...");
             let state_dir = canonical_state_dir(None, &target, service);
@@ -1400,6 +1676,7 @@ mod tests {
     #[test]
     fn verifies_node_ed25519_signature() {
         let m = Manifest {
+            target_arch: None,
             version: "0.3.1".into(),
             sha256: "0".repeat(64),
             notes: "test".into(),
@@ -1417,9 +1694,144 @@ mod tests {
         assert!(verify_manifest_with_key(&http_only, UPDATE_PUBLIC_KEY_HEX).is_err());
     }
 
+    fn mac_fixture() -> Vec<u8> {
+        let asset = |h: &str| serde_json::json!({
+            "sha256": h.repeat(64), "size": 12, "urls": ["https://example.invalid/package.zip"], "sig": "00".repeat(64)
+        });
+        serde_json::to_vec(&serde_json::json!({
+            "version": "1.3.7", "notes": "release notes",
+            "platforms": {"arm64": asset("1"), "x86_64": asset("2")}
+        })).unwrap()
+    }
+
+    #[test]
+    fn mac_manifest_selects_only_requested_architecture() {
+        let bytes = mac_fixture();
+        for (cpu, arch, h) in [("aarch64", "arm64", "1"), ("x86_64", "x86_64", "2")] {
+            let selected = ManifestKind::Macos(mac_arch(cpu).unwrap()).parse(&bytes).unwrap();
+            assert_eq!(selected.target_arch.as_deref(), Some(arch));
+            assert_eq!(selected.sha256, h.repeat(64));
+            assert_eq!(selected.version, "1.3.7");
+            assert_eq!(selected.notes, "release notes");
+            assert!(ManifestKind::Legacy.parse(&serde_json::to_vec(&selected).unwrap()).is_err());
+        }
+        let mut one: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        one["platforms"].as_object_mut().unwrap().remove("arm64");
+        assert!(ManifestKind::Macos("arm64").parse(&serde_json::to_vec(&one).unwrap()).is_err());
+        assert!(ManifestKind::Legacy.parse(&bytes).is_err());
+        assert!(mac_arch("powerpc").is_err());
+    }
+
+    #[test]
+    fn mac_signature_binds_domain_arch_version_and_sha() {
+        let key = rc_ident::SecretKey::from_bytes(&[42; 32]); // synthetic fixture, never a release key
+        let pk = encode_hex(key.public().as_bytes());
+        let mut m = ManifestKind::Macos("arm64").parse(&mac_fixture()).unwrap();
+        let msg = format!("remote-control-update-macos-v1\narm64\n1.3.7\n{}\n", m.sha256);
+        m.sig = encode_hex(&key.sign(msg.as_bytes()).to_bytes());
+        verify_manifest_with_key(&m, &pk).unwrap();
+        let mut changed = m.clone();
+        changed.version = "1.3.8".into();
+        assert!(verify_manifest_with_key(&changed, &pk).is_err());
+        let mut changed = m.clone();
+        changed.sha256 = "2".repeat(64);
+        assert!(verify_manifest_with_key(&changed, &pk).is_err());
+        let mut changed = m.clone();
+        changed.target_arch = Some("x86_64".into());
+        assert!(verify_manifest_with_key(&changed, &pk).is_err());
+        m.sig = encode_hex(&key.sign(&canonical_payload(&m.version, &m.sha256)).to_bytes());
+        assert!(verify_manifest_with_key(&m, &pk).is_err());
+        m.target_arch = None;
+        verify_manifest_with_key(&m, &pk).unwrap();
+        let legacy = serde_json::to_value(&m).unwrap();
+        assert!(legacy.get("target_arch").is_none());
+    }
+
+    #[test]
+    fn mac_manifest_rejects_noncanonical_fields() {
+        let base = ManifestKind::Macos("arm64").parse(&mac_fixture()).unwrap();
+        let canonical_hash = "ab".repeat(32);
+        let uppercase_hash = canonical_hash.to_ascii_uppercase();
+        for (version, hash) in [
+            ("v1.3.7", canonical_hash.as_str()),
+            ("1.3.7", uppercase_hash.as_str()),
+            ("1.3.7-dev/test", canonical_hash.as_str()),
+            ("1.3.7-dev..test", canonical_hash.as_str()),
+        ] {
+            let m = Manifest { version: version.into(), sha256: hash.into(), ..base.clone() };
+            let err = verify_manifest_with_key(&m, UPDATE_PUBLIC_KEY_HEX).unwrap_err();
+            // Assert the format check itself failed, not merely the fixture's dummy signature.
+            assert_eq!(err.to_string(), "invalid canonical macOS version or sha256", "{version}: {hash}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_cache_hashes_whole_zip_and_discards_failed_private_part() {
+        let dir = std::env::temp_dir().join(format!("rc-cache-test-{}", package_nonce().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("fixture.part");
+        let mut part = PackagePart {
+            file: std::fs::File::create_new(&path).unwrap(),
+            path: path.clone(), private_temp_dir: Some(dir.clone()),
+        };
+        let bytes = b"PK\x03\x04offline fixture";
+        part.file.write_all(bytes).unwrap();
+        let expected = encode_hex(&Sha256::digest(bytes));
+        assert!(cached_package_matches(&path, &expected).unwrap());
+        assert!(!cached_package_matches(&path, &"0".repeat(64)).unwrap());
+        drop(part);
+        assert!(!dir.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_apply_update_refuses_in_place_replacement() {
+        let dir = std::env::temp_dir().join(format!("rc-apply-refusal-{}", package_nonce().unwrap()));
+        let args = ApplyUpdateArgs {
+            target: dir.join("target"), staged: Some(dir.join("staged")), expected_sha256: None,
+            pid: 0, service: false, open_lobby: false, expected_version: None,
+            state_dir: Some(dir.clone()), attempt_id: None,
+        };
+        let error = apply_update(args).unwrap_err().to_string();
+        assert!(error.contains("不支持原地更新") || error.contains("does not support in-place updates"), "{error}");
+        assert!(!dir.exists(), "refusal must precede filesystem changes");
+    }
+
+    #[tokio::test]
+    async fn mac_fallback_only_after_all_not_found() {
+        let mut m = ManifestKind::Macos("arm64").parse(&mac_fixture()).unwrap();
+        let mut legacy = m.clone();
+        legacy.target_arch = None;
+        let fallback = || async { Ok(legacy.clone()) };
+        let same = mac_check(Err(AllNotFound.into()), fallback(), "1.3.7").await.unwrap();
+        assert!(matches!(same, CheckResult::UpToDate { current } if current == "1.3.7"));
+        let newer = mac_check(Err(AllNotFound.into()), fallback(), "1.3.6").await.unwrap();
+        assert!(matches!(newer, CheckResult::ManualUpdate { version, notes, release_url }
+            if version == "1.3.7" && notes == "release notes" && release_url == mac_release_url()));
+        let missed = mac_check(Err(AllNotFound.into()), async { Err(anyhow!("raw URLs")) }, "1.3.6").await.unwrap_err();
+        assert!(missed.to_string().contains(&mac_release_url()));
+        assert!(!missed.to_string().contains("raw URLs"));
+        let never = || async { panic!("fallback must not be polled") };
+        let invalid = mac_check(Err(anyhow!("invalid signature")), never(), "1.3.6").await.unwrap_err();
+        assert_eq!(invalid.to_string(), "invalid signature");
+        assert!(matches!(mac_check(Ok(m.clone()), never(), "1.3.6").await.unwrap(), CheckResult::Available(_)));
+        m.version = "1.3.5".into();
+        assert!(matches!(mac_check(Ok(m), never(), "1.3.6").await.unwrap(), CheckResult::UpToDate { .. }));
+    }
+
+    #[test]
+    fn mac_zip_magic_rejects_invalid_or_empty_header() {
+        assert!(verify_zip_header(&mut &b"PK\x03\x04payload"[..]).is_ok());
+        for bad in [&b""[..], &b"PK\x03"[..], &b"MZfile"[..], &b"PK\x05\x06"[..]] {
+            assert!(verify_zip_header(&mut &*bad).is_err());
+        }
+    }
+
     #[test]
     fn select_newest_manifest_prefers_higher_semver() {
         let mk = |v: &str| Manifest {
+            target_arch: None,
             version: v.into(),
             sha256: "0".repeat(64),
             notes: String::new(),

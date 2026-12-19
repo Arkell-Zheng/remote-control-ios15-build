@@ -997,6 +997,26 @@ impl App {
                     format!("发现新版本 v{next} · {note}")
                 }
             }
+            UpdatePhase::ManualAvailable { version, notes, .. } => {
+                let v = version.trim_start_matches('v');
+                let mut msg = if is_en() {
+                    format!("Version v{v} is available. This release has no macOS update manifest; download it manually from Releases.")
+                } else {
+                    format!("发现新版本 v{v}，当前发布尚未提供 macOS 更新清单，请前往发布页手动下载。")
+                };
+                if let Some(note) = notes.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                    msg.push(' '); msg.push_str(note);
+                }
+                msg
+            }
+            UpdatePhase::DownloadedPackage { version, path } => {
+                let guide = if is_en() {
+                    format!("Downloaded and verified v{version}. Unzip the package and drag Remote Control.app into Applications to replace the old version.")
+                } else {
+                    format!("v{version} 安装包已下载并校验。请解压后将 Remote Control.app 拖入「应用程序」替换旧版。")
+                };
+                format!("{guide}\n{}", path.display())
+            }
             UpdatePhase::Downloading { version, done, total } => match total.filter(|&t| t > 0) {
                 Some(t) => {
                     let pct = done.saturating_mul(100) / t;
@@ -1017,7 +1037,7 @@ impl App {
             UpdatePhase::ReadyToApply(..) => tr("正在应用更新并重启…", "Applying update and restarting…").to_string(),
             UpdatePhase::Error(e) => {
                 if is_en() {
-                    format!("Update check failed: {e}")
+                    format!("Update failed: {e}")
                 } else {
                     format!("更新失败：{e}")
                 }
@@ -1033,7 +1053,7 @@ impl App {
             self.toast(Tone::Warn, format!("{e:#}"));
         }
         group(ui, |ui| {
-            Item::new(Lead::Icon(ic::INFO), &title).desc(&desc).first(true).show(ui, |ui| match &phase {
+            Item::new(Lead::Icon(ic::INFO), &title).desc(&desc).right_width(300.0).first(true).show(ui, |ui| match &phase {
                 UpdatePhase::Idle => {
                     if Btn::new(tr("检查更新", "Check for Updates")).show(ui).clicked() {
                         self.self_update.start_check(ui.ctx());
@@ -1051,7 +1071,11 @@ impl App {
                     if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() {
                         self.self_update.start_check(ui.ctx());
                     }
-                    if Btn::new(tr("立即更新", "Update Now")).look(Look::Primary).show(ui).clicked() {
+                    if cfg!(target_os = "macos") {
+                        if Btn::new(tr("下载安装包", "Download Package")).look(Look::Primary).show(ui).clicked() {
+                            self.self_update.start_download(ui.ctx(), m.clone());
+                        }
+                    } else if Btn::new(tr("立即更新", "Update Now")).look(Look::Primary).show(ui).clicked() {
                         if controlling_others {
                             self.toast(
                                 Tone::Warn,
@@ -1075,10 +1099,36 @@ impl App {
                         }
                     }
                 }
+                UpdatePhase::ManualAvailable { release_url, .. } => {
+                    if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() { self.self_update.start_check(ui.ctx()); }
+                    if Btn::new(tr("打开发布页", "Open Releases")).look(Look::Primary).show(ui).clicked()
+                        && let Err(e) = crate::doctor::open_shell_target(release_url)
+                    { self.toast(Tone::Warn, format!("{e:#}")); }
+                }
+                UpdatePhase::DownloadedPackage { path, .. } => {
+                    if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() { self.self_update.start_check(ui.ctx()); }
+                    if cfg!(target_os = "macos")
+                        && Btn::new(tr("在访达中显示", "Show in Finder")).look(Look::Primary).show(ui).clicked()
+                    {
+                        match std::process::Command::new("/usr/bin/open").arg("-R").arg("--").arg(path).spawn() {
+                            Ok(mut child) => {
+                                std::thread::spawn(move || { let _ = child.wait(); });
+                            }
+                            Err(e) => self.toast(Tone::Warn, format!("{e:#}")),
+                        }
+                    }
+                }
+                UpdatePhase::Downloading { .. } if cfg!(target_os = "macos") => {
+                    Btn::new(tr("下载中…", "Downloading…")).enabled(false).show(ui);
+                }
                 UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..) => {
                     Btn::new(tr("更新中…", "Updating…")).enabled(false).show(ui);
                 }
                 UpdatePhase::Error(_) => {
+                    if cfg!(target_os = "macos") && Btn::new(tr("打开发布页", "Open Releases")).show(ui).clicked() {
+                        let url = format!("{}/releases/latest", crate::update::GITHUB_URL);
+                        if let Err(e) = crate::doctor::open_shell_target(&url) { self.toast(Tone::Warn, format!("{e:#}")); }
+                    }
                     if Btn::new(tr("重试", "Retry")).show(ui).clicked() {
                         self.self_update.start_check(ui.ctx());
                     }

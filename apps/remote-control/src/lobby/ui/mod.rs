@@ -122,6 +122,8 @@ enum UpdatePhase {
     Checking,
     UpToDate,
     Available(crate::update::Manifest),
+    ManualAvailable { version: String, notes: String, release_url: String },
+    DownloadedPackage { version: String, path: std::path::PathBuf },
     Downloading {
         version: String,
         done: u64,
@@ -184,6 +186,8 @@ impl SelfUpdate {
                 Ok(rt) => match rt.block_on(crate::update::check()) {
                     Ok(crate::update::CheckResult::UpToDate { .. }) => UpdatePhase::UpToDate,
                     Ok(crate::update::CheckResult::Available(m)) => UpdatePhase::Available(m),
+                    Ok(crate::update::CheckResult::ManualUpdate { version, notes, release_url }) =>
+                        UpdatePhase::ManualAvailable { version, notes, release_url },
                     Err(e) => UpdatePhase::Error(format!("{e:#}")),
                 },
                 Err(e) => UpdatePhase::Error(format!("{e:#}")),
@@ -220,6 +224,8 @@ impl SelfUpdate {
                         worker_ctx.request_repaint();
                     }
                 })) {
+                    Ok(path) if cfg!(target_os = "macos") =>
+                        UpdatePhase::DownloadedPackage { version: version.clone(), path },
                     Ok(path) => UpdatePhase::ReadyToApply(path, version.clone(), manifest.sha256.clone()),
                     Err(e) => UpdatePhase::Error(format!("{e:#}")),
                 },
