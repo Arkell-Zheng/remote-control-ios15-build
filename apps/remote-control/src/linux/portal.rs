@@ -369,7 +369,8 @@ mod tests {
             let (tx, input) = mpsc::channel(2);
             let (clip, rx) = mpsc::channel(1);
             let (outbound, out) = mpsc::channel(1);
-            let (frames, _video) = mpsc::channel(1);
+            let (sender, _video) = mpsc::channel(1);
+            let frames = std::rc::Rc::new(crate::host::CaptureSink::new(sender, || false).0);
             let mut job = Job { gate, input, frames, stopped: Arc::default(), clipboard: Some(rx), outbound: Some(outbound) };
             let (pause, mut ack) = oneshot::channel();
             assert!(tx.try_send(Input::Event(Msg::ReleaseAll)).is_ok());
@@ -377,7 +378,7 @@ mod tests {
             assert!(!granted(&mut job, devices));
             assert!(job.input.is_empty() && ack.try_recv().is_ok());
             assert!(clip.is_closed() && out.is_closed());
-            assert!(!job.frames.is_closed() && !job.stopped.load(Ordering::Acquire));
+            assert!(!job.frames.frames.is_closed() && !job.stopped.load(Ordering::Acquire));
             assert!(matches!(notices.try_recv(), Ok(Msg::VirtualDisplayError { message }) if message.starts_with("View only:")));
         }
     }

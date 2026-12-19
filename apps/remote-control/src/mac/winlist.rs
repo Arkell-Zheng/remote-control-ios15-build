@@ -118,6 +118,7 @@ struct Info {
     layer: i64,
     alpha: f64,
     frame: CGRect,
+    onscreen: bool,
 }
 
 fn number(d: CFDictionaryRef, key: CFStringRef) -> Option<i64> {
@@ -173,6 +174,7 @@ fn window_list((option, relative_to): (u32, u32)) -> Vec<Info> {
                 layer: number(d, kCGWindowLayer).unwrap_or(0),
                 alpha: float(d, kCGWindowAlpha).unwrap_or(1.0),
                 frame,
+                onscreen: CFDictionaryGetValue(d, kCGWindowIsOnscreen) == kCFBooleanTrue,
             });
         }
         CFRelease(arr);
@@ -316,7 +318,11 @@ pub fn is_window_capturable(hwnd: u64) -> bool {
 
 /// The window's place on the desktop (for input), if it is still there.
 pub fn window_rect_matching_size(hwnd: u64, _cap_w: u32, _cap_h: u32) -> Option<Rect> {
-    let (x, y, w, h) = window_frame(hwnd)?;
+    let info = windows(Some(u32::try_from(hwnd).ok()?)).into_iter()
+        .find(|w| u64::from(w.id) == hwnd && w.onscreen && is_app_window(w))?;
+    let f = info.frame;
+    let (x, y) = (f.origin.x.round() as i32, f.origin.y.round() as i32);
+    let (w, h) = (f.size.width.round() as i32, f.size.height.round() as i32);
     Some(Rect { left: x, top: y, right: x + w, bottom: y + h })
 }
 

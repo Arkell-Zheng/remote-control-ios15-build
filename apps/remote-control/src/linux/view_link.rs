@@ -70,27 +70,11 @@ pub(super) enum Action {
 
 const INPUT_CAPACITY: usize = 256;
 
-// Only adjacent motion is interchangeable. A button/key, ReleaseAll or any
-// other action is an ordering barrier, including its enqueue timestamp.
-fn coalesce(last: &mut Action, incoming: &Action) -> bool {
-    let (Action::Control(old), Action::Control(new)) = (last, incoming) else {
-        return false;
-    };
-    match (&mut old.msg, &new.msg) {
-        (Msg::MouseMove { x, y }, Msg::MouseMove { x: nx, y: ny }) => (*x, *y) = (*nx, *ny),
-        (Msg::MouseDelta { dx, dy }, Msg::MouseDelta { dx: x, dy: y }) => {
-            let (Some(x), Some(y)) = (dx.checked_add(*x), dy.checked_add(*y)) else { return false };
-            (*dx, *dy) = (x, y);
-        }
-        (Msg::Wheel { delta, horizontal }, Msg::Wheel { delta: n, horizontal: h })
-            if horizontal == h && delta.signum() == n.signum() => {
-                let Some(sum) = delta.checked_add(*n) else { return false };
-                *delta = sum;
-            }
-        _ => return false,
-    }
-    old.tick_ms = new.tick_ms;
-    true
+// Merge only the tail; a key, release, or clipboard operation is an ordering barrier.
+fn coalesce(last: &Action, incoming: &mut Action) -> bool {
+    use rc_viewer::control::{InputCoalescer, WheelPolicy};
+    let (Action::Control(old), Action::Control(new)) = (last, incoming) else { return false };
+    InputCoalescer(WheelPolicy::SameDirectionChecked).merge(old, new)
 }
 
 fn motion(action: &Action) -> bool {
@@ -106,7 +90,7 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
-    pub fn send(&self, action: Action) -> bool {
+    pub fn send(&self, mut action: Action) -> bool {
         let mut q = self.queue.lock().unwrap();
         // Audio reflects the latest user choice. Do not bury a mute behind
         // input congestion or let an earlier enable turn capture back on.
@@ -116,7 +100,8 @@ impl Outbox {
             self.ready.notify_one();
             return true;
         }
-        if q.back_mut().is_some_and(|last| coalesce(last, &action)) {
+        if let Some(last) = q.back_mut() && coalesce(last, &mut action) {
+            *last = action;
             return true;
         }
         if q.len() >= INPUT_CAPACITY && !matches!(action, Action::Close) {
@@ -158,6 +143,9 @@ pub(super) async fn connect(
     ui: Shared,
     actions: Arc<Outbox>,
 ) -> Result<()> {
+    if let Some(at) = args.seconds.and_then(|s| std::time::Instant::now().checked_add(Duration::from_secs(s))) {
+        let _ = ui.proxy.send_event(Wake::Deadline(at));
+    }
     let device = net::load_key(&args.key.unwrap_or_else(net::default_key_path))?;
     let session = SecretKey::generate();
     let proof = crate::ident::issue(&device, session.public());

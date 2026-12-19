@@ -77,6 +77,7 @@ impl Drop for Session {
 #[derive(Default)]
 pub struct Decoder {
     s: Option<Session>,
+    avcc: Vec<u8>,
 }
 
 unsafe impl Send for Decoder {}
@@ -173,7 +174,9 @@ impl Decoder {
     pub fn decode(&mut self, data: &[u8], hevc: bool, key: bool) -> Result<Option<Picture>> {
         let codec = if hevc { mf::Codec::Hevc } else { mf::Codec::H264 };
         let mut params = Vec::new();
-        let mut avcc = Vec::with_capacity(data.len() + 16);
+        let avcc = &mut self.avcc;
+        avcc.clear();
+        avcc.reserve(data.len());
         for nal in mf::nal_units(data) {
             if nal.is_empty() {
                 continue;

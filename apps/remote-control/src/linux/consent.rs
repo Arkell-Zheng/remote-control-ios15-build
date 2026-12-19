@@ -27,6 +27,16 @@ pub struct Request {
 
 static LOBBY: AtomicBool = AtomicBool::new(false);
 static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+type Wake = Box<dyn Fn() + Send + Sync>;
+static WAKE: Mutex<Option<Wake>> = Mutex::new(None);
+
+pub(crate) fn on_prompt(f: Option<Wake>) {
+    *WAKE.lock().unwrap() = f;
+}
+
+fn changed() {
+    if let Some(wake) = WAKE.lock().unwrap().as_ref() { wake(); }
+}
 
 pub fn lobby_visible(visible: bool) {
     LOBBY.store(visible, Ordering::Release);
@@ -55,16 +65,43 @@ impl Drop for PendingAnswer {
         if pending.as_ref().is_some_and(|r| r.reply.is_closed()) {
             pending.take();
         }
+        drop(pending);
+        changed();
     }
 }
 
-async fn still_unlocked() -> Result<(), Approval> {
-    match crate::wayland::unlocked().await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Approval::Locked),
+async fn monitored(peer: &str, id: Option<EndpointId>, purpose: &str, preview: Option<&str>) -> Approval {
+    let login = match crate::wayland::Login::connect().await {
+        Ok(login) => login,
         Err(e) => {
-            crate::log!("desktop: cannot verify lock during approval: {e:#}");
-            Err(Approval::SessionUnavailable)
+            crate::log!("desktop: cannot monitor local approval: {e:#}");
+            return Approval::SessionUnavailable;
+        }
+    };
+    let active = async || match login.active().await {
+        Ok(true) => Approval::Allowed,
+        Ok(false) => Approval::Locked,
+        Err(e) => {
+            crate::log!("desktop: cannot verify local approval: {e:#}");
+            Approval::SessionUnavailable
+        }
+    };
+    match active().await {
+        Approval::Allowed => {}
+        other => return other,
+    }
+    tokio::select! {
+        biased;
+        revoked = login.revoked() => match revoked {
+            Err(e) if e.is::<crate::wayland::Locked>() => Approval::Locked,
+            other => {
+                crate::log!("desktop: lost approval monitor: {other:?}");
+                Approval::SessionUnavailable
+            }
+        },
+        answer = ask(peer, id, purpose, preview) => match answer {
+            Approval::Allowed => active().await,
+            other => other,
         }
     }
 }
@@ -87,23 +124,12 @@ async fn ask(peer: &str, peer_id: Option<EndpointId>, purpose: &str, preview: Op
             *pending = Some(Request { peer: peer.to_owned(), peer_id, purpose, reply });
         }
         let mut answer = PendingAnswer(answer);
-        loop {
-            tokio::select! {
-                reply = &mut answer.0 => return match reply {
-                    Ok(true) if lobby_active() => Approval::Allowed,
-                    Ok(false) => Approval::Denied,
-                    _ => Approval::NoAnswer,
-                },
-                _ = tokio::time::sleep(Duration::from_millis(300)) => {
-                    if !lobby_active() {
-                        return Approval::NoAnswer;
-                    }
-                    if let Err(rejection) = still_unlocked().await {
-                        return rejection;
-                    }
-                }
-            }
-        }
+        changed();
+        return match (&mut answer.0).await {
+            Ok(true) if lobby_active() => Approval::Allowed,
+            Ok(false) => Approval::Denied,
+            _ => Approval::NoAnswer,
+        };
     }
 
     if preview.is_some() { return Approval::Unavailable; }
@@ -122,26 +148,16 @@ async fn ask(peer: &str, peer_id: Option<EndpointId>, purpose: &str, preview: Op
             return Approval::Unavailable;
         }
     };
-    loop {
-        tokio::select! {
-            status = child.wait() => return match status {
-                Ok(status) if status.success() => Approval::Allowed,
-                Ok(status) if status.code() == Some(1) => Approval::Denied,
-                Ok(status) => {
-                    crate::log!("desktop: zenity exited unexpectedly: {status}");
-                    Approval::Unavailable
-                }
-                Err(e) => {
-                    crate::log!("desktop: waiting for zenity failed: {e}");
-                    Approval::Unavailable
-                }
-            },
-            _ = tokio::time::sleep(Duration::from_millis(300)) => {
-                // kill_on_drop also dismisses the dialog on a lock or lost session.
-                if let Err(rejection) = still_unlocked().await {
-                    return rejection;
-                }
-            }
+    match child.wait().await {
+        Ok(status) if status.success() => Approval::Allowed,
+        Ok(status) if status.code() == Some(1) => Approval::Denied,
+        Ok(status) => {
+            crate::log!("desktop: zenity exited unexpectedly: {status}");
+            Approval::Unavailable
+        }
+        Err(e) => {
+            crate::log!("desktop: waiting for zenity failed: {e}");
+            Approval::Unavailable
         }
     }
 }
@@ -206,7 +222,7 @@ pub(super) async fn approved_for_device(conn: &Connection, peer: &str, peer_id: 
     tokio::select! {
         biased;
         _ = conn.closed() => Approval::NoAnswer,
-        a = tokio::time::timeout(Duration::from_secs(30), ask(peer, Some(peer_id), purpose, None)) => a.unwrap_or(Approval::NoAnswer),
+        a = tokio::time::timeout(Duration::from_secs(30), monitored(peer, Some(peer_id), purpose, None)) => a.unwrap_or(Approval::NoAnswer),
     }
 }
 
@@ -214,7 +230,7 @@ pub(super) async fn approved_with_preview(conn: &Connection, peer: &str, purpose
     tokio::select! {
         biased;
         _ = conn.closed() => false,
-        a = tokio::time::timeout(Duration::from_secs(30), ask(peer, None, purpose, preview)) => {
+        a = tokio::time::timeout(Duration::from_secs(30), monitored(peer, None, purpose, preview)) => {
             a.is_ok_and(|answer| answer == Approval::Allowed)
         }
     }

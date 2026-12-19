@@ -12,7 +12,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
@@ -117,16 +117,13 @@ fn point_in_rect(rect: &crate::macsys::Rect, x: f64, y: f64) -> bool {
         && y < rect.bottom as f64
 }
 
-/// Pixels per point of the display the pointer is on.
-fn scale_at(x: f64, y: f64) -> f64 {
-    for d in crate::macsys::active_displays() {
+/// Refresh display geometry independently from the much faster cursor sampler.
+fn display_scales() -> Vec<(crate::macsys::Rect, f64)> {
+    crate::macsys::active_displays().into_iter().filter_map(|d| {
         let b = crate::macsys::display_bounds(d);
-        if point_in_rect(&b, x, y) {
-            let (pw, _) = crate::macsys::display_pixels(d);
-            return if b.width() > 0 { pw as f64 / b.width() as f64 } else { 1.0 };
-        }
-    }
-    1.0
+        let (pixels, _) = crate::macsys::display_pixels(d);
+        (b.width() > 0 && pixels > 0).then(|| (b, pixels as f64 / b.width() as f64))
+    }).collect()
 }
 
 /// Host side, on its own thread until `sh.stop`. `_caps`: the viewer's; a
@@ -166,6 +163,14 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
     let mut last_key: Option<(usize, u64)> = None;
     let mut last_meta: Option<u8> = None;
     let mut last_pos: Option<(f64, f64)> = None;
+    // Missing SPI only disables the shortcut; never hide cursor changes.
+    let seed = unsafe {
+        let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"CGSCurrentCursorSeed".as_ptr());
+        (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> u32>(ptr))
+    };
+    let mut last_seed = None;
+    let mut scales = Vec::new();
+    let mut refresh_scales = Instant::now();
     let mut shown = false;
     let mut last_norm: Option<(u16, u16)> = None;
     let mut shapes_sent = 0u64;
@@ -235,7 +240,15 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
                 break;
             }
         }
-        let scale = scale_at(x, y);
+        if Instant::now() >= refresh_scales {
+            scales = display_scales();
+            refresh_scales = Instant::now() + Duration::from_secs(1);
+        }
+        let scale = scales.iter().find(|(b, _)| point_in_rect(b, x, y)).map_or(1.0, |(_, s)| *s);
+        let signature = seed.map(|f| (unsafe { f() }, scale.to_bits()));
+        if last_key.is_some() && signature.is_some() && signature == last_seed {
+            continue;
+        }
         known(scale, &mut kinds);
         let img = autoreleasepool(|_| {
             // We send the system-wide cursor separately, not composited into ScreenCaptureKit frames.
@@ -249,6 +262,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
             })
         });
         let Some(img) = img else { continue };
+        last_seed = signature;
         let hash = digest(&img);
         let key = (img.width as usize, hash);
         if last_key == Some(key) {

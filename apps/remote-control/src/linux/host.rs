@@ -30,6 +30,8 @@ mod share;
 
 use consent::Approval;
 pub use consent::{Request, lobby_active, lobby_visible, take_request};
+#[cfg(feature = "desktop")]
+pub(crate) use consent::on_prompt;
 
 pub fn file_approval_available() -> bool {
     Display::current().is_ok()
@@ -195,6 +197,28 @@ pub struct Frame {
     pub height: u32,
     pub stride: usize,
     pub bgra: Vec<u8>,
+}
+
+/// Single capture producer. The encoder returns raw buffers after consuming a frame.
+pub(crate) struct CaptureSink {
+    pub frames: mpsc::Sender<Frame>,
+    pub paused: Box<dyn Fn() -> bool + Send + Sync>,
+    pub pool: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+impl CaptureSink {
+    pub fn new(frames: mpsc::Sender<Frame>, paused: impl Fn() -> bool + Send + Sync + 'static)
+        -> (Self, std::sync::mpsc::SyncSender<Vec<u8>>)
+    {
+        let (recycle, pool) = std::sync::mpsc::sync_channel(3);
+        (Self { frames, paused: Box::new(paused), pool }, recycle)
+    }
+
+    pub fn pixels(mut buffer: Vec<u8>, len: usize) -> Vec<u8> {
+        buffer.resize(len + 16, 0);
+        buffer[len..].fill(0); // A smaller frame may have reused a larger image.
+        buffer
+    }
 }
 
 struct Lease {
@@ -460,7 +484,7 @@ struct Channels {
     output: Arc<OutputFence>,
     gate: InputGate,
     response: mpsc::Sender<Msg>,
-    quality: watch::Sender<Quality>,
+    quality: watch::Sender<media::Settings>,
     key: Arc<AtomicBool>,
     audio: watch::Sender<bool>,
     audio_wanted: AtomicBool,
@@ -485,7 +509,7 @@ async fn stream(
     let (incoming, transfers) = mpsc::channel(4);
     let (audio, listen) = watch::channel(false);
     let (response, messages) = mpsc::channel(32);
-    let (settings, updates) = watch::channel(quality);
+    let (settings, updates) = watch::channel(media::Settings { quality, ..Default::default() });
     let key = Arc::new(AtomicBool::new(true));
     let tx = VideoTx::start(
         conn.clone(),
@@ -540,6 +564,8 @@ async fn stream(
     let target_fps = Arc::new(AtomicU32::new(60));
     let capture_fps = target_fps.clone();
     let send_clip = access.clipboard.then_some(clipboard);
+    let pause = tx.clone();
+    let (frame_tx, recycle) = CaptureSink::new(frame_tx, move || pause.is_paused());
     let capture = tokio::task::spawn_blocking(move || match access.display {
         #[cfg(not(feature = "wayland-host"))]
         Display::Wayland => unreachable!("Wayland hosting rejected before consent"),
@@ -575,7 +601,7 @@ async fn stream(
         output: lease.output.clone(),
         response,
     };
-    let video = tokio::task::spawn_blocking(move || encoder.run(frames, updates));
+    let video = tokio::task::spawn_blocking(move || encoder.run(frames, updates, recycle));
     tokio::select! {
         biased;
         _ = conn.closed() => Ok(()),
@@ -789,8 +815,11 @@ async fn handle(
     match msg {
         Msg::Ping { t_us } => ch.response.send(Msg::Pong { t_us }).await?,
         Msg::RequestKeyframe => ch.key.store(true, Ordering::Release),
+        Msg::SetCodec { hevc, yuv444, epoch } => {
+            ch.quality.send_if_modified(|s| s.codec.update(hevc, yuv444, epoch));
+        }
         Msg::Quality(q) => {
-            ch.quality.send_replace(q);
+            ch.quality.send_modify(|s| s.quality = q);
         }
         Msg::Throttle { fps } => {
             let away = fps == proto::THROTTLE_AWAY;
@@ -1005,7 +1034,7 @@ mod tests {
             output: Default::default(),
             gate: InputGate::new(true, response.clone()),
             response,
-            quality: watch::channel(Quality::default()).0,
+            quality: watch::channel(media::Settings::default()).0,
             key: Default::default(),
             audio: watch::channel(false).0,
             audio_wanted: AtomicBool::new(false),
