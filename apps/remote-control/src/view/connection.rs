@@ -375,7 +375,7 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
     }
     #[cfg(windows)]
     let hevc = {
-        let init_gpu = || mf::init_thread().and_then(|()| Gpu::default_adapter());
+        let init_gpu = || { mf::init_thread()?; Gpu::default_adapter() };
         match a.hevc_caps {
             Some(raw) => {
                 let worker = std::thread::spawn(move || match init_gpu() {

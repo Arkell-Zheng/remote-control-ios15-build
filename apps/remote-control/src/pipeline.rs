@@ -964,7 +964,7 @@ impl Recovery {
 pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>)
     -> Result<()>
 {
-    mf::init_thread().context(CaptureFailed("Media Foundation initialization failed"))?;
+    mf::init_thread().map_err(|e| anyhow::Error::new(e).context(CaptureFailed(e.host_reason())))?;
     let _boost = StreamingBoost::enter();
     let _display_awake = crate::power::DisplayAwakeGuard::enter();
     // Keep the machine and its screen awake while someone is connected.

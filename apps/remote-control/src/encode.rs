@@ -199,7 +199,7 @@ pub fn encoder_name(luid: LUID, codec: Codec) -> Option<String> {
     if crate::qsv::is_available(luid) {
         return Some(format!("Intel QSV {} (oneVPL)", codec.name()));
     }
-    let _ = mf::init_thread();
+    mf::init_thread().ok()?;
     let mf_name = find_encoders(luid, codec).ok()?.first().map(mf::friendly_name)?;
     Some(mf_name)
 }
@@ -385,7 +385,7 @@ impl Encoder {
                 crate::log!("encoder setting {n} = {v}: {}", r.map_or_else(|e| format!("refused ({e})"), |_| "taken".into()));
             }
 
-            let out = MFCreateMediaType()?;
+            let out = mf::create_media_type()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             out.SetGUID(&MF_MT_SUBTYPE, &opts.codec.subtype())?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
@@ -471,7 +471,7 @@ impl Encoder {
                 let _ = mf::set_u32(c, &CODECAPI_AVEncCommonQualityVsSpeed, 0);
             }
 
-            let out = MFCreateMediaType()?;
+            let out = mf::create_media_type()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
@@ -842,8 +842,8 @@ impl SwMfEncoder {
                 let alloc_sample = if self.provides_samples {
                     None
                 } else {
-                    let s = MFCreateSample()?;
-                    let b = MFCreateMemoryBuffer(self.out_buf_size)?;
+                    let s = mf::create_sample()?;
+                    let b = mf::create_memory_buffer(self.out_buf_size)?;
                     s.AddBuffer(&b)?;
                     Some(s)
                 };

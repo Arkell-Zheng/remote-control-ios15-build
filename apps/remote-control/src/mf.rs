@@ -1,6 +1,8 @@
 //! Media Foundation helpers shared by the encoder and decoder.
 
-use std::sync::Once;
+mod api;
+use api::{MfApi, MfInitError};
+use std::ffi::c_void;
 
 use anyhow::{Context, Result};
 use windows::{
@@ -9,28 +11,44 @@ use windows::{
         Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
         Media::MediaFoundation::{
             ICodecAPI, IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
-            IMFTransform, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-            MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup, MFTEnum2,
+            IMFTransform, MFMediaType_Video,
             MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_SET_D3D_MANAGER,
-            MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC, MF_VERSION,
+            MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC,
         },
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree},
             Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4, VT_UI8},
         },
     },
-    core::{GUID, Interface, PWSTR},
+    core::{BOOL, GUID, HRESULT, Interface, PWSTR, Type},
 };
 
 /// COM (multithreaded) for this thread, Media Foundation for the process.
-pub fn init_thread() -> Result<()> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    static START: Once = Once::new();
-    let mut r = Ok(());
-    START.call_once(|| r = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.context("MFStartup"));
-    r
+pub(crate) fn init_thread() -> Result<(), MfInitError> {
+    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    MfApi::get().map(|_| ())
+}
+
+// The factory must return one owned reference of the requested interface type.
+unsafe fn com<T: Interface>(make: impl FnOnce(*mut *mut c_void) -> HRESULT) -> windows::core::Result<T> {
+    let mut raw = std::ptr::null_mut();
+    make(&mut raw).ok()?;
+    unsafe { T::from_abi(raw) }
+}
+
+pub fn create_sample() -> Result<IMFSample> {
+    let api = MfApi::get()?;
+    unsafe { com(|out| (api.sample)(out)) }.context("MFCreateSample")
+}
+
+pub fn create_media_type() -> Result<IMFMediaType> {
+    let api = MfApi::get()?;
+    unsafe { com(|out| (api.media_type)(out)) }.context("MFCreateMediaType")
+}
+
+pub fn create_memory_buffer(size: u32) -> Result<IMFMediaBuffer> {
+    let api = MfApi::get()?;
+    unsafe { com(|out| (api.memory_buffer)(size, out)) }.context("MFCreateMemoryBuffer")
 }
 
 fn variant(vt: windows::Win32::System::Variant::VARENUM, val: VARIANT_0_0_0) -> VARIANT {
@@ -103,9 +121,8 @@ pub fn range(codec: &ICodecAPI, key: &GUID) -> Option<(u64, u64, u64)> {
 pub fn attach_device(mft: &IMFTransform, device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
     unsafe {
         let mut token = 0u32;
-        let mut mgr = None;
-        MFCreateDXGIDeviceManager(&mut token, &mut mgr).context("MFCreateDXGIDeviceManager")?;
-        let mgr: IMFDXGIDeviceManager = mgr.context("no device manager")?;
+        let api = MfApi::get()?;
+        let mgr: IMFDXGIDeviceManager = com(|out| (api.device_manager)(&mut token, out)).context("MFCreateDXGIDeviceManager")?;
         mgr.ResetDevice(device, token).context("ResetDevice")?;
         mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize).context("SET_D3D_MANAGER")?;
         Ok(mgr)
@@ -118,8 +135,10 @@ pub fn pack(hi: u32, lo: u32) -> u64 {
 
 pub fn sample_from_texture(tex: &ID3D11Texture2D, time_100ns: i64, dur_100ns: i64) -> Result<IMFSample> {
     unsafe {
-        let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false).context("MFCreateDXGISurfaceBuffer")?;
-        let s = MFCreateSample()?;
+        let api = MfApi::get()?;
+        let buf: IMFMediaBuffer = com(|out| (api.surface_buffer)(&ID3D11Texture2D::IID, tex.as_raw(), 0, BOOL(0), out))
+            .context("MFCreateDXGISurfaceBuffer")?;
+        let s = create_sample()?;
         s.AddBuffer(&buf)?;
         s.SetSampleTime(time_100ns)?;
         s.SetSampleDuration(dur_100ns)?;
@@ -129,13 +148,13 @@ pub fn sample_from_texture(tex: &ID3D11Texture2D, time_100ns: i64, dur_100ns: i6
 
 pub fn sample_from_bytes(data: &[u8], time_100ns: i64) -> Result<IMFSample> {
     unsafe {
-        let buf: IMFMediaBuffer = MFCreateMemoryBuffer(data.len() as u32)?;
+        let buf: IMFMediaBuffer = create_memory_buffer(data.len() as u32)?;
         let mut p = std::ptr::null_mut();
         buf.Lock(&mut p, None, None)?;
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         buf.Unlock()?;
         buf.SetCurrentLength(data.len() as u32)?;
-        let s = MFCreateSample()?;
+        let s = create_sample()?;
         s.AddBuffer(&buf)?;
         s.SetSampleTime(time_100ns)?;
         Ok(s)
@@ -210,21 +229,20 @@ pub fn find_mfts(category: GUID, flags: MFT_ENUM_FLAG, input: GUID, output: GUID
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: input };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: output };
-        let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 1)?;
-        let attrs: IMFAttributes = attrs.context("no attributes")?;
+        let api = MfApi::get()?;
+        let attrs: IMFAttributes = com(|out| (api.attributes)(out, 1)).context("MFCreateAttributes")?;
         if let Some(luid) = luid {
             let b = std::slice::from_raw_parts(&luid as *const LUID as *const u8, size_of::<LUID>());
             attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, b)?;
         }
-        let mut pp: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut pp: *mut *mut c_void = std::ptr::null_mut();
         let mut n = 0u32;
-        MFTEnum2(category, flags, Some(&input), Some(&output), &attrs, &mut pp, &mut n).context("MFTEnum2")?;
+        (api.enum_mfts)(category, flags.0 as u32, &input, &output, attrs.as_raw(), &mut pp, &mut n).ok().context("MFTEnum2")?;
+        anyhow::ensure!(n == 0 || !pp.is_null(), "MFTEnum2 returned a count without an array");
         let mut out = Vec::new();
         for i in 0..n as usize {
-            if let Some(a) = std::ptr::read(pp.add(i)) {
-                out.push(a);
-            }
+            let raw = *pp.add(i);
+            if !raw.is_null() { out.push(IMFActivate::from_raw(raw)); }
         }
         if !pp.is_null() {
             CoTaskMemFree(Some(pp as *const _));

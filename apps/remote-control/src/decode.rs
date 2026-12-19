@@ -257,8 +257,8 @@ impl Decoder {
             unsafe {
                 let provided = match &self.mode {
                     Mode::Software { provides_samples: false, out_buf_size, .. } => {
-                        let s = MFCreateSample()?;
-                        let b = MFCreateMemoryBuffer(*out_buf_size)?;
+                        let s = mf::create_sample()?;
+                        let b = mf::create_memory_buffer(*out_buf_size)?;
                         s.AddBuffer(&b)?;
                         Some(s)
                     }
@@ -390,7 +390,7 @@ impl Decoder {
 
 unsafe fn set_input_type(mft: &IMFTransform, width: u32, height: u32, codec: Codec) -> Result<()> {
     unsafe {
-        let input = MFCreateMediaType()?;
+        let input = mf::create_media_type()?;
         input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         input.SetGUID(&MF_MT_SUBTYPE, &codec.subtype())?;
         input.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;

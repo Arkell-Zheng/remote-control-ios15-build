@@ -516,13 +516,9 @@ fn attach_parent_console() {
 fn setup_process() {}
 
 #[cfg(windows)]
-fn setup_process() {
-    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-    unsafe {
-        // Real pixels everywhere: capture sizes, window sizes, pointer positions.
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
-}
+mod dpi_init;
+#[cfg(windows)]
+use dpi_init::setup_process;
 
 fn main() -> Result<()> {
     #[cfg(windows)]

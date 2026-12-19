@@ -6,16 +6,19 @@
 
 use std::{
     collections::HashSet,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use crate::proto::{MAX_TOUCH_CONTACTS, TouchFrame, TouchPhase};
+use windows::core::{BOOL, s, w};
 use windows::Win32::{
     Foundation::{POINT, RECT},
     Graphics::Gdi::ClientToScreen,
+    System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
     UI::{
         Controls::{
-            CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
+            HSYNTHETICPOINTERDEVICE, POINTER_FEEDBACK_MODE,
             POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
         },
         Input::{
@@ -28,7 +31,7 @@ use windows::Win32::{
                 MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_NUMLOCK,
             },
             Pointer::{
-                InjectSyntheticPointerInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
+                POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
                 POINTER_FLAG_INRANGE, POINTER_FLAG_PRIMARY, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO,
                 POINTER_FLAGS, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
             },
@@ -36,11 +39,52 @@ use windows::Win32::{
         WindowsAndMessaging::{
             GetClassNameW, GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, MSG,
             PM_NOREMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE, PEN_MASK_NONE,
-            PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN,
+            POINTER_INPUT_TYPE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN,
             SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, XBUTTON1, XBUTTON2,
         },
     },
 };
+
+struct PointerApi {
+    create: unsafe extern "system" fn(POINTER_INPUT_TYPE, u32, POINTER_FEEDBACK_MODE) -> HSYNTHETICPOINTERDEVICE,
+    inject: unsafe extern "system" fn(HSYNTHETICPOINTERDEVICE, *const POINTER_TYPE_INFO, u32) -> BOOL,
+    destroy: unsafe extern "system" fn(HSYNTHETICPOINTERDEVICE),
+}
+
+impl PointerApi {
+    fn get() -> Option<&'static Self> {
+        static API: OnceLock<Option<PointerApi>> = OnceLock::new();
+        API.get_or_init(|| {
+            let api = unsafe {
+                GetModuleHandleW(w!("user32.dll")).ok().and_then(|lib| Some(Self {
+                    create: std::mem::transmute(GetProcAddress(lib, s!("CreateSyntheticPointerDevice"))?),
+                    inject: std::mem::transmute(GetProcAddress(lib, s!("InjectSyntheticPointerInput"))?),
+                    destroy: std::mem::transmute(GetProcAddress(lib, s!("DestroySyntheticPointerDevice"))?),
+                }))
+            };
+            if api.is_none() { crate::log!("input: native touch/pen unavailable; use mouse mode"); }
+            api
+        }).as_ref()
+    }
+
+    fn device(&'static self, kind: POINTER_INPUT_TYPE, count: u32) -> windows::core::Result<PointerDevice> {
+        let raw = unsafe { (self.create)(kind, count, POINTER_FEEDBACK_DEFAULT) };
+        if raw.is_invalid() { return Err(windows::core::Error::from_thread()); }
+        Ok(PointerDevice { raw, api: self })
+    }
+}
+
+// Copies borrow the device; only the owner taking it out of Injector may destroy it.
+#[derive(Clone, Copy)]
+struct PointerDevice { raw: HSYNTHETICPOINTERDEVICE, api: &'static PointerApi }
+
+impl PointerDevice {
+    fn inject(&self, inputs: &[POINTER_TYPE_INFO]) -> windows::core::Result<()> {
+        unsafe { (self.api.inject)(self.raw, inputs.as_ptr(), inputs.len() as u32).ok() }
+    }
+
+    unsafe fn destroy(self) { unsafe { (self.api.destroy)(self.raw) } }
+}
 
 // A fallback pen may release only a left button it pressed. MOVE may be the
 // first contact packet after a stream starts; hover never changes the hold.
@@ -67,8 +111,8 @@ pub struct Injector {
     keys: HashSet<u16>,
     extra_info: usize,
     buttons: [bool; 5],
-    pen_device: Option<Option<HSYNTHETICPOINTERDEVICE>>,
-    touch_device: Option<HSYNTHETICPOINTERDEVICE>,
+    pen_device: Option<Option<PointerDevice>>,
+    touch_device: Option<PointerDevice>,
     touch_slots: TouchSlots,
     touch_log_at: [Option<Instant>; 3],
     touch_commit_at: Option<Instant>,
@@ -372,7 +416,7 @@ impl Injector {
             self.cancel_touch("flush_no_active_slots");
             return;
         }
-        let result = unsafe { InjectSyntheticPointerInput(dev, &inputs[..count]) };
+        let result = dev.inject(&inputs[..count]);
         let site = if committing { "commit_update" } else { "heartbeat_update" };
         if self.touch_update_submitted(result, site) && committing {
             std::thread::sleep(TOUCH_POST_COMMIT_GAP);
@@ -410,11 +454,11 @@ impl Injector {
                 let contacts: Vec<_> = self.touch_slots.iter().enumerate().filter_map(|(id, p)| {
                     p.map(|p| touch_input(id, POINTER_FLAG_CANCELED | POINTER_FLAG_UP, p))
                 }).collect();
-                if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &contacts) } {
+                if let Err(e) = dev.inject(&contacts) {
                     self.touch_log(TouchLog::Inject, "cancel", Some(&e));
                 }
             }
-            unsafe { DestroySyntheticPointerDevice(dev) };
+            unsafe { dev.destroy() };
         }
         self.touch_slots.fill(None);
         self.touch_commit_at = None;
@@ -422,6 +466,7 @@ impl Injector {
     }
 
     pub fn touch(&mut self, frame: &TouchFrame, not_ready: &impl Fn(RECT) -> Option<&'static str>) {
+        let Some(api) = PointerApi::get() else { return; };
         let invalid = if frame.contacts().is_empty() {
             Some("empty_frame")
         } else if self.display.right <= self.display.left || self.display.bottom <= self.display.top {
@@ -475,7 +520,7 @@ impl Injector {
         };
         let has_down = frame.contacts().iter().any(|c| c.phase == TouchPhase::Down);
         if self.touch_device.is_none() {
-            match unsafe { CreateSyntheticPointerDevice(PT_TOUCH, MAX_TOUCH_CONTACTS as u32, POINTER_FEEDBACK_DEFAULT) } {
+            match api.device(PT_TOUCH, MAX_TOUCH_CONTACTS as u32) {
                 Ok(dev) => self.touch_device = Some(dev),
                 Err(e) => {
                     self.touch_log(TouchLog::Create, "create_device", Some(&e));
@@ -491,7 +536,7 @@ impl Injector {
         let simultaneous = !was_touching && frame.contacts().len() > 1;
         if simultaneous {
             let id = usize::from(frame.contacts()[0].id);
-            if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &inputs[..1]) } {
+            if let Err(e) = dev.inject(&inputs[..1]) {
                 self.touch_log(TouchLog::Inject, "first_down", Some(&e));
                 self.cancel_touch_if_safe();
                 return;
@@ -512,7 +557,7 @@ impl Injector {
             }
         }
 
-        let result = unsafe { InjectSyntheticPointerInput(dev, &inputs[..frame.contacts().len()]) };
+        let result = dev.inject(&inputs[..frame.contacts().len()]);
         match result {
             Ok(()) => {
                 self.touch_slots = next;
@@ -525,14 +570,12 @@ impl Injector {
         }
     }
 
-    fn ensure_pen_device(&mut self) -> Option<HSYNTHETICPOINTERDEVICE> {
+    fn ensure_pen_device(&mut self) -> Option<PointerDevice> {
         if let Some(dev) = self.pen_device {
             return dev;
         }
         follow_desktop(true);
-        let dev = unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) }
-            .ok()
-            .filter(|h| !h.is_invalid());
+        let dev = PointerApi::get().and_then(|api| api.device(PT_PEN, 1).ok());
         if dev.is_some() {
             crate::log!("input: initialized CreateSyntheticPointerDevice(PT_PEN)");
         }
@@ -559,7 +602,7 @@ impl Injector {
             && !self.pen_down
             && let Some(Some(dev)) = self.pen_device.take()
         {
-            unsafe { DestroySyntheticPointerDevice(dev) };
+            unsafe { dev.destroy() };
         }
     }
 
@@ -626,9 +669,9 @@ impl Injector {
             },
         };
         follow_desktop(false);
-        if unsafe { InjectSyntheticPointerInput(dev, &[info]) }.is_err() {
+        if dev.inject(&[info]).is_err() {
             follow_desktop(true);
-            if let Err(error) = unsafe { InjectSyntheticPointerInput(dev, &[info]) } {
+            if let Err(error) = dev.inject(&[info]) {
                 let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if count.is_power_of_two() { crate::log!("pen input refused by Windows ({count} times): {error}"); }
                 return;
@@ -809,7 +852,7 @@ impl Injector {
                     },
                 },
             };
-            let _ = unsafe { InjectSyntheticPointerInput(dev, &[info]) };
+            let _ = dev.inject(&[info]);
             self.pen_down = false;
         }
         for scan in std::mem::take(&mut self.keys) {
@@ -840,7 +883,7 @@ impl Drop for Injector {
     fn drop(&mut self) {
         self.release_all("drop");
         if let Some(Some(dev)) = self.pen_device.take() {
-            unsafe { DestroySyntheticPointerDevice(dev) };
+            unsafe { dev.destroy() };
         }
     }
 }

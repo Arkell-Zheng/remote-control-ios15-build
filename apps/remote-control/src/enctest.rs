@@ -292,7 +292,7 @@ fn probe_444(gpu: &Gpu) {
                     attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
                 }
                 let _mgr = mf::attach_device(&mft, &gpu.device)?;
-                let out = MFCreateMediaType()?;
+                let out = mf::create_media_type()?;
                 out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                 out.SetGUID(&MF_MT_SUBTYPE, &c.subtype())?;
                 out.SetUINT32(&MF_MT_AVG_BITRATE, 20_000_000)?;
