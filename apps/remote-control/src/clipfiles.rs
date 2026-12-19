@@ -574,35 +574,56 @@ where
     result
 }
 
-/// macOS paste: the whole file `index` of the other side's copy into `dest`
-/// (made anew), with its last write time. Blocks until it is all there.
+/// Copy a file into a newly-created local staging file on the clipboard worker.
 #[cfg(target_os = "macos")]
-pub fn fetch_file(src: &Source, index: u32, entry: &Entry, dest: &Path) -> Result<()> {
-    use std::io::Write as _;
-    let mut f = std::fs::File::create(dest).with_context(|| dest.display().to_string())?;
+pub fn fetch_file(
+    src: &Source, index: u32, entry: &Entry, dest: &Path,
+    deadline: tokio::time::Instant, cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create_new(dest).with_context(|| dest.display().to_string())?;
     src.rt.block_on(async {
-        let (mut recv, mut left) = tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, index, 0)).await??;
-        let mut buf = vec![0u8; CHUNK];
-        while left > 0 {
-            let want = buf.len().min(left as usize);
-            match tokio::time::timeout(READ_TIMEOUT, recv.read(&mut buf[..want])).await? {
-                Ok(Some(k)) => {
-                    f.write_all(&buf[..k])?;
-                    left -= k as u64;
-                }
-                Ok(None) => bail!("the transfer ended {left} bytes early"),
-                Err(e) => return Err(anyhow!(e)),
-            }
+        let (mut recv, mut left) = paste_step(deadline, cancel, open(&src.conn, src.seq, index, 0)).await?;
+        anyhow::ensure!(left == entry.size, "clipboard size changed (expected {}, got {left})", entry.size);
+        let mut buf = vec![0; CHUNK];
+        while left != 0 {
+            let want = left.min(CHUNK as u64) as usize;
+            let n = paste_step(deadline, cancel, recv.read(&mut buf[..want])).await?
+                .filter(|&n| n != 0).context("clipboard file ended early")?;
+            file.write_all(&buf[..n])?;
+            left -= n as u64;
         }
         anyhow::Ok(())
     })?;
-    // FILETIME (100 ns since 1601) to Unix time.
-    const UNIX_1601: u64 = 116_444_736_000_000_000;
-    if entry.mtime > UNIX_1601 {
-        let t = UNIX_EPOCH + Duration::from_nanos((entry.mtime - UNIX_1601) * 100);
-        let _ = f.set_modified(t);
+    set_paste_mtime(&file, entry.mtime)
+}
+
+#[cfg(target_os = "macos")]
+fn set_paste_mtime(file: &std::fs::File, mtime: u64) -> Result<()> {
+    if mtime == 0 { return Ok(()); } // absent
+    const EPOCH: u64 = 116_444_736_000_000_000;
+    let ticks = mtime.abs_diff(EPOCH);
+    let delta = Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32);
+    let time = if mtime < EPOCH { UNIX_EPOCH.checked_sub(delta) } else { UNIX_EPOCH.checked_add(delta) }
+        .context("clipboard mtime is not representable")?;
+    file.set_modified(time).context("preserving staged file mtime")
+}
+
+/// Cancellation interrupts a pending QUIC open/read, not just the space between files.
+#[cfg(target_os = "macos")]
+pub(crate) async fn paste_step<T, E: Into<anyhow::Error>>(
+    deadline: tokio::time::Instant, cancel: &mut tokio::sync::watch::Receiver<bool>,
+    op: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    let end = deadline.min(tokio::time::Instant::now() + READ_TIMEOUT);
+    anyhow::ensure!(!*cancel.borrow(), "clipboard transfer cancelled");
+    anyhow::ensure!(tokio::time::Instant::now() < end, "clipboard transfer timed out");
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|v| *v) => bail!("clipboard transfer cancelled"),
+        _ = tokio::time::sleep_until(end) => bail!("clipboard transfer timed out"),
+        result = op => result.map_err(Into::into),
     }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -977,6 +998,42 @@ impl IDataObject_Impl for FilesData_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fetched_file_preserves_filetime_and_leaves_absent_time_unchanged() -> Result<()> {
+        struct TestFile(PathBuf);
+        impl Drop for TestFile { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        let path = TestFile(std::env::temp_dir().join(format!("rc-clip-mtime-{}", getrandom::u64().unwrap())));
+        let mut file = std::fs::File::create_new(&path.0)?;
+        std::io::Write::write_all(&mut file, b"complete")?;
+        let delta = Duration::new(1_700_000_000, 123_456_700);
+        set_paste_mtime(&file, 116_444_736_000_000_000 + 17_000_000_001_234_567)?;
+        assert_eq!(file.metadata()?.modified()?, UNIX_EPOCH + delta);
+        set_paste_mtime(&file, 0)?;
+        assert_eq!(std::fs::metadata(&path.0)?.modified()?, UNIX_EPOCH + delta);
+
+        // 1969-12-31 23:59:58.5, including the borrow across the epoch.
+        let pre_epoch = UNIX_EPOCH - Duration::from_millis(1500);
+        set_paste_mtime(&file, 116_444_736_000_000_000 - 15_000_000)?;
+        assert_eq!(file.metadata()?.modified()?, pre_epoch);
+
+        // Filesystems differ on far-future mtimes (store, clamp, or reject).
+        // Compare with a native write of the independently decomposed maximum.
+        let far = UNIX_EPOCH + Duration::new(1_833_029_933_770, 955_161_500);
+        let native = file.set_modified(far);
+        let observed = file.metadata()?.modified()?;
+        file.set_modified(pre_epoch)?;
+        match (native, set_paste_mtime(&file, u64::MAX)) {
+            (Ok(()), Ok(())) => assert_eq!(file.metadata()?.modified()?, observed),
+            (Err(native), Err(actual)) => {
+                assert_eq!(actual.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()), native.raw_os_error());
+                assert_eq!(file.metadata()?.modified()?, pre_epoch);
+            }
+            (native, actual) => panic!("mismatching maximum FILETIME handling: {native:?}, {actual:?}"),
+        }
+        Ok(())
+    }
 
     #[test]
     fn list_round_trip_and_refusals() {

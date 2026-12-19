@@ -495,12 +495,20 @@ impl Node {
         }
         #[cfg(win_mac_desktop)]
         if let Some(vd) = &sh.vdisplay {
+            #[cfg(target_os = "macos")]
+            let (state, err) = (vd.builtin_capability(false).lobby_status(), String::new());
+            #[cfg(not(target_os = "macos"))]
             let (state, err) = format_driver_state(&vd.driver_state(false));
             let (lw, lh, lhz) = vd.last_local_spec();
             out += &format!("vdriver\t{state}\t{lw}\t{lh}\t{lhz}\t{err}\n");
             for d in vd.list() {
                 out += &format_vdisp_row(&d);
             }
+        }
+        #[cfg(all(win_mac_desktop, target_os = "macos"))]
+        if sh.vdisplay.is_none() {
+            // A completed snapshot with no manager is not a pending probe.
+            out += "vdriver\tunavailable\t\t\t\t\n";
         }
         out
     }
@@ -516,6 +524,14 @@ impl Node {
             .ok_or_else(|| anyhow!("virtual display manager is disabled on this node"))
     }
 
+    #[cfg(target_os = "macos")]
+    fn vdisplay_status(&self) -> Result<String> {
+        Ok(builtin_vdisplay_status(self.sh.vdisplay.as_ref().map(|vd| {
+            (vd.builtin_capability(true), vd.list().len(), vd.last_local_spec())
+        })))
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn vdisplay_status(&self) -> Result<String> {
         let vd = self.vdisplay_mgr()?;
         let (state, err) = format_driver_state(&vd.driver_state(true));
@@ -1065,7 +1081,28 @@ fn update_only_interrupts_requesters_own_desktop() {
     assert!(check_update_idle(0, 0, Some(me), me, true).is_err());
 }
 
-#[cfg(win_mac_desktop)]
+// Columns: state, active count, last width/height/Hz, error. The CLI
+// displays the capacity from MAX_VIRTUAL_DISPLAYS, not from a wire column.
+#[cfg(all(win_mac_desktop, target_os = "macos"))]
+fn builtin_vdisplay_status(info: Option<(crate::vdisplay_driver::BuiltinCapability, usize, (u16, u16, u16))>) -> String {
+    match info {
+        Some((capability, count, (w, h, hz))) => format!("{}\t{count}\t{w}\t{h}\t{hz}\t", capability.lobby_status()),
+        None => "unavailable\t0\t\t\t\t".into(),
+    }
+}
+
+#[cfg(all(test, win_mac_desktop, target_os = "macos"))]
+#[test]
+fn builtin_vdisplay_status_preserves_wire_columns_with_or_without_manager() {
+    use crate::vdisplay_driver::BuiltinCapability::*;
+    for (cap, token) in [(Ready, "installed"), (Unsupported, "unsupported"), (Unavailable, "unavailable")] {
+        let body = builtin_vdisplay_status(Some((cap, 2, (1920, 1080, 60))));
+        assert_eq!(body.split('\t').collect::<Vec<_>>(), [token, "2", "1920", "1080", "60", ""]);
+    }
+    assert_eq!(builtin_vdisplay_status(None).split('\t').collect::<Vec<_>>(), ["unavailable", "0", "", "", "", ""]);
+}
+
+#[cfg(all(win_mac_desktop, not(target_os = "macos")))]
 fn format_driver_state(s: &crate::vdisplay::DriverState) -> (&'static str, String) {
     match s {
         crate::vdisplay::DriverState::Installed => ("installed", String::new()),

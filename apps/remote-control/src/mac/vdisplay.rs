@@ -29,6 +29,38 @@ use crate::{
     vdisplay_driver::{self, VirtualDisplayHandle},
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum BuiltinHost { Local, Remote }
+
+impl BuiltinHost {
+    pub(crate) fn require(self, capability: vdisplay_driver::BuiltinCapability) -> Result<()> {
+        use vdisplay_driver::BuiltinCapability::*;
+        let (zh, en) = match (self, capability) {
+            (_, Ready) => return Ok(()),
+            (Self::Local, Unsupported) => ("当前 macOS 系统不支持内置虚拟屏", "This Mac does not support built-in virtual displays"),
+            (Self::Local, Unavailable) => ("当前 macOS 会话无法使用内置虚拟屏", "Built-in virtual displays are unavailable in this macOS session"),
+            (Self::Remote, Unsupported) => ("对方 macOS 系统不支持内置虚拟屏", "The remote Mac does not support built-in virtual displays"),
+            (Self::Remote, Unavailable) => ("对方 macOS 会话无法使用内置虚拟屏", "Built-in virtual displays are unavailable in the remote macOS session"),
+        };
+        bail!("{}", crate::i18n::tr(zh, en))
+    }
+}
+
+fn remote_restore_error_text(capability: vdisplay_driver::BuiltinCapability) -> Option<(&'static str, &'static str)> {
+    use vdisplay_driver::BuiltinCapability::*;
+    match capability {
+        Ready => None,
+        Unsupported => Some((
+            "对方 macOS 系统不支持内置虚拟屏，无法恢复已记住的虚拟屏",
+            "The remote Mac does not support built-in virtual displays; remembered displays could not be restored",
+        )),
+        Unavailable => Some((
+            "对方当前的 macOS 会话无法使用内置虚拟屏，无法恢复已记住的虚拟屏",
+            "Built-in virtual displays are unavailable in the current remote macOS session; remembered displays could not be restored",
+        )),
+    }
+}
+
 pub const MAX_VIRTUAL_DISPLAYS: usize = 4;
 pub const MIN_LONG_SIDE: u16 = 1280;
 pub const MAX_LONG_SIDE: u16 = 3840;
@@ -496,13 +528,12 @@ struct LiveDisplay {
 struct State {
     displays: Vec<LiveDisplay>,
     config: PersistentConfig,
-    driver_override: Option<DriverState>,
-    driver_probe_cache: Option<(Instant, bool)>,
 }
 
 struct ManagerInner {
     host_id: String,
     config_path: PathBuf,
+    builtin_probe: Mutex<Option<(Instant, vdisplay_driver::BuiltinCapability)>>,
     /// Serializes mutating CoreGraphics display creation/removal without blocking state reads.
     op_lock: Mutex<()>,
     state: Mutex<State>,
@@ -528,12 +559,11 @@ impl VirtualDisplayManager {
         let inner = Arc::new(ManagerInner {
             host_id,
             config_path,
+            builtin_probe: Mutex::new(None),
             op_lock: Mutex::new(()),
             state: Mutex::new(State {
                 displays: Vec::new(),
                 config,
-                driver_override: None,
-                driver_probe_cache: None,
             }),
             on_change: Mutex::new(on_change),
             stop: AtomicBool::new(false),
@@ -678,31 +708,22 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// The driver's state. On macOS, `CGVirtualDisplay` is built-in so this
-    /// reports `DriverState::Installed` whenever the CoreGraphics classes exist.
-    pub fn driver_state(&self, fresh: bool) -> DriverState {
-        {
-            let st = self.inner.state.lock().unwrap();
-            if let Some(ov) = st.driver_override.clone() {
-                return ov;
-            }
-            if !fresh
-                && let Some((at, installed)) = st.driver_probe_cache
-                && at.elapsed() < Duration::from_secs(2)
-            {
-                return if installed {
-                    DriverState::Installed
-                } else {
-                    DriverState::NotInstalled
-                };
-            }
+    /// Settings uses the native capability directly, not a driver installation result.
+    pub(crate) fn builtin_capability(&self, fresh: bool) -> vdisplay_driver::BuiltinCapability {
+        let mut cache = self.inner.builtin_probe.lock().unwrap();
+        if !fresh && let Some((at, capability)) = *cache && at.elapsed() < Duration::from_secs(2) {
+            return capability;
         }
-        let installed = vdisplay_driver::driver_installed();
-        self.inner.state.lock().unwrap().driver_probe_cache = Some((Instant::now(), installed));
-        if installed {
-            DriverState::Installed
-        } else {
-            DriverState::NotInstalled
+        let capability = vdisplay_driver::probe_builtin();
+        *cache = Some((Instant::now(), capability));
+        capability
+    }
+
+    /// The existing remote protocol has no separate built-in capability token.
+    pub fn driver_state(&self, fresh: bool) -> DriverState {
+        match self.builtin_capability(fresh) {
+            vdisplay_driver::BuiltinCapability::Ready => DriverState::Installed,
+            _ => DriverState::NotInstalled,
         }
     }
 
@@ -922,15 +943,7 @@ impl VirtualDisplayManager {
         if self.inner.stop.load(Ordering::Acquire) {
             bail!("虚拟屏管理器已停止");
         }
-        if !vdisplay_driver::driver_installed() {
-            bail!(
-                "{}",
-                crate::i18n::tr(
-                    "当前 macOS 系统不支持内置虚拟屏",
-                    "Built-in macOS virtual displays are unavailable on this system",
-                )
-            );
-        }
+        BuiltinHost::Local.require(vdisplay_driver::probe_builtin())?;
         let slot = {
             let st = self.inner.state.lock().unwrap();
             let infos: Vec<VirtualDisplayInfo> = st.displays.iter().map(|d| d.info.clone()).collect();
@@ -1021,15 +1034,7 @@ impl VirtualDisplayManager {
         if self.inner.stop.load(Ordering::Acquire) {
             bail!("虚拟屏管理器已停止");
         }
-        if !vdisplay_driver::driver_installed() {
-            bail!(
-                "{}",
-                crate::i18n::tr(
-                    "对方 macOS 系统不支持内置虚拟屏",
-                    "Remote macOS host does not support built-in virtual displays",
-                )
-            );
-        }
+        BuiltinHost::Remote.require(vdisplay_driver::probe_builtin())?;
         let (slot, peer_slot) = {
             let st = self.inner.state.lock().unwrap();
             let infos: Vec<VirtualDisplayInfo> = st.displays.iter().map(|d| d.info.clone()).collect();
@@ -1232,16 +1237,10 @@ impl VirtualDisplayManager {
                 error: None,
             };
         }
-        if !vdisplay_driver::driver_installed() {
+        if let Some((zh, en)) = remote_restore_error_text(vdisplay_driver::probe_builtin()) {
             return RestoreOutcome {
                 snapshot: self.owned_temporary_snapshot(peer_id),
-                error: Some(
-                    crate::i18n::tr(
-                        "对方系统不支持内置虚拟屏，无法恢复已记住的虚拟屏",
-                        "Built-in virtual display API unavailable; could not restore remembered displays",
-                    )
-                    .into(),
-                ),
+                error: Some(crate::i18n::tr(zh, en).into()),
             };
         }
         let plan = plan_remote_restore(&self.list(), peer_id, req, MAX_VIRTUAL_DISPLAYS);
@@ -1375,19 +1374,10 @@ impl VirtualDisplayManager {
     }
 
     pub fn install_driver(&self) -> Result<()> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        let res = vdisplay_driver::install_driver();
-        {
-            let mut st = self.inner.state.lock().unwrap();
-            st.driver_override = match &res {
-                Ok(()) => None,
-                Err(e) => Some(DriverState::Failed(format!("{e:#}"))),
-            };
-            st.driver_probe_cache = Some((Instant::now(), res.is_ok()));
-        }
-        drop(_op);
+        // Preserve the legacy completion notification, but never cache install errors.
+        let result = vdisplay_driver::install_driver();
         self.notify();
-        res
+        result
     }
 
     pub fn uninstall_driver(&self) -> Result<()> {
@@ -1534,8 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_driver_is_detected_and_identity_is_deterministic() {
-        assert!(vdisplay_driver::driver_installed());
+    fn virtual_display_identity_is_deterministic() {
         let (id1, s1) = derive_persistent_identity("host-a", 1);
         let (id2, s2) = derive_persistent_identity("host-a", 1);
         let (id3, s3) = derive_persistent_identity("host-a", 2);
@@ -1577,6 +1566,50 @@ mod tests {
     }
 
     #[test]
+    fn builtin_vdisplay_create_preflight_reports_scope_and_reason() {
+        use vdisplay_driver::BuiltinCapability::*;
+        for (host, zh, en) in [(BuiltinHost::Local, "当前", "this"), (BuiltinHost::Remote, "对方", "remote")] {
+            assert!(host.require(Ready).is_ok());
+            let unsupported = host.require(Unsupported).unwrap_err().to_string().to_lowercase();
+            let unavailable = host.require(Unavailable).unwrap_err().to_string().to_lowercase();
+            assert!(unsupported.contains(zh) || unsupported.contains(en));
+            assert!(unavailable.contains(zh) || unavailable.contains(en));
+            assert!(unsupported.contains("系统不支持") || unsupported.contains("does not support"));
+            assert!(unavailable.contains("会话无法使用") || unavailable.contains("session"));
+        }
+    }
+
+    #[test]
+    fn builtin_vdisplay_remote_restore_reports_reason_in_both_languages() {
+        use vdisplay_driver::BuiltinCapability::*;
+        assert_eq!(remote_restore_error_text(Ready), None);
+        for (state, zh_reason, en_reason) in [
+            (Unsupported, "对方 macOS 系统不支持", "remote Mac does not support"),
+            (Unavailable, "对方当前的 macOS 会话无法使用", "unavailable in the current remote macOS session"),
+        ] {
+            let (zh, en) = remote_restore_error_text(state).expect("restore must report the failure");
+            assert!(zh.contains(zh_reason) && zh.contains("无法恢复已记住的虚拟屏"));
+            assert!(en.contains(en_reason) && en.contains("remembered displays could not be restored"));
+        }
+    }
+
+    #[test]
+    fn builtin_vdisplay_legacy_install_leaves_capability_cache_untouched() {
+        use vdisplay_driver::BuiltinCapability::*;
+        let path = std::env::temp_dir().join(format!("rc-vdisp-cache-test-{}.txt", std::process::id()));
+        let mgr = VirtualDisplayManager::new("test-host".into(), path, None);
+        for capability in [Unsupported, Unavailable, Ready] {
+            let stamp = Instant::now();
+            *mgr.inner.builtin_probe.lock().unwrap() = Some((stamp, capability));
+            assert_eq!(mgr.builtin_capability(false), capability);
+            // This compatibility request performs only a read-only platform probe.
+            let _ = mgr.install_driver();
+            assert_eq!(*mgr.inner.builtin_probe.lock().unwrap(), Some((stamp, capability)));
+        }
+        mgr.shutdown(false);
+    }
+
+    #[test]
     fn on_change_callback_can_reenter_manager_without_deadlock() {
         let tmp = std::env::temp_dir().join(format!(
             "rc-vdisp-reenter-test-{}.txt",
@@ -1604,11 +1637,12 @@ mod tests {
             let _ = tx.send(res);
         });
 
-        let res = rx
+        // The legacy request may legitimately return unavailable on this Mac.
+        // Its completion callback must allow re-entry in either case.
+        let _request_result = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("on_change callback deadlocked re-entering VirtualDisplayManager");
         let _ = worker.join();
-        res.expect("install_driver");
         assert!(reentered.load(Ordering::SeqCst));
 
         mgr.shutdown(false);

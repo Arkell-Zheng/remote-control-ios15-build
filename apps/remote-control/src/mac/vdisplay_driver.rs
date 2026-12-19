@@ -67,30 +67,112 @@ pub fn is_elevated() -> bool {
 }
 
 /// Built-in macOS CoreGraphics virtual displays require no driver install;
-/// returns `true` whenever the `CGVirtualDisplay*` classes are present.
+/// returns `true` only when the full API and the display session are available.
 pub fn driver_installed() -> bool {
-    lookup_classes().is_some()
+    probe_builtin() == BuiltinCapability::Ready
+}
+
+/// Read-only local capability. Absence of the private API is not an installer error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BuiltinCapability {
+    Ready,
+    Unsupported,
+    Unavailable,
+}
+
+impl BuiltinCapability {
+    pub(crate) fn lobby_status(self) -> &'static str {
+        match self {
+            Self::Ready => "installed", // existing ready token
+            Self::Unsupported => "unsupported",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+// Only return the checked classes. Creation cannot continue with a partial API.
+fn classify_builtin<T>(
+    classes: Option<T>,
+    supports: impl FnOnce(&T) -> bool,
+    session_available: impl FnOnce() -> bool,
+) -> Result<T, BuiltinCapability> {
+    let classes = classes.filter(supports).ok_or(BuiltinCapability::Unsupported)?;
+    if !session_available() {
+        return Err(BuiltinCapability::Unavailable);
+    }
+    Ok(classes)
+}
+
+fn supports_required_selectors(api: &VirtualDisplayClasses) -> bool {
+    let supports = |class: &AnyClass, selectors: &[objc2::runtime::Sel]| {
+        selectors.iter().all(|&s| class.instance_method(s).is_some())
+    };
+    [api.display, api.descriptor, api.settings, api.mode].iter()
+        .all(|class| class.class_method(sel!(alloc)).is_some())
+        && supports(api.descriptor, &[
+            sel!(init), sel!(setName:), sel!(setMaxPixelsWide:), sel!(setMaxPixelsHigh:),
+            sel!(setSizeInMillimeters:), sel!(setVendorID:), sel!(setProductID:),
+            sel!(setSerialNum:), sel!(setRedPrimary:), sel!(setGreenPrimary:),
+            sel!(setBluePrimary:), sel!(setWhitePoint:), sel!(setQueue:),
+            sel!(setTerminationHandler:),
+        ])
+        && supports(api.display, &[sel!(initWithDescriptor:), sel!(applySettings:), sel!(displayID)])
+        && supports(api.mode, &[sel!(initWithWidth:height:refreshRate:)])
+        && supports(api.settings, &[sel!(init), sel!(setHiDPI:), sel!(setModes:)])
+}
+
+fn ready_classes() -> Result<VirtualDisplayClasses, BuiltinCapability> {
+    // Read-only, including on a headless Mac (a successful empty list is valid).
+    classify_builtin(lookup_classes(), supports_required_selectors, || macsys::try_active_displays().is_ok())
+}
+
+pub(crate) fn probe_builtin() -> BuiltinCapability {
+    ready_classes().map_or_else(|reason| reason, |_| BuiltinCapability::Ready)
 }
 
 pub fn check_install_supported() -> Result<()> {
-    selected_variant_label().map(|_| ())
+    bail!("{}", crate::i18n::tr(
+        "macOS 使用内置虚拟屏，没有可安装的驱动",
+        "macOS uses built-in virtual displays; there is no driver to install",
+    ))
 }
 
 pub fn selected_variant_label() -> Result<&'static str> {
-    bail!("virtual displays are not supported on macOS yet")
+    Ok("macOS CoreGraphics (CGVirtualDisplay)")
 }
 
+/// Compatibility for older callers. Never install anything or change probe state.
 pub fn install_driver() -> Result<()> {
-    if driver_installed() {
+    if probe_builtin() == BuiltinCapability::Ready {
         return Ok(());
     }
-    bail!(
-        "{}",
-        crate::i18n::tr(
-            "当前 macOS 系统未提供内置虚拟屏 API (CGVirtualDisplay)",
-            "Built-in macOS virtual display API (CGVirtualDisplay) is unavailable on this system",
-        )
-    )
+    check_install_supported()
+}
+
+#[cfg(test)]
+#[test]
+fn builtin_vdisplay_probe_distinguishes_absent_api_from_failed_session_query() {
+    use BuiltinCapability::*;
+    let complete = |selectors: &[bool; 2]| selectors.iter().all(|&present| present);
+    assert_eq!(classify_builtin(None, complete, || panic!("unneeded query")), Err(Unsupported));
+    assert_eq!(classify_builtin(Some([true, false]), complete, || panic!("unneeded query")), Err(Unsupported));
+    assert_eq!(classify_builtin(Some([true; 2]), complete, || false), Err(Unavailable));
+    assert_eq!(classify_builtin(Some([true; 2]), complete, || true), Ok([true; 2]));
+    assert_eq!([Ready, Unsupported, Unavailable].map(BuiltinCapability::lobby_status),
+               ["installed", "unsupported", "unavailable"]);
+}
+
+#[cfg(test)]
+#[test]
+fn builtin_vdisplay_driver_rejects_present_class_without_mode_initializer() {
+    // A real Objective-C class with no display-mode initializer; never allocate an object.
+    let base = AnyClass::get(c"NSObject").unwrap();
+    let mut api = lookup_classes().unwrap_or(VirtualDisplayClasses {
+        display: base, descriptor: base, settings: base, mode: base,
+    });
+    api.mode = base;
+    let result = classify_builtin(Some(api), supports_required_selectors, || panic!("unneeded query"));
+    assert!(matches!(result, Err(BuiltinCapability::Unsupported)));
 }
 
 pub fn uninstall_driver() -> Result<()> {
@@ -187,15 +269,14 @@ pub(crate) fn create_virtual_display(
     dpi_percent: u16,
     on_terminated: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<VirtualDisplayHandle> {
-    let classes = lookup_classes().ok_or_else(|| {
-        anyhow!(
-            "{}",
-            crate::i18n::tr(
-                "当前 macOS 系统未提供内置虚拟屏 API (CGVirtualDisplay)",
-                "Built-in macOS virtual display API (CGVirtualDisplay) is unavailable",
-            )
-        )
-    })?;
+    let classes = ready_classes().map_err(|reason| anyhow!("{}", match reason {
+        BuiltinCapability::Unsupported => crate::i18n::tr(
+            "此 Mac 不支持内置虚拟屏", "Built-in virtual displays are not supported on this Mac",
+        ),
+        _ => crate::i18n::tr(
+            "当前会话无法使用内置虚拟屏", "Built-in virtual displays are unavailable in this session",
+        ),
+    }))?;
 
     let (hidpi, mode_w, mode_h) = mode_params(width, height, dpi_percent);
     let size_mm = size_in_millimeters(width, height, hidpi != 0);

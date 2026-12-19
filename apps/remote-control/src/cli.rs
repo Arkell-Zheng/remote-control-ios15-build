@@ -533,12 +533,47 @@ fn vdisplay_driver_tag() -> &'static str {
     if cfg!(target_os = "macos") { "系统内置" } else { "SudoVDA" }
 }
 
-fn vdisplay_installed_label() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "已安装 (系统内置)"
-    } else {
-        "已安装 (SudoVDA)"
+#[cfg(target_os = "macos")]
+fn builtin_vdisplay_cli_label(
+    state: Option<&str>,
+    probe: impl FnOnce() -> vdisplay_driver::BuiltinCapability,
+) -> &'static str {
+    use vdisplay_driver::BuiltinCapability::*;
+    let state = match state {
+        None => probe(), // No helper: report this process's session.
+        Some("installed") => Ready,
+        Some("unsupported") => Unsupported,
+        Some("unavailable") => Unavailable,
+        // Older helpers collapse both negative states to "not_installed".
+        // API support is machine-wide; success in our session cannot establish
+        // readiness in the helper's session.
+        Some("not_installed" | "failed" | "installing") => {
+            if probe() == Unsupported { Unsupported } else { Unavailable }
+        }
+        Some(_) => Unavailable,
+    };
+    match state {
+        Ready => "系统内置 · 已就绪",
+        Unsupported => "此 Mac 不支持内置虚拟屏",
+        Unavailable => "当前会话无法使用内置虚拟屏",
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn builtin_vdisplay_cli_distinguishes_helper_and_local_session_states() {
+    use vdisplay_driver::BuiltinCapability::*;
+    for (token, capability, label) in [
+        ("installed", Ready, "系统内置 · 已就绪"),
+        ("unsupported", Unsupported, "此 Mac 不支持内置虚拟屏"),
+        ("unavailable", Unavailable, "当前会话无法使用内置虚拟屏"),
+    ] {
+        assert_eq!(builtin_vdisplay_cli_label(Some(token), || panic!("redundant probe")), label);
+        assert_eq!(builtin_vdisplay_cli_label(None, || capability), label);
+    }
+    assert_eq!(builtin_vdisplay_cli_label(Some("not_installed"), || Unsupported), "此 Mac 不支持内置虚拟屏");
+    assert_eq!(builtin_vdisplay_cli_label(Some("not_installed"), || Ready), "当前会话无法使用内置虚拟屏");
+    assert_eq!(builtin_vdisplay_cli_label(Some("failed"), || Unavailable), "当前会话无法使用内置虚拟屏");
 }
 
 fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
@@ -548,32 +583,39 @@ fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
         let f: Vec<&str> = body.split('\t').collect();
         let state = f.first().copied().unwrap_or("not_installed");
         let count: usize = f.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let err = f.get(5).copied().unwrap_or("");
-        let state_label = match state {
-            "installed" => vdisplay_installed_label(),
-            "installing" => "安装中",
-            "failed" => "安装失败",
-            _ => "未安装",
-        };
-        println!("虚拟屏驱动: {state_label}");
-        if state == "failed" && !err.is_empty() {
-            println!("失败原因:   {err}");
-        }
-        if state == "not_installed" || state == "failed" {
-            print_vdisplay_variant();
+        #[cfg(target_os = "macos")]
+        println!("系统虚拟屏: {}", builtin_vdisplay_cli_label(Some(state), vdisplay_driver::probe_builtin));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let err = f.get(5).copied().unwrap_or("");
+            let state_label = match state {
+                "installed" => "已安装 (SudoVDA)",
+                "installing" => "安装中",
+                "failed" => "安装失败",
+                _ => "未安装",
+            };
+            println!("虚拟屏驱动: {state_label}");
+            if state == "failed" && !err.is_empty() {
+                println!("失败原因:   {err}");
+            }
+            if state == "not_installed" || state == "failed" {
+                print_vdisplay_variant();
+            }
         }
         println!("当前虚拟屏: {count} / {}", vdisplay::MAX_VIRTUAL_DISPLAYS);
         return Ok(());
     }
 
-    let installed = vdisplay_driver::driver_installed();
     let cfg = vdisplay::PersistentConfig::load(cfg_path);
-    println!(
-        "虚拟屏驱动: {}",
-        if installed { vdisplay_installed_label() } else { "未安装" }
-    );
-    if !installed {
-        print_vdisplay_variant();
+    #[cfg(target_os = "macos")]
+    println!("系统虚拟屏: {}", builtin_vdisplay_cli_label(None, vdisplay_driver::probe_builtin));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let installed = vdisplay_driver::driver_installed();
+        println!("虚拟屏驱动: {}", if installed { "已安装 (SudoVDA)" } else { "未安装" });
+        if !installed {
+            print_vdisplay_variant();
+        }
     }
     println!("当前虚拟屏: 0 / {}（后台服务或主程序未运行）", vdisplay::MAX_VIRTUAL_DISPLAYS);
     if !cfg.displays.is_empty() {
@@ -582,6 +624,7 @@ fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn print_vdisplay_variant() {
     match vdisplay_driver::selected_variant_label() {
         Ok(label) => println!("适用驱动:   {label}"),
@@ -674,10 +717,10 @@ fn vdisplay_add(cfg_path: &std::path::Path, width: u16, height: u16, hz: u16) ->
             Ok(())
         }
         Err(_) => {
+            #[cfg(target_os = "macos")]
+            vdisplay::BuiltinHost::Local.require(vdisplay_driver::probe_builtin())?;
+            #[cfg(not(target_os = "macos"))]
             if !vdisplay_driver::driver_installed() {
-                if cfg!(target_os = "macos") {
-                    bail!("当前 macOS 系统不支持内置虚拟屏驱动");
-                }
                 bail!("未安装虚拟屏驱动（请先运行 remote-control vdisplay install）");
             }
             let mut cfg = vdisplay::PersistentConfig::load(cfg_path);

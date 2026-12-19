@@ -75,7 +75,7 @@ pub struct BatchSnap {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VDriverSnap {
-    /// "not_installed", "installing", "installed", or "failed".
+    /// Installer state, or the macOS local-only "unsupported"/"unavailable" capability.
     pub status: String,
     pub last_width: u16,
     pub last_height: u16,
@@ -1580,6 +1580,10 @@ impl Backend {
     }
 
     pub fn vdisplay_driver(&self, install: bool, service_running: bool) {
+        // Mac settings only observes the native capability; never dispatch an installer.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         if PREVIEW {
             return self.preview_only();
         }
@@ -1590,7 +1594,7 @@ impl Backend {
         b.sh.changed();
         let _ = std::thread::Builder::new().name("vdisplay-driver".into()).spawn(move || {
             b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
-            let res = if cfg!(target_os = "macos") || service_running || crate::vdisplay_driver::is_elevated() {
+            let res = if service_running || crate::vdisplay_driver::is_elevated() {
                 let cmd = if install { "vdisplay-install" } else { "vdisplay-uninstall" };
                 b.sh.request(cmd).map(|_| ())
             } else if install {
@@ -1601,9 +1605,7 @@ impl Backend {
             };
             match res {
                 Ok(()) => {
-                    let msg = if cfg!(target_os = "macos") && install {
-                        crate::i18n::tr("系统虚拟屏已就绪", "Built-in virtual display ready")
-                    } else if install {
+                    let msg = if install {
                         crate::i18n::tr("虚拟屏驱动已安装", "Virtual display driver installed")
                     } else {
                         crate::i18n::tr("虚拟屏驱动已卸载", "Virtual display driver uninstalled")
@@ -2368,6 +2370,29 @@ mod tests {
         assert!(snap.devs[0].phone);
         assert!(!snap.devs[1].phone);
         assert!(!snap.devs[2].phone);
+    }
+
+    #[test]
+    fn builtin_vdisplay_snapshot_keeps_local_capability_and_legacy_fields() {
+        for token in ["installed", "unsupported", "unavailable", "not_installed", "failed"] {
+            let s = parse(&format!("vdriver\t{token}\t1920\t1080\t60\told detail\n"));
+            let d = s.vdriver.unwrap();
+            assert_eq!(d.status, token);
+            assert_eq!((d.last_width, d.last_height, d.last_hz), (1920, 1080, 60));
+            assert_eq!(d.error, "old detail");
+        }
+        assert!(parse("").vdriver.is_none());
+    }
+
+    #[test]
+    fn parse_snap_unavailable_vdriver_accepts_empty_fields() {
+        let snap = parse_snap("vdriver\tunavailable\t\t\t\t\n").0;
+        let d = snap.vdriver.expect("completed unavailable snapshot");
+        assert_eq!(d.status, "unavailable");
+        assert_eq!((d.last_width, d.last_height, d.last_hz), (
+            crate::vdisplay::DEFAULT_WIDTH, crate::vdisplay::DEFAULT_HEIGHT, crate::vdisplay::DEFAULT_HZ,
+        ));
+        assert!(d.error.is_empty());
     }
 
     #[test]

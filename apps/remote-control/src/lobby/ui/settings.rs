@@ -1,6 +1,86 @@
 use super::*;
 use crate::hotkeys::Action;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VDisplayRow {
+    BuiltinChecking,
+    BuiltinReady,
+    BuiltinUnsupported,
+    BuiltinUnavailable,
+    DriverInstalled,
+    DriverInstalling,
+    DriverMissing,
+    DriverFailed,
+}
+
+impl VDisplayRow {
+    fn from_status(builtin: bool, status: Option<&str>) -> Self {
+        match (builtin, status) {
+            (true, None) => Self::BuiltinChecking,
+            (true, Some("installed")) => Self::BuiltinReady,
+            (true, Some("unsupported")) => Self::BuiltinUnsupported,
+            // Old helpers report not_installed, failed, or installing. None is
+            // authority to offer an installer on a Mac. Unknown tokens fail closed.
+            (true, Some(_)) => Self::BuiltinUnavailable,
+            (false, Some("installed")) => Self::DriverInstalled,
+            (false, Some("installing")) => Self::DriverInstalling,
+            (false, Some("failed")) => Self::DriverFailed,
+            (false, _) => Self::DriverMissing,
+        }
+    }
+
+    fn installed(self) -> bool {
+        matches!(self, Self::BuiltinReady | Self::DriverInstalled)
+    }
+
+    /// Text-only rows; no install/uninstall/retry buttons, even for stale helper errors.
+    fn builtin_label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::BuiltinChecking => tr("检测中…", "Checking…"),
+            Self::BuiltinReady => tr("系统内置 · 已就绪", "Built-in · Ready"),
+            Self::BuiltinUnsupported => tr("此 Mac 不支持内置虚拟屏", "Not supported on this Mac"),
+            Self::BuiltinUnavailable => tr("当前会话无法使用内置虚拟屏", "Unavailable in this session"),
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn builtin_vdisplay_local_probe_reaches_a_readonly_settings_row() {
+    let capability = crate::vdisplay_driver::probe_builtin();
+    let row = VDisplayRow::from_status(true, Some(capability.lobby_status()));
+    assert!(row.builtin_label().is_some());
+    assert_eq!(row.installed(), capability == crate::vdisplay_driver::BuiltinCapability::Ready);
+    eprintln!("local built-in virtual display probe: {capability:?}; settings: {row:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn builtin_vdisplay_settings_has_only_readonly_native_status_rows() {
+    use VDisplayRow::*;
+    for (status, expected) in [
+        (None, BuiltinChecking), (Some("installed"), BuiltinReady),
+        (Some("unsupported"), BuiltinUnsupported), (Some("unavailable"), BuiltinUnavailable),
+        (Some("failed"), BuiltinUnavailable), (Some("not_installed"), BuiltinUnavailable),
+        (Some("installing"), BuiltinUnavailable), (Some("future"), BuiltinUnavailable),
+    ] {
+        let row = VDisplayRow::from_status(true, status);
+        assert_eq!(row, expected);
+        assert!(row.builtin_label().is_some());
+        assert_eq!(row.installed(), expected == BuiltinReady);
+    }
+    for (status, expected) in [
+        (None, DriverMissing), (Some("not_installed"), DriverMissing),
+        (Some("installed"), DriverInstalled), (Some("installing"), DriverInstalling),
+        (Some("failed"), DriverFailed),
+    ] {
+        let row = VDisplayRow::from_status(false, status);
+        assert_eq!(row, expected);
+        assert!(row.builtin_label().is_none());
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct HotkeyRecording {
     action: Action,
@@ -1345,10 +1425,10 @@ impl App {
         set_head(ui, tr("虚拟屏", "Virtual Displays"), None);
         let vd_hi = self.settings_highlight(ui.ctx(), SettingsTarget::Vdisplay);
         let vd = snap.vdriver.as_ref();
-        let status = vd.map_or("not_installed", |v| v.status.as_str());
-        let busy = self.b.vdisplay_busy() || status == "installing";
-        let installed = status == "installed";
-        let failed = status == "failed";
+        let row = VDisplayRow::from_status(cfg!(target_os = "macos"), vd.map(|v| v.status.as_str()));
+        let busy = self.b.vdisplay_busy() || row == VDisplayRow::DriverInstalling;
+        let installed = row.installed();
+        let failed = row == VDisplayRow::DriverFailed;
         let fail_err = vd.map(|v| v.error.as_str()).unwrap_or("");
         if !installed {
             self.vdisp_add_open = false;
@@ -1369,22 +1449,20 @@ impl App {
                 line = line.title_info(help_open, tr("虚拟屏说明", "About virtual displays"));
             }
             let info = line.show(ui, |ui| {
-                if busy {
+                if let Some(label) = row.builtin_label() {
+                    let tone = if installed { c.green } else { c.text2 };
+                    ui.label(RichText::new(label).font(font(13.0)).color(tone));
+                } else if busy {
                     Btn::new(tr("处理中…", "Working…")).busy().enabled(false).show(ui);
                 } else if installed {
-                    #[cfg(not(target_os = "macos"))]
                     if Btn::new(tr("卸载", "Uninstall")).look(Look::Ghost).show(ui).clicked() {
                         self.b.vdisplay_driver(false, snap.service);
                     }
-                    let ready = if cfg!(target_os = "macos") {
-                        tr("系统内置 · 已就绪", "Built-in · Ready")
-                    } else {
-                        tr("已安装", "Installed")
-                    };
+                    let ready = tr("已安装", "Installed");
                     ui.label(RichText::new(ready).font(font(13.0)).color(c.green));
                 } else if failed {
                     let mut btn = Btn::new(tr("重试", "Retry")).look(Look::Primary);
-                    if !cfg!(target_os = "macos") && !snap.service {
+                    if !snap.service {
                         btn = btn.icon(ic::SHIELD);
                     }
                     if btn.show(ui).clicked() {
@@ -1393,18 +1471,7 @@ impl App {
                     if icon_button(ui, ic::INFO, 28.0, 14.0, tr("查看失败原因", "Show failure details"), false).clicked() {
                         self.vdisp_err_open = !self.vdisp_err_open;
                     }
-                    let failed_lbl = if cfg!(target_os = "macos") {
-                        tr("不可用", "Unavailable")
-                    } else {
-                        tr("安装失败", "Failed")
-                    };
-                    ui.label(RichText::new(failed_lbl).font(font(13.0)).color(c.danger));
-                } else if cfg!(target_os = "macos") && vd.is_none() {
-                    ui.label(RichText::new(tr("检测中…", "Checking…")).font(font(13.0)).color(c.text2));
-                } else if cfg!(target_os = "macos") {
-                    if Btn::new(tr("重新检测", "Re-check")).look(Look::Normal).show(ui).clicked() {
-                        self.b.vdisplay_driver(true, snap.service);
-                    }
+                    ui.label(RichText::new(tr("安装失败", "Failed")).font(font(13.0)).color(c.danger));
                 } else {
                     let mut btn = Btn::new(tr("安装", "Install")).look(Look::Primary);
                     if !snap.service {
@@ -1441,11 +1508,7 @@ impl App {
             });
             reveal(ui, Id::new("vd-err"), failed && self.vdisp_err_open, 0.0, |ui| {
                 let msg = if fail_err.is_empty() {
-                    if cfg!(target_os = "macos") {
-                        tr("当前系统未能启用内置虚拟屏，请确认 macOS 版本支持并重试", "Built-in virtual display is unavailable on this Mac; check your macOS version and try again").to_string()
-                    } else {
-                        tr("安装未完成，可尝试以管理员身份运行 remote-control vdisplay install", "Install did not complete; try running remote-control vdisplay install as administrator").to_string()
-                    }
+                    tr("安装未完成，可尝试以管理员身份运行 remote-control vdisplay install", "Install did not complete; try running remote-control vdisplay install as administrator").to_string()
                 } else {
                     fail_err.to_string()
                 };

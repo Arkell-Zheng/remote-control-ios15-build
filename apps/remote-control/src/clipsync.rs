@@ -65,6 +65,14 @@ impl ClipSync {
             served: Mutex::default(),
             service,
         });
+        #[cfg(target_os = "macos")]
+        {
+            let (conn, clip) = (conn.clone(), Arc::downgrade(&sync));
+            tokio::spawn(async move {
+                conn.closed().await;
+                if let Some(sync) = clip.upgrade() { sync.clip.stop(); }
+            });
+        }
         tokio::spawn(send_loop(conn.clone(), ctrl, changed_rx, Arc::downgrade(&sync)));
         tokio::spawn(serve_loop(conn.clone(), Arc::downgrade(&sync)));
         Ok(sync)
@@ -262,6 +270,8 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     let recv_ms = t0.elapsed().as_millis();
     let content = if format == FORMAT_FILES {
         let entries = Arc::new(clipfiles::decode_list(&data)?);
+        #[cfg(target_os = "macos")]
+        crate::clipboard::validate_offer(&entries)?; // before changing order or describing/logging the offer
         let src = Arc::new(Source { conn: conn.clone(), rt: tokio::runtime::Handle::current(), seq });
         Content::Remote(Remote { src, entries })
     } else {
