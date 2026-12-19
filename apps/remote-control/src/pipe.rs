@@ -3,7 +3,8 @@
 //! (Ctrl+Alt+Del) and between the lobby and the node in the helper.
 
 use std::{
-    io::{Read, Write},
+    io::Write,
+    os::windows::io::AsRawHandle,
     time::Duration,
 };
 
@@ -21,7 +22,7 @@ use windows::{
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientSessionId, ImpersonateNamedPipeClient,
                 PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES,
-                PIPE_WAIT,
+                PIPE_WAIT, SetNamedPipeHandleState,
             },
             RemoteDesktop::ProcessIdToSessionId,
             Threading::{GetCurrentProcessId, GetCurrentThread, OpenThreadToken},
@@ -220,25 +221,13 @@ pub fn call(name: &str, msg: &str, wait: Duration) -> Result<String> {
             Err(e) => return Err(anyhow!("{name}: {e}")),
         }
     };
-    f.write_all(msg.as_bytes())?;
-    // The server closes its end after the answer: once we have bytes, the end
-    // of the answer reads as EOF or a broken (109) / disconnected (233) pipe.
-    // Closing before any byte arrives means the server rejected or dropped us.
-    let mut out = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(e) if matches!(e.raw_os_error(), Some(109 | 233)) => {
-                if out.is_empty() {
-                    return Err(anyhow!("{name}: server closed pipe without reply ({e})"));
-                }
-                break;
-            }
-            Err(e) => return Err(e.into()),
-        }
+    let h = HANDLE(f.as_raw_handle());
+    let mode = PIPE_READMODE_MESSAGE;
+    unsafe {
+        let _ = SetNamedPipeHandleState(h, Some(&mode), None, None);
     }
+    f.write_all(msg.as_bytes())?;
+    let out = read_message(h).ok_or_else(|| anyhow!("{name}: server closed pipe without reply"))?;
     if out.is_empty() {
         return Err(anyhow!("{name}: empty reply (connection closed)"));
     }
