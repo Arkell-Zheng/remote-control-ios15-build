@@ -240,13 +240,18 @@ fn addrs(field: Option<&str>) -> Vec<SocketAddr> {
 /// Relay URLs separated by commas or spaces, bad ones left out. Their
 /// certificate pins (see `rc_relay::tls`) are trusted from now on.
 pub fn relay_urls(field: &str) -> Vec<RelayUrl> {
+    let v = parse_relay_urls(field);
+    rc_relay::tls::learn_all(&v);
+    v
+}
+
+fn parse_relay_urls(field: &str) -> Vec<RelayUrl> {
     let mut v: Vec<RelayUrl> = Vec::new();
     for u in field.split([',', ' ']).filter_map(|s| s.trim().parse::<RelayUrl>().ok()) {
         if !v.contains(&u) {
             v.push(u);
         }
     }
-    rc_relay::tls::learn_all(&v);
     v
 }
 
@@ -496,9 +501,18 @@ impl Settings {
         Self::try_load(path).ok().flatten().unwrap_or_default()
     }
 
+    /// Read a viewer profile without teaching its relay pins to the node.
+    pub fn load_read_only(path: &Path) -> Result<Self> {
+        Ok(Self::read_profile(path, parse_relay_urls)?.unwrap_or_default())
+    }
+
     /// A missing profile may be created. A read failure must never turn into
     /// a defaults-only overwrite during an update.
     pub(crate) fn try_load(path: &Path) -> Result<Option<Self>> {
+        Self::read_profile(path, relay_urls)
+    }
+
+    fn read_profile(path: &Path, urls_from: fn(&str) -> Vec<RelayUrl>) -> Result<Option<Self>> {
         let mut s = Settings::default();
         // A relay another computer gave this one (older versions): not this
         // computer's own, so it goes; paste the relay's code to use it.
@@ -515,12 +529,12 @@ impl Settings {
                 match line.split_once('=') {
                     Some(("name", v)) => s.name = clean(v),
                     Some(("relay", v)) => {
-                        let urls = relay_urls(v);
+                        let urls = urls_from(v);
                         if !urls.is_empty() && !s.relays.iter().flatten().any(|u| urls.contains(u)) {
                             s.relays.push(urls);
                         }
                     }
-                    Some(("granted", v)) => given.push(relay_urls(v.split_once(' ').map_or(v, |(u, _)| u))),
+                    Some(("granted", v)) => given.push(urls_from(v.split_once(' ').map_or(v, |(u, _)| u))),
                     Some(("public_relays", v)) => s.public_relays = v.trim() != "0",
                     Some(("relay_primary", v)) => s.primary = v.trim() == "1",
                     Some(("lan_visible", v)) => s.lan_visible = v.trim() != "0",
@@ -1030,6 +1044,29 @@ mod tests {
             disk.wake_display_on_connect = on;
             assert_eq!(Settings::load(&path), disk);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn viewer_profile_does_not_learn_pins() {
+        let host = "viewer-settings.test";
+        let bytes = b"viewer-profile-pin".as_slice();
+        let pinned = rc_relay::tls::pinned_url(&format!("https://{host}/").parse().unwrap(), bytes);
+        let dir = temp("read-only-pins");
+        let path = dir.join("settings");
+        std::fs::write(&path, format!("name=viewer\nrelay={pinned}\n")).unwrap();
+        let ca = rc_relay::tls::ca();
+        let provider = iroh_relay::tls::default_provider();
+        let verifier = ca.server_cert_verifier(provider.clone()).unwrap();
+        let now = ca.client_config(provider).unwrap().time_provider.current_time().unwrap();
+        let trusted = || verifier.verify_server_cert(&bytes.into(), &[], &host.try_into().unwrap(), &[], now).is_ok();
+        assert!(!trusted());
+        let profile = Settings::load_read_only(&path).unwrap();
+        assert_eq!(profile.name, "viewer");
+        assert_eq!(profile.relays, vec![vec![pinned]]);
+        assert!(!trusted());
+        assert_eq!(Settings::load(&path).relays, profile.relays);
+        assert!(trusted());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -23,8 +23,9 @@ use crate::proto::ALPN;
 pub use rc_net::net::*;
 
 pub use rc_proto::proto::{
-    CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT,
-    CLOSE_NOT_MET, CLOSE_SHUTDOWN, CLOSE_STOPPED, CLOSE_TAKEN_OVER,
+    CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LAYOUT_BUSY, CLOSE_LOCKED,
+    CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_PRIVACY_REBIND, CLOSE_REPLACED,
+    CLOSE_SHUTDOWN, CLOSE_STOPPED, CLOSE_TAKEN_OVER, CLOSE_USER_EXIT,
 };
 
 /// Why the host closed the connection, in words.
@@ -82,26 +83,25 @@ pub struct Relays {
 impl Relays {
     pub fn map(&self) -> Option<RelayMap> {
         rc_relay::tls::learn_all(self.own.iter().chain(&self.theirs));
-        let config = |u: &RelayUrl| {
-            let c = RelayConfig::from(u.clone());
-            match &self.token {
-                Some(t) => c.with_auth_token(t.clone()),
-                None => c,
-            }
-        };
+        self.map_no_learn()
+    }
+
+    /// The configured entries to which this policy attaches its device proof.
+    fn configured(&self) -> impl Iterator<Item = (&RelayUrl, bool)> {
+        self.own.iter().filter(|u| self.public || public_index(u).is_none()).map(|u| (u, self.keep))
+            .chain(self.theirs.iter().filter(|u| public_index(u).is_none() && !self.own.contains(u)).map(|u| (u, false)))
+    }
+
+    pub fn has_auth_token_relays(&self) -> bool {
+        self.token.is_some() && self.configured().next().is_some()
+    }
+
+    pub fn map_no_learn(&self) -> Option<RelayMap> {
         let mut v: Vec<RelayConfig> = Vec::new();
-        if !self.own.is_empty() {
-            v.extend(self.own.iter()
-                .filter(|u| self.public || public_index(u).is_none())
-                .map(|u| if self.keep { config(u).keep_connected() } else { config(u) }));
-        } else if self.public {
+        if self.own.is_empty() && self.public {
             v.extend(public_relays().into_iter().map(RelayConfig::from));
         }
-        for u in &self.theirs {
-            if public_index(u).is_none() && !self.own.contains(u) {
-                v.push(config(u));
-            }
-        }
+        v.extend(self.configured().map(|(u, keep)| relay_config(u.clone(), keep, self.token.as_deref())));
         (!v.is_empty()).then(|| RelayMap::from_iter(v))
     }
 }
@@ -119,11 +119,20 @@ pub fn set_primary(relay: Vec<RelayUrl>) {
 
 /// An endpoint for dialing one session or terminal (the viewer, `exec`).
 pub async fn endpoint(secret: SecretKey, relays: &Relays, ip: bool) -> Result<Endpoint> {
-    let mut b = builder(secret, transport_config());
-    if !ip {
-        b = b.clear_ip_transports();
-    }
-    bind(b, relays).await
+    let b = builder(secret, transport_config(), rc_relay::tls::ca(), rc_net::select::Prefer::new(is_public)).await;
+    bind(b, relays.map(), ip).await
+}
+
+/// Dial one viewer session without changing the node's pacing, routing or trust.
+pub async fn viewer_endpoint(
+    secret: SecretKey, relays: &Relays, ip: bool, pacing_gain: Option<f64>, primary_relays: Option<Vec<RelayUrl>>,
+) -> Result<Endpoint> {
+    let ca = rc_relay::tls::ca_with_pins(relays.configured().map(|(url, _)| url));
+    let prefer = rc_net::select::Prefer::with_primary_snapshot(is_public, primary_relays.unwrap_or_default());
+    let b = builder(secret, transport_config_with_pacing_gain(pacing_gain.unwrap_or(4.0)), ca, prefer)
+        .await
+        .alpns(Vec::new());
+    bind(b, relays.map_no_learn(), ip).await
 }
 
 /// Stable listener for paired LAN/VPN peers. UDP 47821 is reserved for discovery.
@@ -131,33 +140,38 @@ const NODE_UDP_PORT: u16 = 47820;
 
 /// The node's long-lived endpoint: lobby links, and the host side of sessions.
 pub async fn node_endpoint(secret: SecretKey, relays: &Relays) -> Result<Endpoint> {
-    let b = builder(secret, meet_transport_config());
-    bind(b.prefer_udp_port(NODE_UDP_PORT), relays).await
+    let b = builder(secret, meet_transport_config(), rc_relay::tls::ca(), rc_net::select::Prefer::new(is_public)).await;
+    bind(b.prefer_udp_port(NODE_UDP_PORT), relays.map(), true).await
 }
 
-async fn bind(b: iroh::endpoint::Builder, relays: &Relays) -> Result<Endpoint> {
+async fn bind(mut b: iroh::endpoint::Builder, map: Option<RelayMap>, ip: bool) -> Result<Endpoint> {
+    if !ip {
+        b = b.clear_ip_transports();
+    }
     // No relay of its own: an empty map, not RelayMode::Disabled, which
     // would also refuse the other side's relay named in a connection code.
-    let map = relays.map().unwrap_or_else(iroh::RelayMap::empty);
+    let map = map.unwrap_or_else(RelayMap::empty);
     b.relay_mode(RelayMode::Custom(map)).bind().await.map_err(|e| anyhow!("bind: {e:#}"))
 }
 
 #[cfg(all(test, windows))]
 pub(crate) const POOLED_CLI_TEST_CHILD: &str = "RC_TEST_ISOLATED_POOLED_CLI";
 
-fn builder(secret: SecretKey, transport: QuicTransportConfig) -> iroh::endpoint::Builder {
+async fn builder(
+    secret: SecretKey, transport: QuicTransportConfig, ca: iroh_relay::tls::CaTlsConfig, prefer: rc_net::select::Prefer,
+) -> iroh::endpoint::Builder {
     rc_net::select::set_egress_classifier(egress_kind);
     let b = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .alpns(node_protocols())
         .transport_config(transport)
-        .ca_tls_config(rc_relay::tls::ca())
-        .path_selector(Arc::new(rc_net::select::Prefer::new(is_public)));
+        .ca_tls_config(ca)
+        .path_selector(Arc::new(prefer));
     #[cfg(all(test, windows))]
     if std::env::var_os(POOLED_CLI_TEST_CHILD).as_deref() == Some(std::ffi::OsStr::new("1")) {
         return b.clear_ip_transports().bind_addr("127.0.0.1:0").expect("loopback test bind address");
     }
-    match ipv6_detour() {
+    match ipv6_detour_async().await {
         Some(src) => {
             log!("IPv6 to the internet leaves from {src}, not a public address of this computer (a gateway in between, such as a proxy router): no IPv6 for direct connections");
             b.clear_ip_transports().bind_addr("0.0.0.0:0").expect("valid bind address")
@@ -299,16 +313,7 @@ pub use rc_net::net::selected_path as selected_path_kind_rtt;
 /// on the LAN stays "on the LAN" while the selector briefly prefers another
 /// path (a relay at the start, or a public relay path opened alongside).
 pub fn lan_addr(conn: &Connection) -> Option<SocketAddr> {
-    let paths = conn.paths();
-    let lan = |a: &TransportAddr| match a {
-        TransportAddr::Ip(sa) if is_lan(sa.ip()) || on_own_link(sa.ip()) => Some(*sa),
-        _ => None,
-    };
-    paths
-        .iter()
-        .filter(|p| p.is_selected())
-        .find_map(|p| lan(p.remote_addr()))
-        .or_else(|| paths.iter().filter(|p| p.stats().cwnd > 0).find_map(|p| lan(p.remote_addr())))
+    rc_net::net::lan_addr_with(conn, |ip| is_lan(ip) || on_own_link(ip))
 }
 
 /// The connection's paths for a log line: address, `*` for the selected one,
@@ -333,16 +338,7 @@ pub fn describe_paths(conn: &Connection) -> String {
 /// a device dialing over its relay and the LAN at once may finish the
 /// handshake on the relay, and the LAN path opens a moment later.
 pub async fn wait_lan_addr(conn: &Connection, limit: Duration) -> Option<SocketAddr> {
-    let until = tokio::time::Instant::now() + limit;
-    loop {
-        if let Some(a) = lan_addr(conn) {
-            return Some(a);
-        }
-        if tokio::time::Instant::now() >= until || conn.close_reason().is_some() {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    rc_net::net::wait_lan_addr_with(conn, limit, |ip| is_lan(ip) || on_own_link(ip)).await
 }
 
 #[cfg(feature = "desktop")]
@@ -417,39 +413,21 @@ fn select_pacing_path<P>(
 /// Whether a global IPv6 address is on one of this computer's own on-link
 /// prefixes: a device on the same home network reached over IPv6 (often the
 /// path QUIC picks there) is on the LAN, though its address is public. The
-/// interface list is read at most every 5 s.
+/// interface list is read at most every 5 s (shared with [`egress_kind`]).
 pub fn on_own_link(ip: IpAddr) -> bool {
     let IpAddr::V6(v6) = ip else { return false };
-    if (v6.segments()[0] & 0xe000) != 0x2000 {
+    if !is_public_v6(&v6) {
         return false;
     }
-    static NETS: std::sync::Mutex<Option<(std::time::Instant, Vec<(std::net::Ipv6Addr, u8)>)>> = std::sync::Mutex::new(None);
-    let mut nets = NETS.lock().unwrap();
-    if nets.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(5)) {
-        #[cfg(windows)]
-        let interfaces = netdev_snapshot::address_snapshot();
-        #[cfg(unix)]
-        let interfaces = netdev::get_interfaces();
-        let list = interfaces.into_iter()
-            .filter(|i| i.is_up() && !i.is_loopback())
-            .flat_map(|i| i.ipv6.into_iter().map(|n| (n.addr(), n.prefix_len())))
-            .filter(|(a, len)| (a.segments()[0] & 0xe000) == 0x2000 && (48..=64).contains(len))
-            .collect();
-        *nets = Some((std::time::Instant::now(), list));
-    }
-    nets.as_ref().is_some_and(|(_, list)| list.iter().any(|(a, len)| same_prefix(*a, v6, *len)))
+    iface_snapshot()
+        .own_v6_prefixes
+        .iter()
+        .any(|(a, len)| same_prefix(*a, v6, *len))
 }
 
 fn same_prefix(a: std::net::Ipv6Addr, b: std::net::Ipv6Addr, len: u8) -> bool {
     let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
     u128::from(a) & mask == u128::from(b) & mask
-}
-
-pub fn is_lan(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.is_unique_local(),
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -462,7 +440,13 @@ struct EgressIface {
     ipv6: Vec<(std::net::Ipv6Addr, u8)>,
 }
 
-static EGRESS_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<EgressIface>)>> = std::sync::Mutex::new(None);
+struct IfaceSnapshot {
+    at: std::time::Instant,
+    ifaces: Vec<EgressIface>,
+    own_v6_prefixes: Vec<(std::net::Ipv6Addr, u8)>,
+}
+
+static IFACE_CACHE: std::sync::Mutex<Option<Arc<IfaceSnapshot>>> = std::sync::Mutex::new(None);
 static EGRESS_RESULT_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<(IpAddr, u32), (std::time::Instant, rc_net::select::EgressKind)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -470,63 +454,74 @@ static EGRESS_RESULT_CACHE: std::sync::LazyLock<
 const EGRESS_TTL: Duration = Duration::from_secs(5);
 const EGRESS_RESULT_CAP: usize = 128;
 
-/// Invalidates the cached interface snapshot and per-destination route results
-/// used by [`egress_kind`] (called on OS address/interface changes).
+/// Invalidates the cached interface snapshot (shared by [`egress_kind`] and
+/// [`on_own_link`]) and per-destination route results (called on OS
+/// address/interface changes).
 pub fn invalidate_egress_cache() {
-    *EGRESS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *IFACE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     EGRESS_RESULT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-fn egress_snapshot() -> Vec<EgressIface> {
-    let mut guard = EGRESS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, ref list)) = *guard
-        && at.elapsed() <= EGRESS_TTL
+fn iface_snapshot() -> Arc<IfaceSnapshot> {
+    let mut guard = IFACE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref snap) = *guard
+        && snap.at.elapsed() <= EGRESS_TTL
     {
-        return list.clone();
+        return Arc::clone(snap);
     }
     #[cfg(windows)]
     let interfaces = netdev_snapshot::address_snapshot();
     #[cfg(unix)]
     let interfaces = netdev::get_interfaces();
-    let list: Vec<EgressIface> = interfaces
-        .into_iter()
-        .filter(|i| i.is_up() && !i.is_loopback())
-        .map(|i| {
-            let label = crate::discovery::format_interface_label(
-                &i.name,
-                i.friendly_name.as_deref(),
-                i.description.as_deref(),
-            );
-            #[cfg(windows)]
-            let is_tunnel_type = matches!(
-                i.if_type,
-                netdev_snapshot::interface::types::InterfaceType::Tunnel
-                    | netdev_snapshot::interface::types::InterfaceType::ProprietaryVirtual
-            );
-            #[cfg(unix)]
-            let is_tunnel_type = matches!(
-                i.if_type,
-                netdev::interface::types::InterfaceType::Tunnel
-                    | netdev::interface::types::InterfaceType::ProprietaryVirtual
-            );
-            let is_virtual = crate::discovery::is_virtual_adapter_label(&label)
-                || crate::discovery::is_overlay_or_tun_with_tunnel(&label, is_tunnel_type);
-            #[cfg(any(test, not(windows)))]
-            let ipv4 = i.ipv4.into_iter().map(|n| (n.addr(), n.prefix_len())).collect();
-            #[cfg(any(test, not(windows)))]
-            let ipv6 = i.ipv6.into_iter().map(|n| (n.addr(), n.prefix_len())).collect();
-            EgressIface {
-                index: i.index,
-                is_virtual,
-                #[cfg(any(test, not(windows)))]
-                ipv4,
-                #[cfg(any(test, not(windows)))]
-                ipv6,
+    let mut ifaces = Vec::new();
+    let mut own_v6_prefixes = Vec::new();
+    for i in interfaces.into_iter().filter(|i| i.is_up() && !i.is_loopback()) {
+        for n in &i.ipv6 {
+            let addr = n.addr();
+            let len = n.prefix_len();
+            if is_public_v6(&addr) && (48..=64).contains(&len) {
+                own_v6_prefixes.push((addr, len));
             }
-        })
-        .collect();
-    *guard = Some((std::time::Instant::now(), list.clone()));
-    list
+        }
+        let label = crate::discovery::format_interface_label(
+            &i.name,
+            i.friendly_name.as_deref(),
+            i.description.as_deref(),
+        );
+        #[cfg(windows)]
+        let is_tunnel_type = matches!(
+            i.if_type,
+            netdev_snapshot::interface::types::InterfaceType::Tunnel
+                | netdev_snapshot::interface::types::InterfaceType::ProprietaryVirtual
+        );
+        #[cfg(unix)]
+        let is_tunnel_type = matches!(
+            i.if_type,
+            netdev::interface::types::InterfaceType::Tunnel
+                | netdev::interface::types::InterfaceType::ProprietaryVirtual
+        );
+        let is_virtual = crate::discovery::is_virtual_adapter_label(&label)
+            || crate::discovery::is_overlay_or_tun_with_tunnel(&label, is_tunnel_type);
+        #[cfg(any(test, not(windows)))]
+        let ipv4 = i.ipv4.into_iter().map(|n| (n.addr(), n.prefix_len())).collect();
+        #[cfg(any(test, not(windows)))]
+        let ipv6 = i.ipv6.into_iter().map(|n| (n.addr(), n.prefix_len())).collect();
+        ifaces.push(EgressIface {
+            index: i.index,
+            is_virtual,
+            #[cfg(any(test, not(windows)))]
+            ipv4,
+            #[cfg(any(test, not(windows)))]
+            ipv6,
+        });
+    }
+    let snap = Arc::new(IfaceSnapshot {
+        at: std::time::Instant::now(),
+        ifaces,
+        own_v6_prefixes,
+    });
+    *guard = Some(Arc::clone(&snap));
+    snap
 }
 
 /// Pure route-table verdict given the OS kernel's chosen egress interface index
@@ -688,15 +683,15 @@ pub fn egress_kind(addr: SocketAddr) -> rc_net::select::EgressKind {
             return kind;
         }
     }
-    let ifaces = egress_snapshot();
+    let snap = iface_snapshot();
     #[cfg(windows)]
     let kind = match windows_best_route(addr) {
-        Some((if_index, next_hop_on_link)) => classify_route_by_index(if_index, next_hop_on_link, &ifaces),
+        Some((if_index, next_hop_on_link)) => classify_route_by_index(if_index, next_hop_on_link, &snap.ifaces),
         None => rc_net::select::EgressKind::Other,
     };
     #[cfg(not(windows))]
     let kind = match os_egress_local_ip(addr) {
-        Some(local_ip) => classify_egress(local_ip, addr.ip(), scope_id, &ifaces),
+        Some(local_ip) => classify_egress(local_ip, addr.ip(), scope_id, &snap.ifaces),
         None => rc_net::select::EgressKind::Other,
     };
     let mut cache = EGRESS_RESULT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -731,9 +726,7 @@ fn describe_ip(sa: &SocketAddr) -> String {
 
 pub fn dial_addr(id: EndpointId, ips: &[SocketAddr], relays: &[RelayUrl]) -> EndpointAddr {
     rc_relay::tls::learn_all(relays);
-    let mut t: Vec<TransportAddr> = ips.iter().copied().map(TransportAddr::Ip).collect();
-    t.extend(relays.iter().cloned().map(TransportAddr::Relay));
-    EndpointAddr::from_parts(id, t)
+    endpoint_addr_parts(id, ips, relays)
 }
 
 
@@ -835,6 +828,29 @@ mod tests {
     }
 
     #[test]
+    fn auth_token_matches_effective_map_not_just_token_presence() {
+        let public = public_relays()[0].clone();
+        let private: RelayUrl = "https://policy.test/".parse().unwrap();
+        for (own, theirs, allow_public, expected) in [
+            (vec![], vec![], true, false),
+            (vec![public.clone()], vec![public.clone()], false, false),
+            (vec![public.clone()], vec![], true, true),
+            (vec![], vec![public], true, false),
+            (vec![], vec![private.clone()], false, true),
+            (vec![private.clone()], vec![private], false, true),
+        ] {
+            let mut policy = Relays { own, theirs, public: allow_public, ..Default::default() };
+            for token in [None, Some("device-proof".to_owned())] {
+                policy.token = token;
+                let map = policy.map_no_learn();
+                let actual = map.is_some_and(|m| m.relays::<Vec<_>>().iter().any(|c| c.auth_token.is_some()));
+                assert_eq!(actual, expected && policy.token.is_some());
+                assert_eq!(policy.has_auth_token_relays(), actual);
+            }
+        }
+    }
+
+    #[test]
     fn relay_map_filters_public_own_relays_when_disabled() {
         let mut relays = Relays { own: public_relays(), public: false, keep: true, ..Default::default() };
         assert!(relays.map().is_none());
@@ -884,15 +900,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn isolated_viewer_authenticates_on_loopback_without_relay() {
+        let viewer = viewer_endpoint(SecretKey::generate(), &Relays::default(), true, None, None).await.unwrap();
+        check_viewer_loopback(viewer).await;
+    }
+
+    #[tokio::test]
     async fn issue32_fresh_viewer_authenticates_on_loopback_without_relay() {
+        let start = std::time::Instant::now();
+        let viewer = endpoint(SecretKey::generate(), &Relays::default(), true).await.unwrap();
+        eprintln!("issue32: viewer endpoint={:?}", start.elapsed());
+        check_viewer_loopback(viewer).await;
+    }
+
+    async fn check_viewer_loopback(viewer: Endpoint) {
         // The peer listens only on loopback and is not a running user's node.
         let peer = Endpoint::builder(presets::Minimal).clear_ip_transports()
             .bind_addr("127.0.0.1:0").unwrap().alpns(vec![ALPN.to_vec()])
             .relay_mode(RelayMode::Disabled).bind().await.unwrap();
         let target = dial_addr(peer.id(), &peer.bound_sockets(), &[]);
-        let start = std::time::Instant::now();
-        let viewer = endpoint(SecretKey::generate(), &Relays::default(), true).await.unwrap();
-        let setup = start.elapsed();
         let start = std::time::Instant::now();
         let (outgoing, incoming) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(viewer.connect(target, ALPN), async { peer.accept().await.unwrap().await })
@@ -902,7 +928,7 @@ mod tests {
         assert_eq!(outgoing.remote_id(), peer.id());
         assert_eq!(incoming.remote_id(), viewer.id());
         assert_eq!(selected_path(&outgoing).0, PathKind::Direct);
-        eprintln!("issue32: viewer endpoint={setup:?}, authenticated loopback={:?}", start.elapsed());
+        eprintln!("authenticated viewer loopback={:?}", start.elapsed());
         outgoing.close(0u32.into(), b"done");
         drop(incoming);
         tokio::join!(viewer.close(), peer.close());

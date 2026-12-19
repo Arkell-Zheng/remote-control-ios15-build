@@ -221,7 +221,7 @@ impl Node {
             store.save()?;
         }
         let handoff = load_handoff(&handoff_path(&opts.key));
-        let detoured = net::ipv6_detour().is_some();
+        let detoured = net::ipv6_detour_async().await.is_some();
         net::set_primary(rc_node::peer_book::primary_of(&settings.relays, settings.primary).cloned().unwrap_or_default());
         let relays = relays_of(&settings, &BTreeMap::new());
         let ep = net::node_endpoint(secret.clone(), &relays).await?;
@@ -317,6 +317,7 @@ impl Node {
         privacy.set_overlay_mode(st.settings.privacy_overlay);
         let lan_visibility = watch::channel(st.settings.lan_visible).0;
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
+            generation: watch::channel(0).0,
             lan_visibility,
             files: Default::default(),
             detoured: detoured.into(),
@@ -339,7 +340,8 @@ impl Node {
             #[cfg(win_mac_desktop)]
             privacy,
             term_proxy: Mutex::default(),
-            term_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            term_pool: Mutex::default(),
+            outbound_files: Arc::new(()),
         });
         #[cfg(win_mac_desktop)]
         if let Some(vd) = &sh.vdisplay {
@@ -624,7 +626,9 @@ async fn v6_loop(sh: Arc<Shared>) {
         if sh.is_stopped() || sh.leaving.load(SeqCst) {
             return;
         }
-        let now = net::ipv6_detour().is_some();
+        // Poll the cached route. Resume invalidates immediately; an unsignalled
+        // route change is picked up after the 30s TTL, off the async worker.
+        let now = net::ipv6_detour_async().await.is_some();
         if now == sh.detoured.load(SeqCst) {
             continue;
         }
@@ -654,6 +658,7 @@ async fn resume_loop(sh: Arc<Shared>) {
         if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        net::invalidate_ipv6_detour_cache();
         let ep = sh.ep();
         ep.network_change().await;
         ep.check_relays().await;
@@ -704,7 +709,9 @@ async fn resume_loop(sh: Arc<Shared>) {
 }
 
 fn renewal_busy(sh: &Shared, st: &St) -> bool {
-    st.hosting.is_some() || st.asking.is_some() || host::session_count() > 0
+    st.hosting.is_some() || st.asking.is_some() || st.active_terms != 0 || host::session_count() > 0
+        || Arc::strong_count(&sh.outbound_files) > 1
+        || sh.term_pool.lock().unwrap().values().any(|entry| entry.usage.lock().unwrap().active_streams != 0)
         || !sh.files.connections.lock().unwrap().is_empty()
 }
 
@@ -732,6 +739,8 @@ pub(super) async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
                 p.keep_after = None;
                 p.keep_wait = KEEP_WAIT;
             }
+            // No leases remain. Future callers must not borrow an idle connection from the retired endpoint.
+            sh.term_pool.lock().unwrap().clear();
             sh.detoured.store(detoured, SeqCst);
             Some(std::mem::replace(&mut *current, ep.clone()))
         }

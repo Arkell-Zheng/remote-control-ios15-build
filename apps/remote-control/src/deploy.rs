@@ -352,6 +352,17 @@ fn parse_relay_entry(raw: &str) -> Result<Vec<RelayUrl>> {
     Ok(urls)
 }
 
+const ACTIVE_NODE_HINT: &str = "close the active lobby/host before file deployment, or use online set allow";
+
+/// Only the service holding this identity may be paused, and only if its local protocol matches.
+fn check_deploy_service(id: EndpointId, mut request: impl FnMut(&str) -> Result<String>) -> Result<()> {
+    let reply = request("peek").context(ACTIVE_NODE_HINT)?;
+    if !reply.starts_with(&format!("ok\tme\t{id}\t1\t")) {
+        bail!(ACTIVE_NODE_HINT);
+    }
+    crate::node::Node::check_local_ipc_version(request)
+}
+
 /// Applies `cfg` to `settings.txt` and `devices.txt` next to `key_path`.
 pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary> {
     // Validate every entry before creating the identity or changing any local settings.
@@ -379,23 +390,15 @@ pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary>
         Err(lock_error) => {
             // Never interrupt an active lobby or an unrelated service. Only
             // pause the service pipe that advertises this exact device ID.
-            let service_owns_key = std::fs::read(key_path).ok()
+            let key_id = std::fs::read(key_path).ok()
                 .and_then(|v| <[u8; 32]>::try_from(v).ok())
-                .and_then(|bytes| {
-                    let id = iroh::SecretKey::from_bytes(&bytes).public();
-                    if modes.contains_key(&id) { return None; }
-                    let reply = crate::pipe::call(crate::node::PIPE, "peek", Duration::from_secs(1)).ok()?;
-                    let prefix = format!("ok\tme\t{id}\t1\t");
-                    Some(reply.starts_with(&prefix))
-                }).unwrap_or(false);
-            if !service_owns_key || !crate::install::can_control_service() {
-                return Err(lock_error.context("close the active lobby/host before file deployment, or use online set allow"));
-            }
-            if !cfg.install_service && modes.values().any(Option::is_some)
-                && !crate::pipe::call(crate::node::PIPE, "batch-capable", Duration::from_secs(1)).is_ok_and(|s| s.trim() == "ok")
-            {
-                bail!("the running service does not support batch enrollment; update it first");
-            }
+                .map(|bytes| iroh::SecretKey::from_bytes(&bytes).public())
+                .filter(|id| !modes.contains_key(id));
+            let Some(id) = key_id.filter(|_| crate::install::can_control_service()) else {
+                return Err(lock_error.context(ACTIVE_NODE_HINT));
+            };
+            check_deploy_service(id, |cmd| crate::pipe::call(crate::node::PIPE, cmd, Duration::from_secs(1)))
+                .map_err(|e| lock_error.context(e))?;
         }
     }
     // Even a failed stop may already have signaled the service. Always
@@ -637,6 +640,34 @@ pub fn maybe_apply_adjacent_deploy_toml(key: &Path) -> Option<AdjacentDeployOutc
 mod tests {
     use super::*;
     use iroh::SecretKey;
+
+    #[test]
+    fn running_service_requires_matching_identity_and_ipc_version() {
+        let id = SecretKey::from_bytes(&[7; 32]).public();
+        let other = SecretKey::from_bytes(&[8; 32]).public();
+        let expected = crate::node::Node::LOCAL_IPC_VERSION;
+        for (owner, service, version, should_probe, success) in [
+            (other, 1, expected, false, false),
+            (id, 0, expected, false, false),
+            (id, 1, expected + 1, true, false),
+            (id, 1, expected, true, true),
+        ] {
+            let mut calls = Vec::new();
+            let result = check_deploy_service(id, |cmd| {
+                calls.push(cmd.to_owned());
+                match cmd {
+                    "peek" => Ok(format!("ok\tme\t{owner}\t{service}\tpc\n")),
+                    "ipc-version" => Ok(format!("ok\t{version}")),
+                    _ => panic!("unexpected request: {cmd}"),
+                }
+            });
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(calls, if should_probe { vec!["peek", "ipc-version"] } else { vec!["peek"] });
+            if should_probe && !success {
+                assert!(result.unwrap_err().to_string().contains("local IPC version mismatch"));
+            }
+        }
+    }
 
     #[test]
     fn deploy_toml_round_trips() {

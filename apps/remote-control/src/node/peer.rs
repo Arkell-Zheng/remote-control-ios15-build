@@ -375,7 +375,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 );
             }
         }
-        let conn = match outcome.result {
+        let mut conn = match outcome.result {
             net::DialResult::Connected(c) => c,
             other => {
                 let why = match other {
@@ -436,7 +436,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         };
         round = 0;
         sh.track(&conn);
-        let refused = talk(&sh, id, &conn, &wake, redial).await;
+        let refused = talk(&sh, id, &mut conn, &wake, redial).await;
         let gone = departed(&conn);
         let forgotten = !sh.wanted(&sh.st.lock().unwrap(), &id);
         conn.close(0u32.into(), if forgotten { b"forgotten" } else { b"bye" });
@@ -494,10 +494,47 @@ async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
     }
 }
 
+/// Keep the current meet usable until an authenticated candidate on the requested
+/// relay has answered an ordinary hello, with the original peer generation still current.
+async fn upgrade_public_meet(sh: &Arc<Shared>, old: &Connection, redial: u64, relays: &[RelayUrl]) -> Result<Option<Connection>> {
+    let id = old.remote_id();
+    let current = |st: &St| sh.wanted(st, &id) && !sh.leaving.load(std::sync::atomic::Ordering::SeqCst) && st.peers.get(&id).is_some_and(|p|
+        p.redial == redial && p.conn.as_ref().is_some_and(|c| c.stable_id() == old.stable_id())
+        && their_relay(p, st.store.get(&id)).as_deref() == Some(relays));
+    let target = net::dial_addr(id, &[], relays);
+    rc_relay::tls::learn_all(relays);
+    let candidate = tokio::time::timeout(CONNECT_WAIT, sh.ep().connect(target, meet::ALPN)).await.context("relay upgrade timed out")??;
+    let hi = {
+        let st = sh.st.lock().unwrap();
+        if !current(&st) { return Ok(None); }
+        let (hi, _) = sh.hello(&st, &id);
+        if !matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE | meet::EVENT_FILES_PENDING, .. }) { return Ok(None); }
+        hi
+    };
+    let Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates } =
+        meet::ask(&candidate, &hi).await.context("relay upgrade hello")? else { bail!("relay upgrade hello was not accepted"); };
+    let mut st = sh.st.lock().unwrap();
+    if !current(&st) || st.pending_enrolls.get(&id).is_some() || st.peers[&id].token.is_some()
+        || candidate.close_reason().is_some() || net::selected_path_kind_rtt(old).0 != PathKind::Public
+        || net::has_direct_path(old) || !candidate.paths().iter().any(|p| p.is_selected()
+            && matches!(p.remote_addr(), iroh::TransportAddr::Relay(url) if relays.iter().any(|r| rc_net::select::same_relay(r, url))))
+    { return Ok(None); }
+    let regular = matches!(event, meet::EVENT_NONE | meet::EVENT_FILES_PENDING) && st.store.get(&id).is_some_and(|d| !d.tell);
+    sh.welcomed(&mut st, &id, &candidate, name, home, meet::EVENT_NONE, event, platform, form, version);
+    if regular { sh.receive_meet_wan(&mut st, &candidate, direct_wan_candidates); }
+    drop(st);
+    #[cfg(feature = "desktop")]
+    if event == meet::EVENT_FILES_PENDING { super::hosting::receive_offers(sh, id); }
+    sh.track(&candidate);
+    old.close(0u32.into(), b"relay upgraded");
+    sh.changed();
+    Ok(Some(candidate))
+}
+
 /// Says hello on `conn` (again whenever woken, and every `HELLO_AGAIN`
 /// status rounds, or `LAN_HELLO_AGAIN` for LAN-only temporary peers), keeping
 /// the status fresh, until the connection ends. Returns whether the other side refused.
-async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify, redial: u64) -> bool {
+async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &Notify, redial: u64) -> bool {
     let admin_task = tokio::spawn(serve_admin_on_outgoing(sh.clone(), conn.clone()));
     struct AbortOnDrop(tokio::task::JoinHandle<()>);
     impl Drop for AbortOnDrop {
@@ -505,7 +542,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             self.0.abort();
         }
     }
-    let _admin_guard = AbortOnDrop(admin_task);
+    let mut _admin_guard = AbortOnDrop(admin_task);
     // When `conn` last answered a hello.
     let mut answered: Option<Instant> = None;
     let mut warmup = 8u32;
@@ -630,33 +667,34 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                         last_settle = Instant::now();
                         tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                     }
-                    let mut st = sh.st.lock().unwrap();
-                    if !sh.wanted(&st, &id) {
-                        return false;
-                    }
-                    sh.path_status(&mut st, &id);
-                    let peer_has_self_hosted = st
-                        .peers
-                        .get(&id)
-                        .is_some_and(|p| their_relay(p, st.store.get(&id)).is_some());
-                    let upgrade_relay = st.peers.get_mut(&id).is_some_and(|p| {
-                        let elapsed = p.public_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
-                        let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
-                        if should_upgrade_public_relay(kind, net::has_direct_path(conn), elapsed, peer_has_self_hosted, cooldown_ok) {
-                            p.last_relay_upgrade = Some(Instant::now());
-                            p.redial = p.redial.wrapping_add(1);
-                            true
-                        } else {
-                            false
+                    let (every, upgrade) = {
+                        let mut st = sh.st.lock().unwrap();
+                        if !sh.wanted(&st, &id) { return false; }
+                        sh.path_status(&mut st, &id);
+                        let relays = st.peers.get(&id).and_then(|p| their_relay(p, st.store.get(&id)));
+                        let upgrade = relays.filter(|_| st.peers.get_mut(&id).is_some_and(|p| {
+                            let elapsed = p.public_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                            let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
+                            if should_upgrade_public_relay(kind, net::has_direct_path(conn), elapsed, true, cooldown_ok) {
+                                p.last_relay_upgrade = Some(Instant::now());
+                                true
+                            } else { false }
+                        }));
+                        (if is_lan_temp(&st, &id) { LAN_HELLO_AGAIN } else { HELLO_AGAIN }, upgrade)
+                    };
+                    if let Some(relays) = upgrade {
+                        match upgrade_public_meet(sh, conn, redial, &relays).await {
+                            Ok(Some(candidate)) => {
+                                *conn = candidate;
+                                _admin_guard = AbortOnDrop(tokio::spawn(serve_admin_on_outgoing(sh.clone(), conn.clone())));
+                                answered = Some(Instant::now());
+                                warmup = 8;
+                                break;
+                            }
+                            Ok(None) => {} // Route or generation changed during the handshake.
+                            Err(e) => log!("{}: keeping public meet; relay upgrade failed: {e:#}", id.fmt_short()),
                         }
-                    });
-                    if upgrade_relay {
-                        drop(st);
-                        log!("{} stuck on public relay while self-hosted relay exists: redialing", id.fmt_short());
-                        return false;
                     }
-                    let every = if is_lan_temp(&st, &id) { LAN_HELLO_AGAIN } else { HELLO_AGAIN };
-                    drop(st);
                     sh.changed();
                     rounds += 1;
                     // The 4 s of warmup rounds stand in for two `STATUS_EVERY` rounds.
