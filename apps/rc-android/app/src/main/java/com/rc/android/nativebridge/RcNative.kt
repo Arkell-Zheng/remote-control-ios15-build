@@ -71,6 +71,8 @@ object RcNative {
     external fun nativeTriggerScan()
     external fun nativeNetworkChanged()
     /** Sets the primary relay by URL; "" clears it (each connection picks the best relay). */
+    external fun nativeDecodeRoom(code: String): String
+    external fun nativeSetEasyTier(code: String): Boolean
     external fun nativeSetPrimaryRelay(url: String)
     external fun nativeOnForeground()
     external fun nativeOnBackground()

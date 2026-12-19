@@ -521,8 +521,23 @@ data class HubAssetsState(
     val windowThumbs: Map<Long, ImageBitmap> = emptyMap(),
 )
 
+data class EasyTierRoom(val name: String, val password: String, val peers: List<String>) {
+    override fun toString() = "EasyTierRoom(redacted)"
+}
+enum class EasyTierOp { Idle, Installing, Uninstalling }
+data class EasyTierState(
+    val installed: Boolean = false,
+    val enabled: Boolean = false,
+    val op: EasyTierOp = EasyTierOp.Idle,
+    val room: EasyTierRoom? = null,
+    val error: String? = null,
+) {
+    val busy: Boolean get() = op != EasyTierOp.Idle
+}
+
 @Immutable
 data class RcUiState(
+    val easyTier: EasyTierState = EasyTierState(),
     val layer: AppLayer = AppLayer.Devices,
     val localDeviceId: String = "",
     val ownRelayCount: Int = 0,

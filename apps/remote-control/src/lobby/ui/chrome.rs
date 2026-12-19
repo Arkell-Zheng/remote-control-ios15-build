@@ -240,32 +240,44 @@ pub(super) fn chrome_nav_ind(ui: &egui::Ui, slot: egui::layers::ShapeIdx, on: Re
         from: f32,
         t0: f64,
     }
+    impl Ind {
+        fn eval(self, now: f64) -> (f32, f32, f32, bool) {
+            let t = ((now - self.t0) / 0.56) as f32;
+            if t >= 1.0 {
+                return (self.at, 1.0, 1.0, false);
+            }
+            // The easing runs over the whole animation; the key frames are
+            // linear between them, and the overshoot runs past the last one.
+            let p = chrome_bezier(0.3, 1.2, 0.45, 1.0, t);
+            let mid = self.from + (self.at - self.from) * 0.62;
+            let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
+            let (y, sx, sy) = if p <= 0.45 {
+                let k = p / 0.45;
+                (lerp(self.from, mid, k), lerp(1.0, 0.97, k), lerp(1.0, 1.22, k))
+            } else {
+                let k = (p - 0.45) / 0.55;
+                (lerp(mid, self.at, k), lerp(0.97, 1.0, k), lerp(1.22, 1.0, k))
+            };
+            (y, sx, sy, true)
+        }
+    }
     let ctx = ui.ctx();
     let id = Id::new("chrome-nav-ind");
     let now = ctx.input(|i| i.time);
     let mut st = ctx.data_mut(|d| d.get_temp::<Ind>(id)).unwrap_or(Ind { at: f32::NAN, from: on.top(), t0: f64::NEG_INFINITY });
     if st.at != on.top() {
-        st = if st.at.is_nan() { Ind { at: on.top(), ..st } } else { Ind { at: on.top(), from: st.at, t0: now } };
+        st = if st.at.is_nan() {
+            Ind { at: on.top(), ..st }
+        } else {
+            let (cur_y, _, _, _) = st.eval(now);
+            Ind { at: on.top(), from: cur_y, t0: now }
+        };
         ctx.data_mut(|d| d.insert_temp(id, st));
     }
-    let t = ((now - st.t0) / 0.56) as f32;
-    let (y, sx, sy) = if t >= 1.0 {
-        (on.top(), 1.0, 1.0)
-    } else {
+    let (y, sx, sy, animating) = st.eval(now);
+    if animating {
         ctx.request_repaint();
-        // The easing runs over the whole animation; the key frames are
-        // linear between them, and the overshoot runs past the last one.
-        let p = chrome_bezier(0.3, 1.2, 0.45, 1.0, t);
-        let mid = st.from + (on.top() - st.from) * 0.62;
-        let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
-        if p <= 0.45 {
-            let k = p / 0.45;
-            (lerp(st.from, mid, k), lerp(1.0, 0.97, k), lerp(1.0, 1.22, k))
-        } else {
-            let k = (p - 0.45) / 0.55;
-            (lerp(mid, on.top(), k), lerp(0.97, 1.0, k), lerp(1.22, 1.0, k))
-        }
-    };
+    }
     let rect = Rect::from_center_size(pos2(on.center().x, y + on.height() / 2.0), vec2(on.width() * sx, on.height() * sy));
     let c = pal();
     let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 4.0)), 6.0, 28.0, chrome_nav_shadow());
@@ -669,10 +681,20 @@ impl App {
         let ind = ui.painter().add(egui::Shape::Noop);
         let dev = nav(ui, ic::DEVICES, tr("设备", "Devices"), self.page == Page::Devices, Some(snap.devs.len()));
         ui.add_space(3.0);
+        let plg = nav(ui, ic::PLUGIN, tr("插件", "Plugins"), self.page == Page::Plugins, None);
+        ui.add_space(3.0);
         let set = nav(ui, ic::GEAR, tr("设置", "Settings"), self.page == Page::Settings, None);
-        chrome_nav_ind(ui, ind, if self.page == Page::Devices { dev.rect } else { set.rect });
+        let active_rect = match self.page {
+            Page::Devices => dev.rect,
+            Page::Plugins => plg.rect,
+            Page::Settings => set.rect,
+        };
+        chrome_nav_ind(ui, ind, active_rect);
         if dev.clicked() {
             self.set_page(Page::Devices);
+        }
+        if plg.clicked() {
+            self.set_page(Page::Plugins);
         }
         if set.clicked() {
             self.set_page(Page::Settings);

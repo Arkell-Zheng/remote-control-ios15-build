@@ -116,8 +116,10 @@ struct PeerState {
     name: String,
     form: u8,
     lan: Option<(SocketAddr, Instant)>,
-    /// Found by a LAN scan while unlisted and without a code: it is only
-    /// wanted while on the LAN (Windows `Met::Lan`).
+    /// Last seen in the active EasyTier room.
+    et_seen: Option<Instant>,
+    /// Found by a LAN scan or EasyTier room while unlisted and without a code:
+    /// never dial it via relays (Windows `Met::Lan` / `Met::Room`).
     met_lan: bool,
     saved_addrs: Vec<SocketAddr>,
     code_addrs: Vec<SocketAddr>,
@@ -180,6 +182,7 @@ impl PeerState {
             name: String::new(),
             form: FORM_UNKNOWN,
             lan: None,
+            et_seen: None,
             met_lan: false,
             saved_addrs: Vec::new(),
             code_addrs: Vec::new(),
@@ -240,6 +243,7 @@ impl PeerState {
     }
 
     fn record_direct(&mut self, addr: SocketAddr) {
+        if addr.ip().to_canonical().is_loopback() { return; }
         self.reached_at = Some(addr);
         // A confirmed port supersedes the one supplied by the code for this IP.
         self.code_addrs.retain(|a| a.ip() != addr.ip());
@@ -247,6 +251,7 @@ impl PeerState {
     }
 
     fn replace_code(&mut self, token: [u8; 8], addrs: Vec<SocketAddr>, invite: Vec<RelayUrl>, home: &[RelayUrl]) -> Arc<Notify> {
+        let addrs: Vec<_> = addrs.into_iter().filter(|a| !a.ip().to_canonical().is_loopback()).collect();
         self.pairing_gen = self.pairing_gen.wrapping_add(1);
         if let Some(&first) = addrs.first() {
             // Store::upsert_device keeps the first address from a connection code.
@@ -696,6 +701,8 @@ struct DevicesDispatch {
 }
 
 struct Inner {
+    et_room: watch::Sender<Option<crate::easytier_plugin::Room>>,
+    et_ports: Mutex<BTreeMap<EndpointId, u16>>,
     secret: SecretKey,
     me: EndpointId,
     device_name: Mutex<String>,
@@ -805,6 +812,237 @@ fn save_confirmed_display(inner: &Inner, device_id: &str, revision: u64) -> Opti
     }
 }
 
+#[cfg(target_os = "android")]
+const ET_POLL_EVERY: Duration = Duration::from_secs(2);
+#[cfg(any(test, target_os = "android"))]
+const ET_FORGET: Duration = Duration::from_secs(10);
+
+fn room_port(desktop: Option<Desktop>, ports: &BTreeMap<EndpointId, u16>, target: EndpointId) -> Option<u16> {
+    if desktop.is_some_and(|d| d.relay_only) {
+        return None;
+    }
+    ports.get(&target).copied()
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn desired_room(inner: &Inner) -> Option<(crate::easytier_plugin::Room, bool)> {
+    let desktop = *inner.desktop.borrow();
+    if desktop.is_some_and(|d| d.relay_only) {
+        return None;
+    }
+    if inner.is_background() && desktop.is_none() {
+        return None;
+    }
+    let room = inner.et_room.borrow().clone()?;
+    let allow = inner.store.lock().unwrap().data.own_relays.is_empty();
+    Some((room, allow))
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn sync_room_peers(inner: &Arc<Inner>, seen: &[(EndpointId, u16)], spawn_loops: bool) {
+    let now = Instant::now();
+    let prev_ports = {
+        let mut ports = inner.et_ports.lock().unwrap();
+        let prev = ports.clone();
+        ports.clear();
+        for &(id, port) in seen {
+            ports.insert(id, port);
+        }
+        prev
+    };
+    let mut new_ids = Vec::new();
+    let mut try_direct = Vec::new();
+    let mut changed = false;
+    {
+        let st = inner.store.lock().unwrap();
+        let mut peers = inner.peers.lock().unwrap();
+        let desktop = *inner.desktop.borrow();
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for &(id, port) in seen {
+            if id == inner.me {
+                continue;
+            }
+            seen_ids.insert(id);
+            let forgotten = st.is_forgotten(&id);
+            let p = peers.entry(id).or_insert_with(|| {
+                if !forgotten {
+                    changed = true;
+                }
+                PeerState { met_lan: !forgotten, ..PeerState::new() }
+            });
+            let was_seen = p.et_seen.is_some();
+            let port_changed = prev_ports.get(&id).copied() != Some(port);
+            p.et_seen = Some(now);
+            let probe = !other_desktop(desktop, id);
+            let addr: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+            if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
+                && probe && (!was_seen || port_changed || !net_util::has_direct_path(conn))
+            {
+                try_direct.push((id, addr));
+            }
+            if !was_seen || port_changed || (probe && matches!(p.status, PeerStatus::Offline)) || forgotten {
+                if (!was_seen || port_changed) && !forgotten {
+                    changed = true;
+                }
+                p.fails = 0;
+                p.wake.notify_one();
+            }
+            if !p.running && spawn_loops {
+                p.running = true;
+                new_ids.push((id, p.wake.clone()));
+            }
+        }
+        for (id, p) in peers.iter_mut() {
+            if !seen_ids.contains(id)
+                && p.et_seen.is_some_and(|t| seen.is_empty() || t.elapsed() >= ET_FORGET)
+            {
+                p.et_seen = None;
+                changed = true;
+            }
+        }
+        peers.retain(|_, p| {
+            let gone = p.is_lan_only_temp()
+                && p.lan.is_none()
+                && p.et_seen.is_none()
+                && matches!(p.ask, Ask::None)
+                && p.conn.as_ref().is_none_or(|c| c.close_reason().is_some());
+            if gone {
+                p.wake.notify_one();
+                changed = true;
+            }
+            !gone
+        });
+        if !try_direct.is_empty()
+            && let Some(ep) = inner.endpoint.lock().unwrap().as_ref()
+        {
+            for (id, addr) in try_direct {
+                ep.try_direct_addr(id, addr);
+            }
+        }
+    }
+    for (id, wake) in new_ids {
+        tokio::spawn(peer_loop(inner.clone(), id, wake));
+    }
+    if changed {
+        emit_devices(inner);
+    }
+}
+
+// One owner serializes start/stop, never on the UI or the normal RC dialing path.
+#[cfg(target_os = "android")]
+async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
+    use crate::easytier_plugin::Api;
+    let mut desktops = inner.desktop.subscribe();
+    let mut rooms = inner.et_room.subscribe();
+    let mut bg_rx = inner.bg_tx.subscribe();
+    let mut previous = None;
+    let mut loaded: Option<&'static Api> = None;
+    let mut local_ports: BTreeMap<EndpointId, u16> = BTreeMap::new();
+    let mut poll = tokio::time::interval(ET_POLL_EVERY);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        rooms.borrow_and_update();
+        desktops.borrow_and_update();
+        bg_rx.borrow_and_update();
+        let desired = desired_room(&inner);
+        if desired != previous {
+            local_ports.clear();
+            sync_room_peers(&inner, &[], true);
+            if let Some(api) = loaded.take() {
+                if !matches!(tokio::task::spawn_blocking(move || api.stop()).await, Ok(Ok(()))) {
+                    inner.cb.on_notice(0, "EasyTier: stop failed; restart the app.");
+                    return;
+                }
+            }
+            // Stop may block: reconcile again rather than starting a superseded room.
+            if desired_room(&inner) != desired { previous = None; continue; }
+            previous = desired.clone();
+            if let Some((room, allow)) = desired {
+                let path = path.clone();
+                let me = inner.me;
+                let started = tokio::task::spawn_blocking(move || {
+                    let cfg = serde_json::json!({"room_name":room.n, "room_secret":room.s, "peers":room.p,
+                        "hostname":format!("rc-{me}"), "allow_relay":allow, "host_udp_port":null});
+                    let api = Api::load(&path)?;
+                    Ok::<_, anyhow::Error>((api, api.start(&cfg.to_string())))
+                }).await;
+                match started {
+                    Ok(Ok((api, Ok(())))) => {
+                        loaded = Some(api);
+                        poll.reset();
+                    }
+                    Ok(Ok((api, Err(_)))) => {
+                        inner.cb.on_notice(0, "EasyTier: room unavailable; using normal routes.");
+                        if !matches!(tokio::task::spawn_blocking(move || api.stop()).await, Ok(Ok(()))) {
+                            inner.cb.on_notice(0, "EasyTier: stop failed; restart the app.");
+                            return;
+                        }
+                    }
+                    Ok(Err(_)) => inner.cb.on_notice(0, "EasyTier: plugin unavailable; using normal routes."),
+                    Err(_) => { inner.cb.on_notice(0, "EasyTier: worker failed; restart the app."); return; }
+                }
+            }
+        }
+        if let Some(api) = loaded {
+            tokio::select! {
+                _ = desktops.changed() => {}
+                _ = rooms.changed() => {}
+                _ = bg_rx.changed() => {}
+                _ = poll.tick() => {
+                    if desired_room(&inner) != previous {
+                        continue;
+                    }
+                    let me = inner.me;
+                    let cached = local_ports.clone();
+                    let polled = tokio::task::spawn_blocking(move || {
+                        let peers = api.status_peers(me)?;
+                        let mut active = Vec::with_capacity(peers.len());
+                        let mut updated = cached;
+                        for id in peers {
+                            let port = if let Some(&p) = updated.get(&id) {
+                                p
+                            } else {
+                                match api.ensure_forward(&format!("rc-{id}")) {
+                                    Ok(p) => { updated.insert(id, p); p }
+                                    Err(_) => continue,
+                                }
+                            };
+                            active.push((id, port));
+                        }
+                        Ok::<_, anyhow::Error>((active, updated))
+                    }).await;
+                    match polled {
+                        Ok(Ok((active, updated))) if desired_room(&inner) == previous => {
+                            local_ports = updated;
+                            sync_room_peers(&inner, &active, true);
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) => {
+                            local_ports.clear();
+                            sync_room_peers(&inner, &[], true);
+                            loaded = None;
+                            if !matches!(tokio::task::spawn_blocking(move || api.stop()).await, Ok(Ok(()))) {
+                                inner.cb.on_notice(0, "EasyTier: stop failed; restart the app.");
+                                return;
+                            }
+                        }
+                        Err(_) => {
+                            inner.cb.on_notice(0, "EasyTier: worker failed; restart the app.");
+                            return;
+                        }
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = desktops.changed() => {}
+                _ = rooms.changed() => {}
+                _ = bg_rx.changed() => {}
+            }
+        }
+    }
+}
+
 fn take_session(inner: &Inner, generation: Option<u64>) -> Option<ActiveSession> {
     let mut session = inner.session.lock().unwrap();
     if generation.is_some_and(|g| session.as_ref().is_none_or(|s| s.generation != g)) {
@@ -901,6 +1139,7 @@ impl Engine {
         ))?;
 
         let inner = Arc::new(Inner {
+            et_room: watch::channel(None).0, et_ports: Mutex::default(),
             secret,
             me,
             device_name: Mutex::new(device_name),
@@ -946,11 +1185,19 @@ impl Engine {
         rt.spawn(async move {
             lan_discovery_loop(lan_inner).await;
         });
+        #[cfg(target_os = "android")]
+        rt.spawn(room_worker(inner.clone(), files_dir.join("easytier/librc_easytier.so")));
         rt.spawn(keep_loop(inner.clone()));
         rt.spawn(guests_loop(inner.clone()));
         rt.spawn(fallback_loop(inner.clone()));
 
         Ok((Self { rt, inner }, startup_notices))
+    }
+
+    pub fn set_easytier(&self, code: &str) -> Result<()> {
+        let room = if code.is_empty() { None } else { Some(crate::easytier_plugin::decode_room(code)?) };
+        self.inner.et_room.send_if_modified(|r| if *r == room { false } else { *r = room; true });
+        Ok(())
     }
 
     pub fn emit_notice(&self, message: &str) {
@@ -1029,6 +1276,7 @@ impl Engine {
             if !st.remove_own_relay(trimmed) {
                 return;
             }
+            self.inner.et_room.send_modify(|_| {});
             rc_net::select::set_primary(st.primary_group().unwrap_or_default());
         }
         self.inner.fallback_wake.notify_one();
@@ -1130,6 +1378,7 @@ impl Engine {
                 {
                     let mut st = inner.store.lock().unwrap();
                     st.add_own_relay(&urls);
+                    inner.et_room.send_modify(|_| {});
                     rc_net::select::set_primary(st.primary_group().unwrap_or_default());
                 }
                 inner.fallback_wake.notify_one();
@@ -1573,6 +1822,12 @@ impl Engine {
                 }
                 None => (Vec::new(), Vec::new()),
             };
+            let mut addrs = addrs;
+            // A shared lobby connection can still describe the previous room's local path.
+            addrs.retain(|a| !a.ip().to_canonical().is_loopback());
+            if let Some(port) = room_port(*i.desktop.borrow(), &i.et_ports.lock().unwrap(), target) {
+                addrs.push((Ipv4Addr::LOCALHOST, port).into());
+            }
             (addrs, own_map_urls(&i), extra)
         });
         let weak_purge = Arc::downgrade(&self.inner);
@@ -3150,6 +3405,7 @@ async fn scan_once(inner: &Arc<Inner>) {
         peers.retain(|_, p| {
             let gone = p.is_lan_only_temp()
                 && p.lan.is_none()
+                && p.et_seen.is_none()
                 && matches!(p.ask, Ask::None)
                 && p.conn.as_ref().is_none_or(|c| c.close_reason().is_some());
             if gone {
@@ -3661,9 +3917,16 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
             } else {
                 Vec::new()
             };
+            let mut addrs = p.candidate_addrs_with_ttl(ttl);
+            if let Some(port) = room_port(*inner.desktop.borrow(), &inner.et_ports.lock().unwrap(), id) {
+                let addr: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
             (
                 inner.endpoint.lock().unwrap().clone(),
-                p.candidate_addrs_with_ttl(ttl),
+                addrs,
                 relays,
                 lan_fallback,
                 p.token,
@@ -4352,6 +4615,74 @@ mod keep_tests {
     }
 
     #[test]
+    fn room_lifecycle_runs_in_foreground_and_active_session() {
+        let dir = std::env::temp_dir().join(format!("rc-et-session-{}", SecretKey::generate().public()));
+        let inner = offline_inner(&dir);
+        inner.et_room.send_replace(Some(crate::easytier_plugin::decode_room(
+            "rcet1:eyJuIjoiYSIsInMiOiJiIiwicCI6WyJ0Y3A6Ly94OjEiXX0").unwrap()));
+        let active = || desired_room(&inner).map(|(_, allow)| allow);
+        let target = SecretKey::generate().public();
+        let a = Desktop { generation: 7, target, active: false, relay_only: false, direct: false };
+        let old = DesktopCallback { ui: inner.cb.clone(), activity: inner.desktop.clone(), generation: 7 };
+        // Foreground without desktop session auto-joins the room.
+        assert_eq!(active(), Some(true));
+        // Background without desktop session stops the room to save battery.
+        inner.bg_tx.send_replace(true);
+        assert_eq!(active(), None);
+        // Active desktop session keeps the room running even when backgrounded.
+        inner.desktop.send_replace(Some(a));
+        assert_eq!(active(), Some(true));
+        // Relay-only session disables the room.
+        old.on_route_changed(1, true);
+        assert_eq!(active(), None);
+        // Newer generation ignores stale callback from generation 7.
+        inner.desktop.send_replace(Some(Desktop { generation: 8, ..a }));
+        old.on_route_changed(1, true);
+        assert_eq!(active(), Some(true));
+        // Own relay sets allow_relay = false.
+        inner.store.lock().unwrap().add_own_relay(&["https://self.example".parse().unwrap()]);
+        assert_eq!(active(), Some(false));
+        // Ending session while backgrounded stops the room; returning to foreground restarts it.
+        inner.desktop.send_replace(None);
+        assert_eq!(active(), None);
+        inner.bg_tx.send_replace(false);
+        assert_eq!(active(), Some(false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loopback_is_ephemeral_and_room_discovery_handles_unpaired_peers() {
+        let mut p = PeerState::new();
+        let addr = "127.0.0.1:88".parse().unwrap();
+        let normal = "192.168.1.7:1122".parse().unwrap();
+        p.record_direct(normal);
+        p.record_direct(addr);
+        assert_eq!(p.reached_at, Some(normal));
+        assert_eq!(p.saved_addrs, [normal]);
+
+        let dir = std::env::temp_dir().join(format!("rc-et-disc-{}", SecretKey::generate().public()));
+        let inner = offline_inner(&dir);
+        let target = SecretKey::from_bytes(&[7; 32]).public();
+        sync_room_peers(&inner, &[(target, 88)], false);
+        assert_eq!(room_port(None, &inner.et_ports.lock().unwrap(), target), Some(88));
+        {
+            let peers = inner.peers.lock().unwrap();
+            let peer = peers.get(&target).expect("unpaired room peer discovered");
+            assert!(peer.is_lan_only_temp());
+            assert!(peer.et_seen.is_some());
+        }
+        let mut d = Desktop { generation: 8, target, active: false, relay_only: false, direct: false };
+        assert_eq!(room_port(Some(d), &inner.et_ports.lock().unwrap(), target), Some(88));
+        d.relay_only = true;
+        assert_eq!(room_port(Some(d), &inner.et_ports.lock().unwrap(), target), None);
+        // Stopping room clears ephemeral ports and removes temporary unpaired room peer.
+        sync_room_peers(&inner, &[], false);
+        assert_eq!(room_port(None, &inner.et_ports.lock().unwrap(), target), None);
+        assert!(!inner.peers.lock().unwrap().contains_key(&target));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn paste_survives_redial_but_not_replacement_or_deletion() {
         let mut p = PeerState::new();
         let before = p.pairing_key();
@@ -4830,6 +5161,7 @@ mod keep_tests {
 
         let cb = Arc::new(NoopCb(AtomicUsize::new(0)));
         let inner = Inner {
+            et_room: watch::channel(None).0, et_ports: Mutex::default(),
             secret: secret.clone(),
             me: secret.public(),
             device_name: Mutex::new("iPad".into()),
@@ -4992,6 +5324,7 @@ mod keep_tests {
 
         let (secret, store) = Store::load(dir).unwrap();
         Arc::new(Inner {
+            et_room: watch::channel(None).0, et_ports: Mutex::default(),
             secret: secret.clone(),
             me: secret.public(),
             device_name: Mutex::new("Tablet".into()),

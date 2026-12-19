@@ -61,6 +61,16 @@ impl Node {
                     Err(e) => format!("err\t{e:#}"),
                 };
             }
+            #[cfg(all(windows, feature = "desktop"))]
+            "easytier-install" | "easytier-remove" | "easytier-save" => {
+                let r = match f[0] {
+                    "easytier-save" => f.get(1).filter(|p| p.len() <= 8192)
+                        .and_then(|p| serde_json::from_str::<crate::plugin_easytier::Room>(p).ok())
+                        .ok_or_else(|| anyhow!("房间设置无效")).and_then(|room| self.sh.easytier.configure(room)),
+                    cmd => self.sh.easytier.manage(cmd == "easytier-install"),
+                };
+                return match r { Ok(()) => "ok\t".into(), Err(e) => format!("err\t{e}") };
+            }
             "version" => return format!("ok\n{}\n", crate::release::APP_VERSION),
             #[cfg(not(win_mac_desktop))]
             "prepare-update" | "admin-check-update" | "admin-trigger-update" => {
@@ -337,6 +347,10 @@ impl Node {
             "vdisplay-install" => self.vdisplay_install(),
             #[cfg(win_mac_desktop)]
             "vdisplay-uninstall" => self.vdisplay_uninstall(),
+            #[cfg(windows)]
+            "gamepad-install" => self.gamepad_install(),
+            #[cfg(windows)]
+            "gamepad-uninstall" => self.gamepad_uninstall(),
             other => Err(anyhow!("unknown request {other}")),
         };
         self.sh.changed();
@@ -396,6 +410,8 @@ impl Node {
             sh.opts.service as u8,
             crate::discovery::local_device_form()
         );
+        #[cfg(all(windows, feature = "desktop"))]
+        { out += &format!("easytier\t{}\t{}\n", sh.easytier.status(), sh.easytier.available() as u8); }
         out += "files-supported\n";
         #[cfg(win_mac_desktop)]
         if !sh.files.inbox.lock().unwrap().is_empty() { out += "file-text\n"; }
@@ -480,6 +496,7 @@ impl Node {
             let shown = match p.met {
                 Some(Met::Code) => !matches!(p.status, Status::Refused(_)),
                 Some(Met::Lan) => sh.lan_open(&st) && p.lan_active(),
+                Some(Met::Room) => sh.easytier_has_peer(*id),
                 None => false,
             };
             if shown {
@@ -501,6 +518,19 @@ impl Node {
             for d in vd.list() {
                 out += &format_vdisp_row(&d);
             }
+        }
+        #[cfg(windows)]
+        {
+            let (state, err) = if crate::gamepad::is_driver_installing() {
+                ("installing", String::new())
+            } else if crate::gamepad::driver_installed() {
+                ("installed", String::new())
+            } else if let Some(e) = crate::gamepad::last_driver_error() {
+                ("failed", e.replace(['\t', '\n'], " "))
+            } else {
+                ("not_installed", String::new())
+            };
+            out += &format!("gdriver\t{state}\t{err}\n");
         }
         out
     }
@@ -565,6 +595,18 @@ impl Node {
     fn vdisplay_uninstall(&self) -> Result<String> {
         let vd = self.vdisplay_mgr()?;
         vd.uninstall_driver()?;
+        Ok(String::new())
+    }
+
+    #[cfg(windows)]
+    fn gamepad_install(&self) -> Result<String> {
+        self.sh.rt.block_on(crate::gamepad::install_driver())?;
+        Ok(String::new())
+    }
+
+    #[cfg(windows)]
+    fn gamepad_uninstall(&self) -> Result<String> {
+        self.sh.rt.block_on(crate::gamepad::uninstall_driver())?;
         Ok(String::new())
     }
 
@@ -855,6 +897,8 @@ impl Shared {
                 bail!("{}", crate::i18n::tr("远程设置保存失败", "Failed to save remote settings"));
             }
             rc_relay::tls::learn_all(next.relays.iter().flatten());
+            #[cfg(all(windows, feature = "desktop"))]
+            self.sync_easytier(&next, false);
             st.settings = next;
             #[cfg(win_mac_desktop)]
             crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
@@ -1110,6 +1154,7 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
     let met = match p.and_then(|p| p.met) {
         Some(Met::Lan) => "lan",
         Some(Met::Code) => "code",
+        Some(Met::Room) => "room",
         None => "-",
     };
     let lan = p.is_some_and(|p| p.on_lan()) as u8;

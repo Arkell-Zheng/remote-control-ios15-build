@@ -100,6 +100,7 @@ pub struct Options {
 pub enum Met {
     Lan,
     Code,
+    Room,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -261,6 +262,8 @@ struct St {
 
 struct Shared {
     opts: Options,
+    #[cfg(all(windows, feature = "desktop"))]
+    easytier: Arc<crate::plugin_easytier::Plugin>,
     files: crate::files::Host,
     #[cfg(windows)]
     pending_update: tokio::sync::Semaphore,

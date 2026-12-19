@@ -140,10 +140,13 @@ impl Shared {
         }
         let mut seen = BTreeSet::new();
         addrs.retain(|a| seen.insert(*a));
-        // A LAN-only temporary peer stays on the LAN; never dial it via relays.
+        // A LAN-only or EasyTier-room temporary peer stays local; never dial it via relays.
         if pending.is_none() && d.is_none() && p.is_some_and(|p| p.met == Some(Met::Lan)) {
             addrs.retain(|a| net::is_lan(a.ip()));
             return (addrs, Vec::new());
+        }
+        if pending.is_none() && d.is_none() && p.is_some_and(|p| p.met == Some(Met::Room)) {
+            return (Vec::new(), Vec::new());
         }
         let public_ok = st.settings.public_relays;
         let mut relays: Vec<RelayUrl> = Vec::new();
@@ -171,14 +174,27 @@ impl Shared {
     /// Session endpoints use a fresh socket. Prefer the live path but keep
     /// distinct saved routes and the peer's advertised public fallback.
     pub(super) fn session_plan(&self, st: &St, id: &EndpointId) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
+        let (addrs, relays)=self.session_base_plan(st,id);
+        #[cfg(all(windows, feature = "desktop"))]
+        let addrs = {
+            let mut addrs=addrs;
+            if !is_lan_temp(st,id) && let Some(a)=self.easytier.candidate(*id) && !addrs.contains(&a) { addrs.push(a); }
+            addrs
+        };
+        (addrs,relays)
+    }
+
+    pub(super) fn session_base_plan(&self, st: &St, id: &EndpointId) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let (mut addrs, mut relays) = self.dial_plan(st, id, 0);
-        if is_lan_temp(st, id) {
+        if is_lan_temp(st, id) || is_room_temp(st, id) {
             return (addrs, relays);
         }
         let peer = st.peers.get(id);
         let live = peer.and_then(|p| p.conn.as_ref())
             .filter(|c| c.close_reason().is_none()).and_then(net::direct_addr);
         let lan = peer.and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        #[cfg(all(windows, feature = "desktop"))]
+        let live = live.filter(|a| !a.ip().to_canonical().is_loopback());
         if live.is_some() || lan.is_some() {
             addrs = net::merge_live_addrs(live, lan, &addrs);
         }
@@ -271,7 +287,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
             if !sh.wanted(&st, &id) {
                 if let Some(p) = st.peers.get_mut(&id) {
                     p.running = false;
-                    if p.met == Some(Met::Lan) {
+                    if matches!(p.met, Some(Met::Lan | Met::Room)) {
                         p.met = None;
                     }
                     if let Some(c) = p.conn.take() {
@@ -284,6 +300,8 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 return;
             }
             let (addrs, relays) = sh.dial_plan(&st, &id, round);
+            #[cfg(all(windows, feature = "desktop"))]
+            let addrs = { let mut ips = addrs; if !is_lan_temp(&st,&id) && let Some(a)=sh.easytier.candidate(id) && !ips.contains(&a) { ips.push(a); } ips };
             let lan_fallback = if relays.is_empty() {
                 st.peers
                     .get(&id)
@@ -473,6 +491,12 @@ pub(super) fn is_lan_temp(st: &St, id: &EndpointId) -> bool {
         && st.peers.get(id).is_some_and(|p| p.met == Some(Met::Lan))
 }
 
+pub(super) fn is_room_temp(st: &St, id: &EndpointId) -> bool {
+    !st.store.devices.iter().any(|d| d.id == *id)
+        && st.pending_enrolls.code(id).is_none()
+        && st.peers.get(id).is_some_and(|p| p.met == Some(Met::Room))
+}
+
 /// Accepts incoming `AdminReq` streams on an outgoing meet connection so remote
 /// management works regardless of which peer initiated the meet connection.
 async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
@@ -525,7 +549,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             // newer connection shows the card if `conn` does not answer.
             let called = st.peers.get(&id).and_then(|p| p.called);
             let probe = matches!((answered, called), (Some(a), Some(c)) if c > a);
-            (hi, sent, is_lan_temp(&st, &id), probe)
+            (hi, sent, is_lan_temp(&st, &id) || is_room_temp(&st, &id), probe)
         };
         let batch_token = match &hi { Msg::BatchEnroll { token, .. } => Some(*token), _ => None };
         let regular_hi = matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE | meet::EVENT_FILES_PENDING, .. });
@@ -655,7 +679,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                         log!("{} stuck on public relay while self-hosted relay exists: redialing", id.fmt_short());
                         return false;
                     }
-                    let every = if is_lan_temp(&st, &id) { LAN_HELLO_AGAIN } else { HELLO_AGAIN };
+                    let every = if is_lan_temp(&st, &id) || is_room_temp(&st, &id) { LAN_HELLO_AGAIN } else { HELLO_AGAIN };
                     drop(st);
                     sh.changed();
                     rounds += 1;

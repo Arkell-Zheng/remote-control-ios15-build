@@ -165,10 +165,18 @@ impl Link {
         let allow_public = plan.public && !self.no_public;
         self.relays.public = allow_public;
 
-        if !plan.addrs.is_empty() {
-            let max_addrs = 8usize.max(plan.addrs.len());
-            let mut merged = Vec::with_capacity(plan.addrs.len() + self.addrs.len());
-            for a in plan.addrs {
+        // A previous plugin generation's local port is never a fallback.
+        #[cfg(windows)]
+        self.addrs.retain(|a| !a.ip().to_canonical().is_loopback());
+        #[cfg(windows)]
+        let (ephemeral, ordinary): (Vec<_>, Vec<_>) = plan.addrs.into_iter()
+            .partition(|a| a.ip().to_canonical().is_loopback());
+        #[cfg(not(windows))]
+        let (ephemeral, ordinary) = (Vec::<SocketAddr>::new(), plan.addrs);
+        if !ordinary.is_empty() {
+            let max_addrs = 8usize.max(ordinary.len());
+            let mut merged = Vec::with_capacity(ordinary.len() + self.addrs.len());
+            for a in ordinary {
                 if !merged.contains(&a) {
                     merged.push(a);
                 }
@@ -183,6 +191,8 @@ impl Link {
             }
             self.addrs = merged;
         }
+
+        for a in ephemeral { if !self.addrs.contains(&a) { self.addrs.push(a); } }
 
         let mut new_own: Vec<RelayUrl> = Vec::new();
         for u in plan.own {
@@ -872,6 +882,24 @@ mod tests {
         assert_eq!(link.via, [net::public_relays()[0].clone()]);
         assert_eq!(link.relays.own, link.via);
         assert_eq!(link.relays.theirs, link.via);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn easytier_fresh_and_stale_local_ports_never_evict_an_existing_vpn() {
+        let mut link = cli_link(&["--proof-stdin"]);
+        let ordinary: Vec<SocketAddr> = (1..=8).map(|i| format!("100.64.0.{i}:4000").parse().unwrap()).collect();
+        link.addrs=ordinary.clone();
+        let old: SocketAddr="127.0.0.1:4004".parse().unwrap();
+        let new: SocketAddr="127.0.0.1:4005".parse().unwrap();
+        link.addrs.push(old);
+        let plan = parse_dial_reply(&format!("ok\t{},{new}\t\t\t0",ordinary[0])).unwrap();
+        link.merge_dial(plan);
+        let mut want=ordinary.clone();
+        want.push(new);
+        assert_eq!(link.addrs,want);
+        link.merge_dial(parse_dial_reply("ok\t\t\t\t0").unwrap());
+        assert_eq!(link.addrs,ordinary);
     }
 
     #[test]

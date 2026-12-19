@@ -51,6 +51,7 @@ mod card_files;
 #[path = "../../mac/lobby_permissions.rs"]
 mod mac_permissions;
 mod palette;
+mod plugins;
 mod remote_admin;
 mod settings;
 mod widgets;
@@ -68,6 +69,7 @@ use self::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Devices,
+    Plugins,
     Settings,
 }
 
@@ -251,6 +253,8 @@ pub struct App {
     page: Page,
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     hotkeys_load_failed: bool,
+    #[cfg(windows)]
+    easytier: Option<plugins::RoomEditor>,
     recording: Option<settings::HotkeyRecording>,
     hotkeys_open: bool,
     pub(super) paste: String,
@@ -285,20 +289,17 @@ pub struct App {
     scroll_to_settings: Option<SettingsTarget>,
     highlight_settings: Option<(SettingsTarget, Instant)>,
     pub(super) focus_name: bool,
-    pub(super) skill_state: crate::term::SkillState,
+    pub(super) skill_states: crate::term::SkillStates,
+    pub(super) ai_skill_expanded: bool,
+    pub(super) skill_export_picker: Option<card_files::SavePickResult>,
     self_update: SelfUpdate,
     net_check: NetCheck,
     /// 只被控 in this frame's snapshot: no way of controlling other devices.
     pub(super) host_only: bool,
     /// 远程运维与批量部署 UI 开关（默认隐藏，通过 `remote-control set fleet on` 开启）。
     pub(super) fleet_mode: bool,
-    pub(super) vdisp_info_open: bool,
-    pub(super) vdisp_err_open: bool,
-    pub(super) vdisp_add_open: bool,
-    pub(super) vdisp_w: String,
-    pub(super) vdisp_h: String,
-    pub(super) vdisp_hz: String,
-    pub(super) vdisp_form_init: bool,
+    vdisp: plugins::VdispUi,
+    gamepad: plugins::GamepadUi,
     pub(super) theme_diy_open: bool,
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     pub(super) hosting_active: bool,
@@ -332,6 +333,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 page: Page::Devices,
                 hotkeys: None,
                 hotkeys_load_failed: false,
+                #[cfg(windows)]
+                easytier: None,
                 recording: None,
                 hotkeys_open: false,
                 paste: String::new(),
@@ -361,18 +364,15 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 scroll_to_settings: None,
                 highlight_settings: None,
                 focus_name: false,
-                skill_state: crate::term::skill_state(),
+                skill_states: crate::term::skill_states(),
+                ai_skill_expanded: false,
+                skill_export_picker: None,
                 self_update: SelfUpdate::default(),
                 net_check: NetCheck::default(),
                 host_only: false,
                 fleet_mode: false,
-                vdisp_info_open: false,
-                vdisp_err_open: false,
-                vdisp_add_open: false,
-                vdisp_w: "1920".into(),
-                vdisp_h: "1080".into(),
-                vdisp_hz: "60".into(),
-                vdisp_form_init: false,
+                vdisp: plugins::VdispUi::default(),
+                gamepad: plugins::GamepadUi::default(),
                 theme_diy_open: false,
                 theme_save_due: None,
                 hosting_active: false,
@@ -495,6 +495,34 @@ impl host::LobbyApp for App {
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.file_picker = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.skill_export_picker {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.skill_export_picker = None;
+                    match result {
+                        Ok(None) => {}
+                        Ok(Some(path)) => {
+                            let msg = if is_en() {
+                                format!("Exported to {}", path.display())
+                            } else {
+                                format!("已导出至 {}", path.display())
+                            };
+                            self.toast(Tone::Ok, msg);
+                        }
+                        Err(e) => {
+                            let msg = if is_en() {
+                                format!("Export failed: {e:#}")
+                            } else {
+                                format!("导出失败：{e:#}")
+                            };
+                            self.toast(Tone::Err, msg);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.skill_export_picker = None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -630,7 +658,7 @@ impl host::LobbyApp for App {
             self.confirm = None;
         } else if esc && self.qr.is_some() {
             self.qr = None;
-        } else if esc && self.page == Page::Settings {
+        } else if esc && self.page != Page::Devices {
             self.set_page(Page::Devices);
         }
         if self.page != Page::Devices {
@@ -667,11 +695,11 @@ impl host::LobbyApp for App {
             }
             None => (1.0, 0.0),
         };
-        let on_devices = self.page == Page::Devices;
+        let cur_page = self.page;
         let page_changed = ctx.data_mut(|d| {
-            let was = d.get_temp::<bool>(Id::new("chrome-page"));
-            d.insert_temp(Id::new("chrome-page"), on_devices);
-            was.is_some_and(|was| was != on_devices)
+            let was = d.get_temp::<Page>(Id::new("chrome-page"));
+            d.insert_temp(Id::new("chrome-page"), cur_page);
+            was.is_some_and(|was| was != cur_page)
         });
         let content = egui::CentralPanel::default()
             .frame(layer)
@@ -700,6 +728,7 @@ impl host::LobbyApp for App {
                         ui.add_space(18.0);
                         match self.page {
                             Page::Devices => self.devices(ui, &snap),
+                            Page::Plugins => self.plugins(ui, &snap),
                             Page::Settings => self.settings(ui, &snap),
                         }
                         ui.add_space(26.0);
@@ -749,6 +778,10 @@ impl App {
             card_files::clear_text_input(ctx);
         }
         self.qr = None;
+        #[cfg(windows)]
+        if let Some(e) = &mut self.easytier {
+            e.clear_qr();
+        }
         self.update_later = false;
         super::tray::hide();
         self.b.set_visible(false);
@@ -827,8 +860,14 @@ impl App {
             if page != Page::Devices {
                 self.renaming = None;
             }
-            if page == Page::Settings {
-                self.skill_state = crate::term::skill_state();
+            #[cfg(windows)]
+            if page != Page::Plugins
+                && let Some(e) = &mut self.easytier
+            {
+                e.clear_qr();
+            }
+            if page == Page::Plugins {
+                self.skill_states = crate::term::skill_states();
             }
             self.page = page;
             self.page_anim = Some(Instant::now());
@@ -837,7 +876,12 @@ impl App {
 
     fn jump_settings(&mut self, target: SettingsTarget) {
         self.why = None;
-        self.set_page(Page::Settings);
+        if target == SettingsTarget::Vdisplay {
+            self.set_page(Page::Plugins);
+            self.vdisp.expanded = true;
+        } else {
+            self.set_page(Page::Settings);
+        }
         self.scroll_to_settings = Some(target);
         self.highlight_settings = Some((target, Instant::now()));
         if target == SettingsTarget::SelfName {

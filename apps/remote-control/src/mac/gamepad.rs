@@ -18,11 +18,19 @@ pub fn is_driver_installing() -> bool {
     false
 }
 
+pub fn last_driver_error() -> Option<String> {
+    None
+}
+
 pub fn driver_installed() -> bool {
     false
 }
 
 pub async fn install_driver() -> Result<()> {
+    bail!("{}", crate::i18n::tr("Mac 不支持虚拟手柄", "Virtual gamepads are not supported on macOS"))
+}
+
+pub async fn uninstall_driver() -> Result<()> {
     bail!("{}", crate::i18n::tr("Mac 不支持虚拟手柄", "Virtual gamepads are not supported on macOS"))
 }
 

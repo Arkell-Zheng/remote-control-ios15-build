@@ -9,6 +9,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,6 +18,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,7 +40,17 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,12 +66,14 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -94,6 +109,10 @@ fun SettingsScreen(
     onSetThemeMode: (ThemeMode) -> Unit,
     appLanguage: AppLanguage,
     onSetAppLanguage: (AppLanguage) -> Unit,
+    easyTier: com.rc.android.model.EasyTierState,
+    onRoomSave: (com.rc.android.model.EasyTierRoom, Boolean) -> Boolean,
+    onRoomInstall: (Boolean) -> Unit,
+    onRoomScan: () -> Unit,
     ownRelays: List<OwnRelay>,
     onSetPrimaryRelay: (String) -> Unit,
     networkCheck: NetworkCheckPhase,
@@ -155,7 +174,6 @@ fun SettingsScreen(
                         DeviceIdRow(localDeviceId)
                     }
                 }
-                Footnote(s.deviceNameFootnote)
 
                 Spacer(Modifier.height(22.dp))
                 SectionHead(s.secAppearance)
@@ -194,10 +212,6 @@ fun SettingsScreen(
                             ChoiceRow(r.host, selected = r.primary) { if (!r.primary) onSetPrimaryRelay(r.url) }
                         }
                     }
-                    Footnote(
-                        if (ownRelays.any { it.primary }) s.relayPrimaryFootnote
-                        else s.relayAutoFootnote,
-                    )
                 }
 
                 Spacer(Modifier.height(22.dp))
@@ -209,8 +223,10 @@ fun SettingsScreen(
                         onCopy = onCopyNetworkReport,
                     )
                 }
-                Footnote(s.netCheckFootnote)
 
+                Spacer(Modifier.height(22.dp))
+                SectionHead(if (s.isEn) "Plugins" else "插件")
+                RoomPluginSettings(easyTier, onRoomSave, onRoomInstall, onRoomScan)
                 Spacer(Modifier.height(22.dp))
                 SectionHead(s.secAbout)
                 SettingsGroup {
@@ -222,6 +238,647 @@ fun SettingsScreen(
     }
 }
 
+private const val EASYTIER_PLUGIN_REPO_URL = "https://github.com/Peteroooooooo/rc-easytier-plugin"
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RoomPluginSettings(
+    state: com.rc.android.model.EasyTierState,
+    save: (com.rc.android.model.EasyTierRoom, Boolean) -> Boolean,
+    install: (Boolean) -> Unit,
+    scan: () -> Unit,
+) {
+    val c = RcThemeColors.current
+    val en = RcL10n.current.isEn
+    val ctx = LocalContext.current
+    val focus = LocalFocusManager.current
+
+    var open by remember { mutableStateOf(false) }
+    var helpOpen by remember { mutableStateOf(false) }
+    var advanced by remember { mutableStateOf(false) }
+    var showPassword by remember { mutableStateOf(false) }
+    var wasInstalling by remember { mutableStateOf(false) }
+    var name by remember(state.room) { mutableStateOf(state.room?.name.orEmpty()) }
+    var secret by remember(state.room) { mutableStateOf(state.room?.password.orEmpty()) }
+    var selectedPublic by remember(state.room) {
+        val saved = state.room?.peers
+        mutableStateOf(
+            if (saved == null) {
+                com.rc.android.state.EASYTIER_PUBLIC_PEERS.map { it.url }.toSet()
+            } else {
+                com.rc.android.state.EASYTIER_PUBLIC_PEERS.map { it.url }.filter { it in saved }.toSet()
+            },
+        )
+    }
+    var customPeers by remember(state.room) {
+        val presetUrls = com.rc.android.state.EASYTIER_PUBLIC_PEERS.map { it.url }.toSet()
+        mutableStateOf(
+            state.room?.peers.orEmpty().filterNot { it in presetUrls }.joinToString("\n"),
+        )
+    }
+    var formError by remember(state.room) { mutableStateOf<String?>(null) }
+    var savedTick by remember { mutableIntStateOf(0) }
+    var showSaved by remember { mutableStateOf(false) }
+
+    LaunchedEffect(savedTick) {
+        if (savedTick == 0) return@LaunchedEffect
+        showSaved = true
+        delay(1_500L)
+        showSaved = false
+    }
+
+    LaunchedEffect(state.op, state.installed) {
+        if (state.op == com.rc.android.model.EasyTierOp.Installing) {
+            wasInstalling = true
+        } else if (wasInstalling && state.installed) {
+            wasInstalling = false
+            open = true
+        } else if (!state.installed) {
+            wasInstalling = false
+            open = false
+            advanced = false
+        }
+    }
+
+    val buildRoom = {
+        val pub = com.rc.android.state.EASYTIER_PUBLIC_PEERS.map { it.url }.filter { it in selectedPublic }
+        val custom = customPeers.split(Regex("\\s+")).map(String::trim).filter(String::isNotEmpty)
+        com.rc.android.model.EasyTierRoom(
+            name = name,
+            password = secret,
+            peers = (pub + custom).distinct(),
+        )
+    }
+
+    fun openRepo() {
+        runCatching {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(EASYTIER_PLUGIN_REPO_URL)))
+        }
+    }
+
+    val badge: Triple<String, Color, Color>? = when {
+        state.op == com.rc.android.model.EasyTierOp.Installing ->
+            Triple(if (en) "Installing" else "安装中", c.warn.copy(alpha = 0.16f), c.warnText)
+        state.op == com.rc.android.model.EasyTierOp.Uninstalling ->
+            Triple(if (en) "Removing" else "卸载中", c.warn.copy(alpha = 0.16f), c.warnText)
+        !state.installed && state.error != null ->
+            Triple(if (en) "Failed" else "安装失败", c.redTint, c.redText)
+        state.installed && state.enabled ->
+            Triple(if (en) "On" else "已开启", c.green.copy(alpha = 0.16f), c.greenText)
+        state.installed ->
+            Triple(if (en) "Off" else "未启用", c.bgField, c.label2)
+        else -> null
+    }
+
+    val desc = when {
+        state.op == com.rc.android.model.EasyTierOp.Installing ->
+            if (en) "Downloading & verifying plugin…" else "正在下载并校验插件…"
+        state.op == com.rc.android.model.EasyTierOp.Uninstalling ->
+            if (en) "Removing plugin…" else "正在卸载插件…"
+        !state.installed && state.error != null -> state.error
+        state.installed && state.enabled && !state.room?.name.isNullOrBlank() ->
+            if (en) "Room: ${state.room?.name}" else "房间：${state.room?.name}"
+        else -> if (en) "Mesh networking & cross-network discovery" else "异地组网与跨网设备发现"
+    }
+    val descColor = if (!state.installed && state.error != null) c.redText else c.label2
+
+    SettingsGroup {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 64.dp)
+                .padding(horizontal = 16.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "EasyTier",
+                        color = c.label,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                    if (badge != null) {
+                        val (label, bg, fg) = badge
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(bg)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                color = fg,
+                                style = TextStyle(
+                                    fontSize = 10.5.sp,
+                                    lineHeight = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                ),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(19.dp)
+                            .clip(CircleShape)
+                            .background(if (helpOpen) c.accent.copy(alpha = 0.16f) else c.bgField)
+                            .liquidPress(pressedScale = 0.9f) { helpOpen = !helpOpen },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "?",
+                            color = if (helpOpen) c.accent else c.label2,
+                            style = TextStyle(
+                                fontSize = 11.sp,
+                                lineHeight = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            ),
+                        )
+                    }
+                }
+                Text(
+                    text = desc,
+                    color = descColor,
+                    fontSize = 12.sp,
+                    lineHeight = 16.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Spacer(Modifier.width(10.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                when {
+                    state.op == com.rc.android.model.EasyTierOp.Installing ->
+                        PillButton(if (en) "Installing…" else "安装中…", enabled = false, onClick = {})
+                    state.op == com.rc.android.model.EasyTierOp.Uninstalling ->
+                        PillButton(if (en) "Removing…" else "卸载中…", enabled = false, onClick = {})
+                    !state.installed ->
+                        PillButton(
+                            text = if (state.error != null) (if (en) "Retry" else "重试") else (if (en) "Install" else "安装"),
+                            primary = true,
+                            onClick = { install(true) },
+                        )
+                    else -> {
+                        PillButton(
+                            text = if (open) (if (en) "Hide" else "收起") else (if (en) "Expand" else "展开"),
+                            onClick = { open = !open },
+                        )
+                        SettingsSwitch(
+                            checked = state.enabled,
+                            onCheckedChange = { enable ->
+                                if (enable && (name.trim().isEmpty() || secret.isEmpty())) {
+                                    open = true
+                                    formError = if (en) {
+                                        "Enter room name and password, then tap Save."
+                                    } else {
+                                        "请先填写房间名和密码，再点击保存并应用"
+                                    }
+                                } else {
+                                    val ok = save(buildRoom(), enable)
+                                    formError = if (ok) null else if (en) {
+                                        "Invalid room name, password, or peer address."
+                                    } else {
+                                        "房间名、密码或高级节点地址无效"
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = helpOpen,
+            enter = expandVertically(tween(200)) + fadeIn(tween(160)),
+            exit = shrinkVertically(tween(180)) + fadeOut(tween(120)),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.bgGroupedMuted),
+            ) {
+                HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (en) {
+                            "Enables:\n· Automatic cross-network discovery via shared room credentials\n· Direct hole-punching first, with public or self-hosted peer fallback"
+                        } else {
+                            "安装后支持：\n· 通过相同房间名和密码自动发现并互联跨网设备\n· 优先直连打洞，不通时经由公共或自建节点转发"
+                        },
+                        color = c.label2,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = if (en) "Optional if you don't need it" else "如无需要，可不安装",
+                            color = c.label3,
+                            fontSize = 11.5.sp,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "GitHub ↗",
+                                color = c.accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.liquidPress(pressedScale = 0.94f) { openRepo() },
+                            )
+                            Text(
+                                text = if (en) "Hide" else "收起",
+                                color = c.label2,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.liquidPress(pressedScale = 0.94f) { helpOpen = false },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = state.installed && open,
+            enter = expandVertically(tween(220)) + fadeIn(tween(160)),
+            exit = shrinkVertically(tween(180)) + fadeOut(tween(120)),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+                PluginInputRow(
+                    label = if (en) "Room name" else "房间名",
+                    value = name,
+                    placeholder = if (en) "Enter room name" else "输入房间名",
+                    onValueChange = { name = it; formError = null },
+                )
+                HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+                PluginInputRow(
+                    label = if (en) "Password" else "房间密码",
+                    value = secret,
+                    placeholder = if (en) "Enter room password" else "输入房间密码",
+                    onValueChange = { secret = it; formError = null },
+                    isPassword = !showPassword,
+                    trailingText = if (showPassword) (if (en) "Hide" else "隐藏") else (if (en) "Show" else "显示"),
+                    onTrailingClick = { showPassword = !showPassword },
+                )
+
+                if (formError != null) {
+                    Text(
+                        text = formError!!,
+                        color = c.redText,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                    )
+                }
+
+                HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PillButton(
+                            text = if (en) "Advanced" else "高级",
+                            chevronExpanded = advanced,
+                            onClick = { advanced = !advanced },
+                        )
+                        PillButton(
+                            text = if (en) "Uninstall" else "卸载",
+                            danger = true,
+                            enabled = !state.busy,
+                            onClick = {
+                                focus.clearFocus()
+                                install(false)
+                            },
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AnimatedVisibility(visible = showSaved, enter = fadeIn(tween(120)), exit = fadeOut(tween(300))) {
+                            Text(
+                                text = if (en) "Saved" else "已保存",
+                                color = c.greenText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        PillButton(
+                            text = if (en) "Save" else "保存并应用",
+                            primary = true,
+                            enabled = !state.busy,
+                            onClick = {
+                                focus.clearFocus()
+                                val ok = save(buildRoom(), state.enabled)
+                                if (ok) {
+                                    formError = null
+                                    savedTick++
+                                } else {
+                                    formError = if (en) {
+                                        "Enter room name and password (and valid peers in Advanced)."
+                                    } else {
+                                        "请填写房间名和密码（高级设置中的节点地址需有效）"
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = advanced,
+                    enter = expandVertically(tween(200)) + fadeIn(tween(160)),
+                    exit = shrinkVertically(tween(180)) + fadeOut(tween(120)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(c.bgGroupedMuted),
+                    ) {
+                        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = if (en) "Public peers" else "公共节点（多选）",
+                                    color = c.label2,
+                                    fontSize = 12.sp,
+                                )
+                                Text(
+                                    text = if (en) "Reset" else "恢复默认",
+                                    color = c.accent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.liquidPress(pressedScale = 0.94f) {
+                                        selectedPublic = com.rc.android.state.EASYTIER_PUBLIC_PEERS.map { it.url }.toSet()
+                                        customPeers = ""
+                                        formError = null
+                                    },
+                                )
+                            }
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                com.rc.android.state.EASYTIER_PUBLIC_PEERS.forEach { preset ->
+                                    val on = preset.url in selectedPublic
+                                    val bg = if (on) c.accent.copy(alpha = 0.16f) else c.bgField
+                                    val stroke = if (on) {
+                                        c.accent.copy(alpha = 0.55f)
+                                    } else if (c.isDark) {
+                                        Color(0x26FFFFFF)
+                                    } else {
+                                        Color(0x1A000000)
+                                    }
+                                    val fg = if (on) c.accent else c.label2
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(bg)
+                                            .border(0.75.dp, stroke, RoundedCornerShape(50))
+                                            .liquidPress(pressedScale = 0.95f) {
+                                                selectedPublic = if (on) {
+                                                    selectedPublic - preset.url
+                                                } else {
+                                                    selectedPublic + preset.url
+                                                }
+                                                formError = null
+                                            }
+                                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = if (en) preset.labelEn else preset.labelZh,
+                                            color = fg,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = if (en) {
+                                    "Custom peers (optional, one per line or space-separated)"
+                                } else {
+                                    "自定义节点（可选，每行或空格分隔）"
+                                },
+                                color = c.label2,
+                                fontSize = 12.sp,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(c.bgField)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                if (customPeers.isEmpty()) {
+                                    Text(
+                                        text = "tcp://your-node.example:11010",
+                                        color = c.label3,
+                                        fontSize = 12.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                BasicTextField(
+                                    value = customPeers,
+                                    onValueChange = { customPeers = it; formError = null },
+                                    textStyle = TextStyle(
+                                        color = c.label,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 18.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    cursorBrush = SolidColor(c.accent),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                PillButton(
+                                    text = if (en) "Scan room QR" else "扫码同步房间",
+                                    enabled = !state.busy,
+                                    onClick = scan,
+                                )
+                                Text(
+                                    text = "GitHub ↗",
+                                    color = c.accent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.liquidPress(pressedScale = 0.94f) { openRepo() },
+                                )
+                            }
+                            Text(
+                                text = if (en) {
+                                    "Allow loopback traffic to bypass your proxy. Restart the app after reinstalling the plugin."
+                                } else {
+                                    "请让回环流量绕过代理。卸载后重新安装插件需重启应用生效。"
+                                },
+                                color = c.label3,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PluginInputRow(
+    label: String,
+    value: String,
+    placeholder: String,
+    onValueChange: (String) -> Unit,
+    isPassword: Boolean = false,
+    trailingText: String? = null,
+    onTrailingClick: (() -> Unit)? = null,
+) {
+    val c = RcThemeColors.current
+    val focus = LocalFocusManager.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            color = c.label,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.widthIn(min = 76.dp),
+        )
+        Spacer(Modifier.width(10.dp))
+        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+            if (value.isEmpty()) {
+                Text(
+                    text = placeholder,
+                    color = c.label3,
+                    fontSize = 14.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = { onValueChange(it.replace("\n", "")) },
+                singleLine = true,
+                textStyle = TextStyle(color = c.label, fontSize = 14.5.sp, textAlign = TextAlign.End),
+                cursorBrush = SolidColor(c.accent),
+                visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (isPassword) KeyboardType.Password else KeyboardType.Text,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (trailingText != null && onTrailingClick != null) {
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = trailingText,
+                color = c.label2,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.liquidPress(pressedScale = 0.92f, onClick = onTrailingClick),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = RcThemeColors.current
+    val trackW = 44.dp
+    val trackH = 26.dp
+    val pad = 2.dp
+    val knob = 22.dp
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) c.green else c.segTrack,
+        animationSpec = tween(200),
+        label = "settingsSwitchTrack",
+    )
+    val knobX by animateDpAsState(
+        targetValue = if (checked) trackW - pad * 2 - knob else 0.dp,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        label = "settingsSwitchKnob",
+    )
+    Box(
+        modifier = modifier
+            .size(width = trackW, height = trackH)
+            .clip(CircleShape)
+            .background(trackColor)
+            .liquidPress(pressedScale = 0.95f) { onCheckedChange(!checked) }
+            .padding(pad),
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = knobX)
+                .size(knob)
+                .shadow(2.dp, CircleShape)
+                .clip(CircleShape)
+                .background(Color.White),
+        )
+    }
+}
+
 @Composable
 private fun SectionHead(text: String) {
     Text(
@@ -230,17 +887,6 @@ private fun SectionHead(text: String) {
         fontSize = 12.5.sp,
         fontWeight = FontWeight.Medium,
         modifier = Modifier.padding(start = 14.dp, bottom = 7.dp),
-    )
-}
-
-@Composable
-private fun Footnote(text: String) {
-    Text(
-        text = text,
-        color = RcThemeColors.current.label3,
-        fontSize = 12.sp,
-        lineHeight = 17.sp,
-        modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 7.dp),
     )
 }
 
@@ -799,32 +1445,90 @@ private fun AboutRow(
 }
 
 @Composable
-private fun PillButton(text: String, primary: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+private fun PillButton(
+    text: String,
+    primary: Boolean = false,
+    danger: Boolean = false,
+    enabled: Boolean = true,
+    chevronExpanded: Boolean? = null,
+    onClick: () -> Unit,
+) {
     val c = RcThemeColors.current
     val shape = RoundedCornerShape(999.dp)
+    val contentColor = when {
+        primary -> c.onPrimary
+        danger -> if (enabled) c.redText else c.label3
+        enabled -> c.label
+        else -> c.label3
+    }
     Box(
         modifier = Modifier
             .clip(shape)
             .then(
-                if (primary) {
-                    Modifier.background(Brush.verticalGradient(listOf(c.primaryTop, c.primaryBottom)))
-                } else {
-                    Modifier.background(c.bgField)
+                when {
+                    primary -> Modifier.background(Brush.verticalGradient(listOf(c.primaryTop, c.primaryBottom)))
+                    danger -> Modifier.background(c.redTint)
+                    else -> Modifier.background(c.bgField)
                 },
             )
             .liquidPress(enabled = enabled, pressedScale = 0.94f, onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 6.dp),
+            .padding(
+                start = 13.dp,
+                end = if (chevronExpanded != null) 10.dp else 13.dp,
+                top = 6.dp,
+                bottom = 6.dp,
+            ),
     ) {
-        Text(
-            text = text,
-            color = when {
-                primary -> c.onPrimary
-                enabled -> c.label
-                else -> c.label3
-            },
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = text,
+                color = contentColor,
+                style = TextStyle(
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                ),
+                maxLines = 1,
+            )
+            if (chevronExpanded != null) {
+                PillChevronIcon(
+                    expanded = chevronExpanded,
+                    tint = contentColor.copy(alpha = 0.72f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PillChevronIcon(
+    expanded: Boolean,
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    val rotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(200),
+        label = "pillChevron",
+    )
+    Canvas(
+        modifier = modifier
+            .size(11.dp)
+            .graphicsLayer { rotationZ = rotation },
+    ) {
+        val stroke = Stroke(
+            width = 1.6.dp.toPx(),
+            cap = StrokeCap.Round,
+            join = StrokeJoin.Round,
         )
+        val path = Path().apply {
+            moveTo(size.width * 0.18f, size.height * 0.35f)
+            lineTo(size.width * 0.50f, size.height * 0.67f)
+            lineTo(size.width * 0.82f, size.height * 0.35f)
+        }
+        drawPath(path = path, color = tint, style = stroke)
     }
 }

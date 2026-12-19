@@ -795,6 +795,24 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeTriggerSc
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDecodeRoom(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, value: JString<'_>,
+) -> jstring {
+    let code = jstr(&mut env, value);
+    let json = rc_mobile::easytier_plugin::decode_room(&code).ok()
+        .and_then(|r| serde_json::to_string(&r).ok()).unwrap_or_default();
+    to_jstring(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetEasyTier(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, value: JString<'_>,
+) -> jboolean {
+    let code = jstr(&mut env, value);
+    get_engine().is_some_and(|e| e.set_easytier(&code).is_ok()) as jboolean
+}
+
 /// Sets the primary relay by one of its URLs; an empty string clears it.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrimaryRelay(

@@ -234,7 +234,7 @@ fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 fn addrs(field: Option<&str>) -> Vec<SocketAddr> {
-    field.map_or(Vec::new(), |a| a.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+    field.map_or(Vec::new(), |a| a.split(',').filter_map(|s| s.trim().parse::<SocketAddr>().ok()).filter(|a| !a.ip().to_canonical().is_loopback()).collect())
 }
 
 /// Relay URLs separated by commas or spaces, bad ones left out. Their
@@ -351,7 +351,7 @@ impl Store {
                 if d.tell { "t" } else { "" },
                 if is_mobile { "p" } else { "" },
             );
-            let addrs: Vec<String> = d.addrs.iter().map(|a| a.to_string()).collect();
+            let addrs: Vec<String> = d.addrs.iter().filter(|a| !a.ip().to_canonical().is_loopback()).map(|a| a.to_string()).collect();
             let relay = url_list(&d.relays);
             text += &format!("{}\t{flags}\t{}\t{relay}\t{}\n", d.id, clean(&d.name), addrs.join(","));
         }
