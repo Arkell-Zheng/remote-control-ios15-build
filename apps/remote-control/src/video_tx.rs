@@ -52,23 +52,114 @@ const PROBE_QUIET: Duration = Duration::from_millis(300);
 
 /// Odd generations block output. Work begun before a privacy switch never becomes valid again.
 #[derive(Default)]
-pub struct OutputFence(AtomicU64);
+pub struct OutputFence {
+    generation: AtomicU64,
+    pending: AtomicU64,
+    closed: AtomicBool,
+}
+
+/// While queued, privacy enable owns an independent hold. Resuming an older
+/// topology operation changes the generation, never the queued hold count.
+pub(crate) struct PrivacyHold(Arc<OutputFence>);
+
+impl Drop for PrivacyHold {
+    fn drop(&mut self) { self.0.pending.fetch_sub(1, Ordering::Release); }
+}
 
 impl OutputFence {
-    pub fn generation(&self) -> u64 { self.0.load(Ordering::Acquire) }
-    pub fn permits(&self, generation: u64) -> bool { generation & 1 == 0 && self.generation() == generation }
-    pub fn block(&self) -> bool { self.0.fetch_or(1, Ordering::AcqRel) & 1 == 0 }
+    pub(crate) fn hold(self: &Arc<Self>) -> PrivacyHold {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        PrivacyHold(self.clone())
+    }
+    pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
+    pub(crate) fn close(&self) { self.closed.store(true, Ordering::Release); }
+    pub fn permits(&self, generation: u64) -> bool {
+        generation & 1 == 0 && self.pending.load(Ordering::Acquire) == 0
+            && !self.closed.load(Ordering::Acquire) && self.generation() == generation
+    }
+    pub fn block(&self) -> bool { self.generation.fetch_or(1, Ordering::AcqRel) & 1 == 0 }
     pub fn block_generation(&self, generation: u64) -> Option<u64> {
         let blocked = generation.wrapping_add(1);
-        (generation & 1 == 0 && self.0.compare_exchange(
+        (generation & 1 == 0 && self.generation.compare_exchange(
             generation, blocked, Ordering::AcqRel, Ordering::Acquire,
         ).is_ok()).then_some(blocked)
     }
-    pub fn resume(&self) { self.0.fetch_add(1, Ordering::Release); }
+    pub fn resume(&self) { self.generation.fetch_add(1, Ordering::Release); }
     pub fn resume_verified(&self, blocked: u64, verified: bool) -> bool {
-        verified && blocked & 1 != 0 && self.0.compare_exchange(
+        verified && blocked & 1 != 0 && self.generation.compare_exchange(
             blocked, blocked.wrapping_add(1), Ordering::Release, Ordering::Relaxed,
         ).is_ok()
+    }
+}
+
+/// Codec changes are ordered within one authenticated stream. Zero is the
+/// initial Hello; never exceed capabilities negotiated there.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CodecPreference {
+    pub epoch: u32,
+    hevc: bool,
+    yuv444: bool,
+}
+
+impl CodecPreference {
+    pub fn update(&mut self, hevc: bool, yuv444: bool, epoch: u32) -> bool {
+        if epoch <= self.epoch { return false; }
+        *self = Self { epoch, hevc, yuv444: hevc && yuv444 };
+        true
+    }
+
+    pub fn allowed(self, hevc: bool, yuv444: bool) -> (bool, bool) {
+        let h = hevc && (self.epoch == 0 || self.hevc);
+        (h, h && yuv444 && (self.epoch == 0 || self.yuv444))
+    }
+}
+
+#[cfg(test)]
+mod output_hold_tests {
+    use super::*;
+    #[test]
+    fn fifo_resume_does_not_release_later_enable_or_revive_old_frames() {
+        let out = Arc::new(OutputFence::default());
+        let initial = out.generation();
+        assert!(out.block());
+        let one = out.hold();
+        let two = out.hold();
+        assert!(out.resume_verified(out.generation(), true)); // previous off
+        assert!(!out.permits(out.generation()));
+        assert!(out.block()); // next on
+        out.resume();
+        drop(one);
+        assert!(!out.permits(out.generation()));
+        drop(two);
+        assert!(!out.permits(initial));
+        assert!(out.permits(out.generation()));
+    }
+
+    #[test]
+    fn failed_enable_and_disconnect_stay_closed_after_queue_drops() {
+        let out = Arc::new(OutputFence::default());
+        let held = out.hold();
+        assert!(out.block());
+        assert!(!out.resume_verified(out.generation(), false));
+        drop(held);
+        assert!(!out.permits(out.generation()));
+        let queued = out.hold();
+        out.close();
+        out.resume();
+        drop(queued);
+        assert!(!out.permits(out.generation()));
+    }
+
+    #[test]
+    fn codec_refuses_stale_epochs_and_cannot_expand_hello() {
+        let mut c = CodecPreference::default();
+        assert_eq!(c.allowed(true, true), (true, true));
+        assert!(c.update(false, true, 2));
+        assert!(!c.update(true, true, 1));
+        assert!(!c.update(true, true, 2));
+        assert_eq!(c.allowed(true, true), (false, false));
+        assert!(c.update(true, true, 3));
+        assert_eq!(c.allowed(false, true), (false, false));
     }
 }
 
@@ -98,12 +189,52 @@ struct Second {
     resent_shards: u64,
 }
 
+/// Contiguous FEC shard slab shared between the pacer and resend cache so each
+/// frame avoids allocating two `Vec<Bytes>` of per-shard handles.
+#[derive(Clone)]
+struct PacketSlab {
+    slab: Bytes,
+    pkt_len: usize,
+    count: usize,
+}
+
+impl PacketSlab {
+    fn new(slab: Bytes, pkt_len: usize) -> Self {
+        let count = if pkt_len == 0 { 0 } else { slab.len() / pkt_len };
+        Self { slab, pkt_len, count }
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn byte_len(&self) -> usize {
+        self.slab.len()
+    }
+
+    fn slice_at(&self, i: usize) -> Option<&[u8]> {
+        if i >= self.count {
+            return None;
+        }
+        let start = i * self.pkt_len;
+        Some(&self.slab[start..start + self.pkt_len])
+    }
+
+    fn packet(&self, i: usize) -> Option<Bytes> {
+        if i >= self.count {
+            return None;
+        }
+        let start = i * self.pkt_len;
+        Some(self.slab.slice(start..start + self.pkt_len))
+    }
+}
+
 /// Datagrams of the frames sent lately, for resend requests: no older than
 /// `RESEND_KEEP` and no more than `RESEND_KEEP_BYTES` in all.
 #[derive(Default)]
 struct Sent {
     generation: u64,
-    frames: VecDeque<(u32, Instant, Vec<Bytes>)>,
+    frames: VecDeque<(u32, Instant, PacketSlab)>,
     bytes: usize,
 }
 
@@ -111,14 +242,14 @@ const RESEND_KEEP: Duration = Duration::from_secs(2);
 const RESEND_KEEP_BYTES: usize = 16 << 20;
 
 impl Sent {
-    fn add(&mut self, generation: u64, frame: u32, now: Instant, packets: Vec<Bytes>, wire_bytes: usize) {
+    fn add(&mut self, generation: u64, frame: u32, now: Instant, packets: PacketSlab) {
         if self.generation != generation { *self = Self { generation, ..Self::default() }; }
-        self.bytes += wire_bytes;
+        self.bytes += packets.byte_len();
         self.frames.push_back((frame, now, packets));
         while let Some((_, at, p)) = self.frames.front()
             && (now.duration_since(*at) > RESEND_KEEP || self.bytes > RESEND_KEEP_BYTES)
         {
-            self.bytes -= p.iter().map(Bytes::len).sum::<usize>();
+            self.bytes -= p.byte_len();
             self.frames.pop_front();
         }
     }
@@ -128,12 +259,12 @@ impl Sent {
         let Some((_, _, packets)) = self.frames.iter().rev().find(|(f, _, _)| *f == r.frame) else {
             return Vec::new();
         };
-        let pick = |p: &Bytes| Bytes::from(wire::resent_shard(p));
+        let pick = |p: &[u8]| Bytes::from(wire::resent_shard(p));
         if r.shards.is_empty() {
-            let data = packets.first().and_then(|p| ShardHeader::parse(p)).map_or(0, |(h, _)| h.data as usize);
-            packets.iter().take(data).map(pick).collect()
+            let data = packets.slice_at(0).and_then(ShardHeader::parse).map_or(0, |(h, _)| h.data as usize);
+            (0..data.min(packets.len())).filter_map(|i| packets.slice_at(i)).map(pick).collect()
         } else {
-            r.shards.iter().filter_map(|&i| packets.get(i as usize)).map(pick).collect()
+            r.shards.iter().filter_map(|&i| packets.slice_at(i as usize)).map(pick).collect()
         }
     }
 }
@@ -159,16 +290,10 @@ struct State {
     last_timeout_rekey: Option<Instant>,
     /// Last time frames timed out, before the current check.
     last_frame_timeout: Option<Instant>,
-    /// Frame datagram bytes handed to the pacer so far, and the rate they
-    /// went at lately (bits/s, over a few updates).
-    wire_sent: u64,
+    /// Last `wire_sent` snapshot sampled by `control()`, and the smoothed
+    /// wire rate (bits/s, over a few updates).
     wire_seen: u64,
     wire_bps: f64,
-    /// Probe padding bytes handed to the connection so far.
-    padding_sent: u64,
-    /// Bytes handed over (`wire_sent` + `padding_sent`) once the latest key
-    /// frame was: until that many have left our queues, it has not either.
-    key_end: Option<u64>,
     /// The probe running: its rate, until when the transport's floor
     /// follows it.
     probe_floor: Option<(f64, Instant)>,
@@ -191,7 +316,7 @@ struct State {
 /// A frame queued for the pacer task.
 struct PaceFrame {
     generation: u64,
-    packets: Vec<Bytes>,
+    packets: PacketSlab,
     bytes: usize,
     link_bps: f64,
     /// True when the path is a low-RTT direct LAN link (<10 ms) where QUIC's
@@ -210,6 +335,14 @@ pub struct VideoTx {
     /// tasks never block behind FEC encoding.
     encoder: Mutex<FrameEncoder>,
     sent: Mutex<Sent>,
+    /// Frame + resent datagram bytes handed to the pacer/connection so far.
+    wire_sent: AtomicU64,
+    /// Probe padding bytes handed to the connection so far.
+    padding_sent: AtomicU64,
+    /// Bytes handed over (`wire_sent` + `padding_sent`) once the latest key
+    /// frame was (`0` before any key frame): until that many have left our
+    /// queues, it has not either.
+    key_end: AtomicU64,
     /// Frames per second the encoder runs at now (see `configure`).
     fps: Arc<AtomicU32>,
     pacer: mpsc::UnboundedSender<PaceFrame>,
@@ -263,11 +396,8 @@ impl VideoTx {
                 last_key_frame: None,
                 last_timeout_rekey: None,
                 last_frame_timeout: None,
-                wire_sent: 0,
                 wire_seen: 0,
                 wire_bps: 0.0,
-                padding_sent: 0,
-                key_end: None,
                 probe_floor: None,
                 probe_sent: None,
                 probe_running: None,
@@ -277,6 +407,9 @@ impl VideoTx {
             }),
             encoder: Mutex::new(FrameEncoder::new()),
             sent: Mutex::new(Sent::default()),
+            wire_sent: AtomicU64::new(0),
+            padding_sent: AtomicU64::new(0),
+            key_end: AtomicU64::new(0),
             fps: fps.clone(),
             pacer: ptx,
             pacer_bytes: pacer_bytes.clone(),
@@ -324,9 +457,13 @@ impl VideoTx {
     /// viewer asked again every 300 ms meanwhile, and a second key frame
     /// made the picture stand still 1.8 s (2026-11-24).
     pub fn key_frame_queued(&self) -> bool {
+        let end = self.key_end.load(Ordering::Relaxed);
+        if end == 0 {
+            return false;
+        }
         let queued = self.queued_bytes();
-        let s = self.st.lock().unwrap();
-        s.key_end.is_some_and(|end| (s.wire_sent + s.padding_sent).saturating_sub(queued as u64) < end)
+        let total = self.wire_sent.load(Ordering::Relaxed) + self.padding_sent.load(Ordering::Relaxed);
+        total.saturating_sub(queued as u64) < end
     }
 
     /// The rate controller's bitrate now, bits/s.
@@ -406,22 +543,14 @@ impl VideoTx {
             }
             (f, s.rc.fec_pct(), s.rc.min_parity(), s.rc.bitrate())
         };
-        let packets: Vec<Bytes> = self
-            .encoder
-            .lock()
-            .unwrap()
-            .encode_frame_parts(f, &hdr, body, max, fec_pct, min_parity)
-            .into_iter()
-            .map(Bytes::from)
-            .collect();
-        let bytes: usize = packets.iter().map(Bytes::len).sum();
-        self.sent.lock().unwrap().add(generation, f, Instant::now(), packets.clone(), bytes);
-        {
-            let mut s = self.st.lock().unwrap();
-            s.wire_sent += bytes as u64;
-            if is_key {
-                s.key_end = Some(s.wire_sent + s.padding_sent);
-            }
+        let encoded = self.encoder.lock().unwrap().encode_frame_parts(f, &hdr, body, max, fec_pct, min_parity);
+        let pkt_len = encoded.pkt_len;
+        let bytes = encoded.slab.len();
+        let packets = PacketSlab::new(Bytes::from(encoded.slab), pkt_len);
+        self.sent.lock().unwrap().add(generation, f, Instant::now(), packets.clone());
+        let wire_total = self.wire_sent.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
+        if is_key {
+            self.key_end.store(wire_total + self.padding_sent.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         let (bw, path_kind, path_rtt) = net::pacing_path(&self.conn);
         let link_bps = bw.filter(|&b| b > 0).map_or(rate_bps, |b| b as f64);
@@ -500,10 +629,10 @@ impl VideoTx {
 
     async fn read_feedback(self: Arc<Self>) {
         while let Ok(d) = self.conn.read_datagram().await {
-            let mut s = self.st.lock().unwrap();
             match d.first() {
                 Some(&T_ACK) => {
                     let Some(ack) = Ack::parse(&d) else { continue };
+                    let mut s = self.st.lock().unwrap();
                     if let Some((sent_at, bytes)) = s.in_flight.remove(&ack.frame) {
                         if ack.resent {
                             // Its delay is the resend's round trip, not the path's.
@@ -528,33 +657,43 @@ impl VideoTx {
                     }
                 }
                 Some(&T_REPORT) => {
-                    if let Some(r) = Report::parse(&d) {
-                        s.rc.on_report(&r);
-                        let now_ms = s.started_at.elapsed().as_millis() as u64;
-                        let lost = r.shards_expected.saturating_sub(r.shards_received);
-                        s.red_ctrl.on_report(r.shards_expected, lost, r.max_run, now_ms);
-                        self.audio_red_level.store(s.red_ctrl.level(), Ordering::Relaxed);
-                    }
+                    let Some(r) = Report::parse(&d) else { continue };
+                    let mut s = self.st.lock().unwrap();
+                    s.rc.on_report(&r);
+                    let now_ms = s.started_at.elapsed().as_millis() as u64;
+                    let lost = r.shards_expected.saturating_sub(r.shards_received);
+                    s.red_ctrl.on_report(r.shards_expected, lost, r.max_run, now_ms);
+                    self.audio_red_level.store(s.red_ctrl.level(), Ordering::Relaxed);
                 }
                 Some(&T_RESEND) => {
                     let Some(r) = Resend::parse(&d) else { continue };
-                    let sent = self.sent.lock().unwrap();
-                    let generation = sent.generation;
-                    if !self.output.permits(generation) { continue; }
-                    let again = sent.wanted(&r);
-                    drop(sent);
-                    s.sec.resend_requests += 1;
-                    s.sec.resent_shards += again.len() as u64;
+                    let (generation, again) = {
+                        let sent = self.sent.lock().unwrap();
+                        let generation = sent.generation;
+                        if !self.output.permits(generation) { continue; }
+                        (generation, sent.wanted(&r))
+                    };
+                    let mut resent_shards = 0u64;
+                    let mut resent_bytes = 0u64;
                     for p in again {
                         if !self.output.permits(generation) { break; }
-                        s.wire_sent += p.len() as u64;
+                        let len = p.len() as u64;
                         if self.conn.send_datagram(p).is_err() {
                             break;
                         }
+                        resent_shards += 1;
+                        resent_bytes += len;
                     }
+                    if resent_bytes > 0 {
+                        self.wire_sent.fetch_add(resent_bytes, Ordering::Relaxed);
+                    }
+                    let mut s = self.st.lock().unwrap();
+                    s.sec.resend_requests += 1;
+                    s.sec.resent_shards += resent_shards;
                 }
                 Some(&T_PROBE_RESULT) => {
                     let Some(r) = ProbeResult::parse(&d) else { continue };
+                    let mut s = self.st.lock().unwrap();
                     if s.probe_sent.is_some_and(|(id, _, _)| id == r.id) {
                         probe_answered(&mut s, r);
                     } else if s.probe_running == Some(r.id) {
@@ -631,8 +770,9 @@ impl VideoTx {
             self.audio_red_level.store(red_lv, Ordering::Relaxed);
             let rate = s.rc.update(now);
             let fec = s.rc.fec_pct();
-            let wire = (s.wire_sent - s.wire_seen) as f64 * 8.0 / REPORT_EVERY.as_secs_f64();
-            s.wire_seen = s.wire_sent;
+            let wire_sent = self.wire_sent.load(Ordering::Relaxed);
+            let wire = (wire_sent - s.wire_seen) as f64 * 8.0 / REPORT_EVERY.as_secs_f64();
+            s.wire_seen = wire_sent;
             s.wire_bps = 0.5 * s.wire_bps + 0.5 * wire;
             if !self.paused.load(Ordering::Relaxed)
                 && let Some(p) = s.rc.probe(now)
@@ -668,7 +808,7 @@ impl VideoTx {
     async fn send_probe(self: Arc<Self>, id: u16, pad_bps: f64, len: usize, max_queue: usize) {
         let rtt = || net::selected_path_kind_rtt(&self.conn).1;
         let rtt0 = rtt();
-        let wire0 = self.st.lock().unwrap().wire_sent;
+        let wire0 = self.wire_sent.load(Ordering::Relaxed);
         let start = Instant::now();
         let (mut sent, mut held) = (0usize, false);
         // Wire bytes so far (frames and padding), and when: just after the
@@ -677,7 +817,7 @@ impl VideoTx {
         // handed over after the last one (it arrives after it) must not count
         // as sent: a key frame there read a LAN carrying 40 Mbps at 3.8
         // (2026-11-24).
-        let wire_now = |sent: usize| self.st.lock().unwrap().wire_sent + sent as u64;
+        let wire_now = |sent: usize| self.wire_sent.load(Ordering::Relaxed) + sent as u64;
         let mut first: Option<(Instant, u64)> = None;
         let mut last: Option<(Instant, u64)> = None;
         let mut tick = tokio::time::interval(PROBE_STEP);
@@ -697,10 +837,12 @@ impl VideoTx {
                     break;
                 }
                 if self.conn.send_datagram(datagram.clone()).is_err() {
+                    if sent > 0 {
+                        self.padding_sent.fetch_add(sent as u64, Ordering::Relaxed);
+                    }
                     return;
                 }
                 sent += len;
-                self.st.lock().unwrap().padding_sent += len as u64;
                 if first.is_none() {
                     first = Some((Instant::now(), wire_now(sent)));
                 }
@@ -708,6 +850,9 @@ impl VideoTx {
             if sent > before {
                 last = Some((Instant::now(), wire_now(sent)));
             }
+        }
+        if sent > 0 {
+            self.padding_sent.fetch_add(sent as u64, Ordering::Relaxed);
         }
         // Padding that all left within one step spans microseconds and reads
         // as Gbit/s; such probes use the whole run instead.
@@ -880,16 +1025,19 @@ async fn pace(
     let ctrl_backlog_threshold = MAX_DATAGRAM * 4;
     'frames: while let Some(frame) = rx.recv().await {
         let mut guard = PacerBytesGuard { counter: &pacer_bytes, remaining: frame.bytes };
-        let spread = pace_spread(frame.packets.len(), frame.bytes, fps.load(Ordering::Relaxed), frame.link_bps, frame.fast_lan);
-        let plan = pacer::plan(frame.packets.len(), spread, PACE_GAP);
+        let count = frame.packets.len();
+        let spread = pace_spread(count, frame.bytes, fps.load(Ordering::Relaxed), frame.link_bps, frame.fast_lan);
+        let plan = pacer::plan(count, spread, PACE_GAP);
         let start = tokio::time::Instant::now();
-        let mut it = frame.packets.into_iter();
+        let mut idx = 0usize;
         let mut yielded_for_ctrl = false;
         for (off, n) in plan {
             if !off.is_zero() {
                 tokio::time::sleep_until(start + off).await;
             }
-            for p in it.by_ref().take(n) {
+            for _ in 0..n {
+                let Some(p) = frame.packets.packet(idx) else { break };
+                idx += 1;
                 if !yielded_for_ctrl && ctrl_pending.swap(false, Ordering::AcqRel) {
                     // `noq-proto` packs DATAGRAM frames ahead of STREAM frames;
                     // only yield when outgoing datagrams have actually built up,
@@ -1014,17 +1162,14 @@ mod tests {
         let tx = VideoTx::start(conn.unwrap(), cc::Floor::new(), 60, 20e6, Arc::default(), Arc::default());
         let empty = SEND_BUFFER - size_of::<noq_proto::Datagram>();
         assert_eq!(tx.conn.datagram_send_buffer_space(), empty);
-        {
-            let mut s = tx.st.lock().unwrap();
-            s.wire_sent = 6000;
-            s.padding_sent = 100;
-            s.key_end = Some(s.wire_sent + s.padding_sent);
-        }
+        tx.wire_sent.store(6000, Ordering::Relaxed);
+        tx.padding_sent.store(100, Ordering::Relaxed);
+        tx.key_end.store(6100, Ordering::Relaxed);
         assert!(!tx.key_frame_queued());
 
         // On a current-thread runtime, poll the actual pacer before QUIC can drain.
         let (send, rx) = mpsc::unbounded_channel();
-        let packets = vec![Bytes::from_static(&[0; 1000]); 6];
+        let packets = PacketSlab::new(Bytes::from_static(&[0; 6000]), 1000);
         send.send(PaceFrame { generation: 0, packets, bytes: 6000, link_bps: 20e6, fast_lan: true }).unwrap();
         drop(send);
         tx.pacer_bytes.store(6000, Ordering::Relaxed);
@@ -1091,7 +1236,7 @@ mod tests {
 
             let parts = enc_parts.encode_frame_parts(frame, &hdr, &body, MAX_DATAGRAM, fec_pct, MIN_PARITY);
             let full = enc_full.encode_frame(frame, &concat, MAX_DATAGRAM, fec_pct, MIN_PARITY);
-            assert_eq!(parts, full, "mismatch for frame {frame} (body_len={body_len}, fec_pct={fec_pct})");
+            assert_eq!(parts.iter().collect::<Vec<_>>(), full, "mismatch for frame {frame} (body_len={body_len}, fec_pct={fec_pct})");
         }
     }
 

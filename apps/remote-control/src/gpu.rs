@@ -64,7 +64,17 @@ pub struct Gpu {
     pub is_warp: bool,
 }
 
+// Only idle host devices are pooled. Two live sessions must not interleave
+// shader bindings and Dispatch on the same D3D11 immediate context.
+static IDLE: std::sync::Mutex<Vec<Gpu>> = std::sync::Mutex::new(Vec::new());
+
 impl Gpu {
+    pub(crate) fn park(self) {
+        if self.is_warp || self.device_removed_reason().is_some() { return; }
+        unsafe { self.ctx.ClearState(); self.ctx.Flush(); }
+        let mut idle = IDLE.lock().unwrap();
+        if !idle.iter().any(|g| g.luid == self.luid) { idle.push(self); }
+    }
     /// A multithreaded device on `adapter`; media operations probe their own support.
     pub fn new(adapter: IDXGIAdapter1) -> Result<Gpu> {
         unsafe {
@@ -108,6 +118,14 @@ impl Gpu {
 
     pub fn new_or_warp(adapter: IDXGIAdapter1) -> Result<Gpu> {
         let target_luid = unsafe { adapter.GetDesc1()? }.AdapterLuid;
+        let cached = {
+            let mut idle = IDLE.lock().unwrap();
+            idle.iter().position(|g| g.luid == target_luid).map(|i| idle.swap_remove(i))
+        };
+        if let Some(mut gpu) = cached && gpu.device_removed_reason().is_none() {
+            gpu.adapter = adapter;
+            return Ok(gpu);
+        }
         Self::new(adapter).or_else(|err| {
             if err.downcast_ref::<windows::core::Error>().is_some_and(|e| crate::capture::needs_recheck(e.code())) {
                 return Err(err);

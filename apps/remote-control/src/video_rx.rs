@@ -2,7 +2,7 @@
 
 use std::{
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use iroh::endpoint::Connection;
@@ -42,18 +42,39 @@ pub struct FrameQueue {
 
 #[derive(Default)]
 struct FrameQueueState {
+    generation: u64,
+    first_idr: Option<Instant>,
     frames: Vec<Delivered>,
     woken: bool,
     closed: bool,
 }
 
 impl FrameQueue {
-    pub fn push(&self, f: Delivered) -> bool {
+    /// Start a reader generation before spawning it. An aborted older reader may still be in push.
+    pub fn reset_generation(&self) -> u64 {
         let mut s = self.inner.lock().unwrap();
-        if s.closed {
+        s.generation = s.generation.checked_add(1).expect("reader generation exhausted");
+        s.first_idr = None;
+        s.frames.clear();
+        s.generation
+    }
+
+    /// Original completion time, even if another keyframe superseded the first before rendering.
+    pub fn first_idr_at(&self) -> Option<Instant> {
+        self.inner.lock().unwrap().first_idr
+    }
+
+    pub fn push(&self, f: Delivered) -> bool {
+        self.push_inner(None, f)
+    }
+
+    fn push_inner(&self, generation: Option<u64>, f: Delivered) -> bool {
+        let mut s = self.inner.lock().unwrap();
+        if s.closed || generation.is_some_and(|g| g != s.generation) {
             return false;
         }
         if f.header.key {
+            if !f.data.is_empty() { s.first_idr.get_or_insert(f.complete_at); }
             s.frames.clear();
         }
         s.frames.push(f);
@@ -74,28 +95,53 @@ impl FrameQueue {
     }
 
     /// Blocks until at least one frame arrives, `wake()` is called, the queue
-    /// closes, or `timeout` elapses. Returns `None` once closed and empty.
+    /// closes, or `timeout` elapses. Clears `out` and swaps in queued frames so
+    /// `Vec` capacity is reused across drains. Returns `false` once closed and empty.
     /// A drain contains at most one keyframe, at the front: `push` drops its predecessors.
-    pub fn take_wait(&self, timeout: Duration) -> Option<Vec<Delivered>> {
+    pub fn take_wait_into(&self, timeout: Duration, out: &mut Vec<Delivered>) -> bool {
+        out.clear();
         let mut s = self.inner.lock().unwrap();
-        if s.frames.is_empty() && !s.woken && !s.closed {
+        if s.frames.is_empty() && !s.woken && !s.closed && !timeout.is_zero() {
             let (guard, _) = self.cv.wait_timeout(s, timeout).unwrap();
             s = guard;
         }
         s.woken = false;
         if s.frames.is_empty() && s.closed {
-            return None;
+            return false;
         }
-        Some(std::mem::take(&mut s.frames))
+        std::mem::swap(&mut s.frames, out);
+        true
+    }
+
+    /// Blocks until at least one frame arrives, `wake()` is called, the queue
+    /// closes, or `timeout` elapses. Returns `None` once closed and empty.
+    /// A drain contains at most one keyframe, at the front: `push` drops its predecessors.
+    pub fn take_wait(&self, timeout: Duration) -> Option<Vec<Delivered>> {
+        let mut out = Vec::new();
+        self.take_wait_into(timeout, &mut out).then_some(out)
     }
 }
 
 /// Runs until the connection closes. Decodable frames go to `frames`; key
 /// frame requests go to the control stream writer through `ctrl`.
 /// `sim` drops some received video datagrams (for tests).
-pub async fn run(
+pub fn run(
     conn: Connection,
     frames: Arc<FrameQueue>,
+    first_video: Arc<AtomicBool>,
+    ctrl: mpsc::UnboundedSender<Msg>,
+    counters: Arc<Mutex<RxCounters>>,
+    sim: Option<crate::lossim::LossSim>,
+    audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
+) -> impl Future<Output = ()> {
+    let generation = frames.reset_generation();
+    run_reader(conn, frames, generation, first_video, ctrl, counters, sim, audio)
+}
+
+async fn run_reader(
+    conn: Connection,
+    frames: Arc<FrameQueue>,
+    generation: u64,
     first_video: Arc<AtomicBool>,
     ctrl: mpsc::UnboundedSender<Msg>,
     counters: Arc<Mutex<RxCounters>>,
@@ -108,7 +154,7 @@ pub async fn run(
         conn,
         ctrl,
         |f| {
-            if !frames.push(f) { return FramePush::Closed; }
+            if !frames.push_inner(Some(generation), f) { return FramePush::Closed; }
             if let Some(flag) = first.take() { flag.store(true, Ordering::Relaxed); }
             FramePush::Queued
         },
@@ -173,7 +219,6 @@ pub async fn run(
 mod tests {
     use super::*;
     use crate::proto::FrameHeader;
-    use std::time::Instant;
 
     fn mk_frame(frame: u32, key: bool) -> Delivered {
         Delivered {
@@ -189,6 +234,42 @@ mod tests {
             complete_at: Instant::now(),
             frame,
         }
+    }
+
+    fn idr(frame: u32, complete_at: Instant) -> Delivered {
+        Delivered { data: bytes::Bytes::from_static(b"IDR"), complete_at, ..mk_frame(frame, true) }
+    }
+
+    #[test]
+    fn first_idr_is_recorded_at_ingress_before_superseding_keys_render() {
+        let q = FrameQueue::default();
+        let a = Instant::now();
+        let b = a + Duration::from_millis(1);
+        assert!(q.push(mk_frame(0, true)));
+        assert_eq!(q.first_idr_at(), None);
+        assert!(q.push(idr(1, a)));
+        assert!(q.push(idr(2, b)));
+        assert_eq!(q.first_idr_at(), Some(a));
+        let frames = q.take_wait(Duration::ZERO).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].frame, frames[0].complete_at), (2, b));
+    }
+
+    #[test]
+    fn reconnect_discards_queued_frames_and_rejects_late_old_reader() {
+        let q = FrameQueue::default();
+        let t = Instant::now();
+        let old = q.reset_generation();
+        assert!(q.push_inner(Some(old), idr(1, t)));
+        let new = q.reset_generation();
+        assert!(!q.push_inner(Some(old), idr(2, t)));
+        assert_eq!(q.first_idr_at(), None);
+        assert!(q.take_wait(Duration::ZERO).unwrap().is_empty());
+        let later = t + Duration::from_secs(1);
+        assert!(q.push_inner(Some(new), idr(3, later)));
+        assert!(!q.push_inner(Some(old), idr(4, t)));
+        assert_eq!(q.first_idr_at(), Some(later));
+        assert_eq!(q.take_wait(Duration::ZERO).unwrap()[0].frame, 3);
     }
 
     #[test]

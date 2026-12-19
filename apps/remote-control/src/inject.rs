@@ -59,6 +59,16 @@ pub struct Injector {
     touch_heartbeat_at: Option<Instant>,
     pen_down: bool,
     pen_last_pos: (i32, i32),
+    /// Cached foreground window eligibility and screen client rect for unclipped relative mouse.
+    fg_anchor_cache: Option<FgAnchorCache>,
+}
+
+#[derive(Clone, Copy)]
+struct FgAnchorCache {
+    hwnd: isize,
+    eligible: bool,
+    client_rect: RECT,
+    at: Instant,
 }
 
 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -253,6 +263,7 @@ impl Injector {
             touch_heartbeat_at: None,
             pen_down: false,
             pen_last_pos: (0, 0),
+            fg_anchor_cache: None,
         }
     }
 
@@ -642,29 +653,58 @@ impl Injector {
         send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
     }
 
-    fn query_unclipped_foreground_anchor(&self) -> Option<(RECT, i32, i32)> {
+    fn query_unclipped_foreground_anchor(&mut self) -> Option<(RECT, i32, i32)> {
+        const FG_ANCHOR_TTL: Duration = Duration::from_millis(50);
         follow_desktop(false);
         unsafe {
             let mut clip = RECT::default();
-            let clip_opt = GetClipCursor(&mut clip).is_ok().then_some(clip);
+            if GetClipCursor(&mut clip).is_ok() && is_cursor_clipped(clip, self.virt) {
+                return None;
+            }
             let fg = GetForegroundWindow();
             if fg.is_invalid() {
+                self.fg_anchor_cache = None;
                 return None;
             }
-            let mut class_buf = [0u16; 64];
-            let len = GetClassNameW(fg, &mut class_buf) as usize;
-            let class_name = String::from_utf16_lossy(&class_buf[..len.min(class_buf.len())]);
-            let mut client = RECT::default();
-            if GetClientRect(fg, &mut client).is_err() {
+            let hwnd = fg.0 as isize;
+            let now = Instant::now();
+            let (eligible, fg_client) = match self.fg_anchor_cache {
+                Some(c) if c.hwnd == hwnd && now.duration_since(c.at) < FG_ANCHOR_TTL => {
+                    (c.eligible, c.client_rect)
+                }
+                _ => {
+                    let mut class_buf = [0u16; 64];
+                    let len = GetClassNameW(fg, &mut class_buf) as usize;
+                    let eligible = is_anchor_eligible_class_u16(&class_buf[..len.min(class_buf.len())]);
+                    let fg_client = if eligible {
+                        let mut client = RECT::default();
+                        if GetClientRect(fg, &mut client).is_err() {
+                            self.fg_anchor_cache = None;
+                            return None;
+                        }
+                        let mut tl = POINT { x: client.left, y: client.top };
+                        let mut br = POINT { x: client.right, y: client.bottom };
+                        if !ClientToScreen(fg, &mut tl).as_bool() || !ClientToScreen(fg, &mut br).as_bool() {
+                            self.fg_anchor_cache = None;
+                            return None;
+                        }
+                        RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
+                    } else {
+                        RECT::default()
+                    };
+                    self.fg_anchor_cache = Some(FgAnchorCache {
+                        hwnd,
+                        eligible,
+                        client_rect: fg_client,
+                        at: now,
+                    });
+                    (eligible, fg_client)
+                }
+            };
+            if !eligible {
                 return None;
             }
-            let mut tl = POINT { x: client.left, y: client.top };
-            let mut br = POINT { x: client.right, y: client.bottom };
-            if !ClientToScreen(fg, &mut tl).as_bool() || !ClientToScreen(fg, &mut br).as_bool() {
-                return None;
-            }
-            let fg_client = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
-            unclipped_foreground_anchor(self.display, self.virt, clip_opt, fg_client, &class_name)
+            anchor_bounds(self.display, fg_client)
         }
     }
 
@@ -874,8 +914,38 @@ fn desktop_to_synthetic_pointer(virt: &RECT, px: i32, py: i32) -> (i32, i32) {
     ((px - virt.left).clamp(0, max_x), (py - virt.top).clamp(0, max_y))
 }
 
+fn is_cursor_clipped(c: RECT, virt: RECT) -> bool {
+    c.left > virt.left || c.top > virt.top || c.right < virt.right || c.bottom < virt.bottom
+}
+
+fn is_anchor_eligible_class_u16(class_u16: &[u16]) -> bool {
+    const EXCLUDED: [&[u8]; 4] = [
+        b"Progman",
+        b"WorkerW",
+        b"Shell_TrayWnd",
+        b"Shell_SecondaryTrayWnd",
+    ];
+    !EXCLUDED.iter().any(|name| {
+        class_u16.len() == name.len()
+            && class_u16.iter().zip(name.iter()).all(|(&w, &b)| w == u16::from(b))
+    })
+}
+
+fn anchor_bounds(disp: RECT, fg_client: RECT) -> Option<(RECT, i32, i32)> {
+    let left = fg_client.left.max(disp.left);
+    let top = fg_client.top.max(disp.top);
+    let right = fg_client.right.min(disp.right);
+    let bottom = fg_client.bottom.min(disp.bottom);
+    if right - left < 16 || bottom - top < 16 {
+        return None;
+    }
+    let bounds = RECT { left, top, right, bottom };
+    Some((bounds, left + (right - left) / 2, top + (bottom - top) / 2))
+}
+
 /// Returns the visible screen bounds and center of an unclipped foreground app window
 /// on `disp`, so relative mouse injection cannot drift the host pointer outside it.
+#[cfg(test)]
 fn unclipped_foreground_anchor(
     disp: RECT,
     virt: RECT,
@@ -889,21 +959,10 @@ fn unclipped_foreground_anchor(
     ) {
         return None;
     }
-    if let Some(c) = clip {
-        let clipped = c.left > virt.left || c.top > virt.top || c.right < virt.right || c.bottom < virt.bottom;
-        if clipped {
-            return None;
-        }
-    }
-    let left = fg_client.left.max(disp.left);
-    let top = fg_client.top.max(disp.top);
-    let right = fg_client.right.min(disp.right);
-    let bottom = fg_client.bottom.min(disp.bottom);
-    if right - left < 16 || bottom - top < 16 {
+    if clip.is_some_and(|c| is_cursor_clipped(c, virt)) {
         return None;
     }
-    let bounds = RECT { left, top, right, bottom };
-    Some((bounds, left + (right - left) / 2, top + (bottom - top) / 2))
+    anchor_bounds(disp, fg_client)
 }
 
 #[cfg(test)]

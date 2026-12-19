@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
     DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID,
 };
 
-use crate::host::PeerSessions;
+use crate::sessions::{SessionRegistry, Window, window_links};
 use crate::monitors::{self, Selection};
 use crate::privacy::{
     evaluate_create_display_policy, is_headless_placeholder_path,
@@ -472,34 +472,38 @@ fn matrix_new_window_popout_authorization_permutations() {
     }
 }
 
-/// 7. PeerSessions Reconnect / replace_session + lock_on_disconnect Invariant.
-#[test]
-fn matrix_peer_session_reconnect_and_replace_invariant() {
-    let mut ps = PeerSessions::new();
+/// 7. SessionRegistry reconnect + lock_on_disconnect Invariant.
+#[tokio::test]
+async fn matrix_peer_session_reconnect_and_replace_invariant() {
+    let (_host, _viewer, links) = window_links(3).await;
+    let (one, two, three) = (&links[0].1, &links[1].1, &links[2].1);
+    let mut ps = SessionRegistry::new();
 
     // Primary #1 connects and enables lock_on_disconnect
-    ps.register(1, "peerA".into(), true);
+    ps.register(one, 1, "peerA", Window::Primary);
     ps.set_lock_on_disconnect("peerA", true);
-    assert!(ps.has_unique_primary("peerA", 1));
+    assert!(ps.has_unique_primary("peerA", one.stable_id()));
 
     // Detached pop-out #2 connects
-    ps.register(2, "peerA".into(), false);
-    assert!(ps.has_unique_primary("peerA", 1));
+    ps.register(two, 1, "peerA", Window::Detached);
+    assert!(ps.has_unique_primary("peerA", one.stable_id()));
 
     // Primary reconnects on new path (#3) -> replace_session removes #1 synchronously!
-    ps.register(3, "peerA".into(), true);
-    assert!(!ps.has_unique_primary("peerA", 3), "before unregister_replaced, duplicate primary blocks popout");
-    ps.unregister_replaced(1);
-    assert!(ps.has_unique_primary("peerA", 3), "after unregister_replaced, new primary is uniquely authoritative");
+    ps.register(three, 1, "peerA", Window::Primary);
+    assert!(ps.has_unique_primary("peerA", three.stable_id()));
+    assert!(!ps.has_unique_primary("peerA", one.stable_id()));
+    assert_eq!(ps.unregister(one.stable_id(), "peerA"), None);
+    assert!(ps.has_unique_primary("peerA", three.stable_id()));
+    assert!(two.close_reason().is_none());
 
     // Detached pop-out #2 closes -> still has primary #3, so must NOT trigger lock_on_disconnect
-    assert_eq!(ps.unregister(2, "peerA"), None);
-    assert!(ps.has_unique_primary("peerA", 3));
+    assert_eq!(ps.unregister(two.stable_id(), "peerA"), None);
+    assert!(ps.has_unique_primary("peerA", three.stable_id()));
 
     // Primary #3 finally disconnects -> consumes and returns Some(true) to trigger lock_on_disconnect once
-    assert_eq!(ps.unregister(3, "peerA"), Some(true));
-    // Re-unregistering is idempotent (false because lock flag was consumed)
-    assert_eq!(ps.unregister(3, "peerA"), Some(false));
+    assert_eq!(ps.unregister(three.stable_id(), "peerA"), Some(true));
+    // A late exit cannot request a second lock or start another grace period.
+    assert_eq!(ps.unregister(three.stable_id(), "peerA"), None);
 }
 
 /// 8. Monitor Roster & Privacy Selection Invariants (normal vs private vs detached).
@@ -564,8 +568,8 @@ fn matrix_toolbar_privacy_pending_button_gating() {
 }
 
 /// 10. End-to-End ROG Dual-GPU Sequence: Privacy ON -> Create 2nd VDisp -> New Window -> Privacy OFF.
-#[test]
-fn matrix_dual_gpu_clone_attach_and_privacy_unlock_sequence() {
+#[tokio::test]
+async fn matrix_dual_gpu_clone_attach_and_privacy_unlock_sequence() {
     let mut saved_modes = Vec::new();
     let rog_phys_path = mk_physical_path(&mut saved_modes, 10, 300, 0, 0, 2560, 1600, 240);
     let saved_paths = vec![rog_phys_path];
@@ -591,8 +595,9 @@ fn matrix_dual_gpu_clone_attach_and_privacy_unlock_sequence() {
     let managed_v2 = mk_managed_vdisp("v2", 99, 2);
 
     // Step 3: User clicks "New Window" on v2 during privacy -> sibling authorization passes
-    let mut sessions = PeerSessions::new();
-    sessions.register(10, "peer-rog".into(), true);
+    let (_host, _viewer, links) = window_links(1).await;
+    let mut sessions = SessionRegistry::new();
+    sessions.register(&links[0].1, 1, "peer-rog", Window::Primary);
     assert!(private_sibling_allowed(
         true,
         "peer-rog",
@@ -601,7 +606,7 @@ fn matrix_dual_gpu_clone_attach_and_privacy_unlock_sequence() {
         "v2",
         "grant-abc",
         "grant-abc",
-        sessions.has_unique_primary("peer-rog", 10),
+        sessions.has_unique_primary("peer-rog", links[0].1.stable_id()),
     ));
 
     // Step 4: User disables Privacy -> physical ROG panel restores to (0,0) while persistent v2 remains attached

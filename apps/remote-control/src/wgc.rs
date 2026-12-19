@@ -110,7 +110,30 @@ pub struct Wgc {
     pub fp16: bool,
 }
 
+/// `MinUpdateInterval` in 100 ns ticks for WGC. At or above the display's
+/// native refresh rate, leave throttling off (`0`) so DWM VSync jitter never
+/// halves the frame rate; when down-sampling or throttling below refresh,
+/// use 85% of the frame interval to match `pipeline_core::frame_min_gap`.
+fn wgc_min_update_interval_ticks(fps: u32, refresh_hz: u32) -> i64 {
+    let fps = fps.max(1);
+    if refresh_hz > 0 && fps >= refresh_hz {
+        0
+    } else {
+        (8_500_000u64 / u64::from(fps)) as i64
+    }
+}
+
 impl Wgc {
+    pub(crate) fn set_target_fps(&self, fps: u32, refresh_hz: u32) {
+        use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+        let duration = wgc_min_update_interval_ticks(fps, refresh_hz);
+        if let Err(e) = self.session.SetMinUpdateInterval(TimeSpan { Duration: duration })
+            && !matches!(e.code(), E_NOINTERFACE | E_NOTIMPL)
+        {
+            // Optional capture-side hint; software Pace still enforces target fps.
+            log!("wgc: SetMinUpdateInterval({fps} fps, {refresh_hz} Hz) ignored: {e}");
+        }
+    }
     /// Captures `monitor` onto `gpu`'s device. Fails where WGC cannot leave
     /// the pointer out or capture without its yellow border (Windows 10):
     /// DXGI then. When `want_fp16` is true (HDR display), creates an FP16 scRGB
@@ -171,8 +194,7 @@ impl Wgc {
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIncludeSecondaryWindows(true);
-        // Every composed frame, not at most 60 a second (newer Windows 11 only).
-        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
+
         let ev = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.context("CreateEventW")?;
         let arrived = Arc::new(Event(ev));
         let a = arrived.clone();
@@ -417,6 +439,7 @@ fn open_target(target: &str, gpu: &mut Option<Gpu>) -> Result<Wgc> {
 #[derive(Debug, PartialEq, Eq)]
 enum AgentCmd {
     Open(String),
+    Fps(u32, u32),
     Pause,
     Resume,
 }
@@ -428,11 +451,24 @@ fn parse_agent_cmd(line: &str) -> Option<AgentCmd> {
     } else if trimmed == "resume" {
         Some(AgentCmd::Resume)
     } else {
+        if let Some(value) = trimmed.strip_prefix("fps ") {
+            let mut parts = value.split_whitespace();
+            let fps = parts.next()?.parse::<u32>().ok().filter(|fps| (1..=1000).contains(fps))?;
+            let refresh_hz = match parts.next() {
+                Some(r) => r.parse::<u32>().ok().filter(|r| *r <= 1000)?,
+                None => 0,
+            };
+            if parts.next().is_some() {
+                return None;
+            }
+            return Some(AgentCmd::Fps(fps, refresh_hz));
+        }
         trimmed.strip_prefix("open ").map(|t| AgentCmd::Open(t.trim().to_string()))
     }
 }
 
-fn drain_agent_cmds(cmds: impl IntoIterator<Item = AgentCmd>) -> (Option<String>, bool) {
+fn drain_agent_cmds(cmds: impl IntoIterator<Item = AgentCmd>) -> (Option<String>, bool, Option<(u32, u32)>) {
+    let mut fps = None;
     let mut open_next: Option<String> = None;
     let mut paused = false;
     for cmd in cmds {
@@ -441,11 +477,12 @@ fn drain_agent_cmds(cmds: impl IntoIterator<Item = AgentCmd>) -> (Option<String>
                 open_next = Some(t);
                 paused = false;
             }
+            AgentCmd::Fps(f, r) => fps = Some((f, r)),
             AgentCmd::Pause => paused = true,
             AgentCmd::Resume => paused = false,
         }
     }
-    (open_next, paused)
+    (open_next, paused, fps)
 }
 
 /// `remote-control capture-agent <target>`, started by the helper as the
@@ -540,10 +577,15 @@ fn serve_target(
         }
     }
     let mut wgc = Some(wgc);
+    let mut fps = None;
     let mut next = 0;
     let mut last_slot: Option<usize> = None;
     loop {
-        let (open_next, paused) = drain_agent_cmds(cmds.try_iter());
+        let (open_next, paused, update) = drain_agent_cmds(cmds.try_iter());
+        if let Some((f, r)) = update {
+            fps = Some((f, r));
+            if !paused && let Some(wgc) = &wgc { wgc.set_target_fps(f, r); }
+        }
         if let Some(t) = open_next {
             return Ok(Some(t));
         }
@@ -555,6 +597,7 @@ fn serve_target(
             loop {
                 match cmds.recv() {
                     Ok(AgentCmd::Pause) => {}
+                    Ok(AgentCmd::Fps(f, r)) => fps = Some((f, r)),
                     Ok(AgentCmd::Open(next)) => return Ok(Some(next)),
                     Ok(AgentCmd::Resume) => {
                         let new_wgc = open_target(target, gpu)?;
@@ -565,6 +608,7 @@ fn serve_target(
                             let _ = Msg { kind: RESIZED, slot: 0, a: 0, b: 0 }.write(out);
                             return Ok(None);
                         }
+                        if let Some((f, r)) = fps { new_wgc.set_target_fps(f, r); }
                         wgc = Some(new_wgc);
                         break;
                     }
@@ -628,6 +672,8 @@ pub struct Agent {
     ring: Vec<(ID3D11Texture2D, IDXGIKeyedMutex)>,
     /// The slot consumed last (see `again_with`).
     last: std::cell::Cell<Option<usize>>,
+    /// Reusable scratch buffer for draining `self.rx` without per-frame allocations.
+    msg_buf: std::cell::RefCell<Vec<Msg>>,
     paused: bool,
     pub width: u32,
     pub height: u32,
@@ -642,7 +688,18 @@ fn launch_failure(e: anyhow::Error) -> anyhow::Error {
     if unavailable { e.context(Unavailable) } else { e }
 }
 
+// Each session owns a capture thread. Export the successful child-process start
+// measurement without threading host/session state through the capture backend.
+thread_local! {
+    static START_COST: std::cell::Cell<Option<(Duration, Duration)>> = const { std::cell::Cell::new(None) };
+}
+pub(crate) fn take_start_cost() -> Option<(Duration, Duration)> { START_COST.take() }
+
 impl Agent {
+    pub(crate) fn set_target_fps(&mut self, fps: u32, refresh_hz: u32) -> Result<()> {
+        writeln!(&self.exec.stdin, "fps {fps} {refresh_hz}")?;
+        (&self.exec.stdin).flush().context("capture agent FPS update")
+    }
     /// The agent on `target` (see `serve`): `prev` moved there when given and
     /// still running, else a new one. Both share the caller's start_deadline.
     pub fn open(gpu: &Gpu, target: &str, prev: Option<Agent>, deadline: Instant) -> Result<Agent> {
@@ -692,6 +749,7 @@ impl Agent {
     fn start(gpu: &Gpu, target: &str, deadline: Instant) -> Result<Agent> {
         let t0 = Instant::now();
         let exec = term_proc::self_piped(&format!("capture-agent \"{target}\"")).map_err(launch_failure)?;
+        let spawned = Instant::now();
         let err = exec.stderr.try_clone()?;
         std::thread::Builder::new().name("capture-agent-err".into()).spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
@@ -712,12 +770,14 @@ impl Agent {
             rx,
             ring: Vec::new(),
             last: std::cell::Cell::new(None),
+            msg_buf: std::cell::RefCell::new(Vec::new()),
             paused: false,
             width: 0,
             height: 0,
             fp16: false,
         };
         a.receive_ring(gpu, false, deadline)?;
+        START_COST.set(Some((spawned - t0, spawned.elapsed())));
         log!("capture agent ready in {} ms{}", t0.elapsed().as_millis(), if a.fp16 { " (HDR FP16)" } else { "" });
         Ok(a)
     }
@@ -785,21 +845,27 @@ impl Agent {
             Err(RecvTimeoutError::Timeout) => return Ok(Grab::Timeout),
             Err(RecvTimeoutError::Disconnected) => return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)).context("WGC agent ended"),
         };
-        let msgs: Vec<Msg> = std::iter::once(first).chain(self.rx.try_iter()).collect();
+        let mut msgs = self.msg_buf.borrow_mut();
+        msgs.clear();
+        msgs.push(first);
+        msgs.extend(self.rx.try_iter());
         if let Some(m) = msgs.iter().find(|m| m.kind == FAILED) { return Err(m.failure()); }
         if msgs.iter().any(|m| m.kind == RESIZED) {
             return Ok(Grab::Lost);
         }
-        let frames: Vec<&Msg> = msgs.iter().filter(|m| m.kind == FRAME).collect();
+        let last_frame_idx = msgs.iter().rposition(|m| m.kind == FRAME);
         let mut got = Grab::Timeout;
         // Every slot goes back to the agent; only the newest is consumed.
-        for (n, m) in frames.iter().enumerate() {
+        for (idx, m) in msgs.iter().enumerate() {
+            if m.kind != FRAME {
+                continue;
+            }
             let slot = m.slot as usize;
             let Some((_, km)) = self.ring.get(slot) else { continue };
             if !acquire(km, 1, 100) {
                 continue;
             }
-            if n + 1 == frames.len() {
+            if Some(idx) == last_frame_idx {
                 on_slot(slot);
                 got = Grab::New { present_qpc: m.a as i64 };
                 self.last.set(Some(slot));
@@ -839,7 +905,10 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentCmd, Msg, Unavailable, drain_agent_cmds, empty_item, launch_failure, parse_agent_cmd};
+    use super::{
+        AgentCmd, Msg, Unavailable, drain_agent_cmds, empty_item, launch_failure, parse_agent_cmd,
+        wgc_min_update_interval_ticks,
+    };
 
     #[test]
     fn issue11_wgc_failure_preserves_hresult() {
@@ -887,18 +956,36 @@ mod tests {
     }
 
     #[test]
+    fn wgc_min_update_interval_preserves_vsync_headroom() {
+        // Native refresh rate: disable WGC throttling (0 ticks) so VSync jitter never halves fps.
+        assert_eq!(wgc_min_update_interval_ticks(60, 60), 0);
+        assert_eq!(wgc_min_update_interval_ticks(144, 144), 0);
+        assert_eq!(wgc_min_update_interval_ticks(120, 60), 0);
+        // Down-sampling / throttled below refresh: 85% of frame interval.
+        assert_eq!(wgc_min_update_interval_ticks(60, 120), 8_500_000 / 60);
+        assert_eq!(wgc_min_update_interval_ticks(5, 60), 8_500_000 / 5);
+    }
+
+    #[test]
     fn drains_agent_command_batches_in_order() {
-        assert_eq!(drain_agent_cmds([]), (None, false));
-        assert_eq!(drain_agent_cmds([AgentCmd::Pause]), (None, true));
-        assert_eq!(drain_agent_cmds([AgentCmd::Pause, AgentCmd::Resume]), (None, false));
-        assert_eq!(drain_agent_cmds([AgentCmd::Resume, AgentCmd::Pause]), (None, true));
+        assert_eq!(parse_agent_cmd("fps 0"), None);
+        assert_eq!(parse_agent_cmd("fps 60 120"), Some(AgentCmd::Fps(60, 120)));
+        assert_eq!(parse_agent_cmd("fps 60"), Some(AgentCmd::Fps(60, 0)));
+        assert_eq!(
+            drain_agent_cmds([AgentCmd::Fps(12, 60), AgentCmd::Pause, AgentCmd::Fps(60, 60)]),
+            (None, true, Some((60, 60)))
+        );
+        assert_eq!(drain_agent_cmds([]), (None, false, None));
+        assert_eq!(drain_agent_cmds([AgentCmd::Pause]), (None, true, None));
+        assert_eq!(drain_agent_cmds([AgentCmd::Pause, AgentCmd::Resume]), (None, false, None));
+        assert_eq!(drain_agent_cmds([AgentCmd::Resume, AgentCmd::Pause]), (None, true, None));
         assert_eq!(
             drain_agent_cmds([AgentCmd::Pause, AgentCmd::Open("d2".into())]),
-            (Some("d2".into()), false)
+            (Some("d2".into()), false, None)
         );
         assert_eq!(
             drain_agent_cmds([AgentCmd::Open("d1".into()), AgentCmd::Pause, AgentCmd::Open("d2".into())]),
-            (Some("d2".into()), false)
+            (Some("d2".into()), false, None)
         );
     }
 }

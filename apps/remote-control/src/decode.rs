@@ -43,12 +43,19 @@ enum Mode {
     },
     Software {
         ctx: ID3D11DeviceContext,
-        staging: Option<(ID3D11Texture2D, u32, u32)>,
-        upload: Option<(ID3D11Texture2D, u32, u32)>,
+        staging_ring: Option<SoftwareUpload>,
+        output_sample: Option<(IMFSample, IMFMediaBuffer)>,
         out_buf_size: u32,
         provides_samples: bool,
         default_stride: u32,
     },
+}
+
+struct SoftwareUpload {
+    size: (u32, u32),
+    staging: [ID3D11Texture2D; 2],
+    next: usize,
+    texture: ID3D11Texture2D,
 }
 
 pub struct Decoder {
@@ -99,8 +106,8 @@ impl Decoder {
                 mft,
                 mode: Mode::Software {
                     ctx: gpu.ctx.clone(),
-                    staging: None,
-                    upload: None,
+                    staging_ring: None,
+                    output_sample: None,
                     out_buf_size: 0,
                     provides_samples: false,
                     default_stride: width,
@@ -214,7 +221,7 @@ impl Decoder {
             if let Ok(v) = t.GetUINT64(&MF_MT_FRAME_SIZE) {
                 self.size = ((v >> 32) as u32, v as u32);
             }
-            if let Mode::Software { out_buf_size, provides_samples, default_stride, .. } = &mut self.mode {
+            if let Mode::Software { out_buf_size, provides_samples, default_stride, output_sample, .. } = &mut self.mode {
                 let info = self.mft.GetOutputStreamInfo(0).context("decoder GetOutputStreamInfo")?;
                 let flags = info.dwFlags;
                 *provides_samples = (flags
@@ -229,6 +236,7 @@ impl Decoder {
                 *default_stride = stride;
                 let min_nv12 = stride.saturating_mul(self.size.1.saturating_mul(3) / 2);
                 *out_buf_size = info.cbSize.max(min_nv12).max(1);
+                *output_sample = None; // The old sample belongs to the previous output type.
             }
             Ok(())
         }
@@ -255,12 +263,19 @@ impl Decoder {
         let mut last = None;
         loop {
             unsafe {
-                let provided = match &self.mode {
-                    Mode::Software { provides_samples: false, out_buf_size, .. } => {
-                        let s = MFCreateSample()?;
-                        let b = MFCreateMemoryBuffer(*out_buf_size)?;
-                        s.AddBuffer(&b)?;
-                        Some(s)
+                let provided = match &mut self.mode {
+                    Mode::Software { provides_samples: false, out_buf_size, output_sample, .. } => {
+                        if output_sample.is_none() {
+                            let s = MFCreateSample()?;
+                            let b = MFCreateMemoryBuffer(*out_buf_size)?;
+                            s.AddBuffer(&b)?;
+                            *output_sample = Some((s, b));
+                        }
+                        let (s, b) = output_sample.as_ref().expect("created above");
+                        b.SetCurrentLength(0)?;
+                        s.DeleteAllItems()?;
+                        s.SetSampleFlags(0)?;
+                        Some(s.clone())
                     }
                     _ => None,
                 };
@@ -302,11 +317,11 @@ impl Decoder {
         if w == 0 || h == 0 {
             bail!("invalid software decoded frame size {}x{}", self.size.0, self.size.1);
         }
-        let Mode::Software { ctx, staging, upload, default_stride, .. } = &mut self.mode else {
+        let Mode::Software { ctx, staging_ring, default_stride, .. } = &mut self.mode else {
             unreachable!();
         };
         unsafe {
-            if staging.as_ref().is_none_or(|(_, sw, sh)| *sw != w || *sh != h) {
+            if staging_ring.as_ref().is_none_or(|u| u.size != (w, h)) {
                 let sd = D3D11_TEXTURE2D_DESC {
                     Width: w,
                     Height: h,
@@ -319,9 +334,11 @@ impl Decoder {
                     CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
                     MiscFlags: 0,
                 };
-                let mut st = None;
-                self.device.CreateTexture2D(&sd, None, Some(&mut st)).context("CreateTexture2D(sw staging)")?;
-                *staging = Some((st.context("no sw staging texture")?, w, h));
+                let stage = || -> Result<ID3D11Texture2D> {
+                    let mut st = None;
+                    self.device.CreateTexture2D(&sd, None, Some(&mut st)).context("CreateTexture2D(sw staging)")?;
+                    st.context("no sw staging texture")
+                };
 
                 let readable = self
                     .device
@@ -335,10 +352,13 @@ impl Decoder {
                 };
                 let mut up = None;
                 self.device.CreateTexture2D(&ud, None, Some(&mut up)).context("CreateTexture2D(sw NV12)")?;
-                *upload = Some((up.context("no sw NV12 texture")?, w, h));
+                *staging_ring = Some(SoftwareUpload {
+                    size: (w, h), staging: [stage()?, stage()?], next: 0, texture: up.context("no sw NV12 texture")?,
+                });
             }
-            let st = &staging.as_ref().expect("created above").0;
-            let up = &upload.as_ref().expect("created above").0;
+            let ring = staging_ring.as_mut().expect("created above");
+            let st = &ring.staging[ring.next];
+            let up = &ring.texture;
 
             let buf = sample.ConvertToContiguousBuffer().context("software decoder buffer")?;
             let (src_ptr, src_pitch, locked_2d) = if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
@@ -383,6 +403,7 @@ impl Decoder {
             map_res?;
 
             ctx.CopyResource(up, st);
+            ring.next ^= 1;
             Ok(Picture { tex: up.clone(), slice: 0, _sample: None })
         }
     }

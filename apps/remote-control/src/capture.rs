@@ -385,6 +385,17 @@ impl Capture {
         }
     }
 
+    pub(crate) fn set_target_fps(&mut self, fps: u32, refresh_hz: u32) -> Result<()> {
+        match &mut self.src {
+            Source::Wgc(w) => {
+                w.set_target_fps(fps, refresh_hz);
+                Ok(())
+            }
+            Source::Agent(a) => a.set_target_fps(fps, refresh_hz),
+            Source::Dxgi { .. } | Source::Gdi(_) => Ok(()),
+        }
+    }
+
     /// Pauses or resumes the console-user WGC capture agent when active;
     /// no-op for in-process WGC or DXGI duplication.
     pub fn set_paused(&mut self, paused: bool) {
