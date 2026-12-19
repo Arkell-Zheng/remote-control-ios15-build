@@ -683,7 +683,21 @@ pub enum Msg {
     GamepadDriverInstall,
     /// Host -> viewer: ViGEmBus driver state (`GDRIVER_*`) and error reason if failed.
     GamepadDriverStatus { status: u8, error: String },
+    /// Viewer -> host: unlock a locked Windows workstation using a controller-stored PIN or password.
+    Unlock { secret: String, is_pin: bool, auto: bool },
+    /// Host -> viewer: current lock screen state and whether remote unlock is allowed for this session.
+    LockState { locked: bool, can_unlock: bool },
+    /// Host -> viewer: outcome of a remote unlock request (`UNLOCK_*`).
+    UnlockResult { ok: bool, reason: u8 },
 }
+
+pub const UNLOCK_OK: u8 = 0;
+pub const UNLOCK_NOT_LOCKED: u8 = 1;
+pub const UNLOCK_DISABLED: u8 = 2;
+pub const UNLOCK_RATE_LIMITED: u8 = 3;
+pub const UNLOCK_CURTAIN_TIMEOUT: u8 = 4;
+pub const UNLOCK_STILL_LOCKED: u8 = 5;
+pub const UNLOCK_INVALID: u8 = 6;
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
 /// the screen). No video, no audio, no probing until a `Throttle` with any
@@ -1038,6 +1052,9 @@ impl Msg {
             Msg::GamepadRumble { .. } => 91,
             Msg::GamepadDriverInstall => 92,
             Msg::GamepadDriverStatus { .. } => 93,
+            Msg::Unlock { .. } => 96,
+            Msg::LockState { .. } => 97,
+            Msg::UnlockResult { .. } => 98,
         }
     }
 
@@ -1315,6 +1332,15 @@ impl Msg {
             Msg::GamepadDriverStatus { status, error } => {
                 w.u8(*status).long_str(error);
             }
+            Msg::Unlock { secret, is_pin, auto } => {
+                w.str(secret).u8(*is_pin as u8).u8(*auto as u8);
+            }
+            Msg::LockState { locked, can_unlock } => {
+                w.u8(*locked as u8).u8(*can_unlock as u8);
+            }
+            Msg::UnlockResult { ok, reason } => {
+                w.u8(*ok as u8).u8(*reason);
+            }
         }
         let len = (w.0.len() - start - 4) as u32;
         w.0[start..start + 4].copy_from_slice(&len.to_be_bytes());
@@ -1563,6 +1589,9 @@ impl Msg {
             },
             92 => Msg::GamepadDriverInstall,
             93 => Msg::GamepadDriverStatus { status: r.u8()?, error: r.long_str()? },
+            96 => Msg::Unlock { secret: r.str()?, is_pin: r.u8()? != 0, auto: r.u8()? != 0 },
+            97 => Msg::LockState { locked: r.u8()? != 0, can_unlock: r.u8()? != 0 },
+            98 => Msg::UnlockResult { ok: r.u8()? != 0, reason: r.u8()? },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1723,6 +1752,10 @@ mod tests {
             Msg::PrivacyScreenState { on: false, error: String::new(), allowed: false },
             Msg::SetLockOnDisconnect { on: true },
             Msg::SetLockOnDisconnect { on: false },
+            Msg::Unlock { secret: "246810".into(), is_pin: true, auto: true },
+            Msg::LockState { locked: true, can_unlock: true },
+            Msg::UnlockResult { ok: true, reason: UNLOCK_OK },
+            Msg::UnlockResult { ok: false, reason: UNLOCK_STILL_LOCKED },
             Msg::Hello {
                 caps: CAN_HEVC,
                 proof: String::new(),
