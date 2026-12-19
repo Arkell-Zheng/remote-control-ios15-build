@@ -779,10 +779,13 @@ class RcViewModel : ViewModel(), NativeCallback {
     )
 
     private var gamepadController: GamepadController? = null
+    @Volatile
+    private var autoUnlockSent: Boolean = false
 
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
         appContext = appCtx
+        _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(appCtx)) }
         if (gamepadController == null) {
             gamepadController = GamepadController(
                 context = appCtx,
@@ -1364,6 +1367,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHeightPx: Int,
         screenHz: Int = 60,
     ) {
+        autoUnlockSent = false
         val gen = beginSessionGeneration()
         clipboardSync?.session(null)
         decoder.resetSession(gen)
@@ -2252,6 +2256,50 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    fun saveUnlockCredential(hostId: String, secret: String, isPin: Boolean, auto: Boolean): Boolean {
+        val ctx = appContext ?: return false
+        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+        val ok = UnlockVault.save(ctx, hostId, secret, isPin, auto)
+        if (ok) {
+            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+            showToast(if (en) "Unlock credential saved securely" else "已加密保存解锁凭据")
+        } else {
+            showToast(if (en) "Failed to save unlock credential" else "保存解锁凭据失败")
+        }
+        return ok
+    }
+
+    fun setUnlockAuto(hostId: String, auto: Boolean) {
+        val ctx = appContext ?: return
+        if (UnlockVault.setAuto(ctx, hostId, auto)) {
+            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+        }
+    }
+
+    fun clearUnlockCredential(hostId: String) {
+        val ctx = appContext ?: return
+        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+        if (UnlockVault.remove(ctx, hostId)) {
+            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+            showToast(if (en) "Unlock credential cleared" else "已清除解锁凭据")
+        }
+    }
+
+    fun requestManualUnlock() {
+        val ctx = appContext ?: return
+        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+        val devId = _ui.value.activeDevice?.id ?: return
+        val entry = UnlockVault.decrypt(ctx, devId)
+        if (entry == null) {
+            showToast(if (en) "No unlock credential saved for this device" else "尚未为该设备保存解锁凭据")
+            return
+        }
+        val (secret, meta) = entry
+        sessionCtrlExecutor.execute {
+            RcNative.nativeSendUnlock(secret, meta.isPin, false)
+        }
+    }
+
     fun sendKey(scan: Int, down: Boolean) {
         RcNative.nativeSendKey(scan, down)
     }
@@ -2802,6 +2850,47 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         if (error.isNotEmpty()) {
             mainHandler.post { if (sessionGen.get() == sessionToken) showToast(error) }
+        }
+    }
+
+    override fun onLockState(sessionToken: Long, locked: Boolean, canUnlock: Boolean) {
+        if (sessionGen.get() != sessionToken) return
+        _ui.update {
+            if (sessionGen.get() != sessionToken) it
+            else it.copy(remoteLocked = locked, remoteCanUnlock = canUnlock)
+        }
+        if (!locked) {
+            autoUnlockSent = false
+            return
+        }
+        if (canUnlock && !autoUnlockSent) {
+            val ctx = appContext ?: return
+            val devId = _ui.value.activeDevice?.id ?: return
+            val entry = UnlockVault.decrypt(ctx, devId) ?: return
+            val (secret, meta) = entry
+            if (meta.auto) {
+                autoUnlockSent = true
+                sessionCtrlExecutor.execute {
+                    if (sessionGen.get() == sessionToken) {
+                        RcNative.nativeSendUnlock(secret, meta.isPin, true)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {
+        if (sessionGen.get() != sessionToken) return
+        if (!ok) {
+            val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+            val msg = when (reason) {
+                2 -> if (en) "Remote auto-unlock is disabled on host" else "被控端未开启允许远程自动解锁"
+                3 -> if (en) "Unlock rate-limited, try again shortly" else "解锁尝试过于频繁，请稍后重试"
+                4 -> if (en) "Lock screen did not respond in time" else "等待锁屏输入框超时"
+                5 -> if (en) "Unlock failed — check your PIN or password" else "自动解锁未成功，请核对 PIN 或密码"
+                else -> if (en) "Unlock failed" else "远程解锁失败"
+            }
+            mainHandler.post { if (sessionGen.get() == sessionToken) showToast(msg) }
         }
     }
 

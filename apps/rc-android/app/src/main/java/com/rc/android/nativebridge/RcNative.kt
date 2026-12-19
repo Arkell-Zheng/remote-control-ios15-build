@@ -38,6 +38,8 @@ interface NativeCallback {
     fun onGamepadRumble(sessionToken: Long, slot: Int, largeMotor: Int, smallMotor: Int)
     fun onGamepadDriverStatus(sessionToken: Long, status: Int, error: String)
     fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean)
+    fun onLockState(sessionToken: Long, locked: Boolean, canUnlock: Boolean) {}
+    fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {}
     fun onVdisplayPref(sessionToken: Long, prefJson: String)
     fun onRouteChanged(sessionToken: Long, relayOnly: Boolean)
     /** Borrowed native memory: read only, never retain after returning. */
@@ -152,6 +154,7 @@ object RcNative {
     )
     external fun nativeSendWheel(delta: Int, horizontal: Boolean)
     external fun nativeSendKey(scan: Int, down: Boolean)
+    external fun nativeSendUnlock(secret: String, isPin: Boolean, auto: Boolean)
     external fun nativeSendClipboard(format: Int, data: ByteArray)
     external fun nativeSendText(text: String)
     external fun nativeReleaseAll()

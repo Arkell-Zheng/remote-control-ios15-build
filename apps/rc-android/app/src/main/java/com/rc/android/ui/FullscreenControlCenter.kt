@@ -179,6 +179,7 @@ internal fun FullscreenControlCenterPopover(
     onTogglePrivacyScreen: () -> Unit,
     onToggleAutoPrivacy: () -> Unit,
     onToggleLockOnDisconnect: () -> Unit,
+    onUnlockNow: () -> Unit,
     onSendCtrlAltDel: () -> Unit,
     onDisconnect: () -> Unit,
     edgeAutoHide: Boolean,
@@ -340,6 +341,7 @@ internal fun FullscreenControlCenterPopover(
                         onTogglePrivacyScreen = onTogglePrivacyScreen,
                         onToggleAutoPrivacy = onToggleAutoPrivacy,
                         onToggleLockOnDisconnect = onToggleLockOnDisconnect,
+                        onUnlockNow = onUnlockNow,
                         onSendCtrlAltDel = onSendCtrlAltDel,
                         onDisconnect = onDisconnect,
                         onShowToast = onShowToast,
@@ -1138,6 +1140,7 @@ private fun ControlCenterSecurityPage(
     onTogglePrivacyScreen: () -> Unit,
     onToggleAutoPrivacy: () -> Unit,
     onToggleLockOnDisconnect: () -> Unit,
+    onUnlockNow: () -> Unit,
     onSendCtrlAltDel: () -> Unit,
     onDisconnect: () -> Unit,
     onShowToast: (String) -> Unit,
@@ -1194,6 +1197,14 @@ private fun ControlCenterSecurityPage(
 
         P2MenuSep()
 
+        if (!state.hostMac && state.remoteLocked && state.remoteCanUnlock) {
+            P2ActionRow(
+                title = if (s.isEn) "Unlock Now" else "一键解锁",
+                trailingText = if (s.isEn) "PIN / Password" else "发送已存凭据",
+                onClick = onUnlockNow,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+        }
         if (state.hostMac) {
             P2ActionRow(
                 title = s.fsForceQuitMac,

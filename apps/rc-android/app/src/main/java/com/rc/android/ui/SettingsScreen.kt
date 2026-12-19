@@ -113,6 +113,11 @@ fun SettingsScreen(
     onRoomSave: (com.rc.android.model.EasyTierRoom, Boolean) -> Boolean,
     onRoomInstall: (Boolean) -> Unit,
     onRoomScan: () -> Unit,
+    devices: List<com.rc.android.model.DeviceItem>,
+    unlockVaultMeta: Map<String, com.rc.android.state.UnlockVaultMeta>,
+    onSaveUnlockCredential: (hostId: String, secret: String, isPin: Boolean, auto: Boolean) -> Boolean,
+    onSetUnlockAuto: (hostId: String, auto: Boolean) -> Unit,
+    onClearUnlockCredential: (hostId: String) -> Unit,
     ownRelays: List<OwnRelay>,
     onSetPrimaryRelay: (String) -> Unit,
     networkCheck: NetworkCheckPhase,
@@ -227,6 +232,14 @@ fun SettingsScreen(
                 Spacer(Modifier.height(22.dp))
                 SectionHead(if (s.isEn) "Plugins" else "插件")
                 RoomPluginSettings(easyTier, onRoomSave, onRoomInstall, onRoomScan)
+                Spacer(Modifier.height(10.dp))
+                AutoUnlockPluginSettings(
+                    devices = devices,
+                    vaultMeta = unlockVaultMeta,
+                    onSave = onSaveUnlockCredential,
+                    onSetAuto = onSetUnlockAuto,
+                    onClear = onClearUnlockCredential,
+                )
                 Spacer(Modifier.height(22.dp))
                 SectionHead(s.secAbout)
                 SettingsGroup {

@@ -250,6 +250,7 @@ fun FullscreenScreen(
     onTogglePrivacyScreen: () -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
     onToggleLockOnDisconnect: () -> Unit = {},
+    onUnlockNow: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
     onMouseDelta: (Int, Int) -> Unit = { _, _ -> },
@@ -1922,6 +1923,7 @@ fun FullscreenScreen(
                 onTogglePrivacyScreen = onTogglePrivacyScreen,
                 onToggleAutoPrivacy = onToggleAutoPrivacy,
                 onToggleLockOnDisconnect = onToggleLockOnDisconnect,
+                onUnlockNow = onUnlockNow,
                 onSendCtrlAltDel = if (state.hostMac) {
                     {
                         // A Mac has no Ctrl+Alt+Del: its counterpart is Force Quit, ⌥⌘Esc (Alt+Ctrl+Esc).
