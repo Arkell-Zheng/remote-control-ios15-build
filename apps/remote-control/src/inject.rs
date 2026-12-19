@@ -207,6 +207,60 @@ fn unicode_key_inputs(unit: u16, extra_info: usize) -> [INPUT; 2] {
 
 /// SendInput accepts at most 64 records per batch here. Reserve both key
 /// events for every UTF-16 unit of the same scalar before appending any of it.
+fn ascii_to_us_scan(ch: char) -> Option<(u16, bool)> {
+    Some(match ch {
+        '1' => (0x02, false), '!' => (0x02, true),
+        '2' => (0x03, false), '@' => (0x03, true),
+        '3' => (0x04, false), '#' => (0x04, true),
+        '4' => (0x05, false), '$' => (0x05, true),
+        '5' => (0x06, false), '%' => (0x06, true),
+        '6' => (0x07, false), '^' => (0x07, true),
+        '7' => (0x08, false), '&' => (0x08, true),
+        '8' => (0x09, false), '*' => (0x09, true),
+        '9' => (0x0A, false), '(' => (0x0A, true),
+        '0' => (0x0B, false), ')' => (0x0B, true),
+        '-' => (0x0C, false), '_' => (0x0C, true),
+        '=' => (0x0D, false), '+' => (0x0D, true),
+        'q' => (0x10, false), 'Q' => (0x10, true),
+        'w' => (0x11, false), 'W' => (0x11, true),
+        'e' => (0x12, false), 'E' => (0x12, true),
+        'r' => (0x13, false), 'R' => (0x13, true),
+        't' => (0x14, false), 'T' => (0x14, true),
+        'y' => (0x15, false), 'Y' => (0x15, true),
+        'u' => (0x16, false), 'U' => (0x16, true),
+        'i' => (0x17, false), 'I' => (0x17, true),
+        'o' => (0x18, false), 'O' => (0x18, true),
+        'p' => (0x19, false), 'P' => (0x19, true),
+        '[' => (0x1A, false), '{' => (0x1A, true),
+        ']' => (0x1B, false), '}' => (0x1B, true),
+        'a' => (0x1E, false), 'A' => (0x1E, true),
+        's' => (0x1F, false), 'S' => (0x1F, true),
+        'd' => (0x20, false), 'D' => (0x20, true),
+        'f' => (0x21, false), 'F' => (0x21, true),
+        'g' => (0x22, false), 'G' => (0x22, true),
+        'h' => (0x23, false), 'H' => (0x23, true),
+        'j' => (0x24, false), 'J' => (0x24, true),
+        'k' => (0x25, false), 'K' => (0x25, true),
+        'l' => (0x26, false), 'L' => (0x26, true),
+        ';' => (0x27, false), ':' => (0x27, true),
+        '\'' => (0x28, false), '"' => (0x28, true),
+        '`' => (0x29, false), '~' => (0x29, true),
+        '\\' => (0x2B, false), '|' => (0x2B, true),
+        'z' => (0x2C, false), 'Z' => (0x2C, true),
+        'x' => (0x2D, false), 'X' => (0x2D, true),
+        'c' => (0x2E, false), 'C' => (0x2E, true),
+        'v' => (0x2F, false), 'V' => (0x2F, true),
+        'b' => (0x30, false), 'B' => (0x30, true),
+        'n' => (0x31, false), 'N' => (0x31, true),
+        'm' => (0x32, false), 'M' => (0x32, true),
+        ',' => (0x33, false), '<' => (0x33, true),
+        '.' => (0x34, false), '>' => (0x34, true),
+        '/' => (0x35, false), '?' => (0x35, true),
+        ' ' => (0x39, false),
+        _ => return None,
+    })
+}
+
 fn unicode_batches(line: &str, extra_info: usize, mut emit: impl FnMut(&[INPUT])) {
     if line.is_empty() { return; }
     let mut batch = Vec::with_capacity(64);
@@ -821,6 +875,34 @@ impl Injector {
                 self.key(0x1C, false);
             }
             unicode_batches(line, self.extra_info, |batch| { send(batch); });
+        }
+    }
+
+    /// Types a lock-screen PIN or password using hardware scan codes with gentle pacing.
+    /// Windows 10/11 LogonUI often ignores or drops batched `KEYEVENTF_UNICODE` input on
+    /// the Winlogon desktop, whereas physical scan codes behave identically to a keyboard.
+    pub fn type_unlock_secret(&mut self, text: &str) {
+        let caps_on = (crate::keys::lock_keys() & 1) != 0;
+        for ch in text.chars() {
+            if let Some((scan, mut shift)) = ascii_to_us_scan(ch) {
+                if ch.is_ascii_alphabetic() && caps_on {
+                    shift = !shift;
+                }
+                if shift {
+                    send(&[scan_key_input(0x2A, true, self.extra_info)]);
+                }
+                send(&[scan_key_input(scan, true, self.extra_info)]);
+                std::thread::sleep(Duration::from_millis(8));
+                send(&[scan_key_input(scan, false, self.extra_info)]);
+                if shift {
+                    send(&[scan_key_input(0x2A, false, self.extra_info)]);
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                unicode_batches(s, self.extra_info, |batch| { send(batch); });
+            }
+            std::thread::sleep(Duration::from_millis(18));
         }
     }
 

@@ -521,6 +521,7 @@ pub async fn session(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
+    allow_remote_unlock: bool,
     floor: crate::cc::Floor,
 ) -> Result<()> {
     let id = conn.stable_id();
@@ -539,6 +540,7 @@ pub async fn session(
         vdisplay.clone(),
         privacy.clone(),
         allow_privacy,
+        allow_remote_unlock,
         floor,
         &mut disconnect_grace,
         &mut cancelled_prepare,
@@ -877,6 +879,7 @@ async fn stream(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
+    allow_remote_unlock: bool,
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
@@ -891,6 +894,7 @@ async fn stream(
     let private_grant = hello.private_grant.as_deref();
     let read_only = vdisp_hello.read_only;
     let allow_privacy = shared_services && allow_privacy && !read_only;
+    let can_unlock = cfg!(windows) && service && allow_privacy && allow_remote_unlock;
     let sh = Arc::new(PipeShared {
         #[cfg(windows)]
         read_only,
@@ -1527,7 +1531,7 @@ async fn stream(
         wtx.clone(),
     ));
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
-    tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only, no_display_hints));
+    tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only, can_unlock, no_display_hints));
     let result = control_loop(
         recv,
         &sh,
@@ -1544,6 +1548,7 @@ async fn stream(
         eligible_parent,
         conn,
         allow_privacy,
+        can_unlock,
         read_only,
         lock_keys,
         want_windows,
@@ -1793,6 +1798,33 @@ impl NoDisplayHints {
     }
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct UnlockRateState {
+    in_flight: bool,
+    auto_attempted_while_locked: bool,
+    last_manual_at: Option<Instant>,
+}
+
+#[cfg(windows)]
+fn unlock_rate() -> &'static Mutex<UnlockRateState> {
+    static STATE: std::sync::OnceLock<Mutex<UnlockRateState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(UnlockRateState::default()))
+}
+
+struct WipeString(String);
+
+impl Drop for WipeString {
+    fn drop(&mut self) {
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        for b in bytes {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        self.0.clear();
+    }
+}
+
 /// Tells the viewer why no picture comes (`Msg::Hint`), and when it comes
 /// again. The session stays: the capture loop keeps trying and the picture
 /// comes back by itself.
@@ -1802,16 +1834,21 @@ async fn watch_hint(
     wtx: mpsc::UnboundedSender<Msg>,
     rdp_active: bool,
     read_only: bool,
+    can_unlock: bool,
     no_display_hints: Arc<Mutex<NoDisplayHints>>,
 ) {
     let mut last = if rdp_active { HINT_RDP } else { HINT_NONE };
     if rdp_active { let _ = wtx.send(Msg::Hint { what: last }); }
+    #[cfg(windows)]
+    let mut last_locked: Option<bool> = None;
+    #[cfg(not(windows))]
+    let _ = can_unlock;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     while conn.close_reason().is_none() {
         tick.tick().await;
         let no_display = sh.no_display.load(Ordering::Relaxed);
-        let Ok(hint) = tokio::task::spawn_blocking(move || {
-            if crate::desktop::active_rdp_session() {
+        let Ok((hint, locked)) = tokio::task::spawn_blocking(move || {
+            let hint = if crate::desktop::active_rdp_session() {
                 HINT_RDP
             } else if no_display {
                 HINT_NO_DISPLAY
@@ -1830,8 +1867,23 @@ async fn watch_hint(
                         HINT_NONE
                     }
                 }
-            }
+            };
+            #[cfg(windows)]
+            let locked = crate::desktop::lock_screen_shown();
+            #[cfg(not(windows))]
+            let locked = false;
+            (hint, locked)
         }).await else { continue; };
+        #[cfg(windows)]
+        if last_locked != Some(locked) {
+            if !locked {
+                unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+            }
+            if wtx.send(Msg::LockState { locked, can_unlock }).is_err() { return; }
+            last_locked = Some(locked);
+        }
+        #[cfg(not(windows))]
+        let _ = locked;
         let changed = hint != last;
         if hint == HINT_NO_DISPLAY {
             if !sh.no_display.load(Ordering::Acquire) || !no_display_hints.lock().unwrap().reserve(changed) {
@@ -1898,6 +1950,12 @@ enum InjectCmd {
     Gamepad(crate::proto::GamepadState),
     GamepadResetNotice,
     Cursor { display: DisplayRect, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
+    #[cfg(windows)]
+    Unlock {
+        secret: WipeString,
+        is_pin: bool,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<(), u8>>,
+    },
 }
 
 fn select_monitor(sh: &PipeShared, index: u8) -> Result<bool> {
@@ -1924,7 +1982,8 @@ fn mac_input_ready(sh: &PipeShared, generation: u64, revision: Option<u64>) -> b
 fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool {
     match msg {
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
-        | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. } => !read_only && allow_privacy,
+        | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. }
+        | Msg::Unlock { .. } => !read_only && allow_privacy,
         Msg::Ping { .. } | Msg::RequestKeyframe | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         _ => !read_only,
     }
@@ -1957,6 +2016,7 @@ async fn control_loop(
     eligible_parent: Option<&Connection>,
     conn: &Connection,
     allow_privacy: bool,
+    can_unlock: bool,
     read_only: bool,
     lock_keys: bool,
     want_windows: bool,
@@ -2036,7 +2096,9 @@ async fn control_loop(
                     if let Some(gp) = &mut gamepad_host { gp.release_all(); }
                     input_generation = current;
                 }
-                if current & 1 != 0 || generation != current { continue; }
+                if !matches!(cmd, InjectCmd::Unlock { .. }) && (current & 1 != 0 || generation != current) {
+                    continue;
+                }
             }
             #[cfg(target_os = "macos")]
             if !matches!(cmd, InjectCmd::ReleaseAll { .. } | InjectCmd::CancelTouch(_) | InjectCmd::GamepadResetNotice)
@@ -2123,6 +2185,45 @@ async fn control_loop(
                     inj.set_display(display);
                     let _ = reply.send(inj.cursor());
                 }
+                #[cfg(windows)]
+                InjectCmd::Unlock { secret, is_pin, reply } => {
+                    let _ = crate::desktop::follow();
+                    if !crate::desktop::is_winlogon_desktop() {
+                        let code = if crate::desktop::lock_screen_shown() {
+                            crate::proto::UNLOCK_CURTAIN_TIMEOUT
+                        } else {
+                            crate::proto::UNLOCK_NOT_LOCKED
+                        };
+                        drop(secret);
+                        let _ = reply.send(Err(code));
+                        continue;
+                    }
+                    inj.release_all("unlock");
+                    // Clear any leftover characters in the credential box (Ctrl+A, Backspace).
+                    inj.key(0x1D, true);
+                    inj.key(0x1E, true);
+                    inj.key(0x1E, false);
+                    inj.key(0x1D, false);
+                    inj.key(0x0E, true);
+                    inj.key(0x0E, false);
+                    std::thread::sleep(Duration::from_millis(40));
+                    let char_count = secret.0.chars().count();
+                    inj.type_unlock_secret(&secret.0);
+                    drop(secret);
+                    log!("remote unlock: injected {char_count} chars on Winlogon (is_pin={is_pin})");
+                    if !is_pin {
+                        inj.key(0x1C, true);
+                        inj.key(0x1C, false);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(450));
+                        let _ = crate::desktop::follow();
+                        if crate::desktop::is_winlogon_desktop() {
+                            inj.key(0x1C, true);
+                            inj.key(0x1C, false);
+                        }
+                    }
+                    let _ = reply.send(Ok(()));
+                }
             }
         }
         inj.release_all("shutdown");
@@ -2160,6 +2261,10 @@ async fn control_loop(
                 Msg::SetPrivacyScreen { .. } => Msg::PrivacyScreenState {
                     on: privacy.is_active(), error: error.into(), allowed: false,
                 },
+                Msg::Unlock { secret, .. } => {
+                    drop(WipeString(secret));
+                    Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_DISABLED }
+                }
                 _ => continue,
             };
             let _ = wtx.send(reply);
@@ -2791,6 +2896,149 @@ async fn control_loop(
                     let _ = wtx.send(Msg::Hint { what: crate::proto::HINT_NO_SAS });
                 }
             }
+            #[cfg(windows)]
+            Msg::Unlock { secret, is_pin, auto } => {
+                let secret = WipeString(secret);
+                if !can_unlock {
+                    let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_DISABLED });
+                    continue;
+                }
+                if secret.0.is_empty() || secret.0.len() > 256 {
+                    let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_INVALID });
+                    continue;
+                }
+                {
+                    let mut rate = unlock_rate().lock().unwrap();
+                    let blocked = rate.in_flight
+                        || (auto && rate.auto_attempted_while_locked)
+                        || (!auto && rate.last_manual_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3)));
+                    if blocked {
+                        let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_RATE_LIMITED });
+                        continue;
+                    }
+                    rate.in_flight = true;
+                    if auto {
+                        rate.auto_attempted_while_locked = true;
+                    } else {
+                        rate.last_manual_at = Some(Instant::now());
+                    }
+                }
+                let inj_tx = inj_tx.clone();
+                let wtx = wtx.clone();
+                let sh = sh.clone();
+                tokio::spawn(async move {
+                    struct InFlightGuard;
+                    impl Drop for InFlightGuard {
+                        fn drop(&mut self) {
+                            unlock_rate().lock().unwrap().in_flight = false;
+                        }
+                    }
+                    let _guard = InFlightGuard;
+                    let locked = tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
+                        .await
+                        .unwrap_or(false);
+                    if !locked {
+                        unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                        let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
+                        return;
+                    }
+                    let _ = tokio::task::spawn_blocking(crate::power::wake_screen).await;
+                    // Always send SAS to dismiss the Windows 10/11 lock screen curtain and focus
+                    // the PIN/password box even if the active desktop is already Winlogon.
+                    let _ = tokio::task::spawn_blocking(crate::service::request_sas).await;
+                    let deadline = Instant::now() + Duration::from_millis(2500);
+                    let mut ready = false;
+                    while Instant::now() < deadline {
+                        let (still_locked, winlogon) = tokio::task::spawn_blocking(|| {
+                            (crate::desktop::lock_screen_shown(), crate::desktop::is_winlogon_desktop())
+                        })
+                        .await
+                        .unwrap_or((true, false));
+                        if !still_locked {
+                            unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                            let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
+                            return;
+                        }
+                        if winlogon {
+                            ready = true;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if !ready {
+                        log!("remote unlock: Winlogon desktop did not appear within 2.5 s");
+                        let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_CURTAIN_TIMEOUT });
+                        return;
+                    }
+                    // Allow the lock screen curtain animation to finish, then ensure the
+                    // requested PIN/password box is shown and focused (switching away from
+                    // Fingerprint / Face / mismatched tiles via Winlogon UIA if needed).
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let prep = tokio::task::spawn_blocking(move || {
+                        crate::winlogon_ui::prepare_credential_input(is_pin)
+                    })
+                    .await
+                    .unwrap_or(crate::winlogon_ui::PrepareOutcome::Fallback);
+                    if prep == crate::winlogon_ui::PrepareOutcome::NotWinlogon {
+                        if !tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
+                            .await
+                            .unwrap_or(true)
+                        {
+                            unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                            let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
+                            return;
+                        }
+                    }
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    let cur_gen = sh.output.generation();
+                    if inj_tx.send((cur_gen, None, InjectCmd::Unlock { secret, is_pin, reply: reply_tx })).is_err() {
+                        let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_DISABLED });
+                        return;
+                    }
+                    match reply_rx.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(code)) => {
+                            let ok = code == crate::proto::UNLOCK_NOT_LOCKED;
+                            if ok {
+                                unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                            }
+                            let _ = wtx.send(Msg::UnlockResult { ok, reason: code });
+                            return;
+                        }
+                        Err(_) => {
+                            let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_DISABLED });
+                            return;
+                        }
+                    }
+                    let verify_deadline = Instant::now() + Duration::from_millis(3500);
+                    let mut unlocked = false;
+                    while Instant::now() < verify_deadline {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if !tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
+                            .await
+                            .unwrap_or(true)
+                        {
+                            unlocked = true;
+                            break;
+                        }
+                    }
+                    if unlocked {
+                        unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                        log!("remote unlock succeeded (auto={auto})");
+                        let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_OK });
+                        let _ = wtx.send(Msg::LockState { locked: false, can_unlock });
+                    } else {
+                        log!("remote unlock: session still locked after attempt (auto={auto})");
+                        let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_STILL_LOCKED });
+                    }
+                });
+            }
+            #[cfg(not(windows))]
+            Msg::Unlock { secret, .. } => {
+                let _ = can_unlock;
+                drop(WipeString(secret));
+                let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_DISABLED });
+            }
             Msg::Ping { t_us } => {
                 let _ = wtx.send(Msg::Pong { t_us });
             }
@@ -3095,6 +3343,7 @@ mod tests {
             Msg::SetMonitorDpi { monitor_id: "a".into(), dpi_percent: 125 },
             Msg::GamepadDriverInstall,
             Msg::SetPrivacyScreen { on: false },
+            Msg::Unlock { secret: String::new(), is_pin: true, auto: true },
         ] {
             for (ro, grant) in [(false, false), (true, false), (true, true), (false, true)] {
                 assert_eq!(host_message_allowed(&msg, ro, grant), !ro && grant);

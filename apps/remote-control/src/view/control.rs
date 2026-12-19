@@ -8,11 +8,74 @@ fn still_there(list: &[crate::proto::MonitorDesc], pinned: &str) -> bool {
     list.iter().any(|m| m.id == pinned)
 }
 
+#[cfg(windows)]
+struct AutoUnlock {
+    device: Option<String>,
+    connected: bool,
+    locked: bool,
+    can_unlock: bool,
+    sent: bool,
+}
+
+#[cfg(windows)]
+impl AutoUnlock {
+    fn new(device: Option<String>) -> Self {
+        Self { device, connected: false, locked: false, can_unlock: false, sent: false }
+    }
+
+    fn on_lock_state(&mut self, locked: bool, can_unlock: bool, ctrl: &CtrlTx) {
+        self.locked = locked;
+        self.can_unlock = can_unlock;
+        if !locked {
+            self.sent = false;
+            return;
+        }
+        if self.connected {
+            self.try_send(ctrl);
+        }
+    }
+
+    fn connected(&mut self, ctrl: &CtrlTx) {
+        self.connected = true;
+        if self.locked && self.can_unlock {
+            self.try_send(ctrl);
+        }
+    }
+
+    fn try_send(&mut self, ctrl: &CtrlTx) {
+        if self.sent || window::detached() {
+            return;
+        }
+        let Some(dev_id) = self.device.as_deref() else { return };
+        match crate::unlock_vault::decrypt(dev_id) {
+            Some((mut secret, meta)) => {
+                if meta.auto {
+                    self.sent = true;
+                    log!("remote host is locked; sending auto-unlock credential (is_pin={})", meta.is_pin);
+                    let _ = ctrl.send(Msg::Unlock {
+                        secret: std::mem::take(&mut secret),
+                        is_pin: meta.is_pin,
+                        auto: true,
+                    });
+                } else {
+                    log!("remote host is locked; skipping auto-unlock (auto=false in vault)");
+                }
+                crate::unlock_vault::wipe_string(&mut secret);
+            }
+            None => {
+                log!("remote host is locked; no saved unlock credential for this device");
+            }
+        }
+    }
+}
+
 // Monitors may arrive before this attempt is selected as the control writer.
 pub(super) struct DpiRestore {
     device: Option<String>,
     seen: HashSet<String>,
     early: Option<Vec<MonitorDesc>>,
+    #[cfg(windows)]
+    unlock: AutoUnlock,
 }
 
 impl DpiRestore {
@@ -43,6 +106,8 @@ impl DpiRestore {
 
     pub(super) fn connected(&mut self, ctrl: &CtrlTx) {
         if let Some(early) = self.early.take() { self.observe(&early, ctrl); }
+        #[cfg(windows)]
+        self.unlock.connected(ctrl);
     }
 }
 
@@ -56,7 +121,13 @@ pub(super) fn spawn_ctrl_read(
     input: bool,
 ) -> (AbortHandle, Arc<AtomicBool>, Arc<Mutex<DpiRestore>>) {
     let device = input.then(crate::quality::current_device_id).flatten();
-    let dpi = Arc::new(Mutex::new(DpiRestore { device, seen: HashSet::new(), early: Some(Vec::new()) }));
+    let dpi = Arc::new(Mutex::new(DpiRestore {
+        #[cfg(windows)]
+        unlock: AutoUnlock::new(device.clone()),
+        device,
+        seen: HashSet::new(),
+        early: Some(Vec::new()),
+    }));
     let reader_dpi = dpi.clone();
     // The ack must belong to this exact reader, never a failed/replaced attempt.
     let lock_keys = Arc::new(AtomicBool::new(false));
@@ -242,6 +313,20 @@ pub(super) fn spawn_ctrl_read(
                 Msg::Windows { list } => {
                     window::set_remote_windows(list);
                 }
+                Msg::LockState { locked, can_unlock } => {
+                    window::set_remote_lock_state(locked, can_unlock);
+                    toolbar::refresh();
+                    log!("remote lock state: locked={locked} can_unlock={can_unlock}");
+                    #[cfg(windows)]
+                    reader_dpi.lock().unwrap().unlock.on_lock_state(locked, can_unlock, &sh.ctrl);
+                }
+                Msg::UnlockResult { ok, reason } => {
+                    if ok {
+                        log!("remote unlock succeeded (reason={reason})");
+                    } else {
+                        log!("remote unlock failed (reason={reason})");
+                    }
+                }
                 _ => {}
             }
         }
@@ -342,7 +427,13 @@ mod tests {
 
     #[test]
     fn monitor_dpi_applies_once_after_writer_selection_and_on_hotplug() {
-        let mut restore = DpiRestore { device: Some("host".into()), seen: HashSet::new(), early: Some(Vec::new()) };
+        let mut restore = DpiRestore {
+            device: Some("host".into()),
+            seen: HashSet::new(),
+            early: Some(Vec::new()),
+            #[cfg(windows)]
+            unlock: AutoUnlock::new(Some("host".into())),
+        };
         let mon = |id: &str, dpi| MonitorDesc {
             id: id.into(), dpi_percent: dpi, dpi_min_percent: 100, dpi_max_percent: 300, ..Default::default()
         };

@@ -26,8 +26,12 @@ mod pipe;
 mod proto;
 #[cfg(windows)]
 mod reg;
+#[cfg(windows)]
+mod winlogon_ui;
 #[cfg(all(windows, feature = "desktop"))]
 mod plugin_easytier;
+#[cfg(all(windows, feature = "desktop"))]
+mod unlock_vault;
 mod release;
 #[cfg_attr(target_os = "macos", path = "mac/service.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/service.rs")]

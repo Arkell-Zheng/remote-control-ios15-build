@@ -407,6 +407,7 @@ pub(super) enum MonAction {
     ToggleRememberVdisplays,
     MoreGameMouse,
     MoreSendSas,
+    MoreUnlock,
     MoreTerminal,
     MoreOpenGuide,
     MoreBackFromGuide,

@@ -1288,6 +1288,14 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
             MonAction::MoreGameMouse,
         ));
     }
+    if look.input && window::remote_can_unlock() {
+        items.push((
+            ActionIconKind::SendSas,
+            tr("一键解锁", "Unlock Now"),
+            None,
+            MonAction::MoreUnlock,
+        ));
+    }
     if look.input {
         items.push((
             ActionIconKind::SendSas,

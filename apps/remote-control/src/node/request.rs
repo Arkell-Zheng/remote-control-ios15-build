@@ -251,6 +251,7 @@ impl Node {
                         _ => Err(anyhow!("wake-display expects 0 or 1")),
                     },
                     "privacy-overlay" => Ok(self.settings(|s| s.privacy_overlay = on)),
+                    "remote-unlock" => Ok(self.settings(|s| s.allow_remote_unlock = on)),
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
                     "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
@@ -420,7 +421,7 @@ impl Node {
         }
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -438,6 +439,7 @@ impl Node {
             s.primary as u8,
             s.wake_display_on_connect as u8,
             s.privacy_overlay as u8,
+            s.allow_remote_unlock as u8,
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest

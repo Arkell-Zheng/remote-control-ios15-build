@@ -300,6 +300,8 @@ pub struct App {
     pub(super) fleet_mode: bool,
     vdisp: plugins::VdispUi,
     gamepad: plugins::GamepadUi,
+    #[cfg(windows)]
+    auto_unlock: plugins::AutoUnlockUi,
     pub(super) theme_diy_open: bool,
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     pub(super) hosting_active: bool,
@@ -373,6 +375,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 fleet_mode: false,
                 vdisp: plugins::VdispUi::default(),
                 gamepad: plugins::GamepadUi::default(),
+                #[cfg(windows)]
+                auto_unlock: plugins::AutoUnlockUi::default(),
                 theme_diy_open: false,
                 theme_save_due: None,
                 hosting_active: false,
