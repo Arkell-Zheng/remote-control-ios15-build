@@ -57,6 +57,10 @@ impl PreviewSim {
 
 #[cfg(windows)]
 const EASYTIER_PLUGIN_REPO_URL: &str = "https://github.com/Peteroooooooo/rc-easytier-plugin";
+#[cfg(windows)]
+const SUDOVDA_REPO_URL: &str = "https://github.com/SudoMaker/SudoVDA";
+#[cfg(windows)]
+const VIGEMBUS_REPO_URL: &str = crate::gamepad::VIGEMBUS_REPO_URL;
 
 #[cfg(windows)]
 pub(super) struct RoomEditor {
@@ -108,6 +112,13 @@ impl Default for VdispUi {
             form_init: false,
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct GamepadUi {
+    expanded: bool,
+    info_open: bool,
+    err_open: bool,
 }
 
 /// 统一的「展开 / 收起」胶囊按钮，宽度锁定为两者较大值，切换时不抖动。
@@ -221,6 +232,18 @@ impl App {
             group(ui, |ui| {
                 Item::new(Lead::Icon(ic::DESKTOP), tr("虚拟显示器", "Virtual Display"))
                     .desc(tr("当前平台暂不支持虚拟显示器插件", "Virtual Display plugin is not supported on this platform yet"))
+                    .first(true)
+                    .show(ui, |_| {});
+            });
+        }
+        ui.add_space(12.0);
+        #[cfg(windows)]
+        self.gamepad_plugin_card(ui, snap);
+        #[cfg(not(windows))]
+        {
+            group(ui, |ui| {
+                Item::new(Lead::Icon(ic::GAMEPAD), tr("虚拟手柄", "Virtual Gamepad"))
+                    .desc(tr("当前平台暂不支持虚拟手柄插件", "Virtual Gamepad plugin is not supported on this platform yet"))
                     .first(true)
                     .show(ui, |_| {});
             });
@@ -633,6 +656,7 @@ impl App {
             self.vdisp.form_init = false;
         }
 
+        let mut open_repo = false;
         let vd_resp = group_highlighted(ui, vd_hi, |ui| {
             let c = pal();
             let help_open = self.vdisp.info_open && !failed;
@@ -694,7 +718,7 @@ impl App {
             }
 
             reveal(ui, Id::new("vd-help"), help_open, 0.0, |ui| {
-                if set_band(
+                let (hide, clicked_repo) = set_band_with_link(
                     ui,
                     tr(
                         "安装后支持：\n· 未连接显示器或笔记本合盖时，仍可远程查看桌面\n· 为电脑添加虚拟屏，将其他设备用作副屏",
@@ -703,8 +727,13 @@ impl App {
                     c.text2,
                     tr("如无需要，可不安装", "Optional if you don't need it"),
                     tr("收起", "Hide"),
-                ) {
+                    Some(("GitHub", SUDOVDA_REPO_URL)),
+                );
+                if hide {
                     self.vdisp.info_open = false;
+                }
+                if clicked_repo {
+                    open_repo = true;
                 }
             });
             reveal(ui, Id::new("vd-err"), failed && self.vdisp.err_open, 0.0, |ui| {
@@ -894,6 +923,7 @@ impl App {
                 }
 
                 drawer_bar(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if Btn::new(tr("卸载", "Uninstall"))
                         .look(Look::Danger)
                         .icon(ic::DEL)
@@ -904,13 +934,162 @@ impl App {
                     {
                         self.b.vdisplay_driver(false, snap.service);
                     }
+                    ui.add_space(4.0);
+                    if set_head_link(ui, "GitHub", SUDOVDA_REPO_URL).clicked() {
+                        open_repo = true;
+                    }
                 });
             });
         });
 
+        if open_repo && let Err(e) = crate::doctor::open_shell_target(SUDOVDA_REPO_URL) {
+            self.toast(Tone::Warn, format!("{e:#}"));
+        }
+
         if self.scroll_to_settings == Some(SettingsTarget::Vdisplay) {
             self.scroll_to_settings = None;
             ui.scroll_to_rect(vd_resp.rect, Some(Align::Center));
+        }
+    }
+
+    /// 虚拟手柄插件卡片：ViGEmBus 驱动安装、卸载与状态展示。
+    #[cfg(windows)]
+    fn gamepad_plugin_card(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        let gp = snap.gdriver.as_ref();
+        let status = gp.map_or("not_installed", |g| g.status.as_str());
+        let busy = self.b.gamepad_busy() || status == "installing";
+        let installed = status == "installed";
+        let failed = status == "failed";
+        let fail_err = gp.map(|g| g.error.as_str()).unwrap_or("");
+        if !installed {
+            self.gamepad.expanded = false;
+        }
+
+        let mut open_repo = false;
+        group(ui, |ui| {
+            let c = pal();
+            let help_open = self.gamepad.info_open && !failed;
+            let summary = if installed {
+                tr("已就绪，远程连接手柄时自动生效", "Ready — activates automatically on remote gamepad input")
+            } else if failed {
+                tr("虚拟手柄驱动安装未完成", "Virtual gamepad driver installation failed")
+            } else {
+                tr(
+                    "通过 ViGEmBus 模拟 Xbox 360 手柄，支持远程手柄游玩与震动反馈",
+                    "Emulates Xbox 360 controllers via ViGEmBus with rumble feedback",
+                )
+            };
+
+            let mut line = Item::new(Lead::Icon(ic::GAMEPAD), tr("虚拟手柄", "Virtual Gamepad"))
+                .desc(summary)
+                .first(true)
+                .right_width(140.0);
+            if busy {
+                line = line.title_badge(tr("处理中", "Working"), c.amber_tint, c.amber_text);
+            } else if installed {
+                line = line.title_badge(tr("已安装", "Installed"), c.green_tint, c.green);
+            } else if failed {
+                line = line.title_badge(tr("安装失败", "Failed"), c.red_tint, c.danger);
+            }
+            if !failed {
+                line = line.title_info(help_open, tr("虚拟手柄说明", "About virtual gamepad"));
+            }
+
+            let info = line.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if busy {
+                    Btn::new(tr("处理中…", "Working…")).busy().enabled(false).height(30.0).show(ui);
+                } else if installed {
+                    if expand_pill_btn(ui, self.gamepad.expanded).clicked() {
+                        self.gamepad.expanded = !self.gamepad.expanded;
+                    }
+                } else {
+                    let label = if failed { tr("重试", "Retry") } else { tr("安装", "Install") };
+                    let mut btn = Btn::new(label).look(Look::Primary).height(30.0);
+                    if !snap.service {
+                        btn = btn.icon(ic::SHIELD);
+                    }
+                    if btn.show(ui).clicked() {
+                        self.b.gamepad_driver(true, snap.service);
+                    }
+                    if failed
+                        && icon_button(ui, ic::INFO, 28.0, 14.0, tr("查看失败原因", "Show failure details"), false).clicked()
+                    {
+                        self.gamepad.err_open = !self.gamepad.err_open;
+                    }
+                }
+            });
+            if info.is_some_and(|r| r.clicked()) {
+                self.gamepad.info_open = !self.gamepad.info_open;
+            }
+
+            reveal(ui, Id::new("gp-help"), help_open, 0.0, |ui| {
+                let (hide, clicked_repo) = set_band_with_link(
+                    ui,
+                    tr(
+                        "安装后支持：\n· 远程控制端接入物理手柄时，自动在本机映射为虚拟 Xbox 360 手柄（最多 4 个）\n· 支持游戏震动反馈回传，无需额外配置",
+                        "Enables:\n· Automatically maps remote physical controllers to up to 4 virtual Xbox 360 gamepads\n· Forwards rumble feedback back to the controller with no extra setup",
+                    ),
+                    c.text2,
+                    tr("如无需要，可不安装", "Optional if you don't need it"),
+                    tr("收起", "Hide"),
+                    Some(("GitHub", VIGEMBUS_REPO_URL)),
+                );
+                if hide {
+                    self.gamepad.info_open = false;
+                }
+                if clicked_repo {
+                    open_repo = true;
+                }
+            });
+            reveal(ui, Id::new("gp-err"), failed && self.gamepad.err_open, 0.0, |ui| {
+                let msg = if fail_err.is_empty() {
+                    tr("安装未完成，请检查网络连接或重试", "Install did not complete; check your connection and try again")
+                } else {
+                    fail_err
+                };
+                if set_band(ui, msg, c.danger, "", tr("收起", "Hide")) {
+                    self.gamepad.err_open = false;
+                }
+            });
+
+            if !installed {
+                return;
+            }
+
+            reveal(ui, Id::new("gp-drawer"), self.gamepad.expanded, 0.0, |ui| {
+                drawer_section(ui, Margin { left: 48, right: 16, top: 10, bottom: 10 }, |ui| {
+                    ui.label(
+                        RichText::new(tr(
+                            "支持最多 4 个虚拟 Xbox 360 手柄与震动反馈。远程连接时检测到控制端手柄会自动启用，无需额外设置。",
+                            "Supports up to 4 virtual Xbox 360 controllers with rumble feedback. Activates automatically when a remote gamepad is connected.",
+                        ))
+                        .font(font(12.5))
+                        .color(c.text2),
+                    );
+                });
+                drawer_bar(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if Btn::new(tr("卸载", "Uninstall"))
+                        .look(Look::Danger)
+                        .icon(ic::DEL)
+                        .enabled(!busy)
+                        .height(28.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.b.gamepad_driver(false, snap.service);
+                    }
+                    ui.add_space(4.0);
+                    if set_head_link(ui, "GitHub", VIGEMBUS_REPO_URL).clicked() {
+                        open_repo = true;
+                    }
+                });
+            });
+        });
+
+        if open_repo && let Err(e) = crate::doctor::open_shell_target(VIGEMBUS_REPO_URL) {
+            self.toast(Tone::Warn, format!("{e:#}"));
         }
     }
 

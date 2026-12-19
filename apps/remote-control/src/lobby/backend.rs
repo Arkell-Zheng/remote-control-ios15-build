@@ -67,6 +67,14 @@ pub struct Snap {
     pub vdisplay_recovery: bool,
     pub vdriver: Option<VDriverSnap>,
     pub vdisplays: Vec<VDispSnap>,
+    pub gdriver: Option<GDriverSnap>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GDriverSnap {
+    /// "not_installed", "installing", "installed", or "failed".
+    pub status: String,
+    pub error: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,6 +359,12 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                     error: g(5),
                 });
             }
+            "gdriver" => {
+                s.gdriver = Some(GDriverSnap {
+                    status: g(1),
+                    error: g(2),
+                });
+            }
             "vdisp" => {
                 let Ok(slot) = g(1).parse::<u8>() else { continue };
                 s.vdisplays.push(VDispSnap {
@@ -470,6 +484,8 @@ struct Sh {
     /// Creating, closing or installing virtual display / driver.
     vdisplay_busy: AtomicBool,
     vdisplay_recover_failed: AtomicBool,
+    /// Installing or uninstalling the virtual gamepad (ViGEmBus) driver.
+    gamepad_busy: AtomicBool,
     /// The lobby's own messages (sessions, install), not yet shown.
     notes: Mutex<Vec<Note>>,
     job: Mutex<Option<Job>>,
@@ -918,6 +934,7 @@ impl Backend {
             busy: Mutex::default(),
             vdisplay_busy: AtomicBool::new(false),
             vdisplay_recover_failed: AtomicBool::new(false),
+            gamepad_busy: AtomicBool::new(false),
             notes: Mutex::default(),
             job: Mutex::default(),
             undoables: Mutex::default(),
@@ -1551,6 +1568,61 @@ impl Backend {
             b.sh.vdisplay_busy.store(false, Ordering::SeqCst);
             b.refresh();
         });
+    }
+
+    pub fn gamepad_busy(&self) -> bool {
+        self.sh.gamepad_busy.load(Ordering::SeqCst)
+    }
+
+    #[cfg(windows)]
+    pub fn gamepad_driver(&self, install: bool, service_running: bool) {
+        if PREVIEW {
+            return self.preview_only();
+        }
+        if self.sh.gamepad_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let b = self.clone();
+        b.sh.changed();
+        if let Err(e) = std::thread::Builder::new().name("gamepad-driver".into()).spawn(move || {
+            b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
+            let res = if service_running || crate::vdisplay_driver::is_elevated() {
+                let cmd = if install { "gamepad-install" } else { "gamepad-uninstall" };
+                b.sh.request(cmd).map(|_| ())
+            } else {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|rt| {
+                        rt.block_on(async {
+                            if install {
+                                crate::gamepad::install_driver().await
+                            } else {
+                                crate::gamepad::uninstall_driver().await
+                            }
+                        })
+                    })
+            };
+            match res {
+                Ok(()) => {
+                    let msg = if install {
+                        crate::i18n::tr("虚拟手柄驱动已安装", "Virtual gamepad driver installed")
+                    } else {
+                        crate::i18n::tr("虚拟手柄驱动已卸载", "Virtual gamepad driver uninstalled")
+                    };
+                    b.sh.note(Tone::Ok, msg);
+                }
+                Err(e) => {
+                    b.sh.note(Tone::Err, format!("{e:#}"));
+                }
+            }
+            b.sh.gamepad_busy.store(false, Ordering::SeqCst);
+            b.refresh();
+        }) {
+            self.sh.gamepad_busy.store(false, Ordering::SeqCst);
+            self.sh.note(Tone::Err, e.to_string());
+        }
     }
 
     /// The window shows (`true`) or went to the tray. Hidden, it does not
@@ -2219,6 +2291,21 @@ mod tests {
         assert!(open_session_log(&latest).is_err());
         assert_eq!(std::fs::read(&latest).unwrap(), b"current");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parse_snap_reads_gdriver_status_and_error() {
+        assert_eq!(parse("").gdriver, None);
+        let ok = parse("gdriver\tinstalled\t\n");
+        assert_eq!(
+            ok.gdriver,
+            Some(GDriverSnap { status: "installed".into(), error: String::new() })
+        );
+        let err = parse("gdriver\tfailed\tUAC cancelled\n");
+        assert_eq!(
+            err.gdriver,
+            Some(GDriverSnap { status: "failed".into(), error: "UAC cancelled".into() })
+        );
     }
 
     #[test]

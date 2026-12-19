@@ -347,6 +347,10 @@ impl Node {
             "vdisplay-install" => self.vdisplay_install(),
             #[cfg(win_mac_desktop)]
             "vdisplay-uninstall" => self.vdisplay_uninstall(),
+            #[cfg(windows)]
+            "gamepad-install" => self.gamepad_install(),
+            #[cfg(windows)]
+            "gamepad-uninstall" => self.gamepad_uninstall(),
             other => Err(anyhow!("unknown request {other}")),
         };
         self.sh.changed();
@@ -515,6 +519,19 @@ impl Node {
                 out += &format_vdisp_row(&d);
             }
         }
+        #[cfg(windows)]
+        {
+            let (state, err) = if crate::gamepad::is_driver_installing() {
+                ("installing", String::new())
+            } else if crate::gamepad::driver_installed() {
+                ("installed", String::new())
+            } else if let Some(e) = crate::gamepad::last_driver_error() {
+                ("failed", e.replace(['\t', '\n'], " "))
+            } else {
+                ("not_installed", String::new())
+            };
+            out += &format!("gdriver\t{state}\t{err}\n");
+        }
         out
     }
 
@@ -578,6 +595,18 @@ impl Node {
     fn vdisplay_uninstall(&self) -> Result<String> {
         let vd = self.vdisplay_mgr()?;
         vd.uninstall_driver()?;
+        Ok(String::new())
+    }
+
+    #[cfg(windows)]
+    fn gamepad_install(&self) -> Result<String> {
+        self.sh.rt.block_on(crate::gamepad::install_driver())?;
+        Ok(String::new())
+    }
+
+    #[cfg(windows)]
+    fn gamepad_uninstall(&self) -> Result<String> {
+        self.sh.rt.block_on(crate::gamepad::uninstall_driver())?;
         Ok(String::new())
     }
 

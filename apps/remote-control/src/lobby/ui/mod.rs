@@ -299,6 +299,7 @@ pub struct App {
     /// 远程运维与批量部署 UI 开关（默认隐藏，通过 `remote-control set fleet on` 开启）。
     pub(super) fleet_mode: bool,
     vdisp: plugins::VdispUi,
+    gamepad: plugins::GamepadUi,
     pub(super) theme_diy_open: bool,
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     pub(super) hosting_active: bool,
@@ -371,6 +372,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 host_only: false,
                 fleet_mode: false,
                 vdisp: plugins::VdispUi::default(),
+                gamepad: plugins::GamepadUi::default(),
                 theme_diy_open: false,
                 theme_save_due: None,
                 hosting_active: false,

@@ -32,6 +32,9 @@ use crate::proto::{
 };
 use crate::view::CtrlTx;
 
+/// Official ViGEmBus GitHub repository.
+pub const VIGEMBUS_REPO_URL: &str = "https://github.com/nefarius/ViGEmBus";
+
 /// Official ViGEmBus v1.22.0 installer from Nefarius GitHub releases.
 pub const VIGEMBUS_INSTALLER_URL: &str =
     "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe";
@@ -106,12 +109,26 @@ impl FocusGate {
 /// Windows `CREATE_NO_WINDOW` process creation flag.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Guards against concurrent ViGEmBus driver installations.
+/// Guards against concurrent ViGEmBus driver install/uninstall operations.
 static DRIVER_INSTALLING: AtomicBool = AtomicBool::new(false);
 
-/// Returns `true` if a ViGEmBus installation is currently running.
+/// Last error reported by `install_driver()` or `uninstall_driver()`.
+static LAST_DRIVER_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Returns `true` if a ViGEmBus installation or uninstallation is currently running.
 pub fn is_driver_installing() -> bool {
     DRIVER_INSTALLING.load(Ordering::Acquire)
+}
+
+/// Returns the last driver install/uninstall error, if any.
+pub fn last_driver_error() -> Option<String> {
+    LAST_DRIVER_ERROR.lock().ok().and_then(|g| g.clone())
+}
+
+fn set_last_driver_error(err: Option<String>) {
+    if let Ok(mut g) = LAST_DRIVER_ERROR.lock() {
+        *g = err;
+    }
 }
 
 /// Probes whether the ViGEmBus kernel driver is installed and reachable.
@@ -135,6 +152,7 @@ impl Drop for InstallGuard {
 /// with the `runas` verb to prompt UAC and waits for the driver to appear.
 pub async fn install_driver() -> Result<()> {
     if driver_installed() {
+        set_last_driver_error(None);
         log!("gamepad: ViGEmBus driver is already installed");
         return Ok(());
     }
@@ -142,10 +160,18 @@ pub async fn install_driver() -> Result<()> {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        bail!("ViGEmBus driver installation is already in progress");
+        bail!("ViGEmBus driver operation is already in progress");
     }
     let _guard = InstallGuard;
+    set_last_driver_error(None);
+    let res = install_driver_inner().await;
+    if let Err(ref e) = res {
+        set_last_driver_error(Some(format!("{e:#}")));
+    }
+    res
+}
 
+async fn install_driver_inner() -> Result<()> {
     let tls = rc_relay::tls::ca()
         .client_config(iroh_relay::tls::default_provider())
         .context("TLS setup for ViGEmBus download")?;
@@ -199,7 +225,7 @@ pub async fn install_driver() -> Result<()> {
                 }
             } else {
                 log!("gamepad: launching ViGEmBus installer via ShellExecuteW (runas)");
-                launch_elevated_installer(&exe_path)?;
+                launch_elevated_cmd(&exe_path.to_string_lossy(), "/qn /norestart")?;
             }
 
             let wait_secs = if elevated { 10 } else { 30 };
@@ -221,7 +247,234 @@ pub async fn install_driver() -> Result<()> {
     run_res
 }
 
-fn launch_elevated_installer(exe_path: &std::path::Path) -> Result<()> {
+/// Uninstalls the ViGEmBus driver using its registered Windows Uninstall entry.
+///
+/// Idempotent: returns `Ok(())` immediately if ViGEmBus is not installed.
+pub async fn uninstall_driver() -> Result<()> {
+    if !driver_installed() {
+        set_last_driver_error(None);
+        log!("gamepad: ViGEmBus driver is not installed");
+        return Ok(());
+    }
+    if DRIVER_INSTALLING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        bail!("ViGEmBus driver operation is already in progress");
+    }
+    let _guard = InstallGuard;
+    set_last_driver_error(None);
+
+    let elevated = crate::vdisplay_driver::is_elevated();
+    let res = tokio::task::spawn_blocking(move || -> Result<()> {
+        let (raw, quiet) = find_vigembus_uninstall_string().ok_or_else(|| {
+            anyhow!(
+                "{}",
+                crate::i18n::tr(
+                    "未在系统卸载列表中找到 ViGEmBus，请通过「系统设置 → 应用」手动卸载",
+                    "ViGEmBus uninstall entry was not found; please uninstall it from Windows Settings → Apps",
+                )
+            )
+        })?;
+        let (exe, args) = parse_uninstall_command(&raw, quiet)
+            .ok_or_else(|| anyhow!("unrecognized ViGEmBus uninstall command: {raw}"))?;
+
+        if elevated {
+            log!("gamepad: uninstalling ViGEmBus silently ({exe} {args})");
+            let status = std::process::Command::new(&exe)
+                .raw_arg(&args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .context("launch ViGEmBus uninstaller")?;
+            let code = status.code().unwrap_or(-1);
+            if code != 0 && code != 3010 {
+                bail!("ViGEmBus uninstaller exited with code {code}");
+            }
+        } else {
+            log!("gamepad: launching ViGEmBus uninstaller via ShellExecuteW (runas)");
+            launch_elevated_cmd(&exe, &args)?;
+        }
+
+        let wait_secs = if elevated { 15 } else { 30 };
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        while Instant::now() < deadline {
+            if !driver_installed() {
+                log!("gamepad: ViGEmBus driver uninstalled");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "ViGEmBus 卸载程序已结束，但驱动仍在运行（可能需要重启电脑）",
+                "ViGEmBus uninstaller finished, but the driver is still active (a reboot may be required)",
+            )
+        )
+    })
+    .await
+    .context("ViGEmBus uninstall task panicked")?;
+
+    if let Err(ref e) = res {
+        set_last_driver_error(Some(format!("{e:#}")));
+    }
+    res
+}
+
+fn find_vigembus_uninstall_string() -> Option<(String, bool)> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+        RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
+        let wname = wide(name);
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut len: u32 = 0;
+        let status = unsafe {
+            RegQueryValueExW(hkey, PCWSTR(wname.as_ptr()), None, Some(&mut kind), None, Some(&mut len))
+        };
+        if status.is_err() || len == 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        let mut out_len = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(wname.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut out_len),
+            )
+        };
+        if status.is_err() {
+            return None;
+        }
+        let n = (out_len as usize) / 2;
+        let slice = &buf[..n.min(buf.len())];
+        let trimmed = slice.iter().position(|&c| c == 0).map_or(slice, |i| &slice[..i]);
+        let s = String::from_utf16_lossy(trimmed).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    const ROOTS: [&str; 2] = [
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ];
+    for root_path in ROOTS {
+        let wroot = wide(root_path);
+        let mut root_key = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(wroot.as_ptr()), Some(0), KEY_READ, &mut root_key) }.is_err() {
+            continue;
+        }
+        let mut idx = 0u32;
+        let mut name_buf = [0u16; 256];
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let enum_res = unsafe {
+                RegEnumKeyExW(
+                    root_key,
+                    idx,
+                    Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if enum_res.is_err() {
+                break;
+            }
+            idx += 1;
+            let mut sub_key = HKEY::default();
+            let sub_open = unsafe {
+                RegOpenKeyExW(root_key, PCWSTR(name_buf.as_ptr()), Some(0), KEY_READ, &mut sub_key)
+            };
+            if sub_open.is_err() {
+                continue;
+            }
+            let matched = read_reg_string(sub_key, "DisplayName")
+                .is_some_and(|dn| dn.to_ascii_lowercase().contains("vigembus"));
+            let found = if matched {
+                read_reg_string(sub_key, "QuietUninstallString")
+                    .map(|s| (s, true))
+                    .or_else(|| read_reg_string(sub_key, "UninstallString").map(|s| (s, false)))
+            } else {
+                None
+            };
+            unsafe {
+                let _ = RegCloseKey(sub_key);
+            }
+            if found.is_some() {
+                unsafe {
+                    let _ = RegCloseKey(root_key);
+                }
+                return found;
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(root_key);
+        }
+    }
+    None
+}
+
+/// Parses a Windows registry `UninstallString` / `QuietUninstallString` into `(exe, args)`
+/// suitable for silent unattended uninstallation.
+fn parse_uninstall_command(raw: &str, quiet: bool) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("msiexec") {
+        let start = trimmed.find('{')?;
+        let end = trimmed[start..].find('}')? + start + 1;
+        let guid = &trimmed[start..end];
+        return Some(("msiexec.exe".into(), format!("/x {guid} /qn /norestart")));
+    }
+
+    let (exe, rest) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end_quote = after_quote.find('"')?;
+        (&after_quote[..end_quote], after_quote[end_quote + 1..].trim())
+    } else if let Some(pos) = lower.find(".exe") {
+        let end = pos + 4;
+        (&trimmed[..end], trimmed[end..].trim())
+    } else {
+        match trimmed.split_once(char::is_whitespace) {
+            Some((e, r)) => (e, r.trim()),
+            None => (trimmed, ""),
+        }
+    };
+    if exe.is_empty() {
+        return None;
+    }
+
+    let rest_lower = rest.to_ascii_lowercase();
+    let already_quiet = quiet
+        || rest_lower.contains("/qn")
+        || rest_lower.contains("/quiet")
+        || rest_lower.contains("/silent")
+        || rest_lower.split_whitespace().any(|t| t == "/s");
+    let args = if already_quiet {
+        rest.to_string()
+    } else if rest.is_empty() {
+        "/uninstall /qn /norestart".to_string()
+    } else {
+        format!("{rest} /qn /norestart")
+    };
+    Some((exe.to_string(), args))
+}
+
+fn launch_elevated_cmd(exe: &str, params: &str) -> Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE};
@@ -232,14 +485,14 @@ fn launch_elevated_installer(exe_path: &std::path::Path) -> Result<()> {
     }
 
     let verb = wide(OsStr::new("runas"));
-    let file = wide(exe_path.as_os_str());
-    let params = wide(OsStr::new("/qn /norestart"));
+    let file = wide(OsStr::new(exe));
+    let wparams = wide(OsStr::new(params));
     let r = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
-            PCWSTR(params.as_ptr()),
+            PCWSTR(wparams.as_ptr()),
             PCWSTR::null(),
             SW_HIDE,
         )
@@ -901,6 +1154,40 @@ mod tests {
         assert!(gate.should_send((195, 97), at(6)));
         assert!(!gate.should_send((110, 45), at(38)));
         assert!(gate.should_send((110, 45), at(39)));
+    }
+
+    #[test]
+    fn parse_uninstall_command_handles_msi_and_exe_variants() {
+        assert_eq!(
+            parse_uninstall_command("MsiExec.exe /I{12345678-1234-1234-1234-123456789ABC}", false),
+            Some((
+                "msiexec.exe".into(),
+                "/x {12345678-1234-1234-1234-123456789ABC} /qn /norestart".into()
+            ))
+        );
+        assert_eq!(
+            parse_uninstall_command("MsiExec.exe /X{ABCD-1234}", true),
+            Some(("msiexec.exe".into(), "/x {ABCD-1234} /qn /norestart".into()))
+        );
+        assert_eq!(
+            parse_uninstall_command(r#""C:\ProgramData\Package Cache\ViGEmBus.exe" /uninstall"#, false),
+            Some((
+                r"C:\ProgramData\Package Cache\ViGEmBus.exe".into(),
+                "/uninstall /qn /norestart".into()
+            ))
+        );
+        assert_eq!(
+            parse_uninstall_command(r#""C:\ProgramData\Package Cache\ViGEmBus.exe" /uninstall /quiet"#, true),
+            Some((
+                r"C:\ProgramData\Package Cache\ViGEmBus.exe".into(),
+                "/uninstall /quiet".into()
+            ))
+        );
+        assert_eq!(
+            parse_uninstall_command(r"C:\Tools\ViGEmBus.exe", false),
+            Some((r"C:\Tools\ViGEmBus.exe".into(), "/uninstall /qn /norestart".into()))
+        );
+        assert_eq!(parse_uninstall_command("   ", false), None);
     }
 
     #[test]
