@@ -17,10 +17,17 @@ use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use rc_ident::proof::{DeviceProof, unix_now};
-use rc_net::net::{FastRtt, PathKind, has_self_hosted_relay, public_index, public_relays, selected_path, self_hosted_relays, transport_config};
+use rc_net::net::{
+    FastRtt, PathId, PathKind, has_self_hosted_relay, is_lan, public_index, public_relays,
+    selected_path, self_hosted_relays, transport_config,
+};
 #[cfg(test)]
 use rc_net::read_msg;
 use rc_net::frame::read_msg_into;
+use rc_net::referee::{
+    ActiveDemand, DeliverySnapshot, PathReferee, RefereeDecision, candidates_from_conn,
+    initial_path_id,
+};
 use rc_net::select::same_relay;
 use rc_proto::{
     i18n::{is_english, tr, tr_for},
@@ -39,7 +46,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::control::{StampedMsg, encode_stamped_batch, is_common_input};
-use crate::video_rx::{self, FramePush, RxEvent};
+use crate::video_rx::{self, FramePush, RxEvent, Sample};
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {
@@ -1090,6 +1097,7 @@ struct ConnTasks {
     first_video: FirstVideo,
     out_tx: mpsc::UnboundedSender<Msg>,
     rx_ev_tx: mpsc::UnboundedSender<RxEvent>,
+    delivery_rx: mpsc::UnboundedReceiver<DeliverySnapshot>,
     inbound_rx: mpsc::UnboundedReceiver<Msg>,
     aux_rx: mpsc::UnboundedReceiver<Msg>,
     clip: Arc<crate::clipboard::ClipSession>,
@@ -1272,6 +1280,7 @@ fn spawn_conn_tasks(
 ) -> ConnTasks {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
     let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel::<RxEvent>();
+    let (delivery_tx, delivery_rx) = mpsc::unbounded_channel::<DeliverySnapshot>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
     let (aux_in_tx, aux_rx) = mpsc::unbounded_channel::<Msg>();
     let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
@@ -1381,7 +1390,19 @@ fn spawn_conn_tasks(
             }
         },
         || false,
-        |_| {},
+        move |sample| {
+            if let Sample::Report { path_epoch, rx_bytes_delta, span, .. } = sample {
+                let _ = delivery_tx.send(DeliverySnapshot {
+                    path_epoch: path_epoch as u32,
+                    offered_bytes: rx_bytes_delta,
+                    rx_bytes: rx_bytes_delta,
+                    valid_frames: 0,
+                    offered_frames: 0,
+                    span,
+                    control_ok: true,
+                });
+            }
+        },
     ));
 
     let audio_gen = audio_runtime.generation();
@@ -1401,6 +1422,7 @@ fn spawn_conn_tasks(
         first_video,
         out_tx,
         rx_ev_tx,
+        delivery_rx,
         inbound_rx,
         aux_rx,
         clip,
@@ -1410,6 +1432,56 @@ fn spawn_conn_tasks(
         pinger,
         video,
         uni_tasks,
+    }
+}
+
+async fn apply_referee_decision(
+    line: &Line,
+    conn: &Connection,
+    tasks: &ConnTasks,
+    prev_active: u32,
+    decision: RefereeDecision,
+) {
+    match decision {
+        RefereeDecision::Keep => {}
+        RefereeDecision::Failover { epoch, path_id, reason }
+        | RefereeDecision::StartTrial { epoch, path_id, reason }
+        | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
+            let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
+                .then(|| PathId::from(prev_active));
+            let _ = line.ep.apply_path_nomination(conn, PathId::from(path_id), keep_backup).await;
+            let _ = tasks.out_tx.send(Msg::PathEpoch { epoch, path_id });
+            let open_paths: Vec<_> = conn
+                .paths()
+                .iter()
+                .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
+                .collect();
+            tracing::info!(
+                target: "path_referee",
+                ?decision,
+                epoch,
+                path_id,
+                reason,
+                ?open_paths,
+                "path_referee transition"
+            );
+        }
+        RefereeDecision::CommitTrial { epoch, path_id, reason } => {
+            let open_paths: Vec<_> = conn
+                .paths()
+                .iter()
+                .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
+                .collect();
+            tracing::info!(
+                target: "path_referee",
+                decision = "CommitTrial",
+                epoch,
+                path_id,
+                reason,
+                ?open_paths,
+                "path_referee commit"
+            );
+        }
     }
 }
 
@@ -1562,6 +1634,10 @@ async fn run_session(
     let mut paused = false;
     let mut hint = HINT_NONE;
     let mut rejoin_since: Option<Instant> = None;
+    let mut referee = PathReferee::new(initial_path_id(&conn));
+    let mut ref_tick = tokio::time::interval(Duration::from_millis(250));
+    ref_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ref_tick.tick().await;
     let silence = tokio::time::sleep_until(last_heard + silence_limit(live, consent));
     tokio::pin!(silence);
 
@@ -1572,6 +1648,8 @@ async fn run_session(
             Outbound(Option<Msg>),
             Clipboard(Option<(u8, Vec<u8>)>),
             SwitchRoute(Option<bool>),
+            Delivery(DeliverySnapshot),
+            RefereeTick,
             CodecFallback,
             Watch,
         }
@@ -1586,9 +1664,11 @@ async fn run_session(
         let ev = tokio::select! {
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             Some(m) = tasks.aux_rx.recv() => LoopEvent::Aux(m),
+            Some(snap) = tasks.delivery_rx.recv() => LoopEvent::Delivery(snap),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             c = clip_rx.recv() => LoopEvent::Clipboard(c),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
+            _ = ref_tick.tick() => LoopEvent::RefereeTick,
             Ok(()) = peer.can_hevc.changed() => LoopEvent::CodecFallback,
             _ = &mut silence => LoopEvent::Watch,
         };
@@ -1632,6 +1712,29 @@ async fn run_session(
             }
             LoopEvent::Clipboard(None) => break,
             LoopEvent::SwitchRoute(None) => break,
+            LoopEvent::Delivery(mut snap) => {
+                if conn.close_reason().is_none() {
+                    let prev_active = referee.active_path();
+                    snap.control_ok =
+                        tokio::time::Instant::now().saturating_duration_since(last_heard)
+                            < Duration::from_secs(2);
+                    let decision = referee.on_delivery(Instant::now(), snap);
+                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
+                }
+            }
+            LoopEvent::RefereeTick => {
+                if conn.close_reason().is_none() {
+                    let primary_relays = rc_net::select::primary();
+                    let candidates = candidates_from_conn(&conn, &primary_relays, is_lan);
+                    let demanded_bps = (last_kbps.max(0) as u64) * 1000;
+                    let away = peer.throttle.load(Ordering::Relaxed) == THROTTLE_AWAY;
+                    let active = live && !paused && !away && demanded_bps > 0;
+                    let demand = ActiveDemand { demanded_bps, active };
+                    let prev_active = referee.active_path();
+                    let decision = referee.tick(Instant::now(), &candidates, demand);
+                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
+                }
+            }
             LoopEvent::CodecFallback => {
                 conn.close(0u32.into(), b"retry");
                 lost = Some(Rejoin::CodecFallback);
@@ -1976,6 +2079,17 @@ async fn run_session(
                 Msg::ClipOffer { seq, .. } => {
                     tasks.clip.on_offer(seq);
                 }
+                Msg::PathEpochAck { epoch, ok } => {
+                    if ok
+                        && (epoch == referee.active_epoch()
+                            || referee.trial_path().is_some_and(|(e, _)| e == epoch))
+                    {
+                        let _ = tasks.rx_ev_tx.send(RxEvent::PathEpoch(u64::from(epoch)));
+                    }
+                    let prev_active = referee.active_path();
+                    let decision = referee.on_nomination_ack(Instant::now(), epoch, ok);
+                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
+                }
                 _ => {}
             },
         }
@@ -2066,6 +2180,7 @@ async fn run_session(
         while clip_rx.try_recv().is_ok() {}
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
         *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
+        referee = PathReferee::new(initial_path_id(&conn));
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;

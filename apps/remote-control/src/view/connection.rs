@@ -140,6 +140,10 @@ impl Link {
         self.own_with_primary(&self.primary)
     }
 
+    pub(super) fn primary(&self) -> &[RelayUrl] {
+        &self.primary
+    }
+
     fn dial_parts_with_primary(&self, relay_only: bool, primary: &[RelayUrl]) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let own = self.own_with_primary(primary);
         match (relay_only, own.is_empty()) {

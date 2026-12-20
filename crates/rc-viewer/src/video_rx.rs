@@ -62,7 +62,16 @@ pub enum Sample {
     Picture { frame: u32, host_us: u32, bytes: usize, recovered: bool },
     Recovered(Duration, Option<Duration>),
     Loss { missing: Option<u32>, asked: bool },
-    Report { key_requests: u64, lost: u64, resend_asked: u64, resend_saved: u64, failed: u16 },
+    Report {
+        key_requests: u64,
+        lost: u64,
+        resend_asked: u64,
+        resend_saved: u64,
+        failed: u16,
+        path_epoch: u64,
+        rx_bytes_delta: u64,
+        span: Duration,
+    },
 }
 
 struct Pictures {
@@ -157,6 +166,9 @@ pub async fn run(
     let mut prev_key_requests = 0u64;
     let mut prev_lost = 0u64;
     let mut prev_resends = (0u64, 0u64);
+    let mut prev_report_epoch: Option<u64> = None;
+    let mut prev_rx_bytes = 0u64;
+    let mut prev_report_at: Option<Instant> = None;
     loop {
         // Both timers stop while there is nothing to look for or report.
         let now = Instant::now();
@@ -243,12 +255,28 @@ pub async fn run(
                 if r.shards_expected > 0 {
                     let _ = conn.send_datagram(r.encode().into());
                 }
+                let (rx_bytes_delta, span) = if prev_report_epoch == Some(r.path_epoch) {
+                    (
+                        r.rx_bytes.saturating_sub(prev_rx_bytes),
+                        prev_report_at
+                            .map_or(REPORT_EVERY, |at| now.saturating_duration_since(at))
+                            .min(REPORT_EVERY * 2),
+                    )
+                } else {
+                    (r.rx_bytes, REPORT_EVERY)
+                };
+                prev_report_epoch = Some(r.path_epoch);
+                prev_rx_bytes = r.rx_bytes;
+                prev_report_at = Some(now);
                 sample(Sample::Report {
                     key_requests: rx.ro.key_requests - prev_key_requests,
                     lost: rx.ro.lost - prev_lost,
                     resend_asked: rx.ro.resend_asked - prev_resends.0,
                     resend_saved: rx.ro.resend_saved - prev_resends.1,
                     failed: r.frames_failed,
+                    path_epoch: r.path_epoch,
+                    rx_bytes_delta,
+                    span,
                 });
                 prev_key_requests = rx.ro.key_requests;
                 prev_lost = rx.ro.lost;

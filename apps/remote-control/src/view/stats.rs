@@ -486,6 +486,116 @@ pub(super) async fn stats_loop(
     bail!("unreachable")
 }
 
+async fn apply_referee_decision(
+    sh: &Shared,
+    conn: &Connection,
+    prev_active: u32,
+    decision: rc_net::referee::RefereeDecision,
+) {
+    use rc_net::referee::RefereeDecision;
+    match decision {
+        RefereeDecision::Keep => {}
+        RefereeDecision::Failover { epoch, path_id, reason }
+        | RefereeDecision::StartTrial { epoch, path_id, reason }
+        | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
+            let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
+                .then(|| iroh::endpoint::PathId::from(prev_active));
+            let ep = sh.active_ep.lock().unwrap().endpoint.clone();
+            let _ = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), keep_backup).await;
+            let _ = sh.ctrl.send(Msg::PathEpoch { epoch, path_id });
+            log!(
+                "path_referee: {:?} epoch={} path_id={} reason={} paths={}",
+                decision,
+                epoch,
+                path_id,
+                reason,
+                net::describe_paths(conn),
+            );
+        }
+        RefereeDecision::CommitTrial { epoch, path_id, reason } => {
+            log!(
+                "path_referee: CommitTrial epoch={} path_id={} reason={} paths={}",
+                epoch,
+                path_id,
+                reason,
+                net::describe_paths(conn),
+            );
+        }
+    }
+}
+
+pub(super) async fn referee_loop(
+    sh: Arc<Shared>,
+    mut delivery_rx: mpsc::UnboundedReceiver<rc_net::referee::DeliverySnapshot>,
+    mut ack_rx: mpsc::UnboundedReceiver<(u32, bool)>,
+    primary_relays: Vec<RelayUrl>,
+) {
+    enum RefereeInput {
+        Delivery(rc_net::referee::DeliverySnapshot),
+        Ack(u32, bool),
+        Tick,
+    }
+
+    let initial_conn = sh.active_conn.lock().unwrap().clone();
+    let mut last_conn_id = initial_conn.stable_id();
+    let mut referee = rc_net::referee::PathReferee::new(rc_net::referee::initial_path_id(&initial_conn));
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.tick().await;
+    loop {
+        let input = tokio::select! {
+            ev = delivery_rx.recv() => match ev {
+                Some(snap) => RefereeInput::Delivery(snap),
+                None => return,
+            },
+            ev = ack_rx.recv() => match ev {
+                Some((epoch, ok)) => RefereeInput::Ack(epoch, ok),
+                None => return,
+            },
+            _ = tick.tick() => RefereeInput::Tick,
+        };
+        if sh.quit.load(Ordering::Relaxed) { return; }
+        let conn = sh.active_conn.lock().unwrap().clone();
+        let conn_id = conn.stable_id();
+        if conn_id != last_conn_id {
+            last_conn_id = conn_id;
+            referee = rc_net::referee::PathReferee::new(rc_net::referee::initial_path_id(&conn));
+        }
+        if sh.reconnecting.load(Ordering::Relaxed) || conn.close_reason().is_some() {
+            continue;
+        }
+        let prev_active = referee.active_path();
+        let now = Instant::now();
+        let decision = match input {
+            RefereeInput::Delivery(mut snap) => {
+                snap.control_ok = sh.last_heard.lock().unwrap().elapsed() < Duration::from_secs(2);
+                referee.on_delivery(now, snap)
+            }
+            RefereeInput::Ack(epoch, ok) => {
+                if ok && (epoch == referee.active_epoch() || referee.trial_path().is_some_and(|(e, _)| e == epoch)) {
+                    send_rx_event(&sh, rc_viewer::video_rx::RxEvent::PathEpoch(u64::from(epoch)));
+                } else if !ok && referee.trial_path().is_none() {
+                    log!("path_referee: host rejected non-trial nomination epoch={epoch}");
+                }
+                referee.on_nomination_ack(now, epoch, ok)
+            }
+            RefereeInput::Tick => {
+                let candidates = rc_net::referee::candidates_from_conn(
+                    &conn,
+                    &primary_relays,
+                    |ip| net::is_lan(ip) || net::on_own_link(ip),
+                );
+                let demanded_bps = sh.demanded_bps.load(Ordering::Relaxed);
+                let active = !sh.paused.load(Ordering::Relaxed)
+                    && !sh.waiting.load(Ordering::Relaxed)
+                    && demanded_bps > 0;
+                let demand = rc_net::referee::ActiveDemand { demanded_bps, active };
+                referee.tick(now, &candidates, demand)
+            }
+        };
+        apply_referee_decision(&sh, &conn, prev_active, decision).await;
+    }
+}
+
 /// Moves the host's pointer to a few points and reports where it landed.
 async fn run_probe(sh: &Shared) {
     let points = [(0.1, 0.1), (0.5, 0.5), (0.9, 0.2), (0.25, 0.85), (0.999, 0.999)];

@@ -138,11 +138,13 @@ pub fn run(
     counters: Arc<Mutex<RxCounters>>,
     sim: Option<crate::lossim::LossSim>,
     audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
+    referee: Option<mpsc::UnboundedSender<rc_net::referee::DeliverySnapshot>>,
 ) -> impl Future<Output = ()> {
     let generation = frames.reset_generation();
-    run_reader(conn, frames, generation, first_video, ctrl, rx_events, counters, sim, audio)
+    run_reader(conn, frames, generation, first_video, ctrl, rx_events, counters, sim, audio, referee)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_reader(
     conn: Connection,
     frames: Arc<FrameQueue>,
@@ -153,6 +155,7 @@ async fn run_reader(
     counters: Arc<Mutex<RxCounters>>,
     mut sim: Option<crate::lossim::LossSim>,
     audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
+    referee: Option<mpsc::UnboundedSender<rc_net::referee::DeliverySnapshot>>,
 ) {
     let mut last_first: Option<u32> = None;
     let mut first = Some(first_video);
@@ -215,13 +218,35 @@ async fn run_reader(
             Sample::Loss { missing: Some(f), asked: true } => crate::log!("video: frame {f} lost, asking for a key frame"),
             Sample::Loss { missing: Some(f), asked: false } => crate::log!("video: frame {f} lost, key frame asked for shortly before"),
             Sample::Loss { missing: None, .. } => crate::log!("video: asking for a key frame again"),
-            Sample::Report { key_requests, lost, resend_asked, resend_saved, failed } => {
-                let mut k = counters.lock().unwrap();
-                k.key_requests += key_requests;
-                k.lost += lost;
-                k.resend_asked += resend_asked;
-                k.resend_saved += resend_saved;
-                k.failed += failed as u64;
+            Sample::Report {
+                key_requests,
+                lost,
+                resend_asked,
+                resend_saved,
+                failed,
+                path_epoch,
+                rx_bytes_delta,
+                span,
+            } => {
+                {
+                    let mut k = counters.lock().unwrap();
+                    k.key_requests += key_requests;
+                    k.lost += lost;
+                    k.resend_asked += resend_asked;
+                    k.resend_saved += resend_saved;
+                    k.failed += failed as u64;
+                }
+                if let Some(ref_tx) = &referee {
+                    let _ = ref_tx.send(rc_net::referee::DeliverySnapshot {
+                        path_epoch: path_epoch as u32,
+                        offered_bytes: rx_bytes_delta,
+                        rx_bytes: rx_bytes_delta,
+                        valid_frames: 0,
+                        offered_frames: 0,
+                        span,
+                        control_ok: true,
+                    });
+                }
             }
         },
     ).await;

@@ -195,9 +195,9 @@ pub struct PathReferee {
 impl PathReferee {
     pub fn new(initial_path_id: u32) -> Self {
         Self {
-            epoch: 1,
+            epoch: 0,
             active_path: initial_path_id,
-            active_epoch: 1,
+            active_epoch: 0,
             active_window: ActiveWindow::default(),
             active_degraded: false,
             trial: None,
@@ -242,19 +242,20 @@ impl PathReferee {
     }
 
     pub fn on_delivery(&mut self, now: Instant, snap: DeliverySnapshot) -> RefereeDecision {
+        let demand_active = self.demand.active && self.demand.demanded_bps > 0;
+        if !demand_active {
+            return RefereeDecision::Keep;
+        }
         if snap.path_epoch == self.active_epoch {
             self.active_window.record(snap);
-            if self.demand.active && self.demand.demanded_bps > 0 {
-                let degraded = self.active_window.snapshot().undersupplied(self.demand.demanded_bps);
-                if degraded && !self.active_degraded {
-                    self.backoffs.clear();
-                }
-                self.active_degraded = degraded;
+            let degraded = self.active_window.snapshot().undersupplied(self.demand.demanded_bps);
+            if degraded && !self.active_degraded {
+                self.backoffs.clear();
             }
+            self.active_degraded = degraded;
             return RefereeDecision::Keep;
         }
 
-        let demand_active = self.demand.active && self.demand.demanded_bps > 0;
         let Some(t) = self.trial.as_mut() else {
             return RefereeDecision::Keep;
         };
@@ -262,11 +263,16 @@ impl PathReferee {
             return RefereeDecision::Keep;
         }
 
-        t.stats.record(snap);
-        if t.media_started_at.is_none() && snap.rx_bytes > 0 {
-            t.media_started_at = Some(now);
-            t.last_tick_at = now;
+        if t.media_started_at.is_none() {
+            if snap.rx_bytes > 0 {
+                t.stats.record(snap);
+                t.media_started_at = Some(now);
+                t.last_tick_at = now;
+            } else {
+                t.advance_active(now, demand_active);
+            }
         } else {
+            t.stats.record(snap);
             t.advance_active(now, demand_active);
         }
         self.maybe_decide_trial(now)
@@ -511,6 +517,58 @@ impl PathReferee {
     }
 }
 
+fn path_id_u32(id: iroh::endpoint::PathId) -> u32 {
+    id.to_string().parse().unwrap_or(0)
+}
+
+/// Returns the currently selected path's id as `u32`, or `0` if none is selected yet.
+pub fn initial_path_id(conn: &iroh::endpoint::Connection) -> u32 {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map_or(0, |p| path_id_u32(p.id()))
+}
+
+/// Snapshots open paths on `conn` into [`PathCandidate`] entries for [`PathReferee`].
+pub fn candidates_from_conn(
+    conn: &iroh::endpoint::Connection,
+    primary_relays: &[iroh::RelayUrl],
+    is_physical_lan: impl Fn(std::net::IpAddr) -> bool,
+) -> Vec<PathCandidate> {
+    conn.paths()
+        .iter()
+        .map(|p| {
+            let tier = match p.remote_addr() {
+                iroh::TransportAddr::Ip(sa) => {
+                    if is_physical_lan(sa.ip()) {
+                        PathTier::PhysicalOnLink
+                    } else {
+                        PathTier::Direct
+                    }
+                }
+                iroh::TransportAddr::Relay(u) => {
+                    if crate::net::public_index(u).is_some() {
+                        PathTier::PublicRelay
+                    } else if primary_relays.iter().any(|r| crate::select::same_relay(r, u)) {
+                        PathTier::OwnRelayPrimary
+                    } else {
+                        PathTier::OwnRelay
+                    }
+                }
+                _ => PathTier::Direct,
+            };
+            let stats = p.stats();
+            PathCandidate {
+                id: path_id_u32(p.id()),
+                tier,
+                alive: true,
+                verified: p.is_selected() || stats.cwnd > 0,
+                rtt: stats.rtt,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,7 +605,7 @@ mod tests {
         let only_dead = [cand(1, PathTier::Direct, false, true, 10)];
         assert_eq!(r.tick(t0, &only_dead, demand), RefereeDecision::Keep);
         assert_eq!(r.active_path(), 1);
-        assert_eq!(r.active_epoch(), 1);
+        assert_eq!(r.active_epoch(), 0);
 
         let with_backup = [
             cand(1, PathTier::Direct, false, true, 10),
@@ -555,13 +613,13 @@ mod tests {
         ];
         match r.tick(t0, &with_backup, demand) {
             RefereeDecision::Failover { epoch, path_id, .. } => {
-                assert_eq!(epoch, 2);
+                assert_eq!(epoch, 1);
                 assert_eq!(path_id, 2);
             }
             other => panic!("expected Failover, got {other:?}"),
         }
         assert_eq!(r.active_path(), 2);
-        assert_eq!(r.active_epoch(), 2);
+        assert_eq!(r.active_epoch(), 1);
     }
 
     #[test]
@@ -589,7 +647,8 @@ mod tests {
             cand(2, PathTier::Direct, true, true, 20),
         ];
 
-        assert_eq!(r.on_delivery(t0, snap(1, 500_000, 1000, true)), RefereeDecision::Keep);
+        r.update_demand(demand);
+        assert_eq!(r.on_delivery(t0, snap(0, 500_000, 1000, true)), RefereeDecision::Keep);
         let trial_epoch = match r.tick(t0, &cands, demand) {
             RefereeDecision::StartTrial { epoch, path_id, .. } => {
                 assert_eq!(path_id, 2);
@@ -629,7 +688,8 @@ mod tests {
             cand(2, PathTier::OwnRelay, true, true, 40),
         ];
 
-        assert_eq!(r.on_delivery(t0, snap(1, 1_000_000, 1000, true)), RefereeDecision::Keep);
+        r.update_demand(demand);
+        assert_eq!(r.on_delivery(t0, snap(0, 1_000_000, 1000, true)), RefereeDecision::Keep);
         let trial_epoch = match r.tick(t0, &cands, demand) {
             RefereeDecision::StartTrial { epoch, path_id, .. } => {
                 assert_eq!(path_id, 2);
@@ -659,7 +719,8 @@ mod tests {
             cand(2, PathTier::Direct, true, true, 20),
         ];
 
-        assert_eq!(r.on_delivery(t0, snap(1, 800_000, 1000, true)), RefereeDecision::Keep);
+        r.update_demand(demand);
+        assert_eq!(r.on_delivery(t0, snap(0, 800_000, 1000, true)), RefereeDecision::Keep);
         let e1 = match r.tick(t0, &cands, demand) {
             RefereeDecision::StartTrial { epoch, .. } => epoch,
             other => panic!("expected StartTrial, got {other:?}"),
@@ -702,7 +763,8 @@ mod tests {
             cand(2, PathTier::Direct, true, true, 30),
         ];
 
-        assert_eq!(r.on_delivery(t0, snap(1, 2_000_000, 1000, true)), RefereeDecision::Keep);
+        r.update_demand(demand);
+        assert_eq!(r.on_delivery(t0, snap(0, 2_000_000, 1000, true)), RefereeDecision::Keep);
         let e1 = match r.tick(t0, &cands, demand) {
             RefereeDecision::StartTrial { epoch, path_id, .. } => {
                 assert_eq!(path_id, 2);
@@ -747,7 +809,8 @@ mod tests {
                 cand(active_id, PathTier::Direct, true, true, 25),
                 cand(other_id, PathTier::Direct, true, true, 25),
             ];
-            let _ = r.on_delivery(t0, snap(1, 1_000_000, 1000, true));
+            r.update_demand(demand);
+            let _ = r.on_delivery(t0, snap(0, 1_000_000, 1000, true));
             let epoch = match r.tick(t0, &cands, demand) {
                 RefereeDecision::StartTrial { epoch, path_id, .. } => {
                     assert_eq!(path_id, other_id);
@@ -762,20 +825,20 @@ mod tests {
 
         assert_eq!(
             run(1, 2, 2_000_000),
-            RefereeDecision::CommitTrial { epoch: 2, path_id: 2, reason: "trial_clear_improvement" }
+            RefereeDecision::CommitTrial { epoch: 1, path_id: 2, reason: "trial_clear_improvement" }
         );
         assert_eq!(
             run(2, 1, 2_000_000),
-            RefereeDecision::CommitTrial { epoch: 2, path_id: 1, reason: "trial_clear_improvement" }
+            RefereeDecision::CommitTrial { epoch: 1, path_id: 1, reason: "trial_clear_improvement" }
         );
 
         assert_eq!(
             run(1, 2, 1_050_000),
-            RefereeDecision::RollbackTrial { epoch: 3, path_id: 1, reason: "trial_not_better" }
+            RefereeDecision::RollbackTrial { epoch: 2, path_id: 1, reason: "trial_not_better" }
         );
         assert_eq!(
             run(2, 1, 1_050_000),
-            RefereeDecision::RollbackTrial { epoch: 3, path_id: 2, reason: "trial_not_better" }
+            RefereeDecision::RollbackTrial { epoch: 2, path_id: 2, reason: "trial_not_better" }
         );
     }
 
@@ -790,16 +853,17 @@ mod tests {
         ];
 
         // Sustained good delivery well beyond the 3s window.
+        r.update_demand(demand);
         for i in 0..10u64 {
             let t = t0 + Duration::from_secs(i);
-            assert_eq!(r.on_delivery(t, snap(1, 2_000_000, 1000, true)), RefereeDecision::Keep);
+            assert_eq!(r.on_delivery(t, snap(0, 2_000_000, 1000, true)), RefereeDecision::Keep);
             assert_eq!(r.tick(t, &cands, demand), RefereeDecision::Keep);
         }
 
         // Subsequent degradation must push out old good samples and trigger a trial.
         for i in 10..13u64 {
             let t = t0 + Duration::from_secs(i);
-            assert_eq!(r.on_delivery(t, snap(1, 500_000, 1000, true)), RefereeDecision::Keep);
+            assert_eq!(r.on_delivery(t, snap(0, 500_000, 1000, true)), RefereeDecision::Keep);
         }
         match r.tick(t0 + Duration::from_secs(13), &cands, demand) {
             RefereeDecision::StartTrial { path_id: 2, reason: "active_undersupplied", .. } => {}
@@ -819,7 +883,8 @@ mod tests {
         ];
 
         // Verify idle pause during media-start wait does not trigger trial_no_media.
-        assert_eq!(r.on_delivery(t0, snap(1, 500_000, 1000, true)), RefereeDecision::Keep);
+        r.update_demand(active);
+        assert_eq!(r.on_delivery(t0, snap(0, 500_000, 1000, true)), RefereeDecision::Keep);
         let e1 = match r.tick(t0, &cands, active) {
             RefereeDecision::StartTrial { epoch, path_id: 2, .. } => epoch,
             other => panic!("expected StartTrial, got {other:?}"),

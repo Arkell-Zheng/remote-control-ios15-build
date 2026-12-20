@@ -8,7 +8,7 @@ use super::control::{
 };
 #[cfg(windows)]
 use super::decode::render_loop;
-use super::stats::{script_loop, stats_loop};
+use super::stats::{referee_loop, script_loop, stats_loop};
 
 fn is_blocking_hint(hint: u8) -> bool {
     !matches!(hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED)
@@ -288,6 +288,8 @@ pub(super) fn run_connected(
     if let Some(spec) = local().spec.get() {
         spec.caps.set(hello_caps.clone()).expect("single initial desktop session");
     }
+    let (path_ack_tx, path_ack_rx) = mpsc::unbounded_channel::<(u32, bool)>();
+    let (delivery_tx, delivery_rx) = mpsc::unbounded_channel::<rc_net::referee::DeliverySnapshot>();
     let sh = Arc::new(Shared {
         ctrl: ctrl_tx.clone(),
         caps,
@@ -313,6 +315,8 @@ pub(super) fn run_connected(
         gamepad: Mutex::default(),
         gamepad_ready: Arc::new(AtomicBool::new(false)),
         rx_events: Mutex::default(),
+        path_ack_tx,
+        demanded_bps: AtomicU64::new(0),
     });
     let id = a.id.to_string();
     crate::quality::line_used(route.relay_only, !a.relay_only);
@@ -404,7 +408,7 @@ pub(super) fn run_connected(
                 rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
             }
             let v_handle = rt
-                .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), Some(rx_ev_rx), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()))));
+                .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), Some(rx_ev_rx), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()), Some(delivery_tx.clone()))));
             let asked = Instant::now();
             let res = rt.block_on(while_open(Some(&conn), async {
                 loop {
@@ -582,7 +586,12 @@ pub(super) fn run_connected(
         }));
     }
     {
-        let (sh, wstate, clipboard, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset) = (
+        let sh = sh.clone();
+        let primary_relays = route.link.primary().to_vec();
+        rt.spawn(crate::session_log::task(referee_loop(sh, delivery_rx, path_ack_rx, primary_relays)));
+    }
+    {
+        let (sh, wstate, clipboard, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset, delivery_tx) = (
             sh.clone(),
             wstate.clone(),
             clipboard.clone(),
@@ -592,6 +601,7 @@ pub(super) fn run_connected(
             counters.clone(),
             audio_tx.clone(),
             audio.as_ref().map(|(signal, _)| signal.clone()),
+            delivery_tx.clone(),
         );
         let sim_loss = a.sim_loss;
         let sim_burst = a.sim_burst;
@@ -886,7 +896,7 @@ pub(super) fn run_connected(
                     let first_video = rc_viewer::session::FirstVideo::default();
                     let mut start_video = || tokio::spawn(crate::session_log::task(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(),
                         rx_ev_rx.take(), counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
-                        primary.then(|| audio_tx.clone()))));
+                        primary.then(|| audio_tx.clone()), Some(delivery_tx.clone()))));
                     // In a privacy handoff do not let a candidate produce pixels before the host accepts the exact display.
                     let mut new_video = (!rescope).then(&mut start_video);
                     let info_started = Instant::now();
@@ -987,6 +997,7 @@ pub(super) fn run_connected(
                 log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", net::path_label(k));
                 if let Some(signal) = &audio_reset { signal.request_reset(); }
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
+                sh.demanded_bps.store(0, Ordering::Relaxed);
                 let _ = writer_tx.send(Some((new_send, lock_keys)));
                 dpi.lock().unwrap().connected(&sh.ctrl);
                 if window::privacy_allowed() && !window::detached() {

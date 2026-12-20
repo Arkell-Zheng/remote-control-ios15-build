@@ -165,7 +165,13 @@ pub(super) fn spawn_ctrl_read(
                     crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
-                Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
+                Msg::Stats(s) => {
+                    sh.demanded_bps.store(u64::from(s.rate_kbps).saturating_mul(1000), Ordering::Relaxed);
+                    *sh.host.lock().unwrap() = Some(s);
+                }
+                Msg::PathEpochAck { epoch, ok } => {
+                    let _ = sh.path_ack_tx.send((epoch, ok));
+                }
                 Msg::Waiting => {
                     sh.waiting.store(true, Ordering::SeqCst);
                     sh.startup.saw_waiting.store(true, Ordering::Relaxed);
