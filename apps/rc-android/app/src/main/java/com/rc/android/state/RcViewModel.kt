@@ -407,6 +407,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         return imeSeq
     }
 
+    fun sendImeProbe(x: Float, y: Float): Long? {
+        val st = _ui.value
+        if (!appInForeground || st.layer != AppLayer.Fullscreen || st.sessionPhase != SessionPhase.Connected) return null
+        imeSeq = if (imeSeq >= Int.MAX_VALUE.toLong()) 1L else imeSeq + 1
+        RcNative.nativeImeProbe(sessionGen.get(), imeSeq.toInt(), x, y)
+        return imeSeq
+    }
+
     override fun onImeTarget(sessionToken: Long, seq: Long, field: Long) {
         if (sessionGen.get() != sessionToken) return
         viewModelScope.launch(Dispatchers.Main.immediate) {

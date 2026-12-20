@@ -540,6 +540,7 @@ class MainActivity : ComponentActivity() {
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
                                     onImeTapUp = vm::sendImeTapUp,
+                                    onImeProbe = vm::sendImeProbe,
                                     imeTargets = vm.imeTargets,
                                     onRegisterImeInvalidation = { invalidateImeInteraction = it },
                                     onMouseDelta = { dx, dy -> vm.sendMouseDelta(dx, dy) },

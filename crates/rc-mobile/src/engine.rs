@@ -2332,6 +2332,15 @@ impl Engine {
         }
     }
 
+    pub fn ime_probe(&self, token: u64, seq: u32, x: f32, y: f32) {
+        if seq == 0 || !x.is_finite() || !y.is_finite() { return; }
+        let x = (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let y = (y.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.token == token) {
+            s.send_input(Msg::ImeProbe { seq, x, y });
+        }
+    }
+
     pub fn send_touch_frame(&self, frame: rc_proto::proto::TouchFrame) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::TouchFrame(frame));

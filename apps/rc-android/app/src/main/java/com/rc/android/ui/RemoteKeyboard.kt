@@ -570,7 +570,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
     }
 
     fun showKeyboard() {
-        if (!isAttachedToWindow || !acceptsInput()) return
+        if (!isAttachedToWindow || !hasWindowFocus() || !acceptsInput()) return
         isFocusable = true
         isFocusableInTouchMode = true
         val focused = hasFocus()
@@ -583,7 +583,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
             val generation = icGeneration.generation
             post {
                 icGeneration.runIfCurrent(generation) {
-                    if (isAttachedToWindow && hasFocus() && acceptsInput()) {
+                    if (isAttachedToWindow && hasWindowFocus() && hasFocus() && acceptsInput()) {
                         imm.showSoftInput(this, 0)
                     }
                 }

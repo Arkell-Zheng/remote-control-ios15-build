@@ -11,7 +11,7 @@ use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue},
     signature::{Primitive, ReturnType},
-    sys::{jboolean, jint, jlong, jstring},
+    sys::{jboolean, jfloat, jint, jlong, jstring},
 };
 
 use rc_mobile::{
@@ -1248,6 +1248,15 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeTapUp(
 ) {
     if let (Some(eng), Ok(seq)) = (get_engine(), u32::try_from(seq)) {
         eng.ime_tap_up(token as u64, seq);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeProbe(
+    _env: JNIEnv<'_>, _cls: JClass<'_>, session_id: jlong, seq: jint, x: jfloat, y: jfloat,
+) {
+    if let (Some(eng), Ok(seq)) = (get_engine(), u32::try_from(seq)) {
+        eng.ime_probe(session_id as u64, seq, x, y);
     }
 }
 

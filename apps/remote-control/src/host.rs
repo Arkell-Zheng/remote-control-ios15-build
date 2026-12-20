@@ -1906,6 +1906,8 @@ enum InjectCmd {
     MouseDelta { display: DisplayRect, dx: i16, dy: i16 },
     Button { display: DisplayRect, button: u8, down: bool,
         #[cfg(windows)] seq: Option<u32>, #[cfg(windows)] screen: Option<crate::ime_target::Screen> },
+    #[cfg(windows)]
+    ImeProbe { seq: u32, x: u16, y: u16, screen: crate::ime_target::Screen },
     Touch { display: DisplayRect, frame: crate::proto::TouchFrame, rejection: Option<&'static str> },
     CancelTouch(&'static str),
     Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
@@ -2549,7 +2551,8 @@ async fn control_loop(
                     #[cfg(windows)]
                     {
                         // The real up is unconditional; probe failures can only suppress the IME hint.
-                        let before = seq.and(left_down.as_ref()).filter(|held| Some(*held) == screen.as_ref())
+                        let before = seq.and(left_down.as_ref())
+                            .filter(|held| screen.as_ref().is_some_and(|s| s.matches(held)))
                             .and_then(|held| held.point());
                         let inserted = inj.button(button, down);
                         if button == 0 {
@@ -2558,7 +2561,7 @@ async fn control_loop(
                                 left_down = current.filter(|_| inserted);
                             } else if let Some(s) = crate::ime_target::paired(&mut left_down, current, inserted)
                                 && let (Some(seq), Some(point)) = (seq, before)
-                                && s.point() == Some(point)
+                                && s.point().is_some_and(|after| after.same_pos(point))
                             {
                                 crate::ime_target::submit(ime.clone(), s, point, seq);
                             }
@@ -2566,6 +2569,14 @@ async fn control_loop(
                     }
                     #[cfg(not(windows))]
                     inj.button(button, down);
+                }
+                #[cfg(windows)]
+                InjectCmd::ImeProbe { seq, x, y, screen } => {
+                    if ime.upgrade().is_some_and(|ctx| ctx.matches(&screen))
+                        && let Some(hit) = screen.hit_norm(x, y)
+                    {
+                        crate::ime_target::submit(ime.clone(), screen, hit, seq);
+                    }
                 }
                 InjectCmd::Pen { display, phase, x, y, pressure, tilt_x, tilt_y, flags } => {
                     inj.set_display(display);
@@ -2784,6 +2795,14 @@ async fn control_loop(
                         #[cfg(windows)] screen: (button == 0 && (down || _ime_seq.is_some()))
                             .then(|| ime_session.screen(generation, display)).flatten(),
                     });
+                }
+            }
+            #[cfg(windows)]
+            Msg::ImeProbe { seq, x, y } => {
+                if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept)
+                    && let Some(screen) = ime_session.screen(generation, display)
+                {
+                    let _ = send_input(InjectCmd::ImeProbe { seq, x, y, screen });
                 }
             }
             Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => {

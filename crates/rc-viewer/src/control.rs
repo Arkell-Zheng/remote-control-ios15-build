@@ -13,6 +13,7 @@ pub fn is_common_input(m: &Msg) -> bool {
             | Msg::MouseDelta { .. }
             | Msg::MouseButton { .. }
             | Msg::ImeTapUp { .. }
+            | Msg::ImeProbe { .. }
             | Msg::Pen { .. }
             | Msg::Wheel { .. }
             | Msg::Key { .. }
@@ -263,6 +264,7 @@ mod tests {
         assert!(is_common_input(&up));
         assert_eq!(up.encode(), [0, 0, 0, 3, 3, 0, 0]);
         assert!(is_common_input(&Msg::ImeTapUp { seq: 1 }));
+        assert!(is_common_input(&Msg::ImeProbe { seq: 1, x: 0, y: 0 }));
         assert!(!is_common_input(&Msg::ImeTarget { seq: 1, field: 0 }));
     }
 }

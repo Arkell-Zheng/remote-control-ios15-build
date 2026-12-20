@@ -134,6 +134,7 @@ object RcNative {
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)
     external fun nativeImeTapUp(token: Long, seq: Long)
+    external fun nativeImeProbe(sessionId: Long, seq: Int, x: Float, y: Float)
     external fun nativeSendMouseButton(button: Int, down: Boolean)
     external fun nativeSendTouchFrame(words: IntArray)
     external fun nativeSendPen(
