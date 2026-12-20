@@ -1169,6 +1169,10 @@ private fun ControlCenterSecurityPage(
             onCheckedChange = { onTogglePrivacyScreen() },
         )
 
+        if (state.privacyNotice.isNotEmpty()) {
+            Text(text = state.privacyNotice, color = Color(0xFFFF6961), fontSize = 12.sp)
+        }
+
         P2ToggleRow(
             title = s.privacyAutoEnable,
             subtitle = if (s.isEn) "Auto-enable privacy screen next time you connect" else "下次连入该主机时自动启用隐私屏",

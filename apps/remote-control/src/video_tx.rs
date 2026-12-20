@@ -359,6 +359,10 @@ pub struct VideoTx {
     /// Desired Opus RED redundancy level (`0`, `1`, or `2`), updated by the
     /// feedback/control tasks and read lock-free by `AudioSender`.
     audio_red_level: Arc<AtomicU8>,
+    /// Value-preserving signal flipped to `true` as soon as the first frame is
+    /// accepted by the pacer (`send_replace` retains the value even before any
+    /// subscriber attaches).
+    first_frame_tx: tokio::sync::watch::Sender<bool>,
 }
 
 /// Lowest bitrate the rate controller goes down to (when the highest allows).
@@ -381,6 +385,7 @@ impl VideoTx {
         let pacer_bytes = Arc::new(AtomicUsize::new(0));
         let ctrl_pending = Arc::new(AtomicBool::new(false));
         let audio_red_level = Arc::new(AtomicU8::new(0));
+        let (first_frame_tx, _) = tokio::sync::watch::channel(false);
         let now = Instant::now();
         let tx = Arc::new(VideoTx {
             output: output.clone(),
@@ -417,6 +422,7 @@ impl VideoTx {
             ctrl_pending: ctrl_pending.clone(),
             paused: AtomicBool::new(false),
             audio_red_level,
+            first_frame_tx,
         });
         tokio::spawn(pace(conn, prx, fps, pacer_bytes, ctrl_pending, output));
         tokio::spawn(tx.clone().read_feedback());
@@ -570,7 +576,15 @@ impl VideoTx {
             self.pacer_bytes.fetch_sub(bytes, Ordering::Relaxed);
             return SubmitOutcome::Rejected;
         }
+        if !*self.first_frame_tx.borrow() {
+            let _ = self.first_frame_tx.send_replace(true);
+        }
         SubmitOutcome::Accepted(f)
+    }
+
+    /// Subscribes to the single value-preserving first-frame-accepted signal.
+    pub fn subscribe_first_frame(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.first_frame_tx.subscribe()
     }
 
     /// Counters for the last second; resets them. Also writes one line to the

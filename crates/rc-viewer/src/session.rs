@@ -1919,7 +1919,7 @@ async fn run_session(
                     (peer.vdisplay.on_vdisplay_error)();
                     cb.on_vdisplay_error(token, &message);
                 }
-                Msg::PrivacyScreenState { on, error, allowed } => {
+                Msg::PrivacyScreenState { on, error, allowed, .. } => {
                     cb.on_privacy_screen_state(token, on, &error, allowed);
                 }
                 Msg::LockState { locked, can_unlock } => {
@@ -2482,7 +2482,7 @@ mod tests {
             .unwrap();
         let port = host.bound_sockets().into_iter().find(|addr| addr.is_ipv4()).unwrap().port();
         let host_addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let vdisplay_hello = VdisplayHello { auto_mode: 1, ..VdisplayHello::default() };
+        let vdisplay_hello = VdisplayHello { auto_mode: 1, prefer_physical: true, ..VdisplayHello::default() };
         let mut peer = Peer {
             target: host.id(),
             candidates: Arc::new(move || (vec![host_addr], Vec::new(), Vec::new())),
@@ -2500,7 +2500,7 @@ mod tests {
             let conn = host.accept().await.unwrap().await.unwrap();
             let (_, mut recv) = conn.accept_bi().await.unwrap();
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, .. }
-                if !vdisplay.rejoin && vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
+                if !vdisplay.rejoin && vdisplay.prefer_physical && vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::WatchWindows { mode: 0 }));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Audio(_)));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Throttle { fps: THROTTLE_AWAY }));

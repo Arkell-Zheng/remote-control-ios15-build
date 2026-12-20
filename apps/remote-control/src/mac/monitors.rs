@@ -254,6 +254,8 @@ fn describe_from(
         dpi_percent: 0,
         dpi_min_percent: 0,
         dpi_max_percent: 0,
+        protected: false,
+        is_privacy_auto: false,
     }
 }
 

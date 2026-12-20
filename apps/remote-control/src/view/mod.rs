@@ -601,7 +601,6 @@ pub(crate) struct ViewLocal {
     popouts: AtomicBool,
     pub(crate) private_switch: AtomicBool,
     child_grant: Mutex<Option<String>>,
-    parent_grant: Mutex<Option<(String, String)>>,
     private_epoch: AtomicU64,
     picture_epoch: AtomicU64,
     present: Mutex<()>,
@@ -699,8 +698,8 @@ pub fn detach_display(display: String, label: String, private_intent: bool) {
     let (selected, monitors) = window::monitors_list();
     let Some(idx) = monitors.iter().position(|m| m.id == display) else { return };
     if window::pending_privacy() == Some(false) { return; }
-    let private = private_intent || window::privacy_screen() || window::pending_privacy() == Some(true);
-    if private && !private_target(&monitors[idx], idx == selected, private_popout_primary().as_deref()) { return; }
+    let private = private_intent || window::privacy_physical() || window::pending_privacy() == Some(true);
+    if private && !private_target(&monitors[idx], idx == selected) { return; }
     let action = reserve_popout(&mut local().opening.lock().unwrap_or_else(|e| e.into_inner()), &display,
         || window::tracked_child(&display));
     match action {
@@ -735,49 +734,31 @@ pub fn detach_display(display: String, label: String, private_intent: bool) {
 fn publish_popout_scope(confirmed: bool) {
     use crate::popout_link::{Mode, Scope};
     if window::detached() { return; }
-    let (_, monitors) = window::monitors_list();
-    let (mode, targets) = if window::privacy_screen() {
-        match local().parent_grant.lock().unwrap().as_ref() {
-            Some((grant, primary)) => (Mode::Private(grant.clone()), monitors.into_iter()
-                .filter(|m| m.is_virtual && m.id != *primary).map(|m| m.id).collect()),
-            None => (Mode::Waiting, Vec::new()),
-        }
+    let (selected, monitors) = window::monitors_list();
+    let targets = if window::privacy_physical() {
+        monitors.into_iter().enumerate()
+            .filter(|(idx, m)| private_target(m, *idx == selected))
+            .map(|(_, m)| m.id)
+            .collect()
     } else {
-        (Mode::Ordinary, monitors.into_iter().map(|m| m.id).collect())
+        monitors.into_iter().map(|m| m.id).collect()
     };
-    local().hub.publish(Scope { mode, targets }, confirmed);
+    local().hub.publish(Scope { mode: Mode::Ordinary, targets }, confirmed);
 }
 
 fn clear_private_popout() {
-    let state = local();
-    let mut grant = state.parent_grant.lock().unwrap();
-    *grant = None;
     local().private_epoch.fetch_add(1, Ordering::Release);
 }
 
-pub(crate) fn private_target(target: &crate::proto::MonitorDesc, current: bool, primary: Option<&str>) -> bool {
-    target.is_virtual && !target.id.is_empty() && primary.map_or(!current, |id| id != target.id)
-}
-
-fn wait_private_grant(display: &str, epoch: u64, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Option<String>> {
-    loop {
-        if cancelled() { return Ok(None); }
-        if local().private_epoch.load(Ordering::Acquire) != epoch { bail!("{}", tr("隐私会话已结束，请重新打开", "Privacy session changed; open the display again")); }
-        if let Some((grant, primary)) = &*local().parent_grant.lock().unwrap() {
-            if primary == display { bail!("{}", tr("这块屏已在主窗口显示", "This display is already in the main window")); }
-            return Ok(Some(grant.clone()));
-        }
-        if Instant::now() >= deadline {
-            bail!("{}", tr("被控端未授权隐私副窗。请确认被控端已更新，再重试。", "No private-window grant from the host. Update the host and try again."));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+pub(crate) fn private_target(target: &crate::proto::MonitorDesc, current: bool) -> bool {
+    target.is_virtual && !target.id.is_empty() && !current
 }
 
 fn open_private_display(display: &str, label: &str, epoch: u64, cancelled: &dyn Fn() -> bool) -> Result<()> {
-    let Some(grant) = wait_private_grant(display, epoch, Instant::now() + Duration::from_secs(10), cancelled)? else { return Ok(()) };
     let expired = || local().private_epoch.load(Ordering::Acquire) != epoch;
-    let pid = match detach_in(display, label, Some(&grant), &|| cancelled() || expired()) {
+    if cancelled() { return Ok(()); }
+    if expired() { bail!("{}", tr("隐私会话已结束，请重新打开", "Privacy session changed; open the display again")); }
+    let pid = match detach_in(display, label, None, &|| cancelled() || expired()) {
         Err(_) if cancelled() => return Ok(()),
         other => other?,
     };
@@ -828,15 +809,10 @@ fn repeat_popout_click_reuses_a_live_child_even_when_paused() {
 
 #[cfg(test)]
 #[test]
-fn private_popout_missing_grant_or_closed_epoch_never_starts_a_child() {
+fn private_popout_cancelled_or_closed_epoch_never_starts_a_child() {
     let epoch = local().private_epoch.load(Ordering::Acquire);
-    assert!(wait_private_grant("B", epoch, Instant::now(), &|| true).unwrap().is_none());
-    assert!(wait_private_grant("B", epoch.wrapping_sub(1), Instant::now(), &|| false).is_err());
-    assert!(wait_private_grant("B", epoch, Instant::now(), &|| false).is_err());
-}
-
-pub fn private_popout_primary() -> Option<String> {
-    local().parent_grant.lock().unwrap().as_ref().map(|(_, primary)| primary.clone())
+    assert!(open_private_display("B", "Display 2", epoch, &|| true).is_ok());
+    assert!(open_private_display("B", "Display 2", epoch.wrapping_sub(1), &|| false).is_err());
 }
 
 struct Opening(String);
@@ -1088,6 +1064,8 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 kind: 0,
                 slot: 0,
                 dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 300,
+                protected: false,
+                is_privacy_auto: false,
             },
             crate::proto::MonitorDesc {
                 name: "DISPLAY2".into(),
@@ -1103,6 +1081,8 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 kind: crate::proto::VDISP_KIND_TEMP,
                 slot: 1,
                 dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
+                protected: false,
+                is_privacy_auto: false,
             },
         ]
     };
@@ -1211,6 +1191,8 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                         kind: if auto { crate::proto::VDISP_KIND_AUTO } else { crate::proto::VDISP_KIND_TEMP },
                         slot: mons.len() as u8,
                         dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
+                        protected: false,
+                        is_privacy_auto: false,
                     });
                     idx = mons.len() - 1;
                     window::set_no_display(false);

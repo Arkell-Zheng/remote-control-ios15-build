@@ -515,6 +515,7 @@ pub(super) enum BtnStyle {
 pub(super) enum ActionIconKind {
     Popout,
     PullWindow,
+    Privacy,
     GameMouse,
     SendSas,
     Terminal,
@@ -888,7 +889,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
     pal: &Pal,
     popouts_supported: bool,
 ) -> MonLayout {
-    let private = look.privacy_screen || look.privacy_pending == Some(true);
+    let private = (look.privacy_screen && look.privacy_physical) || look.privacy_pending == Some(true);
     let (f, f_sm, f_xs) = (fonts.regular, fonts.small, fonts.tiny);
     let pad = px(8);
     let close_txt = tr("关闭", "Close");
@@ -897,7 +898,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
     let any_closing = !st.mon_closing.is_empty()
         && look.monitor_list.iter().any(|m| m.is_virtual && st.mon_closing.contains(&m.id));
     let mut close_w = c.text_width(close_txt, f_xs);
-    if look.privacy_screen {
+    if look.monitor_list.iter().any(|m| m.protected) {
         close_w = close_w.max(c.text_width(protected_txt, f_xs));
     }
     if any_closing {
@@ -972,7 +973,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
         let did_fail = popouts_supported && !is_opening && failed.contains(&mon.id);
         let detach = popouts_supported && look.privacy_pending != Some(false)
             && !mon.id.is_empty() && !is_opening && !did_fail
-            && (!private || crate::view::private_target(mon, look.monitor_idx == idx, look.private_popout_primary.as_deref()));
+            && (!private || crate::view::private_target(mon, look.monitor_idx == idx));
         let detach_need = if detach {
             px(8) + detach_w
         } else if is_opening {
@@ -1001,11 +1002,11 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
     let mut elems = Vec::new();
     let mut y = pad;
 
-    if let Some(err) = look.privacy_error.as_ref().or(look.vdisplay_error.as_ref()) {
+    if let Some(err) = look.vdisplay_error.as_ref() {
         error_banner(&mut elems, px, pal, pad, w, &mut y, err);
     }
 
-    let virt_count = look.monitor_list.iter().filter(|m| m.is_virtual).count();
+    let virt_count = look.monitor_list.iter().filter(|m| m.is_virtual && !m.is_privacy_auto).count();
 
     if st.mon_view == MonView::Create {
         match look.vdriver_status {
@@ -1174,7 +1175,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
                 action: MonAction::SelectMonitor(row.idx, look.monitor_list[row.idx].id.clone()),
                 style: BtnStyle::Row,
                 active: false,
-                disabled: look.privacy_screen && !active &&
+                disabled: look.privacy_screen && look.privacy_physical && !active &&
                     !(look.private_switch && look.monitor_list.iter().all(|m| m.is_virtual)),
                 font: MonFont::Regular,
             });
@@ -1219,7 +1220,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
                 let cl = w - pad - px(8) - close_w;
                 let ct = y + (rh - ch) / 2;
                 let id = look.monitor_list[row.idx].id.clone();
-                let protected = look.privacy_screen && look.monitor_idx == row.idx;
+                let protected = look.monitor_list[row.idx].protected;
                 let closing = !protected && st.mon_closing.contains(&id);
                 let disabled = protected || closing;
                 let text = if protected {
@@ -1550,6 +1551,165 @@ fn more_guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal
     MonLayout { size: (w, y + pad), radius: px(12), elems }
 }
 
+fn more_privacy_layout(
+    c: &Canvas,
+    fonts: PopupFonts,
+    px: &dyn Fn(i32) -> i32,
+    look: &Look,
+    pal: &Pal,
+) -> MonLayout {
+    let f_xs = fonts.tiny;
+    let pad = px(6);
+
+    let guide_lines = [
+        tr(
+            "黑屏遮罩：叠加黑幕并隐藏光标，不改显示器布局。",
+            "Black-screen overlay: covers local monitors and hides cursor without changing display layout.",
+        ),
+        tr(
+            "物理熄屏：切到虚拟屏并断开本地屏，不可用时自动回退遮罩。",
+            "Physical screen off: switches to a virtual display and disconnects local monitors; falls back to overlay if unavailable.",
+        ),
+        tr(
+            "手动关闭仅解除隐私保护（不锁屏）；断线后恢复原屏幕并按断开策略锁屏。",
+            "Turning off only removes privacy protection (no lock); disconnecting restores monitors and locks per disconnect policy.",
+        ),
+        tr(
+            "本地应急：遮罩按 Ctrl+Alt+Del；熄屏异常可按 Ctrl+Alt+Del 注销或长按电源键重启恢复。",
+            "Local recovery: press Ctrl+Alt+Del for overlay; use Ctrl+Alt+Del to sign out or hold the power button to reboot if screen-off gets stuck.",
+        ),
+    ];
+
+    let mut need_w = px(332);
+    for line in &guide_lines {
+        let lw = c.text_width(&format!("· {line}"), f_xs) + pad * 2 + px(24);
+        need_w = need_w.max(lw);
+    }
+    let w = need_w.min(px(416));
+    let mut elems = Vec::new();
+    let mut y = pad;
+
+    // Header: ‹  隐私屏
+    let mh_h = px(28);
+    let back_w = px(26);
+    elems.push(MonElem::Button {
+        r: rect(pad + px(4), y + px(2), pad + px(4) + back_w, y + mh_h - px(2)),
+        radius: px(6),
+        text: String::new(),
+        action: MonAction::MoreBackFromPrivacy,
+        style: BtnStyle::Row,
+        active: false,
+        disabled: false,
+        font: MonFont::Bold,
+    });
+    elems.push(MonElem::Text {
+        r: rect(pad + px(4), y + px(1), pad + px(4) + back_w, y + mh_h - px(3)),
+        text: "‹".into(),
+        color: pal.text,
+        center: true,
+        font: MonFont::Bold,
+    });
+    elems.push(MonElem::Text {
+        r: rect(pad + px(4) + back_w + px(4), y, w - pad - px(8), y + mh_h),
+        text: tr("隐私屏", "Privacy screen").into(),
+        color: pal.text,
+        center: false,
+        font: MonFont::Bold,
+    });
+    y += mh_h + px(4);
+    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
+    y += px(8);
+
+    if let Some(err) = look.privacy_error.as_ref() {
+        error_banner(&mut elems, px, pal, pad, w, &mut y, err);
+    }
+
+    append_privacy_card(
+        c,
+        fonts,
+        &mut elems,
+        px,
+        pal,
+        pad,
+        w,
+        &mut y,
+        look,
+        tr("断开后自动锁屏并恢复对方显示", "Locks PC and restores display on disconnect"),
+        tr("遮住对方桌面并阻止本地键鼠输入", "Covers the remote desktop and blocks local input"),
+        tr("连接此电脑时自动开启", "Auto-enable on connect"),
+        tr("断开后自动锁屏（不开隐私屏也生效）", "Auto-lock on disconnect (even without privacy)"),
+    );
+    y += px(4);
+
+    // Privacy mode switcher (black-screen overlay default vs physical screen off).
+    let mode_title = tr("隐私方式", "Privacy mode");
+    let mode_title_w = c.text_width(mode_title, f_xs);
+    elems.push(MonElem::Text {
+        r: rect(pad + px(10), y, pad + px(10) + mode_title_w + 4, y + px(16)),
+        text: mode_title.into(),
+        color: pal.text3,
+        center: false,
+        font: MonFont::Tiny,
+    });
+    if look.privacy_screen {
+        elems.push(MonElem::Text {
+            r: rect(pad + px(10) + mode_title_w + px(8), y, w - pad - px(10), y + px(16)),
+            text: tr("关闭隐私屏后可切换", "Turn off privacy to switch").into(),
+            color: pal.text3,
+            center: false,
+            font: MonFont::Tiny,
+        });
+    }
+    y += px(20);
+
+    let overlay_selected = if look.privacy_screen { !look.privacy_physical } else { look.privacy_overlay };
+    let mode_rows = [
+        (true, tr("黑屏遮罩（兼容性强）", "Black-screen overlay (Best compatibility)"), overlay_selected),
+        (false, tr("物理熄屏", "Physical screen off"), !overlay_selected),
+    ];
+    let mode_rh = px(28);
+    let radio_cx = pad + px(12) + px(6);
+    let text_l = radio_cx + px(12);
+    for (overlay, label, selected) in mode_rows {
+        elems.push(MonElem::Button {
+            r: rect(pad + px(4), y, w - pad - px(4), y + mode_rh),
+            radius: px(6),
+            text: String::new(),
+            action: MonAction::SetPrivacyMode(overlay),
+            style: BtnStyle::Row,
+            active: false,
+            disabled: look.privacy_screen,
+            font: MonFont::Small,
+        });
+        elems.push(MonElem::Radio { cx: radio_cx, cy: y + mode_rh / 2, r: px(5), active: selected });
+        elems.push(MonElem::Text {
+            r: rect(text_l, y, w - pad - px(10), y + mode_rh),
+            text: label.into(),
+            color: if look.privacy_screen { pal.text3 } else if selected { pal.text } else { pal.text2 },
+            center: false,
+            font: MonFont::Small,
+        });
+        y += mode_rh;
+    }
+
+    y += px(6);
+    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
+    y += px(8);
+
+    for line in guide_lines {
+        elems.push(MonElem::Text {
+            r: rect(pad + px(10), y, w - pad - px(10), y + px(19)),
+            text: format!("· {line}"),
+            color: pal.text2,
+            center: false,
+            font: MonFont::Tiny,
+        });
+        y += px(19);
+    }
+
+    MonLayout { size: (w, y + pad), radius: px(12), elems }
+}
+
 #[allow(dead_code)]
 pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
@@ -1571,12 +1731,29 @@ pub(super) fn more_menu_layout_with_dc(
     if st.more_guide {
         return more_guide_layout(c, fonts, px, pal);
     }
+    let is_detached = window::detached();
+    if st.more_privacy && look.input && !is_detached {
+        return more_privacy_layout(c, fonts, px, look, pal);
+    }
     let (f, f_xs) = (fonts.regular, fonts.tiny);
     let pad = px(6);
     let keys = window::viewer_hotkeys();
     let sas = keys.get(crate::hotkeys::Action::Sas).map(|h| h.to_string());
     let game_mouse = keys.get(crate::hotkeys::Action::GameMouse).map(|h| h.to_string());
     let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
+    if look.input && !is_detached {
+        let pv_hint = if look.privacy_screen {
+            tr("已开启 ›", "On ›")
+        } else {
+            tr("已关闭 ›", "Off ›")
+        };
+        items.push((
+            ActionIconKind::Privacy,
+            tr("隐私屏", "Privacy screen"),
+            Some(pv_hint),
+            MonAction::MoreOpenPrivacy,
+        ));
+    }
     if look.input {
         items.push((
             ActionIconKind::GameMouse,
@@ -1614,8 +1791,7 @@ pub(super) fn more_menu_layout_with_dc(
         MonAction::MoreOpenGuide,
     ));
 
-    let is_detached = window::detached();
-    let mut need_w = if look.input && !is_detached { px(286) } else { px(236) };
+    let mut need_w = px(244);
     for (_, title, hint, _) in &items {
         let hint_w = hint.map_or(0, |h| px(16) + c.text_width(h, f_xs));
         need_w = need_w.max(pad * 2 + px(36) + c.text_width(title, f) + hint_w + px(14));
@@ -1623,29 +1799,6 @@ pub(super) fn more_menu_layout_with_dc(
     let w = need_w.min(px(340));
     let mut elems = Vec::new();
     let mut y = pad;
-
-    if !is_detached && let Some(err) = look.privacy_error.as_ref() {
-        error_banner(&mut elems, px, pal, pad, w, &mut y, err);
-    }
-
-    // Privacy & auto-lock section at top of More (`...`) menu (main window only).
-    if look.input && !is_detached {
-        append_privacy_card(
-            c,
-            fonts,
-            &mut elems,
-            px,
-            pal,
-            pad,
-            w,
-            &mut y,
-            look,
-            tr("断开后自动锁屏并恢复对方显示", "Locks PC and restores display on disconnect"),
-            tr("开启后，对方屏幕熄屏且本地键鼠失效", "Blacks out remote screen and blocks local input"),
-            tr("连接此电脑时自动开启", "Auto-enable on connect"),
-            tr("断开后自动锁屏（不开隐私屏也生效）", "Auto-lock on disconnect (even without privacy)"),
-        );
-    }
 
     append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, items);
     MonLayout { size: (w, y + pad), radius: px(12), elems }
@@ -1851,6 +2004,21 @@ fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind
             ln(&[(2.0, 5.2), (12.0, 5.2)]);
             ln(&[(8.8, 7.2), (5.4, 9.6)]);
             ln(&[(5.4, 7.2), (5.4, 9.6), (7.8, 9.6)]);
+        }
+        ActionIconKind::Privacy => {
+            // Shield outline with diagonal privacy slash.
+            ln(&[
+                (7.0, 1.5),
+                (12.0, 3.3),
+                (12.0, 7.2),
+                (10.3, 10.6),
+                (7.0, 12.6),
+                (3.7, 10.6),
+                (2.0, 7.2),
+                (2.0, 3.3),
+                (7.0, 1.5),
+            ]);
+            ln(&[(4.5, 4.5), (9.5, 9.5)]);
         }
         ActionIconKind::GameMouse => {
             ln(&[(7.0, 1.0), (7.0, 5.0)]);

@@ -21,7 +21,7 @@ impl Shared {
         host::close_sessions(net::CLOSE_DISCONNECTED);
         self.files.disconnect(peer);
         #[cfg(all(windows, win_mac_desktop))]
-        let generation = self.privacy.session_generation();
+        let lease_id = self.privacy.active_lease_id();
         #[cfg(all(not(windows), win_mac_desktop))]
         let mac_token = if peer.is_none() { self.privacy.prepare_host_disconnect() } else { None };
         drop(st);
@@ -32,7 +32,9 @@ impl Shared {
             let name = if peer.is_some() { "privacy-revoke" } else { "privacy-disconnect" };
             if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(move || {
                 #[cfg(windows)]
-                if let Err(e) = privacy.disconnect_generation(generation, peer.map(|id| id.to_string()).as_deref()) {
+                if let Some(id) = lease_id
+                    && let Err(e) = privacy.disconnect_lease(id, peer.map(|p| p.to_string()).as_deref())
+                {
                     log!("privacy: disconnect restore failed: {e:#}");
                 }
                 #[cfg(not(windows))]
@@ -162,7 +164,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             end_use(&mut st, &token, false);
             drop(st);
             conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
-            #[cfg(win_mac_desktop)]
+            #[cfg(all(win_mac_desktop, not(windows)))]
             sh.privacy.restore_dpi_if_idle();
             sh.changed();
             return;
@@ -1409,14 +1411,16 @@ async fn admit_inner(
                 // sees the new owner. Honor that revoke against the transferred owner.
                 if token.load(std::sync::atomic::Ordering::SeqCst) {
                     #[cfg(all(win_mac_desktop, windows))]
-                    if let Err(e) = sh.privacy.disconnect_generation(sh.privacy.session_generation(), Some(&device.to_string())) {
+                    if let Some(id) = sh.privacy.active_lease_id()
+                        && let Err(e) = sh.privacy.disconnect_lease(id, Some(&device.to_string()))
+                    {
                         log!("privacy: revoked takeover cleanup failed: {e:#}");
                     }
                     #[cfg(all(win_mac_desktop, not(windows)))]
                     if let Err(e) = sh.privacy.disable_from_peer(&device.to_string(), true) {
                         log!("privacy: revoked takeover cleanup failed: {e:#}");
                     }
-                    #[cfg(win_mac_desktop)]
+                    #[cfg(all(win_mac_desktop, not(windows)))]
                     sh.privacy.restore_dpi_if_idle();
                     return Err(net::CLOSE_DISCONNECTED);
                 }

@@ -400,11 +400,14 @@ pub(super) enum MonAction {
     TogglePrivacy,
     ToggleAutoPrivacy,
     ToggleLockOnDisconnect,
+    SetPrivacyMode(bool),
     ToggleRememberVdisplays,
     MoreGameMouse,
     MoreSendSas,
     MoreUnlock,
     MoreTerminal,
+    MoreOpenPrivacy,
+    MoreBackFromPrivacy,
     MoreOpenGuide,
     MoreBackFromGuide,
     /// Mac host: the list of Mac shortcuts in the ··· menu.
@@ -474,11 +477,12 @@ pub(super) struct Look {
     pub(super) vdriver_error: String,
     pub(super) vdisplay_error: Option<String>,
     pub(super) privacy_screen: bool,
-    pub(super) private_popout_primary: Option<String>,
+    pub(super) privacy_physical: bool,
     pub(super) private_switch: bool,
     pub(super) privacy_allowed: bool,
     pub(super) privacy_auto: bool,
     pub(super) lock_on_disconnect: bool,
+    pub(super) privacy_overlay: bool,
     pub(super) remember_vdisplays: bool,
     pub(super) remembered_vdisplay_count: usize,
     pub(super) vdisplay_memory_supported: bool,
@@ -519,11 +523,12 @@ pub(super) fn look_bar() -> Look {
         vdriver_error: String::new(),
         vdisplay_error: None,
         privacy_screen: window::privacy_screen(),
-        private_popout_primary: None,
+        privacy_physical: window::privacy_physical(),
         private_switch: false,
         privacy_allowed: false,
         privacy_auto: false,
         lock_on_disconnect: false,
+        privacy_overlay: true,
         remember_vdisplays: false,
         remembered_vdisplay_count: 0,
         vdisplay_memory_supported: false,
@@ -564,11 +569,12 @@ pub(super) fn look() -> Look {
         vdriver_error,
         vdisplay_error: window::vdisplay_error(),
         privacy_screen: window::privacy_screen(),
-        private_popout_primary: crate::view::private_popout_primary(),
+        privacy_physical: window::privacy_physical(),
         private_switch: window::can_switch_private(),
         privacy_allowed: window::privacy_allowed(),
         privacy_auto: pref.auto_privacy,
         lock_on_disconnect: pref.lock_on_disconnect,
+        privacy_overlay: pref.privacy_overlay,
         remember_vdisplays: pref.remember_vdisplays,
         remembered_vdisplay_count: pref.remembered_vdisplays.len(),
         vdisplay_memory_supported: window::vdisplay_memory_supported(),
@@ -618,6 +624,8 @@ pub(super) struct State {
     pub(super) monitor_menu: bool,
     /// The ··· more utilities menu is open.
     pub(super) more_menu: bool,
+    /// The 隐私屏 sub-view inside the ··· menu is open.
+    pub(super) more_privacy: bool,
     /// The 使用指南 sub-view inside the ··· menu is open.
     pub(super) more_guide: bool,
     /// Mac host: the Mac shortcuts sub-view inside the ··· menu is open.
@@ -709,6 +717,7 @@ pub(super) fn dismiss_popup_state(s: &mut State) -> bool {
         | std::mem::take(&mut s.monitor_menu)
         | std::mem::take(&mut s.more_menu);
     if closed {
+        s.more_privacy = false;
         s.more_guide = false;
         s.more_mac_keys = false;
         s.sliders.clear();

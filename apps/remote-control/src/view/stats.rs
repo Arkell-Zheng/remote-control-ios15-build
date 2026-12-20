@@ -591,6 +591,14 @@ async fn script_line(sh: &Shared, line: &str) {
                 window::request_privacy_screen(false);
                 true
             }
+            Some("overlay") => {
+                crate::quality::current().set_privacy_overlay(true);
+                true
+            }
+            Some("physical") => {
+                crate::quality::current().set_privacy_overlay(false);
+                true
+            }
             _ => false,
         },
         _ => false,

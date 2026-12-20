@@ -364,6 +364,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun beginSessionGeneration(): Long = synchronized(visualLock) {
         val token = sessionGen.incrementAndGet()
+        mainHandler.removeCallbacks(privacyTimeout)
         glyphs.clear()
         icons.clear()
         docks.clear()
@@ -1576,24 +1577,21 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val privacyTimeout = Runnable {
         val st = _ui.value
         if (st.pendingPrivacy != null) {
-            _ui.update { it.copy(pendingPrivacy = null) }
-            showToast(com.rc.android.ui.resolveRcStrings(st.appLanguage).privacyTimeout)
+            _ui.update { it.copy(pendingPrivacy = null, privacyNotice = com.rc.android.ui.resolveRcStrings(st.appLanguage).privacyTimeout) }
         }
     }
 
     fun togglePrivacyScreen() {
+        val token = sessionGen.get()
         val st = _ui.value
-        if (!st.privacyAllowed || st.pendingPrivacy != null) return
-        // A Mac host reports no virtual display driver, but its privacy cover works without one.
-        if (!st.privacyScreen && st.vdriverStatus != VDRIVER_INSTALLED && !st.hostMac) {
-            openCreateVirtualDisplay(forNoDisplay = false)
-            return
-        }
+        if (st.sessionPhase != SessionPhase.Connected || !st.privacyAllowed || st.pendingPrivacy != null) return
         val next = !st.privacyScreen
-        _ui.update { it.copy(vdisplayError = null, pendingPrivacy = next) }
+        _ui.update { it.copy(privacyNotice = "", pendingPrivacy = next) }
         mainHandler.removeCallbacks(privacyTimeout)
         mainHandler.postDelayed(privacyTimeout, 15_000L)
-        ioExecutor.execute { RcNative.nativeSetPrivacyScreen(next) }
+        sessionCtrlExecutor.execute {
+            if (sessionGen.get() == token) RcNative.nativeSetPrivacyScreen(next)
+        }
     }
 
     fun toggleAutoPrivacy() {
@@ -2845,10 +2843,10 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean) {
         if (sessionGen.get() != sessionToken) return
-        mainHandler.removeCallbacks(privacyTimeout)
-        _ui.update {
-            if (sessionGen.get() != sessionToken) it
-            else it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null)
+        mainHandler.post {
+            if (sessionGen.get() != sessionToken) return@post
+            mainHandler.removeCallbacks(privacyTimeout)
+            _ui.update { it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null, privacyNotice = error) }
         }
         if (allowed) {
             val devId = _ui.value.activeDevice?.id ?: return
@@ -2858,9 +2856,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                     RcNative.nativeSendLockOnDisconnect(devId, sessionToken, lockOn)
                 }
             }
-        }
-        if (error.isNotEmpty()) {
-            mainHandler.post { if (sessionGen.get() == sessionToken) showToast(error) }
         }
     }
 
@@ -3018,6 +3013,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             runCatching { cm?.unregisterNetworkCallback(cb) }
         }
         networkCallback = null
+        mainHandler.removeCallbacks(privacyTimeout)
         mainHandler.removeCallbacks(launchScan)
         releaseMulticastLock()
         gamepadController?.disconnectAll()

@@ -83,9 +83,6 @@ pub(super) fn monitor_menu_layout_with_dc(
     let mut elems = Vec::new();
     let mut y = pad;
 
-    if let Some(err) = &look.privacy_error {
-        error_banner(&mut elems, px, pal, pad, w, &mut y, err);
-    }
     let mh_h = px(26);
     elems.push(MonElem::Text {
         r: rect(pad + px(8), y, w - pad - px(8), y + mh_h),
@@ -199,12 +196,11 @@ pub(super) fn more_menu_layout_with_dc(
     let mut elems = Vec::new();
     let mut y = pad;
 
-    if !is_detached && let Some(err) = &look.privacy_error {
-        error_banner(&mut elems, px, pal, pad, w, &mut y, err);
-    }
-
     // The privacy screen: as on Windows, but the Mac covers its own displays.
     if look.input && !is_detached {
+        if let Some(err) = look.privacy_error.as_ref() {
+            error_banner(&mut elems, px, pal, pad, w, &mut y, err);
+        }
         append_privacy_card(
             c,
             fonts,

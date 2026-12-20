@@ -23,7 +23,7 @@ use crate::{
     audio, gdi,
     i18n::tr,
     log,
-    proto::{Msg, VDRIVER_INSTALLED},
+    proto::Msg,
     quality, theme,
     vdisplay::{DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH},
     window,
@@ -310,6 +310,7 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             audio_menu: false,
             monitor_menu: false,
             more_menu: false,
+            more_privacy: false,
             more_guide: false,
             more_mac_keys: false,
             mon_view: MonView::List,
@@ -641,11 +642,9 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             if st.mon_closing.contains(&id) {
                 return None;
             }
-            if window::privacy_screen() {
-                let (current, list) = window::monitors_list();
-                if list.get(current).is_some_and(|m| m.id == id) {
-                    return None;
-                }
+            let (_, list) = window::monitors_list();
+            if list.iter().any(|m| m.id == id && m.protected) {
+                return None;
             }
             window::clear_vdisplay_error();
             if window::try_send_ctrl(Msg::VirtualDisplayClose { id: id.clone() }) {
@@ -705,17 +704,8 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             if !window::privacy_allowed() {
                 return None;
             }
-            // A Mac covers its displays itself; no driver to install first.
-            if !window::privacy_screen() && !quality::current().host_mac() && window::vdriver_status().0 != VDRIVER_INSTALLED {
-                st.more_menu = false;
-                st.monitor_menu = true;
-                st.mon_view = MonView::Create;
-                st.mon_hover = None;
-                st.mon_pressed = None;
-            } else {
-                window::clear_vdisplay_error();
-                window::request_privacy_screen(!window::privacy_screen());
-            }
+            window::clear_vdisplay_error();
+            window::request_privacy_screen(!window::privacy_screen());
         }
         MonAction::ToggleAutoPrivacy => {
             if !window::privacy_allowed() {
@@ -729,6 +719,12 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             }
             let on = quality::current().toggle_lock_on_disconnect();
             window::send_ctrl(Msg::SetLockOnDisconnect { on });
+        }
+        MonAction::SetPrivacyMode(overlay) => {
+            if window::privacy_screen() {
+                return None;
+            }
+            quality::current().set_privacy_overlay(overlay);
         }
         MonAction::ToggleRememberVdisplays => {
             if !window::input() || window::detached() {
@@ -750,26 +746,42 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
         }
         MonAction::MoreGameMouse => {
             st.more_menu = false;
+            st.more_privacy = false;
             st.more_guide = false;
             window::request_game_mouse(); // menu start runs after this no-activate popup closes
         }
         MonAction::MoreSendSas => {
             st.more_menu = false;
+            st.more_privacy = false;
             st.more_guide = false;
             window::send_sas();
         }
         MonAction::MoreUnlock => {
             st.more_menu = false;
+            st.more_privacy = false;
             st.more_guide = false;
             let _ = window::request_manual_unlock();
         }
         MonAction::MoreTerminal => {
             st.more_menu = false;
+            st.more_privacy = false;
             st.more_guide = false;
             crate::term::open_for_session();
         }
+        MonAction::MoreOpenPrivacy => {
+            st.more_privacy = true;
+            st.more_guide = false;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
+        MonAction::MoreBackFromPrivacy => {
+            st.more_privacy = false;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
         MonAction::MoreOpenGuide => {
             st.more_guide = true;
+            st.more_privacy = false;
             st.mon_hover = None;
             st.mon_pressed = None;
         }
@@ -1081,6 +1093,7 @@ fn act(part: Part) {
             with(|s| {
                 stop_win_watch = s.monitor_menu;
                 s.more_menu = !s.more_menu;
+                s.more_privacy = false;
                 s.more_guide = false;
                 s.more_mac_keys = false;
                 s.stats = false;

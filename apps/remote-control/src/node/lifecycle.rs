@@ -300,7 +300,23 @@ impl Node {
             relay_active: BTreeMap::new(),
             handoff_host,
         };
-        #[cfg(win_mac_desktop)]
+        #[cfg(windows)]
+        let vdisplay = if opts.manage_vdisplays {
+            match crate::vdisplay::VirtualDisplayManager::new(
+                me.to_string(),
+                crate::vdisplay::config_path(&opts.key),
+                None,
+            ) {
+                Ok(vd) => Some(vd),
+                Err(e) => {
+                    log!("vdisplay: manager initialization failed: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
         let vdisplay = opts.manage_vdisplays.then(|| {
             crate::vdisplay::VirtualDisplayManager::new(
                 me.to_string(),
@@ -314,8 +330,6 @@ impl Node {
             opts.service,
             vdisplay.clone(),
         );
-        #[cfg(win_mac_desktop)]
-        privacy.set_overlay_mode(st.settings.privacy_overlay);
         let lan_visibility = watch::channel(st.settings.lan_visible).0;
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             generation: watch::channel(0).0,
@@ -522,7 +536,18 @@ impl Node {
         }
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(windows)]
+    fn shutdown_displays(&self, os_shutdown: bool, keep_persistent: bool) {
+        if let Err(e) = self.sh.privacy.shutdown(os_shutdown, keep_persistent) {
+            log!("privacy: shutdown failed; leaving virtual displays attached: {e:#}");
+            return;
+        }
+        if let Some(vd) = &self.sh.vdisplay {
+            vd.shutdown(keep_persistent);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn shutdown_displays(&self, os_shutdown: bool, keep_persistent: bool) {
         let restore = self.sh.privacy.shutdown(os_shutdown);
         shutdown_displays_after_privacy(restore, || {
@@ -533,7 +558,7 @@ impl Node {
     }
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(target_os = "macos")]
 fn shutdown_displays_after_privacy(restore: Result<()>, shutdown: impl FnOnce()) {
     match restore {
         Ok(()) => shutdown(),
@@ -541,7 +566,7 @@ fn shutdown_displays_after_privacy(restore: Result<()>, shutdown: impl FnOnce())
     }
 }
 
-#[cfg(all(test, win_mac_desktop))]
+#[cfg(all(test, target_os = "macos"))]
 #[test]
 fn unconfirmed_privacy_restore_does_not_remove_virtual_displays() {
     let mut calls = 0;
@@ -693,7 +718,7 @@ async fn resume_loop(sh: Arc<Shared>) {
         sh.fallback_wake.notify_one();
         sh.guests_wake.notify_one();
         sh.changed();
-        #[cfg(win_mac_desktop)]
+        #[cfg(target_os = "macos")]
         if let Some(vd) = sh.vdisplay.clone() {
             let sh_vd = sh.clone();
             tokio::spawn(async move {

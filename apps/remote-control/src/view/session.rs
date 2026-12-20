@@ -385,7 +385,7 @@ pub(super) fn run_connected(
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
             window::set_no_display(false);
             sh.waiting.store(false, Ordering::SeqCst);
-            window::set_privacy_screen(false, String::new(), true);
+            window::set_privacy_screen(false, String::new(), true, false);
             let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
             let clip = clipboard.as_ref().map(|_| Arc::new(crate::clipsync::PendingClip::default()));
             let u_handle = rt
@@ -862,7 +862,7 @@ pub(super) fn run_connected(
                     sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
                     window::set_no_display(false);
                     sh.waiting.store(false, Ordering::SeqCst);
-                    window::set_privacy_screen(false, String::new(), true);
+                    window::set_privacy_screen(false, String::new(), true, false);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
                     let new_clip = clipboard.as_ref().map(|_| Arc::new(crate::clipsync::PendingClip::default()));
                     let new_uni = tokio::spawn(crate::session_log::task(crate::uni_demux::dispatch(
@@ -1077,9 +1077,6 @@ fn silent_text() -> &'static str {
 }
 
 fn peer_close_text(code: u64, reason: &[u8]) -> String {
-    if code == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) {
-        if reason == crate::privacy::RESTORE_INCOMPLETE { return crate::privacy::restore_incomplete().into(); }
-    }
     if code == u64::from(crate::proto::CLOSE_CAPTURE_FAILED) {
         return rc_viewer::session::capture_failure_text(close_text(code as u32), reason);
     }
@@ -1225,11 +1222,6 @@ mod tests {
         assert_eq!(refusal(app_close(net::CLOSE_DENIED), detail).as_deref(), Some(close_text(net::CLOSE_DENIED)));
         assert_eq!(refusal(ConnectionError::TimedOut, detail).as_deref(), Some(silent_text()));
         assert_eq!(refusal(app_close(display), None).as_deref(), Some(close_text(display)));
-        let incomplete = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
-            error_code: display.into(), reason: crate::privacy::RESTORE_INCOMPLETE.into(),
-        });
-        assert_eq!(why_closed(&incomplete).as_deref(), Some(crate::privacy::restore_incomplete()));
-        assert_eq!(refusal(incomplete, None).as_deref(), Some(crate::privacy::restore_incomplete()));
         assert_eq!(refusal(app_close(display), detail), Some(format!("{}: driver not ready", close_text(display))));
     }
 
@@ -1319,16 +1311,8 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_refusal_preserves_restore_incomplete_privacy_error_and_detached_fast_exit() {
+    fn reconnect_refusal_preserves_privacy_error_and_detached_fast_exit() {
         let display = crate::proto::CLOSE_DISPLAY_UNAVAILABLE;
-        let incomplete = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
-            error_code: display.into(),
-            reason: crate::privacy::RESTORE_INCOMPLETE.into(),
-        });
-        assert_eq!(
-            reconnect_refusal_action(false, &incomplete, None),
-            ReconnectRefusal::NotifyAndClose(crate::privacy::restore_incomplete().to_owned())
-        );
         assert_eq!(
             reconnect_refusal_action(false, &app_close(display), Some("driver\nnot ready")),
             ReconnectRefusal::NotifyAndClose(format!("{}: driver not ready", close_text(display)))

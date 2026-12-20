@@ -856,21 +856,6 @@ impl App {
                 }
             });
 
-            if snap.vdisplay_recovery {
-                drawer_section(ui, Margin { left: 48, right: 14, top: 8, bottom: 8 }, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if Btn::new(tr("恢复显示布局", "Restore display layout")).enabled(!busy).height(28.0).show(ui).clicked() {
-                            self.b.vdisplay_recover(false);
-                        }
-                        if self.b.vdisplay_recover_failed()
-                            && Btn::new(tr("接受当前布局", "Accept current layout")).enabled(!busy).height(28.0).show(ui).clicked()
-                        {
-                            self.b.vdisplay_recover(true);
-                        }
-                    });
-                });
-            }
             if !installed {
                 return;
             }
@@ -940,7 +925,7 @@ impl App {
                         });
                 }
 
-                let at_limit = snap.vdisplays.len() >= crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
+                let at_limit = snap.vdisplays.iter().filter(|d| d.slot != 0).count() >= crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
                 let form_open = self.vdisp.add_open && !at_limit;
                 if form_open && !self.vdisp.form_init {
                     let (lw, lh, lhz) = vd

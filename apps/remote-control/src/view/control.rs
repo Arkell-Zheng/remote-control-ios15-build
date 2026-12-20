@@ -207,7 +207,7 @@ pub(super) fn spawn_ctrl_read(
                     // Legacy hosts can still send a transitional roster. Ignore it
                     // before changing the menu, saving preferences, or closing a pop-out.
                     // A Mac's privacy screen covers its real displays, so its list stays real.
-                    if !crate::monitors::roster_allowed(window::privacy_screen() && !crate::quality::host_mac(), &list) { continue; }
+                    if !crate::monitors::roster_allowed(window::privacy_physical(), &list) { continue; }
                     let names: Vec<String> = list
                         .iter()
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
@@ -283,19 +283,14 @@ pub(super) fn spawn_ctrl_read(
                 Msg::VdisplayMemory(event) if !window::detached() => {
                     window::on_vdisplay_memory(event);
                 }
-                Msg::PrivatePopout { grant, primary } if !window::detached() && window::privacy_screen() => {
-                    *local().parent_grant.lock().unwrap() = Some((grant, primary));
-                    publish_popout_scope(true);
-                    toolbar::refresh();
-                }
-                Msg::PrivacyScreenState { on, error, allowed } => {
+                Msg::PrivacyScreenState { on, error, allowed, physical } => {
                     if !on { clear_private_popout(); }
                     if !error.is_empty() {
                         log!("privacy screen error: {error}");
                     } else {
-                        log!("privacy screen: {} (allowed={allowed})", if on { "on" } else { "off" });
+                        log!("privacy screen: {} (allowed={allowed}, physical={physical})", if on { "on" } else { "off" });
                     }
-                    window::set_privacy_screen(on, error, allowed);
+                    window::set_privacy_screen(on, error, allowed, physical);
                     publish_popout_scope(true);
                     if allowed && !window::detached() {
                         let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {

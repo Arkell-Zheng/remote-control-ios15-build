@@ -842,9 +842,9 @@ mod tests {
         reanchor();
         window::set_no_display(false);
         reanchor();
-        window::set_privacy_screen(true, String::new(), true);
+        window::set_privacy_screen(true, String::new(), true, true);
         reanchor();
-        window::set_privacy_screen(false, String::new(), true);
+        window::set_privacy_screen(false, String::new(), true, false);
         reanchor();
         let mut display = MonitorDesc { id: "a".into(), width: 800, height: 600, ..Default::default() };
         window::set_monitors(0, std::slice::from_ref(&display));
