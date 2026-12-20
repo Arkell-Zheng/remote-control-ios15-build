@@ -532,6 +532,33 @@ impl Socket {
         }
     }
 
+    /// remote-control patch: applies a connection-scoped path nomination on `id`/`conn_id`.
+    pub(crate) async fn apply_path_nomination(
+        &self,
+        id: EndpointId,
+        conn_id: usize,
+        active_path_id: noq_proto::PathId,
+        keep_backup_path_id: Option<noq_proto::PathId>,
+    ) -> bool {
+        let Some(tx) = self.remote_actors.get(&id).map(|s| s.clone()) else {
+            return false;
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(RemoteStateMessage::NominatePath {
+                conn_id,
+                active_path_id,
+                keep_backup_path_id,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.await.unwrap_or(false)
+    }
+
     /// Returns a [`Watcher`] for this socket's direct addresses.
     ///
     /// The [`Socket`] continuously monitors the direct addresses, the network addresses

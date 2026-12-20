@@ -2286,26 +2286,8 @@ impl UdpFastPath {
         let c = &mut self.cands[idx];
         c.rtt = Some(c.rtt.map_or(sample, |r| (r * 3 + sample) / 4));
         c.last_rx = Some(now);
-        match self.cur {
-            None => self.activate(idx, now, url),
-            Some(i) if i != idx => {
-                if let (Some(new), Some(old)) = (self.cands[idx].rtt, self.cands[i].rtt)
-                    && clearly_faster(new, old)
-                {
-                    self.cur = Some(idx);
-                    self.cur_since = now;
-                    self.send_ready(idx, now);
-                    info!(
-                        %url,
-                        from = %self.cands[i].addr,
-                        to = %self.cands[idx].addr,
-                        ?old,
-                        ?new,
-                        "relay UDP data channel moved to the faster IP family"
-                    );
-                }
-            }
-            Some(_) => {}
+        if self.cur.is_none() {
+            self.activate(idx, now, url);
         }
     }
 
@@ -2440,12 +2422,6 @@ impl UdpFastPath {
         }
         (sent, false)
     }
-}
-
-/// Whether RTT `new` beats `old` by enough (20% and 5 ms) to move the UDP path.
-#[cfg(not(wasm_browser))]
-fn clearly_faster(new: Duration, old: Duration) -> bool {
-    new + Duration::from_millis(5) < old && new * 5 < old * 4
 }
 
 #[cfg(test)]

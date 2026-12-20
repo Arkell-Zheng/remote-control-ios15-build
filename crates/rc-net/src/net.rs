@@ -3,7 +3,7 @@
 
 use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
-    sync::{Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -13,6 +13,7 @@ use iroh::{
 };
 
 pub use iroh::endpoint::PathId;
+use noq_proto::congestion::Bbr3Config;
 use rc_proto::proto::ALPN;
 use crate::select::same_relay;
 
@@ -230,35 +231,21 @@ const KEEP_ALIVE: Duration = Duration::from_secs(1);
 pub const MEET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MEET_KEEP_ALIVE: Duration = Duration::from_secs(12);
 
-/// BBR (phase 0: far less queueing than Cubic on WiFi) kept from collapsing
-/// on a still screen (see `cc`), and a datagram queue that never drops a key frame.
-/// Desktop sessions (and only they: an idle lobby link would ping all day) also
-/// get fast direct-path failover, so a dead direct path hands over to the
-/// relay in about 2 s (see `vendor/iroh/PATCHES.md`).
+/// Session transport with native BBRv3 and the desktop ALPN's fast direct-path failover.
 pub fn transport_config() -> QuicTransportConfig {
-    transport(IDLE_TIMEOUT, KEEP_ALIVE, crate::cc::factory())
-}
-
-/// Session transport whose pacing is independent of the node's live setting.
-pub fn transport_config_with_pacing_gain(gain: f64) -> QuicTransportConfig {
-    transport(IDLE_TIMEOUT, KEEP_ALIVE, crate::cc::factory_with_pacing_gain(gain))
+    transport(IDLE_TIMEOUT, KEEP_ALIVE)
 }
 
 /// For the lobby endpoint, see [`MEET_IDLE_TIMEOUT`].
 pub fn meet_transport_config() -> QuicTransportConfig {
-    meet_transport_config_with_floor(crate::cc::Floor::new())
+    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE)
 }
 
-/// For the lobby endpoint, sharing an explicit per-endpoint congestion floor handle.
-pub fn meet_transport_config_with_floor(floor: crate::cc::Floor) -> QuicTransportConfig {
-    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE, crate::cc::factory_with_floor(floor))
-}
-
-fn transport(idle: Duration, keep_alive: Duration, factory: std::sync::Arc<crate::cc::Factory>) -> QuicTransportConfig {
+fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
     iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
     QuicTransportConfig::builder()
         .initial_rtt(Duration::from_millis(150))
-        .congestion_controller_factory(factory)
+        .congestion_controller_factory(Arc::new(Bbr3Config::default()))
         .datagram_send_buffer_size(SEND_BUFFER)
         .max_idle_timeout(Some(IdleTimeout::try_from(idle).expect("a few seconds fit")))
         .keep_alive_interval(keep_alive)
@@ -1038,13 +1025,25 @@ mod tests {
     }
 
     #[test]
-    fn transport_configs_build_with_explicit_and_default_floors() {
-        let _ = transport_config();
-        let _ = meet_transport_config();
-        let floor = crate::cc::Floor::new();
-        floor.set(12e6, 20);
-        let _ = meet_transport_config_with_floor(floor.clone());
-        floor.clear();
+    fn session_and_lobby_transports_use_native_bbr3() {
+        use iroh::endpoint::{RelayMode, presets};
+        use noq_proto::congestion::Bbr3;
+
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let builder = || Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+                .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
+            let session = builder().transport_config(transport_config()).bind().await.unwrap();
+            let lobby = builder().transport_config(meet_transport_config())
+                .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+            let addr = EndpointAddr::new(lobby.id()).with_ip_addr(lobby.bound_sockets()[0]);
+            let (outgoing, incoming) = tokio::join!(session.connect(addr, ALPN), async {
+                lobby.accept().await.unwrap().await.unwrap()
+            });
+            for conn in [outgoing.unwrap(), incoming] {
+                let controller = conn.congestion_state(PathId::ZERO).unwrap();
+                assert!(controller.into_any().is::<Bbr3>());
+            }
+        });
     }
 
     #[test]

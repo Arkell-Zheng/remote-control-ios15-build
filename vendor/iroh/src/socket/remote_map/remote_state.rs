@@ -391,8 +391,8 @@ impl RemoteStateActor {
                 _ = path_ping.tick(), if self.connections.values().any(|c| c.fast_failover) => {
                     self.ping_paths();
                 }
-                // Sessions only: a lobby-only remote keeps event-driven selection.
-                _ = reselect.tick(), if self.connections.values().any(|c| c.fast_failover) => {
+                // Sessions only: a lobby-only or server-only remote keeps event-driven selection.
+                _ = reselect.tick(), if self.connections.values().any(|c| c.fast_failover && c.is_client) => {
                     reselect_ticks = reselect_ticks.wrapping_add(1);
                     self.reselect(reselect_ticks);
                 }
@@ -460,6 +460,19 @@ impl RemoteStateActor {
             RemoteStateMessage::ClearIpAddrs(tx) => {
                 self.handle_msg_clear_ip_addrs(tx);
             }
+            RemoteStateMessage::NominatePath {
+                conn_id,
+                active_path_id,
+                keep_backup_path_id,
+                reply,
+            } => {
+                let ok = self.handle_msg_nominate_path(
+                    ConnId(conn_id),
+                    active_path_id,
+                    keep_backup_path_id,
+                );
+                let _ = reply.send(ok);
+            }
         }
     }
 
@@ -516,6 +529,7 @@ impl RemoteStateActor {
                 fast_failover: fast,
                 is_client,
                 _fast_guard: fast.then(crate::socket::FastConnGuard::new),
+                nominated: None,
             })
             .into_mut();
 
@@ -731,6 +745,46 @@ impl RemoteStateActor {
             .last_resolve_addrs
             .retain(|a| !matches!(a, transports::Addr::Ip(_)) || self.state.paths.is_open(a));
         let _ = tx.send(());
+    }
+
+    /// remote-control patch: applies a connection-scoped path nomination on a `fast_failover`
+    /// connection, setting `active_path_id` to `Available` and all other open paths to `Backup`
+    /// without disturbing sibling connections or closing `keep_backup_path_id`.
+    fn handle_msg_nominate_path(
+        &mut self,
+        conn_id: ConnId,
+        active_path_id: PathId,
+        keep_backup_path_id: Option<PathId>,
+    ) -> bool {
+        let Some(conn_state) = self.connections.get_mut(&conn_id) else {
+            return false;
+        };
+        if !conn_state.fast_failover || conn_state.closing_paths.contains(&active_path_id) {
+            return false;
+        }
+        let Some(active_4tuple) = conn_state.paths.get(&active_path_id).cloned() else {
+            return false;
+        };
+        let Some(conn) = conn_state.handle.upgrade() else {
+            return false;
+        };
+        conn_state.nominated = Some((active_path_id, keep_backup_path_id));
+        for (&path_id, _) in &conn_state.paths {
+            if conn_state.closing_paths.contains(&path_id) {
+                continue;
+            }
+            let Some(path) = conn.path(path_id) else {
+                continue;
+            };
+            let status = if path_id == active_path_id {
+                PathStatus::Available
+            } else {
+                PathStatus::Backup
+            };
+            let _ = path.set_status(status);
+        }
+        conn_state.path_state.record_selected(&active_4tuple);
+        true
     }
 
     fn handle_connection_close(&mut self, conn_id: ConnId, closed: Closed) {
@@ -988,6 +1042,17 @@ impl RemoteStateActor {
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
+            if let Some((active_id, _)) = conn_state.nominated {
+                if conn_state.paths.contains_key(&active_id)
+                    && !conn_state.closing_paths.contains(&active_id)
+                {
+                    continue;
+                }
+                conn_state.nominated = None;
+            }
+            if conn_state.fast_failover && !conn_state.is_client {
+                continue;
+            }
             let effective = self
                 .state
                 .effective_selected_for_conn(conn_state.fast_failover)
@@ -1410,7 +1475,13 @@ impl State {
             self.scheduled_holepunch = None;
         }
 
-        self.set_path_status(conn_id, conn_state.fast_failover, path, &network_path);
+        if conn_state.nominated.is_some()
+            || (conn_state.fast_failover && !conn_state.is_client && conn_state.paths.len() > 1)
+        {
+            let _ = path.set_status(PathStatus::Backup);
+        } else {
+            self.set_path_status(conn_id, conn_state.fast_failover, path, &network_path);
+        }
         self.paths
             .insert_open_path(network_path.remote(), Source::Connection);
         Some(network_path)
@@ -1695,6 +1766,14 @@ pub(crate) enum RemoteStateMessage {
     /// remote-control patch: drops all non-open cached IP paths (keeping relays and any
     /// currently open IP path) and acknowledges once applied.
     ClearIpAddrs(oneshot::Sender<()>),
+    /// remote-control patch: applies a connection-scoped path nomination on a `fast_failover`
+    /// connection without affecting sibling connections.
+    NominatePath {
+        conn_id: usize,
+        active_path_id: PathId,
+        keep_backup_path_id: Option<PathId>,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 enum HolepunchOutcome {
@@ -1799,6 +1878,9 @@ struct ConnectionState {
     /// remote-control patch: per open path, its received datagram count and when it
     /// last changed ([`DEAD_PATH_AFTER`]).
     heard: FxHashMap<PathId, (u64, Instant)>,
+    /// remote-control patch: active path nomination `(active, keep_backup)` owned by the
+    /// session's path referee; isolates this connection from remote-wide `selected_path`.
+    nominated: Option<(PathId, Option<PathId>)>,
 }
 
 /// The ALPN `conn` negotiated.
