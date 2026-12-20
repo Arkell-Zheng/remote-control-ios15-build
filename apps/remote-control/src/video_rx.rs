@@ -16,6 +16,10 @@ use crate::proto::Msg;
 pub struct RxCounters {
     pub frames: u64,
     pub bytes: u64,
+    /// Video shard bytes entering assembly (excludes audio/probe/keepalives).
+    pub rx_shard_bytes: u64,
+    /// Non-empty reordered pictures handed to the decode queue.
+    pub ready_frames: u64,
     pub recovered: u64,
     pub key_requests: u64,
     pub lost: u64,
@@ -154,7 +158,11 @@ async fn run_reader(
         conn,
         ctrl,
         |f| {
+            let non_empty = !f.data.is_empty();
             if !frames.push_inner(Some(generation), f) { return FramePush::Closed; }
+            if non_empty {
+                counters.lock().unwrap().ready_frames += 1;
+            }
             if let Some(flag) = first.take() { flag.store(true, Ordering::Relaxed); }
             FramePush::Queued
         },
@@ -171,10 +179,11 @@ async fn run_reader(
             drop
         },
         |sample| match sample {
-            Sample::Shard(h) => {
-                if h.index == 0 || h.index == h.data {
+            Sample::Shard(h, len) => {
+                {
                     let mut k = counters.lock().unwrap();
-                    if h.data >= k.largest {
+                    k.rx_shard_bytes += len as u64;
+                    if (h.index == 0 || h.index == h.data) && h.data >= k.largest {
                         k.largest = h.data;
                         k.fec_pct = h.parity as u32 * 100 / h.data.max(1) as u32;
                     }

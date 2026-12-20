@@ -456,7 +456,7 @@ impl Socket {
     /// If `None`, then we are not connected to any relay endpoints.
     pub(crate) fn my_relay(&self) -> Option<RelayUrl> {
         self.local_addr().into_iter().find_map(|a| {
-            if let transports::Addr::Relay(url, _) = a {
+            if let transports::Addr::Relay(url, _, _) = a {
                 Some(url)
             } else {
                 None
@@ -579,7 +579,7 @@ impl Socket {
             addrs
                 .into_iter()
                 .filter_map(|addr| {
-                    if let transports::Addr::Relay(url, _) = addr {
+                    if let transports::Addr::Relay(url, _, _) = addr {
                         Some(url)
                     } else {
                         None
@@ -719,7 +719,7 @@ impl Socket {
                 transports::Addr::Ip(SocketAddr::V6(..)) => {
                     self.metrics.socket.recv_data_ipv6.inc_by(noq_meta.len as _);
                 }
-                transports::Addr::Relay(src_url, src_node) => {
+                transports::Addr::Relay(src_url, src_node, carrier) => {
                     self.metrics
                         .socket
                         .recv_data_relay
@@ -729,7 +729,7 @@ impl Socket {
                     let mapped_addr = self
                         .mapped_addrs
                         .relay_addrs
-                        .get(&(src_url.clone(), *src_node));
+                        .get(&(src_url.clone(), *src_node, *carrier));
                     noq_meta.addr = mapped_addr.private_socket_addr();
                 }
                 transports::Addr::Custom(remote) => {
@@ -1007,8 +1007,10 @@ impl EndpointInner {
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
 
+        let my_relay = HomeRelayWatch::default();
+        let udp_relays = my_relay.udp_relays.clone();
         let relay_actor_config = RelayActorConfig {
-            my_relay: HomeRelayWatch::default(),
+            my_relay,
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
@@ -1059,7 +1061,7 @@ impl EndpointInner {
 
         let direct_addrs = DiscoveredDirectAddrs::default();
 
-        let remote_map = {
+        let mut remote_map = {
             RemoteMap::new(
                 metrics.socket.clone(),
                 direct_addrs.addrs.watch(),
@@ -1070,6 +1072,7 @@ impl EndpointInner {
             )
         };
 
+        remote_map.mapped_addrs.udp_relays = udp_relays;
         let home_relay_watch = transports.home_relay_watch();
 
         let sock = Arc::new(Socket {

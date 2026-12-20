@@ -23,7 +23,7 @@ pub enum FramePush {
 
 /// Synchronous taps for tracing and counters, not a second media queue.
 pub enum Sample {
-    Shard(ShardHeader),
+    Shard(ShardHeader, usize),
     Complete(u32),
     Picture { frame: u32, host_us: u32, bytes: usize, recovered: bool },
     Recovered(Duration, Option<Duration>),
@@ -61,7 +61,7 @@ impl Pictures {
                 None
             };
             self.ro.on_shard_meta(h.frame, h.index, h.data, key_hint, now);
-            sample(Sample::Shard(h));
+            sample(Sample::Shard(h, datagram.len()));
         }
         let Some(c) = self.asm.push(datagram, now) else { return };
         sample(Sample::Complete(c.frame));

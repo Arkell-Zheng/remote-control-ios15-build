@@ -27,6 +27,72 @@ pub fn parity_count(data: usize, parity_pct: u32, min_parity: u16) -> usize {
     (data * parity_pct as usize).div_ceil(100).max(min_parity as usize).min(MAX_DATA_SHARDS)
 }
 
+/// Exact application-datagram geometry for one frame, including shard headers and padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardLayout {
+    frame_len: u32,
+    k: usize,
+    shard_size: usize,
+    m: usize,
+}
+
+impl ShardLayout {
+    /// Data-only layout. The MTU includes the shard header; RS payloads must be even.
+    pub fn new(frame_len: usize, max_datagram: usize) -> Self {
+        assert!(max_datagram >= SHARD_HDR + 2, "datagram too small");
+        let max_payload = (max_datagram - SHARD_HDR) & !1;
+        let k = frame_len.div_ceil(max_payload).max(1);
+        assert!(k <= MAX_DATA_SHARDS, "frame too large");
+        let frame_len = u32::try_from(frame_len).expect("frame length must fit the wire header");
+        let shard_size = (frame_len as usize).div_ceil(k).max(2).next_multiple_of(2);
+        Self { frame_len, k, shard_size, m: 0 }
+    }
+
+    fn with_parity(mut self, count: usize) -> Self {
+        self.m = count.min(MAX_DATA_SHARDS).min(u16::MAX as usize - self.k);
+        self
+    }
+
+    pub fn data_shards(self) -> usize { self.k }
+    pub fn parity_shards(self) -> usize { self.m }
+    pub fn shard_size(self) -> usize { self.shard_size }
+    pub fn datagram_size(self) -> usize { SHARD_HDR + self.shard_size }
+    pub fn wire_bytes(self) -> usize { (self.k + self.m) * self.datagram_size() }
+}
+
+/// Buys whole repair datagrams from explicit per-frame byte grants, never from elapsed time.
+pub struct ParityBudget {
+    window: Duration,
+    // Timestamp of the oldest unspent grant. Adding bytes must not renew old credit.
+    carry: Option<(Instant, usize)>,
+}
+
+impl ParityBudget {
+    pub fn new(playout_window: Duration) -> Self {
+        Self { window: playout_window, carry: None }
+    }
+
+    /// A zero grant disables repair and clears credit. Keep only sub-datagram change:
+    /// full packets in excess of the RS/wire caps cannot be banked for another frame.
+    pub fn allocate(&mut self, layout: ShardLayout, bytes: usize, now: Instant) -> ShardLayout {
+        let previous = self.carry.take();
+        if bytes == 0 {
+            return layout.with_parity(0);
+        }
+        let (since, credit) = previous.filter(|(at, _)| now.duration_since(*at) < self.window)
+            .unwrap_or((now, 0));
+        let available = bytes.saturating_add(credit);
+        let cost = layout.datagram_size();
+        let layout = layout.with_parity(available / cost);
+        let change = available % cost;
+        if change != 0 {
+            let oldest = if layout.m * cost >= credit { now } else { since };
+            self.carry = Some((oldest, change));
+        }
+        layout
+    }
+}
+
 /// Equal-length wire datagrams in frame order, all backed by one allocation.
 pub struct EncodedFrame {
     pub slab: Vec<u8>,
@@ -91,15 +157,23 @@ impl FrameEncoder {
         parity_pct: u32,
         min_parity: u16,
     ) -> EncodedFrame {
-        assert!(max_datagram >= SHARD_HDR + 2, "datagram too small");
         let total_len = header.len().checked_add(body.len()).expect("frame length overflow");
-        // The Reed-Solomon library needs shard sizes that are a multiple of 2.
-        let max_shard = (max_datagram - SHARD_HDR) & !1;
-        let k = total_len.div_ceil(max_shard).max(1);
-        assert!(k <= MAX_DATA_SHARDS, "frame too large");
-        let shard_len = (total_len.div_ceil(k).max(2) + 1) & !1;
-        let m = parity_count(k, parity_pct, min_parity).min(u16::MAX as usize - k);
+        let layout = ShardLayout::new(total_len, max_datagram);
+        let layout = layout.with_parity(parity_count(layout.k, parity_pct, min_parity));
+        self.encode_frame_parts_with_layout(frame, header, body, layout)
+    }
 
+    /// Encodes with the exact layout charged by the caller's byte ledger.
+    pub fn encode_frame_parts_with_layout(
+        &mut self,
+        frame: u32,
+        header: &[u8],
+        body: &[u8],
+        layout: ShardLayout,
+    ) -> EncodedFrame {
+        let total_len = layout.frame_len as usize;
+        assert_eq!(header.len().checked_add(body.len()), Some(total_len), "layout is for a different frame length");
+        let (k, m, shard_len) = (layout.k, layout.m, layout.shard_size);
         let mut rs = if m > 0 {
             if self.rs.as_mut().is_none_or(|rs| rs.reset(k, m, shard_len).is_err()) {
                 self.rs = Some(ReedSolomonEncoder::new(k, m, shard_len).expect("shard counts and sizes are valid"));
@@ -109,8 +183,8 @@ impl FrameEncoder {
             None
         };
 
-        let pkt_len = SHARD_HDR + shard_len;
-        let mut slab = Vec::with_capacity((k + m) * pkt_len);
+        let pkt_len = layout.datagram_size();
+        let mut slab = Vec::with_capacity(layout.wire_bytes());
         for i in 0..k {
             ShardHeader {
                 frame,
@@ -466,6 +540,94 @@ mod tests {
 
     fn frame_bytes(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 7 + 3) as u8).collect()
+    }
+
+    #[test]
+    fn layout_matches_integer_wire_cost_for_every_size_and_share() {
+        let now = Instant::now();
+        for n in 1usize..=4096 {
+            for mtu in [1200, 1201] {
+                let max_payload = (mtu - SHARD_HDR) / 2 * 2;
+                // Exercise N both as a byte length and as a data shard count.
+                for len in [n, n * max_payload - 1] {
+                    let k = 1 + (len - 1) / max_payload;
+                    let shard_size = 2 * len.div_ceil(2 * k);
+                    let cost = SHARD_HDR + shard_size;
+                    assert!(cost <= mtu && shard_size * k >= len);
+                    for pct in [0, 10, 25, 100] {
+                        let bytes = k * cost * pct / 100;
+                        let layout = ParityBudget::new(Duration::from_millis(40))
+                            .allocate(ShardLayout::new(len, mtu), bytes, now);
+                        assert_eq!((layout.data_shards(), layout.shard_size()), (k, shard_size));
+                        assert_eq!(layout.datagram_size(), cost);
+                        assert_eq!(layout.parity_shards(), k * pct / 100);
+                        assert_eq!(layout.wire_bytes(), (k + k * pct / 100) * cost);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paid_layout_matches_real_rs_slab_and_recovers() {
+        let now = Instant::now();
+        let mut encoder = FrameEncoder::new();
+        let header = [0x5a; 9];
+        for (body_len, pct) in [(991, 100), (1_048_576, 25), (4096, 0)] {
+            let body = frame_bytes(body_len);
+            let len = header.len() + body.len();
+            let data_only = ShardLayout::new(len, 1200);
+            let layout = ParityBudget::new(Duration::from_millis(40))
+                .allocate(data_only, data_only.wire_bytes() * pct / 100, now);
+            let encoded = encoder.encode_frame_parts_with_layout(7, &header, &body, layout);
+            assert_eq!(encoded.slab.len(), layout.wire_bytes());
+            assert_eq!(encoded.iter().count(), layout.data_shards() + layout.parity_shards());
+            let mut asm = Assembler::new(Duration::from_secs(1));
+            let mut complete = None;
+            for (i, pkt) in encoded.iter().enumerate() {
+                let (h, payload) = ShardHeader::parse(pkt).unwrap();
+                assert_eq!((h.frame, h.index as usize, h.frame_len as usize), (7, i, len));
+                assert_eq!((h.data as usize, h.parity as usize), (layout.k, layout.m));
+                assert_eq!(payload.len(), layout.shard_size());
+                if !(pct > 0 && i == 0) {
+                    if let Some(c) = asm.push(pkt, now) { complete = Some(c); }
+                }
+            }
+            let completed = complete.unwrap();
+            assert_eq!(completed.recovered, pct > 0);
+            assert_eq!(completed.data.split_at(header.len()), (header.as_slice(), body.as_slice()));
+        }
+    }
+
+    #[test]
+    fn repair_credit_expires_without_banking_idle_time_or_refreshing_old_change() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let layout = ShardLayout::new(1000, 1200);
+        let cost = layout.datagram_size();
+        let mut budget = ParityBudget::new(ms(10));
+        assert_eq!(budget.allocate(layout, cost - 2, t).m, 0);
+        assert_eq!(budget.allocate(layout, 1, t + ms(9)).m, 0);
+        assert_eq!(budget.allocate(layout, 1, t + ms(10)).m, 0, "first grant expired");
+        assert_eq!(budget.allocate(layout, cost - 1, t + ms(11)).m, 1);
+        assert_eq!(budget.allocate(layout, cost - 1, t + ms(12)).m, 0);
+        assert_eq!(budget.allocate(layout, 1, t + ms(5000)).m, 0, "idle time earns no credit");
+        // Even a smaller packet that the change could buy must not get FEC on a zero grant.
+        assert_eq!(budget.allocate(layout, cost - 2, t + ms(5001)).m, 0);
+        assert_eq!(budget.allocate(ShardLayout::new(1, 1200), 0, t + ms(5002)).m, 0);
+        assert_eq!(budget.allocate(layout, 1, t + ms(5003)).m, 0);
+    }
+
+    #[test]
+    fn capped_repair_does_not_bank_whole_shards() {
+        let layout = ShardLayout::new(65_536, SHARD_HDR + 2);
+        let cost = layout.datagram_size();
+        let mut budget = ParityBudget::new(Duration::from_millis(40));
+        let t = Instant::now();
+        let capped = budget.allocate(layout, 40_000 * cost + 1, t);
+        assert_eq!((capped.k, capped.m), (32_768, 32_767));
+        assert_eq!(budget.allocate(layout, cost - 2, t).m, 0);
+        assert_eq!(budget.allocate(layout, 1, t).m, 1);
     }
 
     #[test]

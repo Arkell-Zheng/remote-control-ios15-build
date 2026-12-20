@@ -54,7 +54,7 @@ pub use super::socket::{
         Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream, RemoteInfo,
         TransportAddrInfo, TransportAddrUsage,
     },
-    transports::LocalTransportAddr,
+    transports::{LocalTransportAddr, RelayCarrier},
 };
 #[cfg(wasm_browser)]
 use crate::address_lookup::PkarrResolver;
