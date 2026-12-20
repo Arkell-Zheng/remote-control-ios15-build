@@ -560,6 +560,10 @@ pub enum Msg {
     MouseMove { x: u16, y: u16 },
     /// 0 left, 1 right, 2 middle, 3 back, 4 forward.
     MouseButton { button: u8, down: bool },
+    /// Viewer -> host: left-button up for a confirmed tap, identified by a nonzero sequence.
+    ImeTapUp { seq: u32 },
+    /// Host -> viewer: reply to that tap. Zero field means a confirmed non-input target.
+    ImeTarget { seq: u32, field: u32 },
     /// Wheel delta in WHEEL_DELTA units (120 per notch).
     Wheel { delta: i16, horizontal: bool },
     /// Set-1 scan code; 0xE0xx for extended keys.
@@ -1067,6 +1071,8 @@ impl Msg {
             Msg::LockState { .. } => 97,
             Msg::UnlockResult { .. } => 98,
             Msg::SetCodec { .. } => 99,
+            Msg::ImeTapUp { .. } => 100,
+            Msg::ImeTarget { .. } => 101,
         }
     }
 
@@ -1080,7 +1086,8 @@ impl Msg {
     /// Appends one complete frame directly into `dst` without a temporary Vec.
     pub fn append_encoded(&self, dst: &mut Vec<u8>) {
         let reserve = match self {
-            Msg::MouseMove { .. } | Msg::MouseDelta { .. } | Msg::InputTick { .. } => 9,
+            Msg::MouseMove { .. } | Msg::MouseDelta { .. } | Msg::InputTick { .. } | Msg::ImeTapUp { .. } => 9,
+            Msg::ImeTarget { .. } => 13,
             Msg::Key { .. } | Msg::Wheel { .. } => 8,
             Msg::MouseButton { .. } => 7,
             Msg::Pen { .. } => 15,
@@ -1115,6 +1122,11 @@ impl Msg {
             }
             Msg::MouseMove { x, y } | Msg::Probe { x, y } | Msg::ProbeReply { x, y } => {
                 w.u16(*x).u16(*y);
+            }
+            Msg::ImeTapUp { seq } | Msg::ImeTarget { seq, .. } => {
+                assert_ne!(*seq, 0, "zero IME sequence is reserved for local reset");
+                w.u32(*seq);
+                if let Msg::ImeTarget { field, .. } = self { w.u32(*field); }
             }
             Msg::MouseButton { button, down } => {
                 w.u8(*button).u8(*down as u8);
@@ -1613,6 +1625,13 @@ impl Msg {
                 yuv444: r.u8()? != 0,
                 epoch: r.u32()?,
             },
+            100 | 101 => {
+                let seq = r.u32()?;
+                if seq == 0 { bail!("zero IME sequence"); }
+                let msg = if tag == 100 { Msg::ImeTapUp { seq } } else { Msg::ImeTarget { seq, field: r.u32()? } };
+                if !r.0.is_empty() { bail!("trailing IME frame bytes"); }
+                msg
+            }
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1621,6 +1640,29 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_wire_contract() {
+        let seq = 0x8123_4567;
+        for (msg, frame) in [
+            (Msg::ImeTapUp { seq }, vec![0, 0, 0, 5, 100, 0x81, 0x23, 0x45, 0x67]),
+            (Msg::ImeTarget { seq, field: 0xfedc_ba98 }, vec![0, 0, 0, 9, 101, 0x81, 0x23, 0x45, 0x67, 0xfe, 0xdc, 0xba, 0x98]),
+            (Msg::ImeTarget { seq, field: 0 }, vec![0, 0, 0, 9, 101, 0x81, 0x23, 0x45, 0x67, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(msg.encode(), frame);
+            let mut body = frame[4..].to_vec();
+            assert_eq!(Msg::decode(&body).unwrap(), msg);
+            for n in 0..body.len() { assert!(Msg::decode(&body[..n]).is_err()); }
+            body.push(0);
+            assert!(Msg::decode(&body).is_err());
+            body.pop();
+            body[1..5].fill(0);
+            assert!(Msg::decode(&body).is_err());
+        }
+        for msg in [Msg::ImeTapUp { seq: 0 }, Msg::ImeTarget { seq: 0, field: 0 }] {
+            assert!(std::panic::catch_unwind(|| msg.encode()).is_err());
+        }
+    }
 
     #[test]
     fn vdisplay_memory_hello_preserves_legacy_privacy_and_bounds_the_list() {

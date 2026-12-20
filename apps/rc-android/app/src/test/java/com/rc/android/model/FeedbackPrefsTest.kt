@@ -21,6 +21,7 @@ class FeedbackPrefsTest {
         assertTrue(prefs.showScrollWheel)
         assertTrue(prefs.showPanWheel)
         assertTrue(prefs.threeFingerAutoIme)
+        assertFalse(prefs.tapTextAutoIme)
         assertFalse(prefs.hasHoldCueWarning())
     }
 
@@ -57,6 +58,7 @@ class FeedbackPrefsTest {
             showScrollWheel = false,
             showPanWheel = false,
             threeFingerAutoIme = false,
+            tapTextAutoIme = true,
         )
         val restored = FeedbackPrefs.fromPrefMap(custom.toPrefMap())
         assertEquals(custom, restored)
@@ -86,6 +88,17 @@ class FeedbackPrefsTest {
         assertEquals("false", saved[FeedbackPrefs.KEY_THREE_FINGER_AUTO_IME])
         assertEquals(off, FeedbackPrefs.fromPrefMap(saved))
         assertEquals(defaults, FeedbackPrefs.fromPrefMap(saved - FeedbackPrefs.KEY_THREE_FINGER_AUTO_IME))
+    }
+
+    @Test
+    fun tapTextAutoImeToggleRoundTripsAndResets() {
+        val defaults = FeedbackPrefs()
+        assertFalse(defaults.tapTextAutoIme)
+        val on = defaults.copy(tapTextAutoIme = true)
+        val saved = on.toPrefMap()
+        assertEquals("true", saved[FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME])
+        assertEquals(on, FeedbackPrefs.fromPrefMap(saved))
+        assertEquals(defaults, FeedbackPrefs.fromPrefMap(saved - FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME))
     }
 
     @Test

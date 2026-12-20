@@ -1904,7 +1904,8 @@ type DisplayRect = crate::macsys::Rect;
 enum InjectCmd {
     Move { display: DisplayRect, x: u16, y: u16 },
     MouseDelta { display: DisplayRect, dx: i16, dy: i16 },
-    Button { display: DisplayRect, button: u8, down: bool },
+    Button { display: DisplayRect, button: u8, down: bool,
+        #[cfg(windows)] seq: Option<u32>, #[cfg(windows)] screen: Option<crate::ime_target::Screen> },
     Touch { display: DisplayRect, frame: crate::proto::TouchFrame, rejection: Option<&'static str> },
     CancelTouch(&'static str),
     Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
@@ -1956,6 +1957,14 @@ fn select_monitor(sh: &PipeShared, index: u8) -> Result<bool> {
 fn mac_input_ready(sh: &PipeShared, generation: u64, revision: Option<u64>) -> bool {
     revision.is_some() && !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation)
         && crate::monitors::ready(&sh.monitors, generation) == revision
+}
+
+// Non-Windows hosts discard the ticket but still authorize and inject the real up.
+fn normalize_ime_up(msg: Msg) -> (Msg, Option<u32>) {
+    match msg {
+        Msg::ImeTapUp { seq } => (Msg::MouseButton { button: 0, down: false }, Some(seq)),
+        other => (other, None),
+    }
 }
 
 // Default-deny new control messages for a view-only session. Host maintenance
@@ -2425,6 +2434,10 @@ async fn control_loop(
     let touch_output = sh.clone();
     #[cfg(windows)]
     let inject_tag = crate::keys::connection_inject_tag(peer_id, conn)?;
+    #[cfg(windows)]
+    let ime_session = Arc::new(crate::ime_target::Session::new(conn.clone(), sh.clone(), privacy.clone(), sampled.clone()));
+    #[cfg(windows)]
+    let ime = Arc::downgrade(&ime_session);
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         #[cfg(windows)]
         let mut inj = Injector::new(init_display).with_extra_info(inject_tag);
@@ -2446,6 +2459,8 @@ async fn control_loop(
         let mut last_touch_check = Instant::now();
         #[cfg(windows)]
         let mut input_generation = touch_output.output.generation();
+        #[cfg(windows)]
+        let mut left_down = None;
         loop {
             // While fingers are held Windows may switch desktops with no more packets from the tablet.
             // Outside an active gesture the input thread remains fully asleep.
@@ -2482,6 +2497,7 @@ async fn control_loop(
                 let _ = revision;
                 let current = touch_output.output.generation();
                 if input_generation != current {
+                    left_down = None;
                     inj.release_all("display_changed");
                     inj.refresh_virtual_desktop(true);
                     if let Some(gp) = &mut gamepad_host { gp.release_all(); }
@@ -2522,7 +2538,7 @@ async fn control_loop(
                     inj.set_display(display);
                     inj.move_delta(dx, dy);
                 }
-                InjectCmd::Button { display, button, down } => {
+                InjectCmd::Button { display, button, down, #[cfg(windows)] seq, #[cfg(windows)] screen } => {
                     inj.set_display(display);
                     // A tap from a touch viewer (one that watches windows) moves the
                     // pointer and clicks at once: let the app see the hover first.
@@ -2530,6 +2546,25 @@ async fn control_loop(
                     if want_windows && button == 0 && down && last_move_at.elapsed() < Duration::from_millis(8) {
                         std::thread::sleep(Duration::from_millis(6));
                     }
+                    #[cfg(windows)]
+                    {
+                        // The real up is unconditional; probe failures can only suppress the IME hint.
+                        let before = seq.and(left_down.as_ref()).filter(|held| Some(*held) == screen.as_ref())
+                            .and_then(|held| held.point());
+                        let inserted = inj.button(button, down);
+                        if button == 0 {
+                            let current = screen.filter(|s| ime.upgrade().is_some_and(|ctx| ctx.matches(s)));
+                            if down {
+                                left_down = current.filter(|_| inserted);
+                            } else if let Some(s) = crate::ime_target::paired(&mut left_down, current, inserted)
+                                && let (Some(seq), Some(point)) = (seq, before)
+                                && s.point() == Some(point)
+                            {
+                                crate::ime_target::submit(ime.clone(), s, point, seq);
+                            }
+                        }
+                    }
+                    #[cfg(not(windows))]
                     inj.button(button, down);
                 }
                 InjectCmd::Pen { display, phase, x, y, pressure, tilt_x, tilt_y, flags } => {
@@ -2562,6 +2597,8 @@ async fn control_loop(
                     let _ = reply.send(crate::winlist::enumerate(&monitors));
                 }
                 InjectCmd::ReleaseAll { display, reason } => {
+                    #[cfg(windows)]
+                    { left_down = None; }
                     inj.set_display(display);
                     inj.release_all(reason);
                     if let Some(gp) = &mut gamepad_host { gp.release_all(); }
@@ -2641,6 +2678,7 @@ async fn control_loop(
             Ok(m) => m,
             Err(e) => break Err(e),
         };
+        let (msg, _ime_seq) = normalize_ime_up(msg);
         // Only a received peer message renews touch liveness, not a local UPDATE.
         *touch_peer_deadline.lock().unwrap() = Instant::now() + TOUCH_PEER_TIMEOUT;
         if !host_message_allowed(&msg, read_only, allow_privacy) {
@@ -2700,7 +2738,13 @@ async fn control_loop(
         let display = *sh.display.lock().unwrap();
         // A queued input command cannot cross a privacy fence, even if the
         // injector wakes only after the display is visible again.
-        let send_input = |cmd| inj_tx.send((generation, revision, cmd));
+        let send_input = |cmd| {
+            #[cfg(windows)]
+            if matches!(cmd, InjectCmd::CancelTouch(_) | InjectCmd::ReleaseAll { .. }) {
+                ime_session.invalidate();
+            }
+            inj_tx.send((generation, revision, cmd))
+        };
         match msg {
             Msg::InputTick { ms } => {
                 let recv_ms = guard_epoch.elapsed().as_millis() as u64;
@@ -2735,7 +2779,11 @@ async fn control_loop(
             Msg::MouseButton { button, down } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
-                    let _ = send_input(InjectCmd::Button { display, button, down });
+                    let _ = send_input(InjectCmd::Button { display, button, down,
+                        #[cfg(windows)] seq: _ime_seq,
+                        #[cfg(windows)] screen: (button == 0 && (down || _ime_seq.is_some()))
+                            .then(|| ime_session.screen(generation, display)).flatten(),
+                    });
                 }
             }
             Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => {
@@ -3137,6 +3185,8 @@ async fn control_loop(
             display.map_err(anyhow::Error::from).and_then(|r| r)
         }
     };
+    #[cfg(windows)]
+    ime_session.close();
     drop(inj_tx);
     let _ = tokio::task::spawn_blocking(move || inj_thread.join()).await;
     // The viewer closing its window ends the stream; that is a normal exit.
@@ -3257,6 +3307,16 @@ mod tests {
                 assert_eq!(probes, 1);
             }
         }
+    }
+
+    #[test]
+    fn ime_target_normalized_up_still_requires_write_access() {
+        let (up, ticket) = super::normalize_ime_up(Msg::ImeTapUp { seq: 17 });
+        assert!(matches!(up, Msg::MouseButton { button: 0, down: false }));
+        assert_eq!(ticket, Some(17));
+        assert!(!host_message_allowed(&up, true, true));
+        assert!(host_message_allowed(&up, false, false));
+        assert!(super::normalize_ime_up(up).1.is_none());
     }
 
     #[test]

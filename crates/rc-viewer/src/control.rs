@@ -12,6 +12,7 @@ pub fn is_common_input(m: &Msg) -> bool {
         Msg::MouseMove { .. }
             | Msg::MouseDelta { .. }
             | Msg::MouseButton { .. }
+            | Msg::ImeTapUp { .. }
             | Msg::Pen { .. }
             | Msg::Wheel { .. }
             | Msg::Key { .. }
@@ -254,5 +255,14 @@ mod tests {
         let mut idle = motion();
         pacer.pace(&mut idle, due + Duration::from_millis(8));
         assert_eq!(idle.len(), 1);
+    }
+
+    #[test]
+    fn ime_tap_uses_the_mouse_input_route_but_its_reply_does_not() {
+        let up = Msg::MouseButton { button: 0, down: false };
+        assert!(is_common_input(&up));
+        assert_eq!(up.encode(), [0, 0, 0, 3, 3, 0, 0]);
+        assert!(is_common_input(&Msg::ImeTapUp { seq: 1 }));
+        assert!(!is_common_input(&Msg::ImeTarget { seq: 1, field: 0 }));
     }
 }

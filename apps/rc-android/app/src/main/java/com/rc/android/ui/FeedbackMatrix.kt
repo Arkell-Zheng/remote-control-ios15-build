@@ -111,6 +111,15 @@ internal fun FeedbackWheelToggles(
             darkOverlay = darkOverlay,
             horizontalPadding = hPad,
         )
+        MatrixDivider(sepColor, hPad)
+        FeedbackWheelToggleRow(
+            title = s.fbTapTextAutoImeTitle,
+            subtitle = s.fbTapTextAutoImeSubtitle,
+            enabled = prefs.tapTextAutoIme,
+            onToggle = { onUpdate { it.copy(tapTextAutoIme = !it.tapTextAutoIme) } },
+            darkOverlay = darkOverlay,
+            horizontalPadding = hPad,
+        )
     }
 }
 

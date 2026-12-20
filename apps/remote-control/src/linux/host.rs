@@ -795,6 +795,13 @@ async fn receive(mut recv: RecvStream, access: &Access, ch: &Channels, tx: &Vide
     }
 }
 
+fn normalize_ime_up(msg: Msg) -> Msg {
+    match msg {
+        Msg::ImeTapUp { .. } => Msg::MouseButton { button: 0, down: false },
+        other => other,
+    }
+}
+
 async fn handle(
     msg: Msg,
     access: &Access,
@@ -802,6 +809,7 @@ async fn handle(
     tx: &VideoTx,
     pending: &mut Option<Motion>,
 ) -> Result<()> {
+    let msg = normalize_ime_up(msg);
     let generation = ch.output.generation();
     let active = !tx.is_paused() && ch.permitted(generation);
     match msg {
@@ -918,6 +926,12 @@ mod tests {
             paused = pause_for_path(kind, paused);
             assert_eq!(paused, expected, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn ime_target_normalizes_only_tagged_up() {
+        assert!(matches!(normalize_ime_up(Msg::ImeTapUp { seq: 1 }), Msg::MouseButton { button: 0, down: false }));
+        assert!(matches!(normalize_ime_up(Msg::MouseButton { button: 1, down: true }), Msg::MouseButton { button: 1, down: true }));
     }
 
     #[test]

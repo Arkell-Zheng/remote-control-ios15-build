@@ -108,6 +108,7 @@ import com.rc.android.ui.resolveRcStrings
 
 class MainActivity : ComponentActivity() {
     private val vm: RcViewModel by viewModels()
+    private var invalidateImeInteraction: (() -> Unit)? = null
     private val gameMouse by lazy { GameMouseCapture(vm) }
     private var localEscapeDownTime = -1L
     private var lostWindowFocus = false
@@ -538,6 +539,9 @@ class MainActivity : ComponentActivity() {
                                     onUnlockNow = { vm.requestManualUnlock() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
+                                    onImeTapUp = vm::sendImeTapUp,
+                                    imeTargets = vm.imeTargets,
+                                    onRegisterImeInvalidation = { invalidateImeInteraction = it },
                                     onMouseDelta = { dx, dy -> vm.sendMouseDelta(dx, dy) },
                                     onReleaseAllInput = { vm.releaseAllInput() },
                                     externalMouseState = vm.externalMouseState,
@@ -848,7 +852,20 @@ class MainActivity : ComponentActivity() {
         gameMouse.onCaptureChanged(hasCapture, window.decorView)
     }
 
+    // Observe new interactions before any Compose, native-touch or hardware handler consumes them.
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+            invalidateImeInteraction?.invoke()
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_SCROLL || ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
+            ev.isFromSource(InputDevice.SOURCE_JOYSTICK)
+        ) {
+            invalidateImeInteraction?.invoke()
+        }
         if (vm.handleGamepadMotionEvent(ev)) {
             return true
         }
@@ -888,6 +905,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) invalidateImeInteraction?.invoke()
         if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && (gameMouse.armed || event.downTime == localEscapeDownTime)) {
             localEscapeDownTime = if (event.action == KeyEvent.ACTION_UP) -1L else event.downTime
             gameMouse.releaseByUser()
