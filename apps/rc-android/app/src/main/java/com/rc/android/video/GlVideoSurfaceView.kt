@@ -1634,15 +1634,7 @@ class GlVideoSurfaceView(
         )
     }
 
-    private var frameRate = 0f
     private var requestedRate = Float.NaN
-
-    fun setVideoFrameRate(fps: Float) {
-        require(fps.isFinite() && fps >= 0f) { "Invalid video frame rate: $fps" }
-        if (frameRate == fps) return
-        frameRate = fps
-        applyFrameRate()
-    }
 
     fun setWindowFocused(focused: Boolean) {
         focusAllowed = focused
@@ -1660,8 +1652,13 @@ class GlVideoSurfaceView(
         if (Build.VERSION.SDK_INT < 30) return
         val rate = when {
             !renderer.videoFocused || renderer.videoOccluded -> 0f
-            frameRate > 0f -> frameRate
-            else -> display?.refreshRate ?: 0f
+            else -> display?.let { d ->
+                val cur = d.mode
+                d.supportedModes
+                    .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                    .maxOfOrNull { it.refreshRate }
+                    ?: d.refreshRate
+            } ?: 0f
         }
         if (rate == requestedRate || !holder.surface.isValid) return
         if (Build.VERSION.SDK_INT >= 31) holder.surface.setFrameRate(rate,

@@ -56,12 +56,11 @@ fun VideoSurface(
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
     windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
     occluded: Boolean = false,
-    fps: Float = 0f,
 ) {
     ViewportVideoSurface(
         streamWidth, streamHeight, onSurfaceReady, onSurfaceDestroyed,
         modifier, cornerRadius, outsideColor, sampleColor, onDominantColor,
-        windowFocused, occluded, fps,
+        windowFocused, occluded,
     ) { AutoFocusViewport(zoomScale, panX, panY) }
 }
 
@@ -78,7 +77,6 @@ internal fun ViewportVideoSurface(
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
     windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
     occluded: Boolean = false,
-    fps: Float = 0f,
     onVideoViewChanged: ((GlVideoSurfaceView?) -> Unit)? = null,
     readViewport: () -> AutoFocusViewport,
 ) {
@@ -94,7 +92,7 @@ internal fun ViewportVideoSurface(
         }
     }
 
-    Box(modifier = modifier.background(outsideColor)) {
+    Box(modifier = if (cornerRadius > 0.dp) modifier.background(outsideColor) else modifier) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -110,7 +108,6 @@ internal fun ViewportVideoSurface(
             update = { view ->
                 view.setWindowFocused(windowFocused)
                 view.setOccluded(occluded)
-                view.setVideoFrameRate(fps)
                 // AndroidView observes these snapshot reads independently of the screen composition.
                 val (zoomScale, panX, panY) = readViewport()
                 view.updateRenderParams(

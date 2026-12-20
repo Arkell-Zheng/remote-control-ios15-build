@@ -57,6 +57,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -71,6 +72,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -302,7 +304,14 @@ fun FullscreenScreen(
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val vm = viewModel<RcViewModel>()
-    val visual by vm.cursorVisual.collectAsState()
+    val cursorVisibility by remember(vm) {
+        vm.cursorVisual.map { it.cursorVisible to it.cursorHiddenSeq }.distinctUntilChanged()
+    }.collectAsState(initial = vm.cursorVisual.value.let { it.cursorVisible to it.cursorHiddenSeq })
+    val cursorVisible = cursorVisibility.first
+    val cursorHiddenSeq = cursorVisibility.second
+    val arrowGlyph by remember(vm) {
+        vm.cursorVisual.map { it.arrowGlyph }.distinctUntilChanged()
+    }.collectAsState(initial = vm.cursorVisual.value.arrowGlyph)
     val imeInsets = WindowInsets.ime
     val imeTargetInsets = WindowInsets.imeAnimationTarget
     // Floating keyboards take no bottom inset, so their visibility has to come from the
@@ -987,7 +996,7 @@ fun FullscreenScreen(
         state.sessionPhase == SessionPhase.Connected
     LaunchedEffect(
         menuExpanded, state.touchMode, nativeMode, state.currentMonitorIndex, state.virtualGamepadOpen,
-        state.virtualKbmOpen, state.createDisplayOpen, state.sessionPhase, modStates.toMap(),
+        state.virtualKbmOpen, state.createDisplayOpen, state.sessionPhase,
         state.activeWindow?.hwnd, videoContainerSize,
     ) {
         cancelScrollFling()
@@ -1131,7 +1140,7 @@ fun FullscreenScreen(
         }
     }
 
-    val capsuleAlpha by animateFloatAsState(
+    val capsuleAlphaState = animateFloatAsState(
         targetValue = if (capsuleDimmed && !menuExpanded && !inputBarOpen) 0.62f else 1f,
         animationSpec = tween(220),
         label = "capsuleAlpha",
@@ -1150,12 +1159,14 @@ fun FullscreenScreen(
     // - Move only as far as needed, accounting for the top MorphKeyBar.
     val liftMarginPx = with(density) { 20.dp.toPx() }
     var lastDirectLiftAnchor by remember { mutableStateOf<Offset?>(null) }
-    LaunchedEffect(morphImeMode, imeHasBottom, lastTapNormX, lastTapNormY) {
+    LaunchedEffect(morphImeMode, imeHasBottom) {
         if (morphImeMode == MorphImeMode.Direct) {
-            lastDirectLiftAnchor = Offset(
-                if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX,
-                if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY,
-            )
+            snapshotFlow {
+                Offset(
+                    if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX,
+                    if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY,
+                )
+            }.collect { lastDirectLiftAnchor = it }
         } else if (!imeHasBottom) {
             lastDirectLiftAnchor = null
         }
@@ -1202,14 +1213,12 @@ fun FullscreenScreen(
     val imeLift by rememberUpdatedState(rawImeLiftY)
 
     val currentState by rememberUpdatedState(state)
-    // Only a show/hide change recomposes; the position is read at placement / draw time.
-    val hostCursorVisible by remember(hostCursor) { derivedStateOf { hostCursor.value.visible } }
     val currentMenuExpanded by rememberUpdatedState(menuExpanded)
     val currentOnMenuExpandedChange by rememberUpdatedState(onMenuExpandedChange)
     val touchTrackpad = state.touchMode == TouchMode.Trackpad && !externalMouseActive
     // Absolute moves also come from hardware mice, so only override Hidden on genuine touch trackpad motion.
     var trackpadMoved by remember { mutableStateOf(false) }
-    LaunchedEffect(visual.cursorVisible, visual.cursorHiddenSeq, touchTrackpad, gameMouse?.armed) {
+    LaunchedEffect(cursorVisible, cursorHiddenSeq, touchTrackpad, gameMouse?.armed) {
         trackpadMoved = false
     }
     var heldMouseButtons by remember { mutableStateOf(0) }
@@ -1310,7 +1319,8 @@ fun FullscreenScreen(
             else -> (1.45f + (speedDpPerMs - 0.55f) * 1.15f).coerceAtMost(2.45f)
         }
         // Hover Assist: gentle magnetic damping over interactive links, resize handles & text fields
-        if ((visual.cursorMetaKind == 1 || visual.cursorMetaKind == 2) && speedDpPerMs < 0.28f) {
+        val curVisual = vm.cursorVisual.value
+        if ((curVisual.cursorMetaKind == 1 || curVisual.cursorMetaKind == 2) && speedDpPerMs < 0.28f) {
             curveGain *= 0.78f
         }
 
@@ -1321,7 +1331,7 @@ fun FullscreenScreen(
         val nextY = (cursorNormY + dy * step / sh).coerceIn(0f, 1f)
         cursorNormX = nextX
         cursorNormY = nextY
-        if (st.touchMode == TouchMode.Trackpad && !externalMouseActive && !visual.cursorVisible && gameMouse?.armed != true) {
+        if (st.touchMode == TouchMode.Trackpad && !externalMouseActive && !curVisual.cursorVisible && gameMouse?.armed != true) {
             vm.trackpadRevealedCursor()
             trackpadMoved = true
         }
@@ -1478,7 +1488,7 @@ fun FullscreenScreen(
         gameMouse?.armed == true,
         state.remoteRelativeMouse,
         gameMouse?.absoluteFallback == true,
-        visual.cursorVisible,
+        cursorVisible,
         touchTrackpad,
         trackpadMoved,
     )
@@ -1492,7 +1502,7 @@ fun FullscreenScreen(
         PointerIcon(nativeIcon)
     }
     val hostArrowPointerIcon = remember(
-        visual.arrowGlyph,
+        arrowGlyph,
         videoContainerSize,
         state.streamMeta.width,
         state.streamMeta.height,
@@ -1500,7 +1510,7 @@ fun FullscreenScreen(
         state.currentMonitorIndex,
         density.density,
     ) {
-        val glyph = visual.arrowGlyph ?: return@remember PointerIcon.Default
+        val glyph = arrowGlyph ?: return@remember PointerIcon.Default
         val cw = videoContainerSize.width.toFloat()
         val ch = videoContainerSize.height.toFloat()
         if (cw <= 0f || ch <= 0f) return@remember PointerIcon.Default
@@ -1559,11 +1569,18 @@ fun FullscreenScreen(
         }
     }
 
+    var lastCancelTapSignal by remember { mutableIntStateOf(cancelTapSignal) }
+    LaunchedEffect(cancelTapSignal) {
+        if (cancelTapSignal != lastCancelTapSignal) {
+            lastCancelTapSignal = cancelTapSignal
+            cancelPendingTapAction.value?.invoke()
+        }
+    }
+
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
             .pointerHoverIcon(
                 if (!mouseToRemote || mouseCursor == GameMouseCursor.NATIVE) hostArrowPointerIcon else hiddenMousePointerIcon,
                 overrideDescendants = mouseToRemote,
@@ -1582,7 +1599,6 @@ fun FullscreenScreen(
                 },
         ) {
             ViewportVideoSurface(
-                fps = state.streamMeta.fps.toFloat(),
                 streamWidth = state.streamMeta.width,
                 streamHeight = state.streamMeta.height,
                 onSurfaceReady = onSurfaceReady,
@@ -1619,7 +1635,6 @@ fun FullscreenScreen(
                         nativeInteractive = nativeInteractive,
                         bridge = gestureBridge,
                         cancelPendingTapAction = cancelPendingTapAction,
-                        cancelTapSignal = cancelTapSignal,
                     ),
             ) {
                 // Virtual KBM overlay lives inside the gesture Box so externalMousePointerInput
@@ -1645,10 +1660,9 @@ fun FullscreenScreen(
                 FullscreenCursorOverlay(
                     mouseCursor = mouseCursor,
                     state = state,
-                    glyph = visual.cursorGlyphs[visual.currentCursorId],
+                    cursorVisualFlow = vm.cursorVisual,
                     externalMouseActive = externalMouseActive,
                     hostCursor = hostCursor,
-                    hostCursorVisible = hostCursorVisible,
                     videoContainerSize = videoContainerSize,
                     zoomScale = scale,
                     cursorNormX = { cursorNormX },
@@ -1810,7 +1824,7 @@ fun FullscreenScreen(
                     edgePadPx = edgePadPx,
                     topSafePx = topSafePx,
                     bottomSafePx = bottomSafePx,
-                    capsuleAlpha = capsuleAlpha,
+                    capsuleAlphaState = capsuleAlphaState,
                     capsuleGrow = capsuleGrow,
                     capsuleDimmed = capsuleDimmed,
                     edgeAutoHide = edgeAutoHide,

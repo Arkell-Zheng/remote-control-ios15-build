@@ -55,7 +55,6 @@ pub fn encode_stamped_batch(wire: &mut Vec<u8>, items: impl IntoIterator<Item = 
 #[derive(Clone, Copy)]
 pub enum WheelPolicy {
     SameDirectionChecked,
-    SameAxisSaturating,
 }
 
 pub struct InputCoalescer(pub WheelPolicy);
@@ -64,21 +63,15 @@ impl InputCoalescer {
     fn merge_into_new(&self, old: &Msg, new: &mut Msg) -> bool {
         match (old, new) {
             (Msg::MouseMove { .. }, Msg::MouseMove { .. }) => {}
-            (Msg::MouseDelta { dx, dy }, Msg::MouseDelta { dx: x, dy: y })
-                if matches!(self.0, WheelPolicy::SameDirectionChecked) =>
-            {
+            (Msg::MouseDelta { dx, dy }, Msg::MouseDelta { dx: x, dy: y }) => {
                 let (Some(nx), Some(ny)) = (dx.checked_add(*x), dy.checked_add(*y)) else { return false };
                 (*x, *y) = (nx, ny);
             }
-            (Msg::Wheel { delta, horizontal }, Msg::Wheel { delta: n, horizontal: h }) if horizontal == h => {
-                *n = match self.0 {
-                    WheelPolicy::SameDirectionChecked if delta.signum() == n.signum() => {
-                        let Some(sum) = delta.checked_add(*n) else { return false };
-                        sum
-                    }
-                    WheelPolicy::SameDirectionChecked => return false,
-                    WheelPolicy::SameAxisSaturating => delta.saturating_add(*n),
-                };
+            (Msg::Wheel { delta, horizontal }, Msg::Wheel { delta: n, horizontal: h })
+                if horizontal == h && delta.signum() == n.signum() =>
+            {
+                let Some(sum) = delta.checked_add(*n) else { return false };
+                *n = sum;
             }
             _ => return false,
         }
@@ -157,64 +150,34 @@ pub fn terminal_close_code(reason: &iroh::endpoint::ConnectionError) -> Option<u
     }
 }
 
-/// Compact in place so the writer can reuse its receive buffer. Only a run of
-/// absolute moves or same-axis wheels can replace the previous event and its tick.
-pub fn coalesce_input_batch(mut batch: Vec<Msg>) -> Vec<Msg> {
-    if batch.len() < 2 {
-        return batch;
-    }
-    let mut written = 0;
-    let mut pending_tick = None;
-    for i in 0..batch.len() {
-        let (prefix, rest) = batch.split_at_mut(i);
-        match (prefix[..written].last(), &mut rest[0]) {
-            (_, Msg::InputTick { ms }) => {
-                pending_tick = Some(*ms);
-                continue;
-            }
-            (Some(old), next) if matches!(next, Msg::MouseMove { .. } | Msg::Wheel { .. }) => {
-                // Merge into the incoming slot: its tick follows the latest event.
-                if InputCoalescer(WheelPolicy::SameAxisSaturating).merge_into_new(old, next) {
-                    written -= 1;
-                }
-            }
-            _ => {}
-        }
-        if let Some(ms) = pending_tick.take() {
-            // When the run was extended, replace its old tick with the latest.
-            if matches!(prefix[..written].last(), Some(Msg::InputTick { .. })) {
-                written -= 1;
-            }
-            prefix[written] = Msg::InputTick { ms };
-            written += 1;
-        }
-        batch.swap(written, i);
-        written += 1;
-    }
-    // recv_many can split a tick from the input at the start of the next batch.
-    if let Some(ms) = pending_tick {
-        batch[written] = Msg::InputTick { ms };
-        written += 1;
-    }
-    batch.truncate(written);
-
-    // Deduplicate only after the retained events have their final ticks. As in
-    // encode_stamped_batch, Throttle can reset the host's input guard.
-    let mut last_tick = None;
-    batch.retain(|msg| match msg {
-        Msg::InputTick { ms } => last_tick.replace(*ms) != Some(*ms),
-        Msg::Throttle { .. } => {
-            last_tick = None;
-            true
-        }
-        _ => true,
-    });
-    batch
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalescer_compacts_moves_deltas_and_same_direction_wheels() {
+        let mut batch = vec![
+            StampedMsg { msg: Msg::MouseMove { x: 1, y: 2 }, tick_ms: Some(1) },
+            StampedMsg { msg: Msg::MouseMove { x: 3, y: 4 }, tick_ms: Some(2) },
+            StampedMsg { msg: Msg::MouseDelta { dx: 2, dy: -3 }, tick_ms: Some(3) },
+            StampedMsg { msg: Msg::MouseDelta { dx: 5, dy: 1 }, tick_ms: Some(4) },
+            StampedMsg { msg: Msg::Wheel { delta: 2, horizontal: false }, tick_ms: Some(5) },
+            StampedMsg { msg: Msg::Wheel { delta: 3, horizontal: false }, tick_ms: Some(6) },
+            StampedMsg { msg: Msg::Wheel { delta: -1, horizontal: false }, tick_ms: Some(7) },
+            StampedMsg { msg: Msg::MouseButton { button: 0, down: true }, tick_ms: Some(8) },
+            StampedMsg { msg: Msg::Wheel { delta: -2, horizontal: false }, tick_ms: Some(9) },
+        ];
+        InputCoalescer(WheelPolicy::SameDirectionChecked).compact(&mut batch);
+        let got: Vec<_> = batch.into_iter().map(|s| (s.tick_ms, s.msg)).collect();
+        assert_eq!(got, vec![
+            (Some(2), Msg::MouseMove { x: 3, y: 4 }),
+            (Some(4), Msg::MouseDelta { dx: 7, dy: -2 }),
+            (Some(6), Msg::Wheel { delta: 5, horizontal: false }),
+            (Some(7), Msg::Wheel { delta: -1, horizontal: false }),
+            (Some(8), Msg::MouseButton { button: 0, down: true }),
+            (Some(9), Msg::Wheel { delta: -2, horizontal: false }),
+        ]);
+    }
 
     #[test]
     fn mouse_pacer_keeps_first_and_latest_then_flushes_before_click() {

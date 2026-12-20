@@ -38,7 +38,7 @@ use rc_proto::{
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
-use crate::control::{StampedMsg, encode_stamped_batch, is_common_input};
+use crate::control::{InputCoalescer, MousePacer, StampedMsg, WheelPolicy, encode_stamped_batch, is_common_input};
 use crate::video_rx::{self, FramePush};
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
@@ -219,6 +219,7 @@ pub struct ActiveSession {
     initial_display: DisplaySelection,
     pub generation: u64,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
+    input_tx: mpsc::UnboundedSender<StampedMsg>,
     clip_tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
     route_tx: mpsc::UnboundedSender<bool>,
     can_hevc: watch::Sender<bool>,
@@ -267,6 +268,7 @@ impl ActiveSession {
         ready: tokio::sync::oneshot::Receiver<()>,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<StampedMsg>();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
         let (route_tx, route_rx) = mpsc::unbounded_channel::<bool>();
         let (can_hevc, hevc_rx) = watch::channel(can_hevc);
@@ -319,6 +321,7 @@ impl ActiveSession {
             relay_only,
             ctrl_tx.clone(),
             ctrl_rx,
+            input_rx,
             clip_rx,
             route_rx,
             cancel.clone(),
@@ -341,6 +344,7 @@ impl ActiveSession {
             initial_display,
             generation,
             ctrl_tx,
+            input_tx,
             clip_tx,
             route_tx,
             can_hevc,
@@ -452,8 +456,7 @@ impl ActiveSession {
             return;
         }
         let ms = self.start_instant.elapsed().as_millis() as u32;
-        let _ = self.ctrl_tx.send(Msg::InputTick { ms });
-        let _ = self.ctrl_tx.send(msg);
+        let _ = self.input_tx.send(StampedMsg { msg, tick_ms: Some(ms) });
     }
 
     pub fn close(self) {
@@ -1084,6 +1087,15 @@ async fn rejoin(
     }
 }
 
+type WriterSwap = Option<(SendStream, mpsc::UnboundedReceiver<Msg>)>;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct ConnTasks {
     first_video: FirstVideo,
     out_tx: mpsc::UnboundedSender<Msg>,
@@ -1091,7 +1103,6 @@ struct ConnTasks {
     aux_rx: mpsc::UnboundedReceiver<Msg>,
     clip: Arc<crate::clipboard::ClipSession>,
     ping_epoch: Instant,
-    writer: tokio::task::JoinHandle<()>,
     reader: tokio::task::JoinHandle<()>,
     pinger: tokio::task::JoinHandle<()>,
     video: tokio::task::JoinHandle<()>,
@@ -1101,7 +1112,6 @@ struct ConnTasks {
 impl ConnTasks {
     fn abort_all(&self) {
         self.clip.abort_pending();
-        self.writer.abort();
         self.reader.abort();
         self.pinger.abort();
         self.video.abort();
@@ -1244,13 +1254,111 @@ async fn accept_uni_loop(
     }
 }
 
-use crate::control::coalesce_input_batch;
+fn spawn_control_writer(
+    mut input_rx: mpsc::UnboundedReceiver<StampedMsg>,
+    touch_supported: Arc<AtomicBool>,
+) -> (mpsc::UnboundedSender<WriterSwap>, AbortOnDrop) {
+    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterSwap>();
+    let task = tokio::spawn(async move {
+        let coalescer = InputCoalescer(WheelPolicy::SameDirectionChecked);
+        let mut pacer = MousePacer::default();
+        let mut current: WriterSwap = None;
+        let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
+        let mut ctrl_batch: Vec<Msg> = Vec::with_capacity(16);
+        let mut wire: Vec<u8> = Vec::with_capacity(256);
+        loop {
+            tokio::select! {
+                biased;
+                w = writer_rx.recv() => match w {
+                    Some(Some((stream, out_rx))) => {
+                        pacer = MousePacer::default();
+                        // Prioritize input/control ahead of audio and clipboard streams.
+                        let _ = stream.set_priority(100);
+                        // Drop pre-reconnect inputs so stale clicks/keys never land on a fresh host InputGuard.
+                        while input_rx.try_recv().is_ok() {}
+                        current = Some((stream, out_rx));
+                    }
+                    Some(None) => {
+                        pacer = MousePacer::default();
+                        current = None;
+                    }
+                    None => break,
+                },
+                m = input_rx.recv() => {
+                    let Some(first) = m else { break };
+                    batch.clear();
+                    batch.push(first);
+                    while let Ok(next) = input_rx.try_recv() {
+                        batch.push(next);
+                    }
+                    if current.is_none() {
+                        batch.clear();
+                        pacer = MousePacer::default();
+                        continue;
+                    }
+                    if !touch_supported.load(Ordering::Relaxed) {
+                        batch.retain(|p| !matches!(p.msg, Msg::TouchFrame(_)));
+                        if batch.is_empty() { continue; }
+                    }
+                    coalescer.compact(&mut batch);
+                    pacer.pace(&mut batch, Instant::now());
+                    if batch.is_empty() { continue; }
+                    if let Some((s, _)) = current.as_mut() {
+                        wire.clear();
+                        encode_stamped_batch(&mut wire, batch.drain(..));
+                        if s.write_all(&wire).await.is_err() {
+                            current = None;
+                            pacer = MousePacer::default();
+                        }
+                    }
+                }
+                m = async { current.as_mut().expect("active writer").1.recv().await }, if current.is_some() => {
+                    let Some(first) = m else {
+                        pacer = MousePacer::default();
+                        current = None;
+                        continue;
+                    };
+                    ctrl_batch.clear();
+                    ctrl_batch.push(first);
+                    if let Some((_, rx)) = current.as_mut() {
+                        while let Ok(next) = rx.try_recv() {
+                            ctrl_batch.push(next);
+                        }
+                    }
+                    if let Some((s, _)) = current.as_mut() {
+                        wire.clear();
+                        encode_stamped_batch(&mut wire, ctrl_batch.drain(..).map(StampedMsg::plain));
+                        if s.write_all(&wire).await.is_err() {
+                            current = None;
+                            pacer = MousePacer::default();
+                        }
+                    }
+                }
+                _ = async {
+                    tokio::time::sleep_until(pacer.deadline().expect("pending move").into()).await;
+                }, if pacer.deadline().is_some() => {
+                    if let Some(m) = pacer.flush(Instant::now())
+                        && let Some((s, _)) = current.as_mut()
+                    {
+                        wire.clear();
+                        encode_stamped_batch(&mut wire, std::iter::once(m));
+                        if s.write_all(&wire).await.is_err() {
+                            current = None;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (writer_tx, AbortOnDrop(task))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_conn_tasks(
     conn: &Connection,
-    mut send: SendStream,
+    send: SendStream,
     mut recv: RecvStream,
+    writer_tx: &mpsc::UnboundedSender<WriterSwap>,
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     frame_q: &Arc<FrameQueue>,
     audio_tx: &std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
@@ -1259,24 +1367,11 @@ fn spawn_conn_tasks(
     cb: &Arc<dyn Callback>,
     token: u64,
 ) -> ConnTasks {
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<Msg>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
     let (aux_in_tx, aux_rx) = mpsc::unbounded_channel::<Msg>();
     let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
-
-    let writer = tokio::spawn(async move {
-        let mut batch = Vec::with_capacity(16);
-        let mut wire = Vec::with_capacity(256);
-        // Mobile already enqueues InputTick; batch only ready messages, without retiming them.
-        while out_rx.recv_many(&mut batch, 16).await > 0 {
-            batch = coalesce_input_batch(batch);
-            wire.clear();
-            encode_stamped_batch(&mut wire, batch.drain(..).map(StampedMsg::plain));
-            if send.write_all(&wire).await.is_err() {
-                break;
-            }
-        }
-    });
+    let _ = writer_tx.send(Some((send, out_rx)));
 
     let reader = tokio::spawn(async move {
         let mut scratch = Vec::new();
@@ -1390,7 +1485,6 @@ fn spawn_conn_tasks(
         aux_rx,
         clip,
         ping_epoch,
-        writer,
         reader,
         pinger,
         video,
@@ -1405,6 +1499,7 @@ async fn run_session(
     initial_relay_only: bool,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Msg>,
+    input_rx: mpsc::UnboundedReceiver<StampedMsg>,
     mut clip_rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
     mut route_rx: mpsc::UnboundedReceiver<bool>,
     cancel: Arc<AtomicBool>,
@@ -1509,10 +1604,14 @@ async fn run_session(
         token,
     );
 
+    let touch_supported = Arc::new(AtomicBool::new(false));
+    let (writer_tx, _writer_guard) = spawn_control_writer(input_rx, touch_supported.clone());
+
     let mut tasks = spawn_conn_tasks(
         &conn,
         send,
         recv,
+        &writer_tx,
         &ctrl_tx,
         &frame_q,
         &audio_tx,
@@ -1523,7 +1622,6 @@ async fn run_session(
     );
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
-    let mut touch_supported = false;
     let mut seen_dpi = HashSet::new();
     let mut dpi_ranges: BTreeMap<String, &'static [u16]> = BTreeMap::new();
     let mut fast_rtt = FastRtt::default();
@@ -1587,7 +1685,7 @@ async fn run_session(
         let mut lost: Option<Rejoin> = None;
         let mut fresh = None;
         match ev {
-            LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported => {}
+            LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported.load(Ordering::Relaxed) => {}
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
@@ -1653,7 +1751,9 @@ async fn run_session(
                 // Manual route switches don't emit "connecting". Don't keep the previous
                 // host hint during the switch or on a fresh link that never sends one.
                 cb.on_relative_mouse(token, false);
+                touch_supported.store(false, Ordering::Relaxed);
                 cb.on_touch_capability(token, false);
+                let _ = writer_tx.send(None);
                 tasks.abort_all();
                 reset_takeover_ui(cb.as_ref(), token, &mut hint);
                 conn.close(0u32.into(), b"");
@@ -1749,8 +1849,8 @@ async fn run_session(
                     }
                 }
                 Msg::Info { width, height, encoder, streaming: s } => {
-                    touch_supported = s.multi_touch_supported;
-                    cb.on_touch_capability(token, touch_supported);
+                    touch_supported.store(s.multi_touch_supported, Ordering::Relaxed);
+                    cb.on_touch_capability(token, s.multi_touch_supported);
                     cb.on_host_mac(token, s.host_mac);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
@@ -1962,6 +2062,7 @@ async fn run_session(
         }
 
         if let Some(why) = lost {
+            let _ = writer_tx.send(None);
             tasks.abort_all();
             // Do not reuse a token and frame queue while that token is still proving
             // the initial display on the original connection.
@@ -2038,7 +2139,8 @@ async fn run_session(
         last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
-        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
+        touch_supported.store(false, Ordering::Relaxed);
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &ctrl_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -2048,7 +2150,6 @@ async fn run_session(
         // `Info` on the new connection says "connected" again (the host may
         // ask its user first).
         connected_notified = false;
-        touch_supported = false;
     }
 
     if !cancel.load(Ordering::Relaxed) {
@@ -2256,93 +2357,6 @@ fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn coalesce_same_axis_wheels_under_the_latest_tick() {
-        use Msg::{InputTick, Wheel};
-        let batch = vec![
-            InputTick { ms: 1 }, Wheel { delta: 2, horizontal: false },
-            InputTick { ms: 2 }, Wheel { delta: -1, horizontal: false },
-            InputTick { ms: 3 }, Wheel { delta: 4, horizontal: false },
-        ];
-        assert_eq!(coalesce_input_batch(batch), vec![
-            InputTick { ms: 3 }, Wheel { delta: 5, horizontal: false },
-        ]);
-    }
-
-    #[test]
-    fn coalesce_preserves_axis_changes_and_cancelled_wheel_barriers() {
-        use Msg::{InputTick, Wheel};
-        let batch = vec![
-            Wheel { delta: 1, horizontal: false },
-            InputTick { ms: 2 }, Wheel { delta: 2, horizontal: true },
-            InputTick { ms: 3 }, Wheel { delta: -2, horizontal: true },
-            InputTick { ms: 4 }, Wheel { delta: 3, horizontal: false },
-        ];
-        assert_eq!(coalesce_input_batch(batch), vec![
-            Wheel { delta: 1, horizontal: false },
-            InputTick { ms: 3 }, Wheel { delta: 0, horizontal: true },
-            InputTick { ms: 4 }, Wheel { delta: 3, horizontal: false },
-        ]);
-    }
-
-    #[test]
-    fn coalesce_never_crosses_other_input_or_control_messages() {
-        use Msg::{InputTick, MouseMove, Wheel};
-        for barrier in [
-            Msg::MouseButton { button: 1, down: true }, Msg::Key { scan: 29, down: false },
-            Msg::MouseDelta { dx: 1, dy: 2 }, Msg::ReleaseAll, Msg::Ping { t_us: 4 },
-        ] {
-            for event in [Wheel { delta: 1, horizontal: false }, MouseMove { x: 8, y: 9 }] {
-                let batch = vec![
-                    InputTick { ms: 1 }, event.clone(),
-                    InputTick { ms: 2 }, barrier.clone(),
-                    InputTick { ms: 3 }, event,
-                ];
-                assert_eq!(coalesce_input_batch(batch.clone()), batch);
-            }
-        }
-    }
-
-    #[test]
-    fn coalesce_moves_keep_last_position_and_a_split_trailing_tick() {
-        use Msg::{InputTick, MouseMove, Wheel};
-        let batch = vec![
-            InputTick { ms: u32::MAX }, MouseMove { x: 1, y: 2 },
-            InputTick { ms: 0 }, MouseMove { x: 3, y: 4 },
-            Wheel { delta: 1, horizontal: true },
-            MouseMove { x: 5, y: 6 }, MouseMove { x: 7, y: 8 },
-            InputTick { ms: 1 },
-        ];
-        assert_eq!(coalesce_input_batch(batch), vec![
-            InputTick { ms: 0 }, MouseMove { x: 3, y: 4 },
-            Wheel { delta: 1, horizontal: true }, MouseMove { x: 7, y: 8 },
-            InputTick { ms: 1 },
-        ]);
-    }
-
-    #[test]
-    fn coalesce_deduplicates_ticks_until_throttle_resets_the_guard() {
-        use Msg::{InputTick, MouseButton, MouseMove, Throttle};
-        let batch = vec![
-            InputTick { ms: 7 }, InputTick { ms: 7 }, MouseMove { x: 1, y: 2 },
-            InputTick { ms: 7 }, MouseButton { button: 0, down: true },
-            Throttle { fps: 0 }, InputTick { ms: 7 }, MouseButton { button: 0, down: false },
-        ];
-        assert_eq!(coalesce_input_batch(batch), vec![
-            InputTick { ms: 7 }, MouseMove { x: 1, y: 2 }, MouseButton { button: 0, down: true },
-            Throttle { fps: 0 }, InputTick { ms: 7 }, MouseButton { button: 0, down: false },
-        ]);
-    }
-
-    #[test]
-    fn coalesce_wheels_saturate_in_arrival_order() {
-        let wheel = |delta| Msg::Wheel { delta, horizontal: true };
-        for (limit, step) in [(i16::MAX, 1), (i16::MIN, -1)] {
-            let batch = vec![wheel(limit), wheel(step), wheel(-step)];
-            assert_eq!(coalesce_input_batch(batch), vec![wheel(limit - step)]);
-        }
-    }
 
     fn test_net_hook() -> NetHook {
         NetHook {
@@ -2918,9 +2932,10 @@ mod tests {
             assert!(matches!(read_msg(&mut host_recv).await.unwrap(), Msg::Hello { vdisplay, .. } if vdisplay.rejoin));
             let (conn, send, recv) = dial.unwrap();
             assert!(line.shared && !line.relay_only && slot.lock().unwrap().is_none());
+            let (writer_tx, _writer_rx) = mpsc::unbounded_channel();
             let (ctrl, _ctrl_rx) = mpsc::unbounded_channel();
             let (audio, _audio_rx) = std::sync::mpsc::sync_channel(32);
-            let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
+            let mut tasks = spawn_conn_tasks(&conn, send, recv, &writer_tx, &ctrl, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
             let mut aux = remote.open_uni().await.unwrap();
             aux.write_all(&[STREAM_AUX]).await.unwrap();
             let icon = Msg::AppIcon { app_key: "app".into(), png: vec![1] }.encode();

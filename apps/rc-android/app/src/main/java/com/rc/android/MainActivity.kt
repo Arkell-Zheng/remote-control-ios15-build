@@ -137,6 +137,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        window.setBackgroundDrawable(null)
         setContent {
             val state by vm.ui.collectAsState()
             // Passed down as State and read only where shown, so 4 Hz updates skip this tree.
@@ -346,7 +347,7 @@ class MainActivity : ComponentActivity() {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(c.bg),
+                        .then(if (isFullscreenOverlay) Modifier else Modifier.background(c.bg)),
                 ) {
                     AnimatedContent(
                         targetState = state.layer,

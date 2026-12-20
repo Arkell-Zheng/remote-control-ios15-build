@@ -108,10 +108,10 @@ internal fun Modifier.externalMousePointerInput(
                 forward = event.buttons.isForwardPressed,
             )
 
-            fun moveMouseTo(pos: Offset) {
+            fun moveMouseTo(pos: Offset, updateLastTap: Boolean = false) {
                 bridge.liveMapToStream(pos, true)?.let { (nx, ny) ->
                     bridge.setCursorNorm(nx, ny)
-                    bridge.setLastTapNorm(nx, ny)
+                    if (updateLastTap) bridge.setLastTapNorm(nx, ny)
                     bridge.onMouseMove(nx, ny)
                 }
             }
@@ -144,7 +144,7 @@ internal fun Modifier.externalMousePointerInput(
                         bridge.onMenuExpandedChange(false)
                         continue
                     }
-                    moveMouseTo(mouseChange.position)
+                    moveMouseTo(mouseChange.position, updateLastTap = true)
                     externalMouseState.onPress(
                         buttons = buttons,
                         nowMs = now,
@@ -177,16 +177,7 @@ internal fun Modifier.trackpadGestureInput(
     nativeInteractive: Boolean,
     bridge: FullscreenGestureBridge,
     cancelPendingTapAction: MutableState<(() -> Unit)?>,
-    cancelTapSignal: Int = 0,
-): Modifier = composed {
-    var lastCancelSignal by remember { mutableStateOf(cancelTapSignal) }
-    LaunchedEffect(cancelTapSignal) {
-        if (cancelTapSignal != lastCancelSignal) {
-            lastCancelSignal = cancelTapSignal
-            cancelPendingTapAction.value?.invoke()
-        }
-    }
-    this.pointerInput(allowDirectMultiTouch, nativeInteractive, bridge.currentState().touchMode) {
+): Modifier = this.pointerInput(allowDirectMultiTouch, nativeInteractive, bridge.currentState().touchMode) {
         val touchSlop = viewConfiguration.touchSlop
         val dragMicroSlopPx = with(bridge.density) { 6.dp.toPx() }
         var pendingTapJob: Job? = null
@@ -598,7 +589,6 @@ internal fun Modifier.trackpadGestureInput(
         bridge.onDirectDragPos(null)
         trackpadCtrl.cancelPendingTap()
     }
-}
 }
 
 internal data class AutoFocusViewport(
