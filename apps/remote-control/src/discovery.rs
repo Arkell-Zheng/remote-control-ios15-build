@@ -165,6 +165,7 @@ pub(crate) fn is_tun_adapter_with_tunnel(label_lower: &str, is_tunnel_type: bool
     has_token || is_tunnel_type
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn is_tun_adapter(label_lower: &str, if_type: netdev::interface::types::InterfaceType) -> bool {
     use netdev::interface::types::InterfaceType;
     is_tun_adapter_with_tunnel(

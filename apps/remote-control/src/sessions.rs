@@ -6,6 +6,7 @@ use std::{collections::BTreeSet, sync::Mutex};
 pub(crate) static SESSIONS: Mutex<SessionRegistry> = Mutex::new(SessionRegistry::new());
 pub(crate) const TAKEN_OVER_REASON: &[u8] = b"taken over by another device";
 
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Window { Primary, Detached, Scoped }
 
@@ -21,6 +22,7 @@ pub(crate) struct Entry {
 
 pub(crate) struct SessionRegistry {
     pub entries: Vec<Entry>,
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     lock_on_disconnect: BTreeSet<String>,
     pub(crate) taken_over: BTreeSet<usize>,
 }
@@ -36,6 +38,7 @@ impl SessionRegistry {
         self.entries.last_mut().unwrap()
     }
 
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn register(&mut self, conn: &Connection, slot: usize, peer: &str, window: Window) {
         // Detached windows have a per-connection identity, not an endpoint-wide identity.
         if window == Window::Primary && let Some(i) = self.entries.iter().position(|e|
@@ -46,20 +49,24 @@ impl SessionRegistry {
         self.track(conn, slot).desktop = Some((peer.to_owned(), window));
     }
 
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn contains_window(&self, peer: &str, primary: bool) -> bool {
         self.entries.iter().any(|e| e.desktop.as_ref().is_some_and(|(p, w)|
             p == peer && *w != Window::Scoped && (!primary || *w == Window::Primary)))
     }
 
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn has_unique_primary(&self, peer: &str, sid: usize) -> bool {
         self.entries.iter().any(|e| e.conn.stable_id() == sid && e.desktop.as_ref()
             .is_some_and(|(p, w)| p == peer && *w == Window::Primary))
     }
 
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn set_lock_on_disconnect(&mut self, peer: &str, on: bool) {
         if on { self.lock_on_disconnect.insert(peer.to_owned()); } else { self.lock_on_disconnect.remove(peer); }
     }
 
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn unregister(&mut self, sid: usize, peer: &str) -> Option<bool> {
         let i = self.entries.iter().position(|e| e.conn.stable_id() == sid);
         if let Some(i) = i {

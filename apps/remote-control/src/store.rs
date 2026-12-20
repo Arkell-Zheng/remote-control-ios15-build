@@ -502,6 +502,7 @@ impl Settings {
     }
 
     /// Read a viewer profile without teaching its relay pins to the node.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub fn load_read_only(path: &Path) -> Result<Self> {
         Ok(Self::read_profile(path, parse_relay_urls)?.unwrap_or_default())
     }
