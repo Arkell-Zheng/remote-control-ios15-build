@@ -797,7 +797,13 @@ async fn stream(
     let private_grant = hello.private_grant.as_deref();
     let read_only = vdisp_hello.read_only;
     let allow_privacy = shared_services && allow_privacy && !read_only;
-    let can_unlock = cfg!(windows) && service && allow_privacy && allow_remote_unlock;
+    let can_unlock = if cfg!(windows) {
+        service && allow_privacy && allow_remote_unlock
+    } else if cfg!(target_os = "macos") {
+        allow_privacy && allow_remote_unlock
+    } else {
+        false
+    };
     let sh = Arc::new(PipeShared {
         #[cfg(windows)]
         read_only,
@@ -1812,9 +1818,9 @@ async fn watch_hint(
 ) {
     let mut last = if rdp_active { HINT_RDP } else { HINT_NONE };
     if rdp_active { let _ = wtx.send(Msg::Hint { what: last }); }
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     let mut last_locked: Option<bool> = None;
-    #[cfg(not(windows))]
+    #[cfg(not(win_mac_desktop))]
     let _ = can_unlock;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     while conn.close_reason().is_none() {
@@ -1843,19 +1849,28 @@ async fn watch_hint(
             };
             #[cfg(windows)]
             let locked = crate::desktop::lock_screen_shown();
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            let locked = crate::desktop::lock_state() == crate::desktop::LockState::Locked;
+            #[cfg(not(win_mac_desktop))]
             let locked = false;
             (hint, locked)
         }).await else { continue; };
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         if last_locked != Some(locked) {
             if !locked {
-                unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                #[cfg(windows)]
+                {
+                    unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    crate::mac_unlock::on_unlocked();
+                }
             }
             if wtx.send(Msg::LockState { locked, can_unlock }).is_err() { return; }
             last_locked = Some(locked);
         }
-        #[cfg(not(windows))]
+        #[cfg(not(win_mac_desktop))]
         let _ = locked;
         let changed = hint != last;
         if hint == HINT_NO_DISPLAY {
@@ -3079,7 +3094,28 @@ async fn control_loop(
                     }
                 });
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            Msg::Unlock { secret, is_pin: _, auto } => {
+                if !can_unlock {
+                    drop(WipeString(secret));
+                    let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_DISABLED });
+                    continue;
+                }
+                let peer = peer_id.to_owned();
+                let wtx = wtx.clone();
+                tokio::spawn(async move {
+                    let (ok, reason) = tokio::task::spawn_blocking(move || {
+                        crate::mac_unlock::try_unlock(&peer, secret, auto, can_unlock)
+                    })
+                    .await
+                    .unwrap_or((false, crate::proto::UNLOCK_DISABLED));
+                    let _ = wtx.send(Msg::UnlockResult { ok, reason });
+                    if ok {
+                        let _ = wtx.send(Msg::LockState { locked: false, can_unlock });
+                    }
+                });
+            }
+            #[cfg(not(win_mac_desktop))]
             Msg::Unlock { secret, .. } => {
                 let _ = can_unlock;
                 drop(WipeString(secret));

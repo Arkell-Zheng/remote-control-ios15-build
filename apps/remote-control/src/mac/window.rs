@@ -437,13 +437,85 @@ pub fn input() -> bool {
 }
 
 static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
+static UNLOCK_FEEDBACK: Mutex<Option<(bool, String, Instant)>> = Mutex::new(None);
+const UNLOCK_FEEDBACK_TTL: Duration = Duration::from_secs(6);
 
 pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
     REMOTE_CAN_UNLOCK.store(locked && can_unlock, Ordering::Release);
+    if !locked {
+        let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+        if g.as_ref().is_some_and(|(ok, _, _)| !ok) {
+            *g = None;
+        }
+    }
+    crate::toolbar::refresh();
 }
 
 pub fn remote_can_unlock() -> bool {
     REMOTE_CAN_UNLOCK.load(Ordering::Acquire)
+}
+
+pub fn unlock_feedback() -> Option<(bool, String)> {
+    let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+    if let Some((ok, msg, when)) = g.as_ref() {
+        if when.elapsed() < UNLOCK_FEEDBACK_TTL {
+            return Some((*ok, msg.clone()));
+        }
+        *g = None;
+    }
+    None
+}
+
+fn set_unlock_feedback(ok: bool, msg: String) {
+    *UNLOCK_FEEDBACK.lock().unwrap() = Some((ok, msg, Instant::now()));
+    crate::toolbar::refresh();
+}
+
+pub fn on_unlock_result(ok: bool, reason: u8) {
+    use crate::i18n::tr;
+    use crate::proto::{
+        UNLOCK_CURTAIN_TIMEOUT, UNLOCK_DISABLED, UNLOCK_INVALID, UNLOCK_NOT_LOCKED, UNLOCK_OK,
+        UNLOCK_RATE_LIMITED, UNLOCK_STILL_LOCKED,
+    };
+    let msg = match (ok, reason) {
+        (true, UNLOCK_OK) => tr("远程解锁成功", "Remote unlock succeeded"),
+        (true, UNLOCK_NOT_LOCKED) => tr("对方已处于解锁状态", "Remote device is already unlocked"),
+        (false, UNLOCK_DISABLED) => tr("对方未开启远程自动解锁或缺少辅助功能权限", "Remote auto-unlock is disabled or missing permission"),
+        (false, UNLOCK_RATE_LIMITED) => tr("解锁尝试过于频繁，请稍后重试", "Too many unlock attempts — try again later"),
+        (false, UNLOCK_CURTAIN_TIMEOUT) => tr("对方锁屏界面未就绪，请重试", "Remote lock screen did not respond — try again"),
+        (false, UNLOCK_STILL_LOCKED) => tr("解锁未成功，请检查已保存的凭据", "Unlock failed — check saved credential"),
+        (false, UNLOCK_INVALID) => tr("解锁凭据格式无效（macOS 仅支持可见 ASCII）", "Invalid unlock credential (macOS requires printable ASCII)"),
+        (true, _) => tr("远程解锁成功", "Remote unlock succeeded"),
+        (false, _) => tr("远程解锁失败", "Remote unlock failed"),
+    };
+    set_unlock_feedback(ok, msg.to_owned());
+}
+
+/// Sends the locally saved unlock credential for the current host (manual trigger).
+pub fn request_manual_unlock() -> bool {
+    let Some(dev_id) = crate::quality::current_device_id() else { return false };
+    let Some((mut secret, meta)) = crate::unlock_vault::decrypt(&dev_id) else {
+        set_unlock_feedback(
+            false,
+            crate::i18n::tr(
+                "未保存此设备的解锁凭据，请先在插件页设置",
+                "No saved unlock credential — set it in Plugins first",
+            )
+            .to_owned(),
+        );
+        return false;
+    };
+    send_ctrl(Msg::Unlock {
+        secret: std::mem::take(&mut secret),
+        is_pin: meta.is_pin,
+        auto: false,
+    });
+    crate::unlock_vault::wipe_string(&mut secret);
+    set_unlock_feedback(
+        true,
+        crate::i18n::tr("已发送解锁请求…", "Unlock request sent…").to_owned(),
+    );
+    true
 }
 
 /// Ctrl+Alt+Del on the host.

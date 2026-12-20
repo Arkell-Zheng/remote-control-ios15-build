@@ -241,7 +241,7 @@ pub(super) struct GamepadUi {
     err_open: bool,
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 pub(super) struct AutoUnlockUi {
     expanded: bool,
     info_open: bool,
@@ -253,7 +253,7 @@ pub(super) struct AutoUnlockUi {
     auto: bool,
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 impl Default for AutoUnlockUi {
     fn default() -> Self {
         Self {
@@ -396,7 +396,7 @@ impl App {
                     .show(ui, |_| {});
             });
         }
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         {
             ui.add_space(12.0);
             self.auto_unlock_plugin_card(ui, snap);
@@ -1329,7 +1329,7 @@ impl App {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     fn auto_unlock_plugin_card(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         if !self.auto_unlock.loaded {
             self.auto_unlock.meta = crate::unlock_vault::list_meta();
@@ -1340,7 +1340,8 @@ impl App {
 
         group(ui, |ui| {
             let c = pal();
-            let host_on = snap.service && snap.allow_remote_unlock;
+            let host_ready = if cfg!(windows) { snap.service } else { true };
+            let host_on = host_ready && snap.allow_remote_unlock;
             let saved_n = self.auto_unlock.meta.len();
             let summary = if host_on && saved_n > 0 {
                 if is_en() {
@@ -1357,7 +1358,11 @@ impl App {
                     format!("已保存 {saved_n} 台设备解锁凭据")
                 }
             } else {
-                tr("连入已锁屏的 Windows 电脑时自动解锁（凭据仅本地加密存储）", "Auto-unlock locked Windows PCs on connect (credentials encrypted locally)").to_string()
+                tr(
+                    "连入已锁屏的 Windows / macOS 电脑时自动解锁（凭据仅本地加密存储）",
+                    "Auto-unlock locked Windows / macOS computers on connect (credentials encrypted locally)",
+                )
+                .to_string()
             };
 
             let mut line = Item::new(Lead::Icon(ic::LOCK), tr("自动解锁", "Auto-Unlock"))
@@ -1386,12 +1391,20 @@ impl App {
             }
 
             reveal(ui, Id::new("unlock-help"), self.auto_unlock.info_open, 0.0, |ui| {
+                let help_body = if cfg!(target_os = "macos") {
+                    tr(
+                        "· 凭据使用 macOS 钥匙串（仅本机可用、不经 iCloud 同步）加密保存在当前控制端，绝不上传或写入被控端硬盘\n· 控制 Windows 时支持 PIN 或密码；控制 macOS 时使用系统登录密码（仅支持可见 ASCII 字符）\n· macOS 被控端需授予辅助功能权限并开启此开关，Windows 被控端需安装后台服务，且仅对「我的设备」免确认连接生效",
+                        "· Credentials are stored locally in the macOS Keychain (this device only, no iCloud sync) — never synced or stored on the host\n· Supports Windows Hello PIN/password for Windows hosts, and macOS login password (printable ASCII) for macOS hosts\n· macOS host requires Accessibility permission and this toggle enabled; Windows host requires background service; applies only to \"My Devices\" auto-accept",
+                    )
+                } else {
+                    tr(
+                        "· 凭据使用 Windows DPAPI 仅加密保存在当前控制端本机，绝不上传或写入被控端硬盘\n· 控制 Windows 时支持 Windows Hello PIN、Microsoft 账号密码与本地密码；控制 macOS 时使用系统登录密码\n· Windows 被控端需安装后台服务、macOS 被控端需授予辅助功能权限，开启此开关且仅对「我的设备」免确认连接生效",
+                        "· Credentials are encrypted locally with Windows DPAPI on the controller only — never synced or stored on the host\n· Supports Windows Hello PIN/passwords for Windows hosts and macOS login passwords for macOS hosts\n· Windows host requires background service; macOS host requires Accessibility permission; applies only to \"My Devices\" auto-accept",
+                    )
+                };
                 if set_band(
                     ui,
-                    tr(
-                        "· 凭据使用 Windows DPAPI 仅加密保存在当前控制端本机，绝不上传或写入被控端硬盘\n· 支持 Windows Hello PIN、Microsoft 账号密码与本地密码，连入锁屏桌面时自动解锁\n· 被控端需安装后台服务、开启此开关，且仅对「我的设备」免确认连接生效",
-                        "· Credentials are encrypted locally with Windows DPAPI on the controller only — never synced or stored on the host\n· Supports Windows Hello PIN, Microsoft account, and local passwords\n· Host requires background service, this toggle enabled, and \"My Devices\" auto-accept",
-                    ),
+                    help_body,
                     c.text2,
                     tr("单次锁屏最多自动尝试 1 次，防止触发账号锁定", "Max 1 auto-attempt per lock cycle to prevent lockout"),
                     tr("收起", "Hide"),
@@ -1402,8 +1415,13 @@ impl App {
 
             reveal(ui, Id::new("unlock-drawer"), self.auto_unlock.expanded, 0.0, |ui| {
                 // 1. 作为被控端开关
-                let mut v = snap.service && snap.allow_remote_unlock;
-                let host_desc = if snap.service {
+                let mut v = host_ready && snap.allow_remote_unlock;
+                let host_desc = if cfg!(target_os = "macos") {
+                    tr(
+                        "仅允许「我的设备」在锁屏状态下自动解锁本机（需已授予辅助功能权限）",
+                        "Only \"My Devices\" can unlock this Mac on the lock screen (requires Accessibility permission)",
+                    )
+                } else if snap.service {
                     tr("仅允许「我的设备」在锁屏状态下自动解锁本机", "Only \"My Devices\" can unlock this PC on the lock screen")
                 } else {
                     tr("安装后台服务后可用", "Available after installing the background service")
@@ -1411,43 +1429,61 @@ impl App {
                 Item::new(Lead::Icon(ic::SHIELD), tr("允许远程自动解锁本机", "Allow Remote Auto-Unlock"))
                     .sub()
                     .desc(host_desc)
-                    .enabled(snap.service)
+                    .enabled(host_ready)
                     .show(ui, |ui| {
-                        if switch(ui, &mut v, snap.service, tr("允许远程自动解锁本机", "Allow Remote Auto-Unlock")).changed() {
+                        if switch(ui, &mut v, host_ready, tr("允许远程自动解锁本机", "Allow Remote Auto-Unlock")).changed() {
                             set_remote_unlock = Some(v);
                         }
                     });
 
-                // 2. 作为控制端：管理已配对 Windows 设备的解锁凭据
+                // 2. 作为控制端：管理已配对 Windows / macOS 设备的解锁凭据
                 if !snap.host_only {
-                    let win_devs: Vec<_> = snap
+                    let target_devs: Vec<_> = snap
                         .devs
                         .iter()
-                        .filter(|d| d.listed && !d.phone && d.platform == rc_proto::proto::PLATFORM_WINDOWS)
+                        .filter(|d| {
+                            d.listed
+                                && !d.phone
+                                && matches!(
+                                    d.platform,
+                                    rc_proto::proto::PLATFORM_WINDOWS | rc_proto::proto::PLATFORM_MACOS
+                                )
+                        })
                         .collect();
                     drawer_section(ui, Margin { left: 48, right: 14, top: 8, bottom: 10 }, |ui| {
                         ui.label(
-                            RichText::new(tr("已保存的 Windows 设备凭据（默认连入自动解锁）", "Saved Windows Device Credentials (auto-unlock on connect)"))
-                                .font(font(12.0))
-                                .color(c.text2),
+                            RichText::new(tr(
+                                "已保存的设备解锁凭据（默认连入自动解锁）",
+                                "Saved Device Unlock Credentials (auto-unlock on connect)",
+                            ))
+                            .font(font(12.0))
+                            .color(c.text2),
                         );
                         ui.add_space(6.0);
-                        if win_devs.is_empty() {
+                        if target_devs.is_empty() {
                             ui.label(
-                                RichText::new(tr("暂无已配对的 Windows 设备", "No paired Windows devices yet"))
-                                    .font(font(12.5))
-                                    .color(c.text3),
+                                RichText::new(tr(
+                                    "暂无已配对的 Windows / macOS 设备",
+                                    "No paired Windows or macOS devices yet",
+                                ))
+                                .font(font(12.5))
+                                .color(c.text3),
                             );
                         } else {
-                            for dev in win_devs {
+                            for dev in target_devs {
                                 let dev_id = dev.id.to_string();
+                                let is_mac_dev = dev.platform == rc_proto::proto::PLATFORM_MACOS;
                                 let meta = self.auto_unlock.meta.get(&dev_id).cloned();
                                 let is_editing = self.auto_unlock.editing_id.as_deref() == Some(dev_id.as_str());
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.label(RichText::new(&dev.name).font(font(13.0)).color(c.text));
                                     let (tag_txt, tag_bg, tag_fg) = if let Some(m) = &meta {
-                                        let kind = if m.is_pin { "PIN" } else { tr("密码", "Password") };
+                                        let kind = if !is_mac_dev && m.is_pin {
+                                            "PIN"
+                                        } else {
+                                            tr("密码", "Password")
+                                        };
                                         let mode = if m.auto { tr("自动", "Auto") } else { tr("手动", "Manual") };
                                         (format!("{kind} · {mode}"), c.green_tint, c.green)
                                     } else {
@@ -1490,7 +1526,11 @@ impl App {
                                                 self.auto_unlock.editing_id = None;
                                             } else {
                                                 self.auto_unlock.editing_id = Some(dev_id.clone());
-                                                self.auto_unlock.is_pin = meta.as_ref().map_or(true, |m| m.is_pin);
+                                                self.auto_unlock.is_pin = if is_mac_dev {
+                                                    false
+                                                } else {
+                                                    meta.as_ref().map_or(true, |m| m.is_pin)
+                                                };
                                                 self.auto_unlock.auto = meta.as_ref().map_or(true, |m| m.auto);
                                             }
                                         }
@@ -1511,29 +1551,36 @@ impl App {
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
-                                        if Btn::new("PIN")
-                                            .look(if self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
-                                            .height(26.0)
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            self.auto_unlock.is_pin = true;
-                                        }
-                                        if Btn::new(tr("密码", "Password"))
-                                            .look(if !self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
-                                            .height(26.0)
-                                            .show(ui)
-                                            .clicked()
-                                        {
+                                        if !is_mac_dev {
+                                            if Btn::new("PIN")
+                                                .look(if self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
+                                                .height(26.0)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                self.auto_unlock.is_pin = true;
+                                            }
+                                            if Btn::new(tr("密码", "Password"))
+                                                .look(if !self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
+                                                .height(26.0)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                self.auto_unlock.is_pin = false;
+                                            }
+                                        } else {
                                             self.auto_unlock.is_pin = false;
                                         }
+                                        let hint = if is_mac_dev {
+                                            tr("输入 macOS 登录密码", "Enter macOS login password")
+                                        } else if self.auto_unlock.is_pin {
+                                            tr("输入 Windows Hello PIN", "Enter Windows Hello PIN")
+                                        } else {
+                                            tr("输入 Windows 登录密码", "Enter Windows password")
+                                        };
                                         let edit = TextEdit::singleline(&mut self.auto_unlock.secret)
                                             .password(true)
-                                            .hint_text(if self.auto_unlock.is_pin {
-                                                tr("输入 Windows Hello PIN", "Enter Windows Hello PIN")
-                                            } else {
-                                                tr("输入 Windows 登录密码", "Enter Windows password")
-                                            })
+                                            .hint_text(hint)
                                             .desired_width(180.0);
                                         ui.add(edit);
                                         ui.checkbox(&mut self.auto_unlock.auto, tr("连入自动", "Auto"));
@@ -1545,10 +1592,11 @@ impl App {
                                             .show(ui)
                                             .clicked()
                                         {
+                                            let is_pin = if is_mac_dev { false } else { self.auto_unlock.is_pin };
                                             let res = crate::unlock_vault::save(
                                                 &dev_id,
                                                 &self.auto_unlock.secret,
-                                                self.auto_unlock.is_pin,
+                                                is_pin,
                                                 self.auto_unlock.auto,
                                             );
                                             crate::unlock_vault::wipe_string(&mut self.auto_unlock.secret);

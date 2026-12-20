@@ -692,6 +692,7 @@ fn privacy_status() -> session_menu::PrivacyStatus {
 /// tag, also in a copy AppKit makes of a toolbar menu).
 const PRIVACY_NOTE_TAG: isize = 0x5243_0100;
 const PRIVACY_INSTALL_TAG: isize = 0x5243_0101;
+const UNLOCK_NOW_TAG: isize = 0x5243_0102;
 /// The "Privacy Screen" item's tag: what clicking it asks for, as shown when the
 /// menu opened (the state may change before the click).
 const PRIVACY_TURN_ON: isize = 1;
@@ -707,6 +708,9 @@ fn update_privacy_rows(menu: &NSMenu) {
             install.setTitle(&NSString::from_str(title));
         }
         install.setHidden(status.install.is_none());
+    }
+    if let Some(unlock) = menu.itemWithTag(UNLOCK_NOW_TAG) {
+        unlock.setHidden(!(window::input() && window::remote_can_unlock()));
     }
 }
 
@@ -835,6 +839,9 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
             let title = if i.badge.is_empty() { tr("连接信息", "Connection Info").into() } else { i.badge };
             let mut rows = vec![Row::Note(title)];
             rows.extend(i.rows.into_iter().map(|(k, v)| Row::Note(format!("{k}   {v}"))));
+            if let Some((_, feedback)) = window::unlock_feedback() {
+                rows.push(Row::Note(feedback));
+            }
             if let Some(why) = i.closed {
                 rows.push(Row::Note(why));
             }
@@ -1140,6 +1147,8 @@ define_class!(
                 window::input() && window::privacy_allowed() && !window::privacy_screen()
             } else if action == Some(sel!(sendSas:)) {
                 input_active() && !crate::quality::host_mac()
+            } else if action == Some(sel!(unlockNow:)) {
+                input_active() && window::remote_can_unlock()
             } else if action == Some(sel!(sendShortcut:)) {
                 input_active() && crate::quality::host_mac()
             } else if action == Some(sel!(toggleSharp:)) {
@@ -1337,6 +1346,13 @@ define_class!(
             run_shortcut(Shortcut::Sas);
         }
 
+        #[unsafe(method(unlockNow:))]
+        fn unlock_now(&self, _sender: Option<&AnyObject>) {
+            if input_active() && window::remote_can_unlock() {
+                let _ = window::request_manual_unlock();
+            }
+        }
+
         /// A Mac host's shortcut (`mac_keys::SHORTCUTS[tag]`).
         #[unsafe(method(sendShortcut:))]
         fn send_shortcut(&self, sender: Option<&NSMenuItem>) {
@@ -1478,6 +1494,16 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     );
     full.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&full);
+    let unlock = item(
+        mtm,
+        tr("一键解锁", "Unlock Now"),
+        Some(sel!(unlockNow:)),
+        "",
+        Some(target),
+    );
+    unlock.setTag(UNLOCK_NOW_TAG);
+    unlock.setHidden(!(window::input() && window::remote_can_unlock()));
+    session.addItem(&unlock);
     let sas = item(
         mtm,
         tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
@@ -1704,6 +1730,8 @@ fn update_chrome(win: &NSWindow, target: &Target) {
         title = format!("{title} — {why}");
     } else if INPUT_RELEASED.load(Ordering::Acquire) {
         title = format!("{title} — {}", tr("键鼠已释放，点击画面恢复", "Input released; click the picture to resume"));
+    } else if let Some((_, feedback)) = window::unlock_feedback() {
+        title = format!("{title} — {feedback}");
     } else if !info.badge.is_empty() {
         title = format!("{title} — {}", info.badge);
     }

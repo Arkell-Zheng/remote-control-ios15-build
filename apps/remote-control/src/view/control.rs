@@ -8,7 +8,7 @@ fn still_there(list: &[crate::proto::MonitorDesc], pinned: &str) -> bool {
     list.iter().any(|m| m.id == pinned)
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 struct AutoUnlock {
     device: Option<String>,
     connected: bool,
@@ -17,7 +17,7 @@ struct AutoUnlock {
     sent: bool,
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 impl AutoUnlock {
     fn new(device: Option<String>) -> Self {
         Self { device, connected: false, locked: false, can_unlock: false, sent: false }
@@ -30,7 +30,7 @@ impl AutoUnlock {
             self.sent = false;
             return;
         }
-        if self.connected {
+        if self.connected && self.can_unlock {
             self.try_send(ctrl);
         }
     }
@@ -74,7 +74,7 @@ pub(super) struct DpiRestore {
     device: Option<String>,
     seen: HashSet<String>,
     early: Option<Vec<MonitorDesc>>,
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     unlock: AutoUnlock,
 }
 
@@ -106,7 +106,7 @@ impl DpiRestore {
 
     pub(super) fn connected(&mut self, ctrl: &CtrlTx) {
         if let Some(early) = self.early.take() { self.observe(&early, ctrl); }
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         self.unlock.connected(ctrl);
     }
 }
@@ -131,7 +131,7 @@ pub(super) fn spawn_ctrl_read(
 ) -> (AbortHandle, Arc<AtomicBool>, Arc<Mutex<DpiRestore>>) {
     let device = input.then(crate::quality::current_device_id).flatten();
     let dpi = Arc::new(Mutex::new(DpiRestore {
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         unlock: AutoUnlock::new(device.clone()),
         device,
         seen: HashSet::new(),
@@ -328,7 +328,7 @@ pub(super) fn spawn_ctrl_read(
                     window::set_remote_lock_state(locked, can_unlock);
                     toolbar::refresh();
                     log!("remote lock state: locked={locked} can_unlock={can_unlock}");
-                    #[cfg(windows)]
+                    #[cfg(win_mac_desktop)]
                     reader_dpi.lock().unwrap().unlock.on_lock_state(locked, can_unlock, &sh.ctrl);
                 }
                 Msg::UnlockResult { ok, reason } => {
@@ -337,6 +337,8 @@ pub(super) fn spawn_ctrl_read(
                     } else {
                         log!("remote unlock failed (reason={reason})");
                     }
+                    #[cfg(target_os = "macos")]
+                    window::on_unlock_result(ok, reason);
                 }
                 _ => {}
             }
@@ -425,7 +427,7 @@ mod tests {
             device: Some("host".into()),
             seen: HashSet::new(),
             early: Some(Vec::new()),
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             unlock: AutoUnlock::new(Some("host".into())),
         };
         let mon = |id: &str, dpi| MonitorDesc {

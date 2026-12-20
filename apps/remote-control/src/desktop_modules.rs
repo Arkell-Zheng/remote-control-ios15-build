@@ -122,3 +122,7 @@ mod macdecode;
 #[cfg(target_os = "macos")]
 #[path = "mac/viewer.rs"]
 mod macviewer;
+/// macOS lock-screen auto-unlock executor and per-peer rate limiter.
+#[cfg(target_os = "macos")]
+#[path = "mac/unlock.rs"]
+mod mac_unlock;

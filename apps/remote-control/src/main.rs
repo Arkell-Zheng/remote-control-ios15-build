@@ -30,7 +30,7 @@ mod reg;
 mod winlogon_ui;
 #[cfg(all(windows, feature = "desktop"))]
 mod plugin_easytier;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(win_mac_desktop)]
 mod unlock_vault;
 mod release;
 #[cfg_attr(target_os = "macos", path = "mac/service.rs")]
