@@ -23,7 +23,7 @@ use crate::{
     audio, gdi,
     i18n::tr,
     log,
-    proto::Msg,
+    proto::{Msg, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT},
     quality, theme,
     vdisplay::{DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH},
     window,
@@ -568,6 +568,12 @@ fn submit_mon_create(st: &mut State) {
     let follow = quality::current().follow_vdisplay_spec();
     let follow_controller = st.mon_preset == MonPreset::Follow;
     let is_no_display = window::no_display();
+    let has_fallback = is_no_display
+        || window::monitors_list().1.iter().any(|m| {
+            m.is_virtual
+                && m.kind != VDISP_KIND_PERSISTENT
+                && (m.kind == VDISP_KIND_AUTO || m.protected)
+        });
     let (w, h, hz) = if follow_controller {
         (follow.width, follow.height, follow.hz)
     } else {
@@ -595,7 +601,7 @@ fn submit_mon_create(st: &mut State) {
     if let Some(dev) = quality::current_device_id() {
         quality::save_vdisp_pref(&dev, |p| {
             p.auto_mode = follow_controller;
-            if is_no_display {
+            if has_fallback {
                 p.has_auto = true;
             }
             if !follow_controller {
@@ -643,7 +649,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
                 return None;
             }
             let (_, list) = window::monitors_list();
-            if list.iter().any(|m| m.id == id && m.protected) {
+            if list.iter().any(|m| m.id == id && (m.protected || m.kind == VDISP_KIND_PERSISTENT)) {
                 return None;
             }
             window::clear_vdisplay_error();

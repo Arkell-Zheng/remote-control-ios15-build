@@ -33,9 +33,9 @@ use super::{
     driver::{RealHw, VdisplayHw},
     topology::{
         ActivePath, TargetKey, find_ready_target_path_with, has_physical_active_output_keys,
-        is_physical_output_path_keys, list_active_paths, managed_sources_distinct,
-        matches_exact_targets, physical_output_ready, refresh_matches, same_logical_key,
-        same_logical_target,
+        is_headless_placeholder_path, is_physical_output_path_keys, list_active_paths,
+        managed_sources_distinct, matches_exact_targets, physical_output_ready, refresh_matches,
+        same_logical_key, same_logical_target,
     },
 };
 use crate::{
@@ -432,6 +432,22 @@ impl VirtualDisplayManager {
         let st = self.inner.state.lock().unwrap();
         (st.desired.physical_privacy && st.desired.virtuals.len() == 1)
             .then(|| st.desired.virtuals[0].id.clone())
+    }
+
+    pub fn has_active_physical_output(&self) -> bool {
+        let keys: Vec<TargetKey> = {
+            let st = self.inner.state.lock().unwrap();
+            st.desired
+                .virtuals
+                .iter()
+                .filter_map(|v| st.live.get(&v.id))
+                .map(|l| TargetKey::from_parts(l.adapter_luid, l.target_id))
+                .collect()
+        };
+        match self.inner.hw.query_config(QDC_ONLY_ACTIVE_PATHS) {
+            Ok((paths, _)) => has_physical_active_output_keys(&paths, &keys),
+            Err(_) => true,
+        }
     }
 
     pub(crate) fn privacy_target_display_id(&self) -> Option<String> {
@@ -1095,7 +1111,7 @@ impl VirtualDisplayManager {
             // without waking user-disabled physical screens.
             for p in all.iter().copied().filter(|p| {
                 (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0
-                    && p.targetInfo.targetAvailable.as_bool()
+                    && !is_headless_placeholder_path(p)
             }) {
                 if removed_keys.iter().any(|&rk| same_logical_target(&p, rk)) {
                     continue;

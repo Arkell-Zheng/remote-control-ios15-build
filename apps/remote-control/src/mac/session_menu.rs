@@ -182,10 +182,12 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
     for (idx, m) in s.list.iter().enumerate() {
         let name = if m.is_virtual {
             virt += 1;
-            let kind = match m.kind {
-                VDISP_KIND_AUTO => tr("自动", "Auto"),
-                VDISP_KIND_PERSISTENT => tr("常驻", "Pinned"),
-                _ => tr("临时", "Temp"),
+            let kind = if m.kind == VDISP_KIND_PERSISTENT {
+                tr("常驻", "Pinned")
+            } else if m.kind == VDISP_KIND_AUTO || m.protected {
+                tr("兜底", "Fallback")
+            } else {
+                tr("临时", "Temp")
             };
             format!(
                 "{} {} · {kind}",
@@ -199,7 +201,7 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
         let scale = if m.dpi_percent == 0 { String::new() } else { format!(" · {}%", m.dpi_percent) };
         let title = format!("{name} · {}×{} · {} Hz{scale}", m.width, m.height, m.hz);
         rows.push(opt(title, Action::Display(idx, m.id.clone()), idx == s.current, s.can_switch && idx != s.current));
-        if !s.mac && m.is_virtual && !m.id.is_empty() {
+        if !s.mac && m.is_virtual && m.kind != VDISP_KIND_PERSISTENT && !m.id.is_empty() {
             let pending = s.closing.contains(&m.id);
             let title = if pending { format!("{name} · {}", tr("正在关闭…", "Closing…")) } else { name };
             closes.push(opt(title, Action::Close(m.id.clone()), false, s.input && !pending && (!s.privacy || (s.can_switch && idx != s.current))));

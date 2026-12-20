@@ -926,7 +926,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
     let opening_w = c.text_width(opening_txt, f_xs) + px(18);
     let failed_txt = tr("没能打开", "Could not open");
     let failed_w = c.text_width(failed_txt, f_xs) + px(18);
-    let has_close_col = !is_detached && look.input && look.monitor_list.iter().any(|m| m.is_virtual);
+    let has_close_col = !is_detached && look.input && look.monitor_list.iter().any(|m| m.is_virtual && m.kind != VDISP_KIND_PERSISTENT);
     let close_col = if has_close_col { close_w + px(8) } else { 0 };
     let (opening, failed) = if popouts_supported {
         let mut opening = window::opening_ids();
@@ -949,20 +949,20 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
             } else {
                 format!("虚拟屏 {virt_n}")
             };
-            let tag = match mon.kind {
-                VDISP_KIND_AUTO => (tr("自动", "Auto"), pal.tag_auto_bg, pal.tag_auto_fg),
-                VDISP_KIND_PERSISTENT => (tr("常驻", "Pinned"), pal.tag_host_bg, pal.tag_host_fg),
-                _ => (tr("临时", "Temp"), pal.tag_temp_bg, pal.tag_temp_fg),
+            let tag = if mon.kind == VDISP_KIND_PERSISTENT {
+                (tr("常驻", "Pinned"), pal.tag_host_bg, pal.tag_host_fg)
+            } else if mon.kind == VDISP_KIND_AUTO || mon.protected {
+                (tr("兜底", "Fallback"), pal.tag_auto_bg, pal.tag_auto_fg)
+            } else {
+                (tr("临时", "Temp"), pal.tag_temp_bg, pal.tag_temp_fg)
             };
             (name, Some(tag))
         } else {
             phys_n += 1;
-            let name = if phys_n == 1 {
-                tr("主屏 1", "Primary 1").into()
-            } else if is_en() {
-                format!("Display {phys_n}")
+            let name = if mon.primary {
+                format!("{} {phys_n}", tr("主屏", "Primary"))
             } else {
-                format!("屏幕 {phys_n}")
+                format!("{} {phys_n}", tr("屏幕", "Display"))
             };
             (name, None)
         };
@@ -1215,7 +1215,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
                 left_end = tl + tw;
             }
 
-            if !is_detached && row.is_virtual && look.input {
+            if !is_detached && row.is_virtual && look.monitor_list[row.idx].kind != VDISP_KIND_PERSISTENT && look.input {
                 let ch = px(22);
                 let cl = w - pad - px(8) - close_w;
                 let ct = y + (rh - ch) / 2;

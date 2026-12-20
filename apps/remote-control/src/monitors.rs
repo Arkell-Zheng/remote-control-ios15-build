@@ -633,6 +633,15 @@ fn enumerate_outputs(vlist: &[crate::vdisplay::VirtualDisplayInfo], paths: &[Act
             i += 1;
         }
     }
+    let has_physical = found.iter().any(|f| {
+        !f.desc.is_virtual && !ActivePath::unique(paths, &f.desc.name).is_some_and(|p| p.placeholder)
+    });
+    if !has_physical
+        && found.iter().filter(|f| f.desc.is_virtual).count() == 1
+        && let Some(sole) = found.iter_mut().find(|f| f.desc.is_virtual)
+    {
+        sole.desc.protected = true;
+    }
     found.sort_by_key(|f| {
         (
             f.desc.is_virtual,

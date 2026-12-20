@@ -1820,14 +1820,35 @@ async fn display_op_worker(
                     });
                     continue;
                 };
+                let live = vd.list();
+                if live.iter().any(|d| d.id.eq_ignore_ascii_case(&id) && d.kind == DisplayKind::Persistent) {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr(
+                            "常驻虚拟屏只能由被控端在设置中关闭",
+                            "Persistent virtual displays can only be closed in host settings",
+                        ).into(),
+                    });
+                    continue;
+                }
                 #[cfg(windows)]
                 {
-                    let live = vd.list();
                     if live.iter().any(|d| d.id.eq_ignore_ascii_case(&id) && d.protected) {
                         let _ = wtx.send(Msg::VirtualDisplayError {
                             message: crate::i18n::tr(
                                 "当前隐私保护屏正在使用，请先关闭隐私屏再关闭该虚拟屏",
                                 "Protected privacy display is in use; turn off privacy screen before closing it",
+                            ).into(),
+                        });
+                        continue;
+                    }
+                    if live.len() == 1
+                        && live[0].id.eq_ignore_ascii_case(&id)
+                        && !vd.has_active_physical_output()
+                    {
+                        let _ = wtx.send(Msg::VirtualDisplayError {
+                            message: crate::i18n::tr(
+                                "当前无可用物理显示器，不能关闭最后一个虚拟屏",
+                                "Cannot close the last virtual display when no physical display is active",
                             ).into(),
                         });
                         continue;
