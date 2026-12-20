@@ -14,6 +14,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -81,6 +82,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -150,6 +152,7 @@ import com.rc.android.model.SessionPhase
 import com.rc.android.model.StreamMeta
 import com.rc.android.model.TouchMode
 import com.rc.android.state.RcViewModel
+import com.rc.android.video.GlVideoSurfaceView
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
@@ -549,12 +552,49 @@ fun FullscreenScreen(
         }
     }
     var externalMouseActive by remember { mutableStateOf(false) }
-    val gameMouseAvailable = gameMouse != null && state.sessionPhase == SessionPhase.Connected &&
+    var gameMouseHost by remember { mutableStateOf<GlVideoSurfaceView?>(null) }
+    val gameMouseHostAttached = gameMouseHost != null
+    var pendingManualMouseCapture by remember(gameMouse, state.activeDevice?.id, state.currentMonitorIndex) {
+        mutableStateOf(false)
+    }
+    val menuTransitionState = remember { MutableTransitionState(menuExpanded) }
+    menuTransitionState.targetState = menuExpanded
+    // If enter is reversed before it settles, both states may already be false during exit.
+    val menuHiddenIdle = !menuExpanded && !menuTransitionState.currentState &&
+        !menuTransitionState.targetState && menuTransitionState.isIdle
+    val gameMouseAvailable = gameMouse != null && state.layer == AppLayer.Fullscreen &&
+        state.sessionPhase == SessionPhase.Connected && LocalWindowInfo.current.isWindowFocused &&
         state.hasFirstFrame && !inputBarOpen && !imeShown && !state.createDisplayOpen &&
         !state.virtualGamepadOpen && !state.virtualKbmOpen && !kbmEditing &&
-        !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
-    LaunchedEffect(gameMouseAvailable, menuExpanded) {
-        if (!gameMouseAvailable || menuExpanded) gameMouse?.release()
+        !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible && !transferScrimVisible(vm)
+    LaunchedEffect(
+        gameMouse, gameMouseAvailable, menuExpanded, menuHiddenIdle, gameMouseHostAttached,
+        state.remoteRelativeMouse, externalMouseActive,
+    ) {
+        if (!gameMouseAvailable || menuExpanded) {
+            pendingManualMouseCapture = false
+            gameMouse?.releaseTransient()
+        } else if (menuHiddenIdle && gameMouseHostAttached) {
+            if (pendingManualMouseCapture) {
+                pendingManualMouseCapture = false
+                gameMouse?.start {
+                    onShowToast(
+                        if (s.isEn) "Mouse capture unavailable in this window; switch to fullscreen and retry"
+                        else "当前窗口未获鼠标捕获，请切回全屏重试"
+                    )
+                }
+            } else {
+                gameMouse?.syncRemote(state.remoteRelativeMouse, externalMouseActive, available = true)
+            }
+        }
+    }
+    LaunchedEffect(gameMouse?.granted, gameMouse?.isManualCapture) {
+        if (gameMouse?.granted == true && gameMouse.isManualCapture) {
+            onShowToast(
+                if (s.isEn) "Mouse captured · Ctrl+Alt+Shift+G or Back to release"
+                else "已捕获鼠标 · Ctrl+Alt+Shift+G 或返回释放",
+            )
+        }
     }
     LaunchedEffect(state.sessionPhase) {
         if (state.sessionPhase != SessionPhase.Connected) {
@@ -566,10 +606,13 @@ fun FullscreenScreen(
     DisposableEffect(gameMouse, state.activeDevice?.id, state.currentMonitorIndex) {
         onDispose {
             externalMouseActive = false
-            gameMouse?.releaseByUser()
+            gameMouse?.releaseTransient()
         }
     }
-    BackHandler(enabled = gameMouse?.armed == true) { gameMouse?.releaseByUser() }
+    BackHandler(enabled = pendingManualMouseCapture || gameMouse?.armed == true) {
+        pendingManualMouseCapture = false
+        gameMouse?.releaseByUser()
+    }
 
     var everConnected by remember { mutableStateOf(false) }
     var wasReconnect by remember { mutableStateOf(false) }
@@ -1267,7 +1310,7 @@ fun FullscreenScreen(
             else -> (1.45f + (speedDpPerMs - 0.55f) * 1.15f).coerceAtMost(2.45f)
         }
         // Hover Assist: gentle magnetic damping over interactive links, resize handles & text fields
-        if (visual.cursorMetaKind != 0 && speedDpPerMs < 0.28f) {
+        if ((visual.cursorMetaKind == 1 || visual.cursorMetaKind == 2) && speedDpPerMs < 0.28f) {
             curveGain *= 0.78f
         }
 
@@ -1431,14 +1474,6 @@ fun FullscreenScreen(
         )
     }
 
-    LaunchedEffect(state.remoteRelativeMouse, externalMouseActive, gameMouseAvailable, menuExpanded, gameMouse?.granted) {
-        gameMouse?.syncRemote(
-            root = hostComposeView,
-            remoteActive = state.remoteRelativeMouse,
-            externalMouseActive = externalMouseActive,
-            available = gameMouseAvailable && !menuExpanded,
-        )
-    }
     val mouseCursor = gameMouseCursor(
         gameMouse?.armed == true,
         state.remoteRelativeMouse,
@@ -1456,6 +1491,67 @@ fun FullscreenScreen(
         }
         PointerIcon(nativeIcon)
     }
+    val hostArrowPointerIcon = remember(
+        visual.arrowGlyph,
+        videoContainerSize,
+        state.streamMeta.width,
+        state.streamMeta.height,
+        state.monitors,
+        state.currentMonitorIndex,
+        density.density,
+    ) {
+        val glyph = visual.arrowGlyph ?: return@remember PointerIcon.Default
+        val cw = videoContainerSize.width.toFloat()
+        val ch = videoContainerSize.height.toFloat()
+        if (cw <= 0f || ch <= 0f) return@remember PointerIcon.Default
+        val hostToScreen = hostDesktopToScreenScale(
+            cw = cw,
+            ch = ch,
+            sw = state.streamMeta.width,
+            sh = state.streamMeta.height,
+            monitor = state.monitors.getOrNull(state.currentMonitorIndex),
+            zoom = 1f,
+        )
+        val minCursorSidePx = with(density) { MIN_CURSOR_BOX_DP.dp.toPx() }
+        val rect = computeCursorOverlayRect(
+            cursorX = 0f,
+            cursorY = 0f,
+            rawW = glyph.width,
+            rawH = glyph.height,
+            dispW = glyph.displayWidth,
+            dispH = glyph.displayHeight,
+            hotX = glyph.hotX,
+            hotY = glyph.hotY,
+            hostToScreen = hostToScreen,
+            minCursorSidePx = minCursorSidePx,
+        )
+        val targetW = rect.drawW.coerceIn(1, 256)
+        val targetH = rect.drawH.coerceIn(1, 256)
+        runCatching {
+            val src = glyph.bitmap.asAndroidBitmap()
+            val bmp = if (src.width == targetW && src.height == targetH) {
+                src
+            } else {
+                Bitmap.createScaledBitmap(src, targetW, targetH, true)
+            }
+            val hotX = (glyph.hotX * (targetW.toFloat() / glyph.width.coerceAtLeast(1)))
+                .coerceIn(0f, (targetW - 1).toFloat())
+            val hotY = (glyph.hotY * (targetH.toFloat() / glyph.height.coerceAtLeast(1)))
+                .coerceIn(0f, (targetH - 1).toFloat())
+            PointerIcon(AndroidPointerIcon.create(bmp, hotX, hotY))
+        }.getOrDefault(PointerIcon.Default)
+    }
+
+    val mouseToRemote = state.hintCode != HINT_NO_DISPLAY &&
+        state.hintCode != HINT_RDP &&
+        state.hintCode != HINT_MAC_PERMISSION &&
+        !menuExpanded && !kbmEditing && !gamepadEditing && !inputBarOpen &&
+        !state.createDisplayOpen && !touchTutorialVisible && !kbTutorialVisible &&
+        !gamepadTutorialVisible && gameMouse?.armed != true
+    val currentMouseToRemote by rememberUpdatedState(mouseToRemote)
+    LaunchedEffect(mouseToRemote) {
+        if (!mouseToRemote) externalMouseState.releaseAll(currentOnMouseButton)
+    }
 
     DisposableEffect(externalMouseState) {
         onDispose {
@@ -1468,6 +1564,11 @@ fun FullscreenScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .pointerHoverIcon(
+                if (!mouseToRemote || mouseCursor == GameMouseCursor.NATIVE) hostArrowPointerIcon else hiddenMousePointerIcon,
+                overrideDescendants = mouseToRemote,
+            )
+            .externalMousePointerInput(externalMouseState, gameMouse, gestureBridge) { currentMouseToRemote }
             .onSizeChanged { rootSizePx = it },
     ) {
         // Fullscreen Edge-to-Edge Canvas (unified across portrait, landscape, and tablet)
@@ -1486,19 +1587,18 @@ fun FullscreenScreen(
                 streamHeight = state.streamMeta.height,
                 onSurfaceReady = onSurfaceReady,
                 onSurfaceDestroyed = onSurfaceDestroyed,
+                onVideoViewChanged = { view ->
+                    if (view == null) gameMouseHost?.let { gameMouse?.detachHost(it) }
+                    else gameMouse?.attachHost(view)
+                    gameMouseHost = view
+                },
                 readViewport = { AutoFocusViewport(zoomScale, panX, liveEffectivePanY()) },
                 cornerRadius = 0.dp,
-                hideSystemPointer = true,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerHoverIcon(
-                        if (mouseCursor == GameMouseCursor.NATIVE) PointerIcon.Default else hiddenMousePointerIcon,
-                        overrideDescendants = true,
-                    )
-                    .externalMousePointerInput(externalMouseState, gameMouse, gestureBridge)
                     .then(
                         if (nativeInteractive) {
                             Modifier.pointerInteropFilter { ev ->
@@ -1658,18 +1758,6 @@ fun FullscreenScreen(
             )
         }
 
-        if (gameMouse?.armed == true && !kbmEditing) {
-            Text(
-                text = if (gameMouse.granted) {
-                    if (s.isEn) "Release mouse · Esc" else "释放鼠标 · Esc"
-                } else if (s.isEn) "Cancel capture" else "取消捕获",
-                color = Color.White,
-                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(8.dp)
-                    .clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.65f))
-                    .clickable { gameMouse.releaseByUser() }.padding(horizontal = 16.dp, vertical = 10.dp),
-            )
-        }
-
         // Tap-outside scrim for floating menu
         if (menuExpanded) {
             Box(
@@ -1797,7 +1885,7 @@ fun FullscreenScreen(
 
         // Apple Control Center 1+4 Unified Popover Menu (dynamically clears the top capsule or live keyboard preview)
         AnimatedVisibility(
-            visible = menuExpanded,
+            visibleState = menuTransitionState,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.92f,
                 transformOrigin = TransformOrigin(0.5f, 0f),
@@ -1820,16 +1908,9 @@ fun FullscreenScreen(
                 state = state,
                 liveStats = liveStats,
                 menuPage = menuPage,
-                gameMouseArmed = gameMouse?.armed == true,
-                onCaptureMouse = if (!gameMouseAvailable) null else ({ enabled ->
-                    if (enabled) {
-                        onMenuExpandedChange(false)
-                        gameMouse?.start(hostComposeView) {
-                            onShowToast(if (s.isEn) "Mouse capture unavailable" else "当前无法捕获鼠标")
-                        }
-                    } else {
-                        gameMouse?.releaseByUser()
-                    }
+                onCaptureMouse = if (!gameMouseAvailable) null else ({
+                    pendingManualMouseCapture = true
+                    onMenuExpandedChange(false)
                 }),
                 onNavigate = { menuPage = it },
                 gamepadLayout = gamepadLayout,

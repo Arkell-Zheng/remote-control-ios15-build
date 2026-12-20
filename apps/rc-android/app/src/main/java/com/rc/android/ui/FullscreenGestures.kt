@@ -91,13 +91,14 @@ internal fun Modifier.externalMousePointerInput(
     externalMouseState: ExternalMouseState,
     gameMouse: GameMouseCapture?,
     bridge: FullscreenGestureBridge,
+    enabled: () -> Boolean = { true },
 ): Modifier = this.pointerInput(externalMouseState) {
     awaitPointerEventScope {
         while (true) {
             val event = awaitPointerEvent(PointerEventPass.Initial)
             val mouseChange = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
             // Ordinary events still belong to this handler until the OS grants capture.
-            if (gameMouse?.granted == true) continue
+            if (!enabled() || gameMouse?.granted == true) continue
             val now = SystemClock.uptimeMillis()
             val buttons = ExternalMouseButtons.fromFlags(
                 primary = event.buttons.isPrimaryPressed,

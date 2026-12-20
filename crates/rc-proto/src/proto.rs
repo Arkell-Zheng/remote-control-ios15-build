@@ -597,7 +597,7 @@ pub enum Msg {
     /// Host -> viewer: show the image sent earlier under `id`.
     CursorUse { id: u32 },
     CursorHidden,
-    /// Host -> viewer: semantic cursor kind (`0` normal, `1` interactive/hand/resize, `2` text/ibeam).
+    /// Host -> viewer: semantic cursor kind (`0` other/custom, `1` interactive/hand/resize, `2` text/ibeam, `3` standard arrow).
     CursorMeta { kind: u8 },
     /// Host -> viewer: host physical cursor moved locally on the streamed display (`0..=65535`).
     CursorPos { visible: bool, x: u16, y: u16 },
