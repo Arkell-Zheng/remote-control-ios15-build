@@ -78,9 +78,48 @@ fn filetime(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
 }
 
-fn name_ok(rel: &str) -> bool {
+/// POSIX / APFS `NAME_MAX` in UTF-8 bytes.
+pub(crate) const MAX_SEGMENT_BYTES: usize = 255;
+
+pub(crate) fn name_ok(rel: &str) -> bool {
     rel.encode_utf16().count() <= MAX_NAME
-        && rel.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains([':', '\\', '\0']))
+        && rel.split('/').all(|p| {
+            !p.is_empty() && p.len() <= MAX_SEGMENT_BYTES && p != "." && p != ".." && !p.contains([':', '\\', '\0'])
+        })
+}
+
+/// Validates path segments, directory size invariants, parent-child directory
+/// integrity, and (when `case_insensitive` is true, e.g. APFS) case-folded
+/// path uniqueness.
+#[cfg(any(not(linux_desktop), test))]
+pub(crate) fn validate_tree(entries: &[Entry], case_insensitive: bool) -> Result<()> {
+    use std::collections::HashMap;
+    let mut tree: HashMap<&str, bool> = HashMap::with_capacity(entries.len());
+    let mut folded = case_insensitive.then(|| HashMap::<String, &str>::with_capacity(entries.len()));
+    for e in entries {
+        anyhow::ensure!(name_ok(&e.rel), "bad path {:?} in the file list", e.rel);
+        anyhow::ensure!(!e.dir || e.size == 0, "clipboard directory has a file size");
+        anyhow::ensure!(tree.insert(e.rel.as_str(), e.dir).is_none(), "duplicate clipboard path");
+        if let Some(ref mut map) = folded {
+            let key = e.rel.to_lowercase();
+            anyhow::ensure!(
+                map.insert(key, e.rel.as_str()).is_none(),
+                "case-conflicting clipboard path {:?}",
+                e.rel
+            );
+        }
+    }
+    for e in entries {
+        if let Some((parent, _)) = e.rel.rsplit_once('/') {
+            anyhow::ensure!(
+                tree.get(parent) == Some(&true),
+                "missing or non-directory parent {:?} for {:?}",
+                parent,
+                e.rel
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The copied files and folders, with everything in the folders: the list
@@ -167,6 +206,7 @@ pub fn decode_list(b: &[u8]) -> Result<Vec<Entry>> {
         }
         out.push(Entry { rel, dir, size, mtime });
     }
+    validate_tree(&out, cfg!(target_os = "macos"))?;
     Ok(out)
 }
 
@@ -584,16 +624,26 @@ pub fn fetch_file(
     let mut file = std::fs::File::create_new(dest).with_context(|| dest.display().to_string())?;
     src.rt.block_on(async {
         let (mut recv, mut left) = paste_step(deadline, cancel, open(&src.conn, src.seq, index, 0)).await?;
-        anyhow::ensure!(left == entry.size, "clipboard size changed (expected {}, got {left})", entry.size);
-        let mut buf = vec![0; CHUNK];
-        while left != 0 {
-            let want = left.min(CHUNK as u64) as usize;
-            let n = paste_step(deadline, cancel, recv.read(&mut buf[..want])).await?
-                .filter(|&n| n != 0).context("clipboard file ended early")?;
-            file.write_all(&buf[..n])?;
-            left -= n as u64;
+        let result = async {
+            anyhow::ensure!(!entry.dir && left == entry.size, "clipboard size changed (expected {}, got {left})", entry.size);
+            let mut buf = vec![0; CHUNK];
+            while left != 0 {
+                let want = left.min(CHUNK as u64) as usize;
+                let n = paste_step(deadline, cancel, recv.read(&mut buf[..want])).await?
+                    .filter(|&n| n != 0).context("clipboard file ended early")?;
+                file.write_all(&buf[..n])?;
+                left -= n as u64;
+            }
+            anyhow::ensure!(
+                paste_step(deadline, cancel, recv.read(&mut buf[..1])).await?.is_none(),
+                "trailing clipboard file data"
+            );
+            anyhow::Ok(())
+        }.await;
+        if result.is_err() {
+            let _ = recv.stop(1u32.into());
         }
-        anyhow::Ok(())
+        result
     })?;
     set_paste_mtime(&file, entry.mtime)
 }
@@ -1048,8 +1098,33 @@ mod tests {
         }
         let long = vec![Entry { rel: "x".repeat(MAX_NAME + 1), dir: false, size: 0, mtime: 0 }];
         assert!(decode_list(&encode_list(&long)).is_err());
+        // 86 CJK chars = 86 UTF-16 units (<= MAX_NAME) but 258 UTF-8 bytes (> 255 NAME_MAX).
+        let utf8_over = vec![Entry { rel: "中".repeat(86), dir: false, size: 0, mtime: 0 }];
+        assert!(decode_list(&encode_list(&utf8_over)).is_err());
+        let utf8_exact = vec![Entry { rel: "中".repeat(85), dir: false, size: 0, mtime: 0 }];
+        assert_eq!(decode_list(&encode_list(&utf8_exact)).unwrap(), utf8_exact);
         assert!(decode_list(&encode_list(&[])).is_err());
         assert!(decode_list(&encode_list(&list)[..20]).is_err());
+    }
+
+    #[test]
+    fn validate_tree_enforces_parents_and_case_conflicts() {
+        let file = |rel: &str| Entry { rel: rel.into(), dir: false, size: 1, mtime: 0 };
+        let folder = |rel: &str| Entry { rel: rel.into(), dir: true, size: 0, mtime: 0 };
+        assert!(validate_tree(&[folder("Dir"), file("Dir/a.txt")], true).is_ok());
+        // Missing parent directory.
+        assert!(validate_tree(&[file("Dir/a.txt")], true).is_err());
+        // Parent declared as file instead of directory.
+        assert!(validate_tree(&[file("Dir"), file("Dir/a.txt")], true).is_err());
+        // Same path declared as both directory and file.
+        assert!(validate_tree(&[folder("dup"), file("dup")], true).is_err());
+        // APFS case-insensitive path conflict.
+        assert!(validate_tree(&[file("Readme.txt"), file("readme.txt")], true).is_err());
+        assert!(validate_tree(&[folder("Dir"), file("Dir/A.txt"), file("Dir/a.txt")], true).is_err());
+        // Case-sensitive mode allows distinct case.
+        assert!(validate_tree(&[file("Readme.txt"), file("readme.txt")], false).is_ok());
+        // Segment exceeding 255 UTF-8 bytes rejected even when UTF-16 length <= MAX_NAME.
+        assert!(validate_tree(&[file(&"中".repeat(86))], true).is_err());
     }
 
     #[test]

@@ -5,11 +5,10 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::HashSet,
     fs, io,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, mpsc, atomic::{AtomicBool, Ordering}},
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
@@ -209,19 +208,31 @@ fn image_from_data(data: &NSData, is_png: bool) -> Option<Image> {
     }
 }
 
+/// AppKit's `NSPasteboard` is not thread-safe; serialize all accesses across
+/// the clipboard worker thread, UI helpers (`get_text`/`set_text`/`copy_image`),
+/// and parallel unit tests.
+static PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+fn with_general_pasteboard<R>(f: impl FnOnce(&NSPasteboard) -> R) -> R {
+    let _guard = PASTEBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    objc2::rc::autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        f(&pb)
+    })
+}
+
 pub(crate) fn get_text() -> Option<String> {
-    unsafe {
-        let items = NSPasteboard::generalPasteboard().pasteboardItems()?;
+    with_general_pasteboard(|pb| unsafe {
+        let items = pb.pasteboardItems()?;
         items
             .iter()
             .find_map(|item| item.stringForType(NSPasteboardTypeString))
             .map(|text| text.to_string())
-    }
+    })
 }
 
 pub(crate) fn set_text(text: String) -> Result<()> {
-    let pb = NSPasteboard::generalPasteboard();
-    write(&pb, &Content::Text(text))
+    with_general_pasteboard(|pb| write(pb, &Content::Text(text)))
 }
 
 fn write(pb: &NSPasteboard, c: &Content) -> Result<()> {
@@ -248,7 +259,9 @@ fn write(pb: &NSPasteboard, c: &Content) -> Result<()> {
                 let objs: Vec<Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
                     urls.into_iter().map(ProtocolObject::from_retained).collect();
                 let arr = NSArray::from_retained_slice(&objs);
-                pb.writeObjects(&arr);
+                if !pb.writeObjects(&arr) {
+                    bail!("NSPasteboard refused the file URLs");
+                }
             }
             Content::Remote(_) => bail!("remote files must finish staging before publication"),
         }
@@ -456,11 +469,9 @@ static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 pub(crate) fn validate_offer(entries: &[Entry]) -> Result<u64> {
     anyhow::ensure!(!entries.is_empty() && entries.len() <= clipfiles::MAX_ENTRIES, "invalid clipboard offer length");
-    let mut names = HashSet::with_capacity(entries.len());
+    clipfiles::validate_tree(entries, true)?;
     let mut bytes = 0u64;
     for e in entries {
-        anyhow::ensure!(names.insert(e.rel.as_str()), "duplicate clipboard path");
-        anyhow::ensure!(!e.dir || e.size == 0, "clipboard directory has a file size");
         bytes = bytes.checked_add(e.size).filter(|n| *n <= MAX_BYTES)
             .context("clipboard offer exceeds 1 GiB staging budget")?;
     }
@@ -468,21 +479,52 @@ pub(crate) fn validate_offer(entries: &[Entry]) -> Result<u64> {
     Ok(bytes)
 }
 
+enum Admit<T, P> {
+    Started(isize, T),
+    Busy(P),
+}
+
 // A newer remote batch supersedes pending work even if it can't be admitted.
-// Never discard a published owner or touch the pasteboard on admission failure.
-fn admit_offer<'a, T>(pb: &NSPasteboard, expected: isize, synced: &mut Option<u64>, held: &mut Option<Offer>, entries: &[Entry],
+// Never discard a published owner or clear the pasteboard before staging completes.
+fn admit_offer<'a, T, P>(
+    pb: &NSPasteboard,
+    expected: isize,
+    held: &mut Option<Offer>,
+    entries: &[Entry],
+    payload: P,
     slots: &'a tokio::sync::Semaphore,
-    start: impl FnOnce(u64, tokio::sync::SemaphorePermit<'a>) -> Result<T>) -> Result<(isize, T)> {
+    start: impl FnOnce(P, u64, tokio::sync::SemaphorePermit<'a>) -> Result<T>,
+) -> Result<Admit<T, P>> {
     if matches!(held, Some(Offer { phase: Phase::Loading(_), .. })) {
         held.take(); // Signals cancellation and disconnects the obsolete result receiver.
     }
     let bytes = validate_offer(entries)?;
-    let permit = slots.try_acquire().context("clipboard workers are busy")?;
-    let worker = start(bytes, permit)?;
     anyhow::ensure!(pb.changeCount() == expected, "clipboard changed before staging");
-    let count = pb.clearContents();
-    *synced = None;
-    Ok((count, worker))
+    let Ok(permit) = slots.try_acquire() else {
+        return Ok(Admit::Busy(payload));
+    };
+    let worker = start(payload, bytes, permit)?;
+    Ok(Admit::Started(expected, worker))
+}
+
+fn start_or_queue<'a, T, P>(
+    pb: &NSPasteboard,
+    expected: isize,
+    held: &mut Option<Offer>,
+    pending_next: &mut Option<P>,
+    entries: &[Entry],
+    payload: P,
+    slots: &'a tokio::sync::Semaphore,
+    start: impl FnOnce(P, u64, tokio::sync::SemaphorePermit<'a>) -> Result<T>,
+) -> Result<Option<(isize, T)>> {
+    *pending_next = None;
+    match admit_offer(pb, expected, held, entries, payload, slots, start)? {
+        Admit::Started(count, worker) => Ok(Some((count, worker))),
+        Admit::Busy(payload) => {
+            *pending_next = Some(payload);
+            Ok(None)
+        }
+    }
 }
 
 impl Pending {
@@ -545,10 +587,23 @@ fn retire_stale_offer(pb: &NSPasteboard, held: &mut Option<Offer>, synced: &mut 
     if held.as_ref()?.current(count, Instant::now()) { return None; }
     let offer = held.take()?;
     if offer.count != count { return None; } // A new local copy owns the pasteboard.
+    if !matches!(offer.phase, Phase::Ready(_)) {
+        // Staging never cleared or claimed the pasteboard; preserve whatever was there.
+        log!("clipboard: file offer staging expired");
+        return None;
+    }
     let seen = pb.clearContents();
     *synced = None;
     log!("clipboard: file offer expired");
     Some(seen)
+}
+
+/// On session disconnect, cancel any in-flight staging and drop any queued
+/// remote offer (releasing its `Source`), while leaving a `Phase::Ready`
+/// pasteboard intact so Finder can still paste during `COPY_GRACE`.
+fn retire_on_disconnect<P>(held: &mut Option<Offer>, pending_next: &mut Option<P>) {
+    pending_next.take();
+    held.take();
 }
 
 fn should_forward_local(c: &Content, synced: &mut Option<u64>) -> bool {
@@ -573,21 +628,18 @@ impl Clipboard {
         let stopped = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stopped);
         let thread = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
-            let (pb, mut seen) = objc2::rc::autoreleasepool(|_| {
-                let pb = NSPasteboard::generalPasteboard();
-                let seen = pb.changeCount();
-                (pb, seen)
-            });
+            let mut seen = with_general_pasteboard(|pb| pb.changeCount());
             // What both sides have now (sent or written): not sent again when
             // the pasteboard says so once more (our own write, or a clipboard
             // sharer such as a VM's or another remote tool putting it back).
             let mut synced: Option<u64> = None;
             let mut held: Option<Offer> = None;
+            let mut pending_next: Option<Remote> = None;
             loop {
                 let event = set_rx.recv_timeout(Duration::from_millis(100));
                 if stopping.load(Ordering::Acquire) || matches!(&event,
                     Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected)) { break; }
-                let keep_running = objc2::rc::autoreleasepool(|_| {
+                let keep_running = with_general_pasteboard(|pb| {
                     // A local copy made between polls takes precedence over a
                     // previously queued remote write; process it below instead.
                     if let Ok(Some(c)) = event && pb.changeCount() == seen {
@@ -595,23 +647,52 @@ impl Clipboard {
                         // files keep their on-disk grace period without the session.
                         if let Content::Remote(r) = c {
                             let entries = Arc::clone(&r.entries);
-                            match admit_offer(&pb, seen, &mut synced, &mut held, &entries, &SLOTS, |bytes, permit| Pending::start(r, bytes, permit)) {
-                                Ok((count, p)) => {
-                                    seen = count;
+                            match start_or_queue(
+                                pb,
+                                seen,
+                                &mut held,
+                                &mut pending_next,
+                                &entries,
+                                r,
+                                &SLOTS,
+                                |r, bytes, permit| Pending::start(r, bytes, permit),
+                            ) {
+                                Ok(Some((count, p))) => {
                                     held = Some(Offer { count, until: Instant::now() + TRANSFER_TTL, phase: Phase::Loading(p) });
                                 }
+                                Ok(None) => log!("clipboard: workers busy, queued latest file offer"),
                                 Err(e) => log!("clipboard: cannot start file offer: {e:#}"),
                             }
                         } else {
+                            pending_next = None;
                             held.take();
-                            match write(&pb, &c) {
+                            match write(pb, &c) {
                                 Ok(()) => synced = Some(c.digest()),
                                 Err(e) => log!("clipboard: {e:#}"),
                             }
                             seen = pb.changeCount();
                         }
                     }
-                    if let Some(count) = retire_stale_offer(&pb, &mut held, &mut synced) { seen = count; }
+                    if let Some(count) = retire_stale_offer(pb, &mut held, &mut synced) { seen = count; }
+                    if pb.changeCount() == seen && let Some(r) = pending_next.take() {
+                        let entries = Arc::clone(&r.entries);
+                        match start_or_queue(
+                            pb,
+                            seen,
+                            &mut held,
+                            &mut pending_next,
+                            &entries,
+                            r,
+                            &SLOTS,
+                            |r, bytes, permit| Pending::start(r, bytes, permit),
+                        ) {
+                            Ok(Some((count, p))) => {
+                                held = Some(Offer { count, until: Instant::now() + TRANSFER_TTL, phase: Phase::Loading(p) });
+                            }
+                            Ok(None) => {}
+                            Err(e) => log!("clipboard: cannot start queued file offer: {e:#}"),
+                        }
+                    }
                     let result = match held.as_ref().map(|h| &h.phase) {
                         Some(Phase::Loading(p)) => match p.done.try_recv() {
                             Ok(result) => Some(result),
@@ -624,7 +705,7 @@ impl Clipboard {
                         let expected = held.take().unwrap().count;
                         let ready = result.and_then(|mut p| {
                             anyhow::ensure!(!stopping.load(Ordering::Acquire), "clipboard session closed");
-                            let count = publish(&pb, &p.paths, expected, &mut synced)?;
+                            let count = publish(pb, &p.paths, expected, &mut synced)?;
                             p.stage.published = true;
                             Ok((count, p.stage))
                         });
@@ -640,7 +721,11 @@ impl Clipboard {
                     let now = pb.changeCount();
                     if now != seen {
                         seen = now;
-                        if let Some(c) = read(&pb) {
+                        pending_next = None;
+                        if matches!(held, Some(Offer { phase: Phase::Loading(_), .. })) {
+                            held.take();
+                        }
+                        if let Some(c) = read(pb) {
                             if !should_forward_local(&c, &mut synced) { return true; }
                             if changed.send(c).is_err() { return false; }
                         }
@@ -649,9 +734,7 @@ impl Clipboard {
                 });
                 if !keep_running { break; }
             }
-            objc2::rc::autoreleasepool(|_| {
-                if let Some(h) = held && h.count == pb.changeCount() { pb.clearContents(); }
-            });
+            retire_on_disconnect(&mut held, &mut pending_next);
         })?;
         Ok(Clipboard { set_tx, stopping: stopped, thread: Some(thread) })
     }
@@ -680,8 +763,11 @@ impl Drop for Clipboard {
 
 /// Copied files on the clipboard, one path per line (the `clip-files` command).
 pub fn print_copied_files() -> Result<()> {
-    let pb = NSPasteboard::generalPasteboard();
-    if let Some(Content::Files(paths)) = read(&pb) {
+    let files = with_general_pasteboard(|pb| match read(pb) {
+        Some(Content::Files(paths)) => Some(paths),
+        _ => None,
+    });
+    if let Some(paths) = files {
         let out: String = paths.iter().map(|p| format!("{}\n", p.display())).collect();
         std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes())?;
     }
@@ -690,8 +776,7 @@ pub fn print_copied_files() -> Result<()> {
 
 /// Copies an RGBA image to the clipboard (the lobby's QR code "copy").
 pub fn copy_image<W>(_window: W, img: &Image) -> Result<()> {
-    let pb = NSPasteboard::generalPasteboard();
-    write(&pb, &Content::Image(img.clone()))
+    with_general_pasteboard(|pb| write(pb, &Content::Image(img.clone())))
 }
 
 #[cfg(test)]
@@ -735,32 +820,47 @@ mod paste_tests {
         assert!(slot.is_none());
     }
 
+    struct TestPasteboard(Retained<NSPasteboard>);
+    impl Drop for TestPasteboard {
+        fn drop(&mut self) {
+            self.0.clearContents();
+        }
+    }
+
+    fn with_test_pasteboard<R>(f: impl FnOnce(&NSPasteboard) -> R) -> R {
+        let _guard = PASTEBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        objc2::rc::autoreleasepool(|_| {
+            let pb = TestPasteboard(NSPasteboard::pasteboardWithUniqueName());
+            f(&pb.0)
+        })
+    }
+
     #[test]
     fn private_and_public_temp_spellings_are_not_reoffered() -> Result<()> {
-        let pb = NSPasteboard::pasteboardWithUniqueName();
-        for prefix in ["/var", "/tmp"] {
-            let plain = PathBuf::from(prefix).join("rc-alias-test/paste");
-            let private = PathBuf::from(format!("/private{}", plain.display()));
-            for (root, other) in [(&plain, &private), (&private, &plain)] {
-                let item = other.join("session/files/report.txt");
-                assert!(is_under_paste_root(&item, root, None));
-                assert!(!is_under_paste_root(&other.with_extension("other"), root, None));
-                write(&pb, &Content::Files(vec![item]))?;
-                assert!(read_with_root(&pb, root).is_none());
+        with_test_pasteboard(|pb| {
+            for prefix in ["/var", "/tmp"] {
+                let plain = PathBuf::from(prefix).join("rc-alias-test/paste");
+                let private = PathBuf::from(format!("/private{}", plain.display()));
+                for (root, other) in [(&plain, &private), (&private, &plain)] {
+                    let item = other.join("session/files/report.txt");
+                    assert!(is_under_paste_root(&item, root, None));
+                    assert!(!is_under_paste_root(&other.with_extension("other"), root, None));
+                    write(pb, &Content::Files(vec![item]))?;
+                    assert!(read_with_root(pb, root).is_none());
+                }
             }
-        }
-        let tmp = TestRoot::new();
-        fs::create_dir(&tmp.0)?;
-        let root = tmp.0.join("actual");
-        fs::create_dir(&root)?;
-        let path = root.join("note");
-        fs::write(&path, b"ready")?;
-        let alias = tmp.0.join("alias");
-        std::os::unix::fs::symlink(&root, &alias)?;
-        assert!(is_under_paste_root(&alias.join("note"), &root, fs::canonicalize(&root).ok().as_deref()));
-        assert!(is_under_paste_root(&path, &alias, fs::canonicalize(&alias).ok().as_deref()));
-        pb.clearContents();
-        Ok(())
+            let tmp = TestRoot::new();
+            fs::create_dir(&tmp.0)?;
+            let root = tmp.0.join("actual");
+            fs::create_dir(&root)?;
+            let path = root.join("note");
+            fs::write(&path, b"ready")?;
+            let alias = tmp.0.join("alias");
+            std::os::unix::fs::symlink(&root, &alias)?;
+            assert!(is_under_paste_root(&alias.join("note"), &root, fs::canonicalize(&root).ok().as_deref()));
+            assert!(is_under_paste_root(&path, &alias, fs::canonicalize(&alias).ok().as_deref()));
+            Ok(())
+        })
     }
 
     #[test]
@@ -830,119 +930,126 @@ mod paste_tests {
 
     #[test]
     fn same_local_copy_is_forwarded_again_after_each_file_offer_change() -> Result<()> {
-        let pb = NSPasteboard::pasteboardWithUniqueName();
-        let root = TestRoot::new();
-        let stage = Stage::create(&root.0, 0)?;
-        let paths = [stage.dir.join("files/empty")];
-        fs::write(&paths[0], b"")?;
-        let entries = [Entry { rel: "empty".into(), dir: false, size: 0, mtime: 0 }];
-        let slots = tokio::sync::Semaphore::new(1);
-        let mut synced = None;
-        let text = Content::Text("hello".into());
-        let recopy = |synced: &mut Option<u64>| -> Result<()> {
-            write(&pb, &text)?;
-            let local = read(&pb).context("missing test text")?;
-            assert_eq!(local, text);
-            assert!(should_forward_local(&local, synced));
-            assert!(!should_forward_local(&local, synced)); // Still suppress a duplicate.
-            Ok(())
-        };
+        with_test_pasteboard(|pb| {
+            let root = TestRoot::new();
+            let stage = Stage::create(&root.0, 0)?;
+            let paths = [stage.dir.join("files/empty")];
+            fs::write(&paths[0], b"")?;
+            let entries = [Entry { rel: "empty".into(), dir: false, size: 0, mtime: 0 }];
+            let slots = tokio::sync::Semaphore::new(1);
+            let mut synced = None;
+            let text = Content::Text("hello".into());
+            let recopy = |synced: &mut Option<u64>| -> Result<()> {
+                write(pb, &text)?;
+                let local = read(pb).context("missing test text")?;
+                assert_eq!(local, text);
+                assert!(should_forward_local(&local, synced));
+                assert!(!should_forward_local(&local, synced)); // Still suppress a duplicate.
+                Ok(())
+            };
 
-        recopy(&mut synced)?;
-        admit_offer(&pb, pb.changeCount(), &mut synced, &mut None, &entries, &slots, |_, _| Ok(()))?;
-        recopy(&mut synced)?;
-        publish(&pb, &paths, pb.changeCount(), &mut synced)?;
-        recopy(&mut synced)?;
-        let mut held = Some(Offer { count: pb.changeCount(), until: Instant::now(), phase: Phase::Ready(stage) });
-        assert!(retire_stale_offer(&pb, &mut held, &mut synced).is_some());
-        assert!(held.is_none());
-        recopy(&mut synced)?;
-        pb.clearContents();
-        Ok(())
+            recopy(&mut synced)?;
+            let expected = pb.changeCount();
+            let admitted = admit_offer(pb, expected, &mut None, &entries, (), &slots, |(), _, _| Ok(()))?;
+            assert!(matches!(admitted, Admit::Started(c, ()) if c == expected));
+            // Staging does not clear the pasteboard prematurely.
+            assert_eq!(pb.changeCount(), expected);
+            assert_eq!(read(pb), Some(text.clone()));
+            publish(pb, &paths, expected, &mut synced)?;
+            recopy(&mut synced)?;
+            let mut held = Some(Offer { count: pb.changeCount(), until: Instant::now(), phase: Phase::Ready(stage) });
+            assert!(retire_stale_offer(pb, &mut held, &mut synced).is_some());
+            assert!(held.is_none());
+            recopy(&mut synced)?;
+            Ok(())
+        })
     }
 
     #[test]
     fn refused_offers_and_busy_slot_preserve_private_pasteboard() -> Result<()> {
-        let pb = NSPasteboard::pasteboardWithUniqueName();
-        let slots = tokio::sync::Semaphore::new(1);
-        let file = |name: &str, size| Entry { rel: name.into(), dir: false, size, mtime: 0 };
-        write(&pb, &Content::Text("keep me".into()))?;
-        let expected = pb.changeCount();
-        let mut held = None;
-        for entries in [
-            vec![], vec![file("a", 1), file("a", 2)], vec![file("a", MAX_BYTES), file("b", 1)],
-            vec![Entry { dir: true, ..file("dir", 1) }], vec![file("dir/nested", 1)],
-        ] {
-            assert!(admit_offer(&pb, expected, &mut None, &mut held, &entries, &slots, |_, _| -> Result<()> { panic!("unexpected worker") }).is_err());
+        with_test_pasteboard(|pb| {
+            let slots = tokio::sync::Semaphore::new(1);
+            let file = |name: &str, size| Entry { rel: name.into(), dir: false, size, mtime: 0 };
+            write(pb, &Content::Text("keep me".into()))?;
+            let expected = pb.changeCount();
+            let mut held = None;
+            for entries in [
+                vec![], vec![file("a", 1), file("a", 2)], vec![file("a", MAX_BYTES), file("b", 1)],
+                vec![Entry { dir: true, ..file("dir", 1) }], vec![file("dir/nested", 1)],
+            ] {
+                assert!(admit_offer(pb, expected, &mut held, &entries, (), &slots, |(), _, _| -> Result<()> { panic!("unexpected worker") }).is_err());
+                assert_eq!(pb.changeCount(), expected);
+                assert_eq!(read(pb), Some(Content::Text("keep me".into())));
+            }
+            let permit = slots.try_acquire()?;
+            let valid = [file("b", MAX_BYTES)];
+            let busy = admit_offer(pb, expected, &mut held, &valid, 42u32, &slots, |_, _, _| -> Result<()> { panic!("unexpected worker") })?;
+            assert!(matches!(busy, Admit::Busy(42)));
             assert_eq!(pb.changeCount(), expected);
-            assert_eq!(read(&pb), Some(Content::Text("keep me".into())));
-        }
-        let permit = slots.try_acquire()?;
-        let valid = [file("b", MAX_BYTES)];
-        assert!(admit_offer(&pb, expected, &mut None, &mut held, &valid, &slots, |_, _| -> Result<()> { panic!("unexpected worker") }).is_err());
-        assert_eq!(pb.changeCount(), expected);
-        assert_eq!(read(&pb), Some(Content::Text("keep me".into())));
-        drop(permit);
-        assert!(admit_offer(&pb, expected, &mut None, &mut held, &valid, &slots, |_, _| -> Result<()> { bail!("failed to spawn") }).is_err());
-        assert_eq!(pb.changeCount(), expected);
-        let (count, ()) = admit_offer(&pb, expected, &mut None, &mut held, &valid, &slots, |bytes, _| { assert_eq!(bytes, MAX_BYTES); Ok(()) })?;
-        assert_ne!(count, expected);
-        assert_eq!(pb.changeCount(), count);
-        Ok(())
+            assert_eq!(read(pb), Some(Content::Text("keep me".into())));
+            drop(permit);
+            assert!(admit_offer(pb, expected, &mut held, &valid, (), &slots, |(), _, _| -> Result<()> { bail!("failed to spawn") }).is_err());
+            assert_eq!(pb.changeCount(), expected);
+            let started = admit_offer(pb, expected, &mut held, &valid, (), &slots, |(), bytes, _| { assert_eq!(bytes, MAX_BYTES); Ok(()) })?;
+            assert!(matches!(started, Admit::Started(c, ()) if c == expected));
+            assert_eq!(pb.changeCount(), expected);
+            assert_eq!(read(pb), Some(Content::Text("keep me".into())));
+            Ok(())
+        })
     }
 
     #[test]
     fn busy_replacement_cancels_loading_but_retains_ready_owner() -> Result<()> {
-        let pb = NSPasteboard::pasteboardWithUniqueName();
-        write(&pb, &Content::Text("keep me".into()))?;
-        let count = pb.changeCount();
-        let until = Instant::now() + TRANSFER_TTL;
-        let slots = tokio::sync::Semaphore::new(1);
-        let _busy = slots.try_acquire()?;
-        let entries = [Entry { rel: "new".into(), dir: false, size: 0, mtime: 0 }];
-        let reject = |held: &mut Option<Offer>| {
-            let err = admit_offer(&pb, count, &mut None, held, &entries, &slots, |_, _| -> Result<()> {
-                panic!("busy slot admitted a worker")
-            }).unwrap_err();
-            assert!(err.to_string().contains("busy"));
-            assert_eq!(pb.changeCount(), count);
-            assert_eq!(read(&pb), Some(Content::Text("keep me".into())));
-        };
-        let (stop, cancelled) = tokio::sync::watch::channel(false);
-        let (tx, done) = mpsc::sync_channel(1);
-        let mut held = Some(Offer { count, until, phase: Phase::Loading(Pending { done, stop }) });
-        reject(&mut held);
-        assert!(held.is_none() && *cancelled.borrow());
-        assert!(matches!(tx.try_send(Err(anyhow::anyhow!("late completion"))), Err(mpsc::TrySendError::Disconnected(_))));
+        with_test_pasteboard(|pb| {
+            write(pb, &Content::Text("keep me".into()))?;
+            let count = pb.changeCount();
+            let until = Instant::now() + TRANSFER_TTL;
+            let slots = tokio::sync::Semaphore::new(1);
+            let _busy = slots.try_acquire()?;
+            let entries = [Entry { rel: "new".into(), dir: false, size: 0, mtime: 0 }];
+            let reject = |held: &mut Option<Offer>| {
+                let res = admit_offer(pb, count, held, &entries, 7u32, &slots, |_, _, _| -> Result<()> {
+                    panic!("busy slot admitted a worker")
+                }).unwrap();
+                assert!(matches!(res, Admit::Busy(7)));
+                assert_eq!(pb.changeCount(), count);
+                assert_eq!(read(pb), Some(Content::Text("keep me".into())));
+            };
+            let (stop, cancelled) = tokio::sync::watch::channel(false);
+            let (tx, done) = mpsc::sync_channel(1);
+            let mut held = Some(Offer { count, until, phase: Phase::Loading(Pending { done, stop }) });
+            reject(&mut held);
+            assert!(held.is_none() && *cancelled.borrow());
+            assert!(matches!(tx.try_send(Err(anyhow::anyhow!("late completion"))), Err(mpsc::TrySendError::Disconnected(_))));
 
-        let root = TestRoot::new();
-        let stage = Stage::create(&root.0, 0)?;
-        held = Some(Offer { count, until, phase: Phase::Ready(stage) });
-        reject(&mut held);
-        assert!(matches!(held, Some(Offer { phase: Phase::Ready(_), .. })));
-        pb.clearContents();
-        Ok(())
+            let root = TestRoot::new();
+            let stage = Stage::create(&root.0, 0)?;
+            held = Some(Offer { count, until, phase: Phase::Ready(stage) });
+            reject(&mut held);
+            assert!(matches!(held, Some(Offer { phase: Phase::Ready(_), .. })));
+            Ok(())
+        })
     }
 
     #[test]
     fn private_pasteboard_publishes_multiple_roots_with_nested_contents() -> Result<()> {
-        let root = TestRoot::new();
-        let stage = Stage::create(&root.0, 3)?;
-        let paths = [stage.dir.join("files/a.txt"), stage.dir.join("files/folder"), stage.dir.join("files/b.txt")];
-        fs::create_dir_all(paths[1].join("sub"))?;
-        fs::write(&paths[0], b"A")?;
-        fs::write(paths[1].join("sub/c.txt"), b"C")?;
-        fs::write(&paths[2], b"B")?;
-        let pb = NSPasteboard::pasteboardWithUniqueName();
-        let count = publish(&pb, &paths, pb.changeCount(), &mut None)?;
-        assert_eq!(count, pb.changeCount());
-        let Some(Content::Files(actual)) = read(&pb) else { bail!("expected file URLs") };
-        assert_eq!(actual.len(), 3);
-        assert_eq!(fs::read(&actual[0])?, b"A");
-        assert_eq!(fs::read(actual[1].join("sub/c.txt"))?, b"C");
-        assert_eq!(fs::read(&actual[2])?, b"B");
-        pb.clearContents();
-        Ok(())
+        with_test_pasteboard(|pb| {
+            let root = TestRoot::new();
+            let stage = Stage::create(&root.0, 3)?;
+            let paths = [stage.dir.join("files/a.txt"), stage.dir.join("files/folder"), stage.dir.join("files/b.txt")];
+            fs::create_dir_all(paths[1].join("sub"))?;
+            fs::write(&paths[0], b"A")?;
+            fs::write(paths[1].join("sub/c.txt"), b"C")?;
+            fs::write(&paths[2], b"B")?;
+            let count = publish(pb, &paths, pb.changeCount(), &mut None)?;
+            assert_eq!(count, pb.changeCount());
+            let Some(Content::Files(actual)) = read(pb) else { bail!("expected file URLs") };
+            assert_eq!(actual.len(), 3);
+            assert_eq!(fs::read(&actual[0])?, b"A");
+            assert_eq!(fs::read(actual[1].join("sub/c.txt"))?, b"C");
+            assert_eq!(fs::read(&actual[2])?, b"B");
+            Ok(())
+        })
     }
 
     #[test]
@@ -980,21 +1087,144 @@ mod paste_tests {
 
     #[test]
     fn private_pasteboard_exposes_only_completed_file_urls() -> Result<()> {
-        let root = TestRoot::new();
-        let stage = Stage::create(&root.0, 1)?;
-        let path = stage.dir.join("files/Finder test.txt");
-        fs::write(&path, b"complete")?;
-        // Never touch the user's general pasteboard.
-        let pb = NSPasteboard::pasteboardWithUniqueName();
-        let first = pb.clearContents();
-        assert!(publish(&pb, std::slice::from_ref(&path), first - 1, &mut None).is_err());
-        let count = publish(&pb, std::slice::from_ref(&path), first, &mut None)?;
-        assert_eq!(count, pb.changeCount());
-        let items = pb.pasteboardItems().context("no items")?;
-        let url = items.iter().next().context("no URL item")?.stringForType(&NSString::from_str("public.file-url")).context("no file URL")?;
-        let local = NSURL::URLWithString(&url).and_then(|u| u.path()).context("invalid URL")?.to_string();
-        assert_eq!(fs::read(local)?, b"complete");
-        pb.clearContents();
-        Ok(())
+        with_test_pasteboard(|pb| {
+            let root = TestRoot::new();
+            let stage = Stage::create(&root.0, 1)?;
+            let path = stage.dir.join("files/Finder test.txt");
+            fs::write(&path, b"complete")?;
+            let first = pb.clearContents();
+            assert!(publish(pb, std::slice::from_ref(&path), first - 1, &mut None).is_err());
+            let count = publish(pb, std::slice::from_ref(&path), first, &mut None)?;
+            assert_eq!(count, pb.changeCount());
+            let items = pb.pasteboardItems().context("no items")?;
+            let url = items.iter().next().context("no URL item")?.stringForType(&NSString::from_str("public.file-url")).context("no file URL")?;
+            let local = NSURL::URLWithString(&url).and_then(|u| u.path()).context("invalid URL")?.to_string();
+            assert_eq!(fs::read(local)?, b"complete");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn admit_offer_preserves_pasteboard_until_publish_and_on_failure() -> Result<()> {
+        with_test_pasteboard(|pb| {
+            let root = TestRoot::new();
+            let stage = Stage::create(&root.0, 1)?;
+            let path = stage.dir.join("files/ready.txt");
+            fs::write(&path, b"ok")?;
+            write(pb, &Content::Text("original".into()))?;
+            let expected = pb.changeCount();
+            let slots = tokio::sync::Semaphore::new(1);
+            let entries = [Entry { rel: "ready.txt".into(), dir: false, size: 1, mtime: 0 }];
+            let (stop, cancelled) = tokio::sync::watch::channel(false);
+            let (_, done) = mpsc::sync_channel(1);
+            let mut held = None;
+            let admitted = admit_offer(pb, expected, &mut held, &entries, (), &slots, |(), _, _| Ok(Pending { done, stop }))?;
+            let Admit::Started(count, pending) = admitted else { bail!("expected started") };
+            assert_eq!(count, expected);
+            // Pasteboard is untouched while staging is in progress.
+            assert_eq!(pb.changeCount(), expected);
+            assert_eq!(read(pb), Some(Content::Text("original".into())));
+
+            // If staging expires before completion, original pasteboard must remain intact.
+            held = Some(Offer { count, until: Instant::now(), phase: Phase::Loading(pending) });
+            assert!(retire_stale_offer(pb, &mut held, &mut None).is_none());
+            assert!(held.is_none() && *cancelled.borrow());
+            assert_eq!(pb.changeCount(), expected);
+            assert_eq!(read(pb), Some(Content::Text("original".into())));
+
+            // If the user copies something locally while staging, publish refuses to overwrite it.
+            write(pb, &Content::Text("local copy".into()))?;
+            assert!(publish(pb, std::slice::from_ref(&path), expected, &mut None).is_err());
+            assert_eq!(read(pb), Some(Content::Text("local copy".into())));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn busy_slot_queues_latest_pending_next_and_starts_when_slot_frees() -> Result<()> {
+        with_test_pasteboard(|pb| {
+            write(pb, &Content::Text("stay".into()))?;
+            let expected = pb.changeCount();
+            let slots = tokio::sync::Semaphore::new(1);
+            let busy_permit = slots.try_acquire()?;
+            let mut held = None;
+            let mut pending_next: Option<u32> = None;
+            let e1 = [Entry { rel: "first.txt".into(), dir: false, size: 1, mtime: 0 }];
+            let e2 = [Entry { rel: "second.txt".into(), dir: false, size: 2, mtime: 0 }];
+
+            assert!(start_or_queue(pb, expected, &mut held, &mut pending_next, &e1, 1, &slots, |_, _, _| Ok(1))?.is_none());
+            assert_eq!(pending_next, Some(1));
+            // A newer offer overwrites the queued pending_next while slots remain full.
+            assert!(start_or_queue(pb, expected, &mut held, &mut pending_next, &e2, 2, &slots, |_, _, _| Ok(2))?.is_none());
+            assert_eq!(pending_next, Some(2));
+            assert_eq!(read(pb), Some(Content::Text("stay".into())));
+
+            // Once a slot frees up, the next poll starts the latest queued offer.
+            drop(busy_permit);
+            let queued = pending_next.take().unwrap();
+            let started = start_or_queue(pb, expected, &mut held, &mut pending_next, &e2, queued, &slots, |id, bytes, _| {
+                assert_eq!(bytes, 2);
+                Ok(id)
+            })?;
+            assert_eq!(started, Some((expected, 2)));
+            assert!(pending_next.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn validate_offer_enforces_apfs_segment_limit_parent_tree_and_case_conflicts() {
+        let file = |rel: &str, size| Entry { rel: rel.into(), dir: false, size, mtime: 0 };
+        let folder = |rel: &str| Entry { rel: rel.into(), dir: true, size: 0, mtime: 0 };
+
+        assert_eq!(validate_offer(&[folder("Docs"), file("Docs/report.pdf", 10)]).unwrap(), 10);
+        // 86 CJK chars = 258 UTF-8 bytes (> 255 APFS NAME_MAX) despite <= 259 UTF-16 units.
+        assert!(validate_offer(&[file(&"中".repeat(86), 1)]).is_err());
+        assert_eq!(validate_offer(&[file(&"中".repeat(85), 1)]).unwrap(), 1);
+        // Missing parent directory.
+        assert!(validate_offer(&[file("Docs/a.txt", 1)]).is_err());
+        // Parent declared as file rather than directory.
+        assert!(validate_offer(&[file("Docs", 1), file("Docs/a.txt", 1)]).is_err());
+        // Same path declared as both directory and file.
+        assert!(validate_offer(&[folder("item"), file("item", 0)]).is_err());
+        // APFS case-insensitive collision.
+        assert!(validate_offer(&[file("Note.txt", 1), file("note.txt", 1)]).is_err());
+        assert!(validate_offer(&[folder("Docs"), file("Docs/A.txt", 1), file("Docs/a.txt", 1)]).is_err());
+    }
+
+    #[test]
+    fn disconnect_cancels_loading_but_retains_ready_pasteboard_and_stage() -> Result<()> {
+        with_test_pasteboard(|pb| {
+            // 1. Disconnecting during Phase::Loading cancels the worker and drops pending_next without touching pasteboard.
+            write(pb, &Content::Text("before".into()))?;
+            let before = pb.changeCount();
+            let (stop, cancelled) = tokio::sync::watch::channel(false);
+            let (_, done) = mpsc::sync_channel(1);
+            let mut held = Some(Offer { count: before, until: Instant::now() + TRANSFER_TTL, phase: Phase::Loading(Pending { done, stop }) });
+            let mut pending_next = Some(99u32);
+            retire_on_disconnect(&mut held, &mut pending_next);
+            assert!(held.is_none() && pending_next.is_none() && *cancelled.borrow());
+            assert_eq!(pb.changeCount(), before);
+            assert_eq!(read(pb), Some(Content::Text("before".into())));
+
+            // 2. Disconnecting during Phase::Ready preserves the published pasteboard and staged files for COPY_GRACE.
+            let root = TestRoot::new();
+            let mut stage = Stage::create(&root.0, 4)?;
+            let staged_file = stage.dir.join("files/keep.txt");
+            fs::write(&staged_file, b"data")?;
+            let count = publish(pb, std::slice::from_ref(&staged_file), pb.changeCount(), &mut None)?;
+            stage.published = true;
+            let stage_dir = stage.dir.clone();
+            let mut held = Some(Offer { count, until: Instant::now() + OFFER_TTL, phase: Phase::Ready(stage) });
+            let mut pending_next: Option<u32> = None;
+            retire_on_disconnect(&mut held, &mut pending_next);
+            assert!(held.is_none());
+            assert_eq!(pb.changeCount(), count);
+            let Some(Content::Files(actual)) = read(pb) else { bail!("ready file URLs were cleared on disconnect") };
+            assert_eq!(actual.len(), 1);
+            assert_eq!(fs::read(&actual[0])?, b"data");
+            assert!(stage_dir.is_dir());
+            Ok(())
+        })
     }
 }
