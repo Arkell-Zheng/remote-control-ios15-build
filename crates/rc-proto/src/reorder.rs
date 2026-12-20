@@ -30,8 +30,6 @@ const STUCK_WAIT: Duration = Duration::from_millis(120);
 pub const CHECK_EVERY: Duration = Duration::from_millis(4);
 /// How often the viewer reports what arrived.
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);
-/// A probe is over once none of its datagrams arrived for this long.
-pub const PROBE_DONE: Duration = Duration::from_millis(50);
 /// More frames than this missing at once (an outage, not a loss): a key
 /// frame costs less than sending them all again.
 const BEHIND_MAX: u32 = 8;

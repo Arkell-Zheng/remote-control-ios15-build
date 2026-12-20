@@ -560,10 +560,10 @@ mod tests {
             &mut wire,
             vec![
                 StampedMsg::plain(Msg::Ping { t_us: 42 }),
-                StampedMsg::plain(Msg::RequestKeyframe),
+                StampedMsg::plain(Msg::NeedKey { epoch: 1 }),
             ],
         );
-        assert_eq!(decode_wire(&wire), vec![Msg::Ping { t_us: 42 }, Msg::RequestKeyframe]);
+        assert_eq!(decode_wire(&wire), vec![Msg::Ping { t_us: 42 }, Msg::NeedKey { epoch: 1 }]);
     }
 
     #[test]
@@ -575,7 +575,7 @@ mod tests {
         ctrl.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl.send(Msg::LockKeys { mask: 2 }).unwrap();
-        ctrl.send(Msg::RequestKeyframe).unwrap();
+        ctrl.send(Msg::NeedKey { epoch: 1 }).unwrap();
         ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
         ctrl.send(Msg::ReleaseAll).unwrap();
 
@@ -585,7 +585,7 @@ mod tests {
             assert_eq!(s.tick_ms, None);
             s.msg
         }).collect();
-        assert_eq!(msgs, vec![Msg::Throttle { fps: 5 }, Msg::RequestKeyframe, Msg::ReleaseAll]);
+        assert_eq!(msgs, vec![Msg::Throttle { fps: 5 }, Msg::NeedKey { epoch: 1 }, Msg::ReleaseAll]);
 
         // Verify stamping directly on a fresh send.
         ctrl.send(Msg::Key { scan: 0x20, down: false }).unwrap();

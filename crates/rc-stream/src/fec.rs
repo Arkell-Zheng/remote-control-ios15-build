@@ -39,7 +39,7 @@ impl ShardLayout {
         Self { frame_len, k, shard_size, m: 0 }
     }
 
-    fn with_parity(mut self, count: usize) -> Self {
+    pub fn with_parity(mut self, count: usize) -> Self {
         self.m = count.min(MAX_DATA_SHARDS).min(u16::MAX as usize - self.k);
         self
     }
@@ -120,6 +120,7 @@ impl FrameEncoder {
     pub fn encode_frame_parts_with_layout(
         &mut self,
         frame: u32,
+        path_epoch: u32,
         header: &[u8],
         body: &[u8],
         layout: ShardLayout,
@@ -145,6 +146,7 @@ impl FrameEncoder {
                 data: k as u16,
                 parity: m as u16,
                 frame_len: total_len as u32,
+                path_epoch,
             }
             .write(&mut slab);
             let start = (i * shard_len).min(total_len);
@@ -170,6 +172,7 @@ impl FrameEncoder {
                     data: k as u16,
                     parity: m as u16,
                     frame_len: total_len as u32,
+                    path_epoch,
                 }
                 .write(&mut slab);
                 slab.extend_from_slice(parity_shard);
@@ -184,6 +187,7 @@ impl FrameEncoder {
 #[derive(Debug)]
 pub struct Completed {
     pub frame: u32,
+    pub path_epoch: u64,
     pub data: Vec<u8>,
     /// Parity shards were needed.
     pub recovered: bool,
@@ -351,6 +355,10 @@ impl Assembler {
         !self.frames.is_empty()
     }
 
+    pub fn path_epoch(&self) -> u64 {
+        self.pending.path_epoch
+    }
+
     /// Only the path owner changes generation; a late datagram must never switch it back.
     pub fn set_path_epoch(&mut self, epoch: u64) {
         if epoch != self.pending.path_epoch {
@@ -362,8 +370,13 @@ impl Assembler {
     }
 
     /// Called once per usable on-time frame by the consumer, not by the assembler.
-    pub fn note_valid_frame(&mut self, epoch: u64) {
-        if epoch == self.pending.path_epoch { self.pending.valid_frames += 1; }
+    pub fn note_valid_frame(&mut self, epoch: u64, repaired: bool) {
+        if epoch == self.pending.path_epoch {
+            self.pending.valid_frames += 1;
+            if repaired {
+                self.pending.repaired_on_time += 1;
+            }
+        }
     }
 
     fn is_retired(&self, frame: u32) -> bool {
@@ -371,10 +384,10 @@ impl Assembler {
             (frame.wrapping_sub(floor) as i32) < 0 && !self.frames.contains_key(&frame))
     }
 
-    /// `epoch` identifies the packet's path, not the path selected at callback time.
-    pub fn push(&mut self, epoch: u64, datagram: &[u8], now: Instant) -> Option<Completed> {
+    /// Attributes the packet strictly by the `path_epoch` stamped in its wire header.
+    pub fn push(&mut self, datagram: &[u8], now: Instant) -> Option<Completed> {
         let (h, body) = ShardHeader::parse(datagram)?;
-        if epoch != self.pending.path_epoch || self.is_retired(h.frame) {
+        if u64::from(h.path_epoch) != self.pending.path_epoch || self.is_retired(h.frame) {
             return None;
         }
         let resent = datagram[0] == T_SHARD_RESENT;
@@ -433,7 +446,7 @@ impl Assembler {
         };
         self.pool.put(std::mem::take(&mut p.parity_slab));
         p.done = Some(recovered);
-        Some(Completed { frame: h.frame, data, recovered, resent: p.resent_used })
+        Some(Completed { frame: h.frame, path_epoch: u64::from(h.path_epoch), data, recovered, resent: p.resent_used })
     }
 
     /// The shards of `frame` to ask for again: as many of the missing ones
@@ -500,8 +513,13 @@ impl Assembler {
 
     /// Reset interval loss statistics, never the current path's cumulative counters.
     pub fn take_report(&mut self) -> Report {
-        let totals = Report { rx_bytes: self.pending.rx_bytes, valid_frames: self.pending.valid_frames,
-            path_epoch: self.pending.path_epoch, ..Default::default() };
+        let totals = Report {
+            rx_bytes: self.pending.rx_bytes,
+            valid_frames: self.pending.valid_frames,
+            path_epoch: self.pending.path_epoch,
+            repaired_on_time: self.pending.repaired_on_time,
+            ..Default::default()
+        };
         std::mem::replace(&mut self.pending, totals)
     }
 }
@@ -512,7 +530,7 @@ mod tests {
 
     fn packets(frame: u32, data: &[u8], mtu: usize, parity: usize) -> Vec<Vec<u8>> {
         let layout = ShardLayout::new(data.len(), mtu).with_parity(parity);
-        FrameEncoder::new().encode_frame_parts_with_layout(frame, &[], data, layout)
+        FrameEncoder::new().encode_frame_parts_with_layout(frame, 0, &[], data, layout)
             .iter().map(<[u8]>::to_vec).collect()
     }
 
@@ -557,7 +575,7 @@ mod tests {
             let data_only = ShardLayout::new(len, 1200);
             let layout = ParityBudget::new(Duration::from_millis(40))
                 .allocate(data_only, data_only.wire_bytes() * pct / 100, now);
-            let encoded = encoder.encode_frame_parts_with_layout(7, &header, &body, layout);
+            let encoded = encoder.encode_frame_parts_with_layout(7, 0, &header, &body, layout);
             assert_eq!(encoded.slab.len(), layout.wire_bytes());
             assert_eq!(encoded.iter().count(), layout.data_shards() + layout.parity_shards());
             let mut asm = Assembler::new(Duration::from_secs(1));
@@ -567,7 +585,7 @@ mod tests {
                 assert_eq!((h.frame, h.index as usize, h.frame_len as usize), (7, i, len));
                 assert_eq!((h.data as usize, h.parity as usize), (layout.k, layout.m));
                 assert_eq!(payload.len(), layout.shard_size());
-                if !(pct > 0 && i == 0) && let Some(c) = asm.push(0, pkt, now) { complete = Some(c); }
+                if !(pct > 0 && i == 0) && let Some(c) = asm.push(pkt, now) { complete = Some(c); }
             }
             let completed = complete.unwrap();
             assert_eq!(completed.recovered, pct > 0);
@@ -620,7 +638,7 @@ mod tests {
             let missing = if id == 1 { 0 } else { h.parity as usize };
             let mut completed = None;
             for (i, shard) in shards.iter().enumerate() {
-                if !(60..60 + missing).contains(&i) && let Some(c) = asm.push(0, shard, now) { completed = Some(c); }
+                if !(60..60 + missing).contains(&i) && let Some(c) = asm.push(shard, now) { completed = Some(c); }
             }
             let c = completed.unwrap();
             assert_eq!(c.recovered, missing > 0);
@@ -652,7 +670,7 @@ mod tests {
         let mut out = None;
         // Drop the first `lose` data shards, then deliver the rest in reverse order.
         for p in pkts.iter().skip(lose).rev() {
-            if let Some(c) = a.push(0, p, t0) {
+            if let Some(c) = a.push(p, t0) {
                 out = Some(c);
             }
         }
@@ -678,7 +696,7 @@ mod tests {
         for (i, p) in pkts.iter().enumerate() {
             let t = t0 + Duration::from_millis(10 * i as u64);
             a.expire(t);
-            if let Some(c) = a.push(0, p, t) {
+            if let Some(c) = a.push(p, t) {
                 out = Some(c);
             }
         }
@@ -695,13 +713,13 @@ mod tests {
         let mut a = Assembler::new(Duration::from_millis(100));
         let t0 = Instant::now();
         for p in pkts.iter().skip(h.parity as usize + 1) {
-            assert!(a.push(0, p, t0).is_none());
+            assert!(a.push(p, t0).is_none());
         }
         a.expire(t0 + Duration::from_millis(200));
         let r = a.take_report();
         assert_eq!((r.frames_failed, r.max_run as u16), (1, h.parity + 1));
         // Shards arriving after the frame was reported are ignored.
-        assert!(a.push(0, &pkts[0], t0 + Duration::from_millis(300)).is_none());
+        assert!(a.push(&pkts[0], t0 + Duration::from_millis(300)).is_none());
         a.expire(t0 + Duration::from_millis(500));
         assert_eq!(a.take_report(), Report { rx_bytes: r.rx_bytes, ..Default::default() });
     }
@@ -716,12 +734,12 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(a.wanted(9), Some(vec![]), "nothing came: all of it");
         for p in &pkts[lost..] {
-            assert!(a.push(0, p, t0).is_none());
+            assert!(a.push(p, t0).is_none());
         }
         // Two shards short: the first three missing ones.
         assert_eq!(a.wanted(9), Some(vec![0, 1, 2]));
-        assert!(a.push(0, &crate::wire::resent_shard(&pkts[0]), t0).is_none());
-        let c = a.push(0, &crate::wire::resent_shard(&pkts[2]), t0).expect("complete");
+        assert!(a.push(&crate::wire::resent_shard(&pkts[0]), t0).is_none());
+        let c = a.push(&crate::wire::resent_shard(&pkts[2]), t0).expect("complete");
         assert_eq!((c.data, c.resent), (data, true));
         assert_eq!(a.wanted(9), None);
         a.expire(t0 + Duration::from_millis(200));
@@ -739,23 +757,23 @@ mod tests {
         let mut budget = ParityBudget::new(Duration::from_millis(40));
         let mut enc = FrameEncoder::new();
         let zero = budget.allocate(base, 0, now);
-        assert_eq!(enc.encode_frame_parts_with_layout(0, &[], &data, zero).iter().count(), 1);
+        assert_eq!(enc.encode_frame_parts_with_layout(0, 0, &[], &data, zero).iter().count(), 1);
         let paid = budget.allocate(base, 2 * base.datagram_size(), now);
-        let encoded = enc.encode_frame_parts_with_layout(1, &[], &data, paid);
+        let encoded = enc.encode_frame_parts_with_layout(1, 0, &[], &data, paid);
         let pkts = encoded.iter().collect::<Vec<_>>();
         assert_eq!(pkts.len(), 3);
         let mut a = Assembler::new(Duration::from_millis(100));
-        let c = a.push(0, pkts[2], now).expect("one parity shard is enough for one data shard");
+        let c = a.push(pkts[2], now).expect("one parity shard is enough for one data shard");
         assert_eq!(c.data, vec![1, 2, 3]);
     }
 
     #[test]
     fn rejects_u16_overflow_shard_header() {
         let mut pkt = Vec::new();
-        ShardHeader { frame: 1, index: 0, data: 32_768, parity: 32_768, frame_len: 100 }.write(&mut pkt);
+        ShardHeader { frame: 1, index: 0, data: 32_768, parity: 32_768, frame_len: 100, path_epoch: 0 }.write(&mut pkt);
         pkt.extend_from_slice(&[0u8; 4]);
         let mut a = Assembler::new(Duration::from_millis(100));
-        assert!(a.push(0, &pkt, Instant::now()).is_none());
+        assert!(a.push(&pkt, Instant::now()).is_none());
     }
 
     #[test]
@@ -787,7 +805,7 @@ mod tests {
         for &(frame, len, max_datagram, parity) in cases {
             let data = frame_bytes(len);
             let layout = ShardLayout::new(len, max_datagram).with_parity(parity);
-            let encoded = enc.encode_frame_parts_with_layout(frame, &[], &data, layout);
+            let encoded = enc.encode_frame_parts_with_layout(frame, 0, &[], &data, layout);
             let reused = encoded.iter().collect::<Vec<_>>();
             let fresh = packets(frame, &data, max_datagram, parity);
             assert_eq!(reused, fresh, "mismatch on frame {frame} (len={len}, parity={parity})");
@@ -799,7 +817,7 @@ mod tests {
             let drop_count = (h.parity as usize).min(h.data as usize);
             let mut out = None;
             for p in reused.iter().skip(drop_count) {
-                if let Some(c) = a.push(0, p, now) {
+                if let Some(c) = a.push(p, now) {
                     out = Some(c);
                 }
             }
@@ -840,8 +858,8 @@ mod tests {
             combined.extend_from_slice(&body);
 
             let layout = ShardLayout::new(combined.len(), max_datagram).with_parity(parity);
-            let by_parts = enc_parts.encode_frame_parts_with_layout(frame, &header, &body, layout);
-            let flat = enc_flat.encode_frame_parts_with_layout(frame, &[], &combined, layout);
+            let by_parts = enc_parts.encode_frame_parts_with_layout(frame, 0, &header, &body, layout);
+            let flat = enc_flat.encode_frame_parts_with_layout(frame, 0, &[], &combined, layout);
             assert_eq!(by_parts.slab.len(), by_parts.pkt_len * flat.iter().len());
             assert_eq!(
                 by_parts.slab, flat.slab,
@@ -855,7 +873,7 @@ mod tests {
             let drop_count = (h.parity as usize).min(h.data as usize);
             let mut out = None;
             for p in by_parts.iter().skip(drop_count) {
-                if let Some(c) = a.push(0, p, now) {
+                if let Some(c) = a.push(p, now) {
                     out = Some(c);
                 }
             }
@@ -873,7 +891,7 @@ mod tests {
         let pkts1 = packets(1, &data1, SHARD_HDR + 40, 2);
         let mut out1 = None;
         for p in pkts1.iter().skip(1) {
-            if let Some(c) = a.push(0, p, now) {
+            if let Some(c) = a.push(p, now) {
                 out1 = Some(c);
             }
         }
@@ -883,16 +901,16 @@ mod tests {
 
         // Trigger rs.reset() failure via a malformed odd-length parity shard.
         let mut bad = Vec::new();
-        ShardHeader { frame: 2, index: 1, data: 1, parity: 1, frame_len: 3 }.write(&mut bad);
+        ShardHeader { frame: 2, index: 1, data: 1, parity: 1, frame_len: 3, path_epoch: 0 }.write(&mut bad);
         bad.extend_from_slice(&[1, 2, 3]);
-        assert!(a.push(0, &bad, now).is_none());
+        assert!(a.push(&bad, now).is_none());
 
         // Subsequent valid RS recovery must succeed without panicking.
         let data3 = frame_bytes(120);
         let pkts3 = packets(3, &data3, SHARD_HDR + 40, 2);
         let mut out3 = None;
         for p in pkts3.iter().skip(1) {
-            if let Some(c) = a.push(0, p, now) {
+            if let Some(c) = a.push(p, now) {
                 out3 = Some(c);
             }
         }

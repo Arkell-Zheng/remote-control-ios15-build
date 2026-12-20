@@ -315,6 +315,7 @@ fn approval_rejection(approval: Approval) -> Option<(u32, &'static str)> {
 }
 
 pub async fn session(
+    ep: iroh::Endpoint,
     conn: Connection,
     mut send: SendStream,
     recv: RecvStream,
@@ -323,7 +324,6 @@ pub async fn session(
     device: EndpointId,
     trusted: bool,
     auto_accept: bool,
-    floor: cc::Floor,
 ) -> Result<()> {
     // The node registered this connection under its admission mutex. The
     // contender must release that registration before returning without a lease.
@@ -407,12 +407,12 @@ pub async fn session(
         && (matches!(display, Display::X11) || crate::wayland::clipboard_supported().await);
     ensure!(conn.close_reason().is_none(), "desktop session closed before stream");
     let result = stream(
+        &ep,
         &lease,
         send,
         recv,
         hello.quality,
         hello.caps,
-        floor,
         Access {
             display,
             control,
@@ -492,12 +492,12 @@ struct Channels {
 }
 
 async fn stream(
+    ep: &iroh::Endpoint,
     lease: &Lease,
     send: SendStream,
     recv: RecvStream,
     quality: Quality,
     caps: u8,
-    floor: cc::Floor,
     access: Access,
 ) -> Result<()> {
     let conn = &lease.conn;
@@ -513,7 +513,6 @@ async fn stream(
     let key = Arc::new(AtomicBool::new(true));
     let tx = VideoTx::start(
         conn.clone(),
-        floor,
         60,
         20e6,
         key.clone(),
@@ -814,7 +813,12 @@ async fn handle(
     let active = !tx.is_paused() && ch.permitted(generation);
     match msg {
         Msg::Ping { t_us } => ch.response.send(Msg::Pong { t_us }).await?,
-        Msg::RequestKeyframe => ch.key.store(true, Ordering::Release),
+        Msg::NeedKey { epoch } => tx.on_need_key(epoch),
+        Msg::KeyReady { epoch, frame } => tx.on_key_ready(epoch, frame),
+        Msg::PathEpoch { epoch, .. } => {
+            tx.set_path_epoch(u64::from(epoch));
+            ch.response.send(Msg::PathEpochAck { epoch, ok: true }).await?;
+        }
         Msg::SetCodec { hevc, yuv444, epoch } => {
             ch.quality.send_if_modified(|s| s.codec.update(hevc, yuv444, epoch));
         }
@@ -1179,7 +1183,6 @@ mod tests {
         let audio_rx = ch.audio.subscribe();
         let tx = VideoTx::start(
             local,
-            cc::Floor::default(),
             60,
             20e6,
             ch.key.clone(),

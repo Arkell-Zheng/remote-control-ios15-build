@@ -134,12 +134,13 @@ pub fn run(
     frames: Arc<FrameQueue>,
     first_video: Arc<AtomicBool>,
     ctrl: mpsc::UnboundedSender<Msg>,
+    rx_events: Option<mpsc::UnboundedReceiver<video_rx::RxEvent>>,
     counters: Arc<Mutex<RxCounters>>,
     sim: Option<crate::lossim::LossSim>,
     audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
 ) -> impl Future<Output = ()> {
     let generation = frames.reset_generation();
-    run_reader(conn, frames, generation, first_video, ctrl, counters, sim, audio)
+    run_reader(conn, frames, generation, first_video, ctrl, rx_events, counters, sim, audio)
 }
 
 async fn run_reader(
@@ -148,6 +149,7 @@ async fn run_reader(
     generation: u64,
     first_video: Arc<AtomicBool>,
     ctrl: mpsc::UnboundedSender<Msg>,
+    rx_events: Option<mpsc::UnboundedReceiver<video_rx::RxEvent>>,
     counters: Arc<Mutex<RxCounters>>,
     mut sim: Option<crate::lossim::LossSim>,
     audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
@@ -157,6 +159,7 @@ async fn run_reader(
     video_rx::run(
         conn,
         ctrl,
+        rx_events,
         |f| {
             let non_empty = !f.data.is_empty();
             if !frames.push_inner(Some(generation), f) { return FramePush::Closed; }
@@ -231,6 +234,7 @@ mod tests {
 
     fn mk_frame(frame: u32, key: bool) -> Delivered {
         Delivered {
+            epoch: 0,
             header: FrameHeader {
                 key,
                 hevc: false,

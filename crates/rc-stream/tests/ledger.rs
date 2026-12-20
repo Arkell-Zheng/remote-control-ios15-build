@@ -18,9 +18,9 @@ fn conserves_priority_shards_padding_and_rtx_bytes_across_encoder_overshoot() {
     let (header, body) = ([0; 9], [2; 900]);
     let mut planned = l.commit_frame(t, g, ShardLayout::new(909, 300), body.len()).unwrap();
     let layout = planned.layout();
-    let frame = FrameEncoder::new().encode_frame_parts_with_layout(10, &header, &body, layout);
+    let frame = FrameEncoder::new().encode_frame_parts_with_layout(10, 1, &header, &body, layout);
     let first = frame.slab.len();
-    assert_eq!(first, 4 * (15 + 228));
+    assert_eq!(first, 4 * (19 + 228));
     assert_eq!(layout.wire_bytes(), first);
     assert_eq!(layout.parity_shards(), 0);
     l.shards_sent(t, &mut planned, frame.iter().len());
@@ -101,7 +101,7 @@ fn natural_delivery_growth_buys_integer_repairs_only_if_they_saved_on_time_frame
     let mut planned = l.commit_frame(at, grant, ShardLayout::new(5500, 1000), 5500).unwrap();
     assert_eq!(planned.layout().parity_shards(), 1); // 6 data shards, not a percent rounded up
     let layout = planned.layout();
-    let frame = FrameEncoder::new().encode_frame_parts_with_layout(3, &[], &[1; 5500], layout);
+    let frame = FrameEncoder::new().encode_frame_parts_with_layout(3, 1, &[], &[1; 5500], layout);
     assert_eq!(frame.slab.len(), layout.wire_bytes());
     l.shards_sent(at, &mut planned, frame.iter().len());
     let remaining = l.frame_grant(at, TICK, 0, 0, 1).unwrap();
@@ -173,24 +173,25 @@ fn reports_unique_full_datagrams_and_only_confirmed_frames_even_across_delayed_c
     a.set_path_epoch(7);
     let data = [4; 300];
     let layout = ShardLayout::new(300, 200);
-    let pkts = FrameEncoder::new().encode_frame_parts_with_layout(8, &[], &data, layout);
-    assert!(a.push(7, &pkts[0], t).is_none());
-    assert!(a.push(7, &resent_shard(&pkts[0]), t).is_none());
+    let pkts = FrameEncoder::new().encode_frame_parts_with_layout(8, 7, &[], &data, layout);
+    assert!(a.push(&pkts[0], t).is_none());
+    assert!(a.push(&resent_shard(&pkts[0]), t).is_none());
     let first = a.take_report();
-    assert_eq!((first.rx_bytes, first.valid_frames, first.path_epoch), (pkts.pkt_len as u64, 0, 7));
-    assert!(a.push(7, &resent_shard(&pkts[1]), t).is_some());
-    assert!(a.push(7, &pkts[1], t).is_none());
+    assert_eq!((first.rx_bytes, first.valid_frames, first.repaired_on_time, first.path_epoch), (pkts.pkt_len as u64, 0, 0, 7));
+    let completed = a.push(&resent_shard(&pkts[1]), t).expect("completes with resent shard");
+    assert_eq!((completed.path_epoch, completed.resent), (7, true));
+    assert!(a.push(&pkts[1], t).is_none());
     let assembled = a.take_report();
-    assert_eq!((assembled.rx_bytes, assembled.valid_frames), (pkts.slab.len() as u64, 0));
-    a.note_valid_frame(7);
+    assert_eq!((assembled.rx_bytes, assembled.valid_frames, assembled.repaired_on_time), (pkts.slab.len() as u64, 0, 0));
+    a.note_valid_frame(completed.path_epoch, completed.recovered || completed.resent);
     a.expire(t + 2 * TICK);
     let reported = a.take_report();
-    assert_eq!((reported.shards_received, reported.valid_frames), (2, 1));
+    assert_eq!((reported.shards_received, reported.valid_frames, reported.repaired_on_time), (2, 1, 1));
     let next = a.take_report();
-    assert_eq!((next.shards_received, next.rx_bytes, next.valid_frames), (0, reported.rx_bytes, 1));
+    assert_eq!((next.shards_received, next.rx_bytes, next.valid_frames, next.repaired_on_time), (0, reported.rx_bytes, 1, 1));
     a.set_path_epoch(8);
-    assert!(a.push(7, &pkts[0], t + 3 * TICK).is_none());
-    a.note_valid_frame(7);
+    assert!(a.push(&pkts[0], t + 3 * TICK).is_none());
+    a.note_valid_frame(7, true);
     assert_eq!(a.take_report(), Report { path_epoch: 8, ..Default::default() });
 }
 
@@ -218,13 +219,13 @@ fn retired_shard_cannot_be_counted_again_after_dedup_history_rolls_over() {
     let base = ShardLayout::new(1, 1200);
     let oldest = u32::MAX - 2048;
     for i in 0..4097 {
-        let frame = enc.encode_frame_parts_with_layout(oldest.wrapping_add(i), &[], &[7], base);
-        assert!(asm.push(0, &frame[0], t).is_some());
+        let frame = enc.encode_frame_parts_with_layout(oldest.wrapping_add(i), 0, &[], &[7], base);
+        assert!(asm.push(&frame[0], t).is_some());
     }
     asm.expire(t + TICK);
     let before = asm.take_report();
-    let duplicate = enc.encode_frame_parts_with_layout(oldest, &[], &[7], base);
-    assert!(asm.push(0, &duplicate[0], t + 2 * TICK).is_none());
+    let duplicate = enc.encode_frame_parts_with_layout(oldest, 0, &[], &[7], base);
+    assert!(asm.push(&duplicate[0], t + 2 * TICK).is_none());
     assert_eq!(asm.take_report().rx_bytes, before.rx_bytes);
     assert_eq!(asm.wanted(oldest), None);
 }
@@ -245,7 +246,7 @@ fn a_new_path_cannot_spend_the_old_paths_fractional_repair_credit() {
         assert_eq!(l.signal(at), PathSignal::Repair { missing: 2, expected: 10 });
         let len = if epoch == 1 { 400 } else { 100 };
         let g = l.frame_grant(at, TICK, 0, 0, 1).unwrap();
-        let mut f = l.commit_frame(at, g, ShardLayout::new(len, 115), len).unwrap();
+        let mut f = l.commit_frame(at, g, ShardLayout::new(len, rc_stream::wire::SHARD_HDR + 100), len).unwrap();
         // Path 1 buys 0.8 of a datagram; path 2 buys 0.2, before the old change expires.
         assert_eq!(f.layout().parity_shards(), 0);
         let count = f.layout().data_shards();

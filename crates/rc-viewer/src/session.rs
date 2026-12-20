@@ -30,7 +30,7 @@ use rc_proto::{
         CLOSE_STOPPED, CLOSE_TAKEN_OVER, CLOSE_USER_EXIT, CLOSE_PRIVACY_REBIND, CLOSE_LAYOUT_BUSY,
         CLOSE_REPLACED, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
         HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX,
-        STREAM_CLIPBOARD,
+        STREAM_CLIPBOARD, STREAM_KEYFRAME,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
     },
     reorder::Delivered,
@@ -39,7 +39,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::control::{StampedMsg, encode_stamped_batch, is_common_input};
-use crate::video_rx::{self, FramePush};
+use crate::video_rx::{self, FramePush, RxEvent};
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {
@@ -1089,6 +1089,7 @@ async fn rejoin(
 struct ConnTasks {
     first_video: FirstVideo,
     out_tx: mpsc::UnboundedSender<Msg>,
+    rx_ev_tx: mpsc::UnboundedSender<RxEvent>,
     inbound_rx: mpsc::UnboundedReceiver<Msg>,
     aux_rx: mpsc::UnboundedReceiver<Msg>,
     clip: Arc<crate::clipboard::ClipSession>,
@@ -1196,14 +1197,17 @@ impl Drop for FrameQueueCloseGuard {
 }
 
 /// The host's one-way streams, each opened with its kind: clipboard transfers
-/// (`STREAM_CLIPBOARD`), lossless audio (`STREAM_AUDIO`), or messages kept off
-/// the control stream (`STREAM_AUX`). Only the control reader signals liveness.
+/// (`STREAM_CLIPBOARD`), lossless audio (`STREAM_AUDIO`), recovery keyframes
+/// (`STREAM_KEYFRAME`), or messages kept off the control stream (`STREAM_AUX`).
+/// Only the control reader signals liveness.
+#[allow(clippy::too_many_arguments)]
 async fn accept_uni_loop(
     conn: Connection,
     audio_tx: std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
     audio_runtime: Arc<crate::audio::AudioRuntime>,
     audio_gen: u64,
     aux_in_tx: mpsc::UnboundedSender<Msg>,
+    rx_ev_tx: mpsc::UnboundedSender<RxEvent>,
     clip: Arc<crate::clipboard::ClipSession>,
     cb: Arc<dyn Callback>,
     token: u64,
@@ -1214,6 +1218,7 @@ async fn accept_uni_loop(
         let audio_tx = audio_tx.clone();
         let audio_runtime = audio_runtime.clone();
         let aux_in_tx = aux_in_tx.clone();
+        let rx_ev_tx = rx_ev_tx.clone();
         let clip = clip.clone();
         let cb = cb.clone();
         children.spawn(async move {
@@ -1225,6 +1230,11 @@ async fn accept_uni_loop(
                 STREAM_CLIPBOARD => clip.receive_stream(recv, cb, token).await,
                 STREAM_AUDIO => {
                     crate::audio::recv_bounded_lossless(recv, audio_tx, audio_runtime, audio_gen).await
+                }
+                STREAM_KEYFRAME => {
+                    if let Some((header, payload)) = video_rx::read_keyframe_stream(&mut recv).await {
+                        let _ = rx_ev_tx.send(RxEvent::Keyframe { header, payload });
+                    }
                 }
                 STREAM_AUX => {
                     let mut scratch = Vec::new();
@@ -1253,7 +1263,6 @@ fn spawn_conn_tasks(
     conn: &Connection,
     mut send: SendStream,
     mut recv: RecvStream,
-    ctrl_tx: &mpsc::UnboundedSender<Msg>,
     frame_q: &Arc<FrameQueue>,
     audio_tx: &std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
     audio_runtime: &Arc<crate::audio::AudioRuntime>,
@@ -1262,6 +1271,7 @@ fn spawn_conn_tasks(
     token: u64,
 ) -> ConnTasks {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
+    let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel::<RxEvent>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
     let (aux_in_tx, aux_rx) = mpsc::unbounded_channel::<Msg>();
     let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
@@ -1339,7 +1349,8 @@ fn spawn_conn_tasks(
     let mut first = Some(first_video.received.clone());
     let video = tokio::spawn(video_rx::run(
         conn.clone(),
-        ctrl_tx.clone(),
+        out_tx.clone(),
+        Some(rx_ev_rx),
         move |f| {
             let result = frames.push(f);
             if matches!(result, FramePush::Queued) && let Some(flag) = first.take() {
@@ -1380,6 +1391,7 @@ fn spawn_conn_tasks(
         audio_runtime.clone(),
         audio_gen,
         aux_in_tx,
+        rx_ev_tx.clone(),
         clip.clone(),
         cb.clone(),
         token,
@@ -1388,6 +1400,7 @@ fn spawn_conn_tasks(
     ConnTasks {
         first_video,
         out_tx,
+        rx_ev_tx,
         inbound_rx,
         aux_rx,
         clip,
@@ -1405,7 +1418,7 @@ async fn run_session(
     mut peer: Peer,
     initial_display: DisplaySelection,
     initial_relay_only: bool,
-    ctrl_tx: mpsc::UnboundedSender<Msg>,
+    _ctrl_tx: mpsc::UnboundedSender<Msg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Msg>,
     mut clip_rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
     mut route_rx: mpsc::UnboundedReceiver<bool>,
@@ -1464,6 +1477,8 @@ async fn run_session(
     // Dedicated non-blocking frame queue so platform decoder callbacks never stall QUIC acks.
     let frame_q = Arc::new(FrameQueue::new());
     let _frame_q_guard = FrameQueueCloseGuard(frame_q.clone());
+    let key_decoded_slot: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>> = Arc::new(Mutex::new(None));
+    let key_decoded_tx = key_decoded_slot.clone();
     let frame_q_rx = frame_q.clone();
     let cb_frame = cb.clone();
     let cancel_frame = cancel.clone();
@@ -1486,6 +1501,11 @@ async fn run_session(
                     d.header.host_us as i64,
                     &d.data,
                 );
+                if d.header.key
+                    && let Some(tx) = key_decoded_tx.lock().unwrap().as_ref()
+                {
+                    let _ = tx.send(RxEvent::KeyDecoded { epoch: d.epoch, frame: d.frame });
+                }
             }
         })
     {
@@ -1515,7 +1535,6 @@ async fn run_session(
         &conn,
         send,
         recv,
-        &ctrl_tx,
         &frame_q,
         &audio_tx,
         &peer.audio.runtime,
@@ -1523,6 +1542,7 @@ async fn run_session(
         &cb,
         token,
     );
+    *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
     let mut touch_supported = false;
@@ -1592,6 +1612,9 @@ async fn run_session(
             LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported => {}
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
+            }
+            LoopEvent::Outbound(Some(Msg::NeedKey { epoch: 0 })) => {
+                let _ = tasks.rx_ev_tx.send(RxEvent::RestartEpoch);
             }
             LoopEvent::Outbound(Some(msg)) => {
                 if let Msg::SetMonitorDpi { monitor_id, dpi_percent } = &msg {
@@ -2041,7 +2064,8 @@ async fn run_session(
         last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
-        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
+        *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -2127,7 +2151,7 @@ fn flush_takeover_ctrl(
                 resync_focus = false;
                 pending_select_monitor = Some(index);
             }
-            Msg::RequestKeyframe => resync_keyframe = true,
+            Msg::NeedKey { .. } => resync_keyframe = true,
             Msg::Throttle { .. } => {}
             other => {
                 let _ = out_tx.send(other);
@@ -2166,7 +2190,7 @@ fn flush_takeover_ctrl(
     // Reconcile with the new stream even if no lifecycle message was queued.
     let away = sync_viewer_lifecycle(&peer.throttle, out_tx);
     if resync_keyframe && !away {
-        let _ = out_tx.send(Msg::RequestKeyframe);
+        let _ = out_tx.send(Msg::NeedKey { epoch: 1 });
     }
 }
 
@@ -2372,6 +2396,7 @@ mod tests {
     fn mobile_queue_reports_overflow_and_keeps_the_new_keyframe() {
         let q = FrameQueue::new();
         let picture = |frame, key| Delivered {
+            epoch: 0,
             header: rc_proto::proto::FrameHeader { key, hevc: false, yuv444: false, width: 64, height: 48, host_us: 0 },
             data: bytes::Bytes::new(),
             complete_at: Instant::now(),
@@ -2695,6 +2720,7 @@ mod tests {
     fn takeover_clears_old_frames_without_closing_the_queue() {
         let queue = FrameQueue::new();
         let frame = |frame, key| Delivered {
+            epoch: 0,
             header: rc_proto::proto::FrameHeader {
                 key, hevc: false, yuv444: false, width: 1920, height: 1080, host_us: 0,
             },
@@ -2926,9 +2952,8 @@ mod tests {
             assert!(matches!(read_msg(&mut host_recv).await.unwrap(), Msg::Hello { vdisplay, .. } if vdisplay.rejoin));
             let (conn, send, recv) = dial.unwrap();
             assert!(line.shared && !line.relay_only && slot.lock().unwrap().is_none());
-            let (ctrl, _ctrl_rx) = mpsc::unbounded_channel();
             let (audio, _audio_rx) = std::sync::mpsc::sync_channel(32);
-            let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
+            let mut tasks = spawn_conn_tasks(&conn, send, recv, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
             let mut aux = remote.open_uni().await.unwrap();
             aux.write_all(&[STREAM_AUX]).await.unwrap();
             let icon = Msg::AppIcon { app_key: "app".into(), png: vec![1] }.encode();
@@ -3115,11 +3140,11 @@ mod tests {
             // Commands in the queue may describe an earlier lifecycle or FPS state.
             peer.throttle.store(expected, Ordering::Relaxed);
             ctrl_tx.send(Msg::Throttle { fps: if away { 0 } else { THROTTLE_AWAY } }).unwrap();
-            ctrl_tx.send(Msg::RequestKeyframe).unwrap();
+            ctrl_tx.send(Msg::NeedKey { epoch: 0 }).unwrap();
             flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
             assert!(matches!(out_rx.try_recv(), Ok(Msg::Throttle { fps }) if fps == expected));
             if !away {
-                assert!(matches!(out_rx.try_recv(), Ok(Msg::RequestKeyframe)));
+                assert!(matches!(out_rx.try_recv(), Ok(Msg::NeedKey { epoch: 1 })));
             }
             assert!(out_rx.try_recv().is_err());
         }

@@ -64,6 +64,9 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
             let t0 = Instant::now();
             match dec.decode(&f.data, f.header.hevc, f.header.key) {
                 Ok(Some(pic)) => {
+                    if f.header.key {
+                        super::send_rx_event(sh, rc_viewer::video_rx::RxEvent::KeyDecoded { epoch: f.epoch, frame: f.frame });
+                    }
                     crate::trace::mark(f.frame, "decoded", None);
                     let mut rs = sh.render.lock().unwrap();
                     rs.decoded += 1;

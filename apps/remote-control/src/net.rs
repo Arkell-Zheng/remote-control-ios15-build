@@ -125,11 +125,11 @@ pub async fn endpoint(secret: SecretKey, relays: &Relays, ip: bool) -> Result<En
 
 /// Dial one viewer session without changing the node's pacing, routing or trust.
 pub async fn viewer_endpoint(
-    secret: SecretKey, relays: &Relays, ip: bool, pacing_gain: Option<f64>, primary_relays: Option<Vec<RelayUrl>>,
+    secret: SecretKey, relays: &Relays, ip: bool, primary_relays: Option<Vec<RelayUrl>>,
 ) -> Result<Endpoint> {
     let ca = rc_relay::tls::ca_with_pins(relays.configured().map(|(url, _)| url));
     let prefer = rc_net::select::Prefer::with_primary_snapshot(is_public, primary_relays.unwrap_or_default());
-    let b = builder(secret, transport_config_with_pacing_gain(pacing_gain.unwrap_or(4.0)), ca, prefer)
+    let b = builder(secret, transport_config(), ca, prefer)
         .await
         .alpns(Vec::new());
     bind(b, relays.map_no_learn(), ip).await
@@ -902,7 +902,7 @@ mod tests {
 
     #[tokio::test]
     async fn isolated_viewer_authenticates_on_loopback_without_relay() {
-        let viewer = viewer_endpoint(SecretKey::generate(), &Relays::default(), true, None, None).await.unwrap();
+        let viewer = viewer_endpoint(SecretKey::generate(), &Relays::default(), true, None).await.unwrap();
         check_viewer_loopback(viewer).await;
     }
 

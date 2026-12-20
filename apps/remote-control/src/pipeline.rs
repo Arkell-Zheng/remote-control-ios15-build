@@ -1444,7 +1444,6 @@ struct InFlightFrame {
     shown_at: i64,
     t_enc: Instant,
     enc_start_qpc: i64,
-    normal: usize,
     refining: bool,
 }
 
@@ -1896,7 +1895,6 @@ fn stream(
                 shown_at: qpc(),
                 t_enc: Instant::now(),
                 enc_start_qpc: qpc(),
-                normal: (enc.bitrate as usize / 8 / fps as usize).max(1),
                 refining: false,
             });
             let res = bridge.poll_output(&mut enc, ENCODE_TIMEOUT);
@@ -1925,7 +1923,7 @@ fn stream(
                 continue;
             }
             let expensive = enc.rekeys_on_rate_change || quirks.rekeys || quirks.dies;
-            let Plan::Encode { chosen, normal } = tx.plan(enc.bitrate) else {
+            let Plan::Encode { chosen } = tx.plan() else {
                 // Pace to the next frame slot so we don't spin-call tx.plan() while
                 // the send buffer drains. A real screen update stays pending: it
                 // may be the last one before the screen goes still.
@@ -2072,7 +2070,7 @@ fn stream(
                 ENCODE_TIMEOUT,
             );
             pic_slots.after_encode(encode_idx);
-            let meta = InFlightFrame { shown_at, t_enc, enc_start_qpc, normal, refining };
+            let meta = InFlightFrame { shown_at, t_enc, enc_start_qpc, refining };
             (res, meta)
         };
         let r = match enc_res {
@@ -2210,7 +2208,7 @@ fn stream(
             let _ = info.send(info_msg(&enc, can444, max_bps));
             announce_444 = false;
         }
-        let outcome = tx.submit(generation, hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
+        let outcome = tx.submit(generation, hdr, &e.data, budget, host_us, encode_us);
         let Some(f) = recovery.submitted(outcome) else { continue; };
         if !startup.reported { startup.report(Some(Instant::now())); }
         if let Some(p) = &probe && !p.started.load(Ordering::Acquire) { p.start(gpu)?; }

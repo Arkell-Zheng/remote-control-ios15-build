@@ -1,24 +1,58 @@
 //! One datagram reader per connection. Playback queues, audio sinks and diagnostics
 //! belong to the endpoint, but ACK timing, repair and ordering do not.
 
-use std::{collections::VecDeque, time::{Duration, Instant}};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use iroh::endpoint::Connection;
 use rc_proto::{
-    proto::{FrameHeader, Msg},
-    reorder::{Delivered, FRAME_LINGER, PROBE_DONE, REPORT_EVERY, RESEND_SLACK, Reorder},
+    proto::{FrameHeader, KeyframeStreamHeader, Msg},
+    reorder::{Delivered, FRAME_LINGER, REPORT_EVERY, RESEND_SLACK, Reorder},
 };
 use rc_stream::{
     fec::Assembler,
-    wire::{self, Ack, ProbeResult, Resend, ShardHeader, T_AUDIO, T_AUDIO_RED, T_PROBE},
+    wire::{self, Ack, Resend, ShardHeader, T_AUDIO, T_AUDIO_RED},
 };
 use tokio::sync::mpsc;
+
+pub const MAX_KEYFRAME_BYTES: u32 = 16 * 1024 * 1024;
+
+pub async fn read_keyframe_stream(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Option<(KeyframeStreamHeader, Bytes)> {
+    let mut hdr = [0u8; KeyframeStreamHeader::SIZE];
+    if recv.read_exact(&mut hdr).await.is_err() {
+        let _ = recv.stop(0u32.into());
+        return None;
+    }
+    let Some(header) = KeyframeStreamHeader::parse(&hdr, MAX_KEYFRAME_BYTES) else {
+        let _ = recv.stop(0u32.into());
+        return None;
+    };
+    let mut payload = vec![0u8; header.len as usize];
+    if recv.read_exact(&mut payload).await.is_err() {
+        let _ = recv.stop(0u32.into());
+        return None;
+    }
+    Some((header, payload.into()))
+}
 
 pub enum FramePush {
     Queued,
     DroppedPFrame,
     Closed,
+}
+
+/// Reliable keyframe stream and lifecycle events fed into `video_rx::run` so it
+/// stays the single owner of `Reorder` and `Assembler`.
+pub enum RxEvent {
+    Keyframe { header: KeyframeStreamHeader, payload: Bytes },
+    KeyDecoded { epoch: u32, frame: u32 },
+    RestartEpoch,
+    PathEpoch(u64),
 }
 
 /// Synchronous taps for tracing and counters, not a second media queue.
@@ -35,6 +69,8 @@ struct Pictures {
     asm: Assembler,
     ro: Reorder,
     recent_acked: VecDeque<u32>,
+    /// Tracks `(path_epoch, repaired)` for assembled frames until `push()` confirms they are queued.
+    assembled_meta: HashMap<(u32, u32), (u64, bool)>,
 }
 
 impl Pictures {
@@ -43,6 +79,7 @@ impl Pictures {
             asm: Assembler::new(FRAME_LINGER),
             ro: Reorder::default(),
             recent_acked: VecDeque::with_capacity(64),
+            assembled_meta: HashMap::new(),
         }
     }
 
@@ -54,13 +91,10 @@ impl Pictures {
         ack: impl FnOnce(Ack),
         sample: &mut impl FnMut(Sample),
     ) {
-        if let Some((h, payload)) = ShardHeader::parse(datagram) {
-            let key_hint = if h.index == 0 {
-                FrameHeader::parse(payload).map(|(fh, _)| fh.key)
-            } else {
-                None
-            };
-            self.ro.on_shard_meta(h.frame, h.index, h.data, key_hint, now);
+        if let Some((h, _)) = ShardHeader::parse(datagram)
+            && u64::from(h.path_epoch) == self.asm.path_epoch()
+        {
+            self.ro.on_shard(self.ro.epoch(), h.frame, now);
             sample(Sample::Shard(h, datagram.len()));
         }
         let Some(c) = self.asm.push(datagram, now) else { return };
@@ -82,15 +116,34 @@ impl Pictures {
         let Some((header, body)) = FrameHeader::parse(&c.data) else { return };
         let bytes = c.data.len();
         let body_at = bytes - body.len();
+        let epoch = self.ro.epoch();
+        self.assembled_meta.insert((epoch, c.frame), (c.path_epoch, c.recovered || c.resent));
         sample(Sample::Picture { frame: c.frame, host_us: header.host_us, bytes, recovered: c.recovered });
-        let d = Delivered { header, data: Bytes::from_owner(self.asm.pooled_data(c.data)).slice(body_at..), complete_at: now, frame: c.frame };
-        self.ro.push_into(c.frame, d, now, out);
+        let d = Delivered {
+            epoch,
+            frame: c.frame,
+            header,
+            data: Bytes::from_owner(self.asm.pooled_data(c.data)).slice(body_at..),
+            complete_at: now,
+        };
+        self.ro.push_into(d, now, out);
+    }
+
+    fn note_queued(&mut self, epoch: u32, frame: u32) {
+        if let Some((path_epoch, repaired)) = self.assembled_meta.remove(&(epoch, frame)) {
+            self.asm.note_valid_frame(path_epoch, repaired);
+        }
+    }
+
+    fn clear_meta(&mut self) {
+        self.assembled_meta.clear();
     }
 }
 
 pub async fn run(
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Msg>,
+    mut rx_events: Option<mpsc::UnboundedReceiver<RxEvent>>,
     mut push: impl FnMut(Delivered) -> FramePush,
     mut audio: impl FnMut(Bytes),
     mut drop_shard: impl FnMut() -> bool,
@@ -104,12 +157,6 @@ pub async fn run(
     let mut prev_key_requests = 0u64;
     let mut prev_lost = 0u64;
     let mut prev_resends = (0u64, 0u64);
-    // Video and probe datagram bytes received so far (what the host counts
-    // as sent while it probes), and the probe arriving: its number, first
-    // and last datagram's arrival and the count at each.
-    let mut total = 0u64;
-    let mut probe: Option<(u16, Instant, u64, Instant, u64)> = None;
-    let mut probe_again: Option<ProbeResult> = None;
     loop {
         // Both timers stop while there is nothing to look for or report.
         let now = Instant::now();
@@ -118,7 +165,7 @@ pub async fn run(
             run_deadline(&mut rx, &conn, &ctrl, now, &mut sample);
             deadline = rx.ro.next_deadline(Instant::now());
         }
-        let reporting = deadline.is_some() || rx.asm.has_partials() || probe.is_some() || probe_again.is_some();
+        let reporting = deadline.is_some() || rx.asm.has_partials();
         tokio::select! {
             d = conn.read_datagram() => {
                 let Ok(d) = d else { return };
@@ -126,54 +173,61 @@ pub async fn run(
                     audio(d);
                     continue;
                 }
-                if d.first() == Some(&T_PROBE) && d.len() >= 3 {
-                    total += d.len() as u64;
-                    let (id, now) = (u16::from_be_bytes([d[1], d[2]]), Instant::now());
-                    match probe.as_mut() {
-                        Some(p) if p.0 == id => (p.3, p.4) = (now, total),
-                        _ => {
-                            if let Some(p) = probe.take() {
-                                probe_again = send_probe_result(&conn, p);
-                            }
-                            probe = Some((id, now, total, now, total));
-                        }
-                    }
-                    continue;
-                }
                 if !wire::is_shard(&d) || drop_shard() {
                     continue;
                 }
-                total += d.len() as u64;
                 let now = Instant::now();
                 let ack = |a: Ack| {
                     let _ = conn.send_datagram(Bytes::copy_from_slice(&a.encode()));
                 };
                 rx.push(&d, now, &mut delivered, ack, &mut sample);
-                for f in delivered.drain(..) {
-                    // Assembly time is carried by the reordered frame. Report it only
-                    // after the decoder queue accepted a complete keyframe, once per reader.
-                    let first_idr = first_idr_since.filter(|_| f.header.key && !f.data.is_empty())
-                        .map(|start| (start, f.frame, f.complete_at));
-                    match push(f) {
-                        FramePush::Queued => {
-                            if let Some((start, frame, assembled)) = first_idr {
-                                first_idr_since = None;
-                                tracing::info!(frame, assembled_us = assembled.duration_since(start).as_micros() as u64,
-                                    queued_us = start.elapsed().as_micros() as u64, "first_idr_assembled");
-                            }
-                        }
-                        FramePush::DroppedPFrame => {
-                            // The frames after it cannot be decoded either.
-                            if rx.ro.mark_need_key(now) {
-                                let _ = ctrl.send(Msg::RequestKeyframe);
-                            }
-                            break;
-                        }
-                        FramePush::Closed => return,
-                    }
+                if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
+                    return;
                 }
                 if let Some((after, still)) = rx.ro.recovered.take() {
                     sample(Sample::Recovered(after, still));
+                }
+            }
+            ev = async {
+                match rx_events.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(ev) = ev else {
+                    rx_events = None;
+                    continue;
+                };
+                let now = Instant::now();
+                match ev {
+                    RxEvent::Keyframe { header, payload } => {
+                        if let Some(d) = rx.ro.keyframe_received(header, payload, now) {
+                            delivered.push(d);
+                            if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
+                                return;
+                            }
+                        }
+                    }
+                    RxEvent::KeyDecoded { epoch, frame } => {
+                        if let Some(msg) = rx.ro.key_decoded(epoch, frame) {
+                            let _ = ctrl.send(msg);
+                        }
+                        if let Some((after, still)) = rx.ro.recovered.take() {
+                            sample(Sample::Recovered(after, still));
+                        }
+                    }
+                    RxEvent::RestartEpoch => {
+                        let epoch = rx.ro.epoch();
+                        if let Some(msg) = rx.ro.restart_epoch(epoch) {
+                            rx.clear_meta();
+                            let _ = ctrl.send(msg);
+                            sample(Sample::Loss { missing: None, asked: true });
+                        }
+                    }
+                    RxEvent::PathEpoch(epoch) => {
+                        rx.asm.set_path_epoch(epoch);
+                        rx.clear_meta();
+                    }
                 }
             }
             _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => {
@@ -188,12 +242,6 @@ pub async fn run(
                 let r = rx.asm.take_report();
                 if r.shards_expected > 0 {
                     let _ = conn.send_datagram(r.encode().into());
-                }
-                if let Some(r) = probe_again.take() {
-                    let _ = conn.send_datagram(Bytes::copy_from_slice(&r.encode()));
-                }
-                if let Some(p) = probe.take_if(|p| now.duration_since(p.3) >= PROBE_DONE) {
-                    probe_again = send_probe_result(&conn, p);
                 }
                 sample(Sample::Report {
                     key_requests: rx.ro.key_requests - prev_key_requests,
@@ -210,6 +258,44 @@ pub async fn run(
     }
 }
 
+fn deliver_frames(
+    rx: &mut Pictures,
+    ctrl: &mpsc::UnboundedSender<Msg>,
+    delivered: &mut Vec<Delivered>,
+    first_idr_since: &mut Option<Instant>,
+    push: &mut impl FnMut(Delivered) -> FramePush,
+    now: Instant,
+) -> bool {
+    for f in delivered.drain(..) {
+        let epoch = f.epoch;
+        let frame = f.frame;
+        // Assembly time is carried by the reordered frame. Report it only
+        // after the decoder queue accepted a complete keyframe, once per reader.
+        let first_idr = first_idr_since.filter(|_| f.header.key && !f.data.is_empty())
+            .map(|start| (start, f.frame, f.complete_at));
+        match push(f) {
+            FramePush::Queued => {
+                rx.note_queued(epoch, frame);
+                if let Some((start, frame, assembled)) = first_idr {
+                    *first_idr_since = None;
+                    tracing::info!(frame, assembled_us = assembled.duration_since(start).as_micros() as u64,
+                        queued_us = start.elapsed().as_micros() as u64, "first_idr_assembled");
+                }
+            }
+            FramePush::DroppedPFrame => {
+                // The frames after it cannot be decoded either.
+                if let Some(msg) = rx.ro.mark_need_key(epoch, now) {
+                    rx.clear_meta();
+                    let _ = ctrl.send(msg);
+                }
+                break;
+            }
+            FramePush::Closed => return false,
+        }
+    }
+    true
+}
+
 fn run_deadline(
     rx: &mut Pictures,
     conn: &Connection,
@@ -223,9 +309,11 @@ fn run_deadline(
         }
     }
     let lost = rx.ro.lost;
-    let asked = rx.ro.tick(now);
-    if asked {
-        let _ = ctrl.send(Msg::RequestKeyframe);
+    let asked_msg = rx.ro.tick(now);
+    let asked = asked_msg.is_some();
+    if let Some(msg) = asked_msg {
+        rx.clear_meta();
+        let _ = ctrl.send(msg);
     }
     if rx.ro.lost > lost || asked {
         let missing = (rx.ro.lost > lost).then(|| rx.ro.next().unwrap_or(0));
@@ -233,58 +321,113 @@ fn run_deadline(
     }
 }
 
-/// Tells the host what arrived while its probe did (`rc_stream::rate`):
-/// the bytes after the probe's first datagram up to its last, and the time
-/// between them. `p`: number, first arrival and byte count, last ones.
-/// Returns the answer, to be sent once more a report interval later: it is
-/// one datagram, and a lost answer wastes the probe.
-fn send_probe_result(conn: &Connection, p: (u16, Instant, u64, Instant, u64)) -> Option<ProbeResult> {
-    let (id, first, first_total, last, last_total) = p;
-    let span = last.duration_since(first);
-    if span.is_zero() {
-        return None;
-    }
-    let r = ProbeResult {
-        id,
-        bytes: (last_total - first_total).min(u32::MAX as u64) as u32,
-        span_us: span.as_micros().min(u32::MAX as u128) as u32,
-    };
-    let _ = conn.send_datagram(Bytes::copy_from_slice(&r.encode()));
-    Some(r)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rc_stream::fec::FrameEncoder;
+    use rc_stream::fec::{FrameEncoder, ShardLayout};
+
+    fn make_keyframe_stream(epoch: u32, frame: u32, body: &[u8]) -> (KeyframeStreamHeader, Bytes) {
+        let fh = FrameHeader { key: true, hevc: false, yuv444: false, width: 640, height: 480, host_us: frame };
+        let mut payload = fh.to_bytes().to_vec();
+        payload.extend_from_slice(body);
+        let h = KeyframeStreamHeader { epoch, codec: 0, frame, len: payload.len() as u32 };
+        (h, Bytes::from(payload))
+    }
+
+    fn start_epoch(rx: &mut Pictures, now: Instant) -> u32 {
+        let Some(Msg::NeedKey { epoch }) = rx.ro.tick(now) else {
+            panic!("expected initial NeedKey");
+        };
+        let (kh, payload) = make_keyframe_stream(epoch, 10, &[10u8; 12]);
+        let key = rx.ro.keyframe_received(kh, payload, now).expect("keyframe accepted");
+        assert_eq!((key.epoch, key.frame), (epoch, 10));
+        assert_eq!(rx.ro.key_decoded(epoch, 10), Some(Msg::KeyReady { epoch, frame: 10 }));
+        epoch
+    }
 
     #[test]
     fn ack_recovered_frame_and_reorder_before_playout() {
         let now = Instant::now();
         let mut rx = Pictures::new();
+        let epoch = start_epoch(&mut rx, now);
         let mut encoder = FrameEncoder::new();
         let mut acks = Vec::new();
         let mut delivered = Vec::new();
-        for frame in [10, 12, 11] {
-            let header = FrameHeader { key: frame == 10, hevc: false, yuv444: false, width: 640, height: 480, host_us: frame };
+        for frame in [11u32, 13, 12] {
+            let header = FrameHeader { key: frame == 11, hevc: false, yuv444: false, width: 640, height: 480, host_us: frame };
             let body = [frame as u8; 12];
-            let shards = encoder.encode_frame_parts(frame, &header.to_bytes(), &body, wire::SHARD_HDR + 12, 50, 1);
-            // Recover one missing data shard with parity; frame 12 must ACK before 11 arrives.
-            for i in [0, if frame == 10 { 2 } else { 1 }] {
-                rx.push(&shards[i], now, &mut delivered, |a| acks.push(a), &mut |_| {});
+            let data_only = ShardLayout::new(header.to_bytes().len() + body.len(), wire::SHARD_HDR + 12);
+            // Frame 11 gets parity so we can drop one data shard and verify RS recovery.
+            let layout = if frame == 11 {
+                assert_eq!(data_only.data_shards(), 2);
+                data_only.with_parity(2)
+            } else {
+                data_only
+            };
+            let encoded = encoder.encode_frame_parts_with_layout(frame, 0, &header.to_bytes(), &body, layout);
+            let shards: Vec<&[u8]> = encoded.iter().collect();
+            for (i, pkt) in shards.into_iter().enumerate() {
+                if frame == 11 && i == 0 {
+                    continue;
+                }
+                rx.push(pkt, now, &mut delivered, |a| acks.push(a), &mut |_| {});
             }
-            if frame == 12 {
-                assert_eq!(acks[1].frame, 12);
+            if frame == 13 {
+                assert_eq!(acks[1].frame, 13);
                 assert_eq!(acks[1].prev_mask, 0b10);
                 assert_eq!(delivered.len(), 1);
             }
         }
-        assert!(acks[0].recovered);
         assert_eq!(acks[2].prev_mask, 1);
-        assert_eq!(delivered.iter().map(|d| d.frame).collect::<Vec<_>>(), [10, 11, 12]);
+        assert_eq!(delivered.iter().map(|d| (d.epoch, d.frame)).collect::<Vec<_>>(), [(epoch, 11), (epoch, 12), (epoch, 13)]);
         for d in delivered {
             assert_eq!(d.header.host_us, d.frame);
             assert_eq!(&d.data[..], &[d.frame as u8; 12]);
+            rx.note_queued(d.epoch, d.frame);
         }
+        let report = rx.asm.take_report();
+        assert_eq!(report.valid_frames, 3);
+        assert_eq!(report.repaired_on_time, 1);
+    }
+
+    #[test]
+    fn keyframe_stream_and_stale_path_epoch_filtering() {
+        let now = Instant::now();
+        let mut rx = Pictures::new();
+        rx.asm.set_path_epoch(5);
+        assert_eq!(rx.ro.tick(now), Some(Msg::NeedKey { epoch: 1 }));
+
+        // Stale recovery epoch keyframe is ignored.
+        let (stale_kh, stale_payload) = make_keyframe_stream(0, 1, &[1u8; 8]);
+        assert!(rx.ro.keyframe_received(stale_kh, stale_payload, now).is_none());
+
+        // Matching epoch keyframe requires key_decoded to emit KeyReady and open P-frame gate.
+        let (kh, payload) = make_keyframe_stream(1, 1, &[1u8; 8]);
+        let key = rx.ro.keyframe_received(kh, payload, now).expect("current epoch keyframe");
+        assert_eq!(key.frame, 1);
+        assert_eq!(rx.ro.key_decoded(1, 1), Some(Msg::KeyReady { epoch: 1, frame: 1 }));
+
+        // Stale path_epoch datagram is ignored by Assembler; current path_epoch completes.
+        let mut enc = FrameEncoder::new();
+        let fh = FrameHeader { key: false, hevc: false, yuv444: false, width: 64, height: 64, host_us: 2 };
+        let body = [2u8; 12];
+        let layout = ShardLayout::new(fh.to_bytes().len() + body.len(), wire::SHARD_HDR + 12);
+        let stale = enc.encode_frame_parts_with_layout(2, 4, &fh.to_bytes(), &body, layout);
+        let mut out = Vec::new();
+        for pkt in stale.iter() {
+            rx.push(pkt, now, &mut out, |_| panic!("stale path_epoch must not ack"), &mut |_| {});
+        }
+        assert!(out.is_empty());
+
+        let cur = enc.encode_frame_parts_with_layout(2, 5, &fh.to_bytes(), &body, layout);
+        let mut acks = Vec::new();
+        for pkt in cur.iter() {
+            rx.push(pkt, now, &mut out, |a| acks.push(a), &mut |_| {});
+        }
+        assert_eq!(acks.len(), 1);
+        assert_eq!(out.len(), 1);
+        rx.note_queued(out[0].epoch, out[0].frame);
+        let r = rx.asm.take_report();
+        assert_eq!((r.path_epoch, r.valid_frames), (5, 1));
     }
 }
