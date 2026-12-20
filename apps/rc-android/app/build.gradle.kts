@@ -34,11 +34,18 @@ val appVersionName = System.getenv("RC_BUILD_VERSION")
     ?.takeIf { it.isNotEmpty() }
     ?: "0.1.0"
 
-// 0.1.2 -> 1002, 1.4.20 -> 1004020: grows with the semver, so Android accepts each update.
-val appVersionCode = appVersionName.substringBefore('-').split('.')
-    .map { it.toIntOrNull() ?: 0 }
-    .let { p -> p.getOrElse(0) { 0 } * 1_000_000 + p.getOrElse(1) { 0 } * 1_000 + p.getOrElse(2) { 0 } }
-    .coerceAtLeast(1)
+// 1.3.7-rc.1 -> 100300701, 1.3.7-rc.2 -> 100300702, 1.3.7 -> 100300799 (matches publish-release.mjs).
+val appVersionCode = appVersionName.substringBefore('+').let { v ->
+    val core = v.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+    val base = core.getOrElse(0) { 0 } * 1_000_000 + core.getOrElse(1) { 0 } * 1_000 + core.getOrElse(2) { 0 }
+    val stage = if ('-' !in v) {
+        99
+    } else {
+        (Regex("""(\d+)$""").find(v.substringAfter('-'))?.groupValues?.get(1)?.toIntOrNull() ?: 1)
+            .coerceIn(1, 98)
+    }
+    (base * 100 + stage).coerceAtLeast(1)
+}
 
 // Where the app looks for the shared release manifest `latest.json` (comma-separated, tried in
 // order; the PC updater reads the same files). RC_UPDATE_URL overrides it for local tests.

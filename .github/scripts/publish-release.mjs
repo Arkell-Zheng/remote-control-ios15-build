@@ -32,7 +32,7 @@ function resolveReleaseNotes(rawTag, version) {
     const md = fs.readFileSync(changelogPath, 'utf8');
     for (const key of keys) {
       const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`^##\\s+v?${escaped}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|$(?!\\n))`, 'm');
+      const re = new RegExp(`^##\\s+v?${escaped}(?=$|\\s)[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|$(?!\\n))`, 'm');
       const m = md.match(re);
       if (m) return m[1].trim();
     }
@@ -133,8 +133,14 @@ async function buildManifest() {
   // beside it. versionCode must match apps/rc-android/app/build.gradle.kts.
   if (apkPath) {
     const apk = fs.readFileSync(apkPath);
-    const parts = version.split('-')[0].split('.').map((p) => parseInt(p, 10) || 0);
-    const code = Math.max(1, (parts[0] || 0) * 1_000_000 + (parts[1] || 0) * 1_000 + (parts[2] || 0));
+    const noBuild = version.split('+')[0];
+    const dashIdx = noBuild.indexOf('-');
+    const parts = (dashIdx >= 0 ? noBuild.slice(0, dashIdx) : noBuild)
+      .split('.').map((p) => parseInt(p, 10) || 0);
+    const base = (parts[0] || 0) * 1_000_000 + (parts[1] || 0) * 1_000 + (parts[2] || 0);
+    const preMatch = dashIdx >= 0 ? noBuild.slice(dashIdx + 1).match(/(\d+)$/) : null;
+    const stage = dashIdx < 0 ? 99 : Math.min(98, Math.max(1, preMatch ? parseInt(preMatch[1], 10) : 1));
+    const code = Math.max(1, base * 100 + stage);
     const name = path.basename(apkPath);
     const apkUrls = [];
     if (cnbRepo) apkUrls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/${name}`);

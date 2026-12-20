@@ -43,6 +43,22 @@ enum AppUpdateParser {
         return parts.map { $0.drop(while: { $0 == "0" }) }
     }
 
+    private static func prereleaseIds(_ version: String) -> [Substring] {
+        var base = version[...]
+        if base.hasPrefix("ios-v") { base = base.dropFirst(5) }
+        else if base.hasPrefix("v") { base = base.dropFirst() }
+        let noBuild = base.prefix { $0 != "+" }
+        guard let dash = noBuild.firstIndex(of: "-") else { return [] }
+        let raw = noBuild[noBuild.index(after: dash)...]
+        return raw.isEmpty ? [] : raw.split(separator: ".", omittingEmptySubsequences: false)
+    }
+
+    private static func compareUnsigned(_ lhs: Substring, _ rhs: Substring) -> Int {
+        let a = lhs.drop(while: { $0 == "0" }), b = rhs.drop(while: { $0 == "0" })
+        if a.count != b.count { return a.count < b.count ? -1 : 1 }
+        return a == b ? 0 : (a < b ? -1 : 1)
+    }
+
     static func compareVersions(_ lhs: String, _ rhs: String) -> Int {
         let left = components(lhs) ?? [], right = components(rhs) ?? []
         for i in 0..<max(left.count, right.count) {
@@ -51,7 +67,21 @@ enum AppUpdateParser {
             if a.count != b.count { return a.count < b.count ? -1 : 1 }
             if a != b { return a < b ? -1 : 1 }
         }
-        return 0
+        let lPre = prereleaseIds(lhs), rPre = prereleaseIds(rhs)
+        if lPre.isEmpty && rPre.isEmpty { return 0 }
+        if lPre.isEmpty { return 1 }
+        if rPre.isEmpty { return -1 }
+        for i in 0..<min(lPre.count, rPre.count) {
+            let a = lPre[i], b = rPre[i]
+            let aNum = !a.isEmpty && a.utf8.allSatisfy { (48...57).contains($0) }
+            let bNum = !b.isEmpty && b.utf8.allSatisfy { (48...57).contains($0) }
+            let ord: Int
+            if aNum && bNum { ord = compareUnsigned(a, b) }
+            else if aNum != bNum { ord = aNum ? -1 : 1 }
+            else { ord = a == b ? 0 : (a < b ? -1 : 1) }
+            if ord != 0 { return ord }
+        }
+        return lPre.count == rPre.count ? 0 : (lPre.count < rPre.count ? -1 : 1)
     }
 
     static func latestIOSRelease(from releasesJSON: Data, currentVersion: String) -> Result<AppReleaseInfo?, AppUpdateParseError> {
@@ -63,9 +93,7 @@ enum AppUpdateParser {
         for release in releases where !release.draft && release.tagName.hasPrefix("ios-v") {
             guard components(release.tagName) != nil else { continue }
             let version = String(release.tagName.dropFirst(5))
-            let order = compareVersions(version, currentVersion)
-            let finalAfterPreview = order == 0 && isPrerelease(currentVersion) && !isPrerelease(version)
-            guard order > 0 || finalAfterPreview,
+            guard compareVersions(version, currentVersion) > 0,
                   let rawURL = release.htmlURL, let url = URL(string: rawURL),
                   url.scheme == "https", url.host != nil else { continue }
             let candidate = AppReleaseInfo(tag: release.tagName, version: version,
@@ -75,17 +103,8 @@ enum AppUpdateParser {
         return .success(latest)
     }
 
-    /// Versions compare by numeric base. If both are newer than the installed version,
-    /// prefer a final release over a prerelease with the same base.
     static func preferredRelease(_ current: AppReleaseInfo?, _ candidate: AppReleaseInfo) -> AppReleaseInfo {
         guard let current else { return candidate }
-        let order = compareVersions(candidate.version, current.version)
-        if order != 0 { return order > 0 ? candidate : current }
-        return isPrerelease(current.version) && !isPrerelease(candidate.version) ? candidate : current
-    }
-
-    private static func isPrerelease(_ version: String) -> Bool {
-        let base = version.hasPrefix("ios-v") ? version.dropFirst(5) : version[...]
-        return base.prefix { $0 != "+" }.contains("-")
+        return compareVersions(candidate.version, current.version) > 0 ? candidate : current
     }
 }

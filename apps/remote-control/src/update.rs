@@ -118,18 +118,49 @@ fn encode_hex(bytes: &[u8]) -> String {
     s
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Text(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (PreIdent::Num(a), PreIdent::Num(b)) => a.cmp(b),
+            (PreIdent::Num(_), PreIdent::Text(_)) => Ordering::Less,
+            (PreIdent::Text(_), PreIdent::Num(_)) => Ordering::Greater,
+            (PreIdent::Text(a), PreIdent::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SemVer {
     major: u64,
     minor: u64,
     patch: u64,
-    prerelease: bool,
+    prerelease: Vec<PreIdent>,
 }
 
 impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.major, self.minor, self.patch, !self.prerelease)
-            .cmp(&(other.major, other.minor, other.patch, !other.prerelease))
+        use std::cmp::Ordering;
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.prerelease.cmp(&other.prerelease),
+            })
     }
 }
 
@@ -141,9 +172,9 @@ impl PartialOrd for SemVer {
 
 fn parse_semver(raw: &str) -> Option<SemVer> {
     let s = raw.trim().trim_start_matches('v').split('+').next()?;
-    let (core, prerelease) = match s.split_once('-') {
-        Some((c, _)) => (c, true),
-        None => (s, false),
+    let (core, pre_raw) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -151,6 +182,21 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
     let patch = parts.next()?.parse().ok()?;
     if parts.next().is_some() {
         return None;
+    }
+    let mut prerelease = Vec::new();
+    if let Some(pre) = pre_raw {
+        if pre.is_empty() {
+            return None;
+        }
+        for id in pre.split('.') {
+            if id.is_empty() {
+                return None;
+            }
+            prerelease.push(match id.parse::<u64>() {
+                Ok(n) => PreIdent::Num(n),
+                Err(_) => PreIdent::Text(id.to_string()),
+            });
+        }
     }
     Some(SemVer { major, minor, patch, prerelease })
 }
@@ -1392,9 +1438,16 @@ mod tests {
         assert!(is_newer("0.3.1", "0.3.0"));
         assert!(is_newer("v1.0.0", "0.9.9"));
         assert!(is_newer("0.3.1", "0.3.1-rc1"));
+        assert!(is_newer("1.3.7-rc.1", "1.3.6"));
+        assert!(is_newer("1.3.7-rc.2", "1.3.7-rc.1"));
+        assert!(is_newer("1.3.7-rc.10", "1.3.7-rc.2"));
+        assert!(is_newer("1.3.7", "1.3.7-rc.10"));
         assert!(!is_newer("0.3.0", "0.3.0"));
         assert!(!is_newer("0.2.9", "0.3.0"));
         assert!(!is_newer("0.3.1-rc1", "0.3.1"));
+        assert!(!is_newer("1.3.7-rc.1", "1.3.7-rc.2"));
+        assert!(check_controller_version("1.3.7-rc.1", "1.3.7-rc.2").is_err());
+        assert!(check_controller_version("1.3.7-rc.2", "1.3.7-rc.1").is_ok());
     }
 
     #[test]
