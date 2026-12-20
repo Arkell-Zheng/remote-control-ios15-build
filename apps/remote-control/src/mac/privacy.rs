@@ -98,6 +98,7 @@ pub struct PrivacyEnableOutcome {
     pub lease_id: u64,
     pub display_id: Option<String>,
     pub notice: String,
+    pub pending: bool,
 }
 
 /// The privacy screen needs no virtual display on the Mac.
@@ -702,8 +703,11 @@ impl PrivacyController {
             lease_id: 0,
             display_id: Some(id),
             notice: String::new(),
+            pending: false,
         })
     }
+
+    pub fn clear_pending_for_session(&self, _peer_id: &str, _session_id: u64) {}
 
     pub(crate) fn resume_failed_cover(&self, err: &anyhow::Error, epoch: u64,
         output: &crate::video_tx::OutputFence, blocked: u64) {

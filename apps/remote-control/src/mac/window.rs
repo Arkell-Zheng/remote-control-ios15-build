@@ -263,6 +263,8 @@ pub fn set_remote_windows(list: Vec<WindowDesc>) {
     crate::toolbar::refresh();
 }
 
+pub fn set_remote_lock_state(_locked: bool, _can_unlock: bool) {}
+
 pub fn remote_windows() -> Vec<WindowDesc> {
     REMOTE_WINDOWS.lock().unwrap().1.clone()
 }
