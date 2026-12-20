@@ -15,8 +15,6 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.OrientationEventListener
-import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.EditText
 import androidx.activity.ComponentActivity
@@ -109,8 +107,7 @@ import com.rc.android.ui.resolveRcStrings
 class MainActivity : ComponentActivity() {
     private val vm: RcViewModel by viewModels()
     private val gameMouse by lazy { GameMouseCapture(vm) }
-    private var localEscapeDownTime = -1L
-    private var lostWindowFocus = false
+    private var gameMouseHotkeyDownTime = -1L
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -507,10 +504,7 @@ class MainActivity : ComponentActivity() {
                                     liveStats = liveStats,
                                     hostCursor = hostCursor,
                                     menuExpanded = fullscreenMenuOpen,
-                                    onMenuExpandedChange = {
-                                        if (it) gameMouse.release()
-                                        fullscreenMenuOpen = it
-                                    },
+                                    onMenuExpandedChange = { fullscreenMenuOpen = it },
                                     onReturnToHub = { vm.returnToHub() },
                                     onDisconnect = { vm.disconnectAndReturnToDevices() },
                                     onToggleOrientation = { toggleOrientation() },
@@ -767,13 +761,6 @@ class MainActivity : ComponentActivity() {
             }
             }
         }
-        // Android broadcasts capture changes down the View tree. The observer never receives
-        // focus or input, and remains present to release a late grant after leaving Fullscreen.
-        addContentView(object : View(this@MainActivity) {
-            override fun onPointerCaptureChange(hasCapture: Boolean) {
-                gameMouse.onCaptureChanged(hasCapture, this)
-            }
-        }, ViewGroup.LayoutParams(0, 0))
     }
 
     private fun isNightMode(): Boolean =
@@ -806,7 +793,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         vm.clipboardFocus(false)
-        gameMouse.releaseByUser()
+        gameMouse.releaseTransient()
         super.onPause()
         if (!isChangingConfigurations) {
             vm.onGamepadPause()
@@ -833,13 +820,9 @@ class MainActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         vm.clipboardFocus(hasFocus && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
         if (hasFocus) {
-            // Don't acquire from an old (or background-delivered) host hint just by alt-tabbing back.
-            if (lostWindowFocus) gameMouse.releaseByUser()
-            lostWindowFocus = false
             applySystemBars(vm.ui.value.layer, isEffectiveDark())
         } else {
-            lostWindowFocus = true
-            gameMouse.releaseByUser()
+            gameMouse.releaseTransient()
             vm.releaseAllInput()
         }
     }
@@ -852,7 +835,7 @@ class MainActivity : ComponentActivity() {
         if (vm.handleGamepadMotionEvent(ev)) {
             return true
         }
-        if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
+        if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_MOUSE) && !gameMouse.granted) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_SCROLL -> {
                     val v = (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).toInt()
@@ -888,9 +871,26 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && (gameMouse.armed || event.downTime == localEscapeDownTime)) {
-            localEscapeDownTime = if (event.action == KeyEvent.ACTION_UP) -1L else event.downTime
-            gameMouse.releaseByUser()
+        val isGameMouseHotkey = event.keyCode == KeyEvent.KEYCODE_G &&
+            ((event.isCtrlPressed && event.isAltPressed && event.isShiftPressed && event.action == KeyEvent.ACTION_DOWN) ||
+                event.downTime == gameMouseHotkeyDownTime)
+        if (vm.ui.value.layer == AppLayer.Fullscreen && isGameMouseHotkey) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                gameMouseHotkeyDownTime = event.downTime
+                if (gameMouse.armed) {
+                    gameMouse.releaseByUser()
+                } else {
+                    val strings = resolveRcStrings(vm.ui.value.appLanguage)
+                    gameMouse.start {
+                        vm.showToast(
+                            if (strings.isEn) "Mouse capture unavailable in this window; switch to fullscreen and retry"
+                            else "当前窗口未获鼠标捕获，请切回全屏重试",
+                        )
+                    }
+                }
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                gameMouseHotkeyDownTime = -1L
+            }
             return true
         }
         if (vm.handleGamepadKeyEvent(event)) {

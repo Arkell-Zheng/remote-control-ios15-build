@@ -2670,6 +2670,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    private fun CursorVisualState.withArrow(): CursorVisualState =
+        if (cursorMetaKind == 3 && cursorVisible) {
+            val g = cursorGlyphs[currentCursorId]
+            if (g != null && g != arrowGlyph) copy(arrowGlyph = g) else this
+        } else this
+
     override fun onCursorShape(
         sessionToken: Long,
         id: Int,
@@ -2704,10 +2710,10 @@ class RcViewModel : ViewModel(), NativeCallback {
                 glyphs.putLimited(id, glyph, 64)
                 val st = _cursorVisual.value
                 // A subsequent Use/Hidden takes precedence over the asynchronous decode.
-                _cursorVisual.value = if (selection == cursorSelection) {
+                _cursorVisual.value = (if (selection == cursorSelection) {
                     localCursorOverride = false
                     st.copy(cursorGlyphs = glyphs.toMap(), currentCursorId = id, cursorVisible = true)
-                } else st.copy(cursorGlyphs = glyphs.toMap())
+                } else st.copy(cursorGlyphs = glyphs.toMap())).withArrow()
             }
         }
     }
@@ -2719,9 +2725,11 @@ class RcViewModel : ViewModel(), NativeCallback {
             localCursorOverride = false
             glyphs[id] // refresh LRU order on reuse
             val st = _cursorVisual.value
-            if (st.currentCursorId != id || !st.cursorVisible) {
-                _cursorVisual.value = st.copy(currentCursorId = id, cursorVisible = true)
-            }
+            val next = if (st.currentCursorId != id || !st.cursorVisible) {
+                st.copy(currentCursorId = id, cursorVisible = true)
+            } else st
+            val updated = next.withArrow()
+            if (updated !== st) _cursorVisual.value = updated
         }
     }
 
@@ -2743,7 +2751,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         synchronized(visualLock) {
             if (sessionGen.get() != sessionToken) return
             val st = _cursorVisual.value
-            if (st.cursorMetaKind != kind) _cursorVisual.value = st.copy(cursorMetaKind = kind)
+            val next = if (st.cursorMetaKind != kind) st.copy(cursorMetaKind = kind) else st
+            val updated = next.withArrow()
+            if (updated !== st) _cursorVisual.value = updated
         }
     }
 

@@ -68,6 +68,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -453,6 +454,7 @@ internal fun FullscreenCapsuleOverlay(
     val capsuleLongPressDragModifier = Modifier.pointerInput(Unit) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (down.type == PointerType.Mouse) return@awaitEachGesture
             val startCoords = capCoords?.takeIf { it.isAttached } ?: return@awaitEachGesture
             val downRoot = startCoords.localToRoot(down.position)
             var lastRoot = downRoot

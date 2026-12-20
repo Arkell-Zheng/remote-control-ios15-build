@@ -266,6 +266,7 @@ class ExternalMouseControllerTest {
             AutoGameMouseAction.START_AUTO,
             policy.sync(remoteActive = true, externalMouseActive = true, available = true, armed = false),
         )
+        assertEquals(false, policy.manual)
 
         // Manual release while remote is still locked suppresses re-grabbing.
         policy.onManualRelease(remoteActive = true)
@@ -292,9 +293,33 @@ class ExternalMouseControllerTest {
     }
 
     @Test
+    fun transientReleaseClearsManualCaptureButAllowsAutoCaptureWhenAvailableAgain() {
+        val policy = AutoGameMousePolicy()
+        policy.onManualStart()
+        policy.onSystemRelease()
+        assertEquals(false, policy.manual)
+        assertEquals(false, policy.suppressed)
+        assertEquals(AutoGameMouseAction.NONE, policy.sync(true, true, available = false, armed = false))
+        assertEquals(AutoGameMouseAction.START_AUTO, policy.sync(true, true, available = true, armed = false))
+    }
+
+    @Test
+    fun userReleaseStaysSuppressedAcrossTransientCleanupUntilRemoteUnlock() {
+        val policy = AutoGameMousePolicy()
+        policy.onManualStart()
+        policy.onManualRelease(remoteActive = true)
+        policy.onSystemRelease()
+        assertTrue(policy.suppressed)
+        assertEquals(AutoGameMouseAction.NONE, policy.sync(true, true, available = true, armed = false))
+        policy.sync(false, true, available = true, armed = false)
+        assertEquals(AutoGameMouseAction.START_AUTO, policy.sync(true, true, available = true, armed = false))
+    }
+
+    @Test
     fun autoGameMousePolicyDoesNotStopManualCaptureOnRemoteUnlock() {
         val policy = AutoGameMousePolicy()
         policy.onManualStart()
+        assertTrue(policy.manual)
         assertEquals(
             AutoGameMouseAction.NONE,
             policy.sync(remoteActive = false, externalMouseActive = true, available = true, armed = true),

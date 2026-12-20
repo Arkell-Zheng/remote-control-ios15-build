@@ -1,9 +1,9 @@
 package com.rc.android.input
 
+import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewTreeObserver
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -13,8 +13,10 @@ import com.rc.android.state.RcViewModel
 
 /** Window-scoped mouse capture: supports both host-driven auto-capture (external mouse) and manual opt-in. */
 class GameMouseCapture(private val vm: RcViewModel) {
+    private var host: View? = null
     private var target by mutableStateOf<View?>(null)
     val armed get() = target != null
+    val isManualCapture get() = armed && autoPolicy.manual
     var granted by mutableStateOf(false)
         private set
     private var onDenied: (() -> Unit)? = null
@@ -22,35 +24,40 @@ class GameMouseCapture(private val vm: RcViewModel) {
     private val motion = MouseDeltas(vm::sendMouseDelta)
     private val autoPolicy = AutoGameMousePolicy()
     internal val absoluteFallback get() = autoPolicy.suppressed
-    private val focusChange = ViewTreeObserver.OnGlobalFocusChangeListener { old, new ->
-        if (old === target && new !== target) releaseByUser()
-    }
     private val releaseIfDenied = Runnable {
         val view = target ?: return@Runnable
         if (view.hasPointerCapture()) {
             onCaptureChanged(true, view)
         } else {
+            Log.d("GameMouse", "timeout_1000ms")
             val notify = onDenied
             finishCapture(keepButtons = !granted)
             notify?.invoke()
         }
     }
 
-    fun start(root: View, unavailable: () -> Unit) {
-        startCapture(root, manual = true) {
+    fun attachHost(view: View) {
+        if (host === view) return
+        releaseTransient()
+        host = view
+    }
+
+    fun detachHost(view: View) {
+        if (host !== view) return
+        releaseTransient()
+        host = null
+    }
+
+    fun start(unavailable: () -> Unit) {
+        startCapture(manual = true) {
             autoPolicy.onManualRelease(vm.ui.value.remoteRelativeMouse)
             unavailable()
         }
     }
 
-    fun syncRemote(
-        root: View,
-        remoteActive: Boolean,
-        externalMouseActive: Boolean,
-        available: Boolean,
-    ) {
+    fun syncRemote(remoteActive: Boolean, externalMouseActive: Boolean, available: Boolean) {
         when (autoPolicy.sync(remoteActive, externalMouseActive, available, armed)) {
-            AutoGameMouseAction.START_AUTO -> startCapture(root, manual = false) {
+            AutoGameMouseAction.START_AUTO -> startCapture(manual = false) {
                 // Android declined. Keep absolute input usable; do not request again on this host hint.
                 autoPolicy.onManualRelease(vm.ui.value.remoteRelativeMouse)
             }
@@ -66,25 +73,30 @@ class GameMouseCapture(private val vm: RcViewModel) {
         }
     }
 
-    private fun startCapture(root: View, manual: Boolean, unavailable: () -> Unit) {
+    private fun startCapture(manual: Boolean, unavailable: () -> Unit) {
         val state = vm.ui.value
-        if (state.layer != AppLayer.Fullscreen || state.sessionPhase != SessionPhase.Connected ||
-            !root.hasWindowFocus()) return unavailable()
+        if (state.layer != AppLayer.Fullscreen || state.sessionPhase != SessionPhase.Connected) return unavailable()
         if (armed) return
-        // The last hover may predate an unplug. No polling, only check on an auto request.
-        if (!manual && InputDevice.getDeviceIds().none { id ->
-                InputDevice.getDevice(id)?.let { it.isExternal && !it.isVirtual &&
-                    (it.supportsSource(InputDevice.SOURCE_MOUSE) || it.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE))
-                } == true
-            }) return unavailable()
-        if (!root.hasFocus() && !root.requestFocus()) return unavailable()
-        val view = root.findFocus() ?: return unavailable()
+        fun deny(reason: String) {
+            Log.d("GameMouse", reason)
+            unavailable()
+        }
+        val view = host ?: return deny("no_host")
+        if (!view.isAttachedToWindow) return deny("not_attached")
+        if (!view.hasWindowFocus()) return deny("no_window_focus")
+        view.isFocusable = true
+        view.isFocusableInTouchMode = true
+        view.defaultFocusHighlightEnabled = false
+        if (!view.requestFocus() || !view.isFocused) {
+            view.clearCaptureFocus()
+            return deny("request_focus_failed")
+        }
         // The same button tracker serves ordinary and captured input. In particular, keep
         // the physical right button held when its press is what made the host enter mouselook.
         if (manual) autoPolicy.onManualStart()
         target = view
         onDenied = unavailable
-        view.viewTreeObserver.addOnGlobalFocusChangeListener(focusChange)
+        view.onFocusChangeListener = View.OnFocusChangeListener { _, focused -> if (!focused) releaseTransient() }
         view.setOnCapturedPointerListener { _, e -> captured(e) }
         view.requestPointerCapture()
         view.postDelayed(releaseIfDenied, 1000)
@@ -92,14 +104,14 @@ class GameMouseCapture(private val vm: RcViewModel) {
 
     fun onCaptureChanged(hasCapture: Boolean, decor: View) {
         // A grant can arrive after Back or pause cancelled a pending request.
-        val validTarget = target?.let { it.hasFocus() && it.hasWindowFocus() } == true
+        val validTarget = target?.let { it.isFocused && it.hasWindowFocus() } == true
         when (captureNotice(hasCapture, validTarget, granted)) {
             CaptureNotice.GRANT -> {
                 granted = true
                 target?.removeCallbacks(releaseIfDenied)
             }
             CaptureNotice.REJECT -> {
-                release()
+                releaseTransient()
                 decor.releasePointerCapture()
             }
             CaptureNotice.LOSS -> if (returningToAbsolute) finishCapture(keepButtons = true) else releaseByUser()
@@ -109,15 +121,15 @@ class GameMouseCapture(private val vm: RcViewModel) {
 
     fun releaseByUser() {
         autoPolicy.onManualRelease(vm.ui.value.remoteRelativeMouse)
-        release()
+        finishCapture(keepButtons = false)
     }
 
     fun resetSession() {
         autoPolicy.reset()
-        release()
+        finishCapture(keepButtons = false)
     }
 
-    fun release() = finishCapture(keepButtons = false)
+    fun releaseTransient() = finishCapture(keepButtons = false)
 
     private fun finishCapture(keepButtons: Boolean) {
         autoPolicy.onSystemRelease()
@@ -127,18 +139,25 @@ class GameMouseCapture(private val vm: RcViewModel) {
         returningToAbsolute = false
         onDenied = null
         view.removeCallbacks(releaseIfDenied)
-        if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnGlobalFocusChangeListener(focusChange)
+        view.onFocusChangeListener = null
         view.setOnCapturedPointerListener(null)
         view.releasePointerCapture()
+        view.clearCaptureFocus()
         motion.reset()
         if (!keepButtons) vm.externalMouseState.releaseAll(vm::sendMouseButton)
+    }
+
+    private fun View.clearCaptureFocus() {
+        isFocusableInTouchMode = false
+        isFocusable = false
+        if (isFocused) clearFocus()
     }
 
     private fun captured(e: MotionEvent): Boolean {
         if (!armed) return false
         val state = vm.ui.value
         if (state.layer != AppLayer.Fullscreen || state.sessionPhase != SessionPhase.Connected) {
-            release()
+            releaseTransient()
             return true
         }
         // Only SOURCE_MOUSE_RELATIVE guarantees that X/Y are deltas. For an OEM
@@ -241,7 +260,7 @@ internal enum class AutoGameMouseAction {
 internal class AutoGameMousePolicy {
     var suppressed by mutableStateOf(false)
         private set
-    var manual: Boolean = false
+    var manual by mutableStateOf(false)
         private set
 
     fun reset() {

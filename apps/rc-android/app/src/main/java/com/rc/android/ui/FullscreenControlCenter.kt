@@ -135,8 +135,7 @@ internal fun FullscreenControlCenterPopover(
     state: RcUiState,
     liveStats: State<LiveStats>,
     menuPage: ControlCenterPage,
-    gameMouseArmed: Boolean = false,
-    onCaptureMouse: ((Boolean) -> Unit)?,
+    onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
     gamepadLayout: VirtualGamepadLayoutConfig,
     onGamepadLayoutChange: (VirtualGamepadLayoutConfig) -> Unit,
@@ -256,7 +255,6 @@ internal fun FullscreenControlCenterPopover(
                         onToggleEdgeAutoHide = onToggleEdgeAutoHide,
                         onNativeMultiTouchChange = onNativeMultiTouchChange,
                         morphOrderCount = morphOrder.size,
-                        gameMouseArmed = gameMouseArmed,
                         onCaptureMouse = onCaptureMouse,
                         onNavigate = onNavigate,
                     )
@@ -398,8 +396,7 @@ private fun ControlCenterRootPage(
     onToggleEdgeAutoHide: (Boolean) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
     morphOrderCount: Int,
-    gameMouseArmed: Boolean,
-    onCaptureMouse: ((Boolean) -> Unit)?,
+    onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
 ) {
     val s = RcL10n.current
@@ -591,11 +588,12 @@ private fun ControlCenterRootPage(
             summary = if (s.isEn) "$morphOrderCount keys" else "$morphOrderCount 键",
             onClick = { onNavigate(ControlCenterPage.KeyboardShortcuts) },
         )
-        if (onCaptureMouse != null) P2ToggleRow(
+        if (onCaptureMouse != null) P2NavRow(
+            icon = Icons.Rounded.Mouse,
             title = if (s.isEn) "Game mouse" else "游戏鼠标",
-            subtitle = if (s.isEn) "Capture external mouse · Esc or Back releases" else "捕获外接鼠标 · 按 Esc 或返回即可释放",
-            checked = gameMouseArmed,
-            onCheckedChange = onCaptureMouse,
+            subtitle = if (s.isEn) "Capture external mouse · Ctrl+Alt+Shift+G or Back releases" else "捕获外接鼠标 · Ctrl+Alt+Shift+G 或返回释放",
+            summary = if (s.isEn) "Capture" else "启用",
+            onClick = onCaptureMouse,
         )
         P2ToggleRow(
             title = if (s.isEn) "Edge Pill Auto-Hide" else "胶囊贴边缩为光条",

@@ -54,14 +54,13 @@ fun VideoSurface(
     outsideColor: Color = Color.Black,
     sampleColor: Boolean = false,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
-    hideSystemPointer: Boolean = false,
     windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
     occluded: Boolean = false,
     fps: Float = 0f,
 ) {
     ViewportVideoSurface(
         streamWidth, streamHeight, onSurfaceReady, onSurfaceDestroyed,
-        modifier, cornerRadius, outsideColor, sampleColor, onDominantColor, hideSystemPointer,
+        modifier, cornerRadius, outsideColor, sampleColor, onDominantColor,
         windowFocused, occluded, fps,
     ) { AutoFocusViewport(zoomScale, panX, panY) }
 }
@@ -77,10 +76,10 @@ internal fun ViewportVideoSurface(
     outsideColor: Color = Color.Black,
     sampleColor: Boolean = false,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
-    hideSystemPointer: Boolean = false,
     windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
     occluded: Boolean = false,
     fps: Float = 0f,
+    onVideoViewChanged: ((GlVideoSurfaceView?) -> Unit)? = null,
     readViewport: () -> AutoFocusViewport,
 ) {
     val density = LocalDensity.current
@@ -89,6 +88,7 @@ internal fun ViewportVideoSurface(
 
     DisposableEffect(Unit) {
         onDispose {
+            onVideoViewChanged?.invoke(null)
             glViewRef?.release()
             glViewRef = null
         }
@@ -104,17 +104,7 @@ internal fun ViewportVideoSurface(
                     onDecoderSurfaceDestroyed = onSurfaceDestroyed,
                 ).also { view ->
                     glViewRef = view
-                    if (hideSystemPointer) {
-                        view.pointerIcon = runCatching {
-                            android.view.PointerIcon.create(
-                                android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888),
-                                0f,
-                                0f,
-                            )
-                        }.getOrElse {
-                            android.view.PointerIcon.getSystemIcon(ctx, android.view.PointerIcon.TYPE_NULL)
-                        }
-                    }
+                    onVideoViewChanged?.invoke(view)
                 }
             },
             update = { view ->

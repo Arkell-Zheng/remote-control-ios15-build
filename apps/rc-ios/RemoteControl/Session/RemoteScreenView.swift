@@ -492,7 +492,7 @@ final class RemoteScreenView: UIView {
         let useLocalTrackpadCursor = touchMode == .trackpad && (route == .trackpad || pointerHovering || pointerTouch != nil)
         let useTransientDirectCursor = touchMode == .direct && cursorVisible && (
             (route == .direct && (direct.leftButtonDown || direct.mode == .hold)) ||
-            (showTransientDirectCursor && cursorMetaKind != 0)
+            (showTransientDirectCursor && (cursorMetaKind == 1 || cursorMetaKind == 2))
         )
         let position: CGPoint?
         if let hostCursorPosition, !useLocalTrackpadCursor, !useTransientDirectCursor {
@@ -621,7 +621,7 @@ final class RemoteScreenView: UIView {
         let effW = max(fitted.width * zoom, 1)
         let effH = max(fitted.height * zoom, 1)
         let speed = hypot(dx, dy) / max(dtMs, 1)
-        let gain = TrackpadCurve.gain(speed: speed, overInteractive: cursorMetaKind != 0)
+        let gain = TrackpadCurve.gain(speed: speed, overInteractive: cursorMetaKind == 1 || cursorMetaKind == 2)
         // Same thumb travel moves the same number of host pixels on both axes.
         let hostPerPoint = min(sw / effW, sh / effH)
         let step = 1.15 * gain * hostPerPoint

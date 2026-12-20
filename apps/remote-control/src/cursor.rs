@@ -653,7 +653,7 @@ impl RelativeMouseHint {
 
 /// Host side, on its own thread until `sh.stop`: watches the cursor and
 /// sends its shape when it changes, at the size the host shows it.
-/// Also emits semantic `Msg::CursorMeta` (`0` normal, `1` interactive/resize, `2` text)
+/// Also emits semantic `Msg::CursorMeta` (`0` other/custom, `1` interactive/resize, `2` text, `3` standard arrow)
 /// for mobile trackpad Hover Assist without falsely popping up the soft keyboard.
 pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
     let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.ok();
@@ -857,10 +857,13 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
                 let is_ibeam = ibeam_cursor.is_some_and(|ib| ib == cursor_h)
                     || ibeam_img.as_ref().is_some_and(|ref_img| *ref_img == img);
                 let is_interactive = interactive_cursors.iter().any(|&ic| ic == cursor_h);
+                let is_arrow = arrow_cursor.is_some_and(|a| a == cursor_h);
                 let meta_kind = if is_ibeam {
                     2u8
                 } else if is_interactive {
                     1u8
+                } else if is_arrow {
+                    3u8
                 } else {
                     0u8
                 };

@@ -511,7 +511,8 @@ data class CursorVisualState(
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
     val cursorHiddenSeq: Long = 0L,
-    val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
+    val cursorMetaKind: Int = 0, // 0 other/custom, 1 interactive/hand/resize, 2 text ibeam, 3 standard arrow
+    val arrowGlyph: CursorGlyph? = null,
 )
 
 @Immutable
