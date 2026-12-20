@@ -851,10 +851,7 @@ impl Probe444 {
             let check = || -> Result<bool> {
                 mf::init_thread()?;
                 let gpu = Gpu::new(adapter)?;
-                if !crate::encode::encoder_name(gpu.luid, Codec::Hevc).is_some_and(|n| !n.contains("Intel"))
-                    || !crate::yuv444::can_write(&gpu) { return Ok(false); }
-                let opts = EncOptions { codec: Codec::Hevc, yuv444: true, ..Default::default() };
-                Encoder::new(&gpu.device, gpu.luid, 640, 360, 30, 2_000_000, opts)?;
+                probe_hevc444(&gpu, (640, 360))?;
                 Ok(true)
             };
             let ok = check().unwrap_or_else(|err| { log!("4:4:4 probe: {err:#}"); false });
@@ -865,6 +862,28 @@ impl Probe444 {
         }
         Ok(())
     }
+}
+
+/// Probe with a synthetic picture, never a desktop image. The encoder output gate
+/// verifies the first random-access picture's SPS on this exact device.
+fn probe_hevc444(gpu: &Gpu, size: (u32, u32)) -> Result<()> {
+    anyhow::ensure!(crate::yuv444::can_write(gpu), "device cannot write AYUV");
+    let (w, h) = size;
+    let opts = EncOptions { codec: Codec::Hevc, yuv444: true, ..Default::default() };
+    let mut enc = Encoder::new(&gpu.device, gpu.luid, w, h, 30, 2_000_000, opts)?;
+    let (tw, th) = enc.preferred_input_size().unwrap_or(size);
+    let input = yuv_texture(gpu, tw, th, true)?;
+    let src = crate::capture::bgra_texture(gpu, w, h, 0)?;
+    unsafe {
+        let mut target = None;
+        gpu.device.CreateRenderTargetView(&src, None, Some(&mut target))?;
+        gpu.ctx.ClearRenderTargetView(&target.context("probe render target")?, &[0.2, 0.5, 0.8, 1.0]);
+    }
+    crate::yuv444::ToAyuv::new(gpu, &src, &input, size)?.run(gpu);
+    unsafe { gpu.ctx.Flush() };
+    enc.encode_test_picture(&input, Duration::from_secs(2))?;
+    log!("4:4:4 probe passed on {} with {}: {w}x{h}, input {tw}x{th}, SPS chroma_format_idc=3", gpu.name, enc.name);
+    Ok(())
 }
 
 /// Number of encoder input textures rotated in a ring so an async encoder
@@ -1152,7 +1171,8 @@ fn open_encoder_with_fallback(
 ) -> Result<(Encoder, EncodeBridge, (u32, u32))> {
     if yuv444 {
         let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, true)?;
-        return Ok((enc, EncodeBridge::Direct, (w, h)));
+        let pic_size = enc.preferred_input_size().unwrap_or((w, h));
+        return Ok((enc, EncodeBridge::Direct, pic_size));
     }
     if !gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid) {
         match new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false) {
@@ -1428,6 +1448,12 @@ struct InFlightFrame {
     refining: bool,
 }
 
+fn lost_device(err: &anyhow::Error, gpu: &Gpu) -> bool {
+    matches!(err.downcast_ref::<windows::core::Error>().map(|e| e.code()),
+        Some(DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET))
+        || gpu.device_removed_reason().is_some()
+}
+
 /// Streams one picture from `cap` until something asks for another one.
 #[allow(clippy::too_many_arguments)]
 fn stream(
@@ -1475,15 +1501,19 @@ fn stream(
     // Mid-session (another picture) at the rate the link carries, not the
     // highest: the encoder's first frame is a key frame.
     let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
-    let (mut enc, mut bridge, (pic_w, pic_h)) =
-        match open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444) {
-            Err(e) if yuv444 => {
-                log!("4:4:4 encoder: {e:#}; 4:2:0 from now on");
+    // A rejected 444 format restarts only this picture. A lost device needs the outer capture recovery.
+    macro_rules! picture_result {
+        ($r:expr) => { match $r {
+            Err(e) if yuv444 && !lost_device(&e, gpu) => {
+                log!("4:4:4: {e:#}; 4:2:0 from now on");
                 quirks.no_444 = true;
                 return Ok(Next::Picture);
             }
             r => r?,
-        };
+        }};
+    }
+    let (mut enc, mut bridge, (pic_w, pic_h)) = picture_result!(
+        open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444));
     if !startup.reported { startup.encoder = Some(Instant::now()); }
     let rate_adapter = bridge.encoder_adapter(gpu).unwrap_or(gpu.luid);
     quirks.bind_rate(rate_adapter, &mut enc);
@@ -1498,12 +1528,10 @@ fn stream(
         encoder: enc.name.clone(),
         streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: false, host_mac: false },
     };
-    // Only the 4:4:4 converter can reject the negotiated format and restart as 4:2:0.
+    let mut announce_444 = yuv444;
     if !yuv444 { let _ = info.send(info_msg(&enc, can444, max_bps)); }
     let setup_t0 = Instant::now();
-    let pics = (0..PIC_RING)
-        .map(|_| yuv_texture(gpu, pic_w, pic_h, yuv444))
-        .collect::<Result<Vec<_>>>()?;
+    let pics = picture_result!((0..PIC_RING).map(|_| yuv_texture(gpu, pic_w, pic_h, yuv444)).collect::<Result<Vec<_>>>());
     let inv_sdr_white = cap.hdr_info.inv_sdr_white();
     let vp_in_cs = if cap.fp16 { vp::RGB_SCRGB } else { vp::RGB_FULL };
     let conv = if yuv444 {
@@ -1520,14 +1548,7 @@ fn stream(
                 Ok(Convert::Ayuv(shader, views))
             }
         });
-        match ayuv_res {
-            Ok(c) => c,
-            Err(e) => {
-                log!("4:4:4: {e:#}; 4:2:0 from now on");
-                quirks.no_444 = true;
-                return Ok(Next::Picture);
-            }
-        }
+        picture_result!(ayuv_res)
     } else if cap.rotation == 0 {
         let nv12_res = crate::nv12::ToNv12::new_with_hdr(gpu, (w, h), inv_sdr_white).and_then(|shader| {
             if let Some(ring) = cap.agent_ring() {
@@ -1578,7 +1599,7 @@ fn stream(
         enc.name,
         bridge.tag(),
     );
-    if yuv444 { let _ = info.send(info_msg(&enc, can444, max_bps)); }
+
     if let Some(name) = desktop {
         log!("capturing desktop {name}");
         let _ = info.send(Msg::Desktop { name: name.to_string() });
@@ -1683,7 +1704,7 @@ fn stream(
                 last_change = Instant::now();
                 if enc.bitrate != old { changed_at = Some(last_change); }
             }
-            let _ = info.send(info_msg(&enc, can444, max_bps));
+            if !announce_444 { let _ = info.send(info_msg(&enc, can444, max_bps)); }
         }
         let throttle = sh.throttle_fps.load(Ordering::Relaxed);
         let eff_fps = effective_pace_fps(fps, throttle);
@@ -1928,7 +1949,9 @@ fn stream(
                 if quirks.dies {
                     // A new encoder starts with a key frame, like a change on an
                     // encoder that rekeys anyway.
-                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444)?;
+                    enc = picture_result!(bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444));
+                    if enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) { return Ok(Next::Picture); }
+                    announce_444 = yuv444;
                     no_output_since = None;
                     inflight = None;
                 } else if let Some(top) =
@@ -1941,7 +1964,8 @@ fn stream(
                     // rate. Room for twice the rate, so a climbing rate needs few of them.
                     let room = (rate as u64 * 2).min(max_bps as u64) as u32;
                     log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
-                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444)?;
+                    enc = picture_result!(bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444));
+                    announce_444 = yuv444;
                     if room > rate {
                         enc.set_bitrate(rate);
                     }
@@ -1949,7 +1973,7 @@ fn stream(
                     inflight = None;
                     changed_at = None;
                     rate_cooldown_until = None;
-                    if !yuv444 && enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
+                    if enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
                         return Ok(Next::Picture);
                     }
                 } else {
@@ -2077,7 +2101,7 @@ fn stream(
                 }
                 continue;
             }
-            Err(err) if err.is::<SourceReadback>() || gpu.device_removed_reason().is_some() => return Err(err),
+            Err(err) if err.is::<SourceReadback>() || lost_device(&err, gpu) => return Err(err),
             Err(err) if enc.yuv444 => {
                 log!("4:4:4 encoder failed ({err:#}); 4:2:0 from now on");
                 quirks.no_444 = true;
@@ -2135,8 +2159,9 @@ fn stream(
                 no_output_since = None;
                 inflight = None;
                 let prev_bitrate = enc.bitrate;
-                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, yuv444)?;
-                if !yuv444 && enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
+                // A failed 444 session already took the 420 retry branch above.
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, false)?;
+                if enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
                     return Ok(Next::Picture);
                 }
                 last_change = Instant::now();
@@ -2181,6 +2206,10 @@ fn stream(
         let hevc = enc.format == Codec::Hevc;
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
         if e.data.is_empty() { continue; }
+        if announce_444 {
+            let _ = info.send(info_msg(&enc, can444, max_bps));
+            announce_444 = false;
+        }
         let outcome = tx.submit(generation, hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
         let Some(f) = recovery.submitted(outcome) else { continue; };
         if !startup.reported { startup.report(Some(Instant::now())); }
@@ -2201,6 +2230,15 @@ fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a hardware GPU supporting HEVC 4:4:4"]
+    fn hevc444_real_adapter_probe() -> Result<()> {
+        mf::init_thread()?;
+        let gpu = Gpu::default_adapter()?;
+        probe_hevc444(&gpu, (640, 360))?;
+        probe_hevc444(&gpu, (1920, 1080))
+    }
 
     #[test]
     fn first_frame_nudge_is_only_for_interactive_dxgi() {

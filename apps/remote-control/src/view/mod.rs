@@ -50,6 +50,8 @@ mod connection;
 mod control;
 #[cfg(windows)]
 mod decode;
+#[cfg(windows)]
+pub(crate) use decode::{ViewerGpuCache, warm_gpu_cache};
 mod session;
 mod stats;
 
@@ -64,7 +66,7 @@ pub(crate) const DEFAULT_SIM_BURST: f64 = 1.0;
 pub struct ViewArgs {
     /// Host device id.
     id: EndpointId,
-    /// Local Windows decoder capability hint from the launching process.
+    /// Upper bound inherited from the launching process, never proof of local support.
     #[cfg(windows)]
     #[arg(long, hide = true)]
     pub hevc_caps: Option<u8>,
@@ -163,12 +165,11 @@ impl ViewArgs {
         id: EndpointId,
         name: String,
         plan: &DialPlan,
-        hevc_caps: Option<u8>,
         key: Option<PathBuf>,
     ) -> Self {
         Self {
             id,
-            hevc_caps,
+            hevc_caps: None,
             addr: plan.addrs.clone(),
             via: plan.via.clone(),
             relay: plan.own.clone(),
@@ -627,6 +628,7 @@ pub(crate) struct LobbyLaunch {
     pub source: crate::lobby::ViewerSource,
     pub plan: DialPlan,
     pub click_at: Instant,
+    pub gpu_cache: Option<ViewerGpuCache>,
     pub report: Arc<dyn Fn(ViewEvent) + Send + Sync>,
     pub register: Box<dyn FnOnce(window::ViewerWindowHandle) -> bool>,
 }

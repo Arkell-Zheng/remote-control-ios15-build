@@ -54,6 +54,15 @@ pub fn compile_hlsl(src: &'static str, entry: PCSTR, target: PCSTR) -> Result<Ve
     Ok(bytes)
 }
 
+/// Only route-specific failures are eligible for a chroma fallback. Device loss,
+/// allocation failures and swap-chain errors keep their normal recovery paths.
+pub(crate) fn route_rejected(err: &anyhow::Error) -> bool {
+    use windows::Win32::{Foundation::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL},
+        Graphics::Dxgi::{DXGI_ERROR_INVALID_CALL, DXGI_ERROR_UNSUPPORTED}};
+    matches!(err.downcast_ref::<windows::core::Error>().map(|e| e.code()),
+        Some(E_FAIL | E_INVALIDARG | E_NOINTERFACE | E_NOTIMPL | DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED))
+}
+
 pub struct Gpu {
     pub device: ID3D11Device,
     pub ctx: ID3D11DeviceContext,
@@ -109,11 +118,20 @@ impl Gpu {
             if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
                 let _ = dxgi.SetGPUThreadPriority(7);
             }
-            let desc = adapter.GetDesc1()?;
-            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..len]);
-            Ok(Gpu { device, ctx, adapter, luid: desc.AdapterLuid, target_luid: desc.AdapterLuid, name, is_warp: false })
+            Self::from_parts(device, ctx, adapter)
         }
+    }
+
+    fn from_parts(device: ID3D11Device, ctx: ID3D11DeviceContext, adapter: IDXGIAdapter1) -> Result<Self> {
+        let desc = unsafe { adapter.GetDesc1()? };
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]);
+        Ok(Self { device, ctx, adapter, luid: desc.AdapterLuid, target_luid: desc.AdapterLuid, name, is_warp: false })
+    }
+
+    /// Borrow the same hardware device and context for a production video-processor probe.
+    pub(crate) fn for_device(device: &ID3D11Device) -> Result<Self> {
+        unsafe { Self::from_parts(device.clone(), device.GetImmediateContext()?, device.cast::<IDXGIDevice>()?.GetAdapter()?.cast()?) }
     }
 
     pub fn new_or_warp(adapter: IDXGIAdapter1) -> Result<Gpu> {
@@ -200,31 +218,22 @@ impl Gpu {
         unsafe { self.device.GetDeviceRemovedReason().err() }
     }
 
-    /// Other hardware DXGI adapters on this machine (excluding `exclude_luid`
-    /// and software/WARP adapters such as Microsoft Basic Render Driver).
+    /// DXGI enumeration order, without opening devices or filtering render-only adapters.
+    pub(crate) fn hardware_adapters(factory: &IDXGIFactory1) -> impl Iterator<Item = (LUID, IDXGIAdapter1)> + '_ {
+        (0..).map_while(|i| unsafe { factory.EnumAdapters1(i).ok() }).filter_map(|adapter| {
+            let desc = unsafe { adapter.GetDesc1().ok()? };
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0).then_some((desc.AdapterLuid, adapter))
+        })
+    }
+
+    pub(crate) fn by_luid(factory: &IDXGIFactory1, luid: LUID) -> Result<Self> {
+        let (_, adapter) = Self::hardware_adapters(factory).find(|(id, _)| *id == luid).context("viewer adapter disappeared")?;
+        Self::new(adapter)
+    }
+
+    /// Other hardware DXGI adapters (host fallback, excluding the capture adapter).
     pub fn fallback_hardware_adapters(exclude_luid: LUID) -> Vec<IDXGIAdapter1> {
-        unsafe {
-            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-                return Vec::new();
-            };
-            let mut out = Vec::new();
-            let mut i = 0u32;
-            while let Ok(adapter) = factory.EnumAdapters1(i) {
-                i += 1;
-                let Ok(desc) = adapter.GetDesc1() else {
-                    continue;
-                };
-                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-                    continue;
-                }
-                if desc.AdapterLuid.LowPart == exclude_luid.LowPart
-                    && desc.AdapterLuid.HighPart == exclude_luid.HighPart
-                {
-                    continue;
-                }
-                out.push(adapter);
-            }
-            out
-        }
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return Vec::new() };
+        Self::hardware_adapters(&factory).filter(|(id, _)| *id != exclude_luid).map(|(_, a)| a).collect()
     }
 }

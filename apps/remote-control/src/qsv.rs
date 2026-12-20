@@ -22,12 +22,12 @@ use windows::{
         Foundation::{HMODULE, LUID},
         Graphics::{
             Direct3D11::{
-                D3D11_BIND_DECODER, D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
+                D3D11_BIND_DECODER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
                 D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
                 D3D11_USAGE_STAGING, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
             },
             Dxgi::{
-                Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+                Common::{DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
                 CreateDXGIFactory1, IDXGIFactory1,
             },
         },
@@ -62,6 +62,7 @@ const MFX_ERR_NOT_ENOUGH_BUFFER: MfxStatus = -5;
 const MFX_ERR_MORE_DATA: MfxStatus = -10;
 const MFX_WRN_IN_EXECUTION: MfxStatus = 1;
 const MFX_WRN_DEVICE_BUSY: MfxStatus = 2;
+const MFX_WRN_PARTIAL_ACCELERATION: MfxStatus = 4;
 
 const MFX_IMPL_TYPE_HARDWARE: u32 = 0x0002;
 const MFX_ACCEL_MODE_VIA_D3D11: u32 = 0x0300;
@@ -72,6 +73,7 @@ const MFX_HANDLE_D3D11_DEVICE: i32 = 3;
 const MFX_IOPATTERN_IN_VIDEO_MEMORY: u16 = 0x01;
 const MFX_PICSTRUCT_PROGRESSIVE: u16 = 0x01;
 const MFX_CHROMAFORMAT_YUV420: u16 = 1;
+const MFX_CHROMAFORMAT_YUV444: u16 = 3;
 
 const MFX_RATECONTROL_VBR: u16 = 2;
 
@@ -84,6 +86,7 @@ const MFX_CODINGOPTION_OFF: u16 = 0x20;
 
 const MFX_PROFILE_AVC_HIGH: u16 = 100;
 const MFX_PROFILE_HEVC_MAIN: u16 = 1;
+const MFX_PROFILE_HEVC_REXT: u16 = 4;
 
 const MFX_FRAMETYPE_I: u16 = 0x0001;
 const MFX_FRAMETYPE_REF: u16 = 0x0040;
@@ -93,6 +96,8 @@ const MFX_MEMTYPE_VIDEO_MEMORY_DECODER_TARGET: u16 = 0x0010;
 const MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET: u16 = 0x0020;
 const MFX_MEMTYPE_SYSTEM_MEMORY: u16 = 0x0040;
 const MFX_MEMTYPE_EXTERNAL_FRAME: u16 = 0x0002;
+const MFX_MEMTYPE_INTERNAL_FRAME: u16 = 0x0001;
+const MFX_MEMTYPE_VIDEO_MEMORY_ENCODER_TARGET: u16 = 0x1000;
 
 const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
@@ -101,7 +106,8 @@ const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
 const MFX_CODEC_AVC: u32 = fourcc(b'A', b'V', b'C', b' ');
 const MFX_CODEC_HEVC: u32 = fourcc(b'H', b'E', b'V', b'C');
 const MFX_FOURCC_NV12: u32 = fourcc(b'N', b'V', b'1', b'2');
-const MFX_FOURCC_P8: u32 = fourcc(b'P', b'8', b' ', b' ');
+const MFX_FOURCC_AYUV: u32 = fourcc(b'A', b'Y', b'U', b'V');
+const MFX_FOURCC_P8: u32 = 41;
 const MFX_EXTBUFF_CODING_OPTION: u32 = fourcc(b'C', b'D', b'O', b'P');
 const MFX_EXTBUFF_VIDEO_SIGNAL_INFO: u32 = fourcc(b'V', b'S', b'I', b'N');
 const MFX_EXTBUFF_CODING_OPTION3: u32 = fourcc(b'C', b'D', b'O', b'3');
@@ -722,9 +728,19 @@ unsafe extern "C" fn alloc_frames(
                 mids.push((&mut *b as *mut MidEntry) as MfxMemId);
                 entries.push(b);
             }
-        } else if req.info.fourcc == MFX_FOURCC_NV12 {
+        } else {
+            let format = match req.info.fourcc {
+                MFX_FOURCC_NV12 => DXGI_FORMAT_NV12,
+                MFX_FOURCC_AYUV => DXGI_FORMAT_AYUV,
+                other => {
+                    crate::log!("QSV allocator: unsupported FourCC {other:#x}, type={:#x}", req.ty);
+                    return MFX_ERR_UNSUPPORTED;
+                }
+            };
             let bind = if req.ty & MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET != 0 {
                 D3D11_BIND_RENDER_TARGET.0 as u32
+            } else if req.ty & MFX_MEMTYPE_INTERNAL_FRAME != 0 && req.ty & MFX_MEMTYPE_VIDEO_MEMORY_ENCODER_TARGET != 0 {
+                (D3D11_BIND_DECODER.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32
             } else {
                 D3D11_BIND_DECODER.0 as u32
             };
@@ -733,7 +749,7 @@ unsafe extern "C" fn alloc_frames(
                 Height: req.info.height as u32,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: bind,
@@ -742,7 +758,8 @@ unsafe extern "C" fn alloc_frames(
             };
             for _ in 0..n {
                 let mut tex: Option<ID3D11Texture2D> = None;
-                if state.device.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
+                if let Err(e) = state.device.CreateTexture2D(&desc, None, Some(&mut tex)) {
+                    crate::log!("QSV allocator: {format:?} {}x{} type={:#x}: {e}", desc.Width, desc.Height, req.ty);
                     return MFX_ERR_MEMORY_ALLOC;
                 }
                 let Some(tex) = tex else { return MFX_ERR_MEMORY_ALLOC };
@@ -750,8 +767,6 @@ unsafe extern "C" fn alloc_frames(
                 mids.push((&mut *b as *mut MidEntry) as MfxMemId);
                 entries.push(b);
             }
-        } else {
-            return MFX_ERR_UNSUPPORTED;
         }
 
         let mids_ptr = mids.as_mut_ptr();
@@ -857,7 +872,7 @@ pub struct QsvEncoder {
     _alloc_table: Box<MfxFrameAllocator>,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    /// Lazily allocated 16-aligned NV12 GPU surface when caller passes an
+    /// Lazily allocated 16-aligned GPU surface when caller passes an
     /// unaligned texture (e.g. 1920x1080 -> 1920x1088).
     aligned_tex: Option<ID3D11Texture2D>,
     input_mid: Box<MidEntry>,
@@ -882,13 +897,13 @@ pub struct QsvEncoder {
     reset_failed_until: Option<Instant>,
 }
 
-fn create_aligned_tex(device: &ID3D11Device, aligned_w: u32, aligned_h: u32) -> Result<ID3D11Texture2D> {
+fn create_aligned_tex(device: &ID3D11Device, aligned_w: u32, aligned_h: u32, format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: aligned_w,
         Height: aligned_h,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_DECODER.0) as u32,
@@ -916,8 +931,8 @@ impl QsvEncoder {
         bitrate: u32,
         opts: EncOptions,
     ) -> Result<QsvEncoder> {
-        if opts.yuv444 {
-            bail!("QSV 4:4:4 not enabled");
+        if opts.yuv444 && opts.codec != Codec::Hevc {
+            bail!("4:4:4 is HEVC only");
         }
         let Some(adapter_idx) = intel_adapter_index(luid) else {
             bail!("not an Intel adapter");
@@ -988,6 +1003,7 @@ impl QsvEncoder {
             let t_start = Instant::now();
             let session = match init_session(true) {
                 Ok(session) => session,
+                Err(e) if opts.yuv444 => return Err(e).context("same-adapter QSV 4:4:4 session"),
                 Err(e) => {
                     crate::log!(
                         "oneVPL DXGIAdapterIndex={adapter_idx} filter unavailable ({e:#}); falling back to default adapter"
@@ -1073,6 +1089,9 @@ impl QsvEncoder {
                     buffer_sz: size_of::<MfxExtCodingOption3>() as u32,
                 },
                 scenario_info: if opts.scenario_hint { MFX_SCENARIO_DISPLAY_REMOTING } else { 0 },
+                target_chroma_format_plus1: if opts.yuv444 { MFX_CHROMAFORMAT_YUV444 + 1 } else { 0 },
+                target_bit_depth_luma: if opts.yuv444 { 8 } else { 0 },
+                target_bit_depth_chroma: if opts.yuv444 { 8 } else { 0 },
                 ..Default::default()
             });
 
@@ -1089,6 +1108,7 @@ impl QsvEncoder {
                     codec_id,
                     codec_profile: match opts.codec {
                         Codec::H264 => MFX_PROFILE_AVC_HIGH,
+                        Codec::Hevc if opts.yuv444 => MFX_PROFILE_HEVC_REXT,
                         Codec::Hevc => MFX_PROFILE_HEVC_MAIN,
                     },
                     low_power: MFX_CODINGOPTION_ON,
@@ -1102,8 +1122,8 @@ impl QsvEncoder {
                     },
                     num_ref_frame: 1,
                     frame_info: MfxFrameInfo {
-                        fourcc: MFX_FOURCC_NV12,
-                        chroma_format: MFX_CHROMAFORMAT_YUV420,
+                        fourcc: if opts.yuv444 { MFX_FOURCC_AYUV } else { MFX_FOURCC_NV12 },
+                        chroma_format: if opts.yuv444 { MFX_CHROMAFORMAT_YUV444 } else { MFX_CHROMAFORMAT_YUV420 },
                         pic_struct: MFX_PICSTRUCT_PROGRESSIVE,
                         width: aligned_w as u16,
                         height: aligned_h as u16,
@@ -1130,25 +1150,53 @@ impl QsvEncoder {
             // Try LowPower=ON (dedicated VDENC fixed-function hardware) first;
             // fall back to LowPower=OFF on older Gen iGPUs without VDENC, and
             // drop optional extension buffers if an older driver rejects them.
+            let request = params;
+            let extensions = (*ext_co, *ext_vsi, *ext_co3);
             let mut sts = MFX_ERR_UNSUPPORTED;
-            'init: for num_ext in [3u16, 2, 1] {
-                params.num_ext_param = num_ext;
+            let min_ext = if opts.yuv444 { 3 } else { 1 };
+            'init: for num_ext in (min_ext..=3).rev() {
                 for lp in [MFX_CODINGOPTION_ON, MFX_CODINGOPTION_OFF] {
+                    params = request;
+                    (*ext_co, *ext_vsi, *ext_co3) = extensions;
+                    params.num_ext_param = num_ext;
                     params.mfx.low_power = lp;
                     sts = (api.encode_init)(session, &mut params);
-                    if sts >= MFX_ERR_NONE {
+                    if sts < MFX_ERR_NONE { continue; }
+                    if !opts.yuv444 {
+                        // Keep the effective configuration for bitrate Reset on legacy 420 drivers.
+                        let _ = (api.encode_get_video_param)(session, &mut params);
                         break 'init;
                     }
+                    *ext_co = MfxExtCodingOption { header: extensions.0.header, ..Default::default() };
+                    *ext_vsi = MfxExtVideoSignalInfo { header: extensions.1.header, ..Default::default() };
+                    *ext_co3 = MfxExtCodingOption3 { header: extensions.2.header, ..Default::default() };
+                    let mut actual = MfxVideoParam {
+                        ext_param: ext_ptrs.as_mut_ptr(), num_ext_param: num_ext, ..Default::default()
+                    };
+                    let read = (api.encode_get_video_param)(session, &mut actual);
+                    let f = &actual.mfx.frame_info;
+                    // Descriptors and the wire header use our resource and visible sizes respectively.
+                    let crop = (if f.crop_w == 0 { f.width } else { f.crop_w }, if f.crop_h == 0 { f.height } else { f.crop_h });
+                    let shape_matches = (u32::from(f.width), u32::from(f.height)) == (aligned_w, aligned_h)
+                        && (f.crop_x, f.crop_y) == (0, 0) && (u32::from(crop.0), u32::from(crop.1)) == (width, height);
+                    if shape_matches && valid_hevc444(sts, read, &actual.mfx, &ext_co3) {
+                        params = actual;
+                        break 'init;
+                    }
+                    crate::log!("QSV rejected effective 444 mode: init={sts} read={read} FourCC={:#x} chroma={} profile={} size={}x{} crop={crop:?}",
+                        f.fourcc, f.chroma_format, actual.mfx.codec_profile, f.width, f.height);
+                    let closed = (api.encode_close)(session);
+                    if closed < MFX_ERR_NONE {
+                        (api.mfx_close)(session);
+                        bail!("MFXVideoENCODE_Close failed after 4:4:4 readback: {closed}");
+                    }
+                    sts = MFX_ERR_UNSUPPORTED;
                 }
             }
             if sts < MFX_ERR_NONE {
                 (api.mfx_close)(session);
-                bail!("MFXVideoENCODE_Init failed: {sts}");
+                bail!("MFXVideoENCODE_Init failed or requested mode unavailable: {sts}");
             }
-            // Populate `params` (and attached ext buffers) with the exact active
-            // configuration accepted by QSV so future `MFXVideoENCODE_Reset`
-            // calls don't fail with MFX_ERR_INCOMPATIBLE_VIDEO_PARAM (-14).
-            let _ = (api.encode_get_video_param)(session, &mut params);
 
             let lp = if params.mfx.low_power == MFX_CODINGOPTION_ON { "VDENC" } else { "VME" };
             let name = format!("Intel QSV {} ({lp}, oneVPL)", opts.codec.name());
@@ -1202,6 +1250,10 @@ impl QsvEncoder {
         }
     }
 
+    pub fn yuv444(&self) -> bool {
+        self.params.mfx.frame_info.fourcc == MFX_FOURCC_AYUV
+    }
+
     pub fn aligned_size(&self) -> (u32, u32) {
         (self.aligned_w, self.aligned_h)
     }
@@ -1253,25 +1305,26 @@ impl QsvEncoder {
 
     pub fn encode(
         &mut self,
-        nv12: &ID3D11Texture2D,
+        input: &ID3D11Texture2D,
         timeout: Duration,
         rekeys_on_rate_change: &mut bool,
     ) -> Result<Option<Encoded>> {
         anyhow::ensure!(!self.session.is_null(), "QSV session closed after sync timeout");
         let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { nv12.GetDesc(&mut tex_desc) };
+        unsafe { input.GetDesc(&mut tex_desc) };
+        let format = if self.yuv444() { DXGI_FORMAT_AYUV } else { DXGI_FORMAT_NV12 };
+        anyhow::ensure!(tex_desc.Format == format && tex_desc.Width >= self.width && tex_desc.Height >= self.height,
+            "QSV expected {format:?} at least {}x{}, got {:?} {}x{}", self.width, self.height, tex_desc.Format, tex_desc.Width, tex_desc.Height);
         let src_ptr = if tex_desc.Width == self.aligned_w && tex_desc.Height == self.aligned_h {
-            nv12.as_raw()
+            input.as_raw()
         } else {
             if self.aligned_tex.is_none() {
-                self.aligned_tex = Some(create_aligned_tex(&self.device, self.aligned_w, self.aligned_h)?);
+                self.aligned_tex = Some(create_aligned_tex(&self.device, self.aligned_w, self.aligned_h, format)?);
             }
             let aligned = self.aligned_tex.as_ref().expect("created above");
-            let copy_w = tex_desc.Width.min(self.width);
-            let copy_h = tex_desc.Height.min(self.height);
             unsafe {
-                let bx = D3D11_BOX { left: 0, top: 0, front: 0, right: copy_w, bottom: copy_h, back: 1 };
-                self.ctx.CopySubresourceRegion(aligned, 0, 0, 0, 0, nv12, 0, Some(&bx));
+                let bx = D3D11_BOX { left: 0, top: 0, front: 0, right: self.width, bottom: self.height, back: 1 };
+                self.ctx.CopySubresourceRegion(aligned, 0, 0, 0, 0, input, 0, Some(&bx));
             }
             aligned.as_raw()
         };
@@ -1306,6 +1359,10 @@ impl QsvEncoder {
             };
             let mut syncp: MfxSyncPoint = std::ptr::null_mut();
             let sts = unsafe { (self.api.encode_frame_async)(self.session, ctrl_ptr, &mut surf, &mut bs, &mut syncp) };
+            if syncp.is_null() && surf.data.locked != 0 {
+                self.close_session();
+                bail!("QSV retained input without a sync point (status {sts})");
+            }
             match sts {
                 s if s == MFX_ERR_NOT_ENOUGH_BUFFER => {
                     buf_retries += 1;
@@ -1354,8 +1411,9 @@ impl QsvEncoder {
                     }
                     continue;
                 }
-                if ssts < MFX_ERR_NONE {
-                    bail!("MFXVideoCORE_SyncOperation failed: {ssts}");
+                if ssts < MFX_ERR_NONE || surf.data.locked != 0 {
+                    self.close_session();
+                    bail!("QSV input not released after sync (status {ssts})");
                 }
                 break;
             }
@@ -1376,6 +1434,17 @@ impl QsvEncoder {
             return Ok(Some(Encoded { data, key, qp: None, padding }));
         }
     }
+}
+
+fn valid_hevc444(init: MfxStatus, read: MfxStatus, m: &MfxInfoMfx, co3: &MfxExtCodingOption3) -> bool {
+    let f = &m.frame_info;
+    init >= 0 && init != MFX_WRN_PARTIAL_ACCELERATION && read >= 0 && read != MFX_WRN_PARTIAL_ACCELERATION
+        && m.codec_id == MFX_CODEC_HEVC && m.codec_profile == MFX_PROFILE_HEVC_REXT
+        && f.fourcc == MFX_FOURCC_AYUV && f.chroma_format == MFX_CHROMAFORMAT_YUV444
+        && (f.bit_depth_luma, f.bit_depth_chroma, f.shift) == (8, 8, 0)
+        // Zero target fields inherit the verified input chroma and depth.
+        && matches!(co3.target_chroma_format_plus1, 0 | 4)
+        && matches!(co3.target_bit_depth_luma, 0 | 8) && matches!(co3.target_bit_depth_chroma, 0 | 8)
 }
 
 fn apply_rate_params(params: &mut MfxVideoParam, bitrate_bps: u32, fps: u32, vbv_frames: f64) {
@@ -1417,6 +1486,32 @@ impl Drop for QsvEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hevc444_abi_and_effective_mode() {
+        assert_eq!(std::mem::offset_of!(MfxExtCodingOption3, target_chroma_format_plus1), 158);
+        assert_eq!(std::mem::offset_of!(MfxExtCodingOption3, target_bit_depth_luma), 160);
+        assert_eq!(std::mem::offset_of!(MfxExtCodingOption3, target_bit_depth_chroma), 162);
+        assert_eq!((MFX_FOURCC_AYUV, MFX_FOURCC_P8, MFX_PROFILE_HEVC_REXT), (0x5655_5941, 41, 4));
+        let mut m = MfxInfoMfx {
+            codec_id: MFX_CODEC_HEVC, codec_profile: MFX_PROFILE_HEVC_REXT,
+            frame_info: MfxFrameInfo { fourcc: MFX_FOURCC_AYUV, chroma_format: 3, bit_depth_luma: 8,
+                bit_depth_chroma: 8, ..Default::default() }, ..Default::default()
+        };
+        let mut c = MfxExtCodingOption3 { target_chroma_format_plus1: 4, target_bit_depth_luma: 8,
+            target_bit_depth_chroma: 8, ..Default::default() };
+        assert!(valid_hevc444(5, 0, &m, &c));
+        assert!(!valid_hevc444(4, 0, &m, &c));
+        assert!(!valid_hevc444(0, -1, &m, &c));
+        assert!(!valid_hevc444(0, 4, &m, &c));
+        c = Default::default();
+        assert!(valid_hevc444(0, 0, &m, &c));
+        c.target_chroma_format_plus1 = 2;
+        assert!(!valid_hevc444(0, 0, &m, &c));
+        c.target_chroma_format_plus1 = 4;
+        m.frame_info.fourcc = MFX_FOURCC_NV12;
+        assert!(!valid_hevc444(5, 0, &m, &c));
+    }
 
     #[test]
     fn rate_params_scale_high_bitrates_without_u16_overflow() {

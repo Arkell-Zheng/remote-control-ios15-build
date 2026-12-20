@@ -678,7 +678,7 @@ struct Sh {
     own_node: bool,
     view_args: Vec<String>,
     #[cfg(windows)]
-    hevc_caps: Arc<std::sync::OnceLock<u8>>,
+    hevc_caps: crate::view::ViewerGpuCache,
     rt: Arc<tokio::runtime::Runtime>,
     mode: Mutex<Mode>,
     warm: tokio::sync::Mutex<Option<WarmClientEndpoint>>,
@@ -1391,7 +1391,9 @@ impl Backend {
             return Ok(Backend { sh });
         }
         #[cfg(windows)]
-        start_hevc_probe(sh.hevc_caps.clone());
+        if cached_hevc_hint(Some(&()), &sh.view_args).is_some() {
+            start_hevc_probe(sh.hevc_caps.clone());
+        }
         if !own_node && service_up() {
             log!("lobby: the service runs: talking to it");
             sh.start_remote();
@@ -2183,18 +2185,10 @@ fn format_startup_ledger(name: &str, text: &str, click_to_frame_ms: u64) -> Opti
 }
 
 #[cfg(windows)]
-fn start_hevc_probe(cache: Arc<std::sync::OnceLock<u8>>) {
+fn start_hevc_probe(cache: crate::view::ViewerGpuCache) {
     let worker = std::thread::Builder::new().name("lobby-hevc-probe".into()).spawn(move || {
-        let result = std::panic::catch_unwind(|| {
-            crate::mf::init_thread()?;
-            let gpu = crate::gpu::Gpu::default_adapter()?;
-            crate::decode::Decoder::probe_hevc_caps(&gpu.device)
-        });
-        match result {
-            Ok(Ok(caps)) if caps > 0 => { cache.set(caps).expect("single lobby HEVC probe"); }
-            Ok(Ok(_)) => log!("lobby: no HEVC capabilities to cache"),
-            Ok(Err(e)) => log!("lobby: HEVC probe unavailable ({e:#}); viewers will probe"),
-            Err(_) => log!("lobby: HEVC probe panicked; viewers will probe"),
+        if let Err(e) = crate::view::warm_gpu_cache(&cache) {
+            log!("lobby: HEVC probe unavailable ({e:#}); viewers will probe");
         }
     });
     if let Err(e) = worker {
@@ -2203,11 +2197,11 @@ fn start_hevc_probe(cache: Arc<std::sync::OnceLock<u8>>) {
 }
 
 #[cfg(windows)]
-fn cached_hevc_hint(caps: Option<&u8>, extra: &[String]) -> Option<u8> {
+fn cached_hevc_hint<T: Clone>(caps: Option<&T>, extra: &[String]) -> Option<T> {
     if extra.iter().any(|a| a == "--hevc-caps" || a.starts_with("--hevc-caps=")) {
         None
     } else {
-        caps.copied()
+        caps.cloned()
     }
 }
 
@@ -2231,7 +2225,6 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instan
             id,
             name.to_string(),
             &plan,
-            sh.hevc_caps.get().copied(),
             Some(sh.key.clone()),
         )
     } else {
@@ -2241,7 +2234,6 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instan
         for url in &plan.via { args.extend(["--via".into(), url.to_string()]); }
         for url in &plan.own { args.extend(["--relay".into(), url.to_string()]); }
         if !plan.public { args.push("--no-public".into()); }
-        if let Some(caps) = cached_hevc_hint(sh.hevc_caps.get(), &sh.view_args) { args.extend(["--hevc-caps".into(), caps.to_string()]); }
         args.extend(sh.view_args.iter().cloned());
         if !sh.view_args.iter().any(|x| x == "--key" || x.starts_with("--key=")) {
             args.extend(["--key".into(), sh.key.display().to_string()]);
@@ -2280,7 +2272,8 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instan
         window.close();
         false
     });
-    let launch = crate::view::LobbyLaunch { source, plan, click_at, report, register };
+    let gpu_cache = cached_hevc_hint(Some(&sh.hevc_caps), &sh.view_args);
+    let launch = crate::view::LobbyLaunch { source, plan, click_at, report, register, gpu_cache };
     let result = crate::view::run_lobby(view, launch);
     if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) { Ok(()) } else { result }
 }
@@ -2598,7 +2591,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn lobby_hevc_hint_needs_a_ready_cache_and_no_user_override() {
-        assert_eq!(cached_hevc_hint(None, &[]), None);
+        assert_eq!(cached_hevc_hint(None::<&u8>, &[]), None);
         assert_eq!(cached_hevc_hint(Some(&3), &[]), Some(3));
         assert_eq!(cached_hevc_hint(Some(&3), &["--hevc-caps".into(), "1".into()]), None);
         assert_eq!(cached_hevc_hint(Some(&3), &["--hevc-caps=1".into()]), None);

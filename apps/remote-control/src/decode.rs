@@ -12,11 +12,9 @@ use windows::{
                 D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
                 D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE,
                 D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-                D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, ID3D11Device,
-                ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
+                ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
             },
-            Dxgi::Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC},
+            Dxgi::Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
         },
         Media::MediaFoundation::*,
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -33,8 +31,27 @@ use crate::{
 pub struct Picture {
     pub tex: ID3D11Texture2D,
     pub slice: u32,
+    pub(crate) desc: D3D11_TEXTURE2D_DESC,
     /// Holding the hardware sample keeps the decoder from reusing its texture.
     _sample: Option<IMFSample>,
+}
+
+/// Only this chroma profile failed; never discard functioning HEVC 4:2:0 for it.
+#[derive(Debug)]
+pub(crate) struct AyuvUnavailable;
+impl std::fmt::Display for AyuvUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("HEVC 4:4:4 AYUV output unavailable") }
+}
+impl std::error::Error for AyuvUnavailable {}
+
+impl Picture {
+    pub(crate) fn new(tex: ID3D11Texture2D, slice: u32, sample: Option<IMFSample>) -> Self {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut desc) };
+        Self { tex, slice, desc, _sample: sample }
+    }
+
+    pub(crate) fn is_ayuv(&self) -> bool { self.desc.Format == DXGI_FORMAT_AYUV }
 }
 
 enum Mode {
@@ -63,11 +80,16 @@ pub struct Decoder {
     mode: Mode,
     device: ID3D11Device,
     size: (u32, u32),
+    expect_444: bool,
     index: i64,
 }
 
 impl Decoder {
     pub fn new(device: &ID3D11Device, width: u32, height: u32, codec: Codec) -> Result<Decoder> {
+        Self::for_stream(device, width, height, codec, false)
+    }
+
+    pub(crate) fn for_stream(device: &ID3D11Device, width: u32, height: u32, codec: Codec, expect_444: bool) -> Result<Self> {
         mf::init_thread()?;
         unsafe {
             let mft = create_mft(codec)?;
@@ -83,9 +105,10 @@ impl Decoder {
                 mode: Mode::Hardware { _mgr: mgr },
                 device: device.clone(),
                 size: (width, height),
+                expect_444,
                 index: 0,
             };
-            d.pick_output()?;
+            d.pick_output(false)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(d)
@@ -114,9 +137,10 @@ impl Decoder {
                 },
                 device: gpu.device.clone(),
                 size: (width, height),
+                expect_444: false,
                 index: 0,
             };
-            d.pick_output()?;
+            d.pick_output(false)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(d)
@@ -166,8 +190,7 @@ impl Decoder {
         Ok(CAN_HEVC | if Self::can_444(device) { CAN_HEVC444 } else { 0 })
     }
 
-    /// Whether the graphics card decodes HEVC Main 4:4:4 into AYUV and its
-    /// video processor draws AYUV (the HEVC decoder itself must be there too).
+    /// Main 4:4:4 DXVA output plus at least one real AYUV presentation route.
     pub fn can_444(device: &ID3D11Device) -> bool {
         const HEVC_MAIN_444: GUID = GUID::from_u128(0x4008018f_f537_4b36_98cf_61af8a2c1a33);
         unsafe {
@@ -176,31 +199,23 @@ impl Decoder {
             if !has || !vd.CheckVideoDecoderFormat(&HEVC_MAIN_444, DXGI_FORMAT_AYUV).is_ok_and(|b| b.as_bool()) {
                 return false;
             }
-            let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
-            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: rate,
-                InputWidth: 1920,
-                InputHeight: 1080,
-                OutputFrameRate: rate,
-                OutputWidth: 1920,
-                OutputHeight: 1080,
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-            };
-            let Ok(en) = vd.CreateVideoProcessorEnumerator(&desc) else { return false };
-            en.CheckVideoProcessorFormat(DXGI_FORMAT_AYUV)
-                .is_ok_and(|f| f & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 != 0)
+            crate::torgb::ToRgb::can_sample_ayuv(device)
+                || Gpu::for_device(device).is_ok_and(|gpu| crate::present::probe_ayuv_vp(&gpu).is_ok())
         }
     }
 
-    /// NV12 for 4:2:0 streams; a 4:4:4 stream (HEVC Main 4:4:4) offers no
-    /// NV12 once its first frame is parsed, and comes out as AYUV.
-    fn pick_output(&mut self) -> Result<()> {
+    /// The decoder may initially list only NV12 before parsing the first access unit.
+    fn pick_output(&mut self, stream_change: bool) -> Result<()> {
         unsafe {
             let types: Vec<IMFMediaType> = (0..).map_while(|i| self.mft.GetOutputAvailableType(0, i).ok()).collect();
+            if stream_change && self.expect_444 && !types.iter().any(|t| mf::subtype(t) == Some(MFVideoFormat_AYUV)) {
+                return Err(anyhow::Error::new(AyuvUnavailable).context("MFT stream change did not offer AYUV"));
+            }
             let software = self.is_software();
             let candidates: &[(GUID, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)] = if software {
                 &[(MFVideoFormat_NV12, DXGI_FORMAT_NV12)]
+            } else if self.expect_444 {
+                &[(MFVideoFormat_AYUV, DXGI_FORMAT_AYUV), (MFVideoFormat_NV12, DXGI_FORMAT_NV12)]
             } else {
                 &[(MFVideoFormat_NV12, DXGI_FORMAT_NV12), (MFVideoFormat_AYUV, DXGI_FORMAT_AYUV)]
             };
@@ -292,7 +307,7 @@ impl Decoder {
                     Ok(()) => {}
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(last),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        self.pick_output()?;
+                        self.pick_output(true)?;
                         continue;
                     }
                     Err(e) => return Err(e).context("decoder ProcessOutput"),
@@ -305,8 +320,11 @@ impl Decoder {
                     let mut p = std::ptr::null_mut();
                     dxgi.GetResource(&ID3D11Texture2D::IID, &mut p)?;
                     let tex = ID3D11Texture2D::from_raw(p);
-                    let slice = dxgi.GetSubresourceIndex()?;
-                    Picture { tex, slice, _sample: Some(sample) }
+                    let pic = Picture::new(tex, dxgi.GetSubresourceIndex()?, Some(sample));
+                    if self.expect_444 && !pic.is_ayuv() {
+                        return Err(anyhow::Error::new(AyuvUnavailable).context("MFT returned a non-AYUV texture for a 4:4:4 stream"));
+                    }
+                    pic
                 });
             }
         }
@@ -404,7 +422,7 @@ impl Decoder {
 
             ctx.CopyResource(up, st);
             ring.next ^= 1;
-            Ok(Picture { tex: up.clone(), slice: 0, _sample: None })
+            Ok(Picture::new(up.clone(), 0, None))
         }
     }
 }

@@ -22,11 +22,11 @@ use windows::{
         Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0},
         Graphics::{
             Direct3D11::{
-                D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_BIND_DECODER, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
                 D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11RenderTargetView, ID3D11Texture2D,
             },
             Dxgi::{
-                Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+                Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
                 DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
@@ -57,6 +57,7 @@ pub struct Presenter {
     /// None once it failed: the video processor draws from then on.
     shader: Option<ToRgb>,
     nv12_path: Nv12Path,
+    ayuv_uses_vp: bool,
     probe: Option<Nv12Probe>,
     rtv: Option<ID3D11RenderTargetView>,
     vp: Option<Vp>,
@@ -188,8 +189,7 @@ fn probe_nv12(probe: &mut Nv12Probe, gpu: &Gpu, shader: &mut ToRgb, pic: &Pictur
 
 impl Nv12Path {
     fn use_vp(&mut self, probe: &mut Option<Nv12Probe>, gpu: &Gpu, shader: &mut ToRgb, pic: &Picture, stream: (u32, u32)) -> Result<bool> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { pic.tex.GetDesc(&mut desc) };
+        let desc = &pic.desc;
         if desc.Format != DXGI_FORMAT_NV12 {
             *probe = None;
             *self = Self::Unchecked;
@@ -219,6 +219,22 @@ impl Nv12Path {
         if !matches!(self, Self::Retry(..)) { probe.take(); }
         Ok(matches!(self, Self::Vp(_)))
     }
+}
+
+pub(crate) fn probe_ayuv_vp(gpu: &Gpu) -> Result<()> {
+    let size = (64, 64);
+    let texture = |format, bind| -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0, Height: size.1, Format: format, BindFlags: bind, MipLevels: 1, ArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, ..Default::default()
+        };
+        let mut tex = None;
+        unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)) }?;
+        tex.context("no VP probe texture")
+    };
+    let src = texture(DXGI_FORMAT_AYUV, D3D11_BIND_DECODER.0 as u32)?;
+    let dst = texture(DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+    Vp::new(gpu, size, size, vp::YUV_709, vp::RGB_FULL)?.blt(&src, 0, &dst, vp::letterbox(size, size))
 }
 
 fn raw_client_size(hwnd: HWND) -> (i32, i32) {
@@ -284,7 +300,7 @@ impl Presenter {
                 None
             };
             Ok(Presenter { hwnd, window: crate::window::bound_handle().context("renderer window is not bound")?, shown: false, swap, waitable, wait_acquired: false, cur_latency: 1, size,
-                shader, nv12_path: Nv12Path::Unchecked, probe: None, rtv: None, vp: None })
+                shader, ayuv_uses_vp: false, nv12_path: Nv12Path::Unchecked, probe: None, rtv: None, vp: None })
         }
     }
 
@@ -292,6 +308,7 @@ impl Presenter {
         self.vp = None;
         self.probe = None;
         self.nv12_path = Nv12Path::Unchecked;
+        self.ayuv_uses_vp = false;
         if let Some(shader) = &mut self.shader {
             shader.clear_cache();
         }
@@ -362,11 +379,21 @@ impl Presenter {
             }
             let dest = vp::letterbox(stream, self.size);
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            if !self.shade(gpu, pic, stream, &back, dest)? {
-                if self.vp.as_ref().is_none_or(|v| v.input != stream) {
-                    self.vp = Some(Vp::new(gpu, stream, self.size, vp::YUV_709, vp::RGB_FULL)?);
+            let ayuv = pic.is_ayuv();
+            if (ayuv && self.ayuv_uses_vp) || !self.shade(gpu, pic, stream, &back, dest, ayuv)? {
+                let result = (|| {
+                    if self.vp.as_ref().is_none_or(|v| v.input != stream) {
+                        self.vp = Some(Vp::new(gpu, stream, self.size, vp::YUV_709, vp::RGB_FULL)?);
+                    }
+                    self.vp.as_mut().expect("set above").blt_cached(&pic.tex, pic.slice, &back, dest)
+                })();
+                if let Err(e) = result {
+                    if ayuv && crate::gpu::route_rejected(&e) && gpu.device_removed_reason().is_none() {
+                        return Err(e.context(crate::decode::AyuvUnavailable));
+                    }
+                    return Err(e);
                 }
-                self.vp.as_mut().expect("set above").blt_cached(&pic.tex, pic.slice, &back, dest)?;
+                self.ayuv_uses_vp |= ayuv;
             }
             if let Err(e) = self.overlay_cursor(gpu, stream, &back, dest) {
                 crate::log!("cursor overlay: {e:#}");
@@ -389,12 +416,12 @@ impl Presenter {
         }
     }
 
-    fn shade(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32), back: &ID3D11Texture2D, dest: RECT) -> Result<bool> {
+    fn shade(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32), back: &ID3D11Texture2D, dest: RECT, ayuv: bool) -> Result<bool> {
         let Some(shader) = self.shader.as_mut() else { return Ok(false); };
         if !gpu.is_warp && self.nv12_path.use_vp(&mut self.probe, gpu, shader, pic, stream)? { return Ok(false); }
         let rtv = match target_view(gpu, back, &mut self.rtv) {
             Ok(rtv) => rtv,
-            Err(e) if gpu.is_warp => return Err(e),
+            Err(e) if gpu.is_warp || !crate::gpu::route_rejected(&e) => return Err(e),
             Err(e) => {
                 crate::log!("picture render target: {e:#}; the video processor draws");
                 return Ok(false);
@@ -402,8 +429,9 @@ impl Presenter {
         };
         if let Err(e) = shader.draw_target(gpu, pic, stream, rtv, dest, self.size) {
             if gpu.is_warp { return Err(e.context("WARP picture shader")); }
+            if !crate::gpu::route_rejected(&e) { return Err(e); }
             crate::log!("picture shader: {e:#}; the video processor draws");
-            self.shader = None;
+            if !ayuv { self.shader = None; }
             self.probe = None;
             self.rtv = None;
             return Ok(false);

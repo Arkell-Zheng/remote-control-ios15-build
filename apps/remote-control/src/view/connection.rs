@@ -319,19 +319,16 @@ fn prune_replaced_wan(addrs: &mut Vec<SocketAddr>, tried: &[SocketAddr]) {
 
 #[cfg(windows)]
 pub(super) enum InitialGpu {
-    Ready(Option<Gpu>),
-    Pending(std::thread::JoinHandle<Option<Gpu>>),
+    Ready(Option<super::decode::SelectedGpu>),
+    H264(std::thread::JoinHandle<Result<super::decode::SelectedGpu>>),
 }
 
 #[cfg(windows)]
 impl InitialGpu {
-    pub(super) fn take(self) -> Option<Gpu> {
+    pub(super) fn take(self) -> Option<super::decode::SelectedGpu> {
         match self {
-            Self::Ready(gpu) => gpu,
-            Self::Pending(worker) => worker.join().unwrap_or_else(|_| {
-                log!("viewer GPU initialization panicked; retrying in renderer");
-                None
-            }),
+            Self::Ready(selected) => selected,
+            Self::H264(worker) => worker.join().ok().and_then(Result::ok),
         }
     }
 }
@@ -372,7 +369,7 @@ impl Drop for EarlyDial {
 #[cfg(windows)]
 pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<()> {
     let Some(launch) = launch else { return run_core(a, None); };
-    let LobbyLaunch { source, plan, click_at, report, register } = launch;
+    let LobbyLaunch { source, plan, click_at, report, register, gpu_cache } = launch;
     let id = a.id.to_string();
     // Start endpoint bind + initial QUIC dial concurrently with Win32 window creation.
     let mut early_link = Link::new(a, None, String::new(), true, Some(source.primary_relays()))?;
@@ -432,7 +429,7 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
     let _guard = OnExit(window.clone());
     if !register(window.clone()) { return Ok(()); }
     window.with(|| {
-        let render = super::decode::EarlyRender::start(window.clone(), a.hevc_caps)?;
+        let render = super::decode::EarlyRender::start(window.clone(), a.hevc_caps, gpu_cache)?;
         run_core(a, Some((source, click_at, EarlyWindow { window: window.clone(), state, epoch, tx, rx, render }, early_dial)))
     })
 }
@@ -521,29 +518,16 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     // Whether HEVC (and its 4:4:4) decodes here, found out while connecting.
     #[cfg(windows)]
     enum HevcStartup {
-        Hinted(u8, InitialGpu),
-        Probing(std::thread::JoinHandle<(Result<u8>, Option<Gpu>)>),
+        Probing(std::thread::JoinHandle<Result<super::decode::SelectedGpu>>, bool),
         Early,
     }
     #[cfg(windows)]
     let hevc = if early.is_some() { HevcStartup::Early } else {
-        let init_gpu = || -> Result<Gpu> { mf::init_thread()?; Gpu::default_adapter() };
-        match a.hevc_caps {
-            Some(raw) => {
-                let worker = std::thread::spawn(crate::session_log::worker(move || match init_gpu() {
-                    Ok(gpu) => Some(gpu),
-                    Err(e) => {
-                        log!("viewer GPU initialization failed ({e:#}); retrying in renderer");
-                        None
-                    }
-                }));
-                HevcStartup::Hinted(normalize_hevc_caps(raw), InitialGpu::Pending(worker))
-            }
-            None => HevcStartup::Probing(std::thread::spawn(crate::session_log::worker(move || match init_gpu() {
-                Ok(gpu) => (Decoder::probe_hevc_caps(&gpu.device), Some(gpu)),
-                Err(e) => (Err(e), None),
-            }))),
-        }
+        let limit = a.hevc_caps;
+        HevcStartup::Probing(std::thread::spawn(crate::session_log::worker(move || {
+            mf::init_thread()?;
+            super::decode::select_gpu(limit, None, &[])
+        })), limit.is_some_and(|c| normalize_hevc_caps(c) == 0))
     };
     #[cfg(windows)]
     let precompile = early.is_none().then(|| std::thread::spawn(crate::session_log::worker(crate::torgb::precompile)));
@@ -674,18 +658,22 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         };
         #[cfg(windows)]
         let (hevc_res, initial_gpu) = match hevc {
-            HevcStartup::Hinted(caps, pending_gpu) => (Ok(caps), pending_gpu),
             HevcStartup::Early => {
                 let (caps, waited) = early.as_mut().unwrap().render.caps();
                 initial_dial.capability_wait = waited;
                 (caps, InitialGpu::Ready(None))
             }
-            HevcStartup::Probing(worker) => {
+            // Zero is safe on every adapter, even before the render worker opens it.
+            HevcStartup::Probing(worker, true) => (Ok(0), InitialGpu::H264(worker)),
+            HevcStartup::Probing(worker, false) => {
                 let wait_at = Instant::now();
                 let waiting = !worker.is_finished();
-                let (caps, gpu) = worker.join().unwrap_or_else(|_| (Err(anyhow!("HEVC probe panicked")), None));
+                let selection = worker.join().unwrap_or_else(|_| Err(anyhow!("HEVC probe panicked")));
                 if waiting { initial_dial.capability_wait = wait_at.elapsed(); }
-                (caps, InitialGpu::Ready(gpu))
+                match selection {
+                    Ok(selected) => (Ok(selected.caps), InitialGpu::Ready(Some(selected))),
+                    Err(e) => (Err(e), InitialGpu::Ready(None)),
+                }
             }
         };
         #[cfg(not(windows))]

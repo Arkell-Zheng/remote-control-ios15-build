@@ -696,6 +696,7 @@ fn run_yuv444(a: &EncTestArgs, gpu: &Gpu, cap: &mut Capture, (w, h): (u32, u32))
     }
     write_bmp(&a.out.join("source.bmp"), cw, ch, &px)?;
     let frames = (a.seconds * a.fps as f64).max(1.0) as u32;
+    let mut preview_failure = None;
     for yuv444 in [false, true] {
         let name = if yuv444 { "444" } else { "420" };
         let opts = EncOptions {
@@ -708,79 +709,95 @@ fn run_yuv444(a: &EncTestArgs, gpu: &Gpu, cap: &mut Capture, (w, h): (u32, u32))
             allow_untrusted_hevc: true,
         };
         let mut enc = Encoder::new_with(&gpu.device, gpu.luid, w, h, a.fps, (a.mbps * 1e6) as u32, opts, &a.settings)?;
-        let tex = crate::pipeline::yuv_texture(gpu, w, h, yuv444)?;
+        let (tw, th) = enc.preferred_input_size().unwrap_or((w, h));
+        let tex = crate::pipeline::yuv_texture(gpu, tw, th, yuv444)?;
         if yuv444 {
             crate::yuv444::ToAyuv::new(gpu, &img, &tex, (w, h))?.run(gpu);
+            unsafe { gpu.ctx.Flush() };
         } else {
             let conv = Vp::new(gpu, (cap.width, cap.height), (w, h), vp::RGB_FULL, vp::YUV_709)?;
             conv.blt(&img, 0, &tex, RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 })
                 .with_context(|| format!("{name}: video processor into the encoder's picture"))?;
         }
-        let mut dec = Decoder::new(&gpu.device, w, h, Codec::Hevc)?;
+        let mut dec = Decoder::for_stream(&gpu.device, w, h, Codec::Hevc, yuv444);
+        let mut saw_key = false;
         let (mut bytes, mut last) = (Vec::new(), None);
         let t0 = Instant::now();
         let mut enc_ms = Vec::new();
         for _ in 0..frames {
             let t = Instant::now();
-            let e = loop {
-                if let Some(e) = enc.encode(&tex, Duration::from_millis(200))? {
-                    break e;
-                }
-            };
+            let e = enc.encode_test_picture(&tex, Duration::from_secs(2))?;
+            if e.key && !saw_key {
+                let chroma = mf::hevc_chroma_format(&e.data);
+                log!("{name} on {} with {}: {w}x{h}, input {tw}x{th}, first key SPS chroma_format_idc={chroma:?}", gpu.name, enc.name);
+                saw_key = true;
+            }
             enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             bytes.push(e.data.len() as f64);
-            if let Some(p) = dec.decode(&e.data).with_context(|| format!("{name}: decode"))? {
-                last = Some(p);
+            if let Ok(d) = &mut dec {
+                match d.decode(&e.data) {
+                    Ok(Some(p)) => last = Some(p),
+                    Ok(None) => {}
+                    Err(e) => dec = Err(e),
+                }
             }
         }
-        let p = last.context("nothing decoded")?;
-        let mut d = Default::default();
-        unsafe { p.tex.GetDesc(&mut d) };
         log!(
-            "{name} with {}: {frames} frames in {:.1} s, first {:.0} KB, then p50 {:.1} KB; encode p50 {:.1} ms; decoded as {:?}",
-            enc.name,
-            t0.elapsed().as_secs_f64(),
-            bytes[0] / 1000.0,
-            percentile(&bytes[1..], 50.0) / 1000.0,
-            percentile(&enc_ms, 50.0),
-            d.Format
+            "{name} with {}: {frames} frames in {:.1} s, first {:.0} KB, then p50 {:.1} KB; encode p50 {:.1} ms",
+            enc.name, t0.elapsed().as_secs_f64(), bytes[0] / 1000.0,
+            percentile(&bytes[1..], 50.0) / 1000.0, percentile(&enc_ms, 50.0)
         );
-        crate::snapshot::save_region(gpu, &p, (x, y, cw, ch), 1, &a.out.join(format!("{name}.bmp")))?;
-        // What the viewer shows: its video processor turns the decoded picture into BGRA.
-        let shown = bgra_texture(gpu, w, h)?;
-        Vp::new(gpu, (w, h), (w, h), vp::YUV_709, vp::RGB_FULL)?
-            .blt(&p.tex, p.slice, &shown, RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 })
-            .with_context(|| format!("{name}: the viewer's video processor"))?;
-        let mut st = None;
-        let px = luma(gpu, &shown, 0, w * 4, h, &mut st)?;
-        write_bmp(&a.out.join(format!("{name}-shown.bmp")), cw, ch, &crop(&px, w, (x, y, cw, ch)))?;
-        // The viewer's shader against the video processor, at 1:1, shrunk and enlarged.
-        let mut shader = crate::torgb::ToRgb::new(gpu)?;
-        for (ow, oh) in [(w, h), (w * 3 / 4, h * 3 / 4), (w * 3 / 2, h * 3 / 2)] {
-            let full = RECT { left: 0, top: 0, right: ow as i32, bottom: oh as i32 };
-            let by_vp = bgra_texture(gpu, ow, oh)?;
-            Vp::new(gpu, (w, h), (ow, oh), vp::YUV_709, vp::RGB_FULL)?.blt(&p.tex, p.slice, &by_vp, full)?;
-            let by_shader = bgra_texture(gpu, ow, oh)?;
-            let mut rtv = None;
-            unsafe { gpu.device.CreateRenderTargetView(&by_shader, None, Some(&mut rtv))? };
-            shader.draw(gpu, &p, (w, h), rtv.as_ref().context("render target")?, full)?;
-            let va = luma(gpu, &by_vp, 0, ow * 4, oh, &mut None)?;
-            let sa = luma(gpu, &by_shader, 0, ow * 4, oh, &mut None)?;
-            let colour = |v: &[u8]| v.iter().enumerate().filter(|(i, _)| i % 4 != 3).map(|(_, &b)| b).collect::<Vec<u8>>();
-            let (va, sa) = (colour(&va), colour(&sa));
-            let diff: Vec<i32> = va.iter().zip(&sa).map(|(&p, &q)| (p as i32 - q as i32).abs()).collect();
-            log!(
-                "{name} shown {ow}x{oh}: shader against the video processor PSNR {:.1} dB, mean difference {:.2}, largest {}",
-                psnr(&va, &sa),
-                diff.iter().sum::<i32>() as f64 / diff.len().max(1) as f64,
-                diff.iter().max().unwrap_or(&0)
-            );
-            if ow == w {
-                write_bmp(&a.out.join(format!("{name}-shader.bmp")), cw, ch, &crop(&luma(gpu, &by_shader, 0, w * 4, h, &mut None)?, w, (x, y, cw, ch)))?;
-            }
+        let preview = dec.and_then(|_| last.context("nothing decoded"))
+            .and_then(|p| show_yuv444(a, gpu, &p, name, (w, h), (x, y, cw, ch)));
+        if let Err(e) = preview {
+            log!("{name} encoded; local preview failed: {e:#}");
+            preview_failure = Some(e);
         }
     }
     log!("crops in {}", a.out.display());
+    if let Some(e) = preview_failure { return Err(e).context("local preview"); }
+    Ok(())
+}
+
+fn show_yuv444(a: &EncTestArgs, gpu: &Gpu, p: &crate::decode::Picture, name: &str,
+    (w, h): (u32, u32), (x, y, cw, ch): (u32, u32, u32, u32)) -> Result<()> {
+    let mut d = Default::default();
+    unsafe { p.tex.GetDesc(&mut d) };
+    log!("{name} decoded as {:?}", d.Format);
+    crate::snapshot::save_region(gpu, p, (x, y, cw, ch), 1, &a.out.join(format!("{name}.bmp")))?;
+    // What the viewer shows: its video processor turns the decoded picture into BGRA.
+    let shown = bgra_texture(gpu, w, h)?;
+    Vp::new(gpu, (w, h), (w, h), vp::YUV_709, vp::RGB_FULL)?
+        .blt(&p.tex, p.slice, &shown, RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 })
+        .with_context(|| format!("{name}: the viewer's video processor"))?;
+    let mut st = None;
+    let px = luma(gpu, &shown, 0, w * 4, h, &mut st)?;
+    write_bmp(&a.out.join(format!("{name}-shown.bmp")), cw, ch, &crop(&px, w, (x, y, cw, ch)))?;
+    // The viewer's shader against the video processor, at 1:1, shrunk and enlarged.
+    let mut shader = crate::torgb::ToRgb::new(gpu)?;
+    for (ow, oh) in [(w, h), (w * 3 / 4, h * 3 / 4), (w * 3 / 2, h * 3 / 2)] {
+        let full = RECT { left: 0, top: 0, right: ow as i32, bottom: oh as i32 };
+        let by_vp = bgra_texture(gpu, ow, oh)?;
+        Vp::new(gpu, (w, h), (ow, oh), vp::YUV_709, vp::RGB_FULL)?.blt(&p.tex, p.slice, &by_vp, full)?;
+        let by_shader = bgra_texture(gpu, ow, oh)?;
+        let mut rtv = None;
+        unsafe { gpu.device.CreateRenderTargetView(&by_shader, None, Some(&mut rtv))? };
+        shader.draw(gpu, p, (w, h), rtv.as_ref().context("render target")?, full)?;
+        let va = luma(gpu, &by_vp, 0, ow * 4, oh, &mut None)?;
+        let sa = luma(gpu, &by_shader, 0, ow * 4, oh, &mut None)?;
+        let colour = |v: &[u8]| v.iter().enumerate().filter(|(i, _)| i % 4 != 3).map(|(_, &b)| b).collect::<Vec<u8>>();
+        let (va, sa) = (colour(&va), colour(&sa));
+        let diff: Vec<i32> = va.iter().zip(&sa).map(|(&p, &q)| (p as i32 - q as i32).abs()).collect();
+        log!(
+            "{name} shown {ow}x{oh}: shader against the video processor PSNR {:.1} dB, mean difference {:.2}, largest {}",
+            psnr(&va, &sa),
+            diff.iter().sum::<i32>() as f64 / diff.len().max(1) as f64,
+            diff.iter().max().unwrap_or(&0)
+        );
+        if ow == w {
+            write_bmp(&a.out.join(format!("{name}-shader.bmp")), cw, ch, &crop(&luma(gpu, &by_shader, 0, w * 4, h, &mut None)?, w, (x, y, cw, ch)))?;
+        }
+    }
     Ok(())
 }
 

@@ -336,6 +336,43 @@ pub fn nal_units(b: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+/// Read chroma_format_idc from an Annex B HEVC SPS, without consuming the picture.
+pub fn hevc_chroma_format(data: &[u8]) -> Option<u8> {
+    let sps = nal_units(data).find(|u| u.len() > 2 && Codec::Hevc.nal_type(u[0]) == 33)?;
+    if sps[0] & 0x80 != 0 || sps[1] & 7 == 0 { return None; }
+    let mut zeros = 0;
+    let rbsp = sps[2..].iter().copied().filter(move |&b| {
+        if zeros == 2 && b == 3 { zeros = 0; return false; }
+        zeros = if b == 0 { (zeros + 1).min(2) } else { 0 };
+        true
+    });
+    let mut bits = rbsp.flat_map(|b| (0..8).rev().map(move |i| (b >> i) & 1));
+    bits.nth(3)?; // sps_video_parameter_set_id
+    let layers = (bits.next()? << 2 | bits.next()? << 1 | bits.next()?) as usize;
+    if layers > 6 { return None; }
+    bits.nth(96)?; // temporal nesting flag, general profile_tier_level
+    if layers > 0 {
+        let mut skip = 0;
+        for _ in 0..layers {
+            skip += 88 * bits.next()? as usize + 8 * bits.next()? as usize;
+        }
+        bits.nth(2 * (8 - layers) + skip - 1)?;
+    }
+    fn ue(bits: &mut impl Iterator<Item = u8>) -> Option<u32> {
+        let mut n = 0;
+        while bits.next()? == 0 {
+            n += 1;
+            if n > 31 { return None; }
+        }
+        let mut value = 1u32;
+        for _ in 0..n { value = value << 1 | bits.next()? as u32; }
+        Some(value - 1)
+    }
+    if ue(&mut bits)? > 15 { return None; } // sps_seq_parameter_set_id
+    let chroma = ue(&mut bits)?;
+    (chroma <= 3).then_some(chroma as u8)
+}
+
 /// Types of the NAL units in an Annex B byte stream.
 pub fn nal_types(b: &[u8], codec: Codec) -> Vec<u8> {
     let mut out = Vec::new();
@@ -414,6 +451,16 @@ pub fn stream_header(b: &[u8], codec: Codec) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hevc444_sps_chroma() {
+        // Prefixes of libx265 8-bit SPS units for the same 64x64 synthetic blue frame.
+        let nv12 = [0,0,1,0x42,1,1,1,0x60,0,0,3,0,0x90,0,0,3,0,0,3,0,0x1e,0xa0];
+        let ayuv = [0,0,0,1,0x42,1,1,4,8,0,0,3,0,0x9e,8,0,0,3,0,0,0x1e,0x90,4];
+        assert_eq!(super::hevc_chroma_format(&nv12), Some(1));
+        assert_eq!(super::hevc_chroma_format(&ayuv), Some(3));
+        assert_eq!(super::hevc_chroma_format(&ayuv[..ayuv.len()-2]), None);
+        assert_eq!(super::hevc_chroma_format(&[0,0,1,0x26,1,0x80]), None);
+    }
     #[test]
     fn finds_nal_types() {
         use super::Codec;
