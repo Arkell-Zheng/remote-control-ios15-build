@@ -43,6 +43,14 @@ class RemoteKeyboardLogicTest {
     }
 
     @Test
+    fun redundantDirectImeShowIsSkippedOnlyWhenImeIsVisibleAndConnectionIsLive() {
+        assertTrue(shouldSkipRedundantDirectImeShow(imeVisible = true, hasLiveConnection = true))
+        assertFalse(shouldSkipRedundantDirectImeShow(imeVisible = true, hasLiveConnection = false))
+        assertFalse(shouldSkipRedundantDirectImeShow(imeVisible = false, hasLiveConnection = true))
+        assertFalse(shouldSkipRedundantDirectImeShow(imeVisible = false, hasLiveConnection = false))
+    }
+
+    @Test
     fun hardwareKeyDispatchRejectsSoftKeyboardDeviceZeroAndFocusedEditText() {
         // Real external hardware keyboard in fullscreen with no EditText focused -> forward.
         assertTrue(

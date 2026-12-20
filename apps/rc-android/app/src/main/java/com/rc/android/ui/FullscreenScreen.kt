@@ -376,7 +376,7 @@ fun FullscreenScreen(
     val autoIme = remember { AutoIme() }
     fun discardBeforeRemoteClick() {
         if (morphImeMode == MorphImeMode.Direct) {
-            directImeView?.discardComposing(restartIme = autoIme.owner == null)
+            directImeView?.discardComposing(restartIme = true)
         }
     }
     var morphPosResetTick by remember { mutableIntStateOf(0) }
@@ -1088,6 +1088,7 @@ fun FullscreenScreen(
         // A transient menu or tutorial is not evidence that the user left a dismissed field.
         if (!probeContext) resetAutoIme(clearDismissed = false)
     }
+    val currentImeTargetVisible by rememberUpdatedState(imeTargetVisible)
     LaunchedEffect(imeTargets) {
         imeTargets?.collect { event ->
             if (event.seq == 0L) {
@@ -1105,14 +1106,19 @@ fun FullscreenScreen(
                     imeEverShownForBar = false
                     directImeShowToken++
                 } else if (acceptedInput && owner != null) {
-                    directImeShowToken++
+                    if (!shouldSkipRedundantDirectImeShow(
+                            imeVisible = currentImeTargetVisible,
+                            hasLiveConnection = directImeView?.hasLiveConnection == true,
+                        )
+                    ) {
+                        directImeShowToken++
+                    }
                 } else if (owner == null) {
                     closeAutoIme(previous)
                 }
             }
         }
     }
-    val currentImeTargetVisible by rememberUpdatedState(imeTargetVisible)
 
     val touchStreamAspect = if (state.streamMeta.width > 0 && state.streamMeta.height > 0) {
         state.streamMeta.width.toDouble() / state.streamMeta.height
