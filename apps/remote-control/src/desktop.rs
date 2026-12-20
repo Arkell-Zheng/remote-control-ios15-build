@@ -126,19 +126,29 @@ fn follow_input(max_age: Duration, touch_only: bool) -> Result<Option<String>> {
     Ok(Some(name))
 }
 
+fn is_user_desktop_active(session_locked: Option<bool>, input_desktop: Option<&str>) -> bool {
+    session_locked != Some(true)
+        && input_desktop.is_some_and(|name| name.eq_ignore_ascii_case("Default"))
+}
+
 /// Whether the user's own desktop is the one on screen (not the lock, login,
 /// UAC or Ctrl+Alt+Del screen). A process that is not SYSTEM may not open
 /// the Winlogon desktop at all, which reads as no.
 pub fn user_desktop_shown() -> bool {
-    match open_input(false) {
+    let locked = session_locked(enabled());
+    if locked == Some(true) {
+        return false;
+    }
+    let name = match open_input(false) {
         Ok((d, name)) => {
             unsafe {
                 let _ = CloseDesktop(d);
             }
-            name.eq_ignore_ascii_case("Default")
+            Some(name)
         }
-        Err(_) => false,
-    }
+        Err(_) => None,
+    };
+    is_user_desktop_active(locked, Option::as_deref(&name))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,6 +532,16 @@ pub fn foreground_elevated() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn user_desktop_active_rejects_wts_locked_default_desktop() {
+        use super::is_user_desktop_active;
+        assert!(is_user_desktop_active(Some(false), Some("Default")));
+        assert!(is_user_desktop_active(None, Some("DEFAULT")));
+        assert!(!is_user_desktop_active(Some(true), Some("Default")));
+        assert!(!is_user_desktop_active(Some(false), Some("Winlogon")));
+        assert!(!is_user_desktop_active(Some(false), None));
+    }
+
     #[test]
     fn touch_desktop_never_accepts_non_default_or_a_different_followed_desktop() {
         use super::{TouchDesktop::*, touch_desktop_state};

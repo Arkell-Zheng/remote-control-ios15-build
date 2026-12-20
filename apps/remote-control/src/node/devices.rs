@@ -584,8 +584,6 @@ impl Node {
         self.sh.sync_easytier(&st.settings, false);
         #[cfg(win_mac_desktop)]
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(win_mac_desktop)]
-        self.sh.privacy.set_overlay_mode(st.settings.privacy_overlay);
         crate::i18n::set_pref(st.settings.language);
         #[cfg(win_mac_desktop)]
         crate::theme::set_pref(st.settings.theme);

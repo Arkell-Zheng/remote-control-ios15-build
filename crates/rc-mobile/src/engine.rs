@@ -1720,6 +1720,7 @@ impl Engine {
                     read_only: false,
                     auto_privacy: pref.auto_privacy,
                     rejoin: false,
+                    prefer_physical: false,
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {
@@ -2418,7 +2419,7 @@ impl Engine {
 
     pub fn set_privacy_screen(&self, on: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::SetPrivacyScreen { on });
+            s.send(Msg::SetPrivacyScreen { on, prefer_physical: false });
         }
     }
 

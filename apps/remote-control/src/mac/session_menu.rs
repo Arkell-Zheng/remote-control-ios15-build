@@ -142,33 +142,20 @@ pub(super) fn privacy_status(s: PrivacyState) -> PrivacyStatus {
         Some(false) => tr("正在关闭…", "Turning off…"),
         None => tr("隐私屏", "Privacy Screen"),
     };
-    // A Mac covers its own displays; Windows draws the cover on a virtual display.
-    let needs_driver = !s.mac && !s.on && s.driver != VDRIVER_INSTALLED;
     let note = if !s.allowed {
         tr("仅免确认设备（我的设备）可用", "Only auto-accept devices (My devices)")
     } else if !s.input {
         tr("只读会话不能更改隐私屏", "Privacy screen is unavailable in a read-only session")
-    } else if needs_driver && s.driver == VDRIVER_INSTALLING {
-        tr("对方正在安装虚拟屏驱动，装好后即可开启", "The host is installing its virtual display driver")
-    } else if needs_driver {
-        tr("开启隐私屏需要对方先安装虚拟屏驱动", "The host must install its virtual display driver first")
     } else if s.on && s.mac {
         tr("断开后先锁屏再移除遮挡", "Locks the Mac before uncovering it")
     } else if s.on {
-        tr("断开后自动锁屏并恢复对方显示", "Locks PC and restores display on disconnect")
+        tr("断开后自动锁屏并移除黑屏遮罩", "Locks PC and removes black overlay on disconnect")
     } else if s.mac {
         tr("开启后，Mac 屏幕被遮挡且本机键鼠失效", "Covers the Mac's screens and blocks its input")
     } else {
-        tr("开启后，对方屏幕熄屏且本地键鼠失效", "Blacks out remote screen and blocks local input")
+        tr("开启后，对方屏幕黑屏遮罩且本地键鼠失效", "Blacks out remote screen and blocks local input")
     };
-    let install = (needs_driver && s.input && s.allowed && s.driver != VDRIVER_INSTALLING).then(|| {
-        if s.driver == VDRIVER_FAILED {
-            tr("重试安装虚拟屏驱动", "Retry Driver Install")
-        } else {
-            tr("远程安装虚拟屏驱动", "Install Driver on Host")
-        }
-    });
-    PrivacyStatus { title, note, enabled: s.input && s.allowed && s.pending.is_none() && !needs_driver, install }
+    PrivacyStatus { title, note, enabled: s.input && s.allowed && s.pending.is_none(), install: None }
 }
 
 // Cap advertised by the Windows vdisplay provider; the wire protocol has no limit field.
@@ -342,11 +329,11 @@ mod tests {
         }
         let status = privacy_status(ready);
         assert!(status.enabled && status.install.is_none());
-        // A Windows host without the driver: not yet, but it can be installed from here.
+        // Default Windows black-screen overlay works even without the virtual display driver.
         let missing = PrivacyState { driver: crate::proto::VDRIVER_NOT_INSTALLED, ..ready };
         let status = privacy_status(missing);
-        assert!(!status.enabled && status.install.is_some());
-        assert!(privacy_status(PrivacyState { driver: VDRIVER_FAILED, ..ready }).install.is_some());
+        assert!(status.enabled && status.install.is_none());
+        assert!(privacy_status(PrivacyState { driver: VDRIVER_FAILED, ..ready }).install.is_none());
         assert!(privacy_status(PrivacyState { driver: VDRIVER_INSTALLING, ..ready }).install.is_none());
         // Turning it off never needs the driver; a Mac host never does.
         assert!(privacy_status(PrivacyState { on: true, ..missing }).enabled);

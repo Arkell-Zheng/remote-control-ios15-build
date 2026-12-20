@@ -63,7 +63,7 @@ pub use detached::{
 pub(crate) use displays::{active_monitor_dpi, can_switch_private, supports_dpi};
 pub use displays::{
     clear_privacy_error, clear_vdisplay_error, monitors, monitors_list, move_window_to_monitor, no_display,
-    on_vdisplay_memory, pending_privacy, pick_monitor, privacy_allowed, privacy_error, privacy_screen,
+    on_vdisplay_memory, pending_privacy, pick_monitor, privacy_allowed, privacy_error, privacy_physical, privacy_screen,
     remote_windows, request_privacy_screen, request_remote_windows, reset_session_monitor_dpi,
     reset_vdisplay_memory, select_monitor_index, set_monitor_dpi, set_monitors, set_no_display,
     set_privacy_screen, set_remote_windows, set_stream, set_vdisplay_error, set_vdriver_status,
@@ -877,7 +877,7 @@ mod instance_tests {
                     crate::audio::config::on_host_audio_state(vol, is_mac);
                     let monitor = MonitorDesc { id: id.into(), ..Default::default() };
                     set_monitors(0, &[monitor]);
-                    set_privacy_screen(true, String::new(), true);
+                    set_privacy_screen(true, String::new(), true, !is_mac);
                     remote_cursor(Msg::CursorShape { id: u32::from(vol), image: crate::proto::CursorImage {
                         width: 1, height: 1, hot_x: 0, hot_y: 0, disp_w: 1, disp_h: 1,
                         color: vec![vol, 0, 0, 255], mask: vec![0; 2],

@@ -444,8 +444,6 @@ pub struct Settings {
     pub stay_awake: bool,
     /// Wake a sleeping display on connection, independently of mains power.
     pub wake_display_on_connect: bool,
-    /// Use black-screen overlay compatibility mode (`WDA_EXCLUDEFROMCAPTURE`) instead of CCD physical-off.
-    pub privacy_overlay: bool,
     /// UI language preference (auto follows Windows UI language).
     pub language: crate::i18n::LangPref,
     /// UI appearance preference (auto follows Windows app theme).
@@ -483,7 +481,6 @@ impl Default for Settings {
             allow_remote_unlock: false,
             stay_awake: true,
             wake_display_on_connect: true,
-            privacy_overlay: false,
             language: crate::i18n::LangPref::Auto,
             theme: crate::theme::ThemePref::Auto,
             theme_axes: crate::theme::ThemeAxes::default(),
@@ -550,7 +547,6 @@ impl Settings {
                         "1" => s.wake_display_on_connect = true,
                         _ => {}
                     },
-                    Some(("privacy_overlay", v)) => s.privacy_overlay = v.trim() == "1",
                     Some(("language", v)) => s.language = crate::i18n::LangPref::parse(v),
                     Some(("theme", v)) => s.theme = crate::theme::ThemePref::parse(v),
                     Some(("theme_axis", v)) => {
@@ -598,7 +594,7 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nallow_remote_unlock={}\nstay_awake={}\nwake_display_on_connect={}\nprivacy_overlay={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nallow_remote_unlock={}\nstay_awake={}\nwake_display_on_connect={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
@@ -606,7 +602,6 @@ impl Settings {
             self.allow_remote_unlock as u8,
             self.stay_awake as u8,
             self.wake_display_on_connect as u8,
-            self.privacy_overlay as u8,
             self.language.as_str(),
             self.theme.as_str(),
             self.theme_axes.as_str(),
@@ -1085,7 +1080,6 @@ mod tests {
         assert!(Settings::default().boot_online);
         assert!(Settings::default().lock_control);
         assert!(Settings::default().stay_awake);
-        assert!(!Settings::default().privacy_overlay);
         assert!(!Settings::default().host_only);
         assert!(!Settings::default().hide_trans_tip);
         assert!(!Settings::default().hide_service_tip);
@@ -1105,7 +1099,6 @@ mod tests {
             lock_control: false,
             stay_awake: true,
             wake_display_on_connect: false,
-            privacy_overlay: true,
             language: crate::i18n::LangPref::En,
             theme: crate::theme::ThemePref::Light,
             theme_axes: crate::theme::ThemeAxes {

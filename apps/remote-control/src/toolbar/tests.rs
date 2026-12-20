@@ -35,6 +35,7 @@ fn test_state() -> State {
         audio_menu: false,
         monitor_menu: true,
         more_menu: false,
+        more_privacy: false,
         more_guide: false,
         more_mac_keys: false,
         mon_view: MonView::List,
@@ -146,14 +147,17 @@ fn private_popout_click_does_not_wait_for_grant_or_hide_for_physical_neighbors()
     look.monitor_idx = 1;
     for (on, pending) in [(false, Some(true)), (true, None)] {
         look.privacy_screen = on;
+        look.privacy_physical = on;
         look.privacy_pending = pending;
         assert_eq!(ids(&look, true), vec!["virt-2"]);
         assert!(ids(&look, false).is_empty());
     }
     look.privacy_screen = true;
+    look.privacy_physical = true;
     look.privacy_pending = Some(false);
     assert!(ids(&look, true).is_empty());
     look.privacy_screen = false;
+    look.privacy_physical = false;
     look.privacy_pending = None;
     assert_eq!(ids(&look, true), all);
 }
@@ -164,7 +168,7 @@ fn issue34_headless_owner_can_only_pop_the_other_virtual_display() {
     let mut look = test_look();
     look.monitor_list.retain(|m| m.is_virtual);
     look.privacy_screen = true;
-    look.private_popout_primary = Some(look.monitor_list[0].id.clone());
+    look.privacy_physical = true;
     let hits = |look: &Look| paint_hits(&monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, true), &st)
         .into_iter().filter_map(|(a, _)| if let MonAction::Detach(id, ..) = a { Some(id) } else { None }).collect::<Vec<_>>();
     assert_eq!(hits(&look), vec![look.monitor_list[1].id.clone()]);
@@ -180,6 +184,7 @@ fn private_primary_switch_menu_requires_new_host_and_all_virtual_roster() {
     let st = test_state();
     let mut look = test_look();
     look.privacy_screen = true;
+    look.privacy_physical = true;
     let selectable = |look: &Look| paint_hits(
         &monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, false), &st).iter()
         .any(|(a, _)| matches!(a, MonAction::SelectMonitor(_, id) if id == "virt-2"));
@@ -193,13 +198,15 @@ fn private_primary_switch_menu_requires_new_host_and_all_virtual_roster() {
 }
 
 #[test]
-fn close_hit_is_disabled_only_for_the_current_private_screen() {
+fn close_hit_is_disabled_only_for_protected_screen() {
     let st = test_state();
     let mut look = test_look();
     look.monitor_idx = 1;
     let px = |v: i32| v;
     for on in [false, true, false] {
         look.privacy_screen = on;
+        look.privacy_physical = on;
+        look.monitor_list[1].protected = on;
         let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, false);
         let hits = paint_hits(&layout, &st);
         assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1")), !on);
@@ -330,6 +337,8 @@ fn test_look() -> Look {
                 kind: 0,
                 slot: 0,
                 dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
+                protected: false,
+                is_privacy_auto: false,
             },
             MonitorDesc {
                 name: "DISPLAY2".into(),
@@ -345,6 +354,8 @@ fn test_look() -> Look {
                 kind: crate::proto::VDISP_KIND_TEMP,
                 slot: 1,
                 dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
+                protected: false,
+                is_privacy_auto: false,
             },
             MonitorDesc {
                 name: "DISPLAY3".into(),
@@ -360,6 +371,8 @@ fn test_look() -> Look {
                 kind: crate::proto::VDISP_KIND_PERSISTENT,
                 slot: 2,
                 dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
+                protected: false,
+                is_privacy_auto: false,
             },
         ],
         windows: vec![
@@ -384,11 +397,12 @@ fn test_look() -> Look {
         vdriver_error: String::new(),
         vdisplay_error: None,
         privacy_screen: false,
-        private_popout_primary: None,
+        privacy_physical: false,
         private_switch: false,
         privacy_allowed: true,
         privacy_auto: false,
         lock_on_disconnect: false,
+        privacy_overlay: true,
         remember_vdisplays: false,
         remembered_vdisplay_count: 0,
         vdisplay_memory_supported: true,
@@ -445,19 +459,39 @@ fn mon_hit_prefers_close_over_row() {
 fn more_menu_exposes_privacy_and_lock_on_disconnect() {
     let mut st = test_state();
     let mut look = test_look();
+    look.privacy_error = Some("privacy notice".into());
     let px = |v: i32| v;
-    let mon_hits = paint_hits(&monitor_menu_layout(&px, &st, &look, &PAL_DARK), &st);
+    let mon_layout = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
+    let mon_hits = paint_hits(&mon_layout, &st);
     assert!(!mon_hits.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
+    assert!(!texts(&mon_layout).iter().any(|t| t == "privacy notice"));
 
+    // Level 1 More menu lists Privacy as a peer row and never shows the privacy error banner.
+    let top_layout = more_menu_layout(&px, &st, &look, &PAL_DARK);
+    let top_hits = paint_hits(&top_layout, &st);
+    assert!(top_hits.iter().any(|(a, _)| matches!(a, MonAction::MoreOpenPrivacy)));
+    assert!(top_hits.iter().any(|(a, _)| matches!(a, MonAction::MoreOpenGuide)));
+    assert!(!top_hits.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
+    assert!(!texts(&top_layout).iter().any(|t| t == "privacy notice"));
+
+    // Clicking Privacy opens the dedicated Privacy subview with controls, error banner, and mode switcher.
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenPrivacy), None);
+    assert!(st.more_privacy);
     let layout = more_menu_layout(&px, &st, &look, &PAL_DARK);
+    assert!(texts(&layout).iter().any(|t| t == "privacy notice"));
     let hits = paint_hits(&layout, &st);
+    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::MoreBackFromPrivacy)));
     let toggle_rect = hits
         .iter()
         .find_map(|(a, r)| matches!(a, MonAction::TogglePrivacy).then_some(*r))
         .expect("privacy toggle button hit rect");
     assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
     assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleLockOnDisconnect)));
-    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::MoreOpenGuide)));
+    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(false))));
+    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(true))));
+    let sub_texts = texts(&layout);
+    assert!(sub_texts.iter().any(|t| t.contains("物理熄屏") || t.contains("Physical screen off")));
+    assert!(sub_texts.iter().any(|t| t.contains("黑屏遮罩") || t.contains("Black-screen overlay")));
     st.mon_hits = hits;
     let cx = (toggle_rect.left + toggle_rect.right) / 2;
     let cy = (toggle_rect.top + toggle_rect.bottom) / 2;
@@ -465,12 +499,14 @@ fn more_menu_exposes_privacy_and_lock_on_disconnect() {
     let idx = mon_hit_at(&st, lp).expect("privacy hit");
     assert_eq!(st.mon_hits[idx].0, MonAction::TogglePrivacy);
 
-    // Active privacy screen keeps toggle & auto-enable clickable, and disables lock-on-disconnect (forced on).
+    // Active privacy screen keeps toggle & auto-enable clickable, and disables lock-on-disconnect and mode switcher.
     look.privacy_screen = true;
     let hits_on = paint_hits(&more_menu_layout(&px, &st, &look, &PAL_DARK), &st);
     assert!(hits_on.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
     assert!(hits_on.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
     assert!(!hits_on.iter().any(|(a, _)| matches!(a, MonAction::ToggleLockOnDisconnect)));
+    assert!(!hits_on.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(false))));
+    assert!(!hits_on.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(true))));
 
     // Disallowed state disables toggle and hides auto-enable & lock-on-disconnect rows.
     look.privacy_allowed = false;
@@ -479,7 +515,11 @@ fn more_menu_exposes_privacy_and_lock_on_disconnect() {
     assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
     assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
     assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::ToggleLockOnDisconnect)));
-    assert!(hits_denied.iter().any(|(a, _)| matches!(a, MonAction::MoreOpenGuide)));
+    assert!(hits_denied.iter().any(|(a, _)| matches!(a, MonAction::MoreBackFromPrivacy)));
+
+    // Back returns to level 1 More menu.
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromPrivacy), None);
+    assert!(!st.more_privacy);
 }
 
 #[test]

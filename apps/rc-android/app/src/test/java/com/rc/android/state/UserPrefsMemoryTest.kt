@@ -68,6 +68,16 @@ class UserPrefsMemoryTest {
     }
 
     @Test
+    fun privacyPermissionAndNoticeNeverCarryOverToAnotherHost() {
+        assertFalse(RcUiState().privacyAllowed)
+        val next = RcUiState(privacyAllowed = true, privacyScreen = true, pendingPrivacy = false, privacyNotice = "host notice").withoutSession()
+        assertFalse(next.privacyAllowed)
+        assertFalse(next.privacyScreen)
+        assertEquals(null, next.pendingPrivacy)
+        assertEquals("", next.privacyNotice)
+    }
+
+    @Test
     fun deviceQualityPrefixIsStableAndTrimmed() {
         assertEquals("dev_abc123_", deviceQualityPrefix("abc123"))
         assertEquals("dev_abc123_", deviceQualityPrefix("  abc123  "))

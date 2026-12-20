@@ -31,10 +31,9 @@ pub struct PipeShared {
     #[cfg(windows)]
     pub(crate) read_only: bool,
     pub output: Arc<crate::video_tx::OutputFence>,
-    /// Only installed by the authorized, writable primary session.
-    #[cfg(windows)]
-    pub(crate) recover_private:
-        Option<Box<dyn Fn(&PipeShared, &str, u64, Instant, bool) -> anyhow::Result<bool> + Send + Sync>>,
+    /// Serializes background display restoration with interactive display operations so
+    /// `during_private_display_change` never makes `display_op_worker` see an odd generation.
+    pub(crate) display_op_lock: tokio::sync::Mutex<()>,
     #[cfg(windows)]
     pub(crate) privacy: Option<crate::privacy::PrivacyController>,
     #[cfg(windows)]
@@ -83,8 +82,7 @@ impl Default for PipeShared {
             #[cfg(windows)]
             read_only: true,
             output: Default::default(),
-            #[cfg(windows)]
-            recover_private: None,
+            display_op_lock: tokio::sync::Mutex::new(()),
             #[cfg(windows)]
             privacy: None,
             #[cfg(windows)]
