@@ -105,8 +105,10 @@ import java.lang.ref.WeakReference
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.util.UUID
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.collectLatest
@@ -298,6 +300,8 @@ internal fun RcUiState.withDecodedFrame(activeToken: Long, frameToken: Long, wid
     if (frameToken != activeToken) this
     else copy(hasFirstFrame = true, streamMeta = streamMeta.copy(width = width, height = height))
 
+data class ImeTargetEvent(val seq: Long, val field: Long)
+
 class RcViewModel : ViewModel(), NativeCallback {
     private val _ui = MutableStateFlow(RcUiState())
     val ui: StateFlow<RcUiState> = _ui.asStateFlow()
@@ -392,6 +396,32 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val pendingLiveVolume = AtomicInteger(-1)
     private val pendingLiveHostVolume = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
+    private val imeTargetEvents = MutableSharedFlow<ImeTargetEvent>()
+    val imeTargets = imeTargetEvents.asSharedFlow()
+
+    // Called on the UI thread only. Zero is reserved for the viewer's local route reset.
+    fun sendImeTapUp(): Long? {
+        val st = _ui.value
+        if (!appInForeground || st.layer != AppLayer.Fullscreen || st.sessionPhase != SessionPhase.Connected) return null
+        imeSeq = if (imeSeq == 0xffff_ffffL) 1L else imeSeq + 1
+        RcNative.nativeImeTapUp(sessionGen.get(), imeSeq)
+        return imeSeq
+    }
+
+    fun sendImeProbe(x: Float, y: Float): Long? {
+        val st = _ui.value
+        if (!appInForeground || st.layer != AppLayer.Fullscreen || st.sessionPhase != SessionPhase.Connected) return null
+        imeSeq = if (imeSeq >= Int.MAX_VALUE.toLong()) 1L else imeSeq + 1
+        RcNative.nativeImeProbe(sessionGen.get(), imeSeq.toInt(), x, y)
+        return imeSeq
+    }
+
+    override fun onImeTarget(sessionToken: Long, seq: Long, field: Long) {
+        if (sessionGen.get() != sessionToken) return
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            if (sessionGen.get() == sessionToken) imeTargetEvents.emit(ImeTargetEvent(seq, field))
+        }
+    }
 
     private var clipboardSync: ClipboardSyncManager? = null
 
@@ -1368,6 +1398,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             .putBoolean(FeedbackPrefs.KEY_SHOW_SCROLL_WHEEL, prefs.showScrollWheel)
             .putBoolean(FeedbackPrefs.KEY_SHOW_PAN_WHEEL, prefs.showPanWheel)
             .putBoolean(FeedbackPrefs.KEY_THREE_FINGER_AUTO_IME, prefs.threeFingerAutoIme)
+            .putBoolean(FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME, prefs.tapTextAutoIme)
             .apply()
     }
 
@@ -3231,6 +3262,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     companion object {
+        private var imeSeq = 0L // Main thread; survives ViewModel replacement in this process.
         // The Rust queue and its staging files survive activity teardown within this process.
         @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
         private val fileIo = Dispatchers.IO.limitedParallelism(2)

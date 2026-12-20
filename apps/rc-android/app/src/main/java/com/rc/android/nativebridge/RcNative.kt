@@ -29,6 +29,7 @@ interface NativeCallback {
     fun onCursorHidden(sessionToken: Long)
     fun onCursorMeta(sessionToken: Long, kind: Int)
     fun onCursorPos(sessionToken: Long, visible: Boolean, x: Int, y: Int)
+    fun onImeTarget(sessionToken: Long, seq: Long, field: Long)
     fun onRelativeMouse(sessionToken: Long, active: Boolean)
     fun onTouchCapability(sessionToken: Long, supported: Boolean)
     /** The host is a Mac: the session shows the Mac keyboard, shortcuts and controls. */
@@ -132,6 +133,8 @@ object RcNative {
     )
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)
+    external fun nativeImeTapUp(token: Long, seq: Long)
+    external fun nativeImeProbe(sessionId: Long, seq: Int, x: Float, y: Float)
     external fun nativeSendMouseButton(button: Int, down: Boolean)
     external fun nativeSendTouchFrame(words: IntArray)
     external fun nativeSendPen(

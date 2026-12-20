@@ -4,7 +4,11 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.PointerIcon as AndroidPointerIcon
 import android.view.Surface
 import android.view.ViewTreeObserver
@@ -99,6 +103,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
@@ -153,10 +158,12 @@ import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.StreamMeta
 import com.rc.android.model.TouchMode
+import com.rc.android.state.ImeTargetEvent
 import com.rc.android.state.RcViewModel
 import com.rc.android.video.GlVideoSurfaceView
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -258,6 +265,10 @@ fun FullscreenScreen(
     onUnlockNow: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
+    onImeTapUp: () -> Long? = { null },
+    onImeProbe: (Float, Float) -> Long? = { _, _ -> null },
+    imeTargets: SharedFlow<ImeTargetEvent>? = null,
+    onRegisterImeInvalidation: ((() -> Unit)?) -> Unit = {},
     onMouseDelta: (Int, Int) -> Unit = { _, _ -> },
     onReleaseAllInput: () -> Unit = {},
     externalMouseState: ExternalMouseState = remember { ExternalMouseState() },
@@ -303,6 +314,7 @@ fun FullscreenScreen(
     val config = LocalConfiguration.current
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val vm = viewModel<RcViewModel>()
     val cursorVisibility by remember(vm) {
         vm.cursorVisual.map { it.cursorVisible to it.cursorHiddenSeq }.distinctUntilChanged()
@@ -360,9 +372,11 @@ fun FullscreenScreen(
     var morphImeMode by remember { mutableStateOf(MorphImeMode.None) }
     var pcKeyboardOpen by remember { mutableStateOf(false) }
     var directImeView by remember { mutableStateOf<RemoteDirectImeView?>(null) }
+    var directImeShowToken by remember { mutableIntStateOf(0) }
+    val autoIme = remember { AutoIme() }
     fun discardBeforeRemoteClick() {
         if (morphImeMode == MorphImeMode.Direct) {
-            directImeView?.discardComposing(restartIme = false)
+            directImeView?.discardComposing(restartIme = autoIme.owner == null)
         }
     }
     var morphPosResetTick by remember { mutableIntStateOf(0) }
@@ -372,8 +386,42 @@ fun FullscreenScreen(
     var kbDraftField by remember { mutableStateOf(TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1))) }
     val morphCtx = LocalContext.current
     val hostComposeView = LocalView.current
+    val tapTextAutoImeEnabled = state.feedbackPrefs.tapTextAutoIme
+    DisposableEffect(autoIme, tapTextAutoImeEnabled) {
+        onRegisterImeInvalidation(if (tapTextAutoImeEnabled) autoIme::invalidate else null)
+        onDispose { onRegisterImeInvalidation(null) }
+    }
+    var barOpenedManually by remember { mutableStateOf(initialInputBarOpen) }
+    var draftShowRunnable by remember { mutableStateOf<Runnable?>(null) }
+
+    fun cancelPendingDraftShow() {
+        draftShowRunnable?.let { hostComposeView.removeCallbacks(it) }
+        draftShowRunnable = null
+    }
+
+    fun closeAutoIme(previous: AutoIme.Owner?) {
+        if (previous == null) return
+        cancelPendingDraftShow()
+        morphImeMode = MorphImeMode.None
+        if (previous.openedBar) inputBarOpen = false
+        directImeView?.discardComposing(restartIme = false)
+        directImeView?.hideKeyboard()
+        focusManager.clearFocus()
+        keyboardController?.hide()
+    }
+
+    fun resetAutoIme(clearDismissed: Boolean = true) {
+        val previous = autoIme.owner
+        autoIme.reset(clearDismissed)
+        closeAutoIme(previous)
+    }
+
     val sendNativeFrame by rememberUpdatedState(onTouchFrame)
     val currentFeedbackPrefs by rememberUpdatedState(state.feedbackPrefs)
+    val viewConfiguration = LocalViewConfiguration.current
+    val nativeTapTracker = remember(viewConfiguration.touchSlop) {
+        NativeTapTracker(touchSlopPx = viewConfiguration.touchSlop)
+    }
     val nativeInput = remember(hostComposeView) {
         NativeTouchInput(
             schedule = { hostComposeView.postOnAnimation(it) },
@@ -525,6 +573,7 @@ fun FullscreenScreen(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> gyroController.start()
                 Lifecycle.Event.ON_PAUSE -> {
+                    resetAutoIme()
                     cancelScrollFling()
                     gyroController.stop()
                     if (kbmOpen) kbmEngine.releaseAll(true)
@@ -661,13 +710,6 @@ fun FullscreenScreen(
         }
     }
     val morphFocusRequester = remember { FocusRequester() }
-    val keyboardController = LocalSoftwareKeyboardController.current
-    var draftShowRunnable by remember { mutableStateOf<Runnable?>(null) }
-
-    fun cancelPendingDraftShow() {
-        draftShowRunnable?.let { hostComposeView.removeCallbacks(it) }
-        draftShowRunnable = null
-    }
 
     fun forceShowDraftIme() {
         cancelPendingDraftShow()
@@ -699,6 +741,7 @@ fun FullscreenScreen(
     }
 
     fun closeInputBar() {
+        autoIme.manual()
         cancelPendingDraftShow()
         onMenuExpandedChange(false)
         inputBarOpen = false
@@ -711,6 +754,7 @@ fun FullscreenScreen(
     }
 
     fun openInputBar(withDirectIme: Boolean) {
+        autoIme.manual()
         cancelPendingDraftShow()
         onMenuExpandedChange(false)
         if (state.virtualGamepadOpen) onToggleVirtualGamepad(false)
@@ -719,12 +763,13 @@ fun FullscreenScreen(
             kbmEngine.releaseAll(true)
             onToggleVirtualKbm(false)
         }
+        barOpenedManually = true
         inputBarOpen = true
         pcKeyboardOpen = false
         if (withDirectIme) {
             morphImeMode = MorphImeMode.Direct
             imeEverShownForBar = false
-            directImeView?.showKeyboard()
+            directImeShowToken++
         } else {
             morphImeMode = MorphImeMode.None
         }
@@ -792,9 +837,11 @@ fun FullscreenScreen(
         // in the focus event itself, not on a later composition after new input could arrive.
         val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
             if (!focused) {
+                autoIme.invalidate()
                 cancelPendingTapAction.value?.invoke()
                 cancelScrollFling()
                 externalMouseActive = false
+                nativeTapTracker.cancel()
                 nativeInput.cancel()
                 modMachine.resetAfterGlobalRelease()
             }
@@ -1005,13 +1052,76 @@ fun FullscreenScreen(
     val nativeInteractive = nativeMode && !menuExpanded && !state.createDisplayOpen &&
         !state.virtualKbmOpen && !kbmEditing &&
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
+    val probeContext = state.feedbackPrefs.tapTextAutoIme && !state.hostMac &&
+        state.layer == AppLayer.Fullscreen && state.sessionPhase == SessionPhase.Connected &&
+        state.hasFirstFrame && !hasHardwareKeyboard && !externalMouseActive &&
+        !state.remoteRelativeMouse && gameMouse?.armed != true && !state.virtualGamepadOpen &&
+        !state.virtualKbmOpen && !menuExpanded && !state.createDisplayOpen && pendingKbmEnableAction == null &&
+        !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible && !transferScrimVisible(vm) &&
+        state.hintCode != HINT_NO_DISPLAY && state.hintCode != HINT_RDP && state.hintCode != HINT_MAC_PERMISSION
+    val canProbe by rememberUpdatedState {
+        probeContext && hostComposeView.hasWindowFocus() &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            !modMachine.hasActiveModifier() && !pcKeyboardOpen &&
+            (morphImeMode == MorphImeMode.None || autoIme.owner != null)
+    }
+    DisposableEffect(
+        state.activeDevice?.id,
+        state.currentMonitorIndex,
+        state.monitors.getOrNull(state.currentMonitorIndex)?.id,
+        state.activeWindow?.hwnd,
+        state.touchMode,
+        nativeMode,
+        state.sessionPhase,
+        state.layer,
+        state.virtualGamepadOpen,
+        state.virtualKbmOpen,
+        state.remoteRelativeMouse,
+        hasHardwareKeyboard,
+    ) {
+        onDispose { resetAutoIme() }
+    }
+    LaunchedEffect(state.feedbackPrefs.tapTextAutoIme) {
+        if (!state.feedbackPrefs.tapTextAutoIme) resetAutoIme(clearDismissed = true)
+    }
+    LaunchedEffect(probeContext) {
+        // A transient menu or tutorial is not evidence that the user left a dismissed field.
+        if (!probeContext) resetAutoIme(clearDismissed = false)
+    }
+    LaunchedEffect(imeTargets) {
+        imeTargets?.collect { event ->
+            if (event.seq == 0L) {
+                resetAutoIme()
+            } else if (canProbe()) {
+                val previous = autoIme.owner
+                val acceptedInput = autoIme.receive(event.seq, event.field, SystemClock.uptimeMillis(), inputBarOpen)
+                val owner = autoIme.owner
+                if (owner != null && previous == null) {
+                    cancelPendingDraftShow()
+                    if (owner.openedBar) barOpenedManually = false
+                    inputBarOpen = true
+                    pcKeyboardOpen = false
+                    morphImeMode = MorphImeMode.Direct
+                    imeEverShownForBar = false
+                    directImeShowToken++
+                } else if (acceptedInput && owner != null) {
+                    directImeShowToken++
+                } else if (owner == null) {
+                    closeAutoIme(previous)
+                }
+            }
+        }
+    }
     val currentImeTargetVisible by rememberUpdatedState(imeTargetVisible)
 
     val touchStreamAspect = if (state.streamMeta.width > 0 && state.streamMeta.height > 0) {
         state.streamMeta.width.toDouble() / state.streamMeta.height
     } else null
-    DisposableEffect(nativeInput, nativeInteractive, state.currentMonitorIndex, touchStreamAspect, videoContainerSize) {
-        onDispose { nativeInput.cancel() }
+    DisposableEffect(nativeInput, nativeTapTracker, nativeInteractive, state.currentMonitorIndex, touchStreamAspect, videoContainerSize) {
+        onDispose {
+            nativeTapTracker.cancel()
+            nativeInput.cancel()
+        }
     }
     var userAdjustedViewport by remember { mutableStateOf(false) }
     LaunchedEffect(nativeMode, state.activeWindow?.hwnd, state.currentMonitorIndex) {
@@ -1162,7 +1272,7 @@ fun FullscreenScreen(
     LaunchedEffect(morphImeMode, imeHasBottom) {
         if (morphImeMode == MorphImeMode.Direct) {
             snapshotFlow {
-                Offset(
+                autoIme.owner?.anchor ?: Offset(
                     if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX,
                     if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY,
                 )
@@ -1232,6 +1342,8 @@ fun FullscreenScreen(
         }
         onMouseButton(btn, down)
     }
+    val sendImeUp by rememberUpdatedState(onImeTapUp)
+    val sendImeProbe by rememberUpdatedState(onImeProbe)
     val currentOnPen by rememberUpdatedState(onPen)
     val currentOnWheel by rememberUpdatedState { delta: Int, horizontal: Boolean ->
         modMachine.promoteHeldModifiersForChord()
@@ -1443,6 +1555,12 @@ fun FullscreenScreen(
             onPanFling = ::startPanFling,
             hostCursor = hostCursor,
             currentState = { currentState },
+            imeGesture = { autoIme.interaction.takeIf { canProbe() } },
+            onConfirmedTapUp = { gesture, anchor ->
+                if (canProbe() && autoIme.confirm(gesture, anchor, SystemClock.uptimeMillis(), sendImeUp)) {
+                    heldMouseButtons = heldMouseButtons and 1.inv()
+                } else currentOnMouseButton(0, false)
+            },
             currentMenuExpanded = { currentMenuExpanded },
             onMenuExpandedChange = { currentOnMenuExpandedChange(it) },
             onExternalMouseActiveChange = { externalMouseActive = it },
@@ -1618,13 +1736,64 @@ fun FullscreenScreen(
                     .then(
                         if (nativeInteractive) {
                             Modifier.pointerInteropFilter { ev ->
-                                nativeInput.motion(ev, ::liveMapToStream).also { handled ->
-                                    if (handled && ev.actionMasked == android.view.MotionEvent.ACTION_DOWN &&
-                                        liveMapToStream(Offset(ev.x, ev.y), false) != null
-                                    ) {
-                                        gestureBridge.onCapsuleDimmed()
-                                    }
+                                val action = ev.actionMasked
+                                val downNorm = if (action == MotionEvent.ACTION_DOWN) {
+                                    liveMapToStream(Offset(ev.x, ev.y), false)
+                                } else {
+                                    null
                                 }
+                                when (action) {
+                                    MotionEvent.ACTION_DOWN -> {
+                                        val modMask = KeyEvent.META_ALT_MASK or KeyEvent.META_CTRL_MASK or
+                                            KeyEvent.META_META_MASK or KeyEvent.META_SHIFT_MASK
+                                        nativeTapTracker.onDown(
+                                            x = ev.x,
+                                            y = ev.y,
+                                            timeMs = ev.eventTime,
+                                            pointerCount = ev.pointerCount,
+                                            isFinger = ev.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
+                                                ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER,
+                                            hasModifiers = (ev.metaState and modMask) != 0,
+                                            norm = downNorm,
+                                            gesture = gestureBridge.imeGesture(),
+                                        )
+                                    }
+                                    MotionEvent.ACTION_MOVE -> nativeTapTracker.onMove(ev.x, ev.y, ev.pointerCount)
+                                    MotionEvent.ACTION_UP -> Unit
+                                    else -> nativeTapTracker.cancel()
+                                }
+                                val handled = nativeInput.motion(ev, ::liveMapToStream)
+                                if (handled) {
+                                    if (action == MotionEvent.ACTION_DOWN && downNorm != null) {
+                                        gestureBridge.onCapsuleDimmed()
+                                    } else if (action == MotionEvent.ACTION_UP) {
+                                        val canceled = Build.VERSION.SDK_INT >= 33 &&
+                                            (ev.flags and MotionEvent.FLAG_CANCELED) != 0
+                                        if (canceled) {
+                                            nativeTapTracker.cancel()
+                                        } else {
+                                            val tap = nativeTapTracker.onUp(
+                                                x = ev.x,
+                                                y = ev.y,
+                                                timeMs = ev.eventTime,
+                                                pointerCount = ev.pointerCount,
+                                                norm = liveMapToStream(Offset(ev.x, ev.y), true),
+                                            )
+                                            if (tap != null) {
+                                                lastTapNormX = tap.norm.x
+                                                lastTapNormY = tap.norm.y
+                                                if (canProbe()) {
+                                                    autoIme.confirm(tap.gesture, tap.norm, SystemClock.uptimeMillis()) {
+                                                        sendImeProbe(tap.norm.x, tap.norm.y)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    nativeTapTracker.cancel()
+                                }
+                                handled
                             }
                         } else {
                             Modifier
@@ -2369,6 +2538,7 @@ fun FullscreenScreen(
                     }
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        autoIme.manual()
                         val sc = morphCoords?.takeIf { it.isAttached } ?: return@awaitEachGesture
                         val downRoot = sc.localToRoot(down.position)
                         val isGrab = morphGrabRect?.contains(downRoot) == true
@@ -2466,6 +2636,7 @@ fun FullscreenScreen(
                     closeInputBar()
                 },
                 onBackToShortcuts = {
+                    autoIme.manual()
                     cancelPendingDraftShow()
                     // Wide takeover [⚡]: collapse back to shortcut single-row, hide IME, keep draft!
                     morphImeMode = MorphImeMode.None
@@ -2474,6 +2645,7 @@ fun FullscreenScreen(
                     keyboardController?.hide()
                 },
                 onFocusDraftInput = {
+                    autoIme.manual()
                     if (morphImeMode != MorphImeMode.Draft) {
                         imeSwitchSuppressUntilMs = SystemClock.uptimeMillis() + 450L
                         draftTapNonce++
@@ -2485,6 +2657,7 @@ fun FullscreenScreen(
                 },
                 onDraftFocusChanged = { focused ->
                     if (focused) {
+                        autoIme.manual()
                         if (morphImeMode != MorphImeMode.Draft) {
                             imeSwitchSuppressUntilMs = SystemClock.uptimeMillis() + 450L
                         }
@@ -2495,6 +2668,7 @@ fun FullscreenScreen(
                     }
                 },
                 onToggleDirectIme = {
+                    autoIme.manual()
                     cancelPendingDraftShow()
                     if (morphImeMode == MorphImeMode.Direct) {
                         morphImeMode = MorphImeMode.None
@@ -2510,7 +2684,7 @@ fun FullscreenScreen(
                         focusManager.clearFocus()
                         morphImeMode = MorphImeMode.Direct
                         imeEverShownForBar = false
-                        directImeView?.showKeyboard()
+                        directImeShowToken++
                     }
                 },
                 onSendDraft = { text, withEnter ->
@@ -2525,10 +2699,11 @@ fun FullscreenScreen(
                 onEmptyBackspace = {
                     onTapKey(Scan.BACKSPACE)
                 },
-                onHitShortcut = ::hitMorphShortcut,
+                onHitShortcut = { def -> autoIme.manual(); hitMorphShortcut(def) },
                 onModifierDown = ::pressModifier,
                 onModifierUp = ::releaseModifier,
                 onTogglePcKeyboard = {
+                    autoIme.manual()
                     pcKeyboardOpen = !pcKeyboardOpen
                     if (pcKeyboardOpen) {
                         cancelPendingDraftShow()
@@ -2547,11 +2722,11 @@ fun FullscreenScreen(
         }
 
         // Module 3: First-open MorphKeyboardBar spotlight tutorial
-        LaunchedEffect(inputBarOpen, menuExpanded, morphImeMode, imeShown, touchTutorialVisible, onboardingResetTick) {
-            if (inputBarOpen && !menuExpanded && morphImeMode == MorphImeMode.None && !imeShown && !touchTutorialVisible && !kbTutorialVisible) {
+        LaunchedEffect(inputBarOpen, barOpenedManually, menuExpanded, morphImeMode, imeShown, touchTutorialVisible, onboardingResetTick) {
+            if (barOpenedManually && inputBarOpen && !menuExpanded && morphImeMode == MorphImeMode.None && !imeShown && !touchTutorialVisible && !kbTutorialVisible) {
                 if (OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
                     delay(260L)
-                    if (inputBarOpen && !menuExpanded && morphImeMode == MorphImeMode.None && !imeShown && OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
+                    if (barOpenedManually && inputBarOpen && !menuExpanded && morphImeMode == MorphImeMode.None && !imeShown && OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
                         kbTutorialVisible = true
                     }
                 }
@@ -2628,14 +2803,17 @@ fun FullscreenScreen(
         val directImeListener = remember {
             object : RemoteDirectImeView.Listener {
                 override fun onCommitText(text: String, withEnter: Boolean) {
+                    autoIme.invalidate()
                     sendDraftToRemote(text, withEnter)
                 }
 
                 override fun onKey(scan: Int) {
+                    autoIme.invalidate()
                     modMachine.fireKey(scan)
                 }
 
                 override fun onModifierChordText(text: String) {
+                    autoIme.invalidate()
                     sendModifierChordText(text)
                 }
 
@@ -2669,10 +2847,17 @@ fun FullscreenScreen(
             },
             modifier = Modifier.size(1.dp),
         )
-        LaunchedEffect(directImeView, directOpen) {
+        val directWindowFocused = LocalWindowInfo.current.isWindowFocused
+        LaunchedEffect(directImeView, directOpen, directImeShowToken, directWindowFocused) {
             val view = directImeView ?: return@LaunchedEffect
-            if (directOpen && !view.hasFocus()) view.showKeyboard()
-            else if (!directOpen && view.hasFocus()) view.hideKeyboard()
+            if (directOpen) {
+                if (!view.isAttachedToWindow) withFrameNanos { }
+                if (directWindowFocused) {
+                    view.showKeyboard()
+                }
+            } else if (view.hasFocus()) {
+                view.hideKeyboard()
+            }
         }
         DisposableEffect(Unit) {
             onDispose { directImeView?.discardComposing(restartIme = false) }

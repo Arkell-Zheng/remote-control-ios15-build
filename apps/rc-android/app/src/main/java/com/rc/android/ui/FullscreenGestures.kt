@@ -21,6 +21,10 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.isAltPressed
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isMetaPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.isBackPressed
 import androidx.compose.ui.input.pointer.isForwardPressed
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -42,7 +46,77 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+internal data class NativeTap(val gesture: Long?, val norm: Offset)
+
+internal class NativeTapTracker(
+    private val touchSlopPx: Float,
+    private val maxDurationMs: Long = 300L,
+) {
+    private var armed = false
+    private var downX = 0f
+    private var downY = 0f
+    private var downTimeMs = 0L
+    private var downNorm = Offset.Zero
+    private var gesture: Long? = null
+
+    fun onDown(
+        x: Float,
+        y: Float,
+        timeMs: Long,
+        pointerCount: Int,
+        isFinger: Boolean,
+        hasModifiers: Boolean,
+        norm: Pair<Float, Float>?,
+        gesture: Long?,
+    ) {
+        if (pointerCount != 1 || !isFinger || hasModifiers || norm == null) {
+            cancel()
+            return
+        }
+        armed = true
+        downX = x
+        downY = y
+        downTimeMs = timeMs
+        downNorm = Offset(norm.first, norm.second)
+        this.gesture = gesture
+    }
+
+    fun onMove(x: Float, y: Float, pointerCount: Int) {
+        if (!armed) return
+        if (pointerCount != 1 || hypot(x - downX, y - downY) > touchSlopPx) {
+            cancel()
+        }
+    }
+
+    fun onUp(
+        x: Float,
+        y: Float,
+        timeMs: Long,
+        pointerCount: Int,
+        norm: Pair<Float, Float>?,
+    ): NativeTap? {
+        if (!armed) return null
+        val capturedGesture = gesture
+        val fallbackNorm = downNorm
+        val dx = x - downX
+        val dy = y - downY
+        val dt = timeMs - downTimeMs
+        cancel()
+        if (pointerCount != 1 || hypot(dx, dy) > touchSlopPx || dt !in 0L until maxDurationMs) {
+            return null
+        }
+        val finalNorm = norm?.let { Offset(it.first, it.second) } ?: fallbackNorm
+        return NativeTap(capturedGesture, finalNorm)
+    }
+
+    fun cancel() {
+        armed = false
+        gesture = null
+    }
+}
 
 internal class FullscreenGestureBridge(
     val scope: CoroutineScope,
@@ -51,6 +125,8 @@ internal class FullscreenGestureBridge(
     val doubleTapMaxDistPx: Float,
     val hostCursor: State<HostCursor>,
     val currentState: () -> RcUiState,
+    val imeGesture: () -> Long?,
+    val onConfirmedTapUp: (Long?, Offset) -> Unit,
     val currentMenuExpanded: () -> Boolean,
     val onMenuExpandedChange: (Boolean) -> Unit,
     val onExternalMouseActiveChange: (Boolean) -> Unit,
@@ -180,6 +256,8 @@ internal fun Modifier.trackpadGestureInput(
 ): Modifier = this.pointerInput(allowDirectMultiTouch, nativeInteractive, bridge.currentState().touchMode) {
         val touchSlop = viewConfiguration.touchSlop
         val dragMicroSlopPx = with(bridge.density) { 6.dp.toPx() }
+        var imeGesture: Long? = null
+        var pendingImeGesture: Long? = null
         var pendingTapJob: Job? = null
         var directEdgeJob: Job? = null
         var directEdgeDragPos = Offset.Zero
@@ -226,6 +304,8 @@ internal fun Modifier.trackpadGestureInput(
             densityScale = bridge.density.density,
             callbacks = object : TrackpadCallbacks {
                 override fun onCancelScrollFling() = bridge.onCancelScrollFling()
+                override fun confirmedTapUp(nx: Float, ny: Float) =
+                    bridge.onConfirmedTapUp(pendingImeGesture, Offset(nx, ny))
                 override fun currentCursor(): Pair<Float, Float> {
                     ensureCursorVisible()
                     return bridge.cursorNormX() to bridge.cursorNormY()
@@ -296,6 +376,7 @@ internal fun Modifier.trackpadGestureInput(
                 }
                 override fun schedulePendingTapFlush(token: Long, delayMs: Long) {
                     pendingTapJob?.cancel()
+                    pendingImeGesture = imeGesture
                     pendingTapJob = bridge.scope.launch {
                         delay(delayMs)
                         trackpadCtrl.onPendingTapTimeout(token)
@@ -318,6 +399,11 @@ internal fun Modifier.trackpadGestureInput(
             override fun zoomScale() = bridge.zoomScale()
             override fun onPanFling(velocity: Offset) = bridge.onPanFling(velocity)
             override fun onPinchEnded() = bridge.onPinchEnded()
+            override fun confirmedTapUp(pos: Offset) {
+                val anchor = bridge.liveMapToStream(pos, false)
+                if (anchor == null) bridge.onMouseButton(0, false)
+                else bridge.onConfirmedTapUp(imeGesture, Offset(anchor.first, anchor.second))
+            }
             override fun onMouseTo(pos: Offset) = moveDirectMouseTo(pos)
             override fun sendMouseButton(button: Int, down: Boolean) {
                 bridge.onMouseButton(button, down)
@@ -395,6 +481,11 @@ internal fun Modifier.trackpadGestureInput(
     try {
         suspend fun AwaitPointerEventScope.handleGesture(firstDown: PointerInputChange) {
             if (firstDown.type == PointerType.Mouse || (nativeInteractive && firstDown.type == PointerType.Touch)) return
+            // Latch before touching the picture dismisses a manually opened Draft.
+            val mods = currentEvent.keyboardModifiers
+            imeGesture = if (firstDown.type == PointerType.Touch && !mods.isAltPressed && !mods.isCtrlPressed &&
+                !mods.isMetaPressed && !mods.isShiftPressed
+            ) bridge.imeGesture() else null
             val st = bridge.currentState()
             firstDown.consume()
             bridge.onCancelLongPressRing()

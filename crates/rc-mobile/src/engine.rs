@@ -676,6 +676,7 @@ impl Callback for DesktopCallback {
         on_cursor_use(session_token: u64, id: i32);
         on_cursor_hidden(session_token: u64);
         on_cursor_meta(session_token: u64, kind: i32);
+        on_ime_target(token: u64, seq: u32, field: u32);
         on_cursor_pos(session_token: u64, visible: bool, x: i32, y: i32);
         on_relative_mouse(session_token: u64, active: bool);
         on_touch_capability(token: u64, supported: bool);
@@ -2322,6 +2323,22 @@ impl Engine {
     pub fn send_mouse_button(&self, button: u8, down: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::MouseButton { button, down });
+        }
+    }
+
+    pub fn ime_tap_up(&self, token: u64, seq: u32) {
+        if seq == 0 { return; }
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.token == token) {
+            s.send_input(Msg::ImeTapUp { seq });
+        }
+    }
+
+    pub fn ime_probe(&self, token: u64, seq: u32, x: f32, y: f32) {
+        if seq == 0 || !x.is_finite() || !y.is_finite() { return; }
+        let x = (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let y = (y.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.token == token) {
+            s.send_input(Msg::ImeProbe { seq, x, y });
         }
     }
 

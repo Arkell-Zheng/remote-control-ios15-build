@@ -108,6 +108,7 @@ data class FeedbackPrefs(
     val showScrollWheel: Boolean = true,
     val showPanWheel: Boolean = true,
     val threeFingerAutoIme: Boolean = true,
+    val tapTextAutoIme: Boolean = false,
 ) {
     fun hasHoldCueWarning(): Boolean =
         (!trackpadHoldRing && trackpadHaptic == HapticLevel.OFF) ||
@@ -126,6 +127,7 @@ data class FeedbackPrefs(
         KEY_SHOW_SCROLL_WHEEL to showScrollWheel.toString(),
         KEY_SHOW_PAN_WHEEL to showPanWheel.toString(),
         KEY_THREE_FINGER_AUTO_IME to threeFingerAutoIme.toString(),
+        KEY_TAP_TEXT_AUTO_IME to tapTextAutoIme.toString(),
     )
 
     companion object {
@@ -142,6 +144,7 @@ data class FeedbackPrefs(
         const val KEY_SHOW_SCROLL_WHEEL = "show_scroll_wheel"
         const val KEY_SHOW_PAN_WHEEL = "show_pan_wheel"
         const val KEY_THREE_FINGER_AUTO_IME = "three_finger_auto_ime"
+        const val KEY_TAP_TEXT_AUTO_IME = "tap_text_auto_ime"
 
         fun fromPrefReader(
             readBool: (String, Boolean) -> Boolean,
@@ -159,6 +162,7 @@ data class FeedbackPrefs(
             showScrollWheel = readBool(KEY_SHOW_SCROLL_WHEEL, true),
             showPanWheel = readBool(KEY_SHOW_PAN_WHEEL, true),
             threeFingerAutoIme = readBool(KEY_THREE_FINGER_AUTO_IME, true),
+            tapTextAutoIme = readBool(KEY_TAP_TEXT_AUTO_IME, false),
         )
 
         fun fromPrefMap(map: Map<String, String?>): FeedbackPrefs = fromPrefReader(
