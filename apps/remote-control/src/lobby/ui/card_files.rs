@@ -197,6 +197,8 @@ pub(crate) fn take_drop(ui: &Ui, rect: egui::Rect) -> Vec<PathBuf> {
 }
 
 pub(super) type PickResult = std::sync::mpsc::Receiver<Result<Vec<PathBuf>>>;
+#[cfg(win_mac_desktop)]
+pub(super) type SavePickResult = std::sync::mpsc::Receiver<Result<Option<PathBuf>>>;
 
 pub(super) fn start_picker(ui: &Ui, folder: bool) -> PickResult {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -208,6 +210,29 @@ pub(super) fn start_picker(ui: &Ui, folder: bool) -> PickResult {
         let result = pick(folder, owner);
         #[cfg(not(windows))]
         let result = pick(folder);
+        let _ = tx.send(result);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// Shows a native Save dialog and writes `content` atomically on the worker thread so the UI never blocks.
+#[cfg(win_mac_desktop)]
+pub(super) fn start_save_text(ui: &Ui, default_name: &str, content: String) -> SavePickResult {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ui.ctx().clone();
+    let default_name = default_name.to_owned();
+    #[cfg(windows)]
+    let owner = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() }.0 as isize;
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        let picked = pick_save(&default_name, owner);
+        #[cfg(target_os = "macos")]
+        let picked = pick_save(&default_name);
+        let result = picked.and_then(|opt| match opt {
+            Some(path) => crate::store::write_atomic(&path, content.as_bytes()).map(|()| Some(path)),
+            None => Ok(None),
+        });
         let _ = tx.send(result);
         ctx.request_repaint();
     });
@@ -287,6 +312,66 @@ pub(crate) fn pick(folder: bool) -> Result<Vec<PathBuf>> {
     let text = std::str::from_utf8(&output.stdout)?;
     let paths = text.strip_suffix('\n').unwrap_or(text);
     Ok(paths.split("//").filter(|s| !s.is_empty()).map(PathBuf::from).collect())
+}
+
+#[cfg(windows)]
+fn pick_save(default_name: &str, owner: isize) -> Result<Option<PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{
+        core::{HSTRING, w},
+        Win32::{
+            Foundation::{ERROR_CANCELLED, HWND},
+            System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+            UI::Shell::{
+                Common::COMDLG_FILTERSPEC, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT,
+                FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+            },
+        },
+    };
+
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = (|| -> Result<_> {
+            let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            dlg.SetOptions(dlg.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_OVERWRITEPROMPT)?;
+            let filters = [
+                COMDLG_FILTERSPEC { pszName: w!("Markdown (*.md)"), pszSpec: w!("*.md") },
+                COMDLG_FILTERSPEC { pszName: w!("All files (*.*)"), pszSpec: w!("*.*") },
+            ];
+            let _ = dlg.SetFileTypes(&filters);
+            let _ = dlg.SetDefaultExtension(w!("md"));
+            dlg.SetFileName(&HSTRING::from(default_name))?;
+            if let Err(e) = dlg.Show((owner != 0).then_some(HWND(owner as *mut _))) {
+                if e.code() == ERROR_CANCELLED.to_hresult() {
+                    return Ok(None);
+                }
+                return Err(e.into());
+            }
+            let p = dlg.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(OsString::from_wide(p.as_wide()));
+            CoTaskMemFree(Some(p.0.cast()));
+            Ok(Some(path))
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_save(default_name: &str) -> Result<Option<PathBuf>> {
+    let script = r#"
+        function run(args) {
+            const app = Application.currentApplication();
+            app.includeStandardAdditions = true;
+            try {
+                return JSON.stringify(app.chooseFileName({defaultName: args[0]}).toString());
+            } catch(e) { if (e.errorNumber === -128) return "null"; throw e; }
+        }
+    "#;
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", script, default_name]).output()?;
+    ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 #[cfg(test)]

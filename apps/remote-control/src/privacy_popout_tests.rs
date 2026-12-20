@@ -73,9 +73,10 @@ async fn issue34_loopback_child_is_scoped_to_one_authenticated_parent() {
             assert_eq!(id, "B");
             Ok(())
         };
+        let mut _child = None;
         p.admit_with_topology(&child_owner, id, Some(&token), validate_fixture, |private| {
             assert_eq!(private, Some(("A", had_physical)));
-            private_fixture::scoped_child(&child_conn, &child_owner, id, private, sh.clone());
+            _child = Some(private_fixture::scoped_child(&child_conn, &child_owner, id, private, sh.clone()));
         }).unwrap();
         assert_eq!(p.protected_display().as_deref(), Some("A"));
         assert_eq!(sh.monitors.active_id().as_deref(), Some("B"));
@@ -86,9 +87,10 @@ async fn issue34_loopback_child_is_scoped_to_one_authenticated_parent() {
         assert!(main.close_reason().is_none());
         p.end_popout_parent(parent_conn.stable_id());
         assert!(sh.stop.load(Ordering::Acquire));
+        let expected = if had_physical { proto::CLOSE_PRIVACY_REBIND } else { proto::CLOSE_DISPLAY_UNAVAILABLE };
         let reason = popout.closed().await;
         assert!(matches!(reason, iroh::endpoint::ConnectionError::ApplicationClosed(ref ac)
-            if ac.error_code.into_inner() == u64::from(proto::CLOSE_DISPLAY_UNAVAILABLE)));
+            if ac.error_code.into_inner() == u64::from(expected)));
         assert!(p.admit_with_topology(&child_owner, id, Some(&token), validate_fixture, |_| panic!("stale grant")).is_err());
         assert!(main.close_reason().is_none());
     }).await.expect("loopback test timed out");

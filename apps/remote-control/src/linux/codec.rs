@@ -324,14 +324,50 @@ impl Encoder {
     }
 }
 
-/// Tightly packed I420. FFmpeg's three source strides need not be equal.
+#[repr(C)]
+struct RawPicture {
+    frame: *mut c_void,
+    free_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+    data: [*const u8; 3],
+    linesize: [c_int; 3],
+}
+
+/// Owned decoded I420 AVFrame with direct plane pointers and linesizes (zero-copy).
 pub struct Picture {
+    frame: NonNull<c_void>,
+    free_fn: unsafe extern "C" fn(*mut c_void),
+    data: [*const u8; 3],
+    strides: [u32; 3],
     pub width: u32,
     pub height: u32,
-    pub y: Vec<u8>,
-    pub u: Vec<u8>,
-    pub v: Vec<u8>,
     pub full_range: bool,
+}
+
+// FFmpeg AVFrame buffers are refcounted and safe to read or release on another thread;
+// Picture is uniquely owned and never mutated after decode.
+unsafe impl Send for Picture {}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        unsafe { (self.free_fn)(self.frame.as_ptr()) }
+    }
+}
+
+impl Picture {
+    /// Returns `(plane_bytes, bytes_per_row)` for plane `idx` (0=Y, 1=U, 2=V).
+    pub fn plane(&self, idx: usize) -> (&[u8], u32) {
+        let h = if idx == 0 { self.height } else { self.height.div_ceil(2) } as usize;
+        let stride = self.strides[idx];
+        let len = (stride as usize) * h;
+        // SAFETY: `self.frame` owns the AVFrame whose plane holds at least `stride * h` bytes.
+        let bytes = unsafe { slice::from_raw_parts(self.data[idx], len) };
+        (bytes, stride)
+    }
+
+    /// Returns `[(y, y_stride), (u, u_stride), (v, v_stride)]`.
+    pub fn planes(&self) -> [(&[u8], u32); 3] {
+        [self.plane(0), self.plane(1), self.plane(2)]
+    }
 }
 
 pub struct Decoder {
@@ -355,13 +391,46 @@ impl Decoder {
         }
         dimensions(w as u32, h as u32)?;
         let (width, height) = (w as u32, h as u32);
-        let chroma = (width.div_ceil(2) * height.div_ceil(2)) as usize;
-        let mut y = vec![0; (width * height) as usize];
-        let mut u = vec![0; chroma];
-        let mut v = vec![0; chroma];
-        // Dimensions came from the same live AVFrame; copy before decoding again.
-        unsafe { rc_codec_copy(codec, y.as_mut_ptr(), u.as_mut_ptr(), v.as_mut_ptr()) };
-        Ok(Some(Picture { width, height, y, u, v, full_range: full != 0 }))
+        let mut raw = RawPicture {
+            frame: ptr::null_mut(),
+            free_fn: None,
+            data: [ptr::null(); 3],
+            linesize: [0; 3],
+        };
+        // Detach the decoded AVFrame into Picture without copying plane bytes.
+        unsafe {
+            rc_codec_copy(
+                codec,
+                (&mut raw as *mut RawPicture).cast::<u8>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+        }
+        let frame = NonNull::new(raw.frame)
+            .ok_or_else(|| anyhow!("FFmpeg decode: failed to detach AVFrame"))?;
+        let free_fn = raw
+            .free_fn
+            .ok_or_else(|| anyhow!("FFmpeg decode: missing AVFrame free helper"))?;
+        let cw = width.div_ceil(2);
+        let plane_widths = [width, cw, cw];
+        let mut strides = [0u32; 3];
+        for i in 0..3 {
+            let ls = raw.linesize[i];
+            if raw.data[i].is_null() || ls < plane_widths[i] as i32 {
+                unsafe { free_fn(frame.as_ptr()) };
+                bail!("FFmpeg decode: invalid I420 plane {i} (linesize {ls})");
+            }
+            strides[i] = ls as u32;
+        }
+        Ok(Some(Picture {
+            frame,
+            free_fn,
+            data: raw.data,
+            strides,
+            width,
+            height,
+            full_range: full != 0,
+        }))
     }
 }
 
@@ -377,11 +446,18 @@ pub(crate) fn selftest() -> Result<()> {
     let packet = encoder.encode(&frame)?;
     let picture = decoder.decode(&packet.data)?
         .ok_or_else(|| anyhow!("H.264 selftest: missing first picture"))?;
+    let plane_ok = |idx: usize, pw: usize, ph: usize, expected: u8| {
+        let (data, stride) = picture.plane(idx);
+        data.chunks_exact(stride as usize)
+            .take(ph)
+            .all(|row| row[..pw].iter().all(|value| value.abs_diff(expected) <= 5))
+    };
     ensure!(
         (picture.width, picture.height) == (64, 64)
             && !picture.full_range
-            && [(&picture.y, 63), (&picture.u, 102), (&picture.v, 240)]
-                .iter().all(|(plane, expected)| plane.iter().all(|value| value.abs_diff(*expected) <= 5)),
+            && plane_ok(0, 64, 64, 63)
+            && plane_ok(1, 32, 32, 102)
+            && plane_ok(2, 32, 32, 240),
         "H.264 selftest: expected 64x64 limited-range BT.709 red"
     );
     Ok(())
@@ -428,9 +504,16 @@ mod tests {
         check_idr(&first);
         let p = dec.decode(&first.data)?.expect("the first frame must not be delayed");
         assert_eq!((p.width, p.height, p.full_range), (130, 74, false));
-        assert_eq!((p.y.len(), p.u.len(), p.v.len()), (130 * 74, 65 * 37, 65 * 37));
-        for (plane, value) in [(&p.y, 63), (&p.u, 102), (&p.v, 240)] {
-            assert!(plane.iter().all(|x| x.abs_diff(value) <= 5), "expected limited BT.709 red");
+        for (idx, pw, ph, value) in [(0, 130, 74, 63), (1, 65, 37, 102), (2, 65, 37, 240)] {
+            let (plane, stride) = p.plane(idx);
+            assert!(stride as usize >= pw);
+            assert_eq!(plane.len(), stride as usize * ph);
+            assert!(
+                plane
+                    .chunks_exact(stride as usize)
+                    .all(|row| row[..pw].iter().all(|x| x.abs_diff(value) <= 5)),
+                "expected limited BT.709 red on plane {idx}"
+            );
         }
         let next = enc.encode(&frame)?;
         assert!(!next.key);

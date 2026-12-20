@@ -26,8 +26,8 @@ use egui::{Color32, TextureFilter, TextureId, TextureOptions, TextureWrapMode, V
 use egui_winit::winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{DeviceEvent, DeviceId, ElementState, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    event::{ElementState, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy},
     keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
     window::{Theme, Window, WindowId},
 };
@@ -1979,17 +1979,6 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
         }
     }
 
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        let Some(host) = self.host.as_mut() else {
-            return;
-        };
-        if let DeviceEvent::MouseMotion { delta } = event
-            && host.egui_state.on_mouse_motion(delta)
-        {
-            host.schedule_repaint(Instant::now());
-        }
-    }
-
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(host) = self.host.as_mut() else {
             return;
@@ -2053,6 +2042,10 @@ where
     F: FnOnce(&egui::Context, HWND) -> A,
 {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().context("EventLoop::build")?;
+    // Disable winit's process-wide Raw Input registration for keyboard/mouse:
+    // on Windows 11, coexisting with in-process viewer windows breaks the
+    // viewer's WH_KEYBOARD_LL hook delivery and collides with game_mouse Raw Input.
+    event_loop.listen_device_events(DeviceEvents::Never);
     let proxy = event_loop.create_proxy();
     let mut runner = Runner { cfg, proxy, init: Some(init), host: None, init_err: None };
     event_loop.run_app(&mut runner).context("EventLoop::run_app")?;

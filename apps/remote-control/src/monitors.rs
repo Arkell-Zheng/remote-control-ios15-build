@@ -7,7 +7,7 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -117,7 +117,7 @@ impl Selection {
         if let Ok(i) = private_index(&s.list, &id) {
             s.current = i;
         } else {
-            s.list.clear();
+            s.list = Arc::default();
             s.current = 0;
         }
         s.private_id = Some(id);
@@ -153,7 +153,7 @@ impl Selection {
             return Err(DisplayUnavailable.into());
         }
         if old == candidate.id {
-            if s.warp_factory.is_some() { s.switch = true; return Ok(true); }
+            if s.is_warp { s.switch = true; return Ok(true); }
             return Ok(false);
         }
         let bound = Arc::new(AtomicBool::new(false));
@@ -364,13 +364,72 @@ struct State {
     bind_receipt: Option<Arc<AtomicBool>>,
     guarded_primary: bool,
     /// The displays when the capture was last opened, and the streamed one.
-    list: Vec<MonitorDesc>,
+    list: Arc<[MonitorDesc]>,
     current: usize,
     /// The capture loop should reopen on the wanted display.
     switch: bool,
     checked: Option<Instant>,
-    warp_factory: Option<IDXGIFactory1>,
+    factory: Option<IDXGIFactory1>,
+    is_warp: bool,
+    topology_worker: Option<TopologyWorker>,
     vdisp: Option<VirtualDisplayManager>,
+}
+
+// The worker owns no Selection lock. Its result belongs to the exact roster that
+// was sampled: a late response cannot reopen a newer capture or affect a privacy pin.
+#[derive(Default)]
+struct TopologyMailbox {
+    job: Option<(Arc<[MonitorDesc]>, Option<VirtualDisplayManager>)>,
+    changed: Option<Arc<[MonitorDesc]>>,
+    stop: bool,
+}
+
+struct TopologyWorker {
+    mailbox: Arc<(Mutex<TopologyMailbox>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TopologyWorker {
+    fn start() -> Self {
+        let mailbox = Arc::new((Mutex::new(TopologyMailbox::default()), Condvar::new()));
+        let worker = mailbox.clone();
+        let thread = std::thread::spawn(move || {
+            let (lock, wake) = &*worker;
+            loop {
+                let mut state = wake.wait_while(lock.lock().unwrap(), |s| !s.stop && s.job.is_none()).unwrap();
+                if state.stop { return; }
+                let (list, vdisp) = state.job.take().unwrap();
+                drop(state);
+                if vdisp.as_ref().is_some_and(|m| m.is_attaching()) { continue; }
+                match enumerate(vdisp.as_ref()) {
+                    Ok((found, _)) if found.iter().map(|f| &f.desc).ne(list.iter()) => {
+                        lock.lock().unwrap().changed = Some(list);
+                    }
+                    Ok(_) => {}
+                    Err(e) => log!("display topology check failed: {e:#}"),
+                }
+            }
+        });
+        Self { mailbox, thread: Some(thread) }
+    }
+
+    fn request(&self, list: Arc<[MonitorDesc]>, vdisp: Option<VirtualDisplayManager>) {
+        let (lock, wake) = &*self.mailbox;
+        lock.lock().unwrap().job = Some((list, vdisp));
+        wake.notify_one();
+    }
+
+    fn changed(&self, list: &Arc<[MonitorDesc]>) -> bool {
+        self.mailbox.0.lock().unwrap().changed.take().is_some_and(|sample| Arc::ptr_eq(&sample, list))
+    }
+}
+
+impl Drop for TopologyWorker {
+    fn drop(&mut self) {
+        self.mailbox.0.lock().unwrap().stop = true;
+        self.mailbox.1.notify_one();
+        self.thread.take().unwrap().join().expect("display topology worker panicked");
+    }
 }
 
 impl State {
@@ -382,14 +441,15 @@ impl State {
     // menu refresh can hide the isolation loss from the capture loop.
     fn private_lost(&mut self) {
         self.switch = false;
-        self.list.clear();
+        self.list = Arc::default();
         self.current = 0;
     }
 }
 
 struct Found {
     desc: MonitorDesc,
-    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    // Identity only; never dereference an HMONITOR obtained on the probe thread.
+    monitor: usize,
     factory: IDXGIFactory1,
     adapter: IDXGIAdapter1,
     output: IDXGIOutput1,
@@ -453,9 +513,14 @@ fn is_attaching_unregistered_output(
             .any(|n| n.eq_ignore_ascii_case(name))
 }
 
+#[cfg(test)]
+std::thread_local! { static NORMAL_ENUMERATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
 /// Displays attached to the desktop: physical displays first (left-to-right),
 /// followed by our managed virtual displays ordered by slot.
 fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<(Vec<Found>, Vec<ActivePath>)> {
+    #[cfg(test)]
+    NORMAL_ENUMERATIONS.set(NORMAL_ENUMERATIONS.get() + 1);
     let paths = vdisplay::active_path_snapshot();
     let vlist = vdisp.map(|m| match &paths {
         Ok((paths, _)) => m.list_live_with_paths(paths),
@@ -506,47 +571,46 @@ fn enumerate_outputs(vlist: &[crate::vdisplay::VirtualDisplayInfo], paths: &[Act
                         j += 1;
                         continue;
                     }
-                    let queried_hz = query_refresh_hz(&name);
                     let path = ActivePath::unique(paths, &name);
                     let physical_id = if vd.is_none() { path.and_then(ActivePath::physical_id) } else { None };
                     let (dpi_percent, dpi_min_percent, dpi_max_percent) = path
                         .filter(|_| vd.is_some() || physical_id.is_some()).and_then(ActivePath::dpi).unwrap_or_default();
-                    let desc = if let Some(vd) = vd {
-                        MonitorDesc {
-                            name,
-                            id: vd.id.clone(),
-                            dpi_percent, dpi_min_percent, dpi_max_percent,
-                            x: r.left,
-                            y: r.top,
-                            width: (r.right - r.left).max(0) as u32,
-                            height: (r.bottom - r.top).max(0) as u32,
-                            primary: r.left == 0 && r.top == 0,
-                            rotation: rotation_degrees(d.Rotation),
-                            hz: if vd.hz > 0 { vd.hz } else { queried_hz },
-                            is_virtual: true,
-                            kind: vd.kind.to_wire(),
-                            slot: vd.slot,
-                        }
-                    } else {
-                        MonitorDesc {
-                            id: physical_id.unwrap_or_else(|| name.clone()),
-                            dpi_percent, dpi_min_percent, dpi_max_percent,
-                            name,
-                            x: r.left,
-                            y: r.top,
-                            width: (r.right - r.left).max(0) as u32,
-                            height: (r.bottom - r.top).max(0) as u32,
-                            primary: r.left == 0 && r.top == 0,
-                            rotation: rotation_degrees(d.Rotation),
-                            hz: queried_hz,
-                            is_virtual: false,
-                            kind: VDISP_KIND_NONE,
-                            slot: 0,
-                        }
+                    let (id, hz, is_virtual, kind, slot) = match vd {
+                        Some(vd) => (
+                            vd.id.clone(),
+                            if vd.hz > 0 { vd.hz } else { query_refresh_hz(&name) },
+                            true,
+                            vd.kind.to_wire(),
+                            vd.slot,
+                        ),
+                        None => (
+                            physical_id.unwrap_or_else(|| name.clone()),
+                            query_refresh_hz(&name),
+                            false,
+                            VDISP_KIND_NONE,
+                            0,
+                        ),
+                    };
+                    let desc = MonitorDesc {
+                        id,
+                        name,
+                        x: r.left,
+                        y: r.top,
+                        width: (r.right - r.left).max(0) as u32,
+                        height: (r.bottom - r.top).max(0) as u32,
+                        primary: r.left == 0 && r.top == 0,
+                        rotation: rotation_degrees(d.Rotation),
+                        hz,
+                        is_virtual,
+                        kind,
+                        slot,
+                        dpi_percent,
+                        dpi_min_percent,
+                        dpi_max_percent,
                     };
                     found.push(Found {
                         desc,
-                        monitor: d.Monitor,
+                        monitor: d.Monitor.0 as usize,
                         factory: factory.clone(),
                         adapter: adapter.clone(),
                         output: output.cast()?,
@@ -648,7 +712,7 @@ pub fn probe(sel: &Selection) -> Vec<MonitorDesc> {
         };
         s.current = i;
     }
-    s.list = list.clone();
+    s.list = list.clone().into();
     s.checked = Some(Instant::now());
     list
 }
@@ -752,11 +816,11 @@ fn apply_refreshed_list(sel: &Selection, paths: &[ActivePath], list: Vec<Monitor
         // Enumeration and driver naming may settle at different times. Keep the
         // last all-virtual roster and its indices, but require a fresh capture check.
         s.switch = true;
-        return Msg::Monitors { list: s.list.clone(), current: s.current as u8 };
+        return Msg::Monitors { list: s.list.to_vec(), current: s.current as u8 };
     }
     let prev_id = s.list.get(s.current).map(|m| m.id.clone());
-    let list_changed = s.list != list;
-    s.list = list.clone();
+    let list_changed = s.list.as_ref() != list.as_slice();
+    s.list = list.clone().into();
     s.checked = Some(Instant::now());
     let selected = match s.private_id.as_deref() {
         Some(id) => private_index(&s.list, id).ok().map(|i| (i, false)),
@@ -810,17 +874,53 @@ fn enumerate_private(vd: Option<&VirtualDisplayManager>, id: &str) -> Result<Vec
     Ok(found)
 }
 
+/// One normal-primary selection pass. Never used as a private capture witness.
+pub(crate) struct DisplaySnapshot { found: Vec<Found>, paths: Vec<ActivePath> }
+
+impl DisplaySnapshot {
+    pub(crate) fn read(vd: Option<&VirtualDisplayManager>) -> Result<Self> {
+        let read = || enumerate(vd).map(|(found, paths)| Self { found, paths });
+        // A driver attach otherwise asks for a second set of CCD paths to hide its
+        // not-yet-registered outputs. Take the snapshot only on stable topology.
+        match vd { Some(mgr) => mgr.with_stable_topology(read), None => read() }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.found.len()
+    }
+
+    pub(crate) fn roster(&self) -> Vec<MonitorDesc> {
+        self.found.iter().map(|f| f.desc.clone()).collect()
+    }
+
+    pub(crate) fn selects_physical(&self, wanted: &str) -> bool {
+        let roster = self.roster();
+        choose(&roster, (!wanted.is_empty()).then_some(wanted), &self.paths)
+            .is_some_and(|(i, gone)| !gone && !roster[i].is_virtual
+                && ActivePath::unique(&self.paths, &roster[i].name).is_some_and(|p| !p.placeholder))
+    }
+}
+
 /// Opens the display to stream, reusing `cached_gpu` when the target display is
 /// driven by the same graphics adapter (saves ~120-200 ms of D3D11 device creation
 /// when switching between monitors on the same GPU).
 pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(IDXGIOutput1, RECT, Option<Arc<AtomicBool>>)> {
+    open_snapshot(sel, cached_gpu, None)
+}
+
+pub(crate) fn open_snapshot(sel: &Selection, cached_gpu: &mut Option<Gpu>, snapshot: Option<DisplaySnapshot>)
+    -> Result<(IDXGIOutput1, RECT, Option<Arc<AtomicBool>>)> {
     let (vdisp, private_id, bind_receipt) = {
         let s = sel.0.lock().unwrap();
         (s.vdisp.clone(), s.private_id.clone(), s.bind_receipt.clone())
     };
     let displays = match &private_id {
         Some(id) => enumerate_private(vdisp.as_ref(), id).map(|found| (found, Vec::new())),
-        None => enumerate(vdisp.as_ref()),
+        None => match snapshot {
+            Some(s) if !sel.is_detached() && !switch_pending(sel)
+                && s.found.first().is_none_or(|f| unsafe { f.factory.IsCurrent().as_bool() }) => Ok((s.found, s.paths)),
+            _ => enumerate(vdisp.as_ref()),
+        },
     };
     let mut s = sel.0.lock().unwrap();
     if !s.same_pin(private_id.as_deref(), bind_receipt.as_ref()) {
@@ -849,7 +949,7 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
         choose(&list, s.wanted_id.as_deref(), &paths)
     };
     let Some((i, gone)) = selected else {
-        s.list.clear();
+        s.list = Arc::default();
         s.current = 0;
         s.switch = false;
         s.checked = Some(Instant::now());
@@ -862,7 +962,7 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
             list[i].name
         );
     }
-    if s.list != list {
+    if s.list.as_ref() != list.as_slice() {
         for (n, m) in list.iter().enumerate() {
             log!(
                 "display {}/{}: {} ({}) {}x{}@{} at ({}, {}){}{}{}",
@@ -889,16 +989,19 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
         bottom: m.y + m.height as i32,
     };
     log!("streaming display {}/{} ({})", i + 1, list.len(), m.name);
-    let reprobe = s.switch || s.list != list;
-    let warp_factory = s.warp_factory.clone();
-    s.list = list;
+    let reprobe = s.switch || s.list.as_ref() != list.as_slice();
+    let previous_factory = s.factory.clone();
+    s.list = list.into();
     s.current = i;
     s.switch = false;
     s.checked = Some(Instant::now());
     drop(s);
 
     let f = found.swap_remove(i);
-    if !output_matches(unsafe { f.output.GetDesc()? }, &f.desc.name, Some(f.monitor)) {
+    let live_desc = unsafe { f.output.GetDesc()? };
+    if !output_matches(live_desc, &f.desc.name, Some(windows::Win32::Graphics::Gdi::HMONITOR(f.monitor as _)))
+        || live_desc.DesktopCoordinates != rect || rotation_degrees(live_desc.Rotation) != f.desc.rotation
+    {
         log!("capture: output detached or its name/monitor handle changed");
         if sel.is_detached() || private_id.is_some() {
             return Err(anyhow::Error::new(DisplayUnavailable).context("open:output_mismatch"));
@@ -906,7 +1009,7 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
         return Err(anyhow::Error::msg(DisplayPending));
     }
     unsafe {
-        let reprobe = reprobe || warp_factory.is_some_and(|factory| !factory.IsCurrent().as_bool());
+        let reprobe = reprobe || previous_factory.is_some_and(|factory| !factory.IsCurrent().as_bool());
         let target_luid = f.adapter.GetDesc1()?.AdapterLuid;
         let can_reuse = cached_gpu.as_ref().is_some_and(|g| {
             g.target_luid == target_luid && !(g.is_warp && reprobe)
@@ -914,10 +1017,11 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
         });
         if !can_reuse {
             let gpu = Gpu::new_or_warp(f.adapter)?;
-            let factory = gpu.is_warp.then_some(f.factory);
-            let _old = std::mem::replace(&mut sel.0.lock().unwrap().warp_factory, factory);
             *cached_gpu = Some(gpu);
         }
+        let mut s = sel.0.lock().unwrap();
+        s.is_warp = cached_gpu.as_ref().unwrap().is_warp;
+        s.factory = Some(f.factory);
         Ok((f.output, rect, bind_receipt))
     }
 }
@@ -1055,13 +1159,18 @@ pub(crate) fn restore_all_physical_dpi(file: &Path) -> Result<Option<crate::desk
 pub fn message(sel: &Selection) -> Msg {
     let s = sel.0.lock().unwrap();
     Msg::Monitors {
-        list: s.list.clone(),
+        list: s.list.to_vec(),
         current: s.current as u8,
     }
 }
 
 /// Snapshot of the current displays list.
 pub fn snapshot(sel: &Selection) -> Vec<MonitorDesc> {
+    sel.0.lock().unwrap().list.to_vec()
+}
+
+/// Shared snapshot of the current displays list without cloning `MonitorDesc` entries.
+pub fn snapshot_arc(sel: &Selection) -> Arc<[MonitorDesc]> {
     sel.0.lock().unwrap().list.clone()
 }
 
@@ -1098,7 +1207,7 @@ pub fn select(sel: &Selection, index: u8) -> Result<bool> {
         .is_some_and(|m| m.id == target.id && m.name == target.name);
     if already_streaming {
         s.wanted_id = Some(target.id);
-        if s.warp_factory.is_some() { s.switch = true; return Ok(true); }
+        if s.is_warp { s.switch = true; return Ok(true); }
         return Ok(false);
     }
     s.wanted_id = Some(target.id);
@@ -1124,29 +1233,33 @@ pub enum ReopenCheck {
 pub fn should_reopen(sel: &Selection) -> ReopenCheck {
     let (vdisp, verify_source) = {
         let mut s = sel.0.lock().unwrap();
-        if s.switch { return ReopenCheck::Changed; }
-        if s.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) { return ReopenCheck::None; }
-        s.checked = Some(Instant::now());
-        if s.warp_factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool()) {
+        if s.switch || s.factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool()) {
             return ReopenCheck::Changed;
         }
-        let verify = if s.private_id.is_some() {
-            Some(s.list.get(s.current).map(|m| m.name.clone()).unwrap_or_default())
-        } else { None };
-        (s.vdisp.clone(), verify)
+        if s.private_id.is_none() && s.topology_worker.as_ref().is_some_and(|w| w.changed(&s.list)) {
+            return ReopenCheck::Changed;
+        }
+        if s.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) { return ReopenCheck::None; }
+        s.checked = Some(Instant::now());
+        if s.private_id.is_none() {
+            let (list, vdisp) = (s.list.clone(), s.vdisp.clone());
+            s.topology_worker.get_or_insert_with(TopologyWorker::start).request(list, vdisp);
+            return ReopenCheck::None;
+        }
+        (s.vdisp.clone(), s.list.get(s.current).map(|m| m.name.clone()).unwrap_or_default())
     };
     // A clone can change CCD topology while leaving DXGI's display list unchanged.
-    if let Some(name) = &verify_source && let Err(reason) = sel.verify_private_output_reason(name) {
+    if let Err(reason) = sel.verify_private_output_reason(&verify_source) {
         return ReopenCheck::PrivateSourceLost(reason);
     }
     if vdisp.as_ref().is_some_and(|m| m.is_attaching()) {
         return ReopenCheck::None;
     }
     let Ok((found, _)) = enumerate(vdisp.as_ref()) else {
-        return if verify_source.is_some() { ReopenCheck::Changed } else { ReopenCheck::None };
+        return ReopenCheck::Changed;
     };
     let s = sel.0.lock().unwrap();
-    let changed = found.len() != s.list.len() || found.iter().zip(&s.list).any(|(f, m)| f.desc != *m);
+    let changed = found.len() != s.list.len() || found.iter().zip(s.list.iter()).any(|(f, m)| f.desc != *m);
     if changed {
         log!("displays changed ({} now)", found.len());
         ReopenCheck::Changed
@@ -1166,6 +1279,24 @@ pub fn cycle(current: usize, count: usize, step: i32) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires an active Windows monitor and D3D device"]
+    fn live_primary_snapshot_opens_once_and_cannot_authorize_private_capture() -> Result<()> {
+        let initial = NORMAL_ENUMERATIONS.get();
+        let snapshot = DisplaySnapshot::read(None)?;
+        anyhow::ensure!(!snapshot.found.is_empty(), "no active Windows display");
+        let sel = Selection::default();
+        let mut gpu = None;
+        let (output, rect, _) = open_snapshot(&sel, &mut gpu, Some(snapshot))?;
+        assert_eq!(rect, unsafe { output.GetDesc()? }.DesktopCoordinates);
+        assert_eq!(NORMAL_ENUMERATIONS.get() - initial, 1);
+        let snapshot = DisplaySnapshot::read(None)?;
+        sel.protect("missing-private-display".into(), false);
+        let error = open_snapshot(&sel, &mut gpu, Some(snapshot)).unwrap_err();
+        assert!(error.is::<DisplayUnavailable>());
+        Ok(())
+    }
+
     use super::*;
     use crate::proto::VDISP_KIND_TEMP;
 
@@ -1269,7 +1400,7 @@ mod tests {
     fn issue68_detached_retry_requires_the_committed_pin_not_a_pending_request() {
         let sel = Selection::detached("a".into());
         assert_eq!(sel.detached_output(), None);
-        sel.0.lock().unwrap().list = vec![vmon("DISPLAY1", "a", 1)];
+        sel.0.lock().unwrap().list = vec![vmon("DISPLAY1", "a", 1)].into();
         assert_eq!(sel.detached_output(), Some(("a".into(), "DISPLAY1".into())));
         sel.protect_sibling("a", "main", "owner", true);
         assert_eq!(sel.detached_output(), Some(("a".into(), "DISPLAY1".into())));
@@ -1390,7 +1521,7 @@ mod tests {
         let sel = Selection::default();
         let left = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
         let primary = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        sel.0.lock().unwrap().list = vec![mon("A", 0, true), mon("B", -1920, false)];
+        sel.0.lock().unwrap().list = vec![mon("A", 0, true), mon("B", -1920, false)].into();
         assert!(sel.touch_output_ready(primary, false));
         assert!(select(&sel, 1).unwrap());
         assert!(!sel.touch_output_ready(primary, false)); // Before capture starts opening.
@@ -1408,7 +1539,7 @@ mod tests {
         assert_eq!(sel.active_id().as_deref(), Some("uuid-B"));
         {
             let mut s = sel.0.lock().unwrap();
-            s.list = vec![a.clone(), b.clone()];
+            s.list = vec![a.clone(), b.clone()].into();
             s.current = 1;
         }
         // Detached window freely switches to display A.
@@ -1581,7 +1712,7 @@ mod tests {
     #[test]
     fn select_checks_the_index() {
         let sel = Selection::default();
-        sel.0.lock().unwrap().list = vec![mon("A", 0, true), mon("B", 1920, false)];
+        sel.0.lock().unwrap().list = vec![mon("A", 0, true), mon("B", 1920, false)].into();
         assert!(!select(&sel, 0).unwrap(), "already streamed");
         assert!(select(&sel, 2).is_err());
         assert!(!sel.0.lock().unwrap().switch);
@@ -1595,7 +1726,7 @@ mod tests {
         let sel = Selection::default();
         {
             let mut s = sel.0.lock().unwrap();
-            s.list = vec![mon("A", 0, true), vmon("V1", "uuid-1", 1)];
+            s.list = vec![mon("A", 0, true), vmon("V1", "uuid-1", 1)].into();
             s.current = 0;
             s.wanted_id = Some("A".into());
             s.switch = false;
@@ -1615,7 +1746,7 @@ mod tests {
         // Closing the currently streamed virtual display falls back to primary and reopens.
         {
             let mut s = sel.0.lock().unwrap();
-            s.list = vec![mon("A", 0, true), vmon("V1", "uuid-1", 1)];
+            s.list = vec![mon("A", 0, true), vmon("V1", "uuid-1", 1)].into();
             s.current = 1;
             s.wanted_id = Some("uuid-1".into());
             s.switch = false;
@@ -1624,6 +1755,18 @@ mod tests {
         assert!(matches!(msg, Msg::Monitors { ref list, current: 0 } if list.len() == 1));
         assert!(switch_pending(&sel));
         assert_eq!(sel.0.lock().unwrap().wanted_id, None);
+    }
+
+    #[test]
+    fn late_worker_result_is_tied_to_the_open_roster() {
+        let worker = TopologyWorker::start();
+        let opened: Arc<[MonitorDesc]> = vec![mon("A", 0, true)].into();
+        let reopened: Arc<[MonitorDesc]> = opened.to_vec().into();
+        worker.mailbox.0.lock().unwrap().changed = Some(opened.clone());
+        assert!(!worker.changed(&reopened));
+        worker.mailbox.0.lock().unwrap().changed = Some(opened.clone());
+        assert!(worker.changed(&opened));
+        assert!(!worker.changed(&opened));
     }
 
     #[test]

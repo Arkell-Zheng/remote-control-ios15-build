@@ -43,6 +43,9 @@ pub struct Vp {
     vp: ID3D11VideoProcessor,
     pub input: (u32, u32),
     pub output: (u32, u32),
+    vp_ov: Option<(usize, ID3D11VideoProcessorOutputView)>,
+    vp_ivs: Vec<(usize, u32, u64, ID3D11VideoProcessorInputView)>,
+    draw: u64,
 }
 
 impl Vp {
@@ -78,7 +81,7 @@ impl Vp {
                 Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } },
             };
             vctx.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
-            Ok(Vp { vdev, vctx, en, vp, input, output })
+            Ok(Vp { vdev, vctx, en, vp, input, output, vp_ov: None, vp_ivs: Vec::new(), draw: 0 })
         }
     }
 
@@ -108,6 +111,10 @@ impl Vp {
     /// Pre-built views for a fixed `(src, slice) -> dst` pair (such as the host
     /// capture loop), avoiding per-frame COM view creation/destruction.
     pub fn make_views(&self, src: &ID3D11Texture2D, slice: u32, dst: &ID3D11Texture2D) -> Result<VpViews> {
+        Ok(VpViews { iv: self.make_input_view(src, slice)?, ov: self.make_output_view(dst)? })
+    }
+
+    fn make_input_view(&self, src: &ID3D11Texture2D, slice: u32) -> Result<ID3D11VideoProcessorInputView> {
         unsafe {
             let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
@@ -120,7 +127,12 @@ impl Vp {
             self.vdev
                 .CreateVideoProcessorInputView(src, &self.en, &iv_desc, Some(&mut iv))
                 .context("CreateVideoProcessorInputView")?;
-            let iv = iv.context("no input view")?;
+            iv.context("no input view")
+        }
+    }
+
+    fn make_output_view(&self, dst: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorOutputView> {
+        unsafe {
             let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
@@ -129,12 +141,35 @@ impl Vp {
             self.vdev
                 .CreateVideoProcessorOutputView(dst, &self.en, &ov_desc, Some(&mut ov))
                 .context("CreateVideoProcessorOutputView")?;
-            let ov = ov.context("no output view")?;
-            Ok(VpViews { iv, ov })
+            ov.context("no output view")
         }
     }
 
     pub fn blt_views(&self, views: &VpViews, dest: RECT) -> Result<()> {
+        self.blit(&views.iv, &views.ov, dest)
+    }
+
+    /// Viewer frames cycle through decoder surfaces; retaining a view pins its texture identity.
+    pub fn blt_cached(&mut self, src: &ID3D11Texture2D, slice: u32, dst: &ID3D11Texture2D, dest: RECT) -> Result<()> {
+        self.draw += 1;
+        self.vp_ivs.retain(|v| self.draw - v.2 < 64);
+        let key = src.as_raw() as usize;
+        let at = if let Some(i) = self.vp_ivs.iter().position(|v| (v.0, v.1) == (key, slice)) {
+            self.vp_ivs[i].2 = self.draw;
+            i
+        } else {
+            let iv = self.make_input_view(src, slice)?;
+            self.vp_ivs.push((key, slice, self.draw, iv));
+            self.vp_ivs.len() - 1
+        };
+        let out = dst.as_raw() as usize;
+        if self.vp_ov.as_ref().is_none_or(|(k, _)| *k != out) {
+            self.vp_ov = Some((out, self.make_output_view(dst)?));
+        }
+        self.blit(&self.vp_ivs[at].3, &self.vp_ov.as_ref().expect("set above").1, dest)
+    }
+
+    fn blit(&self, iv: &ID3D11VideoProcessorInputView, ov: &ID3D11VideoProcessorOutputView, dest: RECT) -> Result<()> {
         unsafe {
             let src_rect = RECT { left: 0, top: 0, right: self.input.0 as i32, bottom: self.input.1 as i32 };
             let full = RECT { left: 0, top: 0, right: self.output.0 as i32, bottom: self.output.1 as i32 };
@@ -143,10 +178,10 @@ impl Vp {
             self.vctx.VideoProcessorSetOutputTargetRect(&self.vp, true, Some(&full));
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(views.iv.clone())),
+                pInputSurface: ManuallyDrop::new(Some(iv.clone())),
                 ..Default::default()
             };
-            let r = self.vctx.VideoProcessorBlt(&self.vp, &views.ov, 0, std::slice::from_ref(&stream));
+            let r = self.vctx.VideoProcessorBlt(&self.vp, ov, 0, std::slice::from_ref(&stream));
             ManuallyDrop::drop(&mut stream.pInputSurface);
             r.context("VideoProcessorBlt")
         }

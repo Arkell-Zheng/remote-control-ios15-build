@@ -14,6 +14,14 @@ class QrCodeExtractTest {
         assertEquals(conn, extractValidRcCode("code: $conn"))
     }
 
+    @Test fun roomCodesAreDistinctBoundedTokens() {
+        val code = "rcet1:eyJuIjoiYSIsInMiOiJiIiwicCI6WyJ0Y3A6Ly94OjEiXX0"
+        assertEquals(code, extractValidRcCode(code))
+        assertNull(extractValidRcCode(code + "="))
+        assertNull(extractValidRcCode("rcet1:" + "a".repeat(507)))
+        assertNull(extractValidRcCode("rcet1:broken rc1q8zk3vd6n2w4h7p9xj5c9t4m8r6a2L"))
+    }
+
     @Test fun rejectsNonRemoteControlQrPayloads() {
         assertNull(extractValidRcCode(null))
         assertNull(extractValidRcCode(""))

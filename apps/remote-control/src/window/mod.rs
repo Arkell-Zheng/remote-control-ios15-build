@@ -73,8 +73,8 @@ pub use displays::{
 #[allow(unused_imports)]
 pub use input::{
     HOOK_TEST_MARK, captured, disconnect, enable_lock_keys, gamepad_focus_state, lock_keys_enabled,
-    release_mouse_capture, release_remote_keys, request_game_mouse, send_chord, send_sas,
-    set_inject_loop_guard,
+    release_mouse_capture, release_remote_keys, remote_can_unlock, request_game_mouse, request_manual_unlock,
+    send_chord, send_sas, set_inject_loop_guard, set_remote_lock_state,
 };
 pub use placement::{fullscreen, initial_client_size, toggle_fullscreen};
 
@@ -86,7 +86,7 @@ use detached::{
 use displays::{active_display_label, current_monitor_wh};
 #[allow(unused_imports)]
 use input::{
-    SKIP_UP, active, bump_gamepad_resync, button, capture, clear_router, deactivate, install_hook, key,
+    active, bump_gamepad_resync, button, capture, clear_router, deactivate, install_hook, key,
     lock_keys_pending, mouse_down_outside_picture, mouse_move, outside, release, release_on_focus_loss,
     releasing_capture, remove_hook, set_focused, should_release_mouse_capture, skip_button_up, sync_lock_keys,
     to_stream,
@@ -164,37 +164,26 @@ impl WindowState {
     }
 }
 
-static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
-
 pub(crate) fn invalidate_absolute_position() {
-    if let Some(s) = STATE.get() {
+    let win = current_instance();
+    if let Some(s) = win.state.get() {
         s.invalidate_absolute_position();
     }
 }
 
 pub(crate) fn reset_pointer_and_drain(drain: impl FnOnce()) {
-    let mut position = STATE.get().map(|s| s.last_pos.lock().unwrap());
+    let win = current_instance();
+    let mut position = win.state.get().map(|s| s.last_pos.lock().unwrap());
     if let Some(last) = &mut position {
         **last = None;
     }
     drain();
 }
 
-static WINDOW: AtomicIsize = AtomicIsize::new(0);
-/// The picture: a child window below the title bar (all of the window in full screen).
-static PICTURE: AtomicIsize = AtomicIsize::new(0);
-#[cfg(feature = "preview")]
-static PREVIEW_MODE: AtomicBool = AtomicBool::new(false);
-/// True once DXGI `Presenter` has presented at least one video frame into `PICTURE`.
-/// Until then, `picture_proc` paints a clean dark canvas in `WM_PAINT` so the
-/// uninitialized child window never shows solid white or lets background windows bleed through.
-static HAS_FRAME: AtomicBool = AtomicBool::new(false);
-/// Callback invoked on `WM_SIZE` to wake the render thread immediately.
-static RESIZE_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
-
 #[cfg(feature = "preview")]
 pub fn set_preview_mode() {
-    PREVIEW_MODE.store(true, Ordering::Relaxed);
+    let win = current_instance();
+    win.preview_mode.store(true, Ordering::Relaxed);
 }
 
 /// The host's cursor changed.
@@ -208,60 +197,74 @@ const WM_APP_GAME_MOUSE: u32 = WM_APP + 5;
 const WM_APP_LOCK_KEYS: u32 = WM_APP + 6;
 const WM_APP_PICK_MONITOR: u32 = WM_APP + 7;
 const WM_APP_SESSION_SHORTCUT: u32 = WM_APP + 8;
+const WM_APP_REVEAL: u32 = WM_APP + 9;
 
 // Shared registered-message and profile contract with the lobby tray.
 use crate::hotkeys::win as hotkey_win;
 const BOSS_HIDDEN_PROP: PCWSTR = w!("remote-control.boss-hidden");
-static PROFILE_HASH: OnceLock<usize> = OnceLock::new();
+#[derive(Default)]
+struct ViewerProfile {
+    identity: OnceLock<(usize, std::path::PathBuf)>,
+    hotkeys: RwLock<crate::hotkeys::Hotkeys>,
+    boss_available: AtomicBool,
+}
+pub(crate) struct WindowUi {
+    pub(crate) boss_show: Cell<Option<(SHOW_WINDOW_CMD, bool)>>,
+    pending_reveal: Cell<Option<(bool, bool)>>,
+    pub(crate) start_fullscreen_after_boss: Cell<bool>,
+}
 
-static HOTKEY_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
-static HOTKEYS: LazyLock<RwLock<crate::hotkeys::Hotkeys>> =
-    LazyLock::new(|| RwLock::new(crate::hotkeys::Hotkeys::default()));
-static BOSS_HIDDEN: AtomicBool = AtomicBool::new(false);
-static BOSS_AVAILABLE: AtomicBool = AtomicBool::new(false);
-thread_local! {
-    static BOSS_SHOW: Cell<Option<(SHOW_WINDOW_CMD, bool)>> = const { Cell::new(None) };
-    static START_FULLSCREEN_AFTER_BOSS: Cell<bool> = const { Cell::new(false) };
+impl WindowUi {
+    pub(crate) fn new() -> Self {
+        Self {
+            boss_show: Cell::new(None),
+            pending_reveal: Cell::new(None),
+            start_fullscreen_after_boss: Cell::new(false),
+        }
+    }
 }
 
 pub(crate) fn init_hotkeys(key: &std::path::Path) {
-    let _ = HOTKEY_PATH.set(crate::store::settings_path(key));
-    let _ = PROFILE_HASH.set(hotkey_win::profile_hash(key));
+    let win = current_instance();
+    let _ = win.profile.identity.set((hotkey_win::profile_hash(key), crate::store::settings_path(key)));
     refresh_boss_available();
     reload_hotkeys();
 }
 
 pub(super) fn refresh_boss_available() {
-    let available = PROFILE_HASH
-        .get()
-        .copied()
-        .is_some_and(|hash| hotkey_win::find_tray_window(hash).is_some());
-    BOSS_AVAILABLE.store(available, Ordering::Relaxed);
+    let win = current_instance();
+    let available = win.profile.identity.get().is_some_and(|(hash, _)| hotkey_win::find_tray_window(*hash).is_some());
+    win.profile.boss_available.store(available, Ordering::Relaxed);
 }
 
 pub(crate) fn boss_available() -> bool {
-    BOSS_AVAILABLE.load(Ordering::Relaxed)
+    current_instance().profile.boss_available.load(Ordering::Relaxed)
 }
 
 fn reload_hotkeys() {
     refresh_boss_available();
-    if let Some(path) = HOTKEY_PATH.get() {
-        let next = crate::store::Settings::load(path).hotkeys;
-        *HOTKEYS.write().unwrap() = next;
+    let win = current_instance();
+    if let Some((_, path)) = win.profile.identity.get() {
+        let next = match crate::store::Settings::load_read_only(path) {
+            Ok(settings) => settings.hotkeys,
+            Err(e) => { crate::log!("viewer hotkeys: {e:#}"); return; }
+        };
+        *win.profile.hotkeys.write().unwrap() = next;
         if game_mouse::active() { show_title(hwnd()); } else { crate::toolbar::refresh(); }
     }
 }
 
 pub(crate) fn viewer_hotkeys() -> crate::hotkeys::Hotkeys {
-    *HOTKEYS.read().unwrap()
+    *current_instance().profile.hotkeys.read().unwrap()
 }
 
 pub(crate) fn boss_hidden() -> bool {
-    BOSS_HIDDEN.load(Ordering::Relaxed)
+    let win = current_instance();
+    win.boss_hidden.load(Ordering::Relaxed)
 }
 
 fn starting_boss_hidden() -> bool {
-    let hash = PROFILE_HASH.get().copied().unwrap_or_default();
+    let hash = current_instance().profile.identity.get().map_or(0, |p| p.0);
     let hidden = |hwnd| unsafe { !GetPropW(hwnd, BOSS_HIDDEN_PROP).is_invalid() };
     if let Some(tray) = hotkey_win::find_tray_window(hash) {
         return hidden(tray);
@@ -271,7 +274,7 @@ fn starting_boss_hidden() -> bool {
 }
 
 fn ask_tray_to_toggle_boss() {
-    let hash = PROFILE_HASH.get().copied().unwrap_or_default();
+    let hash = current_instance().profile.identity.get().map_or(0, |p| p.0);
     let msg = hotkey_win::wm_boss_toggle();
     if msg != 0 && let Some(tray) = hotkey_win::find_tray_window(hash)
         && let Err(err) = unsafe { PostMessageW(Some(tray), msg, WPARAM(0), LPARAM(hash as isize)) }
@@ -293,7 +296,9 @@ fn set_boss_window_prop(hwnd: HWND, hidden: bool) {
 }
 
 fn sync_boss_window(hwnd: HWND, hidden: bool) {
-    if BOSS_HIDDEN.swap(hidden, Ordering::Relaxed) == hidden {
+    let win = current_instance();
+    let native_ctx = ui_ctx();
+    if win.boss_hidden.swap(hidden, Ordering::Relaxed) == hidden {
         return;
     }
     invalidate_absolute_position();
@@ -301,7 +306,7 @@ fn sync_boss_window(hwnd: HWND, hidden: bool) {
     if hidden {
         if unsafe { IsWindowVisible(hwnd).as_bool() } {
             let command = if unsafe { IsIconic(hwnd).as_bool() } { SW_SHOWMINNOACTIVE } else { SW_SHOWNA };
-            BOSS_SHOW.set(Some((command, unsafe { GetForegroundWindow() == hwnd })));
+            native_ctx.local.boss_show.set(Some((command, unsafe { GetForegroundWindow() == hwnd })));
             release_on_focus_loss();
             remove_hook();
             release_mouse_capture();
@@ -314,10 +319,10 @@ fn sync_boss_window(hwnd: HWND, hidden: bool) {
         }
     } else {
         crate::audio::config::set_boss_muted(false);
-        if let Some((command, focus)) = BOSS_SHOW.take() {
+        if let Some((command, focus)) = native_ctx.local.boss_show.take() {
             unsafe {
                 let _ = ShowWindow(hwnd, command);
-                if START_FULLSCREEN_AFTER_BOSS.take() {
+                if native_ctx.local.start_fullscreen_after_boss.take() {
                     toggle_fullscreen_on_ui(hwnd);
                 }
                 if focus && command != SW_SHOWMINNOACTIVE {
@@ -329,19 +334,21 @@ fn sync_boss_window(hwnd: HWND, hidden: bool) {
     crate::toolbar::refresh();
 }
 
-
 pub fn mark_frame_shown() {
-    HAS_FRAME.store(true, Ordering::Release);
+    let win = current_instance();
+    win.has_frame.store(true, Ordering::Release);
     game_mouse::replay_hint();
 }
 
 /// Registers a callback invoked on `WM_SIZE` to wake the render thread immediately.
 pub fn set_resize_wake(cb: Arc<dyn Fn() + Send + Sync>) {
-    *RESIZE_WAKE.lock().unwrap() = Some(cb);
+    let win = current_instance();
+    *win.resize_wake.lock().unwrap() = Some(cb);
 }
 
 pub fn try_send_ctrl(msg: Msg) -> bool {
-    STATE.get().is_some_and(|s| s.ctrl.send(msg).is_ok())
+    let win = current_instance();
+    win.state.get().is_some_and(|s| s.ctrl.send(msg).is_ok())
 }
 
 pub fn send_ctrl(msg: Msg) {
@@ -349,22 +356,26 @@ pub fn send_ctrl(msg: Msg) {
 }
 
 pub fn is_closed() -> bool {
-    STATE.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
+    let win = current_instance();
+    win.state.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
 }
 
 /// The picture's window (null before and after).
 pub fn picture() -> HWND {
-    HWND(PICTURE.load(Ordering::Relaxed) as *mut _)
+    let win = current_instance();
+    HWND(win.picture.load(Ordering::Relaxed) as *mut _)
 }
 
 fn hwnd() -> HWND {
-    HWND(WINDOW.load(Ordering::Relaxed) as *mut _)
+    let win = current_instance();
+    HWND(win.window.load(Ordering::Relaxed) as *mut _)
 }
 
 /// The host's name, as the title bar shows it. In a detached display window,
 /// appends the currently streamed display name so it tracks display switches.
 pub fn name() -> String {
-    let base = STATE.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default();
+    let win = current_instance();
+    let base = win.state.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default();
     if game_mouse::active() {
         return format!("{base} · {}", game_mouse::how_to_leave());
     }
@@ -378,7 +389,8 @@ pub fn name() -> String {
 
 /// Sets the title, with the capture state in front.
 fn set_title(hwnd: HWND, title: &str) {
-    if let Some(s) = STATE.get() {
+    let win = current_instance();
+    if let Some(s) = win.state.get() {
         *s.title.lock().unwrap() = title.to_string();
     }
     show_title(hwnd);
@@ -394,17 +406,20 @@ fn show_title(hwnd: HWND) {
 
 /// Keyboard and mouse may go to the host (not watching only).
 pub fn input() -> bool {
-    STATE.get().is_some_and(|s| s.input)
+    let win = current_instance();
+    win.state.get().is_some_and(|s| s.input)
 }
 
 /// Closes the session window (any thread).
 pub fn close() {
     unsafe {
-        let _ = PostMessageW(Some(hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
+        let hwnd = hwnd();
+        if !hwnd.is_invalid() { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); }
     }
 }
 
 fn send(m: Msg) {
+    let win = current_instance();
     // A low-level keyboard callback can preempt the posted connection-ready message.
     if matches!(m, Msg::Key { .. }) && lock_keys_pending() {
         sync_lock_keys();
@@ -412,7 +427,7 @@ fn send(m: Msg) {
     if game_mouse::active() {
         game_mouse::flush();
     }
-    if let Some(s) = STATE.get()
+    if let Some(s) = win.state.get()
         && s.input
     {
         game_mouse::record_sent(&m);
@@ -423,10 +438,20 @@ fn send(m: Msg) {
 /// Opens the window with a picture of `client` pixels under the title bar;
 /// returns the picture's window, which the render thread draws into.
 pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Result<HWND> {
-    if STATE.set(state).is_err() {
-        bail!("only one session window per process");
+    let win = PRIMARY.clone();
+    win.bind_sessions(crate::quality::current(), crate::audio::config::current())?;
+    BOUND.set(Some(win));
+    open_on_ui(state, title, client, true)
+}
+
+fn open_on_ui(state: Arc<WindowState>, title: &str, client: (u32, u32), show: bool) -> Result<HWND> {
+    let win = current_instance();
+    let native_ctx = ui_ctx();
+    if native_ctx.owner.set(win.clone()).is_err() { bail!("UI thread already owns a viewer"); }
+    if win.state.set(state).is_err() {
+        bail!("this viewer instance already owns a window");
     }
-    HAS_FRAME.store(false, Ordering::Release);
+    win.has_frame.store(false, Ordering::Release);
     unsafe {
         let inst = GetModuleHandleW(None)?;
         // One copy of the name: `is_session_window` tells this program's windows
@@ -478,9 +503,18 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
             Some(inst.into()),
             None,
         )?;
-        WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+        struct Opening(HWND);
+        impl Drop for Opening {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe { let _ = DestroyWindow(self.0); }
+                }
+            }
+        }
+        let mut opening = Opening(hwnd);
+        win.window.store(hwnd.0 as isize, Ordering::Release);
         init_window_props(hwnd);
-        if let Some(&hash) = PROFILE_HASH.get() {
+        if let Some(&(hash, _)) = win.profile.identity.get() {
             hotkey_win::set_window_profile(hwnd, hash);
             reload_hotkeys();
         }
@@ -498,12 +532,12 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
             Some(inst.into()),
             None,
         )?;
-        PICTURE.store(pic.0 as isize, Ordering::Relaxed);
+        win.picture.store(pic.0 as isize, Ordering::Relaxed);
         // Coloured while still hidden, so the wrong frame tone never flashes.
         theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
         theme::system_corners(hwnd);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-        crate::toolbar::create(hwnd);
+        crate::toolbar::try_create(hwnd)?;
         place_picture(hwnd);
         set_title(hwnd, title);
         // A window popped out of another one opens only once it is connected,
@@ -512,24 +546,41 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         // whatever the user is doing by then.
         let starts_hidden = starting_boss_hidden();
         if starts_hidden {
-            BOSS_HIDDEN.store(true, Ordering::Relaxed);
+            win.boss_hidden.store(true, Ordering::Relaxed);
             set_boss_window_prop(hwnd, true);
-            START_FULLSCREEN_AFTER_BOSS.set(start_fullscreen);
-            BOSS_SHOW.set(Some((if start_maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNA }, false)));
+            if show {
+                native_ctx.local.start_fullscreen_after_boss.set(start_fullscreen);
+                native_ctx.local.boss_show.set(Some((if start_maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNA }, false)));
+            }
             crate::audio::config::set_boss_muted(true);
         }
+        if !show { native_ctx.local.pending_reveal.set(Some((start_maximized, start_fullscreen))); }
         let parent = parent_hwnd();
-        if !starts_hidden {
+        if show && !starts_hidden {
             if parent != 0 && GetForegroundWindow() != HWND(parent as *mut _) {
                 show_quietly(hwnd, start_maximized);
             } else {
                 bring_to_foreground(hwnd, start_maximized);
             }
         }
-        if start_fullscreen && !starts_hidden {
+        if show && start_fullscreen && !starts_hidden {
             toggle_fullscreen_on_ui(hwnd);
         }
+        opening.0 = HWND::default();
         Ok(pic)
+    }
+}
+
+fn reveal_on_ui(hwnd: HWND) {
+    let ctx = ui_ctx();
+    if let Some((maximized, full)) = ctx.local.pending_reveal.take() {
+        if boss_hidden() {
+            ctx.local.boss_show.set(Some((if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNA }, false)));
+            ctx.local.start_fullscreen_after_boss.set(full);
+        } else {
+            bring_to_foreground(hwnd, maximized);
+            if full { toggle_fullscreen_on_ui(hwnd); }
+        }
     }
 }
 
@@ -537,11 +588,336 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
 pub fn run_loop() {
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if crate::toolbar::wants_keyboard() {
-                let _ = TranslateMessage(&msg);
+        loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                0 => break,
+                -1 => { log!("viewer message loop: {}", std::io::Error::last_os_error()); break; }
+                _ => {
+                    if crate::toolbar::wants_keyboard() { let _ = TranslateMessage(&msg); }
+                    DispatchMessageW(&msg);
+                }
             }
-            DispatchMessageW(&msg);
         }
+    }
+}
+
+// Native handles, GDI resources and mutable UI objects never leave their owning UI thread.
+pub(crate) struct ViewerUiCtx {
+    owner: std::cell::OnceCell<Arc<WindowInstance>>,
+    pub(crate) local: WindowUi,
+    pub(crate) input: input::InputUi,
+    pub(crate) notice: notice::NoticeState,
+    pub(crate) game: game_mouse::GameMouseUi,
+    pub(crate) cursor: cursor_state::CursorUi,
+    pub(crate) toolbar: crate::toolbar::ToolbarUi,
+}
+
+impl ViewerUiCtx {
+    fn new() -> Self {
+        Self {
+            owner: Default::default(),
+            local: WindowUi::new(),
+            input: input::InputUi::new(),
+            notice: notice::NoticeState::new(),
+            game: game_mouse::GameMouseUi::new(),
+            cursor: cursor_state::CursorUi::new(),
+            toolbar: crate::toolbar::ToolbarUi::new(),
+        }
+    }
+}
+
+type Sessions = (Arc<crate::quality::QualitySession>, Arc<crate::audio::config::AudioSession>);
+
+pub struct WindowInstance {
+    pub(crate) local: Arc<crate::view::ViewLocal>,
+    lifecycle: Mutex<(Option<Result<(), String>>, bool)>,
+    lifecycle_changed: std::sync::Condvar,
+    closing: tokio::sync::watch::Sender<bool>,
+    profile: ViewerProfile,
+    sessions: OnceLock<Sessions>, // The legacy primary can receive connection events before start().
+    state: OnceLock<Arc<WindowState>>,
+    window: AtomicIsize,
+    /// The picture: a child window below the title bar (all of the window in full screen).
+    picture: AtomicIsize,
+    #[cfg(feature = "preview")]
+    preview_mode: AtomicBool,
+    /// True once DXGI `Presenter` has presented at least one video frame into `PICTURE`.
+    /// Until then, `picture_proc` paints a clean dark canvas in `WM_PAINT` so the
+    /// uninitialized child window never shows solid white or lets background windows bleed through.
+    has_frame: AtomicBool,
+    /// Callback invoked on `WM_SIZE` to wake the render thread immediately.
+    resize_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    boss_hidden: AtomicBool,
+    pub(crate) input: input::InputState,
+    pub(crate) game: game_mouse::GameMouseState,
+    pub(crate) displays: displays::DisplaysState,
+    detached: detached::DetachedManager,
+    placement: placement::PlacementState,
+    pub(crate) cursor: cursor_state::CursorState,
+    pub(crate) toolbar: Arc<crate::toolbar::ToolbarInstance>,
+}
+
+impl WindowInstance {
+    fn empty() -> Self {
+        Self {
+            profile: ViewerProfile::default(),
+            local: Default::default(),
+            lifecycle: Default::default(),
+            lifecycle_changed: Default::default(),
+            closing: tokio::sync::watch::channel(false).0,
+            sessions: OnceLock::new(),
+            state: OnceLock::new(),
+            window: AtomicIsize::new(0),
+            picture: AtomicIsize::new(0),
+            #[cfg(feature = "preview")]
+            preview_mode: AtomicBool::new(false),
+            has_frame: AtomicBool::new(false),
+            resize_wake: Mutex::new(None),
+            boss_hidden: AtomicBool::new(false),
+            input: input::InputState::new(),
+            game: game_mouse::GameMouseState::new(),
+            displays: displays::DisplaysState::new(),
+            detached: detached::DetachedManager::new(),
+            placement: placement::PlacementState::new(),
+            cursor: cursor_state::CursorState::new(),
+            toolbar: Arc::new(crate::toolbar::ToolbarInstance::new()),
+        }
+    }
+
+    fn bind_sessions(&self, quality: Arc<crate::quality::QualitySession>, audio: Arc<crate::audio::config::AudioSession>) -> Result<()> {
+        let mut q = quality.toolbar.lock().unwrap();
+        let mut a = audio.toolbar.lock().unwrap();
+        if q.upgrade().is_some() || a.upgrade().is_some() { bail!("session already attached to a viewer"); }
+        if self.sessions.set((quality.clone(), audio.clone())).is_err() { bail!("viewer already bound"); }
+        *q = Arc::downgrade(&self.toolbar);
+        *a = Arc::downgrade(&self.toolbar);
+        Ok(())
+    }
+
+    pub(crate) fn quality(&self) -> Arc<crate::quality::QualitySession> {
+        self.sessions.get().expect("unbound window").0.clone()
+    }
+
+    pub(crate) fn audio(&self) -> Arc<crate::audio::config::AudioSession> {
+        self.sessions.get().expect("unbound window").1.clone()
+    }
+}
+
+// Only the old view/lobby entry points use the primary. Explicit windows never replace it.
+static PRIMARY: LazyLock<Arc<WindowInstance>> = LazyLock::new(|| Arc::new(WindowInstance::empty()));
+thread_local! {
+    static BOUND: std::cell::RefCell<Option<Arc<WindowInstance>>> = const { std::cell::RefCell::new(None) };
+    static UI: std::rc::Rc<ViewerUiCtx> = std::rc::Rc::new(ViewerUiCtx::new());
+}
+
+tokio::task_local! { static TASK_WINDOW: Option<Arc<WindowInstance>>; }
+
+pub(crate) fn bound_instance() -> Option<Arc<WindowInstance>> {
+    BOUND.with_borrow(Clone::clone).or_else(|| TASK_WINDOW.try_with(Clone::clone).ok().flatten())
+}
+
+pub(crate) fn bound_handle() -> Option<ViewerWindowHandle> { bound_instance().map(ViewerWindowHandle) }
+
+pub(crate) fn task<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    TASK_WINDOW.scope(bound_instance(), f)
+}
+pub(crate) fn current_instance() -> Arc<WindowInstance> { bound_instance().unwrap_or_else(|| PRIMARY.clone()) }
+pub(crate) fn ui_ctx() -> std::rc::Rc<ViewerUiCtx> { UI.with(Clone::clone) }
+
+// All HWNDs of an instance share one thread-owned context, including nested callbacks during creation.
+// Do not dereference a pointer from a window message: match the known owner on the dispatching thread.
+pub(crate) fn dispatch_ui(
+    hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
+    proc: unsafe fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+) -> LRESULT {
+    let ctx = ui_ctx();
+    if let Some(instance) = ctx.owner.get()
+        && ui_message(hwnd, msg)
+    {
+        if BOUND.with_borrow(|bound| bound.as_ref().is_some_and(|w| Arc::ptr_eq(w, instance))) {
+            return unsafe { proc(hwnd, msg, wp, lp) };
+        }
+        return ViewerWindowHandle(instance.clone()).with(|| unsafe { proc(hwnd, msg, wp, lp) });
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+pub(super) fn ui_message(hwnd: HWND, msg: u32) -> bool {
+    UI.with(|ctx| unsafe {
+        let owner = std::rc::Rc::as_ptr(ctx) as isize;
+        if msg == WM_NCCREATE { SetWindowLongPtrW(hwnd, GWLP_USERDATA, owner); }
+        let matches = GetWindowLongPtrW(hwnd, GWLP_USERDATA) == owner;
+        if matches && msg == WM_NCDESTROY { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
+        matches
+    })
+}
+
+#[derive(Clone)]
+pub struct ViewerWindowHandle(Arc<WindowInstance>);
+
+impl ViewerWindowHandle {
+    /// Scope synchronous session callbacks on worker threads; UI-only functions still belong on the UI thread.
+    pub fn with<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<Arc<WindowInstance>>);
+        impl Drop for Restore { fn drop(&mut self) { BOUND.set(self.0.take()); } }
+        let _restore = Restore(BOUND.replace(Some(self.0.clone())));
+        f()
+    }
+
+    pub fn picture(&self) -> HWND { HWND(self.0.picture.load(Ordering::Acquire) as *mut _) }
+    pub fn close(&self) { self.0.closing.send_replace(true); self.with(close) }
+
+    pub(crate) async fn cancelled(&self) {
+        let mut closed = self.0.closing.subscribe();
+        let _ = closed.wait_for(|v| *v).await;
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.0.lifecycle.lock().unwrap().0.as_ref().is_some_and(|result| result.is_err())
+    }
+
+    pub fn ready(&self) -> Result<()> {
+        let state = self.0.lifecycle_changed.wait_while(self.0.lifecycle.lock().unwrap(), |s| s.0.is_none()).unwrap();
+        state.0.as_ref().unwrap().clone().map_err(anyhow::Error::msg)
+    }
+
+    pub fn reveal(&self) { self.with(|| unsafe { let _ = PostMessageW(Some(hwnd()), WM_APP_REVEAL, WPARAM(0), LPARAM(0)); }); }
+
+    pub fn wait_closed(&self) {
+        drop(self.0.lifecycle_changed.wait_while(self.0.lifecycle.lock().unwrap(), |s| !s.1).unwrap());
+    }
+
+    pub fn own_refresh(&self) -> bool { self.with(|| !fullscreen()) && self.0.quality().frames_fit_screen() }
+}
+
+#[cfg(test)]
+fn launch_instance(
+    state: Arc<WindowState>, quality: Arc<crate::quality::QualitySession>,
+    audio: Arc<crate::audio::config::AudioSession>, title: &str, client: (u32, u32), show: bool,
+) -> Result<ViewerWindowHandle> {
+    let viewer = create_instance(state, quality, audio, title, client, show, || {})?;
+    viewer.ready()?;
+    Ok(viewer)
+}
+
+pub(crate) fn create_instance(
+    state: Arc<WindowState>, quality: Arc<crate::quality::QualitySession>,
+    audio: Arc<crate::audio::config::AudioSession>, title: &str, client: (u32, u32), show: bool, setup: impl FnOnce(),
+) -> Result<ViewerWindowHandle> {
+    let win = Arc::new(WindowInstance::empty());
+    win.bind_sessions(quality, audio)?;
+    let handle = ViewerWindowHandle(win);
+    handle.with(setup);
+    let viewer = handle.clone();
+    let sink = crate::session_log::current();
+    let title = title.to_owned();
+    std::thread::Builder::new().name("viewer-window".into()).spawn(move || crate::session_log::thread(sink, || viewer.with(|| {
+        let result = open_on_ui(state, &title, client, show).map(|_| ()).map_err(|e| format!("{e:#}"));
+        let running = result.is_ok();
+        viewer.0.lifecycle.lock().unwrap().0 = Some(result);
+        viewer.0.lifecycle_changed.notify_all();
+        if running {
+            if *viewer.0.closing.borrow() { close(); }
+            run_loop();
+        }
+        viewer.0.closing.send_replace(true);
+        viewer.0.lifecycle.lock().unwrap().1 = true;
+        viewer.0.lifecycle_changed.notify_all();
+    })))?;
+    Ok(handle)
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+    use crate::{audio::config::AudioSession, proto::{MonitorDesc, Streaming}, quality::QualitySession};
+    use std::{path::Path, sync::atomic::Ordering::Acquire, time::Instant};
+
+    fn open(dir: &Path, device: &str) -> (ViewerWindowHandle, Arc<WindowState>) {
+        let quality = QualitySession::at(dir.join("quality.txt"), device, None, None);
+        let audio = AudioSession::at(dir.join("audio.txt"), device);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = WindowState::new(CtrlTx::new(tx, Instant::now()), (320, 240), false, false);
+        let handle = launch_instance(state.clone(), quality, audio, device, (320, 240), false).unwrap();
+        (handle, state)
+    }
+
+    #[test]
+    fn two_native_viewers_own_their_ui_sessions_and_preference_rows() {
+        let dir = std::env::temp_dir().join(format!("rc-multiwindow-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let (win, a) = open(&dir, "windows-peer");
+        let (mac, b) = open(&dir, "mac-peer");
+        let hwnd = |handle: &ViewerWindowHandle| handle.with(super::hwnd);
+        let tid = |h| unsafe { GetWindowThreadProcessId(h, None) };
+        assert_ne!(tid(hwnd(&win)), tid(hwnd(&mac)));
+        for view in [&win, &mac] {
+            let owner = unsafe { GetWindowLongPtrW(hwnd(view), GWLP_USERDATA) };
+            assert_ne!(owner, 0);
+            assert_eq!(unsafe { GetWindowLongPtrW(view.picture(), GWLP_USERDATA) }, owner);
+            let bar = HWND(view.0.toolbar.hwnd.load(Acquire) as *mut _);
+            assert!(!bar.is_invalid());
+            assert_eq!(unsafe { GetWindowLongPtrW(bar, GWLP_USERDATA) }, owner);
+            assert!(!unsafe { IsWindowVisible(hwnd(view)) }.as_bool());
+        }
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (h, id, is_mac, vol) in [(&win, "windows-peer", false, 32), (&mac, "mac-peer", true, 76)] {
+                let barrier = &barrier;
+                scope.spawn(move || h.with(|| {
+                    barrier.wait();
+                    h.0.quality().set_streaming((320, 240), Streaming { host_mac: is_mac, ..Default::default() });
+                    assert_eq!(crate::quality::current_device_id().as_deref(), Some(id));
+                    assert_eq!(h.0.audio().device_id().as_deref(), Some(id));
+                    crate::quality::choose(|c| c.fps = vol);
+                    crate::audio::config::set_volume_live(vol);
+                    crate::audio::config::commit_volume();
+                    crate::audio::config::set_boss_muted(!is_mac);
+                    crate::audio::config::on_host_audio_state(vol, is_mac);
+                    let monitor = MonitorDesc { id: id.into(), ..Default::default() };
+                    set_monitors(0, &[monitor]);
+                    set_privacy_screen(true, String::new(), true);
+                    remote_cursor(Msg::CursorShape { id: u32::from(vol), image: crate::proto::CursorImage {
+                        width: 1, height: 1, hot_x: 0, hot_y: 0, disp_w: 1, disp_h: 1,
+                        color: vec![vol, 0, 0, 255], mask: vec![0; 2],
+                    } });
+                    set_host_cursor(Some((u16::from(vol), 0)));
+                    crate::toolbar::update(crate::toolbar::Tone::Good, id.into(), vec![], !is_mac);
+                }));
+            }
+        });
+        for (h, id, is_mac, vol) in [(&win, "windows-peer", false, 32), (&mac, "mac-peer", true, 76)] {
+            h.with(|| {
+                assert_eq!(crate::quality::host_mac(), is_mac);
+                assert_eq!(crate::audio::config::host_muted(), is_mac);
+                assert_eq!(crate::audio::config::viewer_volume(), vol);
+                assert_eq!(crate::audio::config::display_host_volume(), if is_mac { 0 } else { vol });
+                assert_eq!(h.0.toolbar.badge(), id);
+                let cursor = host_cursor_overlay().unwrap();
+                assert_eq!((cursor.shape_id, cursor.x_norm), (u32::from(vol), u16::from(vol)));
+                assert!(take_host_cursor_dirty());
+                assert!(!take_host_cursor_dirty());
+                let (_, roster) = monitors_list();
+                assert_eq!(roster.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+                    if is_mac { vec![id] } else { vec![] });
+            });
+            assert_eq!(QualitySession::at(dir.join("quality.txt"), id, None, None).choice().fps, vol);
+            assert_eq!(AudioSession::at(dir.join("audio.txt"), id).viewer_volume(), vol);
+        }
+        for (h, state) in [(&win, &a), (&mac, &b)] {
+            if Arc::ptr_eq(state, &b) {
+                assert!(!b.closed.load(Acquire));
+                assert!(unsafe { IsWindow(Some(hwnd(&mac))) }.as_bool());
+                assert_eq!(mac.0.toolbar.badge(), "mac-peer");
+            }
+            h.close();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !state.closed.load(Acquire) {
+                assert!(Instant::now() < deadline, "window did not close its own message loop");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -5,7 +5,7 @@ use std::{
     collections::HashSet,
     sync::{
         Mutex,
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -67,7 +67,8 @@ pub(super) fn disconnect_label() -> &'static str {
 }
 
 pub(super) const TIMER_ANIMATE: usize = 1;
-pub(super) const TIMER_WATCH: usize = 2;
+pub(super) const TIMER_TIP: usize = 2;
+pub(super) const TIMER_AUTOHIDE: usize = 3;
 pub(super) const WM_APP_UPDATE: u32 = WM_APP + 1;
 pub(super) const WM_APP_FOLLOW: u32 = WM_APP + 2;
 pub(super) const WM_APP_STATS: u32 = WM_APP + 3;
@@ -322,12 +323,7 @@ pub(super) struct Info {
     pub(super) tone: Tone,
     pub(super) badge: String,
     pub(super) rows: Vec<(String, String)>,
-    /// Keep the full-screen bar down (picture paused, session over).
-    pub(super) hold: bool,
 }
-
-pub(super) static INFO: Mutex<Info> = Mutex::new(Info { tone: Tone::Fair, badge: String::new(), rows: Vec::new(), hold: false });
-pub(super) static TOOLBAR: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Part {
@@ -407,6 +403,7 @@ pub(super) enum MonAction {
     ToggleRememberVdisplays,
     MoreGameMouse,
     MoreSendSas,
+    MoreUnlock,
     MoreTerminal,
     MoreOpenGuide,
     MoreBackFromGuide,
@@ -494,19 +491,67 @@ pub(super) struct Look {
     pub(super) host_mac: bool,
 }
 
+/// Lightweight snapshot for caption/bar repaints and non-popup ticks:
+/// skips cloning `monitor_list`, `rows`, `remote_windows`, and `display_pref`.
+pub(super) fn look_bar() -> Look {
+    let win = crate::window::current_instance();
+    let i = win.toolbar.info.lock().unwrap();
+    let badge = if i.badge.is_empty() { tr("正在连接…", "Connecting…").to_string() } else { i.badge.clone() };
+    let tone = i.tone;
+    drop(i);
+    let input = window::input();
+    let quality = quality::current();
+    let audio = audio::config::current();
+    Look {
+        tone,
+        badge,
+        rows: Vec::new(),
+        hold: win.toolbar.hold.load(Ordering::Relaxed),
+        input,
+        released: input && !window::captured(),
+        full: window::fullscreen(),
+        monitor_idx: 0,
+        monitor_list: Vec::new(),
+        remembered_dpi: 0,
+        remember_monitor_dpi: false,
+        windows: Vec::new(),
+        vdriver_status: 0,
+        vdriver_error: String::new(),
+        vdisplay_error: None,
+        privacy_screen: window::privacy_screen(),
+        private_popout_primary: None,
+        private_switch: false,
+        privacy_allowed: false,
+        privacy_auto: false,
+        lock_on_disconnect: false,
+        remember_vdisplays: false,
+        remembered_vdisplay_count: 0,
+        vdisplay_memory_supported: false,
+        privacy_pending: None,
+        privacy_error: None,
+        no_display: window::no_display(),
+        audio_enabled: audio.viewer_enabled(),
+        audio_mute_host: audio.host_muted(),
+        host_mac: quality.host_mac(),
+    }
+}
+
 pub(super) fn look() -> Look {
-    let i = INFO.lock().unwrap();
+    let win = crate::window::current_instance();
+    let i = win.toolbar.info.lock().unwrap();
     let badge = if i.badge.is_empty() { tr("正在连接…", "Connecting…").to_string() } else { i.badge.clone() };
     let input = window::input();
     let (monitor_idx, monitor_list) = window::monitors_list();
     let (vdriver_status, vdriver_error) = window::vdriver_status();
-    let pref = quality::current_device_id().map(|dev| quality::vdisp_pref(&dev)).unwrap_or_default();
+    let quality = quality::current();
+    let audio = audio::config::current();
+    let pref = quality.display_pref();
     let remembered_dpi = monitor_list.get(monitor_idx).map(|m| window::active_monitor_dpi(&m.id, &pref)).unwrap_or(0);
     Look {
         tone: i.tone,
         badge,
         rows: i.rows.clone(),
-        hold: i.hold,
+        hold: win.toolbar.hold.load(Ordering::Relaxed),
         input,
         released: input && !window::captured(),
         full: window::fullscreen(),
@@ -530,9 +575,9 @@ pub(super) fn look() -> Look {
         privacy_pending: window::pending_privacy(),
         privacy_error: window::privacy_error(),
         no_display: window::no_display(),
-        audio_enabled: audio::config::viewer_enabled(),
-        audio_mute_host: audio::config::host_muted(),
-        host_mac: quality::host_mac(),
+        audio_enabled: audio.viewer_enabled(),
+        audio_mute_host: audio.host_muted(),
+        host_mac: quality.host_mac(),
     }
 }
 
@@ -560,6 +605,10 @@ pub(super) struct State {
     pub(super) open: bool,
     pub(super) last_frame: Instant,
     pub(super) last_near: Instant,
+    pub(super) held: bool,
+    pub(super) tip_at: Option<Instant>,
+    pub(super) hide_at: Option<Instant>,
+    pub(super) measure_dc: Option<super::layout::MeasureDc>,
     pub(super) stats: bool,
     /// The 画面 menu is open; its chips in this window's pixels.
     pub(super) menu: bool,
@@ -630,8 +679,16 @@ pub(super) struct State {
     pub(super) last_stats_bar: Option<(Tone, String, bool)>,
 }
 
-thread_local! {
-    pub(super) static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+pub(crate) struct ToolbarUi {
+    pub(super) state: RefCell<Option<State>>,
+}
+
+impl ToolbarUi {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: RefCell::new(None),
+        }
+    }
 }
 
 pub(super) fn prune_mon_closing(st: &mut State, look: &Look) {
@@ -677,7 +734,8 @@ pub(super) fn post(msg: u32) {
 }
 
 pub(super) fn toolbar() -> HWND {
-    HWND(TOOLBAR.load(Ordering::Relaxed) as *mut _)
+    let win = crate::window::current_instance();
+    HWND(win.toolbar.hwnd.load(Ordering::Relaxed) as *mut _)
 }
 
 pub(super) fn eased(t: f32) -> f32 {
@@ -685,7 +743,8 @@ pub(super) fn eased(t: f32) -> f32 {
 }
 
 pub(super) fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
+    let native_ctx = crate::window::ui_ctx();
+    native_ctx.toolbar.state.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f))
 }
 
 #[derive(Clone, Copy)]
@@ -700,4 +759,29 @@ impl SyncDirty {
     pub(super) const BAR_AND_TIP: Self = Self { bar: true, pop: false, tip: true };
     pub(super) const TIP_ONLY: Self = Self { bar: false, pop: false, tip: true };
     pub(super) const MOVE_ONLY: Self = Self { bar: false, pop: false, tip: false };
+}
+
+pub(crate) struct ToolbarInstance {
+    pub(super) info: Mutex<Info>,
+    /// Picture paused or session over; read by the timer without building a Look.
+    pub(crate) hold: AtomicBool,
+    pub(crate) hwnd: AtomicIsize,
+}
+
+impl ToolbarInstance {
+    #[cfg(test)]
+    pub(crate) fn badge(&self) -> String { self.info.lock().unwrap().badge.clone() }
+
+    pub(crate) fn refresh(&self) {
+        let hwnd = HWND(self.hwnd.load(Ordering::Acquire) as *mut _);
+        if !hwnd.is_invalid() { unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE, WPARAM(0), LPARAM(0)); } }
+    }
+
+    pub(crate) fn new() -> Self {
+        Self {
+            info: Mutex::new(Info { tone: Tone::Fair, badge: String::new(), rows: Vec::new() }),
+            hold: AtomicBool::new(false),
+            hwnd: AtomicIsize::new(0),
+        }
+    }
 }

@@ -10,7 +10,7 @@ use windows::{
     Win32::{
         Devices::Display::SDC_APPLY,
         Devices::Display::SDC_TOPOLOGY_EXTEND,
-        Foundation::{ERROR_SUCCESS, LUID, RECT},
+        Foundation::{ERROR_DEVICE_NOT_CONNECTED, ERROR_INVALID_HANDLE, ERROR_SUCCESS, HANDLE, LUID, RECT},
         System::IO::DeviceIoControl,
     },
     core::GUID,
@@ -70,7 +70,9 @@ pub(super) struct AttachGuard<'a> {
 
 impl<'a> AttachGuard<'a> {
     pub(super) fn enter(state: &'a Mutex<State>) -> Self {
-        state.lock().unwrap().attaching_count += 1;
+        let mut st = state.lock().unwrap();
+        st.attaching_count += 1;
+        SUDO_DEVICE.lock().unwrap().retain = true;
         Self {
             state,
             target: None,
@@ -97,6 +99,7 @@ impl<'a> AttachGuard<'a> {
         }
         self.finished = true;
         st.attaching_count = st.attaching_count.saturating_sub(1);
+        release_sudo_if_idle(st);
         if let Some(key) = self.target.take()
             && let Some(pos) = st.attaching_targets.iter().position(|k| *k == key)
         {
@@ -379,18 +382,54 @@ pub(super) fn attach_sudo_display(
     })
 }
 
-pub(crate) fn sudo_ping() -> Result<()> {
-    let dev = vdisplay_driver::open_sudovda_device()?;
-    let mut returned: u32 = 0;
-    unsafe {
-        DeviceIoControl(dev.0, IOCTL_SUDO_PING, None, 0, None, 0, Some(&mut returned), None)
-            .context("SudoVDA IOCTL_DRIVER_PING")?;
+struct DeviceCache {
+    retain: bool,
+    handle: Option<vdisplay_driver::OwnedHandle>,
+}
+
+static SUDO_DEVICE: Mutex<DeviceCache> = Mutex::new(DeviceCache { retain: false, handle: None });
+
+pub(super) fn release_sudo_if_idle(st: &State) {
+    if st.displays.is_empty() && st.attaching_count == 0 {
+        let mut cache = SUDO_DEVICE.lock().unwrap();
+        cache.retain = false;
+        cache.handle = None;
     }
-    Ok(())
+}
+
+// Hold the same lock across PnP maintenance: an in-flight watchdog ping must
+// finish first, and cannot reopen the device until the installer has returned.
+pub(super) fn without_sudo_handle<T>(op: impl FnOnce() -> T) -> T {
+    let mut cache = SUDO_DEVICE.lock().unwrap();
+    cache.handle = None;
+    op()
+}
+
+fn stale_device(error: &windows::core::Error) -> bool {
+    [ERROR_INVALID_HANDLE, ERROR_DEVICE_NOT_CONNECTED].iter().any(|code| error.code() == code.to_hresult())
+}
+
+fn with_sudo_device<T>(mut ioctl: impl FnMut(HANDLE) -> windows::core::Result<T>) -> Result<T> {
+    let mut cache = SUDO_DEVICE.lock().unwrap();
+    if let Some(dev) = &cache.handle {
+        let result = ioctl(dev.0);
+        if !result.as_ref().is_err_and(stale_device) { return Ok(result?); }
+        cache.handle = None;
+    }
+    let dev = vdisplay_driver::open_sudovda_device()?;
+    let result = ioctl(dev.0);
+    if cache.retain && !result.as_ref().is_err_and(stale_device) { cache.handle = Some(dev); }
+    Ok(result?)
+}
+
+pub(crate) fn sudo_ping() -> Result<()> {
+    let mut returned = 0;
+    with_sudo_device(|h| unsafe {
+        DeviceIoControl(h, IOCTL_SUDO_PING, None, 0, None, 0, Some(&mut returned), None)
+    }).context("SudoVDA IOCTL_DRIVER_PING")
 }
 
 fn sudo_add_display(w: u32, h: u32, hz: u32, guid: GUID) -> Result<SudoAddOut> {
-    let dev = vdisplay_driver::open_sudovda_device()?;
     let mut name = [0u8; 14];
     name[..EDID_NAME.len()].copy_from_slice(EDID_NAME);
     let serial = serial_from_guid(&guid);
@@ -404,9 +443,9 @@ fn sudo_add_display(w: u32, h: u32, hz: u32, guid: GUID) -> Result<SudoAddOut> {
     };
     let mut out = SudoAddOut::default();
     let mut returned: u32 = 0;
-    unsafe {
+    with_sudo_device(|h| unsafe {
         DeviceIoControl(
-            dev.0,
+            h,
             IOCTL_SUDO_ADD,
             Some(&params as *const _ as *const c_void),
             size_of::<SudoAddParams>() as u32,
@@ -415,19 +454,17 @@ fn sudo_add_display(w: u32, h: u32, hz: u32, guid: GUID) -> Result<SudoAddOut> {
             Some(&mut returned),
             None,
         )
-        .context("SudoVDA IOCTL_ADD_VIRTUAL_DISPLAY")?;
-    }
+    }).context("SudoVDA IOCTL_ADD_VIRTUAL_DISPLAY")?;
     Ok(out)
 }
 
 pub(super) fn sudo_remove_display(guid: GUID) -> Result<()> {
     crate::host::before_display_driver_write();
-    let dev = vdisplay_driver::open_sudovda_device()?;
     let params = SudoRemoveParams { monitor_guid: guid };
     let mut returned: u32 = 0;
-    unsafe {
+    with_sudo_device(|h| unsafe {
         DeviceIoControl(
-            dev.0,
+            h,
             IOCTL_SUDO_REMOVE,
             Some(&params as *const _ as *const c_void),
             size_of::<SudoRemoveParams>() as u32,
@@ -436,7 +473,5 @@ pub(super) fn sudo_remove_display(guid: GUID) -> Result<()> {
             Some(&mut returned),
             None,
         )
-        .context("SudoVDA IOCTL_REMOVE_VIRTUAL_DISPLAY")?;
-    }
-    Ok(())
+    }).context("SudoVDA IOCTL_REMOVE_VIRTUAL_DISPLAY")
 }

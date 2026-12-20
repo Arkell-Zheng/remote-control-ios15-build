@@ -8,7 +8,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
@@ -672,11 +672,18 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
     .filter_map(|id| unsafe { LoadCursorW(None, id) }.ok())
     .collect();
 
+    const DESKTOP_FOLLOW_TTL: Duration = Duration::from_millis(250);
+    const BASE_SIZE_TTL: Duration = Duration::from_secs(5);
+    const MOUSE_PRESENT_TTL: Duration = Duration::from_secs(5);
+    const DPI_CACHE_TTL: Duration = Duration::from_secs(1);
+
     let mut ids: HashMap<u64, (u32, u64)> = HashMap::new();
     let mut next_id = 1u32;
     let mut tick = 0u64;
-    let mut poll_ticks = 0u32;
     let mut base_size = read_console_cursor_base_size();
+    let mut base_size_at = Instant::now();
+    let mut mouse_present_cache: Option<(bool, Instant)> = None;
+    let mut dpi_cache: Option<(bool, RECT, (i32, i32), u32, u32, Instant)> = None;
     let mut last: Option<(bool, isize, u32, u32)> = None;
     let mut last_meta: Option<u8> = None;
     let mut last_screen_pos: Option<(i32, i32)> = None;
@@ -699,31 +706,38 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             last = None;
             last_meta = None;
             last_screen_pos = None;
+            dpi_cache = None;
             host_pointer = HostPointer::default();
             if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false)) && !send(m) { break; }
         }
-        poll_ticks = poll_ticks.wrapping_add(1);
-        if poll_ticks.is_multiple_of(50) {
-            base_size = read_console_cursor_base_size();
-        }
         // In service mode the cursor of the UAC prompt or lock screen is only
         // visible from a thread on that desktop.
-        let desktop_result = crate::desktop::follow();
+        let mut desktop_result = crate::desktop::follow_cached(DESKTOP_FOLLOW_TTL);
+        let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+            desktop_result = crate::desktop::follow();
+            if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+                if let Err(ref e) = desktop_result {
+                    follow_failed += 1;
+                    if follow_failed.is_power_of_two() {
+                        log!("cursor: cannot follow the input desktop ({follow_failed} times): {e:#}");
+                    }
+                }
+                if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false))
+                    && !send(m)
+                {
+                    break;
+                }
+                continue;
+            }
+        }
         if let Err(ref e) = desktop_result {
             follow_failed += 1;
             if follow_failed.is_power_of_two() {
                 log!("cursor: cannot follow the input desktop ({follow_failed} times): {e:#}");
             }
         }
-        let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
-        if unsafe { GetCursorInfo(&mut ci) }.is_err() {
-            if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false))
-                && !send(m)
-            {
-                break;
-            }
-            continue;
-        }
+        let now = Instant::now();
         let pt_now = (ci.ptScreenPos.x, ci.ptScreenPos.y);
         let pt_changed = last_screen_pos.is_some_and(|p| p != pt_now);
         last_screen_pos = Some(pt_now);
@@ -735,12 +749,23 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             && pt_now.1 >= disp.top
             && pt_now.1 < disp.bottom;
 
-        let mouse_present = unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0;
         let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
         if showing {
             ever_showed = true;
         }
         let clipped_on_display = !showing && on_display && desktop_result.is_ok() && query_clipped_on_display(disp);
+        let mouse_present = if showing || !on_display || clipped_on_display {
+            true
+        } else {
+            match mouse_present_cache {
+                Some((val, at)) if now.duration_since(at) < MOUSE_PRESENT_TTL => val,
+                _ => {
+                    let val = unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0;
+                    mouse_present_cache = Some((val, now));
+                    val
+                }
+            }
+        };
         let decision = decide_host_cursor(
             ci.flags.0,
             ci.hCursor.0 as isize,
@@ -774,13 +799,36 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             break;
         }
 
-        let (sys_metric, mon_metric, key) = match resolved_cursor {
-            None => (0, 0, (false, 0, 0, 0)),
-            Some(h) => {
+        let mut dpi_changed = false;
+        let (sys_metric, mon_metric) = match resolved_cursor {
+            None => (0, 0),
+            Some(_) => {
                 let dpi_pt = cursor_dpi_point(ci.ptScreenPos, disp, has_disp, on_display);
-                let (sm, mm) = cursor_dpi_metrics(dpi_pt);
-                (sm, mm, (true, h.0 as isize, mm, base_size))
+                let dpi_pt_xy = (dpi_pt.x, dpi_pt.y);
+                match dpi_cache {
+                    Some((cached_has_disp, cached_disp, cached_pt, sm, mm, at))
+                        if cached_has_disp == has_disp
+                            && now.duration_since(at) < DPI_CACHE_TTL
+                            && if has_disp { cached_disp == disp } else { cached_pt == dpi_pt_xy } =>
+                    {
+                        (sm, mm)
+                    }
+                    prev => {
+                        let (sm, mm) = cursor_dpi_metrics(dpi_pt);
+                        dpi_changed = prev.is_some_and(|(_, _, _, psm, pmm, _)| psm != sm || pmm != mm);
+                        dpi_cache = Some((has_disp, disp, dpi_pt_xy, sm, mm, now));
+                        (sm, mm)
+                    }
+                }
             }
+        };
+        if dpi_changed || now.duration_since(base_size_at) >= BASE_SIZE_TTL {
+            base_size = read_console_cursor_base_size();
+            base_size_at = now;
+        }
+        let key = match resolved_cursor {
+            None => (false, 0, 0, 0),
+            Some(h) => (true, h.0 as isize, mon_metric, base_size),
         };
         if last == Some(key) {
             continue;

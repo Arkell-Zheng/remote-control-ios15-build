@@ -1,51 +1,32 @@
 package com.rc.android.ui
 
-import com.rc.android.ui.ThreeFingerKeyboardAction.NoOp
+import com.rc.android.ui.ThreeFingerKeyboardAction.CloseBar
 import com.rc.android.ui.ThreeFingerKeyboardAction.OpenBarAndDirectIme
-import com.rc.android.ui.ThreeFingerKeyboardAction.ToggleBar
+import com.rc.android.ui.ThreeFingerKeyboardAction.OpenBarOnly
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ThreeFingerKeyboardTest {
     @Test
     fun collapsedBarOpensWithDirectIme() {
-        assertEquals(OpenBarAndDirectIme, action(barOpen = false))
+        assertEquals(OpenBarAndDirectIme, resolveThreeFingerKeyboardAction(autoImeEnabled = true, inputBarOpen = false))
     }
 
     @Test
-    fun directImeVisibleOrAnimatingInDoesNotToggle() {
-        assertEquals(NoOp, action(mode = MorphImeMode.Direct, visible = true))
-        assertEquals(NoOp, action(mode = MorphImeMode.Direct, targetVisible = true))
+    fun openBarAlwaysClosesInOneStep() {
+        assertEquals(CloseBar, resolveThreeFingerKeyboardAction(autoImeEnabled = true, inputBarOpen = true))
     }
 
     @Test
-    fun backDismissedImeReopensWithBarStillOpen() {
-        assertEquals(OpenBarAndDirectIme, action(mode = MorphImeMode.None))
-        assertEquals(OpenBarAndDirectIme, action(mode = MorphImeMode.Direct))
+    fun preferenceOffOpensToolbarOnlyAndStillClosesWhenOpen() {
+        assertEquals(OpenBarOnly, resolveThreeFingerKeyboardAction(autoImeEnabled = false, inputBarOpen = false))
+        assertEquals(CloseBar, resolveThreeFingerKeyboardAction(autoImeEnabled = false, inputBarOpen = true))
     }
 
     @Test
-    fun toolbarOnlyOrPcKeyboardRequestsDirectImeRatherThanClosingBar() {
-        // The PC keyboard is independent: both states use MorphImeMode.None.
-        assertEquals(OpenBarAndDirectIme, action(barOpen = true, mode = MorphImeMode.None))
+    fun imeDismissIsImmediateOutsideModeSwitchWindow() {
+        assertEquals(0L, imeDismissDelayMs(nowMs = 1000L, suppressUntilMs = 0L))
+        assertEquals(0L, imeDismissDelayMs(nowMs = 1500L, suppressUntilMs = 1450L))
+        assertEquals(200L, imeDismissDelayMs(nowMs = 1250L, suppressUntilMs = 1450L))
     }
-
-    @Test
-    fun visibleDraftImeSwitchesToDirect() {
-        assertEquals(OpenBarAndDirectIme, action(mode = MorphImeMode.Draft, visible = true))
-    }
-
-    @Test
-    fun preferenceOffAlwaysUsesLegacyBarToggle() {
-        assertEquals(ToggleBar, action(enabled = false, barOpen = false))
-        assertEquals(ToggleBar, action(enabled = false, mode = MorphImeMode.Direct, visible = true))
-    }
-
-    private fun action(
-        enabled: Boolean = true,
-        barOpen: Boolean = true,
-        mode: MorphImeMode = MorphImeMode.None,
-        visible: Boolean = false,
-        targetVisible: Boolean = false,
-    ) = resolveThreeFingerKeyboardAction(enabled, barOpen, mode, visible, targetVisible)
 }

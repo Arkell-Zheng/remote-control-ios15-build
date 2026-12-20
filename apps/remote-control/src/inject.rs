@@ -6,16 +6,19 @@
 
 use std::{
     collections::HashSet,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use crate::proto::{MAX_TOUCH_CONTACTS, TouchFrame, TouchPhase};
+use windows::core::{BOOL, s, w};
 use windows::Win32::{
     Foundation::{POINT, RECT},
     Graphics::Gdi::ClientToScreen,
+    System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
     UI::{
         Controls::{
-            CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
+            HSYNTHETICPOINTERDEVICE, POINTER_FEEDBACK_MODE,
             POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
         },
         Input::{
@@ -28,7 +31,7 @@ use windows::Win32::{
                 MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_NUMLOCK,
             },
             Pointer::{
-                InjectSyntheticPointerInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
+                POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
                 POINTER_FLAG_INRANGE, POINTER_FLAG_PRIMARY, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO,
                 POINTER_FLAGS, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
             },
@@ -36,11 +39,68 @@ use windows::Win32::{
         WindowsAndMessaging::{
             GetClassNameW, GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, MSG,
             PM_NOREMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE, PEN_MASK_NONE,
-            PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN,
+            POINTER_INPUT_TYPE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN,
             SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, XBUTTON1, XBUTTON2,
         },
     },
 };
+
+struct PointerApi {
+    create: unsafe extern "system" fn(POINTER_INPUT_TYPE, u32, POINTER_FEEDBACK_MODE) -> HSYNTHETICPOINTERDEVICE,
+    inject: unsafe extern "system" fn(HSYNTHETICPOINTERDEVICE, *const POINTER_TYPE_INFO, u32) -> BOOL,
+    destroy: unsafe extern "system" fn(HSYNTHETICPOINTERDEVICE),
+}
+
+impl PointerApi {
+    fn get() -> Option<&'static Self> {
+        static API: OnceLock<Option<PointerApi>> = OnceLock::new();
+        API.get_or_init(|| {
+            let api = unsafe {
+                GetModuleHandleW(w!("user32.dll")).ok().and_then(|lib| Some(Self {
+                    create: std::mem::transmute(GetProcAddress(lib, s!("CreateSyntheticPointerDevice"))?),
+                    inject: std::mem::transmute(GetProcAddress(lib, s!("InjectSyntheticPointerInput"))?),
+                    destroy: std::mem::transmute(GetProcAddress(lib, s!("DestroySyntheticPointerDevice"))?),
+                }))
+            };
+            if api.is_none() { crate::log!("input: native touch/pen unavailable; use mouse mode"); }
+            api
+        }).as_ref()
+    }
+
+    fn device(&'static self, kind: POINTER_INPUT_TYPE, count: u32) -> windows::core::Result<PointerDevice> {
+        let raw = unsafe { (self.create)(kind, count, POINTER_FEEDBACK_DEFAULT) };
+        if raw.is_invalid() { return Err(windows::core::Error::from_thread()); }
+        Ok(PointerDevice { raw, api: self })
+    }
+}
+
+// Copies borrow the device; only the owner taking it out of Injector may destroy it.
+#[derive(Clone, Copy)]
+struct PointerDevice { raw: HSYNTHETICPOINTERDEVICE, api: &'static PointerApi }
+
+impl PointerDevice {
+    fn inject(&self, inputs: &[POINTER_TYPE_INFO]) -> windows::core::Result<()> {
+        unsafe { (self.api.inject)(self.raw, inputs.as_ptr(), inputs.len() as u32).ok() }
+    }
+
+    unsafe fn destroy(self) { unsafe { (self.api.destroy)(self.raw) } }
+}
+
+// A fallback pen may release only a left button it pressed. MOVE may be the
+// first contact packet after a stream starts; hover never changes the hold.
+fn pen_mouse_action(phase: u8, pen_down: bool, left_down: bool) -> Option<MOUSE_EVENT_FLAGS> {
+    if left_down && !pen_down { return None; }
+    match phase {
+        0 => Some(MOUSEEVENTF_MOVE),
+        1 | 2 => Some(if pen_down { MOUSEEVENTF_MOVE } else { MOUSEEVENTF_LEFTDOWN }),
+        3 | 4 if pen_down => Some(MOUSEEVENTF_LEFTUP),
+        _ => None,
+    }
+}
+
+fn fresh_touch_down(frame: &TouchFrame, touching: bool) -> bool {
+    !touching && !frame.contacts().is_empty() && frame.contacts().iter().all(|c| c.phase == TouchPhase::Down)
+}
 
 pub struct Injector {
     /// The streamed display in desktop pixels.
@@ -51,14 +111,24 @@ pub struct Injector {
     keys: HashSet<u16>,
     extra_info: usize,
     buttons: [bool; 5],
-    pen_device: Option<Option<HSYNTHETICPOINTERDEVICE>>,
-    touch_device: Option<HSYNTHETICPOINTERDEVICE>,
+    pen_device: Option<Option<PointerDevice>>,
+    touch_device: Option<PointerDevice>,
     touch_slots: TouchSlots,
     touch_log_at: [Option<Instant>; 3],
     touch_commit_at: Option<Instant>,
     touch_heartbeat_at: Option<Instant>,
     pen_down: bool,
     pen_last_pos: (i32, i32),
+    /// Cached foreground window eligibility and screen client rect for unclipped relative mouse.
+    fg_anchor_cache: Option<FgAnchorCache>,
+}
+
+#[derive(Clone, Copy)]
+struct FgAnchorCache {
+    hwnd: isize,
+    eligible: bool,
+    client_rect: RECT,
+    at: Instant,
 }
 
 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -143,6 +213,77 @@ fn unicode_key_inputs(unit: u16, extra_info: usize) -> [INPUT; 2] {
         keyboard(unit, VIRTUAL_KEY::default(), KEYEVENTF_UNICODE, extra_info),
         keyboard(unit, VIRTUAL_KEY::default(), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, extra_info),
     ]
+}
+
+/// SendInput accepts at most 64 records per batch here. Reserve both key
+/// events for every UTF-16 unit of the same scalar before appending any of it.
+fn ascii_to_us_scan(ch: char) -> Option<(u16, bool)> {
+    Some(match ch {
+        '1' => (0x02, false), '!' => (0x02, true),
+        '2' => (0x03, false), '@' => (0x03, true),
+        '3' => (0x04, false), '#' => (0x04, true),
+        '4' => (0x05, false), '$' => (0x05, true),
+        '5' => (0x06, false), '%' => (0x06, true),
+        '6' => (0x07, false), '^' => (0x07, true),
+        '7' => (0x08, false), '&' => (0x08, true),
+        '8' => (0x09, false), '*' => (0x09, true),
+        '9' => (0x0A, false), '(' => (0x0A, true),
+        '0' => (0x0B, false), ')' => (0x0B, true),
+        '-' => (0x0C, false), '_' => (0x0C, true),
+        '=' => (0x0D, false), '+' => (0x0D, true),
+        'q' => (0x10, false), 'Q' => (0x10, true),
+        'w' => (0x11, false), 'W' => (0x11, true),
+        'e' => (0x12, false), 'E' => (0x12, true),
+        'r' => (0x13, false), 'R' => (0x13, true),
+        't' => (0x14, false), 'T' => (0x14, true),
+        'y' => (0x15, false), 'Y' => (0x15, true),
+        'u' => (0x16, false), 'U' => (0x16, true),
+        'i' => (0x17, false), 'I' => (0x17, true),
+        'o' => (0x18, false), 'O' => (0x18, true),
+        'p' => (0x19, false), 'P' => (0x19, true),
+        '[' => (0x1A, false), '{' => (0x1A, true),
+        ']' => (0x1B, false), '}' => (0x1B, true),
+        'a' => (0x1E, false), 'A' => (0x1E, true),
+        's' => (0x1F, false), 'S' => (0x1F, true),
+        'd' => (0x20, false), 'D' => (0x20, true),
+        'f' => (0x21, false), 'F' => (0x21, true),
+        'g' => (0x22, false), 'G' => (0x22, true),
+        'h' => (0x23, false), 'H' => (0x23, true),
+        'j' => (0x24, false), 'J' => (0x24, true),
+        'k' => (0x25, false), 'K' => (0x25, true),
+        'l' => (0x26, false), 'L' => (0x26, true),
+        ';' => (0x27, false), ':' => (0x27, true),
+        '\'' => (0x28, false), '"' => (0x28, true),
+        '`' => (0x29, false), '~' => (0x29, true),
+        '\\' => (0x2B, false), '|' => (0x2B, true),
+        'z' => (0x2C, false), 'Z' => (0x2C, true),
+        'x' => (0x2D, false), 'X' => (0x2D, true),
+        'c' => (0x2E, false), 'C' => (0x2E, true),
+        'v' => (0x2F, false), 'V' => (0x2F, true),
+        'b' => (0x30, false), 'B' => (0x30, true),
+        'n' => (0x31, false), 'N' => (0x31, true),
+        'm' => (0x32, false), 'M' => (0x32, true),
+        ',' => (0x33, false), '<' => (0x33, true),
+        '.' => (0x34, false), '>' => (0x34, true),
+        '/' => (0x35, false), '?' => (0x35, true),
+        ' ' => (0x39, false),
+        _ => return None,
+    })
+}
+
+fn unicode_batches(line: &str, extra_info: usize, mut emit: impl FnMut(&[INPUT])) {
+    if line.is_empty() { return; }
+    let mut batch = Vec::with_capacity(64);
+    for ch in line.chars().filter(|&ch| ch != '\r') {
+        if batch.len() + 2 * ch.len_utf16() > 64 {
+            emit(&batch);
+            batch.clear();
+        }
+        for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+            batch.extend(unicode_key_inputs(unit, extra_info));
+        }
+    }
+    if !batch.is_empty() { emit(&batch); }
 }
 
 /// Moves the mouse one pixel and back: input, without a visible change.
@@ -253,6 +394,7 @@ impl Injector {
             touch_heartbeat_at: None,
             pen_down: false,
             pen_last_pos: (0, 0),
+            fg_anchor_cache: None,
         }
     }
 
@@ -339,7 +481,7 @@ impl Injector {
             self.cancel_touch("flush_no_active_slots");
             return;
         }
-        let result = unsafe { InjectSyntheticPointerInput(dev, &inputs[..count]) };
+        let result = dev.inject(&inputs[..count]);
         let site = if committing { "commit_update" } else { "heartbeat_update" };
         if self.touch_update_submitted(result, site) && committing {
             std::thread::sleep(TOUCH_POST_COMMIT_GAP);
@@ -377,11 +519,11 @@ impl Injector {
                 let contacts: Vec<_> = self.touch_slots.iter().enumerate().filter_map(|(id, p)| {
                     p.map(|p| touch_input(id, POINTER_FLAG_CANCELED | POINTER_FLAG_UP, p))
                 }).collect();
-                if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &contacts) } {
+                if let Err(e) = dev.inject(&contacts) {
                     self.touch_log(TouchLog::Inject, "cancel", Some(&e));
                 }
             }
-            unsafe { DestroySyntheticPointerDevice(dev) };
+            unsafe { dev.destroy() };
         }
         self.touch_slots.fill(None);
         self.touch_commit_at = None;
@@ -389,6 +531,7 @@ impl Injector {
     }
 
     pub fn touch(&mut self, frame: &TouchFrame, not_ready: &impl Fn(RECT) -> Option<&'static str>) {
+        let Some(api) = PointerApi::get() else { return; };
         let invalid = if frame.contacts().is_empty() {
             Some("empty_frame")
         } else if self.display.right <= self.display.left || self.display.bottom <= self.display.top {
@@ -402,15 +545,15 @@ impl Injector {
         }
         use crate::desktop::TouchDesktop::*;
         let state = crate::desktop::touch_desktop();
-        let first_attach = matches!(state, Ok(NeedsAttach)) && !self.touching()
-            && frame.contacts().iter().all(|c| c.phase == TouchPhase::Down);
+        let clean_down = fresh_touch_down(frame, self.touching());
+        let first_attach = matches!(state, Ok(NeedsAttach)) && clean_down;
         let switched = matches!(state, Ok(Switched));
         if first_attach || switched {
             if switched {
                 self.accept_touch_desktop(state);
             }
-            // Attach for a later frame on a switch; keep the first clean DOWN
-            // in service mode if the thread has never attached before.
+            // Never carry an old gesture across desktops. An idle, clean DOWN
+            // can start immediately after Default is attached and revalidated.
             match crate::desktop::follow_touch() {
                 Ok(Some(name)) if name.eq_ignore_ascii_case("Default") => {}
                 Ok(_) => {
@@ -423,7 +566,7 @@ impl Injector {
                     return;
                 }
             }
-            if switched || !self.touch_target_valid(not_ready) {
+            if !clean_down || !self.touch_target_valid(not_ready) {
                 return;
             }
         } else if !self.accept_touch_desktop(state) {
@@ -442,7 +585,7 @@ impl Injector {
         };
         let has_down = frame.contacts().iter().any(|c| c.phase == TouchPhase::Down);
         if self.touch_device.is_none() {
-            match unsafe { CreateSyntheticPointerDevice(PT_TOUCH, MAX_TOUCH_CONTACTS as u32, POINTER_FEEDBACK_DEFAULT) } {
+            match api.device(PT_TOUCH, MAX_TOUCH_CONTACTS as u32) {
                 Ok(dev) => self.touch_device = Some(dev),
                 Err(e) => {
                     self.touch_log(TouchLog::Create, "create_device", Some(&e));
@@ -458,7 +601,7 @@ impl Injector {
         let simultaneous = !was_touching && frame.contacts().len() > 1;
         if simultaneous {
             let id = usize::from(frame.contacts()[0].id);
-            if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &inputs[..1]) } {
+            if let Err(e) = dev.inject(&inputs[..1]) {
                 self.touch_log(TouchLog::Inject, "first_down", Some(&e));
                 self.cancel_touch_if_safe();
                 return;
@@ -479,7 +622,7 @@ impl Injector {
             }
         }
 
-        let result = unsafe { InjectSyntheticPointerInput(dev, &inputs[..frame.contacts().len()]) };
+        let result = dev.inject(&inputs[..frame.contacts().len()]);
         match result {
             Ok(()) => {
                 self.touch_slots = next;
@@ -492,14 +635,12 @@ impl Injector {
         }
     }
 
-    fn ensure_pen_device(&mut self) -> Option<HSYNTHETICPOINTERDEVICE> {
+    fn ensure_pen_device(&mut self) -> Option<PointerDevice> {
         if let Some(dev) = self.pen_device {
             return dev;
         }
         follow_desktop(true);
-        let dev = unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) }
-            .ok()
-            .filter(|h| !h.is_invalid());
+        let dev = PointerApi::get().and_then(|api| api.device(PT_PEN, 1).ok());
         if dev.is_some() {
             crate::log!("input: initialized CreateSyntheticPointerDevice(PT_PEN)");
         }
@@ -509,7 +650,7 @@ impl Injector {
 
     /// Refreshes cached virtual desktop bounds and drops the pen device (made again on next use)
     /// if the monitor topology changed (e.g. virtual display added/removed) while idle.
-    fn refresh_virtual_desktop(&mut self, force: bool) {
+    pub(crate) fn refresh_virtual_desktop(&mut self, force: bool) {
         if !force && self.virt_at.elapsed() < Duration::from_secs(1) {
             return;
         }
@@ -526,7 +667,7 @@ impl Injector {
             && !self.pen_down
             && let Some(Some(dev)) = self.pen_device.take()
         {
-            unsafe { DestroySyntheticPointerDevice(dev) };
+            unsafe { dev.destroy() };
         }
     }
 
@@ -535,54 +676,28 @@ impl Injector {
     pub fn pen(&mut self, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8) {
         self.refresh_virtual_desktop(false);
         let Some(dev) = self.ensure_pen_device() else {
-            // Fallback to mouse for devices without pen injection.
-            match phase {
-                0 => self.move_to(x, y),
-                1 => {
-                    self.move_to(x, y);
-                    self.button(0, true);
-                }
-                2 => self.move_to(x, y),
-                3 | 4 => {
-                    self.move_to(x, y);
-                    self.button(0, false);
-                }
-                _ => {}
+            let Some(action) = pen_mouse_action(phase, self.pen_down, self.buttons[0]) else { return; };
+            // Always attempt an owned UP, even if positioning it failed.
+            let moved = self.try_move_to(x, y);
+            if action == MOUSEEVENTF_LEFTDOWN {
+                if !moved || !self.button(0, true) { return; }
+                self.pen_down = true;
+            } else if action == MOUSEEVENTF_LEFTUP {
+                self.button(0, false);
             }
             return;
         };
 
         let (px, py) = self.to_desktop(x, y);
         let (tx, ty) = desktop_to_synthetic_pointer(&self.virt, px, py);
-        self.pen_last_pos = (tx, ty);
         let pflags = match phase {
             0 => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY,
-            1 => {
-                self.pen_down = true;
-                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY
+            1 | 2 => {
+                let change = if phase == 1 || !self.pen_down { POINTER_FLAG_DOWN } else { POINTER_FLAG_UPDATE };
+                change | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY
             }
-            2 => {
-                if self.pen_down {
-                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY
-                } else {
-                    self.pen_down = true;
-                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY
-                }
-            }
-            3 => {
-                if !self.pen_down {
-                    return;
-                }
-                self.pen_down = false;
-                POINTER_FLAG_UP | POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY
-            }
-            4 => {
-                if !self.pen_down {
-                    return;
-                }
-                self.pen_down = false;
-                POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_PRIMARY
-            }
+            3 if self.pen_down => POINTER_FLAG_UP | POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY,
+            4 if self.pen_down => POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_PRIMARY,
             _ => return,
         };
 
@@ -619,7 +734,16 @@ impl Injector {
             },
         };
         follow_desktop(false);
-        let _ = unsafe { InjectSyntheticPointerInput(dev, &[info]) };
+        if dev.inject(&[info]).is_err() {
+            follow_desktop(true);
+            if let Err(error) = dev.inject(&[info]) {
+                let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if count.is_power_of_two() { crate::log!("pen input refused by Windows ({count} times): {error}"); }
+                return;
+            }
+        }
+        if phase != 0 { self.pen_down = !releasing; }
+        self.pen_last_pos = (tx, ty);
     }
 
     pub fn set_display(&mut self, display: RECT) {
@@ -636,35 +760,68 @@ impl Injector {
     }
 
     pub fn move_to(&mut self, x: u16, y: u16) {
+        self.try_move_to(x, y);
+    }
+
+    fn try_move_to(&mut self, x: u16, y: u16) -> bool {
         let (px, py) = self.to_desktop(x, y);
         self.refresh_virtual_desktop(false);
         let (ax, ay) = desktop_to_absolute(&self.virt, px, py);
-        send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
+        send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])
     }
 
-    fn query_unclipped_foreground_anchor(&self) -> Option<(RECT, i32, i32)> {
+    fn query_unclipped_foreground_anchor(&mut self) -> Option<(RECT, i32, i32)> {
+        const FG_ANCHOR_TTL: Duration = Duration::from_millis(50);
         follow_desktop(false);
         unsafe {
             let mut clip = RECT::default();
-            let clip_opt = GetClipCursor(&mut clip).is_ok().then_some(clip);
+            if GetClipCursor(&mut clip).is_ok() && is_cursor_clipped(clip, self.virt) {
+                return None;
+            }
             let fg = GetForegroundWindow();
             if fg.is_invalid() {
+                self.fg_anchor_cache = None;
                 return None;
             }
-            let mut class_buf = [0u16; 64];
-            let len = GetClassNameW(fg, &mut class_buf) as usize;
-            let class_name = String::from_utf16_lossy(&class_buf[..len.min(class_buf.len())]);
-            let mut client = RECT::default();
-            if GetClientRect(fg, &mut client).is_err() {
+            let hwnd = fg.0 as isize;
+            let now = Instant::now();
+            let (eligible, fg_client) = match self.fg_anchor_cache {
+                Some(c) if c.hwnd == hwnd && now.duration_since(c.at) < FG_ANCHOR_TTL => {
+                    (c.eligible, c.client_rect)
+                }
+                _ => {
+                    let mut class_buf = [0u16; 64];
+                    let len = GetClassNameW(fg, &mut class_buf) as usize;
+                    let eligible = is_anchor_eligible_class_u16(&class_buf[..len.min(class_buf.len())]);
+                    let fg_client = if eligible {
+                        let mut client = RECT::default();
+                        if GetClientRect(fg, &mut client).is_err() {
+                            self.fg_anchor_cache = None;
+                            return None;
+                        }
+                        let mut tl = POINT { x: client.left, y: client.top };
+                        let mut br = POINT { x: client.right, y: client.bottom };
+                        if !ClientToScreen(fg, &mut tl).as_bool() || !ClientToScreen(fg, &mut br).as_bool() {
+                            self.fg_anchor_cache = None;
+                            return None;
+                        }
+                        RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
+                    } else {
+                        RECT::default()
+                    };
+                    self.fg_anchor_cache = Some(FgAnchorCache {
+                        hwnd,
+                        eligible,
+                        client_rect: fg_client,
+                        at: now,
+                    });
+                    (eligible, fg_client)
+                }
+            };
+            if !eligible {
                 return None;
             }
-            let mut tl = POINT { x: client.left, y: client.top };
-            let mut br = POINT { x: client.right, y: client.bottom };
-            if !ClientToScreen(fg, &mut tl).as_bool() || !ClientToScreen(fg, &mut br).as_bool() {
-                return None;
-            }
-            let fg_client = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
-            unclipped_foreground_anchor(self.display, self.virt, clip_opt, fg_client, &class_name)
+            anchor_bounds(self.display, fg_client)
         }
     }
 
@@ -693,6 +850,9 @@ impl Injector {
     }
 
     pub fn button(&mut self, button: u8, down: bool) -> bool {
+        // An ordinary left-button transition supersedes fallback pen ownership,
+        // even on failure. The held-button ledger still retries cleanup.
+        if button == 0 && matches!(self.pen_device, Some(None)) { self.pen_down = false; }
         let (flags, data) = match (button, down) {
             (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (0, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -704,8 +864,9 @@ impl Injector {
             (4, d) => (if d { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON2 as i32),
             _ => return false,
         };
-        self.buttons[button as usize] = down;
-        send(&[mouse(0, 0, data, flags)])
+        let inserted = send(&[mouse(0, 0, data, flags)]);
+        if inserted { self.buttons[button as usize] = down; }
+        inserted
     }
 
     pub fn wheel(&self, delta: i16, horizontal: bool) {
@@ -748,35 +909,41 @@ impl Injector {
 
     /// Injects arbitrary UTF-8 text directly via `KEYEVENTF_UNICODE`.
     pub fn text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let mut batch = Vec::<INPUT>::with_capacity(64);
-        let flush = |buf: &mut Vec<INPUT>| {
-            if !buf.is_empty() {
-                send(buf);
-                buf.clear();
-            }
-        };
-        for ch in text.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            if ch == '\n' {
-                flush(&mut batch);
+        for (i, line) in text.split('\n').enumerate() {
+            if i != 0 {
                 self.key(0x1C, true);
                 self.key(0x1C, false);
-                continue;
             }
-            let mut u16buf = [0u16; 2];
-            for unit in ch.encode_utf16(&mut u16buf).iter().copied() {
-                batch.extend(unicode_key_inputs(unit, self.extra_info));
-                if batch.len() >= 64 {
-                    flush(&mut batch);
-                }
-            }
+            unicode_batches(line, self.extra_info, |batch| { send(batch); });
         }
-        flush(&mut batch);
+    }
+
+    /// Types a lock-screen PIN or password using hardware scan codes with gentle pacing.
+    /// Windows 10/11 LogonUI often ignores or drops batched `KEYEVENTF_UNICODE` input on
+    /// the Winlogon desktop, whereas physical scan codes behave identically to a keyboard.
+    pub fn type_unlock_secret(&mut self, text: &str) {
+        let caps_on = (crate::keys::lock_keys() & 1) != 0;
+        for ch in text.chars() {
+            if let Some((scan, mut shift)) = ascii_to_us_scan(ch) {
+                if ch.is_ascii_alphabetic() && caps_on {
+                    shift = !shift;
+                }
+                if shift {
+                    send(&[scan_key_input(0x2A, true, self.extra_info)]);
+                }
+                send(&[scan_key_input(scan, true, self.extra_info)]);
+                std::thread::sleep(Duration::from_millis(8));
+                send(&[scan_key_input(scan, false, self.extra_info)]);
+                if shift {
+                    send(&[scan_key_input(0x2A, false, self.extra_info)]);
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                unicode_batches(s, self.extra_info, |batch| { send(batch); });
+            }
+            std::thread::sleep(Duration::from_millis(18));
+        }
     }
 
     /// Lets go of everything the viewer pressed (focus lost or disconnected).
@@ -807,13 +974,14 @@ impl Injector {
                     },
                 },
             };
-            let _ = unsafe { InjectSyntheticPointerInput(dev, &[info]) };
+            let _ = dev.inject(&[info]);
             self.pen_down = false;
         }
         for scan in std::mem::take(&mut self.keys) {
             self.key(scan, false);
             self.keys.remove(&scan);
         }
+        self.pen_down = false;
         for b in 0..5u8 {
             if self.buttons[b as usize] {
                 self.button(b, false);
@@ -837,7 +1005,7 @@ impl Drop for Injector {
     fn drop(&mut self) {
         self.release_all("drop");
         if let Some(Some(dev)) = self.pen_device.take() {
-            unsafe { DestroySyntheticPointerDevice(dev) };
+            unsafe { dev.destroy() };
         }
     }
 }
@@ -874,8 +1042,38 @@ fn desktop_to_synthetic_pointer(virt: &RECT, px: i32, py: i32) -> (i32, i32) {
     ((px - virt.left).clamp(0, max_x), (py - virt.top).clamp(0, max_y))
 }
 
+fn is_cursor_clipped(c: RECT, virt: RECT) -> bool {
+    c.left > virt.left || c.top > virt.top || c.right < virt.right || c.bottom < virt.bottom
+}
+
+fn is_anchor_eligible_class_u16(class_u16: &[u16]) -> bool {
+    const EXCLUDED: [&[u8]; 4] = [
+        b"Progman",
+        b"WorkerW",
+        b"Shell_TrayWnd",
+        b"Shell_SecondaryTrayWnd",
+    ];
+    !EXCLUDED.iter().any(|name| {
+        class_u16.len() == name.len()
+            && class_u16.iter().zip(name.iter()).all(|(&w, &b)| w == u16::from(b))
+    })
+}
+
+fn anchor_bounds(disp: RECT, fg_client: RECT) -> Option<(RECT, i32, i32)> {
+    let left = fg_client.left.max(disp.left);
+    let top = fg_client.top.max(disp.top);
+    let right = fg_client.right.min(disp.right);
+    let bottom = fg_client.bottom.min(disp.bottom);
+    if right - left < 16 || bottom - top < 16 {
+        return None;
+    }
+    let bounds = RECT { left, top, right, bottom };
+    Some((bounds, left + (right - left) / 2, top + (bottom - top) / 2))
+}
+
 /// Returns the visible screen bounds and center of an unclipped foreground app window
 /// on `disp`, so relative mouse injection cannot drift the host pointer outside it.
+#[cfg(test)]
 fn unclipped_foreground_anchor(
     disp: RECT,
     virt: RECT,
@@ -889,21 +1087,10 @@ fn unclipped_foreground_anchor(
     ) {
         return None;
     }
-    if let Some(c) = clip {
-        let clipped = c.left > virt.left || c.top > virt.top || c.right < virt.right || c.bottom < virt.bottom;
-        if clipped {
-            return None;
-        }
-    }
-    let left = fg_client.left.max(disp.left);
-    let top = fg_client.top.max(disp.top);
-    let right = fg_client.right.min(disp.right);
-    let bottom = fg_client.bottom.min(disp.bottom);
-    if right - left < 16 || bottom - top < 16 {
+    if clip.is_some_and(|c| is_cursor_clipped(c, virt)) {
         return None;
     }
-    let bounds = RECT { left, top, right, bottom };
-    Some((bounds, left + (right - left) / 2, top + (bottom - top) / 2))
+    anchor_bounds(disp, fg_client)
 }
 
 #[cfg(test)]
@@ -1078,6 +1265,47 @@ mod tests {
         assert_eq!(prepare_touch(&held, &down, &display, &virt, &mut out), Err(("down_on_active", 8)));
         assert_eq!(prepare_touch(&empty, &cancel, &display, &virt, &mut out), Err(("cancel_on_empty", 2)));
         assert_eq!(prepare_touch(&empty, &make(vec![c(8, TouchPhase::Up, 0)]), &display, &virt, &mut out), Err(("up_on_empty", 8)));
+    }
+
+    #[test]
+    fn pen_fallback_moves_synthesizes_down_and_releases_only_its_own_hold() {
+        assert_eq!(pen_mouse_action(2, false, false), Some(MOUSEEVENTF_LEFTDOWN));
+        assert_eq!(pen_mouse_action(1, false, false), Some(MOUSEEVENTF_LEFTDOWN));
+        assert_eq!(pen_mouse_action(0, true, true), Some(MOUSEEVENTF_MOVE));
+        assert_eq!(pen_mouse_action(2, true, true), Some(MOUSEEVENTF_MOVE));
+        assert_eq!(pen_mouse_action(3, true, true), Some(MOUSEEVENTF_LEFTUP));
+        assert_eq!(pen_mouse_action(4, true, true), Some(MOUSEEVENTF_LEFTUP));
+        for phase in [1, 2, 3, 4] {
+            // Ordinary mouse DOWN, including an ambiguous transition or refused
+            // UP that left the button held, does not belong to the pen.
+            assert_eq!(pen_mouse_action(phase, false, true), None);
+        }
+        // Failed DOWN, successful release and replay all leave no pen contact.
+        assert_eq!(pen_mouse_action(3, false, false), None);
+    }
+
+    #[test]
+    fn desktop_switch_allows_only_an_idle_clean_down_to_start_after_attach() {
+        use crate::proto::TouchContact;
+        let frame = |phases: &[TouchPhase]| TouchFrame::new(phases.iter().enumerate()
+            .map(|(id, &phase)| TouchContact { id: id as u8, x: 17, y: 36, phase }).collect()).unwrap();
+        let down = frame(&[TouchPhase::Down]);
+        assert!(fresh_touch_down(&down, false));
+        assert!(!fresh_touch_down(&down, true));
+        assert!(fresh_touch_down(&frame(&[TouchPhase::Down, TouchPhase::Down]), false));
+        for phases in [vec![], vec![TouchPhase::Move], vec![TouchPhase::Up], vec![TouchPhase::Cancel],
+            vec![TouchPhase::Down, TouchPhase::Move]] {
+            assert!(!fresh_touch_down(&frame(&phases), false));
+        }
+    }
+
+    #[test]
+    fn unicode_batches_keep_both_surrogates_after_31_ascii() {
+        let mut batches = Vec::new();
+        unicode_batches(&("a".repeat(31) + "😀"), 0, |batch| {
+            batches.push(batch.iter().map(|i| unsafe { i.Anonymous.ki.wScan }).collect::<Vec<_>>());
+        });
+        assert_eq!(batches, [vec![b'a' as u16; 62], vec![0xd83d, 0xd83d, 0xde00, 0xde00]]);
     }
 
     #[test]

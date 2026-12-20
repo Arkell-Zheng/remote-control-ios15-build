@@ -4,6 +4,8 @@
 //! (CreateVideoProcessorOutputView fails, 2026-11-19). Same colours as that
 //! path: BT.709, limited range.
 
+use std::sync::OnceLock;
+
 use anyhow::{Context, Result, bail};
 use windows::{
     Win32::Graphics::{
@@ -114,14 +116,25 @@ pub struct AyuvViews {
 }
 
 pub struct ToAyuv {
-    cs: ID3D11ComputeShader,
-    cs_down: ID3D11ComputeShader,
-    cs_hdr: ID3D11ComputeShader,
-    cs_down_hdr: ID3D11ComputeShader,
+    /// Lazily compiled compute shaders indexed by `(hdr << 1) | downscale`.
+    variants: [OnceLock<ID3D11ComputeShader>; 4],
     sampler: ID3D11SamplerState,
     consts: ID3D11Buffer,
     out: (u32, u32),
     default_views: Option<AyuvViews>,
+}
+
+fn variant_idx(hdr: bool, downscale: bool) -> usize {
+    (usize::from(hdr) << 1) | usize::from(downscale)
+}
+
+fn compile_cs(gpu: &Gpu, entry: PCSTR, label: &str) -> Result<ID3D11ComputeShader> {
+    let bytes = compile_hlsl(SHADER, entry, s!("cs_5_0"))?;
+    let mut cs = None;
+    unsafe {
+        gpu.device.CreateComputeShader(&bytes, None, Some(&mut cs))?;
+    }
+    cs.with_context(|| format!("no {label}"))
 }
 
 /// Whether this graphics card can write the AYUV picture from a shader.
@@ -134,7 +147,8 @@ pub fn can_write(gpu: &Gpu) -> bool {
 }
 
 impl ToAyuv {
-    /// Compiles the 4:4:4 conversion shaders and shared GPU state for `out` size.
+    /// Creates shared GPU state for `out` size; individual 4:4:4 compute shader
+    /// variants compile lazily on first use.
     /// Call `make_views` for each source/destination texture pair (e.g. a ring).
     pub fn shader(gpu: &Gpu, out: (u32, u32)) -> Result<ToAyuv> {
         Self::shader_with_hdr(gpu, out, 1.0)
@@ -145,17 +159,6 @@ impl ToAyuv {
             bail!("this graphics card cannot write the 4:4:4 picture");
         }
         unsafe {
-            let create_cs = |entry: PCSTR, label: &str| -> Result<ID3D11ComputeShader> {
-                let bytes = compile_hlsl(SHADER, entry, s!("cs_5_0"))?;
-                let mut cs = None;
-                gpu.device.CreateComputeShader(&bytes, None, Some(&mut cs))?;
-                cs.with_context(|| format!("no {label}"))
-            };
-            let cs = create_cs(s!("main"), "shader")?;
-            let cs_down = create_cs(s!("main_down"), "downscale shader")?;
-            let cs_hdr = create_cs(s!("main_hdr"), "HDR shader")?;
-            let cs_down_hdr = create_cs(s!("main_down_hdr"), "HDR downscale shader")?;
-
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -182,16 +185,29 @@ impl ToAyuv {
             let mut consts = None;
             gpu.device.CreateBuffer(&bd, Some(&init), Some(&mut consts))?;
             Ok(ToAyuv {
-                cs,
-                cs_down,
-                cs_hdr,
-                cs_down_hdr,
+                variants: std::array::from_fn(|_| OnceLock::new()),
                 sampler: sampler.context("no sampler")?,
                 consts: consts.context("no constants")?,
                 out,
                 default_views: None,
             })
         }
+    }
+
+    fn ensure_shader(&self, gpu: &Gpu, hdr: bool, downscale: bool) -> Result<&ID3D11ComputeShader> {
+        let slot = &self.variants[variant_idx(hdr, downscale)];
+        if let Some(cs) = slot.get() {
+            return Ok(cs);
+        }
+        let (entry, label) = match (hdr, downscale) {
+            (false, false) => (s!("main"), "shader"),
+            (false, true) => (s!("main_down"), "downscale shader"),
+            (true, false) => (s!("main_hdr"), "HDR shader"),
+            (true, true) => (s!("main_down_hdr"), "HDR downscale shader"),
+        };
+        let compiled = compile_cs(gpu, entry, label)?;
+        let _ = slot.set(compiled);
+        Ok(slot.get().expect("ayuv cs variant initialized"))
     }
 
     /// Converts `src` (BGRA or FP16 scRGB, as captured) into `dst` (AYUV, made with
@@ -222,6 +238,7 @@ impl ToAyuv {
         hdr: bool,
         dst: &ID3D11Texture2D,
     ) -> Result<AyuvViews> {
+        self.ensure_shader(gpu, hdr, downscale)?;
         unsafe {
             let ud = D3D11_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -251,14 +268,9 @@ impl ToAyuv {
         downscale: bool,
         hdr: bool,
     ) {
+        let cs = self.ensure_shader(gpu, hdr, downscale).expect("ayuv shader compile");
         unsafe {
             let c = &gpu.ctx;
-            let cs = match (hdr, downscale) {
-                (false, false) => &self.cs,
-                (false, true) => &self.cs_down,
-                (true, false) => &self.cs_hdr,
-                (true, true) => &self.cs_down_hdr,
-            };
             c.CSSetShader(cs, None);
             c.CSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
             c.CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));

@@ -4,6 +4,9 @@
 
 mod backend;
 #[cfg(windows)]
+pub(crate) use backend::ViewerSource;
+pub(crate) use backend::OutboundEndpoint;
+#[cfg(windows)]
 pub(crate) mod handoff;
 #[cfg_attr(target_os = "macos", path = "../mac/lobby_host.rs")]
 mod host;

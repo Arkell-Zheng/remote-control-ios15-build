@@ -17,7 +17,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -35,7 +35,8 @@ use windows::{
             TokenLinkedToken, TokenPrimary,
         },
         System::{
-            Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
+            Console::{COORD, HPCON},
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -55,7 +56,7 @@ use windows::{
         },
         UI::Shell::GetUserProfileDirectoryW,
     },
-    core::{PCWSTR, PWSTR},
+    core::{HRESULT, PCWSTR, PWSTR, s, w},
 };
 
 pub use crate::term::ShellKind;
@@ -410,10 +411,31 @@ fn file(h: Owned) -> File {
     f
 }
 
+struct ConPty {
+    create: unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> HRESULT,
+    resize: unsafe extern "system" fn(HPCON, COORD) -> HRESULT,
+    close: unsafe extern "system" fn(HPCON),
+}
+
+impl ConPty {
+    fn get() -> Option<&'static Self> {
+        static API: OnceLock<Option<ConPty>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let lib = GetModuleHandleW(w!("kernel32.dll")).ok()?;
+            Some(Self {
+                create: std::mem::transmute(GetProcAddress(lib, s!("CreatePseudoConsole"))?),
+                resize: std::mem::transmute(GetProcAddress(lib, s!("ResizePseudoConsole"))?),
+                close: std::mem::transmute(GetProcAddress(lib, s!("ClosePseudoConsole"))?),
+            })
+        }).as_ref()
+    }
+}
+
 /// The interactive shell in a pseudo console.
 pub struct Pty {
     proc: Proc,
     hpc: Mutex<Option<isize>>,
+    api: &'static ConPty,
 }
 
 /// The shell's terminal: keys in, VT output (UTF-8) out.
@@ -429,27 +451,30 @@ impl Pty {
 
     /// `cmdline` instead of the shell (for tests).
     pub fn spawn_with(service: bool, cmdline: Option<&str>, cols: u16, rows: u16) -> Result<(Pty, PtyIo)> {
+        let api = ConPty::get().context("This host lacks ConPTY (requires Server 2019 / Windows 10 1809 or later); use exec for a single command.")?;
         let who = who(service, true)?;
         let (in_r, in_w) = pipe()?;
         let (out_r, out_w) = pipe()?;
         let size = COORD { X: cols.max(1) as i16, Y: rows.max(1) as i16 };
-        let hpc = unsafe { CreatePseudoConsole(size, in_r.0, out_w.0, 0) }.context("CreatePseudoConsole")?;
+        let mut hpc = HPCON::default();
+        unsafe { (api.create)(size, in_r.0, out_w.0, 0, &mut hpc).ok() }.context("CreatePseudoConsole")?;
         // The console keeps its own copies.
         drop((in_r, out_w));
         let cmd = cmdline.map_or_else(|| format!("\"{}\" -NoLogo", shell(&who.path).display()), str::to_string);
         match spawn(&who, &cmd, &Stdio::Pty(hpc)) {
-            Ok(proc) => Ok((Pty { proc, hpc: Mutex::new(Some(hpc.0)) }, PtyIo { input: file(in_w), output: file(out_r) })),
+            Ok(proc) => Ok((Pty { proc, hpc: Mutex::new(Some(hpc.0)), api }, PtyIo { input: file(in_w), output: file(out_r) })),
             Err(e) => {
-                unsafe { ClosePseudoConsole(hpc) };
+                unsafe { (api.close)(hpc) };
                 Err(e)
             }
         }
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        let Some(h) = *self.hpc.lock().unwrap() else { return Ok(()) };
+        let guard = self.hpc.lock().unwrap();
+        let Some(h) = *guard else { return Ok(()) };
         let size = COORD { X: cols.max(1) as i16, Y: rows.max(1) as i16 };
-        unsafe { ResizePseudoConsole(HPCON(h), size) }.context("ResizePseudoConsole")?;
+        unsafe { (self.api.resize)(HPCON(h), size).ok() }.context("ResizePseudoConsole")?;
         Ok(())
     }
 
@@ -468,7 +493,7 @@ impl Pty {
 
     fn close(&self) {
         if let Some(h) = self.hpc.lock().unwrap().take() {
-            unsafe { ClosePseudoConsole(HPCON(h)) };
+            unsafe { (self.api.close)(HPCON(h)) };
         }
     }
 }

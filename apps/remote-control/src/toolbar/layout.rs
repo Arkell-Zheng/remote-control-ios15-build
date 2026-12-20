@@ -1,6 +1,11 @@
 //! Toolbar layout, window positioning/sync, and GDI/glass painting.
 
-use std::time::Instant;
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    rc::Rc,
+    time::Instant,
+};
 
 use windows::Win32::{
     Foundation::{COLORREF, HWND, POINT, RECT},
@@ -13,9 +18,10 @@ use windows::Win32::{
 
 use super::{mac_host, *};
 use crate::{
+    audio,
     gdi::{self, Canvas, coverage, rect, rgb},
     i18n::{is_en, tr},
-    theme, window,
+    quality, theme, window,
 };
 
 pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
@@ -379,7 +385,7 @@ pub fn paint_caption(hwnd: HWND) {
     let pal = pal_window();
     let h = px(CAPTION);
     let mut c = Canvas::begin_top(hwnd, rgb(pal.bar_bg), h);
-    let look = look();
+    let look = look_bar();
     if look.full {
         return;
     }
@@ -480,16 +486,257 @@ struct Measured {
     value_w: i32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonPopupKind {
+    Monitor,
+    More,
+    NoDisplay,
+}
+
+enum CachedPopup {
+    Menu(Rc<Menu>),
+    Mon(Rc<MonLayout>),
+}
+
+struct PopupCache {
+    key: u64,
+    layout: CachedPopup,
+}
+
+/// The offscreen DC owns its cached GDI fonts and popup layout cache,
+/// dropping all GDI handles together when recreated on DPI change or exit.
+pub(super) struct MeasureDc {
+    canvas: Canvas,
+    dpi_px: i32,
+    bar_font_px: i32,
+    bar: HFONT,
+    regular: HFONT,
+    bold: HFONT,
+    small: HFONT,
+    tiny: HFONT,
+    popup_cache: Option<PopupCache>,
+}
+
+impl MeasureDc {
+    fn ensure<'a>(st: &'a mut State, px: &dyn Fn(i32) -> i32, bar_font_dp: i32) -> &'a mut Self {
+        let dpi_px = px(96);
+        let bar_font_px = px(bar_font_dp);
+        if st.measure_dc.as_ref().is_none_or(|dc| dc.dpi_px != dpi_px || dc.bar_font_px != bar_font_px) {
+            let mut canvas = Canvas::offscreen(1, 1, rgb(PAL_DARK.bar_bg));
+            let bar = canvas.font(bar_font_px, false);
+            let regular = canvas.font(px(13), false);
+            let bold = canvas.font_weight(px(14), 600);
+            let small = canvas.font(px(12), false);
+            let tiny = canvas.font(px(11), false);
+            st.measure_dc = Some(MeasureDc {
+                canvas,
+                dpi_px,
+                bar_font_px,
+                bar,
+                regular,
+                bold,
+                small,
+                tiny,
+                popup_cache: None,
+            });
+        }
+        st.measure_dc.as_mut().expect("created above")
+    }
+
+    fn fonts(&self) -> PopupFonts {
+        PopupFonts { regular: self.regular, bold: self.bold, small: self.small, tiny: self.tiny }
+    }
+}
+
+fn menu_cache_key(dpi_px: i32, look_full: bool, audio_menu: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    (if audio_menu { 2u8 } else { 1u8 }, dpi_px, look_full, theme::light(), is_en()).hash(&mut h);
+    if audio_menu {
+        let c = audio::config::choice();
+        (c.enabled, c.channels, c.lossless, audio::config::host_muted(), audio::config::active_rate_hz()).hash(&mut h);
+    } else {
+        quality::line_offered().hash(&mut h);
+        match quality::streaming() {
+            Some(((w, h_px), s)) => (1u8, w, h_px, s.fps, s.max_kbps, s.yuv444, s.can444).hash(&mut h),
+            None => 0u8.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u64 {
+    let mut h = DefaultHasher::new();
+    let tag = match kind {
+        MonPopupKind::Monitor => 3u8,
+        MonPopupKind::More => 4u8,
+        MonPopupKind::NoDisplay => 5u8,
+    };
+    let is_detached = window::detached();
+    (tag, dpi_px, look.full, theme::light(), is_en(), is_detached).hash(&mut h);
+    (
+        look.host_mac,
+        look.input,
+        look.monitor_idx,
+        look.remembered_dpi,
+        look.remember_monitor_dpi,
+        look.vdriver_status,
+        look.vdriver_error.as_str(),
+        look.vdisplay_error.as_deref(),
+        look.privacy_screen,
+        look.private_popout_primary.as_deref(),
+    )
+        .hash(&mut h);
+    (
+        look.private_switch,
+        look.privacy_allowed,
+        look.privacy_auto,
+        look.lock_on_disconnect,
+        look.remember_vdisplays,
+        look.remembered_vdisplay_count,
+        look.vdisplay_memory_supported,
+        look.privacy_pending,
+        look.privacy_error.as_deref(),
+        look.no_display,
+    )
+        .hash(&mut h);
+    match kind {
+        MonPopupKind::Monitor => {
+            look.monitor_list.len().hash(&mut h);
+            for m in &look.monitor_list {
+                (
+                    m.id.as_str(),
+                    m.width,
+                    m.height,
+                    m.hz,
+                    m.primary,
+                    m.is_virtual,
+                    m.kind,
+                    m.dpi_percent,
+                    m.dpi_min_percent,
+                    m.dpi_max_percent,
+                )
+                    .hash(&mut h);
+            }
+            look.windows.len().hash(&mut h);
+            for w in &look.windows {
+                (w.hwnd, w.monitor, w.app_name.as_str(), w.title.as_str()).hash(&mut h);
+            }
+            (
+                std::mem::discriminant(&st.mon_view),
+                std::mem::discriminant(&st.mon_preset),
+                st.mon_w_buf.as_str(),
+                st.mon_h_buf.as_str(),
+                st.mon_hz_buf.as_str(),
+            )
+                .hash(&mut h);
+            let mut closing_xor = 0u64;
+            for id in &st.mon_closing {
+                let mut ih = DefaultHasher::new();
+                id.hash(&mut ih);
+                closing_xor ^= ih.finish();
+            }
+            (st.mon_closing.len(), closing_xor).hash(&mut h);
+            if !look.host_mac {
+                if st.mon_view == MonView::Create {
+                    let f = quality::follow_vdisplay_spec();
+                    (f.width, f.height, f.hz, f.dpi_percent).hash(&mut h);
+                }
+                let popouts_supported = !is_detached && crate::view::can_detach_display();
+                popouts_supported.hash(&mut h);
+                if popouts_supported {
+                    window::opening_ids().hash(&mut h);
+                    crate::view::pending_popouts().hash(&mut h);
+                    window::failed_ids().hash(&mut h);
+                }
+            }
+        }
+        MonPopupKind::More => {
+            (st.more_guide, st.more_mac_keys, window::remote_can_unlock()).hash(&mut h);
+            let keys = window::viewer_hotkeys();
+            use crate::hotkeys::Action;
+            for action in [
+                Action::Boss,
+                Action::Fullscreen,
+                Action::Release,
+                Action::GameMouse,
+                Action::Quit,
+                Action::Sas,
+            ] {
+                keys.get(action).map(|k| k.to_string()).hash(&mut h);
+            }
+        }
+        MonPopupKind::NoDisplay => {
+            (
+                st.no_disp_create_open,
+                std::mem::discriminant(&st.mon_preset),
+                st.mon_w_buf.as_str(),
+                st.mon_h_buf.as_str(),
+                st.mon_hz_buf.as_str(),
+            )
+                .hash(&mut h);
+            if st.no_disp_create_open {
+                let f = quality::follow_vdisplay_spec();
+                (f.width, f.height, f.hz, f.dpi_percent).hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+fn cached_menu(st: &mut State, px: &dyn Fn(i32) -> i32, look: &Look, audio_menu: bool) -> Rc<Menu> {
+    let key = menu_cache_key(px(96), look.full, audio_menu);
+    let dc = MeasureDc::ensure(st, px, IN_BAR.font);
+    if let Some(cache) = &dc.popup_cache
+        && cache.key == key
+        && let CachedPopup::Menu(m) = &cache.layout
+    {
+        return Rc::clone(m);
+    }
+    let menu = Rc::new(if audio_menu {
+        audio_menu_layout_with_dc(&dc.canvas, dc.regular, px)
+    } else {
+        menu_layout_with_dc(&dc.canvas, dc.regular, px)
+    });
+    dc.popup_cache = Some(PopupCache { key, layout: CachedPopup::Menu(Rc::clone(&menu)) });
+    menu
+}
+
+fn cached_mon(
+    st: &mut State,
+    px: &dyn Fn(i32) -> i32,
+    look: &Look,
+    pal: &Pal,
+    kind: MonPopupKind,
+) -> Rc<MonLayout> {
+    let key = mon_cache_key(px(96), st, look, kind);
+    let dc = MeasureDc::ensure(st, px, IN_BAR.font);
+    if let Some(cache) = &dc.popup_cache
+        && cache.key == key
+        && let CachedPopup::Mon(m) = &cache.layout
+    {
+        return Rc::clone(m);
+    }
+    let mut dc = st.measure_dc.take().expect("created above");
+    let fonts = dc.fonts();
+    let built = Rc::new(match kind {
+        MonPopupKind::Monitor => monitor_menu_layout_with_dc(&dc.canvas, fonts, px, st, look, pal),
+        MonPopupKind::More => more_menu_layout_with_dc(&dc.canvas, fonts, px, st, look, pal),
+        MonPopupKind::NoDisplay => no_display_card_layout_with_dc(&dc.canvas, fonts, px, st, look, pal),
+    });
+    dc.popup_cache = Some(PopupCache { key, layout: CachedPopup::Mon(Rc::clone(&built)) });
+    st.measure_dc = Some(dc);
+    built
+}
+
 /// Measures with the controls' font: the badge, the disconnect button, the
 /// released note, the tip (if one is due) and the numbers' widest key and value.
-fn measure(px: &dyn Fn(i32) -> i32, m: &Metrics, look: &Look, tip_text: Option<&str>) -> Measured {
-    let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.bar_bg));
-    let f = c.font(px(m.font), false);
-    let tf = c.font(px(13), false);
+fn measure(st: &mut State, px: &dyn Fn(i32) -> i32, m: &Metrics, look: &Look, tip_text: Option<&str>) -> Measured {
+    let dc = MeasureDc::ensure(st, px, m.font);
+    let (c, f, tf) = (&dc.canvas, dc.bar, dc.regular);
     let key_w = look.rows.iter().map(|r| c.text_width(&r.0, tf)).max().unwrap_or(0);
     let value_w = look.rows.iter().map(|r| c.text_width(&r.1, tf)).max().unwrap_or(0);
     Measured {
-        badge_w: stable_badge_width(&c, badge_text(look), f),
+        badge_w: stable_badge_width(c, badge_text(look), f),
         end_w: px(m.min_end_w).max(c.text_width(disconnect_label(), f) + px(22)),
         note_w: c.text_width(released_note(), f),
         tip_w: tip_text.map_or(0, |t| c.text_width(t, tf)),
@@ -730,7 +977,8 @@ fn clamp_rect(r: RECT, bounds: &RECT, pad: i32) -> RECT {
 
 fn plan_sync(st: &mut State) -> Option<SyncPlan> {
     sync_mon_pref(st);
-    let look = look();
+    let need_full = st.stats || st.monitor_menu || st.more_menu || !st.mon_closing.is_empty() || window::no_display();
+    let look = if need_full { look() } else { look_bar() };
     prune_mon_closing(st, &look);
     if st.stats && look.rows.is_empty() {
         st.stats = false;
@@ -792,7 +1040,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             .as_ref()
             .map(|t| t.1.as_str())
             .or_else(|| pop_tip_due.as_ref().map(|t| t.1.as_str()));
-        let m = measure(&px, &IN_BAR, &look, tip_str);
+        let m = measure(st, &px, &IN_BAR, &look, tip_str);
         let h = px(BAR_H);
         let fy = px(BAR_FLOAT_Y);
         let lay = layout(&px, &IN_BAR, h, px(6), m.badge_w, m.end_w, m.note_w, &look);
@@ -917,7 +1165,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             .as_ref()
             .map(|t| t.1.as_str())
             .or_else(|| pop_tip_due.as_ref().map(|t| t.1.as_str()));
-        let m = measure(&px, &IN_CAPTION, &look, tip_str);
+        let m = measure(st, &px, &IN_CAPTION, &look, tip_str);
         let owner = st.owner;
         let work = work_area(owner);
         let screen = |r: &RECT| {
@@ -927,36 +1175,36 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             }
             rect(p.x, p.y, p.x + r.right - r.left, p.y + r.bottom - r.top)
         };
-        let find = |k: Hot| st.caption.iter().find(|(h, _)| *h == k).map(|(_, r)| screen(r));
+        let find_in = |caption: &[(Hot, RECT)], k: Hot| caption.iter().find(|(h, _)| *h == k).map(|(_, r)| screen(r));
         let (origin, client_w) = owner_top(owner);
 
         let pop = if st.stats && !look.rows.is_empty() {
-            find(Hot::Part(Part::Badge)).map(|b| {
+            find_in(&st.caption, Hot::Part(Part::Badge)).map(|b| {
                 let (w, h) = panel_size(&px, &look, m.key_w, m.value_w);
                 let top = b.bottom + px(8);
                 clamp_rect(rect(b.left - px(6), top, b.left - px(6) + w, top + h), &work, px(6))
             })
         } else if st.menu {
-            find(Hot::Part(Part::Quality)).map(|b| {
-                let (w, h) = menu_layout(&px).size;
+            find_in(&st.caption, Hot::Part(Part::Quality)).map(|b| {
+                let (w, h) = cached_menu(st, &px, &look, false).size;
                 let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
                 clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
             })
         } else if st.audio_menu {
-            find(Hot::Part(Part::Audio)).map(|b| {
-                let (w, h) = audio_menu_layout(&px).size;
+            find_in(&st.caption, Hot::Part(Part::Audio)).map(|b| {
+                let (w, h) = cached_menu(st, &px, &look, true).size;
                 let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
                 clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
             })
         } else if st.monitor_menu {
-            find(Hot::Part(Part::Monitor)).map(|b| {
-                let (w, h) = monitor_menu_layout(&px, st, &look, pal_pop).size;
+            find_in(&st.caption, Hot::Part(Part::Monitor)).map(|b| {
+                let (w, h) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::Monitor).size;
                 let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
                 clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
             })
         } else if st.more_menu {
-            find(Hot::Part(Part::More)).map(|b| {
-                let (w, h) = more_menu_layout(&px, st, &look, pal_pop).size;
+            find_in(&st.caption, Hot::Part(Part::More)).map(|b| {
+                let (w, h) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::More).size;
                 let l = ((b.left + b.right) / 2 - w / 2).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
                 clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
             })
@@ -967,7 +1215,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
                 let _ = ClientToScreen(owner, &mut p);
                 let _ = GetClientRect(owner, &mut cr);
             }
-            let (cw, ch) = no_display_card_layout(&px, st, &look, pal_pop).size;
+            let (cw, ch) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::NoDisplay).size;
             let cap_h = px(CAPTION);
             let cx = p.x + ((cr.right - cw) / 2).max(0);
             let cy = p.y + cap_h + (((cr.bottom - cap_h) - ch) / 2).max(px(24));
@@ -984,7 +1232,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
 
         let mut tip_changed = false;
         let tip = if let Some((p, text)) = tip_due
-            && let Some(r) = find(Hot::Part(p))
+            && let Some(r) = find_in(&st.caption, Hot::Part(p))
         {
             let tw = m.tip_w + px(18);
             let tl = (r.left + r.right) / 2 - tw / 2;
@@ -1031,24 +1279,24 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
 
 fn popup_size(
     px: &dyn Fn(i32) -> i32,
-    st: &State,
+    st: &mut State,
     look: &Look,
     key_w: i32,
     value_w: i32,
     pal: &Pal,
 ) -> ((i32, i32), bool) {
     if st.menu {
-        (menu_layout(px).size, true)
+        (cached_menu(st, px, look, false).size, true)
     } else if st.audio_menu {
-        (audio_menu_layout(px).size, true)
+        (cached_menu(st, px, look, true).size, true)
     } else if st.monitor_menu {
-        (monitor_menu_layout(px, st, look, pal).size, true)
+        (cached_mon(st, px, look, pal, MonPopupKind::Monitor).size, true)
     } else if st.more_menu {
-        (more_menu_layout(px, st, look, pal).size, true)
+        (cached_mon(st, px, look, pal, MonPopupKind::More).size, true)
     } else if st.stats && !look.rows.is_empty() {
         (panel_size(px, look, key_w, value_w), true)
     } else if look.no_display {
-        (no_display_card_layout(px, st, look, pal).size, true)
+        (cached_mon(st, px, look, pal, MonPopupKind::NoDisplay).size, true)
     } else {
         ((0, 0), false)
     }
@@ -1109,7 +1357,11 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
         }
         return;
     }
-    let Some(plan) = with(plan_sync).flatten() else {
+    let Some(plan) = with(|st| {
+        let plan = plan_sync(st);
+        super::actions::sync_timers(hwnd, st);
+        plan
+    }).flatten() else {
         return;
     };
     if plan.theme_changed {
@@ -1144,7 +1396,7 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
 }
 
 pub(super) fn paint_bar_window(hwnd: HWND) {
-    let look = look();
+    let look = look_bar();
     with(|st| {
         let px = gdi::scale(st.owner);
         let k = (px(96) as f32 / 96.0).max(1.0);
@@ -1155,11 +1407,11 @@ pub(super) fn paint_bar_window(hwnd: HWND) {
         } else {
             (pal.bar_bg, 1.0)
         };
-        let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
-        let m = measure(&px, &IN_BAR, &look, None);
+        let c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
+        let m = measure(st, &px, &IN_BAR, &look, None);
         let h = px(BAR_H);
         let lay = layout(&px, &IN_BAR, h, px(6), m.badge_w, m.end_w, m.note_w, &look);
-        let f = c.font(px(IN_BAR.font), false);
+        let f = MeasureDc::ensure(st, &px, IN_BAR.font).bar;
         let paint = Paint {
             px: &px,
             pf: &pf,
@@ -1180,7 +1432,11 @@ pub(super) fn paint_bar_window(hwnd: HWND) {
 }
 
 pub(super) fn paint_pop_window(hwnd: HWND) {
-    let look = look();
+    let need_full = with(|st| {
+        st.monitor_menu || st.more_menu || st.stats || !st.mon_closing.is_empty() || window::no_display()
+    })
+    .unwrap_or(true);
+    let look = if need_full { look() } else { look_bar() };
     with(|st| {
         prune_mon_closing(st, &look);
         let px = gdi::scale(st.owner);
@@ -1190,41 +1446,40 @@ pub(super) fn paint_pop_window(hwnd: HWND) {
         } else {
             (pal.pop_bg, 1.0)
         };
-        let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
-        let f = c.font(px(13), false);
-        let f_sm = c.font(px(12), false);
+        let c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
+        let fonts = MeasureDc::ensure(st, &px, IN_BAR.font).fonts();
         st.chips.clear();
         st.sliders.clear();
         st.mon_hits.clear();
         let at = POINT { x: 0, y: 0 };
         if st.menu {
-            let m = menu_layout(&px);
-            let (chips, sliders) = paint_menu(&c, &m, at, &px, f, st, pal);
+            let m = cached_menu(st, &px, &look, false);
+            let (chips, sliders) = paint_menu(&c, &m, at, &px, fonts.regular, st, pal);
             st.chips = chips;
             st.sliders = sliders;
         } else if st.audio_menu {
-            let m = audio_menu_layout(&px);
-            let (chips, sliders) = paint_menu(&c, &m, at, &px, f, st, pal);
+            let m = cached_menu(st, &px, &look, true);
+            let (chips, sliders) = paint_menu(&c, &m, at, &px, fonts.regular, st, pal);
             st.chips = chips;
             st.sliders = sliders;
         } else if st.monitor_menu {
-            let m = monitor_menu_layout(&px, st, &look, pal);
+            let m = cached_mon(st, &px, &look, pal, MonPopupKind::Monitor);
             let mut hits = Vec::new();
-            paint_mon_layout(&mut c, &m, at, &px, f, f_sm, st, pal, &mut hits);
+            paint_mon_layout_with_fonts(&c, &m, at, &px, fonts, st, pal, &mut hits);
             st.mon_hits = hits;
         } else if st.more_menu {
-            let m = more_menu_layout(&px, st, &look, pal);
+            let m = cached_mon(st, &px, &look, pal, MonPopupKind::More);
             let mut hits = Vec::new();
-            paint_mon_layout(&mut c, &m, at, &px, f, f_sm, st, pal, &mut hits);
+            paint_mon_layout_with_fonts(&c, &m, at, &px, fonts, st, pal, &mut hits);
             st.mon_hits = hits;
         } else if st.stats && !look.rows.is_empty() {
-            let m = measure(&px, &IN_CAPTION, &look, None);
+            let m = measure(st, &px, &IN_CAPTION, &look, None);
             let r = c.size;
-            paint_panel(&c, &r, &px, f, &look, m.value_w, pal);
+            paint_panel(&c, &r, &px, fonts.regular, &look, m.value_w, pal);
         } else if look.no_display {
-            let m = no_display_card_layout(&px, st, &look, pal);
+            let m = cached_mon(st, &px, &look, pal, MonPopupKind::NoDisplay);
             let mut hits = Vec::new();
-            paint_mon_layout(&mut c, &m, at, &px, f, f_sm, st, pal, &mut hits);
+            paint_mon_layout_with_fonts(&c, &m, at, &px, fonts, st, pal, &mut hits);
             st.mon_hits = hits;
         }
     });
@@ -1239,8 +1494,8 @@ pub(super) fn paint_tip_window(hwnd: HWND) {
         } else {
             (pal.pop_bg, 1.0)
         };
-        let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
-        let f = c.font(px(13), false);
+        let c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
+        let f = MeasureDc::ensure(st, &px, IN_BAR.font).regular;
         let r = c.size;
         paint_tip(&c, &r, &px, f, &st.tip_text, pal);
     });

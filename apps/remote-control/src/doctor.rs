@@ -6,7 +6,6 @@
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
-    collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
     path::PathBuf,
     time::{Duration, Instant},
@@ -22,12 +21,12 @@ use anyhow::anyhow;
 use clap::Args;
 #[cfg(win_mac_desktop)]
 use clap::Subcommand;
-use iroh::{
-    RelayUrl,
-    unstable_net_report::{NetReport, Probe},
-};
+use iroh::{RelayUrl, unstable_net_report::NetReport};
 use netdev::interface::types::InterfaceType;
-use rc_node::doctor::{self as probes, DnsAnomaly, ProbeError, RelayTimings, is_cgnat_v4, is_fake_ip};
+use rc_node::doctor::{
+    self as probes, CAPTIVE_PORTAL_URL, DnsAnomaly, OwnRelayProbe, RelayDiagnoseConfig,
+    is_cgnat_v4, is_fake_ip,
+};
 #[cfg(windows)]
 use crate::reg::{Key, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
@@ -53,7 +52,6 @@ const CLASH_DIRECT_RULE: &str = if cfg!(windows) {
 } else {
     "PROCESS-NAME,remote-control,DIRECT"
 };
-const CAPTIVE_PORTAL_URL: &str = "http://captive.apple.com/hotspot-detect.html";
 
 #[derive(Clone, Debug)]
 pub struct DoctorInput {
@@ -491,26 +489,6 @@ struct LocalEnv {
     router_url: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-struct OwnRelayProbe {
-    display_host: String,
-    https_ms: Option<u64>,
-    qad_v4_ms: Option<u64>,
-    qad_v6_ms: Option<u64>,
-    https_err: Option<String>,
-    /// Set when `/ping` succeeded over HTTPS, but `/relay` WebSocket Upgrade did not return 101
-    /// (typically a reverse proxy missing `Upgrade` / `Connection` headers).
-    ws_upgrade_err: Option<String>,
-    /// External IPv4 observed by this own relay's dedicated QAD probe (if run).
-    observed_v4: Option<Ipv4Addr>,
-    /// True when the relay resolves to a LAN/private IP (e.g. home Pi on 192.168.x.x).
-    is_lan_relay: bool,
-    /// True when the relay only resolves to IPv6 while local IPv6 UDP was disabled due to detour.
-    v6_only_skipped_udp: bool,
-    /// True when the relay only resolves to IPv6 while this PC has no public IPv6.
-    v6_only_no_local_v6: bool,
-}
-
 /// Runs the full local + network diagnostic suite.
 pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     let started = Instant::now();
@@ -524,166 +502,37 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     } else {
         Vec::new()
     };
-    let all_probe_urls = probes::probe_urls(&input.own_relays, &pub_urls);
-
-    let distinct_hosts: HashSet<String> = all_probe_urls
-        .iter()
-        .filter_map(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
-        .collect();
-    let distinct_host_count = distinct_hosts.len();
 
     let gw_v4 = local.primary_physical.as_ref().and_then(|a| a.gateway_v4);
-    let has_v6_detour = local.ipv6_detour.is_some();
-    let (dns_anomaly, net_report, router_url) = tokio::join!(
-        probes::check_dns_anomaly(&all_probe_urls),
-        probes::net_report(&all_probe_urls, rc_relay::tls::ca(), has_v6_detour),
+    let (relay_diag, router_url) = tokio::join!(
+        probes::diagnose_relays(
+            &input.own_relays,
+            &pub_urls,
+            rc_relay::tls::ca(),
+            RelayDiagnoseConfig {
+                en: is_en(),
+                local_has_v6: !local.all_global_v6.is_empty(),
+                v6_detoured: local.ipv6_detour.is_some(),
+                include_port_in_labels: true,
+                short_public_names: false,
+                check_split_exit: true,
+                check_clock_skew: true,
+            },
+        ),
         probe_router_url(gw_v4),
     );
     local.router_url = router_url;
 
-    // Per-own-relay detailed status (concurrent follow-up for HTTPS errors & missed QAD probes).
-    // When multiple relays are in `all_probe_urls`, iroh's MAX_RELAYS=5 / early-abort may skip
-    // an own relay's QAD probe; probing each missed own relay directly prevents false "7842/UDP" warnings.
-    let all_probe_urls_len = all_probe_urls.len();
-    let local_has_v6 = !local.all_global_v6.is_empty();
-    let main_has_global_v4 = net_report.as_ref().and_then(|r| r.global_v4).is_some();
-    let mut own_handles = Vec::new();
-    for (group_idx, group) in input.own_relays.iter().enumerate() {
-        if group.is_empty() {
-            continue;
-        }
-        let display_host = group.first().map(clean_relay_label).unwrap_or_default();
-        let mut timings = RelayTimings::default();
-        if let Some(rep) = &net_report {
-            timings.observe(rep, group);
-        }
-        let group_owned = group.clone();
-        own_handles.push(tokio::spawn(async move {
-            let mut https_ms = timings.https_ms;
-            let need_qad_recheck = timings.qad_v4_ms.is_none() && timings.qad_v6_ms.is_none();
-            let (is_lan_relay, has_ipv4, has_ipv6) = if https_ms.is_none() || need_qad_recheck {
-                probes::inspect_relay_group_addrs(&group_owned).await
-            } else {
-                (false, true, false)
-            };
-
-            let mut https_err = None;
-            let mut v6_only_no_local_v6 = false;
-            if https_ms.is_none() {
-                match probe_own_relay_https(&group_owned).await {
-                    Ok(ms) => https_ms = Some(ms),
-                    Err(e) => {
-                        if !has_ipv4 && has_ipv6 && !local_has_v6 {
-                            v6_only_no_local_v6 = true;
-                            https_err = Some(
-                                tr(
-                                    "该中转域名仅解析到 IPv6 地址，但本机无公网 IPv6",
-                                    "Relay domain resolves to IPv6 only, while this PC has no public IPv6",
-                                )
-                                .into(),
-                            );
-                        } else if !has_ipv4 && has_ipv6 && has_v6_detour {
-                            https_err = Some(
-                                tr(
-                                    "该中转仅支持 IPv6，而本机 IPv6 路由正被接管",
-                                    "Relay is IPv6-only, while this PC's IPv6 route is intercepted",
-                                )
-                                .into(),
-                            );
-                        } else {
-                            https_err = Some(e);
-                        }
-                    }
-                }
-            }
-
-            let v6_only_skipped_udp = https_ms.is_some()
-                && need_qad_recheck
-                && !is_lan_relay
-                && has_v6_detour
-                && !has_ipv4;
-
-            // Dedicated QAD re-check if:
-            // (a) this relay was reachable via HTTPS but got no QAD reply in the shared net_report, OR
-            // (b) it's the primary non-LAN own relay and we have another probe server (so we can
-            //     independently observe its external IPv4 to detect split-exit / side-router proxies).
-            let mut observed_v4: Option<Ipv4Addr> = None;
-            let need_split_exit_sample = group_idx == 0 && main_has_global_v4;
-            if https_ms.is_some()
-                && (need_qad_recheck || need_split_exit_sample)
-                && !is_lan_relay
-                && !v6_only_skipped_udp
-                && all_probe_urls_len > group_owned.len()
-                && let Some(sub_rep) =
-                    probes::net_report(&group_owned, rc_relay::tls::ca(), has_v6_detour).await
-            {
-                observed_v4 = sub_rep.global_v4.map(|g| *g.ip());
-                timings.observe(&sub_rep, &group_owned);
-            }
-
-            let ws_upgrade_err = if https_ms.is_some() {
-                probes::probe_ws_upgrade(&group_owned, rc_relay::tls::ca())
-                    .await
-                    .err()
-                    .map(probe_error)
-            } else {
-                None
-            };
-
-            OwnRelayProbe {
-                display_host,
-                https_ms,
-                qad_v4_ms: timings.qad_v4_ms,
-                qad_v6_ms: timings.qad_v6_ms,
-                https_err,
-                ws_upgrade_err,
-                observed_v4,
-                is_lan_relay,
-                v6_only_skipped_udp,
-                v6_only_no_local_v6,
-            }
-        }));
-    }
-    let mut own_probes: Vec<OwnRelayProbe> = Vec::with_capacity(own_handles.len());
-    for h in own_handles {
-        if let Ok(p) = h.await {
-            own_probes.push(p);
-        }
-    }
-
-    // Best public relay latency from net_report.
-    let mut pub_https_best: Option<(String, u64)> = None;
-    let mut pub_qad_best: Option<u64> = None;
-    if let Some(rep) = &net_report
-        && !pub_urls.is_empty()
-    {
-        for (probe, url, dur) in rep.relay_latency.iter() {
-            if pub_urls.contains(url) {
-                let ms = dur.as_millis().max(1) as u64;
-                match probe {
-                    Probe::Https => {
-                        if pub_https_best.as_ref().is_none_or(|(_, b)| ms < *b) {
-                            pub_https_best = Some((clean_relay_label(url), ms));
-                        }
-                    }
-                    Probe::QadIpv4 | Probe::QadIpv6 => {
-                        pub_qad_best = Some(pub_qad_best.map_or(ms, |b| b.min(ms)));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
     let elapsed_ms = started.elapsed().as_millis() as u64;
+    let pub_qad_best = relay_diag.public_summary.best_qad_ms();
     build_report(
         &input,
         &local,
-        dns_anomaly,
-        net_report.as_ref(),
-        distinct_host_count,
-        &own_probes,
-        pub_https_best,
+        relay_diag.dns_anomaly,
+        relay_diag.net_report.as_ref(),
+        relay_diag.distinct_host_count,
+        &relay_diag.own_probes,
+        relay_diag.public_summary.best_https,
         pub_qad_best,
         elapsed_ms,
     )
@@ -729,121 +578,6 @@ async fn probe_router_url(gateway: Option<Ipv4Addr>) -> Option<String> {
         Some(format!("https://{ip}"))
     } else {
         None
-    }
-}
-
-async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
-    let err = match probes::probe_https(urls, rc_relay::tls::ca()).await {
-        Ok(ms) => return Ok(ms),
-        Err(err) => err,
-    };
-    if matches!(err, ProbeError::Tls)
-        && let Some(skew_mins) = probe_system_clock_skew_mins().await
-    {
-        return Err(if is_en() {
-            format!(
-                "TLS certificate check failed — local PC clock is off by ~{skew_mins} min (sync the system clock first)"
-            )
-        } else {
-            format!(
-                "TLS 证书校验失败：检测到本机系统时间偏差约 {skew_mins} 分钟，请先同步系统时间"
-            )
-        });
-    }
-    Err(probe_error(err))
-}
-
-/// Parses an HTTP `Date` header (IMF-fixdate, e.g. `Thu, 04 Dec 2026 10:15:00 GMT`)
-/// into Unix epoch seconds. Returns `None` if malformed.
-fn parse_http_date_unix(raw: &str) -> Option<i64> {
-    let parts: Vec<&str> = raw.split_whitespace().collect();
-    if parts.len() < 5 {
-        return None;
-    }
-    let day: i64 = parts[1].parse().ok()?;
-    let month: i64 = match parts[2] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = parts[3].parse().ok()?;
-    let hms: Vec<&str> = parts[4].split(':').collect();
-    if hms.len() != 3 {
-        return None;
-    }
-    let hour: i64 = hms[0].parse().ok()?;
-    let min: i64 = hms[1].parse().ok()?;
-    let sec: i64 = hms[2].parse().ok()?;
-    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
-}
-
-fn clock_skew_mins_from_date_header(date_hdr: &str, now_unix: i64) -> Option<u64> {
-    let server_unix = parse_http_date_unix(date_hdr)?;
-    let diff_secs = (now_unix - server_unix).unsigned_abs();
-    if diff_secs >= 600 {
-        Some((diff_secs + 30) / 60)
-    } else {
-        None
-    }
-}
-
-async fn probe_system_clock_skew_mins() -> Option<u64> {
-    let tls = rc_relay::tls::ca()
-        .client_config(iroh_relay::tls::default_provider())
-        .ok()?;
-    let client = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
-    let resp = client.head(CAPTIVE_PORTAL_URL).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let date_hdr = resp.headers().get("date")?.to_str().ok()?;
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs() as i64;
-    clock_skew_mins_from_date_header(date_hdr, now_unix)
-}
-
-fn probe_error(error: ProbeError) -> String {
-    match error {
-        ProbeError::Timeout => tr("连接超时（检查服务器中转端口，默认 7843/TCP，防火墙或网络）", "Timed out (check server relay port, default 7843/TCP, firewall or network)").into(),
-        ProbeError::Dns => tr("域名无法解析（检查 DNS 或域名记录）", "DNS lookup failed (check DNS or domain record)").into(),
-        ProbeError::Tls => tr("TLS 握手或证书校验失败（中转码可能已过期，可尝试重新复制粘贴）", "TLS handshake or certificate check failed (relay code may be outdated — try re-pasting it)").into(),
-        ProbeError::Refused => tr("端口拒绝连接（检查 rc-relay 容器是否在运行及中转端口，默认 7843/TCP）", "Connection refused (check rc-relay container & relay port, default 7843/TCP)").into(),
-        ProbeError::Unreachable => tr("网络不可达（检查本机网络连接或路由）", "Network unreachable (check local connection or route)").into(),
-        ProbeError::Http(status) => format!("HTTP {status}"),
-        ProbeError::Upgrade(status) if is_en() => {
-            format!("HTTP {status} on /relay (expected 101 Switching Protocols)")
-        }
-        ProbeError::Upgrade(status) => format!("/relay 返回 HTTP {status}（期望 101 WebSocket 升级）"),
-        ProbeError::Other(message) => message,
     }
 }
 
@@ -1863,7 +1597,7 @@ fn build_report(
     let mut items: Vec<CheckItem> = Vec::new();
     let router_url = local.router_url.clone();
     let remote_configured = input.public_relays || !own_probes.is_empty();
-    let has_working_own_relay = own_probes.iter().any(|p| p.https_ms.is_some() && p.ws_upgrade_err.is_none());
+    let has_working_own_relay = own_probes.iter().any(OwnRelayProbe::is_working);
     let has_working_pub_relay = pub_https_best.is_some() || pub_qad_best.is_some();
     let udp_v4 = net_report.is_some_and(|r| r.udp_v4);
     let udp_v6 = net_report.is_some_and(|r| r.udp_v6);
@@ -2117,12 +1851,12 @@ fn build_report(
                 detail: if is_en() {
                     format!(
                         "Different probes saw different public IPv4 exits ({g4_ip} vs {obs_ip} via {})",
-                        diff_probe.display_host
+                        diff_probe.label
                     )
                 } else {
                     format!(
                         "不同节点看到的外网 IPv4 出口不一致（{g4_ip} vs {} 看到的 {obs_ip}）",
-                        diff_probe.display_host
+                        diff_probe.label
                     )
                 },
                 guidance: tr(
@@ -2826,10 +2560,7 @@ fn build_report(
 
     // 6. Private relays & public assist status
     for p in own_probes {
-        let qad_ms = match (p.qad_v4_ms, p.qad_v6_ms) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let qad_ms = p.best_qad_ms();
         if let Some(ws_err) = &p.ws_upgrade_err
             && p.https_ms.is_some()
         {
@@ -2837,9 +2568,9 @@ fn build_report(
                 id: "relay-own",
                 level: Level::Err,
                 title: if is_en() {
-                    format!("Private relay WebSocket upgrade failed: {}", p.display_host)
+                    format!("Private relay WebSocket upgrade failed: {}", p.label)
                 } else {
-                    format!("自建中转 WebSocket 升级失败：{}", p.display_host)
+                    format!("自建中转 WebSocket 升级失败：{}", p.label)
                 },
                 detail: if is_en() {
                     format!("HTTPS /ping OK ({} ms), but {ws_err}", p.https_ms.unwrap_or(0))
@@ -2861,9 +2592,9 @@ fn build_report(
                     id: "relay-own",
                     level: Level::Warn,
                     title: if is_en() {
-                        format!("Private relay UDP much slower than TCP (QoS / proxy detour): {}", p.display_host)
+                        format!("Private relay UDP much slower than TCP (QoS / proxy detour): {}", p.label)
                     } else {
-                        format!("自建中转 UDP 延迟异常偏高（疑似 QoS 限速或代理绕路）：{}", p.display_host)
+                        format!("自建中转 UDP 延迟异常偏高（疑似 QoS 限速或代理绕路）：{}", p.label)
                     },
                     detail: if is_en() {
                         format!("TCP(HTTPS) {h} ms · UDP(7842) {q} ms (UDP is {}x slower)", q / h.max(1))
@@ -2883,9 +2614,9 @@ fn build_report(
                     id: "relay-own",
                     level: Level::Ok,
                     title: if is_en() {
-                        format!("Private relay reachable: {}", p.display_host)
+                        format!("Private relay reachable: {}", p.label)
                     } else {
-                        format!("自建中转正常：{}", p.display_host)
+                        format!("自建中转正常：{}", p.label)
                     },
                     detail: format!("TCP(HTTPS) {h} ms · UDP(7842) {q} ms"),
                     guidance: String::new(),
@@ -2897,9 +2628,9 @@ fn build_report(
                     id: "relay-own",
                     level: Level::Ok,
                     title: if is_en() {
-                        format!("Private relay reachable (LAN): {}", p.display_host)
+                        format!("Private relay reachable (LAN): {}", p.label)
                     } else {
-                        format!("自建中转正常（局域网）：{}", p.display_host)
+                        format!("自建中转正常（局域网）：{}", p.label)
                     },
                     detail: format!("TCP(HTTPS) {h} ms"),
                     guidance: String::new(),
@@ -2911,9 +2642,9 @@ fn build_report(
                     id: "relay-own",
                     level: Level::Ok,
                     title: if is_en() {
-                        format!("Private relay reachable (IPv6 TCP): {}", p.display_host)
+                        format!("Private relay reachable (IPv6 TCP): {}", p.label)
                     } else {
-                        format!("自建中转 TCP 可通（纯 IPv6）：{}", p.display_host)
+                        format!("自建中转 TCP 可通（纯 IPv6）：{}", p.label)
                     },
                     detail: if is_en() {
                         format!("HTTPS {h} ms · IPv6 UDP skipped (IPv6 route intercepted)")
@@ -2929,9 +2660,9 @@ fn build_report(
                     id: "relay-own",
                     level: Level::Warn,
                     title: if is_en() {
-                        format!("Private relay TCP OK, but 7842/UDP failed: {}", p.display_host)
+                        format!("Private relay TCP OK, but 7842/UDP failed: {}", p.label)
                     } else {
-                        format!("自建中转 TCP 可通，但 7842/UDP 不通：{}", p.display_host)
+                        format!("自建中转 TCP 可通，但 7842/UDP 不通：{}", p.label)
                     },
                     detail: if is_en() {
                         format!("HTTPS {h} ms, UDP(7842) timed out")
@@ -2978,9 +2709,9 @@ fn build_report(
                     id: "relay-own",
                     level: Level::Err,
                     title: if is_en() {
-                        format!("Private relay unreachable: {}", p.display_host)
+                        format!("Private relay unreachable: {}", p.label)
                     } else {
-                        format!("自建中转连接失败：{}", p.display_host)
+                        format!("自建中转连接失败：{}", p.label)
                     },
                     detail: err,
                     guidance: guidance.into(),
@@ -3269,16 +3000,7 @@ fn build_report(
         local.virtual_lans.join(",")
     ));
     if let Some(rep) = net_report {
-        raw_lines.push(format!(
-            "nat_and_udp=udp_v4:{} udp_v6:{} sym_v4:{:?} sym_v6:{:?} global_v4:{:?} global_v6:{:?} captive:{:?}",
-            rep.udp_v4,
-            rep.udp_v6,
-            rep.mapping_varies_by_dest_ipv4,
-            rep.mapping_varies_by_dest_ipv6,
-            rep.global_v4,
-            rep.global_v6,
-            rep.captive_portal
-        ));
+        raw_lines.push(probes::format_nat_and_udp_line(rep));
     }
     #[cfg(windows)]
     raw_lines.push(format!(
@@ -3295,21 +3017,7 @@ fn build_report(
         local.firewall, local.ipv6_detour, local.ipv6_detour_tun
     ));
     for (i, p) in own_probes.iter().enumerate() {
-        let ws = match &p.ws_upgrade_err {
-            None if p.https_ms.is_some() => "ok".to_string(),
-            None => "skipped".to_string(),
-            Some(e) => format!("err({e})"),
-        };
-        raw_lines.push(format!(
-            "relay[{i}]={} https_ms={:?} qad_v4_ms={:?} qad_v6_ms={:?} ws_upgrade={} observed_v4={:?} lan={}",
-            p.display_host,
-            p.https_ms,
-            p.qad_v4_ms,
-            p.qad_v6_ms,
-            ws,
-            p.observed_v4,
-            p.is_lan_relay
-        ));
+        raw_lines.push(p.format_diagnostic_line(i, true));
     }
     if input.public_relays {
         raw_lines.push(format!(
@@ -3325,14 +3033,6 @@ fn build_report(
         items,
         raw_lines,
         elapsed_ms,
-    }
-}
-
-fn clean_relay_label(url: &RelayUrl) -> String {
-    let host = url.host_str().unwrap_or(url.as_str()).trim_end_matches('.');
-    match url.port() {
-        Some(p) if p != 443 => format!("{host}:{p}"),
-        _ => host.to_string(),
     }
 }
 
@@ -3376,7 +3076,7 @@ mod tests {
     #[test]
     fn plain_text_omits_query_secrets() {
         let u: RelayUrl = "https://relay.example.com:7843/?rc-cert=secretpin123".parse().unwrap();
-        assert_eq!(clean_relay_label(&u), "relay.example.com:7843");
+        assert_eq!(probes::clean_relay_label(&u, true), "relay.example.com:7843");
     }
 
     #[test]
@@ -3447,16 +3147,10 @@ mod tests {
             own_relays: vec![vec!["https://relay.example.com:7843/".parse().unwrap()]],
         };
         let own = vec![OwnRelayProbe {
-            display_host: "relay.example.com:7843".into(),
+            label: "relay.example.com:7843".into(),
             https_ms: Some(25),
             qad_v4_ms: Some(26),
-            qad_v6_ms: None,
-            https_err: None,
-            ws_upgrade_err: None,
-            observed_v4: None,
-            is_lan_relay: false,
-            v6_only_skipped_udp: false,
-            v6_only_no_local_v6: false,
+            ..OwnRelayProbe::default()
         }];
         let rep = build_report(&input, &local, None, Some(&nr), 1, &own, None, None, 100);
         let nat = rep.items.iter().find(|i| i.id == "nat").expect("nat item");
@@ -3465,16 +3159,10 @@ mod tests {
 
         // LAN relay with TCP only (QAD disabled on purpose) should report Ok, not Warn.
         let lan_own = vec![OwnRelayProbe {
-            display_host: "home-relay.example.com:7843".into(),
+            label: "home-relay.example.com:7843".into(),
             https_ms: Some(12),
-            qad_v4_ms: None,
-            qad_v6_ms: None,
-            https_err: None,
-            ws_upgrade_err: None,
-            observed_v4: None,
             is_lan_relay: true,
-            v6_only_skipped_udp: false,
-            v6_only_no_local_v6: false,
+            ..OwnRelayProbe::default()
         }];
         let rep2 = build_report(&input, &local, None, Some(&nr), 1, &lan_own, None, None, 80);
         let ritem = rep2.items.iter().find(|i| i.id == "relay-own").expect("relay item");
@@ -3659,7 +3347,9 @@ mod tests {
         drop(listener);
         let url: RelayUrl = format!("https://127.0.0.1:{port}/?rc-cert=11111111111111111111111111111111").parse().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let err = rt.block_on(probe_own_relay_https(&[url])).expect_err("closed port must fail");
+        let err = rt
+            .block_on(probes::probe_https_diagnosed(&[url], rc_relay::tls::ca(), is_en(), true))
+            .expect_err("closed port must fail");
         assert!(!err.contains("builder error"), "unexpected builder error: {err}");
         assert!(
             err.contains("端口拒绝连接") || err.contains("Connection refused"),
@@ -3796,16 +3486,10 @@ mod tests {
         nr_no_udp.udp_v4 = false;
         nr_no_udp.udp_v6 = false;
         let own = vec![OwnRelayProbe {
-            display_host: "home-v6.example.com:7843".into(),
-            https_ms: None,
-            qad_v4_ms: None,
-            qad_v6_ms: None,
+            label: "home-v6.example.com:7843".into(),
             https_err: Some("IPv6 only".into()),
-            ws_upgrade_err: None,
-            observed_v4: None,
-            is_lan_relay: false,
-            v6_only_skipped_udp: false,
             v6_only_no_local_v6: true,
+            ..OwnRelayProbe::default()
         }];
         let rep3 = build_report(
             &input,
@@ -3844,7 +3528,7 @@ mod tests {
         let bad = format!("http://127.0.0.1:{port_bad}/?rc-cert=test").parse().unwrap();
         let err = rt
             .block_on(probes::probe_ws_upgrade(&[bad], rc_relay::tls::ca()))
-            .map_err(probe_error)
+            .map_err(|e| probes::probe_error_text(e, is_en()))
             .expect_err("400 must fail ws upgrade probe");
         assert!(err.contains("400"), "expected 400 in error, got: {err}");
         let _ = h_bad.join();
@@ -3869,11 +3553,11 @@ mod tests {
 
     #[test]
     fn clock_skew_parser_detects_drift_and_ignores_normal_time() {
-        let base = parse_http_date_unix("Thu, 04 Dec 2026 10:00:00 GMT").expect("valid IMF-fixdate");
-        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base + 120), None);
-        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base + 900), Some(15));
-        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base - 660), Some(11));
-        assert_eq!(parse_http_date_unix("not-a-date"), None);
+        let base = probes::parse_http_date_unix("Thu, 04 Dec 2026 10:00:00 GMT").expect("valid IMF-fixdate");
+        assert_eq!(probes::clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base + 120), None);
+        assert_eq!(probes::clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base + 900), Some(15));
+        assert_eq!(probes::clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base - 660), Some(11));
+        assert_eq!(probes::parse_http_date_unix("not-a-date"), None);
     }
 
     #[test]
@@ -3915,16 +3599,11 @@ mod tests {
         nr.udp_v4 = true;
         nr.mapping_varies_by_dest_ipv4 = Some(false);
         let own = vec![OwnRelayProbe {
-            display_host: "relay.example.com:7843".into(),
+            label: "relay.example.com:7843".into(),
             https_ms: Some(18),
             qad_v4_ms: Some(19),
-            qad_v6_ms: None,
-            https_err: None,
             ws_upgrade_err: Some("/relay 返回 HTTP 400（期望 101 WebSocket 升级）".into()),
-            observed_v4: None,
-            is_lan_relay: false,
-            v6_only_skipped_udp: false,
-            v6_only_no_local_v6: false,
+            ..OwnRelayProbe::default()
         }];
         let rep = build_report(&input, &local, None, Some(&nr), 1, &own, None, None, 120);
 
@@ -3986,16 +3665,11 @@ mod tests {
         nr.mapping_varies_by_dest_ipv4 = Some(true);
         nr.global_v4 = Some("198.51.100.10:40001".parse().unwrap());
         let own = vec![OwnRelayProbe {
-            display_host: "sg-relay.example.com:7843".into(),
+            label: "sg-relay.example.com:7843".into(),
             https_ms: Some(35),
             qad_v4_ms: Some(36),
-            qad_v6_ms: None,
-            https_err: None,
-            ws_upgrade_err: None,
             observed_v4: Some(Ipv4Addr::new(203, 0, 113, 99)),
-            is_lan_relay: false,
-            v6_only_skipped_udp: false,
-            v6_only_no_local_v6: false,
+            ..OwnRelayProbe::default()
         }];
         let rep = build_report(&input, &local, None, Some(&nr), 4, &own, None, None, 150);
 
@@ -4059,16 +3733,10 @@ mod tests {
         nr.udp_v4 = true;
         nr.mapping_varies_by_dest_ipv4 = Some(false);
         let own = vec![OwnRelayProbe {
-            display_host: "sg.example.com:7843".into(),
+            label: "sg.example.com:7843".into(),
             https_ms: Some(32),
             qad_v4_ms: Some(290),
-            qad_v6_ms: None,
-            https_err: None,
-            ws_upgrade_err: None,
-            observed_v4: None,
-            is_lan_relay: false,
-            v6_only_skipped_udp: false,
-            v6_only_no_local_v6: false,
+            ..OwnRelayProbe::default()
         }];
         let rep = build_report(
             &input,

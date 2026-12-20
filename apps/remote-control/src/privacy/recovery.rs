@@ -833,9 +833,9 @@ pub(super) fn rollback_covers_targets(live: &[ActiveTargetKey], before: &[Active
     live.iter().all(|t| before.contains(t) || requested.contains(t))
 }
 
-const LAYOUT_MISMATCH: &str = "原显示器布局不匹配。请在被控机大厅的「设置 → 虚拟屏」中点击「恢复显示布局」。\
+const LAYOUT_MISMATCH: &str = "原显示器布局不匹配。请在被控机大厅的「插件 → 虚拟显示器」中点击「恢复显示布局」。\
     若仍失败，请核对所有屏幕，确认布局正常后再点击「接受当前布局」。 / \
-    Display layout mismatch. In the host lobby, open Settings → Virtual Displays and click “Restore display layout”. \
+    Display layout mismatch. In the host lobby, open Plugins → Virtual Display and click “Restore display layout”. \
     If it fails, click “Accept current layout” only after verifying all screens.";
 
 pub(super) fn recover_visible_layout(

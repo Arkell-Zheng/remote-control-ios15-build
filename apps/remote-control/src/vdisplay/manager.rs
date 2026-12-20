@@ -27,7 +27,7 @@ use super::{
     },
     driver::{
         AttachGuard, AttachTopology, attach_sudo_display, capture_icons_if_user_desktop, sudo_ping,
-        sudo_remove_display,
+        release_sudo_if_idle, sudo_remove_display, without_sudo_handle,
     },
     reconcile::{
         PersistentSlot, ReconcileReport, RestoreOutcome, close_live_display_if_present,
@@ -139,6 +139,7 @@ impl VirtualDisplayManager {
     }
 
     fn notify(&self) {
+        release_sudo_if_idle(&self.inner.state.lock().unwrap());
         let cb = self.inner.on_change.lock().unwrap().clone();
         if let Some(cb) = cb {
             cb();
@@ -445,6 +446,7 @@ impl VirtualDisplayManager {
                     }
                 }
                 st.displays = remaining;
+                release_sudo_if_idle(&st);
             }
         }
 
@@ -527,6 +529,7 @@ impl VirtualDisplayManager {
                     let before = st.displays.len();
                     st.displays
                         .retain(|d| !(d.slot == saved.slot && d.kind == DisplayKind::Persistent));
+                    release_sudo_if_idle(&st);
                     if st.displays.len() != before {
                         report.failed_persistent += 1;
                     }
@@ -616,7 +619,7 @@ impl VirtualDisplayManager {
     ) -> Result<VirtualDisplayInfo> {
         let _op = self.inner.op_lock.lock().unwrap();
         if !vdisplay_driver::driver_installed() {
-            bail!("未安装虚拟屏驱动（请先运行 vdisplay install 或在设置页安装）");
+            bail!("未安装虚拟屏驱动（请先运行 vdisplay install 或在插件页安装）");
         }
         let slot = {
             let st = self.inner.state.lock().unwrap();
@@ -1218,6 +1221,7 @@ impl VirtualDisplayManager {
             let mut st = self.inner.state.lock().unwrap();
             st.closing.clear();
             let items = std::mem::take(&mut st.displays);
+            release_sudo_if_idle(&st);
             if clear_persistent_config {
                 st.config.displays.clear();
                 let _ = st.config.save(&self.inner.config_path);
@@ -1244,7 +1248,7 @@ impl VirtualDisplayManager {
         }
         self.notify();
         crate::host::before_display_driver_write();
-        let res = vdisplay_driver::install_driver();
+        let res = without_sudo_handle(vdisplay_driver::install_driver);
         {
             let mut st = self.inner.state.lock().unwrap();
             st.driver_override = match &res {
@@ -1262,7 +1266,7 @@ impl VirtualDisplayManager {
         self.close_all(true);
         let _op = self.inner.op_lock.lock().unwrap();
         crate::host::before_display_driver_write();
-        let res = vdisplay_driver::uninstall_driver();
+        let res = without_sudo_handle(vdisplay_driver::uninstall_driver);
         {
             let mut st = self.inner.state.lock().unwrap();
             st.driver_override = None;
@@ -1299,6 +1303,7 @@ impl VirtualDisplayManager {
                 .into_iter()
                 .partition(|d| d.kind != DisplayKind::Persistent);
             st.displays = kept;
+            release_sudo_if_idle(&st);
             gone
         };
         // No waiting for the path to go (`close_by_id`): the next process may

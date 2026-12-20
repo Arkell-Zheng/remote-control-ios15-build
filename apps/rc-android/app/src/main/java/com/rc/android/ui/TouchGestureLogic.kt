@@ -432,7 +432,6 @@ internal enum class DirectGesture {
 }
 
 internal interface TrackpadCallbacks : TwoFingerCallbacks {
-    fun confirmedTapUp(nx: Float, ny: Float)
     fun currentCursor(): Pair<Float, Float>
     fun sendMouseMove(nx: Float, ny: Float)
     fun sendMouseButton(button: Int, down: Boolean)
@@ -527,7 +526,7 @@ internal class TrackpadGestureController(
         callbacks.onRippleAtCursor(isRight = false)
         callbacks.sendMouseMove(tap.cursorX, tap.cursorY)
         callbacks.sendMouseButton(0, true)
-        callbacks.confirmedTapUp(tap.cursorX, tap.cursorY)
+        callbacks.sendMouseButton(0, false)
         callbacks.onReleaseModifiers()
     }
 
@@ -591,6 +590,7 @@ internal class TrackpadGestureController(
     fun onFingerLift(point: TouchPoint) = onFingerLift(point.id, point.pos)
 
     fun onFingerLift(id: Long, pos: Offset) {
+        if (id == firstId) firstTravel = maxOf(firstTravel, (pos - startPos).getDistance())
         multi?.observe(id, pos)
     }
 
@@ -696,7 +696,7 @@ internal class TrackpadGestureController(
         multi?.finish(upMs)
         multi = null
         when (mode) {
-            PadGesture.Pending -> if (!suppressTap) {
+            PadGesture.Pending -> if (!suppressTap && firstTravel <= touchSlop) {
                 val (cx, cy) = callbacks.currentCursor()
                 val token = ++nextTapToken
                 pendingTap = PendingTap(token, upMs, startPos, cx, cy)
@@ -711,7 +711,7 @@ internal class TrackpadGestureController(
                     callbacks.sendMouseButton(0, false)
                     leftButtonDown = false
                 }
-                if (upMs - downTime <= doubleTapLiftMaxMs) {
+                if (upMs - downTime in 0L..doubleTapLiftMaxMs && firstTravel <= dragMicroSlopPx) {
                     val (cx, cy) = callbacks.currentCursor()
                     callbacks.onRippleAtCursor(isRight = false)
                     callbacks.sendMouseMove(cx, cy)
@@ -767,7 +767,6 @@ internal class TrackpadGestureController(
 }
 
 internal interface DirectCallbacks : TwoFingerCallbacks {
-    fun confirmedTapUp(pos: Offset)
     fun onMouseTo(pos: Offset)
     fun sendMouseButton(button: Int, down: Boolean)
     fun onLocalPan(dx: Float, dy: Float) {}
@@ -1002,7 +1001,7 @@ internal class DirectGestureController(
                 callbacks.onRipple(tapTargetPos, isRight = false)
                 callbacks.onMouseTo(tapTargetPos)
                 callbacks.sendMouseButton(0, true)
-                callbacks.confirmedTapUp(tapTargetPos)
+                callbacks.sendMouseButton(0, false)
                 callbacks.onReleaseModifiers()
             }
             DirectGesture.Pan -> {

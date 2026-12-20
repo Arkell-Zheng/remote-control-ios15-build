@@ -108,7 +108,6 @@ import com.rc.android.ui.resolveRcStrings
 
 class MainActivity : ComponentActivity() {
     private val vm: RcViewModel by viewModels()
-    private var invalidateImeInteraction: (() -> Unit)? = null
     private val gameMouse by lazy { GameMouseCapture(vm) }
     private var localEscapeDownTime = -1L
     private var lostWindowFocus = false
@@ -149,6 +148,7 @@ class MainActivity : ComponentActivity() {
             val updatePhase by updater.phase.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
+            var pendingRoom by remember { mutableStateOf<com.rc.android.model.EasyTierRoom?>(null) }
             var openAddSheetTrigger by remember { mutableIntStateOf(0) }
             var postUpdateNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
             var manualReleaseNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
@@ -160,6 +160,18 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.System -> systemDark
             }
             val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
+            pendingRoom?.let { room ->
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { pendingRoom = null },
+                    title = { Text(if (strings.isEn) "Import EasyTier room?" else "导入 EasyTier 房间？") },
+                    text = { Text(room.name + "\n" + room.peers.joinToString("\n")) },
+                    confirmButton = { androidx.compose.material3.TextButton(onClick = {
+                        if (!vm.saveRoom(room, state.easyTier.enabled)) vm.showToast(if (strings.isEn) "Invalid room" else "房间配置无效")
+                        pendingRoom = null
+                    }) { Text(if (strings.isEn) "Import" else "导入") } },
+                    dismissButton = { androidx.compose.material3.TextButton(onClick = { pendingRoom = null }) { Text(if (strings.isEn) "Cancel" else "取消") } },
+                )
+            }
             LaunchedEffect(Unit) {
                 postUpdateNotes = withContext(Dispatchers.IO) {
                     ReleaseNotesStore.pendingOnLaunch(
@@ -395,6 +407,7 @@ class MainActivity : ComponentActivity() {
                                     enter = fadeIn(tween(180)) + slideInHorizontally(tween(240)) { it / 3 },
                                     exit = fadeOut(tween(150)) + slideOutHorizontally(tween(200)) { it / 3 },
                                 ) {
+                                    val settingsDevices by vm.devices.collectAsState()
                                     SettingsScreen(
                                         localDeviceId = state.localDeviceId,
                                         customName = state.customName,
@@ -407,6 +420,15 @@ class MainActivity : ComponentActivity() {
                                         onSetAppLanguage = { vm.setAppLanguage(it) },
                                         ownRelays = state.ownRelays,
                                         onSetPrimaryRelay = { vm.setPrimaryRelay(it) },
+                                        easyTier = state.easyTier,
+                                        onRoomSave = vm::saveRoom,
+                                        onRoomInstall = vm::installRoomPlugin,
+                                        onRoomScan = { qrScannerOpen = true },
+                                        devices = settingsDevices,
+                                        unlockVaultMeta = state.unlockVaultMeta,
+                                        onSaveUnlockCredential = vm::saveUnlockCredential,
+                                        onSetUnlockAuto = vm::setUnlockAuto,
+                                        onClearUnlockCredential = vm::clearUnlockCredential,
                                         networkCheck = state.networkCheck,
                                         onRunNetworkCheck = { vm.runNetworkCheck(this@MainActivity, updater.currentVersion) },
                                         onCopyNetworkReport = { vm.copyNetworkReport(this@MainActivity) },
@@ -436,7 +458,10 @@ class MainActivity : ComponentActivity() {
                                     QrScannerScreen(
                                         onDecodedCode = { code ->
                                             qrScannerOpen = false
-                                            vm.pasteCode(code, showToastResult = true)
+                                            if (code.startsWith("rcet1:")) {
+                                                pendingRoom = vm.decodeRoom(code)
+                                                if (pendingRoom == null) vm.showToast(if (strings.isEn) "Invalid room code" else "房间码无效")
+                                            } else vm.pasteCode(code, showToastResult = true)
                                         },
                                         onSwitchToPaste = {
                                             qrScannerOpen = false
@@ -510,11 +535,9 @@ class MainActivity : ComponentActivity() {
                                     onTogglePrivacyScreen = { vm.togglePrivacyScreen() },
                                     onToggleAutoPrivacy = { vm.toggleAutoPrivacy() },
                                     onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
+                                    onUnlockNow = { vm.requestManualUnlock() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
-                                    onImeTapUp = vm::sendImeTapUp,
-                                    imeTargets = vm.imeTargets,
-                                    onRegisterImeInvalidation = { invalidateImeInteraction = it },
                                     onMouseDelta = { dx, dy -> vm.sendMouseDelta(dx, dy) },
                                     onReleaseAllInput = { vm.releaseAllInput() },
                                     externalMouseState = vm.externalMouseState,
@@ -825,17 +848,7 @@ class MainActivity : ComponentActivity() {
         gameMouse.onCaptureChanged(hasCapture, window.decorView)
     }
 
-    // Observe new interactions before any Compose, native-touch or hardware handler consumes them.
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
-            invalidateImeInteraction?.invoke()
-        }
-        return super.dispatchTouchEvent(ev)
-    }
-
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_SCROLL || ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
-            ev.isFromSource(InputDevice.SOURCE_JOYSTICK)) invalidateImeInteraction?.invoke()
         if (vm.handleGamepadMotionEvent(ev)) {
             return true
         }
@@ -875,7 +888,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN) invalidateImeInteraction?.invoke()
         if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && (gameMouse.armed || event.downTime == localEscapeDownTime)) {
             localEscapeDownTime = if (event.action == KeyEvent.ACTION_UP) -1L else event.downTime
             gameMouse.releaseByUser()

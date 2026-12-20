@@ -32,6 +32,9 @@ use crate::proto::{
 };
 use crate::view::CtrlTx;
 
+/// Official ViGEmBus GitHub repository.
+pub const VIGEMBUS_REPO_URL: &str = "https://github.com/nefarius/ViGEmBus";
+
 /// Official ViGEmBus v1.22.0 installer from Nefarius GitHub releases.
 pub const VIGEMBUS_INSTALLER_URL: &str =
     "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe";
@@ -42,8 +45,16 @@ pub const STICK_DEADZONE: f32 = 0.05;
 /// Minimum interval for strength changes while the motors are running (~30 Hz).
 const RUMBLE_THROTTLE: Duration = Duration::from_millis(33);
 
-/// Viewer gamepad polling interval (~125 Hz).
+/// Viewer gamepad polling interval (~125 Hz) while focused with a connected gamepad.
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Slow backoff interval when unfocused or no physical gamepad is connected.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+enum ViewerCmd {
+    Rumble(u8, u8, u8),
+    Stop,
+}
 
 /// Brief grace before unplugging virtual controllers on focus loss while sibling
 /// display windows exist, absorbing cross-process focus transitions.
@@ -106,12 +117,26 @@ impl FocusGate {
 /// Windows `CREATE_NO_WINDOW` process creation flag.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Guards against concurrent ViGEmBus driver installations.
+/// Guards against concurrent ViGEmBus driver install/uninstall operations.
 static DRIVER_INSTALLING: AtomicBool = AtomicBool::new(false);
 
-/// Returns `true` if a ViGEmBus installation is currently running.
+/// Last error reported by `install_driver()` or `uninstall_driver()`.
+static LAST_DRIVER_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Returns `true` if a ViGEmBus installation or uninstallation is currently running.
 pub fn is_driver_installing() -> bool {
     DRIVER_INSTALLING.load(Ordering::Acquire)
+}
+
+/// Returns the last driver install/uninstall error, if any.
+pub fn last_driver_error() -> Option<String> {
+    LAST_DRIVER_ERROR.lock().ok().and_then(|g| g.clone())
+}
+
+fn set_last_driver_error(err: Option<String>) {
+    if let Ok(mut g) = LAST_DRIVER_ERROR.lock() {
+        *g = err;
+    }
 }
 
 /// Probes whether the ViGEmBus kernel driver is installed and reachable.
@@ -135,6 +160,7 @@ impl Drop for InstallGuard {
 /// with the `runas` verb to prompt UAC and waits for the driver to appear.
 pub async fn install_driver() -> Result<()> {
     if driver_installed() {
+        set_last_driver_error(None);
         log!("gamepad: ViGEmBus driver is already installed");
         return Ok(());
     }
@@ -142,10 +168,18 @@ pub async fn install_driver() -> Result<()> {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        bail!("ViGEmBus driver installation is already in progress");
+        bail!("ViGEmBus driver operation is already in progress");
     }
     let _guard = InstallGuard;
+    set_last_driver_error(None);
+    let res = install_driver_inner().await;
+    if let Err(ref e) = res {
+        set_last_driver_error(Some(format!("{e:#}")));
+    }
+    res
+}
 
+async fn install_driver_inner() -> Result<()> {
     let tls = rc_relay::tls::ca()
         .client_config(iroh_relay::tls::default_provider())
         .context("TLS setup for ViGEmBus download")?;
@@ -199,7 +233,7 @@ pub async fn install_driver() -> Result<()> {
                 }
             } else {
                 log!("gamepad: launching ViGEmBus installer via ShellExecuteW (runas)");
-                launch_elevated_installer(&exe_path)?;
+                launch_elevated_cmd(&exe_path.to_string_lossy(), "/qn /norestart")?;
             }
 
             let wait_secs = if elevated { 10 } else { 30 };
@@ -221,7 +255,234 @@ pub async fn install_driver() -> Result<()> {
     run_res
 }
 
-fn launch_elevated_installer(exe_path: &std::path::Path) -> Result<()> {
+/// Uninstalls the ViGEmBus driver using its registered Windows Uninstall entry.
+///
+/// Idempotent: returns `Ok(())` immediately if ViGEmBus is not installed.
+pub async fn uninstall_driver() -> Result<()> {
+    if !driver_installed() {
+        set_last_driver_error(None);
+        log!("gamepad: ViGEmBus driver is not installed");
+        return Ok(());
+    }
+    if DRIVER_INSTALLING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        bail!("ViGEmBus driver operation is already in progress");
+    }
+    let _guard = InstallGuard;
+    set_last_driver_error(None);
+
+    let elevated = crate::vdisplay_driver::is_elevated();
+    let res = tokio::task::spawn_blocking(move || -> Result<()> {
+        let (raw, quiet) = find_vigembus_uninstall_string().ok_or_else(|| {
+            anyhow!(
+                "{}",
+                crate::i18n::tr(
+                    "未在系统卸载列表中找到 ViGEmBus，请通过「系统设置 → 应用」手动卸载",
+                    "ViGEmBus uninstall entry was not found; please uninstall it from Windows Settings → Apps",
+                )
+            )
+        })?;
+        let (exe, args) = parse_uninstall_command(&raw, quiet)
+            .ok_or_else(|| anyhow!("unrecognized ViGEmBus uninstall command: {raw}"))?;
+
+        if elevated {
+            log!("gamepad: uninstalling ViGEmBus silently ({exe} {args})");
+            let status = std::process::Command::new(&exe)
+                .raw_arg(&args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .context("launch ViGEmBus uninstaller")?;
+            let code = status.code().unwrap_or(-1);
+            if code != 0 && code != 3010 {
+                bail!("ViGEmBus uninstaller exited with code {code}");
+            }
+        } else {
+            log!("gamepad: launching ViGEmBus uninstaller via ShellExecuteW (runas)");
+            launch_elevated_cmd(&exe, &args)?;
+        }
+
+        let wait_secs = if elevated { 15 } else { 30 };
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        while Instant::now() < deadline {
+            if !driver_installed() {
+                log!("gamepad: ViGEmBus driver uninstalled");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "ViGEmBus 卸载程序已结束，但驱动仍在运行（可能需要重启电脑）",
+                "ViGEmBus uninstaller finished, but the driver is still active (a reboot may be required)",
+            )
+        )
+    })
+    .await
+    .context("ViGEmBus uninstall task panicked")?;
+
+    if let Err(ref e) = res {
+        set_last_driver_error(Some(format!("{e:#}")));
+    }
+    res
+}
+
+fn find_vigembus_uninstall_string() -> Option<(String, bool)> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+        RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
+        let wname = wide(name);
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut len: u32 = 0;
+        let status = unsafe {
+            RegQueryValueExW(hkey, PCWSTR(wname.as_ptr()), None, Some(&mut kind), None, Some(&mut len))
+        };
+        if status.is_err() || len == 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        let mut out_len = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(wname.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut out_len),
+            )
+        };
+        if status.is_err() {
+            return None;
+        }
+        let n = (out_len as usize) / 2;
+        let slice = &buf[..n.min(buf.len())];
+        let trimmed = slice.iter().position(|&c| c == 0).map_or(slice, |i| &slice[..i]);
+        let s = String::from_utf16_lossy(trimmed).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    const ROOTS: [&str; 2] = [
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ];
+    for root_path in ROOTS {
+        let wroot = wide(root_path);
+        let mut root_key = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(wroot.as_ptr()), Some(0), KEY_READ, &mut root_key) }.is_err() {
+            continue;
+        }
+        let mut idx = 0u32;
+        let mut name_buf = [0u16; 256];
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let enum_res = unsafe {
+                RegEnumKeyExW(
+                    root_key,
+                    idx,
+                    Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if enum_res.is_err() {
+                break;
+            }
+            idx += 1;
+            let mut sub_key = HKEY::default();
+            let sub_open = unsafe {
+                RegOpenKeyExW(root_key, PCWSTR(name_buf.as_ptr()), Some(0), KEY_READ, &mut sub_key)
+            };
+            if sub_open.is_err() {
+                continue;
+            }
+            let matched = read_reg_string(sub_key, "DisplayName")
+                .is_some_and(|dn| dn.to_ascii_lowercase().contains("vigembus"));
+            let found = if matched {
+                read_reg_string(sub_key, "QuietUninstallString")
+                    .map(|s| (s, true))
+                    .or_else(|| read_reg_string(sub_key, "UninstallString").map(|s| (s, false)))
+            } else {
+                None
+            };
+            unsafe {
+                let _ = RegCloseKey(sub_key);
+            }
+            if found.is_some() {
+                unsafe {
+                    let _ = RegCloseKey(root_key);
+                }
+                return found;
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(root_key);
+        }
+    }
+    None
+}
+
+/// Parses a Windows registry `UninstallString` / `QuietUninstallString` into `(exe, args)`
+/// suitable for silent unattended uninstallation.
+fn parse_uninstall_command(raw: &str, quiet: bool) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("msiexec") {
+        let start = trimmed.find('{')?;
+        let end = trimmed[start..].find('}')? + start + 1;
+        let guid = &trimmed[start..end];
+        return Some(("msiexec.exe".into(), format!("/x {guid} /qn /norestart")));
+    }
+
+    let (exe, rest) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end_quote = after_quote.find('"')?;
+        (&after_quote[..end_quote], after_quote[end_quote + 1..].trim())
+    } else if let Some(pos) = lower.find(".exe") {
+        let end = pos + 4;
+        (&trimmed[..end], trimmed[end..].trim())
+    } else {
+        match trimmed.split_once(char::is_whitespace) {
+            Some((e, r)) => (e, r.trim()),
+            None => (trimmed, ""),
+        }
+    };
+    if exe.is_empty() {
+        return None;
+    }
+
+    let rest_lower = rest.to_ascii_lowercase();
+    let already_quiet = quiet
+        || rest_lower.contains("/qn")
+        || rest_lower.contains("/quiet")
+        || rest_lower.contains("/silent")
+        || rest_lower.split_whitespace().any(|t| t == "/s");
+    let args = if already_quiet {
+        rest.to_string()
+    } else if rest.is_empty() {
+        "/uninstall /qn /norestart".to_string()
+    } else {
+        format!("{rest} /qn /norestart")
+    };
+    Some((exe.to_string(), args))
+}
+
+fn launch_elevated_cmd(exe: &str, params: &str) -> Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE};
@@ -232,14 +493,14 @@ fn launch_elevated_installer(exe_path: &std::path::Path) -> Result<()> {
     }
 
     let verb = wide(OsStr::new("runas"));
-    let file = wide(exe_path.as_os_str());
-    let params = wide(OsStr::new("/qn /norestart"));
+    let file = wide(OsStr::new(exe));
+    let wparams = wide(OsStr::new(params));
     let r = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
-            PCWSTR(params.as_ptr()),
+            PCWSTR(wparams.as_ptr()),
             PCWSTR::null(),
             SW_HIDE,
         )
@@ -551,22 +812,46 @@ impl Drop for GamepadHost {
 /// Polls physical gamepads on the viewer and forwards changes as `Msg::GamepadState`.
 pub struct GamepadViewer {
     stop: Arc<AtomicBool>,
-    rumble_tx: std::sync::mpsc::Sender<(u8, u8, u8)>,
+    rumble_tx: std::sync::mpsc::Sender<ViewerCmd>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl GamepadViewer {
     /// Starts the background gamepad polling thread (~125 Hz, active only while `focused` and `host_ready` are true).
+    #[cfg(not(windows))]
     pub fn start(ctrl_tx: CtrlTx, focused: Arc<AtomicBool>, host_ready: Arc<AtomicBool>) -> Self {
+        Self::start_with_focus(ctrl_tx, host_ready, move || crate::window::gamepad_focus_state(&focused))
+    }
+
+    /// The polling thread must not resolve its own unbound thread-local primary.
+    pub fn start_with_window(
+        ctrl_tx: CtrlTx, focused: Arc<AtomicBool>, host_ready: Arc<AtomicBool>,
+        window: crate::window::ViewerWindowHandle,
+    ) -> Self {
+        Self::start_with_focus(ctrl_tx, host_ready, Self::window_focus(window, focused))
+    }
+
+    fn window_focus(
+        window: crate::window::ViewerWindowHandle, focused: Arc<AtomicBool>,
+    ) -> impl Fn() -> (bool, bool, u64) {
+        move || window.with(|| crate::window::gamepad_focus_state(&focused))
+    }
+
+    fn start_with_focus(
+        ctrl_tx: CtrlTx,
+        host_ready: Arc<AtomicBool>,
+        focus: impl Fn() -> (bool, bool, u64) + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let (rumble_tx, rumble_rx) = std::sync::mpsc::channel::<(u8, u8, u8)>();
+        let (rumble_tx, rumble_rx) = std::sync::mpsc::channel::<ViewerCmd>();
         let stop_bg = stop.clone();
 
         let thread = std::thread::Builder::new()
             .name("gamepad-poll".into())
-            .spawn(move || {
-                Self::poll_loop(ctrl_tx, focused, host_ready, stop_bg, rumble_rx);
-            })
+            .spawn(crate::session_log::worker(move || {
+                Self::poll_loop(ctrl_tx, focus, host_ready, stop_bg, rumble_rx);
+            }))
+            .inspect_err(|e| log!("gamepad-viewer: cannot start poll thread ({e}); forwarding disabled"))
             .ok();
 
         Self {
@@ -578,11 +863,12 @@ impl GamepadViewer {
 
     /// Forwards an incoming `Msg::GamepadRumble` from the host to the local physical gamepad.
     pub fn rumble(&self, slot: u8, large_motor: u8, small_motor: u8) {
-        let _ = self.rumble_tx.send((slot, large_motor, small_motor));
+        let _ = self.rumble_tx.send(ViewerCmd::Rumble(slot, large_motor, small_motor));
     }
 
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = self.rumble_tx.send(ViewerCmd::Stop);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -590,10 +876,10 @@ impl GamepadViewer {
 
     fn poll_loop(
         ctrl_tx: CtrlTx,
-        focused: Arc<AtomicBool>,
+        focus: impl Fn() -> (bool, bool, u64),
         host_ready: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
-        rumble_rx: std::sync::mpsc::Receiver<(u8, u8, u8)>,
+        rumble_rx: std::sync::mpsc::Receiver<ViewerCmd>,
     ) {
         let mut gilrs = match Gilrs::new() {
             Ok(g) => g,
@@ -606,8 +892,16 @@ impl GamepadViewer {
         let mut slots: [Option<GamepadId>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
         let mut last_sent: [Option<GamepadState>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
         let mut active_effects: [Option<Effect>; MAX_GAMEPAD_SLOTS] = [None, None, None, None];
+        let mut connected_ids: Vec<GamepadId> = Vec::with_capacity(MAX_GAMEPAD_SLOTS);
+        let mut pending_rumble: Option<(u8, u8, u8)> = None;
         let mut sent_any_active = false;
         let mut focus_gate = FocusGate::default();
+
+        let wait_next = |dur: Duration, pending: &mut Option<(u8, u8, u8)>| {
+            if let Ok(ViewerCmd::Rumble(slot, large, small)) = rumble_rx.recv_timeout(dur) {
+                *pending = Some((slot, large, small));
+            }
+        };
 
         while !stop.load(Ordering::Acquire) {
             // Drain all pending gilrs events to keep internal state fresh.
@@ -625,13 +919,15 @@ impl GamepadViewer {
                 }
             }
 
-            // 2. Assign newly connected gamepads to free slots.
-            let connected_ids: Vec<GamepadId> = gilrs
-                .gamepads()
-                .filter(|(_, gp)| gp.is_connected())
-                .map(|(id, _)| id)
-                .collect();
-            for gid in connected_ids {
+            // 2. Assign newly connected gamepads to free slots (reusing buffer).
+            connected_ids.clear();
+            connected_ids.extend(
+                gilrs
+                    .gamepads()
+                    .filter(|(_, gp)| gp.is_connected())
+                    .map(|(id, _)| id),
+            );
+            for &gid in &connected_ids {
                 if slots.contains(&Some(gid)) {
                     continue;
                 }
@@ -642,7 +938,26 @@ impl GamepadViewer {
                 }
             }
 
-            let (is_focused, has_siblings, resync_epoch) = crate::window::gamepad_focus_state(&focused);
+            let mut active_mask = 0u8;
+            for (i, s) in slots.iter().enumerate() {
+                if s.is_some() {
+                    active_mask |= 1u8 << i;
+                }
+            }
+
+            // Back off cleanly when no gamepad is connected (skip focus/detached queries).
+            if active_mask == 0 && !sent_any_active {
+                pending_rumble = None;
+                while let Ok(cmd) = rumble_rx.try_recv() {
+                    if matches!(cmd, ViewerCmd::Stop) {
+                        break;
+                    }
+                }
+                wait_next(IDLE_POLL_INTERVAL, &mut pending_rumble);
+                continue;
+            }
+
+            let (is_focused, has_siblings, resync_epoch) = focus();
             let decision = focus_gate.step(
                 is_focused,
                 host_ready.load(Ordering::Acquire),
@@ -653,20 +968,31 @@ impl GamepadViewer {
             let allow_rumble = matches!(decision, FocusDecision::Forward { .. });
 
             // 3. Process incoming rumble commands.
-            while let Ok((slot, large_motor, small_motor)) = rumble_rx.try_recv() {
+            let mut apply_rumble = |slot: u8, large_motor: u8, small_motor: u8| {
                 let idx = slot as usize;
                 if idx >= MAX_GAMEPAD_SLOTS {
-                    continue;
+                    return;
                 }
                 // Stop previous effect on this slot.
                 active_effects[idx] = None;
                 if !allow_rumble || (large_motor == 0 && small_motor == 0) {
-                    continue;
+                    return;
                 }
                 if let Some(gid) = slots[idx]
                     && gilrs.gamepad(gid).is_ff_supported()
                 {
                     active_effects[idx] = start_rumble_effect(&mut gilrs, gid, large_motor, small_motor);
+                }
+            };
+            if let Some((slot, large_motor, small_motor)) = pending_rumble.take() {
+                apply_rumble(slot, large_motor, small_motor);
+            }
+            while let Ok(cmd) = rumble_rx.try_recv() {
+                match cmd {
+                    ViewerCmd::Rumble(slot, large_motor, small_motor) => {
+                        apply_rumble(slot, large_motor, small_motor);
+                    }
+                    ViewerCmd::Stop => break,
                 }
             }
 
@@ -681,11 +1007,15 @@ impl GamepadViewer {
                         last_sent = [None; MAX_GAMEPAD_SLOTS];
                         sent_any_active = false;
                     }
-                    std::thread::sleep(POLL_INTERVAL);
+                    wait_next(IDLE_POLL_INTERVAL, &mut pending_rumble);
                     continue;
                 }
-                FocusDecision::Hold | FocusDecision::Idle => {
-                    std::thread::sleep(POLL_INTERVAL);
+                FocusDecision::Idle => {
+                    wait_next(IDLE_POLL_INTERVAL, &mut pending_rumble);
+                    continue;
+                }
+                FocusDecision::Hold => {
+                    wait_next(POLL_INTERVAL, &mut pending_rumble);
                     continue;
                 }
                 FocusDecision::Forward { force_resync } => {
@@ -695,20 +1025,14 @@ impl GamepadViewer {
                 }
             }
 
-            // 5. Compute active_mask and emit change-triggered state snapshots.
-            let mut active_mask = 0u8;
-            for (i, s) in slots.iter().enumerate() {
-                if s.is_some() {
-                    active_mask |= 1u8 << i;
-                }
-            }
-
+            // 5. Emit change-triggered state snapshots.
             if active_mask == 0 {
                 if sent_any_active {
                     let _ = ctrl_tx.send(Msg::GamepadState(GamepadState::default()));
                     last_sent = [None; MAX_GAMEPAD_SLOTS];
                     sent_any_active = false;
                 }
+                wait_next(IDLE_POLL_INTERVAL, &mut pending_rumble);
             } else {
                 for slot_idx in 0..MAX_GAMEPAD_SLOTS {
                     let Some(gid) = slots[slot_idx] else {
@@ -721,9 +1045,8 @@ impl GamepadViewer {
                         sent_any_active = true;
                     }
                 }
+                wait_next(POLL_INTERVAL, &mut pending_rumble);
             }
-
-            std::thread::sleep(POLL_INTERVAL);
         }
 
         // Clean shutdown: stop rumble and clear any active virtual controllers on host.
@@ -901,6 +1224,40 @@ mod tests {
         assert!(gate.should_send((195, 97), at(6)));
         assert!(!gate.should_send((110, 45), at(38)));
         assert!(gate.should_send((110, 45), at(39)));
+    }
+
+    #[test]
+    fn parse_uninstall_command_handles_msi_and_exe_variants() {
+        assert_eq!(
+            parse_uninstall_command("MsiExec.exe /I{12345678-1234-1234-1234-123456789ABC}", false),
+            Some((
+                "msiexec.exe".into(),
+                "/x {12345678-1234-1234-1234-123456789ABC} /qn /norestart".into()
+            ))
+        );
+        assert_eq!(
+            parse_uninstall_command("MsiExec.exe /X{ABCD-1234}", true),
+            Some(("msiexec.exe".into(), "/x {ABCD-1234} /qn /norestart".into()))
+        );
+        assert_eq!(
+            parse_uninstall_command(r#""C:\ProgramData\Package Cache\ViGEmBus.exe" /uninstall"#, false),
+            Some((
+                r"C:\ProgramData\Package Cache\ViGEmBus.exe".into(),
+                "/uninstall /qn /norestart".into()
+            ))
+        );
+        assert_eq!(
+            parse_uninstall_command(r#""C:\ProgramData\Package Cache\ViGEmBus.exe" /uninstall /quiet"#, true),
+            Some((
+                r"C:\ProgramData\Package Cache\ViGEmBus.exe".into(),
+                "/uninstall /quiet".into()
+            ))
+        );
+        assert_eq!(
+            parse_uninstall_command(r"C:\Tools\ViGEmBus.exe", false),
+            Some((r"C:\Tools\ViGEmBus.exe".into(), "/uninstall /qn /norestart".into()))
+        );
+        assert_eq!(parse_uninstall_command("   ", false), None);
     }
 
     #[test]
@@ -1094,6 +1451,103 @@ mod tests {
         }
         assert!(disconnected, "Virtual XInput controller remained connected after release_all()");
         eprintln!("[E2E] Confirmed XInput user_index={user_idx} cleanly unplugged!");
+    }
+
+    // Exercise the same query moved into poll_loop without needing a physical controller.
+    #[test]
+    fn two_window_poll_queries_isolate_detached_focus_release_and_close() {
+        use crate::{audio::config::AudioSession, quality::QualitySession, window};
+        use std::process::{Command, Stdio};
+        use windows::Win32::{Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SendMessageW, SetForegroundWindow, WM_CAPTURECHANGED}};
+        const NAME: &str = "gamepad::tests::two_window_poll_queries_isolate_detached_focus_release_and_close";
+        const CHILD: &str = "RC_TEST_GAMEPAD_PARENT_HWND";
+        let state = |input| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (window::WindowState::new(CtrlTx::new(tx, Instant::now()), (160, 100), input, false), rx)
+        };
+        if let Ok(root) = std::env::var(CHILD) {
+            window::set_parent(root.parse().unwrap());
+            window::set_detached("secondary");
+            window::create(state(false).0, "Gamepad test child", (160, 100)).unwrap();
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(12));
+                window::close();
+            });
+            window::run_loop();
+            return;
+        }
+        struct Owned(window::ViewerWindowHandle, GamepadViewer);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                self.1.stop_inner();
+                self.0.with(|| window::close_all_detached(Duration::from_millis(500)));
+                self.0.close();
+            }
+        }
+        let open = |name| {
+            let (s, rx) = state(true);
+            let dir = std::env::temp_dir().join(format!("rc-gamepad-test-{}", std::process::id()));
+            let w = window::create_instance(s.clone(),
+                QualitySession::at(dir.join("q"), name, None, None),
+                AudioSession::at(dir.join("a"), name), name, (160, 100), true, || {}).unwrap();
+            w.ready().unwrap();
+            let poll = GamepadViewer::start_with_window(s.ctrl.clone(), s.focused.clone(),
+                Arc::new(AtomicBool::new(true)), w.clone());
+            (Owned(w, poll), s, rx)
+        };
+        let (b, bs, mut br) = open("Gamepad test B");
+        let (a, a_state, mut ar) = open("Gamepad test A");
+        let fh_a = a.0.with(window::this_window);
+        let fh_b = b.0.with(window::this_window);
+        let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME])
+            .env(CHILD, fh_a.to_string()).stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let hub = crate::popout_link::ParentHub::default();
+        let pipe = hub.writer(child.stdin.take().unwrap()).unwrap();
+        a.0.with(|| window::track_detached("secondary".into(), child, pipe));
+
+        let qa = GamepadViewer::window_focus(a.0.clone(), a_state.focused.clone());
+        let qb = GamepadViewer::window_focus(b.0.clone(), bs.focused.clone());
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                a.0.with(|| window::focus_tracked_child(pid, "secondary"));
+                if !a_state.focused.load(Ordering::Acquire) && qa().0 && !qb().0 { break; }
+                assert!(Instant::now() < deadline, "A's detached child did not obtain group focus");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let ((_, siblings, epoch), before_b) = (qa(), qb());
+            assert!(siblings && !before_b.1);
+            while ar.try_recv().is_ok() {}
+            // Dispatch the real capture-loss handler on A's UI thread.
+            unsafe { SendMessageW(a.0.picture(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0))); }
+            assert!(std::iter::from_fn(|| ar.try_recv().ok()).any(|m| matches!(m.msg, Msg::ReleaseAll)));
+            assert_eq!(qa(), (true, true, epoch + 1));
+            assert_eq!(qb(), before_b);
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !qb().0 {
+                let _ = unsafe { SetForegroundWindow(HWND(fh_b as _)) };
+                assert!(Instant::now() < deadline, "B did not obtain focus");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let active_b = qb();
+            while br.try_recv().is_ok() {}
+            drop(a);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !a_state.closed.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "A did not close");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!bs.closed.load(Ordering::Acquire));
+            assert_eq!(qb(), active_b);
+            assert!(!std::iter::from_fn(|| br.try_recv().ok()).any(|m| matches!(m.msg, Msg::ReleaseAll)));
+            assert!(b.0.with(|| window::try_send_ctrl(Msg::Key { scan: 0x1d, down: false })));
+            assert!(std::iter::from_fn(|| br.try_recv().ok())
+                .any(|m| matches!(m.msg, Msg::Key { scan: 0x1d, down: false })));
+            drop(b);
+        }).join().unwrap();
     }
 
     #[test]

@@ -26,6 +26,10 @@ fn test_state() -> State {
         open: true,
         last_frame: now,
         last_near: now,
+        held: false,
+        tip_at: None,
+        hide_at: None,
+        measure_dc: None,
         stats: false,
         menu: false,
         audio_menu: false,
@@ -79,6 +83,21 @@ fn test_state() -> State {
         collapsed_geom: (0, 0, 0, 0),
         last_stats_bar: None,
     }
+}
+
+#[test]
+fn first_show_and_hold_release_get_distinct_autohide_deadlines() {
+    use super::actions::autohide_deadline;
+    let mut st = test_state();
+    let now = st.started;
+    assert_eq!(autohide_deadline(&mut st, false, now), None);
+    st.full = true;
+    assert_eq!(autohide_deadline(&mut st, false, now), Some(now + FIRST_SHOW));
+    let later = now + FIRST_SHOW + LINGER;
+    assert_eq!(autohide_deadline(&mut st, true, later), None);
+    assert_eq!(autohide_deadline(&mut st, false, later), Some(later + LINGER));
+    st.open = false;
+    assert_eq!(autohide_deadline(&mut st, false, later), None);
 }
 
 #[test]

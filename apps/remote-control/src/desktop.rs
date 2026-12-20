@@ -175,7 +175,12 @@ pub fn lock_screen_shown() -> bool {
     if session_locked(enabled()) == Some(true) {
         return true;
     }
-    match open_input(false) {
+    is_winlogon_desktop()
+}
+
+/// Whether the current input desktop is strictly `Winlogon`.
+pub fn is_winlogon_desktop() -> bool {
+    match open_input(true) {
         Ok((d, name)) => {
             unsafe {
                 let _ = CloseDesktop(d);
@@ -243,14 +248,43 @@ pub fn in_rdp_session() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
+const WTS_PROTOCOL_TYPE_CONSOLE: u16 = 0;
+const WTS_PROTOCOL_TYPE_RDP: u16 = 2;
+
+fn session_protocol_type(session_id: u32) -> Option<u16> {
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTSClientProtocolType, WTSFreeMemory, WTSQuerySessionInformationW,
+    };
+    unsafe {
+        let mut pbuf = windows::core::PWSTR::null();
+        let mut pbytes = 0u32;
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session_id,
+            WTSClientProtocolType,
+            &mut pbuf,
+            &mut pbytes,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let proto = (!pbuf.0.is_null() && pbytes as usize >= size_of::<u16>())
+            .then(|| std::ptr::read_unaligned(pbuf.0 as *const u16));
+        if !pbuf.0.is_null() {
+            WTSFreeMemory(pbuf.0 as *mut _);
+        }
+        proto
+    }
+}
+
 /// Whether Windows session `session_id` is currently active (`WTSActive`) and
 /// backed by the RDP protocol (`WTS_PROTOCOL_TYPE_RDP == 2`).
 pub fn session_is_active_rdp(session_id: u32) -> bool {
     use windows::Win32::System::RemoteDesktop::{
-        WTS_CURRENT_SERVER_HANDLE, WTSActive, WTSClientProtocolType, WTSConnectState, WTSFreeMemory,
+        WTS_CURRENT_SERVER_HANDLE, WTSActive, WTSConnectState, WTSFreeMemory,
         WTSQuerySessionInformationW, WTS_CONNECTSTATE_CLASS,
     };
-    const WTS_PROTOCOL_TYPE_RDP: u16 = 2;
     unsafe {
         let mut buf = windows::core::PWSTR::null();
         let mut bytes = 0u32;
@@ -265,29 +299,7 @@ pub fn session_is_active_rdp(session_id: u32) -> bool {
         if !buf.0.is_null() {
             WTSFreeMemory(buf.0 as *mut _);
         }
-        if !active {
-            return false;
-        }
-        let mut pbuf = windows::core::PWSTR::null();
-        let mut pbytes = 0u32;
-        if WTSQuerySessionInformationW(
-            Some(WTS_CURRENT_SERVER_HANDLE),
-            session_id,
-            WTSClientProtocolType,
-            &mut pbuf,
-            &mut pbytes,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        let is_rdp = !pbuf.0.is_null()
-            && pbytes as usize >= size_of::<u16>()
-            && std::ptr::read_unaligned(pbuf.0 as *const u16) == WTS_PROTOCOL_TYPE_RDP;
-        if !pbuf.0.is_null() {
-            WTSFreeMemory(pbuf.0 as *mut _);
-        }
-        is_rdp
+        active && session_protocol_type(session_id) == Some(WTS_PROTOCOL_TYPE_RDP)
     }
 }
 
@@ -311,11 +323,21 @@ pub fn session_username(session_id: u32) -> Option<String> {
     }
 }
 
-/// An active Windows RDP session (`WTSActive` and protocol 2) occupies the host.
+fn rdp_blocks_console(self_in_rdp: bool, any_active_rdp: bool, console_active_user: bool) -> bool {
+    any_active_rdp && (self_in_rdp || !console_active_user)
+}
+
+/// An active Windows RDP session (`WTSActive` and protocol 2) is blocking the
+/// local console desktop captured by this host.
+///
+/// Returns `false` when the local console session is still `WTSActive` with a
+/// signed-in user (e.g. local `mstsc.exe` controlling a sub-account on a
+/// multi-session host) and this process is not itself running inside RDP.
 /// A disconnected session may still report `SM_REMOTESESSION` in its processes.
 pub fn active_rdp_session() -> bool {
     use windows::Win32::System::RemoteDesktop::{
         WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
+        WTSGetActiveConsoleSessionId,
     };
     unsafe {
         let mut ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
@@ -326,11 +348,20 @@ pub fn active_rdp_session() -> bool {
             return false;
         }
         let sessions = std::slice::from_raw_parts(ptr, count as usize);
-        let found = sessions
+        let any_active_rdp = sessions
             .iter()
-            .any(|s| s.State == WTSActive && session_is_active_rdp(s.SessionId));
+            .any(|s| s.State == WTSActive && session_protocol_type(s.SessionId) == Some(WTS_PROTOCOL_TYPE_RDP));
+        let console_active_user = if any_active_rdp {
+            let console_id = WTSGetActiveConsoleSessionId();
+            console_id != u32::MAX
+                && sessions.iter().any(|s| s.SessionId == console_id && s.State == WTSActive)
+                && session_protocol_type(console_id) == Some(WTS_PROTOCOL_TYPE_CONSOLE)
+                && session_username(console_id).is_some()
+        } else {
+            false
+        };
         WTSFreeMemory(ptr as *mut _);
-        found
+        rdp_blocks_console(in_rdp_session(), any_active_rdp, console_active_user)
     }
 }
 
@@ -558,6 +589,22 @@ mod tests {
         if super::in_rdp_session() {
             assert!(super::active_rdp_session());
         }
+    }
+
+    #[test]
+    fn rdp_blocks_console_allows_concurrent_local_rdp_and_blocks_takeover() {
+        use super::rdp_blocks_console;
+        // No active RDP session (even if stale SM_REMOTESESSION or login screen).
+        assert!(!rdp_blocks_console(false, false, true));
+        assert!(!rdp_blocks_console(false, false, false));
+        assert!(!rdp_blocks_console(true, false, false));
+        // Concurrent local RDP (e.g. mstsc to sub-account while console user is active).
+        assert!(!rdp_blocks_console(false, true, true));
+        // Standard single-session RDP takeover (console has no active signed-in user).
+        assert!(rdp_blocks_console(false, true, false));
+        // Host itself running inside an active RDP session.
+        assert!(rdp_blocks_console(true, true, true));
+        assert!(rdp_blocks_console(true, true, false));
     }
 
     #[test]

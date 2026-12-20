@@ -42,7 +42,6 @@ use windows::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Input::KeyboardAndMouse::VK_ESCAPE,
             WindowsAndMessaging::{
                 AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -493,12 +492,13 @@ fn percentile_95(samples: &[f64]) -> (f64, f64) {
     (sorted[idx], max)
 }
 
+#[path = "../../dpi_init.rs"]
+mod dpi_init;
+
 pub fn main() -> Result<()> {
     let args = Args::parse();
 
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
+    dpi_init::setup_process();
 
     let (screen_w, screen_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     if screen_w <= 0 || screen_h <= 0 {

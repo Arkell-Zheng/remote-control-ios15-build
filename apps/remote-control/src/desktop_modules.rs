@@ -37,9 +37,6 @@ mod gpu;
 #[cfg(windows)]
 mod hdr;
 mod host;
-#[cfg(any(windows, target_os = "macos"))]
-#[cfg_attr(target_os = "macos", path = "mac/ime_target.rs")]
-mod ime_target;
 #[cfg_attr(target_os = "macos", path = "mac/inject.rs")]
 mod inject;
 mod input_guard;
@@ -58,6 +55,7 @@ mod monitors;
 mod nv12;
 #[cfg_attr(target_os = "macos", path = "mac/pipeline.rs")]
 mod pipeline;
+mod pipeline_core;
 #[cfg_attr(target_os = "macos", path = "mac/power.rs")]
 mod power;
 #[cfg(windows)]

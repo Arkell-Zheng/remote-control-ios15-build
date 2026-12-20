@@ -234,19 +234,24 @@ fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 fn addrs(field: Option<&str>) -> Vec<SocketAddr> {
-    field.map_or(Vec::new(), |a| a.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+    field.map_or(Vec::new(), |a| a.split(',').filter_map(|s| s.trim().parse::<SocketAddr>().ok()).filter(|a| !a.ip().to_canonical().is_loopback()).collect())
 }
 
 /// Relay URLs separated by commas or spaces, bad ones left out. Their
 /// certificate pins (see `rc_relay::tls`) are trusted from now on.
 pub fn relay_urls(field: &str) -> Vec<RelayUrl> {
+    let v = parse_relay_urls(field);
+    rc_relay::tls::learn_all(&v);
+    v
+}
+
+fn parse_relay_urls(field: &str) -> Vec<RelayUrl> {
     let mut v: Vec<RelayUrl> = Vec::new();
     for u in field.split([',', ' ']).filter_map(|s| s.trim().parse::<RelayUrl>().ok()) {
         if !v.contains(&u) {
             v.push(u);
         }
     }
-    rc_relay::tls::learn_all(&v);
     v
 }
 
@@ -351,7 +356,7 @@ impl Store {
                 if d.tell { "t" } else { "" },
                 if is_mobile { "p" } else { "" },
             );
-            let addrs: Vec<String> = d.addrs.iter().map(|a| a.to_string()).collect();
+            let addrs: Vec<String> = d.addrs.iter().filter(|a| !a.ip().to_canonical().is_loopback()).map(|a| a.to_string()).collect();
             let relay = url_list(&d.relays);
             text += &format!("{}\t{flags}\t{}\t{relay}\t{}\n", d.id, clean(&d.name), addrs.join(","));
         }
@@ -433,6 +438,8 @@ pub struct Settings {
     pub boot_online: bool,
     /// Allow remote control while the computer is locked.
     pub lock_control: bool,
+    /// Allow paired auto-accept controllers to remotely unlock the Windows lock screen.
+    pub allow_remote_unlock: bool,
     /// Prevent computer from sleeping while on mains power.
     pub stay_awake: bool,
     /// Wake a sleeping display on connection, independently of mains power.
@@ -473,6 +480,7 @@ impl Default for Settings {
             lan_visible: true,
             boot_online: true,
             lock_control: true,
+            allow_remote_unlock: false,
             stay_awake: true,
             wake_display_on_connect: true,
             privacy_overlay: false,
@@ -496,9 +504,18 @@ impl Settings {
         Self::try_load(path).ok().flatten().unwrap_or_default()
     }
 
+    /// Read a viewer profile without teaching its relay pins to the node.
+    pub fn load_read_only(path: &Path) -> Result<Self> {
+        Ok(Self::read_profile(path, parse_relay_urls)?.unwrap_or_default())
+    }
+
     /// A missing profile may be created. A read failure must never turn into
     /// a defaults-only overwrite during an update.
     pub(crate) fn try_load(path: &Path) -> Result<Option<Self>> {
+        Self::read_profile(path, relay_urls)
+    }
+
+    fn read_profile(path: &Path, urls_from: fn(&str) -> Vec<RelayUrl>) -> Result<Option<Self>> {
         let mut s = Settings::default();
         // A relay another computer gave this one (older versions): not this
         // computer's own, so it goes; paste the relay's code to use it.
@@ -515,17 +532,18 @@ impl Settings {
                 match line.split_once('=') {
                     Some(("name", v)) => s.name = clean(v),
                     Some(("relay", v)) => {
-                        let urls = relay_urls(v);
+                        let urls = urls_from(v);
                         if !urls.is_empty() && !s.relays.iter().flatten().any(|u| urls.contains(u)) {
                             s.relays.push(urls);
                         }
                     }
-                    Some(("granted", v)) => given.push(relay_urls(v.split_once(' ').map_or(v, |(u, _)| u))),
+                    Some(("granted", v)) => given.push(urls_from(v.split_once(' ').map_or(v, |(u, _)| u))),
                     Some(("public_relays", v)) => s.public_relays = v.trim() != "0",
                     Some(("relay_primary", v)) => s.primary = v.trim() == "1",
                     Some(("lan_visible", v)) => s.lan_visible = v.trim() != "0",
                     Some(("boot_online", v)) => s.boot_online = v.trim() != "0",
                     Some(("lock_control", v)) => s.lock_control = v.trim() != "0",
+                    Some(("allow_remote_unlock", v)) => s.allow_remote_unlock = v.trim() == "1",
                     Some(("stay_awake", v)) => s.stay_awake = v.trim() != "0",
                     Some(("wake_display_on_connect", v)) => match v.trim() {
                         "0" => s.wake_display_on_connect = false,
@@ -580,11 +598,12 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nwake_display_on_connect={}\nprivacy_overlay={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nallow_remote_unlock={}\nstay_awake={}\nwake_display_on_connect={}\nprivacy_overlay={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
             self.lock_control as u8,
+            self.allow_remote_unlock as u8,
             self.stay_awake as u8,
             self.wake_display_on_connect as u8,
             self.privacy_overlay as u8,
@@ -1034,6 +1053,29 @@ mod tests {
     }
 
     #[test]
+    fn viewer_profile_does_not_learn_pins() {
+        let host = "viewer-settings.test";
+        let bytes = b"viewer-profile-pin".as_slice();
+        let pinned = rc_relay::tls::pinned_url(&format!("https://{host}/").parse().unwrap(), bytes);
+        let dir = temp("read-only-pins");
+        let path = dir.join("settings");
+        std::fs::write(&path, format!("name=viewer\nrelay={pinned}\n")).unwrap();
+        let ca = rc_relay::tls::ca();
+        let provider = iroh_relay::tls::default_provider();
+        let verifier = ca.server_cert_verifier(provider.clone()).unwrap();
+        let now = ca.client_config(provider).unwrap().time_provider.current_time().unwrap();
+        let trusted = || verifier.verify_server_cert(&bytes.into(), &[], &host.try_into().unwrap(), &[], now).is_ok();
+        assert!(!trusted());
+        let profile = Settings::load_read_only(&path).unwrap();
+        assert_eq!(profile.name, "viewer");
+        assert_eq!(profile.relays, vec![vec![pinned]]);
+        assert!(!trusted());
+        assert_eq!(Settings::load(&path).relays, profile.relays);
+        assert!(trusted());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn settings_defaults_and_round_trip() {
         let dir = temp("set");
         let p = settings_path(&dir.join("device.key"));
@@ -1077,6 +1119,7 @@ mod tests {
             host_only: true,
             hide_trans_tip: true,
             hide_service_tip: true,
+            allow_remote_unlock: true,
             fleet_mode: true,
             ai_admin: false,
             cmd_as_ctrl: true,

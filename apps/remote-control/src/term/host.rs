@@ -223,7 +223,14 @@ fn exit_frame(code: u32) -> Frame {
 }
 
 async fn serve_shell(open: Open, conn: Connection, out: Sender<Frame>, mut recv: RecvStream, service: bool) -> Result<()> {
-    let (pty, io) = tokio::task::spawn_blocking(move || Pty::spawn(service, open.cols, open.rows)).await??;
+    let (pty, io) = match tokio::task::spawn_blocking(move || Pty::spawn(service, open.cols, open.rows)).await? {
+        Ok(pair) => pair,
+        Err(e) => {
+            out.send((OUTPUT, format!("Cannot start interactive shell: {e:#}\r\n").into_bytes())).await?;
+            out.send(exit_frame(1)).await?;
+            return Ok(());
+        }
+    };
     let pty = Arc::new(pty);
     let cancel = Arc::new(AtomicBool::new(false));
     let reader = pump(io.output, OUTPUT, &out, cancel.clone(), Arc::default());

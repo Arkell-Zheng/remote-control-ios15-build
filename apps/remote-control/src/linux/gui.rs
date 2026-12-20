@@ -20,6 +20,8 @@ use winit::{
 #[derive(Clone, Copy, Debug)]
 pub enum Wake {
     Repaint,
+    RepaintAt(Instant),
+    Deadline(Instant),
     Show,
     Quit,
 }
@@ -57,7 +59,8 @@ pub fn run(
         host: None,
         proxy,
         error: None,
-        next: Instant::now(),
+        next: None,
+        deadline: None,
     };
     event_loop.run_app(&mut shell)?;
     shell.error.map_or(Ok(()), Err)
@@ -70,7 +73,8 @@ struct Shell {
     host: Option<Host>,
     proxy: EventLoopProxy<Wake>,
     error: Option<anyhow::Error>,
-    next: Instant,
+    next: Option<Instant>,
+    deadline: Option<Instant>,
 }
 struct Host {
     window: Arc<Window>,
@@ -178,19 +182,25 @@ impl Shell {
         let gpu = Gpu::new(el.owned_display_handle(), window.clone())?;
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
-        // Linux's default egui fonts omit CJK. Use system fonts if installed.
-        if let Some(font) = cjk_font() {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert("CJK".into(), Arc::new(font));
-            for names in fonts.families.values_mut() {
-                names.push("CJK".into());
-            }
-            ctx.set_fonts(fonts);
-        }
         let proxy = self.proxy.clone();
         ctx.set_request_repaint_callback(move |r| {
             if r.delay.is_zero() {
                 let _ = proxy.send_event(Wake::Repaint);
+            } else if let Some(at) = Instant::now().checked_add(r.delay) {
+                let _ = proxy.send_event(Wake::RepaintAt(at));
+            }
+        });
+        let font_ctx = ctx.clone();
+        let repaint = self.proxy.clone();
+        std::thread::spawn(move || {
+            if let Some(font) = cjk_font() {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts.font_data.insert("CJK".into(), Arc::new(font));
+                for names in fonts.families.values_mut() {
+                    names.push("CJK".into());
+                }
+                font_ctx.set_fonts(fonts);
+                let _ = repaint.send_event(Wake::Repaint);
             }
         });
         let state = egui_winit::State::new(
@@ -257,8 +267,14 @@ impl ApplicationHandler<Wake> for Shell {
         }
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Wake) {
+        match event {
+            Wake::RepaintAt(at) => { self.next = Some(self.next.map_or(at, |old| old.min(at))); return; }
+            Wake::Deadline(at) => { self.deadline = Some(at); return; }
+            _ => {}
+        }
         if let Some(h) = &self.host {
             match event {
+                Wake::Deadline(_) | Wake::RepaintAt(_) => unreachable!(),
                 Wake::Repaint => h.window.request_redraw(),
                 Wake::Show => {
                     h.window.set_visible(true);
@@ -301,16 +317,19 @@ impl ApplicationHandler<Wake> for Shell {
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if Instant::now() >= self.next {
-            self.next = Instant::now() + Duration::from_millis(150);
-            if let Some(h) = &self.host {
-                self.app.poll(&h.window);
-            }
-            if self.app.finished() {
-                el.exit();
+        if let Some(h) = &self.host {
+            self.app.poll(&h.window);
+            if self.next.is_some_and(|at| Instant::now() >= at) {
+                self.next = None;
+                h.window.request_redraw();
             }
         }
-        el.set_control_flow(ControlFlow::WaitUntil(self.next));
+        if self.app.finished() {
+            el.exit();
+            return;
+        }
+        let next = self.next.into_iter().chain(self.deadline).min();
+        el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -541,10 +560,13 @@ impl Gpu {
             "unsupported video dimensions"
         );
         let sizes = plane_sizes(p.width, p.height);
-        let bytes = [&p.y, &p.u, &p.v];
-        for ((w, h), data) in sizes.into_iter().zip(bytes) {
+        let planes_data = p.planes();
+        for ((w, h), (data, stride)) in sizes.into_iter().zip(planes_data) {
+            let min_len = (stride as usize)
+                .checked_mul(h as usize - 1)
+                .and_then(|v| v.checked_add(w as usize));
             ensure!(
-                (w as usize).checked_mul(h as usize) == Some(data.len()),
+                stride >= w && min_len.is_some_and(|n| data.len() >= n),
                 "invalid I420 plane size"
             );
         }
@@ -561,13 +583,13 @@ impl Gpu {
             ));
         }
         let planes = self.planes.as_ref().unwrap();
-        for ((tex, (w, _)), data) in planes.textures.iter().zip(sizes).zip(bytes) {
+        for (tex, (data, stride)) in planes.textures.iter().zip(planes_data) {
             self.queue.write_texture(
                 tex.as_image_copy(),
                 data,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(w),
+                    bytes_per_row: Some(stride),
                     rows_per_image: None,
                 },
                 tex.size(),

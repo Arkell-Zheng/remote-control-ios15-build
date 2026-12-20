@@ -20,7 +20,6 @@
     public void onCursorHidden(long);
     public void onCursorMeta(long, int);
     public void onCursorPos(long, boolean, int, int);
-    public void onImeTarget(long, long, long);
     public void onRelativeMouse(long, boolean);
     public void onTouchCapability(long, boolean);
     public void onHostMac(long, boolean);

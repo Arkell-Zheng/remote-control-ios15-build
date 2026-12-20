@@ -94,6 +94,12 @@ pub(super) struct Video {
     pub response: mpsc::Sender<Msg>,
 }
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct Settings {
+    pub quality: Quality,
+    pub codec: crate::video_tx::CodecPreference,
+}
+
 impl Video {
     fn open(&self, format: &mut Format, bitrate: u32, max_bps: u32, hw_disabled: &mut bool, notify: bool) -> Result<Encoder> {
         let requested = format.fps;
@@ -121,17 +127,26 @@ impl Video {
         Ok(encoder)
     }
 
-    pub fn run(self, mut frames: mpsc::Receiver<Frame>, settings: watch::Receiver<Quality>) -> Result<()> {
+    pub fn run(self, mut frames: mpsc::Receiver<Frame>, settings: watch::Receiver<Settings>,
+               recycle: std::sync::mpsc::SyncSender<Vec<u8>>) -> Result<()> {
         let mut stream: Option<(Format, Encoder)> = None;
         let mut keyed_generation = None;
         let allow_hevc = self.caps & crate::proto::CAN_HEVC != 0;
-        let hw_available = codec::hw_available(allow_hevc);
+        let mut hw_available = codec::hw_available(allow_hevc);
+        let mut previous_hevc = allow_hevc;
         let mut hw_disabled = false;
         let mut max_bps = 0;
         let mut bitrate = 0;
         let mut rates = RateChanges::new(Instant::now());
         let mut last = Instant::now() - Duration::from_secs(1);
-        while let Some(frame) = frames.blocking_recv() {
+        // Returning the previous frame here also covers every pacing/pause skip.
+        let mut previous: Option<Frame> = None;
+        loop {
+            if let Some(done) = previous.take() {
+                let _ = recycle.try_send(done.bgra);
+            }
+            let Some(next) = frames.blocking_recv() else { break };
+            let frame = previous.insert(next);
             let started = Instant::now();
             let generation = self.output.generation();
             if !self.output.permits(generation) {
@@ -140,7 +155,14 @@ impl Video {
             if self.tx.is_paused() {
                 continue;
             }
-            let (mut format, limit) = Format::choose(frame.width, frame.height, *settings.borrow(), hw_available && !hw_disabled, allow_hevc)?;
+            let settings = *settings.borrow();
+            let (allow_hevc, _) = settings.codec.allowed(allow_hevc, false);
+            if previous_hevc != allow_hevc {
+                hw_available = codec::hw_available(allow_hevc);
+                previous_hevc = allow_hevc;
+                hw_disabled = false; // This is a new encoder selection, not a retry of the failed format.
+            }
+            let (mut format, limit) = Format::choose(frame.width, frame.height, settings.quality, hw_available && !hw_disabled, allow_hevc)?;
             let rebuild = stream.as_ref().is_none_or(|(current, _)| *current != format);
             if rebuild || limit != max_bps {
                 self.tx.configure(format.fps, f64::from(limit));
@@ -251,7 +273,7 @@ mod tests {
             response,
         };
         let (frames, rx) = mpsc::channel(1);
-        let worker = tokio::task::spawn_blocking(move || video.run(rx, watch::channel(Quality::default()).1));
+        let worker = tokio::task::spawn_blocking(move || video.run(rx, watch::channel(Settings::default()).1, std::sync::mpsc::sync_channel(3).0));
         for (n, width, expected_key) in [(0, 64, true), (1, 64, false), (2, 64, false), (3, 64, true), (4, 80, true)] {
             if n > 0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -273,6 +295,49 @@ mod tests {
             }).await?;
             assert_eq!((header.width, header.key), (width as u16, expected_key), "frame {n}");
             assert!(ready.load(Ordering::Acquire));
+        }
+        drop(frames);
+        worker.await?
+    }
+
+    /// Run with RC_LINUX_ENCODER=nvenc (or vaapi) on a HEVC-capable machine.
+    #[tokio::test]
+    #[ignore = "requires a real HEVC hardware encoder"]
+    async fn codec_message_switches_live_quic_stream_to_h264() -> Result<()> {
+        use super::super::{Access, Display, handle, tests::{test_channels, test_pair}};
+        use rc_stream::wire::ShardHeader;
+        let config = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(crate::net::SEND_BUFFER).build();
+        let (_host, _peer, local, remote) = test_pair(config, Default::default()).await?;
+        let (ch, _input) = test_channels();
+        let settings = ch.quality.subscribe();
+        let tx = VideoTx::start(local, crate::cc::Floor::new(), 60, 20e6, ch.key.clone(), ch.output.clone());
+        let (response, _messages) = mpsc::channel(8);
+        let video = Video { caps: crate::proto::CAN_HEVC, target_fps: Arc::new(AtomicU32::new(60)),
+            tx: tx.clone(), key: ch.key.clone(), ready: ch.ready.clone(), output: ch.output.clone(), response };
+        let (frames, rx) = mpsc::channel(1);
+        let mut worker = tokio::task::spawn_blocking(move || video.run(rx, settings, std::sync::mpsc::sync_channel(1).0));
+        let access = Access { display: Display::X11, control: false, clipboard: false };
+        for n in 0..3 {
+            if n > 0 {
+                handle(Msg::SetCodec { hevc: n == 2, yuv444: false, epoch: if n == 1 { 2 } else { 1 } },
+                    &access, &ch, &tx, &mut None).await?;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            frames.send(Frame { width: 640, height: 360, stride: 2560, bgra: vec![0; 640*360*4] }).await?;
+            let read = async {
+                loop {
+                    let packet = remote.read_datagram().await?;
+                    if let Some((shard, bytes)) = ShardHeader::parse(&packet)
+                        && shard.frame == n && shard.index == 0 {
+                        return FrameHeader::parse(bytes).map(|x| x.0).ok_or_else(|| anyhow::anyhow!("invalid frame header"));
+                    }
+                }
+            };
+            let hdr = tokio::select! {
+                hdr = tokio::time::timeout(Duration::from_secs(10), read) => hdr.map_err(|e| anyhow::anyhow!("frame {n}: {e}"))??,
+                stopped = &mut worker => { stopped??; anyhow::bail!("encoder exited before frame {n}") }
+            };
+            assert_eq!((hdr.hevc, hdr.key), (n == 0, n < 2));
         }
         drop(frames);
         worker.await?

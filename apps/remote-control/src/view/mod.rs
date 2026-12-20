@@ -30,7 +30,6 @@ use crate::{
 };
 #[cfg_attr(not(windows), allow(unused_imports))]
 use crate::{
-    clipsync::ClipSync,
     i18n::{is_en, tr},
     log,
     mf::{self, Codec},
@@ -51,16 +50,23 @@ mod connection;
 mod control;
 #[cfg(windows)]
 mod decode;
+#[cfg(windows)]
+pub(crate) use decode::{ViewerGpuCache, warm_gpu_cache};
 mod session;
 mod stats;
 
-use connection::{DialPlan, parse_dial_reply, run_inner};
+pub(crate) use connection::DialPlan;
+use connection::{parse_dial_reply, run_inner};
+
+pub(crate) const DEFAULT_FLOOR_PACING: f64 = 4.0;
+pub(crate) const DEFAULT_SIM_LOSS: f64 = 0.0;
+pub(crate) const DEFAULT_SIM_BURST: f64 = 1.0;
 
 #[derive(Args)]
 pub struct ViewArgs {
     /// Host device id.
     id: EndpointId,
-    /// Local Windows decoder capability hint from the launching process.
+    /// Upper bound inherited from the launching process, never proof of local support.
     #[cfg(windows)]
     #[arg(long, hide = true)]
     pub hevc_caps: Option<u8>,
@@ -126,7 +132,7 @@ pub struct ViewArgs {
     #[arg(long)]
     csv: Option<PathBuf>,
     /// Lowest pacing rate, as a multiple of 2 Mbps; 0 = plain BBR (for comparison).
-    #[arg(long, default_value_t = 4.0)]
+    #[arg(long, default_value_t = DEFAULT_FLOOR_PACING)]
     floor_pacing: f64,
     /// Run lines appended to this file during the session (for tests):
     /// `move X Y` and `click X Y` (fractions of the picture), `keys SCAN...`
@@ -145,11 +151,51 @@ pub struct ViewArgs {
     #[arg(long, hide = true)]
     cursor_dump: Option<PathBuf>,
     /// Drop this percentage of the received video datagrams (for tests).
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = DEFAULT_SIM_LOSS)]
     sim_loss: f64,
     /// With --sim-loss: mean number of datagrams lost in a row (1 = each on its own).
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = DEFAULT_SIM_BURST)]
     sim_burst: f64,
+}
+
+#[cfg(windows)]
+impl ViewArgs {
+    /// Direct typed constructor for in-process lobby launches without argv serialization.
+    pub(crate) fn from_lobby(
+        id: EndpointId,
+        name: String,
+        plan: &DialPlan,
+        key: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            id,
+            hevc_caps: None,
+            addr: plan.addrs.clone(),
+            via: plan.via.clone(),
+            relay: plan.own.clone(),
+            no_public: !plan.public,
+            relay_only: false,
+            name: Some(name),
+            mbps: None,
+            fps: None,
+            key,
+            proof_stdin: false,
+            display: None,
+            private_display: false,
+            popout_pipe: false,
+            parent: None,
+            seconds: None,
+            probe: false,
+            view_only: false,
+            csv: None,
+            floor_pacing: DEFAULT_FLOOR_PACING,
+            script: None,
+            hook_test: false,
+            cursor_dump: None,
+            sim_loss: DEFAULT_SIM_LOSS,
+            sim_burst: DEFAULT_SIM_BURST,
+        }
+    }
 }
 
 /// Filled by the render thread, emptied once a second.
@@ -255,6 +301,9 @@ impl PauseStatus {
 #[derive(Clone, Debug)]
 pub(super) struct InitialDial {
     pub(super) t_start: Instant,
+    pub(super) dial_at: Instant,
+    pub(super) capability_wait: Duration,
+    pub(super) warm_ep: bool,
     pub(super) dial_ms: u64,
     pub(super) connected_at: Instant,
     pub(super) init_path: net::PathKind,
@@ -274,6 +323,8 @@ pub(super) struct FirstFrameMetrics {
 
 pub(super) struct StartupTiming {
     pub(super) initial: InitialDial,
+    hello: std::sync::OnceLock<Instant>,
+    info: std::sync::OnceLock<Instant>,
     pub(super) first_frame: Mutex<Option<FirstFrameMetrics>>,
     pub(super) saw_waiting: AtomicBool,
     pub(super) saw_paused: AtomicBool,
@@ -283,6 +334,7 @@ impl StartupTiming {
     pub(super) fn new(initial: InitialDial) -> Self {
         Self {
             initial,
+            hello: Default::default(), info: Default::default(),
             first_frame: Mutex::new(None),
             saw_waiting: AtomicBool::new(false),
             saw_paused: AtomicBool::new(false),
@@ -346,9 +398,10 @@ struct Shared {
     caps: watch::Sender<u8>,
     active_conn: Mutex<Connection>,
     /// Its endpoint (another one after a 线路 change).
-    active_ep: Mutex<Endpoint>,
+    active_ep: Mutex<crate::lobby::OutboundEndpoint>,
     reconnecting: AtomicBool,
     quit: AtomicBool,
+    user_exit: AtomicBool,
     render: Mutex<RenderSecond>,
     host: Mutex<Option<HostStats>>,
     input_rtt: Mutex<Vec<f64>>,
@@ -377,11 +430,16 @@ struct Shared {
 }
 
 impl Shared {
-    pub(super) fn on_first_frame(&self) {
+    fn leaving_voluntarily(&self, state: &WindowState) -> bool {
+        state.closed.load(Ordering::Acquire) && (!self.quit.load(Ordering::Acquire) || self.user_exit.load(Ordering::Acquire))
+    }
+
+    pub(super) fn on_first_frame(&self, idr: Option<Instant>) {
+        let shown_at = Instant::now();
         let conn = self.active_conn.lock().unwrap().clone();
         let (frame_path, _, frame_rtt_ms) = net::selected_path(&conn);
-        let conn_to_frame_ms = self.startup.initial.connected_at.elapsed().as_millis() as u64;
-        let viewer_total_ms = self.startup.initial.t_start.elapsed().as_millis() as u64;
+        let conn_to_frame_ms = shown_at.duration_since(self.startup.initial.connected_at).as_millis() as u64;
+        let viewer_total_ms = shown_at.duration_since(self.startup.initial.t_start).as_millis() as u64;
         let metrics = FirstFrameMetrics {
             dial_ms: self.startup.initial.dial_ms,
             conn_to_frame_ms,
@@ -403,9 +461,24 @@ impl Shared {
         } else {
             format!(", flags={flags_str}")
         };
+        let stamp = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
+            (Some(a), Some(b)) if b >= a => b.duration_since(a).as_millis().to_string(),
+            (Some(a), Some(b)) => format!("-{}", a.duration_since(b).as_millis()),
+            _ => "n/a".into(),
+        };
+        let start = &self.startup.initial;
+        let hello = self.startup.hello.get().copied();
+        let info = self.startup.info.get().copied();
+        let click_to_dial = start.dial_at.duration_since(start.t_start).as_millis();
+        let quic_to_hello = stamp(Some(start.connected_at), hello);
+        let capability_wait = start.capability_wait.as_millis();
+        let hello_to_info = stamp(hello, info);
+        let info_to_idr = stamp(info, idr);
+        let idr_to_present = stamp(idr, Some(shown_at));
+        let warm_ep = start.warm_ep;
         log!("first picture shown");
         log!(
-            "startup summary: dial={} ms, conn_to_frame={} ms, viewer_total={} ms, init={} ({}), frame={} ({}), funnel=[{}]{flags_log}",
+            "startup summary: click_to_dial={click_to_dial} ms, dial_ms={}, quic_to_hello={quic_to_hello} ms, capability_wait={capability_wait} ms, hello_to_info={hello_to_info} ms, info_to_idr={info_to_idr} ms, idr_to_present={idr_to_present} ms, warm_ep={warm_ep}, conn_to_frame={} ms, viewer_total={} ms, init={} ({}), frame={} ({}), funnel=[{}]{flags_log}",
             metrics.dial_ms,
             metrics.conn_to_frame_ms,
             metrics.viewer_total_ms,
@@ -415,8 +488,10 @@ impl Shared {
             format_rtt_log(frame_path, frame_rtt_ms),
             format_dial_funnel(&self.startup.initial.funnel, self.startup.initial.retried),
         );
-        status(&format!(
-            "first_frame\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        #[cfg(windows)]
+        if local().report.get().is_some() { return; }
+        println!(
+            "@status first_frame\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             metrics.dial_ms,
             metrics.conn_to_frame_ms,
             metrics.viewer_total_ms,
@@ -425,14 +500,59 @@ impl Shared {
             path_kind_code(frame_path),
             format_rtt_wire(frame_path, frame_rtt_ms),
             flags_str,
-        ));
+        );
+    }
+}
+
+pub(super) fn emit_event(event: ViewEvent) {
+    #[cfg(windows)]
+    if let Some(report) = local().report.get() {
+        report(event);
+        return;
+    }
+    match event {
+        ViewEvent::Connecting => println!("@status connecting"),
+        ViewEvent::Waiting => println!("@status waiting"),
+        ViewEvent::Connected => println!("@status connected"),
+        ViewEvent::Paused => println!("@status paused"),
+        ViewEvent::Closed(why) => println!("@status closed\t{why}"),
+        ViewEvent::Route(kind, rtt) => {
+            let rtt_f = rtt.map_or(0.0, |t| t as f64 / 10.0);
+            println!("@status route\t{}\t{}", path_kind_code(kind), format_rtt_wire(kind, rtt_f));
+        }
     }
 }
 
 /// One line for the lobby, which reads this window's output: `@status
 /// connecting|waiting|connected|paused|resumed`, or `@status failed|closed\t<why>`.
 fn status(s: &str) {
+    #[cfg(windows)]
+    if let Some(report) = local().report.get() {
+        report(match s {
+            "connecting" => ViewEvent::Connecting,
+            "waiting" => ViewEvent::Waiting,
+            "connected" | "resumed" => ViewEvent::Connected,
+            "paused" => ViewEvent::Paused,
+            _ => unreachable!("unexpected lifecycle state"),
+        });
+        return;
+    }
     println!("@status {s}");
+}
+
+fn closed_status(why: String) {
+    emit_event(ViewEvent::Closed(why));
+}
+
+fn route_status(kind: net::PathKind, rtt: f64) {
+    let measured = (kind != net::PathKind::None && rtt.is_finite() && rtt > 0.0)
+        .then(|| (rtt * 10.0).round().max(1.0) as u32);
+    #[cfg(windows)]
+    if let Some(report) = local().report.get() {
+        report(ViewEvent::Route(kind, measured));
+        return;
+    }
+    println!("@status route\t{}\t{}", path_kind_code(kind), format_rtt_wire(kind, rtt));
 }
 
 /// The hello's virtual display part, asking for the display this window was
@@ -467,7 +587,7 @@ fn desktop_hello(
     restore_vdisplays: Vec<crate::proto::VdisplaySpec>,
 ) -> Msg {
     let caps = *caps.borrow_and_update();
-    match CHILD_GRANT.lock().unwrap().as_ref() {
+    match local().child_grant.lock().unwrap().as_ref() {
         Some(grant) => Msg::PrivateHello { caps, proof, quality, vdisplay, grant: grant.clone() },
         None if caps & crate::proto::CAN_VDISPLAY_MEMORY != 0 =>
             Msg::HelloWithVdisplayMemory { caps, proof, quality, vdisplay, restore_vdisplays },
@@ -490,7 +610,94 @@ struct DetachSpec {
     caps: std::sync::OnceLock<watch::Receiver<u8>>,
 }
 
-static DETACH: std::sync::OnceLock<DetachSpec> = std::sync::OnceLock::new();
+#[derive(Default)]
+pub(crate) struct ViewLocal {
+    #[cfg(windows)]
+    node: std::sync::OnceLock<crate::lobby::ViewerSource>,
+    spec: std::sync::OnceLock<Arc<DetachSpec>>,
+    opening: Mutex<Vec<String>>,
+    popouts: AtomicBool,
+    pub(crate) private_switch: AtomicBool,
+    child_grant: Mutex<Option<String>>,
+    parent_grant: Mutex<Option<(String, String)>>,
+    private_epoch: AtomicU64,
+    picture_epoch: AtomicU64,
+    present: Mutex<()>,
+    hub: crate::popout_link::ParentHub,
+    #[cfg(windows)]
+    pub(crate) terminal: std::sync::OnceLock<(EndpointId, String)>,
+    #[cfg(windows)]
+    pub(crate) report: std::sync::OnceLock<Arc<dyn Fn(ViewEvent) + Send + Sync>>,
+}
+
+pub(crate) fn local() -> Arc<ViewLocal> {
+    #[cfg(windows)]
+    { window::current_instance().local.clone() }
+    #[cfg(not(windows))]
+    {
+        // The macOS viewer remains a standalone process.
+        static LOCAL: std::sync::LazyLock<Arc<ViewLocal>> = std::sync::LazyLock::new(Default::default);
+        LOCAL.clone()
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct LobbyLaunch {
+    pub source: crate::lobby::ViewerSource,
+    pub plan: DialPlan,
+    pub click_at: Instant,
+    pub gpu_cache: Option<ViewerGpuCache>,
+    pub report: Arc<dyn Fn(ViewEvent) + Send + Sync>,
+    pub register: Box<dyn FnOnce(window::ViewerWindowHandle) -> bool>,
+}
+
+#[cfg(windows)]
+pub(crate) fn run_lobby(a: ViewArgs, launch: LobbyLaunch) -> Result<()> {
+    anyhow::ensure!(!a.proof_stdin && !a.private_display && !a.popout_pipe, "stdin options require a standalone viewer");
+    connection::run_windows(&a, Some(launch))
+}
+
+pub(crate) enum ViewEvent {
+    Connecting, Waiting, Connected, Paused, Closed(String),
+    Route(net::PathKind, Option<u32>),
+}
+
+impl ViewEvent {
+    /// Decodes a `@status` payload (`word` and optional tab-delimited `text`) into a typed event.
+    #[cfg_attr(all(windows, not(test)), allow(dead_code))]
+    pub(crate) fn parse_status(word: &str, text: &str) -> Option<Self> {
+        match word {
+            "connecting" => Some(Self::Connecting),
+            "waiting" => Some(Self::Waiting),
+            "connected" | "resumed" => Some(Self::Connected),
+            "paused" => Some(Self::Paused),
+            "closed" => Some(Self::Closed(text.to_string())),
+            "route" => {
+                let (kind_str, rtt_str) = text.split_once('\t')?;
+                let kind = match kind_str {
+                    "none" => net::PathKind::None,
+                    "direct" => net::PathKind::Direct,
+                    "relay" => net::PathKind::Relay,
+                    "public" => net::PathKind::Public,
+                    _ => return None,
+                };
+                let rtt = if kind == net::PathKind::None || rtt_str == "-" {
+                    None
+                } else {
+                    rtt_str
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| (v * 10.0).round().max(1.0) as u32)
+                };
+                Some(Self::Route(kind, rtt))
+            }
+            _ => None,
+        }
+    }
+}
+
 
 /// One child per display in this parent session, including paused children.
 #[derive(Debug, PartialEq, Eq)]
@@ -506,13 +713,13 @@ fn reserve_popout(slots: &mut Vec<String>, display: &str, tracked: impl FnOnce()
 /// Open or bring forward this exact display's window; never switch the main picture.
 pub fn detach_display(display: String, label: String, private_intent: bool) {
     if !can_detach_display() || display.is_empty() { return; }
-    let epoch = PRIVATE_EPOCH.load(Ordering::Acquire);
+    let epoch = local().private_epoch.load(Ordering::Acquire);
     let (selected, monitors) = window::monitors_list();
     let Some(idx) = monitors.iter().position(|m| m.id == display) else { return };
     if window::pending_privacy() == Some(false) { return; }
     let private = private_intent || window::privacy_screen() || window::pending_privacy() == Some(true);
     if private && !private_target(&monitors[idx], idx == selected, private_popout_primary().as_deref()) { return; }
-    let action = reserve_popout(&mut OPENING.lock().unwrap_or_else(|e| e.into_inner()), &display,
+    let action = reserve_popout(&mut local().opening.lock().unwrap_or_else(|e| e.into_inner()), &display,
         || window::tracked_child(&display));
     match action {
         PopoutAction::Pending => return,
@@ -522,7 +729,7 @@ pub fn detach_display(display: String, label: String, private_intent: bool) {
     let hold = Opening(display.clone());
     if std::thread::Builder::new()
         .name("pop-out".into())
-        .spawn(move || {
+        .spawn(crate::session_log::worker(move || {
             let hold = hold;
             let result = if private {
                 window::preparing_display(&label, |cancelled| open_private_display(&hold.0, &label, epoch, cancelled))
@@ -535,27 +742,20 @@ pub fn detach_display(display: String, label: String, private_intent: bool) {
                 drop(hold);
                 if private { window::show_popout_error(&label, e.to_string()); }
             }
-        })
+        }))
         .is_err()
     {
         window::mark_failed(&display);
     }
 }
 
-static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static HOST_POPOUTS: AtomicBool = AtomicBool::new(false);
-pub(crate) static HOST_PRIVATE_SWITCH: AtomicBool = AtomicBool::new(false);
-static CHILD_GRANT: Mutex<Option<String>> = Mutex::new(None);
-static PARENT_GRANT: Mutex<Option<(String, String)>> = Mutex::new(None);
-// A click made before the grant arrives must not use a different session's grant.
-static PRIVATE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn publish_popout_scope(confirmed: bool) {
     use crate::popout_link::{Mode, Scope};
     if window::detached() { return; }
     let (_, monitors) = window::monitors_list();
     let (mode, targets) = if window::privacy_screen() {
-        match PARENT_GRANT.lock().unwrap().as_ref() {
+        match local().parent_grant.lock().unwrap().as_ref() {
             Some((grant, primary)) => (Mode::Private(grant.clone()), monitors.into_iter()
                 .filter(|m| m.is_virtual && m.id != *primary).map(|m| m.id).collect()),
             None => (Mode::Waiting, Vec::new()),
@@ -563,13 +763,14 @@ fn publish_popout_scope(confirmed: bool) {
     } else {
         (Mode::Ordinary, monitors.into_iter().map(|m| m.id).collect())
     };
-    crate::popout_link::publish(Scope { mode, targets }, confirmed);
+    local().hub.publish(Scope { mode, targets }, confirmed);
 }
 
 fn clear_private_popout() {
-    let mut grant = PARENT_GRANT.lock().unwrap();
+    let state = local();
+    let mut grant = state.parent_grant.lock().unwrap();
     *grant = None;
-    PRIVATE_EPOCH.fetch_add(1, Ordering::Release);
+    local().private_epoch.fetch_add(1, Ordering::Release);
 }
 
 pub(crate) fn private_target(target: &crate::proto::MonitorDesc, current: bool, primary: Option<&str>) -> bool {
@@ -579,8 +780,8 @@ pub(crate) fn private_target(target: &crate::proto::MonitorDesc, current: bool, 
 fn wait_private_grant(display: &str, epoch: u64, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Option<String>> {
     loop {
         if cancelled() { return Ok(None); }
-        if PRIVATE_EPOCH.load(Ordering::Acquire) != epoch { bail!("{}", tr("隐私会话已结束，请重新打开", "Privacy session changed; open the display again")); }
-        if let Some((grant, primary)) = &*PARENT_GRANT.lock().unwrap() {
+        if local().private_epoch.load(Ordering::Acquire) != epoch { bail!("{}", tr("隐私会话已结束，请重新打开", "Privacy session changed; open the display again")); }
+        if let Some((grant, primary)) = &*local().parent_grant.lock().unwrap() {
             if primary == display { bail!("{}", tr("这块屏已在主窗口显示", "This display is already in the main window")); }
             return Ok(Some(grant.clone()));
         }
@@ -593,7 +794,7 @@ fn wait_private_grant(display: &str, epoch: u64, deadline: Instant, cancelled: &
 
 fn open_private_display(display: &str, label: &str, epoch: u64, cancelled: &dyn Fn() -> bool) -> Result<()> {
     let Some(grant) = wait_private_grant(display, epoch, Instant::now() + Duration::from_secs(10), cancelled)? else { return Ok(()) };
-    let expired = || PRIVATE_EPOCH.load(Ordering::Acquire) != epoch;
+    let expired = || local().private_epoch.load(Ordering::Acquire) != epoch;
     let pid = match detach_in(display, label, Some(&grant), &|| cancelled() || expired()) {
         Err(_) if cancelled() => return Ok(()),
         other => other?,
@@ -616,7 +817,7 @@ fn open_private_display(display: &str, label: &str, epoch: u64, cancelled: &dyn 
 /// Only accept a fixed failure marker from this launch; never show arbitrary log text.
 fn private_start_failure(display: &str, pid: u32) -> &'static str {
     use std::io::Read;
-    if let Some(spec) = DETACH.get() {
+    if let Some(spec) = local().spec.get() {
         let path = spec.key.with_file_name(format!("popout-{}.log", file_safe(display)));
         if let Ok(f) = std::fs::File::open(path) {
             let mut buf = Vec::new();
@@ -646,30 +847,30 @@ fn repeat_popout_click_reuses_a_live_child_even_when_paused() {
 #[cfg(test)]
 #[test]
 fn private_popout_missing_grant_or_closed_epoch_never_starts_a_child() {
-    let epoch = PRIVATE_EPOCH.load(Ordering::Acquire);
+    let epoch = local().private_epoch.load(Ordering::Acquire);
     assert!(wait_private_grant("B", epoch, Instant::now(), &|| true).unwrap().is_none());
     assert!(wait_private_grant("B", epoch.wrapping_sub(1), Instant::now(), &|| false).is_err());
     assert!(wait_private_grant("B", epoch, Instant::now(), &|| false).is_err());
 }
 
 pub fn private_popout_primary() -> Option<String> {
-    PARENT_GRANT.lock().unwrap().as_ref().map(|(_, primary)| primary.clone())
+    local().parent_grant.lock().unwrap().as_ref().map(|(_, primary)| primary.clone())
 }
 
 struct Opening(String);
 impl Drop for Opening {
     fn drop(&mut self) {
-        OPENING.lock().unwrap_or_else(|e| e.into_inner()).retain(|id| id != &self.0);
+        local().opening.lock().unwrap_or_else(|e| e.into_inner()).retain(|id| id != &self.0);
         crate::toolbar::refresh();
     }
 }
 
 pub fn pending_popouts() -> Vec<String> {
-    OPENING.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    local().opening.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn can_detach_display() -> bool {
-    DETACH.get().is_some() && HOST_POPOUTS.load(Ordering::Acquire)
+    local().spec.get().is_some() && local().popouts.load(Ordering::Acquire)
 }
 
 /// A display id as part of a file name: the host's device names carry `\`.
@@ -679,7 +880,7 @@ fn file_safe(id: &str) -> String {
 
 /// A lobby session must ask its own node for the live route and for a proof of
 /// a *new* ephemeral key. Never use the local settings key as a fallback.
-fn lobby_popout(spec: &'static DetachSpec, issuer: EndpointId) -> Result<(DialPlan, SecretKey, String)> {
+fn lobby_popout(spec: Arc<DetachSpec>, issuer: EndpointId) -> Result<(DialPlan, SecretKey, String)> {
     // pipe::call bounds busy-pipe retries, not a stalled reply on an open
     // handle. Keep the user-facing deadline independent and bound stragglers.
     use tokio::sync::Semaphore;
@@ -687,14 +888,19 @@ fn lobby_popout(spec: &'static DetachSpec, issuer: EndpointId) -> Result<(DialPl
     let permit = IN_FLIGHT.try_acquire()
         .map_err(|_| anyhow!("local node is busy opening other display windows"))?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new().name("popout-node".into()).spawn(move || {
+    std::thread::Builder::new().name("popout-node".into()).spawn(crate::session_log::worker(move || {
         let _permit = permit;
         let result = (|| {
             let wait = Duration::from_millis(500);
-            let reply = crate::node::call_here_with_wait(&format!("dial\t{}", spec.device), wait)?;
+            let ask = |request: &str| {
+                #[cfg(windows)]
+                if let Some(source) = local().node.get() { return source.local_reply(request); }
+                crate::node::call_here_with_wait(request, wait)
+            };
+            let reply = ask(&format!("dial\t{}", spec.device))?;
             let plan = parse_dial_reply(&reply).ok_or_else(|| anyhow!("local node did not return a route"))?;
             let key = SecretKey::generate();
-            let reply = crate::node::call_here_with_wait(&format!("proof\t{}", key.public()), wait)?;
+            let reply = ask(&format!("proof\t{}", key.public()))?;
             let proof = reply.strip_prefix("ok\t").map(str::trim).filter(|p| !p.is_empty())
                 .ok_or_else(|| anyhow!("local node did not issue a session proof"))?;
             if !same_popout_issuer(key.public(), proof, issuer) {
@@ -703,7 +909,7 @@ fn lobby_popout(spec: &'static DetachSpec, issuer: EndpointId) -> Result<(DialPl
             Ok((plan, key, proof.to_owned()))
         })();
         let _ = tx.send(result);
-    })?;
+    }))?;
     rx.recv_timeout(Duration::from_secs(4)).map_err(|_| anyhow!("local node did not answer in time"))?
 }
 
@@ -713,7 +919,7 @@ fn same_popout_issuer(session: EndpointId, proof: &str, issuer: EndpointId) -> b
 
 fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled: &dyn Fn() -> bool) -> Result<u32> {
     use std::io::Write;
-    let Some(spec) = DETACH.get() else { bail!("no session to open a window from") };
+    let Some(spec) = local().spec.get().cloned() else { bail!("no session to open a window from") };
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     #[cfg(windows)]
@@ -740,7 +946,7 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
     if spec.read_only || !window::input() {
         args.push("--view-only".into());
     }
-    let signed = spec.lobby_issuer.map(|issuer| lobby_popout(spec, issuer)).transpose()?;
+    let signed = spec.lobby_issuer.map(|issuer| lobby_popout(spec.clone(), issuer)).transpose()?;
     let (addr, via, relay, no_public) = match &signed {
         Some((plan, _, _)) => {
             args.push("--proof-stdin".into());
@@ -815,7 +1021,7 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
         }
     }
     let pid = child.id();
-    let pipe = match crate::popout_link::writer(child.stdin.take().ok_or_else(|| anyhow!("missing window state pipe"))?) {
+    let pipe = match local().hub.writer(child.stdin.take().ok_or_else(|| anyhow!("missing window state pipe"))?) {
         Ok(pipe) => pipe,
         Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e); }
     };
@@ -823,17 +1029,32 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
     Ok(pid)
 }
 
+/// Cancel only this viewer's pending setup; standalone sessions have no Lobby cancel handle.
+async fn while_open<F: std::future::Future>(conn: Option<&Connection>, f: F) -> Result<F::Output> {
+    #[cfg(windows)]
+    if let Some(view) = window::bound_handle() {
+        return tokio::select! { biased; _ = view.cancelled() => {
+            if let Some(conn) = conn { let (code, why) = session::viewer_close(!view.failed()); conn.close(code.into(), why); }
+            Err(anyhow!("viewer closed"))
+        }, value = f => Ok(value) };
+    }
+    let _ = conn;
+    Ok(f.await)
+}
+
 pub fn run(a: ViewArgs) -> Result<()> {
     let key = a.key.clone().unwrap_or_else(net::default_key_path);
-    crate::i18n::init_from_key(&key);
-    crate::theme::init_from_key(&key);
+    let prefs = crate::store::Settings::load_read_only(&crate::store::settings_path(&key))?;
+    crate::i18n::set_pref(prefs.language);
+    crate::theme::set_axes(prefs.theme_axes);
+    crate::theme::set_pref(prefs.theme);
     #[cfg(target_os = "macos")]
     crate::macviewer::init_keys(&key);
     #[cfg(windows)]
     window::init_hotkeys(&key);
     let r = run_inner(&a);
     if let Err(e) = &r {
-        status(&format!("failed\t{e:#}"));
+        println!("@status failed\t{e:#}");
     }
     r
 }
@@ -850,13 +1071,13 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     let ctrl_tx = CtrlTx::new(stamped_tx, Instant::now());
     let plain_ctrl = ctrl_tx.clone();
     let (plain_tx, mut plain_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
-    std::thread::Builder::new().name("preview-plain-fwd".into()).spawn(move || {
+    std::thread::Builder::new().name("preview-plain-fwd".into()).spawn(crate::session_log::worker(move || {
         while let Some(m) = plain_rx.blocking_recv() {
             if plain_ctrl.send_plain(m).is_err() {
                 break;
             }
         }
-    })?;
+    }))?;
     let state = window::WindowState::new(ctrl_tx, (1920, 1080), true, false);
     crate::quality::start("preview-device", None, None);
     crate::quality::connect(plain_tx.clone());
@@ -965,7 +1186,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
         false,
     );
 
-    std::thread::Builder::new().name("preview-view-ctl".into()).spawn(move || {
+    std::thread::Builder::new().name("preview-view-ctl".into()).spawn(crate::session_log::worker(move || {
         let mut mons = initial_monitors;
         let mut wins = initial_windows;
         let mut idx = 0usize;
@@ -1041,7 +1262,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 _ => {}
             }
         }
-    })?;
+    }))?;
 
     let _pic = window::create(state, name, (1180, 700))?;
     if start_full {
@@ -1103,35 +1324,35 @@ fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Insta
 }
 
 // A detached window survives a privacy transition, but none of its old pixels may.
-pub(crate) static POPOUT_PICTURE_EPOCH: AtomicU64 = AtomicU64::new(0);
-static POPOUT_PRESENT: Mutex<()> = Mutex::new(());
 
 pub(crate) fn popout_picture_wait(waiting: bool) {
-    let _guard = POPOUT_PRESENT.lock().unwrap();
-    let old = POPOUT_PICTURE_EPOCH.load(Ordering::Relaxed);
+    let state = local();
+    let _guard = state.present.lock().unwrap();
+    let old = local().picture_epoch.load(Ordering::Relaxed);
     if (old & 1 != 0) != waiting {
-        POPOUT_PICTURE_EPOCH.store(old.wrapping_add(1), Ordering::Release);
+        local().picture_epoch.store(old.wrapping_add(1), Ordering::Release);
     }
 }
 
 // Serialize only the final detached-window pixel consumer against permission changes.
 // Checking before decode is not enough: Present can wait and a resize reuses the last image.
 fn with_current_picture<T>(detached: bool, epoch: u64, f: impl FnOnce() -> T) -> Option<T> {
-    let _guard = detached.then(|| POPOUT_PRESENT.lock().unwrap());
-    (!detached || (epoch & 1 == 0 && POPOUT_PICTURE_EPOCH.load(Ordering::Acquire) == epoch)).then(f)
+    let state = local();
+    let _guard = detached.then(|| state.present.lock().unwrap());
+    (!detached || (epoch & 1 == 0 && local().picture_epoch.load(Ordering::Acquire) == epoch)).then(f)
 }
 
 #[test]
 fn popout_picture_rejects_pre_transition_and_paused_frames_after_reopen() {
-    let old = POPOUT_PICTURE_EPOCH.load(Ordering::Acquire);
+    let old = local().picture_epoch.load(Ordering::Acquire);
     assert_eq!(with_current_picture(true, old, || 1), Some(1));
     popout_picture_wait(true);
-    let waiting = POPOUT_PICTURE_EPOCH.load(Ordering::Acquire);
+    let waiting = local().picture_epoch.load(Ordering::Acquire);
     popout_picture_wait(true);
-    assert_eq!(POPOUT_PICTURE_EPOCH.load(Ordering::Acquire), waiting);
+    assert_eq!(local().picture_epoch.load(Ordering::Acquire), waiting);
     assert_eq!(with_current_picture(true, waiting, || 2), None);
     popout_picture_wait(false);
-    let new = POPOUT_PICTURE_EPOCH.load(Ordering::Acquire);
+    let new = local().picture_epoch.load(Ordering::Acquire);
     assert_ne!(old, new);
     assert_eq!(with_current_picture(true, old, || 3), None);
     assert_eq!(with_current_picture(true, new, || 4), Some(4));

@@ -145,8 +145,9 @@ fn cli_code_requires_open_lobby_but_standalone_host_can_issue() {
     opts.lan = false;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let node = rt.block_on(Node::start(opts)).unwrap();
+    assert_eq!(node.request("ipc-version"), format!("ok\t{}", Node::LOCAL_IPC_VERSION));
     let issue = || {
-        let reply = node.request("code-cli");
+        let reply = node.request("code");
         let code = ConnCode::decode(reply.strip_prefix("ok\t").expect("connection code")).unwrap();
         assert_eq!(code.device, node.sh.me);
     };
@@ -156,11 +157,9 @@ fn cli_code_requires_open_lobby_but_standalone_host_can_issue() {
     node.request(&format!("snapshot\t{window}"));
     issue(); // A visible lobby remains compatible with the CLI.
     node.request(&format!("lobby-closed\t{window}"));
-    for verb in ["code-cli", "code"] {
-        let rejected = node.request(verb);
-        assert!(rejected.starts_with("err\t"));
-        assert!(!rejected.contains("rc1"));
-    }
+    let rejected = node.request("code");
+    assert!(rejected.starts_with("err\t"));
+    assert!(!rejected.contains("rc1"));
     assert!(node.sh.st.lock().unwrap().codes.is_empty());
 
     rt.block_on(node.stop());
@@ -1521,6 +1520,47 @@ fn agent_cli_v2_pooled_multistream_e2e() {
         })
     };
 
+    // Cold dials for one peer coalesce. GC and renewal cannot retire a live stream or outbound file link.
+    rt.block_on(async {
+        use super::hosting::{dial_fresh, open_pooled_term_stream, term_lease};
+        let sh = &ctrl_node.sh;
+        let old_ep = sh.ep();
+        // A transport-only loopback peer lets us close either stream without issuing any CLI work.
+        let sink = Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap().alpns(vec![term::ALPN.to_vec()]).bind().await.unwrap();
+        let id = sink.id();
+        sh.st.lock().unwrap().store.add(id).addrs = sink.bound_sockets();
+        let a = term_lease(sh, id);
+        let b = term_lease(sh, id);
+        let (s1, s2, incoming) = tokio::join!(open_pooled_term_stream(sh, id, &a), open_pooled_term_stream(sh, id, &b),
+            async { sink.accept().await.unwrap().await.unwrap() });
+        let (mut s1, mut s2) = (s1.unwrap(), s2.unwrap());
+        assert_eq!(s1.0.stable_id(), s2.0.stable_id());
+        s1.1.write_all(b"one").await.unwrap();
+        s1.1.finish().unwrap();
+        assert_eq!(incoming.accept_bi().await.unwrap().1.read_to_end(3).await.unwrap(), b"one");
+        drop((s1, a));
+        sh.reap_idle_terms(Instant::now() + Duration::from_secs(181));
+        super::lifecycle::renew(sh, false).await.unwrap();
+        assert!(!old_ep.is_closed() && s2.0.close_reason().is_none());
+        s2.1.write_all(b"live").await.unwrap();
+        s2.1.finish().unwrap();
+        assert_eq!(incoming.accept_bi().await.unwrap().1.read_to_end(4).await.unwrap(), b"live");
+        drop((s2, b));
+        sh.reap_idle_terms(Instant::now());
+        assert!(sh.term_pool.lock().unwrap().contains_key(&id));
+        sh.reap_idle_terms(Instant::now() + Duration::from_secs(181));
+        assert!(!sh.term_pool.lock().unwrap().contains_key(&id));
+        sink.close().await;
+        let file = dial_fresh(sh, host_id, rc_proto::files::FILES_ALPN).await.unwrap();
+        super::lifecycle::renew(sh, false).await.unwrap();
+        assert!(!old_ep.is_closed() && file.close_reason().is_none());
+        file.close(0u32.into(), b"done");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while Arc::strong_count(&sh.outbound_files) != 1 { tokio::task::yield_now().await; }
+        }).await.expect("outbound file lease released");
+    });
+
     // 1. Fast cmd shell + establishes pooled QUIC connection.
     let mut o1 = term::Open::basic(term::What::Exec, "echo pooled-1-你好".into(), String::new());
     o1.shell = crate::term_proc::ShellKind::Cmd;
@@ -1530,7 +1570,8 @@ fn agent_cli_v2_pooled_multistream_e2e() {
     assert!(out1.contains("pooled-1-你好"), "out1={out1:?}");
 
     let pooled_id_1 = rt.block_on(async {
-        ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| {
+        let entry = ctrl_node.sh.term_pool.lock().unwrap().get(&host_id).cloned()?;
+        entry.conn.lock().await.as_ref().map(|c| {
             assert!(c.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), iroh::TransportAddr::Ip(a) if a.ip().is_loopback())),
                 "expected loopback CLI path: {}", net::describe_paths(c));
             c.stable_id()
@@ -1603,7 +1644,8 @@ fn agent_cli_v2_pooled_multistream_e2e() {
 
     // 6. Verify ALL 5 commands (Exec + Gui) reused the EXACT same pooled QUIC connection!
     let pooled_id_2 = rt.block_on(async {
-        ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| c.stable_id())
+        let entry = ctrl_node.sh.term_pool.lock().unwrap().get(&host_id).cloned()?;
+        entry.conn.lock().await.as_ref().map(|c| c.stable_id())
     }).expect("connection must still be pooled");
     assert_eq!(pooled_id_1, pooled_id_2, "all streams must reuse the same QUIC connection");
 
@@ -1679,7 +1721,7 @@ fn batch_enroll_one_way_cap_and_revoke_e2e() {
     parsed.find = Find::Nowhere;
     let allow = format!("allow-batch\t{}", parsed.encode());
     live::NO_DIAL.lock().unwrap().insert(host1_id);
-    assert!(host1_node.request("batch-capable").starts_with("ok"));
+    assert_eq!(host1_node.request("ipc-version"), format!("ok\t{}", Node::LOCAL_IPC_VERSION));
     let legacy_error = host1_node.request(&format!("allow-device\t{ctrl_id}\t\t{ctrl_addr}\tunused"));
     assert!(legacy_error.starts_with("err"));
     assert!(host1_node.request(&allow).starts_with("ok"));

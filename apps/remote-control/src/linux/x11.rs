@@ -25,7 +25,7 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-use crate::{host::{ClipboardWrite, Frame, Input, LocalClip}, input, proto::Msg, wayland::Locked};
+use crate::{host::{CaptureSink, ClipboardWrite, Input, LocalClip}, input, proto::Msg, wayland::Locked};
 
 fn native_display(session: &str, display: &str, wayland: bool) -> bool {
     let Some(number) = display.strip_prefix(':') else { return false };
@@ -99,7 +99,7 @@ fn apply(
 
 pub fn run(
     control: bool,
-    frames: Sender<Frame>,
+    sink: CaptureSink,
     mut input: Receiver<Input>,
     stopped: Arc<AtomicBool>,
     clipboard: Option<Receiver<ClipboardWrite>>,
@@ -132,6 +132,7 @@ pub fn run(
     if let Some(incoming) = clipboard {
         clipboard::Clipboard::spawn(incoming, local_clips, local_gen, ready, stopped.clone())?;
     }
+    let frames = &sink.frames;
     let mut next_frame = Instant::now();
     let mut next_notice = next_frame;
     let mut next_saver_check = next_frame;
@@ -167,14 +168,16 @@ pub fn run(
             if next_frame <= Instant::now() {
                 next_frame = Instant::now() + step;
             }
-            match frames.try_reserve() {
-                Ok(slot) => {
-                    let frame = image.capture()?;
-                    guard(&input)?;
-                    slot.send(frame);
+            if !(sink.paused)() {
+                match frames.try_reserve() {
+                    Ok(slot) => {
+                        let frame = image.capture(sink.pool.try_recv().unwrap_or_default())?;
+                        guard(&input)?;
+                        slot.send(frame);
+                    }
+                    Err(TrySendError::Full(_)) => {} // Skip capture, never enqueue latency.
+                    Err(TrySendError::Closed(_)) => break,
                 }
-                Err(TrySendError::Full(_)) => {} // Skip capture, never enqueue latency.
-                Err(TrySendError::Closed(_)) => break,
             }
         }
         match input.try_recv() {
@@ -566,7 +569,7 @@ mod tests {
         let gc = conn.generate_id()?;
         conn.create_gc(gc, root, &CreateGCAux::new().foreground(0x123456))?.check()?;
         conn.poly_fill_rectangle(root, gc, &[Rectangle { x: 0, y: 0, width: 8, height: 8 }])?.check()?;
-        let frame = image.capture()?;
+        let frame = image.capture(Vec::new())?;
         assert_eq!(&frame.bgra[..3], &[0x56, 0x34, 0x12]);
         let visible = frame.stride * frame.height as usize;
         assert_eq!(&frame.bgra[visible..], &[0; 16]);

@@ -165,6 +165,8 @@ pub struct Encoder {
     pub format: Codec,
     /// Takes AYUV and encodes 4:4:4 (see `EncOptions::yuv444`).
     pub yuv444: bool,
+    // Cleared only by this instance's first verified HEVC random-access picture.
+    pending_444: bool,
     pub bitrate: u32,
     /// The encoder answered a bitrate change with a key frame nobody asked
     /// for (Intel Quick Sync MFT does). Bitrate changes are then expensive: a
@@ -196,12 +198,19 @@ fn find_software_h264_encoders() -> Result<Vec<IMFActivate>> {
 
 /// The name of the hardware encoder for `codec` on that adapter, if it has one.
 pub fn encoder_name(luid: LUID, codec: Codec) -> Option<String> {
-    if crate::qsv::is_available(luid) {
-        return Some(format!("Intel QSV {} (oneVPL)", codec.name()));
+    static NAMES: std::sync::Mutex<Vec<(LUID, Codec, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+    if let Some((_, _, name)) = NAMES.lock().unwrap().iter().find(|(id, c, _)| *id == luid && *c == codec) {
+        return name.clone();
     }
-    let _ = mf::init_thread();
-    let mf_name = find_encoders(luid, codec).ok()?.first().map(mf::friendly_name)?;
-    Some(mf_name)
+    let name = if crate::qsv::is_available(luid) {
+        Some(format!("Intel QSV {} (oneVPL)", codec.name()))
+    } else {
+        mf::init_thread().ok()?;
+        find_encoders(luid, codec).ok()?.first().map(mf::friendly_name)
+    };
+    let mut names = NAMES.lock().unwrap();
+    if !names.iter().any(|(id, c, _)| *id == luid && *c == codec) { names.push((luid, codec, name.clone())); }
+    name
 }
 
 /// Settings that can be tried per machine.
@@ -300,17 +309,20 @@ impl Encoder {
         opts: EncOptions,
         extra: &[(&'static str, GUID, u64)],
     ) -> Result<Encoder> {
-        if extra.is_empty() && !opts.yuv444 && crate::qsv::is_available(luid) {
+        if opts.yuv444 && opts.codec != Codec::Hevc { bail!("4:4:4 is HEVC only"); }
+        if extra.is_empty() && crate::qsv::is_available(luid) {
             match crate::qsv::QsvEncoder::try_new(device, luid, width, height, fps, bitrate, opts) {
                 Ok(qsv) => {
                     let name = qsv.name.clone();
                     let format = qsv.format;
                     let bitrate = qsv.bitrate;
+                    let yuv444 = opts.yuv444 && qsv.yuv444();
                     return Ok(Encoder {
                         backend: Backend::Qsv(Box::new(qsv)),
                         name,
                         format,
-                        yuv444: false,
+                        yuv444,
+                        pending_444: yuv444,
                         bitrate,
                         rekeys_on_rate_change: false,
                     });
@@ -385,7 +397,7 @@ impl Encoder {
                 crate::log!("encoder setting {n} = {v}: {}", r.map_or_else(|e| format!("refused ({e})"), |_| "taken".into()));
             }
 
-            let out = MFCreateMediaType()?;
+            let out = mf::create_media_type()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             out.SetGUID(&MF_MT_SUBTYPE, &opts.codec.subtype())?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
@@ -393,7 +405,7 @@ impl Encoder {
             out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            let yuv444 = opts.yuv444 && opts.codec == Codec::Hevc;
+            let yuv444 = opts.yuv444;
             let profile = match opts.codec {
                 Codec::H264 => eAVEncH264VProfile_High.0 as u32,
                 Codec::Hevc if yuv444 => eAVEncH265VProfile_Main_444_8.0 as u32,
@@ -446,6 +458,7 @@ impl Encoder {
                 name,
                 format: opts.codec,
                 yuv444,
+                pending_444: yuv444,
                 bitrate,
                 rekeys_on_rate_change: false,
             })
@@ -471,7 +484,7 @@ impl Encoder {
                 let _ = mf::set_u32(c, &CODECAPI_AVEncCommonQualityVsSpeed, 0);
             }
 
-            let out = MFCreateMediaType()?;
+            let out = mf::create_media_type()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
@@ -523,6 +536,7 @@ impl Encoder {
                 name,
                 format: Codec::H264,
                 yuv444: false,
+                pending_444: false,
                 bitrate,
                 rekeys_on_rate_change: false,
             })
@@ -588,7 +602,7 @@ impl Encoder {
         }
     }
 
-    /// Preferred NV12 input dimensions (16-aligned for QSV zero-copy, `None` for MF).
+    /// Preferred input texture dimensions (16-aligned for QSV zero-copy, `None` for MF).
     pub fn preferred_input_size(&self) -> Option<(u32, u32)> {
         match &self.backend {
             Backend::Qsv(q) => Some(q.aligned_size()),
@@ -613,19 +627,41 @@ impl Encoder {
     /// Waits up to `timeout` for an already-accepted frame to finish encoding
     /// (async Media Foundation MFTs) without submitting a new input frame.
     pub fn poll_output(&mut self, timeout: Duration) -> Result<Option<Encoded>> {
-        match &mut self.backend {
-            Backend::Mf(m) => m.poll_output(timeout, &mut self.rekeys_on_rate_change),
-            Backend::Qsv(_) | Backend::SwMf(_) => Ok(None),
-        }
+        let output = match &mut self.backend {
+            Backend::Mf(m) => m.poll_output(timeout, &mut self.rekeys_on_rate_change)?,
+            Backend::Qsv(_) | Backend::SwMf(_) => None,
+        };
+        self.check_output(output)
     }
 
     /// Encodes one NV12 (AYUV if `yuv444`) frame and waits up to `timeout` for the result.
     /// `None` means the encoder has not produced it yet; it comes with a later call.
     pub fn encode(&mut self, nv12: &ID3D11Texture2D, timeout: Duration) -> Result<Option<Encoded>> {
-        match &mut self.backend {
-            Backend::Qsv(q) => q.encode(nv12, timeout, &mut self.rekeys_on_rate_change),
-            Backend::Mf(m) => m.encode(nv12, timeout, &mut self.rekeys_on_rate_change),
+        let output = match &mut self.backend {
+            Backend::Qsv(q) => q.encode(nv12, timeout, &mut self.rekeys_on_rate_change)?,
+            Backend::Mf(m) => m.encode(nv12, timeout, &mut self.rekeys_on_rate_change)?,
             Backend::SwMf(_) => bail!("software H.264 encoder requires CPU NV12 bytes via encode_nv12"),
+        };
+        self.check_output(output)
+    }
+
+    fn check_output(&mut self, output: Option<Encoded>) -> Result<Option<Encoded>> {
+        if self.pending_444 && let Some(frame) = &output {
+            verify_444_keyframe(frame).with_context(|| self.name.clone())?;
+            self.pending_444 = false;
+        }
+        Ok(output)
+    }
+
+    /// Drive a single static test picture to output, draining accepted MF input before resubmitting.
+    pub fn encode_test_picture(&mut self, tex: &ID3D11Texture2D, timeout: Duration) -> Result<Encoded> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() { bail!("{}: no output within {timeout:?}", self.name); }
+            let wait = if matches!(self.backend, Backend::Qsv(_)) { rem } else { rem.min(Duration::from_millis(200)) };
+            let output = if self.has_pending_output() { self.poll_output(wait)? } else { self.encode(tex, wait)? };
+            if let Some(frame) = output { return Ok(frame); }
         }
     }
 
@@ -637,6 +673,25 @@ impl Encoder {
             _ => bail!("encode_nv12 is only supported on the software H.264 backend"),
         }
     }
+
+    /// Encodes one NV12 CPU frame by letting `fill` write tightly-packed NV12
+    /// (`width * height * 3 / 2` bytes) directly into the locked Media Foundation
+    /// input buffer, avoiding an intermediate packed `Vec<u8>` copy.
+    pub fn encode_nv12_with(&mut self, fill: impl FnOnce(&mut [u8])) -> Result<Option<Encoded>> {
+        match &mut self.backend {
+            Backend::SwMf(s) => s.encode_with(fill),
+            _ => bail!("encode_nv12_with is only supported on the software H.264 backend"),
+        }
+    }
+}
+
+fn verify_444_keyframe(frame: &Encoded) -> Result<()> {
+    let chroma = mf::hevc_chroma_format(&frame.data);
+    let slice = mf::nal_units(&frame.data).filter(|n| n.len() >= 3)
+        .map(|n| Codec::Hevc.nal_type(n[0])).find(|&t| t <= 31);
+    anyhow::ensure!(frame.key && matches!(slice, Some(16..=21)) && chroma == Some(3),
+        "first HEVC 4:4:4 output is not a verified keyframe (slice={slice:?}, SPS chroma_format_idc={chroma:?})");
+    Ok(())
 }
 
 impl MfEncoder {
@@ -812,8 +867,13 @@ impl SwMfEncoder {
         if nv12_packed.len() < expected {
             bail!("NV12 buffer too small: got {}, need {expected}", nv12_packed.len());
         }
+        self.encode_with(|dst| dst.copy_from_slice(&nv12_packed[..expected]))
+    }
+
+    fn encode_with(&mut self, fill: impl FnOnce(&mut [u8])) -> Result<Option<Encoded>> {
+        let expected = (self.width as usize) * (self.height as usize) * 3 / 2;
         let dur = 10_000_000 / self.fps as i64;
-        let sample = mf::sample_from_bytes(&nv12_packed[..expected], self.index * dur)?;
+        let sample = mf::sample_from_writer(expected, self.index * dur, fill)?;
         unsafe {
             sample.SetSampleDuration(dur)?;
         }
@@ -842,8 +902,8 @@ impl SwMfEncoder {
                 let alloc_sample = if self.provides_samples {
                     None
                 } else {
-                    let s = MFCreateSample()?;
-                    let b = MFCreateMemoryBuffer(self.out_buf_size)?;
+                    let s = mf::create_sample()?;
+                    let b = mf::create_memory_buffer(self.out_buf_size)?;
                     s.AddBuffer(&b)?;
                     Some(s)
                 };
@@ -987,6 +1047,23 @@ fn sequence_header(mft: &IMFTransform, codec: Codec) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{INTEL_MF_MIN_VBV_BITS, default_speed, default_vbv_frames, vbv_bits};
+
+    #[test]
+    fn hevc444_output_requires_both_sps_and_random_access_slice() {
+        let mut frame = super::Encoded { data: vec![0,0,1,0x42,1,1,4,8,0,0,3,0,0x9e,8,0,0,3,0,0,0x1e,0x90,4],
+            key: true, qp: None, padding: 0 };
+        let slice = frame.data.len();
+        assert!(super::verify_444_keyframe(&frame).is_err()); // header only
+        frame.data.extend_from_slice(&[0,0,1,0x26,1,0x80]);
+        assert!(super::verify_444_keyframe(&frame).is_ok());
+        frame.key = false;
+        assert!(super::verify_444_keyframe(&frame).is_err());
+        frame.key = true;
+        frame.data[slice + 3] = 2; // inter slice mislabeled as a keyframe
+        assert!(super::verify_444_keyframe(&frame).is_err());
+        frame.data = vec![0,0,1,0x42,1,1,1,0x60,0,0,3,0,0x90,0,0,3,0,0,3,0,0x1e,0xa0, 0,0,1,0x26,1,0x80];
+        assert!(super::verify_444_keyframe(&frame).is_err()); // real 420 SPS, IDR
+    }
 
     #[test]
     fn failed_force_retries_until_success_or_matching_key() {

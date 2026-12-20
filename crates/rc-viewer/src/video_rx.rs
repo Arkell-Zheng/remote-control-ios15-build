@@ -96,6 +96,7 @@ pub async fn run(
     mut drop_shard: impl FnMut() -> bool,
     mut sample: impl FnMut(Sample),
 ) {
+    let mut first_idr_since = Some(Instant::now());
     let mut rx = Pictures::new();
     let mut tick = tokio::time::interval(REPORT_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -149,8 +150,18 @@ pub async fn run(
                 };
                 rx.push(&d, now, &mut delivered, ack, &mut sample);
                 for f in delivered.drain(..) {
+                    // Assembly time is carried by the reordered frame. Report it only
+                    // after the decoder queue accepted a complete keyframe, once per reader.
+                    let first_idr = first_idr_since.filter(|_| f.header.key && !f.data.is_empty())
+                        .map(|start| (start, f.frame, f.complete_at));
                     match push(f) {
-                        FramePush::Queued => {}
+                        FramePush::Queued => {
+                            if let Some((start, frame, assembled)) = first_idr {
+                                first_idr_since = None;
+                                tracing::info!(frame, assembled_us = assembled.duration_since(start).as_micros() as u64,
+                                    queued_us = start.elapsed().as_micros() as u64, "first_idr_assembled");
+                            }
+                        }
                         FramePush::DroppedPFrame => {
                             // The frames after it cannot be decoded either.
                             if rx.ro.mark_need_key(now) {

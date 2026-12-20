@@ -356,16 +356,6 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_ime_target(&self, token: u64, seq: u32, field: u32) {
-        self.with_env(|env, obj| {
-            if let Err(err) = env.call_method(obj, "onImeTarget", "(JJJ)V", &[
-                JValue::Long(token as jlong), JValue::Long(seq.into()), JValue::Long(field.into()),
-            ]) {
-                eprintln!("onImeTarget callback failed: {err}");
-            }
-        });
-    }
-
     fn on_touch_capability(&self, token: u64, supported: bool) {
         self.with_env(|env, obj| {
             let _ = env.call_method(obj, "onTouchCapability", "(JZ)V",
@@ -469,6 +459,36 @@ impl Callback for JniCallback {
                     ],
                 );
             }
+        });
+    }
+
+    fn on_lock_state(&self, token: u64, locked: bool, can_unlock: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(
+                obj,
+                "onLockState",
+                "(JZZ)V",
+                &[
+                    JValue::Long(token as jlong),
+                    JValue::Bool(if locked { 1 } else { 0 }),
+                    JValue::Bool(if can_unlock { 1 } else { 0 }),
+                ],
+            );
+        });
+    }
+
+    fn on_unlock_result(&self, token: u64, ok: bool, reason: u8) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(
+                obj,
+                "onUnlockResult",
+                "(JZI)V",
+                &[
+                    JValue::Long(token as jlong),
+                    JValue::Bool(if ok { 1 } else { 0 }),
+                    JValue::Int(reason as jint),
+                ],
+            );
         });
     }
 
@@ -805,6 +825,24 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeTriggerSc
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDecodeRoom(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, value: JString<'_>,
+) -> jstring {
+    let code = jstr(&mut env, value);
+    let json = rc_mobile::easytier_plugin::decode_room(&code).ok()
+        .and_then(|r| serde_json::to_string(&r).ok()).unwrap_or_default();
+    to_jstring(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetEasyTier(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, value: JString<'_>,
+) -> jboolean {
+    let code = jstr(&mut env, value);
+    get_engine().is_some_and(|e| e.set_easytier(&code).is_ok()) as jboolean
+}
+
 /// Sets the primary relay by one of its URLs; an empty string clears it.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrimaryRelay(
@@ -904,6 +942,26 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
         Ok(()) => to_jstring(&mut env, ""),
         Err(e) => to_jstring(&mut env, &format!("{e:#}")),
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetHevcSupported(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    supported: jboolean,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_hevc_supported(supported != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFallbackToH264(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    session_token: jlong,
+) -> jboolean {
+    get_engine().is_some_and(|eng| eng.fallback_to_h264(session_token as u64)) as jboolean
 }
 
 #[unsafe(no_mangle)]
@@ -1068,6 +1126,22 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendText(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendUnlock(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    secret: JString<'_>,
+    is_pin: jboolean,
+    auto: jboolean,
+) {
+    let s = jstr(&mut env, secret);
+    if !s.is_empty()
+        && let Some(eng) = get_engine()
+    {
+        eng.send_unlock(s, is_pin != 0, auto != 0);
+    }
+}
+
 // Match ClipboardPayload's tighter Android Binder/bitmap budget before allocating JNI arrays.
 fn android_clipboard_size(format: u8, len: usize) -> bool {
     match format {
@@ -1155,15 +1229,6 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouse
 ) {
     if let Some(eng) = get_engine() {
         eng.send_mouse_button(button.clamp(0, 4) as u8, down != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeTapUp(
-    _env: JNIEnv<'_>, _cls: JClass<'_>, token: jlong, seq: jlong,
-) {
-    if let (Some(eng), Ok(seq)) = (get_engine(), u32::try_from(seq)) {
-        eng.ime_tap_up(token as u64, seq);
     }
 }
 

@@ -1177,6 +1177,7 @@ impl<'a> Item<'a> {
         let x = rect.left() + TEXT_X;
         let y = rect.center().y - text_h / 2.0;
         p.galley(pos2(x, y), title, c.text);
+        let mut badge_extra = 0.0;
         if let Some((tag, bg, fg)) = self.title_badge {
             let g = p.layout_no_wrap(tag.to_string(), font(10.5), fg);
             let bw = g.size().x + 14.0;
@@ -1185,6 +1186,7 @@ impl<'a> Item<'a> {
             let by = y + (title_h - bh) / 2.0;
             p.rect_filled(Rect::from_min_size(pos2(bx, by), vec2(bw, bh)), bh / 2.0, bg);
             p.galley(pos2(bx + 7.0, by + 1.0), g, fg);
+            badge_extra = bw + 6.0;
         }
         let id_response = id_label.map(|g| {
             let at = Rect::from_min_size(pos2(x, y + title_h), vec2(g.size().x + 21.0, 18.0));
@@ -1204,7 +1206,7 @@ impl<'a> Item<'a> {
         }
         // A 17px ring with "?": brighter under the pointer or while open (.2s).
         let info = self.info.map(|(open, name)| {
-            let at = Rect::from_min_size(pos2(x + title_w + 7.0, y + (title_line - 17.0) / 2.0), Vec2::splat(17.0));
+            let at = Rect::from_min_size(pos2(x + title_w + 7.0 + badge_extra, y + (title_line - 17.0) / 2.0), Vec2::splat(17.0));
             let r = ui.interact(at, resp.id.with("info"), Sense::click());
             r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, open, name));
             let k = w_anim(ui.ctx(), r.id.with("hot"), (open || r.hovered()) as u8 as f32, 0.2, W_CSS_EASE);
@@ -1245,28 +1247,46 @@ pub(super) fn set_para(ui: &mut egui::Ui, text: &str, font: FontId, color: Color
 /// `dim` in the third text colour with a `hide` link at the end of its
 /// line. Returns whether the link was clicked.
 pub(super) fn set_band(ui: &mut egui::Ui, body: &str, color: Color32, dim: &str, hide: &str) -> bool {
+    set_band_with_link(ui, body, color, dim, hide, None).0
+}
+
+/// Same as `set_band`, with an optional external link aligned inline beside `hide`.
+pub(super) fn set_band_with_link(
+    ui: &mut egui::Ui,
+    body: &str,
+    color: Color32,
+    dim: &str,
+    hide: &str,
+    link: Option<(&str, &str)>,
+) -> (bool, bool) {
     let c = pal();
     let w = ui.available_width();
     let text_w = w - 48.0 - 16.0;
+    let right_reserve = if link.is_some() { 160.0 } else { 80.0 };
     let g = set_text(ui, body, font(13.0), color, 18.85, text_w);
-    let d = (!dim.is_empty()).then(|| set_text(ui, dim, font(13.0), c.text3, 18.85, text_w - 80.0));
+    let d = (!dim.is_empty()).then(|| set_text(ui, dim, font(13.0), c.text3, 18.85, (text_w - right_reserve).max(120.0)));
     let row_h = d.as_ref().map_or(0.0, |d| d.size().y).max(26.0);
     let gh = g.size().y;
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 10.0 + gh + row_h + 12.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 10.0 + gh + 4.0 + row_h + 10.0), Sense::hover());
     set_row_fill(ui, rect, 1.0);
     ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.sep));
     let x = rect.left() + 48.0;
     ui.painter().galley(pos2(x, rect.top() + 10.0), g, color);
-    let row = Rect::from_min_size(pos2(x, rect.top() + 10.0 + gh), vec2(rect.right() - 16.0 - x, row_h));
+    let row = Rect::from_min_size(pos2(x, rect.top() + 10.0 + gh + 4.0), vec2(rect.right() - 16.0 - x, row_h));
     if let Some(d) = d {
-        ui.painter().galley(pos2(x, row.bottom() - d.size().y), d, c.text3);
+        ui.painter().galley(pos2(x, row.center().y - d.size().y / 2.0), d, c.text3);
     }
     let mut hit = false;
-    ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Max)), |ui| {
+    let mut link_hit = false;
+    ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
         hit = Btn::new(hide).look(Look::Link).height(26.0).show(ui).clicked();
+        if let Some((label, url)) = link {
+            link_hit = set_head_link(ui, label, url).clicked();
+        }
     });
     ui.advance_cursor_after_rect(rect);
-    hit
+    (hit, link_hit)
 }
 
 /// The line that adds one more (`.item.add`), its icon `indent` in: bold,

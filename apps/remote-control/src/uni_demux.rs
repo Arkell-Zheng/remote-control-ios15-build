@@ -34,6 +34,16 @@ pub async fn accept_uni_loop(
     clip: Option<Weak<ClipSync>>,
     audio_tx: Option<mpsc::UnboundedSender<Bytes>>,
 ) {
+    dispatch(conn, ClipTarget::Active(clip), audio_tx).await;
+}
+
+#[derive(Clone)]
+pub(crate) enum ClipTarget {
+    Active(Option<Weak<ClipSync>>),
+    Viewer(Option<std::sync::Weak<crate::clipsync::PendingClip>>),
+}
+
+pub(crate) async fn dispatch(conn: Connection, clip: ClipTarget, audio_tx: Option<mpsc::UnboundedSender<Bytes>>) {
     loop {
         let mut recv = tokio::select! {
             _ = conn.closed() => break,
@@ -43,14 +53,21 @@ pub async fn accept_uni_loop(
             },
         };
         let (clip, conn, audio_tx) = (clip.clone(), conn.clone(), audio_tx.clone());
-        tokio::spawn(async move {
+        tokio::spawn(crate::session_log::task(async move {
             let mut kind = [0u8; 1];
             if recv.read_exact(&mut kind).await.is_err() {
                 return;
             }
             match classify_stream(kind[0]) {
                 StreamKind::Clipboard => {
-                    crate::clipsync::handle_incoming_stream(recv, clip, conn).await;
+                    let binding = match clip {
+                        ClipTarget::Active(clip) => clip,
+                        ClipTarget::Viewer(clip) => match clip.and_then(|w| w.upgrade()) {
+                            Some(pending) => tokio::select! { _ = conn.closed() => return, c = pending.binding() => c },
+                            None => None,
+                        },
+                    };
+                    crate::clipsync::handle_incoming_stream(recv, binding, conn).await;
                 }
                 StreamKind::Audio => {
                     if let Some(tx) = audio_tx {
@@ -64,7 +81,7 @@ pub async fn accept_uni_loop(
                     log!("uni stream: unknown kind {other}");
                 }
             }
-        });
+        }));
     }
 }
 

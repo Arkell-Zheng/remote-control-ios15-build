@@ -10,6 +10,39 @@ import org.junit.Test
 class RemoteKeyboardLogicTest {
 
     @Test
+    fun discardingCompositionRetiresConnectionBeforeItsDelayedWorkCanReachNewField() {
+        val connections = DirectImeConnections()
+        val old = connections.generation
+        val actions = mutableListOf<String>()
+        val delayedRestart = { connections.runIfCurrent(old) { actions += "old restart" } }
+        connections.replace {
+            actions += "retire old"
+            delayedRestart() // A synchronous callback during retirement is already stale.
+        }
+        connections.discard()
+        val fresh = connections.generation
+        connections.replace { actions += "retire fresh" }
+        delayedRestart() // Old runnable dequeued after a fresh field opened.
+        connections.runIfCurrent(fresh) { actions += "fresh input" }
+        connections.discard()
+        connections.discard()
+        assertEquals(listOf("retire old", "fresh input", "retire fresh"), actions)
+    }
+
+    @Test
+    fun replacingKeyboardOnSameRouteRetiresPreviousConnectionWithoutDiscardingRoute() {
+        val connections = DirectImeConnections()
+        val route = connections.generation
+        val retired = mutableListOf<String>()
+        connections.replace { retired += "first" }
+        connections.replace { retired += "second" }
+        assertEquals(listOf("first"), retired)
+        assertEquals(route, connections.generation)
+        connections.discard()
+        assertEquals(listOf("first", "second"), retired)
+    }
+
+    @Test
     fun hardwareKeyDispatchRejectsSoftKeyboardDeviceZeroAndFocusedEditText() {
         // Real external hardware keyboard in fullscreen with no EditText focused -> forward.
         assertTrue(

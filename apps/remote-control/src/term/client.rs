@@ -317,7 +317,7 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
     let key = iroh::SecretKey::generate();
     let proof = ask(&format!("proof\t{}", key.public()))?;
     let relays = net::Relays { own: own.clone(), public, theirs: via.clone(), token: Some(proof.clone()), keep: false };
-    let ep = net::endpoint(key, &relays, true).await?;
+    let ep = net::viewer_endpoint(key, &relays, true, None, None).await?;
     let mut via = via;
     if via.is_empty() {
         via = own;
@@ -325,7 +325,6 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
             via.extend(net::public_relays());
         }
     }
-    rc_relay::tls::learn_all(&via);
     let outcome = net::connect_with_fallback(&ep, id, &addrs, &via, &[], ALPN, Duration::from_secs(15), || None).await;
     // This is a separate endpoint. An id-only clear could erase newer node
     // routes. connect_with_fallback already invalidated this socket's stale IPs.

@@ -24,7 +24,7 @@ use windows::{
                 D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
             },
             Direct3D11::{
-                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
                 D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
                 D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
@@ -32,7 +32,7 @@ use windows::{
                 D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
                 D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
                 ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3D11Device, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::Common::{
                 DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
@@ -197,13 +197,16 @@ pub struct ToRgb {
     sampler: ID3D11SamplerState,
     rast: ID3D11RasterizerState,
     blend_alpha: ID3D11BlendState,
-    consts: ID3D11Buffer,
-    last: Option<Consts>,
+    video_consts: ID3D11Buffer,
+    cursor_consts: ID3D11Buffer,
+    last_video: Option<Consts>,
+    last_cursor: Option<Consts>,
     /// Views of the decoder's textures: (texture, slice, the draw that last used them, views).
     cache: Vec<(usize, u32, u64, Views)>,
     draws: u64,
     copy: Option<Readable>,
-    cursor_tex: Option<(u32, u16, u16, ID3D11ShaderResourceView)>,
+    rejected_layout: Option<(u32, u32, DXGI_FORMAT, u32, u32)>,
+    cursor_tex: Vec<((u32, u64, u16, u16), ID3D11ShaderResourceView)>,
 }
 
 /// Views unused for this many draws go: the decoder that made the texture is
@@ -287,8 +290,11 @@ impl ToRgb {
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 ..Default::default()
             };
-            let mut consts = None;
-            gpu.device.CreateBuffer(&bd, None, Some(&mut consts)).context("CreateBuffer")?;
+            let constants = || -> Result<ID3D11Buffer> {
+                let mut buffer = None;
+                gpu.device.CreateBuffer(&bd, None, Some(&mut buffer)).context("CreateBuffer")?;
+                buffer.context("no constant buffer")
+            };
             Ok(ToRgb {
                 vs: vs.context("no vs")?,
                 ps_nv12: ps_nv12.context("no ps")?,
@@ -297,17 +303,20 @@ impl ToRgb {
                 sampler: sampler.context("no sampler")?,
                 rast: rast.context("no rast")?,
                 blend_alpha: blend_alpha.context("no blend")?,
-                consts: consts.context("no buffer")?,
-                last: None,
+                video_consts: constants()?,
+                cursor_consts: constants()?,
+                last_video: None,
+                last_cursor: None,
                 cache: Vec::new(),
                 draws: 0,
                 copy: None,
-                cursor_tex: None,
+                rejected_layout: None,
+                cursor_tex: Vec::with_capacity(8),
             })
         }
     }
 
-    fn views(gpu: &Gpu, tex: &ID3D11Texture2D, format: DXGI_FORMAT, slice: u32) -> Result<Views> {
+    fn views(device: &ID3D11Device, tex: &ID3D11Texture2D, format: DXGI_FORMAT, slice: u32) -> Result<Views> {
         let srv = |f: DXGI_FORMAT| -> Result<ID3D11ShaderResourceView> {
             let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: f,
@@ -317,7 +326,7 @@ impl ToRgb {
                 },
             };
             let mut v = None;
-            unsafe { gpu.device.CreateShaderResourceView(tex, Some(&desc), Some(&mut v)) }.context("CreateShaderResourceView")?;
+            unsafe { device.CreateShaderResourceView(tex, Some(&desc), Some(&mut v)) }.context("CreateShaderResourceView")?;
             v.context("no view")
         };
         Ok(match format {
@@ -327,42 +336,56 @@ impl ToRgb {
         })
     }
 
+    fn readable(device: &ID3D11Device, key: (u32, u32, DXGI_FORMAT)) -> Result<Readable> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: key.0, Height: key.1, Format: key.2, MipLevels: 1, ArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default()
+        };
+        let mut tex = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.context("CreateTexture2D for the picture")?;
+        let tex = tex.context("no readable texture")?;
+        let views = Self::views(device, &tex, key.2, 0)?;
+        Ok(Readable { tex, key, views })
+    }
+
+    pub(crate) fn can_sample_ayuv(device: &ID3D11Device) -> bool {
+        Self::readable(device, (64, 64, DXGI_FORMAT_AYUV)).is_ok()
+    }
+
     /// The views to read `pic` through: the decoder's own texture if shaders
     /// may read it, else a copy.
     fn views_for(&mut self, gpu: &Gpu, pic: &Picture, desc: &D3D11_TEXTURE2D_DESC) -> Result<&Views> {
         self.draws += 1;
         let now = self.draws;
         self.cache.retain(|e| now - e.2 < UNUSED_DRAWS);
-        if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0 {
-            let key = pic.tex.as_raw() as usize;
-            let at = match self.cache.iter().position(|e| e.0 == key && e.1 == pic.slice) {
-                Some(i) => i,
-                None => {
-                    self.cache.push((key, pic.slice, now, Self::views(gpu, &pic.tex, desc.Format, pic.slice)?));
-                    self.cache.len() - 1
-                }
-            };
-            self.cache[at].2 = now;
-            return Ok(&self.cache[at].3);
-        }
         let key = (desc.Width, desc.Height, desc.Format);
+        let layout = (desc.Width, desc.Height, desc.Format, desc.BindFlags, desc.ArraySize);
+        // IMFDXGIBuffer reports a subresource index. Decoder output has one mip; never
+        // use an arbitrary subresource as an array slice or issue an incompatible copy.
+        anyhow::ensure!(desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && pic.slice < desc.ArraySize, "invalid decoder surface layout");
+        if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0
+            && !(desc.Format == DXGI_FORMAT_AYUV && desc.ArraySize > 1 && desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0)
+            && self.rejected_layout != Some(layout)
+        {
+            let ptr = pic.tex.as_raw() as usize;
+            if let Some(at) = self.cache.iter().position(|e| e.0 == ptr && e.1 == pic.slice) {
+                self.cache[at].2 = now;
+                return Ok(&self.cache[at].3);
+            }
+            match Self::views(&gpu.device, &pic.tex, desc.Format, pic.slice) {
+                Ok(views) => {
+                    self.cache.push((ptr, pic.slice, now, views));
+                    return Ok(&self.cache.last().expect("inserted above").3);
+                }
+                Err(e) if crate::gpu::route_rejected(&e) && gpu.device_removed_reason().is_none() => {
+                    self.rejected_layout = Some(layout);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if self.copy.as_ref().is_none_or(|c| c.key != key) {
-            let cd = D3D11_TEXTURE2D_DESC {
-                Width: desc.Width,
-                Height: desc.Height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: desc.Format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                ..Default::default()
-            };
-            let mut t = None;
-            unsafe { gpu.device.CreateTexture2D(&cd, None, Some(&mut t)) }.context("CreateTexture2D for the picture")?;
-            let tex = t.context("no texture")?;
-            let views = Self::views(gpu, &tex, desc.Format, 0)?;
-            self.copy = Some(Readable { tex, key, views });
+            self.copy = Some(Self::readable(&gpu.device, key)?);
         }
         let c = self.copy.as_ref().expect("made above");
         unsafe { gpu.ctx.CopySubresourceRegion(&c.tex, 0, 0, 0, 0, &pic.tex, pic.slice, None) };
@@ -372,6 +395,9 @@ impl ToRgb {
     /// Drops cached SRVs of decoder textures (e.g. when the decoder is rebuilt).
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.rejected_layout = None;
+        self.copy = None;
+        self.cursor_tex.clear();
     }
 
     /// Draws the top-left `stream` pixels of `pic` into `dest` of the target;
@@ -405,8 +431,7 @@ impl ToRgb {
         needs_clear: bool,
     ) -> Result<()> {
         const NONE_SRVS: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { pic.tex.GetDesc(&mut desc) };
+        let desc = &pic.desc;
         let (dw, dh) = ((dest.right - dest.left).max(1) as f32, (dest.bottom - dest.top).max(1) as f32);
         let (sw, sh) = (stream.0.min(desc.Width).max(1) as f32, stream.1.min(desc.Height).max(1) as f32);
         let consts = Consts {
@@ -417,11 +442,11 @@ impl ToRgb {
             mode: mode((dw / sw).min(dh / sh) as f64),
             pad: [0.0; 3],
         };
-        if self.last != Some(consts) {
-            unsafe { gpu.ctx.UpdateSubresource(&self.consts, 0, None, &consts as *const _ as *const _, 0, 0) };
-            self.last = Some(consts);
+        if self.last_video != Some(consts) {
+            unsafe { gpu.ctx.UpdateSubresource(&self.video_consts, 0, None, &consts as *const _ as *const _, 0, 0) };
+            self.last_video = Some(consts);
         }
-        let (nv12, srvs, count) = match self.views_for(gpu, pic, &desc)? {
+        let (nv12, srvs, count) = match self.views_for(gpu, pic, desc)? {
             Views::Nv12(y, uv) => (true, [Some(y.clone()), Some(uv.clone())], 2),
             Views::Ayuv(a) => (false, [Some(a.clone()), None], 1),
         };
@@ -448,7 +473,7 @@ impl ToRgb {
             c.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             c.PSSetShader(ps, None);
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            c.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
+            c.PSSetConstantBuffers(0, Some(&[Some(self.video_consts.clone())]));
             c.PSSetShaderResources(first, Some(&srvs[..count]));
             c.Draw(3, 0);
             // Let go of the picture, so the decoder may write it again.
@@ -466,6 +491,7 @@ impl ToRgb {
         gpu: &Gpu,
         rtv: &ID3D11RenderTargetView,
         shape_id: u32,
+        revision: u64,
         src_w: u16,
         src_h: u16,
         bgra: &[u8],
@@ -485,11 +511,10 @@ impl ToRgb {
         if vx1 <= vx0 || vy1 <= vy0 {
             return Ok(());
         }
-        let need_new = self
-            .cursor_tex
-            .as_ref()
-            .is_none_or(|(id, w, h, _)| *id != shape_id || *w != src_w || *h != src_h);
-        if need_new {
+        let key = (shape_id, revision, src_w, src_h);
+        let at = if let Some(i) = self.cursor_tex.iter().position(|e| e.0 == key) {
+            i
+        } else {
             let td = D3D11_TEXTURE2D_DESC {
                 Width: src_w as u32,
                 Height: src_h as u32,
@@ -518,9 +543,14 @@ impl ToRgb {
             };
             let mut srv = None;
             unsafe { gpu.device.CreateShaderResourceView(&tex, Some(&sdesc), Some(&mut srv)) }.context("cursor SRV")?;
-            self.cursor_tex = Some((shape_id, src_w, src_h, srv.context("no cursor SRV")?));
-        }
-        let srv = &self.cursor_tex.as_ref().expect("set above").3;
+            let srv = srv.context("no cursor SRV")?;
+            if self.cursor_tex.len() == 8 {
+                self.cursor_tex.remove(0);
+            }
+            self.cursor_tex.push((key, srv));
+            self.cursor_tex.len() - 1
+        };
+        let srv = &self.cursor_tex[at].1;
         let consts = Consts {
             src_px: [src_w as f32, src_h as f32],
             inv_tex: [1.0, 1.0],
@@ -529,9 +559,9 @@ impl ToRgb {
             mode: 0.0,
             pad: [0.0; 3],
         };
-        if self.last != Some(consts) {
-            unsafe { gpu.ctx.UpdateSubresource(&self.consts, 0, None, &consts as *const _ as *const _, 0, 0) };
-            self.last = Some(consts);
+        if self.last_cursor != Some(consts) {
+            unsafe { gpu.ctx.UpdateSubresource(&self.cursor_consts, 0, None, &consts as *const _ as *const _, 0, 0) };
+            self.last_cursor = Some(consts);
         }
         const NONE_SRV: [Option<ID3D11ShaderResourceView>; 1] = [None];
         unsafe {
@@ -553,7 +583,7 @@ impl ToRgb {
             c.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             c.PSSetShader(&self.ps_cursor, None);
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            c.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
+            c.PSSetConstantBuffers(0, Some(&[Some(self.cursor_consts.clone())]));
             c.PSSetShaderResources(3, Some(&[Some(srv.clone())]));
             c.Draw(3, 0);
             c.PSSetShaderResources(3, Some(&NONE_SRV));

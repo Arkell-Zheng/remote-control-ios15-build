@@ -29,7 +29,7 @@ use rc_proto::clipboard::{ClipOrder, decode_stream_header, encode_stream_header}
 use tokio::{sync::mpsc, task::AbortHandle};
 
 use crate::{
-    clipboard::{Clipboard, Content, FORMAT_FILES, MAX_TRANSFER, Remote},
+    clipboard::{Clipboard, Content, FORMAT_FILES, FORMAT_TEXT, MAX_TRANSFER, Remote},
     clipfiles::{self, Source},
     log,
     proto::{Msg, STREAM_FILE},
@@ -39,8 +39,97 @@ use crate::{
 /// in progress can outlast a newer copy).
 const SERVED: usize = 8;
 
+/// Windows keeps one OLE apartment for the viewer window, across connections.
+#[derive(Clone)]
+pub struct SessionClipboard {
+    service: bool,
+    #[cfg(windows)]
+    sta: Arc<Clipboard>,
+}
+
+impl SessionClipboard {
+    pub fn new(service: bool) -> Result<Self> {
+        Ok(Self {
+            service,
+            #[cfg(windows)]
+            sta: Arc::new(Clipboard::start(service)?),
+        })
+    }
+
+    pub fn disconnect(&self) {
+        #[cfg(windows)]
+        if let Err(e) = self.sta.bind(None) {
+            log!("clipboard: disconnect failed: {e:#}");
+        }
+    }
+}
+
+/// Ordered bind/disconnect commands keep a late STA start out of the media path.
+#[derive(Clone)]
+pub(crate) struct ViewerClipboard(std::sync::mpsc::Sender<Option<(Connection, mpsc::UnboundedSender<Msg>, Arc<PendingClip>)>>);
+
+#[derive(Default)]
+pub(crate) struct PendingClip {
+    state: Mutex<(Option<Arc<ClipSync>>, Option<u32>)>,
+    ready: tokio::sync::watch::Sender<bool>,
+}
+
+impl PendingClip {
+    pub(crate) fn offer(&self, seq: u32) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(sync) = &state.0 { sync.on_offer(seq); } else { state.1 = Some(seq); }
+    }
+
+    fn complete(&self, sync: Option<Arc<ClipSync>>) {
+        let mut state = self.state.lock().unwrap();
+        if let (Some(sync), Some(seq)) = (&sync, state.1.take()) { sync.on_offer(seq); }
+        state.0 = sync;
+        self.ready.send_replace(true);
+    }
+
+    pub(crate) async fn binding(&self) -> Option<Weak<ClipSync>> {
+        self.ready.subscribe().wait_for(|ready| *ready).await.ok()?;
+        self.state.lock().unwrap().0.as_ref().map(Arc::downgrade)
+    }
+}
+
+impl ViewerClipboard {
+    pub(crate) fn start(rt: tokio::runtime::Handle) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<(Connection, mpsc::UnboundedSender<Msg>, Arc<PendingClip>)>>();
+        std::thread::Builder::new().name("viewer-clipboard".into()).spawn(crate::session_log::worker(move || {
+            let _runtime = rt.enter();
+            let sta = match SessionClipboard::new(false) {
+                Ok(c) => Some(c),
+                Err(e) => { log!("clipboard sharing off: {e:#}"); None }
+            };
+            while let Ok(command) = rx.recv() {
+                match command {
+                    Some((conn, tx, pending)) => {
+                        let binding = sta.as_ref().filter(|_| conn.close_reason().is_none()).and_then(|sta|
+                            ClipSync::attach(&conn, tx, false, sta).map_err(|e| log!("clipboard sharing off: {e:#}")).ok());
+                        pending.complete(binding);
+                    }
+                    None => { if let Some(sta) = &sta { sta.disconnect(); } }
+                }
+            }
+            if let Some(sta) = &sta { sta.disconnect(); }
+        }))?;
+        Ok(Self(tx))
+    }
+
+    pub(crate) fn bind(&self, conn: &Connection, tx: mpsc::UnboundedSender<Msg>, pending: Arc<PendingClip>) {
+        if self.0.send(Some((conn.clone(), tx, pending.clone()))).is_err() { pending.complete(None); }
+    }
+    pub(crate) fn disconnect(&self) { let _ = self.0.send(None); }
+}
+
 pub struct ClipSync {
+    #[cfg(not(windows))]
     clip: Clipboard,
+    #[cfg(windows)]
+    clip: Arc<Clipboard>,
+    #[cfg(windows)]
+    binding: mpsc::UnboundedSender<Content>,
     order: Mutex<ClipOrder>,
     /// Files copied here, by copy seq: where each entry of the list sent is.
     served: Mutex<VecDeque<(u32, Arc<Vec<PathBuf>>)>>,
@@ -58,8 +147,25 @@ impl ClipSync {
         host: bool,
         service: bool,
     ) -> Result<Arc<ClipSync>> {
+        Self::attach(conn, ctrl, host, &SessionClipboard::new(service)?)
+    }
+
+    pub fn attach(
+        conn: &Connection,
+        ctrl: mpsc::UnboundedSender<Msg>,
+        host: bool,
+        session: &SessionClipboard,
+    ) -> Result<Arc<ClipSync>> {
+        let service = session.service;
         let (changed_tx, changed_rx) = mpsc::unbounded_channel();
+        #[cfg(windows)]
+        session.sta.bind(Some(changed_tx.clone()))?;
         let sync = Arc::new(ClipSync {
+            #[cfg(windows)]
+            clip: session.sta.clone(),
+            #[cfg(windows)]
+            binding: changed_tx,
+            #[cfg(not(windows))]
             clip: Clipboard::start(changed_tx, service)?,
             order: Mutex::new(ClipOrder::new(host)),
             served: Mutex::default(),
@@ -73,8 +179,8 @@ impl ClipSync {
                 if let Some(sync) = clip.upgrade() { sync.clip.stop(); }
             });
         }
-        tokio::spawn(send_loop(conn.clone(), ctrl, changed_rx, Arc::downgrade(&sync)));
-        tokio::spawn(serve_loop(conn.clone(), Arc::downgrade(&sync)));
+        tokio::spawn(crate::session_log::task(send_loop(conn.clone(), ctrl, changed_rx, Arc::downgrade(&sync))));
+        tokio::spawn(crate::session_log::task(serve_loop(conn.clone(), Arc::downgrade(&sync))));
         Ok(sync)
     }
 
@@ -121,8 +227,9 @@ async fn send_loop(
         };
         let t0 = Instant::now();
         let encoded = match content {
+            Content::Text(text) => Ok(Ok((FORMAT_TEXT, text.into_bytes(), None))),
             Content::Files(roots) => {
-                let listed = tokio::task::spawn_blocking(move || crate::term_proc::as_user(service, || clipfiles::scan(&roots))?).await;
+                let listed = tokio::task::spawn_blocking(crate::session_log::worker(move || crate::term_proc::as_user(service, || clipfiles::scan(&roots))?)).await;
                 match listed {
                     Ok(Ok((entries, paths))) => {
                         what = clipfiles::describe(&entries);
@@ -132,7 +239,10 @@ async fn send_loop(
                     Err(e) => Err(e),
                 }
             }
-            content => tokio::task::spawn_blocking(move || content.encode().map(|(f, d)| (f, d, None))).await,
+            #[cfg(windows)]
+            content => tokio::task::spawn_blocking(crate::session_log::worker(move || content.into_encoded().map(|(f, d)| (f, d, None)))).await,
+            #[cfg(not(windows))]
+            content => tokio::task::spawn_blocking(crate::session_log::worker(move || content.encode().map(|(f, d)| (f, d, None)))).await,
         };
         let encoded = match encoded {
             Ok(Ok(e)) if e.1.len() > MAX_TRANSFER => {
@@ -171,7 +281,7 @@ async fn send_loop(
         let conn = conn.clone();
         let encode_ms = t0.elapsed().as_millis();
         current.0 = Some(
-            tokio::spawn(async move {
+            tokio::spawn(crate::session_log::task(async move {
                 let t1 = Instant::now();
                 match send_one(&conn, seq, seen, format, &data).await {
                     Ok(()) => log!(
@@ -181,7 +291,7 @@ async fn send_loop(
                     ),
                     Err(e) => log!("clipboard: sending {what} failed: {e:#}"),
                 }
-            })
+            }))
             .abort_handle(),
         );
     }
@@ -224,7 +334,7 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
             },
         };
         let sync = sync.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::session_log::task(async move {
             let mut kind = [0u8; 1];
             if recv.read_exact(&mut kind).await.is_err() || kind[0] != STREAM_FILE {
                 let _ = recv.stop(0u32.into());
@@ -240,7 +350,7 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
                 Ok(n) => log!("clipboard: sent a pasted file ({} KB in {} ms)", n.div_ceil(1024), t0.elapsed().as_millis()),
                 Err(e) => log!("clipboard: sending a pasted file failed: {e:#}"),
             }
-        });
+        }));
     }
 }
 
@@ -274,14 +384,32 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
         crate::clipboard::validate_offer(&entries)?; // before changing order or describing/logging the offer
         let src = Arc::new(Source { conn: conn.clone(), rt: tokio::runtime::Handle::current(), seq });
         Content::Remote(Remote { src, entries })
+    } else if format == FORMAT_TEXT {
+        #[cfg(windows)]
+        { Content::decode_owned(format, data)? }
+        #[cfg(not(windows))]
+        {
+            if data.len() > crate::clipboard::MAX_TEXT {
+                anyhow::bail!("text of {} bytes is too long", data.len());
+            }
+            let text = String::from_utf8(data)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            Content::Text(text)
+        }
     } else {
-        tokio::task::spawn_blocking(move || Content::decode(format, &data)).await??
+        #[cfg(windows)]
+        { tokio::task::spawn_blocking(crate::session_log::worker(move || Content::decode_owned(format, data))).await?? }
+        #[cfg(not(windows))]
+        { tokio::task::spawn_blocking(crate::session_log::worker(move || Content::decode(format, &data))).await?? }
     };
     if !sync.order.lock().unwrap().apply(seq, seen) {
         log!("clipboard: dropped {}, a newer copy exists", content.describe());
         return Ok(());
     }
     log!("clipboard: received {} ({} KB in {recv_ms} ms)", content.describe(), len.div_ceil(1024));
+    #[cfg(windows)]
+    sync.clip.set(&sync.binding, content)?;
+    #[cfg(not(windows))]
     sync.clip.set(content);
     Ok(())
 }

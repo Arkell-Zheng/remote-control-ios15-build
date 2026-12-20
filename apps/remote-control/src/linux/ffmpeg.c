@@ -128,6 +128,7 @@ typedef struct RcCodec {
     int scratch_capacity;
     AVPacket *packet;
     struct SwsContext *sws;
+    int src_w, src_h; /* destination geometry and format are fixed at encoder open */
     int64_t pts;
 } RcCodec;
 
@@ -308,12 +309,17 @@ int FF(encode)(RcCodec *c, const uint8_t *pixels, int w, int h, int stride,
     AVFrame *f = c->frame;
     int r = ff->av_frame_make_writable(f);
     if (r < 0) return r;
-    c->sws = ff->sws_getCachedContext(c->sws, w, h, AV_PIX_FMT_BGRA,
-                                  f->width, f->height, f->format, SWS_BILINEAR | SWS_ACCURATE_RND, NULL, NULL, NULL);
-    if (!c->sws) return AVERROR(ENOMEM);
-    const int *bt709 = ff->sws_getCoefficients(SWS_CS_ITU709);
-    r = ff->sws_setColorspaceDetails(c->sws, bt709, 1, bt709, 0, 0, 1 << 16, 1 << 16);
-    if (r < 0) return r;
+    if (!c->sws || c->src_w != w || c->src_h != h) {
+        c->sws = ff->sws_getCachedContext(c->sws, w, h, AV_PIX_FMT_BGRA,
+                                      f->width, f->height, f->format, SWS_BILINEAR | SWS_ACCURATE_RND, NULL, NULL, NULL);
+        c->src_w = c->src_h = 0;
+        if (!c->sws) return AVERROR(ENOMEM);
+        const int *bt709 = ff->sws_getCoefficients(SWS_CS_ITU709);
+        r = ff->sws_setColorspaceDetails(c->sws, bt709, 1, bt709, 0, 0, 1 << 16, 1 << 16);
+        if (r < 0) return r;
+        c->src_w = w;
+        c->src_h = h;
+    }
     const uint8_t *src[4] = {pixels};
     const int lines[4] = {stride};
     r = ff->sws_scale(c->sws, src, lines, 0, h, f->data, f->linesize);
@@ -360,7 +366,37 @@ int FF(decode)(RcCodec *c, const uint8_t *bytes, int len, int *w, int *h, int *f
     return 1;
 }
 
+typedef struct {
+    void *frame;
+    void (*free_fn)(void *);
+    const uint8_t *data[3];
+    int linesize[3];
+} RcPicture;
+
+static void free_av_frame(void *p) {
+    AVFrame *f = (AVFrame *)p;
+    if (f) ff->av_frame_free(&f);
+}
+
 void FF(copy)(RcCodec *c, uint8_t *y, uint8_t *u, uint8_t *v) {
+    if (!u && !v) {
+        /* Zero-copy AVFrame ownership transfer into caller's RcPicture.
+         * Reusing the rc_codec_copy dispatch slot preserves the C ABI. */
+        RcPicture *pic = (RcPicture *)y;
+        memset(pic, 0, sizeof(*pic));
+        AVFrame *f = c->frame;
+        if (!f || !f->data[0] || !f->data[1] || !f->data[2]) return;
+        AVFrame *next = ff->av_frame_alloc();
+        if (!next) return;
+        c->frame = next;
+        pic->frame = f;
+        pic->free_fn = free_av_frame;
+        for (int i = 0; i < 3; i++) {
+            pic->data[i] = f->data[i];
+            pic->linesize[i] = f->linesize[i];
+        }
+        return;
+    }
     const AVFrame *f = c->frame;
     int cw = (f->width + 1) / 2, ch = (f->height + 1) / 2;
     ff->av_image_copy_plane(y, f->width, f->data[0], f->linesize[0], f->width, f->height);

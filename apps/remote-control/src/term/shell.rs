@@ -185,18 +185,25 @@ fn show(carry: &mut Vec<u8>, b: &[u8]) {
     let _ = o.flush();
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(target_os = "macos")]
 /// The device of this session window, for its 【终端】 button.
 static SESSION: std::sync::Mutex<Option<(iroh::EndpointId, String)>> = std::sync::Mutex::new(None);
 
 #[cfg(win_mac_desktop)]
 pub fn set_session(id: iroh::EndpointId, name: &str) {
-    *SESSION.lock().unwrap() = Some((id, name.to_string()));
+    #[cfg(windows)]
+    let _ = crate::view::local().terminal.set((id, name.to_string()));
+    #[cfg(target_os = "macos")]
+    { *SESSION.lock().unwrap() = Some((id, name.to_string())); }
 }
 
 #[cfg(win_mac_desktop)]
 pub fn open_for_session() {
-    if let Some((id, name)) = SESSION.lock().unwrap().clone()
+    #[cfg(windows)]
+    let session = crate::view::local().terminal.get().cloned();
+    #[cfg(target_os = "macos")]
+    let session = SESSION.lock().unwrap().clone();
+    if let Some((id, name)) = session
         && let Err(e) = open_window(id, &name)
     {
         crate::log!("terminal window: {e:#}");

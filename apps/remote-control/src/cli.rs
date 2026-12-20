@@ -144,14 +144,16 @@ pub struct CodeArgs {
 /// Requests a one-time `rc1…` connection code (or with `--batch`, a reusable
 /// `rcb1…` batch enrollment code) from the running node and prints it to stdout.
 pub fn code(a: CodeArgs) -> Result<()> {
+    let request = |cmd: &str| -> Result<String> {
+        let call = |line: &str| node::call_here(line).context(
+            "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
+        );
+        node::Node::check_local_ipc_version(call)?;
+        call(cmd)
+    };
     if a.batch {
         if a.revoke {
-            let reply = node::call_here("batch-revoke").with_context(|| {
-                "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
-            })?;
-            if reply.trim() == "err\tunknown request batch-revoke" {
-                bail!("update and restart the running Remote Control service, lobby, or host to match this CLI");
-            }
+            let reply = request("batch-revoke")?;
             if reply.starts_with("err\t") {
                 bail!("the node could not revoke the active batch code");
             }
@@ -173,23 +175,16 @@ pub fn code(a: CodeArgs) -> Result<()> {
         if !(1..=crate::batch::MAX_DEVICES_CAP).contains(&max_devices) {
             bail!("max-devices must be between 1 and {}", crate::batch::MAX_DEVICES_CAP);
         }
-        let reply = node::call_here(&format!("batch-code\t{ttl}\t{max_devices}")).with_context(|| {
-            "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
-        })?;
+        let reply = request(&format!("batch-code\t{ttl}\t{max_devices}"))?;
         println!("{}", format_batch_code_output(&reply, ttl, max_devices, a.json)?);
         return Ok(());
     }
-    let reply = node::call_here("code-cli").with_context(|| {
-        "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
-    })?;
+    let reply = request("code")?;
     println!("{}", format_code_output(&reply, a.json)?);
     Ok(())
 }
 
 fn format_batch_code_output(reply: &str, ttl_hours: u64, max_devices: usize, json: bool) -> Result<String> {
-    if reply.trim().starts_with("err\tunknown request batch-code") {
-        bail!("update and restart the running Remote Control service, lobby, or host to match this CLI");
-    }
     if reply.starts_with("err\t") {
         bail!("the node could not issue a batch enrollment code");
     }
@@ -222,9 +217,6 @@ fn format_batch_code_output(reply: &str, ttl_hours: u64, max_devices: usize, jso
 
 fn format_code_output(reply: &str, json: bool) -> Result<String> {
     // Never echo a malformed reply: it may still contain a usable invitation.
-    if reply.trim() == "err\tunknown request code-cli" {
-        bail!("update and restart the running Remote Control service, lobby, or host to match this CLI");
-    }
     if reply.starts_with("err\t") {
         bail!("the node could not issue a connection code; in service mode, open the Remote Control lobby first");
     }
@@ -401,11 +393,17 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
 }
 
 /// Hands the settings to the running node, or with none running here (or
-/// with `--key`) to one started for the purpose, which goes away again.
+/// with `--key`) applies pure local file mutations directly on disk and only
+/// boots a temporary node when a request needs the network (`relay-claim`).
 pub fn set(a: SetArgs) -> Result<()> {
     let requests = set_requests(&a.items)?;
+    let offline = a.key.is_some() || node::call_here("peek").is_err();
+    if offline && !requests.iter().any(|(_, line)| line.starts_with("relay-claim\t")) {
+        let key_path = a.key.unwrap_or_else(net::default_key_path);
+        return apply_offline_set(&key_path, &requests);
+    }
     let mut here = None;
-    if a.key.is_some() || node::call_here("peek").is_err() {
+    if offline {
         crate::stats::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let mut opts = crate::host::HostArgs::defaults().node_options(false);
@@ -428,15 +426,131 @@ pub fn set(a: SetArgs) -> Result<()> {
     result
 }
 
+/// Applies local settings, device-list, and pending-enrollment updates directly
+/// to disk without starting a Tokio runtime or iroh `Node`.
+fn apply_offline_set(key_path: &std::path::Path, requests: &[(String, String)]) -> Result<()> {
+    let settings_path = store::settings_path(key_path);
+    let devices_path = store::devices_path(key_path);
+    let pending_path = crate::batch::pending_path(key_path);
+    let mut settings: Option<Settings> = None;
+    let mut devices: Option<Store> = None;
+    let mut pending: Option<crate::batch::PendingEnrolls> = None;
+    let mut me: Option<EndpointId> = None;
+
+    for (what, line) in requests {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f[0] {
+            "set-name" => {
+                let s = settings.get_or_insert_with(|| Settings::load(&settings_path));
+                s.name = store::clean(f.get(1).copied().unwrap_or(""));
+                s.save_node(&settings_path).with_context(|| what.clone())?;
+                println!("{what}: ok");
+            }
+            "set-language" => {
+                let s = settings.get_or_insert_with(|| Settings::load(&settings_path));
+                s.language = crate::i18n::LangPref::parse(f.get(1).copied().unwrap_or(""));
+                s.save_node(&settings_path).with_context(|| what.clone())?;
+                println!("{what}: ok");
+            }
+            "set" => {
+                let key = f.get(1).copied().unwrap_or("");
+                let on = f.get(2) == Some(&"1");
+                let s = settings.get_or_insert_with(|| Settings::load(&settings_path));
+                match key {
+                    "public" => s.public_relays = on,
+                    "lan" => s.lan_visible = on,
+                    "boot" => s.boot_online = on,
+                    "lock" => s.lock_control = on,
+                    "awake" => s.stay_awake = on,
+                    "host-only" => s.host_only = on,
+                    "fleet" => s.fleet_mode = on,
+                    "ai-admin" => s.ai_admin = on,
+                    _ => bail!("{what}: unknown settings key {key}"),
+                }
+                s.save_node(&settings_path).with_context(|| what.clone())?;
+                println!("{what}: ok");
+            }
+            "allow-device" => {
+                let id: EndpointId = f.get(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("{what}: bad id"))?;
+                let local_id = match me {
+                    Some(m) => m,
+                    None => *me.insert(net::load_key(key_path)?.public()),
+                };
+                if id == local_id {
+                    bail!("{what}: cannot allow this device itself");
+                }
+                let p = pending.get_or_insert_with(|| crate::batch::PendingEnrolls::load(&pending_path));
+                if p.remove(&id) {
+                    p.save(&pending_path).with_context(|| what.clone())?;
+                }
+                let st = match devices.as_mut() {
+                    Some(st) => st,
+                    None => devices.insert(Store::load(&devices_path)?),
+                };
+                let d = st.add(id);
+                d.auto_accept = true;
+                d.tell = true;
+                for u in f.get(2).copied().unwrap_or("").split(',').filter_map(|s| s.trim().parse::<iroh::RelayUrl>().ok()) {
+                    if !d.relays.contains(&u) {
+                        d.relays.push(u);
+                    }
+                }
+                for addr in f.get(3).copied().unwrap_or("").split(',').filter_map(|s| s.trim().parse::<std::net::SocketAddr>().ok()) {
+                    if !d.addrs.contains(&addr) {
+                        d.addrs.push(addr);
+                    }
+                }
+                st.save().with_context(|| what.clone())?;
+                println!("{what}: ok ({})", id.fmt_short());
+            }
+            "allow-batch" => {
+                let code = BatchCode::decode(f.get(1).copied().unwrap_or(""))
+                    .map_err(|_| anyhow!("{what}: invalid batch enrollment code"))?;
+                let local_id = match me {
+                    Some(m) => m,
+                    None => *me.insert(net::load_key(key_path)?.public()),
+                };
+                if code.controller == local_id {
+                    bail!("{what}: cannot allow this device itself");
+                }
+                let p = pending.get_or_insert_with(|| crate::batch::PendingEnrolls::load(&pending_path));
+                p.insert_code(code);
+                p.save(&pending_path).with_context(|| what.clone())?;
+                println!("{what}: batch enrollment queued");
+            }
+            "revoke-device" => {
+                let id: EndpointId = f.get(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("{what}: bad id"))?;
+                let p = pending.get_or_insert_with(|| crate::batch::PendingEnrolls::load(&pending_path));
+                if p.remove(&id) {
+                    p.save(&pending_path).with_context(|| what.clone())?;
+                }
+                let st = match devices.as_mut() {
+                    Some(st) => st,
+                    None => devices.insert(Store::load(&devices_path)?),
+                };
+                let removed = st.forget(&id);
+                if removed {
+                    st.save().with_context(|| what.clone())?;
+                }
+                let detail = if removed {
+                    id.fmt_short().to_string()
+                } else {
+                    format!("{} (not listed)", id.fmt_short())
+                };
+                println!("{what}: ok ({detail})");
+            }
+            other => bail!("{what}: unsupported offline request `{other}`"),
+        }
+    }
+    Ok(())
+}
+
 fn submit_set_requests(requests: &[(String, String)], mut request: impl FnMut(&str) -> Result<String>) -> Result<()> {
     let needs_batch = requests.iter().any(|(_, line)| line.starts_with("allow-batch\t"));
     // Check before touching settings: an older node must not apply host-only
     // mode and then leave the machine waiting for enrollment it can't do.
     if needs_batch {
-        let capability = request("batch-capable").context("could not check batch enrollment support on the local node")?;
-        if capability.trim() != "ok" {
-            bail!("update and restart the running Remote Control service, lobby, or host before using a batch enrollment code");
-        }
+        node::Node::check_local_ipc_version(&mut request)?;
     }
     for (what, line) in requests {
         if line.starts_with("allow-batch\t") {
@@ -932,9 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn code_output_explains_old_node_and_closed_lobby() {
-        let old = format_code_output("err\tunknown request code-cli\r\n", false).unwrap_err();
-        assert!(old.to_string().contains("update and restart"));
+    fn code_output_explains_closed_lobby() {
         let closed = format_code_output("err\tOpen the Remote Control lobby before generating a connection code", true);
         assert!(closed.unwrap_err().to_string().contains("open the Remote Control lobby"));
     }
@@ -969,17 +1081,21 @@ mod tests {
         let mut seen = Vec::new();
         let error = submit_set_requests(&requests, |line| {
             seen.push(line.to_owned());
-            Ok("err\tunknown request batch-capable".into())
+            Ok(format!("ok\t{}", node::Node::LOCAL_IPC_VERSION + 1))
         }).unwrap_err();
-        assert_eq!(seen, ["batch-capable"]);
+        assert_eq!(seen, ["ipc-version"]);
         assert!(error.to_string().contains("update and restart"));
 
         seen.clear();
         submit_set_requests(&requests, |line| {
             seen.push(line.to_owned());
-            Ok(if line.starts_with("allow-batch\t") { "ok\t1234abcd" } else { "ok" }.into())
+            Ok(match line {
+                "ipc-version" => format!("ok\t{}", node::Node::LOCAL_IPC_VERSION),
+                _ if line.starts_with("allow-batch\t") => "ok\t1234abcd".into(),
+                _ => "ok".into(),
+            })
         }).unwrap();
-        assert_eq!(seen, ["batch-capable", "set\thost-only\t1", "allow-batch\tfixture"]);
+        assert_eq!(seen, ["ipc-version", "set\thost-only\t1", "allow-batch\tfixture"]);
     }
 
     #[test]

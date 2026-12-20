@@ -79,6 +79,7 @@ pub(super) fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color3
         _ if d.listed => "",
         "code" => tr(" · 连接码", " · Code"),
         "lan" => tr(" · 局域网", " · LAN"),
+        "room" => tr(" · EasyTier", " · EasyTier"),
         _ => "",
     };
     let (s, color, busy) = match d.status {

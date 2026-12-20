@@ -10,9 +10,9 @@ use spa::{
     pod::{self, Pod, Property, Value},
     utils::{Direction, Fraction, Id, Rectangle, SpaTypes},
 };
-use tokio::{io::unix::AsyncFd, sync::mpsc::Sender};
+use tokio::io::unix::AsyncFd;
 
-use crate::host::Frame;
+use crate::host::{CaptureSink, Frame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Area {
@@ -43,7 +43,7 @@ impl Area {
     }
 }
 
-fn copy_pixels(src: &[u8], pitch: i32, format: VideoFormat, area: Area) -> Result<Frame> {
+fn copy_pixels(buffer: Vec<u8>, src: &[u8], pitch: i32, format: VideoFormat, area: Area) -> Result<Frame> {
     let rgb = matches!(format, VideoFormat::RGBA | VideoFormat::RGBx);
     ensure!(rgb || matches!(format, VideoFormat::BGRA | VideoFormat::BGRx), "unsupported PipeWire format");
     let row = area.full.0 as usize * 4;
@@ -54,7 +54,7 @@ fn copy_pixels(src: &[u8], pitch: i32, format: VideoFormat, area: Area) -> Resul
     let start = y * step + area.x as usize * 4;
     ensure!(step >= row && start + (rows - 1) * step + stride <= src.len(), "short PipeWire plane");
     // libswscale may read up to 16 bytes past the final visible pixel.
-    let mut bgra = vec![0; stride * rows + 16];
+    let mut bgra = CaptureSink::pixels(buffer, stride * rows);
     for j in 0..rows {
         let off = start + (if pitch < 0 { rows - 1 - j } else { j }) * step;
         let out = &mut bgra[j * stride..(j + 1) * stride];
@@ -107,16 +107,17 @@ pub(super) type Geometry = Rc<Cell<Option<Area>>>;
 struct Capture {
     format: Option<VideoInfoRaw>,
     geometry: Geometry,
-    frames: Sender<Frame>,
+    frames: Rc<CaptureSink>,
     failure: Rc<Cell<Option<anyhow::Error>>>,
 }
 
 impl Capture {
     fn process(&self, stream: &pw::stream::Stream) -> Result<()> {
         let Some(mut buf) = stream.dequeue_buffer() else { return Ok(()) };
+        if (self.frames.paused)() { return Ok(()) }
         let Some(format) = &self.format else { return Ok(()) };
         // Drop only raw frames when the encoder is behind, never encoded references.
-        let Ok(slot) = self.frames.try_reserve() else { return Ok(()) };
+        let Ok(slot) = self.frames.frames.try_reserve() else { return Ok(()) };
         let crop = buf.find_meta::<MetaVideoCrop>().map(|m| m.meta_region())
             .filter(|m| m.is_valid()).map(|m| (m.position().x, m.position().y, m.size().width, m.size().height));
         let area = Area::new((format.size().width, format.size().height), crop)?;
@@ -131,14 +132,14 @@ impl Capture {
         let data = plane.data().context("PipeWire did not map a CPU buffer")?;
         ensure!(!data.is_empty(), "empty PipeWire mapping");
         let src = data[offset % data.len()..].get(..size).context("truncated PipeWire chunk")?;
-        let frame = copy_pixels(src, stride, format.format(), area)?;
+        let frame = copy_pixels(self.frames.pool.try_recv().unwrap_or_default(), src, stride, format.format(), area)?;
         self.geometry.set(Some(area));
         slot.send(frame);
         Ok(())
     }
 }
 
-pub(super) async fn run(fd: OwnedFd, node: u32, frames: Sender<Frame>, geometry: Geometry) -> Result<()> {
+pub(super) async fn run(fd: OwnedFd, node: u32, frames: Rc<CaptureSink>, geometry: Geometry) -> Result<()> {
     pw::init();
     let main = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&main, None)?;
@@ -189,14 +190,15 @@ mod tests {
     fn stride_crop_geometry_and_format_changes() -> Result<()> {
         let area = Area::new((3, 2), Some((1, 0, 2, 2)))?;
         let src: Vec<_> = (0u8..28).collect();
-        let frame = copy_pixels(&src, 16, VideoFormat::BGRA, area)?;
+        let frame = copy_pixels(vec![0xff; 512], &src, 16, VideoFormat::BGRA, area)?;
         assert_eq!(&frame.bgra[..8], &src[4..12]);
         assert_eq!(&frame.bgra[8..16], &src[20..28]);
         assert_eq!(frame.bgra.len(), 16 + 16);
-        let flipped = copy_pixels(&src, -16, VideoFormat::RGBx, area)?;
+        assert_eq!(&frame.bgra[16..], &[0; 16]);
+        let flipped = copy_pixels(Vec::new(), &src, -16, VideoFormat::RGBx, area)?;
         assert_eq!(&flipped.bgra[..4], &[22, 21, 20, 23]);
         assert_eq!(area.logical(0., 1., (5, 3)), (2., 2.));
-        assert!(copy_pixels(&src[..27], 16, VideoFormat::BGRA, area).is_err());
+        assert!(copy_pixels(Vec::new(), &src[..27], 16, VideoFormat::BGRA, area).is_err());
         assert!(Area::new((3, 2), Some((1, 0, 3, 2))).is_err());
         assert!(Area::new((3, 2), Some((-1, 0, 1, 1))).is_err());
         assert!(Pod::from_bytes(&formats(60)?).is_some());

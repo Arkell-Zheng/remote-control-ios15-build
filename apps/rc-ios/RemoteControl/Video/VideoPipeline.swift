@@ -329,9 +329,20 @@ final class VideoPipeline {
             return
         }
 
-        let split = AnnexB.split(data, hevc: hevc)
-        if !split.parameterSets.isEmpty {
-            guard let sets = AnnexB.orderedParameterSets(split.parameterSets, hevc: hevc) else {
+        let ranges = AnnexB.nalRanges(data)
+        var sets = [Data]()
+        var sampleRanges = [Range<Int>]()
+        for r in ranges {
+            let first = data.startIndex + r.lowerBound
+            let type = AnnexB.nalType(data[first], hevc: hevc)
+            if AnnexB.isParameterSet(type, hevc: hevc) {
+                sets.append(data.subdata(in: first..<(data.startIndex + r.upperBound)))
+            } else if !AnnexB.isDelimiter(type, hevc: hevc) {
+                sampleRanges.append(r)
+            }
+        }
+        if !sets.isEmpty {
+            guard let sets = AnnexB.orderedParameterSets(sets, hevc: hevc) else {
                 noteFormatFailure(hevc: hevc, width: width, height: height)
                 waitForKeyframe()
                 return
@@ -340,8 +351,8 @@ final class VideoPipeline {
                 updateFormat(sets, hevc: hevc, width: width, height: height)
             }
         }
-        guard let format, formatHevc == hevc, !split.sample.isEmpty,
-              let sample = Self.makeSample(split.sample, format: format, key: key) else {
+        guard let format, formatHevc == hevc, !sampleRanges.isEmpty,
+              let sample = Self.makeSample(data, ranges: sampleRanges, format: format, key: key) else {
             waitForKeyframe()
             return
         }
@@ -604,27 +615,43 @@ final class VideoPipeline {
         return status == noErr ? out : nil
     }
 
-    private static func makeSample(_ avcc: Data, format: CMVideoFormatDescription, key: Bool) -> CMSampleBuffer? {
+    private static func makeSample(_ data: Data, ranges: [Range<Int>], format: CMVideoFormatDescription, key: Bool) -> CMSampleBuffer? {
+        var size = 0
+        for r in ranges {
+            guard UInt32(exactly: r.count) != nil, size <= Int.max - 4 - r.count else { return nil }
+            size += 4 + r.count
+        }
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
             memoryBlock: nil,
-            blockLength: avcc.count,
+            blockLength: size,
             blockAllocator: kCFAllocatorDefault,
             customBlockSource: nil,
             offsetToData: 0,
-            dataLength: avcc.count,
+            dataLength: size,
             flags: kCMBlockBufferAssureMemoryNowFlag,
             blockBufferOut: &block
         ) == kCMBlockBufferNoErr, let block else { return nil }
-        let copied = avcc.withUnsafeBytes { raw -> OSStatus in
+        let copied = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> OSStatus in
             guard let base = raw.baseAddress else { return -1 }
-            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: avcc.count)
+            var offset = 0
+            for r in ranges {
+                var length = UInt32(r.count).bigEndian
+                let header = withUnsafeBytes(of: &length) {
+                    CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: offset, dataLength: 4)
+                }
+                guard header == noErr else { return header }
+                let payload = CMBlockBufferReplaceDataBytes(with: base.advanced(by: r.lowerBound), blockBuffer: block,
+                                                            offsetIntoDestination: offset + 4, dataLength: r.count)
+                guard payload == noErr else { return payload }
+                offset += 4 + r.count
+            }
+            return noErr
         }
-        guard copied == kCMBlockBufferNoErr else { return nil }
+        guard copied == noErr else { return nil }
 
         var sample: CMSampleBuffer?
-        var size = avcc.count
         guard CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: block,

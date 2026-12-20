@@ -89,23 +89,65 @@ pub enum SkillState {
     Outdated,
 }
 
-#[cfg(all(windows, any(test, win_mac_desktop)))]
-fn skill_home() -> Result<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            let drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
-            let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
-            let mut full = drive;
-            full.push(path);
-            Some(full)
-        })
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("{}", tr("找不到用户文件夹", "User home folder not found")))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillTarget {
+    Claude,
+    Agents,
 }
 
-#[cfg(all(unix, any(test, win_mac_desktop)))]
+impl SkillTarget {
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Agents];
+
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::Claude => ".claude",
+            Self::Agents => ".agents",
+        }
+    }
+
+    pub const fn display_path(self) -> &'static str {
+        match self {
+            Self::Claude => "~/.claude/skills",
+            Self::Agents => "~/.agents/skills",
+        }
+    }
+
+    fn path_in(self, home: &Path) -> PathBuf {
+        home.join(self.dir_name()).join("skills").join("remote-control")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkillStates {
+    pub claude: SkillState,
+    pub agents: SkillState,
+}
+
+impl SkillStates {
+    pub const NOT_INSTALLED: Self = Self {
+        claude: SkillState::NotInstalled,
+        agents: SkillState::NotInstalled,
+    };
+
+    pub const fn get(self, target: SkillTarget) -> SkillState {
+        match target {
+            SkillTarget::Claude => self.claude,
+            SkillTarget::Agents => self.agents,
+        }
+    }
+
+    /// Aggregate status across targets: installing only one target counts as `Installed`;
+    /// `Outdated` only when at least one installed target no longer matches the current exe/template.
+    pub const fn aggregate(self) -> SkillState {
+        match (self.claude, self.agents) {
+            (SkillState::NotInstalled, SkillState::NotInstalled) => SkillState::NotInstalled,
+            (SkillState::Outdated, _) | (_, SkillState::Outdated) => SkillState::Outdated,
+            _ => SkillState::Installed,
+        }
+    }
+}
+
+#[cfg(all(unix, win_mac_desktop))]
 fn passwd_home() -> Option<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
@@ -138,7 +180,10 @@ fn passwd_home() -> Option<PathBuf> {
             if rc == 0 && !result.is_null() && !pwd.pw_dir.is_null() {
                 let bytes = CStr::from_ptr(pwd.pw_dir).to_bytes();
                 if !bytes.is_empty() {
-                    return Some(PathBuf::from(OsStr::from_bytes(bytes)));
+                    let p = PathBuf::from(OsStr::from_bytes(bytes));
+                    if p.is_absolute() {
+                        return Some(p);
+                    }
                 }
             }
             return None;
@@ -146,30 +191,30 @@ fn passwd_home() -> Option<PathBuf> {
     }
 }
 
-#[cfg(all(unix, any(test, win_mac_desktop)))]
+#[cfg(win_mac_desktop)]
 fn skill_home() -> Result<PathBuf> {
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(home));
-    }
-    if let Some(home) = passwd_home() {
-        return Ok(home);
-    }
-    Err(anyhow!("{}", tr("找不到用户文件夹", "User home folder not found")))
-}
-
-fn skill_dirs(home: &Path) -> [(&'static str, PathBuf); 2] {
-    [".claude", ".agents"].map(|dir| (dir, home.join(dir).join("skills").join("remote-control")))
-}
-
-pub(super) fn display_skill_dir(dir: &str) -> String {
+    let env_path = |key: &str| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
     #[cfg(windows)]
-    {
-        format!(r"~\{dir}\skills")
-    }
-    #[cfg(not(windows))]
-    {
-        format!("~/{dir}/skills")
-    }
+    let home = env_path("USERPROFILE")
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+            let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
+            let mut full = drive;
+            full.push(path);
+            let p = PathBuf::from(full);
+            p.is_absolute().then_some(p)
+        })
+        .or_else(|| env_path("HOME"));
+    #[cfg(all(unix, not(windows)))]
+    let home = env_path("HOME").or_else(passwd_home);
+    #[cfg(all(not(unix), not(windows)))]
+    let home = env_path("HOME");
+    home.ok_or_else(|| anyhow!("{}", tr("找不到用户文件夹", "User home folder not found")))
 }
 
 /// Formats `exe` for display and shell invocation in `SKILL.md`, quoting paths that
@@ -222,13 +267,32 @@ fn rendered_skill(exe: &Path) -> String {
     SKILL.replace("{exe}", &format_exe(exe))
 }
 
-pub(super) fn install_skill_in(home: &Path, exe: &Path) -> Result<String> {
+/// Renders the `SKILL.md` content with this executable's live path filled in.
+#[cfg(win_mac_desktop)]
+pub fn render_skill() -> Result<String> {
+    let exe = crate::install::live_exe()?;
+    Ok(rendered_skill(&exe))
+}
+
+pub(super) fn install_skill_target_in(home: &Path, exe: &Path, target: SkillTarget) -> Result<&'static str> {
     let text = rendered_skill(exe);
+    let d = target.path_in(home);
+    crate::store::write_atomic(&d.join("SKILL.md"), text.as_bytes())
+        .map_err(|e| anyhow!("{}{}{e}", d.display(), tr("：", ": ")))?;
+    Ok(target.display_path())
+}
+
+#[cfg(win_mac_desktop)]
+pub fn install_skill_target(target: SkillTarget) -> Result<&'static str> {
+    let home = skill_home()?;
+    let exe = crate::install::live_exe()?;
+    install_skill_target_in(&home, &exe, target)
+}
+
+pub(super) fn install_skill_in(home: &Path, exe: &Path) -> Result<String> {
     let mut done = Vec::new();
-    for (dir, d) in skill_dirs(home) {
-        std::fs::create_dir_all(&d).map_err(|e| anyhow!("{}{}{e}", d.display(), tr("：", ": ")))?;
-        std::fs::write(d.join("SKILL.md"), &text).map_err(|e| anyhow!("{}{}{e}", d.display(), tr("：", ": ")))?;
-        done.push(display_skill_dir(dir));
+    for target in SkillTarget::ALL {
+        done.push(install_skill_target_in(home, exe, target)?);
     }
     Ok(done.join(tr(" 和 ", " and ")))
 }
@@ -241,65 +305,80 @@ pub fn install_skill() -> Result<String> {
     install_skill_in(&home, &exe)
 }
 
-pub(super) fn skill_state_in(home: &Path, exe: &Path) -> SkillState {
+pub(super) fn skill_target_state_in(home: &Path, exe: &Path, target: SkillTarget) -> SkillState {
     let expected = rendered_skill(exe);
-    let mut any_exists = false;
-    let mut all_match = true;
-    for (_, d) in skill_dirs(home) {
-        let file = d.join("SKILL.md");
-        match std::fs::read_to_string(&file) {
-            Ok(content) => {
-                any_exists = true;
-                if content != expected {
-                    all_match = false;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                all_match = false;
-            }
-            Err(_) => {
-                if file.exists() {
-                    any_exists = true;
-                }
-                all_match = false;
+    let file = target.path_in(home).join("SKILL.md");
+    match std::fs::read_to_string(&file) {
+        Ok(content) if content == expected => SkillState::Installed,
+        Ok(_) => SkillState::Outdated,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SkillState::NotInstalled,
+        Err(_) => {
+            if file.exists() {
+                SkillState::Outdated
+            } else {
+                SkillState::NotInstalled
             }
         }
     }
-    if !any_exists {
-        SkillState::NotInstalled
-    } else if all_match {
-        SkillState::Installed
-    } else {
-        SkillState::Outdated
+}
+
+pub(super) fn skill_states_in(home: &Path, exe: &Path) -> SkillStates {
+    SkillStates {
+        claude: skill_target_state_in(home, exe, SkillTarget::Claude),
+        agents: skill_target_state_in(home, exe, SkillTarget::Agents),
     }
 }
 
-/// Checks whether the remote-control skill is installed for both Claude Code
-/// and Codex and matches this executable's path and current template.
+/// Checks each target's remote-control skill installation state independently.
 #[cfg(win_mac_desktop)]
-pub fn skill_state() -> SkillState {
-    let Ok(home) = skill_home() else { return SkillState::NotInstalled };
-    let Ok(exe) = crate::install::live_exe() else { return SkillState::NotInstalled };
-    skill_state_in(&home, &exe)
+pub fn skill_states() -> SkillStates {
+    let Ok(home) = skill_home() else { return SkillStates::NOT_INSTALLED };
+    let Ok(exe) = crate::install::live_exe() else { return SkillStates::NOT_INSTALLED };
+    skill_states_in(&home, &exe)
 }
 
-pub(super) fn uninstall_skill_in(home: &Path) -> Result<()> {
-    for (_, d) in skill_dirs(home) {
-        match std::fs::remove_file(d.join("SKILL.md")) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(anyhow!("{}{}{e}", d.display(), tr("：", ": "))),
+pub(super) fn update_installed_skills_in(home: &Path, exe: &Path) -> Result<String> {
+    let states = skill_states_in(home, exe);
+    let mut done = Vec::new();
+    for target in SkillTarget::ALL {
+        if states.get(target) == SkillState::Outdated {
+            done.push(install_skill_target_in(home, exe, target)?);
         }
-        let _ = std::fs::remove_dir(&d);
     }
+    Ok(done.join(tr(" 和 ", " and ")))
+}
+
+/// Updates only targets that are currently installed and outdated, leaving uninstalled targets untouched.
+#[cfg(win_mac_desktop)]
+pub fn update_installed_skills() -> Result<String> {
+    let home = skill_home()?;
+    let exe = crate::install::live_exe()?;
+    update_installed_skills_in(&home, &exe)
+}
+
+pub(super) fn uninstall_skill_target_in(home: &Path, target: SkillTarget) -> Result<()> {
+    let d = target.path_in(home);
+    match std::fs::remove_file(d.join("SKILL.md")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow!("{}{}{e}", d.display(), tr("：", ": "))),
+    }
+    let _ = std::fs::remove_dir(&d);
     Ok(())
 }
 
 #[cfg(win_mac_desktop)]
-/// Removes the installed remote-control skill from Claude Code and Codex.
-pub fn uninstall_skill() -> Result<()> {
+pub fn uninstall_skill_target(target: SkillTarget) -> Result<()> {
     let home = skill_home()?;
-    uninstall_skill_in(&home)
+    uninstall_skill_target_in(&home, target)
+}
+
+#[cfg(test)]
+pub(super) fn uninstall_skill_in(home: &Path) -> Result<()> {
+    for target in SkillTarget::ALL {
+        uninstall_skill_target_in(home, target)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -349,31 +428,31 @@ mod tests {
         let exe_a = Path::new("/Applications/Remote Control.app/Contents/MacOS/remote-control");
         let exe_b = Path::new("/Users/test/Applications/Remote Control.app/Contents/MacOS/remote-control");
 
-        assert_eq!(skill_state_in(&home, exe_a), SkillState::NotInstalled);
+        assert_eq!(skill_states_in(&home, exe_a).aggregate(), SkillState::NotInstalled);
 
         install_skill_in(&home, exe_a).unwrap();
-        assert_eq!(skill_state_in(&home, exe_a), SkillState::Installed);
+        assert_eq!(skill_states_in(&home, exe_a).aggregate(), SkillState::Installed);
 
         // Changed executable path marks the installed skill as Outdated.
-        assert_eq!(skill_state_in(&home, exe_b), SkillState::Outdated);
+        assert_eq!(skill_states_in(&home, exe_b).aggregate(), SkillState::Outdated);
 
         // Editing one installed file marks it as Outdated.
         let claude_file = home.join(".claude").join("skills").join("remote-control").join("SKILL.md");
         let agents_file = home.join(".agents").join("skills").join("remote-control").join("SKILL.md");
         std::fs::write(&claude_file, "modified content").unwrap();
-        assert_eq!(skill_state_in(&home, exe_a), SkillState::Outdated);
+        assert_eq!(skill_states_in(&home, exe_a).aggregate(), SkillState::Outdated);
 
         // Re-installing restores Installed state.
         install_skill_in(&home, exe_a).unwrap();
-        assert_eq!(skill_state_in(&home, exe_a), SkillState::Installed);
+        assert_eq!(skill_states_in(&home, exe_a).aggregate(), SkillState::Installed);
 
         // Removing one target file leaves it Outdated.
         std::fs::remove_file(&agents_file).unwrap();
-        assert_eq!(skill_state_in(&home, exe_a), SkillState::Outdated);
+        assert_eq!(skill_states_in(&home, exe_a).aggregate(), SkillState::Outdated);
 
         // Uninstalling cleans up the remaining target and transitions to NotInstalled.
         uninstall_skill_in(&home).unwrap();
-        assert_eq!(skill_state_in(&home, exe_a), SkillState::NotInstalled);
+        assert_eq!(skill_states_in(&home, exe_a).aggregate(), SkillState::NotInstalled);
         // Idempotent second uninstall succeeds.
         uninstall_skill_in(&home).unwrap();
 
@@ -429,13 +508,13 @@ mod tests {
     fn platform_path_formatting_and_template_content() {
         #[cfg(windows)]
         {
-            assert_eq!(display_skill_dir(".claude"), r"~\.claude\skills");
-            assert_eq!(display_skill_dir(".agents"), r"~\.agents\skills");
+            assert_eq!(SkillTarget::Claude.display_path(), r"~\.claude\skills");
+            assert_eq!(SkillTarget::Agents.display_path(), r"~\.agents\skills");
         }
         #[cfg(not(windows))]
         {
-            assert_eq!(display_skill_dir(".claude"), "~/.claude/skills");
-            assert_eq!(display_skill_dir(".agents"), "~/.agents/skills");
+            assert_eq!(SkillTarget::Claude.display_path(), "~/.claude/skills");
+            assert_eq!(SkillTarget::Agents.display_path(), "~/.agents/skills");
         }
 
         let rendered = rendered_skill(Path::new("/usr/local/bin/remote-control"));

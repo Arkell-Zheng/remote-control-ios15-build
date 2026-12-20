@@ -163,38 +163,51 @@ unsafe fn annex_b(sb: CMSampleBufferRef, codec: Codec) -> Option<Encoded> {
             return None;
         }
         let len = CMBlockBufferGetDataLength(bb);
-        let mut avcc = vec![0u8; len];
-        if CMBlockBufferCopyDataBytes(bb, 0, len, avcc.as_mut_ptr() as *mut c_void) != 0 {
-            return None;
-        }
-        let mut data = Vec::with_capacity(len + 128);
+        let mut data = Vec::with_capacity(len + if key { 128 } else { 0 });
         if key {
             let desc = CMSampleBufferGetFormatDescription(sb);
             if desc.is_null() || !parameter_sets(desc, codec, &mut data) {
                 return None;
             }
         }
-        let mut i = 0;
-        while i + 4 <= avcc.len() {
-            let n = u32::from_be_bytes([avcc[i], avcc[i + 1], avcc[i + 2], avcc[i + 3]]) as usize;
-            i += 4;
-            if n == 0 || i + n > avcc.len() {
+        let body_start = data.len();
+        data.reserve(len);
+        if len > 0 {
+            let dst = data.spare_capacity_mut().as_mut_ptr() as *mut c_void;
+            if CMBlockBufferCopyDataBytes(bb, 0, len, dst) != 0 {
+                return None;
+            }
+            data.set_len(body_start + len);
+        }
+        let end = data.len();
+        let mut read = body_start;
+        let mut write = body_start;
+        while read + 4 <= end {
+            let n = u32::from_be_bytes([data[read], data[read + 1], data[read + 2], data[read + 3]]) as usize;
+            let nal_start = read + 4;
+            if n == 0 || n > end - nal_start {
                 break;
             }
-            let nal = &avcc[i..i + n];
-            i += n;
+            let nal_end = nal_start + n;
             // SEI from VideoToolbox are not needed by any viewer.
-            let t = codec.nal_type(nal[0]);
+            let t = codec.nal_type(data[nal_start]);
             let is_sei = match codec {
                 Codec::H264 => t == 6,
                 Codec::Hevc => t == 39 || t == 40,
             };
+            read = nal_end;
             if is_sei {
                 continue;
             }
-            data.extend_from_slice(&[0, 0, 0, 1]);
-            data.extend_from_slice(nal);
+            data[write..write + 4].copy_from_slice(&[0, 0, 0, 1]);
+            if write == nal_start - 4 {
+                write = nal_end;
+            } else {
+                data.copy_within(nal_start..nal_end, write + 4);
+                write += 4 + n;
+            }
         }
+        data.truncate(write);
         Some(Encoded { data, key, qp: None, padding: 0 })
     }
 }

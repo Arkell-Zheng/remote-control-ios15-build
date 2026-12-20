@@ -75,6 +75,14 @@ pub const CLOSE_DISPLAY_UNAVAILABLE: u32 = 11;
 pub const CLOSE_CAPTURE_FAILED: u32 = 12;
 /// Another auto-accept authorized device manually took over this remote session.
 pub const CLOSE_TAKEN_OVER: u32 = 13;
+/// The viewer closed the window or ended the session intentionally.
+pub const CLOSE_USER_EXIT: u32 = 14;
+/// The host is rebinding the privacy screen and the viewer should reconnect.
+pub const CLOSE_PRIVACY_REBIND: u32 = 15;
+/// The host's display layout is transiently busy; the viewer should retry shortly.
+pub const CLOSE_LAYOUT_BUSY: u32 = 16;
+/// A newer generation of the same logical session replaced this connection.
+pub const CLOSE_REPLACED: u32 = 17;
 
 
 /// Largest control message accepted. Bulk data (clipboard) goes on its own streams.
@@ -552,10 +560,6 @@ pub enum Msg {
     MouseMove { x: u16, y: u16 },
     /// 0 left, 1 right, 2 middle, 3 back, 4 forward.
     MouseButton { button: u8, down: bool },
-    /// Viewer -> host: left-button up for a confirmed tap, identified by a nonzero sequence.
-    ImeTapUp { seq: u32 },
-    /// Host -> viewer: reply to that tap. Zero field means a confirmed non-input target.
-    ImeTarget { seq: u32, field: u32 },
     /// Wheel delta in WHEEL_DELTA units (120 per notch).
     Wheel { delta: i16, horizontal: bool },
     /// Set-1 scan code; 0xE0xx for extended keys.
@@ -687,7 +691,24 @@ pub enum Msg {
     GamepadDriverInstall,
     /// Host -> viewer: ViGEmBus driver state (`GDRIVER_*`) and error reason if failed.
     GamepadDriverStatus { status: u8, error: String },
+    /// Viewer -> host: unlock a locked Windows workstation using a controller-stored PIN or password.
+    Unlock { secret: String, is_pin: bool, auto: bool },
+    /// Host -> viewer: current lock screen state and whether remote unlock is allowed for this session.
+    LockState { locked: bool, can_unlock: bool },
+    /// Host -> viewer: outcome of a remote unlock request (`UNLOCK_*`).
+    UnlockResult { ok: bool, reason: u8 },
+    /// Viewer -> host: in-band codec preference/fallback switch without tearing down the QUIC session.
+    /// `epoch` is monotonic per viewer session so out-of-order/stale requests can be ignored.
+    SetCodec { hevc: bool, yuv444: bool, epoch: u32 },
 }
+
+pub const UNLOCK_OK: u8 = 0;
+pub const UNLOCK_NOT_LOCKED: u8 = 1;
+pub const UNLOCK_DISABLED: u8 = 2;
+pub const UNLOCK_RATE_LIMITED: u8 = 3;
+pub const UNLOCK_CURTAIN_TIMEOUT: u8 = 4;
+pub const UNLOCK_STILL_LOCKED: u8 = 5;
+pub const UNLOCK_INVALID: u8 = 6;
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
 /// the screen). No video, no audio, no probing until a `Throttle` with any
@@ -1031,8 +1052,6 @@ impl Msg {
             Msg::VirtualDisplayError { .. } => 81,
             Msg::VdisplayMemory(_) => 94,
             Msg::SetMonitorDpi { .. } => 95,
-            Msg::ImeTapUp { .. } => 96,
-            Msg::ImeTarget { .. } => 97,
             Msg::WatchWindows { .. } => 82,
             Msg::HostAudioState { .. } => 83,
             Msg::MoveWindowToMonitor { .. } => 84,
@@ -1044,6 +1063,10 @@ impl Msg {
             Msg::GamepadRumble { .. } => 91,
             Msg::GamepadDriverInstall => 92,
             Msg::GamepadDriverStatus { .. } => 93,
+            Msg::Unlock { .. } => 96,
+            Msg::LockState { .. } => 97,
+            Msg::UnlockResult { .. } => 98,
+            Msg::SetCodec { .. } => 99,
         }
     }
 
@@ -1054,18 +1077,19 @@ impl Msg {
         frame
     }
 
-    /// Appends one complete frame, avoiding a temporary Vec for high-rate mouse moves and ticks.
+    /// Appends one complete frame directly into `dst` without a temporary Vec.
     pub fn append_encoded(&self, dst: &mut Vec<u8>) {
-        if matches!(self, Msg::MouseMove { .. } | Msg::InputTick { .. }) {
-            // Reserve the whole frame at once, just as extending by the encoded slice did.
-            dst.reserve(9);
-            self.encode_at_end(dst);
-        } else if let Msg::TouchFrame(frame) = self {
-            dst.reserve(6 + frame.0.len() * 6);
-            self.encode_at_end(dst);
-        } else {
-            dst.extend_from_slice(&self.encode());
-        }
+        let reserve = match self {
+            Msg::MouseMove { .. } | Msg::MouseDelta { .. } | Msg::InputTick { .. } => 9,
+            Msg::Key { .. } | Msg::Wheel { .. } => 8,
+            Msg::MouseButton { .. } => 7,
+            Msg::Pen { .. } => 15,
+            Msg::GamepadState(_) => 20,
+            Msg::TouchFrame(frame) => 6 + frame.0.len() * 6,
+            _ => 5,
+        };
+        dst.reserve(reserve);
+        self.encode_at_end(dst);
     }
 
     fn encode_at_end(&self, dst: &mut Vec<u8>) {
@@ -1091,11 +1115,6 @@ impl Msg {
             }
             Msg::MouseMove { x, y } | Msg::Probe { x, y } | Msg::ProbeReply { x, y } => {
                 w.u16(*x).u16(*y);
-            }
-            Msg::ImeTapUp { seq } | Msg::ImeTarget { seq, .. } => {
-                assert_ne!(*seq, 0, "zero IME sequence is reserved for local reset");
-                w.u32(*seq);
-                if let Msg::ImeTarget { field, .. } = self { w.u32(*field); }
             }
             Msg::MouseButton { button, down } => {
                 w.u8(*button).u8(*down as u8);
@@ -1326,6 +1345,18 @@ impl Msg {
             Msg::GamepadDriverStatus { status, error } => {
                 w.u8(*status).long_str(error);
             }
+            Msg::Unlock { secret, is_pin, auto } => {
+                w.str(secret).u8(*is_pin as u8).u8(*auto as u8);
+            }
+            Msg::LockState { locked, can_unlock } => {
+                w.u8(*locked as u8).u8(*can_unlock as u8);
+            }
+            Msg::UnlockResult { ok, reason } => {
+                w.u8(*ok as u8).u8(*reason);
+            }
+            Msg::SetCodec { hevc, yuv444, epoch } => {
+                w.u8(*hevc as u8).u8(*yuv444 as u8).u32(*epoch);
+            }
         }
         let len = (w.0.len() - start - 4) as u32;
         w.0[start..start + 4].copy_from_slice(&len.to_be_bytes());
@@ -1525,13 +1556,6 @@ impl Msg {
             }
             81 => Msg::VirtualDisplayError { message: r.long_str()? },
             95 => Msg::SetMonitorDpi { monitor_id: r.str()?, dpi_percent: r.u16()? },
-            96 | 97 => {
-                let seq = r.u32()?;
-                if seq == 0 { bail!("zero IME sequence"); }
-                let msg = if tag == 96 { Msg::ImeTapUp { seq } } else { Msg::ImeTarget { seq, field: r.u32()? } };
-                if !r.0.is_empty() { bail!("trailing IME frame bytes"); }
-                msg
-            }
             94 => Msg::VdisplayMemory(match r.u8()? {
                 0 => {
                     let count = r.u8()? as usize;
@@ -1581,6 +1605,14 @@ impl Msg {
             },
             92 => Msg::GamepadDriverInstall,
             93 => Msg::GamepadDriverStatus { status: r.u8()?, error: r.long_str()? },
+            96 => Msg::Unlock { secret: r.str()?, is_pin: r.u8()? != 0, auto: r.u8()? != 0 },
+            97 => Msg::LockState { locked: r.u8()? != 0, can_unlock: r.u8()? != 0 },
+            98 => Msg::UnlockResult { ok: r.u8()? != 0, reason: r.u8()? },
+            99 => Msg::SetCodec {
+                hevc: r.u8()? != 0,
+                yuv444: r.u8()? != 0,
+                epoch: r.u32()?,
+            },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1611,29 +1643,6 @@ mod tests {
         assert!(Msg::decode(&oversized[4..]).is_err());
         assert_eq!(Msg::decode(&hello(vec![spec; 5]).encode()[4..]).unwrap(), hello(vec![spec; 4]));
         assert_eq!(Msg::decode(&hello(vec![]).encode()[4..]).unwrap(), hello(vec![]));
-    }
-
-    #[test]
-    fn ime_wire_contract() {
-        let seq = 0x8123_4567;
-        for (msg, frame) in [
-            (Msg::ImeTapUp { seq }, vec![0, 0, 0, 5, 96, 0x81, 0x23, 0x45, 0x67]),
-            (Msg::ImeTarget { seq, field: 0xfedc_ba98 }, vec![0, 0, 0, 9, 97, 0x81, 0x23, 0x45, 0x67, 0xfe, 0xdc, 0xba, 0x98]),
-            (Msg::ImeTarget { seq, field: 0 }, vec![0, 0, 0, 9, 97, 0x81, 0x23, 0x45, 0x67, 0, 0, 0, 0]),
-        ] {
-            assert_eq!(msg.encode(), frame);
-            let mut body = frame[4..].to_vec();
-            assert_eq!(Msg::decode(&body).unwrap(), msg);
-            for n in 0..body.len() { assert!(Msg::decode(&body[..n]).is_err()); }
-            body.push(0);
-            assert!(Msg::decode(&body).is_err());
-            body.pop();
-            body[1..5].fill(0);
-            assert!(Msg::decode(&body).is_err());
-        }
-        for msg in [Msg::ImeTapUp { seq: 0 }, Msg::ImeTarget { seq: 0, field: 0 }] {
-            assert!(std::panic::catch_unwind(|| msg.encode()).is_err());
-        }
     }
 
     #[test]
@@ -1764,6 +1773,10 @@ mod tests {
             Msg::PrivacyScreenState { on: false, error: String::new(), allowed: false },
             Msg::SetLockOnDisconnect { on: true },
             Msg::SetLockOnDisconnect { on: false },
+            Msg::Unlock { secret: "246810".into(), is_pin: true, auto: true },
+            Msg::LockState { locked: true, can_unlock: true },
+            Msg::UnlockResult { ok: true, reason: UNLOCK_OK },
+            Msg::UnlockResult { ok: false, reason: UNLOCK_STILL_LOCKED },
             Msg::Hello {
                 caps: CAN_HEVC,
                 proof: String::new(),

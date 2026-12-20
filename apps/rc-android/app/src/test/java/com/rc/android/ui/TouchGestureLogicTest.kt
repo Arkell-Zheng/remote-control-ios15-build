@@ -34,11 +34,7 @@ class TouchGestureLogicTest {
         val deltaDts = mutableListOf<Float>()
 
         var braking = false
-        var probe = false
         val callbacks = object : TrackpadCallbacks {
-            override fun confirmedTapUp(nx: Float, ny: Float) {
-                if (probe) events.add("imeUp") else sendMouseButton(0, false)
-            }
             override fun onCancelScrollFling() = braking
             override fun currentCursor(): Pair<Float, Float> = cursorX to cursorY
             override fun sendMouseMove(nx: Float, ny: Float) {
@@ -135,11 +131,7 @@ class TouchGestureLogicTest {
         val pinchSpans = mutableListOf<Pair<Float, Float>>()
         val panFlings = mutableListOf<Offset>()
         var flingCarry: WheelCarry? = null
-        var probe = false
         val callbacks = object : DirectCallbacks {
-            override fun confirmedTapUp(pos: Offset) {
-                if (probe) events.add("imeUp") else sendMouseButton(0, false)
-            }
             override fun onCancelScrollFling() = braking
             override fun zoomScale() = zoom
             override fun onPanFling(velocity: Offset) { panFlings.add(velocity) }
@@ -236,34 +228,6 @@ class TouchGestureLogicTest {
     }
 
     @Test
-    fun confirmedSinglesReplaceOnlyTheirOwnLeftUp() {
-        val pad = FakeTrackpadHost().apply { probe = true }
-        val p = pad.newController()
-        p.onFirstDown(Offset.Zero, 100)
-        p.onPointerUpdate(emptyList(), 130)
-        assertTrue(pad.events.isEmpty())
-        p.onPendingTapTimeout(pad.scheduledToken!!)
-        assertEquals(listOf("rippleL", "move(0.50,0.50)", "L:down", "imeUp", "relMod"), pad.events)
-
-        val direct = FakeDirectHost().apply { probe = true }
-        val d = direct.newController()
-        d.onFirstDown(Offset.Zero, 100)
-        d.onPointerUpdate(emptyList(), 130)
-        assertEquals(1, direct.events.count { it == "imeUp" })
-        assertFalse("L:up" in direct.events)
-        d.onFirstDown(Offset(120f, 120f), 1000)
-        d.onLongPressTimeout()
-        d.onPointerUpdate(emptyList(), 1600)
-        assertTrue("R:up" in direct.events)
-        d.onFirstDown(Offset.Zero, 2000)
-        d.onLongPressTimeout()
-        d.onPointerUpdate(listOf(Offset(50f, 0f)), 2500)
-        d.onPointerUpdate(emptyList(), 2600)
-        assertTrue("L:up" in direct.events)
-        assertEquals(1, direct.events.count { it == "imeUp" })
-    }
-
-    @Test
     fun trackpadSingleTapFlushesAfter180msWithDeferredRipple() {
         val host = FakeTrackpadHost()
         val ctrl = host.newController()
@@ -353,6 +317,23 @@ class TouchGestureLogicTest {
         )
     }
 
+    @Test
+    fun doubleClickLiftIncludesLiftDisplacement() {
+        fun run(lift: Offset): FakeTrackpadHost {
+            val host = FakeTrackpadHost()
+            val ctrl = host.newController()
+            ctrl.onFirstDown(Offset.Zero, 100, 7)
+            ctrl.onPointerUpdate(emptyList(), 140)
+            ctrl.onFirstDown(Offset.Zero, 200, 7)
+            ctrl.onFingerLift(7, lift)
+            ctrl.onPointerUpdate(emptyList(), 230)
+            return host
+        }
+        val stationary = run(Offset.Zero)
+        assertEquals(listOf("L:down", "L:up", "L:down", "L:up"), stationary.events.filter { it.startsWith("L:") })
+        val moved = run(Offset(90f, 0f))
+        assertEquals(listOf("L:down", "L:up"), moved.events.filter { it.startsWith("L:") })
+    }
     @Test
     fun trackpadDoubleTapAndHoldDragNeverSendsDoubleClick() {
         val host = FakeTrackpadHost()

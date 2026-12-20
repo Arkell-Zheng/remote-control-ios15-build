@@ -16,7 +16,7 @@ use windows::Win32::{
 use crate::{proto::Msg, theme};
 
 use super::{
-    HAS_FRAME, PICTURE, RESIZE_WAKE, STATE, WM_APP_CURSOR, WM_APP_FULLSCREEN, WM_APP_GAME_MOUSE,
+    WM_APP_CURSOR, WM_APP_FULLSCREEN, WM_APP_GAME_MOUSE,
     WM_APP_LOCK_KEYS, WM_APP_POINT, active, bump_gamepad_resync, button, captured,
     caption_px, clear_built_cursors, clear_router, clear_window_props, deactivate, fullscreen, game_mouse,
     hand_pointer_in, handle_app_cursor, install_hook, key, lock_keys_pending, mouse_down_outside_picture,
@@ -26,7 +26,7 @@ use super::{
 };
 
 #[cfg(feature = "preview")]
-use super::{PREVIEW_MODE, name, no_display, toggle_fullscreen};
+use super::{name, no_display, toggle_fullscreen};
 
 #[cfg(feature = "preview")]
 fn paint_preview_desktop(hwnd: HWND) {
@@ -87,8 +87,14 @@ fn paint_preview_desktop(hwnd: HWND) {
 }
 
 pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::window::dispatch_ui(hwnd, msg, wparam, lparam, picture_proc_message)
+}
+
+unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     #[cfg(feature = "preview")]
-    if PREVIEW_MODE.load(Ordering::Relaxed) {
+    if win.preview_mode.load(Ordering::Relaxed) {
         match msg {
             WM_PAINT => {
                 paint_preview_desktop(hwnd);
@@ -127,7 +133,7 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
             // A menu, window move or off-picture pointer may have deferred the host hint.
             game_mouse::sync_auto();
             if !game_mouse::active() && active() && !crate::toolbar::has_popup()
-                && !crate::toolbar::has_modal_popup() && let Some(s) = STATE.get()
+                && !crate::toolbar::has_modal_popup() && let Some(s) = win.state.get()
             {
                 s.queue_pointer(mouse_move(hwnd, lparam), None);
             }
@@ -147,7 +153,7 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
                         WM_RBUTTONDOWN => 1u8 << 1,
                         _ => 1u8 << 2,
                     };
-                    super::input::SKIP_UP.set(super::input::SKIP_UP.get() | bit);
+                    native_ctx.input.skip_up.set(native_ctx.input.skip_up.get() | bit);
                     refresh_cursor(hwnd);
                     return LRESULT(0);
                 }
@@ -220,7 +226,7 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
         WM_KILLFOCUS => {
             set_focused(false);
             release_on_focus_loss();
-            super::input::SKIP_UP.set(0);
+            native_ctx.input.skip_up.set(0);
             remove_hook();
             release_mouse_capture();
             refresh_cursor(hwnd);
@@ -233,11 +239,11 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
             if !releasing_capture() {
                 game_mouse::stop("capture changed");
             }
-            if !releasing_capture() && STATE.get().is_some_and(|s| s.input) {
+            if !releasing_capture() && win.state.get().is_some_and(|s| s.input) {
                 send(Msg::ReleaseAll);
                 clear_router();
                 bump_gamepad_resync();
-                super::input::SKIP_UP.set(0);
+                native_ctx.input.skip_up.set(0);
             }
         }
         WM_SETCURSOR => {
@@ -248,7 +254,7 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
         }
         WM_APP_CURSOR => handle_app_cursor(hwnd),
         WM_PAINT => {
-            if !HAS_FRAME.load(Ordering::Acquire) {
+            if !win.has_frame.load(Ordering::Acquire) {
                 unsafe {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
@@ -339,6 +345,11 @@ pub(super) fn invalidate_caption(hwnd: HWND) {
 
 /// The window itself: its title bar, frame and size; the picture has the rest.
 pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::window::dispatch_ui(hwnd, msg, wparam, lparam, wndproc_message)
+}
+
+unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let win = crate::window::current_instance();
     if let Some(r) = crate::toolbar::caption_mouse(hwnd, msg, wparam, lparam) {
         return r;
     }
@@ -426,12 +437,12 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             }
         }
         m if m != 0 && m == super::hotkey_win::wm_reload_hotkeys() => {
-            if super::PROFILE_HASH.get().copied() == Some(lparam.0 as usize) {
+            if win.profile.identity.get().map(|p| p.0) == Some(lparam.0 as usize) {
                 super::reload_hotkeys();
             }
         }
         m if m != 0 && m == super::hotkey_win::wm_boss_set() => {
-            if super::PROFILE_HASH.get().copied() == Some(lparam.0 as usize) && wparam.0 <= 1 {
+            if win.profile.identity.get().map(|p| p.0) == Some(lparam.0 as usize) && wparam.0 <= 1 {
                 super::refresh_boss_available();
                 super::sync_boss_window(hwnd, wparam.0 != 0);
             }
@@ -456,7 +467,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             crate::toolbar::follow();
             crate::quality::follow_window(hwnd);
             game_mouse::sync_lock_notice();
-            let cb = RESIZE_WAKE.lock().unwrap().clone();
+            let cb = win.resize_wake.lock().unwrap().clone();
             if let Some(f) = cb {
                 f();
             }
@@ -505,18 +516,23 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             crate::toolbar::refresh();
             crate::quality::follow_window(hwnd);
         }
+        super::WM_APP_REVEAL => super::reveal_on_ui(hwnd),
         WM_DESTROY => {
+            if win.state.get().is_some_and(|s| s.focused.load(Ordering::Acquire)) { release_on_focus_loss(); }
+            release_mouse_capture();
             game_mouse::reset("window closed");
             set_focused(false);
-            save_current_window_pref(hwnd);
+            if super::ui_ctx().local.pending_reveal.get().is_none() { save_current_window_pref(hwnd); }
             super::set_boss_window_prop(hwnd, false);
             super::hotkey_win::clear_window_profile(hwnd);
             clear_window_props(hwnd);
             remove_hook();
-            *RESIZE_WAKE.lock().unwrap() = None;
-            PICTURE.store(0, Ordering::Relaxed);
+            *win.resize_wake.lock().unwrap() = None;
+            win.picture.store(0, Ordering::Release);
+            win.window.store(0, Ordering::Release);
+            super::cursor_state::clear_cursor_wake();
             clear_built_cursors();
-            if let Some(s) = STATE.get() {
+            if let Some(s) = win.state.get() {
                 s.closed.store(true, Ordering::SeqCst);
             }
             unsafe { PostQuitMessage(0) };

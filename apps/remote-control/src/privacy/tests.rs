@@ -587,7 +587,7 @@ fn issue68_swapped_primary_blocks_passive_restore_and_explains_local_recovery_wi
                 |rollback| { assert!(!rollback); samples += 1; Some(validate().is_ok()) }, || {}).unwrap_err();
             assert_eq!(samples, if temp { 0 } else { 20 });
             let msg = err.to_string();
-            assert!(msg.contains("被控机大厅") && msg.contains("设置 → 虚拟屏"));
+            assert!(msg.contains("被控机大厅") && msg.contains("插件 → 虚拟显示器"));
             let (_, after_restore) = msg.split_once("「恢复显示布局」").unwrap();
             assert!(after_restore.contains("若仍失败，请核对所有屏幕，确认布局正常后再点击「接受当前布局」"));
             assert!(msg.contains("Restore display layout") && msg.contains("Accept current layout"));

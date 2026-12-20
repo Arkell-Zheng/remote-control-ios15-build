@@ -30,22 +30,20 @@ struct WindowPref {
 const MIN_SAVED_WIN_W: i32 = 320;
 const MIN_SAVED_WIN_H: i32 = 240;
 
-struct PlacementState {
+pub(super) struct PlacementState {
     pref_device: Mutex<Option<String>>,
     /// Where the window was before it filled its display.
     full_wp: Mutex<Option<WINDOWPLACEMENT>>,
 }
 
 impl PlacementState {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self { pref_device: Mutex::new(None), full_wp: Mutex::new(None) }
     }
 }
 
-static PLACEMENT: PlacementState = PlacementState::new();
-
 fn window_pref_path() -> PathBuf {
-    crate::net::default_key_path().with_file_name("window.txt")
+    crate::quality::current().prefs.with_file_name("window.txt")
 }
 
 fn active_window_pref_device() -> Option<String> {
@@ -163,8 +161,9 @@ fn clamp_pref_to_nearest_monitor(pref: WindowPref) -> RECT {
 }
 
 pub(super) fn resolve_initial_placement(default_w: i32, default_h: i32) -> (i32, i32, i32, i32, bool, bool) {
+    let win = crate::window::current_instance();
     let pref_device = active_window_pref_device();
-    *PLACEMENT.pref_device.lock().unwrap_or_else(|e| e.into_inner()) = pref_device.clone();
+    *win.placement.pref_device.lock().unwrap_or_else(|e| e.into_inner()) = pref_device.clone();
     let saved_pref = pref_device.as_deref().and_then(load_window_pref);
     if let Some(pref) = saved_pref {
         let clamped = clamp_pref_to_nearest_monitor(pref);
@@ -182,9 +181,10 @@ pub(super) fn resolve_initial_placement(default_w: i32, default_h: i32) -> (i32,
 }
 
 pub(super) fn save_current_window_pref(hwnd: HWND) {
-    let full_wp = PLACEMENT.full_wp.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let win = crate::window::current_instance();
+    let full_wp = win.placement.full_wp.lock().unwrap_or_else(|e| e.into_inner()).take();
     let is_fullscreen = full_wp.is_some();
-    let Some(device) = PLACEMENT.pref_device.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let Some(device) = win.placement.pref_device.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
     let wp = if let Some(saved_wp) = full_wp {
@@ -328,7 +328,8 @@ pub fn initial_client_size(stream: (u32, u32)) -> (u32, u32) {
 }
 
 pub fn fullscreen() -> bool {
-    PLACEMENT.full_wp.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    let win = crate::window::current_instance();
+    win.placement.full_wp.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// The window fills its display without a frame, or gets its frame back.
@@ -348,7 +349,8 @@ pub fn toggle_fullscreen() {
 }
 
 pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
-    let before = PLACEMENT.full_wp.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let win = crate::window::current_instance();
+    let before = win.placement.full_wp.lock().unwrap_or_else(|e| e.into_inner()).take();
     let visible = if super::boss_hidden() { WINDOW_STYLE(0) } else { WS_VISIBLE };
     unsafe {
         match before {
@@ -364,7 +366,7 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
                 let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
                 let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
                 let r = mi.rcMonitor;
-                *PLACEMENT.full_wp.lock().unwrap_or_else(|e| e.into_inner()) = Some(wp);
+                *win.placement.full_wp.lock().unwrap_or_else(|e| e.into_inner()) = Some(wp);
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN | visible).0 as isize);
                 let _ = SetWindowPos(
                     hwnd,

@@ -105,8 +105,6 @@ import java.lang.ref.WeakReference
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.util.UUID
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -116,6 +114,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.update
 import org.json.JSONArray
+import com.rc.android.model.EasyTierOp
+import com.rc.android.model.EasyTierRoom
+import com.rc.android.model.EasyTierState
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -123,6 +124,19 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+internal data class EasyTierPublicPeer(
+    val labelZh: String,
+    val labelEn: String,
+    val url: String,
+)
+
+internal val EASYTIER_PUBLIC_PEERS = listOf(
+    EasyTierPublicPeer("浙江电信", "ZJ Telecom", "tcp://ros.scpsl.com.cn:11010"),
+    EasyTierPublicPeer("张家口", "Zhangjiakou", "tcp://boi.de5.net:11010"),
+    EasyTierPublicPeer("厦门唯爱", "Xiamen", "tcp://easytier.weiai.org.cn:11010"),
+    EasyTierPublicPeer("海波", "Haibo", "tcp://225284.xyz:11010"),
+)
 
 internal data class PendingFiles(
     val batch: String, val count: Int, val bytes: Long, val confirm: Boolean,
@@ -284,8 +298,6 @@ internal fun RcUiState.withDecodedFrame(activeToken: Long, frameToken: Long, wid
     if (frameToken != activeToken) this
     else copy(hasFirstFrame = true, streamMeta = streamMeta.copy(width = width, height = height))
 
-data class ImeTargetEvent(val seq: Long, val field: Long)
-
 class RcViewModel : ViewModel(), NativeCallback {
     private val _ui = MutableStateFlow(RcUiState())
     val ui: StateFlow<RcUiState> = _ui.asStateFlow()
@@ -379,24 +391,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val pendingLiveVolume = AtomicInteger(-1)
     private val pendingLiveHostVolume = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
-    private val imeTargetEvents = MutableSharedFlow<ImeTargetEvent>()
-    val imeTargets = imeTargetEvents.asSharedFlow()
-
-    // Called on the UI thread only. Zero is reserved for the viewer's local route reset.
-    fun sendImeTapUp(): Long? {
-        val st = _ui.value
-        if (!appInForeground || st.layer != AppLayer.Fullscreen || st.sessionPhase != SessionPhase.Connected) return null
-        imeSeq = if (imeSeq == 0xffff_ffffL) 1L else imeSeq + 1
-        RcNative.nativeImeTapUp(sessionGen.get(), imeSeq)
-        return imeSeq
-    }
-
-    override fun onImeTarget(sessionToken: Long, seq: Long, field: Long) {
-        if (sessionGen.get() != sessionToken) return
-        viewModelScope.launch(Dispatchers.Main.immediate) {
-            if (sessionGen.get() == sessionToken) imeTargetEvents.emit(ImeTargetEvent(seq, field))
-        }
-    }
 
     private var clipboardSync: ClipboardSyncManager? = null
 
@@ -782,13 +776,25 @@ class RcViewModel : ViewModel(), NativeCallback {
         onDecodeError = { token, msg ->
             mainHandler.post { if (sessionGen.get() == token) showToast(msg) }
         },
+        onHevcInitFailed = { token ->
+            sessionCtrlExecutor.execute {
+                if (sessionGen.get() == token && !RcNative.nativeFallbackToH264(token)) {
+                    mainHandler.post {
+                        if (sessionGen.get() == token) showToast(resolveRcStrings(ui.value.appLanguage).hevcRetryConnection)
+                    }
+                }
+            }
+        },
     )
 
     private var gamepadController: GamepadController? = null
+    @Volatile
+    private var autoUnlockSent: Boolean = false
 
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
         appContext = appCtx
+        _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(appCtx)) }
         if (gamepadController == null) {
             gamepadController = GamepadController(
                 context = appCtx,
@@ -866,6 +872,12 @@ class RcViewModel : ViewModel(), NativeCallback {
                 _ui.update { it.copy(initError = err) }
                 return@execute
             }
+            val roomCode = sp.getString("et_room", "").orEmpty()
+            val room = if (roomCode.isEmpty()) null else decodeRoom(roomCode)
+            val installed = EasyTierPluginInstaller.installed(appCtx.filesDir)
+            val enabled = installed && room != null && sp.getBoolean("et_enabled", false)
+            RcNative.nativeSetEasyTier(if (enabled) roomCode else "")
+            _ui.update { it.copy(easyTier = EasyTierState(installed, enabled, room = room)) }
             RcNative.nativeSetSelfForm(selfForm)
             val nativeRate = runCatching {
                 AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
@@ -1180,6 +1192,95 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.nativeRenameDevice(idHex, cleaned) }
     }
 
+    fun decodeRoom(code: String): EasyTierRoom? {
+        val decoded = RcNative.nativeDecodeRoom(code)
+        if (decoded.isEmpty()) return null
+        val json = JSONObject(decoded)
+        val p = json.getJSONArray("p")
+        return EasyTierRoom(json.getString("n"), json.getString("s"), List(p.length()) { p.getString(it) })
+    }
+
+    fun saveRoom(room: EasyTierRoom, enable: Boolean): Boolean {
+        val ctx = appContext ?: return false
+        val normalized = room.copy(
+            name = room.name.trim(),
+            peers = room.peers.map(String::trim).filter(String::isNotEmpty).distinct(),
+        )
+        val json = JSONObject().put("n", normalized.name).put("s", normalized.password)
+            .put("p", org.json.JSONArray(normalized.peers)).toString()
+        val code = "rcet1:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray())
+        val valid = decodeRoom(code) != null
+        val prefs = ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+        if (!enable) {
+            if (!RcNative.nativeSetEasyTier("")) return false
+            prefs.edit().apply {
+                if (valid) putString("et_room", code)
+                putBoolean("et_enabled", false)
+            }.apply()
+            _ui.update { it.copy(easyTier = it.easyTier.copy(enabled = false, room = if (valid) normalized else it.easyTier.room)) }
+            return true
+        }
+        if (!valid) return false
+        prefs.edit().putString("et_room", code).apply()
+        if (EasyTierPluginInstaller.installed(ctx.filesDir)) {
+            if (!RcNative.nativeSetEasyTier(code)) return false
+            prefs.edit().putBoolean("et_enabled", true).apply()
+            _ui.update { it.copy(easyTier = it.easyTier.copy(installed = true, enabled = true, room = normalized)) }
+            return true
+        }
+        if (_ui.value.easyTier.busy) return true
+        _ui.update { it.copy(easyTier = it.easyTier.copy(op = EasyTierOp.Installing, error = null, room = normalized)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                EasyTierPluginInstaller.install(ctx.filesDir)
+                check(RcNative.nativeSetEasyTier(code))
+                prefs.edit().putBoolean("et_enabled", true).apply()
+                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = true, enabled = true, op = EasyTierOp.Idle, error = null, room = normalized)) }
+            } catch (e: Exception) {
+                prefs.edit().putBoolean("et_enabled", false).apply()
+                val exists = EasyTierPluginInstaller.installed(ctx.filesDir)
+                val msg = if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
+                    "EasyTier download or verification failed." else "EasyTier 插件下载或校验失败，请检查网络。"
+                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = exists, enabled = false, op = EasyTierOp.Idle, error = msg)) }
+                showToast(msg)
+            }
+        }
+        return true
+    }
+
+    fun installRoomPlugin(install: Boolean) {
+        val ctx = appContext ?: return
+        if (_ui.value.easyTier.busy) return
+        val op = if (install) EasyTierOp.Installing else EasyTierOp.Uninstalling
+        _ui.update { it.copy(easyTier = it.easyTier.copy(op = op, error = null)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (install) {
+                    EasyTierPluginInstaller.install(ctx.filesDir)
+                    showToast(if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
+                        "EasyTier plugin installed" else "EasyTier 插件已安装")
+                } else {
+                    check(RcNative.nativeSetEasyTier(""))
+                    ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).edit().putBoolean("et_enabled", false).apply()
+                    _ui.update { it.copy(easyTier = it.easyTier.copy(enabled = false)) }
+                    EasyTierPluginInstaller.uninstall(ctx.filesDir)
+                    showToast(if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
+                        "EasyTier plugin uninstalled" else "EasyTier 插件已卸载")
+                }
+            } catch (e: Exception) {
+                val msg = if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
+                    if (install) "EasyTier download or verification failed." else "EasyTier uninstall failed."
+                else
+                    if (install) "EasyTier 插件下载或校验失败，请检查网络。" else "EasyTier 插件卸载失败。"
+                _ui.update { it.copy(easyTier = it.easyTier.copy(error = msg)) }
+                showToast(msg)
+            } finally {
+                val exists = EasyTierPluginInstaller.installed(ctx.filesDir)
+                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = exists, op = EasyTierOp.Idle)) }
+            }
+        }
+    }
+
     /** `url` = "" clears the primary relay. */
     fun setPrimaryRelay(url: String) {
         ioExecutor.execute { RcNative.nativeSetPrimaryRelay(url) }
@@ -1275,6 +1376,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHeightPx: Int,
         screenHz: Int = 60,
     ) {
+        autoUnlockSent = false
         val gen = beginSessionGeneration()
         clipboardSync?.session(null)
         decoder.resetSession(gen)
@@ -1305,7 +1407,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         _hostCursor.value = HostCursor()
         val initRelayOnly = devQuality.relayOnly
         sessionCtrlExecutor.execute {
+            val supportsHevc = VideoDecoder.supportsHevcDecoding()
             if (sessionGen.get() != gen) return@execute
+            RcNative.nativeSetHevcSupported(supportsHevc)
             val err = RcNative.nativeConnect(
                 device.id,
                 initFitW,
@@ -1892,12 +1996,13 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun handleMouseForwardKey(isDown: Boolean, isRepeat: Boolean, nowMs: Long): Boolean =
         externalMouseState.handleMouseForwardKey(isDown, isRepeat, nowMs, ::sendMouseButton)
 
+    private fun nativeTouchAllowed(st: RcUiState) = st.hostSupportsMultiTouch && appInForeground &&
+        st.sessionPhase == SessionPhase.Connected && confirmedTouchMonitor >= 0 && confirmedTouchMonitor == st.currentMonitorIndex &&
+        st.nativeMultiTouch && st.touchMode == TouchMode.Direct && st.layer == AppLayer.Fullscreen
+
     fun sendTouchFrame(words: IntArray) {
         val st = _ui.value
-        if (!st.hostSupportsMultiTouch) return
-        if (words.isNotEmpty() &&
-            (!appInForeground || st.sessionPhase != SessionPhase.Connected || confirmedTouchMonitor != st.currentMonitorIndex ||
-             !st.nativeMultiTouch || st.touchMode != TouchMode.Direct || st.layer != AppLayer.Fullscreen)) return
+        if (!st.hostSupportsMultiTouch || (words.isNotEmpty() && !nativeTouchAllowed(st))) return
         RcNative.nativeSendTouchFrame(words)
     }
 
@@ -2161,6 +2266,50 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun sendText(text: String) {
         if (text.isNotEmpty()) {
             RcNative.nativeSendText(text)
+        }
+    }
+
+    fun saveUnlockCredential(hostId: String, secret: String, isPin: Boolean, auto: Boolean): Boolean {
+        val ctx = appContext ?: return false
+        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+        val ok = UnlockVault.save(ctx, hostId, secret, isPin, auto)
+        if (ok) {
+            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+            showToast(if (en) "Unlock credential saved securely" else "已加密保存解锁凭据")
+        } else {
+            showToast(if (en) "Failed to save unlock credential" else "保存解锁凭据失败")
+        }
+        return ok
+    }
+
+    fun setUnlockAuto(hostId: String, auto: Boolean) {
+        val ctx = appContext ?: return
+        if (UnlockVault.setAuto(ctx, hostId, auto)) {
+            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+        }
+    }
+
+    fun clearUnlockCredential(hostId: String) {
+        val ctx = appContext ?: return
+        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+        if (UnlockVault.remove(ctx, hostId)) {
+            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+            showToast(if (en) "Unlock credential cleared" else "已清除解锁凭据")
+        }
+    }
+
+    fun requestManualUnlock() {
+        val ctx = appContext ?: return
+        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+        val devId = _ui.value.activeDevice?.id ?: return
+        val entry = UnlockVault.decrypt(ctx, devId)
+        if (entry == null) {
+            showToast(if (en) "No unlock credential saved for this device" else "尚未为该设备保存解锁凭据")
+            return
+        }
+        val (secret, meta) = entry
+        sessionCtrlExecutor.execute {
+            RcNative.nativeSendUnlock(secret, meta.isPin, false)
         }
     }
 
@@ -2716,6 +2865,47 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    override fun onLockState(sessionToken: Long, locked: Boolean, canUnlock: Boolean) {
+        if (sessionGen.get() != sessionToken) return
+        _ui.update {
+            if (sessionGen.get() != sessionToken) it
+            else it.copy(remoteLocked = locked, remoteCanUnlock = canUnlock)
+        }
+        if (!locked) {
+            autoUnlockSent = false
+            return
+        }
+        if (canUnlock && !autoUnlockSent) {
+            val ctx = appContext ?: return
+            val devId = _ui.value.activeDevice?.id ?: return
+            val entry = UnlockVault.decrypt(ctx, devId) ?: return
+            val (secret, meta) = entry
+            if (meta.auto) {
+                autoUnlockSent = true
+                sessionCtrlExecutor.execute {
+                    if (sessionGen.get() == sessionToken) {
+                        RcNative.nativeSendUnlock(secret, meta.isPin, true)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {
+        if (sessionGen.get() != sessionToken) return
+        if (!ok) {
+            val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+            val msg = when (reason) {
+                2 -> if (en) "Remote auto-unlock is disabled on host" else "被控端未开启允许远程自动解锁"
+                3 -> if (en) "Unlock rate-limited, try again shortly" else "解锁尝试过于频繁，请稍后重试"
+                4 -> if (en) "Lock screen did not respond in time" else "等待锁屏输入框超时"
+                5 -> if (en) "Unlock failed — check your PIN or password" else "自动解锁未成功，请核对 PIN 或密码"
+                else -> if (en) "Unlock failed" else "远程解锁失败"
+            }
+            mainHandler.post { if (sessionGen.get() == sessionToken) showToast(msg) }
+        }
+    }
+
     override fun onVdisplayPref(sessionToken: Long, prefJson: String) {
         if (sessionGen.get() != sessionToken) return
         val o = runCatching { JSONObject(prefJson) }.getOrNull() ?: return
@@ -3036,7 +3226,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     companion object {
-        private var imeSeq = 0L // Main thread; survives ViewModel replacement in this process.
         // The Rust queue and its staging files survive activity teardown within this process.
         @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
         private val fileIo = Dispatchers.IO.limitedParallelism(2)

@@ -11,7 +11,7 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 #[cfg(feature = "wayland-host")]
 use tokio::sync::mpsc;
 #[cfg(feature = "wayland-host")]
-use crate::host::{ClipboardWrite, Frame, Input, InputGate, LocalClip};
+use crate::host::{CaptureSink, ClipboardWrite, Input, InputGate, LocalClip};
 
 #[cfg(feature = "wayland-host")]
 #[path = "capture.rs"]
@@ -277,7 +277,7 @@ pub(crate) async fn unlocked() -> Result<bool> {
 #[cfg(feature = "wayland-host")]
 struct Job {
     gate: InputGate,
-    frames: mpsc::Sender<Frame>,
+    frames: std::rc::Rc<CaptureSink>,
     input: mpsc::Receiver<Input>,
     clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
     outbound: Option<mpsc::Sender<LocalClip>>,
@@ -309,7 +309,7 @@ impl Job {
 #[cfg(feature = "wayland-host")]
 pub(crate) fn run(
     control: bool,
-    frames: mpsc::Sender<Frame>,
+    frames: CaptureSink,
     input: mpsc::Receiver<Input>,
     stopped: Arc<AtomicBool>,
     clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
@@ -317,7 +317,7 @@ pub(crate) fn run(
     gate: InputGate,
 ) -> Result<()> {
     let outbound = clipboard.is_some().then_some(local_clip_tx);
-    let mut job = Job { gate, frames, input, clipboard, outbound, stopped };
+    let mut job = Job { gate, frames: std::rc::Rc::new(frames), input, clipboard, outbound, stopped };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = rt.block_on(async {
         ensure!(!control || desktop_is("GNOME") || desktop_is("KDE"), "this Wayland desktop supports view-only sharing");
@@ -336,7 +336,8 @@ mod tests {
 
     #[test]
     fn revocation_discards_pending_input_and_clipboard_requests() {
-        let (frames, _) = mpsc::channel(1);
+        let (sender, _) = mpsc::channel(1);
+        let frames = std::rc::Rc::new(CaptureSink::new(sender, || false).0);
         let (tx, input) = mpsc::channel(1);
         let (clipboard, rx) = mpsc::channel(1);
         let (outbound, mut requests) = mpsc::channel(1);

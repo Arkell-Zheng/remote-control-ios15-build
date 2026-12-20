@@ -2,7 +2,6 @@
 //! and dedicated PCM16 output worker for viewer controllers.
 
 use std::{
-    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
@@ -14,7 +13,9 @@ use std::{
 use bytes::Bytes;
 use iroh::endpoint::RecvStream;
 use rc_audio::{
-    CODEC_OPUS, CODEC_PCM24, Decoder, FRAME_SAMPLES, JitterCtrl, SAMPLE_RATE, pcm24_samples, normalize_lossless_rate, volume_gain,
+    AudioPlayout, CODEC_OPUS, CODEC_PCM24, DecodedFrame, IdleAction, PlayoutPacket, PushEvent,
+    SAMPLE_RATE, apply_gain_ramp, gain_step_15ms, next_gain, normalize_lossless_rate,
+    pcm24_samples, volume_gain,
 };
 use rc_proto::proto::{AudioCfg, HOST_VOL_UNCHANGED};
 use serde::{Deserialize, Serialize};
@@ -256,12 +257,6 @@ async fn read_lossless_packet(r: &mut RecvStream) -> Option<AudioPacket> {
     }
 }
 
-struct PendingPkt {
-    codec: u8,
-    ch: u8,
-    payload: Bytes,
-}
-
 fn drain_rx(rx: &Receiver<AudioPacket>, slot_freed: &tokio::sync::Notify) -> bool {
     let mut drained = false;
     loop {
@@ -278,38 +273,12 @@ fn drain_rx(rx: &Receiver<AudioPacket>, slot_freed: &tokio::sync::Notify) -> boo
     }
 }
 
-/// Applies smoothly ramped volume gain in-place (15 ms full-scale ramp) so volume
-/// changes, resume, and format transitions never click or pop.
-fn apply_gain_ramp(samples: &mut [f32], ch: usize, rate: u32, cur_gain: &mut f32, target_gain: f32) {
-    if ch == 0 || (*cur_gain == 1.0 && target_gain == 1.0) {
-        return;
-    }
-    let gain_step = 1.0 / (rate as f32 * 0.015).max(1.0);
-    for frame in samples.chunks_exact_mut(ch) {
-        let g = next_gain(cur_gain, target_gain, gain_step);
-        for s in frame {
-            *s *= g;
-        }
-    }
-}
-
-fn next_gain(gain: &mut f32, target: f32, step: f32) -> f32 {
-    if (*gain - target).abs() <= step {
-        *gain = target;
-    } else if *gain < target {
-        *gain += step;
-    } else {
-        *gain -= step;
-    }
-    *gain
-}
-
 fn pcm24_to_pcm16(bytes: &[u8], ch: usize, rate: u32, gain: &mut f32, target: f32, out: &mut Vec<u8>) -> usize {
     let frames = bytes.chunks_exact(ch * 3);
     let n = frames.len();
     out.clear();
     out.reserve(n * ch * 2);
-    let step = 1.0 / (rate as f32 * 0.015).max(1.0);
+    let step = gain_step_15ms(rate);
     for frame in frames {
         let g = next_gain(gain, target, step);
         for s in pcm24_samples(frame) { out.extend_from_slice(&pcm16(s * g)); }
@@ -352,66 +321,22 @@ fn run_audio_worker(
     on_rate_changed: Arc<dyn Fn(u32) + Send + Sync>,
     session_token: u64,
 ) {
-    let Ok(mut decoder) = Decoder::new(2) else {
+    let Ok(mut playout) = AudioPlayout::new(true) else {
         tracing::warn!("failed to initialize Opus decoder");
         return;
     };
 
-    let mut pending: BTreeMap<i64, PendingPkt> = BTreeMap::new();
-    let mut decode_buf = vec![0.0f32; FRAME_SAMPLES * 2];
     let mut pcm16_out: Vec<u8> = Vec::new();
-
-    let mut last_rx: Option<(u16, i64)> = None;
-    let mut expected_seq: Option<i64> = None;
-    let mut last_rx_at: Option<Instant> = None;
-    let mut active_rate: u32 = SAMPLE_RATE;
-    let mut active_ch: u8 = 2;
-    let mut cur_codec: u8 = CODEC_OPUS;
-    let mut jitter = JitterCtrl::new();
-    let mut primed = false;
-    let mut first_pending_at: Option<Instant> = None;
-    let mut underrun_armed = false;
     let mut playout_end: Option<Instant> = None;
     let mut cur_gain: f32 = 0.0;
     // A packet the wait at the end of the loop already took off the channel.
     let mut next_pkt: Option<AudioPacket> = None;
 
-    let reset_state = |pending: &mut BTreeMap<i64, PendingPkt>,
-                       last_rx: &mut Option<(u16, i64)>,
-                       expected_seq: &mut Option<i64>,
-                       last_rx_at: &mut Option<Instant>,
-                       primed: &mut bool,
-                       first_pending_at: &mut Option<Instant>,
-                       underrun_armed: &mut bool,
-                       playout_end: &mut Option<Instant>,
-                       cur_gain: &mut f32,
-                       jitter: &mut JitterCtrl| {
-        pending.clear();
-        *last_rx = None;
-        *expected_seq = None;
-        *last_rx_at = None;
-        *primed = false;
-        *first_pending_at = None;
-        *underrun_armed = false;
-        *playout_end = None;
-        *cur_gain = 0.0;
-        jitter.reset_stream();
-    };
-
     while !stop.load(Ordering::Relaxed) {
         if runtime.take_reset() {
-            reset_state(
-                &mut pending,
-                &mut last_rx,
-                &mut expected_seq,
-                &mut last_rx_at,
-                &mut primed,
-                &mut first_pending_at,
-                &mut underrun_armed,
-                &mut playout_end,
-                &mut cur_gain,
-                &mut jitter,
-            );
+            playout.reset();
+            playout_end = None;
+            cur_gain = 0.0;
         }
 
         let active = runtime.is_enabled() && !runtime.is_away();
@@ -419,18 +344,9 @@ fn run_audio_worker(
             if !drain_rx(&rx, &runtime.slot_freed) {
                 break;
             }
-            reset_state(
-                &mut pending,
-                &mut last_rx,
-                &mut expected_seq,
-                &mut last_rx_at,
-                &mut primed,
-                &mut first_pending_at,
-                &mut underrun_armed,
-                &mut playout_end,
-                &mut cur_gain,
-                &mut jitter,
-            );
+            playout.reset();
+            playout_end = None;
+            cur_gain = 0.0;
             // Nothing plays: sleep until the next packet (or the session's end);
             // a packet carried over from before is dropped with the rest.
             match rx.recv() {
@@ -457,127 +373,40 @@ fn run_audio_worker(
             };
             match got {
                 Ok(pkt) => {
-                    let (pkt_codec, pkt_seq, pkt_ch, pkt_rate, pkt_payload, is_redundant) =
-                        match pkt {
-                            AudioPacket::Opus {
-                                seq,
-                                ch,
-                                payload,
-                                is_redundant,
-                            } => (CODEC_OPUS, seq, ch.clamp(1, 2), SAMPLE_RATE, payload, is_redundant),
-                            AudioPacket::Pcm24 {
-                                seq,
-                                ch,
-                                rate,
-                                payload,
-                            } => (
-                                CODEC_PCM24,
-                                seq,
-                                ch.clamp(1, 2),
-                                normalize_lossless_rate(rate),
-                                payload,
-                                false,
-                            ),
-                        };
-
-                    let now = Instant::now();
-                    if pending.is_empty()
-                        && last_rx_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(250))
-                    {
-                        expected_seq = None;
-                        last_rx = None;
-                        primed = false;
-                        first_pending_at = None;
-                        underrun_armed = false;
-                        playout_end = None;
-                        cur_gain = 0.0;
-                        jitter.reset_stream();
-                    }
-                    last_rx_at = Some(now);
-
-                    // Drop stale in-flight packets from the previous codec so Opus <-> PCM24
-                    // transitions never ping-pong and flush the playback queue.
-                    if pkt_codec != cur_codec
-                        && let Some((prev_u16, _)) = last_rx
-                        && (pkt_seq.wrapping_sub(prev_u16) as i16) <= 0
-                    {
-                        continue;
-                    }
-
-                    // Format/codec change: reset stream state and ramp in smoothly.
-                    if pkt_codec != cur_codec || pkt_rate != active_rate || pkt_ch != active_ch {
-                        cur_codec = pkt_codec;
-                        active_ch = pkt_ch;
-                        if pkt_rate != active_rate {
-                            active_rate = pkt_rate;
-                            if runtime.set_active_rate_hz(active_rate) {
-                                on_rate_changed(active_rate);
-                            }
-                        }
-                        pending.clear();
-                        last_rx = None;
-                        expected_seq = None;
-                        primed = false;
-                        first_pending_at = Some(now);
-                        underrun_armed = false;
-                        playout_end = None;
-                        cur_gain = 0.0;
-                        jitter.reset_stream();
-                    }
-
-                    let u_seq = match last_rx {
-                        None => {
-                            last_rx = Some((pkt_seq, pkt_seq as i64));
-                            pkt_seq as i64
-                        }
-                        Some((prev_u16, prev_u)) => {
-                            let diff = pkt_seq.wrapping_sub(prev_u16) as i16 as i64;
-                            let val = prev_u + diff;
-                            if diff > 0 {
-                                last_rx = Some((pkt_seq, val));
-                            }
-                            val
-                        }
+                    let pkt = match pkt {
+                        AudioPacket::Opus { seq, ch, payload, is_redundant } => PlayoutPacket {
+                            codec: CODEC_OPUS,
+                            seq,
+                            ch: ch.clamp(1, 2),
+                            rate: SAMPLE_RATE,
+                            payload,
+                            is_redundant,
+                        },
+                        AudioPacket::Pcm24 { seq, ch, rate, payload } => PlayoutPacket {
+                            codec: CODEC_PCM24,
+                            seq,
+                            ch: ch.clamp(1, 2),
+                            rate: normalize_lossless_rate(rate),
+                            payload,
+                            is_redundant: false,
+                        },
                     };
-
-                    match expected_seq {
-                        None => {
-                            expected_seq = Some(u_seq);
-                            primed = false;
-                            first_pending_at = Some(now);
-                            jitter.reset_stream();
-                        }
-                        Some(e) if (u_seq - e).abs() > 100 => {
-                            pending.clear();
-                            expected_seq = Some(u_seq);
-                            primed = false;
-                            first_pending_at = Some(now);
-                            underrun_armed = false;
+                    let now = Instant::now();
+                    match playout.push_packet(pkt, now, true) {
+                        PushEvent::None => {}
+                        PushEvent::RateChanged(new_rate) => {
+                            if runtime.set_active_rate_hz(new_rate) {
+                                on_rate_changed(new_rate);
+                            }
                             playout_end = None;
                             cur_gain = 0.0;
-                            jitter.reset_stream();
                         }
-                        _ => {}
-                    }
-
-                    if underrun_armed && !is_redundant {
-                        jitter.on_jitter_event(now);
-                        underrun_armed = false;
-                    }
-
-                    if let Some(e) = expected_seq {
-                        if u_seq >= e {
-                            pending.entry(u_seq).or_insert(PendingPkt {
-                                codec: pkt_codec,
-                                ch: pkt_ch,
-                                payload: pkt_payload,
-                            });
-                            if !primed && first_pending_at.is_none() {
-                                first_pending_at = Some(now);
-                            }
-                        } else if !is_redundant {
-                            // Historical RED copies for already-played frames must NOT inflate JitterCtrl.
-                            jitter.on_jitter_event(now);
+                        PushEvent::StaleReset
+                        | PushEvent::CodecChanged
+                        | PushEvent::ChannelChanged(_)
+                        | PushEvent::SeqJump => {
+                            playout_end = None;
+                            cur_gain = 0.0;
                         }
                     }
                 }
@@ -587,30 +416,10 @@ fn run_audio_worker(
         }
 
         let now = Instant::now();
-        jitter.tick(now);
+        playout.tick_and_prime(now);
+        let playout_ceiling_ms = playout.target_ms() + PLAYOUT_HEADROOM_MS;
 
-        let frame_ms = if cur_codec == CODEC_PCM24 { 10 } else { 20 };
-        let (prime_packets, prime_timeout) = jitter.prime_params(frame_ms);
-        let max_pending = jitter.max_pending(cur_codec);
-        let playout_ceiling_ms = jitter.target_ms() + PLAYOUT_HEADROOM_MS;
-
-        if !primed
-            && !pending.is_empty()
-            && (pending.len() >= prime_packets
-                || first_pending_at.is_some_and(|t| t.elapsed() >= prime_timeout))
-        {
-            primed = true;
-        }
-
-        if primed {
-            while pending.len() > max_pending {
-                if let Some((&k, _)) = pending.first_key_value() {
-                    pending.remove(&k);
-                    expected_seq = Some(k + 1);
-                    jitter.clear_gap();
-                }
-            }
-
+        if playout.is_primed() {
             let mut emitted_any = false;
             loop {
                 if stop.load(Ordering::Relaxed) || !runtime.is_enabled() || runtime.is_away() {
@@ -623,86 +432,55 @@ fn run_audio_worker(
                     break;
                 }
 
-                let Some(exp) = expected_seq else { break };
                 let target_gain = volume_gain(runtime.volume());
-
-                if let Some(pkt) = pending.remove(&exp) {
-                    jitter.clear_gap();
-                    let ch = pkt.ch as usize;
-                    if pkt.codec == CODEC_PCM24 {
-                        let n_frames = pcm24_to_pcm16(&pkt.payload, ch, active_rate, &mut cur_gain, target_gain, &mut pcm16_out);
+                let Some(frame) = playout.next_frame(now, buffered_ms) else {
+                    break;
+                };
+                match frame {
+                    DecodedFrame::Pcm24 { ch, rate, payload } => {
+                        let n_frames = pcm24_to_pcm16(
+                            &payload,
+                            ch as usize,
+                            rate,
+                            &mut cur_gain,
+                            target_gain,
+                            &mut pcm16_out,
+                        );
                         if n_frames > 0 {
-                            cb.on_audio_pcm(session_token, active_rate as i32, pkt.ch as i32, &pcm16_out);
-                            let dur = Duration::from_secs_f64(n_frames as f64 / active_rate as f64);
+                            cb.on_audio_pcm(session_token, rate as i32, ch as i32, &pcm16_out);
+                            let dur = Duration::from_secs_f64(n_frames as f64 / rate as f64);
                             let base = playout_end.filter(|&t| t > now).unwrap_or(now);
                             playout_end = Some(base + dur);
                             emitted_any = true;
                         }
-                    } else if let Ok(n_frames) = decoder.decode(pkt.ch, &pkt.payload, &mut decode_buf) {
-                        let samples = &mut decode_buf[..n_frames * ch];
-                        apply_gain_ramp(samples, ch, SAMPLE_RATE, &mut cur_gain, target_gain);
+                    }
+                    DecodedFrame::Opus { ch, samples } => {
+                        let n_frames = samples.len() / ch as usize;
+                        apply_gain_ramp(samples, ch as usize, SAMPLE_RATE, &mut cur_gain, target_gain);
                         pcm_f32_to_i16_le(samples, &mut pcm16_out);
-                        cb.on_audio_pcm(session_token, SAMPLE_RATE as i32, pkt.ch as i32, &pcm16_out);
+                        cb.on_audio_pcm(session_token, SAMPLE_RATE as i32, ch as i32, &pcm16_out);
                         let dur = Duration::from_secs_f64(n_frames as f64 / SAMPLE_RATE as f64);
                         let base = playout_end.filter(|&t| t > now).unwrap_or(now);
                         playout_end = Some(base + dur);
                         emitted_any = true;
                     }
-                    expected_seq = Some(exp + 1);
-                } else if let Some(&next_k) = pending.keys().next() {
-                    let gap = next_k - exp;
-                    if gap <= 0 {
-                        pending.remove(&next_k);
-                        continue;
-                    }
-                    if jitter.should_wait_gap(now, buffered_ms) {
-                        break;
-                    }
-                    jitter.on_jitter_event(now);
-                    if cur_codec == CODEC_OPUS && (1..=3).contains(&gap) {
-                        if decoder.decode_plc(&mut decode_buf).is_ok() {
-                            let dec_ch = decoder.channels();
-                            let ch = dec_ch as usize;
-                            let samples = &mut decode_buf[..FRAME_SAMPLES * ch];
-                            apply_gain_ramp(samples, ch, SAMPLE_RATE, &mut cur_gain, target_gain);
-                            pcm_f32_to_i16_le(samples, &mut pcm16_out);
-                            cb.on_audio_pcm(session_token, SAMPLE_RATE as i32, dec_ch as i32, &pcm16_out);
-                            let dur = Duration::from_secs_f64(FRAME_SAMPLES as f64 / SAMPLE_RATE as f64);
-                            let base = playout_end.filter(|&t| t > now).unwrap_or(now);
-                            playout_end = Some(base + dur);
-                            emitted_any = true;
-                        }
-                        expected_seq = Some(exp + 1);
-                    } else {
-                        expected_seq = Some(next_k);
-                    }
-                } else {
-                    break;
                 }
             }
 
             let now_after = Instant::now();
             let playout_empty = playout_end.is_none_or(|t| t <= now_after);
-            if pending.is_empty() {
-                if last_rx_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(250)) {
-                    expected_seq = None;
-                    last_rx = None;
-                    primed = false;
-                    first_pending_at = None;
-                    underrun_armed = false;
+            match playout.check_idle(now_after, true, playout_empty) {
+                IdleAction::FullReset => {
                     playout_end = None;
                     cur_gain = 0.0;
-                    jitter.reset_stream();
-                } else if playout_empty
-                    && last_rx_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(120))
-                {
-                    primed = false;
-                    first_pending_at = None;
-                    underrun_armed = false;
+                }
+                IdleAction::Unprimed => {
                     playout_end = None;
-                    jitter.reset_stream();
-                } else if !emitted_any && playout_empty {
-                    underrun_armed = true;
+                }
+                IdleAction::None => {
+                    if !playout.has_pending() && !emitted_any && playout_empty {
+                        playout.arm_underrun();
+                    }
                 }
             }
         }
@@ -712,16 +490,16 @@ fn run_audio_worker(
         // priming or waiting out a gap. Once the stream went quiet only a packet wakes it.
         let now = Instant::now();
         let ceiling = Duration::from_millis(playout_ceiling_ms as u64);
-        let wake_at = if !pending.is_empty() {
+        let wake_at = if playout.has_pending() {
             match playout_end {
-                Some(end) if primed && end > now + ceiling => Some(end - ceiling),
+                Some(end) if playout.is_primed() && end > now + ceiling => Some(end - ceiling),
                 _ => Some(now + Duration::from_millis(4)),
             }
-        } else if primed {
+        } else if playout.is_primed() {
             [
                 playout_end,
-                last_rx_at.map(|t| t + Duration::from_millis(120)),
-                last_rx_at.map(|t| t + Duration::from_millis(250)),
+                playout.last_rx_at().map(|t| t + Duration::from_millis(120)),
+                playout.last_rx_at().map(|t| t + Duration::from_millis(250)),
             ]
             .into_iter()
             .flatten()

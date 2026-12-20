@@ -29,7 +29,6 @@ interface NativeCallback {
     fun onCursorHidden(sessionToken: Long)
     fun onCursorMeta(sessionToken: Long, kind: Int)
     fun onCursorPos(sessionToken: Long, visible: Boolean, x: Int, y: Int)
-    fun onImeTarget(sessionToken: Long, seq: Long, field: Long)
     fun onRelativeMouse(sessionToken: Long, active: Boolean)
     fun onTouchCapability(sessionToken: Long, supported: Boolean)
     /** The host is a Mac: the session shows the Mac keyboard, shortcuts and controls. */
@@ -39,6 +38,8 @@ interface NativeCallback {
     fun onGamepadRumble(sessionToken: Long, slot: Int, largeMotor: Int, smallMotor: Int)
     fun onGamepadDriverStatus(sessionToken: Long, status: Int, error: String)
     fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean)
+    fun onLockState(sessionToken: Long, locked: Boolean, canUnlock: Boolean) {}
+    fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {}
     fun onVdisplayPref(sessionToken: Long, prefJson: String)
     fun onRouteChanged(sessionToken: Long, relayOnly: Boolean)
     /** Borrowed native memory: read only, never retain after returning. */
@@ -72,10 +73,14 @@ object RcNative {
     external fun nativeTriggerScan()
     external fun nativeNetworkChanged()
     /** Sets the primary relay by URL; "" clears it (each connection picks the best relay). */
+    external fun nativeDecodeRoom(code: String): String
+    external fun nativeSetEasyTier(code: String): Boolean
     external fun nativeSetPrimaryRelay(url: String)
     external fun nativeOnForeground()
     external fun nativeOnBackground()
     external fun nativePasteCode(text: String): String
+    external fun nativeSetHevcSupported(supported: Boolean)
+    external fun nativeFallbackToH264(sessionToken: Long): Boolean
     external fun nativeConnect(
         idHex: String,
         fitW: Int,
@@ -127,7 +132,6 @@ object RcNative {
     )
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)
-    external fun nativeImeTapUp(token: Long, seq: Long)
     external fun nativeSendMouseButton(button: Int, down: Boolean)
     external fun nativeSendTouchFrame(words: IntArray)
     external fun nativeSendPen(
@@ -152,6 +156,7 @@ object RcNative {
     )
     external fun nativeSendWheel(delta: Int, horizontal: Boolean)
     external fun nativeSendKey(scan: Int, down: Boolean)
+    external fun nativeSendUnlock(secret: String, isPin: Boolean, auto: Boolean)
     external fun nativeSendClipboard(format: Int, data: ByteArray)
     external fun nativeSendText(text: String)
     external fun nativeReleaseAll()

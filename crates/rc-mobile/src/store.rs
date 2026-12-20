@@ -401,7 +401,7 @@ impl Store {
         {
             entry.name = n.to_string();
         }
-        if let Some(a) = direct {
+        if let Some(a) = direct.filter(|a| !a.ip().to_canonical().is_loopback()) {
             let mut parsed: Vec<SocketAddr> = entry.addrs.iter().filter_map(|s| s.parse().ok()).collect();
             if rc_net::net::remember_direct_addr(&mut parsed, a) {
                 entry.addrs = parsed.into_iter().map(|x| x.to_string()).collect();
@@ -719,6 +719,20 @@ mod tests {
         assert!(reloaded.set_alias(&id_str, "   "));
         assert_eq!(reloaded.alias_for(&id_str), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_forward_never_survives_a_store_reload() {
+        let id = SecretKey::generate().public();
+        let dir = std::env::temp_dir().join(format!("rc-room-store-{id}"));
+        let (_, mut store) = Store::load(&dir).unwrap();
+        let real = "192.168.1.55:4222";
+        for addr in [real, "127.0.0.1:99", "[::1]:99", "[::ffff:127.0.0.1]:99"] {
+            store.upsert_device(&id, Some("PC"), Some(addr.parse().unwrap()), &[], Some(true), 0);
+        }
+        let (_, restored) = Store::load(&dir).unwrap();
+        assert_eq!(restored.data.devices[0].addrs, [real]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

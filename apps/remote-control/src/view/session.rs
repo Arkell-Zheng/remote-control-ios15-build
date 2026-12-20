@@ -1,5 +1,7 @@
 use super::*;
-use super::connection::{RELAY_TRY, Route, testing_relay};
+use rc_viewer::control::{MousePacer, terminal_close_code};
+use rc_viewer::session::{CloseAction, Rejoin as CoreRejoin, RejoinAttempts, REJOIN_FOR, classify_close};
+use super::connection::{RELAY_TRY, Route};
 use super::control::{
     coalesce_ctrl, drain_stale_inputs_for_reconnect, encode_stamped_batch, spawn_ctrl_read,
     spawn_watchdog,
@@ -13,41 +15,15 @@ fn is_blocking_hint(hint: u8) -> bool {
 }
 
 fn is_handoff_close(conn: &Connection) -> bool {
-    matches!(
-        conn.close_reason(),
-        Some(ConnectionError::ApplicationClosed(c)) if c.error_code.into_inner() == u64::from(net::CLOSE_HANDOFF)
-    )
-}
-
-fn terminal_close_code(reason: &ConnectionError) -> Option<u32> {
-    if let ConnectionError::ApplicationClosed(c) = reason {
-        let code = c.error_code.into_inner() as u32;
-        if matches!(
-            code,
-            net::CLOSE_DENIED
-                | net::CLOSE_NOT_MET
-                | net::CLOSE_BUSY
-                | net::CLOSE_LOCKED
-                | net::CLOSE_DISCONNECTED
-                | net::CLOSE_STOPPED
-                | net::CLOSE_TAKEN_OVER
-                | crate::proto::CLOSE_DISPLAY_UNAVAILABLE
-                | crate::proto::CLOSE_CAPTURE_FAILED
-                // Asked its user again and got no answer: asking once more
-                // would only pop the question up again.
-                | net::CLOSE_NO_ANSWER
-        ) {
-            return Some(code);
-        }
-    }
-    None
+    classify_close(conn.close_reason().as_ref()) == CloseAction::Retry(CoreRejoin::Handoff)
 }
 
 async fn check_terminal_refusal(conn: &Connection) -> Option<ConnectionError> {
     if conn.close_reason().is_none() {
         let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
     }
-    conn.close_reason().filter(|reason| terminal_close_code(reason).is_some())
+    conn.close_reason().filter(|reason| matches!(classify_close(Some(reason)),
+        CloseAction::LayoutBusy | CloseAction::PrivacyRebind | CloseAction::End(Some(1..))))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -63,7 +39,8 @@ fn reconnect_refusal_action(
 ) -> ReconnectRefusal {
     let why = refusal(reason.clone(), privacy_err)
         .unwrap_or_else(|| tr("对方结束了会话", "Session ended by remote PC").to_owned());
-    if detached && terminal_close_code(reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) {
+    if detached && (terminal_close_code(reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
+        || private_capture_failure(reason).is_some()) {
         ReconnectRefusal::CloseImmediately(why)
     } else {
         ReconnectRefusal::NotifyAndClose(why)
@@ -85,50 +62,74 @@ pub(super) enum Rejoin {
 /// closed with a reason of its own (refused, busy, locked, 断开, stopped,
 /// shutting down...) is not, and neither is a close from this side.
 pub(super) fn privacy_rebind(reason: &ConnectionError) -> bool {
-    matches!(reason, ConnectionError::ApplicationClosed(c) if c.error_code.into_inner() ==
-        u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) && c.reason.as_ref() == crate::host::POPOUT_REBIND)
+    classify_close(Some(reason)) == CloseAction::PrivacyRebind
 }
 
 // A temporary CCD/driver refusal can settle without the parent roster changing. Retry
 // twice on the identical authorized route; then park until the parent publishes again.
 fn park_refused_scope(reason: &ConnectionError, attempt: u64, bound: &mut u64, retries: &mut (u64,u8)) -> bool {
-    let ConnectionError::ApplicationClosed(c) = reason else { return false };
-    if c.error_code.into_inner() != u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
-        || matches!(c.reason.as_ref(), crate::host::POPOUT_CAPTURE_UNAVAILABLE | crate::host::POPOUT_CAPTURE_INTERRUPTED)
-    {
-        return false;
+    match classify_close(Some(reason)) {
+        CloseAction::LayoutBusy => {
+            if retries.0 != attempt { *retries = (attempt, 0); }
+            if retries.1 < 2 { retries.1 += 1; } else { *bound = attempt; }
+            true
+        }
+        CloseAction::PrivacyRebind => { *bound = attempt; true }
+        CloseAction::End(Some(code)) if code == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) => {
+            *bound = attempt;
+            true
+        }
+        _ => false,
     }
-    if retries.0 != attempt { *retries = (attempt, 0); }
-    if c.reason.as_ref() == crate::host::POPOUT_LAYOUT_BUSY && retries.1 < 2 { retries.1 += 1; }
-    else { *bound = attempt; }
-    true
 }
 
 pub(super) fn rejoin_for(reason: &ConnectionError, silent: bool) -> Option<Rejoin> {
-    if terminal_close_code(reason).is_some() { return None; }
-    if silent {
-        return Some(Rejoin::Lost);
-    }
-    match reason {
-        ConnectionError::ApplicationClosed(c) if c.error_code.into_inner() == u64::from(net::CLOSE_HANDOFF) => Some(Rejoin::Handoff),
-        ConnectionError::TimedOut | ConnectionError::Reset | ConnectionError::ConnectionClosed(_) | ConnectionError::TransportError(_) => {
-            Some(Rejoin::Lost)
-        }
+    match classify_close(Some(reason)) {
+        CloseAction::Retry(CoreRejoin::Lost) => Some(Rejoin::Lost),
+        CloseAction::Retry(CoreRejoin::Handoff) => Some(Rejoin::Handoff),
+        CloseAction::End(None) if silent && matches!(reason, ConnectionError::LocallyClosed) => Some(Rejoin::Lost),
         _ => None,
     }
 }
 
-/// How long a session is dialed again before the window gives up.
-const REJOIN_FOR: Duration = Duration::from_secs(45);
+/// Subclassify only a terminal capture failure, for its local presentation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrivateCaptureFailure { Unavailable, Interrupted }
 
-/// Wait before redial `tries` (1-based) after the connection was lost:
-/// 0.5, 1, 2, 2... s.
-fn rejoin_backoff(tries: u32) -> Duration {
-    Duration::from_millis(500u64 << tries.saturating_sub(1).min(2))
+impl PrivateCaptureFailure {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Unavailable => capture_unavailable_text(),
+            Self::Interrupted => capture_interrupted_text(),
+        }
+    }
+}
+
+fn private_capture_failure(reason: &ConnectionError) -> Option<PrivateCaptureFailure> {
+    match (classify_close(Some(reason)), reason) {
+        (CloseAction::End(Some(code)), ConnectionError::ApplicationClosed(c))
+            if code == u64::from(crate::proto::CLOSE_CAPTURE_FAILED) => match c.reason.as_ref() {
+                crate::host::POPOUT_CAPTURE_UNAVAILABLE => Some(PrivateCaptureFailure::Unavailable),
+                crate::host::POPOUT_CAPTURE_INTERRUPTED => Some(PrivateCaptureFailure::Interrupted),
+                _ => None,
+            },
+        _ => None,
+    }
 }
 
 fn make_sim(a: &ViewArgs) -> Option<crate::lossim::LossSim> {
     (a.sim_loss > 0.0).then(|| crate::lossim::LossSim::new(a.sim_loss, a.sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15))
+}
+
+pub(super) type HelloStreams = Result<(SendStream, RecvStream, Instant), String>;
+
+pub(super) async fn send_hello(conn: &Connection, hello: Msg, primary: bool) -> HelloStreams {
+    let (mut send, recv) = conn.open_bi().await.map_err(|e| format!("{}: {e:#}", tr("打开控制通道失败", "Failed to open control channel")))?;
+    let send_err = |e| format!("{}: {e:#}", tr("发送连接请求失败", "Failed to send connection request"));
+    send.write_all(&hello.encode()).await.map_err(send_err)?;
+    let sent = Instant::now();
+    if primary { send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await.map_err(send_err)?; }
+    Ok((send, recv, sent))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -138,14 +139,23 @@ pub(super) fn run_connected(
     mut route: Route,
     initial_conn: &Connection,
     initial_dial: InitialDial,
+    first_stream: HelloStreams,
     caps: u8,
-    proof: String,
+    #[cfg(windows)] early: Option<super::connection::EarlyWindow>,
     #[cfg(windows)] initial_gpu: super::connection::InitialGpu,
-    #[cfg(windows)] precompile: std::thread::JoinHandle<()>,
+    #[cfg(windows)] precompile: Option<std::thread::JoinHandle<()>>,
 ) -> Result<()> {
-    let _timer = crate::audio::TimerPeriodGuard::enter(1);
     #[cfg(windows)]
-    let wlan_init = std::thread::spawn(crate::wlan::LowLatency::enter);
+    let _wlan_lifetime = {
+        let (keep, done) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new().name("viewer-wlan".into()).spawn(crate::session_log::worker(move || {
+            if let Some(_mode) = crate::wlan::LowLatency::enter() {
+                // Drop disables streaming mode here, never on the render thread.
+                let _ = done.recv();
+            }
+        }))?;
+        keep
+    };
     let mut conn = initial_conn.clone();
     if let Some(dir) = &a.cursor_dump {
         std::fs::create_dir_all(dir)?;
@@ -154,39 +164,43 @@ pub(super) fn run_connected(
     let (k, addr, rtt) = net::selected_path(&conn);
     log!("connected in {} ms via {} {addr} (rtt {rtt:.0} ms)", initial_dial.t_start.elapsed().as_millis(), net::path_label(k));
 
+    #[cfg(windows)]
+    let (input_epoch, stamped_tx, mut ctrl_rx, early) = match early {
+        Some(e) => (e.epoch, e.tx, e.rx, Some((e.window, e.state, e.render))),
+        None => { let (tx, rx) = mpsc::unbounded_channel(); (Instant::now(), tx, rx, None) }
+    };
+    #[cfg(not(windows))]
     let input_epoch = Instant::now();
+    #[cfg(not(windows))]
     let (stamped_tx, mut ctrl_rx) = mpsc::unbounded_channel::<StampedMsg>();
     let ctrl_tx = CtrlTx::new(stamped_tx, input_epoch);
     let plain_ctrl = ctrl_tx.clone();
     let (plain_tx, mut plain_rx) = mpsc::unbounded_channel::<Msg>();
-    rt.spawn(async move {
+    rt.spawn(crate::session_log::task(async move {
         while let Some(m) = plain_rx.recv().await {
             if plain_ctrl.send_plain(m).is_err() {
                 break;
             }
         }
-    });
+    }));
     let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<(SendStream, bool)>>();
-    rt.spawn(async move {
+    rt.spawn(crate::session_log::task(async move {
         // Coalesce high-polling-rate mouse moves (e.g. 500–1000 Hz gaming mice)
         // to ~125 Hz during continuous motion while sending the first move
         // after idle immediately (0 ms) and flushing any pending move right
         // before clicks, keys, or wheels. Prevents both half-duplex Wi-Fi
         // uplink floods and Windows 11 Explorer/WebView2 drag stutter.
-        const MOUSE_PACE: Duration = Duration::from_millis(8);
+        let mut pacer = MousePacer::default();
         let mut current: Option<SendStream> = None;
         let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
         let mut wire: Vec<u8> = Vec::with_capacity(256);
-        let mut pending_move: Option<(u16, u16, Option<u32>)> = None;
-        let mut last_move_sent: Option<Instant> = None;
         loop {
             tokio::select! {
                 biased;
                 w = writer_rx.recv() => match w {
                     Some(Some((mut stream, lock_keys))) => {
                         window::enable_lock_keys(false);
-                        pending_move = None;
-                        last_move_sent = None;
+                        pacer = MousePacer::default();
                         // Prioritize input/control ahead of audio and clipboard streams.
                         let _ = stream.set_priority(100);
                         // Drop queued pre-reconnect inputs so stale clicks/keys never
@@ -210,8 +224,7 @@ pub(super) fn run_connected(
                     }
                     Some(None) => {
                         window::enable_lock_keys(false);
-                        pending_move = None;
-                        last_move_sent = None;
+                        pacer = MousePacer::default();
                         current = None;
                     }
                     None => break,
@@ -225,13 +238,11 @@ pub(super) fn run_connected(
                     }
                     if current.is_none() {
                         batch.clear();
-                        pending_move = None;
+                        pacer = MousePacer::default();
                         continue;
                     }
                     let now = input_epoch.elapsed().as_millis() as u64;
-                    if pending_move.is_some_and(|(_, _, t)| !window::game_mouse::accepts_motion(false, t, now)) {
-                        pending_move = None;
-                    }
+                    pacer.discard_stale(|t| window::game_mouse::accepts_motion(false, t, now));
                     batch.retain(|p| match p.msg {
                         Msg::LockKeys { .. } => window::lock_keys_enabled(),
                         Msg::MouseMove { .. } => window::game_mouse::accepts_motion(false, p.tick_ms, now),
@@ -240,75 +251,52 @@ pub(super) fn run_connected(
                     });
                     if batch.is_empty() { continue; }
                     coalesce_ctrl(&mut batch);
-                    if batch.len() == 1
-                        && let Msg::MouseMove { x, y } = batch[0].msg
-                    {
-                        let tick_ms = batch[0].tick_ms;
-                        if last_move_sent.is_some_and(|t| t.elapsed() < MOUSE_PACE) {
-                            pending_move = Some((x, y, tick_ms));
-                            continue;
-                        }
-                        pending_move = None;
-                        last_move_sent = Some(Instant::now());
-                    } else {
-                        if let Some((px, py, ptick)) = pending_move.take()
-                            && !matches!(batch.first().map(|item| &item.msg), Some(Msg::MouseMove { .. }))
-                        {
-                            batch.insert(0, StampedMsg { msg: Msg::MouseMove { x: px, y: py }, tick_ms: ptick });
-                        }
-                        if batch.iter().any(|item| matches!(item.msg, Msg::MouseMove { .. })) {
-                            last_move_sent = Some(Instant::now());
-                        }
-                    }
+                    pacer.pace(&mut batch, Instant::now());
+                    if batch.is_empty() { continue; }
                     if let Some(s) = current.as_mut() {
                         wire.clear();
                         encode_stamped_batch(&mut wire, batch.drain(..));
                         if s.write_all(&wire).await.is_err() {
                             window::enable_lock_keys(false);
                             current = None;
-                            pending_move = None;
+                            pacer = MousePacer::default();
                         }
                     } else {
                         batch.clear();
                     }
                 }
                 _ = async {
-                    let due = last_move_sent.map_or_else(Instant::now, |t| t + MOUSE_PACE);
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
-                }, if pending_move.is_some() => {
-                    if let Some((x, y, tick_ms)) = pending_move.take()
-                        && window::game_mouse::accepts_motion(false, tick_ms, input_epoch.elapsed().as_millis() as u64)
+                    tokio::time::sleep_until(pacer.deadline().expect("pending move").into()).await;
+                }, if pacer.deadline().is_some() => {
+                    pacer.discard_stale(|t| window::game_mouse::accepts_motion(false, t, input_epoch.elapsed().as_millis() as u64));
+                    if let Some(m) = pacer.flush(Instant::now())
+                        && let Some(s) = current.as_mut()
                     {
-                        last_move_sent = Some(Instant::now());
-                        if let Some(s) = current.as_mut() {
-                            wire.clear();
-                            encode_stamped_batch(
-                                &mut wire,
-                                std::iter::once(StampedMsg { msg: Msg::MouseMove { x, y }, tick_ms }),
-                            );
-                            if s.write_all(&wire).await.is_err() {
-                                window::enable_lock_keys(false);
-                                current = None;
-                            }
+                        wire.clear();
+                        encode_stamped_batch(&mut wire, std::iter::once(m));
+                        if s.write_all(&wire).await.is_err() {
+                            window::enable_lock_keys(false);
+                            current = None;
                         }
                     }
                 }
             }
         }
-    });
+    }));
 
     let (caps, mut hello_caps) = watch::channel(caps);
     #[cfg(windows)]
-    if let Some(spec) = DETACH.get() {
+    if let Some(spec) = local().spec.get() {
         spec.caps.set(hello_caps.clone()).expect("single initial desktop session");
     }
     let sh = Arc::new(Shared {
         ctrl: ctrl_tx.clone(),
         caps,
         active_conn: Mutex::new(conn.clone()),
-        active_ep: Mutex::new(route.ep.clone()),
+        active_ep: Mutex::new(route.lease.clone()),
         reconnecting: AtomicBool::new(false),
         quit: AtomicBool::new(false),
+        user_exit: AtomicBool::new(false),
         render: Mutex::default(),
         host: Mutex::default(),
         input_rtt: Mutex::default(),
@@ -327,7 +315,6 @@ pub(super) fn run_connected(
         gamepad_ready: Arc::new(AtomicBool::new(false)),
     });
     let id = a.id.to_string();
-    crate::quality::start(&id, a.fps, a.mbps);
     crate::quality::line_used(route.relay_only, !a.relay_only);
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<bool>();
     if !route.link.own().is_empty() {
@@ -337,19 +324,15 @@ pub(super) fn run_connected(
     crate::quality::connect(plain_tx.clone());
     let primary = a.display.is_none();
     if primary {
-        crate::audio::config::start(&id);
         crate::audio::config::connect(plain_tx.clone());
     }
     let (audio_tx, audio_rx) = mpsc::unbounded_channel::<bytes::Bytes>();
-    let audio_stop = Arc::new(AtomicBool::new(false));
-    let audio_reset = Arc::new(AtomicBool::new(false));
-    let audio_player = if primary {
-        let (stop, reset) = (audio_stop.clone(), audio_reset.clone());
-        Some(std::thread::Builder::new().name("audio-play".into()).spawn(move || {
-            crate::audio::wasapi::Player::run_with_reset(audio_rx, stop, reset);
-        })?)
-    } else { None };
-
+    let mut audio_rx = Some(audio_rx);
+    struct StopPlayback(Arc<crate::audio::PlayerSignal>);
+    impl Drop for StopPlayback { fn drop(&mut self) { self.0.request_stop(); } }
+    let mut audio_stop = None;
+    let mut audio = None;
+    let mut clipboard = None;
     let frames = Arc::new(FrameQueue::default());
     let counters = Arc::new(Mutex::new(RxCounters::default()));
     let sim = make_sim(a);
@@ -361,70 +344,66 @@ pub(super) fn run_connected(
     // with one, after the host's user answered (30 s at most). A host that
     // says why no picture can come (locked, no display) gets the window at
     // once, at a size of its own until the picture comes.
+    let mut first_stream = Some(first_stream);
     let mut handoff_deadline: Option<Instant> = None;
     let mut bound_scope = crate::popout_link::revision();
     let (sw, sh_, encoder, mut read_handle, mut video_handle, mut uni_handle, first_video) = loop {
         let first_video = rc_viewer::session::FirstVideo::default();
         let mut open_err: Option<String> = None;
         let mut privacy_error = None;
-        let streams = match rt.block_on(conn.open_bi()) {
-            Ok((mut send, recv)) => {
-                if primary {
-                    window::reset_vdisplay_memory();
-                    window::reset_session_monitor_dpi();
-                }
+        #[cfg(windows)]
+        window::set_inject_loop_guard(crate::keys::connection_inject_tag(&id, &conn)?);
+        if primary {
+            window::reset_vdisplay_memory();
+            window::reset_session_monitor_dpi();
+        }
+        let opened = match first_stream.take() {
+            Some(first) => first,
+            None => {
                 let choice = crate::quality::choice();
                 let restore = if primary { crate::quality::restore_vdisplays(&id, a.view_only) } else { Vec::new() };
-                let hello = desktop_hello(&mut hello_caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only, handoff_deadline.is_some()), restore);
-                match rt.block_on(async {
-                    send.write_all(&hello.encode()).await?;
-                    if primary { send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
-                }) {
-                    Ok(()) => Some((send, recv)),
-                    Err(e) => {
-                        open_err = Some(format!("{}: {e:#}", crate::i18n::tr("发送连接请求失败", "Failed to send connection request")));
-                        None
-                    }
-                }
+                let hello = desktop_hello(&mut hello_caps, route.link.proof(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only, true), restore);
+                rt.block_on(while_open(Some(&conn), send_hello(&conn, hello, primary)))?
             }
-            Err(e) => {
-                open_err = Some(format!("{}: {e:#}", crate::i18n::tr("打开控制通道失败", "Failed to open control channel")));
-                None
-            }
+        };
+        let streams = match opened {
+            Ok((send, recv, sent)) => { let _ = sh.startup.hello.set(sent); Some((send, recv)) }
+            Err(e) => { open_err = Some(e); None }
         };
 
         let mut got: Option<(u32, u32, String, AbortHandle, tokio::task::JoinHandle<()>, AbortHandle)> = None;
         if let Some((send, recv)) = streams {
+            // Hello is on the wire. Neither OLE nor the playback worker is on its critical path.
+            if primary && let Some(rx) = audio_rx.take() {
+                let signal = Arc::new(crate::audio::PlayerSignal::new()?);
+                audio_stop = Some(StopPlayback(signal.clone()));
+                let playing = signal.clone();
+                audio = Some((signal, rt.spawn_blocking(crate::session_log::worker(move ||
+                    crate::audio::wasapi::Player::run_with_reset(rx, playing)))));
+                clipboard = crate::clipsync::ViewerClipboard::start(rt.handle().clone())
+                    .map_err(|e| log!("clipboard sharing off: {e:#}")).ok();
+            }
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
             window::set_no_display(false);
             sh.waiting.store(false, Ordering::SeqCst);
             window::set_privacy_screen(false, String::new(), true);
             let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
-            let clip = if !primary { None } else {
-                let _rt = rt.enter();
-                match ClipSync::start_clip(&conn, plain_tx.clone(), false, false) {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        log!("clipboard sharing off: {e:#}");
-                        None
-                    }
-                }
-            };
+            let clip = clipboard.as_ref().map(|_| Arc::new(crate::clipsync::PendingClip::default()));
             let u_handle = rt
-                .spawn(crate::uni_demux::accept_uni_loop(
+                .spawn(crate::session_log::task(crate::uni_demux::dispatch(
                     conn.clone(),
-                    clip.as_ref().map(Arc::downgrade),
+                    crate::uni_demux::ClipTarget::Viewer(clip.as_ref().map(Arc::downgrade)),
                     primary.then(|| audio_tx.clone()),
-                ))
+                )))
                 .abort_handle();
-            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn), !a.view_only);
+            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
             if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
-                rt.spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
+                rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
             }
             let v_handle = rt
-                .spawn(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone())));
+                .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()))));
             let asked = Instant::now();
-            let res = rt.block_on(async {
+            let res = rt.block_on(while_open(Some(&conn), async {
                 loop {
                     if sh.paused.load(Ordering::SeqCst) || is_blocking_hint(sh.hint.load(Ordering::SeqCst)) {
                         break Ok((1280, 720, String::new()));
@@ -458,9 +437,10 @@ pub(super) fn run_connected(
                         _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                     }
                 }
-            });
+            }))?;
             match res {
                 Ok((w, h, enc)) => {
+                    if let (Some(clipboard), Some(clip)) = (&clipboard, clip) { clipboard.bind(&conn, plain_tx.clone(), clip); }
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
                     let _ = writer_tx.send(Some((send, lock_keys.load(Ordering::Acquire))));
@@ -474,6 +454,7 @@ pub(super) fn run_connected(
                     got = Some((w, h, enc, r_handle, v_handle, u_handle));
                 }
                 Err(fallback_why) => {
+                    if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
                     r_handle.abort();
                     v_handle.abort();
                     u_handle.abort();
@@ -500,27 +481,26 @@ pub(super) fn run_connected(
         if is_handoff_close(&conn) {
             let dl = *handoff_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(45));
             log!("host is handing off during initial connect; retrying...");
-            conn = rt.block_on(async {
+            conn = rt.block_on(while_open(Some(&conn), async {
                 loop {
                     let now = Instant::now();
                     if now >= dl {
                         return Err(anyhow!("{}", close_text(net::CLOSE_HANDOFF)));
                     }
                     tokio::time::sleep(Duration::from_secs(1).min(dl - now)).await;
-                    route.refresh_from_node().await;
+                    if let Err(e) = route.refresh_from_node().await { log!("refresh route: {e:#}"); continue; }
+                    *sh.active_ep.lock().unwrap() = route.lease.clone();
                     match route.dial(Duration::from_secs(5)).await {
                         net::DialResult::Connected(c) => return Ok(c),
                         net::DialResult::Failed(e) => log!("initial handoff reconnect dial failed: {e:#}"),
                         net::DialResult::TimedOut => log!("initial handoff reconnect dial timed out"),
                     }
                 }
-            })?;
+            }))??;
             continue;
         }
         let closed = conn.close_reason();
-        if a.private_display && closed.as_ref().is_some_and(|r|
-            matches!(r, ConnectionError::ApplicationClosed(c) if c.error_code.into_inner() == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
-                && c.reason.as_ref() == crate::host::POPOUT_CAPTURE_UNAVAILABLE)) {
+        if a.private_display && closed.as_ref().and_then(private_capture_failure) == Some(PrivateCaptureFailure::Unavailable) {
             println!("@popout-capture-failed {}", std::process::id());
         }
         bail!("{}", closed.and_then(|r| refusal(r, privacy_error.as_deref()))
@@ -529,18 +509,30 @@ pub(super) fn run_connected(
 
     log!("stream {sw}x{sh_}, host encoder {encoder}");
     sh.paused.report_connected(status);
-    let wstate = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
-    if primary && !a.view_only {
-        *sh.gamepad.lock().unwrap() = Some(Arc::new(crate::gamepad::GamepadViewer::start(
-            ctrl_tx.clone(),
-            wstate.focused.clone(),
-            sh.gamepad_ready.clone(),
-        )));
-    }
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     #[cfg(windows)]
-    window::set_inject_loop_guard(crate::keys::inject_tag(&id, route.ep.id().as_bytes()));
+    let (wstate, hwnd, early_render, viewer) = if let Some((view, state, render)) = early {
+        view.ready()?;
+        if !encoder.is_empty() { window::set_stream((sw, sh_)); }
+        view.reveal();
+        (state, view.picture(), Some(render), Some(view))
+    } else {
+        let state = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
+        let hwnd = window::create(state.clone(), &title, window::initial_client_size((sw, sh_)))?;
+        (state, hwnd, None, None)
+    };
+    #[cfg(not(windows))]
+    let wstate = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
+    #[cfg(not(windows))]
     let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
+    if primary && !a.view_only {
+        #[cfg(windows)]
+        let gamepad = crate::gamepad::GamepadViewer::start_with_window(ctrl_tx.clone(), wstate.focused.clone(),
+            sh.gamepad_ready.clone(), window::bound_handle().expect("viewer window"));
+        #[cfg(not(windows))]
+        let gamepad = crate::gamepad::GamepadViewer::start(ctrl_tx.clone(), wstate.focused.clone(), sh.gamepad_ready.clone());
+        *sh.gamepad.lock().unwrap() = Some(Arc::new(gamepad));
+    }
     #[cfg(windows)]
     let hwnd_raw = hwnd.0 as isize;
     #[cfg(windows)]
@@ -553,54 +545,50 @@ pub(super) fn run_connected(
         window::set_cursor_wake(Arc::new(move || frames_wake.wake()));
     }
 
-    let render = {
+    let cold_render = || -> Result<std::thread::JoinHandle<()>> {
         let (sh, frames) = (sh.clone(), frames.clone());
-        std::thread::Builder::new().name("render".into()).spawn(move || {
+        std::thread::Builder::new().name("render".into()).spawn(crate::session_log::worker(move || {
             #[cfg(windows)]
-            let r = render_loop(&sh, frames, HWND(hwnd_raw as *mut _), initial_gpu, precompile, wlan_init);
+            let r = render_loop(&sh, frames, HWND(hwnd_raw as *mut _), initial_gpu, precompile.expect("standalone shader worker"));
             #[cfg(not(windows))]
             let r = render::render_loop(&sh, frames, hwnd);
-            if let Err(e) = r {
-                let why = format!("{}: {e:#}", tr("本机无法显示远程画面", "This PC cannot display the remote picture"));
-                log!("render: {e:#}");
-                sh.quit.store(true, Ordering::Release);
-                status(&format!("closed\t{why}"));
-                crate::toolbar::closed(&why);
-                std::thread::sleep(CLOSED_NOTICE);
-                window::close();
-            }
-        })?
+            if let Err(e) = r { render_error(&sh, e); }
+        })).map_err(Into::into)
     };
+    #[cfg(windows)]
+    let render = if let Some(early) = early_render { early.attach(sh.clone(), frames.clone())? } else { cold_render()? };
+    #[cfg(not(windows))]
+    let render = cold_render()?;
     {
         let sh = sh.clone();
-        rt.spawn(async move {
+        rt.spawn(crate::session_log::task(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(200));
             while !sh.quit.load(Ordering::Relaxed) {
                 tick.tick().await;
                 let _ = sh.ctrl.send(Msg::Ping { t_us: now_us() });
             }
-        });
+        }));
     }
     {
         let (sh, wstate, counters) = (sh.clone(), wstate.clone(), counters.clone());
         let (csv, seconds, probe, from_lobby) = (a.csv.clone(), a.seconds, a.probe, route.link.from_lobby);
-        rt.spawn(async move {
+        rt.spawn(crate::session_log::task(async move {
             if let Err(e) = stats_loop(sh, wstate, counters, encoder, csv, seconds, probe, from_lobby).await {
                 log!("stats: {e:#}");
             }
-        });
+        }));
     }
     {
-        let (sh, wstate, proof, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset) = (
+        let (sh, wstate, clipboard, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset) = (
             sh.clone(),
             wstate.clone(),
-            proof.clone(),
+            clipboard.clone(),
             plain_tx.clone(),
             writer_tx.clone(),
             frames.clone(),
             counters.clone(),
             audio_tx.clone(),
-            audio_reset.clone(),
+            audio.as_ref().map(|(signal, _)| signal.clone()),
         );
         let sim_loss = a.sim_loss;
         let sim_burst = a.sim_burst;
@@ -608,17 +596,19 @@ pub(super) fn run_connected(
         let paired_child = a.popout_pipe && !primary;
         let dev_id = id.clone();
         let rt_handle = rt.handle().clone();
-        rt.spawn(async move {
+        rt.spawn(crate::session_log::task(async move {
             let mut watchdog_handle = spawn_watchdog(&rt_handle, sh.clone(), conn.clone(), first_video);
+            let mut codec_epoch = 0;
             loop {
-                let mut codec_change = false;
                 let switch_to = tokio::select! {
                     biased;
                     reason = conn.closed() => Err(reason),
                     Ok(()) = hello_caps.changed() => {
-                        codec_change = true;
-                        conn.close(0u32.into(), b"retry");
-                        Err(conn.closed().await)
+                        if let Err(e) = send_codec_change(&sh.ctrl, *hello_caps.borrow_and_update(), &mut codec_epoch) {
+                            log!("codec fallback: {e}");
+                            return;
+                        }
+                        continue;
                     }
                     Some(want) = line_rx.recv() => Ok(want),
                 };
@@ -627,10 +617,12 @@ pub(super) fn run_connected(
                 match switch_to {
                     Ok(want) if want == route.relay_only => continue,
                     Ok(want) => {
+                        if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
                         window::game_mouse::connected(false);
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
-                        HOST_POPOUTS.store(false, Ordering::Release);
-                        HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
+                        local().popouts.store(false, Ordering::Release);
+                        local().private_switch.store(false, Ordering::Release);
+                        local().hub.clear();
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         sh.paused.begin_reconnect(status);
@@ -651,7 +643,8 @@ pub(super) fn run_connected(
                             let back = !want;
                             if let Err(e) = route.switch(back).await {
                                 log!("route: {e:#}");
-                                status(&format!("closed\t{}", tr("连接已断开", "Disconnected")));
+                                sh.quit.store(true, Ordering::Release);
+                                closed_status(tr("连接已断开", "Disconnected").to_string());
                                 crate::toolbar::closed(tr("连接已断开", "Disconnected"));
                                 tokio::time::sleep(CLOSED_NOTICE).await;
                                 window::close();
@@ -659,23 +652,24 @@ pub(super) fn run_connected(
                             }
                             crate::quality::line_used(back, true);
                         }
-                        *sh.active_ep.lock().unwrap() = route.ep.clone();
+                        *sh.active_ep.lock().unwrap() = route.lease.clone();
                     }
                     Err(reason) => {
+                        if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
                         window::game_mouse::connected(false);
                         let silent = sh.silent.load(Ordering::SeqCst);
                         let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
-                        let why = if leaving { None } else if codec_change && matches!(reason, ConnectionError::LocallyClosed) {
-                            Some(Rejoin::Lost)
-                        } else if paired_child && privacy_rebind(&reason) {
+                        let why = if leaving { None } else if paired_child && privacy_rebind(&reason) {
                             Some(Rejoin::Privacy)
                         } else { rejoin_for(&reason, silent) };
                         let Some(why_rejoin) = why else {
                             if window::detached()
-                                && terminal_close_code(&reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
+                                && (terminal_close_code(&reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
+                                    || private_capture_failure(&reason).is_some())
                             {
                                 log!("detached display closed/unavailable; closing window immediately");
-                                status(&format!("closed\t{}", why_closed(&reason).unwrap_or_else(|| close_text(crate::proto::CLOSE_DISPLAY_UNAVAILABLE).into())));
+                                sh.quit.store(true, Ordering::Release);
+                                closed_status(why_closed(&reason).unwrap_or_else(|| close_text(crate::proto::CLOSE_DISPLAY_UNAVAILABLE).into()));
                                 window::close();
                                 return;
                             }
@@ -683,7 +677,8 @@ pub(super) fn run_connected(
                             let Some(why) = why else { return };
                             let since = sh.last_picture.lock().unwrap().map_or(f64::NAN, |t| t.elapsed().as_secs_f64());
                             log!("connection closed: {reason} ({why}); last picture {since:.2} s before");
-                            status(&format!("closed\t{why}"));
+                            sh.quit.store(true, Ordering::Release);
+                            closed_status(why.clone());
                             crate::toolbar::closed(&why);
                             tokio::time::sleep(CLOSED_NOTICE).await;
                             window::close();
@@ -700,14 +695,14 @@ pub(super) fn run_connected(
                                 log!("host is handing off (CLOSE_HANDOFF); reconnecting...");
                                 tr("对方正在切换后台服务，正在重连…", "Remote PC switching to service, reconnecting…")
                             }
-                            Rejoin::Lost if codec_change => tr("正切换至 H.264 软件解码…", "Switching to H.264 software decoding…"),
                             Rejoin::Lost => {
                                 log!("connection lost ({}); reconnecting...", if silent { "host silent".to_string() } else { reason.to_string() });
                                 tr("连接中断，正在重连…", "Connection lost, reconnecting…")
                             }
                         };
-                        HOST_POPOUTS.store(false, Ordering::Release);
-                        HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
+                        local().popouts.store(false, Ordering::Release);
+                        local().private_switch.store(false, Ordering::Release);
+                        local().hub.clear();
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         sh.paused.begin_reconnect(status);
@@ -728,7 +723,12 @@ pub(super) fn run_connected(
                 }
                 let started = Instant::now();
                 let deadline = started + REJOIN_FOR;
-                let mut tries = 0u32;
+                let mut attempts = match rejoin {
+                    Some(Rejoin::Lost) => Some(RejoinAttempts::new(CoreRejoin::Lost, started, deadline)),
+                    Some(Rejoin::Handoff) => Some(RejoinAttempts::new(CoreRejoin::Handoff, started, deadline)),
+                    _ => None,
+                };
+                let mut first_attempt = true;
                 let mut terminal_reason: Option<ConnectionError> = None;
                 let mut reconnected = None;
                 let mut attempt_scope = bound_scope;
@@ -750,9 +750,9 @@ pub(super) fn run_connected(
                             continue;
                         };
                         attempt_scope = revision;
-                        *CHILD_GRANT.lock().unwrap() = grant;
+                        *local().child_grant.lock().unwrap() = grant;
                     }
-                    if route.relay_only && !testing_relay() && started.elapsed() >= RELAY_TRY {
+                    if route.relay_only && !route.link.testing_relay() && started.elapsed() >= RELAY_TRY {
                         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
                         crate::toolbar::update(
                             crate::toolbar::Tone::Fair,
@@ -764,25 +764,26 @@ pub(super) fn run_connected(
                             log!("route: {e:#}");
                             break;
                         }
-                        *sh.active_ep.lock().unwrap() = route.ep.clone();
+                        *sh.active_ep.lock().unwrap() = route.lease.clone();
                         crate::quality::line_used(false, true);
                     }
                     // The first try at once after a 线路 change or a lost
                     // connection (then 0.5, 1, 2 s apart); the host handing
                     // off needs a moment first.
-                    let wait = match rejoin {
-                        Some(Rejoin::Lost) => rejoin_backoff(tries),
-                        _ => Duration::from_secs(1),
+                    let wait = match &mut attempts {
+                        Some(attempts) => match attempts.next_delay(now) { Some(d) => d, None => break },
+                        None if first_attempt => Duration::ZERO,
+                        None if rescope => Duration::from_secs(1),
+                        None => Duration::from_secs(1).min(deadline.saturating_duration_since(now)),
                     };
-                    if tries > 0 || rejoin == Some(Rejoin::Handoff) {
-                        tokio::time::sleep(if rescope { wait } else { wait.min(deadline.saturating_duration_since(now)) }).await;
-                    }
-                    tries += 1;
+                    if !wait.is_zero() { tokio::time::sleep(wait).await; }
+                    first_attempt = false;
                     if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
                         return;
                     }
 
-                    route.refresh_from_node().await;
+                    if let Err(e) = route.refresh_from_node().await { log!("refresh route: {e:#}"); continue; }
+                    *sh.active_ep.lock().unwrap() = route.lease.clone();
                     if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
                         return;
                     }
@@ -798,6 +799,20 @@ pub(super) fn run_connected(
                             continue;
                         }
                     };
+                    if sh.quit.load(Ordering::Acquire) || wstate.closed.load(Ordering::Acquire) {
+                        let (code, reason) = viewer_close(sh.leaving_voluntarily(&wstate));
+                        new_conn.close(code.into(), reason);
+                        return;
+                    }
+                    #[cfg(windows)]
+                    match crate::keys::connection_inject_tag(&dev_id, &new_conn) {
+                        Ok(tag) => window::set_inject_loop_guard(tag),
+                        Err(e) => {
+                            log!("reconnect: {e:#}");
+                            new_conn.close(0u32.into(), b"input loop guard unavailable");
+                            break;
+                        }
+                    }
                     let (mut new_send, new_recv) = match tokio::time::timeout(Duration::from_secs(5), new_conn.open_bi()).await {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => {
@@ -828,7 +843,7 @@ pub(super) fn run_connected(
                     }
                     let quality = choice.quality(screen);
                     let restore = if primary { crate::quality::restore_vdisplays(&dev_id, view_only) } else { Vec::new() };
-                    let hello = desktop_hello(&mut hello_caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only, true), restore);
+                    let hello = desktop_hello(&mut hello_caps, route.link.proof(), quality, hello_vdisplay(&dev_id, view_only, true), restore);
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
                         if primary { new_send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -850,27 +865,21 @@ pub(super) fn run_connected(
                     sh.waiting.store(false, Ordering::SeqCst);
                     window::set_privacy_screen(false, String::new(), true);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
-                    let new_clip = if !primary { None } else { match ClipSync::start_clip(&new_conn, plain_tx.clone(), false, false) {
-                        Ok(c) => Some(c),
-                        Err(e) => {
-                            log!("clipboard sharing off: {e:#}");
-                            None
-                        }
-                    }};
-                    let new_uni = tokio::spawn(crate::uni_demux::accept_uni_loop(
+                    let new_clip = clipboard.as_ref().map(|_| Arc::new(crate::clipsync::PendingClip::default()));
+                    let new_uni = tokio::spawn(crate::session_log::task(crate::uni_demux::dispatch(
                         new_conn.clone(),
-                        new_clip.as_ref().map(Arc::downgrade),
+                        crate::uni_demux::ClipTarget::Viewer(new_clip.as_ref().map(Arc::downgrade)),
                         primary.then(|| audio_tx.clone()),
-                    ))
+                    )))
                     .abort_handle();
-                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn), !view_only);
+                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip.clone(), info_tx, route.public_pause_route(&new_conn), !view_only);
                     if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
-                        tokio::spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
+                        tokio::spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
                     }
                     let first_video = rc_viewer::session::FirstVideo::default();
-                    let start_video = || tokio::spawn(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(),
+                    let start_video = || tokio::spawn(crate::session_log::task(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(),
                         counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
-                        primary.then(|| audio_tx.clone())));
+                        primary.then(|| audio_tx.clone()))));
                     // In a privacy handoff do not let a candidate produce pixels before the host accepts the exact display.
                     let mut new_video = (!rescope).then(&start_video);
                     let info_started = Instant::now();
@@ -878,10 +887,13 @@ pub(super) fn run_connected(
                     let waiting_deadline = info_started + Duration::from_secs(55);
                     let ready = loop {
                         if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
+                            if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
                             new_read.abort();
                             if let Some(v) = &new_video { v.abort(); }
                             new_uni.abort();
-                            new_conn.close(0u32.into(), b"bye");
+                            let voluntary = sh.leaving_voluntarily(&wstate);
+                            let (code, reason) = viewer_close(voluntary);
+                            new_conn.close(code.into(), reason);
                             return;
                         }
                         if !rescope && (sh.paused.load(Ordering::SeqCst) || is_blocking_hint(sh.hint.load(Ordering::SeqCst))) {
@@ -911,6 +923,7 @@ pub(super) fn run_connected(
                     let scope_current = !rescope || crate::popout_link::next(bound_scope, &window::pinned_display().unwrap_or_default())
                         .is_some_and(|(v, _)| v == attempt_scope);
                     if ready && scope_current && new_conn.close_reason().is_none() {
+                        if let (Some(clipboard), Some(clip)) = (&clipboard, new_clip) { clipboard.bind(&new_conn, plain_tx.clone(), clip); }
                         if rescope {
                             bound_scope = attempt_scope;
                             popout_picture_wait(false);
@@ -920,6 +933,7 @@ pub(super) fn run_connected(
                         reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), dpi, first_video));
                         break;
                     }
+                    if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
                     new_read.abort();
                     if let Some(v) = new_video { v.abort(); let _ = v.await; }
                     new_uni.abort();
@@ -935,12 +949,14 @@ pub(super) fn run_connected(
                     match reconnect_refusal_action(window::detached(), &reason, window::privacy_error().as_deref()) {
                         ReconnectRefusal::CloseImmediately(why) => {
                             log!("detached display closed/unavailable during reconnect ({reason}); closing window immediately");
-                            status(&format!("closed\t{why}"));
+                            sh.quit.store(true, Ordering::Release);
+                            closed_status(why.clone());
                             window::close();
                         }
                         ReconnectRefusal::NotifyAndClose(why) => {
                             log!("reconnect refused ({reason}): {why}");
-                            status(&format!("closed\t{why}"));
+                            sh.quit.store(true, Ordering::Release);
+                            closed_status(why.clone());
                             crate::toolbar::closed(&why);
                             tokio::time::sleep(CLOSED_NOTICE).await;
                             window::close();
@@ -951,7 +967,8 @@ pub(super) fn run_connected(
                 let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys, dpi, first_video)) = reconnected else {
                     if !sh.quit.load(Ordering::Relaxed) && !wstate.closed.load(Ordering::Relaxed) {
                         log!("reconnect timed out after {} s", REJOIN_FOR.as_secs());
-                        status(&format!("closed\t{}", tr("重连超时", "Reconnect timed out")));
+                        sh.quit.store(true, Ordering::Release);
+                        closed_status(tr("重连超时", "Reconnect timed out").to_string());
                         crate::toolbar::closed(tr("重连超时，连接已断开", "Reconnect timed out; disconnected"));
                         tokio::time::sleep(CLOSED_NOTICE).await;
                         window::close();
@@ -961,7 +978,7 @@ pub(super) fn run_connected(
 
                 let (k, addr, rtt) = net::selected_path(&new_conn);
                 log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", net::path_label(k));
-                audio_reset.store(true, Ordering::Release);
+                if let Some(signal) = &audio_reset { signal.request_reset(); }
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
                 let _ = writer_tx.send(Some((new_send, lock_keys)));
                 dpi.lock().unwrap().connected(&sh.ctrl);
@@ -991,31 +1008,69 @@ pub(super) fn run_connected(
                 uni_handle = new_uni;
                 watchdog_handle = new_watchdog;
             }
-        });
+        }));
     }
     if let Some(path) = a.script.clone() {
         let sh = sh.clone();
-        rt.spawn(async move { script_loop(&sh, &path).await });
+        rt.spawn(crate::session_log::task(async move { script_loop(&sh, &path).await }));
     }
+    #[cfg(windows)]
+    if let Some(viewer) = viewer { viewer.wait_closed(); } else { window::run_loop(); }
+    #[cfg(not(windows))]
     window::run_loop();
-    sh.quit.store(true, Ordering::SeqCst);
+    if let Some(c) = &clipboard { c.disconnect(); }
+    let voluntary = wstate.closed.load(Ordering::Acquire) && !sh.quit.load(Ordering::Acquire);
+    sh.user_exit.store(voluntary, Ordering::Release);
+    sh.quit.store(true, Ordering::Release);
     if let Some(gp) = sh.gamepad.lock().unwrap().take() {
         drop(gp);
     }
     frames.close();
-    audio_stop.store(true, Ordering::SeqCst);
+    drop(audio_stop);
     let _ = ctrl_tx.send(Msg::ReleaseAll);
     let _ = render.join();
-    if let Some(player) = audio_player { let _ = player.join(); }
+    if let Some((_, player)) = audio { let _ = rt.block_on(player); }
+    local().hub.close();
     window::close_all_detached(Duration::from_millis(1500));
     let final_conn = sh.active_conn.lock().unwrap().clone();
     let final_ep = sh.active_ep.lock().unwrap().clone();
     rt.block_on(async {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        final_conn.close(0u32.into(), b"bye");
-        let _ = tokio::time::timeout(Duration::from_secs(2), final_ep.close()).await;
+        if final_conn.close_reason().is_none() {
+            let (code, reason) = viewer_close(voluntary);
+            final_conn.close(code.into(), reason);
+        }
+        final_ep.close_owned().await;
     });
     Ok(())
+}
+
+pub(super) fn render_error(sh: &Shared, e: anyhow::Error) {
+    let why = format!("{}: {e:#}", tr("本机无法显示远程画面", "This PC cannot display the remote picture"));
+    log!("render: {e:#}");
+    sh.quit.store(true, Ordering::Release);
+    closed_status(why.clone());
+    crate::toolbar::closed(&why);
+    std::thread::sleep(CLOSED_NOTICE);
+    window::close();
+}
+
+pub(super) fn viewer_close(voluntary: bool) -> (u32, &'static [u8]) {
+    if voluntary { (net::CLOSE_USER_EXIT, b"window closed") } else { (0, b"viewer stopped") }
+}
+
+#[test]
+fn only_voluntary_window_close_signals_user_exit() {
+    assert_eq!(viewer_close(true).0, net::CLOSE_USER_EXIT);
+    assert_ne!(viewer_close(false).0, net::CLOSE_USER_EXIT);
+}
+
+fn send_codec_change(ctrl: &CtrlTx, caps: u8, epoch: &mut u32) -> Result<()> {
+    // At most two downgrades per session: HEVC 4:4:4 -> HEVC 4:2:0 -> H.264.
+    *epoch += 1;
+    let hevc = caps & CAN_HEVC != 0;
+    ctrl.send(Msg::SetCodec { hevc, yuv444: hevc && caps & CAN_HEVC444 != 0, epoch: *epoch })
+        .map_err(|_| anyhow!("control writer stopped"))
 }
 
 fn silent_text() -> &'static str {
@@ -1025,8 +1080,6 @@ fn silent_text() -> &'static str {
 fn peer_close_text(code: u64, reason: &[u8]) -> String {
     if code == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) {
         if reason == crate::privacy::RESTORE_INCOMPLETE { return crate::privacy::restore_incomplete().into(); }
-        if reason == crate::host::POPOUT_CAPTURE_UNAVAILABLE { return capture_unavailable_text().into(); }
-        if reason == crate::host::POPOUT_CAPTURE_INTERRUPTED { return capture_interrupted_text().into(); }
     }
     if code == u64::from(crate::proto::CLOSE_CAPTURE_FAILED) {
         return rc_viewer::session::capture_failure_text(close_text(code as u32), reason);
@@ -1037,6 +1090,7 @@ fn peer_close_text(code: u64, reason: &[u8]) -> String {
 /// Why the connection ended, for the window title; None when this side closed it.
 fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<String> {
     use iroh::endpoint::ConnectionError;
+    if let Some(failure) = private_capture_failure(e) { return Some(failure.text().into()); }
     Some(match e {
         ConnectionError::LocallyClosed => return None,
         ConnectionError::ApplicationClosed(c) => peer_close_text(c.error_code.into_inner(), c.reason.as_ref()),
@@ -1047,6 +1101,7 @@ fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<String> {
 
 /// Why the host closed the connection, in words, if it did.
 fn refusal(reason: ConnectionError, privacy_error: Option<&str>) -> Option<String> {
+    if let Some(failure) = private_capture_failure(&reason) { return Some(failure.text().into()); }
     Some(match reason {
         ConnectionError::LocallyClosed => return None,
         ConnectionError::ApplicationClosed(c) => {
@@ -1069,6 +1124,19 @@ fn refusal(reason: ConnectionError, privacy_error: Option<&str>) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codec_changes_use_one_control_stream_and_increasing_epochs() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ctrl = CtrlTx::new(tx, Instant::now());
+        let keep = crate::proto::CAN_LOCK_KEYS;
+        let mut epoch = 0;
+        send_codec_change(&ctrl, keep | CAN_HEVC, &mut epoch).unwrap();
+        send_codec_change(&ctrl, keep, &mut epoch).unwrap();
+        assert!(matches!(rx.try_recv().unwrap().msg, Msg::SetCodec { hevc: true, yuv444: false, epoch: 1 }));
+        assert!(matches!(rx.try_recv().unwrap().msg, Msg::SetCodec { hevc: false, yuv444: false, epoch: 2 }));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn initial_connect_keeps_an_early_pause_until_resume() {
@@ -1137,11 +1205,12 @@ mod tests {
         let reason = |code: u32, detail: &'static [u8]| ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
             error_code: code.into(), reason: bytes::Bytes::from_static(detail)
         });
-        assert!(privacy_rebind(&reason(crate::proto::CLOSE_DISPLAY_UNAVAILABLE, crate::host::POPOUT_REBIND)));
+        assert!(privacy_rebind(&reason(net::CLOSE_PRIVACY_REBIND, b"")));
+        assert!(!privacy_rebind(&reason(crate::proto::CLOSE_DISPLAY_UNAVAILABLE, crate::host::POPOUT_REBIND)));
         assert!(!privacy_rebind(&reason(crate::proto::CLOSE_DISPLAY_UNAVAILABLE, b"detached display unavailable")));
         assert!(!privacy_rebind(&reason(net::CLOSE_DENIED, crate::host::POPOUT_REBIND)));
         let (mut bound, mut retry) = (4, (4, 0));
-        let busy = reason(crate::proto::CLOSE_DISPLAY_UNAVAILABLE, crate::host::POPOUT_LAYOUT_BUSY);
+        let busy = reason(net::CLOSE_LAYOUT_BUSY, b"");
         for expected in [4, 4, 5] {
             assert!(park_refused_scope(&busy, 5, &mut bound, &mut retry));
             assert_eq!(bound, expected);
@@ -1167,7 +1236,7 @@ mod tests {
 
     #[test]
     fn private_capture_failures_are_distinct_and_terminal_even_during_rebind() {
-        let display = crate::proto::CLOSE_DISPLAY_UNAVAILABLE;
+        let display = crate::proto::CLOSE_CAPTURE_FAILED;
         assert_ne!(capture_unavailable_text(), capture_interrupted_text());
         for (reason, text) in [
             (crate::host::POPOUT_CAPTURE_UNAVAILABLE, capture_unavailable_text()),
@@ -1240,9 +1309,13 @@ mod tests {
 
     #[test]
     fn rejoin_backoff_is_short_and_bounded() {
-        let ms: Vec<u128> = (1..=6).map(|t| rejoin_backoff(t).as_millis()).collect();
+        let t = Instant::now();
+        let mut budget = RejoinAttempts::new(CoreRejoin::Lost, t, t + REJOIN_FOR);
+        assert_eq!(budget.next_delay(t), Some(Duration::ZERO));
+        let ms: Vec<u128> = (1..=6).map(|_| budget.next_delay(t).unwrap().as_millis()).collect();
         assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
-        assert_eq!(rejoin_backoff(u32::MAX), Duration::from_secs(2));
+        assert_eq!(budget.next_delay(t), Some(Duration::from_secs(2)));
+        assert_eq!(budget.next_delay(t + REJOIN_FOR), None);
         assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
     }
 

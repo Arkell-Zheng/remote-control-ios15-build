@@ -311,7 +311,7 @@ pub(crate) fn other_displays_selectable(list: &[MonitorDesc]) -> bool {
         crate::quality::host_mac(),
         input(),
         privacy_allowed(),
-        crate::view::HOST_PRIVATE_SWITCH.load(Ordering::Acquire),
+        crate::view::local().private_switch.load(Ordering::Acquire),
     )
 }
 
@@ -434,6 +434,16 @@ pub fn monitors() -> (usize, usize) {
 
 pub fn input() -> bool {
     STATE.get().is_some_and(|s| s.input)
+}
+
+static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
+    REMOTE_CAN_UNLOCK.store(locked && can_unlock, Ordering::Release);
+}
+
+pub fn remote_can_unlock() -> bool {
+    REMOTE_CAN_UNLOCK.load(Ordering::Acquire)
 }
 
 /// Ctrl+Alt+Del on the host.

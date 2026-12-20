@@ -1,5 +1,5 @@
 use super::*;
-use super::hosting::hosting_over;
+use super::hosting::{LINGER, hosting_over};
 use super::relay::{map_urls, relays_of};
 
 const DISCOVERY_EVERY: Duration = Duration::from_secs(2);
@@ -8,8 +8,7 @@ const DISCOVERY_EVERY: Duration = Duration::from_secs(2);
 const LAN_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 /// Expired codes are kept this long to tell their users so.
 const CODE_KEEP: Duration = Duration::from_secs(24 * 3600);
-/// Service mode: the lobby polls several times a second; this long without
-/// a poll, its window is closed.
+/// Service mode: the lobby refreshes its heartbeat before this deadline.
 pub(super) const LOBBY_GONE: Duration = Duration::from_secs(4);
 
 fn short(id: &EndpointId) -> String {
@@ -22,12 +21,30 @@ impl Issued {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+impl super::Node {
+    pub(crate) fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.sh.repaint.lock().unwrap() = Some(Box::new(f));
+    }
+}
+
+impl Node {
+    pub(crate) fn state_generation(&self) -> u64 { *self.sh.generation.borrow() }
+
+    pub(crate) async fn wait_generation(&self, last: u64, timeout: Duration) {
+        let mut changes = self.sh.generation.subscribe();
+        // wait_for examines the current value first, including a change before subscription.
+        let _ = tokio::time::timeout(timeout, changes.wait_for(|&n| n != last)).await;
+    }
+}
+
 impl Shared {
     pub(super) fn is_stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(super) fn changed(&self) {
+        self.generation.send_modify(|n| *n = n.wrapping_add(1));
         self.guests_wake.notify_one();
         if let Some(f) = self.repaint.lock().unwrap().as_ref() {
             f();
@@ -80,7 +97,7 @@ impl Shared {
     pub(super) fn forget_strangers(&self, st: &mut St) {
         lobby_closed(st);
         let abandoned = |id: EndpointId| st.store.get(&id).is_none()
-            && !st.peers.get(&id).is_some_and(|p| p.met == Some(Met::Lan));
+            && !st.peers.get(&id).is_some_and(|p| matches!(p.met, Some(Met::Lan | Met::Room)));
         for c in self.meets.lock().unwrap().iter() {
             if abandoned(c.remote_id()) { c.close(0u32.into(), b"forgotten"); }
         }
@@ -158,6 +175,18 @@ impl Shared {
         }
     }
 
+    pub(super) fn easytier_has_peer(&self, id: EndpointId) -> bool {
+        #[cfg(all(windows, feature = "desktop"))]
+        {
+            self.easytier.has_peer(id)
+        }
+        #[cfg(not(all(windows, feature = "desktop")))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
     /// Whether `id` should have a card and a meet connection.
     pub(super) fn wanted(&self, st: &St, id: &EndpointId) -> bool {
         if self.is_stopped() {
@@ -170,6 +199,7 @@ impl Shared {
         match p.met {
             Some(Met::Code) => self.lobby_open(st),
             Some(Met::Lan) => self.lan_open(st) && p.lan_active(),
+            Some(Met::Room) => self.easytier_has_peer(*id),
             None => false,
         }
     }
@@ -284,19 +314,28 @@ impl Shared {
 /// Looks for devices on the LAN while the lobby is open.
 pub(super) async fn discovery_loop(sh: Arc<Shared>) {
     let mut logged = BTreeSet::new();
+    let mut visibility = sh.lan_visibility.subscribe();
+    let mut gen_rx = sh.generation.subscribe();
     loop {
         if sh.is_stopped() {
             return;
         }
-        let mut visibility = sh.lan_visibility.subscribe();
         let visible = *visibility.borrow_and_update();
+        let _ = gen_rx.borrow_and_update();
         if !visible || !sh.lobby_open(&sh.st.lock().unwrap()) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                biased;
+                res = visibility.changed() => { if res.is_err() { return; } }
+                res = gen_rx.changed() => { if res.is_err() { return; } }
+            }
             continue;
         }
         let scan = tokio::select! {
             biased;
-            _ = visibility.changed() => continue,
+            res = visibility.changed() => {
+                if res.is_err() { return; }
+                continue;
+            }
             result = discovery::scan(Duration::from_millis(1500), &sh.me) => result,
         };
         let found = match scan {
@@ -382,29 +421,140 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
             }
         }
         sh.changed();
-        tokio::time::sleep(DISCOVERY_EVERY.saturating_sub(Duration::from_millis(1500))).await;
+        let pause = DISCOVERY_EVERY.saturating_sub(Duration::from_millis(1500));
+        tokio::select! {
+            biased;
+            res = visibility.changed() => { if res.is_err() { return; } }
+            _ = tokio::time::sleep(pause) => {}
+        }
     }
 }
 
-/// Once a second: codes that expired, and in service mode what follows from
-/// the lobby window closing (`target-plan` 6.5): codes void, temporary
-/// devices forgotten.
-pub(super) async fn housekeeping(sh: Arc<Shared>) {
+#[cfg(all(windows, feature = "desktop"))]
+pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
+    let mut rx = sh.easytier.subscribe_peers();
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
         if sh.is_stopped() {
             return;
         }
-        let mut st = sh.st.lock().unwrap();
-        st.codes.retain(|c| c.by.is_some() || c.made.elapsed() < CODE_KEEP);
-        if st.handoff_host.as_ref().is_some_and(|(_, _, deadline)| Instant::now() >= *deadline) {
-            st.handoff_host = None;
+        if rx.changed().await.is_err() {
+            return;
         }
-        let over = hosting_over(&mut st);
-        let lapsed = lapse_asks(&sh, &mut st);
-        if sh.lobby_check(&mut st) || over || lapsed {
-            drop(st);
+        let found: BTreeSet<EndpointId> = rx.borrow_and_update().iter().copied().collect();
+        let mut try_direct = Vec::new();
+        {
+            let mut st = sh.st.lock().unwrap();
+            for &id in &found {
+                if id == sh.me {
+                    continue;
+                }
+                let forgotten = st.store.is_forgotten(&id);
+                let p = st.peers.entry(id).or_insert_with(Peer::new);
+                if p.met.is_none() && !forgotten {
+                    p.met = Some(Met::Room);
+                }
+                let live_conn = p.conn.as_ref().filter(|c| c.close_reason().is_none());
+                if let Some(addr) = sh.easytier.candidate(id)
+                    && live_conn.is_some_and(|c| !net::has_direct_path(c))
+                {
+                    try_direct.push((id, addr));
+                }
+                let online = matches!(p.status, Status::Online { .. });
+                if !online || !p.running {
+                    sh.ensure(&mut st, id);
+                }
+            }
+            let St { peers, store, pending_enrolls, .. } = &mut *st;
+            for (id, p) in peers.iter_mut() {
+                if p.met == Some(Met::Room) && !found.contains(id) {
+                    p.met = None;
+                    if store.get(id).is_none() && pending_enrolls.code(id).is_none() {
+                        p.ask = Ask::None;
+                        p.say_no = false;
+                        if let Some(c) = p.conn.take() {
+                            c.close(0u32.into(), b"room left");
+                        }
+                        p.status = Status::Offline;
+                    }
+                    p.wake.notify_one();
+                }
+            }
+        }
+        if !try_direct.is_empty() {
+            let ep = sh.ep();
+            for (id, addr) in try_direct {
+                ep.try_direct_addr(id, addr);
+            }
+        }
+        sh.changed();
+    }
+}
+
+fn next_housekeeping_deadline(sh: &Shared, st: &St) -> Option<Instant> {
+    let mut next: Option<Instant> = None;
+    let mut push = |at: Instant| {
+        next = Some(next.map_or(at, |cur| cur.min(at)));
+    };
+    for c in st.codes.iter().filter(|c| c.by.is_none()) {
+        push(c.made + CODE_KEEP);
+    }
+    if let Some((_, _, deadline)) = st.handoff_host {
+        push(deadline);
+    }
+    if let Some(h) = &st.hosting
+        && h.uses == 0
+        && let Some(t) = h.idle_since
+    {
+        push(t + LINGER);
+    }
+    if st.lobby_was_open
+        && (sh.opts.service || st.lobby_window.is_some())
+        && let Some(t) = st.lobby_seen
+    {
+        push(t + LOBBY_GONE);
+    }
+    next
+}
+
+/// Event-driven housekeeping: retires expired codes, stale handoff leases,
+/// lingered hostings, and in service mode what follows from the lobby window
+/// closing (`target-plan` 6.5): codes void, temporary devices forgotten.
+pub(super) async fn housekeeping(sh: Arc<Shared>) {
+    let mut gen_rx = sh.generation.subscribe();
+    loop {
+        if sh.is_stopped() {
+            return;
+        }
+        let _ = gen_rx.borrow_and_update();
+        let (changed, deadline) = {
+            let mut st = sh.st.lock().unwrap();
+            st.codes.retain(|c| c.by.is_some() || c.made.elapsed() < CODE_KEEP);
+            if st.handoff_host.as_ref().is_some_and(|(_, _, deadline)| Instant::now() >= *deadline) {
+                st.handoff_host = None;
+            }
+            let over = hosting_over(&mut st);
+            let lapsed = lapse_asks(&sh, &mut st);
+            let changed = sh.lobby_check(&mut st) || over || lapsed;
+            let deadline = next_housekeeping_deadline(&sh, &st);
+            (changed, deadline)
+        };
+        if changed {
             sh.changed();
+            let _ = gen_rx.borrow_and_update();
+        }
+        match deadline {
+            Some(at) => {
+                tokio::select! {
+                    biased;
+                    res = gen_rx.changed() => { if res.is_err() { return; } }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+                }
+            }
+            None => {
+                if gen_rx.changed().await.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -466,7 +616,7 @@ pub(super) fn lobby_closed(st: &mut St) {
     // Devices met on the LAN stay while "visible on the LAN" is on (see `lan_open`).
     let keep_lan = st.settings.lan_visible;
     for p in st.peers.values_mut() {
-        if keep_lan && p.met == Some(Met::Lan) {
+        if (keep_lan && p.met == Some(Met::Lan)) || p.met == Some(Met::Room) {
             continue;
         }
         p.met = None;

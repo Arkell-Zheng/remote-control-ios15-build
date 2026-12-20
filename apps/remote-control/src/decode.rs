@@ -12,11 +12,9 @@ use windows::{
                 D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
                 D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE,
                 D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-                D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, ID3D11Device,
-                ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
+                ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
             },
-            Dxgi::Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC},
+            Dxgi::Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
         },
         Media::MediaFoundation::*,
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -33,8 +31,27 @@ use crate::{
 pub struct Picture {
     pub tex: ID3D11Texture2D,
     pub slice: u32,
+    pub(crate) desc: D3D11_TEXTURE2D_DESC,
     /// Holding the hardware sample keeps the decoder from reusing its texture.
     _sample: Option<IMFSample>,
+}
+
+/// Only this chroma profile failed; never discard functioning HEVC 4:2:0 for it.
+#[derive(Debug)]
+pub(crate) struct AyuvUnavailable;
+impl std::fmt::Display for AyuvUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("HEVC 4:4:4 AYUV output unavailable") }
+}
+impl std::error::Error for AyuvUnavailable {}
+
+impl Picture {
+    pub(crate) fn new(tex: ID3D11Texture2D, slice: u32, sample: Option<IMFSample>) -> Self {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut desc) };
+        Self { tex, slice, desc, _sample: sample }
+    }
+
+    pub(crate) fn is_ayuv(&self) -> bool { self.desc.Format == DXGI_FORMAT_AYUV }
 }
 
 enum Mode {
@@ -43,12 +60,19 @@ enum Mode {
     },
     Software {
         ctx: ID3D11DeviceContext,
-        staging: Option<(ID3D11Texture2D, u32, u32)>,
-        upload: Option<(ID3D11Texture2D, u32, u32)>,
+        staging_ring: Option<SoftwareUpload>,
+        output_sample: Option<(IMFSample, IMFMediaBuffer)>,
         out_buf_size: u32,
         provides_samples: bool,
         default_stride: u32,
     },
+}
+
+struct SoftwareUpload {
+    size: (u32, u32),
+    staging: [ID3D11Texture2D; 2],
+    next: usize,
+    texture: ID3D11Texture2D,
 }
 
 pub struct Decoder {
@@ -56,11 +80,16 @@ pub struct Decoder {
     mode: Mode,
     device: ID3D11Device,
     size: (u32, u32),
+    expect_444: bool,
     index: i64,
 }
 
 impl Decoder {
     pub fn new(device: &ID3D11Device, width: u32, height: u32, codec: Codec) -> Result<Decoder> {
+        Self::for_stream(device, width, height, codec, false)
+    }
+
+    pub(crate) fn for_stream(device: &ID3D11Device, width: u32, height: u32, codec: Codec, expect_444: bool) -> Result<Self> {
         mf::init_thread()?;
         unsafe {
             let mft = create_mft(codec)?;
@@ -76,9 +105,10 @@ impl Decoder {
                 mode: Mode::Hardware { _mgr: mgr },
                 device: device.clone(),
                 size: (width, height),
+                expect_444,
                 index: 0,
             };
-            d.pick_output()?;
+            d.pick_output(false)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(d)
@@ -99,17 +129,18 @@ impl Decoder {
                 mft,
                 mode: Mode::Software {
                     ctx: gpu.ctx.clone(),
-                    staging: None,
-                    upload: None,
+                    staging_ring: None,
+                    output_sample: None,
                     out_buf_size: 0,
                     provides_samples: false,
                     default_stride: width,
                 },
                 device: gpu.device.clone(),
                 size: (width, height),
+                expect_444: false,
                 index: 0,
             };
-            d.pick_output()?;
+            d.pick_output(false)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(d)
@@ -159,8 +190,7 @@ impl Decoder {
         Ok(CAN_HEVC | if Self::can_444(device) { CAN_HEVC444 } else { 0 })
     }
 
-    /// Whether the graphics card decodes HEVC Main 4:4:4 into AYUV and its
-    /// video processor draws AYUV (the HEVC decoder itself must be there too).
+    /// Main 4:4:4 DXVA output plus at least one real AYUV presentation route.
     pub fn can_444(device: &ID3D11Device) -> bool {
         const HEVC_MAIN_444: GUID = GUID::from_u128(0x4008018f_f537_4b36_98cf_61af8a2c1a33);
         unsafe {
@@ -169,31 +199,23 @@ impl Decoder {
             if !has || !vd.CheckVideoDecoderFormat(&HEVC_MAIN_444, DXGI_FORMAT_AYUV).is_ok_and(|b| b.as_bool()) {
                 return false;
             }
-            let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
-            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: rate,
-                InputWidth: 1920,
-                InputHeight: 1080,
-                OutputFrameRate: rate,
-                OutputWidth: 1920,
-                OutputHeight: 1080,
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-            };
-            let Ok(en) = vd.CreateVideoProcessorEnumerator(&desc) else { return false };
-            en.CheckVideoProcessorFormat(DXGI_FORMAT_AYUV)
-                .is_ok_and(|f| f & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 != 0)
+            crate::torgb::ToRgb::can_sample_ayuv(device)
+                || Gpu::for_device(device).is_ok_and(|gpu| crate::present::probe_ayuv_vp(&gpu).is_ok())
         }
     }
 
-    /// NV12 for 4:2:0 streams; a 4:4:4 stream (HEVC Main 4:4:4) offers no
-    /// NV12 once its first frame is parsed, and comes out as AYUV.
-    fn pick_output(&mut self) -> Result<()> {
+    /// The decoder may initially list only NV12 before parsing the first access unit.
+    fn pick_output(&mut self, stream_change: bool) -> Result<()> {
         unsafe {
             let types: Vec<IMFMediaType> = (0..).map_while(|i| self.mft.GetOutputAvailableType(0, i).ok()).collect();
+            if stream_change && self.expect_444 && !types.iter().any(|t| mf::subtype(t) == Some(MFVideoFormat_AYUV)) {
+                return Err(anyhow::Error::new(AyuvUnavailable).context("MFT stream change did not offer AYUV"));
+            }
             let software = self.is_software();
             let candidates: &[(GUID, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)] = if software {
                 &[(MFVideoFormat_NV12, DXGI_FORMAT_NV12)]
+            } else if self.expect_444 {
+                &[(MFVideoFormat_AYUV, DXGI_FORMAT_AYUV), (MFVideoFormat_NV12, DXGI_FORMAT_NV12)]
             } else {
                 &[(MFVideoFormat_NV12, DXGI_FORMAT_NV12), (MFVideoFormat_AYUV, DXGI_FORMAT_AYUV)]
             };
@@ -214,7 +236,7 @@ impl Decoder {
             if let Ok(v) = t.GetUINT64(&MF_MT_FRAME_SIZE) {
                 self.size = ((v >> 32) as u32, v as u32);
             }
-            if let Mode::Software { out_buf_size, provides_samples, default_stride, .. } = &mut self.mode {
+            if let Mode::Software { out_buf_size, provides_samples, default_stride, output_sample, .. } = &mut self.mode {
                 let info = self.mft.GetOutputStreamInfo(0).context("decoder GetOutputStreamInfo")?;
                 let flags = info.dwFlags;
                 *provides_samples = (flags
@@ -229,6 +251,7 @@ impl Decoder {
                 *default_stride = stride;
                 let min_nv12 = stride.saturating_mul(self.size.1.saturating_mul(3) / 2);
                 *out_buf_size = info.cbSize.max(min_nv12).max(1);
+                *output_sample = None; // The old sample belongs to the previous output type.
             }
             Ok(())
         }
@@ -255,12 +278,19 @@ impl Decoder {
         let mut last = None;
         loop {
             unsafe {
-                let provided = match &self.mode {
-                    Mode::Software { provides_samples: false, out_buf_size, .. } => {
-                        let s = MFCreateSample()?;
-                        let b = MFCreateMemoryBuffer(*out_buf_size)?;
-                        s.AddBuffer(&b)?;
-                        Some(s)
+                let provided = match &mut self.mode {
+                    Mode::Software { provides_samples: false, out_buf_size, output_sample, .. } => {
+                        if output_sample.is_none() {
+                            let s = mf::create_sample()?;
+                            let b = mf::create_memory_buffer(*out_buf_size)?;
+                            s.AddBuffer(&b)?;
+                            *output_sample = Some((s, b));
+                        }
+                        let (s, b) = output_sample.as_ref().expect("created above");
+                        b.SetCurrentLength(0)?;
+                        s.DeleteAllItems()?;
+                        s.SetSampleFlags(0)?;
+                        Some(s.clone())
                     }
                     _ => None,
                 };
@@ -277,7 +307,7 @@ impl Decoder {
                     Ok(()) => {}
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(last),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        self.pick_output()?;
+                        self.pick_output(true)?;
                         continue;
                     }
                     Err(e) => return Err(e).context("decoder ProcessOutput"),
@@ -290,8 +320,11 @@ impl Decoder {
                     let mut p = std::ptr::null_mut();
                     dxgi.GetResource(&ID3D11Texture2D::IID, &mut p)?;
                     let tex = ID3D11Texture2D::from_raw(p);
-                    let slice = dxgi.GetSubresourceIndex()?;
-                    Picture { tex, slice, _sample: Some(sample) }
+                    let pic = Picture::new(tex, dxgi.GetSubresourceIndex()?, Some(sample));
+                    if self.expect_444 && !pic.is_ayuv() {
+                        return Err(anyhow::Error::new(AyuvUnavailable).context("MFT returned a non-AYUV texture for a 4:4:4 stream"));
+                    }
+                    pic
                 });
             }
         }
@@ -302,11 +335,11 @@ impl Decoder {
         if w == 0 || h == 0 {
             bail!("invalid software decoded frame size {}x{}", self.size.0, self.size.1);
         }
-        let Mode::Software { ctx, staging, upload, default_stride, .. } = &mut self.mode else {
+        let Mode::Software { ctx, staging_ring, default_stride, .. } = &mut self.mode else {
             unreachable!();
         };
         unsafe {
-            if staging.as_ref().is_none_or(|(_, sw, sh)| *sw != w || *sh != h) {
+            if staging_ring.as_ref().is_none_or(|u| u.size != (w, h)) {
                 let sd = D3D11_TEXTURE2D_DESC {
                     Width: w,
                     Height: h,
@@ -319,9 +352,11 @@ impl Decoder {
                     CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
                     MiscFlags: 0,
                 };
-                let mut st = None;
-                self.device.CreateTexture2D(&sd, None, Some(&mut st)).context("CreateTexture2D(sw staging)")?;
-                *staging = Some((st.context("no sw staging texture")?, w, h));
+                let stage = || -> Result<ID3D11Texture2D> {
+                    let mut st = None;
+                    self.device.CreateTexture2D(&sd, None, Some(&mut st)).context("CreateTexture2D(sw staging)")?;
+                    st.context("no sw staging texture")
+                };
 
                 let readable = self
                     .device
@@ -335,10 +370,13 @@ impl Decoder {
                 };
                 let mut up = None;
                 self.device.CreateTexture2D(&ud, None, Some(&mut up)).context("CreateTexture2D(sw NV12)")?;
-                *upload = Some((up.context("no sw NV12 texture")?, w, h));
+                *staging_ring = Some(SoftwareUpload {
+                    size: (w, h), staging: [stage()?, stage()?], next: 0, texture: up.context("no sw NV12 texture")?,
+                });
             }
-            let st = &staging.as_ref().expect("created above").0;
-            let up = &upload.as_ref().expect("created above").0;
+            let ring = staging_ring.as_mut().expect("created above");
+            let st = &ring.staging[ring.next];
+            let up = &ring.texture;
 
             let buf = sample.ConvertToContiguousBuffer().context("software decoder buffer")?;
             let (src_ptr, src_pitch, locked_2d) = if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
@@ -383,14 +421,15 @@ impl Decoder {
             map_res?;
 
             ctx.CopyResource(up, st);
-            Ok(Picture { tex: up.clone(), slice: 0, _sample: None })
+            ring.next ^= 1;
+            Ok(Picture::new(up.clone(), 0, None))
         }
     }
 }
 
 unsafe fn set_input_type(mft: &IMFTransform, width: u32, height: u32, codec: Codec) -> Result<()> {
     unsafe {
-        let input = MFCreateMediaType()?;
+        let input = mf::create_media_type()?;
         input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         input.SetGUID(&MF_MT_SUBTYPE, &codec.subtype())?;
         input.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;

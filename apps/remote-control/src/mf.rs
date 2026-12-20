@@ -1,6 +1,8 @@
 //! Media Foundation helpers shared by the encoder and decoder.
 
-use std::sync::Once;
+mod api;
+use api::{MfApi, MfInitError};
+use std::ffi::c_void;
 
 use anyhow::{Context, Result};
 use windows::{
@@ -9,28 +11,44 @@ use windows::{
         Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
         Media::MediaFoundation::{
             ICodecAPI, IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
-            IMFTransform, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-            MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup, MFTEnum2,
+            IMFTransform, MFMediaType_Video,
             MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_SET_D3D_MANAGER,
-            MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC, MF_VERSION,
+            MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC,
         },
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree},
             Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4, VT_UI8},
         },
     },
-    core::{GUID, Interface, PWSTR},
+    core::{BOOL, GUID, HRESULT, Interface, PWSTR, Type},
 };
 
 /// COM (multithreaded) for this thread, Media Foundation for the process.
-pub fn init_thread() -> Result<()> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    static START: Once = Once::new();
-    let mut r = Ok(());
-    START.call_once(|| r = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.context("MFStartup"));
-    r
+pub(crate) fn init_thread() -> Result<(), MfInitError> {
+    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    MfApi::get().map(|_| ())
+}
+
+// The factory must return one owned reference of the requested interface type.
+unsafe fn com<T: Interface>(make: impl FnOnce(*mut *mut c_void) -> HRESULT) -> windows::core::Result<T> {
+    let mut raw = std::ptr::null_mut();
+    make(&mut raw).ok()?;
+    unsafe { T::from_abi(raw) }
+}
+
+pub fn create_sample() -> Result<IMFSample> {
+    let api = MfApi::get()?;
+    unsafe { com(|out| (api.sample)(out)) }.context("MFCreateSample")
+}
+
+pub fn create_media_type() -> Result<IMFMediaType> {
+    let api = MfApi::get()?;
+    unsafe { com(|out| (api.media_type)(out)) }.context("MFCreateMediaType")
+}
+
+pub fn create_memory_buffer(size: u32) -> Result<IMFMediaBuffer> {
+    let api = MfApi::get()?;
+    unsafe { com(|out| (api.memory_buffer)(size, out)) }.context("MFCreateMemoryBuffer")
 }
 
 fn variant(vt: windows::Win32::System::Variant::VARENUM, val: VARIANT_0_0_0) -> VARIANT {
@@ -103,9 +121,8 @@ pub fn range(codec: &ICodecAPI, key: &GUID) -> Option<(u64, u64, u64)> {
 pub fn attach_device(mft: &IMFTransform, device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
     unsafe {
         let mut token = 0u32;
-        let mut mgr = None;
-        MFCreateDXGIDeviceManager(&mut token, &mut mgr).context("MFCreateDXGIDeviceManager")?;
-        let mgr: IMFDXGIDeviceManager = mgr.context("no device manager")?;
+        let api = MfApi::get()?;
+        let mgr: IMFDXGIDeviceManager = com(|out| (api.device_manager)(&mut token, out)).context("MFCreateDXGIDeviceManager")?;
         mgr.ResetDevice(device, token).context("ResetDevice")?;
         mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize).context("SET_D3D_MANAGER")?;
         Ok(mgr)
@@ -118,8 +135,10 @@ pub fn pack(hi: u32, lo: u32) -> u64 {
 
 pub fn sample_from_texture(tex: &ID3D11Texture2D, time_100ns: i64, dur_100ns: i64) -> Result<IMFSample> {
     unsafe {
-        let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false).context("MFCreateDXGISurfaceBuffer")?;
-        let s = MFCreateSample()?;
+        let api = MfApi::get()?;
+        let buf: IMFMediaBuffer = com(|out| (api.surface_buffer)(&ID3D11Texture2D::IID, tex.as_raw(), 0, BOOL(0), out))
+            .context("MFCreateDXGISurfaceBuffer")?;
+        let s = create_sample()?;
         s.AddBuffer(&buf)?;
         s.SetSampleTime(time_100ns)?;
         s.SetSampleDuration(dur_100ns)?;
@@ -127,19 +146,25 @@ pub fn sample_from_texture(tex: &ID3D11Texture2D, time_100ns: i64, dur_100ns: i6
     }
 }
 
-pub fn sample_from_bytes(data: &[u8], time_100ns: i64) -> Result<IMFSample> {
+/// Creates an MF sample with a `len`-byte memory buffer and lets `fill` write
+/// directly into the locked buffer, avoiding an intermediate CPU copy.
+pub fn sample_from_writer(len: usize, time_100ns: i64, fill: impl FnOnce(&mut [u8])) -> Result<IMFSample> {
     unsafe {
-        let buf: IMFMediaBuffer = MFCreateMemoryBuffer(data.len() as u32)?;
+        let buf: IMFMediaBuffer = create_memory_buffer(len as u32)?;
         let mut p = std::ptr::null_mut();
         buf.Lock(&mut p, None, None)?;
-        std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+        fill(std::slice::from_raw_parts_mut(p, len));
         buf.Unlock()?;
-        buf.SetCurrentLength(data.len() as u32)?;
-        let s = MFCreateSample()?;
+        buf.SetCurrentLength(len as u32)?;
+        let s = create_sample()?;
         s.AddBuffer(&buf)?;
         s.SetSampleTime(time_100ns)?;
         Ok(s)
     }
+}
+
+pub fn sample_from_bytes(data: &[u8], time_100ns: i64) -> Result<IMFSample> {
+    sample_from_writer(data.len(), time_100ns, |dst| dst.copy_from_slice(data))
 }
 
 pub fn bytes_from_sample(s: &IMFSample) -> Result<Vec<u8>> {
@@ -210,21 +235,20 @@ pub fn find_mfts(category: GUID, flags: MFT_ENUM_FLAG, input: GUID, output: GUID
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: input };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: output };
-        let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 1)?;
-        let attrs: IMFAttributes = attrs.context("no attributes")?;
+        let api = MfApi::get()?;
+        let attrs: IMFAttributes = com(|out| (api.attributes)(out, 1)).context("MFCreateAttributes")?;
         if let Some(luid) = luid {
             let b = std::slice::from_raw_parts(&luid as *const LUID as *const u8, size_of::<LUID>());
             attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, b)?;
         }
-        let mut pp: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut pp: *mut *mut c_void = std::ptr::null_mut();
         let mut n = 0u32;
-        MFTEnum2(category, flags, Some(&input), Some(&output), &attrs, &mut pp, &mut n).context("MFTEnum2")?;
+        (api.enum_mfts)(category, flags.0 as u32, &input, &output, attrs.as_raw(), &mut pp, &mut n).ok().context("MFTEnum2")?;
+        anyhow::ensure!(n == 0 || !pp.is_null(), "MFTEnum2 returned a count without an array");
         let mut out = Vec::new();
         for i in 0..n as usize {
-            if let Some(a) = std::ptr::read(pp.add(i)) {
-                out.push(a);
-            }
+            let raw = *pp.add(i);
+            if !raw.is_null() { out.push(IMFActivate::from_raw(raw)); }
         }
         if !pp.is_null() {
             CoTaskMemFree(Some(pp as *const _));
@@ -248,55 +272,45 @@ pub fn friendly_name(a: &IMFActivate) -> String {
 
 /// Removes CBR filler data NAL units (H.264 type 12, HEVC type 38) from an Annex B
 /// stream in-place, returning the number of bytes removed (start codes included).
-/// Fast path does zero allocations when no filler NAL unit is present.
+/// Performs zero allocations, and zero byte moves when filler is absent or trailing.
 pub fn strip_filler_nalus(data: &mut Vec<u8>, codec: Codec) -> usize {
-    let b = data.as_slice();
-    let mut has_filler = false;
-    let mut i = 0;
-    while i + 3 < b.len() {
-        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
-            if codec.is_filler(codec.nal_type(b[i + 3])) {
-                has_filler = true;
-                break;
+    let old_len = data.len();
+    let mut write = 0usize;
+    let mut keep_from = 0usize;
+    let mut in_filler = false;
+    let mut prev_body = 0usize;
+    let mut i = 0usize;
+    while i + 3 < old_len {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let sc_start = if i > prev_body && data[i - 1] == 0 { i - 1 } else { i };
+            let is_filler = codec.is_filler(codec.nal_type(data[i + 3]));
+            if !in_filler && is_filler {
+                if write != keep_from {
+                    data.copy_within(keep_from..sc_start, write);
+                }
+                write += sc_start - keep_from;
+                in_filler = true;
+            } else if in_filler && !is_filler {
+                keep_from = sc_start;
+                in_filler = false;
             }
             i += 3;
+            prev_body = i;
         } else {
             i += 1;
         }
     }
-    if !has_filler {
-        return 0;
-    }
-    // Collect `(start_code_begin, header_byte)` for each NAL unit.
-    let mut units: Vec<(usize, u8)> = Vec::new();
-    let mut prev_body = 0usize;
-    let mut j = 0;
-    while j + 3 < b.len() {
-        if b[j] == 0 && b[j + 1] == 0 && b[j + 2] == 1 {
-            let sc_start = if j > prev_body && b[j - 1] == 0 { j - 1 } else { j };
-            units.push((sc_start, b[j + 3]));
-            j += 3;
-            prev_body = j;
-        } else {
-            j += 1;
+    if !in_filler {
+        if write == 0 && keep_from == 0 {
+            return 0;
         }
-    }
-    let old_len = b.len();
-    let mut out = Vec::with_capacity(old_len);
-    if let Some(&(first_sc, _)) = units.first()
-        && first_sc > 0
-    {
-        out.extend_from_slice(&b[..first_sc]);
-    }
-    for (idx, &(sc_start, hdr)) in units.iter().enumerate() {
-        let end = units.get(idx + 1).map_or(old_len, |&(next_sc, _)| next_sc);
-        if !codec.is_filler(codec.nal_type(hdr)) {
-            out.extend_from_slice(&b[sc_start..end]);
+        if write != keep_from {
+            data.copy_within(keep_from..old_len, write);
         }
+        write += old_len - keep_from;
     }
-    let removed = old_len.saturating_sub(out.len());
-    *data = out;
-    removed
+    data.truncate(write);
+    old_len - write
 }
 
 /// Bytes taken by filler data NAL units (type 12), start codes included.
@@ -307,27 +321,56 @@ pub fn filler_bytes(b: &[u8]) -> usize {
 
 /// The NAL units of an Annex B stream, without start codes.
 pub fn nal_units(b: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 2 < b.len() {
-        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let ends: Vec<usize> = starts
-        .iter()
-        .skip(1)
-        .map(|&s| {
-            // A four-byte start code leaves one more zero at the end of the unit before.
-            let e = s - 3;
-            if e > 0 && b[e - 1] == 0 { e - 1 } else { e }
+    let prefix = |bytes: &[u8]| bytes.windows(3).position(|p| p == [0, 0, 1]);
+    let mut remaining = prefix(b).map(|i| &b[i + 3..]);
+    std::iter::from_fn(move || {
+        let unit = remaining.take()?;
+        Some(match prefix(unit) {
+            Some(i) => {
+                remaining = Some(&unit[i + 3..]);
+                let end = i - usize::from(i > 0 && unit[i - 1] == 0);
+                &unit[..end]
+            }
+            None => unit,
         })
-        .chain(std::iter::once(b.len()))
-        .collect();
-    starts.into_iter().zip(ends).map(move |(s, e)| &b[s..e.max(s)])
+    })
+}
+
+/// Read chroma_format_idc from an Annex B HEVC SPS, without consuming the picture.
+pub fn hevc_chroma_format(data: &[u8]) -> Option<u8> {
+    let sps = nal_units(data).find(|u| u.len() > 2 && Codec::Hevc.nal_type(u[0]) == 33)?;
+    if sps[0] & 0x80 != 0 || sps[1] & 7 == 0 { return None; }
+    let mut zeros = 0;
+    let rbsp = sps[2..].iter().copied().filter(move |&b| {
+        if zeros == 2 && b == 3 { zeros = 0; return false; }
+        zeros = if b == 0 { (zeros + 1).min(2) } else { 0 };
+        true
+    });
+    let mut bits = rbsp.flat_map(|b| (0..8).rev().map(move |i| (b >> i) & 1));
+    bits.nth(3)?; // sps_video_parameter_set_id
+    let layers = (bits.next()? << 2 | bits.next()? << 1 | bits.next()?) as usize;
+    if layers > 6 { return None; }
+    bits.nth(96)?; // temporal nesting flag, general profile_tier_level
+    if layers > 0 {
+        let mut skip = 0;
+        for _ in 0..layers {
+            skip += 88 * bits.next()? as usize + 8 * bits.next()? as usize;
+        }
+        bits.nth(2 * (8 - layers) + skip - 1)?;
+    }
+    fn ue(bits: &mut impl Iterator<Item = u8>) -> Option<u32> {
+        let mut n = 0;
+        while bits.next()? == 0 {
+            n += 1;
+            if n > 31 { return None; }
+        }
+        let mut value = 1u32;
+        for _ in 0..n { value = value << 1 | bits.next()? as u32; }
+        Some(value - 1)
+    }
+    if ue(&mut bits)? > 15 { return None; } // sps_seq_parameter_set_id
+    let chroma = ue(&mut bits)?;
+    (chroma <= 3).then_some(chroma as u8)
 }
 
 /// Types of the NAL units in an Annex B byte stream.
@@ -409,6 +452,16 @@ pub fn stream_header(b: &[u8], codec: Codec) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn hevc444_sps_chroma() {
+        // Prefixes of libx265 8-bit SPS units for the same 64x64 synthetic blue frame.
+        let nv12 = [0,0,1,0x42,1,1,1,0x60,0,0,3,0,0x90,0,0,3,0,0,3,0,0x1e,0xa0];
+        let ayuv = [0,0,0,1,0x42,1,1,4,8,0,0,3,0,0x9e,8,0,0,3,0,0,0x1e,0x90,4];
+        assert_eq!(super::hevc_chroma_format(&nv12), Some(1));
+        assert_eq!(super::hevc_chroma_format(&ayuv), Some(3));
+        assert_eq!(super::hevc_chroma_format(&ayuv[..ayuv.len()-2]), None);
+        assert_eq!(super::hevc_chroma_format(&[0,0,1,0x26,1,0x80]), None);
+    }
+    #[test]
     fn finds_nal_types() {
         use super::Codec;
         let b = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9];
@@ -444,6 +497,13 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_adjacent_annex_b_units() {
+        assert_eq!(super::nal_units(&[2, 3]).count(), 0);
+        let b = [9, 0, 0, 1, 0, 0, 0, 1, 5, 0, 0, 1];
+        assert_eq!(super::nal_units(&b).collect::<Vec<_>>(), [&[][..], &[5], &[]]);
+    }
+
+    #[test]
     fn counts_filler() {
         let b = [0, 0, 0, 1, 0x65, 9, 9, 0, 0, 0, 1, 0x0c, 0xff, 0xff, 0x80];
         let units: Vec<&[u8]> = super::nal_units(&b).collect();
@@ -473,6 +533,25 @@ mod tests {
         let removed = super::strip_filler_nalus(&mut hevc, Codec::Hevc);
         assert_eq!(removed, 9);
         assert_eq!(hevc, vec![0, 0, 0, 1, 0x40, 0x01, 0xaa, 0, 0, 1, 0x26, 0x01, 0xbb]);
+
+        // Trailing-only filler: truncates in-place with zero moves.
+        let mut trailing = vec![0, 0, 0, 1, 0x65, 9, 8, 0, 0, 0, 1, 0x0c, 0xff, 0x80];
+        assert_eq!(super::strip_filler_nalus(&mut trailing, Codec::H264), 7);
+        assert_eq!(trailing, vec![0, 0, 0, 1, 0x65, 9, 8]);
+
+        // Leading + consecutive fillers.
+        let mut leading = vec![
+            0, 0, 0, 1, 0x0c, 0xff,
+            0, 0, 1, 0x0c, 0x80,
+            0, 0, 0, 1, 0x65, 7,
+        ];
+        assert_eq!(super::strip_filler_nalus(&mut leading, Codec::H264), 11);
+        assert_eq!(leading, vec![0, 0, 0, 1, 0x65, 7]);
+
+        // All filler.
+        let mut all_filler = vec![0, 0, 0, 1, 0x0c, 0xff, 0x80];
+        assert_eq!(super::strip_filler_nalus(&mut all_filler, Codec::H264), 7);
+        assert!(all_filler.is_empty());
     }
 
     #[test]
