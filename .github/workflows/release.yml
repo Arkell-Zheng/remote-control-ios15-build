@@ -388,7 +388,17 @@ jobs:
           app="target/macos-${{ matrix.arch }}/Remote Control.app"
           ditto -c -k --keepParent "$app" "$RC_SIGN_TEMP/submission.zip"
           xcrun notarytool submit "$RC_SIGN_TEMP/submission.zip" "${auth[@]}" --wait --output-format json > "$RC_SIGN_TEMP/result.json"
-          python3 -c 'import json,sys; d=json.load(sys.stdin); s=d.get("status"); i=d.get("id"); sys.exit(0 if s == "Accepted" else f"Apple notarization failed (status={s}, id={i})")' < "$RC_SIGN_TEMP/result.json"
+          {
+            IFS= read -r s
+            IFS= read -r i
+          } < <(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("status") or ""); print(d.get("id") or "")' < "$RC_SIGN_TEMP/result.json")
+          if [[ "$s" != "Accepted" ]]; then
+            if [[ -n "$i" ]]; then
+              xcrun notarytool log "$i" "${auth[@]}" || true
+            fi
+            echo "Apple notarization failed (status=${s:-None}, id=${i:-None})" >&2
+            exit 1
+          fi
           xcrun stapler staple "$app"
           xcrun stapler validate "$app"
           # Verbose assessment can print the signing identity; report only pass/fail.

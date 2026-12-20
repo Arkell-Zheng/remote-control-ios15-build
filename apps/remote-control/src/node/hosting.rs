@@ -876,8 +876,13 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     };
     #[cfg(win_mac_desktop)]
     let _bar = if grant != FileAccess::Own && desktop::user_desktop_shown() && !sh.privacy.is_active() && sh.st.lock().unwrap().hosting.is_none() {
-        let sh = sh.clone();
-        Some(ctlbar::show(&_name, move || sh.files.disconnect(Some(peer))))
+        let disconnect_sh = sh.clone();
+        let node = Arc::downgrade(&sh);
+        Some(ctlbar::show_with_receiving(
+            &_name,
+            move || disconnect_sh.files.disconnect(Some(peer)),
+            move || node.upgrade().is_some_and(|sh| sh.files.receiving()),
+        ))
     } else { None };
     sh.changed();
     if let Err(e) = sh.files.serve(&conn, peer, sh.opts.service, configured, access).await {
@@ -1424,7 +1429,7 @@ async fn admit_inner(
             if let Some(old_id) = yielded_from {
                 #[cfg(win_mac_desktop)]
                 if access == Access::Desktop {
-                    sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string());
+                    sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string(), &shown);
                     if token.load(std::sync::atomic::Ordering::SeqCst) {
                         finish_revoked_desktop_handoff(sh, device);
                         return Err(net::CLOSE_DISCONNECTED);
@@ -1435,7 +1440,7 @@ async fn admit_inner(
             }
             if let Some((old_id, old_cut)) = evicted {
                 #[cfg(win_mac_desktop)]
-                sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string());
+                sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string(), &shown);
                 crate::sessions::close_slot(Arc::as_ptr(&old_cut) as usize, net::CLOSE_TAKEN_OVER);
                 log!("desktop takeover: {} → {}", old_id.fmt_short(), device.fmt_short());
                 sh.changed();

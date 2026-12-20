@@ -481,8 +481,10 @@ fn transfer_remote_infos<'a>(
     displays: impl Iterator<Item = &'a mut VirtualDisplayInfo>,
     from: &str,
     to: &str,
+    to_name: &str,
 ) -> bool {
     if from.is_empty() || to.is_empty() || from == to { return false; }
+    let next_name = if to_name.is_empty() { to } else { to_name };
     let mut changed = false;
     for d in displays {
         if d.kind != DisplayKind::Persistent
@@ -490,8 +492,8 @@ fn transfer_remote_infos<'a>(
             && peer_id == from
         {
             to.clone_into(peer_id);
-            // Never attribute the successor's display to the former peer's name.
-            to.clone_into(peer_name);
+            // Keep the successor's readable device name; fall back to peer_id if empty.
+            next_name.clone_into(peer_name);
             d.expires_at = None;
             changed = true;
         }
@@ -1319,11 +1321,11 @@ impl VirtualDisplayManager {
 
     /// After an authorized handoff, invalidate even a reaper deadline it already
     /// collected. close_if_grace_expired checks it under the same operation lock.
-    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str, to_name: &str) {
         let changed = {
             let _op = self.inner.op_lock.lock().unwrap();
             let mut st = self.inner.state.lock().unwrap();
-            transfer_remote_infos(st.displays.iter_mut().map(|d| &mut d.info), from, to)
+            transfer_remote_infos(st.displays.iter_mut().map(|d| &mut d.info), from, to, to_name)
         };
         if changed { self.notify(); }
     }
@@ -1460,13 +1462,13 @@ mod tests {
         ];
         displays[4].source = DisplaySource::Local;
         let before = displays.clone();
-        assert!(transfer_remote_infos(displays.iter_mut(), "old", "new"));
+        assert!(transfer_remote_infos(displays.iter_mut(), "old", "new", "MacBook-Pro"));
         for i in 0..displays.len() {
             assert_eq!(displays[i].id, before[i].id);
             assert_eq!(displays[i].target_id, before[i].target_id);
             if i < 2 {
                 assert_eq!(displays[i].source, DisplaySource::Remote {
-                    peer_id: "new".into(), peer_name: "new".into(),
+                    peer_id: "new".into(), peer_name: "MacBook-Pro".into(),
                 });
                 assert_eq!(displays[i].expires_at, None);
             } else {
@@ -1474,10 +1476,16 @@ mod tests {
                 assert_eq!(displays[i].expires_at, before[i].expires_at);
             }
         }
-        assert!(!transfer_remote_infos(displays.iter_mut(), "old", "new"));
+        assert!(!transfer_remote_infos(displays.iter_mut(), "old", "new", "MacBook-Pro"));
         assert_eq!(next_free_peer_slot(&displays, "old"), 3);
         // Those immutable IDs are the former creator's, not the successor's.
         assert_eq!(next_free_peer_slot(&displays, "new"), 0);
+
+        // Empty successor name falls back to peer_id rather than retaining the former peer's name.
+        assert!(transfer_remote_infos(displays.iter_mut(), "new", "third", ""));
+        assert_eq!(displays[0].source, DisplaySource::Remote {
+            peer_id: "third".into(), peer_name: "third".into(),
+        });
     }
 
     #[test]
@@ -1507,7 +1515,7 @@ mod tests {
         let mut entry = remote_info("old", 0, DisplayKind::Temporary, expiry);
         let original = entry.source.clone();
         for (from, to) in [("old", "old"), ("", "new"), ("old", ""), ("unknown", "new")] {
-            assert!(!transfer_remote_infos(std::iter::once(&mut entry), from, to));
+            assert!(!transfer_remote_infos(std::iter::once(&mut entry), from, to, "New Mac"));
             assert_eq!(entry.expires_at, expiry);
             assert_eq!(entry.source, original);
         }
@@ -1518,7 +1526,7 @@ mod tests {
         let manager = VirtualDisplayManager::new("test".into(), PathBuf::new(), Some(Arc::new(
             move || { flag.store(true, Ordering::SeqCst); }
         )));
-        manager.transfer_owner("missing", "new");
+        manager.transfer_owner("missing", "new", "New Mac");
         manager.shutdown(false);
         assert!(!notified.load(Ordering::SeqCst));
     }

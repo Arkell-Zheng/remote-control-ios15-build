@@ -528,7 +528,7 @@ impl PrivacyController {
     }
 
     /// Transfers active/pending privacy ownership during an authorized desktop takeover.
-    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str, to_name: &str) {
         if from == to { return; }
         {
             let mut state = self.checked(None);
@@ -552,7 +552,7 @@ impl PrivacyController {
             }
         }
         if let Some(vd) = &self.vdisplay {
-            vd.transfer_owner(from, to);
+            vd.transfer_owner(from, to, to_name);
         }
     }
 
@@ -1067,18 +1067,18 @@ mod exit_tests {
     fn takeover_invalidates_matching_idle_grace_and_cancels_only_the_matching_start() {
         let ctrl = PrivacyController::default();
         let old = ctrl.op_lock.lock().unwrap().reserve_grace("old", false).unwrap();
-        ctrl.transfer_owner("other", "new");
-        ctrl.transfer_owner("old", "old");
+        ctrl.transfer_owner("other", "new", "New Mac");
+        ctrl.transfer_owner("old", "old", "Old Mac");
         assert!(ctrl.op_lock.lock().unwrap().expired("old", old));
-        ctrl.transfer_owner("old", "new");
+        ctrl.transfer_owner("old", "new", "New Mac");
         assert!(!ctrl.op_lock.lock().unwrap().expired("old", old));
 
         ctrl.op_lock.lock().unwrap().cover = Cover::Starting {
             owner: "old".into(), cancelled: false, lock_first: true,
         };
-        ctrl.transfer_owner("other", "new");
+        ctrl.transfer_owner("other", "new", "New Mac");
         assert!(!ctrl.is_recovering());
-        ctrl.transfer_owner("old", "new");
+        ctrl.transfer_owner("old", "new", "New Mac");
         assert!(matches!(&ctrl.op_lock.lock().unwrap().cover,
             Cover::Starting { owner, cancelled: true, lock_first: true } if owner == "old"));
 
@@ -1086,7 +1086,7 @@ mod exit_tests {
         let vd = VirtualDisplayManager::new("test".into(), PathBuf::new(), None);
         let with_vd = PrivacyController::new(PathBuf::new(), false, Some(vd));
         assert!(with_vd.vdisplay.is_some());
-        with_vd.transfer_owner("old", "new");
+        with_vd.transfer_owner("old", "new", "New Mac");
     }
 
     #[test]
@@ -1285,7 +1285,7 @@ mod exit_tests {
         let ctrl = PrivacyController::default();
         let reserve = || ctrl.op_lock.lock().unwrap().reserve_grace("old", false).unwrap();
         let stale = reserve();
-        ctrl.transfer_owner("old", "new");
+        ctrl.transfer_owner("old", "new", "New Mac");
         ctrl.finish_idle_grace("old", stale, || panic!("takeover already finished"));
 
         let epoch = reserve();
@@ -1299,7 +1299,7 @@ mod exit_tests {
                 started.recv_timeout(timeout).unwrap();
                 assert!(ctrl_ref.op_lock.try_lock().is_err());
                 attempt.send(()).unwrap();
-                ctrl_ref.transfer_owner("old", "new");
+                ctrl_ref.transfer_owner("old", "new", "New Mac");
                 done.send(()).unwrap();
             });
             ctrl.finish_idle_grace("old", epoch, || {

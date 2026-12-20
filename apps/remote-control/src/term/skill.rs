@@ -446,9 +446,12 @@ mod tests {
         install_skill_in(&home, exe_a).unwrap();
         assert_eq!(skill_states_in(&home, exe_a).aggregate(), SkillState::Installed);
 
-        // Removing one target file leaves it Outdated.
+        // Removing one target file leaves that target NotInstalled while aggregate stays Installed.
         std::fs::remove_file(&agents_file).unwrap();
-        assert_eq!(skill_states_in(&home, exe_a).aggregate(), SkillState::Outdated);
+        let partial = skill_states_in(&home, exe_a);
+        assert_eq!(partial.claude, SkillState::Installed);
+        assert_eq!(partial.agents, SkillState::NotInstalled);
+        assert_eq!(partial.aggregate(), SkillState::Installed);
 
         // Uninstalling cleans up the remaining target and transitions to NotInstalled.
         uninstall_skill_in(&home).unwrap();

@@ -392,15 +392,26 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
     Ok(name.into_iter().chain(switches).chain(relays).chain(devices).collect())
 }
 
+#[cfg(all(target_os = "macos", feature = "desktop", not(feature = "preview")))]
+fn sync_macos_offline_boot(on: bool) -> Result<()> {
+    crate::install::set_auto_start(on)
+}
+
+#[cfg(not(all(target_os = "macos", feature = "desktop", not(feature = "preview"))))]
+fn sync_macos_offline_boot(_on: bool) -> Result<()> {
+    Ok(())
+}
+
 /// Hands the settings to the running node, or with none running here (or
 /// with `--key`) applies pure local file mutations directly on disk and only
 /// boots a temporary node when a request needs the network (`relay-claim`).
 pub fn set(a: SetArgs) -> Result<()> {
     let requests = set_requests(&a.items)?;
-    let offline = a.key.is_some() || node::call_here("peek").is_err();
+    let is_default_key = a.key.is_none();
+    let offline = !is_default_key || node::call_here("peek").is_err();
     if offline && !requests.iter().any(|(_, line)| line.starts_with("relay-claim\t")) {
         let key_path = a.key.unwrap_or_else(net::default_key_path);
-        return apply_offline_set(&key_path, &requests);
+        return apply_offline_set(&key_path, &requests, is_default_key, sync_macos_offline_boot);
     }
     let mut here = None;
     if offline {
@@ -423,12 +434,26 @@ pub fn set(a: SetArgs) -> Result<()> {
         rt.block_on(n.stop());
         rt.shutdown_timeout(Duration::from_secs(1));
     }
-    result
+    result?;
+    if offline && is_default_key {
+        if let Some((what, on)) = requests.iter().rev().find_map(|(what, line)| {
+            let mut f = line.split('\t');
+            (f.next() == Some("set") && f.next() == Some("boot")).then(|| (what.as_str(), f.next() == Some("1")))
+        }) {
+            sync_macos_offline_boot(on).with_context(|| what.to_owned())?;
+        }
+    }
+    Ok(())
 }
 
 /// Applies local settings, device-list, and pending-enrollment updates directly
 /// to disk without starting a Tokio runtime or iroh `Node`.
-fn apply_offline_set(key_path: &std::path::Path, requests: &[(String, String)]) -> Result<()> {
+fn apply_offline_set(
+    key_path: &std::path::Path,
+    requests: &[(String, String)],
+    is_default_key: bool,
+    mut sync_boot: impl FnMut(bool) -> Result<()>,
+) -> Result<()> {
     let settings_path = store::settings_path(key_path);
     let devices_path = store::devices_path(key_path);
     let pending_path = crate::batch::pending_path(key_path);
@@ -468,6 +493,9 @@ fn apply_offline_set(key_path: &std::path::Path, requests: &[(String, String)]) 
                     _ => bail!("{what}: unknown settings key {key}"),
                 }
                 s.save_node(&settings_path).with_context(|| what.clone())?;
+                if key == "boot" && is_default_key {
+                    sync_boot(on).with_context(|| what.clone())?;
+                }
                 println!("{what}: ok");
             }
             "allow-device" => {
@@ -1125,5 +1153,41 @@ mod tests {
             let err = format_batch_code_output(&bad, 24, 50, false).unwrap_err().to_string();
             assert!(!err.contains("rcb1"));
         }
+    }
+
+    #[test]
+    fn offline_set_boot_syncs_default_config_and_propagates_error() {
+        let dir = std::env::temp_dir().join(format!("rc-cli-boot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("device.key");
+        let settings_path = store::settings_path(&key_path);
+
+        // Non-default (--key) must only update settings.txt without syncing LaunchAgent.
+        let mut calls = Vec::new();
+        let reqs = set_requests(&items(&["boot", "off"])).unwrap();
+        apply_offline_set(&key_path, &reqs, false, |on| {
+            calls.push(on);
+            Ok(())
+        }).unwrap();
+        assert!(calls.is_empty());
+        assert!(!Settings::load(&settings_path).boot_online);
+
+        // Default config writes settings.txt first, then calls sync hook.
+        let reqs = set_requests(&items(&["boot", "on"])).unwrap();
+        apply_offline_set(&key_path, &reqs, true, |on| {
+            assert!(Settings::load(&settings_path).boot_online);
+            calls.push(on);
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls, [true]);
+
+        // Sync failure must be returned to the CLI, not swallowed.
+        let reqs = set_requests(&items(&["boot", "off"])).unwrap();
+        let err = apply_offline_set(&key_path, &reqs, true, |_| bail!("launchctl failed")).unwrap_err();
+        assert!(format!("{err:#}").contains("launchctl failed"));
+        assert!(!Settings::load(&settings_path).boot_online);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

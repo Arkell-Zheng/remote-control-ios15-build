@@ -349,7 +349,7 @@ impl PrivacyController {
     }
 
     /// Transfers active/pending privacy ownership during an authorized desktop takeover.
-    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str, to_name: &str) {
         if from == to { return; }
         let _op = self.inner.op_lock.lock().unwrap();
         let mut active_changed = false;
@@ -379,7 +379,7 @@ impl PrivacyController {
             self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
         }
         if let Some(vd) = &self.inner.vdisplay {
-            vd.transfer_owner(from, to);
+            vd.transfer_owner(from, to, to_name);
         }
     }
 

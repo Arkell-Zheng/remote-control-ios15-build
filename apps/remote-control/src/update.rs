@@ -1493,6 +1493,9 @@ fn apply_update_inner(
 }
 
 pub fn schedule_stale_cleanup() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
     let _ = std::thread::Builder::new().name("rc-update-cleanup".into()).spawn(|| {
         std::thread::sleep(Duration::from_secs(10));
         cleanup_stale_files();
@@ -1510,6 +1513,9 @@ fn is_retired_exe_path(path: &Path) -> bool {
 }
 
 pub fn cleanup_stale_files() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
     let Ok(exe) = crate::install::live_exe() else { return };
     if is_retired_exe_path(&exe) {
         return;
@@ -1796,6 +1802,17 @@ mod tests {
         let error = apply_update(args).unwrap_err().to_string();
         assert!(error.contains("不支持原地更新") || error.contains("does not support in-place updates"), "{error}");
         assert!(!dir.exists(), "refusal must precede filesystem changes");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_stale_cleanup_does_not_write_update_lock() {
+        let exe = crate::install::live_exe().unwrap();
+        let lock_path = exe.parent().unwrap().join("update.lock");
+        let _ = std::fs::remove_file(&lock_path);
+        schedule_stale_cleanup();
+        cleanup_stale_files();
+        assert!(!lock_path.exists(), "macOS must not write update.lock next to executable");
     }
 
     #[tokio::test]

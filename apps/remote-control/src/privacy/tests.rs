@@ -412,11 +412,11 @@ fn takeover_rebinds_active_cover_and_supersedes_disconnects() {
     let old_session = p.session_generation();
     let old_grace = p.inner.grace_gen.load(Ordering::SeqCst);
     for (from, to) in [("unrelated", "new"), ("old", "old")] {
-        p.transfer_owner(from, to);
+        p.transfer_owner(from, to, "New PC");
         assert_eq!(p.session_generation(), old_session);
         assert!(p.current_disconnect(old_grace, "old").is_some());
     }
-    p.transfer_owner("old", "new");
+    p.transfer_owner("old", "new", "New PC");
     assert!(p.is_active());
     assert_eq!(p.protected_display().as_deref(), Some("v1"));
     assert_ne!(p.session_generation(), old_session);
@@ -437,7 +437,7 @@ fn takeover_moves_only_owned_recovery_and_preserves_lock_requirement() {
         });
         let old = p.session_generation();
         let old_watch = p.inner.recovery_gen.load(Ordering::SeqCst);
-        p.transfer_owner("old", "new");
+        p.transfer_owner("old", "new", "New PC");
         let matched = owner == Some("old");
         assert_eq!(p.session_generation() != old, matched);
         assert_eq!(p.inner.recovery_gen.load(Ordering::SeqCst) != old_watch, matched);
@@ -455,11 +455,11 @@ fn takeover_cancels_only_the_old_peers_standalone_lock() {
     let p = PrivacyController::new(PathBuf::from("takeover-idle-test.key"), false, None);
     *p.inner.pending_lock_peer.lock().unwrap() = Some("old".into());
     let old = p.inner.grace_gen.load(Ordering::SeqCst);
-    p.transfer_owner("other", "new");
-    p.transfer_owner("old", "old");
+    p.transfer_owner("other", "new", "New PC");
+    p.transfer_owner("old", "old", "Old PC");
     assert_eq!(p.inner.pending_lock_peer.lock().unwrap().as_deref(), Some("old"));
     assert_eq!(p.inner.grace_gen.load(Ordering::SeqCst), old);
-    p.transfer_owner("old", "new");
+    p.transfer_owner("old", "new", "New PC");
     assert!(p.inner.pending_lock_peer.lock().unwrap().is_none());
     let next = p.inner.grace_gen.load(Ordering::SeqCst);
     assert_ne!(next, old);
