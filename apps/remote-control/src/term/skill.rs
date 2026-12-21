@@ -529,13 +529,14 @@ mod tests {
         assert!(rendered.contains("Windows (SudoVDA)"));
     }
 
+    #[cfg(win_mac_desktop)]
     #[test]
     fn skill_home_resolves_non_empty_path() {
         let home = skill_home().expect("skill_home should resolve on this host");
         assert!(!home.as_os_str().is_empty());
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, win_mac_desktop))]
     #[test]
     fn passwd_home_resolves_absolute_path() {
         let home = passwd_home().expect("passwd_home should resolve on unix");
