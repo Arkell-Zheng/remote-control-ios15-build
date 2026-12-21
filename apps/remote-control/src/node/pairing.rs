@@ -11,6 +11,30 @@ use super::hosting::{lan_consent_expired, lan_visibility_changed, should_prompt_
 #[cfg(win_mac_desktop)]
 use super::state::LOBBY_GONE;
 
+// Compare the value carried by write_row, not raw RTT jitter.
+fn path_status_changed(old: Status, new: Status) -> bool {
+    if old == new { return false; }
+    match (old, new) {
+        (Status::Online { rtt_ms: a, path: pa }, Status::Online { rtt_ms: b, path: pb }) =>
+            pa != pb || format!("{a:.1}") != format!("{b:.1}"),
+        _ => true,
+    }
+}
+
+#[test]
+fn issue111_path_status_matches_wire_precision() {
+    let online = |rtt_ms, path| Status::Online { rtt_ms, path };
+    let direct = |rtt| online(rtt, PathKind::Direct);
+    assert!(!path_status_changed(direct(12.21), direct(12.24)));
+    assert!(path_status_changed(direct(12.24), direct(12.26)));
+    // Decimal formatting ties to even: 1.25 is sent as 1.2, not 1.3.
+    assert!(!path_status_changed(direct(1.24), direct(1.25)));
+    assert!(path_status_changed(direct(15.0), online(15.0, PathKind::Relay)));
+    assert!(path_status_changed(Status::Unreachable, direct(15.0)));
+    assert!(path_status_changed(direct(15.0), Status::Unreachable));
+    assert!(!path_status_changed(Status::Unreachable, Status::Unreachable));
+}
+
 /// Connected only through a public relay for this long: "cannot get through".
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
 
@@ -413,9 +437,9 @@ impl Shared {
     }
 
     /// Status of a connected device from its connection's selected path.
-    pub(super) fn path_status(&self, st: &mut St, id: &EndpointId) {
-        let Some(p) = st.peers.get_mut(id) else { return };
-        let Some(conn) = &p.conn else { return };
+    pub(super) fn path_status(&self, st: &mut St, id: &EndpointId) -> bool {
+        let Some(p) = st.peers.get_mut(id) else { return false };
+        let Some(conn) = &p.conn else { return false };
         let (kind, shown_rtt) = p.rtt_filter.sample(net::selected_path_sample(conn));
         let stuck = if kind == PathKind::Public && !net::has_direct_path(conn) {
             p.public_since.get_or_insert_with(Instant::now).elapsed() > UNREACHABLE_AFTER
@@ -423,10 +447,13 @@ impl Shared {
             p.public_since = None;
             false
         };
-        p.status = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: shown_rtt, path: kind } };
+        let status = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: shown_rtt, path: kind } };
+        let mut changed = path_status_changed(p.status, status);
+        p.status = status;
         let direct = net::direct_addr(conn).filter(|a| !a.ip().to_canonical().is_loopback());
-        if direct.is_some() {
+        if direct.is_some() && p.reached_at != direct {
             p.reached_at = direct;
+            changed = true;
         }
         // A listed device: remember where it was reached directly (at most one
         // latest entry per bucket: LAN IPv4, WAN IPv4, IPv6).
@@ -435,7 +462,9 @@ impl Shared {
             && net::remember_direct_addr(&mut d.addrs, a)
         {
             self.save(st);
+            changed = true;
         }
+        changed
     }
 
     /// Drops stale cached direct addresses for `id` after an active QUIC

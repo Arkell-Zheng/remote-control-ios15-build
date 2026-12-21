@@ -10,6 +10,33 @@ const HEALTHY_PROBE_EVERY: Duration = Duration::from_secs(30);
 const RELAY_PROBE_WAIT: Duration = Duration::from_secs(3);
 /// How often `keep_loop` looks at the devices.
 const KEEP_EVERY: Duration = Duration::from_secs(5);
+const GUEST_CHECK_EVERY: Duration = Duration::from_secs(2);
+const IDLE_RECHECK: Duration = Duration::from_secs(60);
+const STALE_PROBE_BACKOFF: Duration = Duration::from_millis(150);
+
+fn relay_interval(active: bool, period: Duration) -> Duration {
+    if active { period } else { IDLE_RECHECK }
+}
+
+async fn wait_relay(wake: &Notify, interval: Duration) {
+    let _ = tokio::time::timeout(interval, wake.notified()).await;
+}
+
+#[test]
+fn issue111_relay_deadlines() {
+    assert_eq!(relay_interval(true, GUEST_CHECK_EVERY), Duration::from_secs(2));
+    assert_eq!(relay_interval(true, KEEP_EVERY), Duration::from_secs(5));
+    assert!(relay_interval(false, GUEST_CHECK_EVERY) >= Duration::from_secs(30));
+    assert!(relay_interval(false, KEEP_EVERY) >= Duration::from_secs(30));
+    assert!((Duration::from_millis(50)..Duration::from_secs(1)).contains(&STALE_PROBE_BACKOFF));
+}
+
+#[tokio::test]
+async fn issue111_idle_relay_consumes_pending_wake() {
+    let wake = Notify::new();
+    wake.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), wait_relay(&wake, IDLE_RECHECK)).await.unwrap();
+}
 
 /// Every own relay gets the guest list (`guests_loop`), and the endpoint is
 /// at all of them.
@@ -328,8 +355,6 @@ struct RelayTrack {
 /// to every relay. A relay too old for a watch gets the list every
 /// `GUEST_SYNC_EVERY` instead. Again 30 s after a failure.
 pub(super) async fn guests_loop(sh: Arc<Shared>) {
-    /// Looked at again this long after the last change at the latest.
-    const EVERY: Duration = Duration::from_secs(2);
     let mut tracked: BTreeMap<Vec<RelayUrl>, RelayTrack> = BTreeMap::new();
     let mut watches: BTreeMap<Vec<RelayUrl>, tokio::task::JoinHandle<()>> = BTreeMap::new();
     loop {
@@ -412,7 +437,9 @@ pub(super) async fn guests_loop(sh: Arc<Shared>) {
                 i.note(sh.send_invites(relay, &invites).await, relay, "connection codes", &invites);
             }
         }
-        let _ = tokio::time::timeout(EVERY, sh.guests_wake.notified()).await;
+        // With any configured relay, time-based expiry and missed invalidations
+        // must still revoke temporary guest access on the original cadence.
+        wait_relay(&sh.guests_wake, relay_interval(!relays.is_empty(), GUEST_CHECK_EVERY)).await;
     }
 }
 
@@ -595,10 +622,7 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             last_groups.clone_from(&groups);
         }
         if groups.is_empty() {
-            tokio::select! {
-                _ = tokio::time::sleep(RELAY_PROBE_EVERY) => {}
-                _ = sh.fallback_wake.notified() => {}
-            }
+            wait_relay(&sh.fallback_wake, IDLE_RECHECK).await;
             continue;
         }
         let mut probes = tokio::task::JoinSet::new();
@@ -636,13 +660,13 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
         pending_switch.retain(|k, _| seen.contains_key(k));
         let any_up = seen.values().any(Option::is_some);
         let mut resync_relays: Vec<Vec<RelayUrl>> = Vec::new();
-        let (map_changed, healthy) = {
+        let applied = 'apply: {
             let mut st = sh.st.lock().unwrap();
             // An old probe must not publish health, change addresses, or override policy.
             if st.settings.relays != groups || st.relay_active != cur_active {
                 pending_switch.clear();
                 verified.clear();
-                continue;
+                break 'apply None;
             }
             let was: Vec<bool> = st.relay_up.values().map(Option::is_some).collect();
             let primary = rc_node::peer_book::primary_of(&st.settings.relays, st.settings.primary).map(|g| g[0].to_string());
@@ -695,7 +719,13 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             }
             let healthy = !changed && pending_switch.is_empty() && st.relay_up.iter().all(|(key, up)|
                 up.is_some() && st.relay_ok.get(key) != Some(&false));
-            (changed, healthy)
+            Some((changed, healthy))
+        };
+        let Some((map_changed, healthy)) = applied else {
+            // Stale probe: release the state lock before backing off. A queued
+            // settings notification must not bypass this limit.
+            tokio::time::sleep(STALE_PROBE_BACKOFF).await;
+            continue;
         };
         if !resync_relays.is_empty() {
             let mut resync = sh.resync.lock().unwrap();
@@ -744,13 +774,17 @@ pub(super) fn their_relay(p: &Peer, d: Option<&store::Device>) -> Option<Vec<Rel
 /// another relay), a keeper opens one: a second meet connection that says no
 /// hello. Tried again later and later while it does not get through.
 pub(super) async fn keep_loop(sh: Arc<Shared>) {
+    let mut changes = sh.generation.subscribe();
     loop {
-        tokio::time::sleep(KEEP_EVERY).await;
+        // Mark before reading state: an idle-to-active transition during the
+        // scan is then visible to changed(), even before it starts waiting.
+        let _ = changes.borrow_and_update();
         if sh.is_stopped() {
             return;
         }
         let ep = sh.ep();
         let mut dial = Vec::new();
+        let mut active = false;
         {
             let mut guard = sh.st.lock().unwrap();
             let St { settings, store, peers, .. } = &mut *guard;
@@ -763,6 +797,8 @@ pub(super) async fn keep_loop(sh: Arc<Shared>) {
                         return None;
                     }
                     their_relay(p, saved).filter(|r| {
+                        // The connection can lose its relay path without a node event.
+                        active = true;
                         keep_wanted(net::through_relay(c, r), p.since.map(|t| t.elapsed()))
                     })
                 });
@@ -801,6 +837,10 @@ pub(super) async fn keep_loop(sh: Arc<Shared>) {
         }
         for (id, relay) in dial {
             tokio::spawn(keep_dial(sh.clone(), ep.clone(), id, relay));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(relay_interval(active, KEEP_EVERY)) => {}
+            r = changes.changed(), if !active => if r.is_err() { return; },
         }
     }
 }

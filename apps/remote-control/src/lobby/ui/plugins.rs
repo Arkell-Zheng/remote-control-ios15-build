@@ -481,10 +481,16 @@ impl App {
                 editor.was_installing = p == InstallPhase::Installing;
                 // 若后台拒绝了启用（如节点地址校验失败），超时后将开关回正为实际停用态。
                 if snap.easytier == "已安装，未启用" {
-                    let settled = editor.pending_save_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500));
-                    if settled && editor.room.enabled && !editor.dirty {
-                        editor.room.enabled = false;
-                        editor.pending_save_at = None;
+                    if editor.room.enabled && !editor.dirty {
+                        let wait = editor.pending_save_at.map_or(Duration::ZERO, |t| {
+                            Duration::from_millis(1500).saturating_sub(t.elapsed())
+                        });
+                        if wait.is_zero() {
+                            editor.room.enabled = false;
+                            editor.pending_save_at = None;
+                        } else {
+                            ui.ctx().request_repaint_after(wait);
+                        }
                     }
                 } else if snap.easytier != "正在保存设置" {
                     editor.pending_save_at = None;
@@ -1016,7 +1022,10 @@ impl App {
                         } else {
                             d.source_name.clone()
                         };
-                        match (d.kind.as_str(), d.expires_in_secs) {
+                        let remaining = d.expires_in_secs.map(|s| {
+                            LabelTime::remaining(s, self.snapshot_at.elapsed(), true).display(ui.ctx())
+                        });
+                        match (d.kind.as_str(), remaining) {
                             ("auto", Some(s)) => {
                                 if is_en() {
                                     format!("Auto-created by {who}, removing in {s}s")

@@ -111,6 +111,42 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     Ok(())
 }
 
+// A local node without any window reports is a headless host. Only an explicit
+// close from a named lobby may replace that initial state.
+fn record_lobby_close(current: &mut Option<String>, closed: &mut Option<String>, seen: &mut Option<Instant>, window: &str) -> bool {
+    if window.is_empty() || current.as_deref().is_some_and(|id| id != window) { return false; }
+    if current.is_none() { *current = Some(window.to_owned()); }
+    *closed = Some(window.to_owned());
+    *seen = None;
+    true
+}
+
+fn record_lobby_seen(current: &mut Option<String>, closed: Option<&str>, seen: &mut Option<Instant>, window: Option<&str>) -> bool {
+    if window.is_some() && window == closed { return false; }
+    if let Some(id) = window { *current = Some(id.to_owned()); }
+    *seen = Some(Instant::now());
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn issue111_initial_close_reopen_and_close_ignores_stale_reports() {
+    let (mut current, mut closed, mut seen) = (None, None, None);
+    assert!(!record_lobby_close(&mut current, &mut closed, &mut seen, ""));
+    assert!(current.is_none());
+    assert!(record_lobby_close(&mut current, &mut closed, &mut seen, "42-0"));
+    assert_eq!(current.as_deref(), Some("42-0"));
+    assert_eq!(closed.as_deref(), Some("42-0"));
+    assert!(!record_lobby_seen(&mut current, closed.as_deref(), &mut seen, Some("42-0")));
+    assert!(seen.is_none());
+    assert!(record_lobby_seen(&mut current, closed.as_deref(), &mut seen, Some("42-1")));
+    assert!(!record_lobby_close(&mut current, &mut closed, &mut seen, "42-0"));
+    assert!(seen.is_some());
+    assert!(record_lobby_close(&mut current, &mut closed, &mut seen, "42-1"));
+    assert_eq!(closed, current);
+    assert!(seen.is_none());
+}
+
 impl Node {
     /// Version of the local node command protocol, independent of the release version.
     pub(crate) const LOCAL_IPC_VERSION: u32 = 1;
@@ -529,9 +565,8 @@ impl Node {
     fn lobby_closing(&self, window: &str) -> String {
         let sh = &self.sh;
         let mut st = sh.st.lock().unwrap();
-        if st.lobby_window.as_deref() == Some(window) {
-            st.closed_window = Some(window.to_string());
-            st.lobby_seen = None;
+        let St { lobby_window, closed_window, lobby_seen, .. } = &mut *st;
+        if record_lobby_close(lobby_window, closed_window, lobby_seen, window) {
             sh.lobby_check(&mut st);
         }
         String::new()
@@ -546,18 +581,14 @@ impl Node {
 
     fn lobby_heartbeat(&self, st: &mut St, window: Option<&str>) -> bool {
         let sh = &self.sh;
-        if window.is_some() && window == st.closed_window.as_deref() { return false; }
-        let mut changed = false;
-        if let Some(w) = window {
-            if st.lobby_window.as_deref().is_some_and(|old| old != w && !process_alive(old)) && sh.lobby_open(st) {
-                log!("the lobby window was opened again: connection codes void, temporary devices forgotten");
-                sh.forget_strangers(st);
-                changed = true;
-            }
-            st.lobby_window = Some(w.to_string());
+        let replaced = window.is_some_and(|w| st.lobby_window.as_deref().is_some_and(|old| old != w && !process_alive(old)))
+            && sh.lobby_open(st);
+        if !record_lobby_seen(&mut st.lobby_window, st.closed_window.as_deref(), &mut st.lobby_seen, window) { return false; }
+        if replaced {
+            log!("the lobby window was opened again: connection codes void, temporary devices forgotten");
+            sh.forget_strangers(st);
         }
-        st.lobby_seen = Some(Instant::now());
-        sh.lobby_check(st) || changed
+        sh.lobby_check(st) || replaced
     }
 
     /// Everything the lobby shows. `seen`: from the lobby window, which is
@@ -1096,7 +1127,7 @@ impl Shared {
             self.sync_easytier(&next, false);
             st.settings = next;
             #[cfg(win_mac_desktop)]
-            crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            crate::power::set_stay_awake(st.settings.stay_awake);
             #[cfg(win_mac_desktop)]
             self.privacy.set_overlay_mode(st.settings.privacy_overlay);
             #[cfg(win_mac_desktop)]

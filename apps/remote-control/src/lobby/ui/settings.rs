@@ -808,16 +808,17 @@ impl App {
                     });
                 #[cfg(windows)]
                 if let Some(batch) = &snap.batch {
-                    let rem = if batch.remaining_secs == 0 {
+                    let remaining = LabelTime::remaining(batch.remaining_secs, self.snapshot_at.elapsed(), false).display(ui.ctx());
+                    let rem = if remaining == 0 {
                         tr("已过期", "expired").to_string()
-                    } else if batch.remaining_secs >= 3600 {
+                    } else if remaining >= 3600 {
                         if is_en() {
-                            format!("{}h left", batch.remaining_secs / 3600)
+                            format!("{}h left", remaining / 3600)
                         } else {
-                            format!("剩余 {} 小时", batch.remaining_secs / 3600)
+                            format!("剩余 {} 小时", remaining / 3600)
                         }
                     } else {
-                        let mins = (batch.remaining_secs / 60).max(1);
+                        let mins = (remaining / 60).max(1);
                         if is_en() {
                             format!("{mins}m left")
                         } else {

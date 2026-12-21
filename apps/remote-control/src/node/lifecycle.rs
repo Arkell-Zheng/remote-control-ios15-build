@@ -233,7 +233,7 @@ impl Node {
         }
         #[cfg(win_mac_desktop)]
         {
-            crate::power::STAY_AWAKE.store(settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            crate::power::set_stay_awake(settings.stay_awake);
             crate::power::set_wake_on_connect(settings.wake_display_on_connect);
         }
         #[cfg(win_mac_desktop)]
@@ -382,8 +382,9 @@ impl Node {
         tokio::spawn(guests_loop(sh.clone()));
         tokio::spawn(fallback_loop(sh.clone()));
         tokio::spawn(keep_loop(sh.clone()));
-        tokio::spawn(v6_loop(sh.clone()));
-        tokio::spawn(resume_loop(sh.clone()));
+        let v6_wake = Arc::new(Notify::new());
+        tokio::spawn(v6_loop(sh.clone(), v6_wake.clone()));
+        tokio::spawn(resume_loop(sh.clone(), v6_wake));
         let node = Node { sh };
         #[cfg(feature = "desktop")]
         node.load_file_offers();
@@ -630,10 +631,17 @@ fn serve_endpoint(sh: &Arc<Shared>, ep: &Endpoint) {
 /// mobile data, where it is often the only way through (both sides behind
 /// a carrier's NAT). So when the answer changes, a new endpoint, once no
 /// session is hosted here: the cards go offline for a moment and come back.
-async fn v6_loop(sh: Arc<Shared>) {
+async fn v6_loop(sh: Arc<Shared>, wake: Arc<Notify>) {
     use std::sync::atomic::Ordering::SeqCst;
+    // Matches the private cache TTL in rc_net::net.
+    const IPV6_DETOUR_TTL: Duration = Duration::from_secs(30);
+    const RETRY: Duration = Duration::from_secs(2);
+    let mut next = IPV6_DETOUR_TTL;
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(next) => {}
+            _ = wake.notified() => {}
+        }
         if sh.is_stopped() || sh.leaving.load(SeqCst) {
             return;
         }
@@ -641,14 +649,19 @@ async fn v6_loop(sh: Arc<Shared>) {
         // route change is picked up after the 30s TTL, off the async worker.
         let now = net::ipv6_detour_async().await.is_some();
         if now == sh.detoured.load(SeqCst) {
+            next = IPV6_DETOUR_TTL;
             continue;
         }
+        // Also retry if renewal failed or a session appeared while binding.
+        next = RETRY;
         if renewal_busy(&sh, &sh.st.lock().unwrap()) {
             continue;
         }
         log!("IPv6 {}: a new endpoint", if now { "now goes through a gateway in between: no longer used" } else { "of this computer's own now: used from now on" });
         if let Err(e) = renew(&sh, now).await {
             log!("new endpoint: {e:#}; trying again");
+        } else if now == sh.detoured.load(SeqCst) {
+            next = IPV6_DETOUR_TTL;
         }
     }
 }
@@ -657,7 +670,7 @@ async fn v6_loop(sh: Arc<Shared>) {
 /// sleep, hibernate, or modern standby (`WM_POWERBROADCAST`). Without this, a
 /// wake that keeps the same local DHCP IP leaves stale NAT mappings, QAD probes,
 /// and backed-off relay actors until the process is manually restarted.
-async fn resume_loop(sh: Arc<Shared>) {
+async fn resume_loop(sh: Arc<Shared>, v6_wake: Arc<Notify>) {
     let mut rx = crate::goaway::subscribe_resume();
     loop {
         if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
@@ -670,6 +683,7 @@ async fn resume_loop(sh: Arc<Shared>) {
             return;
         }
         net::invalidate_ipv6_detour_cache();
+        v6_wake.notify_one();
         let ep = sh.ep();
         ep.network_change().await;
         ep.check_relays().await;

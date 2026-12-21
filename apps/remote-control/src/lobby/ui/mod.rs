@@ -87,16 +87,23 @@ struct Toast {
     pub(super) text: String,
     /// 撤回 takes back the pending deletion with this id.
     pub(super) undo: Option<u64>,
-    pub(super) life: f32,
-    /// Seconds shown without the pointer on it.
-    pub(super) shown: f32,
-    /// The frame that last counted `shown`, and whether the pointer was on it then.
+    remaining: Duration,
+    expected_wait: Duration,
+    /// The last frame and the hover state that applied until the current frame.
     pub(super) last_tick: Instant,
     pub(super) hovered: bool,
     pub(super) born: Instant,
     pub(super) closing: Option<Instant>,
-    /// 撤回 was used (the deletion is not carried out then).
-    pub(super) acted: bool,
+}
+
+impl Toast {
+    fn new(id: u64, tone: Tone, text: String, undo: Option<u64>, now: Instant) -> Self {
+        let life = if undo.is_some() { TOAST_UNDO_LIFE } else { TOAST_LIFE };
+        Self {
+            id, tone, text, undo, remaining: Duration::from_secs_f32(life),
+            expected_wait: Duration::ZERO, last_tick: now, hovered: false, born: now, closing: None,
+        }
+    }
 }
 
 /// What the banners showed last, so they can fold away with their text.
@@ -253,7 +260,44 @@ struct QrPop {
     pub(super) just_opened: bool,
 }
 
+/// Snapshot durations are sampled by the backend, not by an egui frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LabelTime {
+    value: u64,
+    next: Option<Duration>,
+}
+
+impl LabelTime {
+    fn age(sample: u64, elapsed: Duration) -> Self {
+        let value = sample.saturating_add(elapsed.as_secs());
+        let unit = if value < 3600 { 60 } else { 3600 };
+        Self::new(value, elapsed, Some(unit - value % unit))
+    }
+
+    #[cfg(win_mac_desktop)]
+    fn remaining(sample: u64, elapsed: Duration, seconds: bool) -> Self {
+        let value = sample.saturating_sub(elapsed.as_secs());
+        let step = if seconds { 1 } else if value >= 3600 { value % 3600 + 1 }
+            else if value >= 120 { value % 60 + 1 } else { value };
+        Self::new(value, elapsed, (value > 0).then_some(step))
+    }
+
+    fn new(value: u64, elapsed: Duration, step: Option<u64>) -> Self {
+        let fraction = Duration::from_nanos(elapsed.subsec_nanos() as u64);
+        Self { value, next: step.map(|s| Duration::from_secs(s) - fraction) }
+    }
+
+    fn display(self, ctx: &egui::Context) -> u64 {
+        if let Some(after) = self.next {
+            ctx.request_repaint_after(after);
+        }
+        self.value
+    }
+}
+
 pub struct App {
+    snapshot_ref: std::sync::Weak<Snap>,
+    snapshot_at: Instant,
     pub(super) hwnd: HWND,
     pub(super) b: Backend,
     page: Page,
@@ -336,6 +380,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
             let repaint_ctx = ctx.clone();
             b.on_change(move || repaint_ctx.request_repaint());
             App {
+                snapshot_ref: Default::default(),
+                snapshot_at: Instant::now(),
                 hwnd,
                 b,
                 page: Page::Devices,
@@ -399,6 +445,32 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("lobby window: {e}"))
 }
 
+
+#[cfg(test)]
+mod lobby_repaint_tests {
+    use super::*;
+
+    #[test]
+    fn age_sleeps_until_the_visible_unit_changes() {
+        assert_eq!(LabelTime::age(0, Duration::ZERO).next, Some(Duration::from_secs(60)));
+        let age = LabelTime::age(3540, Duration::from_millis(59_750));
+        assert_eq!((age.value, age.next), (3599, Some(Duration::from_millis(250))));
+        let age = LabelTime::age(3540, Duration::from_secs(60));
+        assert_eq!((age.value, age.next), (3600, Some(Duration::from_secs(3600))));
+    }
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn countdown_stops_after_expiry_and_respects_display_precision() {
+        for (sample, step) in [(3601, 2), (3600, 1), (3599, 60), (120, 1), (119, 119), (1, 1)] {
+            assert_eq!(LabelTime::remaining(sample, Duration::ZERO, false).next, Some(Duration::from_secs(step)));
+        }
+        assert_eq!(LabelTime::remaining(5, Duration::from_millis(2250), true),
+            LabelTime { value: 3, next: Some(Duration::from_millis(750)) });
+        assert_eq!(LabelTime::remaining(2, Duration::from_millis(2500), false),
+            LabelTime { value: 0, next: None });
+    }
+}
 
 impl host::LobbyApp for App {
     /// Under everything: the window's tint over the backdrop, or its solid
@@ -543,11 +615,12 @@ impl host::LobbyApp for App {
             apply_theme(&ctx);
         }
         if let Some((axes, at)) = self.theme_save_due {
-            if at.elapsed() >= Duration::from_millis(220) {
+            let remaining = Duration::from_millis(220).saturating_sub(at.elapsed());
+            if remaining.is_zero() {
                 self.theme_save_due = None;
                 self.b.set_theme_axes(axes);
             } else {
-                ctx.request_repaint_after(Duration::from_millis(60));
+                ctx.request_repaint_after(remaining);
             }
         }
         // The preview's demo states, on keys (F6: incoming consent, F8: host control capsule).
@@ -560,6 +633,10 @@ impl host::LobbyApp for App {
             self.b.preview_ctlbar("台式机");
         }
         let snap = self.b.snap();
+        if !std::ptr::eq(self.snapshot_ref.as_ptr(), Arc::as_ptr(&snap)) {
+            self.snapshot_ref = Arc::downgrade(&snap);
+            self.snapshot_at = Instant::now();
+        }
         self.host_only = snap.host_only;
         self.fleet_mode = snap.fleet_mode;
         self.hosting_active = snap.hosting.is_some();
@@ -756,7 +833,6 @@ impl host::LobbyApp for App {
         self.confirm_dialog(&ctx);
         self.text_send_dialog(&ctx);
         self.remote_config_dialog(&ctx, &snap);
-        ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
 
@@ -816,20 +892,7 @@ impl App {
             old.closing = Some(now.checked_sub(Duration::from_secs_f32(TOAST_OUT)).unwrap_or(now));
         }
         let id = self.new_id();
-        let life = if undo.is_some() { TOAST_UNDO_LIFE } else { TOAST_LIFE };
-        self.toasts.push(Toast {
-            id,
-            tone,
-            text,
-            undo,
-            life,
-            shown: 0.0,
-            last_tick: Instant::now(),
-            hovered: false,
-            born: Instant::now(),
-            closing: None,
-            acted: false,
-        });
+        self.toasts.push(Toast::new(id, tone, text, undo, Instant::now()));
     }
 
     /// Hides `what` at once and carries it out when its toast is gone,

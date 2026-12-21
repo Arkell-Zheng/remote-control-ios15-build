@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use objc2_core_foundation::{CFRetained, CFRunLoop, CFRunLoopRunResult, CFRunLoopSource, CFRunLoopSourceContext, kCFRunLoopDefaultMode};
+
 use crate::log;
 
 /// The lobby's "keep awake" setting (Windows: stay awake on mains power).
@@ -29,6 +31,7 @@ unsafe extern "C" {
     ) -> i32;
     fn IOPMAssertionRelease(id: IOPMAssertionID) -> i32;
     fn IOPMAssertionDeclareUserActivity(name: CFStringRef, user_type: u32, id: *mut IOPMAssertionID) -> i32;
+    fn IOPSNotificationCreateRunLoopSource(callback: extern "C" fn(*mut c_void), context: *mut c_void) -> *mut CFRunLoopSource;
     fn IOPSCopyPowerSourcesInfo() -> *const c_void;
     fn IOPSGetProvidingPowerSourceType(snapshot: *const c_void) -> CFStringRef;
 }
@@ -70,49 +73,165 @@ fn assert(kind: &str, why: &str) -> Option<IOPMAssertionID> {
     (r == 0).then_some(id)
 }
 
-/// Whether the Mac runs on mains power (a Mac without a battery always does).
-fn on_mains() -> bool {
+/// IOKit may omit the snapshot or source type on a desktop Mac.
+fn sample_mains(ac: &CfString) -> Option<bool> {
     unsafe {
         let info = IOPSCopyPowerSourcesInfo();
-        if info.is_null() {
-            return true;
-        }
+        if info.is_null() { return None; }
         let kind = IOPSGetProvidingPowerSourceType(info);
-        let on = kind.is_null() || cfstr("AC Power").is_some_and(|ac| CFEqual(kind, ac.ptr()) != 0);
+        let mains = (!kind.is_null()).then(|| CFEqual(kind, ac.ptr()) != 0);
         CFRelease(info);
-        on
+        mains
     }
 }
 
-/// Keeps the Mac from sleeping while it is plugged in and the setting is on,
-/// for as long as this process runs (the assertion ends with it). Only system
-/// sleep: the display sleeps and the screen locks as usual.
-pub fn stay_awake_on_mains() {
-    let r = std::thread::Builder::new().name("stay-awake".into()).spawn(|| {
-        let mut was = None;
-        let mut held: Option<IOPMAssertionID> = None;
-        loop {
-            let state = STAY_AWAKE.load(Ordering::SeqCst).then(on_mains);
-            if was != state {
-                if let Some(id) = held.take() {
-                    unsafe { IOPMAssertionRelease(id) };
-                }
-                if state == Some(true) {
-                    held = assert("PreventUserIdleSystemSleep", "remote-control: stay reachable on mains power");
-                }
-                match state {
-                    Some(true) if held.is_some() => log!("on mains power: no sleep while remote-control runs"),
-                    Some(true) => log!("on mains power: the Mac would not stay awake (IOPMAssertionCreateWithName failed)"),
-                    Some(false) => log!("on battery: sleeps as usual"),
-                    None => log!("stay awake disabled: sleeps as usual"),
-                }
-                was = state;
-            }
-            std::thread::sleep(Duration::from_secs(2));
+struct MainsHold(IOPMAssertionID);
+
+impl Drop for MainsHold {
+    fn drop(&mut self) { unsafe { IOPMAssertionRelease(self.0) }; }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Supply { Off, Battery, Mains }
+
+struct MainsPolicy<G> {
+    last: Option<Supply>,
+    held: Option<G>,
+}
+
+impl<G> MainsPolicy<G> {
+    fn update(&mut self, enabled: bool, power_event: bool, sample: impl FnOnce() -> Option<bool>,
+              acquire: impl FnOnce() -> Option<G>) -> Option<Supply> {
+        if !power_event && self.last.is_some_and(|last| (last != Supply::Off) == enabled) {
+            return None;
         }
+        // With no reported source, keep the same policy as a desktop on AC.
+        let next = if !enabled { Supply::Off } else if sample().unwrap_or(true) { Supply::Mains } else { Supply::Battery };
+        if self.last == Some(next) { return None; }
+        self.held = if next == Supply::Mains { acquire() } else { None };
+        self.last = Some(next);
+        Some(next)
+    }
+}
+
+struct MainsNotifier {
+    settings: CFRetained<CFRunLoopSource>,
+    run_loop: CFRetained<CFRunLoop>,
+}
+
+// Only signal and wake from other threads. The watcher owns registration and callbacks.
+unsafe impl Send for MainsNotifier {}
+static MAINS_NOTIFIER: Mutex<Option<MainsNotifier>> = Mutex::new(None);
+static POWER_CHANGED: AtomicBool = AtomicBool::new(true);
+
+/// Writes the preference and wakes the owner of the existing system-sleep assertion.
+pub fn set_stay_awake(on: bool) {
+    STAY_AWAKE.store(on, Ordering::SeqCst);
+    if let Some(wake) = MAINS_NOTIFIER.lock().unwrap().as_ref() {
+        wake.settings.signal();
+        wake.run_loop.wake_up();
+    }
+}
+
+extern "C" fn power_changed(_: *mut c_void) { POWER_CHANGED.store(true, Ordering::Relaxed); }
+unsafe extern "C-unwind" fn setting_changed(_: *mut c_void) {}
+
+fn watch_mains() -> Result<(), &'static str> {
+    let run_loop = CFRunLoop::current().ok_or("no run loop")?;
+    let mode = unsafe { kCFRunLoopDefaultMode }.ok_or("no default run-loop mode")?;
+    let ac = cfstr("AC Power").ok_or("cannot allocate AC power label")?;
+    let mut ctx = CFRunLoopSourceContext {
+        version: 0, info: std::ptr::null_mut(), retain: None, release: None, copyDescription: None,
+        equal: None, hash: None, schedule: None, cancel: None, perform: Some(setting_changed),
+    };
+    let settings = unsafe { CFRunLoopSource::new(None, 0, &mut ctx) }.ok_or("cannot create settings source")?;
+    // Create rule: retain this source until it is unscheduled.
+    let power = unsafe { IOPSNotificationCreateRunLoopSource(power_changed, std::ptr::null_mut()) };
+    let power = std::ptr::NonNull::new(power).ok_or("IOPSNotificationCreateRunLoopSource failed")?;
+    let power = unsafe { CFRetained::from_raw(power) };
+    run_loop.add_source(Some(&settings), Some(mode));
+    run_loop.add_source(Some(&power), Some(mode));
+    *MAINS_NOTIFIER.lock().unwrap() = Some(MainsNotifier { settings: settings.clone(), run_loop: run_loop.clone() });
+
+    let mut policy = MainsPolicy { last: None, held: None };
+    loop {
+        let event = POWER_CHANGED.swap(false, Ordering::Relaxed);
+        match policy.update(STAY_AWAKE.load(Ordering::SeqCst), event, || sample_mains(&ac), || {
+            assert("PreventUserIdleSystemSleep", "remote-control: stay reachable on mains power").map(MainsHold)
+        }) {
+            Some(Supply::Mains) if policy.held.is_some() => log!("on mains power: no sleep while remote-control runs"),
+            Some(Supply::Mains) => log!("on mains power: the Mac would not stay awake (IOPMAssertionCreateWithName failed)"),
+            Some(Supply::Battery) => log!("on battery: sleeps as usual"),
+            Some(Supply::Off) => log!("stay awake disabled: sleeps as usual"),
+            None => {}
+        }
+        // Block until either the power-source notification or a setting change wakes the loop.
+        let result = CFRunLoop::run_in_mode(Some(mode), f64::MAX, true);
+        if matches!(result, CFRunLoopRunResult::Finished | CFRunLoopRunResult::Stopped) { break; }
+    }
+    MAINS_NOTIFIER.lock().unwrap().take();
+    run_loop.remove_source(Some(&power), Some(mode));
+    run_loop.remove_source(Some(&settings), Some(mode));
+    Err("notification run loop stopped")
+}
+
+/// Keep only the system awake on mains; display sleep and screen locking remain unchanged.
+pub fn stay_awake_on_mains() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        if let Err(e) = std::thread::Builder::new().name("stay-awake".into()).spawn(|| {
+            if let Err(e) = watch_mains() { log!("stay-awake notifications unavailable ({e}): sleeps as usual"); }
+        }) { log!("stay-awake thread: {e}"); }
     });
-    if let Err(e) = r {
-        log!("stay-awake thread: {e}");
+}
+
+#[cfg(test)]
+mod mains_policy_tests {
+    use super::{MainsPolicy, Supply};
+    use std::cell::Cell;
+
+    #[test]
+    fn events_and_settings_acquire_once_and_release() {
+        struct Hold<'a>(&'a Cell<u32>);
+        impl Drop for Hold<'_> { fn drop(&mut self) { self.0.set(self.0.get() + 1); } }
+        let releases = Cell::new(0);
+        let mut policy = MainsPolicy { last: None, held: None };
+        assert_eq!(policy.update(true, true, || Some(true), || Some(Hold(&releases))), Some(Supply::Mains));
+        assert_eq!(policy.update(true, true, || Some(true), || panic!("duplicate assertion")), None);
+        assert_eq!(policy.update(true, false, || panic!("idle IOKit query"), || unreachable!()), None);
+        assert_eq!(policy.update(true, true, || Some(false), || unreachable!()), Some(Supply::Battery));
+        assert_eq!(releases.get(), 1);
+        assert_eq!(policy.update(false, false, || unreachable!(), || unreachable!()), Some(Supply::Off));
+        assert_eq!(policy.update(false, true, || unreachable!(), || unreachable!()), None);
+        assert_eq!(policy.update(true, false, || Some(true), || Some(Hold(&releases))), Some(Supply::Mains));
+        assert_eq!(policy.update(false, false, || unreachable!(), || unreachable!()), Some(Supply::Off));
+        assert_eq!(releases.get(), 2);
+    }
+
+    #[test]
+    fn failed_acquisition_does_not_hold_an_assertion() {
+        let mut policy = MainsPolicy { last: None, held: None };
+        assert_eq!(policy.update(true, true, || Some(true), || None::<()>), Some(Supply::Mains));
+        assert!(policy.held.is_none());
+        assert_eq!(policy.update(true, true, || Some(false), || unreachable!()), Some(Supply::Battery));
+        assert_eq!(policy.update(true, true, || Some(true), || Some(())), Some(Supply::Mains));
+        assert!(policy.held.is_some());
+        assert_eq!(policy.update(true, true, || None, || panic!("already on mains")), None);
+        assert!(policy.held.is_some());
+    }
+
+    #[test]
+    fn absent_snapshot_or_source_type_uses_mains_only_when_enabled() {
+        let mut policy = MainsPolicy { last: None, held: None };
+        assert_eq!(policy.update(false, true, || panic!("setting off"), || unreachable!()), Some(Supply::Off));
+        assert_eq!(policy.update(true, false, || None, || Some(())), Some(Supply::Mains));
+        assert!(policy.held.is_some());
+        assert_eq!(policy.update(true, true, || Some(true), || panic!("duplicate assertion")), None);
+        assert_eq!(policy.update(true, true, || Some(false), || unreachable!()), Some(Supply::Battery));
+        assert!(policy.held.is_none());
+        assert_eq!(policy.update(true, true, || None, || Some(())), Some(Supply::Mains));
+        assert_eq!(policy.update(false, false, || unreachable!(), || unreachable!()), Some(Supply::Off));
+        assert!(policy.held.is_none());
     }
 }
 

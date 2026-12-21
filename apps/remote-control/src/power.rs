@@ -19,6 +19,10 @@ use crate::log;
 
 pub static STAY_AWAKE: AtomicBool = AtomicBool::new(true);
 
+pub fn set_stay_awake(on: bool) {
+    STAY_AWAKE.store(on, Ordering::SeqCst);
+}
+
 fn on_mains() -> bool {
     let mut s = SYSTEM_POWER_STATUS::default();
     unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.ACLineStatus == 1
