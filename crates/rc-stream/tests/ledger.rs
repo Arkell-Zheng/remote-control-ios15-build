@@ -358,3 +358,45 @@ fn repair_triggers_when_linger_delays_shard_loss_report_behind_rtx_save() {
     });
     assert_eq!(l.signal(at), PathSignal::Repair { missing: 2, expected: 50 });
 }
+
+#[test]
+fn zero_loss_cohort_skew_does_not_trigger_undersupplied() {
+    let t = Instant::now();
+    let mut l = ByteLedger::new(1, 20_000_000, t, TICK);
+    l.observe(DeliverySample {
+        at: t, sent_shard_bytes: 0, offered_frames: 0, repaired_on_time: 0,
+        report: Report { path_epoch: 1, ..Default::default() },
+    });
+    l.observe(DeliverySample {
+        at: t + TICK, sent_shard_bytes: 30_000, offered_frames: 3, repaired_on_time: 0,
+        report: Report { path_epoch: 1, rx_bytes: 28_000, valid_frames: 3, shards_expected: 10, shards_received: 10, ..Default::default() },
+    });
+    // One in-flight frame straddles the 100 ms report cut (rx/tx = 0.65, valid < offered) with 0% shard loss.
+    let at = t + 2 * TICK;
+    l.observe(DeliverySample {
+        at, sent_shard_bytes: 70_000, offered_frames: 6, repaired_on_time: 0,
+        report: Report { path_epoch: 1, rx_bytes: 54_000, valid_frames: 5, shards_expected: 10, shards_received: 10, ..Default::default() },
+    });
+    assert_eq!(l.signal(at), PathSignal::NoEvidence);
+}
+
+#[test]
+fn mild_random_loss_with_cohort_skew_does_not_trigger_undersupplied() {
+    let t = Instant::now();
+    let mut l = ByteLedger::new(1, 20_000_000, t, TICK);
+    l.observe(DeliverySample {
+        at: t, sent_shard_bytes: 0, offered_frames: 0, repaired_on_time: 0,
+        report: Report { path_epoch: 1, ..Default::default() },
+    });
+    l.observe(DeliverySample {
+        at: t + TICK, sent_shard_bytes: 30_000, offered_frames: 3, repaired_on_time: 0,
+        report: Report { path_epoch: 1, rx_bytes: 28_000, valid_frames: 3, shards_expected: 100, shards_received: 97, ..Default::default() },
+    });
+    // 3% random loss combined with 1-frame cohort skew (rx/tx = 0.65, valid < offered) must not classify as Undersupplied.
+    let at = t + 2 * TICK;
+    l.observe(DeliverySample {
+        at, sent_shard_bytes: 70_000, offered_frames: 6, repaired_on_time: 0,
+        report: Report { path_epoch: 1, rx_bytes: 54_000, valid_frames: 5, shards_expected: 100, shards_received: 97, ..Default::default() },
+    });
+    assert_eq!(l.signal(at), PathSignal::NoEvidence);
+}

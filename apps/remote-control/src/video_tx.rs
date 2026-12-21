@@ -34,7 +34,8 @@ const MAX_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_DATAGRAM: usize = 1400;
 const MIN_PAYLOAD_BYTES: usize = 512;
 const MIN_ENCODER_BPS: u64 = 250_000;
-const IDLE_BW_HOLD: Duration = Duration::from_millis(300);
+const PRESSURE_HOLD: Duration = Duration::from_millis(500);
+const CONTROL_QUEUE_QUIET: Duration = Duration::from_millis(10);
 const RESEND_KEEP: Duration = Duration::from_secs(2);
 const RESEND_KEEP_BYTES: usize = 16 << 20;
 
@@ -222,6 +223,10 @@ struct State {
     red_ctrl: crate::audio::red::RedLevelCtrl,
     started_at: Instant,
     last_tx_at: Option<Instant>,
+    tick_queued_max: usize,
+    tick_tx_bytes: u64,
+    last_bw_tick: Instant,
+    pressure_until: Option<Instant>,
     overshoot: f64,
 }
 
@@ -237,12 +242,17 @@ impl State {
         target.clamp(MIN_ENCODER_BPS.min(self.max_bps), self.max_bps)
     }
 
-    fn on_native_bw(&mut self, native_bps: u64, queued: usize, now: Instant) {
+    fn on_native_bw(&mut self, native_bps: u64, queued_peak: usize, tx_bps: u64, now: Instant) {
         let floor = MIN_ENCODER_BPS.min(self.max_bps);
         let wire_cap = self.max_bps.saturating_mul(5) / 4;
         let capped = native_bps.clamp(floor, wire_cap);
-        let active = queued > 0 || self.last_tx_at.is_some_and(|t| now.saturating_duration_since(t) <= IDLE_BW_HOLD);
-        if capped < self.last_bw_bps && !active {
+        let undersupplied = matches!(self.ledger.signal(now), PathSignal::Undersupplied { .. });
+        if queued_peak > 0 || undersupplied {
+            self.pressure_until = Some(now + PRESSURE_HOLD);
+        }
+        let under_pressure = self.pressure_until.is_some_and(|u| now <= u);
+        let high_demand = tx_bps >= self.last_bw_bps / 2;
+        if capped < self.last_bw_bps && !under_pressure && !high_demand {
             return;
         }
         self.last_bw_bps = capped;
@@ -310,6 +320,10 @@ impl VideoTx {
                 red_ctrl: crate::audio::red::RedLevelCtrl::new(),
                 started_at: now,
                 last_tx_at: None,
+                tick_queued_max: 0,
+                tick_tx_bytes: 0,
+                last_bw_tick: now,
+                pressure_until: None,
                 overshoot: 1.0,
             })),
             encoder: Mutex::new(FrameEncoder::new()),
@@ -388,6 +402,10 @@ impl VideoTx {
         s.pending_grant = None;
         s.sent_shard_bytes = 0;
         s.offered_frames = 0;
+        s.tick_queued_max = 0;
+        s.tick_tx_bytes = 0;
+        s.last_bw_tick = now;
+        s.pressure_until = None;
         s.overshoot = 1.0;
         s.ledger.set_path(epoch, bps, now);
         let now_ms = now.saturating_duration_since(s.started_at).as_millis() as u64;
@@ -428,6 +446,7 @@ impl VideoTx {
         let queued = self.queued_bytes();
         let mut s = self.st.lock().unwrap();
         s.sec.queued_max = s.sec.queued_max.max(queued);
+        s.tick_queued_max = s.tick_queued_max.max(queued);
 
         // Layer 2: hold dependent P-frames until the viewer confirms KeyReady.
         if s.recovery_sent.is_some() {
@@ -489,7 +508,9 @@ impl VideoTx {
                 let path_epoch = s.path_epoch;
                 s.recovery_sent = Some((epoch, f));
                 s.last_tx_at = Some(now);
-                s.ledger.charge_sent(path_epoch, now, 1 + KeyframeStreamHeader::SIZE + payload_len);
+                let wire_bytes = 1 + KeyframeStreamHeader::SIZE + payload_len;
+                s.ledger.charge_sent(path_epoch, now, wire_bytes);
+                s.tick_tx_bytes += wire_bytes as u64;
                 s.sec.sent += 1;
                 s.sec.bytes += payload_len as u64;
                 s.sec.host_us.push(host_us as f64);
@@ -571,6 +592,7 @@ impl VideoTx {
             let f = s.frame;
             s.frame = s.frame.wrapping_add(1);
             let path_epoch = s.path_epoch;
+            s.last_tx_at = Some(now);
             (f, path_epoch, committed)
         };
 
@@ -602,8 +624,8 @@ impl VideoTx {
                 s.sec.skipped += 1;
                 return SubmitOutcome::Rejected;
             }
-            s.last_tx_at = Some(now);
             s.sent_shard_bytes += sent_bytes as u64;
+            s.tick_tx_bytes += sent_bytes as u64;
             s.offered_frames += 1;
             s.in_flight.insert(f, (now, payload_len as u64));
             s.sec.sent += 1;
@@ -758,6 +780,7 @@ impl VideoTx {
                         let mut s = self.st.lock().unwrap();
                         s.ledger.charge_sent(path_epoch, now, resent_bytes);
                         s.sent_shard_bytes += resent_bytes as u64;
+                        s.tick_tx_bytes += resent_bytes as u64;
                         s.sec.resend_requests += 1;
                         s.sec.resent_shards += resent_shards;
                     }
@@ -783,9 +806,17 @@ impl VideoTx {
             if s.in_flight.len() < before {
                 s.red_ctrl.on_timeout(now_ms);
             }
+            let dt = now.saturating_duration_since(s.last_bw_tick).as_secs_f64();
+            s.last_bw_tick = now;
+            let tick_bytes = std::mem::take(&mut s.tick_tx_bytes);
+            let tx_bps = if dt > 0.0 { (tick_bytes as f64 * 8.0 / dt) as u64 } else { 0 };
+            let quiet_for_ctrl_queue = s
+                .last_tx_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= CONTROL_QUEUE_QUIET);
+            let ctrl_queued = if quiet_for_ctrl_queue { self.queued_bytes() } else { 0 };
+            let queued_peak = std::mem::take(&mut s.tick_queued_max).max(ctrl_queued);
             if let Some(native_bps) = bw.filter(|&b| b > 0) {
-                let queued = self.queued_bytes();
-                s.on_native_bw(native_bps, queued, now);
+                s.on_native_bw(native_bps, queued_peak, tx_bps, now);
             }
             let red_lv = s.red_ctrl.tick(now_ms);
             self.audio_red_level.store(red_lv, Ordering::Relaxed);
@@ -900,27 +931,62 @@ mod tests {
             red_ctrl: crate::audio::red::RedLevelCtrl::new(),
             started_at: t0,
             last_tx_at: Some(t0),
+            tick_queued_max: 0,
+            tick_tx_bytes: 0,
+            last_bw_tick: t0,
+            pressure_until: None,
             overshoot: 1.0,
         };
-        // After >IDLE_BW_HOLD of static screen with empty queue, app-limited BBR decay must not crush rate.
-        let t_idle = t0 + IDLE_BW_HOLD + Duration::from_secs(5);
-        s.on_native_bw(5_000, 0, t_idle);
+        // Static desktop sending 20 fps tiny P-frames (~200 kbps) with empty queue must not crush rate.
+        let t1 = t0 + Duration::from_millis(50);
+        s.last_tx_at = Some(t1);
+        s.on_native_bw(100_000, 0, 200_000, t1 + Duration::from_millis(50));
         assert_eq!(s.last_bw_bps, 20_000_000);
-        assert!(s.ledger.frame_grant(t_idle, s.grant_window(t_idle, Duration::from_millis(33)), 0, 0, MIN_PAYLOAD_BYTES).is_some());
+        assert!(s.ledger.frame_grant(t1, s.grant_window(t1, Duration::from_millis(33)), 0, 0, MIN_PAYLOAD_BYTES).is_some());
 
-        // Under active backlog (queued > 0) even after >IDLE_BW_HOLD since last submit, BBR drop applies.
-        s.on_native_bw(4_000_000, 16_000, t_idle + Duration::from_millis(50));
+        // Under active backlog (queued_peak > 0), BBR drop applies and PRESSURE_HOLD sustains downward tracking.
+        let t2 = t1 + Duration::from_millis(100);
+        s.on_native_bw(4_000_000, 16_000, 200_000, t2);
         assert_eq!(s.last_bw_bps, 4_000_000);
+        s.on_native_bw(3_000_000, 0, 200_000, t2 + Duration::from_millis(200));
+        assert_eq!(s.last_bw_bps, 3_000_000);
 
-        // Under active media demand at 120 fps and severe bottleneck, floor + cadence widening avoids 0 fps deadlock.
-        s.last_tx_at = Some(t_idle);
-        s.on_native_bw(5_000, 0, t_idle + Duration::from_millis(100));
+        // Once PRESSURE_HOLD expires with low demand and empty queue, app-limited BBR decay is ignored again.
+        let t3 = t2 + PRESSURE_HOLD + Duration::from_millis(50);
+        s.on_native_bw(100_000, 0, 200_000, t3);
+        assert_eq!(s.last_bw_bps, 3_000_000);
+
+        // Under high demand (>= last_bw_bps / 2) and severe bottleneck, floor + cadence widening avoids 0 fps deadlock.
+        let t4 = t3 + Duration::from_millis(100);
+        s.last_tx_at = Some(t4);
+        s.on_native_bw(5_000, 0, 2_000_000, t4);
         assert_eq!(s.last_bw_bps, MIN_ENCODER_BPS);
         let interval_120 = Duration::from_secs_f64(1.0 / 120.0);
-        let t_one = t_idle + Duration::from_millis(8);
+        let t_one = t4 + Duration::from_millis(8);
         assert!(s.ledger.frame_grant(t_one, s.grant_window(t_one, interval_120), 0, 0, MIN_PAYLOAD_BYTES).is_none());
-        let t_two = t_idle + Duration::from_millis(20);
+        let t_two = t4 + Duration::from_millis(20);
         assert!(s.ledger.frame_grant(t_two, s.grant_window(t_two, interval_120), 0, 0, MIN_PAYLOAD_BYTES).is_some());
+
+        // PathSignal::Undersupplied also allows downward BBR latching even with queued_peak == 0 and low tx_bps.
+        let t5 = t4 + Duration::from_secs(2);
+        s.on_native_bw(10_000_000, 0, 200_000, t5);
+        assert_eq!(s.last_bw_bps, 10_000_000);
+        s.ledger.observe(DeliverySample {
+            at: t5, sent_shard_bytes: 0, offered_frames: 0, repaired_on_time: 0,
+            report: Report { path_epoch: 0, ..Default::default() },
+        });
+        s.ledger.observe(DeliverySample {
+            at: t5 + Duration::from_millis(100), sent_shard_bytes: 50_000, offered_frames: 3, repaired_on_time: 0,
+            report: Report { path_epoch: 0, rx_bytes: 25_000, valid_frames: 2, shards_expected: 10, shards_received: 5, ..Default::default() },
+        });
+        let t6 = t5 + Duration::from_millis(200);
+        s.ledger.observe(DeliverySample {
+            at: t6, sent_shard_bytes: 120_000, offered_frames: 6, repaired_on_time: 0,
+            report: Report { path_epoch: 0, rx_bytes: 45_000, valid_frames: 3, shards_expected: 10, shards_received: 5, ..Default::default() },
+        });
+        assert!(matches!(s.ledger.signal(t6), PathSignal::Undersupplied { .. }));
+        s.on_native_bw(1_500_000, 0, 200_000, t6);
+        assert_eq!(s.last_bw_bps, 1_500_000);
     }
 
     #[tokio::test]

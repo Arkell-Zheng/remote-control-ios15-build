@@ -220,10 +220,12 @@ impl ByteLedger {
         let active_repair = prior_signal.filter(|(until, s)| next.at <= *until && matches!(s, PathSignal::Repair { .. }));
         let sustained_repair = active_repair.is_some() && w.d > 0.0 && w.completion >= prev.completion;
         let severe_gap = rx > 0 && rx.saturating_mul(10) < tx.saturating_mul(9);
+        let severe_loss = effective_loss
+            .is_some_and(|(m, e)| e > 0 && u64::from(m).saturating_mul(10) >= u64::from(e));
         let mild_repair = !severe_gap && rx > 0 && w.d > 0.0;
         let sustained_undersupplied = prior_signal.is_some_and(|(until, s)| next.at <= until && matches!(s, PathSignal::Undersupplied { .. }))
-            && severe_gap && valid < offered && w.d <= prev.d;
-        if (w.s > prev.s && w.d <= prev.d && severe_gap && valid < offered && w.completion <= prev.completion)
+            && severe_loss && severe_gap && valid < offered && w.d <= prev.d;
+        if (severe_loss && w.s > prev.s && w.d <= prev.d && severe_gap && valid < offered && w.completion <= prev.completion)
             || sustained_undersupplied
         {
             self.recent_saved_until = None;
