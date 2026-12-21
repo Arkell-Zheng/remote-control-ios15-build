@@ -1953,7 +1953,7 @@ fun FullscreenScreen(
 
         // Optional lightweight live FPS + RTT HUD badge in Fullscreen (never intercepts touch)
         if (state.quality.showStatsHud && !kbmEditing) {
-            StatsHudBadge(liveStats, Modifier.align(Alignment.TopStart))
+            StatsHudBadge(liveStats, Modifier.align(Alignment.TopStart), vpnActive = state.proxyVpnActive)
         }
 
         // Virtual Gamepad overlay: sits ABOVE the remote video canvas so lockTouch / pureGamepadMode

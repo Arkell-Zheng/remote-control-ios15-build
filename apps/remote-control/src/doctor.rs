@@ -48,10 +48,99 @@ const OS_NAME: &str = "macOS";
 #[cfg(target_os = "linux")]
 const OS_NAME: &str = "Linux";
 const CLASH_DIRECT_RULE: &str = if cfg!(windows) {
-    "PROCESS-NAME,remote-control.exe,DIRECT"
+    "PROCESS-NAME,remote-control.exe,DIRECT\nPROCESS-NAME,rc-easytier.exe,DIRECT"
 } else {
     "PROCESS-NAME,remote-control,DIRECT"
 };
+
+fn clash_direct_rule(own_relays: &[Vec<RelayUrl>], fake_ip: Option<&(String, Ipv4Addr)>) -> String {
+    let mut out = String::from(CLASH_DIRECT_RULE);
+    if let Some((fake_host, _)) = fake_ip {
+        let mut domains: Vec<String> = vec![
+            "+.relay.n0.iroh.link".into(),
+            "+.easytier.cn".into(),
+        ];
+        let mut push_host = |host: &str| {
+            let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if h.is_empty()
+                || h.parse::<IpAddr>().is_ok()
+                || h.ends_with(".relay.n0.iroh.link")
+                || h == "relay.n0.iroh.link"
+                || h.ends_with(".easytier.cn")
+                || h == "easytier.cn"
+            {
+                return;
+            }
+            if !domains.iter().any(|d| d == &h) {
+                domains.push(h);
+            }
+        };
+        push_host(fake_host);
+        for group in own_relays {
+            for url in group {
+                if let Some(host) = url.host_str() {
+                    push_host(host);
+                }
+            }
+        }
+        out.push_str("\n# fake-ip-filter:\n");
+        for d in domains {
+            out.push_str(&format!("- '{d}'\n"));
+        }
+        out.pop();
+    }
+    out
+}
+
+/// Fast, zero-network local check for the session status bar when a connection
+/// degrades to public relay or high-latency relay.
+pub fn session_degrade_hint(english: bool) -> Option<String> {
+    let egress_domestic = probe_egress_v4("223.5.5.5:53");
+    let egress_intl = probe_egress_v4("1.1.1.1:53");
+    for iface in netdev::get_interfaces() {
+        if !iface.is_up() || iface.is_loopback() {
+            continue;
+        }
+        let friendly = iface
+            .friendly_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| iface.name.clone());
+        let desc = iface.description.clone().unwrap_or_default();
+        let combined = format!("{} {} {}", iface.name, friendly, desc).to_ascii_lowercase();
+        if is_virtual_lan_adapter(&combined) {
+            continue;
+        }
+        let ipv4s: Vec<Ipv4Addr> = iface
+            .ipv4
+            .iter()
+            .map(|n| n.addr())
+            .filter(|ip| !ip.is_loopback() && !ip.is_link_local())
+            .collect();
+        let is_tun = is_tun_adapter(&combined, iface.if_type) || ipv4s.iter().any(|ip| is_fake_ip(*ip));
+        if !is_tun {
+            continue;
+        }
+        let hits_egress = egress_domestic.is_some_and(|ip| ipv4s.contains(&ip))
+            || egress_intl.is_some_and(|ip| ipv4s.contains(&ip));
+        if hits_egress {
+            let label = format_adapter_label(&friendly, &desc);
+            return Some(if english {
+                format!("Proxy TUN ({label}) active — set Remote Control to DIRECT or turn off TUN")
+            } else {
+                format!("检测到代理 TUN（{label}），可在代理软件设为直连或关闭 TUN")
+            });
+        }
+    }
+    if net::ipv6_detour().is_some() {
+        return Some(if english {
+            "Side-router forwarding detected — bypass this PC or relay domains on the router".into()
+        } else {
+            "检测到旁路由转发，如需直连请在旁路由放行本机或中转域名".into()
+        });
+    }
+    None
+}
 
 #[derive(Clone, Debug)]
 pub struct DoctorInput {
@@ -1740,7 +1829,7 @@ fn build_report(
             actions: vec![FixAction::CopyText {
                 label_zh: "复制 Clash 直连规则",
                 label_en: "Copy Clash Direct Rule",
-                text: CLASH_DIRECT_RULE.into(),
+                text: clash_direct_rule(&input.own_relays, fake_ip.as_ref()),
             }],
         });
     } else if let Some(split_name) = &local.split_tun_adapter_name {
@@ -1754,22 +1843,75 @@ fn build_report(
         } else {
             String::new()
         };
-        items.push(CheckItem {
-            id: "proxy",
-            level: Level::Ok,
-            title: tr(
-                "检测到分流代理 TUN（国内直连，不受影响）",
-                "Split-tunnel proxy TUN detected (domestic traffic direct)",
-            )
-            .into(),
-            detail: if is_en() {
-                format!("Domestic routes bypass TUN; international traffic uses {split_name}{extra}")
-            } else {
-                format!("国内路由直走物理网卡，仅海外路由经过 {split_name}{extra}")
-            },
-            guidance: String::new(),
-            actions: Vec::new(),
+        let split_exit_detected = global_v4.is_some_and(|g4| {
+            let g4_ip = *g4.ip();
+            !g4_ip.is_private()
+                && !g4_ip.is_loopback()
+                && !is_cgnat_v4(g4_ip)
+                && !is_fake_ip(g4_ip)
+                && own_probes.iter().any(|p| {
+                    p.observed_v4.is_some_and(|obs| {
+                        obs != g4_ip
+                            && !obs.is_private()
+                            && !obs.is_loopback()
+                            && !is_cgnat_v4(obs)
+                            && !is_fake_ip(obs)
+                    })
+                })
         });
+        let own_relay_degraded = own_probes.iter().any(|p| {
+            (p.https_ms.is_none() && p.qad_v4_ms.is_none())
+                || p.https_ms.is_some_and(|ms| ms >= 150)
+                || p.qad_v4_ms.is_some_and(|ms| ms >= 150)
+        });
+        let split_tun_impacts_relay = input.public_relays
+            || !udp_v4
+            || mapping_varies_v4 == Some(true)
+            || own_relay_degraded
+            || split_exit_detected;
+        if split_tun_impacts_relay {
+            items.push(CheckItem {
+                id: "proxy",
+                level: Level::Warn,
+                title: tr(
+                    "检测到分流代理 TUN（海外/中转流量可能经过代理）",
+                    "Split-tunnel proxy TUN may intercept relay traffic",
+                )
+                .into(),
+                detail: if is_en() {
+                    format!("Domestic routes bypass TUN, but overseas/relay probes may traverse {split_name}{extra}")
+                } else {
+                    format!("国内路由直走物理网卡，但海外或中转探测可能经过 {split_name}（公共中转与部分海外自建中转会受影响）{extra}")
+                },
+                guidance: tr(
+                    "若打洞失败或延迟偏高，最简单做法是关闭「TUN 模式」仅保留「系统代理」，或在代理软件中将 Remote Control 进程设为直连。",
+                    "If hole-punching fails or latency is high, turn OFF TUN mode and keep System Proxy only, or add a DIRECT process rule for Remote Control.",
+                )
+                .into(),
+                actions: vec![FixAction::CopyText {
+                    label_zh: "复制 Clash 直连规则",
+                    label_en: "Copy Clash Direct Rule",
+                    text: clash_direct_rule(&input.own_relays, None),
+                }],
+            });
+        } else {
+            items.push(CheckItem {
+                id: "proxy",
+                level: Level::Ok,
+                title: tr(
+                    "检测到分流代理 TUN（国内直连，不受影响）",
+                    "Split-tunnel proxy TUN detected (domestic traffic direct)",
+                )
+                .into(),
+                detail: if is_en() {
+                    format!("Domestic routes bypass TUN; international traffic uses {split_name}{extra}")
+                } else {
+                    format!("国内路由直走物理网卡，仅海外路由经过 {split_name}{extra}")
+                },
+                guidance: String::new(),
+                actions: Vec::new(),
+            });
+        }
     } else if !local.virtual_lans.is_empty() {
         let names = local.virtual_lans.join(" / ");
         let extra = if local.system_proxy.is_some() {
@@ -3317,7 +3459,10 @@ mod tests {
         let proxy = rep.items.iter().find(|i| i.id == "proxy").unwrap();
         assert_eq!(proxy.level, Level::Warn);
         assert!(proxy.guidance.contains("fake-ip-filter"));
-        assert!(proxy.actions.iter().any(|a| matches!(a, FixAction::CopyText { text, .. } if text == CLASH_DIRECT_RULE)));
+        assert!(proxy.actions.iter().any(|a| matches!(a, FixAction::CopyText { text, .. } if text.starts_with(CLASH_DIRECT_RULE) && text.contains("+.relay.n0.iroh.link"))));
+        if cfg!(windows) {
+            assert!(CLASH_DIRECT_RULE.contains("PROCESS-NAME,rc-easytier.exe,DIRECT"));
+        }
 
         let ipv6 = rep.items.iter().find(|i| i.id == "ipv6").unwrap();
         if cfg!(windows) {
@@ -3610,6 +3755,13 @@ mod tests {
         let proxy = rep.items.iter().find(|i| i.id == "proxy").unwrap();
         assert_eq!(proxy.level, Level::Ok, "split-tunnel TUN should not false-alarm");
         assert!(proxy.detail.contains("EasyTier"));
+
+        let mut pub_input = input.clone();
+        pub_input.public_relays = true;
+        let pub_rep = build_report(&pub_input, &local, None, Some(&nr), 1, &own, None, None, 120);
+        let pub_proxy = pub_rep.items.iter().find(|i| i.id == "proxy").unwrap();
+        assert_eq!(pub_proxy.level, Level::Warn, "split-tunnel TUN should warn when public relays are enabled");
+        assert!(pub_proxy.actions.iter().any(|a| matches!(a, FixAction::CopyText { text, .. } if text == CLASH_DIRECT_RULE)));
 
         let fw = rep.items.iter().find(|i| i.id == "firewall").unwrap();
         assert_eq!(fw.level, Level::Err);

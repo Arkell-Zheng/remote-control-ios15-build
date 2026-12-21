@@ -184,6 +184,7 @@ data class RcStrings(
     val fsMono: String,
     val fsRelayOnly: String,
     val fsStatsHud: String,
+    val fsVpnDegradeHint: String,
     val fsReturnHub: String,
     // Fullscreen Control Center (P2 1+4)
     val fsCurrentDisplay: String,
@@ -788,6 +789,7 @@ val ZhRcStrings = RcStrings(
     fsMono = "单声道",
     fsRelayOnly = "仅走中转",
     fsStatsHud = "状态浮窗",
+    fsVpnDegradeHint = "检测到系统 VPN，可在代理 App「分应用代理」中排除 Remote Control",
     fsReturnHub = "返回导播台",
     fsCurrentDisplay = "当前显示器",
     fsManage = "管理",
@@ -1038,6 +1040,7 @@ val EnRcStrings = RcStrings(
     fsMono = "Mono",
     fsRelayOnly = "Relay Only",
     fsStatsHud = "Stats Overlay",
+    fsVpnDegradeHint = "System VPN active — exclude Remote Control in your proxy app's split-tunneling",
     fsReturnHub = "Stage",
     fsCurrentDisplay = "Current Display",
     fsManage = "Manage",

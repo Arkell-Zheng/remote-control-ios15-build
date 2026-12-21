@@ -1048,6 +1048,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     // Init, callbacks, foreground and manual refresh all read and publish on lifecycleExecutor.
     private fun refreshNetwork(ctx: Context, force: Boolean = false): Boolean {
         val net = queryActiveNetwork(ctx)
+        _ui.update { if (it.proxyVpnActive == net.proxyVpnActive) it else it.copy(proxyVpnActive = net.proxyVpnActive) }
         val changed = net.key != lastNetworkKey
         if (!changed && !force) return false
         val (broadcasts, subnets) = collectLanBroadcastsAndSubnets(net.props)
@@ -1061,7 +1062,23 @@ class RcViewModel : ViewModel(), NativeCallback {
     private class ActiveNetworkQuery(
         val props: LinkProperties?,
         val key: String,
+        val proxyVpnActive: Boolean = false,
     )
+
+    private fun isDefaultRouteVpn(caps: NetworkCapabilities?, props: LinkProperties?): Boolean {
+        if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) return false
+        if (props == null) return true
+        val hasZeroDefault = props.routes.any { it.isDefaultRoute }
+        val slash1V4 = props.routes
+            .filter { it.destination.prefixLength == 1 && it.destination.address is Inet4Address }
+            .mapNotNull { it.destination.address.hostAddress }
+            .toSet()
+        val slash1V6 = props.routes
+            .filter { it.destination.prefixLength == 1 && it.destination.address is Inet6Address }
+            .mapNotNull { it.destination.address.hostAddress }
+            .toSet()
+        return hasZeroDefault || slash1V4.size >= 2 || slash1V6.size >= 2
+    }
 
     private fun queryActiveNetwork(context: Context): ActiveNetworkQuery {
         return try {
@@ -1090,7 +1107,11 @@ class RcViewModel : ViewModel(), NativeCallback {
                 .sorted()
             val key = "$active|$transports|${props?.interfaceName}|$addrs"
             val lan = isActiveLan(props?.interfaceName, caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true, isCellularOnly)
-            ActiveNetworkQuery(props = props.takeIf { lan }, key = key)
+            ActiveNetworkQuery(
+                props = props.takeIf { lan },
+                key = key,
+                proxyVpnActive = isDefaultRouteVpn(caps, props),
+            )
         } catch (e: Throwable) {
             Log.w(TAG, "queryActiveNetwork error: ${e.message}")
             ActiveNetworkQuery(props = null, key = "")

@@ -30,6 +30,12 @@ struct LiveStats: Equatable {
 
 final class SessionTelemetry: ObservableObject {
     @Published var stats = LiveStats()
+    @Published var vpnActive = false
+
+    /// Active VPN while the session is stuck waiting for direct or on high-latency relay.
+    var isVpnDegraded: Bool {
+        vpnActive && (stats.pathKind == "public" || (stats.pathKind == "relay" && stats.rttMs >= 150))
+    }
 }
 
 struct Feedback: Equatable {
@@ -264,6 +270,7 @@ final class AppModel: ObservableObject {
         }
         bridge.video.onDecodeError = { [weak self] message in self?.showToast(message) }
         networkMonitor.onChange = { [weak self] in self?.networkChanged() }
+        telemetry.vpnActive = NetEnvCollector.vpnActive()
         clipboardBridge.onPasteboardChanged = { [weak self] in self?.autoPushLocalClipboardIfNeeded() }
     }
 
@@ -405,6 +412,7 @@ final class AppModel: ObservableObject {
             return
         }
         let lan = refreshLanSnapshot()
+        telemetry.vpnActive = NetEnvCollector.vpnActive()
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
@@ -416,6 +424,7 @@ final class AppModel: ObservableObject {
     private func networkChanged() {
         // Empty too: the old Wi-Fi's addresses are no use on cellular.
         let lan = refreshLanSnapshot()
+        telemetry.vpnActive = NetEnvCollector.vpnActive()
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)

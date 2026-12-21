@@ -43,3 +43,4 @@
 | `src/net_report.rs` | IPv4 和 IPv6 的 QAD 地址观察任务跟随端点关闭和保留连接的生命周期；提前收齐报告只取消其余探测 | 避免已保留的连接停止跟踪公网映射变化 |
 | `src/socket.rs` | 依据同一份网卡快照过滤 DAD 失败的 IPv6 直连候选，包括显式绑定和同 IP 的缓存 QAD；保留可用的临时 IPv6 | 避免发布已冲突的地址、占用直连候选名额 |
 | `src/socket/remote_map/remote_state.rs` | `local_candidates()` 用 `peek()` 读取快照，只有主循环的 `local_direct_addrs.updated()` 消费更新并同步到全部连接 | 防止远端地址事件触发打洞或新连接初始化时提前消费本地更新，导致已有 QUIC 连接漏掉新的 QAD 候选 |
+| `src/socket.rs`、`vendor/netwatch/src/interfaces/netdev_impl.rs` | 过滤代理 TUN 虚拟网卡（保留 EasyTier/Tailscale/ZeroTier 等虚拟局域网）与 Fake-IP（`198.18.0.0/15`）直连候选 | 避免开 TUN/Fake-IP 代理时把不可达的虚拟 IP 广播给对端污染打洞候选 |
