@@ -51,7 +51,8 @@ const BGRA_PREMULTIPLIED: u32 = 2 | (2 << 12);
 
 /// The cursor's image at `scale` pixels per point: straight-alpha BGRA.
 fn render(cursor: &NSCursor, scale: f64) -> Option<CursorImage> {
-    let image = cursor.image();
+    let image: Option<objc2::rc::Retained<objc2_app_kit::NSImage>> = unsafe { objc2::msg_send![cursor, image] };
+    let image = image?;
     let size = image.size();
     let hot = cursor.hotSpot();
     if size.width <= 0.0 || size.height <= 0.0 {
@@ -64,6 +65,7 @@ fn render(cursor: &NSCursor, scale: f64) -> Option<CursorImage> {
     let mut px = vec![0u8; w * h * 4];
     unsafe {
         let cs = CGColorSpaceCreateDeviceRGB();
+        if cs.is_null() { return None; }
         let ctx = CGBitmapContextCreate(px.as_mut_ptr() as *mut c_void, w, h, 8, w * 4, cs, BGRA_PREMULTIPLIED);
         CGColorSpaceRelease(cs);
         if ctx.is_null() {
@@ -126,20 +128,47 @@ fn display_scales() -> Vec<(crate::macsys::Rect, f64)> {
     }).collect()
 }
 
-/// Host side, on its own thread until `sh.stop`. `_caps`: the viewer's; a
-/// Mac host sends no relative-mouse (game) hints, so they do not matter here.
-pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
-    // Shapes that mean "click here" or "type here" (`Msg::CursorMeta`), as
-    // digests at each scale they were seen at.
-    let mut kinds: HashMap<(u64, u64), u8> = HashMap::new();
-    let known = |scale: f64, kinds: &mut HashMap<(u64, u64), u8>| {
-        let sk = scale.to_bits();
-        if kinds.keys().any(|(s, _)| *s == sk) {
-            return;
-        }
-        autoreleasepool(|_| {
-            // Asked by name: without an NSApplication (the `host` command)
-            // AppKit may answer nil, which the typed bindings do not allow.
+#[derive(Default)]
+struct Retry {
+    failures: u8,
+    after: Option<Instant>,
+}
+
+impl Retry {
+    fn ready(&self, now: Instant) -> bool {
+        self.after.is_none_or(|after| now >= after)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        let delay = Duration::from_millis(125 << self.failures.min(5));
+        self.failures = self.failures.saturating_add(1);
+        self.after = Some(now + delay);
+    }
+}
+
+struct Sample {
+    image: CursorImage,
+    system: bool,
+    signature: Seed,
+    kinds: Option<Vec<(u64, u8)>>,
+}
+
+// Only Rust-owned pixels and digests leave the main queue.
+fn sample(_main: objc2::MainThreadMarker, scale: f64, seed: Option<ReadSeed>, need_kinds: bool) -> Option<Sample> {
+    autoreleasepool(|_| {
+        let read_seed = || seed.map(|f| unsafe { f() });
+        let before = read_seed();
+        #[allow(deprecated)]
+        let current = NSCursor::currentSystemCursor().and_then(|c| render(&c, scale));
+        let system = current.is_some();
+        let image = current.or_else(|| {
+            let arrow: Option<objc2::rc::Retained<NSCursor>> = unsafe { objc2::msg_send![NSCursor::class(), arrowCursor] };
+            arrow.and_then(|c| render(&c, scale))
+        })?;
+        // Do not cache a request-time seed across the asynchronous main-queue hop.
+        let signature = before.filter(|&s| Some(s) == read_seed()).map(|s| (s, scale.to_bits()));
+        let kinds = (need_kinds && system).then(|| {
+            // Stock cursors may be nil without an NSApplication.
             let list: [(objc2::runtime::Sel, u8); 7] = [
                 (objc2::sel!(IBeamCursor), 2),
                 (objc2::sel!(pointingHandCursor), 1),
@@ -149,14 +178,49 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
                 (objc2::sel!(openHandCursor), 1),
                 (objc2::sel!(closedHandCursor), 1),
             ];
-            for (sel, k) in list {
+            list.into_iter().filter_map(|(sel, k)| {
                 let c: Option<objc2::rc::Retained<NSCursor>> = unsafe { objc2::msg_send![NSCursor::class(), performSelector: sel] };
-                if let Some(img) = c.and_then(|c| render(&c, scale)) {
-                    kinds.insert((sk, digest(&img)), k);
-                }
-            }
+                c.and_then(|c| render(&c, scale)).map(|img| (digest(&img), k))
+            }).collect()
         });
-    };
+        Some(Sample { image, system, signature, kinds })
+    })
+}
+
+type Seed = Option<(u32, u64)>;
+type ReadSeed = unsafe extern "C" fn() -> u32;
+
+struct Pending {
+    generation: u64,
+    scale: u64,
+    stale: bool,
+    result: std::sync::mpsc::Receiver<Option<Sample>>,
+}
+
+impl Pending {
+    fn start(sh: &Arc<PipeShared>, generation: u64, scale: f64, seed: Option<ReadSeed>, need_kinds: bool) -> Self {
+        let (tx, result) = std::sync::mpsc::channel();
+        let weak = Arc::downgrade(sh);
+        // The host pumps a CFRunLoop, but it may be busy or already shutting
+        // down. Never wait for it (in particular while it may be joining us).
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let Some(sh) = weak.upgrade() else { return };
+            if sh.stop.load(Ordering::Acquire) || !sh.output.permits(generation) {
+                return;
+            }
+            let reply = objc2::MainThreadMarker::new().and_then(|main| sample(main, scale, seed, need_kinds));
+            let _ = tx.send(reply);
+        });
+        Self { generation, scale: scale.to_bits(), stale: false, result }
+    }
+}
+
+/// Host side, on its own thread until `sh.stop`. `_caps`: the viewer's; a
+/// Mac host sends no relative-mouse (game) hints, so they do not matter here.
+pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
+    let mut kinds: HashMap<u64, (Vec<(u64, u8)>, Retry)> = HashMap::new();
+    let mut pending: Option<Pending> = None;
+    let mut retry = Retry::default();
     let mut ids: HashMap<u64, (u32, u64)> = HashMap::new();
     let mut next_id = 1u32;
     let mut tick = 0u64;
@@ -171,6 +235,8 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
     let mut last_seed = None;
     let mut scales = Vec::new();
     let mut refresh_scales = Instant::now();
+    let mut scale_pos = None;
+    let mut scale: f64 = 1.0;
     let mut shown = false;
     let mut last_norm: Option<(u16, u16)> = None;
     let mut shapes_sent = 0u64;
@@ -190,6 +256,9 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
             }
             previous = generation;
             ids.clear();
+            last_seed = None;
+            retry = Retry::default();
+            refresh_scales = Instant::now();
             last_key = None;
             last_meta = None;
             last_pos = None;
@@ -205,6 +274,9 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
         if !visible {
             if !was_hidden {
                 was_hidden = true;
+                if let Some(p) = &mut pending { p.stale = true; }
+                last_seed = None;
+                retry = Retry::default();
                 hidden_while_shown = shown;
                 shown = false;
                 last_norm = None;
@@ -240,36 +312,65 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
                 break;
             }
         }
-        if Instant::now() >= refresh_scales {
+        let now = Instant::now();
+        let refresh = now >= refresh_scales;
+        if refresh {
             scales = display_scales();
-            refresh_scales = Instant::now() + Duration::from_secs(1);
+            refresh_scales = now + Duration::from_secs(5);
         }
-        let scale = scales.iter().find(|(b, _)| point_in_rect(b, x, y)).map_or(1.0, |(_, s)| *s);
-        let signature = seed.map(|f| (unsafe { f() }, scale.to_bits()));
-        if last_key.is_some() && signature.is_some() && signature == last_seed {
-            continue;
+        if refresh || scale_pos != Some((x, y)) {
+            scale_pos = Some((x, y));
+            scale = scales.iter().find(|(b, _)| point_in_rect(b, x, y)).map_or(1.0, |(_, s)| *s);
         }
-        known(scale, &mut kinds);
-        let img = autoreleasepool(|_| {
-            // We send the system-wide cursor separately, not composited into ScreenCaptureKit frames.
-            #[allow(deprecated)]
-            let img = NSCursor::currentSystemCursor().and_then(|cursor| render(&cursor, scale));
-            img.or_else(|| {
-                // AppKit can return nil without an NSApplication, even for the arrow.
-                let arrow: Option<objc2::rc::Retained<NSCursor>> =
-                    unsafe { objc2::msg_send![NSCursor::class(), performSelector: objc2::sel!(arrowCursor)] };
-                arrow.and_then(|cursor| render(&cursor, scale))
-            })
-        });
-        let Some(img) = img else { continue };
-        last_seed = signature;
+        let sk = scale.to_bits();
+        let signature = seed.map(|f| (unsafe { f() }, sk));
+        let mut fresh = None;
+        if let Some(p) = pending.as_ref() {
+            use std::sync::mpsc::TryRecvError;
+            match p.result.try_recv() {
+                Err(TryRecvError::Empty) => {},
+                reply => {
+                    if !p.stale && p.generation == generation && p.scale == sk {
+                        if let Ok(Some(s)) = reply {
+                            if s.system {
+                                retry = Retry::default();
+                                last_seed = s.signature;
+                            } else {
+                                // An arrow is useful now, but not proof of a valid system shape.
+                                retry.failed(now);
+                                last_seed = None;
+                            }
+                            if let Some(found) = s.kinds {
+                                let mut again = kinds.remove(&sk).map(|(_, r)| r).unwrap_or_default();
+                                if found.is_empty() { again.failed(now); }
+                                kinds.insert(sk, (found, again));
+                            }
+                            fresh = Some(s.image);
+                        } else {
+                            retry.failed(now);
+                        }
+                    }
+                    pending = None;
+                }
+            }
+        }
+        let need_kinds = kinds.get(&sk).is_none_or(|(table, gate)| table.is_empty() && gate.ready(now));
+        if pending.is_none() && retry.ready(now) && (need_kinds || signature.is_none() || signature != last_seed) {
+            pending = Some(Pending::start(&sh, generation, scale, seed, need_kinds));
+        }
+        let Some(img) = fresh else { continue };
         let hash = digest(&img);
         let key = (img.width as usize, hash);
+        let kind = kinds.get(&sk).and_then(|(table, _)| table.iter().find(|(h, _)| *h == hash)).map_or(0, |(_, k)| *k);
         if last_key == Some(key) {
+            // A previously unavailable set of stock shapes may now identify this image.
+            if last_meta != Some(kind) {
+                last_meta = Some(kind);
+                if out.send((generation, Msg::CursorMeta { kind })).is_err() { break; }
+            }
             continue;
         }
         last_key = Some(key);
-        let kind = kinds.get(&(scale.to_bits(), hash)).copied().unwrap_or(0);
         tick += 1;
         let msg = if let Some((id, t)) = ids.get_mut(&hash) {
             *t = tick;
@@ -390,6 +491,23 @@ pub fn dump(img: &CursorImage, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::macsys::Rect;
+
+    #[test]
+    fn unavailable_cursor_backs_off_to_four_seconds_and_recovers() {
+        let mut gate = Retry::default();
+        let mut now = Instant::now();
+        assert!(gate.ready(now));
+        for delay_ms in [125, 250, 500, 1_000, 2_000, 4_000, 4_000, 4_000] {
+            gate.failed(now);
+            now += Duration::from_millis(delay_ms);
+            assert!(!gate.ready(now - Duration::from_millis(1)));
+            assert!(gate.ready(now));
+        }
+        gate = Retry::default();
+        assert!(gate.ready(now));
+        gate.failed(now);
+        assert!(gate.ready(now + Duration::from_millis(125)));
+    }
 
     #[test]
     fn point_in_rect_handles_negative_fractional_edges_and_invalid_inputs() {

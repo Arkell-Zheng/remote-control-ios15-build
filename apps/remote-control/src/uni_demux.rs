@@ -12,6 +12,14 @@ use crate::{
     proto::{STREAM_AUDIO, STREAM_CLIPBOARD},
 };
 
+// A full viewer queue drops the incoming packet, never stalls QUIC or closes a
+// healthy lossless stream. A closed receiver, unlike a full one, is terminal.
+pub(crate) const AUDIO_PACKETS: usize = 64;
+
+pub(crate) fn offer_audio(tx: &mpsc::Sender<Bytes>, packet: Bytes) -> bool {
+    !matches!(tx.try_send(packet), Err(mpsc::error::TrySendError::Closed(_)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamKind {
     Clipboard,
@@ -32,7 +40,7 @@ pub(crate) fn classify_stream(tag: u8) -> StreamKind {
 pub async fn accept_uni_loop(
     conn: Connection,
     clip: Option<Weak<ClipSync>>,
-    audio_tx: Option<mpsc::UnboundedSender<Bytes>>,
+    audio_tx: Option<mpsc::Sender<Bytes>>,
 ) {
     dispatch(conn, ClipTarget::Active(clip), audio_tx).await;
 }
@@ -43,7 +51,7 @@ pub(crate) enum ClipTarget {
     Viewer(Option<std::sync::Weak<crate::clipsync::PendingClip>>),
 }
 
-pub(crate) async fn dispatch(conn: Connection, clip: ClipTarget, audio_tx: Option<mpsc::UnboundedSender<Bytes>>) {
+pub(crate) async fn dispatch(conn: Connection, clip: ClipTarget, audio_tx: Option<mpsc::Sender<Bytes>>) {
     loop {
         let mut recv = tokio::select! {
             _ = conn.closed() => break,
@@ -88,6 +96,21 @@ pub(crate) async fn dispatch(conn: Connection, clip: ClipTarget, audio_tx: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_audio_drops_overflow_without_closing_the_stream() {
+        let (tx, mut rx) = mpsc::channel(AUDIO_PACKETS);
+        for i in 0..AUDIO_PACKETS {
+            assert!(offer_audio(&tx, Bytes::from(vec![i as u8])));
+        }
+        assert!(offer_audio(&tx, Bytes::from_static(b"overflow")));
+        for i in 0..AUDIO_PACKETS { assert_eq!(rx.try_recv().unwrap()[0], i as u8); }
+        assert!(rx.try_recv().is_err());
+        assert!(offer_audio(&tx, Bytes::from_static(b"new")));
+        assert_eq!(&rx.try_recv().unwrap()[..], b"new");
+        drop(rx);
+        assert!(!offer_audio(&tx, Bytes::new()));
+    }
 
     #[test]
     fn classifies_stream_kinds() {

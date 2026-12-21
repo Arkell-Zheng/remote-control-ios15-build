@@ -5,11 +5,14 @@
 //! back to ScreenCaptureKit.
 
 use std::{
+    cell::UnsafeCell,
     ffi::c_void,
     sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
+    thread::JoinHandle,
+    time::Duration,
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -411,34 +414,110 @@ impl InputFormat {
     }
 }
 
-/// Converts raw CoreAudio `AudioBuffer` slices (interleaved or non-interleaved f32 PCM)
-/// into interleaved `Vec<f32>` and the resolved channel count.
-fn extract_interleaved_f32(buffers: &[(&[f32], u32)], expected_channels: u16, non_interleaved: bool) -> Option<(u16, Vec<f32>)> {
-    if buffers.is_empty() {
-        return None;
-    }
-    let treat_non_interleaved = non_interleaved || (buffers.len() > 1 && buffers[0].1 <= 1);
-    if treat_non_interleaved {
-        let ch = (expected_channels as usize).min(buffers.len()).clamp(1, 8);
-        let frames = buffers.iter().take(ch).map(|(src, _)| src.len()).max().unwrap_or(0);
-        if frames == 0 {
-            return None;
-        }
-        let mut out = vec![0.0f32; frames * ch];
-        for (c, (src, _)) in buffers.iter().take(ch).enumerate() {
-            for (i, &s) in src.iter().take(frames).enumerate() {
-                out[i * ch + c] = s;
+// Limit both callback work and queued latency. A packet is kept whole or dropped.
+const TAP_SLOTS: usize = 8;
+const MAX_FRAMES: usize = 8192;
+const EMPTY: u8 = 0;
+const BUSY: u8 = 1;
+const READY: u8 = 2;
+
+fn extract_interleaved_into(
+    buffers: &[(&[f32], u32)], expected_channels: u16, non_interleaved: bool, dst: &mut [f32],
+) -> Option<(u16, usize)> {
+    let &(first, first_ch) = buffers.first()?;
+    if non_interleaved || (buffers.len() > 1 && first_ch <= 1) {
+        let ch = usize::from(expected_channels).min(buffers.len()).clamp(1, 8);
+        let planes = buffers.get(..ch)?;
+        let frames = planes.iter().map(|(src, _)| src.len()).max()?;
+        let n = frames.checked_mul(ch)?;
+        if n == 0 { return None; }
+        let out = dst.get_mut(..n)?;
+        for (lane, &(src, _)) in planes.iter().enumerate() {
+            let mut samples = src.iter().copied();
+            for sample in out.iter_mut().skip(lane).step_by(ch) {
+                *sample = samples.next().unwrap_or(0.0);
             }
         }
-        Some((ch as u16, out))
+        Some((ch as u16, n))
     } else {
-        let (src, buf_ch) = buffers[0];
-        let ch = (if buf_ch > 0 { buf_ch } else { expected_channels as u32 }).clamp(1, 8) as usize;
-        let aligned = (src.len() / ch) * ch;
-        if aligned == 0 {
-            return None;
+        let ch = (if first_ch == 0 { u32::from(expected_channels) } else { first_ch }).clamp(1, 8) as usize;
+        let n = first.len() / ch * ch;
+        if n == 0 { return None; }
+        dst.get_mut(..n)?.copy_from_slice(first.get(..n)?);
+        Some((ch as u16, n))
+    }
+}
+
+struct Block {
+    samples: Box<[f32]>,
+    len: usize,
+}
+
+struct Slot {
+    state: AtomicU8,
+    block: UnsafeCell<Block>,
+}
+
+// SAFETY: The sole accessor of a block is the thread that transitioned its
+// slot to BUSY. Release relinquishes it; the next successful acquire sees
+// the completed samples (READY) or the completed read (EMPTY).
+unsafe impl Sync for Slot {}
+
+struct Ring {
+    slots: [Slot; TAP_SLOTS],
+    write: AtomicUsize,
+}
+
+impl Ring {
+    fn new(samples_per_slot: usize) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| Slot {
+                state: AtomicU8::new(EMPTY),
+                block: UnsafeCell::new(Block { samples: vec![0.0; samples_per_slot].into_boxed_slice(), len: 0 }),
+            }),
+            write: AtomicUsize::new(0),
         }
-        Some((ch as u16, src[..aligned].to_vec()))
+    }
+
+    fn push(&self, buffers: &[(&[f32], u32)], channels: u16, planar: bool) -> bool {
+        let index = self.write.load(Ordering::Acquire);
+        let slot = &self.slots[index % TAP_SLOTS];
+        // One device IOProc produces. Even an overlapping invocation never
+        // spins or aliases a slot: a failed reservation drops this packet.
+        if slot.state.compare_exchange(EMPTY, BUSY, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        if self.write.load(Ordering::Acquire) != index {
+            slot.state.store(EMPTY, Ordering::Release);
+            return false;
+        }
+        // SAFETY: EMPTY -> BUSY exclusively reserved this block for writing.
+        let block = unsafe { &mut *slot.block.get() };
+        let Some((ch, n)) = extract_interleaved_into(buffers, channels, planar, &mut block.samples) else {
+            slot.state.store(EMPTY, Ordering::Release);
+            return false;
+        };
+        if channels != ch {
+            slot.state.store(EMPTY, Ordering::Release);
+            return false;
+        }
+        block.len = n;
+        self.write.store(index.wrapping_add(1), Ordering::Release);
+        slot.state.store(READY, Ordering::Release);
+        true
+    }
+
+    // Only the worker consumes packets. Release the slot before calling the sink.
+    fn pop(&self, read: &mut usize) -> Option<Vec<f32>> {
+        let slot = &self.slots[*read % TAP_SLOTS];
+        slot.state.compare_exchange(READY, BUSY, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        // SAFETY: READY -> BUSY acquired the initialized block from the producer;
+        // no writer can reuse it until the EMPTY release after this copy.
+        let block = unsafe { &*slot.block.get() };
+        let samples = block.samples[..block.len].to_vec();
+        *read = read.wrapping_add(1);
+        slot.state.store(EMPTY, Ordering::Release);
+        Some(samples)
     }
 }
 
@@ -448,7 +527,70 @@ struct IoContext {
     non_interleaved: bool,
     stopped: AtomicBool,
     callbacks: AtomicU64,
-    sink: Mutex<Box<dyn FnMut(Sound) + Send>>,
+    ring: Ring,
+}
+
+impl IoContext {
+    fn new(rate: u32, channels: u16, non_interleaved: bool) -> Self {
+        Self {
+            rate, channels, non_interleaved, stopped: AtomicBool::new(false),
+            callbacks: AtomicU64::new(0), ring: Ring::new(MAX_FRAMES * usize::from(channels)),
+        }
+    }
+
+    fn deliver(&self, mut sink: Box<dyn FnMut(Sound) + Send>) {
+        let mut read = 0;
+        let mut delay_ms = 1;
+        while !self.stopped.load(Ordering::Acquire) {
+            if let Some(samples) = self.ring.pop(&mut read) {
+                if self.stopped.load(Ordering::Acquire) { break; }
+                sink(Sound { rate: self.rate, channels: self.channels, samples });
+                delay_ms = 1;
+            } else {
+                // The IOProc never enters a scheduler or signals a condition
+                // variable. Shutdown unparks us immediately, even if just parked.
+                std::thread::park_timeout(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(8);
+            }
+        }
+    }
+}
+
+// HAL can retain client_data after a failed unregister. Keep only this small
+// tombstone in that case, never the sink, PCM storage or worker.
+struct Registration {
+    state: AtomicU8,
+    ctx: *const IoContext,
+    #[cfg(test)]
+    _drop_probe: Option<Arc<()>>,
+}
+
+const IN_CALLBACK: u8 = 1;
+const RETIRED: u8 = 2;
+
+struct CallbackLease<'a>(&'a AtomicU8);
+
+impl Drop for CallbackLease<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_and(!IN_CALLBACK, Ordering::Release);
+    }
+}
+
+impl Registration {
+    fn new(ctx: &IoContext) -> Self {
+        Self {
+            state: AtomicU8::new(0), ctx,
+            #[cfg(test)]
+            _drop_probe: None,
+        }
+    }
+
+    fn enter(&self) -> Option<CallbackLease<'_>> {
+        // A late or overlapping IO cycle returns immediately. This admission
+        // bit lets teardown wait for an earlier cycle without blocking audio.
+        self.state.compare_exchange(0, IN_CALLBACK, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        Some(CallbackLease(&self.state))
+    }
 }
 
 unsafe extern "C" fn io_proc(
@@ -460,48 +602,40 @@ unsafe extern "C" fn io_proc(
     _in_output_time: *const c_void,
     in_client_data: *mut c_void,
 ) -> i32 {
-    if in_input_data.is_null() || in_client_data.is_null() {
-        return 0;
-    }
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let ctx = unsafe { &*(in_client_data as *const IoContext) };
-        if ctx.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        // Never block or allocate on the real-time audio thread if the sink is contended.
-        let Ok(mut sink) = ctx.sink.try_lock() else {
-            return;
-        };
-        let n = unsafe { (*in_input_data).count as usize };
-        if !(1..=8).contains(&n) {
-            return;
-        }
-        let raw_buffers = unsafe {
-            let ptr = std::ptr::addr_of!((*in_input_data).buffers) as *const AudioBuffer;
-            std::slice::from_raw_parts(ptr, n)
-        };
-        let mut slices: [(&[f32], u32); 8] = [(&[], 0); 8];
-        for (slot, b) in slices.iter_mut().zip(raw_buffers.iter()) {
-            let data = b.data.cast::<f32>();
-            let bytes = b.size as usize;
-            if data.is_null() || bytes == 0 {
-                *slot = (&[], b.channels); // Keep the plane's position for zero filling.
-                continue;
-            }
-            if !data.is_aligned() || bytes % size_of::<f32>() != 0 {
-                return;
-            }
+    if in_input_data.is_null() || in_client_data.is_null() { return 0; }
+    // SAFETY: The registration is held until HAL unregisters; if that fails
+    // its retired tombstone is retained for any future callback.
+    let registration = unsafe { &*in_client_data.cast::<Registration>() };
+    let Some(_lease) = registration.enter() else { return 0; };
+    // SAFETY: Capture keeps the context alive until retirement has excluded
+    // new leases and all previous leases have ended (including early returns).
+    let ctx = unsafe { &*registration.ctx };
+    if ctx.stopped.load(Ordering::Acquire) { return 0; }
+    // SAFETY: CoreAudio supplies an aligned C AudioBufferList for this IO cycle.
+    let n = unsafe { (*in_input_data).count as usize };
+    if !(1..=8).contains(&n) { return 0; }
+    // SAFETY: The C list's trailing array contains count initialized descriptors
+    // and remains valid throughout the callback; do not form a Rust header ref.
+    let buffers = unsafe {
+        let ptr = std::ptr::addr_of!((*in_input_data).buffers).cast::<AudioBuffer>();
+        std::slice::from_raw_parts(ptr, n)
+    };
+    let mut slices: [(&[f32], u32); 8] = [(&[], 0); 8];
+    for (slot, b) in slices.iter_mut().zip(buffers) {
+        let data = b.data.cast::<f32>();
+        let bytes = b.size as usize;
+        if data.is_null() || bytes == 0 {
+            *slot = (&[], b.channels); // Preserve missing plane positions.
+        } else {
+            if !data.is_aligned() || bytes % size_of::<f32>() != 0 { return 0; }
+            // SAFETY: CoreAudio owns these readable bytes for this IO cycle.
+            // The negotiated PCM format is f32; alignment and size were checked.
             *slot = (unsafe { std::slice::from_raw_parts(data, bytes / size_of::<f32>()) }, b.channels);
         }
-        let Some((channels, samples)) = extract_interleaved_f32(&slices[..n], ctx.channels, ctx.non_interleaved) else {
-            return;
-        };
-        if channels != ctx.channels || samples.is_empty() || ctx.stopped.load(Ordering::Acquire) {
-            return;
-        }
+    }
+    if ctx.ring.push(&slices[..n], ctx.channels, ctx.non_interleaved) {
         ctx.callbacks.fetch_add(1, Ordering::Relaxed);
-        sink(Sound { rate: ctx.rate, channels, samples });
-    }));
+    }
     0
 }
 
@@ -511,14 +645,17 @@ pub struct Capture {
     tap_id: u32,
     agg_id: u32,
     proc_id: Option<*mut c_void>,
-    ctx: *mut IoContext,
+    ctx: Option<Arc<IoContext>>,
+    worker: Option<JoinHandle<()>>,
+    // From Box::into_raw; keep ownership raw while HAL may access client_data.
+    registration: *mut Registration,
     destroy_tap: DestroyProcessTapFn,
     format: InputFormat,
 }
 
-// SAFETY: CoreAudio IDs, IOProcID, function pointer, and uniquely owned IoContext
-// (whose inner callback is Send) are safe to move across threads; CoreAudio
-// teardown APIs are thread-safe.
+// SAFETY: CoreAudio IDs and IOProcID can be stopped and destroyed on another
+// thread. The stable registration shares only atomic state and a pointer to
+// its retained Sync context; the worker owns the Send sink and is joined.
 unsafe impl Send for Capture {}
 
 impl Capture {
@@ -530,7 +667,9 @@ impl Capture {
             tap_id,
             agg_id: 0,
             proc_id: None,
-            ctx: std::ptr::null_mut(),
+            ctx: None,
+            worker: None,
+            registration: std::ptr::null_mut(),
             destroy_tap: syms.destroy_tap,
             format: InputFormat::default(),
         };
@@ -542,23 +681,22 @@ impl Capture {
         let channels = asbd.channels_per_frame.clamp(1, 8) as u16;
         let non_interleaved = (asbd.format_flags & FLAG_IS_NON_INTERLEAVED) != 0;
 
-        let ctx = Box::into_raw(Box::new(IoContext {
-            rate: sample_rate,
-            channels,
-            non_interleaved,
-            stopped: AtomicBool::new(false),
-            callbacks: AtomicU64::new(0),
-            sink: Mutex::new(sink),
-        }));
-        cap.ctx = ctx;
+        let ctx = Arc::new(IoContext::new(sample_rate, channels, non_interleaved));
+        cap.registration = Box::into_raw(Box::new(Registration::new(&ctx)));
+        cap.ctx = Some(Arc::clone(&ctx));
+        cap.worker = Some(std::thread::Builder::new().name("tap-delivery".into())
+            .spawn(move || ctx.deliver(sink))?);
 
         let mut proc_id = std::ptr::null_mut();
-        let st = unsafe { AudioDeviceCreateIOProcID(cap.agg_id, io_proc, ctx as *mut c_void, &mut proc_id) };
+        // SAFETY: cap owns the aggregate and keeps the raw allocation and its
+        // context valid through unregistration and callback drain.
+        let st = unsafe { AudioDeviceCreateIOProcID(cap.agg_id, io_proc, cap.registration.cast(), &mut proc_id) };
         if st != 0 || proc_id.is_null() {
             bail!("AudioDeviceCreateIOProcID failed (OSStatus {st})");
         }
         cap.proc_id = Some(proc_id);
 
+        // SAFETY: The IOProc ID was successfully registered on this aggregate.
         let st = unsafe { AudioDeviceStart(cap.agg_id, proc_id) };
         if st != 0 {
             bail!("AudioDeviceStart failed (OSStatus {st})");
@@ -584,10 +722,7 @@ impl Capture {
     }
 
     pub fn callbacks_seen(&self) -> u64 {
-        if self.ctx.is_null() {
-            return 0;
-        }
-        unsafe { (*self.ctx).callbacks.load(Ordering::Relaxed) }
+        self.ctx.as_ref().map_or(0, |ctx| ctx.callbacks.load(Ordering::Relaxed))
     }
 
     pub fn stopped(&self) -> bool {
@@ -598,33 +733,68 @@ impl Capture {
     }
 
     fn close(&mut self) {
-        let ctx = std::mem::replace(&mut self.ctx, std::ptr::null_mut());
+        let unregister = |agg, proc_id| {
+            // SAFETY: close_with consumes this capture's registered IOProc ID
+            // exactly once, with the registration and context still alive.
+            unsafe {
+                log_status("AudioDeviceStop", agg, AudioDeviceStop(agg, proc_id));
+                log_status("AudioDeviceDestroyIOProcID", agg, AudioDeviceDestroyIOProcID(agg, proc_id))
+            }
+        };
+        // SAFETY: unregister reports the result of HAL's destroy call.
+        unsafe { self.close_with(unregister) };
+    }
+
+    // SAFETY: unregister may return true only when HAL can no longer call the
+    // IOProc with its client_data; a false result keeps the registration alive.
+    unsafe fn close_with(&mut self, unregister: impl FnOnce(u32, *mut c_void) -> bool) {
+        let reg = std::mem::replace(&mut self.registration, std::ptr::null_mut());
+        if !reg.is_null() {
+            // SAFETY: from into_raw and not reclaimed yet. Touch only atomic
+            // state through a shared access; HAL may still be using this pointer.
+            unsafe { (*reg).state.fetch_or(RETIRED, Ordering::AcqRel) };
+        }
+        let ctx = self.ctx.take();
         let agg = std::mem::take(&mut self.agg_id);
         let tap = std::mem::take(&mut self.tap_id);
+        if let Some(ctx) = &ctx {
+            ctx.stopped.store(true, Ordering::Release);
+        }
+        // No IOProc ID means startup never registered one: the allocation
+        // still belongs to us even if spawning the worker or registration failed.
+        let unregistered = self.proc_id.take().is_none_or(|id| unregister(agg, id));
+        // SAFETY: These IDs belong to this capture, and take() makes teardown
+        // one-shot. The IOProc context remains retained throughout these calls.
         unsafe {
-            if !ctx.is_null() {
-                (*ctx).stopped.store(true, Ordering::Release);
-            }
-            let mut unregistered = true;
-            if let Some(proc_id) = self.proc_id.take() {
-                log_status("AudioDeviceStop", agg, AudioDeviceStop(agg, proc_id));
-                unregistered = log_status("AudioDeviceDestroyIOProcID", agg, AudioDeviceDestroyIOProcID(agg, proc_id));
-            }
             if agg != 0 {
                 log_status("AudioHardwareDestroyAggregateDevice", agg, AudioHardwareDestroyAggregateDevice(agg));
             }
             if tap != 0 {
                 log_status("AudioHardwareDestroyProcessTap", tap, (self.destroy_tap)(tap));
             }
-            // Even a successful Stop does not unregister the callback.
-            if !ctx.is_null() {
-                if unregistered {
-                    drop(Box::from_raw(ctx));
-                } else {
-                    crate::log!("audio capture: retaining stopped IOProc context to avoid use-after-free");
-                }
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            if worker.join().is_err() {
+                crate::log!("audio capture: tap delivery worker panicked");
             }
         }
+        if !reg.is_null() {
+            // SAFETY: the allocation is still live. Retirement bars new leases;
+            // only the non-RT owner waits for a previously admitted callback.
+            while unsafe { (*reg).state.load(Ordering::Acquire) } & IN_CALLBACK != 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if unregistered {
+                // SAFETY: HAL never registered this pointer or has unregistered
+                // it, no lease remains, and replace() gave us its sole ownership.
+                unsafe { drop(Box::from_raw(reg)) };
+            } else {
+                // HAL might call again; keep only the retired registration.
+                crate::log!("audio capture: retaining retired IOProc registration to avoid use-after-free");
+            }
+        }
+        drop(ctx);
     }
 }
 
@@ -647,14 +817,12 @@ mod tests {
 
     #[test]
     fn only_complete_frames_count_as_callbacks() {
-        let ctx = IoContext {
-            rate: 48_000, channels: 2, non_interleaved: false,
-            stopped: AtomicBool::new(false), callbacks: AtomicU64::new(0),
-            sink: Mutex::new(Box::new(|_| {})),
-        };
+        let ctx = IoContext::new(48_000, 2, false);
+        let reg = Registration::new(&ctx);
         let null = std::ptr::null_mut();
+        // SAFETY: The synthetic C list and its sample backing outlive each call.
         let run = |list: *const AudioBufferListHeader| unsafe {
-            io_proc(0, null, list, null, null, null, std::ptr::addr_of!(ctx).cast_mut().cast());
+            io_proc(0, null, list, null, null, null, std::ptr::addr_of!(reg).cast_mut().cast());
             ctx.callbacks.load(Ordering::Relaxed)
         };
         let mut list = AudioBufferListHeader {
@@ -670,9 +838,9 @@ mod tests {
         list.buffers[0].size = 4; // Half a stereo frame.
         assert_eq!(run(&list), 0);
         list.buffers[0].size = 8;
-        let guard = ctx.sink.lock().unwrap();
+        list.buffers[0].channels = 1; // A different format cannot advance the counter.
         assert_eq!(run(&list), 0);
-        drop(guard);
+        list.buffers[0].channels = 2;
         assert_eq!(run(&list), 1); // Silence is still a valid frame.
         ctx.stopped.store(true, Ordering::Release);
         assert_eq!(run(&list), 1);
@@ -682,15 +850,13 @@ mod tests {
     fn callback_zero_fills_a_missing_plane_but_skips_an_empty_packet() {
         #[repr(C)]
         struct Stereo { count: u32, buffers: [AudioBuffer; 2] }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = IoContext {
-            rate: 48_000, channels: 2, non_interleaved: true,
-            stopped: AtomicBool::new(false), callbacks: AtomicU64::new(0),
-            sink: Mutex::new(Box::new(move |sound| tx.send(sound.samples).unwrap())),
-        };
+        let ctx = IoContext::new(48_000, 2, true);
+        let reg = Registration::new(&ctx);
+        let mut read = 0;
         let null = std::ptr::null_mut();
+        // SAFETY: Stereo has the C header layout and two initialized descriptors.
         let run = |list: &Stereo| unsafe {
-            io_proc(0, null, std::ptr::from_ref(list).cast(), null, null, null, std::ptr::addr_of!(ctx).cast_mut().cast());
+            io_proc(0, null, std::ptr::from_ref(list).cast(), null, null, null, std::ptr::addr_of!(reg).cast_mut().cast());
             ctx.callbacks.load(Ordering::Relaxed)
         };
         let mut right = [0.5f32, -0.25];
@@ -699,14 +865,14 @@ mod tests {
             AudioBuffer { channels: 1, size: 0, data: right.as_mut_ptr().cast() },
         ] };
         assert_eq!(run(&list), 0);
-        assert!(rx.try_recv().is_err());
+        assert!(ctx.ring.pop(&mut read).is_none());
         list.buffers[1].size = 8;
         assert_eq!(run(&list), 1);
-        assert_eq!(rx.try_recv().unwrap(), [0.0, 0.5, 0.0, -0.25]);
+        assert_eq!(ctx.ring.pop(&mut read).unwrap(), [0.0, 0.5, 0.0, -0.25]);
         list.buffers[0] = AudioBuffer { channels: 1, size: 0, data: right.as_mut_ptr().cast() };
         list.buffers.swap(0, 1);
         assert_eq!(run(&list), 2);
-        assert_eq!(rx.try_recv().unwrap(), [0.5, 0.0, -0.25, 0.0]);
+        assert_eq!(ctx.ring.pop(&mut read).unwrap(), [0.5, 0.0, -0.25, 0.0]);
     }
 
     #[test]
@@ -762,13 +928,181 @@ mod tests {
             -1
         }
         let mut cap = Capture {
-            tap_id: 11, agg_id: 0, proc_id: None, ctx: std::ptr::null_mut(),
+            tap_id: 11, agg_id: 0, proc_id: None, ctx: None, worker: None, registration: std::ptr::null_mut(),
             destroy_tap: fail_destroy, format: InputFormat::default(),
         };
         cap.close();
         assert!(cap.stopped());
         drop(cap);
         assert_eq!(DESTROYS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn registration_reclamation_tracks_the_hal_unregister_result() {
+        unsafe extern "C" fn unused(_: u32) -> i32 { 0 }
+        // No system IDs: only the supplied synthetic unregister can run.
+        for (registered, unregister_ok) in [(false, false), (true, true), (true, false)] {
+            let ctx = Arc::new(IoContext::new(48_000, 2, false));
+            let pcm = Arc::downgrade(&ctx);
+            let probe = Arc::new(());
+            let allocation = Arc::downgrade(&probe);
+            let reg = Box::into_raw(Box::new(Registration {
+                _drop_probe: Some(probe), ..Registration::new(&ctx)
+            }));
+            let mut cap = Capture {
+                tap_id: 0, agg_id: 0, proc_id: registered.then(std::ptr::dangling_mut),
+                ctx: Some(ctx), worker: None, registration: reg,
+                destroy_tap: unused, format: InputFormat::default(),
+            };
+            let mut called = false;
+            if registered {
+                let unregister = |_, _| {
+                    called = true;
+                    assert!(allocation.upgrade().is_some());
+                    // SAFETY: the synthetic HAL still holds this live registration.
+                    assert_eq!(unsafe { (*reg).state.load(Ordering::Acquire) }, RETIRED);
+                    unregister_ok
+                };
+                // SAFETY: no real IOProc exists, and no synthetic callback is
+                // issued after a successful unregister.
+                unsafe { cap.close_with(unregister) };
+                assert!(cap.registration.is_null());
+            }
+            drop(cap); // Also exercises early startup failure and repeated close.
+            assert_eq!(called, registered);
+            assert!(pcm.upgrade().is_none());
+            if registered && !unregister_ok {
+                assert!(allocation.upgrade().is_some());
+                // SAFETY: our synthetic HAL still owns a live tombstone. It must
+                // reject late IO without borrowing the already-released context.
+                let null = std::ptr::null_mut();
+                let list = AudioBufferListHeader { count: 1, buffers: [AudioBuffer { channels: 2, size: 0, data: null }] };
+                unsafe { io_proc(0, null, &list, null, null, null, reg.cast()) };
+                // SAFETY: only the test can issue callbacks; the last just returned.
+                unsafe { drop(Box::from_raw(reg)) };
+            }
+            assert!(allocation.upgrade().is_none());
+        }
+    }
+
+    // Existing format regressions now exercise the fixed-buffer implementation;
+    // the conversion to Vec is only for comparing expected values in tests.
+    fn extract_interleaved_f32(buf: &[(&[f32], u32)], ch: u16, planar: bool) -> Option<(u16, Vec<f32>)> {
+        let mut dst = [f32::NAN; 16];
+        let (channels, n) = extract_interleaved_into(buf, ch, planar, &mut dst)?;
+        Some((channels, dst[..n].to_vec()))
+    }
+
+    #[test]
+    fn retired_registration_rejects_late_io_without_retaining_pcm() {
+        let ctx = Arc::new(IoContext::new(48_000, 2, false));
+        let weak = Arc::downgrade(&ctx);
+        let reg = Registration::new(&ctx);
+        let lease = reg.enter().unwrap();
+        assert!(reg.enter().is_none());
+        reg.state.fetch_or(RETIRED, Ordering::AcqRel);
+        assert_eq!(reg.state.load(Ordering::Acquire), RETIRED | IN_CALLBACK);
+        drop(lease);
+        assert_eq!(reg.state.load(Ordering::Acquire), RETIRED);
+        drop(ctx);
+        assert!(weak.upgrade().is_none());
+        let null = std::ptr::null_mut();
+        let list = AudioBufferListHeader { count: 1, buffers: [AudioBuffer { channels: 2, size: 0, data: null }] };
+        // SAFETY: The C list and retired registration are live; retirement
+        // prevents the callback from following its now-stale context pointer.
+        unsafe { io_proc(0, null, &list, null, null, null, std::ptr::from_ref(&reg).cast_mut().cast()); }
+    }
+
+    #[test]
+    fn oversized_packets_do_not_partially_update_output_or_publish() {
+        let mut out = [7.0; 3];
+        let left = [1., 2.];
+        let right = [3., 4.];
+        assert!(extract_interleaved_into(&[(&left, 1), (&right, 1)], 2, true, &mut out).is_none());
+        assert!(extract_interleaved_into(&[(&[1., 2., 3., 4.], 2)], 2, false, &mut out).is_none());
+        assert_eq!(out, [7.; 3]);
+        let ring = Ring::new(3);
+        assert!(!ring.push(&[(&left, 1), (&right, 1)], 2, true));
+        let mut pos = 0;
+        assert!(ring.pop(&mut pos).is_none());
+        assert!(ring.push(&[(&left, 2)], 2, false));
+        assert_eq!(ring.pop(&mut pos).unwrap(), left);
+    }
+
+    #[test]
+    fn spsc_preserves_packets_across_slot_and_counter_wrap() {
+        let ring = Ring::new(4);
+        let start = usize::MAX - 3;
+        ring.write.store(start, Ordering::Release);
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..8192 {
+                    let packet = [i as f32, -(i as f32), i as f32 + 0.5, 0.];
+                    while !ring.push(&[(&packet, 2)], 2, false) {
+                        assert!(std::time::Instant::now() < deadline, "producer stalled");
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            let mut read = start;
+            for i in 0..8192 {
+                let packet = loop {
+                    if let Some(packet) = ring.pop(&mut read) { break packet; }
+                    assert!(std::time::Instant::now() < deadline, "consumer stalled");
+                    std::thread::yield_now();
+                };
+                assert_eq!(packet, [i as f32, -(i as f32), i as f32 + 0.5, 0.]);
+            }
+            assert!(ring.pop(&mut read).is_none());
+            assert_eq!(read, start.wrapping_add(8192));
+        });
+    }
+
+    #[test]
+    fn stalled_sink_does_not_block_io_and_close_joins_worker() {
+        use std::sync::mpsc;
+        // Synthetic capture: no tap, aggregate, IO registration or hardware.
+        unsafe extern "C" fn unused(_: u32) -> i32 { 0 }
+        let ctx = Arc::new(IoContext::new(48_000, 2, false));
+        let weak = Arc::downgrade(&ctx);
+        let (entered, received) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let delivery = Arc::clone(&ctx);
+        let worker = std::thread::spawn(move || {
+            let mut first = true;
+            delivery.deliver(Box::new(move |sound| {
+                if first {
+                    first = false;
+                    entered.send(sound).unwrap();
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }));
+        });
+        let cap = Capture {
+            tap_id: 0, agg_id: 0, proc_id: None, ctx: Some(Arc::clone(&ctx)), worker: Some(worker),
+            registration: Box::into_raw(Box::new(Registration::new(&ctx))),
+            destroy_tap: unused, format: InputFormat::default(),
+        };
+        assert!(ctx.ring.push(&[(&[1., 2.], 2)], 2, false));
+        let first = received.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!((first.rate, first.channels), (48_000, 2));
+        assert_eq!(first.samples, [1., 2.]);
+        for i in 0..TAP_SLOTS {
+            assert!(ctx.ring.push(&[(&[i as f32, 0.], 2)], 2, false));
+        }
+        assert!(!ctx.ring.push(&[(&[-1., 0.], 2)], 2, false));
+        let close = std::thread::spawn(move || drop(cap));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !ctx.stopped.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!close.is_finished(), "close must wait for an in-flight sink");
+        release.send(()).unwrap();
+        close.join().unwrap();
+        drop(ctx);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

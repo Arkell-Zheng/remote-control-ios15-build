@@ -11,7 +11,7 @@
 #![allow(dead_code)]
 
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -121,6 +121,7 @@ impl Selection {
         if !selected {
             return false;
         }
+        s.cancel_submission();
         s.preferred_id = None;
         s.wanted_id = None;
         s.wanted_name = None;
@@ -220,6 +221,7 @@ struct State {
     switch: bool,
     revision: u64,
     ready: Option<(u64, u64)>, // output generation and source revision
+    submitting: Option<(u64, Arc<crate::video_tx::OutputFence>)>,
     vdisp: Option<VirtualDisplayManager>,
 }
 
@@ -474,6 +476,7 @@ pub fn set_vdisplay_manager(sel: &Selection, mgr: Option<VirtualDisplayManager>)
 
 pub fn set_wanted_id(sel: &Selection, id: Option<String>, trigger_switch: bool) {
     let mut s = sel.0.lock().unwrap();
+    s.cancel_submission();
     s.preferred_id = None;
     s.wanted_id = id;
     s.wanted_name = None;
@@ -503,6 +506,16 @@ pub(crate) struct Source {
 }
 
 impl State {
+    // Some selection writers do not receive the output fence. Retire precisely the
+    // in-flight generation so the pacer also rejects it, not just the ready state.
+    fn cancel_submission(&mut self) {
+        if let Some((epoch, fence)) = self.submitting.take()
+            && let Some(blocked) = fence.block_generation(epoch)
+        {
+            fence.resume_verified(blocked, true);
+        }
+    }
+
     // Return the candidate and whether it replaces a missing historical display.
     fn select_source(&mut self, list: &[MonitorDesc]) -> Result<(usize, bool)> {
         if list.is_empty() { return Err(NoDisplay.into()); }
@@ -559,6 +572,7 @@ pub(crate) fn open(sel: &Selection, confirm: impl FnOnce(&MonitorDesc) -> Result
     let display = list[current].name.parse()?;
     let rect = macsys::display_bounds(display);
     if rect.width() <= 0 || rect.height() <= 0 { return Err(DisplayPending.into()); }
+    s.cancel_submission();
     s.switch = false;
     s.revision = s.revision.wrapping_add(1);
     Ok(Source { display, rect, list, current, revision: s.revision, checked: Instant::now(), vdisp })
@@ -573,14 +587,19 @@ impl Source {
         Ok(enumerate_with(self.vdisp.as_ref())? != self.list || macsys::display_bounds(self.display) != self.rect)
     }
 
-    /// Linearize a selection change against both submission and publication.
-    /// No CG calls, encoder work or blocking sends under the selection lock.
+    /// The pacer filters retired generations; only a still-current submission can publish readiness.
     pub fn submit(&self, sh: &crate::pipeline::PipeShared, epoch: u64, rect: Rect,
         submit: impl FnOnce() -> crate::video_tx::SubmitOutcome) -> Option<crate::video_tx::SubmitOutcome> {
+        {
+            let mut s = sh.monitors.0.lock().unwrap();
+            if s.revision != self.revision || s.submitting.is_some() || !sh.output.permits(epoch) { return None; }
+            s.submitting = Some((epoch, sh.output.clone()));
+        }
+        let outcome = submit(); // FEC and queueing must not block input readiness or display selection.
         let mut s = sh.monitors.0.lock().unwrap();
+        if s.submitting.as_ref().is_some_and(|(e, _)| *e == epoch) { s.submitting = None; }
         if s.revision != self.revision || !sh.output.permits(epoch) { return None; }
-        let outcome = submit();
-        if matches!(outcome, crate::video_tx::SubmitOutcome::Accepted(_)) && sh.output.permits(epoch) {
+        if matches!(outcome, crate::video_tx::SubmitOutcome::Accepted(_)) {
             if s.ready != Some((epoch, self.revision)) {
                 s.mark_ready(self, epoch);
                 sh.no_display.store(false, std::sync::atomic::Ordering::Release);
@@ -601,7 +620,9 @@ pub fn snapshot(sel: &Selection) -> Vec<MonitorDesc> {
 }
 
 pub fn invalidate(sel: &Selection) {
-    sel.0.lock().unwrap().ready = None;
+    let mut s = sel.0.lock().unwrap();
+    s.cancel_submission();
+    s.ready = None;
 }
 
 pub fn ready(sel: &Selection, epoch: u64) -> Option<u64> {
@@ -624,6 +645,7 @@ pub fn select(sel: &Selection, index: u8, output: &crate::video_tx::OutputFence)
     }
     if !output.block() { return Err(DisplayUnavailable.into()); }
     let blocked = output.generation();
+    s.submitting = None; // block() already retired it.
     s.preferred_id = None;
     s.wanted_id = Some(target.id);
     s.wanted_name = Some(target.name);
@@ -827,6 +849,42 @@ mod tests {
         assert_eq!(sh.monitors.active_id().as_deref(), Some("b"));
         assert_eq!(ready(&sh.monitors, 2), Some(1));
         assert!(matches!(ready_message(&sh.monitors, 2), Some((1, Msg::Monitors { current: 1, .. }))));
+    }
+
+    #[test]
+    fn switch_during_submit_retires_packets_and_cannot_publish_stale_rect() {
+        let sh = crate::pipeline::PipeShared::default();
+        let a = Rect { right: 800, bottom: 600, ..Default::default() };
+        let b = Rect { left: 800, right: 1600, bottom: 600, top: 0 };
+        let source = Source { display: 5, rect: a, list: vec![monitor("a", "5"), monitor("b", "7")],
+            current: 0, revision: 0, checked: Instant::now(), vdisp: None };
+        source.submit(&sh, 0, a, || SubmitOutcome::Accepted(1));
+        assert!(source.submit(&sh, 0, b, || {
+            assert!(sh.monitors.0.try_lock().is_ok());
+            assert_eq!(ready(&sh.monitors, 0), Some(0));
+            assert!(select(&sh.monitors, 1, &sh.output).unwrap());
+            assert!(!sh.output.permits(0));
+            SubmitOutcome::Accepted(2)
+        }).is_none());
+        assert_eq!(*sh.display.lock().unwrap(), a);
+        assert!(ready_message(&sh.monitors, 2).is_none());
+    }
+
+    #[test]
+    fn revision_change_without_explicit_output_also_retires_in_flight_epoch() {
+        let sh = crate::pipeline::PipeShared::default();
+        let rect = Rect { right: 800, bottom: 600, ..Default::default() };
+        let source = Source { display: 5, rect, list: vec![monitor("a", "5")],
+            current: 0, revision: 0, checked: Instant::now(), vdisp: None };
+        sh.no_display.store(true, std::sync::atomic::Ordering::Release);
+        assert!(source.submit(&sh, 0, rect, || {
+            assert!(sh.monitors.0.try_lock().is_ok());
+            set_wanted_id(&sh.monitors, Some("new".into()), true);
+            assert!(!sh.output.permits(0));
+            SubmitOutcome::Accepted(1)
+        }).is_none());
+        assert!(ready_message(&sh.monitors, 2).is_none());
+        assert!(sh.no_display.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]

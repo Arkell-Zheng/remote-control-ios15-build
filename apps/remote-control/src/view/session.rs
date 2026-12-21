@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::audio::wasapi::PlaybackSignal;
+#[cfg(not(target_os = "macos"))]
+use crate::audio::PlayerSignal as PlaybackSignal;
 use rc_viewer::control::{MousePacer, terminal_close_code};
 use rc_viewer::session::{CloseAction, Rejoin as CoreRejoin, RejoinAttempts, REJOIN_FOR, classify_close};
 use super::connection::{RELAY_TRY, Route};
@@ -175,9 +179,15 @@ pub(super) fn run_connected(
     let (stamped_tx, mut ctrl_rx) = mpsc::unbounded_channel::<StampedMsg>();
     let ctrl_tx = CtrlTx::new(stamped_tx, input_epoch);
     let plain_ctrl = ctrl_tx.clone();
+    #[cfg(target_os = "macos")]
+    let playback = Arc::new(PlaybackSignal::new()?);
+    #[cfg(target_os = "macos")]
+    let config_wake = playback.clone();
     let (plain_tx, mut plain_rx) = mpsc::unbounded_channel::<Msg>();
     rt.spawn(crate::session_log::task(async move {
         while let Some(m) = plain_rx.recv().await {
+            #[cfg(target_os = "macos")]
+            if matches!(m, Msg::Audio(_)) { config_wake.notify(); }
             if plain_ctrl.send_plain(m).is_err() {
                 break;
             }
@@ -326,9 +336,9 @@ pub(super) fn run_connected(
     if primary {
         crate::audio::config::connect(plain_tx.clone());
     }
-    let (audio_tx, audio_rx) = mpsc::unbounded_channel::<bytes::Bytes>();
+    let (audio_tx, audio_rx) = mpsc::channel::<bytes::Bytes>(crate::uni_demux::AUDIO_PACKETS);
     let mut audio_rx = Some(audio_rx);
-    struct StopPlayback(Arc<crate::audio::PlayerSignal>);
+    struct StopPlayback(Arc<PlaybackSignal>);
     impl Drop for StopPlayback { fn drop(&mut self) { self.0.request_stop(); } }
     let mut audio_stop = None;
     let mut audio = None;
@@ -375,7 +385,10 @@ pub(super) fn run_connected(
         if let Some((send, recv)) = streams {
             // Hello is on the wire. Neither OLE nor the playback worker is on its critical path.
             if primary && let Some(rx) = audio_rx.take() {
-                let signal = Arc::new(crate::audio::PlayerSignal::new()?);
+                #[cfg(target_os = "macos")]
+                let signal = playback.clone();
+                #[cfg(not(target_os = "macos"))]
+                let signal = Arc::new(PlaybackSignal::new()?);
                 audio_stop = Some(StopPlayback(signal.clone()));
                 let playing = signal.clone();
                 audio = Some((signal, rt.spawn_blocking(crate::session_log::worker(move ||

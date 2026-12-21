@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use iroh::endpoint::RecvStream;
 use rc_stream::wire::T_AUDIO_PCM24;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError};
+use tokio::sync::mpsc::{Receiver, Sender, error::TryRecvError};
 use windows::{
     Win32::{
         Foundation::{E_NOINTERFACE, E_POINTER, HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -914,7 +914,7 @@ impl CaptureLoop {
 
 /// Reads framed lossless PCM24 packets from a `STREAM_AUDIO` unidirectional QUIC stream
 /// and forwards them into the viewer's audio player channel.
-pub async fn recv_lossless_stream(mut r: RecvStream, tx: UnboundedSender<Bytes>) {
+pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<Bytes>) {
     let mut len_buf = [0u8; 4];
     loop {
         if r.read_exact(&mut len_buf).await.is_err() {
@@ -934,14 +934,14 @@ pub async fn recv_lossless_stream(mut r: RecvStream, tx: UnboundedSender<Bytes>)
         }
         // Replace codec tag with internal wire discriminator T_AUDIO_PCM24 in-place.
         body[0] = T_AUDIO_PCM24;
-        if tx.send(Bytes::from(body)).is_err() {
+        if !crate::uni_demux::offer_audio(&tx, Bytes::from(body)) {
             let _ = r.stop(0u32.into());
             break;
         }
     }
 }
 
-fn drain_rx(rx: &mut UnboundedReceiver<Bytes>) -> bool {
+fn drain_rx(rx: &mut Receiver<Bytes>) -> bool {
     loop {
         match rx.try_recv() {
             Ok(_) => {}
@@ -983,17 +983,17 @@ pub struct Player;
 impl Player {
     /// Runs the audio player with an explicit `reset` signal (set on reconnect or
     /// host handoff so sequence numbers restarting from 0 are accepted immediately).
-    pub fn run_with_reset(rx: UnboundedReceiver<Bytes>, signal: Arc<super::PlayerSignal>) {
+    pub fn run_with_reset(rx: Receiver<Bytes>, signal: Arc<super::PlayerSignal>) {
         Self::run_for(super::config::current(), rx, signal)
     }
 
-    pub fn run_for(session: Arc<super::config::AudioSession>, mut rx: UnboundedReceiver<Bytes>, signal: Arc<super::PlayerSignal>) {
+    pub fn run_for(session: Arc<super::config::AudioSession>, mut rx: Receiver<Bytes>, signal: Arc<super::PlayerSignal>) {
         if let Err(e) = Self::run_inner(&session, &mut rx, &signal) {
             log!("audio playback ended: {e:#}");
         }
     }
 
-    fn run_inner(session: &super::config::AudioSession, rx: &mut UnboundedReceiver<Bytes>, signal: &super::PlayerSignal) -> Result<()> {
+    fn run_inner(session: &super::config::AudioSession, rx: &mut Receiver<Bytes>, signal: &super::PlayerSignal) -> Result<()> {
         let _com = ComGuard::init().context("COM init for audio playback")?;
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.context("MMDeviceEnumerator")?;
@@ -1377,9 +1377,9 @@ mod tests {
         let handles = [signal.wake.handle()];
         let waker = Waker::from(signal.wake.clone());
         let mut cx = TaskContext::from_waker(&waker);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         assert!(rx.poll_recv(&mut cx).is_pending());
-        tx.send(42).unwrap();
+        tx.try_send(42).unwrap();
         assert_eq!(wait(&handles, 100).unwrap(), Some(0));
         assert_eq!(rx.poll_recv(&mut cx), Poll::Ready(Some(42)));
         assert!(rx.poll_recv(&mut cx).is_pending());

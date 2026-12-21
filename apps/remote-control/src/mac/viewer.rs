@@ -1,6 +1,6 @@
 //! macOS viewer: the session window (AppKit). The picture is a layer-backed
-//! view whose layer shows the decoded IOSurface (`Handle::show`, from the
-//! render thread). Keyboard and mouse go to the host as on Windows. On a PC
+//! view whose layer commits the latest decoded IOSurface on the main thread.
+//! Keyboard and mouse go to the host as on Windows. On a PC
 //! the modifiers go where they sit: ⌘ is the Windows key, ⌃ is Ctrl, ⌥ is
 //! Alt (or, with `Settings::cmd_as_ctrl`, ⌘ is Ctrl and ⌃ the Windows key);
 //! a Mac host gets ⌘ as ⌘. Shortcuts with both ⌃ and ⌘ stay on the Mac (the
@@ -10,10 +10,9 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
     ffi::c_void,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, mpsc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -31,7 +30,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSResponder,
+    NSEvent, NSEventType, NSEventMask, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSResponder,
     NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSApplicationPresentationOptions,
     NSAlert, NSMenuDelegate, NSMenuToolbarItem, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
     NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier, NSWindowToolbarStyle,
@@ -50,28 +49,119 @@ use crate::{
     window::{self, WindowState},
 };
 
-/// The picture's layer, for the render thread.
+/// An opaque window generation, never an AppKit object pointer.
 #[derive(Clone, Copy)]
 pub struct Handle {
-    layer: usize,
+    generation: usize,
 }
-
-unsafe impl Send for Handle {}
-unsafe impl Sync for Handle {}
 
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
     fn CVPixelBufferGetIOSurface(pb: *mut c_void) -> *mut c_void;
 }
 
-/// Pictures the layer may still be showing (kept alive until replaced).
-static SHOWN: Mutex<VecDeque<Picture>> = Mutex::new(VecDeque::new());
+/// Only the main thread takes a job or updates the committed picture. A stale
+/// handle or a delayed callback cannot consume work for a different window.
+struct FrameSlot<P, J> {
+    generation: usize,
+    shown: Option<P>,
+    pending: Option<(usize, J)>,
+    scheduled: bool,
+}
+
+impl<P, J> FrameSlot<P, J> {
+    const fn new(generation: usize) -> Self {
+        Self { generation, shown: None, pending: None, scheduled: false }
+    }
+
+    fn enqueue(&mut self, generation: usize, ticket: usize, job: J) -> Option<bool> {
+        if generation == 0 || generation != self.generation { return None; }
+        self.pending = Some((ticket, job));
+        Some(!std::mem::replace(&mut self.scheduled, true))
+    }
+
+    fn take(&mut self, generation: usize) -> Option<J> {
+        if self.generation != generation { return None; }
+        self.scheduled = false;
+        self.pending.take().map(|(_, job)| job)
+    }
+
+    fn cancel(&mut self, generation: usize, ticket: usize) -> bool {
+        if self.generation != generation || !self.pending.as_ref().is_some_and(|(t, _)| *t == ticket) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+}
+
+#[test]
+fn macviewer_frame_slot_coalesces_and_cancels_only_the_matching_ticket() {
+    let mut slot: FrameSlot<u8, u8> = FrameSlot::new(4);
+    assert_eq!(slot.enqueue(0, 1, 10), None);
+    assert_eq!(slot.enqueue(4, 1, 10), Some(true));
+    assert_eq!(slot.enqueue(4, 2, 20), Some(false));
+    assert!(!slot.cancel(4, 1));
+    assert!(!slot.cancel(3, 2));
+    assert_eq!(slot.take(3), None);
+    assert_eq!(slot.take(4), Some(20));
+    assert!(!slot.cancel(4, 2));
+    assert_eq!(slot.enqueue(4, 3, 30), Some(true));
+    assert!(slot.cancel(4, 3));
+    // The cancelled ticket still has a dispatch block in flight.
+    assert_eq!(slot.enqueue(4, 4, 40), Some(false));
+    assert_eq!(slot.take(4), Some(40));
+}
+
+#[test]
+fn macviewer_frame_slot_releases_displaced_and_closed_receipts() {
+    let mut slot = FrameSlot::<(), _>::new(4);
+    let (tx, first) = mpsc::sync_channel::<()>(1);
+    assert_eq!(slot.enqueue(4, 1, tx), Some(true));
+    let (tx, second) = mpsc::sync_channel::<()>(1);
+    assert_eq!(slot.enqueue(4, 2, tx), Some(false));
+    assert_eq!(first.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    slot = FrameSlot::new(5);
+    assert_eq!(second.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    let (tx, third) = mpsc::sync_channel::<()>(1);
+    assert_eq!(slot.enqueue(5, 3, tx), Some(true));
+    assert!(slot.take(4).is_none());
+    slot.take(5).unwrap().send(()).unwrap();
+    assert_eq!(third.try_recv(), Ok(()));
+}
+
+struct Submission {
+    picture: Picture,
+    done: mpsc::SyncSender<ShowResult>,
+}
+
+static FRAMES: Mutex<FrameSlot<Picture, Submission>> = Mutex::new(FrameSlot::new(0));
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ShowResult {
     Skipped,
     CommittedHidden,
     Presented,
+}
+
+fn commit_latest(generation: usize, _mtm: MainThreadMarker) {
+    let Some(job) = FRAMES.lock().unwrap().take(generation) else { return };
+    if CLOSED.load(Ordering::Acquire) || CLOSE_REQ.load(Ordering::Acquire) { return; }
+    let layer = UI.with_borrow(|slot| {
+        slot.as_ref().filter(|ui| ui.generation == generation).map(|ui| ui.layer.clone())
+    });
+    let Some(layer) = layer else { return };
+    let surface = unsafe { CVPixelBufferGetIOSurface(job.picture.pixel_buffer()) };
+    if surface.is_null() { return; }
+    // Both the old and new pixel buffers stay alive through the transaction.
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    unsafe { layer.setContents(Some(&*(surface as *const AnyObject))) };
+    CATransaction::commit();
+    FRAMES.lock().unwrap().shown = Some(job.picture);
+    let hidden = MINIATURIZED.load(Ordering::Acquire) || CLOSED.load(Ordering::Acquire);
+    let _ = job.done.send(if hidden { ShowResult::CommittedHidden } else { ShowResult::Presented });
 }
 
 impl Handle {
@@ -81,35 +171,39 @@ impl Handle {
         RESET_GAP.swap(false, Ordering::AcqRel)
     }
 
-    /// Successful submission to the live layer, not merely a successful decode.
+    pub(crate) fn shown_picture(&self) -> Option<Picture> {
+        let slot = FRAMES.lock().unwrap();
+        if slot.generation != self.generation || CLOSED.load(Ordering::Acquire) { return None; }
+        slot.shown.as_ref().map(|p| Picture(p.0.clone()))
+    }
+
+    /// Reports a real commit, not merely acceptance into the main queue.
     pub fn show(&self, pic: Picture) -> ShowResult {
-        let pb = pic.pixel_buffer();
-        if self.layer == 0 || pb.is_null() || CLOSED.load(Ordering::Acquire) {
+        if pic.pixel_buffer().is_null() || CLOSED.load(Ordering::Acquire) || CLOSE_REQ.load(Ordering::Acquire) {
             return ShowResult::Skipped;
         }
-        let surface = unsafe { CVPixelBufferGetIOSurface(pb) };
-        if surface.is_null() {
-            return ShowResult::Skipped;
+        let generation = self.generation;
+        let ticket = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let wake = FRAMES.lock().unwrap().enqueue(generation, ticket, Submission { picture: pic, done: tx });
+        let Some(wake) = wake else { return ShowResult::Skipped };
+        if let Some(mtm) = MainThreadMarker::new() {
+            autoreleasepool(|_| commit_latest(generation, mtm));
+        } else if wake {
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                autoreleasepool(|_| commit_latest(generation, MainThreadMarker::new().expect("main queue")));
+            });
         }
-        // Serialize the raw layer reference with teardown in run_loop.
-        let mut shown = SHOWN.lock().unwrap();
-        if self.layer != LAYER.load(Ordering::Acquire) || CLOSED.load(Ordering::Acquire) || CLOSE_REQ.load(Ordering::Acquire) {
-            return ShowResult::Skipped;
-        }
-        let layer = unsafe { &*(self.layer as *const CALayer) };
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        unsafe { layer.setContents(Some(&*(surface as *const AnyObject))) };
-        CATransaction::commit();
-        shown.push_back(pic);
-        while shown.len() > 3 {
-            shown.pop_front();
-        }
-        // Still refresh the layer while minimized, but don't mark it as seen.
-        if MINIATURIZED.load(Ordering::Acquire) || CLOSED.load(Ordering::Acquire) {
-            ShowResult::CommittedHidden
-        } else {
-            ShowResult::Presented
+        // Never wait with a shared lock. Cancel a queued frame on timeout. If
+        // AppKit already claimed it, only that short transaction decides its
+        // result; a committed first frame must not be misreported as skipped.
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => ShowResult::Skipped,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if FRAMES.lock().unwrap().cancel(generation, ticket) { ShowResult::Skipped }
+                else { rx.recv().unwrap_or(ShowResult::Skipped) }
+            }
         }
     }
 }
@@ -124,10 +218,12 @@ static RESTORED: AtomicBool = AtomicBool::new(false);
 static RESET_GAP: AtomicBool = AtomicBool::new(false);
 static CHROME_DIRTY: AtomicBool = AtomicBool::new(true);
 static CURSOR_DIRTY: AtomicBool = AtomicBool::new(true);
-static LAYER: AtomicUsize = AtomicUsize::new(0);
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
 struct Ui {
     app: Retained<NSApplication>,
+    generation: usize,
+    layer: Retained<CALayer>,
     window: Retained<NSWindow>,
     view: Retained<PictureView>,
     target: Retained<Target>,
@@ -335,9 +431,10 @@ fn run_shortcut(action: Shortcut) {
             let result = std::thread::Builder::new().name("minimize-local".into()).spawn(|| {
                 if !PROFILE.get().is_some_and(|&id| ViewerSocket::toggle(id)) {
                     MINIMIZE_LOCAL.store(true, Ordering::Release);
+                    wake_ui();
                 }
             });
-            if result.is_err() { MINIMIZE_LOCAL.store(true, Ordering::Release); }
+            if result.is_err() { MINIMIZE_LOCAL.store(true, Ordering::Release); wake_ui(); }
         }
         Shortcut::Fullscreen => toggle_fullscreen(),
         Shortcut::Release if window::input() => set_released(true),
@@ -369,9 +466,9 @@ fn fit_picture(bounds: NSSize, (sw, sh): (u32, u32)) -> NSRect {
 // a placeholder, and set_stream runs just after the layer transaction.
 fn committed_size() -> Option<(u32, u32)> {
     use crate::macmedia::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
-    let shown = SHOWN.try_lock().ok()?;
-    let pb = shown.back()?.pixel_buffer();
-    // SAFETY: show checked the buffer and SHOWN retains it under the lock.
+    let shown = FRAMES.try_lock().ok()?;
+    let pb = shown.shown.as_ref()?.pixel_buffer();
+    // SAFETY: the mailbox retains the committed buffer under the lock.
     Some(unsafe { (CVPixelBufferGetWidth(pb) as u32, CVPixelBufferGetHeight(pb) as u32) })
 }
 
@@ -564,7 +661,7 @@ define_class!(
             let cursor = UI.with(|cell| match cell.try_borrow() {
                 Ok(ui) => ui.as_ref().and_then(|u| u.cursor.clone()),
                 Err(_) => {
-                    CURSOR_DIRTY.store(true, Ordering::Relaxed);
+                    cursor_changed();
                     None
                 }
             });
@@ -1190,6 +1287,7 @@ define_class!(
             if let Some(s) = window::STATE.get() {
                 s.closed.store(true, Ordering::SeqCst);
             }
+            wake_ui();
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
@@ -1225,9 +1323,16 @@ define_class!(
             cursor_changed();
         }
 
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, _n: &NSNotification) {
+            // A hidden window may become visible without becoming key.
+            wake_ui();
+        }
+
         #[unsafe(method(windowDidEndSheet:))]
         fn window_did_end_sheet(&self, _n: &NSNotification) {
             self.ivars().guide.set(None);
+            wake_ui();
         }
 
         #[unsafe(method(windowWillEnterFullScreen:))]
@@ -1265,14 +1370,13 @@ define_class!(
 
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_full_screen(&self, _n: &NSNotification) {
-            FULLSCREEN.store(false, Ordering::SeqCst);
-            TRANSITION.store(false, Ordering::Release);
-            reset_local_cursor();
+            // Finishing the transition resumes queued fullscreen and group work even without input.
+            finish_fullscreen_exit(&FULLSCREEN, &TRANSITION, reset_and_mark_local_cursor, wake_ui);
         }
 
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _n: &NSNotification) {
-            CURSOR_DIRTY.store(true, Ordering::Relaxed);
+            cursor_changed();
         }
     }
 
@@ -1334,11 +1438,12 @@ define_class!(
             alert.addButtonWithTitle(&NSString::from_str(tr("好", "OK")));
             self.ivars().guide.set(Some(alert.window()));
             alert.beginSheetModalForWindow_completionHandler(&owner, None);
+            wake_ui();
         }
 
         #[unsafe(method(toggleFull:))]
         fn toggle_full(&self, _sender: Option<&AnyObject>) {
-            FULLSCREEN_REQ.store(true, Ordering::SeqCst);
+            toggle_fullscreen();
         }
 
         #[unsafe(method(sendSas:))]
@@ -1642,8 +1747,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     layer.setContentsGravity(unsafe { kCAGravityResizeAspect });
     let black = objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0);
     layer.setBackgroundColor(Some(&black));
-    let layer_ptr = Retained::into_raw(layer) as usize;
-    LAYER.store(layer_ptr, Ordering::SeqCst);
+    let generation = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     win.setContentView(Some(&view));
     let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("RcSessionToolbar"));
     toolbar.setAllowsUserCustomization(false);
@@ -1677,15 +1781,16 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     }
     UI.with_borrow_mut(|ui| {
         *ui = Some(Ui {
-            app, window: win, view, target, viewer, started_minimized,
+            app, generation, layer, window: win, view, target, viewer, started_minimized,
             menus_mac: None, cursor: None, cursor_gen: u64::MAX,
         });
     });
-    Ok(Handle { layer: layer_ptr })
+    *FRAMES.lock().unwrap() = FrameSlot::new(generation);
+    Ok(Handle { generation })
 }
 
 pub fn picture() -> Handle {
-    Handle { layer: LAYER.load(Ordering::SeqCst) }
+    Handle { generation: FRAMES.lock().unwrap().generation }
 }
 
 /// 85% of the main screen, with the stream's aspect.
@@ -1703,24 +1808,92 @@ pub fn fullscreen() -> bool {
     FULLSCREEN.load(Ordering::SeqCst)
 }
 
+/// Wake nextEvent itself, not just a CFRunLoop source inside nextEvent.
+fn wake_ui() {
+    if WAKE_PENDING.swap(true, Ordering::AcqRel) { return; }
+    dispatch2::DispatchQueue::main().exec_async(|| autoreleasepool(|_| {
+        if !WAKE_PENDING.load(Ordering::Acquire) { return; }
+        let mtm = MainThreadMarker::new().expect("main queue");
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        let ev = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined, NSPoint::new(0.0, 0.0), NSEventModifierFlags::empty(),
+            0.0, 0, None, 0, 0, 0,
+        );
+        if let Some(ev) = ev { app.postEvent_atStart(&ev, false); }
+    }));
+}
+
 /// Full screen on or off (any thread).
 pub fn toggle_fullscreen() {
     FULLSCREEN_REQ.store(true, Ordering::SeqCst);
+    wake_ui();
 }
 
 /// Closes the session window (any thread).
 pub fn close() {
     CLOSE_REQ.store(true, Ordering::SeqCst);
+    wake_ui();
 }
 
 /// The title and menus need updating (any thread).
 pub fn refresh_chrome() {
-    CHROME_DIRTY.store(true, Ordering::Relaxed);
+    CHROME_DIRTY.store(true, Ordering::Release);
+    wake_ui();
 }
 
 /// The host's cursor changed (any thread).
 pub fn cursor_changed() {
-    CURSOR_DIRTY.store(true, Ordering::Relaxed);
+    publish_cursor_change(&CURSOR_DIRTY, wake_ui);
+}
+
+fn publish_cursor_change(dirty: &AtomicBool, wake_ui: impl FnOnce()) {
+    dirty.store(true, Ordering::Release);
+    wake_ui();
+}
+
+fn finish_fullscreen_exit(
+    fullscreen: &AtomicBool,
+    transition: &AtomicBool,
+    reset_and_mark_cursor: impl FnOnce(),
+    wake_ui: impl FnOnce(),
+) {
+    fullscreen.store(false, Ordering::SeqCst);
+    transition.store(false, Ordering::Release);
+    reset_and_mark_cursor();
+    wake_ui();
+}
+
+#[test]
+fn macviewer_cursor_invalidation_is_visible_before_wake() {
+    let dirty = AtomicBool::new(false);
+    let wakes = Cell::new(0);
+    for expected in 1..=2 {
+        publish_cursor_change(&dirty, || {
+            assert!(dirty.swap(false, Ordering::AcqRel));
+            wakes.set(wakes.get() + 1);
+        });
+        assert_eq!(wakes.get(), expected);
+    }
+}
+
+#[test]
+fn macviewer_fullscreen_exit_wakes_after_transition_and_cursor_are_published() {
+    let fullscreen = AtomicBool::new(true);
+    let transition = AtomicBool::new(true);
+    let dirty = AtomicBool::new(false);
+    let wakes = Cell::new(0);
+    finish_fullscreen_exit(&fullscreen, &transition, || {
+        assert!(!fullscreen.load(Ordering::SeqCst));
+        assert!(!transition.load(Ordering::Acquire));
+        dirty.store(true, Ordering::Release);
+    }, || {
+        assert!(dirty.load(Ordering::Acquire));
+        assert!(!fullscreen.load(Ordering::SeqCst));
+        assert!(!transition.load(Ordering::Acquire));
+        wakes.set(wakes.get() + 1);
+    });
+    assert_eq!(wakes.get(), 1);
 }
 
 fn update_chrome(win: &NSWindow, target: &Target) {
@@ -1743,9 +1916,14 @@ fn update_chrome(win: &NSWindow, target: &Target) {
     }
 }
 
-fn reset_local_cursor() {
+fn reset_and_mark_local_cursor() {
     NSCursor::arrowCursor().set();
-    cursor_changed();
+    CURSOR_DIRTY.store(true, Ordering::Release);
+}
+
+fn reset_local_cursor() {
+    reset_and_mark_local_cursor();
+    wake_ui();
 }
 
 /// Snapshot the image before calling AppKit. A missing shape is not a hide request.
@@ -1877,6 +2055,83 @@ impl GroupWindows {
     }
 }
 
+#[derive(Default)]
+struct Notices {
+    reload: bool,
+    minimize: Option<bool>,
+}
+
+impl Notices {
+    fn merge(&mut self, (reload, minimize): (bool, Option<bool>)) {
+        self.reload |= reload;
+        if minimize.is_some() { self.minimize = minimize; }
+    }
+}
+
+#[test]
+fn macviewer_notices_keep_reload_and_latest_minimize_state() {
+    let mut inbox = Notices::default();
+    for msg in [(false, Some(false)), (true, None), (false, Some(true)), (false, None)] {
+        inbox.merge(msg);
+    }
+    let first = std::mem::take(&mut inbox);
+    assert_eq!((first.reload, first.minimize), (true, Some(true)));
+    assert_eq!((inbox.reload, inbox.minimize), (false, None));
+}
+
+// ViewerSocket exposes a nonblocking poll, but not its descriptor. Isolate
+// that compatibility poll from AppKit; only actual notices wake the GUI.
+struct SocketPump {
+    inbox: Arc<Mutex<Notices>>,
+    fallback: Option<Arc<ViewerSocket>>,
+    worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+}
+
+impl SocketPump {
+    fn start(socket: Option<ViewerSocket>) -> Self {
+        let inbox = Arc::new(Mutex::new(Notices::default()));
+        let mut pump = Self { inbox: inbox.clone(), fallback: None, worker: None };
+        let Some(socket) = socket.map(Arc::new) else { return pump };
+        let reader = socket.clone();
+        let (stop, stopped) = mpsc::channel();
+        match std::thread::Builder::new().name("viewer-notices".into()).spawn(move || {
+            loop {
+                let notices = reader.poll();
+                if notices != (false, None) {
+                    inbox.lock().unwrap().merge(notices);
+                    wake_ui();
+                }
+                match stopped.recv_timeout(std::time::Duration::from_millis(30)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => break,
+                }
+            }
+        }) {
+            Ok(thread) => pump.worker = Some((stop, thread)),
+            Err(e) => {
+                log!("viewer: cannot start notification reader: {e}");
+                pump.fallback = Some(socket);
+            }
+        }
+        pump
+    }
+
+    fn take(&self) -> (bool, Option<bool>) {
+        if let Some(socket) = &self.fallback { return socket.poll(); }
+        let notices = std::mem::take(&mut *self.inbox.lock().unwrap());
+        (notices.reload, notices.minimize)
+    }
+}
+
+impl Drop for SocketPump {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.worker.take() {
+            let _ = stop.send(());
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Runs the window's events until it is closed.
 pub fn run_loop() {
     let Some(mtm) = MainThreadMarker::new() else { return };
@@ -1884,7 +2139,9 @@ pub fn run_loop() {
         let ui = slot.as_mut().expect("run_loop after create");
         (ui.viewer.take(), ui.started_minimized)
     });
+    let socket = SocketPump::start(viewer);
     reload_hotkeys();
+    let mut first = true;
     let mut group = GroupWindows {
         requested: started_minimized,
         minimized: started_minimized,
@@ -1893,18 +2150,25 @@ pub fn run_loop() {
     loop {
         autoreleasepool(|_| {
             let app = NSApplication::sharedApplication(mtm);
-            let until = NSDate::dateWithTimeIntervalSinceNow(0.03);
-            let mode = unsafe { NSDefaultRunLoopMode };
-            if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
-                app.sendEvent(&ev);
+            if !std::mem::take(&mut first) {
+                let until = if socket.fallback.is_some() {
+                    NSDate::dateWithTimeIntervalSinceNow(0.03)
+                } else { NSDate::distantFuture() };
+                let mode = unsafe { NSDefaultRunLoopMode };
+                if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
+                    app.sendEvent(&ev);
+                }
             }
+            // Disarm before draining flags; a concurrent producer then either
+            // belongs to this pass or posts another event for the next one.
+            WAKE_PENDING.swap(false, Ordering::AcqRel);
             let mac = crate::quality::host_mac();
             let generation = window::CURSORS.lock().unwrap().as_ref().map_or(0, |c| c.generation);
             let work = UI.with_borrow_mut(|slot| {
                 let ui = slot.as_mut()?;
                 let changed = ui.menus_mac != Some(mac);
                 ui.menus_mac = Some(mac);
-                let cursor = CURSOR_DIRTY.swap(false, Ordering::Relaxed) || generation != ui.cursor_gen;
+                let cursor = CURSOR_DIRTY.swap(false, Ordering::AcqRel) || generation != ui.cursor_gen;
                 ui.cursor_gen = generation;
                 Some((ui.window.clone(), ui.view.clone(), ui.target.clone(), changed, cursor))
             });
@@ -1918,7 +2182,7 @@ pub fn run_loop() {
                 win.close();
                 return;
             }
-            let (reload, mut minimize) = viewer.as_ref().map(ViewerSocket::poll).unwrap_or_default();
+            let (reload, mut minimize) = socket.take();
             if reload {
                 release_all();
                 reload_hotkeys();
@@ -1932,7 +2196,7 @@ pub fn run_loop() {
             {
                 win.toggleFullScreen(None);
             }
-            if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
+            if CHROME_DIRTY.swap(false, Ordering::AcqRel) {
                 update_chrome(&win, &target);
             }
             if menus_changed {
@@ -1956,14 +2220,12 @@ pub fn run_loop() {
             break;
         }
     }
+    drop(socket);
+    // Invalidate the generation and abandon queued receipts before AppKit
+    // releases its objects. A late dispatch block sees an empty generation.
+    let mut old = std::mem::replace(&mut *FRAMES.lock().unwrap(), FrameSlot::new(0));
+    drop(old.pending.take());
     let released = UI.with_borrow_mut(Option::take);
     drop(released);
-    let layer = {
-        let mut shown = SHOWN.lock().unwrap();
-        let raw = LAYER.swap(0, Ordering::AcqRel) as *mut CALayer;
-        shown.clear();
-        // SAFETY: take back the single retain from create after the last show.
-        unsafe { Retained::from_raw(raw) }
-    };
-    drop(layer);
+    drop(old);
 }

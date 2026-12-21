@@ -30,8 +30,8 @@ use crate::{
 pub use crate::pipeline_core::{PipeConfig, PipeShared, picture_size};
 pub(crate) use crate::pipeline_core::{CaptureFailed, ExactCaptureUnavailable, effective_pace_fps};
 use crate::pipeline_core::{
-    AutoSize, ENCODE_TIMEOUT, Next, Pace, REFINE, REFINE_IDLE, capture_wait, log_refined,
-    normalize_quality_orientation, refine_done, refine_tiny_run, should_change, stream_bps, stream_fps,
+    AutoSize, ENCODE_TIMEOUT, Next, Pace, REFINE, REFINE_FLAT_RUN, REFINE_IDLE, capture_wait, log_refined,
+    normalize_quality_orientation, refine_done, refine_flat, refine_tiny_run, should_change, stream_bps, stream_fps,
 };
 
 impl PipeShared {
@@ -81,17 +81,49 @@ impl PipeShared {
     }
 
     fn wait_paused(&self, tx: &VideoTx, generation: u64, cap: Option<&Capture>,
-        awake: &mut Option<crate::power::DisplayAwakeGuard>) -> Result<bool> {
-        let paused = tx.is_paused();
-        sync_display_awake(awake, !paused, crate::power::DisplayAwakeGuard::enter);
-        if !paused { return Ok(false); }
+        power: &mut CapturePower) -> Result<PauseStep> {
+        if !tx.is_paused() {
+            if power.paused {
+                crate::macsck::ensure_permission()?;
+                self.want_key.store(true, Ordering::Release);
+                power.paused = false;
+            }
+            sync_display_awake(&mut power.awake, true, crate::power::DisplayAwakeGuard::enter);
+            power.boost.get_or_insert_with(StreamingBoost::enter);
+            return Ok(PauseStep::Active);
+        }
+
+        power.awake = None;
+        power.paused = true;
         if let Some(cap) = cap { cap.check_running()?; }
-        crate::macsck::ensure_permission()?;
-        let _ = self.pause_wake.1.wait_timeout_while(self.recovery(), Duration::from_millis(180), |_| {
-            tx.is_paused() && !self.stop.load(Ordering::Relaxed) && self.output.permits(generation)
-                && !cap.is_some_and(Capture::stopped)
-        });
-        Ok(true)
+        let recovery = self.recovery();
+        if !tx.is_paused() { return Ok(PauseStep::Waited); }
+        let start = recovery.paused_at;
+        match paused_wait(start, Instant::now(), cap.is_some()) {
+            PausedWait::Release => {
+                drop(recovery);
+                power.boost = None;
+                // Unwind the encoder and capture outside the wake mutex. Resume
+                // revalidates and opens the source instead of reusing its cache.
+                return Ok(PauseStep::Release);
+            }
+            PausedWait::Park => {
+                drop(recovery);
+                power.boost = None;
+                crate::macsck::ensure_permission()?;
+                let _ = self.pause_wake.1.wait_timeout_while(self.recovery(), PAUSE_HEALTH, |r| {
+                    r.paused_at == start && tx.is_paused() && !self.stop.load(Ordering::Acquire)
+                        && self.output.permits(generation)
+                });
+            }
+            PausedWait::Grace(remaining) => {
+                let _ = self.pause_wake.1.wait_timeout_while(recovery, remaining, |r| {
+                    r.paused_at == start && tx.is_paused() && !self.stop.load(Ordering::Acquire)
+                        && self.output.permits(generation) && !cap.is_some_and(Capture::stopped)
+                });
+            }
+        }
+        Ok(PauseStep::Waited)
     }
 }
 
@@ -123,6 +155,33 @@ impl Drop for StreamingBoost {
             }
         }
     }
+}
+
+#[derive(Default)]
+struct CapturePower {
+    awake: Option<crate::power::DisplayAwakeGuard>,
+    boost: Option<StreamingBoost>,
+    paused: bool,
+}
+
+enum PauseStep { Active, Waited, Release }
+
+const PAUSE_GRACE: Duration = Duration::from_millis(1500);
+const PAUSE_HEALTH: Duration = Duration::from_secs(5);
+const SOURCE_CHECK: Duration = Duration::from_millis(200);
+
+fn pause_grace_left(start: Option<Instant>, now: Instant) -> Duration {
+    start.map_or(Duration::ZERO, |start| PAUSE_GRACE.saturating_sub(now.saturating_duration_since(start)))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PausedWait { Grace(Duration), Release, Park }
+
+fn paused_wait(start: Option<Instant>, now: Instant, capture_open: bool) -> PausedWait {
+    let left = pause_grace_left(start, now);
+    if !left.is_zero() { PausedWait::Grace(left) }
+    else if capture_open { PausedWait::Release }
+    else { PausedWait::Park }
 }
 
 const CAPTURE_BUDGET: Duration = Duration::from_secs(8);
@@ -554,15 +613,15 @@ type Notifications = UnboundedSender<(u64, Option<u64>, Msg)>;
 
 /// Runs until stopped or this authorized source cannot be confirmed.
 pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notifications) -> Result<()> {
-    let _boost = StreamingBoost::enter();
     let _wlan = crate::wlan::LowLatency::enter();
-    let mut awake = None;
+    let mut power = CapturePower::default();
     let mut quirks = Quirks::default();
     let mut auto = AutoSize::default();
     while !sh.stop.load(Ordering::Relaxed) {
         let generation = sh.output.generation();
         if !sh.output.permits(generation) {
-            awake = None;
+            power.awake = None;
+            power.boost = None;
             let (lock, cv) = &sh.pause_wake;
             let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_millis(180), |_| {
                 sh.output.generation() == generation && !sh.output.permits(generation)
@@ -570,9 +629,10 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notific
             });
             continue;
         }
-        if sh.wait_paused(&tx, generation, None, &mut awake).map_err(|e| sh.recovery().failure(e))? { continue; }
+        if !matches!(sh.wait_paused(&tx, generation, None, &mut power)
+            .map_err(|e| sh.recovery().failure(e))?, PauseStep::Active) { continue; }
         sh.recovery().begin(generation, Instant::now());
-        let result = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, generation, &mut awake);
+        let result = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, generation, &mut power);
         crate::monitors::invalidate(&sh.monitors);
         if sh.stop.load(Ordering::Relaxed) { break; }
         let Err(e) = result else { continue };
@@ -646,12 +706,12 @@ fn display_scale(d: u32) -> f64 {
 fn run_once(
     cfg: PipeConfig,
     tx: &VideoTx,
-    sh: &PipeShared,
+    sh: &Arc<PipeShared>,
     info: &Notifications,
     quirks: &mut Quirks,
     auto: &mut AutoSize,
     generation: u64,
-    awake: &mut Option<crate::power::DisplayAwakeGuard>,
+    power: &mut CapturePower,
 ) -> Result<()> {
     crate::macsck::ensure_permission()?;
     sh.recovery().check(Instant::now())?;
@@ -683,10 +743,14 @@ fn run_once(
     }
     let mut cap: Option<Capture> = None;
     while !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation) {
-        if sh.wait_paused(tx, generation, cap.as_ref(), awake)? { continue; }
+        match sh.wait_paused(tx, generation, cap.as_ref(), power)? {
+            PauseStep::Active => {}
+            PauseStep::Waited => continue,
+            PauseStep::Release => break,
+        }
         sh.recovery().check(Instant::now())?;
         if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, &mut cap, &target,
-            (cw, ch), generation, &mut source, &mut rect, awake)? {
+            (cw, ch), generation, &mut source, &mut rect, power)? {
             break;
         }
     }
@@ -720,7 +784,7 @@ fn new_encoder(w: u32, h: u32, fps: u32, cfg: &PipeConfig, quirks: &mut Quirks, 
 fn stream(
     cfg: PipeConfig,
     tx: &VideoTx,
-    sh: &PipeShared,
+    sh: &Arc<PipeShared>,
     info: &Notifications,
     quirks: &mut Quirks,
     auto: &mut AutoSize,
@@ -730,7 +794,7 @@ fn stream(
     generation: u64,
     source: &mut crate::monitors::Source,
     rect: &mut Rect,
-    awake: &mut Option<crate::power::DisplayAwakeGuard>,
+    power: &mut CapturePower,
 ) -> Result<Next> {
     let quality = {
         let g = sh.quality.lock().unwrap();
@@ -768,7 +832,9 @@ fn stream(
                 Target::Display(d) => Target::Display(*d),
                 Target::Window(id) => Target::Window(*id),
             };
-            *cap_slot = Some(Capture::start_until(t, want, sh)?);
+            let c = Capture::start_until(t, want, sh)?;
+            c.set_frame_waker(sh);
+            *cap_slot = Some(c);
         }
     }
     let cap = cap_slot.as_mut().expect("capture started above");
@@ -805,6 +871,7 @@ fn stream(
     let mut wake_checked = false;
     let mut refine_until: Option<Instant> = None;
     let mut tiny_run = 0u32;
+    let mut flat = FlatRefine::default();
     let mut refining = false;
     let mut refine_next: Option<Instant> = None;
     let mut refined = (0u32, 0usize, Instant::now());
@@ -819,11 +886,15 @@ fn stream(
         if !sh.output.permits(generation) {
             return Ok(Next::Capture);
         }
-        if sh.wait_paused(tx, generation, Some(cap), awake)? {
-            pending = None;
-            refine_until = None;
-            due = None;
-            continue;
+        match sh.wait_paused(tx, generation, Some(cap), power)? {
+            PauseStep::Active => {}
+            PauseStep::Release => return Ok(Next::Capture),
+            PauseStep::Waited => {
+                pending = None;
+                refine_until = None;
+                due = None;
+                continue;
+            }
         }
         sh.recovery().check(Instant::now())?;
         if crate::monitors::switch_pending(&sh.monitors) {
@@ -850,7 +921,7 @@ fn stream(
         if throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
             return Ok(Next::Picture);
         }
-        if checked.elapsed() >= Duration::from_millis(200) {
+        if checked.elapsed() >= SOURCE_CHECK {
             checked = Instant::now();
             crate::macsck::ensure_permission()?;
             if source.should_reopen(false)? {
@@ -883,9 +954,20 @@ fn stream(
         let next_slot = || due.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
         let refine_slot = || refine_next.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
         let slot = if pending.is_some() { next_slot() } else { next_slot().max(refine_slot()) };
-        let wait = capture_wait(pending.is_some(), refine_until.is_some(), since_new, slot);
-        let wait = if throttle > 0 { wait.min(Duration::from_millis(50)) } else { wait };
-        if cap.grab(sh.limit(wait))? {
+        // SCK frame/stop and controller notifications now share this wait. Some
+        // writers (e.g. RequestKeyframe) set only an atomic: bound the fallback
+        // by the next source/permission check, rather than polling at 20 Hz.
+        let maintenance = SOURCE_CHECK.saturating_sub(checked.elapsed());
+        let wait = if pending.is_none() && refine_until.is_none() { maintenance }
+            else { capture_wait(pending.is_some(), refine_until.is_some(), since_new, slot).min(maintenance) };
+        let got = wait_frame_or_control(sh, wait, || cap.grab(Duration::ZERO), || {
+            sh.stop.load(Ordering::Acquire) || !sh.output.permits(generation) || tx.is_paused()
+                || sh.quality_changed.load(Ordering::Acquire) || sh.target_window_changed.load(Ordering::Acquire)
+                || sh.throttle_fps.load(Ordering::Relaxed) != throttle
+                || (have_image && pending.is_none() && sh.want_key.load(Ordering::Relaxed))
+        })?;
+        if sh.stop.load(Ordering::Acquire) || !sh.output.permits(generation) || tx.is_paused() { continue; }
+        if got {
             pending = Some(cap.last.as_ref().map_or_else(macsys::host_time_ns, |f| f.at_ns));
             have_image = true;
             last_new_frame = Instant::now();
@@ -972,8 +1054,12 @@ fn stream(
             tiny_run = if refine_done(e.data.len(), budget) { tiny_run + 1 } else { 0 };
             refined.0 += 1;
             refined.1 += e.data.len();
+            let padded = flat.observe(enc.format, &e.data, budget, e.key);
             if tiny_run >= refine_tiny_run(fps) {
                 log_refined(&refined, "nothing left to add");
+                refine_until = None;
+            } else if padded {
+                log_refined(&refined, "the encoder pads instead of adding detail");
                 refine_until = None;
             }
         } else if !refine_done(e.data.len(), budget) {
@@ -982,6 +1068,7 @@ fn stream(
             }
             refine_until = Some(Instant::now() + REFINE);
             tiny_run = 0;
+            flat = FlatRefine::default();
         }
         let hevc = enc.format == Codec::Hevc;
         if !checked_444 && e.key {
@@ -1026,13 +1113,114 @@ fn stream(
     Ok(Next::Capture)
 }
 
+// VideoToolbox is not QSV: equally sized pictures alone are not evidence of
+// padding. Only cut a stable run short when its non-filler payload is tiny.
+#[derive(Default)]
+struct FlatRefine {
+    previous: usize,
+    count: u32,
+}
+
+impl FlatRefine {
+    fn observe(&mut self, codec: Codec, data: &[u8], budget: usize, key: bool) -> bool {
+        let flat = !key && refine_flat(data.len(), self.previous, budget);
+        self.previous = if key { 0 } else { data.len() };
+        let padded = flat && {
+            let filler: usize = crate::mf::nal_units(data).filter(|n| n.first().is_some_and(|&h| {
+                matches!((codec, codec.nal_type(h)), (Codec::H264, 12) | (Codec::Hevc, 38))
+            })).map(|n| n.len()).sum();
+            filler != 0 && refine_done(data.len().saturating_sub(filler), budget)
+        };
+        self.count = if padded { self.count.saturating_add(1) } else { 0 };
+        self.count >= REFINE_FLAT_RUN
+    }
+}
+
+// Both producers publish their state before taking pause_wake to notify. A
+// zero-time grab while holding that mutex closes the check-to-sleep race.
+fn wait_frame_or_control(sh: &PipeShared, wait: Duration,
+    mut take: impl FnMut() -> Result<bool>, control_ready: impl FnOnce() -> bool) -> Result<bool> {
+    let guard = sh.recovery();
+    if take()? { return Ok(true); }
+    let wait = guard.limit(wait);
+    if wait.is_zero() || control_ready() { return Ok(false); }
+    let (guard, _) = sh.pause_wake.1.wait_timeout(guard, wait).unwrap();
+    drop(guard);
+    take()
+}
+
 fn should_suppress_duplicate_keyframe(sent_info: bool, want_key: bool, key_frame_queued: bool) -> bool {
     sent_info && want_key && key_frame_queued
 }
 
 #[cfg(test)]
 mod tests {
-    use super::should_suppress_duplicate_keyframe;
+    use super::*;
+
+    #[test]
+    fn macpipeline_pause_grace_is_continuous_and_rearms_after_a_flutter() {
+        let t = Instant::now();
+        let mut r = Recovery::default();
+        r.pause(t);
+        r.pause(t + Duration::from_secs(1));
+        assert_eq!(pause_grace_left(r.paused_at, t + Duration::from_millis(1499)), Duration::from_millis(1));
+        assert!(pause_grace_left(r.paused_at, t + PAUSE_GRACE).is_zero());
+        r.resume(t + PAUSE_GRACE);
+        r.pause(t + Duration::from_secs(2));
+        assert_eq!(pause_grace_left(r.paused_at, t + Duration::from_secs(2)), PAUSE_GRACE);
+        assert!(pause_grace_left(r.paused_at, t + Duration::from_secs(10)).is_zero());
+        assert!(pause_grace_left(None, t).is_zero());
+        assert_eq!(paused_wait(Some(t), t, true), PausedWait::Grace(PAUSE_GRACE));
+        assert_eq!(paused_wait(Some(t), t + PAUSE_GRACE, true), PausedWait::Release);
+        assert_eq!(paused_wait(Some(t), t + PAUSE_GRACE, false), PausedWait::Park);
+    }
+
+    #[test]
+    fn macpipeline_idle_wait_observes_frames_controls_and_shutdown_without_polling() {
+        use std::sync::{atomic::AtomicBool, mpsc};
+        for is_frame in [false, true] {
+            let sh = PipeShared::default();
+            let ready = AtomicBool::new(false);
+            let (started, rx) = mpsc::channel();
+            std::thread::scope(|s| {
+                let waiter = s.spawn(|| {
+                    let mut started = Some(started);
+                    wait_frame_or_control(&sh, Duration::from_secs(10), || {
+                        if let Some(tx) = started.take() { tx.send(()).unwrap(); }
+                        Ok(is_frame && ready.load(Ordering::Acquire))
+                    }, || sh.stop.load(Ordering::Acquire)).unwrap()
+                });
+                rx.recv().unwrap();
+                let sent = Instant::now();
+                ready.store(true, Ordering::Release);
+                if !is_frame { sh.stop.store(true, Ordering::Release); }
+                sh.notify_wake();
+                assert_eq!(waiter.join().unwrap(), is_frame);
+                assert!(sent.elapsed() < Duration::from_secs(3));
+            });
+        }
+        let sh = PipeShared::default();
+        // A request already pending before the waiter starts cannot be lost.
+        assert!(!wait_frame_or_control(&sh, Duration::from_secs(10), || Ok(false), || true).unwrap());
+        assert!(wait_frame_or_control(&sh, Duration::ZERO, || Ok(true), || false).unwrap());
+    }
+
+    #[test]
+    fn macpipeline_flat_refine_needs_repeated_filler_not_just_equal_lengths() {
+        for (codec, slice, filler) in [(Codec::H264, 1, 12), (Codec::Hevc, 2, 76)] {
+            let mut flat = FlatRefine::default();
+            let frame = |header| {
+                let mut bytes = vec![0, 0, 0, 1, slice, 1, 0, 0, 0, 1, header];
+                bytes.resize(1500, 0xff);
+                bytes
+            };
+            for _ in 0..16 { assert!(!flat.observe(codec, &frame(slice), 4000, false)); }
+            for _ in 1..REFINE_FLAT_RUN { assert!(!flat.observe(codec, &frame(filler), 4000, false)); }
+            assert!(flat.observe(codec, &frame(filler), 4000, false));
+            assert!(!flat.observe(codec, &frame(filler), 4000, true));
+            assert!(!flat.observe(codec, &frame(filler), 4000, false));
+        }
+    }
 
     #[test]
     fn duplicate_keyframe_suppression_requires_sent_info() {
