@@ -1,63 +1,51 @@
-/// Pure state machine governing host-driven automatic relative mouse lock on iPad.
-/// Mirrors Android's AutoGameMousePolicy semantics:
-/// - Auto-locks when the host enters relative mouse mode and pointer lock is available.
-/// - Auto-unlocks when the host exits relative mouse mode, without disturbing a manual lock.
-/// - Suppresses re-locking after a user-initiated unlock (Esc / Unlock button) until the
-///   host exits and re-enters relative mode, the user manually locks, or the session resets.
+/// Host-driven capture and explicit iPad capture share a single UIKit pointer lock.
 struct AutoMouseLockPolicy: Equatable {
     enum Action: Equatable {
-        case none
-        case startAutoLock
-        case stopAutoLock
+        case none, startAutoLock, stopAutoLock, pauseManualLock, resumeManualLock
     }
 
     private(set) var hostRequested = false
     private(set) var isLocked = false
     private(set) var lockedAutomatically = false
     private(set) var suppressedUntilHostReleases = false
+    private(set) var manualPaused = false
+    private var manualSawHidden = false
 
-    mutating func onHostRelativeMouse(active: Bool, canAutoLock: Bool) -> Action {
-        if active {
-            hostRequested = true
-            if !isLocked && !suppressedUntilHostReleases && canAutoLock {
-                return .startAutoLock
+    mutating func onHostRelativeMouse(active: Bool, canAutoLock: Bool, cursorVisible: Bool = true) -> Action {
+        hostRequested = active
+        if !active { suppressedUntilHostReleases = false }
+        if isLocked {
+            if lockedAutomatically { return active ? .none : .stopAutoLock }
+            // Starting on an ordinary desktop must not immediately release a manual lock.
+            if !cursorVisible { manualSawHidden = true }
+            if !active && manualSawHidden && cursorVisible {
+                manualPaused = true
+                return .pauseManualLock
             }
             return .none
         }
-
-        hostRequested = false
-        suppressedUntilHostReleases = false
-        if isLocked && lockedAutomatically {
-            return .stopAutoLock
-        }
-        return .none
+        guard canAutoLock, !suppressedUntilHostReleases else { return .none }
+        if manualPaused && (active || !cursorVisible) { return .resumeManualLock }
+        return active ? .startAutoLock : .none
     }
 
-    mutating func didStartLock(automatic: Bool) {
+    mutating func didStartLock(automatic: Bool, cursorVisible: Bool = true) {
         isLocked = true
         lockedAutomatically = automatic
-        if !automatic {
-            suppressedUntilHostReleases = false
-        }
+        manualPaused = false
+        manualSawHidden = !automatic && !cursorVisible
+        if !automatic { suppressedUntilHostReleases = false }
     }
 
     mutating func didEndLock(userInitiated: Bool) {
         isLocked = false
         lockedAutomatically = false
+        manualSawHidden = false
         if userInitiated {
-            if hostRequested {
-                suppressedUntilHostReleases = true
-            }
-        } else {
-            hostRequested = false
-            suppressedUntilHostReleases = false
+            manualPaused = false
+            suppressedUntilHostReleases = hostRequested
         }
     }
 
-    mutating func reset() {
-        hostRequested = false
-        isLocked = false
-        lockedAutomatically = false
-        suppressedUntilHostReleases = false
-    }
+    mutating func reset() { self = Self() }
 }

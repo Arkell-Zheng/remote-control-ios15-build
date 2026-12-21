@@ -74,6 +74,39 @@ final class Sync137ParityTests: XCTestCase {
         XCTAssertTrue(policy.isLocked)
     }
 
+    func testManualLockPausesOnlyAfterHiddenCursorReturnsAndResumesOnHide() {
+        var policy = AutoMouseLockPolicy()
+        policy.didStartLock(automatic: false)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: false, canAutoLock: false), .none)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: true, canAutoLock: false, cursorVisible: false), .none)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: true, canAutoLock: false, cursorVisible: true), .none)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: false, canAutoLock: false, cursorVisible: true), .pauseManualLock)
+        policy.didEndLock(userInitiated: false)
+        XCTAssertTrue(policy.manualPaused)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: false, canAutoLock: true), .none)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: false, canAutoLock: false, cursorVisible: false), .none)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: false, canAutoLock: true, cursorVisible: false), .resumeManualLock)
+        policy.didStartLock(automatic: false, cursorVisible: false)
+        XCTAssertFalse(policy.manualPaused)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: false, canAutoLock: false), .pauseManualLock)
+        policy.didEndLock(userInitiated: false)
+        policy.didEndLock(userInitiated: true)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: false, canAutoLock: true, cursorVisible: false), .none)
+    }
+
+    func testCaptureCancellationDoesNotRearmUntilHostExits() {
+        var policy = AutoMouseLockPolicy()
+        XCTAssertEqual(Scan.forHIDUsage(0x29), Scan.esc)
+        policy.didStartLock(automatic: false, cursorVisible: false)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: true, canAutoLock: false), .none)
+        policy.didEndLock(userInitiated: true)
+        XCTAssertFalse(policy.manualPaused)
+        XCTAssertEqual(policy.onHostRelativeMouse(active: true, canAutoLock: true, cursorVisible: false), .none)
+        policy.reset()
+        XCTAssertEqual(policy, AutoMouseLockPolicy())
+        XCTAssertEqual(policy.onHostRelativeMouse(active: true, canAutoLock: true), .startAutoLock)
+    }
+
     // MARK: - AutoUnlockPolicy
 
     func testAutoUnlockPolicyTriggersOncePerLockCycle() {
@@ -93,14 +126,22 @@ final class Sync137ParityTests: XCTestCase {
     }
 
     func testAutoUnlockFailureMessages() {
-        XCTAssertFalse(AutoUnlockPolicy.failureMessage(reason: 2, isEnglish: false).isEmpty)
-        XCTAssertTrue(AutoUnlockPolicy.failureMessage(reason: 2, isEnglish: true).contains("disabled"))
+        XCTAssertTrue(AutoUnlockPolicy.failureMessage(reason: 2, isEnglish: false).contains("后台服务"))
+        XCTAssertTrue(AutoUnlockPolicy.failureMessage(reason: 2, isEnglish: true).contains("background service"))
         XCTAssertTrue(AutoUnlockPolicy.failureMessage(reason: 3, isEnglish: true).contains("rate-limited"))
         XCTAssertTrue(AutoUnlockPolicy.failureMessage(reason: 4, isEnglish: true).contains("time"))
         XCTAssertTrue(AutoUnlockPolicy.failureMessage(reason: 5, isEnglish: true).contains("PIN"))
     }
 
     // MARK: - VpnRouteClassifier & DoctorReportAdapter
+
+    func testVpnWarningOnlyWhileWaitingForDirectOrOnSlowRelay() {
+        XCTAssertTrue(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, path: "public", rttMs: 0))
+        XCTAssertTrue(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, path: "relay", rttMs: 150))
+        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, path: "relay", rttMs: 149))
+        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, path: "direct", rttMs: 250))
+        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: false, path: "public", rttMs: 200))
+    }
 
     func testVpnRouteClassifierDetectsTunnelInterfacesAndDefaultRoute() {
         XCTAssertTrue(VpnRouteClassifier.isTunnelInterfaceName("utun3"))

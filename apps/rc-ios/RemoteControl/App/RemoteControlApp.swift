@@ -1,3 +1,4 @@
+import CoreSpotlight
 import SwiftUI
 import UIKit
 
@@ -5,6 +6,7 @@ import UIKit
 struct RemoteControlApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
+    @StateObject private var shortcutInbox = ShortcutInbox.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -38,7 +40,17 @@ struct RemoteControlApp: App {
             )) {
                 CreateVirtualDisplaySheet(model: model)
             }
-            .onAppear { model.start() }
+            .onAppear {
+                model.start()
+                model.setShortcutForeground(scenePhase == .active)
+                consumeShortcut()
+            }
+            .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                guard let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
+                      let request = ShortcutLaunchRequest(identifier: id) else { return }
+                model.enqueueShortcutLaunch(request)
+            }
+            .onChange(of: shortcutInbox.request) { _ in consumeShortcut() }
             .onChange(of: model.layer) { layer in
                 if layer == .devices { model.unlockOrientation() }
                 // The layers swap in place, without navigation: tell VoiceOver the screen changed.
@@ -53,6 +65,13 @@ struct RemoteControlApp: App {
             case .background: model.didEnterBackground()
             default: break
             }
+            model.setShortcutForeground(phase == .active)
         }
+    }
+
+    private func consumeShortcut() {
+        guard let request = shortcutInbox.request else { return }
+        shortcutInbox.request = nil
+        model.enqueueShortcutLaunch(request)
     }
 }

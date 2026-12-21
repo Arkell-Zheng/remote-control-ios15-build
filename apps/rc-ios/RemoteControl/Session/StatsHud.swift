@@ -4,6 +4,7 @@ import SwiftUI
 /// A dark fill rather than glass, since it is read-only status and never touched.
 struct StatsHud: View {
     @ObservedObject var telemetry: SessionTelemetry
+    let isEnglish: Bool
     private var stats: LiveStats { telemetry.stats }
 
     var body: some View {
@@ -18,15 +19,17 @@ struct StatsHud: View {
 
     private var summary: String {
         var parts = ["\(stats.fps) fps", "\(stats.rttMs) ms"]
-        if !stats.pathLabel.isEmpty { parts.append(stats.pathLabel) }
+        let path = stats.pathLabel(isEnglish: isEnglish)
+        if !path.isEmpty { parts.append(path) }
         if telemetry.isVpnDegraded { parts.append("VPN") }
         return parts.joined(separator: " · ")
     }
 
     private var spokenSummary: String {
-        var parts = ["帧率 \(stats.fps)", "延迟 \(stats.rttMs) 毫秒"]
-        if !stats.pathLabel.isEmpty { parts.append(stats.pathLabel) }
-        if telemetry.isVpnDegraded { parts.append("已开启 VPN") }
-        return parts.joined(separator: "，")
+        var parts = isEnglish ? ["\(stats.fps) frames per second", "\(stats.rttMs) milliseconds"] : ["帧率 \(stats.fps)", "延迟 \(stats.rttMs) 毫秒"]
+        let path = stats.pathLabel(isEnglish: isEnglish)
+        if !path.isEmpty { parts.append(path) }
+        if telemetry.isVpnDegraded { parts.append(isEnglish ? "VPN active" : "已开启 VPN") }
+        return parts.joined(separator: isEnglish ? ", " : "，")
     }
 }

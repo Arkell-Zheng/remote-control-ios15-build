@@ -39,7 +39,7 @@ struct AutoUnlockPolicy: Equatable {
     static func failureMessage(reason: UInt8, isEnglish: Bool) -> String {
         switch reason {
         case 2: // UNLOCK_DISABLED
-            return isEnglish ? "Remote auto-unlock is disabled on host" : "被控端未开启允许远程自动解锁"
+            return isEnglish ? "Remote unlock unavailable. Check the Windows background service and session permissions." : "无法远程解锁，请检查 Windows 后台服务和会话权限。"
         case 3: // UNLOCK_RATE_LIMITED
             return isEnglish ? "Unlock rate-limited, try again shortly" : "解锁尝试过于频繁，请稍后重试"
         case 4: // UNLOCK_CURTAIN_TIMEOUT

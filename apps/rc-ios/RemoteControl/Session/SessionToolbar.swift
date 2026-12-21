@@ -204,7 +204,7 @@ struct SessionToolbar: View {
                     let sub = RunningWindowItem.cleanSubtitle(title: w.title, appName: w.appName)
                     if !sub.isEmpty { Text(sub) }
                 }
-                SessionOptionsReadout(streamSize: model.streamSize, telemetry: model.telemetry)
+                SessionOptionsReadout(streamSize: model.streamSize, telemetry: model.telemetry, isEnglish: model.isEnglish)
             }
             if model.phase == .connected || model.hasNoDisplay {
                 SessionMonitorSection(model: model, onSelect: hideOptions, onCreate: createDisplay)
@@ -217,14 +217,21 @@ struct SessionToolbar: View {
             }
             if UIDevice.current.userInterfaceIdiom == .pad, isStreaming {
                 Section {
-                    Button {
-                        lockMouseAfterDismiss = true
-                        hideOptions()
-                    } label: {
-                        Label(model.tr("锁定外接鼠标", "Lock External Mouse"), systemImage: "computermouse")
+                    if screen.mouseLockPaused {
+                        Button(action: screen.cancelPausedMouseLock) {
+                            Label(model.tr("取消鼠标自动恢复", "Cancel Mouse Lock Resume"), systemImage: "lock.open")
+                        }
+                    } else {
+                        Button {
+                            lockMouseAfterDismiss = true
+                            hideOptions()
+                        } label: {
+                            Label(model.tr("锁定外接鼠标", "Lock External Mouse"), systemImage: "computermouse")
+                        }
                     }
                 } footer: {
-                    Text(model.tr("发送相对位移，不受屏幕边缘限制。按 Esc 或轻点解锁按钮退出。", "Send relative movement without screen edges. Press Esc or tap Unlock Mouse to exit."))
+                    Text(model.tr("短按 Esc 发送到电脑，长按 1 秒或轻点「解锁鼠标」退出锁定。游戏光标重新出现时会暂停手动锁定。",
+                                  "Tap Esc to send it to the computer. Hold for 1 second or tap Unlock Mouse to release. Manual capture pauses when the game cursor returns."))
                 }
             }
             if model.phase == .connected {
@@ -447,13 +454,14 @@ private struct ZoomResetControl: View {
 private struct SessionOptionsReadout: View {
     let streamSize: CGSize
     @ObservedObject var telemetry: SessionTelemetry
+    let isEnglish: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("\(Int(streamSize.width))×\(Int(streamSize.height))")
             Text(metricsLine)
             if telemetry.isVpnDegraded {
-                Text("检测到系统 VPN，请在代理 App 中将中转域名设为 DIRECT 或切到规则模式")
+                Text(isEnglish ? "VPN detected. Set relay domains to DIRECT in your proxy app or use rule mode." : "检测到系统 VPN，请在代理 App 中将中转域名设为 DIRECT 或切到规则模式")
                     .font(.caption2)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -468,7 +476,8 @@ private struct SessionOptionsReadout: View {
     private var metricsLine: String {
         let stats = telemetry.stats
         var parts = ["\(stats.fps)\u{00A0}fps", "\(stats.rttMs)\u{00A0}ms"]
-        if !stats.pathLabel.isEmpty { parts.append(stats.pathLabel) }
+        let path = stats.pathLabel(isEnglish: isEnglish)
+        if !path.isEmpty { parts.append(path) }
         return parts.joined(separator: " · ")
     }
 }

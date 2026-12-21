@@ -718,8 +718,8 @@ struct AutoUnlockSettingsSection: View {
             Text(model.tr("自动解锁", "Auto-Unlock"))
         } footer: {
             Text(model.tr(
-                "仅保存在本机钥匙串中（不随 iCloud 备份）。需在被控端开启允许远程自动解锁。",
-                "Stored only in this device's Keychain (excluded from iCloud backups). Remote auto-unlock must also be enabled on the host."
+                "凭据仅保存在本机钥匙串中，不随 iCloud 备份。Windows 主机需安装后台服务，并授予此会话隐私控制权限。",
+                "Credentials stay in this device’s Keychain and are excluded from iCloud backups. The Windows host needs the background service and must allow privacy controls for this session."
             ))
         }
         .sheet(item: $editingDevice) { device in

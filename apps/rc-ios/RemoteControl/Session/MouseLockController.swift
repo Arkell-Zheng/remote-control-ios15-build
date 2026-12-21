@@ -10,8 +10,24 @@ final class MouseLockController: UIViewController {
     private var capture: RelativeMouseInput?
     private var requesting = true
     private var timeout: DispatchWorkItem?
+    private var escapeHold: DispatchWorkItem?
     private let isCurrentSession: () -> Bool
     var didFinish: (_ userInitiated: Bool) -> Void = { _ in }
+
+    func beginEscapeHold() {
+        guard requesting, escapeHold == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.requesting, self.isCurrentSession() else { return }
+            self.stop(userInitiated: true)
+        }
+        escapeHold = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    func endEscapeHold() {
+        escapeHold?.cancel()
+        escapeHold = nil
+    }
 
     init(
         screen: RemoteScreenView,
@@ -118,6 +134,7 @@ final class MouseLockController: UIViewController {
     private func finishCapture(userInitiated: Bool) {
         guard requesting else { return }
         requesting = false
+        endEscapeHold()
         timeout?.cancel()
         NotificationCenter.default.removeObserver(self)
         capture?.stop(releaseButtons: isCurrentSession())
@@ -131,15 +148,16 @@ final class MouseLockController: UIViewController {
         finishCapture(userInitiated: false)
     }
 
-    // Esc 留在本地用于解锁，其余键沿用普通会话的扫描码、组合键和连发逻辑。
+    // Let the screen handle the whole batch, including modifiers and the Esc hold timer.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if presses.contains(where: { $0.key?.keyCode == .keyboardEscape }) { stop(userInitiated: true); return }
         if maySend { screen?.pressesBegan(presses, with: event) }
     }
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if presses.contains(where: { $0.key?.keyCode == .keyboardEscape }) { endEscapeHold() }
         if maySend { screen?.pressesEnded(presses, with: event) }
     }
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if presses.contains(where: { $0.key?.keyCode == .keyboardEscape }) { endEscapeHold() }
         if maySend { screen?.pressesCancelled(presses, with: event) }
     }
 }

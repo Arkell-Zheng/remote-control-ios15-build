@@ -65,6 +65,9 @@ struct SessionMonitorSection: View {
         if let dpiMonitor = activeDpiMonitor {
             dpiScalingSection(for: dpiMonitor)
         }
+        if let record = model.shortcutCatalog.computers.first(where: { $0.host == model.activeDevice?.id }) {
+            shortcutSection(for: record)
+        }
         Section {
             Button(action: model.togglePrivacyScreen) {
                 HStack(spacing: Theme.Spacing.m) {
@@ -104,10 +107,7 @@ struct SessionMonitorSection: View {
                     }
                 }
             }
-            .disabled(
-                model.pendingPrivacy != nil
-                    || (!model.canTogglePrivacy && !needsVirtualDriverForPrivacy)
-            )
+            .disabled(model.pendingPrivacy != nil || !model.canTogglePrivacy)
 
             if !model.hostMac {
                 VStack(alignment: .leading, spacing: Theme.Spacing.s) {
@@ -153,6 +153,7 @@ struct SessionMonitorSection: View {
             ) {
                 Label(model.tr("连接时自动开启隐私屏", "Auto-Enable Privacy Screen on Connect"), systemImage: "lock.display")
             }
+            .disabled(!model.privacyAllowed)
 
             Toggle(
                 isOn: Binding(
@@ -162,7 +163,7 @@ struct SessionMonitorSection: View {
             ) {
                 Label(model.tr("断开连接时自动锁屏", "Lock on Disconnect"), systemImage: "lock.fill")
             }
-            .disabled(model.privacyScreen || model.phase != .connected)
+            .disabled(!model.privacyAllowed || model.privacyScreen || model.phase != .connected)
 
             if model.remoteLocked && model.remoteCanUnlock {
                 Button(action: model.triggerManualUnlock) {
@@ -252,6 +253,27 @@ struct SessionMonitorSection: View {
         .disabled(model.phase != .connected)
     }
 
+    private func shortcutSection(for record: ShortcutComputerRecord) -> some View {
+        let available = model.monitors.filter { ShortcutWorkspace.monitor($0.displayID, in: model.monitors) != nil }
+        return Section {
+            Picker(model.tr("快捷入口默认显示器", "Shortcut Display"), selection: Binding(
+                get: { record.defaultDisplay ?? "" },
+                set: { model.setShortcutDefault($0.isEmpty ? nil : $0) }
+            )) {
+                Text(model.tr("跟随电脑主屏", "Host Primary Display")).tag("")
+                if let id = record.defaultDisplay, !available.contains(where: { $0.displayID == id }) {
+                    Text(model.tr("上次选择的显示器（不可用）", "Previous Display (Unavailable)")).tag(id)
+                }
+                ForEach(available) { monitor in
+                    Text(monitor.title).tag(monitor.displayID)
+                }
+            }
+        } footer: {
+            Text(model.tr("供 Siri、聚焦搜索与快捷指令打开电脑时使用，不会切换当前画面。",
+                          "Used when opening this computer from Siri, Spotlight or Shortcuts. This does not switch the current display."))
+        }
+    }
+
     private var displayedPrivacyOverlay: Bool {
         model.privacyScreen ? !model.privacyPhysical : model.vdisplayPreferences.privacyOverlay
     }
@@ -261,6 +283,9 @@ struct SessionMonitorSection: View {
     }
 
     private var privacyToggleSubtitle: String {
+        if !model.privacyAllowed && !model.privacyScreen {
+            return model.tr("当前会话没有隐私控制权限", "Privacy controls are unavailable for this session")
+        }
         if model.privacyScreen {
             return model.privacyPhysical
                 ? model.tr("点击恢复电脑物理屏幕", "Tap to restore host physical displays")
@@ -300,8 +325,8 @@ struct SessionMonitorSection: View {
             )
         }
         return model.tr(
-            "开启后隐藏电脑物理屏幕，仅在本设备显示，断开连接后自动恢复。",
-            "Hides the host's physical screens while connected and restores them automatically on disconnect."
+            "开启隐私屏后，断开连接时电脑会自动锁屏，再恢复显示。",
+            "While Privacy Screen is on, the computer locks before restoring its displays on disconnect."
         )
     }
 }
@@ -339,7 +364,7 @@ private struct PrivacyModeSegmentedControl: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .foregroundStyle(selected ? Color.accentColor : .secondary)
-                .frame(maxWidth: .infinity, minHeight: 36)
+                .frame(maxWidth: .infinity, minHeight: Theme.Size.hit)
                 .background {
                     if selected {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
