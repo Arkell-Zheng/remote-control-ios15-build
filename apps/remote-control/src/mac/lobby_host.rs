@@ -13,6 +13,10 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use egui::{Color32, ViewportId, epaint};
 use egui_wgpu::wgpu;
+use objc2::{rc::Retained, runtime::AnyObject};
+use objc2_app_kit::{NSView, NSWindow, NSWindowOcclusionState};
+use objc2_foundation::NSNotificationCenter;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -143,6 +147,7 @@ enum UserEvent {
     RequestRepaint { when: Instant },
     Tray(tray::Cmd),
     LobbyRestored,
+    ScreenStateChanged,
     Refresh,
 }
 
@@ -164,6 +169,7 @@ fn winit_theme() -> Theme {
 }
 
 struct Gpu {
+    instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -198,7 +204,7 @@ impl Gpu {
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
         let renderer = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
-        Ok(Gpu { surface, device, queue, config, renderer })
+        Ok(Gpu { instance, surface, device, queue, config, renderer })
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -210,26 +216,38 @@ impl Gpu {
         self.surface.configure(&self.device, &self.config);
     }
 
-    fn paint(&mut self, clear: [f32; 4], ppp: f32, textures: &egui::TexturesDelta, prims: &[epaint::ClippedPrimitive]) {
+    /// Returns true only if a transient surface failure needs another frame.
+    fn paint(&mut self, window: &Arc<Window>, clear: [f32; 4], ppp: f32, textures: &egui::TexturesDelta, prims: &[epaint::ClippedPrimitive]) -> bool {
         // Textures first, also when no frame can be drawn now (hidden,
         // occluded): egui sends each full upload only once.
         for (id, delta) in &textures.set {
             self.renderer.update_texture(&self.device, &self.queue, *id, delta);
         }
         let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Ok(t),
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                None
+                Err(true)
             }
-            _ => None,
+            wgpu::CurrentSurfaceTexture::Lost => {
+                // Reconfiguring a lost surface is not sufficient; keep the device and its textures.
+                if let Ok(surface) = self.instance.create_surface(window.clone()) {
+                    surface.configure(&self.device, &self.config);
+                    self.surface = surface;
+                }
+                Err(true)
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => Err(true),
+            _ => Err(false), // Occlusion waits for a window event; validation is not transient.
         };
-        let Some(frame) = frame else {
-            for id in &textures.free {
-                self.renderer.free_texture(id);
+        let frame = match frame {
+            Ok(t) => t,
+            Err(retry) => {
+                for id in &textures.free {
+                    self.renderer.free_texture(id);
+                }
+                return retry;
             }
-            // The next frame draws everything again.
-            return;
         };
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [self.config.width, self.config.height], pixels_per_point: ppp };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -265,6 +283,7 @@ impl Gpu {
         for id in &textures.free {
             self.renderer.free_texture(id);
         }
+        false
     }
 }
 
@@ -294,12 +313,46 @@ fn paint_ambient(ctx: &egui::Context, bg: &BgAmbient) {
     ctx.layer_painter(egui::LayerId::background()).add(egui::Shape::mesh(mesh));
 }
 
+fn native_window(window: &Window) -> Result<Retained<NSWindow>> {
+    let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
+        return Err(anyhow!("expected an AppKit lobby window"));
+    };
+    // winit owns this content view; only borrow it on its window's main thread.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    view.window().context("lobby content view has no window")
+}
+
+fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
+    now.checked_add(delay)
+}
+
+fn repaint_wait(drawable: bool, next: &mut Option<Instant>, now: Instant) -> (ControlFlow, bool) {
+    match *next {
+        Some(at) if drawable && at > now => (ControlFlow::WaitUntil(at), false),
+        _ => (ControlFlow::Wait, next.take().is_some() && drawable),
+    }
+}
+
+fn surface_retry_delay(failures: &mut u8, retry: bool) -> Option<Duration> {
+    if !retry {
+        *failures = 0;
+        return None;
+    }
+    // A transient failure must recover even when egui has no pending deadline.
+    let delay = Duration::from_millis(50 << *failures);
+    *failures = (*failures + 1).min(5);
+    Some(delay)
+}
+
 struct ActiveHost<A: LobbyApp> {
+    _observers: Vec<Observer>,
+    native: Retained<NSWindow>,
     window: Arc<Window>,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     viewport_info: egui::ViewportInfo,
     gpu: Gpu,
+    surface_failures: u8,
     app: A,
     next_repaint: Option<Instant>,
     modifiers: ModifiersState,
@@ -314,8 +367,13 @@ impl<A: LobbyApp> ActiveHost<A> {
         });
     }
 
-    fn drawable(&self) -> bool {
+    fn shown(&self) -> bool {
         self.window.is_visible().unwrap_or(true) && !self.window.is_minimized().unwrap_or(false)
+    }
+
+    fn drawable(&self) -> bool {
+        self.shown() && self.native.occlusionState().contains(NSWindowOcclusionState::Visible)
+            && !crate::desktop::screen_locked()
     }
 
     fn paste_text(&mut self) {
@@ -382,12 +440,13 @@ impl<A: LobbyApp> ActiveHost<A> {
         let ppp = full_output.pixels_per_point;
         let prims = self.egui_ctx.tessellate(full_output.shapes, ppp);
         let clear = if bg.solid { [bg.base[0], bg.base[1], bg.base[2], 1.0] } else { self.app.clear_color() };
-        self.gpu.paint(clear, ppp, &full_output.textures_delta, &prims);
+        let retry = self.gpu.paint(&self.window, clear, ppp, &full_output.textures_delta, &prims);
+        if let Some(delay) = surface_retry_delay(&mut self.surface_failures, retry) {
+            repaint_delay = repaint_delay.min(delay);
+        }
 
-        if repaint_delay == Duration::ZERO {
-            self.schedule_repaint(Instant::now());
-        } else if repaint_delay < Duration::from_secs(3600) {
-            self.schedule_repaint(Instant::now() + repaint_delay);
+        if let Some(when) = repaint_deadline(Instant::now(), repaint_delay) {
+            self.schedule_repaint(when);
         }
     }
 
@@ -395,7 +454,7 @@ impl<A: LobbyApp> ActiveHost<A> {
         tray::set_group_minimized(minimize);
         if minimize {
             // A manual Dock restore in one viewer doesn't restore its peers.
-            if self.drawable() {
+            if self.shown() {
                 self.restore_lobby = true;
                 self.app.on_focus_lost();
                 self.window.set_minimized(true);
@@ -426,19 +485,31 @@ fn activate_app() {
     }
 }
 
+struct Observer {
+    center: Retained<NSNotificationCenter>,
+    token: Retained<AnyObject>,
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        unsafe { self.center.removeObserver(&self.token) };
+    }
+}
+
 /// Clicking the Dock icon while the window is hidden shows it again: the app
 /// becomes active then (winit does not pass `applicationShouldHandleReopen`).
 /// Manually restoring a boss-minimized lobby window from the Dock also clears
 /// the group-minimized toggle without restoring minimized viewers.
-fn watch_activation(proxy: EventLoopProxy<UserEvent>) {
-    use objc2_foundation::{NSNotification, NSNotificationCenter, NSString};
+fn watch_activation(native: &NSWindow, proxy: EventLoopProxy<UserEvent>) -> Vec<Observer> {
+    use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSString};
     let active_block = block2::RcBlock::new(|_n: std::ptr::NonNull<NSNotification>| {
         if !tray::want_visible() {
             tray::show();
         }
     });
+    let restore_proxy = proxy.clone();
     let restore_block = block2::RcBlock::new(move |_n: std::ptr::NonNull<NSNotification>| {
-        let _ = proxy.send_event(UserEvent::LobbyRestored);
+        let _ = restore_proxy.send_event(UserEvent::LobbyRestored);
     });
     let center = NSNotificationCenter::defaultCenter();
     let active_token = unsafe {
@@ -452,13 +523,30 @@ fn watch_activation(proxy: EventLoopProxy<UserEvent>) {
     let restore_token = unsafe {
         center.addObserverForName_object_queue_usingBlock(
             Some(&NSString::from_str("NSWindowDidDeminiaturizeNotification")),
-            None,
+            Some(native),
             None,
             &restore_block,
         )
     };
-    std::mem::forget(active_token);
-    std::mem::forget(restore_token);
+    let mut observers = vec![
+        Observer { center: center.clone(), token: active_token.into() },
+        Observer { center, token: restore_token.into() },
+    ];
+    // Window occlusion notifications arrive via winit's WindowEvent::Occluded.
+    // An unlock need not change occlusion or application focus.
+    let distributed = NSDistributedNotificationCenter::defaultCenter().into_super();
+    let screen_block = block2::RcBlock::new(move |_n: std::ptr::NonNull<NSNotification>| {
+        let _ = proxy.send_event(UserEvent::ScreenStateChanged);
+    });
+    for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
+        let token = unsafe {
+            distributed.addObserverForName_object_queue_usingBlock(
+                Some(&NSString::from_str(name)), None, None, &screen_block,
+            )
+        };
+        observers.push(Observer { center: distributed.clone(), token: token.into() });
+    }
+    observers
 }
 
 struct Runner<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> {
@@ -486,8 +574,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
         let egui_ctx = egui::Context::default();
         let proxy = self.proxy.clone();
         egui_ctx.set_request_repaint_callback(move |info| {
-            let when = Instant::now().checked_add(info.delay).unwrap_or_else(Instant::now);
-            let _ = proxy.send_event(UserEvent::RequestRepaint { when });
+            if let Some(when) = repaint_deadline(Instant::now(), info.delay) {
+                let _ = proxy.send_event(UserEvent::RequestRepaint { when });
+            }
         });
         let max_side = gpu.device.limits().max_texture_dimension_2d as usize;
         let egui_state = egui_winit::State::new(
@@ -507,21 +596,21 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
         if let Some(mtm) = objc2::MainThreadMarker::new() {
             tray::install(mtm);
         }
-        watch_activation(self.proxy.clone());
-
+        let native = native_window(&window)?;
         let mut host = ActiveHost {
+            _observers: watch_activation(&native, self.proxy.clone()),
+            native,
             window,
             egui_ctx,
             egui_state,
             viewport_info,
             gpu,
+            surface_failures: 0,
             app,
             next_repaint: None,
             modifiers: ModifiersState::empty(),
             restore_lobby: false,
         };
-        // The first frame while hidden, so the window appears already drawn.
-        host.paint(event_loop);
         if !self.cfg.hidden || tray::want_visible() {
             host.show();
         }
@@ -563,6 +652,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 tray::viewer_restored();
                 host.window.request_redraw();
             }
+            UserEvent::ScreenStateChanged => host.schedule_repaint(Instant::now()),
             UserEvent::Tray(tray::Cmd::Restore) => host.set_group_minimized(false),
             UserEvent::Refresh => {
                 host.window.set_theme(Some(winit_theme()));
@@ -579,7 +669,14 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
             WindowEvent::CloseRequested => host.app.on_close(&host.egui_ctx),
             WindowEvent::RedrawRequested => {
                 host.next_repaint = None;
-                host.paint(event_loop);
+                if host.drawable() {
+                    host.paint(event_loop);
+                }
+            }
+            // winit forwards windowDidChangeOcclusionState: from this window's delegate.
+            WindowEvent::Occluded(occluded) => {
+                let _ = host.egui_state.on_window_event(&host.window, &event);
+                host.next_repaint = (!occluded).then(Instant::now);
             }
             WindowEvent::ModifiersChanged(m) => {
                 host.modifiers = m.state();
@@ -648,19 +745,13 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
         let Some(host) = self.host.as_mut() else {
             return;
         };
-        tray::set_drawable(host.drawable());
-        if let Some(when) = host.next_repaint
-            && when <= Instant::now()
-        {
-            host.next_repaint = None;
-            if host.drawable() {
-                host.window.request_redraw();
-            }
+        let drawable = host.drawable();
+        tray::set_drawable(drawable);
+        let (flow, redraw) = repaint_wait(drawable, &mut host.next_repaint, Instant::now());
+        if redraw {
+            host.window.request_redraw();
         }
-        event_loop.set_control_flow(match host.next_repaint {
-            Some(when) => ControlFlow::WaitUntil(when),
-            None => ControlFlow::Wait,
-        });
+        event_loop.set_control_flow(flow);
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -671,6 +762,42 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
         }
         // ⌘Q (the app menu's Quit): end the sessions with a reason first.
         tray::quit();
+    }
+}
+
+#[cfg(test)]
+mod lobby_repaint_tests {
+    use super::*;
+
+    #[test]
+    fn overflow_does_not_schedule_a_frame() {
+        let now = Instant::now();
+        assert_eq!(repaint_deadline(now, Duration::MAX), None);
+        assert_eq!(repaint_deadline(now, Duration::ZERO), Some(now));
+    }
+
+    #[test]
+    fn transient_surface_failure_provides_its_own_deadline() {
+        let mut failures = 0;
+        for ms in [50, 100, 200, 400, 800, 1600, 1600] {
+            assert_eq!(surface_retry_delay(&mut failures, true), Some(Duration::from_millis(ms)));
+        }
+        assert_eq!(surface_retry_delay(&mut failures, false), None);
+        assert_eq!(surface_retry_delay(&mut failures, true), Some(Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn hidden_discards_deadlines_and_restore_can_redraw_immediately() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(3);
+        let mut next = Some(later);
+        assert_eq!(repaint_wait(true, &mut next, now), (ControlFlow::WaitUntil(later), false));
+        assert_eq!(repaint_wait(false, &mut next, now), (ControlFlow::Wait, false));
+        assert!(next.is_none());
+        assert_eq!(repaint_wait(true, &mut next, now), (ControlFlow::Wait, false));
+        next = Some(now);
+        assert_eq!(repaint_wait(true, &mut next, now), (ControlFlow::Wait, true));
+        assert!(next.is_none());
     }
 }
 

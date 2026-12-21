@@ -2013,7 +2013,7 @@ impl VirtualDisplayManager {
         }
     }
 
-    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str, to_name: &str) {
         if from == to {
             return;
         }
@@ -2021,10 +2021,11 @@ impl VirtualDisplayManager {
             let _op = self.inner.op_lock.lock().unwrap();
             let mut st = self.inner.state.lock().unwrap();
             st.desired.virtuals.iter_mut().fold(false, |acc, d| {
-                if let DisplaySource::Remote { peer_id, .. } = &mut d.source
+                if let DisplaySource::Remote { peer_id, peer_name } = &mut d.source
                     && peer_id == from
                 {
                     *peer_id = to.to_owned();
+                    *peer_name = to_name.to_owned();
                     if d.kind != DisplayKind::Persistent {
                         d.expires_at = None;
                     }

@@ -46,6 +46,7 @@ const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const K_CG_MOUSE_EVENT_PRESSURE: u32 = 2;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 
+const FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
 const FLAG_SHIFT: u64 = 0x0002_0000;
 const FLAG_CONTROL: u64 = 0x0004_0000;
 const FLAG_ALTERNATE: u64 = 0x0008_0000;
@@ -53,7 +54,7 @@ const FLAG_COMMAND: u64 = 0x0010_0000;
 const FLAG_NUMERIC_PAD: u64 = 0x0020_0000;
 const FLAG_SECONDARY_FN: u64 = 0x0080_0000;
 /// The modifier flags, with the left / right ones a keyboard sets as well.
-const MODIFIER_FLAGS: u64 = 0x00FF_0000 | 0x207F;
+const MODIFIER_FLAGS: u64 = 0x00FE_0000 | 0x207F; // Keep the local AlphaShift (Caps Lock) state.
 
 /// How long a modifier is held before the next key goes down. A shortcut sent
 /// from a menu (or Force Quit for Ctrl+Alt+Del) arrives all at once, and macOS
@@ -76,6 +77,7 @@ unsafe extern "C" {
     fn CGEventSetDoubleValueField(e: CGEventRef, field: u32, v: f64);
     fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
     fn CGEventPost(tap: u32, e: CGEventRef);
+    fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGCursorIsVisible() -> u32;
 }
 
@@ -159,14 +161,18 @@ fn post(e: CGEventRef) {
 
 /// The pointer's place on the desktop, in points.
 pub fn cursor_location() -> (f64, f64) {
+    checked_cursor_location().unwrap_or((0.0, 0.0))
+}
+
+fn checked_cursor_location() -> Option<(f64, f64)> {
     unsafe {
         let e = CGEventCreate(std::ptr::null_mut());
         if e.is_null() {
-            return (0.0, 0.0);
+            return None;
         }
         let p = CGEventGetLocation(e);
         CFRelease(e);
-        (p.x, p.y)
+        (p.x.is_finite() && p.y.is_finite()).then_some((p.x, p.y))
     }
 }
 
@@ -353,7 +359,7 @@ fn key_flags(mac_key: u16) -> u64 {
     match mac_key {
         0x7B..=0x7E => FLAG_NUMERIC_PAD | FLAG_SECONDARY_FN,
         0x72..=0x79 => FLAG_SECONDARY_FN,
-        0x41 | 0x43 | 0x45 | 0x47 | 0x4B | 0x4C | 0x4E | 0x51..=0x5C => FLAG_NUMERIC_PAD,
+        0x41 | 0x43 | 0x45 | 0x47 | 0x4B | 0x4C | 0x4E | 0x51..=0x59 | 0x5B..=0x5C => FLAG_NUMERIC_PAD,
         _ => 0,
     }
 }
@@ -506,22 +512,17 @@ impl Injector {
     }
 
     pub fn move_delta(&mut self, dx: i16, dy: i16) {
-        let (cx, cy) = cursor_location();
-        let d = &self.display;
-        let nx = (cx + dx as f64).clamp(d.left as f64, (d.right - 1) as f64);
-        let ny = (cy + dy as f64).clamp(d.top as f64, (d.bottom - 1) as f64);
-        self.move_abs((nx, ny), Some((dx, dy)));
+        if let Some(pos) = relative_point(&self.display, cursor_location(), dx, dy) {
+            self.move_abs(pos, Some((dx, dy)));
+        }
     }
 
-    pub fn button(&mut self, button: u8, down: bool) {
-        let bit = 1u8 << button.min(4);
-        if down == (self.buttons & bit != 0) {
-            // Already so: a repeated down or a stray up.
-            if !down {
-                return;
-            }
-        }
-        let pos = cursor_location();
+    /// True means submitted to CoreGraphics, not acknowledged by the target app.
+    pub fn button(&mut self, button: u8, down: bool) -> bool {
+        if button > 4 { return false; }
+        let bit = 1u8 << button;
+        if (!down && self.buttons & bit == 0) || !crate::macsys::can_post_events() { return false; }
+        let Some(pos) = checked_cursor_location() else { return false; };
         let (kind, cg_button) = match (button, down) {
             (0, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, 0),
             (0, false) => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
@@ -534,6 +535,8 @@ impl Injector {
             (_, true) => (K_CG_EVENT_OTHER_MOUSE_DOWN, 4),
             (_, false) => (K_CG_EVENT_OTHER_MOUSE_UP, 4),
         };
+        let e = self.mouse_event(kind, cg_button, pos);
+        if e.is_null() { return false; }
         // macOS counts clicks itself only for real hardware: a double click
         // needs the click state set on both presses and releases.
         let clicks = if down {
@@ -558,11 +561,9 @@ impl Injector {
         } else {
             self.buttons &= !bit;
         }
-        let e = self.mouse_event(kind, cg_button, pos);
-        if !e.is_null() {
-            unsafe { CGEventSetIntegerValueField(e, K_CG_MOUSE_EVENT_CLICK_STATE, clicks) };
-        }
+        unsafe { CGEventSetIntegerValueField(e, K_CG_MOUSE_EVENT_CLICK_STATE, clicks) };
         post(e);
+        true
     }
 
     /// A pen as the left button with pressure (macOS takes tablet events only
@@ -688,6 +689,7 @@ impl Injector {
             }
         }
         self.buttons = 0;
+        self.pen_down = false;
     }
 
     /// Where the pointer is, over the streamed display (0..=65535).
@@ -712,8 +714,21 @@ impl Injector {
 
     pub fn touch(&mut self, _frame: &crate::proto::TouchFrame, _ready: &impl Fn(Rect) -> Option<&'static str>) {}
 
-    /// Caps Lock goes through as a key; the Mac has no Num or Scroll Lock to line up.
-    pub fn sync_lock_keys(&mut self, _target: u8) {}
+    /// Sync Caps Lock state (bit 0); macOS has no Num or Scroll Lock to line up.
+    pub fn sync_lock_keys(&mut self, target: u8) {
+        if !crate::macsys::can_post_events() {
+            return;
+        }
+        let want_caps = target & 1 != 0;
+        let current_caps = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID) } & FLAG_ALPHA_SHIFT != 0;
+        if want_caps == current_caps {
+            return;
+        }
+        for down in [true, false] {
+            let e = unsafe { CGEventCreateKeyboardEvent(self.src, 0x39, down) };
+            post(e);
+        }
+    }
 }
 
 impl Drop for Injector {
@@ -723,6 +738,14 @@ impl Drop for Injector {
             unsafe { CFRelease(self.src) };
         }
     }
+}
+
+fn relative_point(d: &Rect, (x, y): (f64, f64), dx: i16, dy: i16) -> Option<(f64, f64)> {
+    if d.right <= d.left || d.bottom <= d.top {
+        return None;
+    }
+    Some(((x + f64::from(dx)).clamp(d.left.into(), (d.right - 1).into()),
+          (y + f64::from(dy)).clamp(d.top.into(), (d.bottom - 1).into())))
 }
 
 /// A desktop point (points) as a stream position (0..=65535 on each axis).
@@ -748,6 +771,25 @@ pub fn nudge() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_point_rejects_empty_or_inverted_bounds_and_clamps_inside() {
+        let d = Rect { left: -10, top: 4, right: -5, bottom: 8 };
+        for invalid in [Rect { right: -10, ..d }, Rect { right: i32::MIN, ..d },
+                        Rect { bottom: 4, ..d }, Rect { bottom: i32::MIN, ..d }] {
+            assert_eq!(relative_point(&invalid, (0.0, 0.0), 1, -1), None);
+        }
+        assert_eq!(relative_point(&d, (-8.5, 6.0), 1, -1), Some((-7.5, 5.0)));
+        assert_eq!(relative_point(&d, (-8.5, 6.0), i16::MIN, i16::MAX), Some((-10.0, 7.0)));
+        assert_eq!(relative_point(&Rect { right: -9, bottom: 5, ..d }, (0.0, 0.0), 0, 0), Some((-10.0, 4.0)));
+    }
+
+    #[test]
+    fn key_flags_keep_caps_lock_and_do_not_classify_f20_as_keypad() {
+        assert_eq!(MODIFIER_FLAGS & 0x0001_0000, 0);
+        assert_eq!(key_flags(0x5A) & FLAG_NUMERIC_PAD, 0);
+        for key in [0x59, 0x5B, 0x5C] { assert_eq!(key_flags(key), FLAG_NUMERIC_PAD); }
+    }
 
     #[test]
     fn fine_wheel_steps_preserve_notch_distance_in_both_directions() {

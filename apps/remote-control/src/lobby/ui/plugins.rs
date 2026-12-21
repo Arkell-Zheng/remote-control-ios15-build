@@ -126,6 +126,88 @@ impl RoomEditor {
     }
 }
 
+#[cfg(any(test, win_mac_desktop))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VDisplayRow {
+    BuiltinChecking,
+    BuiltinReady,
+    BuiltinUnsupported,
+    BuiltinUnavailable,
+    DriverInstalled,
+    DriverInstalling,
+    DriverMissing,
+    DriverFailed,
+}
+
+#[cfg(any(test, win_mac_desktop))]
+impl VDisplayRow {
+    fn from_status(builtin: bool, status: Option<&str>) -> Self {
+        match (builtin, status) {
+            (true, None) => Self::BuiltinChecking,
+            (true, Some("installed")) => Self::BuiltinReady,
+            (true, Some("unsupported")) => Self::BuiltinUnsupported,
+            // Old helpers report not_installed, failed, or installing. None is
+            // authority to offer an installer on a Mac. Unknown tokens fail closed.
+            (true, Some(_)) => Self::BuiltinUnavailable,
+            (false, Some("installed")) => Self::DriverInstalled,
+            (false, Some("installing")) => Self::DriverInstalling,
+            (false, Some("failed")) => Self::DriverFailed,
+            (false, _) => Self::DriverMissing,
+        }
+    }
+
+    fn installed(self) -> bool {
+        matches!(self, Self::BuiltinReady | Self::DriverInstalled)
+    }
+
+    /// Text-only rows; no install/uninstall/retry buttons, even for stale helper errors.
+    fn builtin_label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::BuiltinChecking => tr("检测中…", "Checking…"),
+            Self::BuiltinReady => tr("系统内置 · 已就绪", "Built-in · Ready"),
+            Self::BuiltinUnsupported => tr("此 Mac 不支持内置虚拟屏", "Not supported on this Mac"),
+            Self::BuiltinUnavailable => tr("当前会话无法使用内置虚拟屏", "Unavailable in this session"),
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn builtin_vdisplay_local_probe_reaches_a_readonly_settings_row() {
+    let capability = crate::vdisplay_driver::probe_builtin();
+    let row = VDisplayRow::from_status(true, Some(capability.lobby_status()));
+    assert!(row.builtin_label().is_some());
+    assert_eq!(row.installed(), capability == crate::vdisplay_driver::BuiltinCapability::Ready);
+    eprintln!("local built-in virtual display probe: {capability:?}; settings: {row:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn builtin_vdisplay_settings_has_only_readonly_native_status_rows() {
+    use VDisplayRow::*;
+    for (status, expected) in [
+        (None, BuiltinChecking), (Some("installed"), BuiltinReady),
+        (Some("unsupported"), BuiltinUnsupported), (Some("unavailable"), BuiltinUnavailable),
+        (Some("failed"), BuiltinUnavailable), (Some("not_installed"), BuiltinUnavailable),
+        (Some("installing"), BuiltinUnavailable), (Some("future"), BuiltinUnavailable),
+    ] {
+        let row = VDisplayRow::from_status(true, status);
+        assert_eq!(row, expected);
+        assert!(row.builtin_label().is_some());
+        assert_eq!(row.installed(), expected == BuiltinReady);
+    }
+    for (status, expected) in [
+        (None, DriverMissing), (Some("not_installed"), DriverMissing),
+        (Some("installed"), DriverInstalled), (Some("installing"), DriverInstalling),
+        (Some("failed"), DriverFailed),
+    ] {
+        let row = VDisplayRow::from_status(false, status);
+        assert_eq!(row, expected);
+        assert!(row.builtin_label().is_none());
+    }
+}
+
 pub(super) struct VdispUi {
     pub(super) expanded: bool,
     info_open: bool,
@@ -159,7 +241,7 @@ pub(super) struct GamepadUi {
     err_open: bool,
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 pub(super) struct AutoUnlockUi {
     expanded: bool,
     info_open: bool,
@@ -171,7 +253,7 @@ pub(super) struct AutoUnlockUi {
     auto: bool,
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 impl Default for AutoUnlockUi {
     fn default() -> Self {
         Self {
@@ -291,17 +373,7 @@ impl App {
             });
         }
         ui.add_space(12.0);
-        #[cfg(windows)]
         self.vdisplay_plugin_card(ui, snap);
-        #[cfg(not(windows))]
-        {
-            group(ui, |ui| {
-                Item::new(Lead::Icon(ic::DESKTOP), tr("虚拟显示器", "Virtual Display"))
-                    .desc(tr("当前平台暂不支持虚拟显示器插件", "Virtual Display plugin is not supported on this platform yet"))
-                    .first(true)
-                    .show(ui, |_| {});
-            });
-        }
         ui.add_space(12.0);
         #[cfg(windows)]
         self.gamepad_plugin_card(ui, snap);
@@ -314,7 +386,7 @@ impl App {
                     .show(ui, |_| {});
             });
         }
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         if !snap.host_only {
             ui.add_space(12.0);
             self.auto_unlock_plugin_card(ui, snap);
@@ -399,10 +471,16 @@ impl App {
                 editor.was_installing = p == InstallPhase::Installing;
                 // 若后台拒绝了启用（如节点地址校验失败），超时后将开关回正为实际停用态。
                 if snap.easytier == "已安装，未启用" {
-                    let settled = editor.pending_save_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500));
-                    if settled && editor.room.enabled && !editor.dirty {
-                        editor.room.enabled = false;
-                        editor.pending_save_at = None;
+                    if editor.room.enabled && !editor.dirty {
+                        let wait = editor.pending_save_at.map_or(Duration::ZERO, |t| {
+                            Duration::from_millis(1500).saturating_sub(t.elapsed())
+                        });
+                        if wait.is_zero() {
+                            editor.room.enabled = false;
+                            editor.pending_save_at = None;
+                        } else {
+                            ui.ctx().request_repaint_after(wait);
+                        }
                     }
                 } else if snap.easytier != "正在保存设置" {
                     editor.pending_save_at = None;
@@ -750,14 +828,14 @@ impl App {
     }
 
     /// 虚拟显示器插件卡片：与 EasyTier 统一的单行 + 点击展开抽屉 + 安装/卸载规格。
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     fn vdisplay_plugin_card(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         let vd_hi = self.settings_highlight(ui.ctx(), SettingsTarget::Vdisplay);
         let vd = snap.vdriver.as_ref();
-        let status = vd.map_or("not_installed", |v| v.status.as_str());
-        let busy = self.b.vdisplay_busy() || status == "installing";
-        let installed = status == "installed";
-        let failed = status == "failed";
+        let row = VDisplayRow::from_status(cfg!(target_os = "macos"), vd.map(|v| v.status.as_str()));
+        let busy = self.b.vdisplay_busy() || row == VDisplayRow::DriverInstalling;
+        let installed = row.installed();
+        let failed = row == VDisplayRow::DriverFailed;
         let fail_err = vd.map(|v| v.error.as_str()).unwrap_or("");
         if !installed {
             self.vdisp.expanded = false;
@@ -765,6 +843,7 @@ impl App {
             self.vdisp.form_init = false;
         }
 
+        #[cfg(windows)]
         let mut open_repo = false;
         let vd_resp = group_highlighted(ui, vd_hi, |ui| {
             let c = pal();
@@ -777,17 +856,31 @@ impl App {
                 } else {
                     format!("当前 {} 块活跃虚拟屏", snap.vdisplays.len())
                 }
+            } else if row == VDisplayRow::BuiltinChecking {
+                tr("正在检测 macOS 内置虚拟屏支持…", "Checking macOS built-in virtual display support…").to_string()
+            } else if row == VDisplayRow::BuiltinUnsupported {
+                tr("此 Mac 不支持内置虚拟屏", "Not supported on this Mac").to_string()
+            } else if row == VDisplayRow::BuiltinUnavailable {
+                tr("当前会话无法使用内置虚拟屏", "Unavailable in this session").to_string()
             } else if failed {
                 tr("虚拟屏驱动安装未完成", "Virtual display driver installation failed").to_string()
             } else {
                 tr("无显示器 / 合盖远程查看，或将其他设备用作副屏", "Headless remote viewing & extra virtual side displays").to_string()
             };
 
-            let mut line = Item::new(Lead::Icon(ic::DESKTOP), tr("虚拟显示器", "Virtual Display"))
+            let title = if cfg!(target_os = "macos") {
+                tr("系统虚拟屏", "Built-in Virtual Display")
+            } else {
+                tr("虚拟显示器", "Virtual Display")
+            };
+            let mut line = Item::new(Lead::Icon(ic::DESKTOP), title)
                 .desc(&summary)
                 .first(true)
                 .right_width(140.0);
-            if busy {
+            if let Some(label) = row.builtin_label() {
+                let (bg, fg) = if installed { (c.green_tint, c.green) } else { (c.fill, c.text2) };
+                line = line.title_badge(label, bg, fg);
+            } else if busy {
                 line = line.title_badge(tr("处理中", "Working"), c.amber_tint, c.amber_text);
             } else if installed {
                 line = line.title_badge(tr("已安装", "Installed"), c.green_tint, c.green);
@@ -800,7 +893,11 @@ impl App {
 
             let info = line.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if busy {
+                if row.builtin_label().is_some() {
+                    if installed && expand_pill_btn(ui, self.vdisp.expanded).clicked() {
+                        self.vdisp.expanded = !self.vdisp.expanded;
+                    }
+                } else if busy {
                     Btn::new(tr("处理中…", "Working…")).busy().enabled(false).height(30.0).show(ui);
                 } else if installed {
                     if expand_pill_btn(ui, self.vdisp.expanded).clicked() {
@@ -827,22 +924,41 @@ impl App {
             }
 
             reveal(ui, Id::new("vd-help"), help_open, 0.0, |ui| {
-                let (hide, clicked_repo) = set_band_with_link(
-                    ui,
-                    tr(
-                        "安装后支持：\n· 未连接显示器或笔记本合盖时，仍可远程查看桌面\n· 为电脑添加虚拟屏，将其他设备用作副屏",
-                        "Enables:\n· Remote desktop even with no monitor or laptop lid closed\n· Extra virtual displays for phones or other PCs as side screens",
-                    ),
-                    c.text2,
-                    tr("如无需要，可不安装", "Optional if you don't need it"),
-                    tr("收起", "Hide"),
-                    Some(("GitHub", SUDOVDA_REPO_URL)),
-                );
-                if hide {
-                    self.vdisp.info_open = false;
+                #[cfg(target_os = "macos")]
+                {
+                    let hide = set_band(
+                        ui,
+                        tr(
+                            "支持：\n· 未连接显示器或合盖时，仍可远程查看桌面\n· 为 Mac 添加虚拟屏，将其他设备用作副屏",
+                            "Supports:\n· Remote desktop even with no monitor or lid closed\n· Extra virtual displays for phones or other devices as side screens",
+                        ),
+                        c.text2,
+                        tr("使用 macOS 系统内置能力，无需额外安装驱动", "Uses macOS built-in display APIs — no extra driver needed"),
+                        tr("收起", "Hide"),
+                    );
+                    if hide {
+                        self.vdisp.info_open = false;
+                    }
                 }
-                if clicked_repo {
-                    open_repo = true;
+                #[cfg(windows)]
+                {
+                    let (hide, clicked_repo) = set_band_with_link(
+                        ui,
+                        tr(
+                            "安装后支持：\n· 未连接显示器或笔记本合盖时，仍可远程查看桌面\n· 为电脑添加虚拟屏，将其他设备用作副屏",
+                            "Enables:\n· Remote desktop even with no monitor or laptop lid closed\n· Extra virtual displays for phones or other PCs as side screens",
+                        ),
+                        c.text2,
+                        tr("如无需要，可不安装", "Optional if you don't need it"),
+                        tr("收起", "Hide"),
+                        Some(("GitHub", SUDOVDA_REPO_URL)),
+                    );
+                    if hide {
+                        self.vdisp.info_open = false;
+                    }
+                    if clicked_repo {
+                        open_repo = true;
+                    }
                 }
             });
             reveal(ui, Id::new("vd-err"), failed && self.vdisp.err_open, 0.0, |ui| {
@@ -881,7 +997,10 @@ impl App {
                         } else {
                             d.source_name.clone()
                         };
-                        match (d.kind.as_str(), d.expires_in_secs) {
+                        let remaining = d.expires_in_secs.map(|s| {
+                            LabelTime::remaining(s, self.snapshot_at.elapsed(), true).display(ui.ctx())
+                        });
+                        match (d.kind.as_str(), remaining) {
                             ("auto", Some(s)) => {
                                 if is_en() {
                                     format!("Auto-created by {who}, removing in {s}s")
@@ -989,7 +1108,12 @@ impl App {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.add_space(-6.0);
-                            ui.label(RichText::new(tr("手动关闭前一直保留，重启后自动恢复", "Kept until closed; auto-restored on reboot")).size(11.5).color(c.text2));
+                            let persist_note = if cfg!(target_os = "macos") {
+                                tr("手动关闭前一直保留，重启软件后自动恢复", "Kept until closed; auto-restored on app restart")
+                            } else {
+                                tr("手动关闭前一直保留，重启后自动恢复", "Kept until closed; auto-restored on reboot")
+                            };
+                            ui.label(RichText::new(persist_note).size(11.5).color(c.text2));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 if Btn::new(tr("创建", "Create")).look(Look::Primary).height(30.0).enabled(!busy && spec_ok.is_ok()).show(ui).clicked()
@@ -1016,6 +1140,7 @@ impl App {
                     }
                 }
 
+                #[cfg(windows)]
                 drawer_bar(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if Btn::new(tr("卸载", "Uninstall"))
@@ -1036,6 +1161,7 @@ impl App {
             });
         });
 
+        #[cfg(windows)]
         if open_repo && let Err(e) = crate::doctor::open_shell_target(SUDOVDA_REPO_URL) {
             self.toast(Tone::Warn, format!("{e:#}"));
         }
@@ -1187,7 +1313,7 @@ impl App {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     fn auto_unlock_plugin_card(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         if !self.auto_unlock.loaded {
             self.auto_unlock.meta = crate::unlock_vault::list_meta();
@@ -1205,7 +1331,11 @@ impl App {
                     format!("已保存 {saved_n} 台设备解锁凭据")
                 }
             } else {
-                tr("连入已锁屏的 Windows 电脑时自动解锁（凭据仅本地加密存储）", "Auto-unlock locked Windows PCs on connect (credentials encrypted locally)").to_string()
+                tr(
+                    "连入已锁屏的 Windows / macOS 电脑时自动解锁（凭据仅本地加密存储）",
+                    "Auto-unlock locked Windows / macOS computers on connect (credentials encrypted locally)",
+                )
+                .to_string()
             };
 
             let mut line = Item::new(Lead::Icon(ic::LOCK), tr("自动解锁", "Auto-Unlock"))
@@ -1230,12 +1360,20 @@ impl App {
             }
 
             reveal(ui, Id::new("unlock-help"), self.auto_unlock.info_open, 0.0, |ui| {
+                let help_body = if cfg!(target_os = "macos") {
+                    tr(
+                        "· 凭据使用 macOS 钥匙串（仅本机可用、不经 iCloud 同步）加密保存在当前控制端，绝不上传或写入被控端硬盘\n· 控制 Windows 时支持 PIN 或密码；控制 macOS 时使用系统登录密码（仅支持可见 ASCII 字符）\n· macOS 被控端需授予辅助功能权限，Windows 被控端需安装后台服务，且仅对「我的设备」免确认连接生效",
+                        "· Credentials are stored locally in the macOS Keychain (this device only, no iCloud sync) — never synced or stored on the host\n· Supports Windows Hello PIN/password for Windows hosts, and macOS login password (printable ASCII) for macOS hosts\n· macOS host requires Accessibility permission; Windows host requires background service; applies only to \"My Devices\" auto-accept",
+                    )
+                } else {
+                    tr(
+                        "· 凭据使用 Windows DPAPI 仅加密保存在当前控制端本机，绝不上传或写入被控端硬盘\n· 控制 Windows 时支持 Windows Hello PIN、Microsoft 账号密码与本地密码；控制 macOS 时使用系统登录密码\n· Windows 被控端需安装后台服务、macOS 被控端需授予辅助功能权限，且仅对「我的设备」免确认连接生效",
+                        "· Credentials are encrypted locally with Windows DPAPI on the controller only — never synced or stored on the host\n· Supports Windows Hello PIN/passwords for Windows hosts and macOS login passwords for macOS hosts\n· Windows host requires background service; macOS host requires Accessibility permission; applies only to \"My Devices\" auto-accept",
+                    )
+                };
                 if set_band(
                     ui,
-                    tr(
-                        "· 凭据使用 Windows DPAPI 仅加密保存在当前控制端本机，绝不上传或写入被控端硬盘\n· 支持 Windows Hello PIN、Microsoft 账号密码与本地密码，连入锁屏桌面时自动解锁\n· 被控端需安装后台服务，且仅对「我的设备」免确认连接生效",
-                        "· Credentials are encrypted locally with Windows DPAPI on the controller only — never synced or stored on the host\n· Supports Windows Hello PIN, Microsoft account, and local passwords\n· Host requires background service and \"My Devices\" auto-accept",
-                    ),
+                    help_body,
                     c.text2,
                     tr("单次锁屏最多自动尝试 1 次，防止触发账号锁定", "Max 1 auto-attempt per lock cycle to prevent lockout"),
                     tr("收起", "Hide"),
@@ -1245,34 +1383,52 @@ impl App {
             });
 
             reveal(ui, Id::new("unlock-drawer"), self.auto_unlock.expanded, 0.0, |ui| {
-                let win_devs: Vec<_> = snap
+                let target_devs: Vec<_> = snap
                     .devs
                     .iter()
-                    .filter(|d| d.listed && !d.phone && d.platform == rc_proto::proto::PLATFORM_WINDOWS)
+                    .filter(|d| {
+                        d.listed
+                            && !d.phone
+                            && matches!(
+                                d.platform,
+                                rc_proto::proto::PLATFORM_WINDOWS | rc_proto::proto::PLATFORM_MACOS
+                            )
+                    })
                     .collect();
                 drawer_section(ui, Margin { left: 48, right: 14, top: 8, bottom: 10 }, |ui| {
                         ui.label(
-                            RichText::new(tr("已保存的 Windows 设备凭据（默认连入自动解锁）", "Saved Windows Device Credentials (auto-unlock on connect)"))
-                                .font(font(12.0))
-                                .color(c.text2),
+                            RichText::new(tr(
+                                "已保存的设备解锁凭据（默认连入自动解锁）",
+                                "Saved Device Unlock Credentials (auto-unlock on connect)",
+                            ))
+                            .font(font(12.0))
+                            .color(c.text2),
                         );
                         ui.add_space(6.0);
-                        if win_devs.is_empty() {
+                        if target_devs.is_empty() {
                             ui.label(
-                                RichText::new(tr("暂无已配对的 Windows 设备", "No paired Windows devices yet"))
-                                    .font(font(12.5))
-                                    .color(c.text3),
+                                RichText::new(tr(
+                                    "暂无已配对的 Windows / macOS 设备",
+                                    "No paired Windows or macOS devices yet",
+                                ))
+                                .font(font(12.5))
+                                .color(c.text3),
                             );
                         } else {
-                            for dev in win_devs {
+                            for dev in target_devs {
                                 let dev_id = dev.id.to_string();
+                                let is_mac_dev = dev.platform == rc_proto::proto::PLATFORM_MACOS;
                                 let meta = self.auto_unlock.meta.get(&dev_id).cloned();
                                 let is_editing = self.auto_unlock.editing_id.as_deref() == Some(dev_id.as_str());
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.label(RichText::new(&dev.name).font(font(13.0)).color(c.text));
                                     let (tag_txt, tag_bg, tag_fg) = if let Some(m) = &meta {
-                                        let kind = if m.is_pin { "PIN" } else { tr("密码", "Password") };
+                                        let kind = if !is_mac_dev && m.is_pin {
+                                            "PIN"
+                                        } else {
+                                            tr("密码", "Password")
+                                        };
                                         let mode = if m.auto { tr("自动", "Auto") } else { tr("手动", "Manual") };
                                         (format!("{kind} · {mode}"), c.green_tint, c.green)
                                     } else {
@@ -1315,7 +1471,11 @@ impl App {
                                                 self.auto_unlock.editing_id = None;
                                             } else {
                                                 self.auto_unlock.editing_id = Some(dev_id.clone());
-                                                self.auto_unlock.is_pin = meta.as_ref().map_or(true, |m| m.is_pin);
+                                                self.auto_unlock.is_pin = if is_mac_dev {
+                                                    false
+                                                } else {
+                                                    meta.as_ref().map_or(true, |m| m.is_pin)
+                                                };
                                                 self.auto_unlock.auto = meta.as_ref().map_or(true, |m| m.auto);
                                             }
                                         }
@@ -1336,29 +1496,36 @@ impl App {
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
-                                        if Btn::new("PIN")
-                                            .look(if self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
-                                            .height(26.0)
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            self.auto_unlock.is_pin = true;
-                                        }
-                                        if Btn::new(tr("密码", "Password"))
-                                            .look(if !self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
-                                            .height(26.0)
-                                            .show(ui)
-                                            .clicked()
-                                        {
+                                        if !is_mac_dev {
+                                            if Btn::new("PIN")
+                                                .look(if self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
+                                                .height(26.0)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                self.auto_unlock.is_pin = true;
+                                            }
+                                            if Btn::new(tr("密码", "Password"))
+                                                .look(if !self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
+                                                .height(26.0)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                self.auto_unlock.is_pin = false;
+                                            }
+                                        } else {
                                             self.auto_unlock.is_pin = false;
                                         }
+                                        let hint = if is_mac_dev {
+                                            tr("输入 macOS 登录密码", "Enter macOS login password")
+                                        } else if self.auto_unlock.is_pin {
+                                            tr("输入 Windows Hello PIN", "Enter Windows Hello PIN")
+                                        } else {
+                                            tr("输入 Windows 登录密码", "Enter Windows password")
+                                        };
                                         let edit = TextEdit::singleline(&mut self.auto_unlock.secret)
                                             .password(true)
-                                            .hint_text(if self.auto_unlock.is_pin {
-                                                tr("输入 Windows Hello PIN", "Enter Windows Hello PIN")
-                                            } else {
-                                                tr("输入 Windows 登录密码", "Enter Windows password")
-                                            })
+                                            .hint_text(hint)
                                             .desired_width(180.0);
                                         ui.add(edit);
                                         ui.checkbox(&mut self.auto_unlock.auto, tr("连入自动", "Auto"));
@@ -1370,10 +1537,11 @@ impl App {
                                             .show(ui)
                                             .clicked()
                                         {
+                                            let is_pin = if is_mac_dev { false } else { self.auto_unlock.is_pin };
                                             let res = crate::unlock_vault::save(
                                                 &dev_id,
                                                 &self.auto_unlock.secret,
-                                                self.auto_unlock.is_pin,
+                                                is_pin,
                                                 self.auto_unlock.auto,
                                             );
                                             crate::unlock_vault::wipe_string(&mut self.auto_unlock.secret);

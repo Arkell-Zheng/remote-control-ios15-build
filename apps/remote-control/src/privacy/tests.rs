@@ -48,6 +48,24 @@ fn overlay_deps(handle: OverlayHandle, console_sid: Option<u32>) -> EnableDeps<'
 }
 
 #[test]
+fn transfer_owner_keeps_the_lease_and_moves_disable_authority() {
+    let key = temp_key_path("lease-transfer");
+    let ctrl = PrivacyController::new(key.clone(), false, None);
+    let (overlay, _, _) = fake_overlay();
+    let out = ctrl.enable_inner_with(
+        None, "old", "Old PC", None, false, PrivacyRequest::Manual, || {}, overlay_deps(overlay, Some(1)),
+    ).unwrap();
+
+    ctrl.transfer_owner("old", "new", "New PC");
+    assert_eq!(ctrl.active_lease_id(), Some(out.lease_id));
+    assert!(ctrl.is_active_for("new"));
+    assert!(ctrl.disable_from_peer("old", false).is_err());
+    ctrl.disable_from_peer("new", false).unwrap();
+    assert!(!ctrl.is_active());
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+}
+
+#[test]
 fn lease_isolation_rejects_non_owner_and_stale_disconnect_lease() {
     let key = temp_key_path("lease-iso");
     let ctrl = PrivacyController::new(key.clone(), false, None);

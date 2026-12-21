@@ -4,11 +4,11 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -71,10 +71,41 @@ static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 static REMOTE_WINDOWS: Mutex<(u64, Vec<WindowDesc>)> = Mutex::new((0, Vec::new()));
 static CLOSING_DISPLAYS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
+/// Host cursor IDs, ordered from least to most recently selected.
+struct CursorCache<V, const CAP: usize>(VecDeque<(u32, V)>);
+
+impl<V, const CAP: usize> Default for CursorCache<V, CAP> {
+    fn default() -> Self { Self(VecDeque::new()) }
+}
+
+impl<V, const CAP: usize> CursorCache<V, CAP> {
+    fn peek(&self, id: u32) -> Option<&V> {
+        self.0.iter().rev().find(|(k, _)| *k == id).map(|(_, v)| v)
+    }
+
+    fn select(&mut self, id: u32) {
+        if self.0.back().is_some_and(|(k, _)| *k == id) { return; }
+        if let Some(i) = self.0.iter().rposition(|(k, _)| *k == id)
+            && let Some(hit) = self.0.remove(i) {
+            self.0.push_back(hit);
+        }
+    }
+
+    fn insert(&mut self, id: u32, value: V) {
+        if CAP == 0 { return; }
+        if let Some(i) = self.0.iter().rposition(|(k, _)| *k == id) {
+            self.0.remove(i);
+        } else if self.0.len() == CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, value));
+    }
+}
+
 /// A missing shape uses the system arrow. Only CursorHidden makes it transparent.
 #[derive(Default)]
 pub(crate) struct Cursors {
-    pub shapes: std::collections::HashMap<u32, crate::cursor::CursorImage>,
+    shapes: CursorCache<crate::cursor::CursorImage, 512>,
     pub current: Option<u32>,
     pub hidden: bool,
     /// Bumped on every change, so the window updates its cursor once.
@@ -93,12 +124,27 @@ impl Cursors {
     pub(crate) fn choice(&self) -> CursorChoice {
         if self.hidden {
             CursorChoice::Hidden
-        } else if let Some(img) = self.current.and_then(|id| self.shapes.get(&id)) {
+        } else if let Some(img) = self.current.and_then(|id| self.shapes.peek(id)) {
             CursorChoice::Image(img.clone())
         } else {
             CursorChoice::Arrow
         }
     }
+}
+
+#[test]
+fn cursor_cache_promotes_hits_evicts_one_and_replaces_existing_ids() {
+    let mut c = CursorCache::<_, 3>::default();
+    for id in 1..=3 { c.insert(id, id); }
+    c.select(1);
+    c.select(1);
+    c.select(99);
+    c.insert(4, 4);
+    assert_eq!((c.peek(1), c.peek(2), c.peek(3), c.peek(4)), (Some(&1), None, Some(&3), Some(&4)));
+    c.insert(3, 30);
+    c.insert(5, 5);
+    assert_eq!((c.peek(1), c.peek(3), c.peek(4), c.peek(5)), (None, Some(&30), Some(&4), Some(&5)));
+    assert_eq!(c.0.len(), 3);
 }
 
 #[test]
@@ -162,11 +208,16 @@ pub fn vdisplay_error() -> Option<String> {
 }
 
 pub fn clear_vdisplay_error() {
-    *VDISP_ERR.lock().unwrap() = None;
+    if VDISP_ERR.lock().unwrap().take().is_some() {
+        crate::toolbar::refresh();
+    }
 }
 
 pub fn set_no_display(on: bool) {
     if NO_DISPLAY.swap(on, Ordering::SeqCst) != on {
+        if on {
+            crate::macviewer::stop_game_mouse();
+        }
         crate::toolbar::refresh();
     }
 }
@@ -222,7 +273,9 @@ pub fn request_privacy_screen(on: bool) {
 }
 
 pub fn clear_privacy_error() {
-    *PRIVACY_ERR.lock().unwrap() = None;
+    if PRIVACY_ERR.lock().unwrap().take().is_some() {
+        crate::toolbar::refresh();
+    }
 }
 
 pub fn try_send_ctrl(msg: Msg) -> bool {
@@ -263,8 +316,6 @@ pub fn set_remote_windows(list: Vec<WindowDesc>) {
     crate::toolbar::refresh();
 }
 
-pub fn set_remote_lock_state(_locked: bool, _can_unlock: bool) {}
-
 pub fn remote_windows() -> Vec<WindowDesc> {
     REMOTE_WINDOWS.lock().unwrap().1.clone()
 }
@@ -283,7 +334,7 @@ pub(crate) fn closing_displays() -> HashSet<String> {
 }
 
 pub(crate) fn request_close_virtual(id: &str) {
-    if id.is_empty() || !input() || crate::quality::host_mac() || is_closed() {
+    if id.is_empty() || !input() || is_closed() {
         return;
     }
     let (current, monitors) = monitors_list();
@@ -412,14 +463,12 @@ pub fn remote_cursor(m: Msg) {
             if let Some(dir) = CURSOR_DUMP.get() {
                 let _ = crate::cursor::dump(&image, &dir.join(format!("cursor-{id}.png")));
             }
-            if c.shapes.len() >= 512 {
-                c.shapes.clear();
-            }
             c.shapes.insert(id, image);
             c.current = Some(id);
             c.hidden = false;
         }
         Msg::CursorUse { id } => {
+            c.shapes.select(id);
             c.current = Some(id);
             c.hidden = false;
         }
@@ -445,6 +494,88 @@ pub fn input() -> bool {
     STATE.get().is_some_and(|s| s.input)
 }
 
+static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
+static UNLOCK_FEEDBACK: Mutex<Option<(bool, String, Instant)>> = Mutex::new(None);
+const UNLOCK_FEEDBACK_TTL: Duration = Duration::from_secs(6);
+
+pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
+    REMOTE_CAN_UNLOCK.store(locked && can_unlock, Ordering::Release);
+    if !locked {
+        let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+        if g.as_ref().is_some_and(|(ok, _, _)| !ok) {
+            *g = None;
+        }
+    }
+    crate::toolbar::refresh();
+}
+
+pub fn remote_can_unlock() -> bool {
+    REMOTE_CAN_UNLOCK.load(Ordering::Acquire)
+}
+
+pub fn unlock_feedback() -> Option<(bool, String)> {
+    let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+    if let Some((ok, msg, when)) = g.as_ref() {
+        if when.elapsed() < UNLOCK_FEEDBACK_TTL {
+            return Some((*ok, msg.clone()));
+        }
+        *g = None;
+    }
+    None
+}
+
+fn set_unlock_feedback(ok: bool, msg: String) {
+    *UNLOCK_FEEDBACK.lock().unwrap() = Some((ok, msg, Instant::now()));
+    crate::toolbar::refresh();
+}
+
+pub fn on_unlock_result(ok: bool, reason: u8) {
+    use crate::i18n::tr;
+    use crate::proto::{
+        UNLOCK_CURTAIN_TIMEOUT, UNLOCK_DISABLED, UNLOCK_INVALID, UNLOCK_NOT_LOCKED, UNLOCK_OK,
+        UNLOCK_RATE_LIMITED, UNLOCK_STILL_LOCKED,
+    };
+    let msg = match (ok, reason) {
+        (true, UNLOCK_OK) => tr("远程解锁成功", "Remote unlock succeeded"),
+        (true, UNLOCK_NOT_LOCKED) => tr("对方已处于解锁状态", "Remote device is already unlocked"),
+        (false, UNLOCK_DISABLED) => tr("对方未开启远程自动解锁或缺少辅助功能权限", "Remote auto-unlock is disabled or missing permission"),
+        (false, UNLOCK_RATE_LIMITED) => tr("解锁尝试过于频繁，请稍后重试", "Too many unlock attempts — try again later"),
+        (false, UNLOCK_CURTAIN_TIMEOUT) => tr("对方锁屏界面未就绪，请重试", "Remote lock screen did not respond — try again"),
+        (false, UNLOCK_STILL_LOCKED) => tr("解锁未成功，请检查已保存的凭据", "Unlock failed — check saved credential"),
+        (false, UNLOCK_INVALID) => tr("解锁凭据格式无效（macOS 仅支持可见 ASCII）", "Invalid unlock credential (macOS requires printable ASCII)"),
+        (true, _) => tr("远程解锁成功", "Remote unlock succeeded"),
+        (false, _) => tr("远程解锁失败", "Remote unlock failed"),
+    };
+    set_unlock_feedback(ok, msg.to_owned());
+}
+
+/// Sends the locally saved unlock credential for the current host (manual trigger).
+pub fn request_manual_unlock() -> bool {
+    let Some(dev_id) = crate::quality::current_device_id() else { return false };
+    let Some((mut secret, meta)) = crate::unlock_vault::decrypt(&dev_id) else {
+        set_unlock_feedback(
+            false,
+            crate::i18n::tr(
+                "未保存此设备的解锁凭据，请先在插件页设置",
+                "No saved unlock credential — set it in Plugins first",
+            )
+            .to_owned(),
+        );
+        return false;
+    };
+    send_ctrl(Msg::Unlock {
+        secret: std::mem::take(&mut secret),
+        is_pin: meta.is_pin,
+        auto: false,
+    });
+    crate::unlock_vault::wipe_string(&mut secret);
+    set_unlock_feedback(
+        true,
+        crate::i18n::tr("已发送解锁请求…", "Unlock request sent…").to_owned(),
+    );
+    true
+}
+
 /// Ctrl+Alt+Del on the host.
 pub fn send_sas() {
     send_input(Msg::ReleaseAll);
@@ -460,7 +591,9 @@ pub fn release_remote_keys() {
     send_input(Msg::ReleaseAll);
 }
 
-pub fn release_mouse_capture() {}
+pub fn release_mouse_capture() {
+    crate::macviewer::stop_game_mouse();
+}
 
 pub fn captured() -> bool {
     input()
@@ -639,18 +772,146 @@ mod dpi_tests {
     }
 }
 
-// Things the Mac viewer does not do, so it never asks for them in its hello
-// (`view.rs`): virtual display memory, lock-key sync, pop-out windows.
+// ---- virtual display memory
 
-pub fn on_vdisplay_memory(_event: crate::proto::VdisplayMemoryEvent) {}
-
-pub fn reset_vdisplay_memory() {}
-
-pub fn lock_keys_enabled() -> bool {
-    false
+#[derive(Default)]
+struct VdisplayMemoryState {
+    supported: bool,
+    owned: Vec<crate::proto::VdisplayMemoryEntry>,
 }
 
-pub fn enable_lock_keys(_enabled: bool) {}
+static VDISP_MEMORY: LazyLock<Mutex<VdisplayMemoryState>> = LazyLock::new(Mutex::default);
+
+pub fn vdisplay_memory_supported() -> bool {
+    VDISP_MEMORY.lock().unwrap().supported
+}
+
+fn apply_vdisplay_memory_event(
+    owned: &mut Vec<crate::proto::VdisplayMemoryEntry>,
+    remembered: &mut Vec<crate::proto::VdisplaySpec>,
+    remember_on: bool,
+    event: crate::proto::VdisplayMemoryEvent,
+) -> bool {
+    match event {
+        crate::proto::VdisplayMemoryEvent::Snapshot(entries) => {
+            for entry in entries {
+                if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&entry.id)) {
+                    *existing = entry;
+                } else {
+                    owned.push(entry);
+                }
+            }
+            false
+        }
+        crate::proto::VdisplayMemoryEvent::Created { id, spec } => {
+            if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&id)) {
+                existing.spec = spec;
+                return false;
+            }
+            let before = remembered.len();
+            let mut saved_index = None;
+            if remember_on {
+                saved_index = remembered
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, s)| {
+                        (s.width, s.height, s.hz) == (spec.width, spec.height, spec.hz)
+                            && !owned.iter().any(|e| e.saved_index == Some(*i as u8))
+                    })
+                    .min_by_key(|(_, s)| s.dpi_percent != spec.dpi_percent)
+                    .map(|(i, _)| i as u8);
+                if saved_index.is_none() && before < crate::proto::MAX_REMEMBERED_VDISPLAYS {
+                    saved_index = Some(before as u8);
+                    remembered.push(spec);
+                }
+            }
+            owned.push(crate::proto::VdisplayMemoryEntry { id, spec, saved_index });
+            remembered.len() != before
+        }
+        crate::proto::VdisplayMemoryEvent::Closed { id } => {
+            let Some(pos) = owned.iter().position(|e| e.id.eq_ignore_ascii_case(&id)) else {
+                return false;
+            };
+            let removed = owned.remove(pos);
+            if !remember_on {
+                return false;
+            }
+            let Some(rm_idx) = removed.saved_index.map(usize::from).filter(|&i| i < remembered.len()) else {
+                return false;
+            };
+            remembered.remove(rm_idx);
+            for e in owned.iter_mut() {
+                if let Some(si) = &mut e.saved_index
+                    && usize::from(*si) > rm_idx
+                {
+                    *si -= 1;
+                }
+            }
+            true
+        }
+    }
+}
+
+pub fn on_vdisplay_memory(event: crate::proto::VdisplayMemoryEvent) {
+    let mut g = VDISP_MEMORY.lock().unwrap();
+    if matches!(event, crate::proto::VdisplayMemoryEvent::Snapshot(_)) {
+        g.supported = true;
+    }
+    let remember_on = crate::quality::remember_vdisplays();
+    let mut remembered = crate::quality::remembered_vdisplays();
+    if apply_vdisplay_memory_event(&mut g.owned, &mut remembered, remember_on, event) {
+        crate::quality::set_remembered_vdisplays(remembered);
+    }
+    drop(g);
+    crate::toolbar::refresh();
+}
+
+pub fn reset_vdisplay_memory() {
+    *VDISP_MEMORY.lock().unwrap() = VdisplayMemoryState::default();
+    crate::toolbar::refresh();
+}
+
+pub fn toggle_remember_vdisplays() -> bool {
+    let mut g = VDISP_MEMORY.lock().unwrap();
+    let next_on = !crate::quality::remember_vdisplays();
+    if next_on && !g.supported {
+        return false;
+    }
+    let mut remembered = Vec::new();
+    if next_on {
+        remembered = g.owned.iter().take(crate::proto::MAX_REMEMBERED_VDISPLAYS).map(|e| e.spec).collect();
+        for (i, e) in g.owned.iter_mut().enumerate() {
+            e.saved_index = (i < crate::proto::MAX_REMEMBERED_VDISPLAYS).then_some(i as u8);
+        }
+    }
+    crate::quality::set_remember_vdisplays(next_on, next_on.then_some(remembered));
+    drop(g);
+    crate::toolbar::refresh();
+    next_on
+}
+
+// ---- lock keys sync (Caps Lock)
+
+static LOCK_KEYS: AtomicBool = AtomicBool::new(false);
+
+pub fn lock_keys_enabled() -> bool {
+    LOCK_KEYS.load(Ordering::Acquire)
+}
+
+pub fn enable_lock_keys(enabled: bool) {
+    LOCK_KEYS.store(enabled, Ordering::Release);
+    if enabled {
+        crate::macviewer::sync_lock_keys_soon();
+    }
+}
+
+pub(crate) fn sync_lock_keys_mask(caps_on: bool) {
+    if lock_keys_enabled() && input() {
+        send_input(Msg::LockKeys { mask: u8::from(caps_on) });
+    }
+}
+
+// Pop-out windows are Windows only.
 
 /// How long a pop-out window may take to show itself (Windows).
 pub(crate) const START_GRACE: Duration = Duration::from_secs(120);
@@ -699,18 +960,82 @@ pub fn mark_failed(_display: &str) {}
 
 pub fn close_all_detached(_timeout: Duration) {}
 
-/// No game (relative) mouse on the Mac viewer: only absolute motion is sent,
-/// as a Windows viewer does while its capture is off.
+/// Relative (game) mouse state shared between the control session and AppKit UI.
 pub(crate) mod game_mouse {
-    pub(crate) fn accepts_motion(relative: bool, tick: Option<u32>, now: u64) -> bool {
-        !relative && tick.is_none_or(|t| u64::from((now as u32).wrapping_sub(t)) <= now)
+    use super::*;
+
+    static MODE: AtomicU64 = AtomicU64::new(0);
+    static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Default)]
+    struct Hint {
+        stream: u32,
+        want: bool,
+        dirty: bool,
     }
 
-    pub(crate) fn connected(_on: bool) {}
+    static HINT: Mutex<Hint> = Mutex::new(Hint { stream: 0, want: false, dirty: false });
+
+    pub(crate) fn active() -> bool {
+        MODE.load(Ordering::Acquire) & 1 != 0
+    }
+
+    pub(crate) fn set_active(on: bool) {
+        if let Some(s) = STATE.get() {
+            MODE.store((s.ctrl.elapsed_ms() << 1) | u64::from(on), Ordering::Release);
+        } else {
+            MODE.store(u64::from(on), Ordering::Release);
+        }
+    }
+
+    pub(crate) fn accepts_motion(relative: bool, tick: Option<u32>, now: u64) -> bool {
+        (!relative || CONNECTED.load(Ordering::Acquire)) && permits(MODE.load(Ordering::Acquire), relative, tick, now)
+    }
+
+    fn permits(mode: u64, relative: bool, tick: Option<u32>, now: u64) -> bool {
+        if relative != (mode & 1 != 0) {
+            return false;
+        }
+        let Some(tick) = tick else { return !relative };
+        let age = (now as u32).wrapping_sub(tick) as u64;
+        age <= now.saturating_sub(mode >> 1) && (!relative || age < 250)
+    }
+
+    pub(crate) fn connected(on: bool) {
+        CONNECTED.store(on, Ordering::Release);
+        if !on {
+            begin_hint_stream();
+        }
+    }
 
     pub(crate) fn begin_hint_stream() -> u32 {
-        0
+        let mut h = HINT.lock().unwrap();
+        h.stream = h.stream.wrapping_add(1);
+        h.want = false;
+        h.dirty = true;
+        let stream = h.stream;
+        drop(h);
+        crate::macviewer::wake_game_mouse();
+        stream
     }
 
-    pub(crate) fn remote_hint(_stream: u32, _want: bool) {}
+    pub(crate) fn remote_hint(stream: u32, want: bool) {
+        let mut h = HINT.lock().unwrap();
+        if h.stream != stream {
+            return;
+        }
+        h.want = want;
+        h.dirty = true;
+        drop(h);
+        crate::macviewer::wake_game_mouse();
+    }
+
+    pub(crate) fn take_remote_hint() -> Option<bool> {
+        let mut h = HINT.lock().unwrap();
+        if !h.dirty {
+            return None;
+        }
+        h.dirty = false;
+        Some(h.want)
+    }
 }

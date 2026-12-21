@@ -158,7 +158,11 @@ impl App {
                 }
             }
             FixAction::OpenNetworkSettings => {
-                if let Err(e) = crate::doctor::open_shell_target("ms-settings:network-status") {
+                #[cfg(target_os = "macos")]
+                let target = "x-apple.systempreferences:com.apple.Network-Settings.extension";
+                #[cfg(not(target_os = "macos"))]
+                let target = "ms-settings:network-status";
+                if let Err(e) = crate::doctor::open_shell_target(target) {
                     self.toast(Tone::Err, format!("{e:#}"));
                 }
             }

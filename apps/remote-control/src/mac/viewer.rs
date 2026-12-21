@@ -1,6 +1,6 @@
 //! macOS viewer: the session window (AppKit). The picture is a layer-backed
-//! view whose layer shows the decoded IOSurface (`Handle::show`, from the
-//! render thread). Keyboard and mouse go to the host as on Windows. On a PC
+//! view whose layer commits the latest decoded IOSurface on the main thread.
+//! Keyboard and mouse go to the host as on Windows. On a PC
 //! the modifiers go where they sit: ⌘ is the Windows key, ⌃ is Ctrl, ⌥ is
 //! Alt (or, with `Settings::cmd_as_ctrl`, ⌘ is Ctrl and ⌃ the Windows key);
 //! a Mac host gets ⌘ as ⌘. Shortcuts with both ⌃ and ⌘ stay on the Mac (the
@@ -10,12 +10,12 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
     ffi::c_void,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, mpsc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 #[path = "session_menu.rs"]
@@ -30,11 +30,12 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSResponder,
-    NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSApplicationPresentationOptions,
-    NSAlert, NSMenuDelegate, NSMenuToolbarItem, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
-    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier, NSWindowToolbarStyle,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationPresentationOptions, NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSMenuItemValidation, NSMenuToolbarItem, NSModalResponse, NSResponder, NSScreen, NSToolbar, NSToolbarDelegate,
+    NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier, NSView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
@@ -50,28 +51,135 @@ use crate::{
     window::{self, WindowState},
 };
 
-/// The picture's layer, for the render thread.
+/// An opaque window generation, never an AppKit object pointer.
 #[derive(Clone, Copy)]
 pub struct Handle {
-    layer: usize,
+    generation: usize,
 }
-
-unsafe impl Send for Handle {}
-unsafe impl Sync for Handle {}
 
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
     fn CVPixelBufferGetIOSurface(pb: *mut c_void) -> *mut c_void;
 }
 
-/// Pictures the layer may still be showing (kept alive until replaced).
-static SHOWN: Mutex<VecDeque<Picture>> = Mutex::new(VecDeque::new());
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+    fn CGDisplayHideCursor(display: u32) -> i32;
+    fn CGDisplayShowCursor(display: u32) -> i32;
+    fn CGMainDisplayID() -> u32;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
+}
+
+const K_CG_EVENT_SOURCE_STATE_HID: i32 = 1;
+const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
+
+fn local_caps_lock() -> bool {
+    unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID) & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT != 0 }
+}
+
+/// Only the main thread takes a job or updates the committed picture. A stale
+/// handle or a delayed callback cannot consume work for a different window.
+struct FrameSlot<P, J> {
+    generation: usize,
+    shown: Option<P>,
+    pending: Option<(usize, J)>,
+    scheduled: bool,
+}
+
+impl<P, J> FrameSlot<P, J> {
+    const fn new(generation: usize) -> Self {
+        Self { generation, shown: None, pending: None, scheduled: false }
+    }
+
+    fn enqueue(&mut self, generation: usize, ticket: usize, job: J) -> Option<bool> {
+        if generation == 0 || generation != self.generation { return None; }
+        self.pending = Some((ticket, job));
+        Some(!std::mem::replace(&mut self.scheduled, true))
+    }
+
+    fn take(&mut self, generation: usize) -> Option<J> {
+        if self.generation != generation { return None; }
+        self.scheduled = false;
+        self.pending.take().map(|(_, job)| job)
+    }
+
+    fn cancel(&mut self, generation: usize, ticket: usize) -> bool {
+        if self.generation != generation || !self.pending.as_ref().is_some_and(|(t, _)| *t == ticket) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+}
+
+#[test]
+fn macviewer_frame_slot_coalesces_and_cancels_only_the_matching_ticket() {
+    let mut slot: FrameSlot<u8, u8> = FrameSlot::new(4);
+    assert_eq!(slot.enqueue(0, 1, 10), None);
+    assert_eq!(slot.enqueue(4, 1, 10), Some(true));
+    assert_eq!(slot.enqueue(4, 2, 20), Some(false));
+    assert!(!slot.cancel(4, 1));
+    assert!(!slot.cancel(3, 2));
+    assert_eq!(slot.take(3), None);
+    assert_eq!(slot.take(4), Some(20));
+    assert!(!slot.cancel(4, 2));
+    assert_eq!(slot.enqueue(4, 3, 30), Some(true));
+    assert!(slot.cancel(4, 3));
+    // The cancelled ticket still has a dispatch block in flight.
+    assert_eq!(slot.enqueue(4, 4, 40), Some(false));
+    assert_eq!(slot.take(4), Some(40));
+}
+
+#[test]
+fn macviewer_frame_slot_releases_displaced_and_closed_receipts() {
+    let mut slot = FrameSlot::<(), _>::new(4);
+    let (tx, first) = mpsc::sync_channel::<()>(1);
+    assert_eq!(slot.enqueue(4, 1, tx), Some(true));
+    let (tx, second) = mpsc::sync_channel::<()>(1);
+    assert_eq!(slot.enqueue(4, 2, tx), Some(false));
+    assert_eq!(first.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    slot = FrameSlot::new(5);
+    assert_eq!(second.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    let (tx, third) = mpsc::sync_channel::<()>(1);
+    assert_eq!(slot.enqueue(5, 3, tx), Some(true));
+    assert!(slot.take(4).is_none());
+    slot.take(5).unwrap().send(()).unwrap();
+    assert_eq!(third.try_recv(), Ok(()));
+}
+
+struct Submission {
+    picture: Picture,
+    done: mpsc::SyncSender<ShowResult>,
+}
+
+static FRAMES: Mutex<FrameSlot<Picture, Submission>> = Mutex::new(FrameSlot::new(0));
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ShowResult {
     Skipped,
     CommittedHidden,
     Presented,
+}
+
+fn commit_latest(generation: usize, _mtm: MainThreadMarker) {
+    let Some(job) = FRAMES.lock().unwrap().take(generation) else { return };
+    if CLOSED.load(Ordering::Acquire) || CLOSE_REQ.load(Ordering::Acquire) { return; }
+    let layer = UI.with_borrow(|slot| {
+        slot.as_ref().filter(|ui| ui.generation == generation).map(|ui| ui.layer.clone())
+    });
+    let Some(layer) = layer else { return };
+    let surface = unsafe { CVPixelBufferGetIOSurface(job.picture.pixel_buffer()) };
+    if surface.is_null() { return; }
+    // Both the old and new pixel buffers stay alive through the transaction.
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    unsafe { layer.setContents(Some(&*(surface as *const AnyObject))) };
+    CATransaction::commit();
+    FRAMES.lock().unwrap().shown = Some(job.picture);
+    let hidden = MINIATURIZED.load(Ordering::Acquire) || CLOSED.load(Ordering::Acquire);
+    let _ = job.done.send(if hidden { ShowResult::CommittedHidden } else { ShowResult::Presented });
 }
 
 impl Handle {
@@ -81,35 +189,39 @@ impl Handle {
         RESET_GAP.swap(false, Ordering::AcqRel)
     }
 
-    /// Successful submission to the live layer, not merely a successful decode.
+    pub(crate) fn shown_picture(&self) -> Option<Picture> {
+        let slot = FRAMES.lock().unwrap();
+        if slot.generation != self.generation || CLOSED.load(Ordering::Acquire) { return None; }
+        slot.shown.as_ref().map(|p| Picture(p.0.clone()))
+    }
+
+    /// Reports a real commit, not merely acceptance into the main queue.
     pub fn show(&self, pic: Picture) -> ShowResult {
-        let pb = pic.pixel_buffer();
-        if self.layer == 0 || pb.is_null() || CLOSED.load(Ordering::Acquire) {
+        if pic.pixel_buffer().is_null() || CLOSED.load(Ordering::Acquire) || CLOSE_REQ.load(Ordering::Acquire) {
             return ShowResult::Skipped;
         }
-        let surface = unsafe { CVPixelBufferGetIOSurface(pb) };
-        if surface.is_null() {
-            return ShowResult::Skipped;
+        let generation = self.generation;
+        let ticket = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let wake = FRAMES.lock().unwrap().enqueue(generation, ticket, Submission { picture: pic, done: tx });
+        let Some(wake) = wake else { return ShowResult::Skipped };
+        if let Some(mtm) = MainThreadMarker::new() {
+            autoreleasepool(|_| commit_latest(generation, mtm));
+        } else if wake {
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                autoreleasepool(|_| commit_latest(generation, MainThreadMarker::new().expect("main queue")));
+            });
         }
-        // Serialize the raw layer reference with teardown in run_loop.
-        let mut shown = SHOWN.lock().unwrap();
-        if self.layer != LAYER.load(Ordering::Acquire) || CLOSED.load(Ordering::Acquire) || CLOSE_REQ.load(Ordering::Acquire) {
-            return ShowResult::Skipped;
-        }
-        let layer = unsafe { &*(self.layer as *const CALayer) };
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        unsafe { layer.setContents(Some(&*(surface as *const AnyObject))) };
-        CATransaction::commit();
-        shown.push_back(pic);
-        while shown.len() > 3 {
-            shown.pop_front();
-        }
-        // Still refresh the layer while minimized, but don't mark it as seen.
-        if MINIATURIZED.load(Ordering::Acquire) || CLOSED.load(Ordering::Acquire) {
-            ShowResult::CommittedHidden
-        } else {
-            ShowResult::Presented
+        // Never wait with a shared lock. Cancel a queued frame on timeout. If
+        // AppKit already claimed it, only that short transaction decides its
+        // result; a committed first frame must not be misreported as skipped.
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => ShowResult::Skipped,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if FRAMES.lock().unwrap().cancel(generation, ticket) { ShowResult::Skipped }
+                else { rx.recv().unwrap_or(ShowResult::Skipped) }
+            }
         }
     }
 }
@@ -124,10 +236,34 @@ static RESTORED: AtomicBool = AtomicBool::new(false);
 static RESET_GAP: AtomicBool = AtomicBool::new(false);
 static CHROME_DIRTY: AtomicBool = AtomicBool::new(true);
 static CURSOR_DIRTY: AtomicBool = AtomicBool::new(true);
-static LAYER: AtomicUsize = AtomicUsize::new(0);
+static LOCK_KEYS_DIRTY: AtomicBool = AtomicBool::new(false);
+static GAME_MOUSE_DIRTY: AtomicBool = AtomicBool::new(false);
+static GAME_MOUSE_STOP_REQ: AtomicBool = AtomicBool::new(false);
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_minimized() -> bool {
+    MINIATURIZED.load(Ordering::Acquire)
+}
+
+pub(crate) fn sync_lock_keys_soon() {
+    LOCK_KEYS_DIRTY.store(true, Ordering::Release);
+    wake_ui();
+}
+
+pub(crate) fn wake_game_mouse() {
+    GAME_MOUSE_DIRTY.store(true, Ordering::Release);
+    wake_ui();
+}
+
+pub(crate) fn stop_game_mouse() {
+    GAME_MOUSE_STOP_REQ.store(true, Ordering::Release);
+    wake_ui();
+}
 
 struct Ui {
     app: Retained<NSApplication>,
+    generation: usize,
+    layer: Retained<CALayer>,
     window: Retained<NSWindow>,
     view: Retained<PictureView>,
     target: Retained<Target>,
@@ -140,16 +276,22 @@ struct Ui {
 }
 
 /// Session menu items that depend on the host: a PC gets Ctrl+Alt+Del and
-/// "⌘ acts as Ctrl", a Mac gets its shortcuts (which this Mac would keep for
-/// itself if typed).
+/// "⌘ acts as Ctrl", a Mac gets Force Quit and its shortcuts (which this Mac
+/// would keep for itself if typed).
 #[derive(Clone)]
 struct HostMenus {
+    sas: Retained<NSMenuItem>,
     pc_only: Vec<Retained<NSMenuItem>>,
     mac_only: Vec<Retained<NSMenuItem>>,
 }
 
 impl HostMenus {
     fn show(&self, mac: bool) {
+        self.sas.setTitle(&NSString::from_str(if mac {
+            tr("强制退出", "Force Quit")
+        } else {
+            tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del")
+        }));
         for it in &self.pc_only {
             it.setHidden(mac);
         }
@@ -206,26 +348,62 @@ fn modifier_bit(key: u16) -> Option<u64> {
 // AppKit preflight and KeyRouter must both filter via keys::shortcut
 // before the router records a swallowed key-down.
 #[test]
-fn game_mouse_chord_is_forwarded_on_mac() {
-    assert!(!Shortcut::GameMouse.supported_on_current_platform());
+fn game_mouse_chord_triggers_shortcut_on_mac() {
+    assert!(Shortcut::GameMouse.supported_on_current_platform());
     let keys = Hotkeys::default();
     let mods = Mods { ctrl: true, alt: true, shift: true, win: false };
     let vk = u32::from(b'G');
-    assert_eq!(keys::shortcut(keys, vk, mods, true), None);
+    assert_eq!(keys::shortcut(keys, vk, mods, true), Some(Shortcut::GameMouse));
     let mut router = KeyRouter::default();
-    for repeat in [false, true] {
-        assert_eq!(router.appkit_down(vk, 0x22, repeat, mods, keys), (None, Route::Remote { scan: 0x22, down: true }));
-    }
-    assert_eq!(router.route(vk, 0x22, false, mods, keys), Route::Remote { scan: 0x22, down: false });
+    assert_eq!(router.appkit_down(vk, 0x22, false, mods, keys), (None, Route::Shortcut(Shortcut::GameMouse)));
+    assert_eq!(router.appkit_down(vk, 0x22, true, mods, keys), (None, Route::Drop));
+    assert_eq!(router.route(vk, 0x22, false, mods, keys), Route::Drop);
     let custom = keys.with(Shortcut::GameMouse, Some("Ctrl+Alt+Shift+K".parse().unwrap())).unwrap();
-    assert_eq!(keys::shortcut(custom, b'K'.into(), mods, true), None);
+    assert_eq!(keys::shortcut(custom, b'K'.into(), mods, true), Some(Shortcut::GameMouse));
     assert_eq!(keys::shortcut(custom, b'Q'.into(), mods, true), Some(Shortcut::Quit));
+}
+
+const ESC_HOLD: Duration = Duration::from_secs(1);
+const ESC_REPEAT_GAP: Duration = Duration::from_millis(1500);
+
+#[derive(Clone, Copy, Default)]
+struct EscHold {
+    since: Option<(Instant, Instant)>,
+    fired: bool,
+}
+
+impl EscHold {
+    fn on_esc(&mut self, down: bool, now: Instant) -> bool {
+        if !down {
+            *self = Self::default();
+            return false;
+        }
+        let since = match self.since {
+            Some((since, last)) if now.duration_since(last) <= ESC_REPEAT_GAP => since,
+            _ => {
+                self.fired = false;
+                now
+            }
+        };
+        self.since = Some((since, now));
+        if self.fired || now.duration_since(since) < ESC_HOLD {
+            return false;
+        }
+        self.fired = true;
+        true
+    }
 }
 
 thread_local! {
     static ROUTER: RefCell<KeyRouter> = RefCell::new(KeyRouter::default());
     static HOTKEYS: Cell<Hotkeys> = Cell::new(Hotkeys::default());
     static RESUME_CLICK: Cell<Option<u8>> = const { Cell::new(None) };
+    static ESC_HOLD_STATE: Cell<EscHold> = const { Cell::new(EscHold { since: None, fired: false }) };
+    static GAME_MOUSE_CURSOR_HIDDEN: Cell<bool> = const { Cell::new(false) };
+    static GAME_MOUSE_MANUAL: Cell<bool> = const { Cell::new(false) };
+    static GAME_MOUSE_REMOTE_WANT: Cell<bool> = const { Cell::new(false) };
+    static GAME_MOUSE_AUTO_SUPPRESSED: Cell<bool> = const { Cell::new(false) };
+    static NO_DISPLAY_PROMPTED: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
 static PROFILE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -310,13 +488,81 @@ fn custom_shortcut(ev: &NSEvent) -> Option<Shortcut> {
     keys::shortcut(HOTKEYS.get(), vk.into(), local_mods(ev), true)
 }
 
+fn is_key_window() -> bool {
+    UI.with(|cell| cell.try_borrow().ok().and_then(|ui| ui.as_ref().map(|u| u.window.isKeyWindow())).unwrap_or(false))
+}
+
+fn enter_game_mouse(manual: bool) {
+    if !input_active()
+        || window::is_closed()
+        || window::no_display()
+        || TRANSITION.load(Ordering::Acquire)
+        || !is_key_window()
+    {
+        return;
+    }
+    if window::game_mouse::active() {
+        if manual {
+            GAME_MOUSE_MANUAL.set(true);
+        }
+        return;
+    }
+    unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
+    if !GAME_MOUSE_CURSOR_HIDDEN.replace(true) {
+        unsafe { CGDisplayHideCursor(CGMainDisplayID()) };
+    }
+    window::game_mouse::set_active(true);
+    GAME_MOUSE_MANUAL.set(manual);
+    GAME_MOUSE_AUTO_SUPPRESSED.set(false);
+    ESC_HOLD_STATE.set(EscHold::default());
+    refresh_chrome();
+}
+
+fn leave_game_mouse(manual_release: bool) {
+    if GAME_MOUSE_CURSOR_HIDDEN.replace(false) {
+        unsafe { CGDisplayShowCursor(CGMainDisplayID()) };
+    }
+    if window::game_mouse::active() {
+        unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+        window::game_mouse::set_active(false);
+    }
+    GAME_MOUSE_MANUAL.set(false);
+    if manual_release && GAME_MOUSE_REMOTE_WANT.get() {
+        GAME_MOUSE_AUTO_SUPPRESSED.set(true);
+    }
+    ESC_HOLD_STATE.set(EscHold::default());
+    reset_local_cursor();
+    refresh_chrome();
+}
+
+fn handle_game_mouse_hint(want: bool) {
+    GAME_MOUSE_REMOTE_WANT.set(want);
+    if want {
+        if !GAME_MOUSE_AUTO_SUPPRESSED.get() && !window::game_mouse::active() {
+            enter_game_mouse(false);
+        }
+    } else {
+        GAME_MOUSE_AUTO_SUPPRESSED.set(false);
+        if window::game_mouse::active() && !GAME_MOUSE_MANUAL.get() {
+            leave_game_mouse(false);
+        }
+    }
+}
+
 fn set_released(released: bool) {
     if released {
         release_all();
+        leave_game_mouse(false);
     }
     INPUT_RELEASED.store(released, Ordering::Release);
     if let Some(s) = window::STATE.get() {
         s.focused.store(s.input && !released, Ordering::Relaxed);
+    }
+    if !released {
+        window::sync_lock_keys_mask(local_caps_lock());
+        if GAME_MOUSE_REMOTE_WANT.get() && !GAME_MOUSE_AUTO_SUPPRESSED.get() && !window::game_mouse::active() {
+            enter_game_mouse(false);
+        }
     }
     cursor_changed();
     refresh_chrome();
@@ -331,19 +577,28 @@ fn run_shortcut(action: Shortcut) {
     match action {
         Shortcut::Boss => {
             release_all();
+            leave_game_mouse(false);
             // Do not block AppKit on the lobby's request/reply socket.
             let result = std::thread::Builder::new().name("minimize-local".into()).spawn(|| {
                 if !PROFILE.get().is_some_and(|&id| ViewerSocket::toggle(id)) {
                     MINIMIZE_LOCAL.store(true, Ordering::Release);
+                    wake_ui();
                 }
             });
-            if result.is_err() { MINIMIZE_LOCAL.store(true, Ordering::Release); }
+            if result.is_err() { MINIMIZE_LOCAL.store(true, Ordering::Release); wake_ui(); }
         }
         Shortcut::Fullscreen => toggle_fullscreen(),
         Shortcut::Release if window::input() => set_released(true),
-        Shortcut::Sas if input_active() && !crate::quality::host_mac() => {
+        Shortcut::Sas if input_active() => {
             reset_keys();
             window::send_sas();
+        }
+        Shortcut::GameMouse if input_active() && !window::no_display() => {
+            if window::game_mouse::active() {
+                leave_game_mouse(true);
+            } else {
+                enter_game_mouse(true);
+            }
         }
         Shortcut::Quit => window::disconnect(),
         _ => {}
@@ -369,9 +624,9 @@ fn fit_picture(bounds: NSSize, (sw, sh): (u32, u32)) -> NSRect {
 // a placeholder, and set_stream runs just after the layer transaction.
 fn committed_size() -> Option<(u32, u32)> {
     use crate::macmedia::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
-    let shown = SHOWN.try_lock().ok()?;
-    let pb = shown.back()?.pixel_buffer();
-    // SAFETY: show checked the buffer and SHOWN retains it under the lock.
+    let shown = FRAMES.try_lock().ok()?;
+    let pb = shown.shown.as_ref()?.pixel_buffer();
+    // SAFETY: the mailbox retains the committed buffer under the lock.
     Some(unsafe { (CVPixelBufferGetWidth(pb) as u32, CVPixelBufferGetHeight(pb) as u32) })
 }
 
@@ -468,9 +723,14 @@ define_class!(
             if INPUT_RELEASED.load(Ordering::Acquire) { return; }
             let Some(scan) = key_scan(key) else { return };
             if key == 0x39 {
-                // Caps Lock: one event per toggle.
-                window::send_input(Msg::Key { scan, down: true });
-                window::send_input(Msg::Key { scan, down: false });
+                if window::lock_keys_enabled() {
+                    let caps = ev.modifierFlags().contains(NSEventModifierFlags::CapsLock);
+                    window::sync_lock_keys_mask(caps);
+                } else {
+                    // Caps Lock: one event per toggle.
+                    window::send_input(Msg::Key { scan, down: true });
+                    window::send_input(Msg::Key { scan, down: false });
+                }
             } else if let Some(down) = down {
                 window::send_input(Msg::Key { scan, down });
             }
@@ -564,7 +824,7 @@ define_class!(
             let cursor = UI.with(|cell| match cell.try_borrow() {
                 Ok(ui) => ui.as_ref().and_then(|u| u.cursor.clone()),
                 Err(_) => {
-                    CURSOR_DIRTY.store(true, Ordering::Relaxed);
+                    cursor_changed();
                     None
                 }
             });
@@ -583,6 +843,14 @@ impl PictureView {
 
     fn key(&self, ev: &NSEvent, down: bool) {
         let key = ev.keyCode();
+        if key == 0x35 && window::game_mouse::active() {
+            let mut hold = ESC_HOLD_STATE.get();
+            let fired = hold.on_esc(down, Instant::now());
+            ESC_HOLD_STATE.set(hold);
+            if fired {
+                leave_game_mouse(true);
+            }
+        }
         let Some(scan) = key_scan(key) else { return };
         let vk = u32::from(crate::hotkeys::mac::vk(key).unwrap_or(0));
         let mods = local_mods(ev);
@@ -612,6 +880,14 @@ impl PictureView {
 
     fn pointer(&self, ev: &NSEvent) {
         if INPUT_RELEASED.load(Ordering::Acquire) { return; }
+        if window::game_mouse::active() {
+            let dx = ev.deltaX().round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            let dy = ev.deltaY().round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            if dx != 0 || dy != 0 {
+                window::send_input(Msg::MouseDelta { dx, dy });
+            }
+            return;
+        }
         let p = self.convertPoint_fromView(ev.locationInWindow(), None);
         let (x, y) = to_stream(self.bounds().size, p);
         window::send_input(Msg::MouseMove { x, y });
@@ -632,7 +908,9 @@ impl PictureView {
             RESUME_CLICK.set(None);
             if !down { return; }
         }
-        self.pointer(ev);
+        if !window::game_mouse::active() {
+            self.pointer(ev);
+        }
         window::send_input(Msg::MouseButton { button, down });
     }
 }
@@ -708,6 +986,7 @@ const PRIVACY_MODE_SEP_TAG: isize = 0x5243_0102;
 const PRIVACY_MODE_HEADER_TAG: isize = 0x5243_0103;
 const PRIVACY_MODE_OVERLAY_TAG: isize = 0x5243_0104;
 const PRIVACY_MODE_PHYSICAL_TAG: isize = 0x5243_0105;
+const UNLOCK_NOW_TAG: isize = 0x5243_0106;
 /// The "Privacy Screen" item's tag: what clicking it asks for, as shown when the
 /// menu opened (the state may change before the click).
 const PRIVACY_TURN_ON: isize = 1;
@@ -731,6 +1010,9 @@ fn update_privacy_rows(menu: &NSMenu) {
     if let Some(header) = menu.itemWithTag(PRIVACY_MODE_HEADER_TAG) {
         header.setTitle(&NSString::from_str(&mode.header));
         header.setHidden(!mode.visible);
+    }
+    if let Some(unlock) = menu.itemWithTag(UNLOCK_NOW_TAG) {
+        unlock.setHidden(!(window::input() && window::remote_can_unlock()));
     }
 }
 
@@ -825,11 +1107,12 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
                 || tr("等对方发来画面…", "Waiting for remote display…").into(),
                 |((w, h), s)| {
                     format!(
-                        "{} {w}×{h} · {} fps · {} {:.1} Mbps",
+                        "{} {w}×{h} · {} fps · {} {:.1} Mbps{}",
                         tr("现在", "Now"),
                         s.fps,
                         tr("最高", "max"),
                         s.max_kbps as f64 / 1000.,
+                        if s.yuv444 { tr(" · 文字清晰", " · Sharp text") } else { "" },
                     )
                 },
             );
@@ -859,6 +1142,9 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
             let title = if i.badge.is_empty() { tr("连接信息", "Connection Info").into() } else { i.badge };
             let mut rows = vec![Row::Note(title)];
             rows.extend(i.rows.into_iter().map(|(k, v)| Row::Note(format!("{k}   {v}"))));
+            if let Some((_, feedback)) = window::unlock_feedback() {
+                rows.push(Row::Note(feedback));
+            }
             if let Some(why) = i.closed {
                 rows.push(Row::Note(why));
             }
@@ -884,15 +1170,28 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
             let pref = quality::current_device_id().map(|d| quality::vdisp_pref(&d)).unwrap_or_default();
             let scale = list.get(current).map_or(0, |m| window::active_monitor_dpi(&m.id, &pref));
             let (driver, driver_error) = window::vdriver_status();
-            let mut rows: Vec<Row> = [
-                window::vdisplay_error(),
-                window::privacy_error(),
-                (!driver_error.is_empty()).then_some(driver_error),
-            ]
-            .into_iter()
-            .flatten()
-            .map(Row::Note)
-            .collect();
+            let mut rows: Vec<Row> = Vec::new();
+            if let Some(err) = window::vdisplay_error() {
+                rows.push(Row::Note(err));
+                rows.push(Row::Option {
+                    title: tr("忽略错误提示", "Dismiss Error").into(),
+                    action: Action::DismissVdisplayError,
+                    checked: false,
+                    enabled: true,
+                });
+            }
+            if let Some(err) = window::privacy_error() {
+                rows.push(Row::Note(err));
+                rows.push(Row::Option {
+                    title: tr("忽略隐私屏提示", "Dismiss Privacy Notice").into(),
+                    action: Action::DismissPrivacyError,
+                    checked: false,
+                    enabled: true,
+                });
+            }
+            if !driver_error.is_empty() {
+                rows.push(Row::Note(driver_error));
+            }
             rows.extend(session_menu::displays(&session_menu::DisplayState {
                 mac: quality::host_mac(),
                 input: window::input(),
@@ -900,6 +1199,9 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
                 list: &list,
                 scale,
                 remember: pref.remember_monitor_dpi,
+                vdisp_mem_supported: window::vdisplay_memory_supported(),
+                remember_vdisplays: pref.remember_vdisplays,
+                remembered_vdisplay_count: pref.remembered_vdisplays.len(),
                 privacy: window::privacy_screen() || window::pending_privacy().is_some(),
                 can_switch: window::other_displays_selectable(&list),
                 closing: &window::closing_displays(),
@@ -950,6 +1252,11 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
         RememberDpi if !quality::host_mac() && window::input() => {
             window::toggle_remember_monitor_dpi();
         }
+        RememberVdisplays if window::input() => {
+            window::toggle_remember_vdisplays();
+        }
+        DismissVdisplayError => window::clear_vdisplay_error(),
+        DismissPrivacyError => window::clear_privacy_error(),
         Move(hwnd, to, shown_revision) if window::input() => {
             let Some((revision, windows)) = window_baseline.and_then(window::remote_windows_since) else {
                 return;
@@ -963,8 +1270,7 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
             }
         }
         Create(s, follow)
-            if !quality::host_mac()
-                && window::input()
+            if window::input()
                 && window::vdriver_status().0 == crate::proto::VDRIVER_INSTALLED =>
         {
             let (_, monitors) = window::monitors_list();
@@ -1170,7 +1476,12 @@ define_class!(
                 item.setState(on(if is_overlay { mode.overlay_selected } else { !mode.overlay_selected }));
                 mode.enabled
             } else if action == Some(sel!(sendSas:)) {
-                input_active() && !crate::quality::host_mac()
+                input_active()
+            } else if action == Some(sel!(toggleGameMouse:)) {
+                item.setState(on(window::game_mouse::active()));
+                input_active() && !window::no_display()
+            } else if action == Some(sel!(unlockNow:)) {
+                input_active() && window::remote_can_unlock()
             } else if action == Some(sel!(sendShortcut:)) {
                 input_active() && crate::quality::host_mac()
             } else if action == Some(sel!(toggleSharp:)) {
@@ -1206,12 +1517,15 @@ define_class!(
             if self.ivars().watching.replace(false) {
                 window::request_remote_windows(false);
             }
+            leave_game_mouse(false);
             release_all();
             reset_local_cursor();
+            crate::audio::config::set_boss_muted(false);
             CLOSED.store(true, Ordering::SeqCst);
             if let Some(s) = window::STATE.get() {
                 s.closed.store(true, Ordering::SeqCst);
             }
+            wake_ui();
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
@@ -1219,12 +1533,19 @@ define_class!(
             if let Some(s) = window::STATE.get() {
                 s.focused.store(s.input && !INPUT_RELEASED.load(Ordering::Acquire), Ordering::Relaxed);
             }
+            if input_active() {
+                window::sync_lock_keys_mask(local_caps_lock());
+                if GAME_MOUSE_REMOTE_WANT.get() && !GAME_MOUSE_AUTO_SUPPRESSED.get() && !window::game_mouse::active() {
+                    enter_game_mouse(false);
+                }
+            }
             cursor_changed();
         }
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _n: &NSNotification) {
             // Keys held when the window loses the keyboard would stay down on the host.
+            leave_game_mouse(false);
             release_all();
             RESUME_CLICK.set(None);
             reset_local_cursor();
@@ -1235,6 +1556,7 @@ define_class!(
 
         #[unsafe(method(windowDidMiniaturize:))]
         fn window_did_miniaturize(&self, _n: &NSNotification) {
+            leave_game_mouse(false);
             MINIATURIZED.store(true, Ordering::Release);
             reset_local_cursor();
         }
@@ -1247,14 +1569,22 @@ define_class!(
             cursor_changed();
         }
 
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, _n: &NSNotification) {
+            // A hidden window may become visible without becoming key.
+            wake_ui();
+        }
+
         #[unsafe(method(windowDidEndSheet:))]
         fn window_did_end_sheet(&self, _n: &NSNotification) {
             self.ivars().guide.set(None);
+            wake_ui();
         }
 
         #[unsafe(method(windowWillEnterFullScreen:))]
         fn window_will_enter_full_screen(&self, _n: &NSNotification) {
             TRANSITION.store(true, Ordering::Release);
+            leave_game_mouse(false);
             release_all();
             reset_local_cursor();
         }
@@ -1262,6 +1592,7 @@ define_class!(
         #[unsafe(method(windowWillExitFullScreen:))]
         fn window_will_exit_full_screen(&self, _n: &NSNotification) {
             TRANSITION.store(true, Ordering::Release);
+            leave_game_mouse(false);
             release_all();
             reset_local_cursor();
         }
@@ -1287,14 +1618,23 @@ define_class!(
 
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_full_screen(&self, _n: &NSNotification) {
-            FULLSCREEN.store(false, Ordering::SeqCst);
-            TRANSITION.store(false, Ordering::Release);
-            reset_local_cursor();
+            // Finishing the transition resumes queued fullscreen and group work even without input.
+            finish_fullscreen_exit(&FULLSCREEN, &TRANSITION, reset_and_mark_local_cursor, wake_ui);
         }
 
         #[unsafe(method(windowDidResize:))]
-        fn window_did_resize(&self, _n: &NSNotification) {
-            CURSOR_DIRTY.store(true, Ordering::Relaxed);
+        fn window_did_resize(&self, n: &NSNotification) {
+            // AppKit updates the cursor rectangles using the retained cursor during the drag.
+            if n.object().and_then(|o| o.downcast::<NSWindow>().ok()).is_some_and(|w| w.inLiveResize()) {
+                return;
+            }
+            cursor_changed();
+        }
+
+        #[unsafe(method(windowDidEndLiveResize:))]
+        fn window_did_end_live_resize(&self, _n: &NSNotification) {
+            // Rebuild at the final picture scale even if the last resize was delivered mid-drag.
+            cursor_changed();
         }
     }
 
@@ -1325,10 +1665,15 @@ define_class!(
             for action in Shortcut::ALL {
                 if !action.supported_on_current_platform() { continue; }
                 let title = match action {
-                    Shortcut::Boss => tr("最小化 / 恢复本机窗口", "Minimize / restore local windows"),
+                    Shortcut::Boss => tr("隐藏 / 恢复本机窗口", "Hide / restore local windows"),
                     Shortcut::Fullscreen => tr("进入 / 退出全屏", "Toggle fullscreen"),
                     Shortcut::Release if window::input() => tr("释放键鼠，点击画面恢复", "Release input; click to resume"),
-                    Shortcut::Sas if window::input() && !crate::quality::host_mac() => tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
+                    Shortcut::Sas if window::input() => if crate::quality::host_mac() {
+                        tr("强制退出（⌥⌘Esc）", "Force Quit (⌥⌘Esc)")
+                    } else {
+                        tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del")
+                    },
+                    Shortcut::GameMouse if window::input() => tr("切换游戏鼠标", "Toggle game mouse"),
                     Shortcut::Quit => tr("断开连接", "Disconnect"),
                     _ => continue,
                 };
@@ -1356,16 +1701,29 @@ define_class!(
             alert.addButtonWithTitle(&NSString::from_str(tr("好", "OK")));
             self.ivars().guide.set(Some(alert.window()));
             alert.beginSheetModalForWindow_completionHandler(&owner, None);
+            wake_ui();
         }
 
         #[unsafe(method(toggleFull:))]
         fn toggle_full(&self, _sender: Option<&AnyObject>) {
-            FULLSCREEN_REQ.store(true, Ordering::SeqCst);
+            toggle_fullscreen();
         }
 
         #[unsafe(method(sendSas:))]
         fn send_sas(&self, _sender: Option<&AnyObject>) {
             run_shortcut(Shortcut::Sas);
+        }
+
+        #[unsafe(method(toggleGameMouse:))]
+        fn toggle_game_mouse(&self, _sender: Option<&AnyObject>) {
+            run_shortcut(Shortcut::GameMouse);
+        }
+
+        #[unsafe(method(unlockNow:))]
+        fn unlock_now(&self, _sender: Option<&AnyObject>) {
+            if input_active() && window::remote_can_unlock() {
+                let _ = window::request_manual_unlock();
+            }
         }
 
         /// A Mac host's shortcut (`mac_keys::SHORTCUTS[tag]`).
@@ -1522,6 +1880,16 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     );
     full.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&full);
+    let unlock = item(
+        mtm,
+        tr("一键解锁", "Unlock Now"),
+        Some(sel!(unlockNow:)),
+        "",
+        Some(target),
+    );
+    unlock.setTag(UNLOCK_NOW_TAG);
+    unlock.setHidden(!(window::input() && window::remote_can_unlock()));
+    session.addItem(&unlock);
     let sas = item(
         mtm,
         tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
@@ -1541,6 +1909,13 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     keys_item.setSubmenu(Some(&keys));
     keys_item.setHidden(true);
     session.addItem(&keys_item);
+    session.addItem(&item(
+        mtm,
+        tr("游戏鼠标", "Game Mouse"),
+        Some(sel!(toggleGameMouse:)),
+        "",
+        Some(target),
+    ));
     session.addItem(&item(
         mtm,
         tr("打开远程终端", "Open Remote Terminal"),
@@ -1634,7 +2009,7 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     close.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&close);
 
-    let items = HostMenus { pc_only: vec![sas, cmd, cmd_sep], mac_only: vec![keys_item] };
+    let items = HostMenus { sas, pc_only: vec![cmd, cmd_sep], mac_only: vec![keys_item] };
     items.show(crate::quality::host_mac());
     if keep {
         target.ivars().sessions.borrow_mut().push(items);
@@ -1687,8 +2062,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     layer.setContentsGravity(unsafe { kCAGravityResizeAspect });
     let black = objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0);
     layer.setBackgroundColor(Some(&black));
-    let layer_ptr = Retained::into_raw(layer) as usize;
-    LAYER.store(layer_ptr, Ordering::SeqCst);
+    let generation = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     win.setContentView(Some(&view));
     let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("RcSessionToolbar"));
     toolbar.setAllowsUserCustomization(false);
@@ -1710,11 +2084,8 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     win.makeFirstResponder(Some(&view));
     if started_minimized {
         MINIATURIZED.store(true, Ordering::Release);
-        // Put it on the screen list without making it key or flashing a
-        // frame. The Dock restore edge makes the window opaque again.
-        win.setAlphaValue(0.0);
-        win.orderBack(None);
-        win.miniaturize(None);
+        crate::audio::config::set_boss_muted(true);
+        win.orderOut(None);
     } else {
         win.makeKeyAndOrderFront(None);
         #[allow(deprecated)]
@@ -1722,15 +2093,16 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     }
     UI.with_borrow_mut(|ui| {
         *ui = Some(Ui {
-            app, window: win, view, target, viewer, started_minimized,
+            app, generation, layer, window: win, view, target, viewer, started_minimized,
             menus_mac: None, cursor: None, cursor_gen: u64::MAX,
         });
     });
-    Ok(Handle { layer: layer_ptr })
+    *FRAMES.lock().unwrap() = FrameSlot::new(generation);
+    Ok(Handle { generation })
 }
 
 pub fn picture() -> Handle {
-    Handle { layer: LAYER.load(Ordering::SeqCst) }
+    Handle { generation: FRAMES.lock().unwrap().generation }
 }
 
 /// 85% of the main screen, with the stream's aspect.
@@ -1748,24 +2120,92 @@ pub fn fullscreen() -> bool {
     FULLSCREEN.load(Ordering::SeqCst)
 }
 
+/// Wake nextEvent itself, not just a CFRunLoop source inside nextEvent.
+fn wake_ui() {
+    if WAKE_PENDING.swap(true, Ordering::AcqRel) { return; }
+    dispatch2::DispatchQueue::main().exec_async(|| autoreleasepool(|_| {
+        if !WAKE_PENDING.load(Ordering::Acquire) { return; }
+        let mtm = MainThreadMarker::new().expect("main queue");
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        let ev = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined, NSPoint::new(0.0, 0.0), NSEventModifierFlags::empty(),
+            0.0, 0, None, 0, 0, 0,
+        );
+        if let Some(ev) = ev { app.postEvent_atStart(&ev, false); }
+    }));
+}
+
 /// Full screen on or off (any thread).
 pub fn toggle_fullscreen() {
     FULLSCREEN_REQ.store(true, Ordering::SeqCst);
+    wake_ui();
 }
 
 /// Closes the session window (any thread).
 pub fn close() {
     CLOSE_REQ.store(true, Ordering::SeqCst);
+    wake_ui();
 }
 
 /// The title and menus need updating (any thread).
 pub fn refresh_chrome() {
-    CHROME_DIRTY.store(true, Ordering::Relaxed);
+    CHROME_DIRTY.store(true, Ordering::Release);
+    wake_ui();
 }
 
 /// The host's cursor changed (any thread).
 pub fn cursor_changed() {
-    CURSOR_DIRTY.store(true, Ordering::Relaxed);
+    publish_cursor_change(&CURSOR_DIRTY, wake_ui);
+}
+
+fn publish_cursor_change(dirty: &AtomicBool, wake_ui: impl FnOnce()) {
+    dirty.store(true, Ordering::Release);
+    wake_ui();
+}
+
+fn finish_fullscreen_exit(
+    fullscreen: &AtomicBool,
+    transition: &AtomicBool,
+    reset_and_mark_cursor: impl FnOnce(),
+    wake_ui: impl FnOnce(),
+) {
+    fullscreen.store(false, Ordering::SeqCst);
+    transition.store(false, Ordering::Release);
+    reset_and_mark_cursor();
+    wake_ui();
+}
+
+#[test]
+fn macviewer_cursor_invalidation_is_visible_before_wake() {
+    let dirty = AtomicBool::new(false);
+    let wakes = Cell::new(0);
+    for expected in 1..=2 {
+        publish_cursor_change(&dirty, || {
+            assert!(dirty.swap(false, Ordering::AcqRel));
+            wakes.set(wakes.get() + 1);
+        });
+        assert_eq!(wakes.get(), expected);
+    }
+}
+
+#[test]
+fn macviewer_fullscreen_exit_wakes_after_transition_and_cursor_are_published() {
+    let fullscreen = AtomicBool::new(true);
+    let transition = AtomicBool::new(true);
+    let dirty = AtomicBool::new(false);
+    let wakes = Cell::new(0);
+    finish_fullscreen_exit(&fullscreen, &transition, || {
+        assert!(!fullscreen.load(Ordering::SeqCst));
+        assert!(!transition.load(Ordering::Acquire));
+        dirty.store(true, Ordering::Release);
+    }, || {
+        assert!(dirty.load(Ordering::Acquire));
+        assert!(!fullscreen.load(Ordering::SeqCst));
+        assert!(!transition.load(Ordering::Acquire));
+        wakes.set(wakes.get() + 1);
+    });
+    assert_eq!(wakes.get(), 1);
 }
 
 fn update_chrome(win: &NSWindow, target: &Target) {
@@ -1773,8 +2213,14 @@ fn update_chrome(win: &NSWindow, target: &Target) {
     let mut title = window::name();
     if let Some(why) = &info.closed {
         title = format!("{title} — {why}");
+    } else if window::no_display() {
+        title = format!("{title} — {}", tr("对方没有可用显示器", "No display available"));
+    } else if window::game_mouse::active() {
+        title = format!("{title} — {}", tr("游戏鼠标已开启 · 长按 Esc 退出", "Game Mouse on · Hold Esc to leave"));
     } else if INPUT_RELEASED.load(Ordering::Acquire) {
         title = format!("{title} — {}", tr("键鼠已释放，点击画面恢复", "Input released; click the picture to resume"));
+    } else if let Some((_, feedback)) = window::unlock_feedback() {
+        title = format!("{title} — {feedback}");
     } else if !info.badge.is_empty() {
         title = format!("{title} — {}", info.badge);
     }
@@ -1786,9 +2232,14 @@ fn update_chrome(win: &NSWindow, target: &Target) {
     }
 }
 
-fn reset_local_cursor() {
+fn reset_and_mark_local_cursor() {
     NSCursor::arrowCursor().set();
-    cursor_changed();
+    CURSOR_DIRTY.store(true, Ordering::Release);
+}
+
+fn reset_local_cursor() {
+    reset_and_mark_local_cursor();
+    wake_ui();
 }
 
 /// Snapshot the image before calling AppKit. A missing shape is not a hide request.
@@ -1856,33 +2307,31 @@ fn cursor_pixels_are_owned_and_validated() {
     assert_eq!(data.to_vec(), [1, 2, 3, 255]);
 }
 
-/// Only restore windows minimized by the user's group shortcut. Native
-/// fullscreen must finish exiting before AppKit can minimize the window.
+/// Only restore windows hidden by the user's boss-key shortcut. Native
+/// fullscreen must finish exiting before AppKit can order out the window.
 #[derive(Default)]
 struct GroupWindows {
     requested: bool,
-    minimized: bool,
+    hidden: bool,
     was_full: bool,
 }
 
 impl GroupWindows {
     fn update(&mut self, win: &NSWindow, target: &Target, request: Option<bool>) {
-        // A manual Dock restore is an explicit local override, including
-        // when this viewer was started without a lobby.
         if RESTORED.swap(false, Ordering::AcqRel) {
             win.setAlphaValue(1.0);
-            // Programmatic restore clears requested before deminiaturize.
             if self.requested && request.is_none() && let Some(&profile) = PROFILE.get() {
                 ViewerSocket::restored(profile);
             }
             self.requested = false;
-            self.minimized = false;
+            self.hidden = false;
+            crate::audio::config::set_boss_muted(false);
         }
         if let Some(on) = request {
             self.requested = on;
         }
         if TRANSITION.load(Ordering::Acquire) { return; }
-        if self.requested && !self.minimized {
+        if self.requested && !self.hidden {
             if let Some(sheet) = win.attachedSheet() {
                 // End only our own sheet, once. AppKit detaches it asynchronously;
                 // keep requested set and resume after the sheet is gone.
@@ -1891,31 +2340,190 @@ impl GroupWindows {
                 }
                 return;
             }
-            if win.isMiniaturized() || !win.isVisible() {
-                return;
-            }
+            leave_game_mouse(false);
             release_all();
             reset_local_cursor();
+            crate::audio::config::set_boss_muted(true);
             if fullscreen() {
                 if self.was_full {
                     // AppKit declined the previous full screen exit.
                     *self = Self::default();
+                    crate::audio::config::set_boss_muted(false);
                     return;
                 }
                 self.was_full = true;
                 win.toggleFullScreen(None);
             } else {
-                self.minimized = true;
-                win.miniaturize(None);
+                self.hidden = true;
+                MINIATURIZED.store(true, Ordering::Release);
+                win.orderOut(None);
             }
         } else if !self.requested {
-            if std::mem::take(&mut self.minimized) && win.isMiniaturized() {
+            crate::audio::config::set_boss_muted(false);
+            if std::mem::take(&mut self.hidden) {
+                MINIATURIZED.store(false, Ordering::Release);
+                RESET_GAP.store(true, Ordering::Release);
+                win.setAlphaValue(1.0);
+                win.makeKeyAndOrderFront(None);
+                if let Some(mtm) = MainThreadMarker::new() {
+                    #[allow(deprecated)]
+                    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+                }
+            } else if win.isMiniaturized() {
                 win.deminiaturize(None);
             }
-            if self.was_full && !win.isMiniaturized() && !fullscreen() {
+            if self.was_full && win.isVisible() && !win.isMiniaturized() && !fullscreen() {
                 self.was_full = false;
                 win.toggleFullScreen(None);
             }
+        }
+    }
+}
+
+fn maybe_prompt_no_display(win: &NSWindow, target: &Target) {
+    if !window::no_display() {
+        NO_DISPLAY_PROMPTED.set(None);
+        return;
+    }
+    if window::is_closed()
+        || !window::input()
+        || !win.isVisible()
+        || win.isMiniaturized()
+        || win.attachedSheet().is_some()
+    {
+        return;
+    }
+    let (driver, driver_err) = window::vdriver_status();
+    let host_mac = crate::quality::host_mac();
+    let create_vdisplay = driver == crate::proto::VDRIVER_INSTALLED;
+    let can_install = !create_vdisplay && !host_mac && driver != crate::proto::VDRIVER_INSTALLING;
+    if !create_vdisplay && !can_install {
+        return;
+    }
+    if NO_DISPLAY_PROMPTED.get() == Some(driver) {
+        return;
+    }
+    NO_DISPLAY_PROMPTED.set(Some(driver));
+    let mtm = target.mtm();
+    let alert = NSAlert::new(mtm);
+    let (title, body, action_btn) = if create_vdisplay {
+        (
+            if host_mac {
+                tr("对方 Mac 没有可用显示器", "No display available on the Mac")
+            } else {
+                tr("对方没有可用显示器", "No display available on remote PC")
+            },
+            tr("新建一块虚拟屏即可远程查看。", "Create a virtual display to continue.").to_owned(),
+            tr("新建虚拟屏", "Create Virtual Display"),
+        )
+    } else if driver == crate::proto::VDRIVER_FAILED {
+        (
+            tr("虚拟屏驱动安装失败", "Virtual display driver install failed"),
+            if driver_err.is_empty() {
+                tr("请重试安装虚拟屏驱动。", "Please retry installing the virtual display driver.").to_owned()
+            } else {
+                driver_err
+            },
+            tr("重试安装", "Retry Install"),
+        )
+    } else {
+        (
+            tr("对方没有可用显示器", "No display available on remote PC"),
+            tr("安装虚拟屏驱动后即可远程查看。", "Install the virtual display driver to continue.").to_owned(),
+            tr("远程安装驱动", "Install Driver"),
+        )
+    };
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(&body));
+    alert.addButtonWithTitle(&NSString::from_str(action_btn));
+    alert.addButtonWithTitle(&NSString::from_str(tr("取消", "Cancel")));
+    target.ivars().guide.set(Some(alert.window()));
+    let block = block2::RcBlock::new(move |resp: NSModalResponse| {
+        if resp == NSAlertFirstButtonReturn {
+            if create_vdisplay {
+                choose_session(&Action::Create(crate::quality::follow_vdisplay_spec(), true), None);
+            } else {
+                install_driver();
+            }
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(win, Some(&*block));
+    wake_ui();
+}
+
+#[derive(Default)]
+struct Notices {
+    reload: bool,
+    minimize: Option<bool>,
+}
+
+impl Notices {
+    fn merge(&mut self, (reload, minimize): (bool, Option<bool>)) {
+        self.reload |= reload;
+        if minimize.is_some() { self.minimize = minimize; }
+    }
+}
+
+#[test]
+fn macviewer_notices_keep_reload_and_latest_minimize_state() {
+    let mut inbox = Notices::default();
+    for msg in [(false, Some(false)), (true, None), (false, Some(true)), (false, None)] {
+        inbox.merge(msg);
+    }
+    let first = std::mem::take(&mut inbox);
+    assert_eq!((first.reload, first.minimize), (true, Some(true)));
+    assert_eq!((inbox.reload, inbox.minimize), (false, None));
+}
+
+// ViewerSocket exposes a nonblocking poll, but not its descriptor. Isolate
+// that compatibility poll from AppKit; only actual notices wake the GUI.
+struct SocketPump {
+    inbox: Arc<Mutex<Notices>>,
+    fallback: Option<Arc<ViewerSocket>>,
+    worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+}
+
+impl SocketPump {
+    fn start(socket: Option<ViewerSocket>) -> Self {
+        let inbox = Arc::new(Mutex::new(Notices::default()));
+        let mut pump = Self { inbox: inbox.clone(), fallback: None, worker: None };
+        let Some(socket) = socket.map(Arc::new) else { return pump };
+        let reader = socket.clone();
+        let (stop, stopped) = mpsc::channel();
+        match std::thread::Builder::new().name("viewer-notices".into()).spawn(move || {
+            loop {
+                let notices = reader.poll();
+                if notices != (false, None) {
+                    inbox.lock().unwrap().merge(notices);
+                    wake_ui();
+                }
+                match stopped.recv_timeout(std::time::Duration::from_millis(30)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => break,
+                }
+            }
+        }) {
+            Ok(thread) => pump.worker = Some((stop, thread)),
+            Err(e) => {
+                log!("viewer: cannot start notification reader: {e}");
+                pump.fallback = Some(socket);
+            }
+        }
+        pump
+    }
+
+    fn take(&self) -> (bool, Option<bool>) {
+        if let Some(socket) = &self.fallback { return socket.poll(); }
+        let notices = std::mem::take(&mut *self.inbox.lock().unwrap());
+        (notices.reload, notices.minimize)
+    }
+}
+
+impl Drop for SocketPump {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.worker.take() {
+            let _ = stop.send(());
+            let _ = thread.join();
         }
     }
 }
@@ -1927,27 +2535,36 @@ pub fn run_loop() {
         let ui = slot.as_mut().expect("run_loop after create");
         (ui.viewer.take(), ui.started_minimized)
     });
+    let socket = SocketPump::start(viewer);
     reload_hotkeys();
+    let mut first = true;
     let mut group = GroupWindows {
         requested: started_minimized,
-        minimized: started_minimized,
+        hidden: started_minimized,
         was_full: false,
     };
     loop {
         autoreleasepool(|_| {
             let app = NSApplication::sharedApplication(mtm);
-            let until = NSDate::dateWithTimeIntervalSinceNow(0.03);
-            let mode = unsafe { NSDefaultRunLoopMode };
-            if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
-                app.sendEvent(&ev);
+            if !std::mem::take(&mut first) {
+                let until = if socket.fallback.is_some() {
+                    NSDate::dateWithTimeIntervalSinceNow(0.03)
+                } else { NSDate::distantFuture() };
+                let mode = unsafe { NSDefaultRunLoopMode };
+                if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
+                    app.sendEvent(&ev);
+                }
             }
+            // Disarm before draining flags; a concurrent producer then either
+            // belongs to this pass or posts another event for the next one.
+            WAKE_PENDING.swap(false, Ordering::AcqRel);
             let mac = crate::quality::host_mac();
             let generation = window::CURSORS.lock().unwrap().as_ref().map_or(0, |c| c.generation);
             let work = UI.with_borrow_mut(|slot| {
                 let ui = slot.as_mut()?;
                 let changed = ui.menus_mac != Some(mac);
                 ui.menus_mac = Some(mac);
-                let cursor = CURSOR_DIRTY.swap(false, Ordering::Relaxed) || generation != ui.cursor_gen;
+                let cursor = CURSOR_DIRTY.swap(false, Ordering::AcqRel) || generation != ui.cursor_gen;
                 ui.cursor_gen = generation;
                 Some((ui.window.clone(), ui.view.clone(), ui.target.clone(), changed, cursor))
             });
@@ -1961,21 +2578,33 @@ pub fn run_loop() {
                 win.close();
                 return;
             }
-            let (reload, mut minimize) = viewer.as_ref().map(ViewerSocket::poll).unwrap_or_default();
+            let (reload, mut minimize) = socket.take();
             if reload {
                 release_all();
                 reload_hotkeys();
             }
             if MINIMIZE_LOCAL.swap(false, Ordering::AcqRel) {
-                minimize = Some(true);
+                minimize = Some(!group.requested);
             }
             group.update(&win, &target, minimize);
+            if GAME_MOUSE_STOP_REQ.swap(false, Ordering::AcqRel) {
+                leave_game_mouse(false);
+            }
+            if GAME_MOUSE_DIRTY.swap(false, Ordering::AcqRel) {
+                while let Some(want) = window::game_mouse::take_remote_hint() {
+                    handle_game_mouse_hint(want);
+                }
+            }
+            if LOCK_KEYS_DIRTY.swap(false, Ordering::AcqRel) && win.isKeyWindow() && input_active() {
+                window::sync_lock_keys_mask(local_caps_lock());
+            }
+            maybe_prompt_no_display(&win, &target);
             if !TRANSITION.load(Ordering::Acquire) && FULLSCREEN_REQ.swap(false, Ordering::SeqCst)
                 && !win.isMiniaturized() && !group.requested
             {
                 win.toggleFullScreen(None);
             }
-            if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
+            if CHROME_DIRTY.swap(false, Ordering::AcqRel) {
                 update_chrome(&win, &target);
             }
             if menus_changed {
@@ -1999,14 +2628,14 @@ pub fn run_loop() {
             break;
         }
     }
+    leave_game_mouse(false);
+    crate::audio::config::set_boss_muted(false);
+    drop(socket);
+    // Invalidate the generation and abandon queued receipts before AppKit
+    // releases its objects. A late dispatch block sees an empty generation.
+    let mut old = std::mem::replace(&mut *FRAMES.lock().unwrap(), FrameSlot::new(0));
+    drop(old.pending.take());
     let released = UI.with_borrow_mut(Option::take);
     drop(released);
-    let layer = {
-        let mut shown = SHOWN.lock().unwrap();
-        let raw = LAYER.swap(0, Ordering::AcqRel) as *mut CALayer;
-        shown.clear();
-        // SAFETY: take back the single retain from create after the last show.
-        unsafe { Retained::from_raw(raw) }
-    };
-    drop(layer);
+    drop(old);
 }

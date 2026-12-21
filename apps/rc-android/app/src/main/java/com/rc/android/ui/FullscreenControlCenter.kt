@@ -115,6 +115,8 @@ import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
+import com.rc.android.model.VDISP_KIND_PERSISTENT
+import com.rc.android.model.VDRIVER_INSTALLED
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -480,7 +482,7 @@ private fun ControlCenterRootPage(
                     modifier = Modifier.weight(1f),
                 )
             }
-            if (!state.hostMac) Box(
+            if (!state.hostMac || state.vdriverStatus == VDRIVER_INSTALLED) Box(
                 modifier = Modifier
                     .size(34.dp)
                     .clip(CircleShape)
@@ -666,7 +668,10 @@ private fun ControlCenterDisplayPage(
     Column(modifier = Modifier.fillMaxWidth()) {
         val monitors = state.monitors
         val currentIndex = state.currentMonitorIndex
-        P2SubHeader(title = if (state.hostMac) s.fsNavDisplayTitleMac else s.fsNavDisplayTitle, onBack = onBack)
+        P2SubHeader(
+            title = if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) s.fsNavDisplayTitleMac else s.fsNavDisplayTitle,
+            onBack = onBack,
+        )
         P2SectionLabel(s.fsAllDisplays)
 
         if (monitors.isEmpty()) {
@@ -737,7 +742,7 @@ private fun ControlCenterDisplayPage(
                         )
                     }
 
-                    if (m.isVirtual && !state.hostMac) {
+                    if (m.isVirtual && m.kind != VDISP_KIND_PERSISTENT && m.id.isNotEmpty()) {
                         P2PillButton(
                             label = s.fsRemove,
                             danger = true,
@@ -765,7 +770,7 @@ private fun ControlCenterDisplayPage(
             Spacer(modifier = Modifier.height(6.dp))
         }
         // Full-width bottom "+ 新建虚拟屏" button
-        if (!state.hostMac) Box(
+        if (!state.hostMac || state.vdriverStatus == VDRIVER_INSTALLED) Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(36.dp)
@@ -1332,7 +1337,7 @@ private fun ControlCenterSecurityPage(
 
         P2MenuSep(verticalPadding = 10.dp)
 
-        if (!state.hostMac && state.remoteLocked && state.remoteCanUnlock) {
+        if (state.remoteLocked && state.remoteCanUnlock) {
             P2ActionRow(
                 title = if (s.isEn) "Unlock Now" else "一键解锁",
                 trailingText = if (s.isEn) "PIN / Password" else "发送已存凭据",

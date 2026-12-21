@@ -179,7 +179,8 @@ impl Action {
     ];
 
     pub(crate) fn supported_on_current_platform(self) -> bool {
-        !cfg!(target_os = "macos") || self != Self::GameMouse
+        let _ = self;
+        true
     }
 
     pub(crate) fn setting(self) -> &'static str {

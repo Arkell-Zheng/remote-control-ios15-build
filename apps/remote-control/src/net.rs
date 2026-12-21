@@ -741,6 +741,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_named_egress_does_not_promote_virtual_interfaces() {
+        use rc_net::select::EgressKind;
+        let local = std::net::Ipv4Addr::new(192, 0, 2, 1);
+        let remote = std::net::Ipv4Addr::new(192, 0, 2, 2);
+        for name in ["en0", "utun4", "awdl0", "llw0", "anpi0", "bridge0", "ipsec0"] {
+            let label = crate::discovery::format_interface_label(name, None, None);
+            let ifaces = [EgressIface {
+                index: 1,
+                is_virtual: crate::discovery::is_virtual_adapter_label(&label)
+                    || crate::discovery::is_overlay_or_tun_with_tunnel(&label, false),
+                ipv4: vec![(local, 24)],
+                ipv6: vec![],
+            }];
+            let expected = if name == "en0" { EgressKind::PhysicalOnLink } else { EgressKind::VirtualOverlay };
+            assert_eq!(classify_egress(local.into(), remote.into(), 0, &ifaces), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn egress_classifier_distinguishes_physical_on_link_overlay_and_hijacked_routes() {
         use rc_net::select::EgressKind;
         use std::net::{Ipv4Addr, Ipv6Addr};

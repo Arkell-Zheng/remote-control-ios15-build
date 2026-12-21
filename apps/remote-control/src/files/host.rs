@@ -15,7 +15,7 @@ pub(crate) struct Host {
     pub(crate) unacked: Mutex<HashMap<EndpointId, u128>>,
     #[cfg(feature = "desktop")]
     pub(crate) inbox: Mutex<std::collections::VecDeque<(String, String)>>,
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     receiving: Arc<()>,
 }
 
@@ -259,7 +259,7 @@ impl Scope {
 
 struct Peer {
     scope: Scope,
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     receiving: std::sync::Weak<()>,
     slots: Semaphore,
     revoked: AtomicBool,
@@ -435,7 +435,7 @@ impl Host {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     pub(crate) fn receiving(&self) -> bool {
         // Only the host and in-flight uploads hold strong references.
         Arc::strong_count(&self.receiving) > 1
@@ -476,7 +476,7 @@ impl Host {
             }
             let state = peers.entry(id).or_insert_with(|| Arc::new(Peer {
                 scope,
-                #[cfg(windows)]
+                #[cfg(win_mac_desktop)]
                 receiving: Arc::downgrade(&self.receiving),
                 slots: Semaphore::new(2), revoked: AtomicBool::new(false), jobs: Mutex::default(),
             }));
@@ -642,7 +642,7 @@ impl Peer {
                         *state = Transfer::Fresh;
                         return Ok(Reply::Error { code: 412, message: "upload source changed".into() });
                     }
-                    #[cfg(windows)]
+                    #[cfg(win_mac_desktop)]
                     let _receiving = self.receiving.upgrade();
                     let offset = part.file.metadata()?.len();
                     reply(out, Reply::Ready { len, modified_ms, resume_offset: offset }).await?;
@@ -915,7 +915,7 @@ mod tests {
         // A delayed old upload must not invalidate a newer same-device scope.
         let replacement = Arc::new(Peer {
             scope: Scope { service: false, home: None, dest: PathBuf::new() },
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             receiving: Arc::downgrade(&host.receiving),
             slots: Semaphore::new(2), revoked: AtomicBool::new(false), jobs: Mutex::default(),
         });

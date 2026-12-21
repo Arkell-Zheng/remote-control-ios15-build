@@ -1,16 +1,20 @@
 import SwiftUI
 
-/// A headless Windows host is connected; give the user a way to install its driver or create a screen.
-/// A Mac host has no virtual displays: it only says what brings the picture back.
+/// A headless host is connected; give the user a way to install its driver (Windows) or create a virtual display.
 struct NoDisplayHintContent: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
         VStack(spacing: 8) {
-            if model.hostMac {
+            if model.hostMac && model.vdriverStatus != .installed {
                 Text("对方的 Mac 没有可用显示器")
-                Text("打开 MacBook 的屏幕或接上显示器后，画面会自动恢复")
-                    .foregroundStyle(.white.opacity(0.7))
+                if model.vdriverStatus == .failed && !model.vdriverError.isEmpty {
+                    Text(model.vdriverError)
+                        .foregroundStyle(.white.opacity(0.7))
+                } else {
+                    Text("打开 MacBook 的屏幕或接上显示器后，画面会自动恢复")
+                        .foregroundStyle(.white.opacity(0.7))
+                }
             } else {
                 switch model.vdriverStatus {
                 case .notInstalled:

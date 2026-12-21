@@ -1148,9 +1148,13 @@ impl App {
         let present = snap.codes.iter().any(|c| c.text == q.code);
         if present {
             q.seen_in_snap = true;
-        } else if q.seen_in_snap || q.fresh_at.elapsed() > Duration::from_secs(2) {
-            self.qr = None;
-            return;
+        } else {
+            let grace = Duration::from_secs(2).saturating_sub(q.fresh_at.elapsed());
+            if q.seen_in_snap || grace.is_zero() {
+                self.qr = None;
+                return;
+            }
+            ctx.request_repaint_after(grace);
         }
 
         let open_age = q.opened_at.elapsed().as_secs_f32();
@@ -1465,8 +1469,9 @@ impl App {
         let lw = label.size().x;
         ui.painter().galley(pos2(x, y + 14.0 - label.size().y / 2.0), label, c.text2);
         x += lw + 6.0;
+        let elapsed = self.snapshot_at.elapsed();
         for code in &snap.codes {
-            let age = ago(code.age_s);
+            let age = ago(LabelTime::age(code.age_s, elapsed).display(ui.ctx()));
             let text = if is_en() { format!("Copied {age}") } else { format!("{age}复制") };
             let acc = if is_en() { format!("Revoke connection code copied {age}") } else { format!("撤销 {age}复制的连接码") };
             let g = dev_text(ui, &text, 12.0, false, c.text);

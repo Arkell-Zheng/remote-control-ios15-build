@@ -9,7 +9,7 @@
 use std::{
     ffi::c_void,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -178,12 +178,40 @@ impl Frames {
 struct Shared {
     frames: Mutex<Frames>,
     cv: Condvar,
+    frame_waker: OnceLock<Weak<PipeShared>>,
     stopped: AtomicBool,
     error: Mutex<Option<Failure>>,
     sound: Mutex<Option<Box<dyn FnMut(Sound) + Send>>>,
 }
 
 impl Shared {
+    fn wake_frame_reader(&self) {
+        self.cv.notify_all();
+        if let Some(pipe) = self.frame_waker.get().and_then(Weak::upgrade) {
+            pipe.notify_wake();
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let sink = self.sound.lock().unwrap().take();
+        self.wake_frame_reader();
+        drop(sink);
+    }
+
+    fn deliver_sound(&self, sound: Sound) {
+        // SCK uses a serial output queue. A stop may overlap one admitted callback;
+        // it must not wait for a reentrant sink or let the sink be reinstalled.
+        let Some(mut sink) = self.sound.lock().unwrap().take() else { return };
+        if !self.stopped.load(Ordering::Acquire) {
+            sink(sound);
+        }
+        let mut slot = self.sound.lock().unwrap();
+        if !self.stopped.load(Ordering::Acquire) {
+            *slot = Some(sink);
+        }
+    }
+
     // Publish the new filter and discard the old cache in one critical section.
     // The first matching sample can arrive before SCK's completion handler.
     fn expect_frames(&self, config: Config) {
@@ -221,8 +249,7 @@ define_class!(
         fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
             let shared = &self.ivars().shared;
             *shared.error.lock().unwrap() = Some(Failure::from_error("stream stopped", error));
-            shared.stopped.store(true, Ordering::SeqCst);
-            shared.cv.notify_all();
+            shared.stop();
         }
     }
 );
@@ -245,6 +272,7 @@ fn frame_status(sb: CMSampleBufferRef) -> Option<i64> {
             return None;
         }
         let d = CFArrayGetValueAtIndex(arr, 0);
+        if d.is_null() { return None; }
         let key = objc2_screen_capture_kit::SCStreamFrameInfoStatus;
         let v = CFDictionaryGetValue(d, key as *const _ as *const c_void);
         if v.is_null() {
@@ -261,8 +289,7 @@ fn on_screen(shared: &Shared, sb: CMSampleBufferRef) {
         match frame_status(sb) {
             Some(FRAME_COMPLETE) => {}
             Some(FRAME_STOPPED) => {
-                shared.stopped.store(true, Ordering::SeqCst);
-                shared.cv.notify_all();
+                shared.stop();
                 return;
             }
             _ => return, // Idle, blank or suspended is not a terminal failure.
@@ -276,7 +303,7 @@ fn on_screen(shared: &Shared, sb: CMSampleBufferRef) {
         let frame = Frame { pixels: Cf::retain(pb as CFTypeRef), at_ns };
         if !shared.frames.lock().unwrap().publish(frame) { return; }
     }
-    shared.cv.notify_all();
+    shared.wake_frame_reader();
 }
 
 #[repr(C)]
@@ -324,10 +351,73 @@ unsafe extern "C" {
 const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1;
 const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
 
+enum FloatPlane<'a> {
+    Aligned(&'a [f32]),
+    Unaligned(&'a [u8]),
+}
+
+impl FloatPlane<'_> {
+    fn len(&self) -> usize {
+        match self { Self::Aligned(s) => s.len(), Self::Unaligned(b) => b.len() / 4 }
+    }
+
+    fn sample(&self, i: usize) -> f32 {
+        match self {
+            Self::Aligned(s) => s[i],
+            Self::Unaligned(b) => f32::from_ne_bytes(b[i * 4..][..4].try_into().unwrap()),
+        }
+    }
+}
+
+impl AudioBuffer {
+    /// Caller keeps the initialized CoreMedia backing bytes alive for the returned borrow.
+    unsafe fn plane(&self) -> Option<FloatPlane<'_>> {
+        let bytes = self.size as usize;
+        if bytes == 0 { return Some(FloatPlane::Aligned(&[])); }
+        let data = self.data.cast::<f32>();
+        if data.is_null() || bytes % 4 != 0 { return None; }
+        if data.is_aligned() {
+            Some(FloatPlane::Aligned(unsafe { std::slice::from_raw_parts(data, bytes / 4) }))
+        } else {
+            Some(FloatPlane::Unaligned(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), bytes) }))
+        }
+    }
+}
+
+/// Caller holds the backing block referenced by each active buffer throughout the copy.
+unsafe fn samples_from(list: &AudioBufferList, channels: usize, planar: bool) -> Option<Vec<f32>> {
+    if !(1..=8).contains(&channels) { return None; }
+    let buffers = list.buffers.get(..list.count as usize)?;
+    if !planar {
+        let [buf] = buffers else { return None };
+        if buf.channels as usize != channels { return None; }
+        let plane = unsafe { buf.plane() }?;
+        if plane.len() == 0 || plane.len() % channels != 0 { return None; }
+        return Some(match plane {
+            FloatPlane::Aligned(s) => s.to_vec(),
+            FloatPlane::Unaligned(b) => b.chunks_exact(4).map(|s| f32::from_ne_bytes(s.try_into().unwrap())).collect(),
+        });
+    }
+    if buffers.len() != channels { return None; }
+    let mut planes = [const { FloatPlane::Aligned(&[]) }; 8];
+    let mut frames = 0;
+    for (dst, buf) in planes.iter_mut().zip(buffers) {
+        if buf.channels != 1 { return None; }
+        *dst = unsafe { buf.plane() }?;
+        frames = frames.max(dst.len());
+    }
+    if frames == 0 { return None; }
+    // Sound transfers ownership to its consumer: allocate only the final interleaved buffer.
+    let mut samples = vec![0.0; frames.checked_mul(channels)?];
+    for (c, plane) in planes[..channels].iter().enumerate() {
+        for i in 0..plane.len() { samples[i * channels + c] = plane.sample(i); }
+    }
+    Some(samples)
+}
+
 fn on_sound(shared: &Shared, sb: CMSampleBufferRef) {
-    let mut sink = shared.sound.lock().unwrap();
-    let Some(sink) = sink.as_mut() else { return };
-    unsafe {
+    if shared.stopped.load(Ordering::Acquire) { return; }
+    let sound = unsafe {
         let desc = CMSampleBufferGetFormatDescription(sb);
         if desc.is_null() {
             return;
@@ -356,28 +446,82 @@ fn on_sound(shared: &Shared, sb: CMSampleBufferRef) {
             return;
         }
         let _block = Cf(block as CFTypeRef);
-        let channels = asbd.channels_per_frame.clamp(1, 8) as usize;
-        let mut samples;
-        if asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED != 0 {
-            let n = list.count.min(8) as usize;
-            let frames = if n > 0 { list.buffers[0].size as usize / 4 } else { 0 };
-            samples = vec![0f32; frames * channels];
-            for c in 0..channels.min(n) {
-                let b = &list.buffers[c];
-                let src = std::slice::from_raw_parts(b.data as *const f32, (b.size as usize / 4).min(frames));
-                for (i, s) in src.iter().enumerate() {
-                    samples[i * channels + c] = *s;
-                }
-            }
-        } else {
-            if list.count == 0 {
-                return;
-            }
-            let b = &list.buffers[0];
-            samples = std::slice::from_raw_parts(b.data as *const f32, b.size as usize / 4).to_vec();
-        }
-        sink(Sound { rate: asbd.sample_rate as u32, channels: channels as u16, samples });
-    }
+        let channels = asbd.channels_per_frame as usize;
+        let planar = asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED != 0;
+        let Some(samples) = samples_from(&list, channels, planar) else { return };
+        Sound { rate: asbd.sample_rate as u32, channels: channels as u16, samples }
+    };
+    shared.deliver_sound(sound);
+}
+
+#[test]
+fn f32_empty_null_and_malformed_buffers_never_form_slices() {
+    let mut list: AudioBufferList = unsafe { std::mem::zeroed() };
+    list.count = 1;
+    list.buffers[0].channels = 1;
+    assert!(unsafe { samples_from(&list, 1, false) }.is_none());
+    list.buffers[0].size = 4; // Nonempty but null.
+    assert!(unsafe { samples_from(&list, 1, false) }.is_none());
+    let mut src = [1.0_f32, -2.0];
+    list.buffers[0].data = src.as_mut_ptr().cast();
+    list.buffers[0].size = 7;
+    assert!(unsafe { samples_from(&list, 1, false) }.is_none());
+    list.buffers[0].size = 8;
+    assert_eq!(unsafe { samples_from(&list, 1, false) }.unwrap(), src);
+    list.count = 9;
+    assert!(unsafe { samples_from(&list, 1, true) }.is_none());
+}
+
+#[test]
+fn f32_unaligned_interleaved_and_silent_first_plane_preserve_sample_positions() {
+    #[repr(align(4))]
+    struct Aligned([u8; 9]);
+    let mut bytes = Aligned([0; 9]);
+    bytes.0[1..5].copy_from_slice(&1.25_f32.to_ne_bytes());
+    bytes.0[5..9].copy_from_slice(&(-2.5_f32).to_ne_bytes());
+    let data = bytes.0[1..].as_mut_ptr().cast::<c_void>();
+    assert!(!data.cast::<f32>().is_aligned());
+    let mut list: AudioBufferList = unsafe { std::mem::zeroed() };
+    list.count = 1;
+    list.buffers[0] = AudioBuffer { channels: 2, size: 8, data };
+    assert_eq!(unsafe { samples_from(&list, 2, false) }.unwrap(), [1.25, -2.5]);
+    list.count = 2;
+    list.buffers[0] = AudioBuffer { channels: 1, size: 0, data: std::ptr::null_mut() };
+    list.buffers[1] = AudioBuffer { channels: 1, size: 8, data };
+    assert_eq!(unsafe { samples_from(&list, 2, true) }.unwrap(), [0.0, 1.25, 0.0, -2.5]);
+}
+
+#[test]
+fn stopping_wakes_the_registered_control_waiter_without_owning_its_session() {
+    let shared = Arc::new(Shared::default());
+    let pipe = Arc::new(PipeShared::default());
+    assert!(shared.frame_waker.set(Arc::downgrade(&pipe)).is_ok());
+    let guard = pipe.pause_wake.0.lock().unwrap();
+    let closing = shared.clone();
+    let stop = std::thread::spawn(move || closing.stop());
+    let (guard, result) = pipe.pause_wake.1.wait_timeout(guard, Duration::from_secs(3)).unwrap();
+    drop(guard);
+    stop.join().unwrap();
+    assert!(!result.timed_out());
+    drop(pipe);
+    assert!(shared.frame_waker.get().unwrap().upgrade().is_none());
+    shared.wake_frame_reader();
+}
+
+#[test]
+fn sound_sink_can_stop_without_locking_itself_or_accepting_late_sound() {
+    let shared = Arc::new(Shared::default());
+    let weak = Arc::downgrade(&shared);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = count.clone();
+    *shared.sound.lock().unwrap() = Some(Box::new(move |_| {
+        let shared = weak.upgrade().unwrap();
+        assert!(shared.sound.try_lock().unwrap().is_none());
+        if calls.fetch_add(1, Ordering::Relaxed) == 1 { shared.stop(); }
+    }));
+    for _ in 0..3 { shared.deliver_sound(Sound { rate: 48_000, channels: 1, samples: vec![0.0] }); }
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    assert!(shared.sound.lock().unwrap().is_none());
 }
 
 /// The displays and windows ScreenCaptureKit may capture now.
@@ -469,9 +613,37 @@ pub struct Capture {
     pub last: Option<Frame>,
     sound: bool,
     video: bool,
+    /// The display whose filter leaves out the privacy cover (None: one window).
+    display: Option<u32>,
+    /// The privacy cover generation (`privacy::cover_gen`) that filter leaves out.
+    cover_gen: u64,
 }
 
 unsafe impl Send for Capture {}
+
+/// Display `id` without the privacy screen's cover (the windows of
+/// `cover_pid()`): the cover is for the people at the Mac, not the controller.
+fn display_filter(content: &SCShareableContent, id: u32) -> Result<Retained<SCContentFilter>> {
+    unsafe {
+        let displays = content.displays();
+        let d: Retained<SCDisplay> = displays
+            .iter()
+            .find(|d| d.displayID() == id)
+            .ok_or(crate::monitors::DisplayPending)?;
+        let cover = crate::privacy::cover_pid();
+        let hide: Vec<Retained<SCWindow>> = if cover == 0 {
+            Vec::new()
+        } else {
+            content
+                .windows()
+                .iter()
+                .filter(|w| w.owningApplication().is_some_and(|a| a.processID() == cover as i32))
+                .collect()
+        };
+        let hide: Retained<NSArray<SCWindow>> = NSArray::from_retained_slice(&hide);
+        Ok(SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &hide))
+    }
+}
 
 impl Capture {
     /// Starts capturing a display (by CoreGraphics id) or a window.
@@ -491,37 +663,21 @@ impl Capture {
 
     fn start_with(target: Target, c: Config, video: bool, sound: Option<Box<dyn FnMut(Sound) + Send>>,
         pipe: Option<&PipeShared>) -> Result<Capture> {
+        // Read before the window list: a cover change after it is caught below.
+        let cover_gen = crate::privacy::cover_gen();
         let content = shareable_content(pipe)?;
-        let filter = unsafe {
-            match target {
-                Target::Display(id) => {
-                    let displays = content.displays();
-                    let d: Retained<SCDisplay> = displays
-                        .iter()
-                        .find(|d| d.displayID() == id)
-                        .ok_or(crate::monitors::DisplayPending)?;
-                    // The privacy screen's cover is for the people at the Mac, not the controller.
-                    let cover = crate::privacy::cover_pid();
-                    let hide: Vec<Retained<SCWindow>> = if cover == 0 {
-                        Vec::new()
-                    } else {
-                        content
-                            .windows()
-                            .iter()
-                            .filter(|w| w.owningApplication().is_some_and(|a| a.processID() == cover as i32))
-                            .collect()
-                    };
-                    let hide: Retained<NSArray<SCWindow>> = NSArray::from_retained_slice(&hide);
-                    SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &hide)
-                }
-                Target::Window(id) => {
+        let (filter, display) = match target {
+            Target::Display(id) => (display_filter(&content, id)?, Some(id)),
+            Target::Window(id) => {
+                let filter = unsafe {
                     let windows = content.windows();
                     let w: Retained<SCWindow> = windows
                         .iter()
                         .find(|w| w.windowID() == id)
                         .ok_or_else(|| anyhow!("window {id} cannot be captured"))?;
                     SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &w)
-                }
+                };
+                (filter, None)
             }
         };
         let shared = Arc::new(Shared::default());
@@ -547,11 +703,49 @@ impl Capture {
             }
         }
         if let Err(e) = wait_done("start", pipe, |b| unsafe { stream.startCaptureWithCompletionHandler(Some(b)) }) {
+            shared.stop();
             // Even a late successful start must not leave an orphan capture.
             unsafe { stream.stopCaptureWithCompletionHandler(None) };
             return Err(e);
         }
-        Ok(Capture { stream, output, _queue: queue, shared, config: c, last: None, sound: has_sound, video })
+        let mut capture = Capture {
+            stream, output, _queue: queue, shared, config: c, last: None, sound: has_sound, video, display, cover_gen,
+        };
+        // The capture loop compares cover generations only from its own
+        // start on: one that changed while this stream started is caught here.
+        capture.refresh_cover(pipe)?;
+        Ok(capture)
+    }
+
+    /// Leaves out the privacy cover's windows as they are now when they
+    /// changed since the filter was made. True when the filter was replaced.
+    fn refresh_cover(&mut self, pipe: Option<&PipeShared>) -> Result<bool> {
+        let Some(id) = self.display else { return Ok(false) };
+        let mut replaced = false;
+        // Bounded: the generation changes about once a second at most.
+        for _ in 0..3 {
+            let generation = crate::privacy::cover_gen();
+            if generation == self.cover_gen {
+                break;
+            }
+            let content = shareable_content(pipe)?;
+            let filter = display_filter(&content, id)?;
+            wait_done("filter", pipe, |b| unsafe { self.stream.updateContentFilter_completionHandler(&filter, Some(b)) })?;
+            self.cover_gen = generation;
+            replaced = true;
+        }
+        if replaced {
+            // A picture taken through the old filter may still show the cover.
+            self.last = None;
+            self.shared.expect_frames(self.config);
+        }
+        Ok(replaced)
+    }
+
+    /// Also wake the control waiter on a new picture or terminal notification.
+    pub(crate) fn set_frame_waker(&self, pipe: &Arc<PipeShared>) {
+        let _ = self.shared.frame_waker.set(Arc::downgrade(pipe));
+        self.shared.wake_frame_reader();
     }
 
     /// The system stopped the stream (display gone, permission withdrawn, …).
@@ -570,8 +764,10 @@ impl Capture {
     /// True only when a successful update invalidated the old picture cache.
     pub(crate) fn reconfigure(&mut self, c: Config, pipe: &PipeShared) -> Result<bool> {
         self.check_running()?;
+        // The capture loop compares cover generations only from here on.
+        let refiltered = self.refresh_cover(Some(pipe))?;
         if c == self.config {
-            return Ok(false);
+            return Ok(refiltered);
         }
         let cfg = stream_config(c, self.sound);
         self.last = None;
@@ -638,6 +834,7 @@ fn update_keeps_the_first_new_picture_and_rejects_late_old_buffers() {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        self.shared.stop();
         let _ = &self.output;
         // Stop immediately. Never append another five seconds to a terminal
         // failure or a recovery deadline while tearing down the old stream.
@@ -647,8 +844,35 @@ impl Drop for Capture {
 }
 
 thread_local! {
-    /// The window list for snapshots, fetched at most once a second per thread.
-    static SNAP_CONTENT: std::cell::RefCell<Option<(Instant, Retained<SCShareableContent>)>> = const { std::cell::RefCell::new(None) };
+    /// Cache the outcome of window enumeration for one second per snapshot worker.
+    static SNAP_CONTENT: std::cell::RefCell<Option<(Instant, Option<Retained<SCShareableContent>>)>> = const { std::cell::RefCell::new(None) };
+}
+
+// A failed refresh must not return stale content or repeat a costly enumeration for each window.
+fn cached_snapshot_list<T: Clone>(slot: &mut Option<(Instant, Option<T>)>, refresh: impl FnOnce() -> Option<T>) -> Option<T> {
+    if let Some((at, value)) = slot.as_ref() && at.elapsed() < Duration::from_secs(1) {
+        return value.clone();
+    }
+    let value = refresh();
+    *slot = Some((Instant::now(), value.clone()));
+    value
+}
+
+fn finish_snapshot<T>(tx: &std::sync::mpsc::SyncSender<Option<T>>, failed: bool, retain: impl FnOnce() -> Option<T>) {
+    let _ = tx.try_send(if failed { None } else { retain() });
+}
+
+#[test]
+fn failed_snapshot_replies_and_list_failure_does_not_reuse_stale_windows() {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<u8>>(1);
+    finish_snapshot(&tx, true, || panic!("an error cannot retain a picture"));
+    assert_eq!(rx.try_recv(), Ok(None));
+    finish_snapshot(&tx, false, || Some(4));
+    assert_eq!(rx.try_recv(), Ok(Some(4)));
+
+    let mut slot = Some((Instant::now() - Duration::from_secs(2), Some(7)));
+    assert_eq!(cached_snapshot_list(&mut slot, || None), None);
+    assert_eq!(cached_snapshot_list(&mut slot, || panic!("failure must be cached")), None);
 }
 
 /// A picture of window `id` alone (even where others cover it), fitted into
@@ -658,41 +882,32 @@ pub fn window_png(id: u32, max_w: u32, max_h: u32) -> Option<Vec<u8>> {
     use objc2_core_graphics::CGImage;
     use objc2_screen_capture_kit::SCScreenshotManager;
 
-    objc2::runtime::AnyClass::get(c"SCScreenshotManager")?;
-    let content = SNAP_CONTENT.with_borrow_mut(|slot| {
-        if let Some((at, c)) = slot.as_ref()
-            && at.elapsed() < Duration::from_secs(1)
-        {
-            return Some(c.clone());
-        }
-        let c = shareable_content(None).ok()?;
-        *slot = Some((Instant::now(), c.clone()));
-        Some(c)
-    })?;
-    let window = unsafe { content.windows() }.iter().find(|w| unsafe { w.windowID() } == id)?;
-    let frame = unsafe { window.frame() };
-    if frame.size.width < 1.0 || frame.size.height < 1.0 {
-        return None;
-    }
-    // Twice the points at most: thumbnails stay sharp on Retina without being big.
-    let scale = (max_w as f64 / frame.size.width).min(max_h as f64 / frame.size.height).min(2.0);
-    let (w, h) = ((frame.size.width * scale).round().max(1.0), (frame.size.height * scale).round().max(1.0));
-    let filter = unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) };
-    let config = unsafe { SCStreamConfiguration::new() };
-    unsafe {
-        config.setWidth(w as usize);
-        config.setHeight(h as usize);
-        config.setShowsCursor(false);
-        config.setScalesToFit(true);
-        config.setIgnoreShadowsSingleWindow(true);
-    }
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Retained<CGImage>>>(1);
-    let block = RcBlock::new(move |image: *mut CGImage, _error: *mut NSError| {
-        let _ = tx.try_send(unsafe { Retained::retain(image) });
-    });
-    unsafe { SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&filter, &config, Some(&block)) };
-    let image = rx.recv_timeout(Duration::from_secs(2)).ok()??;
     objc2::rc::autoreleasepool(|_| {
+        objc2::runtime::AnyClass::get(c"SCScreenshotManager")?;
+        let content = SNAP_CONTENT.with_borrow_mut(|slot| cached_snapshot_list(slot, || shareable_content(None).ok()))?;
+        let window = unsafe { content.windows() }.iter().find(|w| unsafe { w.windowID() } == id)?;
+        let frame = unsafe { window.frame() };
+        if frame.size.width < 1.0 || frame.size.height < 1.0 {
+            return None;
+        }
+        // Twice the points at most: thumbnails stay sharp on Retina without being big.
+        let scale = (max_w as f64 / frame.size.width).min(max_h as f64 / frame.size.height).min(2.0);
+        let (w, h) = ((frame.size.width * scale).round().max(1.0), (frame.size.height * scale).round().max(1.0));
+        let filter = unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) };
+        let config = unsafe { SCStreamConfiguration::new() };
+        unsafe {
+            config.setWidth(w as usize);
+            config.setHeight(h as usize);
+            config.setShowsCursor(false);
+            config.setScalesToFit(true);
+            config.setIgnoreShadowsSingleWindow(true);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Retained<CGImage>>>(1);
+        let block = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+            finish_snapshot(&tx, !error.is_null() || image.is_null(), || unsafe { Retained::retain(image) });
+        });
+        unsafe { SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&filter, &config, Some(&block)) };
+        let image = rx.recv_timeout(Duration::from_secs(2)).ok()??;
         let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
         let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new()) }?;
         Some(png.to_vec())

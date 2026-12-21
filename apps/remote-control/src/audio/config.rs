@@ -52,7 +52,7 @@ pub struct AudioSession {
     state: Mutex<Option<State>>,
     viewer_enabled: AtomicBool, host_muted: AtomicBool, host_display_volume: AtomicU8,
     viewer_volume: AtomicU8, active_rate_hz: AtomicU32,
-    #[cfg(windows)] boss_muted: AtomicBool,
+    #[cfg(win_mac_desktop)] boss_muted: AtomicBool,
     #[cfg(windows)] player_wake: Mutex<std::sync::Weak<super::wasapi::Event>>,
     #[cfg(windows)]
     pub(crate) toolbar: Mutex<std::sync::Weak<crate::toolbar::ToolbarInstance>>,
@@ -68,7 +68,7 @@ impl AudioSession {
             #[cfg(windows)] toolbar: Default::default(),
             viewer_enabled: true.into(), host_muted: false.into(), host_display_volume: 100.into(),
             viewer_volume: 100.into(), active_rate_hz: super::codec::SAMPLE_RATE.into(),
-            #[cfg(windows)] boss_muted: false.into(),
+            #[cfg(win_mac_desktop)] boss_muted: false.into(),
             #[cfg(windows)] player_wake: Mutex::default(),
         }
     }
@@ -220,7 +220,12 @@ pub fn viewer_enabled() -> bool {
     current().viewer_enabled()
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+pub(super) fn playback_enabled() -> bool {
+    current().playback_enabled()
+}
+
+#[cfg(win_mac_desktop)]
 pub(crate) fn set_boss_muted(muted: bool) {
     current().set_boss_muted(muted)
 }
@@ -440,13 +445,13 @@ impl AudioSession {
     }
 
     /// The per-viewer temporary mute does not alter the configured volume or host audio.
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     pub(crate) fn set_boss_muted(&self, muted: bool) {
         self.boss_muted.store(muted, Ordering::Relaxed);
         self.wake_player();
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     pub(super) fn playback_enabled(&self) -> bool {
         self.viewer_enabled() && !self.boss_muted.load(Ordering::Relaxed)
     }

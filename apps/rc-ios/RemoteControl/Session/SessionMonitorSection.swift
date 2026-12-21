@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Monitor selection and lifecycle commands shared by fullscreen and the hub. A Mac host has
-/// no virtual displays: it gets monitor switching and its privacy screen only.
+/// Monitor selection and lifecycle commands shared by fullscreen and the hub.
 struct SessionMonitorSection: View {
     @ObservedObject var model: AppModel
     var onSelect: () -> Void = {}
@@ -10,7 +9,7 @@ struct SessionMonitorSection: View {
     @State private var pendingRemoval: MonitorInfo?
 
     var body: some View {
-        if !model.hostMac || !model.monitors.isEmpty || model.vdisplayError != nil {
+        if !model.hostMac || model.vdriverStatus == .installed || !model.monitors.isEmpty || model.vdisplayError != nil {
             Section("显示器") {
                 ForEach(model.monitors) { monitor in
                     HStack {
@@ -32,7 +31,7 @@ struct SessionMonitorSection: View {
                         if monitor.index == model.currentMonitor {
                             Image(systemName: "checkmark").accessibilityHidden(true)
                         }
-                        if !model.hostMac && monitor.isVirtual && !monitor.displayID.isEmpty {
+                        if monitor.isVirtual && monitor.kind != .persistent && !monitor.displayID.isEmpty {
                             Button(role: .destructive) { pendingRemoval = monitor } label: {
                                 Label("关闭 \(monitor.title)", systemImage: "xmark.circle")
                                     .labelStyle(.iconOnly)
@@ -42,7 +41,7 @@ struct SessionMonitorSection: View {
                         }
                     }
                 }
-                if !model.hostMac {
+                if !model.hostMac || model.vdriverStatus == .installed {
                     Button(action: onCreate) {
                         Label("新建虚拟屏", systemImage: "plus.rectangle")
                     }
@@ -158,8 +157,8 @@ struct SessionMonitorSection: View {
                 }
             }
             Button("取消", role: .cancel) {}
-        } message: { monitor in
-            Text(monitor.kind == .persistent ? "关闭常驻虚拟屏会同时删除电脑上保存的显示器配置。" : "该虚拟屏将从电脑上移除。")
+        } message: { _ in
+            Text("该虚拟屏将从电脑上移除。")
         }
     }
 

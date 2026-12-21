@@ -88,7 +88,7 @@ pub struct BatchSnap {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VDriverSnap {
-    /// "not_installed", "installing", "installed", or "failed".
+    /// Installer state, or the macOS local-only "unsupported"/"unavailable" capability.
     pub status: String,
     pub last_width: u16,
     pub last_height: u16,
@@ -145,6 +145,16 @@ pub struct Code {
     pub token: String,
     pub age_s: u64,
     pub text: String,
+}
+
+// Ages only drive the visible countdown. All other fields, including code
+// replacement/expiry and incoming requests, must still wake the tray.
+fn preserve_hidden_code_ages(next: &mut Snap, current: &Snap, visible: bool) {
+    if !visible {
+        for (new, old) in next.codes.iter_mut().zip(&current.codes) {
+            if new.token == old.token { new.age_s = old.age_s; }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -204,7 +214,7 @@ pub const PREVIEW: bool = cfg!(feature = "preview");
 fn preview_snap() -> String {
     let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
     let mut t = format!("me\t{}\t0\t{}\n", id(9), crate::discovery::local_device_form());
-    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\t0\t\t0\t\t0\t1\t0\n");
+    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\t0\t\t0\t\t0\t1\n");
     t.push_str("easytier\t运行中 · 2 个节点，其中 1 个直连\t1\n");
     t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
     t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
@@ -496,6 +506,32 @@ struct WarmClientEndpoint {
     endpoint: iroh::Endpoint,
     proof: String,
     renewed: Instant,
+    last_lease: Option<Instant>,
+}
+
+const WARM_IDLE: Duration = Duration::from_secs(30);
+
+fn warm_idle(now: Instant, hidden_since: Option<Instant>, last_lease: Option<Instant>) -> bool {
+    hidden_since.is_some_and(|hidden| now.saturating_duration_since(last_lease.map_or(hidden, |t| t.max(hidden))) >= WARM_IDLE)
+}
+
+fn take_idle_outbound(cache: &mut Option<WarmClientEndpoint>, users: &Arc<()>, now: Instant, hidden_since: Option<Instant>) -> Option<WarmClientEndpoint> {
+    if Arc::strong_count(users) == 1 && cache.as_ref().is_some_and(|w| warm_idle(now, hidden_since, w.last_lease)) {
+        cache.take()
+    } else { None }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileRefresh { All, Tasks }
+
+fn file_refresh_due(shown_changed: bool, now: Instant, next_tasks: Instant, next_all: Instant) -> Option<FileRefresh> {
+    if shown_changed || now >= next_all { Some(FileRefresh::All) }
+    else if now >= next_tasks { Some(FileRefresh::Tasks) }
+    else { None }
+}
+
+fn prewarm_allowed(visible: bool, host_only: bool, has_consumer: bool) -> bool {
+    visible && !host_only && has_consumer
 }
 
 const PROOF_RENEW: Duration = Duration::from_secs(10 * 3600);
@@ -559,7 +595,7 @@ where S: std::future::Future<Output = Result<String>>, B: std::future::Future<Ou
 
     let (endpoint, proof) = bind_outbound(&key, sign, bind).await?;
     if reusable {
-        let w = WarmClientEndpoint { key, endpoint, proof, renewed: Instant::now() };
+        let w = WarmClientEndpoint { key, endpoint, proof, renewed: Instant::now(), last_lease: None };
         let link = w.borrow(false);
         *cache = Some(w);
         Ok(link)
@@ -610,6 +646,7 @@ fn snap_primary_relays(snap: &Snap) -> Vec<iroh::RelayUrl> {
 #[derive(Clone)]
 pub(crate) struct ViewerSource {
     sh: Arc<Sh>,
+    _outbound_user: Arc<()>,
     device: EndpointId,
 }
 
@@ -665,7 +702,88 @@ fn queue_file_event(events: &mut Vec<FileUiEvent>, mut event: FileUiEvent) {
     events.push(event);
 }
 
+#[derive(Default)]
+struct AutostartStatus {
+    applied: Option<(bool, PathBuf)>,
+    last_error: Option<(bool, PathBuf, String)>,
+}
+
+impl AutostartStatus {
+    fn should_attempt(&self, want: bool, exe: &Path, explicit: bool) -> bool {
+        if explicit { return true; }
+        if self.applied.as_ref().is_some_and(|(w, p)| *w == want && p == exe) { return false; }
+        // Windows has no explicit lobby retry: preserve its service reconciliation.
+        !(cfg!(target_os = "macos")
+            && self.last_error.as_ref().is_some_and(|(w, p, _)| *w == want && p == exe))
+    }
+
+    fn failure(&mut self, want: bool, exe: &Path, error: &str) -> bool {
+        self.applied = None;
+        let key = (want, exe.to_owned(), error.to_owned());
+        if self.last_error.as_ref() == Some(&key) { return false; }
+        self.last_error = Some(key);
+        true
+    }
+
+    fn success(&mut self, want: bool, exe: PathBuf) {
+        self.applied = Some((want, exe));
+        self.last_error = None;
+    }
+}
+
+/// None means the snapshot hasn't caught up to the local `set boot` mutation yet.
+/// Once `applied_gen >= target`, consume the target generation and reconcile
+/// with `explicit = true` against the authoritative `snap.boot`.
+#[cfg(target_os = "macos")]
+fn take_boot_explicit(explicit_gen: &AtomicU64, applied_gen: u64) -> Option<bool> {
+    let target = explicit_gen.load(Ordering::SeqCst);
+    if target == 0 {
+        return Some(false);
+    }
+    if applied_gen < target {
+        return None;
+    }
+    match explicit_gen.compare_exchange(target, 0, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// Only background callers hold this across IPC. The last attempted open may
+/// have reached the node even if its reply was lost.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct ReportedWindow(Option<u32>);
+
+#[cfg(target_os = "macos")]
+impl ReportedWindow {
+    fn query(&mut self, (visible, showing): (bool, u32),
+             mut request: impl FnMut(&str) -> Result<String>) -> Result<String> {
+        let pid = std::process::id();
+        let wanted = visible.then_some(showing);
+        if let Some(old) = self.0 && Some(old) != wanted {
+            request(&format!("lobby-closed\t{pid}-{old}"))?;
+        }
+        self.0 = wanted;
+        let verb = if visible { "snapshot" } else { "peek" };
+        request(&format!("{verb}\t{pid}-{showing}\tfile-text"))
+    }
+
+    fn passive_wait(showing: u32, generation: Option<u64>, snapshot: &str) -> Option<String> {
+        let n = generation?;
+        let actual = snapshot.lines().find_map(|s| s.strip_prefix("gen\t"))?.parse::<u64>().ok()?;
+        (actual == n).then(|| format!("wait-snapshot\t{n}\t{}-{showing}\tfile-text\ttray", std::process::id()))
+    }
+}
+
 struct Sh {
+    /// Snapshot generation of the latest local `set boot` mutation (0 = none).
+    /// launchctl runs on the poll thread once `applied_snap_gen` catches up.
+    #[cfg(target_os = "macos")]
+    boot_explicit_gen: AtomicU64,
+    /// Latest `snap_gen` whose snapshot has been applied to `snap`.
+    #[cfg(target_os = "macos")]
+    applied_snap_gen: AtomicU64,
     key: PathBuf,
     lan: bool,
     /// The node always runs here, never the service's (tests).
@@ -676,7 +794,8 @@ struct Sh {
     rt: Arc<tokio::runtime::Runtime>,
     mode: Mutex<Mode>,
     warm: tokio::sync::Mutex<Option<WarmClientEndpoint>>,
-    warm_prewarmed: AtomicBool,
+    // A visible viewer or a service file dial holds a token through disconnect.
+    outbound_users: Arc<()>,
     file_events: Mutex<Vec<FileUiEvent>>,
     file_task_peers: Mutex<BTreeSet<EndpointId>>,
     snap: Mutex<Arc<Snap>>,
@@ -702,6 +821,13 @@ struct Sh {
     service_other: AtomicBool,
     service_missing: AtomicBool,
     retired: AtomicBool,
+    /// Only guards the local visibility counters, never IPC or a node lock.
+    #[cfg(target_os = "macos")]
+    visibility_input: Mutex<()>,
+    #[cfg(target_os = "macos")]
+    visibility_wake: std::sync::mpsc::SyncSender<()>,
+    #[cfg(target_os = "macos")]
+    reported_window: Mutex<ReportedWindow>,
     /// Whether the window shows (not only the tray icon).
     visible: AtomicBool,
     /// Counts the window's showings: the node takes a window shown again as
@@ -755,7 +881,7 @@ mod admin_reply_tests {
         let session = endpoint.id();
         let mut warm = WarmClientEndpoint {
             endpoint, key: WarmKey { device: device.public(), policy: Default::default(), primary: Vec::new() },
-            proof: String::new(), renewed: Instant::now(),
+            proof: String::new(), renewed: Instant::now(), last_lease: None,
         };
         let expiry = warm.renewed + PROOF_RENEW;
         assert!(!warm.needs_renew_at(expiry - Duration::from_millis(1)));
@@ -802,6 +928,86 @@ mod admin_reply_tests {
                 Ok(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(secret).alpns(Vec::new())
                     .relay_mode(iroh::RelayMode::Disabled).clear_ip_transports().bind_addr("127.0.0.1:0")?.bind().await?)
             }).await
+    }
+
+    #[test]
+    fn issue111_hidden_age_only_is_quiet_but_changes_and_visible_time_are_not() {
+        let old = Snap { codes: vec![Code { token: "id".into(), age_s: 1, text: "sample".into() }], ..Snap::default() };
+        let mut next = old.clone();
+        next.codes[0].age_s = 4;
+        preserve_hidden_code_ages(&mut next, &old, true);
+        assert_ne!(next, old);
+        preserve_hidden_code_ages(&mut next, &old, false);
+        assert_eq!(next, old);
+        next.asking = Some("new request".into());
+        preserve_hidden_code_ages(&mut next, &old, false);
+        assert_ne!(next, old);
+        next.asking = None;
+        next.codes[0].token = "replacement".into();
+        next.codes[0].age_s = 0;
+        preserve_hidden_code_ages(&mut next, &old, false);
+        assert_eq!(next.codes[0].age_s, 0);
+        assert_ne!(next, old);
+        next.codes.clear();
+        preserve_hidden_code_ages(&mut next, &old, false);
+        assert_ne!(next, old);
+    }
+
+    #[test]
+    fn issue111_file_poll_refreshes_all_on_show_and_tracks_active_jobs_in_between() {
+        let t = Instant::now();
+        let active = t + Duration::from_secs(5);
+        let all = t + Duration::from_secs(30);
+        assert_eq!(file_refresh_due(true, t, active, all), Some(FileRefresh::All));
+        assert_eq!(file_refresh_due(false, active - Duration::from_millis(1), active, all), None);
+        assert_eq!(file_refresh_due(false, active, active, all), Some(FileRefresh::Tasks));
+        assert_eq!(file_refresh_due(false, all, active, all), Some(FileRefresh::All));
+    }
+
+    #[test]
+    fn issue111_prewarm_and_hidden_idle_deadline() {
+        for visible in [false, true] {
+            for host_only in [false, true] {
+                for has_consumer in [false, true] {
+                    assert_eq!(prewarm_allowed(visible, host_only, has_consumer), visible && !host_only && has_consumer);
+                }
+            }
+        }
+        let t = Instant::now();
+        let busy = t + Duration::from_secs(2);
+        assert!(!warm_idle(t + WARM_IDLE, None, None));
+        assert!(!warm_idle(t + WARM_IDLE - Duration::from_millis(1), Some(t), None));
+        assert!(warm_idle(t + WARM_IDLE, Some(t), None));
+        assert!(!warm_idle(t + WARM_IDLE, Some(t), Some(busy)));
+        assert!(warm_idle(busy + WARM_IDLE, Some(t), Some(busy)));
+        assert!(!warm_idle(t + WARM_IDLE, Some(busy), Some(t)));
+    }
+
+    #[tokio::test]
+    async fn issue111_idle_reaper_waits_for_all_borrowers_and_closes_only_its_generation() -> Result<()> {
+        let device = SecretKey::generate();
+        let key = WarmKey { device: device.public(), policy: Default::default(), primary: vec![] };
+        let users = Arc::new(());
+        let start = Instant::now();
+        let expired = start + WARM_IDLE;
+        let mut cache = None;
+        let viewer = (users.clone(), loopback_lease(&mut cache, key.clone(), true, start, &device).await?);
+        let file = (users.clone(), loopback_lease(&mut cache, key.clone(), true, start, &device).await?);
+        assert_eq!(viewer.1.endpoint.id(), file.1.endpoint.id());
+        assert!(take_idle_outbound(&mut cache, &users, expired, Some(start)).is_none());
+        drop(viewer);
+        assert!(take_idle_outbound(&mut cache, &users, expired, Some(start)).is_none());
+        assert!(!file.1.endpoint.is_closed());
+        drop(file);
+        assert!(take_idle_outbound(&mut cache, &users, expired, None).is_none());
+        let retired = take_idle_outbound(&mut cache, &users, expired, Some(start)).unwrap();
+        let fresh = loopback_lease(&mut cache, key, true, expired, &device).await?;
+        assert_ne!(retired.endpoint.id(), fresh.endpoint.id());
+        tokio::time::timeout(Duration::from_secs(2), retired.endpoint.close()).await?;
+        assert!(retired.endpoint.is_closed());
+        assert!(!fresh.endpoint.is_closed());
+        fresh.endpoint.close().await;
+        Ok(())
     }
 
     #[test]
@@ -974,7 +1180,15 @@ impl Sh {
                 let files = n.file_worker(move |event| {
                     if let Some(sh) = lobby.upgrade() { sh.file_event(event); }
                 });
-                *self.mode.lock().unwrap() = Mode::Local(n, files);
+                let mut mode = self.mode.lock().unwrap();
+                // Publish the initial state before the poller or a newly shown
+                // window can send its first snapshot to this node.
+                let window = self.window_id();
+                if !self.visible.load(Ordering::SeqCst) {
+                    n.request(&format!("lobby-closed\t{window}"));
+                }
+                *mode = Mode::Local(n, files);
+                drop(mode);
                 *self.trouble.lock().unwrap() = None;
             }
             Err(e) => {
@@ -988,7 +1202,7 @@ impl Sh {
         let mut events = self.file_events.lock().unwrap();
         if let FileUiEvent::Jobs { peer, jobs } = &event {
             let mut peers = self.file_task_peers.lock().unwrap();
-            if jobs.iter().any(|job| matches!(job.state, TransferState::Queued | TransferState::Running | TransferState::Interrupted)) {
+            if jobs.iter().any(|job| matches!(job.state, TransferState::Pending | TransferState::Queued | TransferState::Running | TransferState::Interrupted)) {
                 peers.insert(*peer);
             } else {
                 peers.remove(peer);
@@ -1014,35 +1228,49 @@ impl Sh {
             && plan.own.iter().all(|url| snap.relays.iter().any(|group| in_group(group, url)))
     }
 
-    /// The cache owns the bind runtime. A viewer runtime is free to stop at window close.
-    async fn outbound(self: &Arc<Self>, key: WarmKey, ip: bool, pacing: f64, reusable: bool) -> Result<OutboundEndpoint> {
+    // The cache owns the bind runtime. A viewer runtime is free to stop at window close.
+    async fn resolve_link(self: &Arc<Self>, cache: &mut Option<WarmClientEndpoint>, key: WarmKey, ip: bool, pacing: f64, reusable: bool) -> Result<OutboundEndpoint> {
         let sign = |id| self.request_async(format!("proof\t{id}"));
         let bind = |secret, signed, primary| async move {
             self.rt.spawn(crate::session_log::task(async move {
                 net::viewer_endpoint(secret, &signed, ip, Some(pacing), Some(primary)).await
             })).await?
         };
-        if !reusable {
-            let (endpoint, proof) = bind_outbound(&key, sign, bind).await?;
-            return Ok(OutboundEndpoint { endpoint, proof, borrowed: false, reused: false });
-        }
-        let mut cache = self.warm.lock().await;
-        resolve_outbound(&mut cache, key, true, Instant::now(), sign, bind).await
+        resolve_outbound(cache, key, reusable, Instant::now(), sign, bind).await
     }
 
-    fn maybe_prewarm_outbound(self: &Arc<Self>, snap: &Snap) {
-        if snap.me.is_empty() || snap.host_only || self.warm_prewarmed.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let Ok(device) = snap.me.parse::<EndpointId>() else {
-            self.warm_prewarmed.store(false, Ordering::SeqCst);
-            return;
-        };
+    async fn outbound(self: &Arc<Self>, key: WarmKey, ip: bool, pacing: f64, reusable: bool) -> Result<OutboundEndpoint> {
+        if !reusable { return self.resolve_link(&mut None, key, ip, pacing, false).await; }
+        let mut cache = self.warm.lock().await;
+        let link = self.resolve_link(&mut cache, key, ip, pacing, true).await?;
+        if let Some(warm) = cache.as_mut() { warm.last_lease = Some(Instant::now()); }
+        Ok(link)
+    }
+
+    fn reap_hidden_outbound(&self, hidden_since: Option<Instant>) {
+        let now = Instant::now();
+        if !warm_idle(now, hidden_since, None) { return; }
+        let Ok(mut cache) = self.warm.try_lock() else { return };
+        if self.visible.load(Ordering::SeqCst) { return; }
+        let Some(warm) = take_idle_outbound(&mut cache, &self.outbound_users, now, hidden_since) else { return };
+        drop(cache);
+        // The reaper detaches this generation under the checkout mutex. A
+        // new dial gets a fresh generation while the old one closes.
+        self.rt.spawn(async move { warm.endpoint.close().await; });
+    }
+
+    fn maybe_prewarm_outbound(self: &Arc<Self>, snap: &Snap, shown: u32) {
+        let Ok(device) = snap.me.parse::<EndpointId>() else { return };
         let policy = prewarm_policy(snap);
         let key = WarmKey { device, policy, primary: snap_primary_relays(snap) };
         let sh = self.clone();
         self.rt.spawn(async move {
-            if let Err(e) = sh.outbound(key, true, crate::view::DEFAULT_FLOOR_PACING, true).await {
+            let mut cache = sh.warm.lock().await;
+            // A real first dial may have won the mutex, or the window may
+            // already be gone. A speculative bind must not replace its cache.
+            if cache.is_some() || !sh.visible.load(Ordering::SeqCst) || shown != sh.shown.load(Ordering::SeqCst)
+                || sh.snap.lock().unwrap().host_only { return; }
+            if let Err(e) = sh.resolve_link(&mut cache, key, true, crate::view::DEFAULT_FLOOR_PACING, true).await {
                 log!("lobby: warm outbound pre-warm skipped: {e:#}");
             }
         });
@@ -1076,6 +1304,7 @@ impl Sh {
         let plan = self.request_async(format!("dial\t{peer}")).await?;
         let plan = crate::view::DialPlan::from_node(&plan)?;
         let key = WarmKey { device, policy: plan.policy(), primary };
+        let user = self.outbound_users.clone();
         let link = self.outbound(key, true, crate::view::DEFAULT_FLOOR_PACING, self.confirms(&plan, device)).await?;
         let result = net::connect_with_fallback(
             &link.endpoint, peer, &plan.addrs, &plan.via, &[], rc_proto::files::FILES_ALPN, Duration::from_secs(15), || None,
@@ -1091,6 +1320,11 @@ impl Sh {
                 anyhow::bail!("could not reach the file peer");
             }
         };
+        if link.borrowed {
+            // The weak waiter never prolongs the connection or the transfer.
+            let closed = conn.weak_handle().closed();
+            self.rt.spawn(async move { closed.await; drop(user); });
+        }
         Ok(crate::files::client::FileLink::delegated(conn, link.endpoint, link.proof))
     }
 
@@ -1114,6 +1348,24 @@ impl Sh {
         format!("{}-{}", std::process::id(), self.shown.load(Ordering::SeqCst))
     }
 
+    #[cfg(target_os = "macos")]
+    fn visibility_query(&self, generation: Option<u64>) -> Result<String> {
+        // Serialize only the immediate heartbeat/close. A passive long poll
+        // never announces a showing and must not delay the next close.
+        let mut reported = self.reported_window.lock().unwrap();
+        let desired = {
+            let _input = self.visibility_input.lock().unwrap();
+            (self.visible.load(Ordering::SeqCst), self.shown.load(Ordering::SeqCst))
+        };
+        let snap = reported.query(desired, |line| self.request(line))?;
+        drop(reported);
+        match ReportedWindow::passive_wait(desired.1, generation, &snap) {
+            Some(wait) => self.request(&wait),
+            None => Ok(snap),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn snapshot_query(&self) -> String {
         let verb = if self.visible.load(Ordering::SeqCst) { "snapshot" } else { "peek" };
         format!("{verb}\t{}\tfile-text", self.window_id())
@@ -1148,11 +1400,17 @@ impl Sh {
     /// the service starts with Windows (开机自动在线); otherwise not. On the
     /// Mac the lobby is the host: it starts at login as the setting says
     /// (once the node's settings are known), from where it is now.
-    fn sync_autostart(&self, last: &mut Option<(bool, PathBuf)>) -> bool {
+    fn sync_autostart(&self, status: &mut AutostartStatus) -> bool {
         if PREVIEW {
             return true;
         }
         let Ok(me) = install::live_exe() else { return true };
+        #[cfg(target_os = "macos")]
+        let (boot, applied) = {
+            let s = self.snap.lock().unwrap();
+            ((!s.me.is_empty()).then_some(s.boot), self.applied_snap_gen.load(Ordering::SeqCst))
+        };
+        #[cfg(not(target_os = "macos"))]
         let boot = {
             let s = self.snap.lock().unwrap();
             (!s.me.is_empty()).then_some(s.boot)
@@ -1170,10 +1428,18 @@ impl Sh {
             };
             want
         };
-        if last.as_ref().is_none_or(|(w, p)| *w != want || p != &me) {
-            match install::set_autostart(&me, want) {
-                Ok(()) => *last = Some((want, me)),
-                Err(e) => log!("lobby: start at logon: {e:#}"),
+        #[cfg(target_os = "macos")]
+        let Some(explicit) = take_boot_explicit(&self.boot_explicit_gen, applied) else { return false };
+        #[cfg(not(target_os = "macos"))]
+        let explicit = false;
+        if !status.should_attempt(want, &me, explicit) { return true; }
+        match install::set_autostart(&me, want) {
+            Ok(()) => status.success(want, me),
+            Err(e) => {
+                let text = format!("{e:#}");
+                if status.failure(want, &me, &text) || explicit {
+                    self.note(Tone::Err, format!("{}: {text}", crate::i18n::tr("登录自启设置失败", "Start at login failed")));
+                }
             }
         }
         true
@@ -1184,12 +1450,19 @@ impl Sh {
     fn poll(self: &Arc<Self>) {
         let mut generation = None;
         let mut next_files = Instant::now();
+        let mut next_idle_files = next_files;
+        let mut prewarmed_showing = None;
+        let mut hidden_window: Option<(u32, Instant)> = None;
         let mut files_shown = self.shown.load(Ordering::SeqCst);
         let mut last_mode_check = Instant::now() - Duration::from_secs(10);
         let mut remote_failing: Option<Instant> = None;
-        let (mut last_autostart_check, mut autostart) = (Instant::now() - Duration::from_secs(60), None);
+        let (mut last_autostart_check, mut autostart) = (Instant::now() - Duration::from_secs(60), AutostartStatus::default());
         loop {
-            if last_autostart_check.elapsed() >= Duration::from_secs(5)
+            #[cfg(target_os = "macos")]
+            let requested = self.boot_explicit_gen.load(Ordering::SeqCst) != 0;
+            #[cfg(not(target_os = "macos"))]
+            let requested = false;
+            if (requested || last_autostart_check.elapsed() >= Duration::from_secs(5))
                 && self.busy.lock().unwrap().is_none()
                 && self.sync_autostart(&mut autostart)
             {
@@ -1224,8 +1497,16 @@ impl Sh {
                     _ => {}
                 }
             }
+            let showing = self.shown.load(Ordering::SeqCst);
+            if self.visible.load(Ordering::SeqCst) || Arc::strong_count(&self.outbound_users) != 1 {
+                hidden_window = None;
+            } else if !hidden_window.is_some_and(|(prev, _)| prev == showing) {
+                hidden_window = Some((showing, Instant::now()));
+            }
+            self.reap_hidden_outbound(hidden_window.map(|(_, at)| at));
             // Hidden in the tray, the window does not count as open (`node::lobby_open`).
             let seq = self.snap_gen.load(Ordering::SeqCst);
+            #[cfg(not(target_os = "macos"))]
             let ask = match generation {
                 Some(n) => {
                     let tray = if self.visible.load(Ordering::SeqCst) { "" } else { "\ttray" };
@@ -1233,12 +1514,16 @@ impl Sh {
                 }
                 None => self.snapshot_query(),
             };
-            match self.request(&ask).and_then(|text| {
+            #[cfg(not(target_os = "macos"))]
+            let result = self.request(&ask);
+            #[cfg(target_os = "macos")]
+            let result = self.visibility_query(generation);
+            match result.and_then(|text| {
                 let n = text.lines().find_map(|s| s.strip_prefix("gen\t"))
                     .context("snapshot without generation")?.parse::<u64>()?;
                 Ok((n, parse_snap(&text)?, text))
             }) {
-                Ok((n, (s, has_lang, has_theme, has_axes), text)) => {
+                Ok((n, (mut s, has_lang, has_theme, has_axes), text)) => {
                     if self.snap_gen.load(Ordering::SeqCst) != seq {
                         generation = None;
                         continue;
@@ -1256,23 +1541,33 @@ impl Sh {
                         }
                     }
                     let shown = self.shown.load(Ordering::SeqCst);
-                    if self.visible.load(Ordering::SeqCst)
-                        && (shown != files_shown || Instant::now() >= next_files)
-                        && !s.host_only
+                    let visible = self.visible.load(Ordering::SeqCst);
+                    let now = Instant::now();
+                    if visible && !s.host_only
+                        && let Some(scope) = file_refresh_due(shown != files_shown, now, next_files, next_idle_files)
                         && let Some(files) = self.file_transfer()
                     {
+                        let full = scope == FileRefresh::All;
                         files_shown = shown;
-                        next_files = Instant::now() + Duration::from_secs(5);
+                        next_files = now + Duration::from_secs(5);
+                        if full { next_idle_files = now + Duration::from_secs(30); }
                         let task_peers = self.file_task_peers.lock().unwrap();
-                        for d in s.devs.iter().filter(|d| {
-                            matches!(d.status, Status::Online { .. }) || d.listed && d.auto || task_peers.contains(&d.id)
-                        }) {
-                            if let Err(e) = files.request(crate::files::api::FileCommand::Refresh { peer: d.id }) {
+                        let refresh: Vec<_> = if full || !task_peers.is_empty() {
+                            s.devs.iter().filter(|d| task_peers.contains(&d.id)
+                                || full && (matches!(d.status, Status::Online { .. }) || d.listed && d.auto))
+                                .map(|d| d.id).collect()
+                        } else { Vec::new() };
+                        drop(task_peers);
+                        for peer in refresh {
+                            if let Err(e) = files.request(crate::files::api::FileCommand::Refresh { peer }) {
                                 log!("lobby: refresh file transfers: {e}");
                                 break;
                             }
                         }
                     }
+                    // On Unix the local viewer is a child process and local file
+                    // transfers use the node endpoint: neither borrows this cache.
+                    let has_consumer = cfg!(windows) || matches!(*self.mode.lock().unwrap(), Mode::Remote(_));
                     let mut cur = self.snap.lock().unwrap();
                     if self.snap_gen.load(Ordering::SeqCst) == seq {
                         if has_lang {
@@ -1284,18 +1579,28 @@ impl Sh {
                         if has_axes {
                             crate::theme::set_axes(s.theme_axes);
                         }
+                        preserve_hidden_code_ages(&mut s, &cur, visible);
+                        let prewarm = prewarm_allowed(visible, s.host_only, has_consumer) && !s.me.is_empty();
+                        if !prewarm { prewarmed_showing = None; }
+                        if prewarm && prewarmed_showing != Some(shown) {
+                            prewarmed_showing = Some(shown);
+                            self.maybe_prewarm_outbound(&s, shown);
+                        }
                         if **cur != s {
                             // This edge is a transfer session, not proof that a file was saved.
                             #[cfg(target_os = "macos")]
                             let transfer_started = !cur.files_active && s.files_active
                                 && !text.lines().any(|line| line == "file-text");
-                            let next = Arc::new(s);
-                            *cur = Arc::clone(&next);
+                            *cur = Arc::new(s);
+                            #[cfg(target_os = "macos")]
+                            self.applied_snap_gen.fetch_max(seq, Ordering::SeqCst);
                             drop(cur);
-                            self.maybe_prewarm_outbound(&next);
                             #[cfg(target_os = "macos")]
                             if transfer_started { super::tray::notify_transfer(); }
                             self.changed();
+                        } else {
+                            #[cfg(target_os = "macos")]
+                            self.applied_snap_gen.fetch_max(seq, Ordering::SeqCst);
                         }
                     }
                 }
@@ -1315,6 +1620,13 @@ impl Sh {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            if self.boot_explicit_gen.load(Ordering::SeqCst) != 0
+                && self.busy.lock().unwrap().is_none()
+                && self.sync_autostart(&mut autostart)
+            {
+                last_autostart_check = Instant::now();
+            }
             // The next healthy request waits in the node, not on a polling timer.
             if generation.is_none() { std::thread::sleep(Duration::from_millis(250)); }
         }
@@ -1324,9 +1636,21 @@ impl Sh {
 impl Backend {
     pub fn start(key: PathBuf, view_args: Vec<String>, lan: bool, visible: bool, own_node: bool) -> Result<Backend> {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        #[cfg(target_os = "macos")]
+        let (visibility_wake, visibility_rx) = std::sync::mpsc::sync_channel(1);
         let sh = Arc::new(Sh {
+            #[cfg(target_os = "macos")]
+            visibility_wake,
+            #[cfg(target_os = "macos")]
+            visibility_input: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            reported_window: Mutex::default(),
             key,
             lan,
+            #[cfg(target_os = "macos")]
+            boot_explicit_gen: AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            applied_snap_gen: AtomicU64::new(0),
             own_node,
             view_args,
             #[cfg(windows)]
@@ -1334,7 +1658,7 @@ impl Backend {
             rt: Arc::new(rt),
             mode: Mutex::new(Mode::Off),
             warm: Default::default(),
-            warm_prewarmed: AtomicBool::new(false),
+            outbound_users: Arc::new(()),
             file_events: Mutex::default(),
             file_task_peers: Mutex::default(),
             snap: Mutex::default(),
@@ -1382,6 +1706,17 @@ impl Backend {
             log!("lobby: preview: made-up devices, no node, no service");
             return Ok(Backend { sh });
         }
+        #[cfg(target_os = "macos")]
+        {
+            let weak = Arc::downgrade(&sh);
+            std::thread::Builder::new().name("lobby-visible".into()).spawn(move || {
+                while visibility_rx.recv().is_ok() {
+                    let Some(sh) = weak.upgrade() else { break };
+                    let b = Backend { sh };
+                    b.refresh_from(|| b.sh.visibility_query(None));
+                }
+            })?;
+        }
         #[cfg(windows)]
         if cached_hevc_hint(Some(&()), &sh.view_args).is_some() {
             start_hevc_probe(sh.hevc_caps.clone());
@@ -1410,8 +1745,16 @@ impl Backend {
                     b.control(id, &name);
                     return "ok\t".into();
                 }
+                b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
                 match b.sh.request(req) {
-                    Ok(t) => format!("ok\t{t}"),
+                    Ok(t) => {
+                        #[cfg(target_os = "macos")]
+                        if matches!(req, "set\tboot\t0" | "set\tboot\t1") {
+                            let target = b.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            b.sh.boot_explicit_gen.fetch_max(target, Ordering::SeqCst);
+                        }
+                        format!("ok\t{t}")
+                    }
                     Err(e) => format!("err\t{e:#}"),
                 }
             });
@@ -1526,8 +1869,14 @@ impl Backend {
             return;
         }
         self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
-        if let Err(e) = self.sh.request(line) {
+        let reply = self.sh.request(line);
+        if let Err(e) = &reply {
             self.sh.note(Tone::Err, format!("{e:#}"));
+        }
+        #[cfg(target_os = "macos")]
+        if !PREVIEW && reply.is_ok() && matches!(line, "set\tboot\t0" | "set\tboot\t1") {
+            let target = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            self.sh.boot_explicit_gen.fetch_max(target, Ordering::SeqCst);
         }
         self.refresh();
     }
@@ -1701,9 +2050,17 @@ impl Backend {
 
     /// Takes a new snapshot now rather than at the next poll.
     fn refresh(&self) {
+        // The visibility worker and poll own Mac window heartbeats. Ordinary
+        // UI actions may read a snapshot but must not re-register an old window.
+        #[cfg(target_os = "macos")]
+        self.refresh_from(|| self.sh.request("peek"));
+        #[cfg(not(target_os = "macos"))]
+        self.refresh_from(|| self.sh.request(&self.sh.snapshot_query()));
+    }
+
+    fn refresh_from(&self, request: impl FnOnce() -> Result<String>) {
         let seq = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let ask = self.sh.snapshot_query();
-        if let Ok((s, has_lang, has_theme, has_axes)) = self.sh.request(&ask).and_then(|t| parse_snap(&t)) {
+        if let Ok((s, has_lang, has_theme, has_axes)) = request().and_then(|t| parse_snap(&t)) {
             let mut cur = self.sh.snap.lock().unwrap();
             if self.sh.snap_gen.load(Ordering::SeqCst) == seq {
                 if has_lang {
@@ -1716,6 +2073,8 @@ impl Backend {
                     crate::theme::set_axes(s.theme_axes);
                 }
                 *cur = Arc::new(s);
+                #[cfg(target_os = "macos")]
+                self.sh.applied_snap_gen.fetch_max(seq, Ordering::SeqCst);
             }
         }
         self.sh.changed();
@@ -1917,6 +2276,10 @@ impl Backend {
     }
 
     pub fn vdisplay_driver(&self, install: bool, service_running: bool) {
+        // Mac settings only observes the native capability; never dispatch an installer.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         if PREVIEW {
             return self.preview_only();
         }
@@ -2013,16 +2376,28 @@ impl Backend {
     /// count as open: connection codes are void and the temporary devices
     /// forgotten, as when it closed before there was a tray.
     pub fn set_visible(&self, on: bool) {
+        #[cfg(target_os = "macos")]
+        let _input = self.sh.visibility_input.lock().unwrap();
         if self.sh.visible.swap(on, Ordering::SeqCst) == on {
             return;
         }
         self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
         if on {
             self.sh.shown.fetch_add(1, Ordering::SeqCst);
-        } else {
-            let _ = self.sh.request(&format!("lobby-closed\t{}", self.sh.window_id()));
         }
-        self.refresh();
+        #[cfg(target_os = "macos")]
+        {
+            // A queued wake already covers the latest counters. No I/O, thread
+            // creation or fallback to the UI thread, including under load.
+            let _ = self.sh.visibility_wake.try_send(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !on {
+                let _ = self.sh.request(&format!("lobby-closed\t{}", self.sh.window_id()));
+            }
+            self.refresh();
+        }
     }
 
     /// 退出 in the tray: offline until the lobby is opened again. The
@@ -2198,7 +2573,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
 #[cfg(windows)]
 fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
     let device = sh.snap.lock().unwrap().me.parse().context("missing local device identity")?;
-    let source = ViewerSource { sh: sh.clone(), device };
+    let source = ViewerSource { sh: sh.clone(), _outbound_user: sh.outbound_users.clone(), device };
     let plan = sh.rt.block_on(source.plan(id))?;
     let view = if sh.view_args.is_empty() {
         crate::view::ViewArgs::from_lobby(
@@ -2557,6 +2932,50 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn visibility_coalesced_reopens_retire_only_the_advertised_window() {
+        let pid = std::process::id();
+        let mut reported = ReportedWindow::default();
+        let mut lines = Vec::new();
+        // Several showings can come and go before the worker gets the node lock.
+        for state in [(true, 0), (true, 3), (false, 3)] {
+            reported.query(state, |s| { lines.push(s.to_owned()); Ok(String::new()) }).unwrap();
+        }
+        assert_eq!(lines, [
+            format!("snapshot\t{pid}-0\tfile-text"), format!("lobby-closed\t{pid}-0"),
+            format!("snapshot\t{pid}-3\tfile-text"), format!("lobby-closed\t{pid}-3"),
+            format!("peek\t{pid}-3\tfile-text"),
+        ]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn visibility_lost_open_reply_or_failed_close_never_skips_retirement() {
+        let mut reported = ReportedWindow::default();
+        assert!(reported.query((true, 2), |_| Err(anyhow!("lost reply"))).is_err());
+        let old = format!("lobby-closed\t{}-2", std::process::id());
+        let mut count = 0;
+        assert!(reported.query((true, 3), |s| {
+            count += 1; assert_eq!(s, old); Err(anyhow!("unavailable"))
+        }).is_err());
+        assert_eq!(count, 1);
+        assert_eq!(reported.0, Some(2));
+        let mut lines = Vec::new();
+        reported.query((false, 3), |s| { lines.push(s.to_owned()); Ok(String::new()) }).unwrap();
+        assert_eq!(lines, [old, format!("peek\t{}-3\tfile-text", std::process::id())]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn visibility_long_wait_cannot_announce_an_old_window() {
+        let snap = "name\tlocal\ngen\t17\n";
+        let wait = format!("wait-snapshot\t17\t{}-2\tfile-text\ttray", std::process::id());
+        assert_eq!(ReportedWindow::passive_wait(2, Some(17), snap), Some(wait));
+        assert_eq!(ReportedWindow::passive_wait(2, Some(16), snap), None);
+        assert_eq!(ReportedWindow::passive_wait(2, None, snap), None);
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_autostart_requires_our_service_and_its_first_snapshot() {
@@ -2575,6 +2994,55 @@ mod tests {
         assert_eq!(cached_hevc_hint(Some(&3), &[]), Some(3));
         assert_eq!(cached_hevc_hint(Some(&3), &["--hevc-caps".into(), "1".into()]), None);
         assert_eq!(cached_hevc_hint(Some(&3), &["--hevc-caps=1".into()]), None);
+    }
+
+    #[test]
+    fn autostart_errors_deduplicate_by_preference_exe_and_message_until_success() {
+        let mut s = AutostartStatus::default();
+        let a = Path::new("/a");
+        let b = Path::new("/b");
+        assert!(s.failure(true, a, "denied"));
+        assert!(!s.failure(true, a, "denied"));
+        assert!(s.failure(false, a, "denied"));
+        assert!(s.failure(false, b, "denied"));
+        assert!(s.failure(false, b, "other"));
+        s.success(false, b.into());
+        assert!(s.failure(false, b, "other"));
+        assert!(s.applied.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn autostart_failed_tuple_waits_for_explicit_retry_or_changed_inputs() {
+        let mut s = AutostartStatus::default();
+        let a = Path::new("/a");
+        let b = Path::new("/b");
+        assert!(s.should_attempt(true, a, false));
+        assert!(s.failure(true, a, "denied"));
+        assert!(!s.should_attempt(true, a, false));
+        assert!(s.should_attempt(true, a, true));
+        assert!(s.should_attempt(false, a, false));
+        assert!(s.should_attempt(true, b, false));
+        s.success(false, b.into());
+        assert!(!s.should_attempt(false, b, false));
+        assert!(s.should_attempt(true, a, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn boot_explicit_gen_waits_for_applied_snapshot_and_is_consumed_once() {
+        let explicit_gen = AtomicU64::new(0);
+        assert_eq!(take_boot_explicit(&explicit_gen, 0), Some(false));
+        explicit_gen.store(5, Ordering::SeqCst);
+        assert_eq!(take_boot_explicit(&explicit_gen, 4), None);
+        assert_eq!(explicit_gen.load(Ordering::SeqCst), 5);
+        assert_eq!(take_boot_explicit(&explicit_gen, 5), Some(true));
+        assert_eq!(explicit_gen.load(Ordering::SeqCst), 0);
+        assert_eq!(take_boot_explicit(&explicit_gen, 5), Some(false));
+        // Even if a later snapshot jumps past target (e.g. concurrent flip), it is still consumed.
+        explicit_gen.store(6, Ordering::SeqCst);
+        assert_eq!(take_boot_explicit(&explicit_gen, 9), Some(true));
+        assert_eq!(explicit_gen.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -2724,6 +3192,35 @@ mod tests {
         for suffix in ["", "\t1", "\t1\t0", "\t1\t0\t", "\t1\t0\t\t0\textra"] {
             assert!(parse_snap(&format!("{base}{suffix}")).is_err());
         }
+    }
+
+    #[test]
+    fn preview_snapshot_uses_current_settings_schema() {
+        let s = parse_snap(&preview_snap()).expect("valid preview snapshot").0;
+        assert!(!s.relay_primary && s.wake_display_on_connect);
+    }
+
+    #[test]
+    fn builtin_vdisplay_snapshot_keeps_local_capability_and_legacy_fields() {
+        for token in ["installed", "unsupported", "unavailable", "not_installed", "failed"] {
+            let s = parse(&format!("vdriver\t{token}\t1920\t1080\t60\told detail\n"));
+            let d = s.vdriver.unwrap();
+            assert_eq!(d.status, token);
+            assert_eq!((d.last_width, d.last_height, d.last_hz), (1920, 1080, 60));
+            assert_eq!(d.error, "old detail");
+        }
+        assert!(parse("").vdriver.is_none());
+    }
+
+    #[test]
+    fn parse_snap_unavailable_vdriver_accepts_empty_fields() {
+        let snap = parse_snap("vdriver\tunavailable\t\t\t\t\n").unwrap().0;
+        let d = snap.vdriver.expect("completed unavailable snapshot");
+        assert_eq!(d.status, "unavailable");
+        assert_eq!((d.last_width, d.last_height, d.last_hz), (
+            crate::vdisplay::DEFAULT_WIDTH, crate::vdisplay::DEFAULT_HEIGHT, crate::vdisplay::DEFAULT_HZ,
+        ));
+        assert!(d.error.is_empty());
     }
 
     #[test]

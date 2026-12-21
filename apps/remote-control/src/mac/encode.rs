@@ -9,8 +9,9 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::HashMap,
     ffi::c_void,
-    sync::Mutex,
+    sync::{Arc, Condvar, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -76,14 +77,99 @@ enum Out {
     Failed(OSStatus),
 }
 
+struct FrameSlot {
+    id: usize,
+    out: Option<(Instant, Out)>,
+}
+
 struct Sink {
     codec: Codec,
-    out: Mutex<Vec<Out>>,
+    // Only encode(&mut self) registers a waiter. IDs are never reused within a session.
+    slot: Mutex<Option<FrameSlot>>,
+    changed: Condvar,
+}
+
+impl Sink {
+    fn new(codec: Codec) -> Self {
+        Self { codec, slot: Mutex::new(None), changed: Condvar::new() }
+    }
+
+    fn begin(&self, id: usize) {
+        *self.slot.lock().unwrap() = Some(FrameSlot { id, out: None });
+    }
+
+    fn cancel(&self) {
+        *self.slot.lock().unwrap() = None;
+    }
+
+    fn finish(&self, id: usize, out: Out) {
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(frame) = slot.as_mut()
+            && frame.id == id && frame.out.is_none()
+        {
+            frame.out = Some((Instant::now(), out));
+            self.changed.notify_one();
+        }
+    }
+
+    fn wait(&self, id: usize, started: Instant, timeout: Duration) -> Option<Out> {
+        let slot = self.slot.lock().unwrap();
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let (mut slot, _) = self.changed.wait_timeout_while(slot, remaining, |s| {
+            s.as_ref().is_some_and(|frame| frame.id == id && frame.out.is_none())
+        }).unwrap();
+        // A late callback may win the mutex after the timer fires. Check when it
+        // actually published, and disarm even on timeout.
+        if slot.as_ref().is_some_and(|frame| frame.id == id) {
+            let (at, out) = slot.take()?.out?;
+            (at.saturating_duration_since(started) <= timeout).then_some(out)
+        } else {
+            None
+        }
+    }
+}
+
+// VT echoes an opaque session ID, not borrowed Rust storage. Even a callback racing
+// teardown either owns its own Arc or finds no entry. IDs are never recycled.
+#[derive(Default)]
+struct CallbackRegistry {
+    last_id: usize,
+    sinks: HashMap<usize, Arc<Sink>>,
+}
+
+static CALLBACKS: LazyLock<Mutex<CallbackRegistry>> = LazyLock::new(Default::default);
+
+struct CallbackSink {
+    id: usize,
+    inner: Arc<Sink>,
+}
+
+impl CallbackSink {
+    fn register(codec: Codec) -> Result<Self> {
+        let inner = Arc::new(Sink::new(codec));
+        let mut registry = CALLBACKS.lock().unwrap_or_else(|p| p.into_inner());
+        let id = registry.last_id.checked_add(1).ok_or_else(|| anyhow!("VideoToolbox session ID exhausted"))?;
+        registry.last_id = id;
+        registry.sinks.insert(id, inner.clone());
+        Ok(Self { id, inner })
+    }
+
+    fn lookup(id: usize) -> Option<Arc<Sink>> {
+        CALLBACKS.lock().unwrap_or_else(|p| p.into_inner()).sinks.get(&id).cloned()
+    }
+}
+
+impl Drop for CallbackSink {
+    fn drop(&mut self) {
+        CALLBACKS.lock().unwrap_or_else(|p| p.into_inner()).sinks.remove(&self.id);
+    }
 }
 
 pub struct Encoder {
     session: VTCompressionSessionRef,
-    sink: *mut Sink,
+    sink: CallbackSink,
+    frame_id: usize,
+    skip_drain: bool,
     pub name: String,
     pub format: Codec,
     pub bitrate: u32,
@@ -100,8 +186,8 @@ pub struct Encoder {
 
 unsafe impl Send for Encoder {}
 
-unsafe extern "C" fn on_frame(refcon: *mut c_void, _frame: *mut c_void, status: OSStatus, flags: u32, sb: CMSampleBufferRef) {
-    let sink = unsafe { &*(refcon as *const Sink) };
+unsafe extern "C" fn on_frame(refcon: *mut c_void, frame: *mut c_void, status: OSStatus, flags: u32, sb: CMSampleBufferRef) {
+    let Some(sink) = CallbackSink::lookup(refcon.addr()) else { return; };
     let out = if status != 0 {
         Out::Failed(status)
     } else if sb.is_null() || flags & kVTEncodeInfo_FrameDropped != 0 {
@@ -112,7 +198,7 @@ unsafe extern "C" fn on_frame(refcon: *mut c_void, _frame: *mut c_void, status: 
             None => Out::Failed(-1),
         }
     };
-    sink.out.lock().unwrap().push(out);
+    sink.finish(frame.addr(), out);
 }
 
 /// Whether the sample is a key frame (no `NotSync` attachment).
@@ -299,6 +385,17 @@ pub fn h264_max_fps(width: u32, height: u32) -> u32 {
     (H264_L52_MAX_MBPS / mbs.max(1)).max(1) as u32
 }
 
+// Optional properties vary by encoder. Preserve fallback behavior, but name every refusal.
+macro_rules! set_property {
+    ($session:expr, $key:ident, $value:expr) => {{
+        let status = VTSessionSetProperty($session, $key, $value);
+        if status != 0 {
+            log!("VideoToolbox: {} refused (OSStatus {})", stringify!($key), status);
+        }
+        status
+    }};
+}
+
 impl Encoder {
     /// An encoder for `width` x `height` NV12 pictures at up to `fps`; with
     /// `opts.yuv444`, BGRA pictures in, HEVC 4:4:4 out.
@@ -353,7 +450,7 @@ impl Encoder {
             attrs.set(kCVPixelBufferWidthKey, w.ptr());
             attrs.set(kCVPixelBufferHeightKey, h.ptr());
         }
-        let sink = Box::into_raw(Box::new(Sink { codec, out: Mutex::new(Vec::new()) }));
+        let sink = CallbackSink::register(codec)?;
         let mut session: VTCompressionSessionRef = std::ptr::null_mut();
         let codec_type = match codec {
             Codec::H264 => kCMVideoCodecType_H264,
@@ -369,12 +466,11 @@ impl Encoder {
                 attrs.ptr(),
                 std::ptr::null(),
                 Some(on_frame),
-                sink as *mut c_void,
+                std::ptr::without_provenance_mut(sink.id),
                 &mut session,
             )
         };
         if st != 0 || session.is_null() {
-            drop(unsafe { Box::from_raw(sink) });
             bail!(
                 "VideoToolbox {} {}x{}{}: OSStatus {st}",
                 codec.name(),
@@ -392,6 +488,8 @@ impl Encoder {
         let mut e = Encoder {
             session,
             sink,
+            frame_id: 0,
+            skip_drain: false,
             name: String::new(),
             format: codec,
             bitrate,
@@ -405,9 +503,8 @@ impl Encoder {
             force_key: true,
         };
         unsafe {
-            let set = |k: CFStringRef, v: CFTypeRef| VTSessionSetProperty(session, k, v);
-            set(kVTCompressionPropertyKey_RealTime, cf_bool(true));
-            set(kVTCompressionPropertyKey_AllowFrameReordering, cf_bool(false));
+            set_property!(session, kVTCompressionPropertyKey_RealTime, cf_bool(true));
+            set_property!(session, kVTCompressionPropertyKey_AllowFrameReordering, cf_bool(false));
             let profile = match codec {
                 Codec::H264 => kVTProfileLevel_H264_High_AutoLevel,
                 Codec::Hevc => kVTProfileLevel_HEVC_Main_AutoLevel,
@@ -415,30 +512,30 @@ impl Encoder {
             if yuv444 {
                 // Exported by VideoToolbox but not in its headers: named by its value.
                 let main444 = Cf(crate::macsys::cf_string("HEVC_Main444_AutoLevel") as CFTypeRef);
-                let st = set(kVTCompressionPropertyKey_ProfileLevel, main444.ptr());
+                let st = set_property!(session, kVTCompressionPropertyKey_ProfileLevel, main444.ptr());
                 if st != 0 {
                     // `e` lets go of the session.
                     bail!("VideoToolbox HEVC 4:4:4 profile refused: OSStatus {st}");
                 }
-            } else if set(kVTCompressionPropertyKey_ProfileLevel, profile) != 0 && codec == Codec::H264 {
-                set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+            } else if set_property!(session, kVTCompressionPropertyKey_ProfileLevel, profile) != 0 && codec == Codec::H264 {
+                set_property!(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
             }
             // Key frames only when asked for (a new viewer, a lost frame).
             let big = cf_i32(i32::MAX);
-            set(kVTCompressionPropertyKey_MaxKeyFrameInterval, big.ptr());
+            set_property!(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, big.ptr());
             let secs = cf_f64(1e7);
-            set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, secs.ptr());
+            set_property!(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, secs.ptr());
             let ef = cf_i32(e.fps as i32);
-            set(kVTCompressionPropertyKey_ExpectedFrameRate, ef.ptr());
+            set_property!(session, kVTCompressionPropertyKey_ExpectedFrameRate, ef.ptr());
             if !low_latency {
                 let zero = cf_i32(0);
-                set(kVTCompressionPropertyKey_MaxFrameDelayCount, zero.ptr());
+                set_property!(session, kVTCompressionPropertyKey_MaxFrameDelayCount, zero.ptr());
             }
-            set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
-            set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
-            set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+            set_property!(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
+            set_property!(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
+            set_property!(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
             if e.fps > 60 || yuv444 {
-                set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, cf_bool(true));
+                set_property!(session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, cf_bool(true));
             }
         }
         e.apply_bitrate(bitrate);
@@ -477,7 +574,7 @@ impl Encoder {
             let bytes = cf_i64((bps as f64 / 8.0 * 0.75) as i64);
             let secs = cf_f64(0.5);
             let limits = cf_array(&[bytes.ptr(), secs.ptr()]);
-            let _ = VTSessionSetProperty(self.session, kVTCompressionPropertyKey_DataRateLimits, limits.ptr());
+            set_property!(self.session, kVTCompressionPropertyKey_DataRateLimits, limits.ptr());
         }
         self.bitrate = bps;
     }
@@ -522,6 +619,9 @@ impl Encoder {
             d
         });
         let mut info = 0u32;
+        self.frame_id = self.frame_id.checked_add(1).ok_or_else(|| anyhow!("VideoToolbox frame ID exhausted"))?;
+        let id = self.frame_id;
+        self.sink.inner.begin(id); // VideoToolbox may call back before EncodeFrame returns.
         let t0 = Instant::now();
         let st = unsafe {
             VTCompressionSessionEncodeFrame(
@@ -530,32 +630,35 @@ impl Encoder {
                 pts,
                 CMTime::invalid(),
                 props.as_ref().map_or(std::ptr::null(), |d| d.ptr()),
-                std::ptr::null_mut(),
+                // An opaque integer echoed by VT, not a pointer to per-frame storage.
+                std::ptr::without_provenance_mut(id),
                 &mut info,
             )
         };
-        check(st, "VTCompressionSessionEncodeFrame")?;
-        // One frame in flight: wait for it rather than letting VideoToolbox
-        // hold it for a later one.
-        check(unsafe { VTCompressionSessionCompleteFrames(self.session, pts) }, "VTCompressionSessionCompleteFrames")?;
-        let outs: Vec<Out> = std::mem::take(&mut *unsafe { &*self.sink }.out.lock().unwrap());
-        let mut got = None;
-        for o in outs {
-            match o {
-                Out::Frame(e) => {
-                    if e.key {
-                        self.force_key = false;
-                    }
-                    got = Some(e);
-                }
-                Out::Dropped => {}
-                Out::Failed(st) => bail!("VideoToolbox could not encode a frame (OSStatus {st})"),
+        if st != 0 {
+            self.sink.inner.cancel();
+            self.force_key = true;
+            return Err(anyhow!("VTCompressionSessionEncodeFrame: OSStatus {st}"));
+        }
+        if info & kVTEncodeInfo_FrameDropped != 0 {
+            self.sink.inner.finish(id, Out::Dropped);
+        }
+        match self.sink.inner.wait(id, t0, timeout) {
+            Some(Out::Frame(e)) => {
+                if e.key { self.force_key = false; }
+                Ok(Some(e))
+            }
+            Some(Out::Dropped) => Ok(None),
+            Some(Out::Failed(st)) => {
+                self.force_key = true;
+                bail!("VideoToolbox could not encode frame {id} (OSStatus {st})")
+            }
+            None => {
+                self.force_key = true;
+                self.skip_drain = true;
+                bail!("VideoToolbox frame {id} timed out after {} ms", t0.elapsed().as_millis())
             }
         }
-        if got.is_none() && t0.elapsed() > timeout {
-            bail!("VideoToolbox took {} ms and gave no frame", t0.elapsed().as_millis());
-        }
-        Ok(got)
     }
 
     pub fn poll_output(&mut self, _timeout: Duration) -> Result<Option<Encoded>> {
@@ -566,10 +669,13 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe {
-            VTCompressionSessionCompleteFrames(self.session, CMTime::invalid());
+            // A timed-out frame may never complete. Discard rather than waiting again in Drop.
+            if !self.skip_drain {
+                VTCompressionSessionCompleteFrames(self.session, CMTime::invalid());
+            }
+            // Dropping the registration after teardown also retires its opaque ID.
             VTCompressionSessionInvalidate(self.session);
             CFRelease(self.session as CFTypeRef);
-            drop(Box::from_raw(self.sink));
         }
     }
 }
@@ -634,7 +740,77 @@ impl Drop for PixelBuffer {
 
 #[cfg(test)]
 mod tests {
-    use super::h264_max_fps;
+    use super::*;
+
+    #[test]
+    fn completion_before_wait_keeps_the_first_matching_result() {
+        let sink = Sink::new(Codec::H264);
+        sink.begin(7);
+        sink.finish(8, Out::Failed(-9));
+        sink.finish(7, Out::Frame(Encoded { data: vec![42], key: true, qp: None, padding: 0 }));
+        sink.finish(7, Out::Dropped);
+        assert!(matches!(sink.wait(7, Instant::now(), Duration::ZERO), Some(Out::Frame(e)) if e.data == [42] && e.key));
+        sink.begin(8);
+        sink.finish(8, Out::Dropped);
+        assert!(matches!(sink.wait(8, Instant::now(), Duration::ZERO), Some(Out::Dropped)));
+    }
+
+    #[test]
+    fn timeout_cancel_and_reordered_callbacks_do_not_cross_frames() {
+        let sink = Sink::new(Codec::H264);
+        sink.begin(1);
+        let t0 = Instant::now();
+        assert!(sink.wait(1, t0, Duration::from_millis(5)).is_none());
+        assert!(t0.elapsed() >= Duration::from_millis(5));
+        sink.begin(2);
+        sink.cancel(); // EncodeFrame rejected its input synchronously.
+        sink.begin(3);
+        sink.finish(2, Out::Dropped);
+        sink.finish(1, Out::Failed(-1));
+        assert!(sink.wait(3, Instant::now(), Duration::ZERO).is_none());
+        sink.finish(3, Out::Dropped);
+        assert!(sink.slot.lock().unwrap().is_none());
+        sink.begin(4);
+        sink.finish(4, Out::Dropped);
+        assert!(sink.wait(4, t0, Duration::from_millis(1)).is_none());
+    }
+
+    #[test]
+    fn teardown_retires_the_session_without_invalidating_an_active_callback() {
+        let session = CallbackSink::register(Codec::H264).unwrap();
+        let id = session.id;
+        let active = CallbackSink::lookup(id).unwrap();
+        active.begin(1);
+        drop(session);
+        let replacement = CallbackSink::register(Codec::H264).unwrap();
+        assert_ne!(id, replacement.id);
+        assert!(CallbackSink::lookup(id).is_none());
+        active.finish(1, Out::Dropped);
+        assert!(matches!(active.wait(1, Instant::now(), Duration::ZERO), Some(Out::Dropped)));
+        assert!(replacement.inner.slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn synthetic_nv12_frames_encode_without_draining_the_session() {
+        let pixels = PixelBuffer::nv12(320, 180).unwrap();
+        let mut encoder = Encoder::new(320, 180, 30, 1_000_000, EncOptions::default()).unwrap();
+        for frame in 0..4 {
+            pixels.fill(|x, y| (((x + y + frame * 12) % 200 + 16) as u8, 128, 128));
+            let encoded = encoder.encode(pixels.0, Duration::from_secs(2)).unwrap().unwrap();
+            assert!(!encoded.data.is_empty());
+            assert!(frame != 0 || encoded.key);
+        }
+    }
+
+    #[test]
+    fn asynchronous_error_wakes_the_waiter() {
+        let sink = Sink::new(Codec::H264);
+        sink.begin(1);
+        std::thread::scope(|s| {
+            s.spawn(|| sink.finish(1, Out::Failed(-42)));
+            assert!(matches!(sink.wait(1, Instant::now(), Duration::from_secs(2)), Some(Out::Failed(-42))));
+        });
+    }
 
     #[test]
     fn h264_level_52_fps_cap_matches_macroblock_budget() {

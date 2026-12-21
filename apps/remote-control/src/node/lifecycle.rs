@@ -6,11 +6,13 @@ use super::state::{discovery_loop, housekeeping};
 /// At start, the devices are tried this far apart, not all at once.
 const START_STAGGER: Duration = Duration::from_millis(250);
 /// Going away: guest lists and codes on the own relays get this long, and
-/// everything including the endpoint's close `GOODBYE_BUDGET` (the service
-/// kills its helper 3 s after asking it to stop).
+/// everything including the endpoint's close `GOODBYE_BUDGET` (the Windows
+/// service kills its helper 3 s after asking it to stop). On Unix a signal
+/// waits the longer `goaway::GRACE` (15 s) for this plus `shutdown_displays`,
+/// where the macOS privacy cover may still lock the screen.
 const GOODBYE_RELAYS_WAIT: Duration = Duration::from_millis(1000);
 pub(super) const GOODBYE_BUDGET: Duration = Duration::from_millis(2500);
-/// Handing off: kept strictly below `goaway::GRACE` (2 s) and `service::STOP_WAIT`
+/// Handing off: kept strictly below the Windows `goaway::GRACE` (2 s) and `service::STOP_WAIT`
 /// (3 s) so `WM_ENDSESSION` logoff handoffs finish before Windows terminates the helper.
 const HANDOFF_CLOSE_WAIT: Duration = Duration::from_millis(1500);
 pub(super) const HANDOFF_TTL_SECS: u64 = 90;
@@ -233,7 +235,7 @@ impl Node {
         }
         #[cfg(win_mac_desktop)]
         {
-            crate::power::STAY_AWAKE.store(settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            crate::power::set_stay_awake(settings.stay_awake);
             crate::power::set_wake_on_connect(settings.wake_display_on_connect);
         }
         #[cfg(win_mac_desktop)]
@@ -396,8 +398,9 @@ impl Node {
         tokio::spawn(guests_loop(sh.clone()));
         tokio::spawn(fallback_loop(sh.clone()));
         tokio::spawn(keep_loop(sh.clone()));
-        tokio::spawn(v6_loop(sh.clone()));
-        tokio::spawn(resume_loop(sh.clone()));
+        let v6_wake = Arc::new(Notify::new());
+        tokio::spawn(v6_loop(sh.clone(), v6_wake.clone()));
+        tokio::spawn(resume_loop(sh.clone(), v6_wake));
         let node = Node { sh };
         #[cfg(feature = "desktop")]
         node.load_file_offers();
@@ -529,6 +532,9 @@ impl Node {
         self.sh.close_endpoint(left).await;
         #[cfg(win_mac_desktop)]
         {
+            // Only an explicit OS log-out, restart or power-off notice asks
+            // for `CLOSE_SHUTDOWN` (on macOS a bare SIGTERM is `CLOSE_STOPPED`);
+            // every other goodbye locks the screen before the privacy cover goes.
             let os_shutdown = code == net::CLOSE_SHUTDOWN;
             // Keep persistent displays across helper switches; the watchdog
             // removes them if the service really stops.
@@ -574,6 +580,17 @@ fn unconfirmed_privacy_restore_does_not_remove_virtual_displays() {
     assert_eq!(calls, 0);
     shutdown_displays_after_privacy(Ok(()), || calls += 1);
     assert_eq!(calls, 1);
+}
+
+/// A signal must not end the process before the goodbye and the display
+/// shutdown after it (the macOS privacy cover's lock) are done.
+#[cfg(all(test, unix))]
+#[test]
+fn goaway_grace_outlasts_goodbye_and_display_shutdown() {
+    // `mac/privacy.rs` `STOP_BUDGET`: stopping the cover, lock included.
+    const PRIVACY_STOP_BUDGET: Duration = Duration::from_secs(10);
+    assert!(crate::goaway::GRACE > GOODBYE_BUDGET);
+    assert!(crate::goaway::GRACE > GOODBYE_BUDGET + PRIVACY_STOP_BUDGET);
 }
 
 pub(super) fn on_addr_change(sh: &Shared, ips_changed: bool) {
@@ -655,10 +672,17 @@ fn serve_endpoint(sh: &Arc<Shared>, ep: &Endpoint) {
 /// mobile data, where it is often the only way through (both sides behind
 /// a carrier's NAT). So when the answer changes, a new endpoint, once no
 /// session is hosted here: the cards go offline for a moment and come back.
-async fn v6_loop(sh: Arc<Shared>) {
+async fn v6_loop(sh: Arc<Shared>, wake: Arc<Notify>) {
     use std::sync::atomic::Ordering::SeqCst;
+    // Matches the private cache TTL in rc_net::net.
+    const IPV6_DETOUR_TTL: Duration = Duration::from_secs(30);
+    const RETRY: Duration = Duration::from_secs(2);
+    let mut next = IPV6_DETOUR_TTL;
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(next) => {}
+            _ = wake.notified() => {}
+        }
         if sh.is_stopped() || sh.leaving.load(SeqCst) {
             return;
         }
@@ -666,14 +690,19 @@ async fn v6_loop(sh: Arc<Shared>) {
         // route change is picked up after the 30s TTL, off the async worker.
         let now = net::ipv6_detour_async().await.is_some();
         if now == sh.detoured.load(SeqCst) {
+            next = IPV6_DETOUR_TTL;
             continue;
         }
+        // Also retry if renewal failed or a session appeared while binding.
+        next = RETRY;
         if renewal_busy(&sh, &sh.st.lock().unwrap()) {
             continue;
         }
         log!("IPv6 {}: a new endpoint", if now { "now goes through a gateway in between: no longer used" } else { "of this computer's own now: used from now on" });
         if let Err(e) = renew(&sh, now).await {
             log!("new endpoint: {e:#}; trying again");
+        } else if now == sh.detoured.load(SeqCst) {
+            next = IPV6_DETOUR_TTL;
         }
     }
 }
@@ -682,7 +711,7 @@ async fn v6_loop(sh: Arc<Shared>) {
 /// sleep, hibernate, or modern standby (`WM_POWERBROADCAST`). Without this, a
 /// wake that keeps the same local DHCP IP leaves stale NAT mappings, QAD probes,
 /// and backed-off relay actors until the process is manually restarted.
-async fn resume_loop(sh: Arc<Shared>) {
+async fn resume_loop(sh: Arc<Shared>, v6_wake: Arc<Notify>) {
     let mut rx = crate::goaway::subscribe_resume();
     loop {
         if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
@@ -695,6 +724,7 @@ async fn resume_loop(sh: Arc<Shared>) {
             return;
         }
         net::invalidate_ipv6_detour_cache();
+        v6_wake.notify_one();
         let ep = sh.ep();
         ep.network_change().await;
         ep.check_relays().await;

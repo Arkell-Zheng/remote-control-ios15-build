@@ -132,7 +132,7 @@ pub fn run(
     ctrl: mpsc::UnboundedSender<Msg>,
     counters: Arc<Mutex<RxCounters>>,
     sim: Option<crate::lossim::LossSim>,
-    audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
+    audio: Option<mpsc::Sender<bytes::Bytes>>,
 ) -> impl Future<Output = ()> {
     let generation = frames.reset_generation();
     run_reader(conn, frames, generation, first_video, ctrl, counters, sim, audio)
@@ -146,7 +146,7 @@ async fn run_reader(
     ctrl: mpsc::UnboundedSender<Msg>,
     counters: Arc<Mutex<RxCounters>>,
     mut sim: Option<crate::lossim::LossSim>,
-    audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
+    audio: Option<mpsc::Sender<bytes::Bytes>>,
 ) {
     let mut last_first: Option<u32> = None;
     let mut first = Some(first_video);
@@ -160,7 +160,7 @@ async fn run_reader(
         },
         |d| {
             if let Some(a) = &audio {
-                let _ = a.send(d);
+                crate::uni_demux::offer_audio(a, d);
             }
         },
         || {

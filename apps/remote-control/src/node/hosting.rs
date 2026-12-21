@@ -6,6 +6,9 @@ pub(super) const LINGER: Duration = Duration::from_secs(60);
 // may finish after a replacement, even one with the same device ID.
 type HostingToken = Arc<std::sync::atomic::AtomicBool>;
 
+// Orders A→B and B→C admission transfers, without holding the node lock during OS work.
+static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl Shared {
     pub(super) fn disconnect_hosted_device(&self, st: std::sync::MutexGuard<'_, St>, id: EndpointId) {
         if !st.hosting.as_ref().is_some_and(|h| h.id == id) { return; }
@@ -106,6 +109,45 @@ fn wake_on_admission_is_only_for_a_new_interactive_primary() {
     assert!(!wake_on_admission(true, false, proto::CAN_DETACHED_DISPLAY));
 }
 
+#[cfg(win_mac_desktop)]
+fn restore_idle_desktop_resources(sh: &Shared, peer_id: &str) {
+    sh.privacy.restore_dpi_if_idle();
+    // Preserve any displays still needed for layout recovery.
+    if let Some(vd) = &sh.vdisplay {
+        let protected: Vec<String> = sh.privacy.protected_display().into_iter().collect();
+        vd.on_peer_disconnected(peer_id, &protected);
+    }
+}
+
+#[cfg(win_mac_desktop)]
+fn finish_revoked_desktop_handoff(sh: &Shared, device: EndpointId) {
+    let peer_id = device.to_string();
+    #[cfg(windows)]
+    let result = match sh.privacy.active_lease_id() {
+        Some(id) => sh.privacy.disconnect_lease(id, Some(&peer_id)),
+        None => Ok(()),
+    };
+    #[cfg(target_os = "macos")]
+    let result = sh.privacy.disable_from_peer(&peer_id, true);
+    if let Err(e) = result {
+        log!("privacy: revoked takeover cleanup failed: {e:#}");
+    }
+    restore_idle_desktop_resources(sh, &peer_id);
+}
+
+/// A takeover handoff may wait for the previous cover to start or stop (up to
+/// the privacy stop budget): run it on the blocking pool, not an async worker.
+/// The caller still holds ADMISSION, so handoffs stay ordered. If the job is
+/// lost, release this admission's use rather than leave a slot nothing ends.
+#[cfg(win_mac_desktop)]
+async fn privacy_blocking(sh: &Arc<Shared>, token: &HostingToken, job: impl FnOnce() + Send + 'static) -> Result<(), u32> {
+    let Err(e) = tokio::task::spawn_blocking(job).await else { return Ok(()) };
+    log!("privacy: desktop handoff did not finish: {e}");
+    end_use(&mut sh.st.lock().unwrap(), token, false);
+    sh.changed();
+    Err(net::CLOSE_DISCONNECTED)
+}
+
 #[cfg(feature = "desktop")]
 /// A desktop session request: who it is (its proof), whether it may, then the session.
 pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floor) {
@@ -148,6 +190,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         }
     };
     let (hello, allow_privacy) = admitted_desktop(hello.0, auto_accept);
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    let primary = hello.private_grant.is_none() && hello.caps & proto::CAN_DETACHED_DISPLAY == 0;
     #[cfg(linux_desktop)]
     let _ = (allow_privacy, new_slot);
     #[cfg(linux_desktop)]
@@ -162,8 +206,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             end_use(&mut st, &token, false);
             drop(st);
             conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
-            #[cfg(all(win_mac_desktop, not(windows)))]
-            sh.privacy.restore_dpi_if_idle();
+            #[cfg(win_mac_desktop)]
+            restore_idle_desktop_resources(&sh, &peer_id);
             sh.changed();
             return;
         }
@@ -218,6 +262,13 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     .await;
     #[cfg(linux_desktop)]
     crate::sessions::take_taken_over(&conn);
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    if primary && token.load(std::sync::atomic::Ordering::SeqCst) && let Some(vd) = &sh.vdisplay {
+        // The session skips normal teardown on takeover. Once actually gone,
+        // expire the old peer's remaining ordinary temporary displays. The
+        // manager rechecks live sessions and never extends an existing timer.
+        vd.on_peer_disconnected(&device.to_string(), &[]);
+    }
     sh.files.desktops.lock().unwrap().remove(&conn.stable_id());
     match r {
         Ok(()) => log!("{name} left"),
@@ -841,8 +892,13 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     };
     #[cfg(win_mac_desktop)]
     let _bar = if grant != FileAccess::Own && desktop::user_desktop_shown() && !sh.privacy.is_active() && sh.st.lock().unwrap().hosting.is_none() {
-        let sh = sh.clone();
-        Some(ctlbar::show(&_name, move || sh.files.disconnect(Some(peer))))
+        let disconnect_sh = sh.clone();
+        let node = Arc::downgrade(&sh);
+        Some(ctlbar::show_with_receiving(
+            &_name,
+            move || disconnect_sh.files.disconnect(Some(peer)),
+            move || node.upgrade().is_some_and(|sh| sh.files.receiving()),
+        ))
     } else { None };
     sh.changed();
     if let Err(e) = sh.files.serve(&conn, peer, sh.opts.service, configured, access).await {
@@ -1326,6 +1382,21 @@ fn only_committed_update_hands_off_new_sessions() {
     assert_eq!(check_update_handoff(&update), Err(net::CLOSE_HANDOFF));
 }
 
+/// What admission settled under the node lock.
+enum Admitted {
+    /// A saved "my device": the slot is its own; a takeover handoff may follow.
+    Auto {
+        shown: String,
+        token: HostingToken,
+        new_slot: bool,
+        yielded_from: Option<EndpointId>,
+        evicted: Option<(EndpointId, HostingToken)>,
+    },
+    /// The local user decides.
+    #[cfg(win_mac_desktop)]
+    Ask(Kind, String, Option<watch::Receiver<bool>>),
+}
+
 async fn admit_inner(
     sh: &Arc<Shared>,
     device: EndpointId,
@@ -1338,10 +1409,9 @@ async fn admit_inner(
     #[cfg(win_mac_desktop)]
     let prompt;
     let desktop_shown;
-    {
-        // Order A→B and B→C transfers, without holding the node lock during OS work.
-        static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _admission = ADMISSION.lock().await;
+    let _admission = ADMISSION.lock().await;
+    // The node lock's scope ends before a takeover handoff awaits below.
+    let admitted = 'locked: {
         desktop_shown = unlock_check(sh, access).await;
         let mut st = sh.st.lock().unwrap();
         if device == sh.me {
@@ -1385,41 +1455,7 @@ async fn admit_inner(
                 log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
             }
             let token = start_hosting(sh, &mut st, device, &shown, access);
-            drop(st);
-            if let Some(old_id) = yielded_from {
-                #[cfg(win_mac_desktop)]
-                if access == Access::Desktop {
-                    sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string());
-                }
-                #[cfg(not(win_mac_desktop))]
-                let _ = old_id;
-            }
-            if let Some((old_id, old_cut)) = evicted {
-                #[cfg(win_mac_desktop)]
-                sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string());
-                crate::sessions::close_slot(Arc::as_ptr(&old_cut) as usize, net::CLOSE_TAKEN_OVER);
-                log!("desktop takeover: {} → {}", old_id.fmt_short(), device.fmt_short());
-                sh.changed();
-                // A local revoke can cut the successor while transfer_owner waits
-                // for the old privacy operation, before its disconnect snapshot
-                // sees the new owner. Honor that revoke against the transferred owner.
-                if token.load(std::sync::atomic::Ordering::SeqCst) {
-                    #[cfg(all(win_mac_desktop, windows))]
-                    if let Some(id) = sh.privacy.active_lease_id()
-                        && let Err(e) = sh.privacy.disconnect_lease(id, Some(&device.to_string()))
-                    {
-                        log!("privacy: revoked takeover cleanup failed: {e:#}");
-                    }
-                    #[cfg(all(win_mac_desktop, not(windows)))]
-                    if let Err(e) = sh.privacy.disable_from_peer(&device.to_string(), true) {
-                        log!("privacy: revoked takeover cleanup failed: {e:#}");
-                    }
-                    #[cfg(all(win_mac_desktop, not(windows)))]
-                    sh.privacy.restore_dpi_if_idle();
-                    return Err(net::CLOSE_DISCONNECTED);
-                }
-            }
-            return Ok((shown, true, token, new_slot));
+            break 'locked Admitted::Auto { shown, token, new_slot, yielded_from, evicted };
         }
         // Linux paired devices reach the local approval UI, not an implicit
         // grant. This branch is unreachable for a non-auto terminal.
@@ -1466,7 +1502,60 @@ async fn admit_inner(
             }
             st.asking = Some(name.clone());
             let visibility = (kind == Kind::New { via_code: false }).then(|| sh.lan_visibility.subscribe());
+            Admitted::Ask(kind, name, visibility)
+        }
+    };
+    match admitted {
+        // Never hold admission while the local user decides.
+        #[cfg(win_mac_desktop)]
+        Admitted::Ask(kind, name, visibility) => {
+            drop(_admission);
             prompt = (kind, name, visibility);
+        }
+        Admitted::Auto { shown, token, new_slot, yielded_from, evicted } => {
+            if let Some(old_id) = yielded_from {
+                #[cfg(win_mac_desktop)]
+                if access == Access::Desktop {
+                    let (s, to) = (sh.clone(), shown.clone());
+                    privacy_blocking(sh, &token, move || {
+                        s.privacy.transfer_owner(&old_id.to_string(), &device.to_string(), &to);
+                    }).await?;
+                    if token.load(std::sync::atomic::Ordering::SeqCst) {
+                        let s = sh.clone();
+                        privacy_blocking(sh, &token, move || finish_revoked_desktop_handoff(&s, device)).await?;
+                        return Err(net::CLOSE_DISCONNECTED);
+                    }
+                }
+                #[cfg(not(win_mac_desktop))]
+                let _ = old_id;
+            }
+            if let Some((old_id, old_cut)) = evicted {
+                #[cfg(win_mac_desktop)]
+                let handed = {
+                    let (s, to) = (sh.clone(), shown.clone());
+                    privacy_blocking(sh, &token, move || {
+                        s.privacy.transfer_owner(&old_id.to_string(), &device.to_string(), &to);
+                    }).await
+                };
+                // The old slot is already cut and out of st: close it either way.
+                crate::sessions::close_slot(Arc::as_ptr(&old_cut) as usize, net::CLOSE_TAKEN_OVER);
+                log!("desktop takeover: {} → {}", old_id.fmt_short(), device.fmt_short());
+                sh.changed();
+                #[cfg(win_mac_desktop)]
+                handed?;
+                // A local revoke can cut the successor while transfer_owner waits
+                // for the old privacy operation, before its disconnect snapshot
+                // sees the new owner. Honor that revoke against the transferred owner.
+                if token.load(std::sync::atomic::Ordering::SeqCst) {
+                    #[cfg(win_mac_desktop)]
+                    {
+                        let s = sh.clone();
+                        privacy_blocking(sh, &token, move || finish_revoked_desktop_handoff(&s, device)).await?;
+                    }
+                    return Err(net::CLOSE_DISCONNECTED);
+                }
+            }
+            return Ok((shown, true, token, new_slot));
         }
     }
     #[cfg(win_mac_desktop)]
@@ -1578,14 +1667,8 @@ fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str, acc
                 node.disconnect_hosted_device(st, id);
             }
         };
-        #[cfg(windows)]
-        let bar = {
-            let node = Arc::downgrade(_sh);
-            ctlbar::show_with_receiving(name, disconnect, move || node.upgrade().is_some_and(|sh| sh.files.receiving()))
-        };
-        #[cfg(not(windows))]
-        let bar = ctlbar::show(name, disconnect);
-        bar
+        let node = Arc::downgrade(_sh);
+        ctlbar::show_with_receiving(name, disconnect, move || node.upgrade().is_some_and(|sh| sh.files.receiving()))
     };
     st.hosting = Some(Hosting {
         id, name: name.to_string(), uses: 1, idle_since: None, cut: cut.clone(),

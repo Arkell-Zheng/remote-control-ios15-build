@@ -9,7 +9,7 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 - 大厅（设备列表、连接码、二维码、设置）、菜单栏图标；关窗只是隐藏，菜单栏里可再打开或退出
 - 会话窗口：VideoToolbox 硬解 H.264 / HEVC（含 HEVC 4:4:4）、对方声音、剪贴板同步、全屏
 - 会话窗口顶部的工具栏和系统菜单栏是同一套菜单（全屏时把指针移到屏幕顶部即可找回）：
-  - 「显示器」：切换屏幕、把别的屏上的窗口拉到当前屏；对方是 Windows 时还有显示器缩放、新建 / 关闭虚拟屏，没装虚拟屏驱动时可「远程安装」
+  - 「显示器」：切换屏幕、把别的屏上的窗口拉到当前屏。有控制权限时，可在已装虚拟屏驱动的 Windows 或内置虚拟屏已就绪的 Mac 上新建或关闭虚拟屏。只有 Windows 被控端提供显示器缩放，以及缺少虚拟屏驱动时的「远程安装」
   - 「画面」：分辨率、帧率、码率，连接支持时有文字清晰（4:4:4）和只走中转
   - 「声音」：传回本机、音质、声道、本机音量和对方扬声器音量
   - 「会话」：全屏、发送 Ctrl+Alt+Del、⌘ 当作 Ctrl（对方是 Mac 时换成「发送快捷键」，见下文）、打开远程终端、隐私屏、连接时自动开启隐私屏、断开后锁屏、连接信息、快捷键指南、断开
@@ -22,7 +22,8 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 - 系统声音采集（macOS 13+），主控端可调 Mac 的音量
 - 键盘、鼠标、滚轮、手写笔（按鼠标处理）、手机输入法文字（CGEvent）
 - 光标形状同步、多显示器切换、窗口列表（手机的任务切换器、导播台）与窗口置前；窗口缩略图（ScreenCaptureKit 截图，macOS 14+）、最小化的窗口排在后面，「甩至屏幕」把窗口移到目标显示器的可用区域内并置前（必要时先取消最小化、缩小到放得下）
-- 剪贴板：文字、图片、文件（双向；对端复制的文件在访达里直接粘贴，粘贴时才下载，保留修改时间）
+- 剪贴板：文字、图片、文件（双向；对端复制的文件会先在后台暂存到本机，整批就绪后才写入剪贴板，届时可在访达中直接粘贴；保留修改时间，每次最多 1 GiB）
+- 虚拟屏：打开本机「设置 → 虚拟屏」查看系统内置能力。显示「系统内置 · 已就绪」时可以新建虚拟屏，无需安装驱动。系统不提供所需 API，或当前会话无法使用它时，设置页只显示原因，不提供安装或重试按钮；已有显示器不受此提示影响。
 - 有人连接时 Mac 与显示器保持唤醒；接通电源时阻止系统睡眠（可选，显示器照常熄屏、锁屏）
 - 隐私屏：Mac 的所有显示器盖上黑色遮罩、屏蔽本地键鼠，主控端看到的仍是真实画面；断开后可自动锁屏
 - 远程终端（登录 shell，一般是 zsh）、`exec`、`cp`，以及 Agent 的 `windows`
@@ -57,9 +58,9 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 
 | 主控端 | Mac 被控时 |
 | --- | --- |
-| Windows | 「显示器」菜单只列 Mac 的显示器和其他屏的窗口（无虚拟屏、缩放、弹出窗口）；「···」菜单：隐私屏、游戏鼠标、Mac 快捷键（点按发送）、强制退出应用、终端（zsh）、使用指南（按键对应）；代码在 `toolbar/mac_host.rs`，Windows 菜单未改 |
+| Windows | 「显示器」菜单可切换屏幕、把其他屏的窗口拉到当前屏；Mac 内置虚拟屏已就绪且会话有控制权限时，可新建或关闭虚拟屏。此菜单不提供显示器缩放、弹出独立窗口或远程安装驱动；「···」菜单：隐私屏、游戏鼠标、Mac 快捷键（点按发送）、强制退出应用、终端（zsh）、使用指南（按键对应）；代码在 `toolbar/mac_host.rs`，Windows 菜单未改 |
 | macOS | 「会话」菜单隐藏「发送 Ctrl+Alt+Del」「⌘ 当作 Ctrl」，多一个「发送快捷键」子菜单（⌘Tab、聚焦搜索、调度中心、切换桌面、输入法、截屏、强制退出这些本机会自己截走的组合） |
-| Android / iOS | Mac 键盘与快捷键栏、Mac 快捷键目录，去掉虚拟屏 / 缩放 / 手柄等 Mac 不支持的项 |
+| Android / iOS | 提供 Mac 键盘与快捷键栏、Mac 快捷键目录。Mac 内置虚拟屏就绪时显示「新建虚拟屏」，未就绪时隐藏该入口；已列出的虚拟屏可单独关闭。不提供显示器缩放或虚拟手柄选项 |
 
 快捷键目录在 `apps/remote-control/src/mac_keys.rs`：按的是 PC 扫描码（Ctrl / Win / Alt），由被控端换成 ⌘ / ⌃ / ⌥，所以菜单发送与直接在键盘上按效果一样。
 
@@ -82,11 +83,29 @@ open "target/macos/Remote Control.app"          # 启动大厅
 
 ```bash
 cargo build --release -p remote-control
-RC_BUILD_VERSION=1.3.0 RC_SIGN_IDENTITY="Developer ID Application: …" \
+RC_SIGN_MODE=release RC_BUILD_VERSION=1.3.0 RC_SIGN_IDENTITY="Developer ID Application: …" \
   apps/remote-control/macos/make-app.sh target/release/remote-control
 ```
 
-`make-app.sh` 会写入 `Info.plist`（`com.rc.remote-control`）、用 `assets/icon.ico` 生成图标，再做代码签名。不设 `RC_SIGN_IDENTITY` 时，若本机运行过 `macos/dev-cert.sh` 就用它生成的固定开发证书，否则用 ad hoc 签名（`-`）。
+脚本写入 `Info.plist`（`com.rc.remote-control`）、生成图标并签名。默认 `RC_SIGN_MODE=debug`，优先使用固定开发证书，没有则回退到 ad-hoc（`-`）；发布时必须显式选 `release`，可用 `RC_SIGN_KEYCHAIN` 指定专用钥匙串。发布签名启用 hardened runtime 和安全时间戳，并验证 Developer ID Application 证书；两种模式均须通过 `codesign --verify --deep --strict` 才替换旧包。手工运行上述脚本只会签名，不会完成公证。
+
+### CI 签名与公证
+
+在 GitHub Actions 的 Secrets 中配置下列值；不要把证书、密钥或密码提交到仓库。
+
+| 用途 | 所需 Secrets（每行须配齐） |
+| --- | --- |
+| Developer ID 签名 | `MACOS_CERT_P12_B64`（含私钥的 .p12，以 Base64 编码）、`MACOS_CERT_PASSWORD`、`MACOS_SIGN_IDENTITY`（完整 Developer ID Application 名称） |
+| 公证：App Store Connect 团队 API Key | `MACOS_NOTARY_KEY_B64`（Base64 编码的 .p8）、`MACOS_NOTARY_KEY_ID`、`MACOS_NOTARY_ISSUER_ID` |
+| 公证：Apple ID | `MACOS_NOTARY_APPLE_ID`、`MACOS_NOTARY_PASSWORD`（App 专用密码，不是账户密码）、`MACOS_NOTARY_TEAM_ID` |
+
+两个架构各自构建和校验。签名凭据齐全时，CI 导入临时钥匙串，打包后再次严格校验签名。公证只对 Developer ID 包执行：优先使用完整 API Key 组合，否则使用完整 Apple ID 组合。CI 用 `ditto` 生成待提交 ZIP，等待 Apple 返回 `Accepted`，再把票据装订到应用并通过 `stapler validate`、`spctl -a -vv --type execute` 检查。最终下载包重新从已装订的应用生成。任一已启用门禁失败都停止出包，不降级；临时钥匙串、证书和密钥在清理步骤删除。
+
+下载前看发布说明，区分三种状态：
+
+- **Developer ID 已签名并公证**：下载相应架构的 ZIP（Apple Silicon：arm64；Intel：x86_64），解压，将应用拖到「应用程序」并打开。
+- **Developer ID 已签名，未公证**：两组公证凭据均未配齐。系统可能拒绝首次打开，建议使用已公证的版本。
+- **ad-hoc 测试包，未公证**：签名凭据未配齐，CI 会在日志和摘要中注明回退。仅在已独立核实来源与完整性后，才通过「系统设置 › 隐私与安全性 › 仍要打开」批准这个应用。若系统报告应用损坏或含恶意软件，请勿运行。**每次升级后都须在本机重新授予录屏和辅助功能权限**，然后退出并重新打开应用；旧版权限不会随新签名转移。
 
 **作主控**时可以直接运行裸二进制（`target/debug/remote-control view …`）。**作被控**时必须通过 `.app` 运行，因为 macOS 把权限授给 app 包，见下节。
 
@@ -137,13 +156,19 @@ Mac 上没有 Windows 那样的系统服务，大厅本身就是被控端。设�
 
 设备密钥、设备列表、设置和日志都在 `~/Library/Application Support/remote-control`。本机进程间通信（大厅 ↔ CLI ↔ 节点）用用户临时目录里的 Unix 套接字，只有本用户能访问。
 
+## 检查与安装更新
+
+在大厅设置中选择「检查更新」。macOS 发版流程为 Apple Silicon（`arm64`）和 Intel（`x86_64`）的压缩包分别签名，将签名写入 `latest-macos.json`，随 GitHub Release 发布；配置了 CNB 同步时，两处都能取得这份清单。客户端按本机架构选择 `.zip`，核对 SHA-256 和更新签名后才交给你安装。
+
+下载后，在访达中解压 `.zip`，退出正在运行的旧版，再将 `Remote Control.app` 拖入「应用程序」替换。旧发布若缺少 Mac 清单，客户端可参考 `latest.json` 对比版本，或引导你到 Releases 手动选择 Mac 安装包；不会把 Windows 程序当作 Mac 更新。
+
 ## 暂不支持
 
 - 首次登录前、登录窗口不能被控（见「后台运行」）。
-- 虚拟屏、虚拟 Xbox 手柄（被控端）不支持；Mac 主控暂不转发手柄（手柄主要是手机端的功能）。
+- 虚拟 Xbox 手柄（被控端）不支持；Mac 主控暂不转发手柄（手柄主要是手机端的功能）。
 - HEVC 4:4:4 编码只用 Apple 芯片的硬件编码器（非低延迟模式），首个关键帧会检查码流确实是 4:4:4，不是就自动退回 4:2:0；Intel Mac 为 4:2:0。
 - Agent 的 `shot` 与 `ui`（Windows UI Automation）在 Mac 被控端暂未支持。
-- 自动更新：Mac 版检查的是发布附件 `latest-macos.json`（与 Windows 的 `latest.json` 分开），发版流程还没有产出它，所以目前只能手动更新。
+- 静默原地更新：当前支持自动检查更新与校验下载；出于 `.app` 替换与权限一致性考量，安装时仍由用户在访达中手动替换应用。
 
 ## 测试情况
 

@@ -111,6 +111,42 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     Ok(())
 }
 
+// A local node without any window reports is a headless host. Only an explicit
+// close from a named lobby may replace that initial state.
+fn record_lobby_close(current: &mut Option<String>, closed: &mut Option<String>, seen: &mut Option<Instant>, window: &str) -> bool {
+    if window.is_empty() || current.as_deref().is_some_and(|id| id != window) { return false; }
+    if current.is_none() { *current = Some(window.to_owned()); }
+    *closed = Some(window.to_owned());
+    *seen = None;
+    true
+}
+
+fn record_lobby_seen(current: &mut Option<String>, closed: Option<&str>, seen: &mut Option<Instant>, window: Option<&str>) -> bool {
+    if window.is_some() && window == closed { return false; }
+    if let Some(id) = window { *current = Some(id.to_owned()); }
+    *seen = Some(Instant::now());
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn issue111_initial_close_reopen_and_close_ignores_stale_reports() {
+    let (mut current, mut closed, mut seen) = (None, None, None);
+    assert!(!record_lobby_close(&mut current, &mut closed, &mut seen, ""));
+    assert!(current.is_none());
+    assert!(record_lobby_close(&mut current, &mut closed, &mut seen, "42-0"));
+    assert_eq!(current.as_deref(), Some("42-0"));
+    assert_eq!(closed.as_deref(), Some("42-0"));
+    assert!(!record_lobby_seen(&mut current, closed.as_deref(), &mut seen, Some("42-0")));
+    assert!(seen.is_none());
+    assert!(record_lobby_seen(&mut current, closed.as_deref(), &mut seen, Some("42-1")));
+    assert!(!record_lobby_close(&mut current, &mut closed, &mut seen, "42-0"));
+    assert!(seen.is_some());
+    assert!(record_lobby_close(&mut current, &mut closed, &mut seen, "42-1"));
+    assert_eq!(closed, current);
+    assert!(seen.is_none());
+}
+
 impl Node {
     /// Version of the local node command protocol, independent of the release version.
     pub(crate) const LOCAL_IPC_VERSION: u32 = 1;
@@ -521,9 +557,8 @@ impl Node {
     fn lobby_closing(&self, window: &str) -> String {
         let sh = &self.sh;
         let mut st = sh.st.lock().unwrap();
-        if st.lobby_window.as_deref() == Some(window) {
-            st.closed_window = Some(window.to_string());
-            st.lobby_seen = None;
+        let St { lobby_window, closed_window, lobby_seen, .. } = &mut *st;
+        if record_lobby_close(lobby_window, closed_window, lobby_seen, window) {
             sh.lobby_check(&mut st);
         }
         String::new()
@@ -538,18 +573,14 @@ impl Node {
 
     fn lobby_heartbeat(&self, st: &mut St, window: Option<&str>) -> bool {
         let sh = &self.sh;
-        if window.is_some() && window == st.closed_window.as_deref() { return false; }
-        let mut changed = false;
-        if let Some(w) = window {
-            if st.lobby_window.as_deref().is_some_and(|old| old != w && !process_alive(old)) && sh.lobby_open(st) {
-                log!("the lobby window was opened again: connection codes void, temporary devices forgotten");
-                sh.forget_strangers(st);
-                changed = true;
-            }
-            st.lobby_window = Some(w.to_string());
+        let replaced = window.is_some_and(|w| st.lobby_window.as_deref().is_some_and(|old| old != w && !process_alive(old)))
+            && sh.lobby_open(st);
+        if !record_lobby_seen(&mut st.lobby_window, st.closed_window.as_deref(), &mut st.lobby_seen, window) { return false; }
+        if replaced {
+            log!("the lobby window was opened again: connection codes void, temporary devices forgotten");
+            sh.forget_strangers(st);
         }
-        st.lobby_seen = Some(Instant::now());
-        sh.lobby_check(st) || changed
+        sh.lobby_check(st) || replaced
     }
 
     /// Everything the lobby shows. `seen`: from the lobby window, which is
@@ -683,12 +714,20 @@ impl Node {
         }
         #[cfg(win_mac_desktop)]
         if let Some(vd) = &sh.vdisplay {
+            #[cfg(target_os = "macos")]
+            let (state, err) = (vd.builtin_capability(false).lobby_status(), String::new());
+            #[cfg(not(target_os = "macos"))]
             let (state, err) = format_driver_state(&vd.driver_state(false));
             let (lw, lh, lhz) = vd.last_local_spec();
             out += &format!("vdriver\t{state}\t{lw}\t{lh}\t{lhz}\t{err}\n");
             for d in vd.list() {
                 out += &format_vdisp_row(&d);
             }
+        }
+        #[cfg(all(win_mac_desktop, target_os = "macos"))]
+        if sh.vdisplay.is_none() {
+            // A completed snapshot with no manager is not a pending probe.
+            out += "vdriver\tunavailable\t\t\t\t\n";
         }
         #[cfg(windows)]
         {
@@ -718,6 +757,14 @@ impl Node {
             .ok_or_else(|| anyhow!("virtual display manager is disabled on this node"))
     }
 
+    #[cfg(target_os = "macos")]
+    fn vdisplay_status(&self) -> Result<String> {
+        Ok(builtin_vdisplay_status(self.sh.vdisplay.as_ref().map(|vd| {
+            (vd.builtin_capability(true), vd.list().len(), vd.last_local_spec())
+        })))
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn vdisplay_status(&self) -> Result<String> {
         let vd = self.vdisplay_mgr()?;
         let (state, err) = format_driver_state(&vd.driver_state(true));
@@ -1071,7 +1118,7 @@ impl Shared {
             self.sync_easytier(&next, false);
             st.settings = next;
             #[cfg(win_mac_desktop)]
-            crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            crate::power::set_stay_awake(st.settings.stay_awake);
             #[cfg(win_mac_desktop)]
             if self.opts.service
                 && before_boot != st.settings.boot_online
@@ -1103,6 +1150,7 @@ impl Shared {
         let manifest = match crate::update::check().await? {
             crate::update::CheckResult::UpToDate { current } => return Ok(format!("up_to_date\t{current}")),
             crate::update::CheckResult::Available(m) => m,
+            crate::update::CheckResult::ManualUpdate { .. } => bail!("unexpected manual update on Windows"),
         };
         // A newer release may have appeared after the controller's preflight.
         crate::update::check_controller_version(controller_version, &manifest.version)?;
@@ -1169,6 +1217,8 @@ impl Shared {
                 Ok(crate::update::CheckResult::UpToDate { current }) => {
                     Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
                 }
+                Ok(crate::update::CheckResult::ManualUpdate { .. }) =>
+                    Msg::AdminResp { ok: false, payload: "unexpected manual update on Windows".into() },
                 Ok(crate::update::CheckResult::Available(m)) => {
                     let note = m.notes.lines().next().unwrap_or("").trim();
                     Msg::AdminResp { ok: true, payload: format!("available\t{}\t{note}", m.version) }
@@ -1274,7 +1324,28 @@ fn update_only_interrupts_requesters_own_desktop() {
     assert!(check_update_idle(0, 0, Some(me), me, true).is_err());
 }
 
-#[cfg(win_mac_desktop)]
+// Columns: state, active count, last width/height/Hz, error. The CLI
+// displays the capacity from MAX_VIRTUAL_DISPLAYS, not from a wire column.
+#[cfg(all(win_mac_desktop, target_os = "macos"))]
+fn builtin_vdisplay_status(info: Option<(crate::vdisplay_driver::BuiltinCapability, usize, (u16, u16, u16))>) -> String {
+    match info {
+        Some((capability, count, (w, h, hz))) => format!("{}\t{count}\t{w}\t{h}\t{hz}\t", capability.lobby_status()),
+        None => "unavailable\t0\t\t\t\t".into(),
+    }
+}
+
+#[cfg(all(test, win_mac_desktop, target_os = "macos"))]
+#[test]
+fn builtin_vdisplay_status_preserves_wire_columns_with_or_without_manager() {
+    use crate::vdisplay_driver::BuiltinCapability::*;
+    for (cap, token) in [(Ready, "installed"), (Unsupported, "unsupported"), (Unavailable, "unavailable")] {
+        let body = builtin_vdisplay_status(Some((cap, 2, (1920, 1080, 60))));
+        assert_eq!(body.split('\t').collect::<Vec<_>>(), [token, "2", "1920", "1080", "60", ""]);
+    }
+    assert_eq!(builtin_vdisplay_status(None).split('\t').collect::<Vec<_>>(), ["unavailable", "0", "", "", "", ""]);
+}
+
+#[cfg(all(win_mac_desktop, not(target_os = "macos")))]
 fn format_driver_state(s: &crate::vdisplay::DriverState) -> (&'static str, String) {
     match s {
         crate::vdisplay::DriverState::Installed => ("installed", String::new()),

@@ -694,9 +694,10 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             } else {
                 crate::proto::CAN_PRIVATE_POPOUT | if a.view_only { 0 } else { crate::proto::CAN_VDISPLAY_MEMORY }
             };
-        // The Mac viewer has no game mouse, lock-key sync, pop-out windows or
-        // virtual display menu: it never asks for them.
-        #[cfg(not(windows))]
+        // The Mac viewer has no pop-out windows yet: it never asks for them.
+        #[cfg(target_os = "macos")]
+        let caps = caps & !(crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT);
+        #[cfg(not(any(windows, target_os = "macos")))]
         let caps = caps & !(crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS
             | crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT | crate::proto::CAN_VDISPLAY_MEMORY);
         let (_, mut initial_caps) = watch::channel(caps);

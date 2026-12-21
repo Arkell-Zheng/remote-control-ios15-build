@@ -1574,6 +1574,30 @@ const BG_FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 fps
 const OCCLUDED_FALLBACK_THRESHOLD: u32 = 3;
 const OCCLUDED_RETRY_DELAY: Duration = Duration::from_millis(50);
 
+fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
+    now.checked_add(delay)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BgFrame { Stop, Full, Cached }
+
+fn next_bg_frame(active: bool, cached: bool) -> BgFrame {
+    if !active { BgFrame::Stop } else if cached { BgFrame::Cached } else { BgFrame::Full }
+}
+
+fn bg_tick_after_paint(painted: bool, active: bool, now: Instant) -> Option<Instant> {
+    (painted && active).then(|| now + BG_FRAME_INTERVAL)
+}
+
+fn bg_step(last: &mut Option<Instant>, active: bool, now: Instant) -> f32 {
+    if !active {
+        *last = None;
+        return 0.0;
+    }
+    // Resume at the old phase and bound a stalled frame, not the animation's lifetime.
+    last.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1))
+}
+
 struct ActiveHost<A: LobbyApp> {
     window: Arc<Window>,
     hwnd: HWND,
@@ -1589,7 +1613,7 @@ struct ActiveHost<A: LobbyApp> {
     skip_next_redraw: bool,
     window_focused: bool,
     bg_time: f32,
-    bg_last_step: Instant,
+    bg_last_step: Option<Instant>,
     next_bg_tick: Option<Instant>,
 }
 
@@ -1658,21 +1682,14 @@ impl<A: LobbyApp> ActiveHost<A> {
         unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
     }
 
-    fn advance_bg_time(&mut self, bg: &BgAmbient) {
-        let now = Instant::now();
-        if bg.animate && self.window_focused && self.is_window_drawable() {
-            let dt = now.saturating_duration_since(self.bg_last_step).as_secs_f32().min(0.1);
-            self.bg_time = (self.bg_time + dt * bg.motion_speed) % 10_000.0;
-        }
-        self.bg_last_step = now;
+    fn bg_active(&self, bg: &BgAmbient) -> bool {
+        bg.animate && self.window_focused && self.is_window_drawable()
     }
 
-    fn update_bg_schedule(&mut self, bg: &BgAmbient) {
-        if bg.animate && self.window_focused && self.is_window_drawable() {
-            self.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
-        } else {
-            self.next_bg_tick = None;
-        }
+    fn advance_bg_time(&mut self, bg: &BgAmbient) {
+        let active = self.bg_active(bg);
+        let dt = bg_step(&mut self.bg_last_step, active, Instant::now());
+        self.bg_time = (self.bg_time + dt * bg.motion_speed) % 10_000.0;
     }
 
     fn paste_text(&mut self) {
@@ -1763,9 +1780,13 @@ impl<A: LobbyApp> ActiveHost<A> {
         // redirection surface without stalling the modal drag loop; normal
         // frames VSync with Present(1, 0).
         let sync_interval = if in_resize { 0 } else { 1 };
-        match self.renderer.paint(clear, &bg, self.bg_time, ppp, &full_output.textures_delta, &primitives, sync_interval) {
+        let result = self.renderer.paint(clear, &bg, self.bg_time, ppp, &full_output.textures_delta, &primitives, sync_interval);
+        let painted = result.is_ok();
+        match result {
             Ok(outcome) => self.handle_present_outcome(outcome),
             Err(e) => {
+                // Recovery owns the retry; don't advance the animation over the failed interval.
+                self.bg_last_step = None;
                 crate::log!("lobby paint failed: {e:#}");
                 match self.renderer.recover() {
                     Ok(true) => {
@@ -1778,12 +1799,10 @@ impl<A: LobbyApp> ActiveHost<A> {
                 self.retry_missing_target();
             }
         }
-        self.update_bg_schedule(&bg);
+        self.next_bg_tick = bg_tick_after_paint(painted, self.bg_active(&bg), Instant::now());
 
-        if repaint_delay == Duration::ZERO {
-            self.schedule_repaint(Instant::now());
-        } else if repaint_delay < Duration::from_secs(3600) {
-            self.schedule_repaint(Instant::now() + repaint_delay);
+        if let Some(when) = repaint_deadline(Instant::now(), repaint_delay) {
+            self.schedule_repaint(when);
         }
     }
 }
@@ -1845,8 +1864,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
         let egui_ctx = egui::Context::default();
         let proxy = self.proxy.clone();
         egui_ctx.set_request_repaint_callback(move |info| {
-            let when = Instant::now().checked_add(info.delay).unwrap_or_else(Instant::now);
-            let _ = proxy.send_event(UserEvent::RequestRepaint { when });
+            if let Some(when) = repaint_deadline(Instant::now(), info.delay) {
+                let _ = proxy.send_event(UserEvent::RequestRepaint { when });
+            }
         });
 
         let egui_state = egui_winit::State::new(
@@ -1876,7 +1896,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             skip_next_redraw: false,
             window_focused: true,
             bg_time: 0.0,
-            bg_last_step: Instant::now(),
+            bg_last_step: None,
             next_bg_tick: None,
         };
 
@@ -1934,9 +1954,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             WindowEvent::Focused(focused) => {
                 host.window_focused = focused;
                 if !focused { host.app.on_focus_lost(); }
-                host.bg_last_step = Instant::now();
+                host.bg_last_step = None;
                 let bg = host.app.bg_ambient();
-                host.update_bg_schedule(&bg);
+                host.next_bg_tick = host.bg_active(&bg).then(|| Instant::now() + BG_FRAME_INTERVAL);
                 let resp = host.egui_state.on_window_event(&host.window, &event);
                 if resp.repaint {
                     host.schedule_repaint(Instant::now());
@@ -2002,21 +2022,31 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             && bg_when <= now
         {
             let bg = host.app.bg_ambient();
-            if bg.animate && host.window_focused && host.is_window_drawable() && host.renderer.has_cached_frame {
-                host.advance_bg_time(&bg);
-                match host.renderer.paint_bg_only(&bg, host.bg_time) {
-                    Ok(outcome) => host.handle_present_outcome(outcome),
-                    Err(e) => {
-                        crate::log!("lobby bg paint failed: {e:#}");
-                        if let Ok(true) = host.renderer.recover() {
-                            host.schedule_repaint(Instant::now());
-                        }
-                        host.retry_missing_target();
-                    }
+            let active = bg.animate && host.window_focused && host.is_window_drawable();
+            match next_bg_frame(active, host.renderer.has_cached_frame) {
+                BgFrame::Stop => {
+                    host.next_bg_tick = None;
+                    host.bg_last_step = None;
                 }
-                host.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
-            } else {
-                host.next_bg_tick = None;
+                BgFrame::Full => {
+                    // A freed texture invalidates the cached draws; a static UI won't repaint itself.
+                    host.next_bg_tick = None;
+                    host.window.request_redraw();
+                }
+                BgFrame::Cached => {
+                    host.advance_bg_time(&bg);
+                    match host.renderer.paint_bg_only(&bg, host.bg_time) {
+                        Ok(outcome) => host.handle_present_outcome(outcome),
+                        Err(e) => {
+                            crate::log!("lobby bg paint failed: {e:#}");
+                            if let Ok(true) = host.renderer.recover() {
+                                host.schedule_repaint(Instant::now());
+                            }
+                            host.retry_missing_target();
+                        }
+                    }
+                    host.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
+                }
             }
         }
         let wake = match (host.next_repaint, host.next_bg_tick) {
@@ -2058,6 +2088,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lobby_repaint_deadline_and_cached_frame_boundaries() {
+        let now = Instant::now();
+        for delay in [Duration::ZERO, Duration::from_secs(3600), Duration::from_secs(3601)] {
+            assert_eq!(repaint_deadline(now, delay), Some(now + delay));
+        }
+        assert_eq!(repaint_deadline(now, Duration::MAX), None);
+        assert_eq!(next_bg_frame(false, false), BgFrame::Stop);
+        assert_eq!(next_bg_frame(false, true), BgFrame::Stop);
+        assert_eq!(next_bg_frame(true, false), BgFrame::Full);
+        assert_eq!(next_bg_frame(true, true), BgFrame::Cached);
+    }
+
+    #[test]
+    fn lobby_repaint_failed_paint_does_not_renew_bg_tick() {
+        let now = Instant::now();
+        assert_eq!(bg_tick_after_paint(false, true, now), None);
+        assert_eq!(bg_tick_after_paint(true, true, now), Some(now + BG_FRAME_INTERVAL));
+        assert_eq!(bg_tick_after_paint(true, false, now), None);
+    }
+
+    #[test]
+    fn lobby_repaint_bg_clock_pauses_without_catching_up_on_restore() {
+        let now = Instant::now();
+        let mut last = None;
+        assert_eq!(bg_step(&mut last, true, now), 0.0);
+        let frame = now + BG_FRAME_INTERVAL;
+        assert_eq!(bg_step(&mut last, true, frame), BG_FRAME_INTERVAL.as_secs_f32());
+        assert_eq!(bg_step(&mut last, true, frame + Duration::from_secs(1)), 0.1);
+        assert_eq!(bg_step(&mut last, false, frame + Duration::from_secs(2)), 0.0);
+        assert_eq!(bg_step(&mut last, true, frame + Duration::from_secs(3600)), 0.0);
+    }
 
     #[test]
     fn lobby_and_bg_ambient_hlsl_shaders_compile() {

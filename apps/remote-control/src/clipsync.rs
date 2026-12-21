@@ -20,13 +20,17 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
 use iroh::endpoint::{Connection, RecvStream};
 use rc_proto::clipboard::{ClipOrder, decode_stream_header, encode_stream_header};
-use tokio::{sync::mpsc, task::AbortHandle};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    task::AbortHandle,
+};
 
 use crate::{
     clipboard::{Clipboard, Content, FORMAT_FILES, FORMAT_TEXT, MAX_TRANSFER, Remote},
@@ -171,6 +175,14 @@ impl ClipSync {
             served: Mutex::default(),
             service,
         });
+        #[cfg(target_os = "macos")]
+        {
+            let (conn, clip) = (conn.clone(), Arc::downgrade(&sync));
+            tokio::spawn(async move {
+                conn.closed().await;
+                if let Some(sync) = clip.upgrade() { sync.clip.stop(); }
+            });
+        }
         tokio::spawn(crate::session_log::task(send_loop(conn.clone(), ctrl, changed_rx, Arc::downgrade(&sync))));
         tokio::spawn(crate::session_log::task(serve_loop(conn.clone(), Arc::downgrade(&sync))));
         Ok(sync)
@@ -315,10 +327,28 @@ pub(crate) async fn handle_incoming_stream(
     }
 }
 
+async fn next_serve_slot<T>(
+    sem: Arc<Semaphore>,
+    closed: impl Future<Output = T>,
+) -> Option<OwnedSemaphorePermit> {
+    tokio::select! {
+        biased;
+        _ = closed => None,
+        permit = sem.acquire_owned() => permit.ok(),
+    }
+}
+
+async fn is_file_request(recv: &mut (impl AsyncRead + Unpin), wait: Duration) -> bool {
+    let mut kind = [0u8; 1];
+    matches!(tokio::time::timeout(wait, recv.read_exact(&mut kind)).await, Ok(Ok(_)))
+        && kind[0] == STREAM_FILE
+}
+
 /// The other side pasting files copied here asks for them one by one.
 async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
-    loop {
-        let (send, mut recv) = tokio::select! {
+    let sem = Arc::new(Semaphore::new(clipfiles::MAX_CONCURRENT_SERVES));
+    while let Some(permit) = next_serve_slot(sem.clone(), conn.closed()).await {
+        let (mut send, mut recv) = tokio::select! {
             _ = conn.closed() => break,
             r = conn.accept_bi() => match r {
                 Ok(s) => s,
@@ -327,13 +357,16 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
         };
         let sync = sync.clone();
         tokio::spawn(crate::session_log::task(async move {
-            let mut kind = [0u8; 1];
-            if recv.read_exact(&mut kind).await.is_err() || kind[0] != STREAM_FILE {
+            // Hold the slot through the entire serve, not just the header.
+            let _permit = permit;
+            if !is_file_request(&mut recv, clipfiles::SERVE_HEAD_TIMEOUT).await {
                 let _ = recv.stop(0u32.into());
+                let _ = send.reset(0u32.into());
                 return;
             }
             let Some(sync) = sync.upgrade() else {
                 let _ = recv.stop(0u32.into());
+                let _ = send.reset(0u32.into());
                 return;
             };
             let t0 = Instant::now();
@@ -344,6 +377,11 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
             }
         }));
     }
+}
+
+fn initial_transfer_capacity(len: usize) -> usize {
+    // Grow with arriving data rather than reserving the entire advertised length.
+    len.min(64 * 1024)
 }
 
 async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection) -> Result<()> {
@@ -357,7 +395,7 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     sync.order.lock().unwrap().heard(seq);
     let superseded = || !sync.order.lock().unwrap().wanted(seq);
     let t0 = Instant::now();
-    let mut data = Vec::with_capacity(len);
+    let mut data = Vec::with_capacity(initial_transfer_capacity(len));
     while data.len() < len {
         if superseded() {
             let _ = r.stop(0u32.into());
@@ -372,6 +410,8 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     let recv_ms = t0.elapsed().as_millis();
     let content = if format == FORMAT_FILES {
         let entries = Arc::new(clipfiles::decode_list(&data)?);
+        #[cfg(target_os = "macos")]
+        crate::clipboard::validate_offer(&entries)?; // before changing order or describing/logging the offer
         let src = Arc::new(Source { conn: conn.clone(), rt: tokio::runtime::Handle::current(), seq });
         Content::Remote(Remote { src, entries })
     } else if format == FORMAT_TEXT {
@@ -406,7 +446,56 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
 
 #[cfg(test)]
 mod tests {
-    use super::ClipOrder as Order;
+    use super::{Arc, ClipOrder as Order, Duration, MAX_TRANSFER, STREAM_FILE, Semaphore, clipfiles,
+                initial_transfer_capacity, is_file_request, next_serve_slot};
+
+    #[test]
+    fn initial_allocation_is_bounded() {
+        let limit = 64 * 1024;
+        for (len, expected) in [
+            (0, 0), (limit - 1, limit - 1), (limit, limit),
+            (limit + 1, limit), (MAX_TRANSFER, limit), (usize::MAX, limit),
+        ] {
+            assert_eq!(initial_transfer_capacity(len), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_slots_wait_for_release_or_connection_close() {
+        use std::future::{pending, ready};
+
+        let sem = Arc::new(Semaphore::new(clipfiles::MAX_CONCURRENT_SERVES));
+        assert_eq!(sem.available_permits(), 4);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(next_serve_slot(sem.clone(), pending::<()>()).await.unwrap());
+        }
+        let waiting = next_serve_slot(sem.clone(), pending::<()>());
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("a fifth serve was admitted"),
+            _ = ready(()) => {}
+        }
+        assert!(next_serve_slot(sem.clone(), ready(())).await.is_none());
+        drop(held.pop());
+        let fifth = waiting.await.unwrap();
+        assert_eq!(sem.available_permits(), 0);
+        drop((held, fifth));
+        assert_eq!(sem.available_permits(), 4);
+        assert!(next_serve_slot(sem, ready(())).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn file_header_requires_the_right_byte_before_timeout() {
+        let wait = clipfiles::SERVE_HEAD_TIMEOUT;
+        assert_eq!(wait, Duration::from_secs(5));
+        assert!(is_file_request(&mut &[STREAM_FILE][..], wait).await);
+        assert!(!is_file_request(&mut &[!STREAM_FILE][..], wait).await);
+        assert!(!is_file_request(&mut &[][..], wait).await);
+        let (_peer, mut idle) = tokio::io::duplex(1);
+        assert!(!is_file_request(&mut idle, Duration::from_millis(1)).await);
+    }
 
     #[test]
     fn a_copy_made_after_the_other_arrived_wins() {

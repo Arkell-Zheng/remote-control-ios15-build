@@ -325,7 +325,7 @@ impl PrivacyController {
         self.inner.lease.lock().unwrap().as_ref().is_some_and(|l| Some(l.owner_peer_id.as_str()) != controller)
     }
 
-    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str, to_name: &str) {
         if from == to {
             return;
         }
@@ -341,7 +341,7 @@ impl PrivacyController {
             ScheduledAction::IdleLock { peer_id, .. } => peer_id == from,
         });
         if let Some(vd) = &self.inner.vdisplay {
-            vd.transfer_owner(from, to);
+            vd.transfer_owner(from, to, to_name);
         }
     }
 

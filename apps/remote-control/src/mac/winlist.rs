@@ -284,6 +284,9 @@ fn ax_minimized(pid: i32) -> Vec<(String, CGSize)> {
         let (size_attr, title_attr) = (cf_str("AXSize"), cf_str("AXTitle"));
         for i in 0..CFArrayGetCount(list.ptr()) {
             let w = CFArrayGetValueAtIndex(list.ptr(), i);
+            if w.is_null() || AXUIElementSetMessagingTimeout(w, AX_TIMEOUT_S) != 0 {
+                continue;
+            }
             if ax_bool(w, "AXMinimized") != Some(true) {
                 continue;
             }
@@ -305,9 +308,18 @@ fn ax_minimized(pid: i32) -> Vec<(String, CGSize)> {
     out
 }
 
+fn window_number(hwnd: u64) -> Option<u32> {
+    u32::try_from(hwnd).ok()
+}
+
+fn window_by_id(hwnd: u64) -> Option<Info> {
+    let id = window_number(hwnd)?;
+    windows(Some(id)).into_iter().find(|w| w.id == id)
+}
+
 /// A window's frame on the desktop, in points: (x, y, width, height).
 pub fn window_frame(hwnd: u64) -> Option<(i32, i32, i32, i32)> {
-    let w = windows(Some(hwnd as u32)).into_iter().find(|w| w.id as u64 == hwnd)?;
+    let w = window_by_id(hwnd)?;
     let f = w.frame;
     Some((f.origin.x.round() as i32, f.origin.y.round() as i32, f.size.width.round() as i32, f.size.height.round() as i32))
 }
@@ -318,8 +330,7 @@ pub fn is_window_capturable(hwnd: u64) -> bool {
 
 /// The window's place on the desktop (for input), if it is still there.
 pub fn window_rect_matching_size(hwnd: u64, _cap_w: u32, _cap_h: u32) -> Option<Rect> {
-    let info = windows(Some(u32::try_from(hwnd).ok()?)).into_iter()
-        .find(|w| u64::from(w.id) == hwnd && w.onscreen && is_app_window(w))?;
+    let info = window_by_id(hwnd).filter(|w| w.onscreen && is_app_window(w))?;
     let f = info.frame;
     let (x, y) = (f.origin.x.round() as i32, f.origin.y.round() as i32);
     let (w, h) = (f.size.width.round() as i32, f.size.height.round() as i32);
@@ -346,6 +357,9 @@ fn ax_window(pid: i32, frame: &CGRect, title: &str) -> Option<Cf> {
         let mut best = None;
         for i in 0..CFArrayGetCount(list.ptr()) {
             let w = CFArrayGetValueAtIndex(list.ptr(), i);
+            if w.is_null() || AXUIElementSetMessagingTimeout(w, AX_TIMEOUT_S) != 0 {
+                continue;
+            }
             let mut p = CGPoint::default();
             let mut s = CGSize::default();
             let mut v: CFTypeRef = std::ptr::null();
@@ -394,6 +408,7 @@ fn set_front_process(pid: i32) -> bool {
             return false;
         }
         let get: extern "C" fn(i32, *mut Psn) -> i32 = std::mem::transmute(get);
+        // HIServices/Processes.h: SetFrontProcessWithOptions returns OSStatus (i32), not OSErr (i16).
         let set: extern "C" fn(*const Psn, u32) -> i32 = std::mem::transmute(set);
         let mut psn = Psn { high: 0, low: 0 };
         get(pid, &mut psn) == 0 && set(&psn, FRONT_WINDOW_ONLY) == 0
@@ -406,7 +421,7 @@ fn set_front_process(pid: i32) -> bool {
 /// so the window is raised first, then its app made frontmost by the process
 /// manager or, failing that, through the Accessibility API.
 pub fn bring_to_front(hwnd: u64) -> bool {
-    let Some(w) = windows(Some(hwnd as u32)).into_iter().find(|w| w.id as u64 == hwnd) else {
+    let Some(w) = window_by_id(hwnd) else {
         return false;
     };
     let ax = ax_window(w.pid, &w.frame, &w.title);
@@ -441,7 +456,7 @@ pub fn bring_to_front(hwnd: u64) -> bool {
 /// display is still given when its app would not come to the front: the window
 /// itself has been raised, and the viewer should show the display it is on.
 pub fn focus_window_only(hwnd: u64, monitors: &[MonitorDesc]) -> Option<u8> {
-    let w = windows(Some(hwnd as u32)).into_iter().find(|w| w.id as u64 == hwnd)?;
+    let w = window_by_id(hwnd)?;
     if !bring_to_front(hwnd) {
         crate::log!("focus window {hwnd:#x}: {} (pid {}) did not come to the front", w.owner, w.pid);
     }
@@ -471,7 +486,7 @@ fn fit_on(w: f64, h: f64, work: Rect) -> CGRect {
 /// fit) and brings it to the front. A full-screen window has a Space of its
 /// own and is only brought forward.
 pub fn move_window_to_monitor(hwnd: u64, monitor_idx: u8, monitors: &[MonitorDesc]) -> bool {
-    let Some(w) = windows(Some(hwnd as u32)).into_iter().find(|w| w.id as u64 == hwnd) else {
+    let Some(w) = window_by_id(hwnd) else {
         return false;
     };
     let Some(dest) = monitors.get(monitor_idx as usize).and_then(|m| m.name.parse::<u32>().ok()) else {
@@ -497,7 +512,7 @@ pub fn move_window_to_monitor(hwnd: u64, monitor_idx: u8, monitors: &[MonitorDes
 
 /// The app's icon as a 64x64 PNG.
 pub fn extract_app_icon_png(hwnd: u64) -> Option<Vec<u8>> {
-    let w = windows(Some(hwnd as u32)).into_iter().find(|w| w.id as u64 == hwnd)?;
+    let w = window_by_id(hwnd)?;
     autoreleasepool(|_| unsafe {
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid)?;
         let icon = app.icon()?;
@@ -513,5 +528,18 @@ pub fn extract_app_icon_png(hwnd: u64) -> Option<Vec<u8>> {
 /// A live thumbnail of the window (the hub's window cards), the same size as
 /// the Windows host sends; none before macOS 14.
 pub fn capture_window_thumb_png(hwnd: u64) -> Option<Vec<u8>> {
-    crate::macsck::window_png(hwnd as u32, 360, 225)
+    crate::macsck::window_png(window_number(hwnd)?, 360, 225)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_numbers_do_not_alias_their_low_bits() {
+        assert_eq!(window_number(17), Some(17));
+        assert_eq!(window_number(u64::from(u32::MAX)), Some(u32::MAX));
+        assert_eq!(window_number((1u64 << 32) + 17), None);
+        assert_eq!(window_number(u64::MAX), None);
+    }
 }

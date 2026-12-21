@@ -23,6 +23,9 @@ pub(super) enum Action {
     Display(usize, String),
     Dpi(String, u16),
     RememberDpi,
+    RememberVdisplays,
+    DismissVdisplayError,
+    DismissPrivacyError,
     Move(u64, String, u64),
     Create(VdisplaySpec, bool),
     Close(String),
@@ -203,6 +206,9 @@ pub(super) struct DisplayState<'a> {
     pub list: &'a [MonitorDesc],
     pub scale: u16,
     pub remember: bool,
+    pub vdisp_mem_supported: bool,
+    pub remember_vdisplays: bool,
+    pub remembered_vdisplay_count: usize,
     pub privacy: bool,
     pub can_switch: bool,
     pub closing: &'a std::collections::HashSet<String>,
@@ -236,7 +242,7 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
         let scale = if m.dpi_percent == 0 { String::new() } else { format!(" · {}%", m.dpi_percent) };
         let title = format!("{name} · {}×{} · {} Hz{scale}", m.width, m.height, m.hz);
         rows.push(opt(title, Action::Display(idx, m.id.clone()), idx == s.current, s.can_switch && idx != s.current));
-        if !s.mac && m.is_virtual && m.kind != VDISP_KIND_PERSISTENT && !m.id.is_empty() {
+        if m.is_virtual && m.kind != VDISP_KIND_PERSISTENT && !m.id.is_empty() {
             let pending = s.closing.contains(&m.id);
             let title = if pending { format!("{name} · {}", tr("正在关闭…", "Closing…")) } else { name };
             closes.push(opt(title, Action::Close(m.id.clone()), false, s.input && !pending && (!s.privacy || (s.can_switch && idx != s.current))));
@@ -261,7 +267,7 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
             rows.push(opt(tr("记住缩放", "Remember Scale"), Action::RememberDpi, s.remember, s.input));
         }
     }
-    if !s.mac && s.input {
+    if s.input {
         if s.driver == VDRIVER_INSTALLED && virt >= HOST_VDISPLAY_LIMIT {
             rows.push(Row::Note(tr("新建虚拟显示器：已达到数量上限", "Create Virtual Display: limit reached").into()));
         } else if s.driver == VDRIVER_INSTALLED {
@@ -273,9 +279,10 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
                 true,
             )];
             for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160)] {
-                let mut hz = vec![60];
-                if f.hz != 60 && (60..=240).contains(&f.hz) {
+                let mut hz = vec![60, 120, 144, 165, 240];
+                if !hz.contains(&f.hz) && (60..=240).contains(&f.hz) {
                     hz.push(f.hz);
+                    hz.sort_unstable();
                 }
                 choices.push(group(
                     format!("{w}×{h}"),
@@ -290,7 +297,7 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
                 ));
             }
             rows.push(group(tr("新建虚拟显示器", "Create Virtual Display"), choices));
-        } else {
+        } else if !s.mac {
             // As the Windows viewer: say so, and offer to install it there (toolbar.rs, InstallDriver).
             rows.push(Row::Note(
                 match s.driver {
@@ -308,6 +315,28 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
                 };
                 rows.push(opt(title, Action::InstallDriver, false, true));
             }
+        } else if s.driver == VDRIVER_FAILED {
+            rows.push(Row::Note(tr("对方 Mac 虚拟屏不可用", "Virtual displays unavailable on this Mac").into()));
+        }
+        if s.driver == VDRIVER_INSTALLED {
+            let mem_enabled = s.vdisp_mem_supported || s.remember_vdisplays;
+            let mem_title = if !s.vdisp_mem_supported {
+                format!(
+                    "{}（{}）",
+                    tr("连接此电脑时恢复虚拟屏", "Restore virtual displays"),
+                    tr("对方尚未确认支持", "Host support unconfirmed"),
+                )
+            } else if s.remember_vdisplays && s.remembered_vdisplay_count > 0 {
+                let n = s.remembered_vdisplay_count;
+                format!(
+                    "{}（{}）",
+                    tr("连接此电脑时恢复虚拟屏", "Restore virtual displays"),
+                    tr("已记住 {n} 块", "{n} saved").replace("{n}", &n.to_string()),
+                )
+            } else {
+                tr("连接此电脑时恢复虚拟屏", "Restore virtual displays").into()
+            };
+            rows.push(opt(mem_title, Action::RememberVdisplays, s.remember_vdisplays, mem_enabled));
         }
         if !closes.is_empty() {
             rows.push(group(tr("关闭虚拟显示器", "Close Virtual Display"), closes));
@@ -319,6 +348,21 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
     rows
 }
 
+fn monitor_label(displays: &[MonitorDesc], index: usize) -> String {
+    let Some(m) = displays.get(index) else { return String::new() };
+    if m.is_virtual {
+        let n = if m.slot > 0 {
+            m.slot as usize
+        } else {
+            displays[..=index].iter().filter(|d| d.is_virtual).count()
+        };
+        format!("{} {n}", tr("虚拟屏", "Virtual"))
+    } else {
+        let n = displays[..=index].iter().filter(|d| !d.is_virtual).count();
+        format!("{} {n}", if m.primary { tr("主屏", "Primary") } else { tr("屏幕", "Display") })
+    }
+}
+
 pub(super) fn pull(current: usize, displays: &[MonitorDesc], list: &[WindowDesc], revision: u64) -> Vec<Row> {
     let Some(to) = displays.get(current).filter(|m| !m.id.is_empty()) else {
         return vec![];
@@ -328,10 +372,23 @@ pub(super) fn pull(current: usize, displays: &[MonitorDesc], list: &[WindowDesc]
             w.hwnd != 0
                 && usize::from(w.monitor) != current
                 && usize::from(w.monitor) < displays.len()
-                && !w.title.trim().is_empty()
+                && (!w.title.trim().is_empty() || !w.app_name.trim().is_empty())
         })
         .take(6)
-        .map(|w| opt(w.title.clone(), Action::Move(w.hwnd, to.id.clone(), revision), false, true))
+        .map(|w| {
+            let app = w.app_name.trim();
+            let title = w.title.trim();
+            let body = if !app.is_empty() && !title.is_empty() && app != title {
+                format!("{app} — {title}")
+            } else if !app.is_empty() {
+                app.to_owned()
+            } else {
+                title.to_owned()
+            };
+            let src = monitor_label(displays, usize::from(w.monitor));
+            let label = if src.is_empty() { body } else { format!("{body} ({src})") };
+            opt(label, Action::Move(w.hwnd, to.id.clone(), revision), false, true)
+        })
         .collect()
 }
 
@@ -438,6 +495,9 @@ mod tests {
             list: &list,
             scale: 150,
             remember: true,
+            vdisp_mem_supported: true,
+            remember_vdisplays: false,
+            remembered_vdisplay_count: 0,
             privacy: true,
             can_switch: false,
             closing: &Default::default(),
@@ -449,7 +509,10 @@ mod tests {
         assert!(!has(&rows, &|a, _, _| matches!(a, Action::Dpi(_, 100))));
         assert!(has(&rows, &|a, _, enabled| matches!(a, Action::Close(_)) && !enabled));
         s.mac = true;
-        assert!(!has(&displays(&s), &|a, _, _| matches!(a, Action::Dpi(..) | Action::Create(..) | Action::Close(_))));
+        let mac_rows = displays(&s);
+        assert!(!has(&mac_rows, &|a, _, _| matches!(a, Action::Dpi(..))));
+        assert!(has(&mac_rows, &|a, _, enabled| matches!(a, Action::Create(..)) && enabled));
+        assert!(has(&mac_rows, &|a, _, _| matches!(a, Action::Close(_))));
         s.mac = false;
         s.input = false;
         assert!(!has(&displays(&s), &|a, _, enabled| matches!(a, Action::Create(..) | Action::Dpi(..)) && enabled));
@@ -461,7 +524,8 @@ mod tests {
         monitor.dpi_min_percent = 0;
         let state = DisplayState {
             mac: false, input: true, current: 0, list: std::slice::from_ref(&monitor),
-            scale: 150, remember: true, privacy: false, can_switch: true,
+            scale: 150, remember: true, vdisp_mem_supported: false, remember_vdisplays: false, remembered_vdisplay_count: 0,
+            privacy: false, can_switch: true,
             closing: &["mirror".to_string()].into_iter().collect(), driver: VDRIVER_INSTALLED, follow: Default::default(),
         };
         let rows = displays(&state);
@@ -477,6 +541,7 @@ mod tests {
             .collect();
         let state = DisplayState {
             mac: false, input: true, current: 0, list: &list, scale: 0, remember: false,
+            vdisp_mem_supported: false, remember_vdisplays: false, remembered_vdisplay_count: 0,
             privacy: true, can_switch: false, closing: &Default::default(),
             driver: VDRIVER_INSTALLED, follow: Default::default(),
         };
@@ -494,6 +559,9 @@ mod tests {
             list: &[],
             scale: 0,
             remember: false,
+            vdisp_mem_supported: false,
+            remember_vdisplays: false,
+            remembered_vdisplay_count: 0,
             privacy: false,
             can_switch: true,
             closing: &Default::default(),

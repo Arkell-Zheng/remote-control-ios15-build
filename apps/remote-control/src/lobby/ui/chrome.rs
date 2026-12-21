@@ -913,17 +913,10 @@ impl App {
         }
         let now = Instant::now();
         let screen = ctx.content_rect();
-        // Repaint at full rate only while moving; a still toast wakes when its time is up.
-        let mut animating = false;
-        let mut next_due: Option<Duration> = None;
         let mut y = screen.top() + host::CAPTION_H + 8.0;
         let mut undone = Vec::new();
         for t in &mut self.toasts {
-            // Frames come at least once a second while shown; a longer gap was minimized.
-            let dt = now.saturating_duration_since(t.last_tick).as_secs_f32().min(1.0);
-            t.last_tick = now;
-            let age = t.born.elapsed().as_secs_f32();
-            animating |= age < TOAST_IN || t.closing.is_some();
+            let age = now.saturating_duration_since(t.born).as_secs_f32();
             // In: the transform eases over the whole .6 s; the opacity is
             // full by 45 % of it (`@keyframes island`).
             let p = chrome_spring_soft((age / TOAST_IN).min(1.0));
@@ -932,7 +925,7 @@ impl App {
             if let Some(c) = t.closing {
                 // Out: `opacity .25s`, `transform .3s var(--ease)`, cut off
                 // when the toast is taken away.
-                let s = c.elapsed().as_secs_f32();
+                let s = now.saturating_duration_since(c).as_secs_f32();
                 let k = chrome_ease_demo((s / 0.3).min(1.0));
                 (sx, sy, ty) = (sx * (1.0 - 0.15 * k), sy * (1.0 - 0.4 * k), ty - 10.0 * k);
                 alpha *= 1.0 - chrome_ease((s / 0.25).min(1.0));
@@ -995,52 +988,160 @@ impl App {
                     ));
                     ui.painter().set(bg, egui::Shape::Vec(vec![shadow, fill, chrome_top_light(island, rad, rim_col)]));
                 });
-            let hovered = r.response.contains_pointer();
-            if t.closing.is_none() {
-                // Frames come with pointer moves: the pointer on it at the last
-                // frame stayed until this one.
-                if !t.hovered {
-                    t.shown += dt;
-                }
-                t.hovered = hovered;
-                if undo {
-                    t.acted = true;
-                    if let Some(id) = t.undo.take() {
-                        undone.push(id);
-                    }
-                }
-                if close || undo || t.shown >= t.life {
-                    t.closing = Some(now);
-                    animating = true;
-                } else if !hovered {
-                    let rem = Duration::from_secs_f32(t.life - t.shown);
-                    next_due = Some(next_due.map_or(rem, |m| m.min(rem)));
-                }
+            if t.closing.is_none() && undo && let Some(id) = t.undo.take() {
+                undone.push(id);
             }
+            t.advance(now, r.response.contains_pointer(), close || undo);
             y += r.response.rect.height().max(40.0) + 8.0;
         }
         for id in undone {
             self.b.cancel_undoable(id);
         }
-        // Gone: a deletion without 撤回 is carried out now.
-        let mut gone = Vec::new();
-        self.toasts.retain_mut(|t| {
-            let done = t.closing.is_some_and(|c| c.elapsed().as_secs_f32() >= TOAST_OUT);
-            if done
-                && !t.acted
-                && let Some(id) = t.undo.take()
-            {
-                gone.push(id);
+        match finish_toast_frame(&mut self.toasts, now, |id| self.b.commit_undoable(id)) {
+            Some(Duration::ZERO) => ctx.request_repaint(),
+            Some(delay) => ctx.request_repaint_after(delay),
+            None => {}
+        }
+    }
+}
+
+impl Toast {
+    fn advance(&mut self, now: Instant, hovered: bool, dismiss: bool) {
+        if self.closing.is_some() {
+            return;
+        }
+        let dt = now.saturating_duration_since(self.last_tick);
+        // Count a requested idle sleep in full, allowing scheduler jitter. A much
+        // later frame can be a restore: preserve the user's remaining undo time.
+        if !self.hovered && dt <= self.expected_wait.saturating_add(Duration::from_secs(1)) {
+            self.remaining = self.remaining.saturating_sub(dt);
+        }
+        self.last_tick = now;
+        self.hovered = hovered;
+        if dismiss || self.remaining.is_zero() {
+            self.closing = Some(now);
+        }
+    }
+}
+
+fn finish_toast_frame(toasts: &mut Vec<Toast>, now: Instant, mut commit: impl FnMut(u64)) -> Option<Duration> {
+    let mut next: Option<Duration> = None;
+    toasts.retain_mut(|t| {
+        let delay = if let Some(c) = t.closing {
+            if now.saturating_duration_since(c) >= Duration::from_secs_f32(TOAST_OUT) {
+                if let Some(id) = t.undo.take() {
+                    commit(id);
+                }
+                // This frame still painted the departing toast; clear it on the next.
+                next = Some(Duration::ZERO);
+                return false;
             }
-            !done
-        });
-        for id in gone {
-            self.b.commit_undoable(id);
+            Duration::ZERO
+        } else if now.saturating_duration_since(t.born) < Duration::from_secs_f32(TOAST_IN) {
+            Duration::ZERO
+        } else if !t.hovered {
+            t.remaining
+        } else {
+            return true;
+        };
+        next = Some(next.map_or(delay, |d| d.min(delay)));
+        true
+    });
+    for t in toasts {
+        t.expected_wait = next.unwrap_or_default();
+    }
+    next
+}
+
+#[cfg(test)]
+mod toast_clock_tests {
+    use super::*;
+
+    fn frame(toasts: &mut Vec<Toast>, now: Instant, hovered: bool, commits: &mut Vec<u64>) -> Option<Duration> {
+        for t in &mut *toasts {
+            t.advance(now, hovered, false);
         }
-        if animating {
-            ctx.request_repaint();
-        } else if let Some(d) = next_due {
-            ctx.request_repaint_after(d);
-        }
+        finish_toast_frame(toasts, now, |id| commits.push(id))
+    }
+
+    #[test]
+    fn ordinary_idle_toast_closes_at_its_first_deadline() {
+        let start = Instant::now();
+        let (enter, life) = (Duration::from_secs_f32(TOAST_IN), Duration::from_secs_f32(TOAST_LIFE));
+        let mut ts = vec![Toast::new(1, Tone::Info, String::new(), None, start)];
+        let mut commits = Vec::new();
+        assert_eq!(frame(&mut ts, start, false, &mut commits), Some(Duration::ZERO));
+        assert_eq!(frame(&mut ts, start + enter, false, &mut commits), Some(life - enter));
+        let end = start + life;
+        assert_eq!(frame(&mut ts, end, false, &mut commits), Some(Duration::ZERO));
+        assert_eq!(ts[0].closing, Some(end));
+        frame(&mut ts, end + Duration::from_secs_f32(TOAST_OUT), false, &mut commits);
+        assert!(ts.is_empty() && commits.is_empty());
+    }
+
+    #[test]
+    fn idle_undo_commits_exactly_once_after_fading() {
+        let start = Instant::now();
+        let (enter, life) = (Duration::from_secs_f32(TOAST_IN), Duration::from_secs_f32(TOAST_UNDO_LIFE));
+        let mut ts = vec![Toast::new(1, Tone::Info, String::new(), Some(42), start)];
+        let mut commits = Vec::new();
+        assert_eq!(frame(&mut ts, start + enter, false, &mut commits), Some(life - enter));
+        // A slightly late timer is still a normal scheduled wake.
+        let due = start + life + Duration::from_millis(45);
+        frame(&mut ts, due, false, &mut commits);
+        assert_eq!(ts[0].closing, Some(due));
+        let faded = due + Duration::from_secs_f32(TOAST_OUT);
+        frame(&mut ts, faded - Duration::from_millis(1), false, &mut commits);
+        assert!(commits.is_empty());
+        frame(&mut ts, faded, false, &mut commits);
+        assert_eq!(frame(&mut ts, faded, false, &mut commits), None);
+        assert_eq!(commits, [42]);
+    }
+
+    #[test]
+    fn hover_pauses_then_schedules_only_the_remaining_time() {
+        let start = Instant::now();
+        let mut ts = vec![Toast::new(1, Tone::Info, String::new(), None, start)];
+        let mut commits = Vec::new();
+        let life = ts[0].remaining;
+        frame(&mut ts, start + Duration::from_millis(650), false, &mut commits);
+        let used = Duration::from_secs(2);
+        assert_eq!(frame(&mut ts, start + used, true, &mut commits), None);
+        let left = life - used;
+        let leave = start + Duration::from_secs(90);
+        assert_eq!(frame(&mut ts, leave, false, &mut commits), Some(left));
+        let end = leave + left;
+        frame(&mut ts, end, false, &mut commits);
+        assert_eq!(ts[0].closing, Some(end));
+    }
+
+    #[test]
+    fn missed_wake_during_suspend_preserves_the_undo_window() {
+        let start = Instant::now();
+        let mut ts = vec![Toast::new(1, Tone::Info, String::new(), Some(7), start)];
+        let mut commits = Vec::new();
+        let wake = frame(&mut ts, start + Duration::from_millis(650), false, &mut commits).unwrap();
+        let restored = start + Duration::from_secs(600);
+        assert_eq!(frame(&mut ts, restored, false, &mut commits), Some(wake));
+        assert!(ts[0].closing.is_none() && commits.is_empty());
+        frame(&mut ts, restored + wake, false, &mut commits);
+        assert_eq!(ts[0].closing, Some(restored + wake));
+    }
+
+    #[test]
+    fn stacked_toasts_remember_the_same_earliest_requested_wake() {
+        let start = Instant::now();
+        let mut ts = vec![Toast::new(1, Tone::Info, String::new(), None, start)];
+        let mut commits = Vec::new();
+        let later = start + Duration::from_secs(3);
+        frame(&mut ts, start + Duration::from_millis(650), false, &mut commits);
+        ts.push(Toast::new(2, Tone::Info, String::new(), Some(2), later));
+        assert_eq!(frame(&mut ts, later, false, &mut commits), Some(Duration::ZERO));
+        let delay = frame(&mut ts, later + Duration::from_millis(650), false, &mut commits).unwrap();
+        assert!(delay < Duration::from_secs(2));
+        assert_eq!(delay, ts[1].expected_wait);
+        let remaining = ts[1].remaining;
+        frame(&mut ts, later + Duration::from_secs(4), false, &mut commits);
+        assert_eq!(ts[1].remaining, remaining);
     }
 }

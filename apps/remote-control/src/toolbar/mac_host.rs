@@ -1,27 +1,12 @@
-//! The title bar's menus when the host is a Mac. They look like the Windows
-//! ones but offer what a Mac has: its displays and windows, the privacy
-//! screen, Mac shortcuts and Force Quit; no virtual displays, display scale
-//! or Ctrl+Alt+Del. The Windows menus are left as they are.
+//! The title bar's Mac-specific More (`···`) menu and tooltips: Mac privacy
+//! screen, Mac shortcuts, Force Quit, and key-map guide (no Ctrl+Alt+Del).
+//! Display and virtual-display menus live in `monitor.rs`.
 //!
 //! Text stays in words ("Command", not "⌘"): Microsoft YaHei UI has no Mac
 //! key symbols.
 
 use super::*;
 use crate::mac_keys::{self, SHORTCUTS};
-
-fn display_name(n: usize, primary: bool) -> String {
-    if primary {
-        if is_en() {
-            format!("Primary {n}")
-        } else {
-            format!("主屏 {n}")
-        }
-    } else if is_en() {
-        format!("Display {n}")
-    } else {
-        format!("屏幕 {n}")
-    }
-}
 
 /// Tooltips that differ from a Windows host's.
 pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
@@ -30,9 +15,9 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
             let (current, count) = window::monitors();
             (count > 0).then(|| {
                 if is_en() {
-                    format!("Display {}/{count} (switch, pull windows)", current + 1)
+                    format!("Display {}/{count} (switch, virtual displays, pull windows)", current + 1)
                 } else {
-                    format!("屏幕 {}/{count}（切屏、拉窗口）", current + 1)
+                    format!("屏幕 {}/{count}（切屏、虚拟屏、拉窗口）", current + 1)
                 }
             })
         }
@@ -53,106 +38,6 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
     }
 }
 
-/// 显示器: the Mac's displays, and its windows on the others to pull over.
-#[allow(dead_code)]
-pub(super) fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
-    let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
-    let fonts = PopupFonts::from_canvas(&mut c, px);
-    monitor_menu_layout_with_dc(&c, fonts, px, st, look, pal)
-}
-
-pub(super) fn monitor_menu_layout_with_dc(
-    c: &Canvas,
-    fonts: PopupFonts,
-    px: &dyn Fn(i32) -> i32,
-    _st: &State,
-    look: &Look,
-    pal: &Pal,
-) -> MonLayout {
-    let (f, f_sm) = (fonts.regular, fonts.small);
-    let pad = px(8);
-    let is_detached = window::detached();
-    let names: Vec<String> =
-        look.monitor_list.iter().enumerate().map(|(i, m)| display_name(i + 1, m.primary)).collect();
-    let specs: Vec<String> = look.monitor_list.iter().map(|m| format!("{}×{} · {}Hz", m.width, m.height, m.hz)).collect();
-    let mut need_w = if is_detached { px(320) } else { px(340) };
-    for (name, spec) in names.iter().zip(&specs) {
-        need_w = need_w.max(pad * 2 + px(33) + c.text_width(name, f) + px(16) + c.text_width(spec, f_sm) + px(8));
-    }
-    let w = need_w.min(px(450));
-    let mut elems = Vec::new();
-    let mut y = pad;
-
-    let mh_h = px(26);
-    elems.push(MonElem::Text {
-        r: rect(pad + px(8), y, w - pad - px(8), y + mh_h),
-        text: tr("显示器", "Displays").into(),
-        color: pal.text3,
-        center: false,
-        font: MonFont::Small,
-    });
-    y += mh_h;
-
-    if names.is_empty() {
-        elems.push(MonElem::Text {
-            r: rect(pad + px(10), y, w - pad - px(10), y + px(28)),
-            text: tr("当前没有可用屏幕", "No displays available").into(),
-            color: pal.text2,
-            center: false,
-            font: MonFont::Regular,
-        });
-        y += px(30);
-    }
-    for (idx, (name, spec)) in names.iter().zip(specs).enumerate() {
-        let rh = px(34);
-        let active = idx == look.monitor_idx;
-        // The privacy screen covers every display of a Mac, so switching
-        // stays allowed while it is on.
-        elems.push(MonElem::Button {
-            r: rect(pad, y, w - pad, y + rh),
-            radius: px(8),
-            text: String::new(),
-            action: MonAction::SelectMonitor(idx, look.monitor_list[idx].id.clone()),
-            style: BtnStyle::Row,
-            active: false,
-            disabled: false,
-            font: MonFont::Regular,
-        });
-        elems.push(MonElem::Radio { cx: pad + px(16), cy: y + rh / 2, r: px(6), active });
-        let name_l = pad + px(33);
-        let name_w = c.text_width(name, f);
-        elems.push(MonElem::Text {
-            r: rect(name_l, y, name_l + name_w + 2, y + rh),
-            text: name.clone(),
-            color: pal.text,
-            center: false,
-            font: MonFont::Regular,
-        });
-        let spec_l = name_l + name_w + px(8);
-        elems.push(MonElem::Text {
-            r: rect(spec_l, y, (w - pad - px(8)).max(spec_l), y + rh),
-            text: spec,
-            color: pal.text2,
-            center: false,
-            font: MonFont::Small,
-        });
-        y += rh;
-    }
-
-    // Windows on the other displays: click one to pull it onto this display.
-    append_other_windows(c, fonts, &mut elems, px, pal, pad, w, &mut y, look, &names, is_detached);
-
-    y += px(4);
-    elems.push(MonElem::Text {
-        r: rect(pad + px(10), y, w - pad - px(10), y + px(18)),
-        text: tr("Ctrl+Alt+Shift+→ 切到下一块", "Ctrl+Alt+Shift+→ Next display").into(),
-        color: pal.text3,
-        center: false,
-        font: MonFont::Tiny,
-    });
-    y += px(20);
-    MonLayout { size: (w, y + pad), radius: px(12), elems }
-}
 
 /// ···: privacy screen, game mouse, Mac shortcuts, Force Quit, terminal, guide.
 pub(super) fn more_menu_layout_with_dc(
@@ -330,30 +215,4 @@ fn guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pa
         y += px(20);
     }
     MonLayout { size: (w, y + pad), radius: px(12), elems }
-}
-
-/// The card over the picture when the Mac shows no display (lid closed,
-/// asleep): nothing to create, so just what to do.
-pub(super) fn no_display_card_layout(px: &dyn Fn(i32) -> i32, _look: &Look, pal: &Pal) -> MonLayout {
-    let w = px(352);
-    let pad = px(22);
-    let mut elems = Vec::new();
-    let mut y = pad;
-    elems.push(MonElem::Text {
-        r: rect(pad, y, w - pad, y + px(22)),
-        text: tr("对方 Mac 没有可用显示器", "No display available on the Mac").into(),
-        color: pal.text,
-        center: true,
-        font: MonFont::Bold,
-    });
-    y += px(26);
-    elems.push(MonElem::Text {
-        r: rect(pad, y, w - pad, y + px(18)),
-        text: tr("唤醒 Mac 或接上显示器后即可远程查看", "Wake the Mac or connect a display to continue").into(),
-        color: pal.text2,
-        center: true,
-        font: MonFont::Small,
-    });
-    y += px(22);
-    MonLayout { size: (w, y + pad), radius: px(14), elems }
 }

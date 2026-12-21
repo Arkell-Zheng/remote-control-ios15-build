@@ -56,6 +56,11 @@ const MAX_NAME: usize = 259;
 /// A stalled transfer fails instead of hanging Explorer's copy.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK: usize = 256 * 1024;
+#[cfg(not(linux_desktop))]
+const SERVE_CHUNK: usize = 1024 * 1024;
+pub(crate) const MAX_CONCURRENT_SERVES: usize = 4;
+pub(crate) const SERVE_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVE_DEADLINE: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Entry {
@@ -78,9 +83,48 @@ fn filetime(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
 }
 
-fn name_ok(rel: &str) -> bool {
+/// POSIX / APFS `NAME_MAX` in UTF-8 bytes.
+pub(crate) const MAX_SEGMENT_BYTES: usize = 255;
+
+pub(crate) fn name_ok(rel: &str) -> bool {
     rel.encode_utf16().count() <= MAX_NAME
-        && rel.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains([':', '\\', '\0']))
+        && rel.split('/').all(|p| {
+            !p.is_empty() && p.len() <= MAX_SEGMENT_BYTES && p != "." && p != ".." && !p.contains([':', '\\', '\0'])
+        })
+}
+
+/// Validates path segments, directory size invariants, parent-child directory
+/// integrity, and (when `case_insensitive` is true, e.g. APFS) case-folded
+/// path uniqueness.
+#[cfg(any(not(linux_desktop), test))]
+pub(crate) fn validate_tree(entries: &[Entry], case_insensitive: bool) -> Result<()> {
+    use std::collections::HashMap;
+    let mut tree: HashMap<&str, bool> = HashMap::with_capacity(entries.len());
+    let mut folded = case_insensitive.then(|| HashMap::<String, &str>::with_capacity(entries.len()));
+    for e in entries {
+        anyhow::ensure!(name_ok(&e.rel), "bad path {:?} in the file list", e.rel);
+        anyhow::ensure!(!e.dir || e.size == 0, "clipboard directory has a file size");
+        anyhow::ensure!(tree.insert(e.rel.as_str(), e.dir).is_none(), "duplicate clipboard path");
+        if let Some(ref mut map) = folded {
+            let key = e.rel.to_lowercase();
+            anyhow::ensure!(
+                map.insert(key, e.rel.as_str()).is_none(),
+                "case-conflicting clipboard path {:?}",
+                e.rel
+            );
+        }
+    }
+    for e in entries {
+        if let Some((parent, _)) = e.rel.rsplit_once('/') {
+            anyhow::ensure!(
+                tree.get(parent) == Some(&true),
+                "missing or non-directory parent {:?} for {:?}",
+                parent,
+                e.rel
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The copied files and folders, with everything in the folders: the list
@@ -167,6 +211,7 @@ pub fn decode_list(b: &[u8]) -> Result<Vec<Entry>> {
         }
         out.push(Entry { rel, dir, size, mtime });
     }
+    validate_tree(&out, cfg!(target_os = "macos"))?;
     Ok(out)
 }
 
@@ -326,69 +371,100 @@ pub fn dropfiles_paths(b: &[u8]) -> Vec<PathBuf> {
 
 // ---- Serving: the side that copied ----
 
+#[cfg(any(not(linux_desktop), test))]
+fn serve_budget(bytes: u64) -> Duration {
+    const MIN_SERVE_RATE: u64 = 64 * 1024;
+    // Bound slow-loris trickles without cutting off large files on slow links.
+    // READ_TIMEOUT still catches individual stalls in 30 seconds. Cap extreme
+    // sizes at a year so the deadline stays representable on every platform.
+    const MAX_BUDGET: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    Duration::from_secs(bytes.div_ceil(MIN_SERVE_RATE)).clamp(SERVE_DEADLINE, MAX_BUDGET)
+}
+
 /// Answers one file request whose kind byte was read; `path` finds the file.
 /// The number of bytes sent.
 #[cfg(not(linux_desktop))]
 pub async fn serve(mut send: SendStream, mut recv: RecvStream, path: impl FnOnce(u32, u32) -> Option<PathBuf>, service: bool) -> Result<u64> {
-    let mut head = [0u8; 16];
-    recv.read_exact(&mut head).await?;
-    let seq = u32::from_be_bytes(head[0..4].try_into()?);
-    let index = u32::from_be_bytes(head[4..8].try_into()?);
-    let offset = u64::from_be_bytes(head[8..16].try_into()?);
-    let opened = match path(seq, index) {
-        None => Err(anyhow!("{}", crate::i18n::tr(
-            "这份复制的文件已经不在了，请重新复制",
-            "The copied files are no longer available; please copy them again",
-        ))),
-        Some(p) => tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64)> {
-            let mut f = crate::term_proc::as_user(service, || std::fs::File::open(&p))?
-                .map_err(|e| anyhow!("{}{}{e}", p.display(), crate::i18n::tr("：", ": ")))?;
-            let len = f.metadata()?.len();
-            f.seek(SeekFrom::Start(offset.min(len)))?;
-            Ok((f, len.saturating_sub(offset)))
-        })
-        .await?,
-    };
-    let (mut file, mut left) = match opened {
-        Ok(o) => o,
-        Err(e) => {
-            let msg = format!("{e:#}");
-            let mut v = vec![1u8];
-            v.extend_from_slice(&(msg.len() as u32).to_be_bytes());
-            v.extend_from_slice(msg.as_bytes());
-            send.write_all(&v).await?;
-            send.finish()?;
-            return Err(e);
+    let start = tokio::time::Instant::now();
+    let deadline = start + SERVE_DEADLINE;
+    let mut finished = false;
+    let result = async {
+        // Bulk copies must yield to interactive input/video and small clipboard updates.
+        send.set_priority(-2)?;
+        let mut head = [0u8; 16];
+        serve_step(start + SERVE_HEAD_TIMEOUT, READ_TIMEOUT, recv.read_exact(&mut head)).await?;
+        let seq = u32::from_be_bytes(head[0..4].try_into()?);
+        let index = u32::from_be_bytes(head[4..8].try_into()?);
+        let offset = u64::from_be_bytes(head[8..16].try_into()?);
+        let opened = match path(seq, index) {
+            None => Err(anyhow!("{}", crate::i18n::tr(
+                "这份复制的文件已经不在了，请重新复制",
+                "The copied files are no longer available; please copy them again",
+            ))),
+            Some(p) => serve_step(deadline, READ_TIMEOUT, clipboard_disk(move || Ok(open_for_serve(p, offset, service)))).await?,
+        };
+        let (mut file, size) = match opened {
+            Ok(o) => o,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let mut v = vec![1u8];
+                v.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                v.extend_from_slice(msg.as_bytes());
+                serve_step(deadline, READ_TIMEOUT, send.write_all(&v)).await?;
+                send.finish()?;
+                finished = true;
+                return Err(e);
+            }
+        };
+        let deadline = start + serve_budget(size);
+        let mut reply = [0; 9];
+        reply[1..].copy_from_slice(&size.to_be_bytes());
+        serve_step(deadline, READ_TIMEOUT, send.write_all(&reply)).await?;
+        let mut left = size;
+        let mut buf = vec![0u8; left.min(SERVE_CHUNK as u64) as usize];
+        while left != 0 {
+            let want = left.min(buf.len() as u64) as usize;
+            let (f, b, n) = serve_step(deadline, READ_TIMEOUT, clipboard_disk(move || {
+                let n = file.read(&mut buf[..want])?;
+                anyhow::ensure!(n != 0, "file {index} of copy {seq} got shorter while being sent");
+                Ok((file, buf, n))
+            })).await?;
+            (file, buf) = (f, b);
+            serve_step(deadline, READ_TIMEOUT, send.write_all(&buf[..n])).await?;
+            left -= n as u64;
         }
-    };
-    // Below input and the clipboard's small copies.
-    send.set_priority(-2)?;
-    let mut v = vec![0u8];
-    v.extend_from_slice(&left.to_be_bytes());
-    send.write_all(&v).await?;
-    let total = left;
-    while left > 0 {
-        let want = CHUNK.min(left as usize);
-        let (f, buf) = tokio::task::spawn_blocking(move || {
-            let mut buf = vec![0u8; want];
-            let n = file.read(&mut buf);
-            (file, n.map(|n| {
-                buf.truncate(n);
-                buf
-            }))
-        })
-        .await?;
-        file = f;
-        let buf = buf?;
-        if buf.is_empty() {
-            let _ = send.reset(1u32.into());
-            bail!("file {index} of copy {seq} got shorter while being sent");
-        }
-        send.write_all(&buf).await?;
-        left -= buf.len() as u64;
+        send.finish()?;
+        finished = true;
+        Ok(size)
+    }.await;
+    if result.is_err() {
+        if !finished { let _ = send.reset(1u32.into()); }
+        let _ = recv.stop(1u32.into());
     }
-    send.finish()?;
-    Ok(total)
+    result
+}
+
+#[cfg(not(linux_desktop))]
+fn open_for_serve(p: PathBuf, offset: u64, service: bool) -> Result<(std::fs::File, u64)> {
+    let mut file = crate::term_proc::as_user(service, || std::fs::File::open(&p))?
+        .map_err(|e| anyhow!("{}{}{e}", p.display(), crate::i18n::tr("：", ": ")))?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(offset.min(len)))?;
+    Ok((file, len.saturating_sub(offset)))
+}
+
+#[cfg(any(not(linux_desktop), test))]
+async fn serve_step<T, E: Into<anyhow::Error>>(
+    deadline: tokio::time::Instant, limit: Duration,
+    op: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    use tokio::time::{Instant, timeout_at};
+    let now = Instant::now();
+    let end = deadline.min(now + limit);
+    anyhow::ensure!(now < end, "clipboard transfer timed out");
+    let result = timeout_at(end, op).await.context("clipboard transfer timed out")?;
+    anyhow::ensure!(Instant::now() < end, "clipboard transfer timed out");
+    result.map_err(Into::into)
 }
 
 // ---- Pasting: the other side's files on this clipboard ----
@@ -425,10 +501,10 @@ async fn open(conn: &Connection, seq: u32, index: u32, offset: u64) -> Result<(R
 
 // A timed-out filesystem call may still be in the kernel. Keep its slot until
 // the blocking closure exits (not merely until its async waiter disappears).
-#[cfg(linux_desktop)]
-async fn linux_disk<T: Send + 'static>(op: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let slot = SLOTS.acquire().await?;
+static DISK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CONCURRENT_SERVES);
+
+async fn clipboard_disk<T: Send + 'static>(op: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let slot = DISK_SLOTS.acquire().await?;
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
         op()
@@ -470,18 +546,18 @@ where
 {
     let (mut send, mut recv, mut revoked) = (send, recv, revoked);
     let start = tokio::time::Instant::now();
-    let deadline = start + Duration::from_secs(300);
+    let deadline = start + SERVE_DEADLINE;
     let mut finished = false;
     let result = async {
         send.set_priority(-2)?;
         let mut head = [0u8; 16];
-        linux_step(start + Duration::from_secs(5), &permit_ok, &mut revoked, recv.read_exact(&mut head)).await?;
+        linux_step(start + SERVE_HEAD_TIMEOUT, &permit_ok, &mut revoked, recv.read_exact(&mut head)).await?;
         let seq = u32::from_be_bytes(head[..4].try_into()?);
         let index = u32::from_be_bytes(head[4..8].try_into()?);
         let offset = u64::from_be_bytes(head[8..].try_into()?);
         let opened = match lookup(seq, index) {
             Some(source) => linux_step(deadline, &permit_ok, &mut revoked,
-                linux_disk(move || Ok(source.reopen(offset)))).await?,
+                clipboard_disk(move || Ok(source.reopen(offset)))).await?,
             None => Err(anyhow!("copy unavailable")),
         };
         let (mut file, size) = match opened {
@@ -504,7 +580,7 @@ where
         let mut buf = vec![0u8; CHUNK];
         while left != 0 {
             let want = left.min(CHUNK as u64) as usize;
-            let (f, b, n) = linux_step(deadline, &permit_ok, &mut revoked, linux_disk(move || {
+            let (f, b, n) = linux_step(deadline, &permit_ok, &mut revoked, clipboard_disk(move || {
                 let n = file.read(&mut buf[..want])?;
                 anyhow::ensure!(n != 0, "clipboard source shortened");
                 Ok((file, buf, n))
@@ -551,7 +627,7 @@ where
             let want = left.min(CHUNK as u64) as usize;
             let n = linux_step(deadline, &permit_ok, revoked, recv.read(&mut buf[..want])).await?
                 .filter(|&n| n != 0).context("clipboard file ended early")?;
-            (file, buf) = linux_step(deadline, &permit_ok, revoked, linux_disk(move || {
+            (file, buf) = linux_step(deadline, &permit_ok, revoked, clipboard_disk(move || {
                 file.write_all(&buf[..n])?;
                 Ok((file, buf))
             })).await?;
@@ -564,7 +640,7 @@ where
             let delta = Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32);
             let time = if entry.mtime < UNIX_FILETIME { UNIX_EPOCH.checked_sub(delta) } else { UNIX_EPOCH.checked_add(delta) }
                 .context("unrepresentable clipboard mtime")?;
-            linux_step(deadline, &permit_ok, revoked, linux_disk(move || Ok(file.set_modified(time)?))).await?;
+            linux_step(deadline, &permit_ok, revoked, clipboard_disk(move || Ok(file.set_modified(time)?))).await?;
         }
         anyhow::ensure!(permit_ok() && !*revoked.borrow(), "clipboard permission revoked");
         *budget_remaining = after;
@@ -574,35 +650,66 @@ where
     result
 }
 
-/// macOS paste: the whole file `index` of the other side's copy into `dest`
-/// (made anew), with its last write time. Blocks until it is all there.
+/// Copy a file into a newly-created local staging file on the clipboard worker.
 #[cfg(target_os = "macos")]
-pub fn fetch_file(src: &Source, index: u32, entry: &Entry, dest: &Path) -> Result<()> {
-    use std::io::Write as _;
-    let mut f = std::fs::File::create(dest).with_context(|| dest.display().to_string())?;
+pub fn fetch_file(
+    src: &Source, index: u32, entry: &Entry, dest: &Path,
+    deadline: tokio::time::Instant, cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create_new(dest).with_context(|| dest.display().to_string())?;
     src.rt.block_on(async {
-        let (mut recv, mut left) = tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, index, 0)).await??;
-        let mut buf = vec![0u8; CHUNK];
-        while left > 0 {
-            let want = buf.len().min(left as usize);
-            match tokio::time::timeout(READ_TIMEOUT, recv.read(&mut buf[..want])).await? {
-                Ok(Some(k)) => {
-                    f.write_all(&buf[..k])?;
-                    left -= k as u64;
-                }
-                Ok(None) => bail!("the transfer ended {left} bytes early"),
-                Err(e) => return Err(anyhow!(e)),
+        let (mut recv, mut left) = paste_step(deadline, cancel, open(&src.conn, src.seq, index, 0)).await?;
+        let result = async {
+            anyhow::ensure!(!entry.dir && left == entry.size, "clipboard size changed (expected {}, got {left})", entry.size);
+            let mut buf = vec![0; CHUNK];
+            while left != 0 {
+                let want = left.min(CHUNK as u64) as usize;
+                let n = paste_step(deadline, cancel, recv.read(&mut buf[..want])).await?
+                    .filter(|&n| n != 0).context("clipboard file ended early")?;
+                file.write_all(&buf[..n])?;
+                left -= n as u64;
             }
+            anyhow::ensure!(
+                paste_step(deadline, cancel, recv.read(&mut buf[..1])).await?.is_none(),
+                "trailing clipboard file data"
+            );
+            anyhow::Ok(())
+        }.await;
+        if result.is_err() {
+            let _ = recv.stop(1u32.into());
         }
-        anyhow::Ok(())
+        result
     })?;
-    // FILETIME (100 ns since 1601) to Unix time.
-    const UNIX_1601: u64 = 116_444_736_000_000_000;
-    if entry.mtime > UNIX_1601 {
-        let t = UNIX_EPOCH + Duration::from_nanos((entry.mtime - UNIX_1601) * 100);
-        let _ = f.set_modified(t);
+    set_paste_mtime(&file, entry.mtime)
+}
+
+#[cfg(target_os = "macos")]
+fn set_paste_mtime(file: &std::fs::File, mtime: u64) -> Result<()> {
+    if mtime == 0 { return Ok(()); } // absent
+    const EPOCH: u64 = 116_444_736_000_000_000;
+    let ticks = mtime.abs_diff(EPOCH);
+    let delta = Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32);
+    let time = if mtime < EPOCH { UNIX_EPOCH.checked_sub(delta) } else { UNIX_EPOCH.checked_add(delta) }
+        .context("clipboard mtime is not representable")?;
+    file.set_modified(time).context("preserving staged file mtime")
+}
+
+/// Cancellation interrupts a pending QUIC open/read, not just the space between files.
+#[cfg(target_os = "macos")]
+pub(crate) async fn paste_step<T, E: Into<anyhow::Error>>(
+    deadline: tokio::time::Instant, cancel: &mut tokio::sync::watch::Receiver<bool>,
+    op: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    let end = deadline.min(tokio::time::Instant::now() + READ_TIMEOUT);
+    anyhow::ensure!(!*cancel.borrow(), "clipboard transfer cancelled");
+    anyhow::ensure!(tokio::time::Instant::now() < end, "clipboard transfer timed out");
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|v| *v) => bail!("clipboard transfer cancelled"),
+        _ = tokio::time::sleep_until(end) => bail!("clipboard transfer timed out"),
+        result = op => result.map_err(Into::into),
     }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -979,6 +1086,98 @@ mod tests {
     use super::*;
 
     #[test]
+    fn serve_budget_scales_with_remaining_bytes() {
+        assert_eq!(serve_budget(0), SERVE_DEADLINE);
+        assert_eq!(serve_budget(1024 * 1024), SERVE_DEADLINE);
+        assert_eq!(serve_budget(300 * 65_536 + 1), Duration::from_secs(301));
+        assert_eq!(serve_budget(1 << 30), Duration::from_secs(16_384));
+        let max = serve_budget(u64::MAX);
+        assert_eq!(max, Duration::from_secs(365 * 24 * 60 * 60));
+        assert!(tokio::time::Instant::now().checked_add(max).is_some());
+    }
+
+    #[tokio::test]
+    async fn serve_step_enforces_both_time_limits() -> Result<()> {
+        use std::future::{pending, ready};
+        use tokio::time::{Instant, timeout};
+        let short = Duration::from_millis(10);
+        for (total, step) in [(SERVE_DEADLINE, short), (short, READ_TIMEOUT)] {
+            let op = pending::<Result<()>>();
+            let err = timeout(Duration::from_secs(3), serve_step(Instant::now() + total, step, op)).await?.unwrap_err();
+            assert_eq!(err.to_string(), "clipboard transfer timed out");
+        }
+        let polled = std::cell::Cell::new(false);
+        let expired = serve_step(Instant::now(), READ_TIMEOUT, async { polled.set(true); anyhow::Ok(()) }).await;
+        assert!(expired.is_err() && !polled.get());
+        assert_eq!(serve_step(Instant::now() + SERVE_DEADLINE, READ_TIMEOUT, ready(anyhow::Ok(7))).await?, 7);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clipboard_disk_keeps_slot_after_async_waiter_is_gone() -> Result<()> {
+        use tokio::{sync::oneshot, time::timeout};
+        let watchdog = Duration::from_secs(5);
+        let held = timeout(watchdog, DISK_SLOTS.acquire_many((MAX_CONCURRENT_SERVES - 1) as u32)).await??;
+        let (started, entered) = oneshot::channel();
+        let (release, block) = std::sync::mpsc::channel();
+        let job = tokio::spawn(clipboard_disk(move || {
+            let _ = started.send(());
+            block.recv()?;
+            Ok(())
+        }));
+        timeout(watchdog, entered).await??;
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        assert!(DISK_SLOTS.try_acquire().is_err());
+        let mut next = std::pin::pin!(clipboard_disk(|| Ok(42)));
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("disk work ran before the blocking worker exited"),
+            _ = std::future::ready(()) => {}
+        }
+        release.send(())?;
+        assert_eq!(timeout(watchdog, next).await??, 42);
+        drop(held);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fetched_file_preserves_filetime_and_leaves_absent_time_unchanged() -> Result<()> {
+        struct TestFile(PathBuf);
+        impl Drop for TestFile { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        let path = TestFile(std::env::temp_dir().join(format!("rc-clip-mtime-{}", getrandom::u64().unwrap())));
+        let mut file = std::fs::File::create_new(&path.0)?;
+        std::io::Write::write_all(&mut file, b"complete")?;
+        let delta = Duration::new(1_700_000_000, 123_456_700);
+        set_paste_mtime(&file, 116_444_736_000_000_000 + 17_000_000_001_234_567)?;
+        assert_eq!(file.metadata()?.modified()?, UNIX_EPOCH + delta);
+        set_paste_mtime(&file, 0)?;
+        assert_eq!(std::fs::metadata(&path.0)?.modified()?, UNIX_EPOCH + delta);
+
+        // 1969-12-31 23:59:58.5, including the borrow across the epoch.
+        let pre_epoch = UNIX_EPOCH - Duration::from_millis(1500);
+        set_paste_mtime(&file, 116_444_736_000_000_000 - 15_000_000)?;
+        assert_eq!(file.metadata()?.modified()?, pre_epoch);
+
+        // Filesystems differ on far-future mtimes (store, clamp, or reject).
+        // Compare with a native write of the independently decomposed maximum.
+        let far = UNIX_EPOCH + Duration::new(1_833_029_933_770, 955_161_500);
+        let native = file.set_modified(far);
+        let observed = file.metadata()?.modified()?;
+        file.set_modified(pre_epoch)?;
+        match (native, set_paste_mtime(&file, u64::MAX)) {
+            (Ok(()), Ok(())) => assert_eq!(file.metadata()?.modified()?, observed),
+            (Err(native), Err(actual)) => {
+                assert_eq!(actual.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()), native.raw_os_error());
+                assert_eq!(file.metadata()?.modified()?, pre_epoch);
+            }
+            (native, actual) => panic!("mismatching maximum FILETIME handling: {native:?}, {actual:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
     fn list_round_trip_and_refusals() {
         let list = vec![
             Entry { rel: "资料".into(), dir: true, size: 0, mtime: 1 },
@@ -991,8 +1190,33 @@ mod tests {
         }
         let long = vec![Entry { rel: "x".repeat(MAX_NAME + 1), dir: false, size: 0, mtime: 0 }];
         assert!(decode_list(&encode_list(&long)).is_err());
+        // 86 CJK chars = 86 UTF-16 units (<= MAX_NAME) but 258 UTF-8 bytes (> 255 NAME_MAX).
+        let utf8_over = vec![Entry { rel: "中".repeat(86), dir: false, size: 0, mtime: 0 }];
+        assert!(decode_list(&encode_list(&utf8_over)).is_err());
+        let utf8_exact = vec![Entry { rel: "中".repeat(85), dir: false, size: 0, mtime: 0 }];
+        assert_eq!(decode_list(&encode_list(&utf8_exact)).unwrap(), utf8_exact);
         assert!(decode_list(&encode_list(&[])).is_err());
         assert!(decode_list(&encode_list(&list)[..20]).is_err());
+    }
+
+    #[test]
+    fn validate_tree_enforces_parents_and_case_conflicts() {
+        let file = |rel: &str| Entry { rel: rel.into(), dir: false, size: 1, mtime: 0 };
+        let folder = |rel: &str| Entry { rel: rel.into(), dir: true, size: 0, mtime: 0 };
+        assert!(validate_tree(&[folder("Dir"), file("Dir/a.txt")], true).is_ok());
+        // Missing parent directory.
+        assert!(validate_tree(&[file("Dir/a.txt")], true).is_err());
+        // Parent declared as file instead of directory.
+        assert!(validate_tree(&[file("Dir"), file("Dir/a.txt")], true).is_err());
+        // Same path declared as both directory and file.
+        assert!(validate_tree(&[folder("dup"), file("dup")], true).is_err());
+        // APFS case-insensitive path conflict.
+        assert!(validate_tree(&[file("Readme.txt"), file("readme.txt")], true).is_err());
+        assert!(validate_tree(&[folder("Dir"), file("Dir/A.txt"), file("Dir/a.txt")], true).is_err());
+        // Case-sensitive mode allows distinct case.
+        assert!(validate_tree(&[file("Readme.txt"), file("readme.txt")], false).is_ok());
+        // Segment exceeding 255 UTF-8 bytes rejected even when UTF-16 length <= MAX_NAME.
+        assert!(validate_tree(&[file(&"中".repeat(86))], true).is_err());
     }
 
     #[test]

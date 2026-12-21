@@ -2,7 +2,10 @@ use super::*;
 use super::hosting::{LINGER, hosting_over};
 use super::relay::{map_urls, relays_of};
 
-const DISCOVERY_EVERY: Duration = Duration::from_secs(2);
+const DISCOVERY_EVERY: Duration = Duration::from_secs(6);
+// Once a device is seen, allow for a lost reply before its ten-second LAN lease expires.
+const DISCOVERY_TRACKING_EVERY: Duration = Duration::from_secs(4);
+const DISCOVERY_WINDOW: Duration = Duration::from_millis(1500);
 /// Cooldown before LAN discovery wakes `peer_loop` again to upgrade a
 /// relay-only / server-side lobby connection onto LAN direct.
 const LAN_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
@@ -13,6 +16,15 @@ pub(super) const LOBBY_GONE: Duration = Duration::from_secs(4);
 
 fn short(id: &EndpointId) -> String {
     format!("{} {}", crate::i18n::tr("设备", "Device"), &id.to_string()[..6])
+}
+
+fn lobby_is_open(service: bool, known_window: bool, seen_age: Option<Duration>) -> bool {
+    (!service && !known_window) || seen_age.is_some_and(|age| age < LOBBY_GONE)
+}
+
+fn has_temporary_roster(st: &St) -> bool {
+    !st.settings.relays.is_empty() && (st.codes.iter().any(|c| c.by.is_none() && !c.expired())
+        || st.peers.values().any(|p| p.met == Some(Met::Code)))
 }
 
 impl Issued {
@@ -45,7 +57,6 @@ impl Shared {
 
     pub(super) fn changed(&self) {
         self.generation.send_modify(|n| *n = n.wrapping_add(1));
-        self.guests_wake.notify_one();
         if let Some(f) = self.repaint.lock().unwrap().as_ref() {
             f();
         }
@@ -54,7 +65,7 @@ impl Shared {
     /// Whether the lobby window shows. Without a lobby that reports (the
     /// `host` command), it counts as open.
     pub(super) fn lobby_open(&self, st: &St) -> bool {
-        (!self.opts.service && st.lobby_window.is_none()) || st.lobby_seen.is_some_and(|t| t.elapsed() < LOBBY_GONE)
+        lobby_is_open(self.opts.service, st.lobby_window.is_some(), st.lobby_seen.map(|t| t.elapsed()))
     }
 
     /// Opening the lobby does not opt in to automatic discovery of strangers.
@@ -71,6 +82,7 @@ impl Shared {
         st.lobby_was_open = open;
         if open {
             log!("the lobby window is open");
+            if has_temporary_roster(st) { self.guests_wake.notify_one(); }
             // Someone looks at the list: devices waiting to be tried again are tried now.
             for p in st.peers.values() {
                 if p.conn.is_none() {
@@ -95,6 +107,7 @@ impl Shared {
     /// Codes void, temporary devices forgotten (`lobby_closed`), and their
     /// meet connections closed now, so their cards go at once over there.
     pub(super) fn forget_strangers(&self, st: &mut St) {
+        if has_temporary_roster(st) { self.guests_wake.notify_one(); }
         lobby_closed(st);
         let abandoned = |id: EndpointId| st.store.get(&id).is_none()
             && !st.peers.get(&id).is_some_and(|p| matches!(p.met, Some(Met::Lan | Met::Room)));
@@ -255,6 +268,10 @@ impl Shared {
         st.relay_active.retain(|k, u| st.settings.relays.iter().any(|g| g.first().is_some_and(|f| f.to_string() == *k) && g.contains(u)));
         let after = relays_of(&st.settings, &st.relay_active);
         net::set_primary(rc_node::peer_book::primary_of(&st.settings.relays, st.settings.primary).cloned().unwrap_or_default());
+        // The publisher uses entire relay groups, not just the active URLs in `after`.
+        if !before.own.is_empty() || !st.settings.relays.is_empty() {
+            self.guests_wake.notify_one();
+        }
         let (old, new) = (map_urls(&before), map_urls(&after));
         if old.iter().any(|u| !new.contains(u)) {
             let n = st.codes.iter().filter(|c| c.by.is_none()).count();
@@ -311,6 +328,41 @@ impl Shared {
     }
 }
 
+struct LanSighting {
+    was_seen: bool,
+    addr_changed: bool,
+    card_changed: bool,
+    temp_guest_changed: bool,
+}
+
+/// Renewing the timestamp alone changes neither the card nor the relay roster.
+fn record_lan_sighting(p: &mut Peer, addr: SocketAddr, name: &str, form: u8, forgotten: bool) -> LanSighting {
+    let was_seen = p.on_lan();
+    let addr_changed = p.lan.is_none_or(|(old, _)| addr != old);
+    p.lan = Some((addr, Instant::now()));
+    let form_changed = form != proto::FORM_UNKNOWN && form != p.form;
+    if form_changed { p.form = form; }
+    let name_changed = p.name.is_empty() && {
+        p.name = clean(name);
+        !p.name.is_empty()
+    };
+    let met_changed = p.met.is_none() && !forgotten;
+    if met_changed { p.met = Some(Met::Lan); }
+    LanSighting {
+        was_seen,
+        addr_changed,
+        card_changed: !was_seen || addr_changed || name_changed || form_changed || met_changed,
+        temp_guest_changed: p.met == Some(Met::Code) && (name_changed || form_changed),
+    }
+}
+
+fn expire_lan_sighting(p: &mut Peer) -> bool {
+    if p.lan.is_none() || p.on_lan() { return false; }
+    p.lan = None;
+    if p.met == Some(Met::Lan) { p.wake.notify_one(); }
+    true
+}
+
 /// Looks for devices on the LAN while the lobby is open.
 pub(super) async fn discovery_loop(sh: Arc<Shared>) {
     let mut logged = BTreeSet::new();
@@ -330,13 +382,14 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
             }
             continue;
         }
+        let started = tokio::time::Instant::now();
         let scan = tokio::select! {
             biased;
             res = visibility.changed() => {
                 if res.is_err() { return; }
                 continue;
             }
-            result = discovery::scan(Duration::from_millis(1500), &sh.me) => result,
+            result = discovery::scan(DISCOVERY_WINDOW, &sh.me) => result,
         };
         let found = match scan {
             Ok(f) => f,
@@ -355,10 +408,12 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
             })
             .collect();
         let mut try_direct = Vec::new();
+        let mut changed = false;
+        let mut tracking = false;
         {
             let mut st = sh.st.lock().unwrap();
             // A result from before a toggle (even off then on) is no longer current.
-            if !sh.lan_open(&st) || visibility.has_changed().unwrap_or(true) {
+            if !sh.lobby_open(&st) || !sh.lan_open(&st) || visibility.has_changed().unwrap_or(true) {
                 continue;
             }
             for (f, found_is_physical) in found_classified {
@@ -366,19 +421,12 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                     log!("found {} ({}) on the LAN at {}", f.name, f.id.fmt_short(), f.addr);
                 }
                 let forgotten = st.store.is_forgotten(&f.id);
+                let on_roster = !st.settings.relays.is_empty() && st.store.get(&f.id).is_none();
                 let p = st.peers.entry(f.id).or_insert_with(Peer::new);
-                let addr_changed = p.lan.is_none_or(|(a, _)| a != f.addr);
-                let was_seen = p.on_lan();
-                p.lan = Some((f.addr, Instant::now()));
-                if f.form != proto::FORM_UNKNOWN {
-                    p.form = f.form;
-                }
-                if p.name.is_empty() {
-                    p.name = clean(&f.name);
-                }
-                if p.met.is_none() && !forgotten {
-                    p.met = Some(Met::Lan);
-                }
+                let LanSighting { was_seen, addr_changed, card_changed, temp_guest_changed } =
+                    record_lan_sighting(p, f.addr, &f.name, f.form, forgotten);
+                changed |= card_changed;
+                if on_roster && temp_guest_changed { sh.guests_wake.notify_one(); }
                 let live_conn = p.conn.as_ref().filter(|c| c.close_reason().is_none());
                 let no_direct = live_conn.is_some_and(|c| !net::has_direct_path(c));
                 let cur_direct = live_conn.and_then(net::direct_addr);
@@ -410,8 +458,14 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                     p.redial = p.redial.wrapping_add(1);
                 }
                 if kick {
+                    changed |= !p.running || lan_upgrade;
                     sh.ensure(&mut st, f.id);
                 }
+            }
+            // A silent scan can lose a LAN badge. Consume each expiry only once.
+            for p in st.peers.values_mut() {
+                changed |= expire_lan_sighting(p);
+                tracking |= p.lan.is_some();
             }
         }
         if !try_direct.is_empty() {
@@ -420,12 +474,12 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                 ep.try_direct_addr(id, addr);
             }
         }
-        sh.changed();
-        let pause = DISCOVERY_EVERY.saturating_sub(Duration::from_millis(1500));
+        if changed { sh.changed(); }
+        let next = started + if tracking { DISCOVERY_TRACKING_EVERY } else { DISCOVERY_EVERY };
         tokio::select! {
             biased;
             res = visibility.changed() => { if res.is_err() { return; } }
-            _ = tokio::time::sleep(pause) => {}
+            _ = tokio::time::sleep_until(next) => {}
         }
     }
 }
@@ -660,4 +714,63 @@ fn lapse_asks(sh: &Shared, st: &mut St) -> bool {
         sh.notice(st, msg);
     }
     any
+}
+
+#[cfg(test)]
+mod idle_state_tests {
+    use super::*;
+
+    #[test]
+    fn lobby_visibility_respects_window_identity_and_heartbeat() {
+        let fresh = Some(LOBBY_GONE - Duration::from_millis(1));
+        let stale = Some(LOBBY_GONE);
+        assert!(lobby_is_open(false, false, None)); // headless host
+        assert!(!lobby_is_open(true, false, None));
+        for service in [false, true] {
+            assert!(lobby_is_open(service, true, fresh));
+            assert!(!lobby_is_open(service, true, stale));
+            assert!(!lobby_is_open(service, true, None)); // hidden local or closed service lobby
+        }
+        assert!(lobby_is_open(true, false, fresh)); // legacy heartbeat without a window ID
+        assert!(!lobby_is_open(true, false, stale));
+    }
+
+    #[test]
+    fn discovery_notifies_for_sightings_and_expiry_not_refreshes() {
+        let mut p = Peer::new();
+        let a = "192.0.2.1:1000".parse().unwrap();
+        let b = "192.0.2.1:1001".parse().unwrap();
+        assert!(!expire_lan_sighting(&mut p));
+        let hit = record_lan_sighting(&mut p, a, "", proto::FORM_UNKNOWN, false);
+        assert!(hit.card_changed && hit.addr_changed && !hit.was_seen);
+        assert_eq!(p.met, Some(Met::Lan));
+        assert!(!record_lan_sighting(&mut p, a, " ", proto::FORM_UNKNOWN, false).card_changed);
+        assert!(record_lan_sighting(&mut p, a, " Desk ", proto::FORM_UNKNOWN, false).card_changed);
+        assert_eq!(p.name, "Desk");
+        assert!(record_lan_sighting(&mut p, a, "", proto::FORM_LAPTOP, false).card_changed);
+        let same = record_lan_sighting(&mut p, a, "other", proto::FORM_UNKNOWN, false);
+        assert!(same.was_seen && !same.card_changed && !same.temp_guest_changed);
+        assert_eq!((&*p.name, p.form), ("Desk", proto::FORM_LAPTOP));
+        assert!(record_lan_sighting(&mut p, b, "", proto::FORM_UNKNOWN, false).addr_changed);
+        assert!(!expire_lan_sighting(&mut p));
+        p.lan = Some((b, Instant::now() - Duration::from_secs(30)));
+        assert!(expire_lan_sighting(&mut p));
+        assert!(!expire_lan_sighting(&mut p));
+        assert!(record_lan_sighting(&mut p, b, "", proto::FORM_UNKNOWN, false).card_changed);
+    }
+
+    #[test]
+    fn discovery_distinguishes_temporary_roster_metadata_from_lan_only_state() {
+        let a = "192.0.2.1:1000".parse().unwrap();
+        let mut p = Peer::new();
+        let first = record_lan_sighting(&mut p, a, "", proto::FORM_UNKNOWN, true);
+        assert!(first.card_changed && !first.temp_guest_changed);
+        assert_eq!(p.met, None);
+        p.met = Some(Met::Code);
+        let hit = record_lan_sighting(&mut p, a, "phone", proto::FORM_PHONE, false);
+        assert!(hit.card_changed && hit.temp_guest_changed);
+        let same = record_lan_sighting(&mut p, a, "phone", proto::FORM_PHONE, false);
+        assert!(!same.card_changed && !same.temp_guest_changed);
+        assert_eq!(p.met, Some(Met::Code));
+    }
 }

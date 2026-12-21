@@ -62,6 +62,23 @@ fn code_find(mut home: Vec<RelayUrl>) -> Find {
     if home.is_empty() { Find::Nowhere } else { Find::Relay(home) }
 }
 
+fn wake_roster(wake: &Notify, settings: &Settings, changed: bool) {
+    if changed && !settings.relays.is_empty() {
+        wake.notify_one();
+    }
+}
+
+// Consumed codes are still removed locally but are not published as invites.
+fn remove_invite(codes: &mut Vec<Issued>, token: [u8; 8]) -> bool {
+    let mut changed = false;
+    codes.retain(|code| {
+        if code.token != token { return true; }
+        changed |= code.by.is_none() && !code.expired();
+        false
+    });
+    changed
+}
+
 impl Node {
     pub(super) fn issue_code(&self) -> Result<String> {
         let (text, own) = {
@@ -84,6 +101,7 @@ impl Node {
             (text, !st.settings.relays.is_empty())
         };
         if own {
+            self.sh.guests_wake.notify_one();
             self.sh.send_invites_now();
         }
         Ok(text)
@@ -150,10 +168,10 @@ impl Node {
         let t = unhex8(token).ok_or_else(|| anyhow!("bad token"))?;
         let own = {
             let mut st = self.sh.st.lock().unwrap();
-            st.codes.retain(|c| c.token != t);
+            let changed = remove_invite(&mut st.codes, t);
+            wake_roster(&self.sh.guests_wake, &st.settings, changed);
             !st.settings.relays.is_empty()
         };
-        self.sh.guests_wake.notify_one();
         if own {
             self.sh.send_invites_now();
         }
@@ -209,6 +227,7 @@ impl Node {
             st.store.remove(&code.device);
             self.sh.save(&mut st);
         }
+        let can_add_temp = !st.settings.relays.is_empty() && self.sh.lobby_open(&st) && st.store.get(&code.device).is_none();
         let p = st.peers.entry(code.device).or_insert_with(Peer::new);
         p.token = Some(code.token);
         p.code_addrs = code.addrs.iter().copied().filter(|a| !a.ip().to_canonical().is_loopback()).collect();
@@ -224,7 +243,7 @@ impl Node {
         rc_relay::tls::learn_all(&p.home);
         // Found on the LAN before: its code makes it a device met with a code
         // (it stays when the LAN no longer shows it).
-        p.met = Some(Met::Code);
+        let new_temp = p.met.replace(Met::Code) != Some(Met::Code);
         p.redial = p.redial.wrapping_add(1);
         // Drop any stale connection so peer_loop dials the new code's addresses
         // and relay right away instead of waiting for `hello` to time out.
@@ -235,22 +254,36 @@ impl Node {
         p.status = Status::Checking;
         log!("pasted a connection code of {}", code.device.fmt_short());
         self.sh.ensure(&mut st, code.device);
+        if can_add_temp && new_temp { self.sh.guests_wake.notify_one(); }
         Ok(code.device.to_string())
     }
 
     pub(super) fn rename(&self, id: EndpointId, name: &str) -> String {
         let mut st = self.sh.st.lock().unwrap();
         if let Some(d) = st.store.get_mut(&id) {
-            d.name = clean(name);
+            let name = clean(name);
+            let changed = d.name != name;
+            d.name = name;
             self.sh.save(&mut st);
+            wake_roster(&self.sh.guests_wake, &st.settings, changed);
         }
         String::new()
+    }
+
+    fn drop_local_guest(&self, id: EndpointId, why: &str) -> Result<bool> {
+        let changed = self.sh.drop_guest(id, why)?;
+        if changed {
+            // drop_guest owns the state lock. Check configuration after it returns.
+            let st = self.sh.st.lock().unwrap();
+            wake_roster(&self.sh.guests_wake, &st.settings, true);
+        }
+        Ok(changed)
     }
 
     /// Deletes a device from the list, or a device met with a code; it is
     /// told (now, or when next reached) and forgets this computer too.
     pub(super) fn remove(&self, id: EndpointId) -> Result<String> {
-        self.sh.drop_guest(id, "deleted")?;
+        self.drop_local_guest(id, "deleted")?;
         Ok(String::new())
     }
 
@@ -263,6 +296,7 @@ impl Node {
         let mut st = self.sh.st.lock().unwrap();
         self.sh.clear_pending(&mut st, &id)?;
         let d = st.store.add(id);
+        let new_or_upgraded = !d.auto_accept;
         d.auto_accept = true;
         d.tell = true;
         for u in relay_urls(relays_csv) {
@@ -282,6 +316,7 @@ impl Node {
         self.sh.save(&mut st);
         log!("CLI allow: authorized {} as auto-accept (My PC)", id.fmt_short());
         self.sh.ensure(&mut st, id);
+        wake_roster(&self.sh.guests_wake, &st.settings, new_or_upgraded);
         Ok(id.fmt_short().to_string())
     }
 
@@ -308,7 +343,7 @@ impl Node {
 
     /// Revokes `id` from the device list, disconnecting any active session from it.
     pub(super) fn revoke_device(&self, id: EndpointId) -> Result<String> {
-        let removed = self.sh.drop_guest(id, "revoked")?;
+        let removed = self.drop_local_guest(id, "revoked")?;
         Ok(if removed { id.fmt_short().to_string() } else { format!("{} (not listed)", id.fmt_short()) })
     }
 
@@ -400,6 +435,7 @@ impl Node {
         if !on { self.sh.clear_pending(&mut st, &id)?; }
         let mut downgraded = false;
         if let Some(d) = st.store.get_mut(&id) {
+            let kind_changed = d.auto_accept != on;
             downgraded = d.auto_accept && !on;
             d.auto_accept = on;
             self.sh.save(&mut st);
@@ -412,6 +448,7 @@ impl Node {
                 st.suggest = Some(self.sh.shown_name(&st, &id));
             }
             self.sh.ensure(&mut st, id);
+            wake_roster(&self.sh.guests_wake, &st.settings, kind_changed);
         }
         if !on { self.sh.revoke_file_offers(&mut st, id); }
         if downgraded { self.sh.disconnect_hosted_device(st, id); }
@@ -431,6 +468,7 @@ impl Node {
         };
         if p.ask == Ask::In {
             self.sh.befriend(&mut st, id, true);
+            wake_roster(&self.sh.guests_wake, &st.settings, true);
             return Ok("both".into());
         }
         p.ask = Ask::Out;
@@ -446,6 +484,7 @@ impl Node {
             return Err(anyhow!("{}", crate::i18n::tr("对方的请求已经没了", "The request is no longer active")));
         }
         self.sh.befriend(&mut st, id, true);
+        wake_roster(&self.sh.guests_wake, &st.settings, true);
         Ok(String::new())
     }
 
@@ -583,7 +622,7 @@ impl Node {
         #[cfg(all(windows, feature = "desktop"))]
         self.sh.sync_easytier(&st.settings, false);
         #[cfg(win_mac_desktop)]
-        crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+        crate::power::set_stay_awake(st.settings.stay_awake);
         crate::i18n::set_pref(st.settings.language);
         #[cfg(win_mac_desktop)]
         crate::theme::set_pref(st.settings.theme);
@@ -598,5 +637,44 @@ impl Node {
         }
         self.sh.settings_changed(&mut st, before);
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod issue111_device_roster {
+    use super::*;
+
+    #[test]
+    fn wakes_only_for_changed_lists_on_private_relays() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let wake = Notify::new();
+        let mut settings = Settings::default();
+        let has_permit = || std::pin::pin!(wake.notified()).poll(&mut Context::from_waker(Waker::noop())).is_ready();
+        wake_roster(&wake, &settings, true);
+        assert!(!has_permit());
+        settings.relays.push(vec!["https://relay.example.invalid/".parse().unwrap()]);
+        wake_roster(&wake, &settings, false);
+        assert!(!has_permit());
+        wake_roster(&wake, &settings, true);
+        assert!(has_permit());
+        assert!(!has_permit());
+    }
+
+    #[test]
+    fn revoking_only_live_unused_codes_changes_invites() {
+        let code = |n| Issued { token: [n; 8], text: String::new(), made: Instant::now(), expires: 0, by: None };
+        let mut used = code(2);
+        used.by = Some(SecretKey::from_bytes(&[1; 32]).public());
+        let mut expired = code(3);
+        expired.made -= CODE_LIFETIME + Duration::from_secs(1);
+        let mut codes = vec![code(1), used, expired];
+        assert!(!remove_invite(&mut codes, [4; 8]));
+        assert!(!remove_invite(&mut codes, [2; 8]));
+        assert!(!remove_invite(&mut codes, [3; 8]));
+        assert_eq!(codes.len(), 1);
+        assert!(remove_invite(&mut codes, [1; 8]));
+        assert!(!remove_invite(&mut codes, [1; 8]));
+        assert!(codes.is_empty());
     }
 }
