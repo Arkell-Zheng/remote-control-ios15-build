@@ -380,6 +380,7 @@ struct Recovery {
     deadline: Option<Instant>,
     retry: Option<Backend>,
     restricted: bool,
+    blocked_wait: bool,
     wgc_retry_target: Option<WgcTarget>,
     // Reserved at most once per recovery, including any pre-frame format reopen.
     dxgi_attempted: bool,
@@ -443,6 +444,7 @@ impl Recovery {
 
     fn desktop_unavailable(&mut self, e: anyhow::Error) {
         self.restrict(Instant::now());
+        self.blocked_wait = true;
         log!("input desktop unavailable: {e:#}; rechecking");
         std::thread::sleep(Duration::from_millis(180));
     }
@@ -499,6 +501,17 @@ impl Recovery {
         self.wgc_retry_target = None;
         self.dxgi_attempted = false;
         if self.restricted { self.restrict(now); } else { self.retry = None; }
+    }
+
+    fn clear_restricted(&mut self) {
+        if self.restricted || self.blocked_wait {
+            self.restricted = false;
+            self.blocked_wait = false;
+            self.deadline = None;
+            self.dxgi_attempted = false;
+            self.retry = None;
+            self.wgc_retry_target = None;
+        }
     }
 
     fn privacy_reconcile_step(&self, now: Instant) -> PrivacyReconcileStep {
@@ -606,10 +619,10 @@ impl Recovery {
         true
     }
 
-    fn wait_for_output(&self, exact: bool, e: &anyhow::Error, rdp: bool) -> bool {
+    fn wait_for_output(&self, exact: bool, e: &anyhow::Error, blocked_desktop: bool) -> bool {
         if exact { return false; }
         if e.is::<crate::monitors::NoDisplay>() { return !self.restricted; }
-        rdp && self.restricted && (e.is::<CaptureFailed>() ||
+        blocked_desktop && self.restricted && (e.is::<CaptureFailed>() ||
             e.downcast_ref::<windows::core::Error>().is_some_and(|e| Self::denied(e.code())))
     }
 
@@ -746,9 +759,13 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             break;
         }
         let recheck = recovery.recheck(now, &e);
-        let rdp = recovery.restricted && !exact && sh.target_window.load(Ordering::Acquire) == 0
-            && crate::desktop::active_rdp_session();
-        if recovery.wait_for_output(exact || overlay_active(&sh), &e, rdp) {
+        if code.is_some_and(Recovery::denied) { cached_gpu = None; }
+        let full_display_restricted =
+            recovery.restricted && !exact && sh.target_window.load(Ordering::Acquire) == 0;
+        let rdp = full_display_restricted && crate::desktop::active_rdp_session();
+        let blocked_desktop = rdp || (full_display_restricted && !crate::desktop::user_desktop_shown());
+        if recovery.wait_for_output(exact || overlay_active(&sh), &e, blocked_desktop) {
+            if blocked_desktop { recovery.blocked_wait = true; }
             if no_display && !sh.no_display.swap(true, Ordering::Relaxed) {
                 log!("capture: no display attached; waiting for an output");
                 let _ = info.send(crate::monitors::message(&sh.monitors));
@@ -765,8 +782,9 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                     }
                 }
             }
-            // Deliberate waits are not failed capture attempts. A denied desktop
-            // must still be revalidated on the same backend when RDP releases it.
+            // Deliberate waits are not failed capture attempts. Only RDP holds the
+            // console structurally; non-RDP secure/locked desktops re-probe every tick
+            // so transient Winlogon/UAC denials recover immediately.
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if !rdp || sh.stop.load(Ordering::Relaxed) || !sh.output.permits(generation)
@@ -1369,7 +1387,7 @@ fn run_once(
         return Ok(());
     }
     let now = Instant::now();
-    let deadline = recovery.begin(now);
+    let mut deadline = recovery.begin(now);
     let changed = if blocked_for_recheck {
         sh.output.generation() != *generation || sh.stop.load(Ordering::Relaxed)
     } else {
@@ -1396,16 +1414,26 @@ fn run_once(
         .is_some_and(|d| !d.eq_ignore_ascii_case("Default"));
     let desktop_changed = *previous_desktop != desktop;
     if desktop_changed {
-        if cached_gpu.as_ref().is_some_and(|g| g.is_warp) { *cached_gpu = None; }
+        *cached_gpu = None;
         previous_desktop.clone_from(&desktop);
         *parked = None;
-        if users_desktop
-            && returned_from_non_default
-            && let Some(vd) = sh.privacy.as_ref().and_then(|p| p.vdisplay())
-            && let Err(e) = vd.reconcile()
-        {
-            log!("vdisplay: unlock reconcile failed: {e:#}");
+        if users_desktop && returned_from_non_default {
+            recovery.clear_restricted();
+            deadline = recovery.begin(Instant::now());
+            if let Some(vd) = sh.privacy.as_ref().and_then(|p| p.vdisplay())
+                && let Err(e) = vd.reconcile()
+            {
+                log!("vdisplay: unlock reconcile failed: {e:#}");
+            }
         }
+    }
+    if recovery.blocked_wait
+        && users_desktop
+        && crate::desktop::user_desktop_shown()
+        && !crate::desktop::active_rdp_session()
+    {
+        recovery.clear_restricted();
+        deadline = recovery.begin(Instant::now());
     }
     if sh.allow_privacy
         && users_desktop
@@ -3180,6 +3208,26 @@ mod tests {
             assert_eq!(r.begin(now + Duration::from_secs(2)), deadline);
         }
         assert!(r.check(deadline).is_err());
+    }
+
+    #[test]
+    fn issue90_returning_to_default_clears_restricted_state_after_wait() {
+        let now = Instant::now();
+        let mut r = Recovery::default();
+        let denied = anyhow::Error::new(windows::core::Error::from_hresult(E_ACCESSDENIED)).context(Backend::Dxgi);
+        assert!(r.recheck(now, &denied));
+        assert!(r.wait_for_output(false, &denied, true));
+        assert!(!r.wait_for_output(true, &denied, true));
+        r.after_output_wait(now + Duration::from_millis(500));
+        assert!(r.restricted);
+        assert!(!r.can_reserve_dxgi());
+        r.clear_restricted();
+        assert!(!r.restricted);
+        assert!(r.deadline.is_none());
+        assert!(r.can_reserve_dxgi());
+        let sel = crate::monitors::Selection::default();
+        let snapshot = selected_monitor("a", "DISPLAY2");
+        assert!(r.wgc_target(&sel, &snapshot, false, 0, true).is_some());
     }
 
     #[test]

@@ -106,7 +106,7 @@ enum LastPos {
 pub struct WindowState {
     pub ctrl: CtrlTx,
     /// Size of the streamed picture, for mapping the pointer.
-    pub stream: Mutex<(u32, u32)>,
+    stream: Mutex<Option<(u32, u32)>>,
     pub closed: AtomicBool,
     /// Whether the viewer window currently has input focus (gates gamepad polling).
     pub focused: Arc<AtomicBool>,
@@ -119,11 +119,19 @@ pub struct WindowState {
     last_pos: Mutex<Option<LastPos>>,
 }
 
+fn valid_stream_size(size: (u32, u32)) -> Option<(u32, u32)> {
+    (size.0 > 0 && size.1 > 0).then_some(size)
+}
+
 impl WindowState {
+    pub fn stream_size(&self) -> Option<(u32, u32)> {
+        *self.stream.lock().unwrap()
+    }
+
     pub fn new(ctrl: CtrlTx, stream: (u32, u32), input: bool, hook_test: bool) -> Arc<WindowState> {
         Arc::new(WindowState {
             ctrl,
-            stream: Mutex::new(stream),
+            stream: Mutex::new(valid_stream_size(stream)),
             closed: AtomicBool::new(false),
             focused: Arc::new(AtomicBool::new(input)),
             input,
