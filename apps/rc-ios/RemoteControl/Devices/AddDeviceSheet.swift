@@ -20,7 +20,7 @@ struct AddDeviceSheet: View {
                         Label("扫描二维码", systemImage: "qrcode.viewfinder")
                     }
                     .disabled(model.pasteBusy || model.pasteFeedback?.ok == true)
-                    TextField("粘贴 rc1… 连接码或 rcr1… 中转码", text: $code, axis: .vertical)
+                    TextField("粘贴 rc1… 连接码、rcr1… 中转码或 rcet1:… 房间码", text: $code, axis: .vertical)
                         .lineLimit(3...6)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -32,8 +32,8 @@ struct AddDeviceSheet: View {
                     .labelStyle(.titleAndIcon)
                 } footer: {
                     Text(model.tr(
-                        "扫描电脑二维码或粘贴连接码（rc1…）添加电脑；中转码（rcr1…）仅添加中转线路，连接电脑仍需其连接码。",
-                        "Scan a computer's QR code or paste its connection code (rc1…) to add it. Relay codes (rcr1…) only add a relay route; you still need the computer's connection code."
+                        "扫描电脑二维码或粘贴连接码（rc1…）添加电脑；中转码（rcr1…）仅添加中转线路；房间码（rcet1:…）导入内置 EasyTier 组网房间。",
+                        "Scan a computer's QR code or paste its connection code (rc1…) to add it. Relay codes (rcr1…) add a relay route, and room codes (rcet1:…) configure built-in EasyTier."
                     ))
                 }
                 if let feedback = model.pasteFeedback {

@@ -5,6 +5,9 @@ import Foundation
 enum PairingQR {
     static func candidate(_ raw: String) -> String? {
         let code = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let roomCode = EasyTierRoomCodec.roomCodeCandidate(code) {
+            return roomCode
+        }
         guard let prefix = ["rc1", "rcr1"].first(where: { code.hasPrefix($0) }) else { return nil }
         let body = code.utf8.dropFirst(prefix.utf8.count)
         let alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".utf8

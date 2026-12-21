@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Remote Control iOS v0.6.0 · 交互演示</title>
+<title>Remote Control iOS v1.3.7 · 交互演示</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cdefs%3E%3ClinearGradient id='b' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23B5D2F2'/%3E%3Cstop offset='1' stop-color='%237DA6D8'/%3E%3C/linearGradient%3E%3ClinearGradient id='f' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234C76AD'/%3E%3Cstop offset='1' stop-color='%232E5180'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='5' y='1' width='10' height='8.5' rx='1.6' fill='url(%23b)'/%3E%3Crect x='6' y='3.5' width='8' height='4.8' rx='0.7' fill='%23FFF' fill-opacity='0.38'/%3E%3Crect x='0.5' y='5' width='11.5' height='10' rx='1.8' fill='url(%23f)'/%3E%3Crect x='2' y='6.1' width='2.2' height='1' rx='0.5' fill='%239EC8F7'/%3E%3Crect x='1.7' y='8' width='9.1' height='5.8' rx='0.8' fill='%231F375B' fill-opacity='0.78'/%3E%3C/svg%3E">
 <style>
 :root {
@@ -657,13 +657,43 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
 .tour-title { font-size: 16px; font-weight: 650; margin: 4px 0; }
 .tour-desc { font-size: 13px; color: var(--label-2); line-height: 1.45; }
 .tour-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; gap: 8px; }
+
+.ios-switch.disabled { opacity: .45; pointer-events: none; }
+.conn-ico.locked { background: var(--orange-tint); color: var(--orange); }
+.dpi-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; }
+.dpi-chip { padding: 5px 10px; border-radius: 99px; font-size: 12.5px; font-weight: 560; background: var(--chip-bg); color: var(--label-2); border: 1px solid transparent; transition: all .15s; }
+.dpi-chip.active { background: var(--accent-tint); color: var(--accent); border-color: rgba(10, 132, 255, .36); font-weight: 620; }
+.input-eye-wrap { display: flex; align-items: center; gap: 6px; flex: 1; justify-content: flex-end; min-width: 0; }
+.input-eye-btn { width: 28px; height: 28px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; color: var(--label-2); background: var(--chip-bg); flex: none; }
+.tf-pill { padding: 4px 10px; border-radius: 99px; font-size: 12px; font-weight: 580; background: var(--chip-bg); color: var(--label-2); min-width: 54px; text-align: center; transition: all .15s; }
+.tf-pill.on { background: var(--accent-tint); color: var(--accent); }
+.tf-pill.haptic-1 { background: rgba(48, 209, 88, .16); color: var(--green); }
+.tf-pill.haptic-2 { background: var(--accent-tint); color: var(--accent); }
+.tf-pill.haptic-3 { background: var(--orange-tint); color: var(--orange); }
+.file-pick-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: .5px solid var(--sep); cursor: pointer; width: 100%; text-align: left; }
+.file-pick-row:last-child { border-bottom: none; }
+.file-pick-chk { width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--label-3); display: inline-flex; align-items: center; justify-content: center; font-size: 12px; color: #fff; flex: none; }
+.file-pick-chk.on { background: var(--accent); border-color: var(--accent); }
+
+.rn-backdrop { position: absolute; inset: 0; z-index: 138; background: var(--scrim); backdrop-filter: blur(8px); display: none; align-items: center; justify-content: center; padding: 20px; }
+.rn-backdrop.open { display: flex; }
+.rn-card { width: 100%; max-width: 340px; max-height: 82%; overflow-y: auto; border-radius: 26px; padding: 20px; background: var(--glass-bg-hi); backdrop-filter: var(--glass-blur); border: 1px solid var(--glass-rim); box-shadow: 0 24px 60px rgba(0, 0, 0, .55); color: var(--label); }
+html[data-theme="glass-light"] .rn-card { background: rgba(255, 255, 255, .94); }
+.rn-badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 99px; background: var(--accent-tint); color: var(--accent); font-size: 11.5px; font-weight: 650; }
+.rn-title { font-size: 19px; font-weight: 700; margin: 10px 0 3px; letter-spacing: -.01em; }
+.rn-sub { font-size: 12.5px; color: var(--label-2); margin-bottom: 14px; }
+.rn-list { display: flex; flex-direction: column; gap: 9px; margin-bottom: 16px; }
+.rn-item { display: flex; align-items: flex-start; gap: 9px; font-size: 13px; line-height: 1.45; color: var(--label); }
+.rn-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; margin-top: 6px; }
+.rn-actions { display: flex; gap: 8px; }
+.rn-actions .ios-btn { flex: 1; justify-content: center; padding: 10px 12px; font-size: 14px; }
 </style>
 </head>
 <body>
 
 <header class="standalone-bar" aria-label="Simulator Controls">
   <div class="sb-left">
-    <span class="sb-brand">Remote Control iOS <span class="sb-ver">v0.6.0</span></span>
+    <span class="sb-brand">Remote Control iOS <span class="sb-ver">v1.3.7</span></span>
     <div class="seg" role="group" aria-label="Form Factor">
       <button type="button" id="btnFormIphone" class="active">iPhone</button>
       <button type="button" id="btnFormIpad">iPad</button>
@@ -927,10 +957,11 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
 
         <div class="connecting-overlay" id="connectingOverlay">
           <div class="conn-card">
-            <div class="conn-ico"><svg class="ic" style="width:26px;height:26px" viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></div>
+            <div class="conn-ico" id="connIco"><svg class="ic" style="width:26px;height:26px" viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></div>
             <div class="conn-title" id="connTitle">连接已断开</div>
             <div class="conn-sub" id="connSub">网络路径发生切换，可尝试重新连接或返回电脑列表。</div>
             <div class="conn-btns">
+              <button type="button" class="ios-btn prominent" id="btnConnUnlock" style="display:none">解锁电脑</button>
               <button type="button" class="ios-btn prominent" id="btnConnRetry">重新连接</button>
               <button type="button" class="ios-btn bordered" id="btnConnBack">返回电脑列表</button>
             </div>
@@ -965,6 +996,7 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
 
         <div class="ctx-backdrop" id="ctxBackdrop"><div class="ios-ctx-menu" id="iosCtxMenu"></div></div>
         <div class="alert-backdrop" id="alertBackdrop"><div class="ios-alert" id="iosAlert"></div></div>
+        <div class="rn-backdrop" id="rnBackdrop"><div class="rn-card" id="rnCard" role="dialog" aria-modal="true"></div></div>
         <div class="ios-toast" id="iosToast"></div>
         <div class="home-indicator"></div>
       </div>
@@ -1018,9 +1050,9 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       sendTextTitle: n => `发文字给 ${n}`, sendTextPh: '输入文字或链接',
       emptyScanning: '正在扫描局域网内的电脑…', emptyHint: n => `同一局域网的电脑会自动出现；远程连接请点右上角 +${n > 0 ? ` · 已配置 ${n} 个自建中转` : ''}`,
       addDeviceTitle: '添加电脑或中转', scanQrTitle: '扫描二维码', scanQrBtn: '扫描二维码',
-      addCodePh: '粘贴 rc1… 连接码或 rcr1… 中转码',
-      addFooter: '扫描电脑显示的二维码，或粘贴电脑复制的连接码，再点「添加」。自建中转码添加后，同一中转下的电脑都能连。',
-      qrHint: '将电脑上的配对二维码放入框内，或从相册选择截图。', qrAlbum: '从相册选图', qrPaste: '粘贴连接码', qrSimTap: '点击模拟识别二维码',
+      addCodePh: '粘贴 rc1… 连接码、rcr1… 中转码或 rcet1:… 组网码',
+      addFooter: '支持扫描电脑配对码、自建中转码（rcr1…）以及内置 EasyTier 房间码（rcet1:…）。',
+      qrHint: '将电脑上的配对二维码或 EasyTier 房间码放入框内，或从相册选择截图。', qrAlbum: '从相册选图', qrPaste: '粘贴连接码', qrSimTap: '点击模拟识别二维码',
       settingsTitle: '设置', secThisDevice: '本机', lblDeviceName: '设备名称', lblDeviceId: '本机 ID',
       footDeviceName: '电脑上看到的这台设备的名称，最多 32 个字，留空则使用设备型号', footDeviceSaved: '已保存设备名称',
       secAppear: '外观与语言', lblTheme: '主题', lblLang: '语言', optLight: '浅色', optDark: '深色',
@@ -1028,27 +1060,58 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       footTouch: '触控板：像笔记本触控板一样移动光标；直触：点哪按哪。',
       secSound: '声音', lblAllowAudio: '允许播放电脑声音', footAudio: '开启后可在远程会话中调节本机播放音量。关闭不影响电脑自身的音量。',
       secClip: '剪贴板', lblClipSync: '剪贴板双向同步', lblClipAuto: '切回前台自动发送到电脑', footClip: '首次粘贴时系统会询问剪贴板权限；开启后双向同步文字与链接。',
+      secAutoUnlock: '自动解锁', unlockSavedPin: '已保存 PIN', unlockSavedPwd: '已保存密码', unlockNotSet: '未设置', btnSetup: '设置', btnEdit: '修改',
+      unlockTitle: n => `自动解锁 · ${n}`, unlockTypePin: 'PIN', unlockTypePwd: '密码', unlockPhPin: '输入 Windows PIN', unlockPhPwd: '输入系统登录密码',
+      lblAutoUnlockOnLock: '锁屏时自动解锁', btnRemoveCred: '移除已保存凭据', footAutoUnlock: '凭据仅保存在本机钥匙串，检测到电脑锁屏时可一键或自动解锁。',
       secRelays: '自建中转', lblPrimary: '首选', lblAutoSelect: '自动择优', btnSetPrimary: '设为首选', btnUnsetPrimary: '取消首选', btnAddRelay: '添加中转服务器',
       footRelays: '设为首选后优先走该中转；取消首选则按延迟自动择优。',
-      secNet: '网络', lblNetCheck: '网络检测', netIdle: '检测当前网络、IPv6、NAT 与中转连通性', netRunning: '正在检测，约 3–5 秒…', netDone: '检测完成 · 5 项通过 · 2.4 秒',
-      btnStartCheck: '开始检测', btnRetest: '重测', btnExpand: '展开', btnCollapse: '收起', btnCopyReport: '复制诊断报告',
+      secEasyTier: 'EasyTier 组网（内置）', lblEtEnable: '启用 EasyTier 组网', lblEtRoom: '房间名称', etRoomPh: '例如 peter-home-mesh', lblEtPwd: '房间密码', etPwdPh: '输入房间密钥',
+      lblEtNodes: '公共与自定义节点', etNodesTitle: 'EasyTier 节点', etPresetHead: '内置公共节点', etCustomHead: '自定义节点', etCustomPh: 'tcp://host:11010 或 udp://host:11010',
+      btnEtScan: '扫码导入', btnEtPaste: '粘贴', toastEtSaved: '已保存 EasyTier 组网配置', toastEtPasted: '已解析 rcet1: 房间信息',
+      footEasyTier: 'EasyTier 核心已直接内置在 iOS 应用内，无需额外下载插件即可直连组网。',
+      etStatusConnected: n => `已连接 · ${n} 节点在线`, etStatusOff: '未启用',
+      secNet: '网络', lblNetCheck: '网络检测', netIdle: '检测当前网络、IPv6、NAT、中转与 EasyTier 连通性', netRunning: '正在检测，约 3–5 秒…', netDone: '检测完成 · 6 项通过 · 2.4 秒',
+      btnStartCheck: '开始检测', btnRetest: '重测', btnExpand: '展开', btnCollapse: '收起', btnCopyReport: '复制诊断报告', btnCopyAiCtx: '复制 AI 诊断上下文',
       footNet: '仅作只读检测，不会修改这台设备的网络设置；连不上或延迟高时可复制诊断报告排查',
-      secAbout: '关于', lblVersion: '版本', lblCheckUpdate: '检查更新', updIdle: '手动检查 GitHub 最新版本', updChecking: '正在检查更新…', updLatest: '已是最新版本', btnCheck: '检查',
+      secAbout: '关于', lblVersion: '版本', lblReleaseNotes: '更新日志', lblCheckUpdate: '检查更新', updIdle: '手动检查 GitHub 最新版本', updChecking: '正在检查更新…', updLatest: '已是最新版本', updFound: '发现新版本 v1.3.8', btnCheck: '检查', btnNotes: '日志', btnDownload: '前往下载',
+      rnTitlePostUpdate: '已更新至 v1.3.7', rnTitleCurrent: 'v1.3.7 更新日志', rnTitleUpdate: '新版本 v1.3.8',
+      rnSubPostUpdate: '升级后自动提示一次，设置 → 关于中可随时查看', rnSubCurrent: 'Remote Control iOS · 当前版本变更', rnSubUpdate: 'GitHub Releases 已有可用更新',
+      rnBtnGotIt: '知道了', rnBtnLater: '稍后', rnBtnDownload: '前往下载',
+      rnItems: [
+        '内置 EasyTier 组网核心，无需下载插件即可扫码或输入房间信息直连组网',
+        '新增更新日志弹窗，版本升级后自动提示一次，设置 → 关于中可随时查看',
+        '支持连接前 HEVC 硬解探测与解码失败自动回退 H.264',
+        '新增 Auto-Unlock 自动解锁保险库与全屏一键解锁',
+        '优化虚拟屏、隐私屏切换与底层网络直连/中转稳定性'
+      ],
       hubBackGuard: '再点一次断开并返回电脑列表', hubMinimized: '已最小化', hubManageMon: '管理显示器', privacyBadge: '隐私屏',
       moreTitle: '更多选项', secMonitor: '显示器', btnNewVdisp: '新建虚拟屏', vdispTitle: '新建虚拟屏', vdispFollow: '跟随本机', vdispCustom: '自定义',
       vdispRes: '分辨率', vdispHz: '刷新率', vdispCreate: '创建',
-      secPrivacy: '隐私屏', btnPrivacyOn: '开启隐私屏（隐藏电脑物理屏幕）', btnPrivacyOff: '关闭隐私屏（恢复电脑物理屏幕）', lblAutoPrivacy: '连接时自动开启隐私屏',
+      lblDisplayScale: '显示缩放', scaleDefault: '恢复默认', lblRememberScale: '记住缩放比例',
+      secPrivacy: '隐私与安全', btnPrivacyOn: '开启隐私屏（隐藏电脑物理屏幕）', btnPrivacyOff: '关闭隐私屏（恢复电脑物理屏幕）', lblAutoPrivacy: '连接时自动开启隐私屏',
+      lblLockOnDisc: '断开连接时自动锁屏', footPrivacyLock: '开启隐私屏期间会强制启用断连自动锁屏以保护桌面。', btnUnlockHost: '解锁电脑',
       btnPipOn: '开启画中画', btnPipOff: '关闭画中画', secQuality: '画质', lblRes: '分辨率', lblFps: '帧率', lblBitrate: '码率上限', optAuto: '自动', optNative: '原生',
+      lblTouchFeedback: '触控与反馈', tfTitle: '触控与反馈', tfMatrixHead: '波纹与震动反馈', tfControlsHead: '悬浮控件与输入',
+      tfRowTrackpad: '触控板', tfRowDirect: '直触', tfRowKeys: '键盘与滚轮', tfRowUi: '界面按钮',
+      tfRipple: '波纹', tfHaptic: '震动', tfHaptics: ['无', '轻', '中', '强'],
+      tfFloatScroll: '悬浮滚轮', tfPanWheel: '缩放平移轮盘', tfThreeFingerKbd: '三指轻点直接弹出系统键盘', tfAutoIme: '点击输入框自动弹出键盘',
+      btnResetDefaults: '恢复默认', toastResetDefaults: '已恢复默认触控与反馈设置',
       btnLockMouse: '锁定外接鼠标', lblUnlockMouse: '解锁鼠标', lblVolLocal: '传回本机', lblVolHost: '对方电脑', lblLossless: '无损 PCM', lblChannel: '声道', optMono: '单声道', optStereo: '立体声',
-      btnSendClip: '发送本机剪贴板到电脑', lblShowHud: '显示帧率与延迟', btnRotateScreen: '切换横竖屏', btnDisconnect: '断开连接',
+      btnSendClip: '发送本机剪贴板到电脑', clipStatusSynced: '已开启双向同步 · 最近同步 2 秒前', clipStatusOff: '双向同步已关闭',
+      lblShowHud: '显示帧率与延迟', btnRotateScreen: '切换横竖屏', btnDisconnect: '断开连接',
       kbDraftPh: '输入文字发送到电脑', kbPcToggle: '电脑键盘', diReturn: '回到画面', diDisconnect: '断开',
       rbTitle: n => `「${n}」想记住这台设备`, rbSub: '同意后，这台电脑可随时直连本设备',
       connLostTitle: '连接已断开', connLostSub: '网络路径发生切换，可尝试重新连接或返回电脑列表。', btnReconnect: '重新连接', btnBackDevices: '返回电脑列表',
+      connLockedTitle: '电脑已锁屏', connLockedSub: '检测到目标电脑处于锁屏界面，点击下方按钮即可一键解锁进入桌面。', connLockedAutoSub: '已匹配钥匙串 PIN，正在自动解锁…', toastUnlocked: '已解锁电脑并恢复画面',
       consentFilesTitle: '接收文件？', consentFilesMsg: 'PETER-WORKSTATION 发来 2 个文件（4.8 MB）：design-spec.pdf, trace.log', reviewConsent: '重新确认收件',
+      sendFilesTitle: n => `发文件给 ${n}`, sendPhotosTitle: n => `发照片/视频给 ${n}`, sendPickHint: '选择要发送的项目，支持实时进度显示', btnStartSend: '立即发送', toastSendingFiles: n => `正在发送 ${n} 个项目…`,
       pencilPen: '画笔', pencilEraser: '橡皮', pencilClear: '清空', pencilExit: '完成',
       ctxOpenTerm: '打开终端', ctxPaste: '粘贴剪贴板', ctxSendFile: '发送文件到此电脑…', ctxRefresh: '刷新桌面',
+      tipScanLan: '扫描局域网', tipAddDevice: '添加电脑或中转', tipSettings: '设置', tipHubBack: '返回', tipRotate: '切换横竖屏',
+      tipSessBack: '返回桌面预览', tipTouchMode: '切换触控模式', tipKeyBar: '键盘与快捷键', tipMore: '更多选项',
+      tipPipClose: '关闭', tipPipRestore: '恢复全屏', tipPipPause: '暂停/继续',
       toastScanDone: '局域网扫描完成', toastCopied: '已复制到剪贴板', toastSentText: '文字已发送到电脑', toastFileSent: '已发起文件传输', toastRefreshed: '已刷新远程桌面',
-      tourSkip: '跳过', tourPrev: '上一步', tourNext: '下一步', tourDone: '完成', dateStr: '周二 12月15日'
+      tourSkip: '跳过', tourPrev: '上一步', tourNext: '下一步', tourDone: '完成', dateStr: '周一 12月21日'
     },
     en: {
       themeLight: 'Light', themeDark: 'Dark', rotate: 'Rotate', tour: 'Tour',
@@ -1069,9 +1132,9 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       sendTextTitle: n => `Send text to ${n}`, sendTextPh: 'Enter text or a link',
       emptyScanning: 'Scanning LAN for computers…', emptyHint: n => `Computers on the same LAN appear automatically; tap + for remote access${n > 0 ? ` · ${n} self-hosted relays` : ''}`,
       addDeviceTitle: 'Add Computer or Relay', scanQrTitle: 'Scan QR Code', scanQrBtn: 'Scan QR Code',
-      addCodePh: 'Paste rc1… pairing code or rcr1… relay code',
-      addFooter: 'Scan the QR code shown on your computer or paste its pairing code, then tap Add.',
-      qrHint: 'Align the pairing QR code inside the frame, or choose a screenshot from Photos.', qrAlbum: 'Choose Photo', qrPaste: 'Paste Code', qrSimTap: 'Tap to simulate QR detection',
+      addCodePh: 'Paste rc1… pairing, rcr1… relay, or rcet1:… mesh code',
+      addFooter: 'Scan a pairing QR code, self-hosted relay (rcr1…), or built-in EasyTier room code (rcet1:…).',
+      qrHint: 'Align a pairing or EasyTier room QR code inside the frame, or pick a screenshot.', qrAlbum: 'Choose Photo', qrPaste: 'Paste Code', qrSimTap: 'Tap to simulate QR detection',
       settingsTitle: 'Settings', secThisDevice: 'This Device', lblDeviceName: 'Device Name', lblDeviceId: 'Device ID',
       footDeviceName: 'Name shown on computers (max 32 chars). Leave empty to use device model.', footDeviceSaved: 'Device name saved',
       secAppear: 'Appearance & Language', lblTheme: 'Theme', lblLang: 'Language', optLight: 'Light', optDark: 'Dark',
@@ -1079,27 +1142,58 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       footTouch: 'Trackpad moves cursor like a laptop; Direct clicks right where you tap.',
       secSound: 'Audio', lblAllowAudio: 'Allow Computer Audio', footAudio: 'Adjust local playback volume in session without affecting the host speaker.',
       secClip: 'Clipboard', lblClipSync: 'Clipboard Sync', lblClipAuto: 'Auto-Send on Foreground', footClip: 'iOS asks paste permission on first sync; syncs text and links bidirectionally.',
+      secAutoUnlock: 'Auto-Unlock', unlockSavedPin: 'PIN Saved', unlockSavedPwd: 'Password Saved', unlockNotSet: 'Not Set', btnSetup: 'Set Up', btnEdit: 'Edit',
+      unlockTitle: n => `Auto-Unlock · ${n}`, unlockTypePin: 'PIN', unlockTypePwd: 'Password', unlockPhPin: 'Enter Windows PIN', unlockPhPwd: 'Enter system login password',
+      lblAutoUnlockOnLock: 'Auto-Unlock on Lock Screen', btnRemoveCred: 'Remove Saved Credential', footAutoUnlock: 'Stored locally in Keychain; unlocks locked hosts automatically or with one tap.',
       secRelays: 'Self-Hosted Relays', lblPrimary: 'Primary', lblAutoSelect: 'Auto-Select', btnSetPrimary: 'Set Primary', btnUnsetPrimary: 'Unset Primary', btnAddRelay: 'Add Relay Server',
       footRelays: 'Primary relay is preferred first; unset to auto-select lowest latency.',
-      secNet: 'Network', lblNetCheck: 'Network Check', netIdle: 'Check network, IPv6, NAT and relay connectivity', netRunning: 'Checking, takes ~3–5 seconds…', netDone: 'Done · 5 checks passed · 2.4s',
-      btnStartCheck: 'Run Check', btnRetest: 'Retest', btnExpand: 'Expand', btnCollapse: 'Collapse', btnCopyReport: 'Copy Diagnostic Report',
+      secEasyTier: 'EasyTier Mesh (Built-in)', lblEtEnable: 'Enable EasyTier Mesh', lblEtRoom: 'Room Name', etRoomPh: 'e.g. peter-home-mesh', lblEtPwd: 'Room Password', etPwdPh: 'Enter room secret',
+      lblEtNodes: 'Public & Custom Nodes', etNodesTitle: 'EasyTier Nodes', etPresetHead: 'Built-in Public Nodes', etCustomHead: 'Custom Nodes', etCustomPh: 'tcp://host:11010 or udp://host:11010',
+      btnEtScan: 'Scan QR', btnEtPaste: 'Paste', toastEtSaved: 'EasyTier mesh config saved', toastEtPasted: 'Parsed rcet1: room details',
+      footEasyTier: 'EasyTier core is built directly into the iOS app — no external plugin download required.',
+      etStatusConnected: n => `Connected · ${n} nodes active`, etStatusOff: 'Disabled',
+      secNet: 'Network', lblNetCheck: 'Network Check', netIdle: 'Check network, IPv6, NAT, relay & EasyTier connectivity', netRunning: 'Checking, takes ~3–5 seconds…', netDone: 'Done · 6 checks passed · 2.4s',
+      btnStartCheck: 'Run Check', btnRetest: 'Retest', btnExpand: 'Expand', btnCollapse: 'Collapse', btnCopyReport: 'Copy Diagnostic Report', btnCopyAiCtx: 'Copy AI Diagnostic Context',
       footNet: 'Read-only check; never modifies device network settings.',
-      secAbout: 'About', lblVersion: 'Version', lblCheckUpdate: 'Check for Updates', updIdle: 'Check latest GitHub release manually', updChecking: 'Checking for updates…', updLatest: 'Up to date', btnCheck: 'Check',
+      secAbout: 'About', lblVersion: 'Version', lblReleaseNotes: 'Release Notes', lblCheckUpdate: 'Check for Updates', updIdle: 'Check latest GitHub release manually', updChecking: 'Checking for updates…', updLatest: 'Up to date', updFound: 'Update available: v1.3.8', btnCheck: 'Check', btnNotes: 'Notes', btnDownload: 'Download',
+      rnTitlePostUpdate: 'Updated to v1.3.7', rnTitleCurrent: 'v1.3.7 Release Notes', rnTitleUpdate: 'New Version v1.3.8',
+      rnSubPostUpdate: 'Shown once after upgrading; always available in Settings → About', rnSubCurrent: 'Remote Control iOS · Current release changes', rnSubUpdate: 'A newer release is available on GitHub Releases',
+      rnBtnGotIt: 'Got It', rnBtnLater: 'Later', rnBtnDownload: 'Download',
+      rnItems: [
+        'Built-in EasyTier mesh core — scan a room QR code or enter room details without external plugins',
+        'Added a quiet release notes popup after upgrades, also viewable anytime in Settings → About',
+        'Added pre-connect HEVC hardware probe with automatic fallback to H.264 on decode errors',
+        'Added Auto-Unlock vault and one-tap fullscreen unlock',
+        'Improved virtual display, privacy screen switching, and direct/relay transport stability'
+      ],
       hubBackGuard: 'Tap again to disconnect and return to Devices', hubMinimized: 'Minimized', hubManageMon: 'Manage Displays', privacyBadge: 'Privacy',
       moreTitle: 'More Options', secMonitor: 'Displays', btnNewVdisp: 'New Virtual Display', vdispTitle: 'New Virtual Display', vdispFollow: 'Match Device', vdispCustom: 'Custom',
       vdispRes: 'Resolution', vdispHz: 'Refresh Rate', vdispCreate: 'Create',
-      secPrivacy: 'Privacy Screen', btnPrivacyOn: 'Turn On Privacy Screen', btnPrivacyOff: 'Turn Off Privacy Screen', lblAutoPrivacy: 'Auto-Enable Privacy Screen on Connect',
+      lblDisplayScale: 'Display Scale', scaleDefault: 'Reset Default', lblRememberScale: 'Remember Scale',
+      secPrivacy: 'Privacy & Security', btnPrivacyOn: 'Turn On Privacy Screen', btnPrivacyOff: 'Turn Off Privacy Screen', lblAutoPrivacy: 'Auto-Enable Privacy Screen on Connect',
+      lblLockOnDisc: 'Lock Computer on Disconnect', footPrivacyLock: 'Automatically enforced while Privacy Screen is active to protect the host desktop.', btnUnlockHost: 'Unlock Computer',
       btnPipOn: 'Start Picture in Picture', btnPipOff: 'Stop Picture in Picture', secQuality: 'Quality', lblRes: 'Resolution', lblFps: 'Frame Rate', lblBitrate: 'Bitrate Cap', optAuto: 'Auto', optNative: 'Native',
+      lblTouchFeedback: 'Touch & Feedback', tfTitle: 'Touch & Feedback', tfMatrixHead: 'Ripple & Haptic Feedback', tfControlsHead: 'Floating Controls & Input',
+      tfRowTrackpad: 'Trackpad', tfRowDirect: 'Direct Touch', tfRowKeys: 'Keyboard & Wheel', tfRowUi: 'UI Buttons',
+      tfRipple: 'Ripple', tfHaptic: 'Haptic', tfHaptics: ['Off', 'Light', 'Med', 'Heavy'],
+      tfFloatScroll: 'Floating Scroll Wheel', tfPanWheel: 'Zoom Pan Wheel', tfThreeFingerKbd: '3-Finger Tap for System Keyboard', tfAutoIme: 'Auto-Show Keyboard on Input Tap',
+      btnResetDefaults: 'Reset to Defaults', toastResetDefaults: 'Touch & feedback reset to defaults',
       btnLockMouse: 'Lock External Mouse', lblUnlockMouse: 'Unlock Mouse', lblVolLocal: 'Local Playback', lblVolHost: 'Host Volume', lblLossless: 'Lossless PCM', lblChannel: 'Channels', optMono: 'Mono', optStereo: 'Stereo',
-      btnSendClip: 'Send to PC', lblShowHud: 'Show FPS & Latency', btnRotateScreen: 'Rotate Orientation', btnDisconnect: 'Disconnect',
+      btnSendClip: 'Send to PC', clipStatusSynced: 'Bidirectional sync active · Synced 2s ago', clipStatusOff: 'Bidirectional sync paused',
+      lblShowHud: 'Show FPS & Latency', btnRotateScreen: 'Rotate Orientation', btnDisconnect: 'Disconnect',
       kbDraftPh: 'Type text to send to PC', kbPcToggle: 'PC Keyboard', diReturn: 'Return', diDisconnect: 'Disconnect',
       rbTitle: n => `"${n}" wants to remember this device`, rbSub: 'Once accepted, this computer can connect directly anytime',
       connLostTitle: 'Connection Lost', connLostSub: 'Network path switched. Reconnect or return to Devices.', btnReconnect: 'Reconnect', btnBackDevices: 'Back to Devices',
+      connLockedTitle: 'Computer is Locked', connLockedSub: 'The remote host is at the lock screen. Tap below to unlock with one tap.', connLockedAutoSub: 'Matched Keychain PIN — unlocking automatically…', toastUnlocked: 'Computer unlocked',
       consentFilesTitle: 'Receive files?', consentFilesMsg: 'PETER-WORKSTATION sent 2 files (4.8 MB): design-spec.pdf, trace.log', reviewConsent: 'Review incoming transfer',
+      sendFilesTitle: n => `Send Files to ${n}`, sendPhotosTitle: n => `Send Photos/Videos to ${n}`, sendPickHint: 'Select items to transfer with live progress', btnStartSend: 'Send Now', toastSendingFiles: n => `Sending ${n} item(s)…`,
       pencilPen: 'Pen', pencilEraser: 'Eraser', pencilClear: 'Clear', pencilExit: 'Done',
       ctxOpenTerm: 'Open Terminal', ctxPaste: 'Paste Clipboard', ctxSendFile: 'Send Files to Host…', ctxRefresh: 'Refresh Desktop',
+      tipScanLan: 'Scan LAN', tipAddDevice: 'Add Computer or Relay', tipSettings: 'Settings', tipHubBack: 'Back', tipRotate: 'Rotate Orientation',
+      tipSessBack: 'Back to Hub', tipTouchMode: 'Switch Touch Mode', tipKeyBar: 'Keyboard & Shortcuts', tipMore: 'More Options',
+      tipPipClose: 'Close', tipPipRestore: 'Restore Fullscreen', tipPipPause: 'Pause / Resume',
       toastScanDone: 'LAN scan complete', toastCopied: 'Copied to clipboard', toastSentText: 'Text sent to computer', toastFileSent: 'File transfer started', toastRefreshed: 'Desktop refreshed',
-      tourSkip: 'Skip', tourPrev: 'Back', tourNext: 'Next', tourDone: 'Done', dateStr: 'Tue Dec 15'
+      tourSkip: 'Skip', tourPrev: 'Back', tourNext: 'Next', tourDone: 'Done', dateStr: 'Mon Dec 21'
     }
   };
   const t = (key, ...args) => { const v = (I18N[state.lang] || I18N.zh)[key]; return typeof v === 'function' ? v(...args) : (v ?? key); };
@@ -1121,7 +1215,7 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       return [
         { id: 'vscode', app: 'VS Code', title: 'session.rs — remote-control', color: '#007ACC', x: 34, y: 40, w: 300, h: 210, z: 3, min: false },
         { id: 'term', app: 'Terminal', title: 'zsh — ~/remote-control', color: '#2C313C', x: 168, y: 124, w: 260, h: 168, z: 2, min: false },
-        { id: 'notes', app: 'Notes', title: 'Release Checklist v0.6.0', color: '#E5A00D', x: 84, y: 190, w: 250, h: 164, z: 4, min: false },
+        { id: 'notes', app: 'Notes', title: 'Release Checklist v1.3.7', color: '#E5A00D', x: 84, y: 190, w: 250, h: 164, z: 4, min: false },
         { id: 'files', app: 'Finder', title: 'Downloads · 12 items', color: '#2484F5', x: 56, y: 78, w: 245, h: 160, z: 1, min: false },
         { id: 'safari', app: 'Safari', title: 'GitHub — Peteroooooooo', color: '#0A84FF', x: 110, y: 92, w: 255, h: 165, z: 1, min: true }
       ];
@@ -1153,10 +1247,31 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     clipSync: true, clipAutoSend: true, relayOnly: false,
     relays: [{ id: 'r1', host: 'sg-relay.peteroooooooo.com', primary: true, rtt: 18 }, { id: 'r2', host: 'sgnew-relay.peteroooooooo.com', primary: false, rtt: 26 }],
     netStatus: 'idle', netExpanded: true, updateStatus: 'idle',
-    inboxTexts: [{ id: 't1', from: 'PETER-WORKSTATION', text: 'https://github.com/Peteroooooooo/remote-control/releases/tag/v0.6.0' }],
+    autoUnlock: { 'peter-ws': { type: 'pin', value: '2468', auto: true } },
+    unlockEditDraft: { type: 'pin', value: '', auto: true, showVal: false },
+    lockOnDisconnect: false, remoteLocked: false,
+    easytier: {
+      enabled: true, room: 'peter-home-mesh', password: 'rc-mesh-secret', showPwd: false,
+      presets: [
+        { id: 'zj', nameZh: '浙江电信', nameEn: 'ZJ Telecom', url: 'tcp://ros.scpsl.com.cn:11010', on: true },
+        { id: 'zjk', nameZh: '张家口', nameEn: 'Zhangjiakou', url: 'tcp://boi.de5.net:11010', on: true },
+        { id: 'xm', nameZh: '厦门唯爱', nameEn: 'Xiamen', url: 'tcp://easytier.weiai.org.cn:11010', on: false },
+        { id: 'hb', nameZh: '海波', nameEn: 'Haibo', url: 'tcp://225284.xyz:11010', on: false }
+      ],
+      customNodes: [], feedback: null
+    },
+    displayScale: 'default', rememberScale: true,
+    tf: {
+      ripple: { trackpad: true, direct: true, keys: true, ui: false },
+      haptic: { trackpad: 1, direct: 2, keys: 1, ui: 1 },
+      scrollWheel: true, panWheel: true, threeFingerKbd: true, autoIme: true
+    },
+    rnMode: null, sheetBackTarget: null, qrContext: 'add',
+    sendPickItems: [],
+    inboxTexts: [{ id: 't1', from: 'PETER-WORKSTATION', text: 'https://github.com/Peteroooooooo/remote-control/releases/tag/v1.3.7' }],
     inboxOffers: [], inboxReceived: [], pendingConsent: false,
     remoteWindows: makeWindowsForOS('win'), activeRemoteWinId: 'notes',
-    notepadText: 'Remote Control iOS v0.6.0\n- Liquid Glass UI + Hub + PiP\n- Type here with KeyBar or PC Keyboard!\n',
+    notepadText: 'Remote Control iOS v1.3.7\n- Liquid Glass UI + Hub + PiP\n- Built-in EasyTier Mesh + Auto-Unlock\n- Type here with KeyBar or PC Keyboard!\n',
     termLog: ['PS D:\\remote-control> cargo check -p rc-ios', '    Finished `dev` profile in 1.42s', 'PS D:\\remote-control> rc-cli status --quic', '  QUIC P2P LAN · 4 ms · HEVC 4:4:4 · 120 fps'],
     activeSheet: null, sheetTargetDevId: null, addFeedback: null, qrTorch: false,
     vdispMode: 'follow', vdispRes: '2560x1440', vdispHz: '120',
@@ -1281,6 +1396,19 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     $('ctxRefresh').textContent = t('ctxRefresh');
     $('btnTourSkip').textContent = t('tourSkip');
     $('btnTourPrev').textContent = t('tourPrev');
+    $('btnConnUnlock').textContent = t('btnUnlockHost');
+    $('btnScanLan').title = t('tipScanLan');
+    $('btnAddDevice').title = t('tipAddDevice');
+    $('btnSettings').title = t('tipSettings');
+    $('btnHubBack').title = t('tipHubBack');
+    $('btnHubRotate').title = t('tipRotate');
+    $('btnSessBack').title = t('tipSessBack');
+    $('btnTouchMode').title = t('tipTouchMode');
+    $('btnKeyBarToggle').title = t('tipKeyBar');
+    $('btnMoreOptions').title = t('tipMore');
+    $('btnPipClose').title = t('tipPipClose');
+    $('btnPipRestore').title = t('tipPipRestore');
+    $('btnPipPause').title = t('tipPipPause');
   }
 
   function setLayer(layer) {
@@ -1500,12 +1628,21 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       } else if (w.id === 'notes') {
         body = `<textarea class="notepad-area" id="remoteNotepad" spellcheck="false">${escapeHtml(state.notepadText)}</textarea>`;
       } else {
-        body = `<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;font-size:11px"><div style="padding:6px;border-radius:6px;background:rgba(255,255,255,.06)">crates/rc-ios</div><div style="padding:6px;border-radius:6px;background:rgba(255,255,255,.06)">apps/rc-ios</div><div style="padding:6px;border-radius:6px;background:rgba(255,255,255,.06)">design-spec.pdf</div><div style="padding:6px;border-radius:6px;background:rgba(255,255,255,.06)">release-v0.6.0.ipa</div></div>`;
+        body = `<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;font-size:11px"><div style="padding:6px;border-radius:6px;background:rgba(255,255,255,.06)">crates/rc-ios</div><div style="padding:6px;border-radius:6px;background:rgba(255,255,255,.06)">apps/rc-ios</div><div style="padding:6px;border-radius:6px;background:rgba(255,255,255,.06)">design-spec.pdf</div><div style="padding:6px;border-radius:6px;background:rgba(255,255,255,.06)">release-v1.3.7.ipa</div></div>`;
       }
       return `<div class="remote-win ${w.min ? 'hidden-win' : ''} ${w.id === state.activeRemoteWinId ? 'active-win' : ''}" data-win-id="${w.id}" style="left:${w.x}px;top:${w.y}px;width:${w.w}px;height:${w.h}px;z-index:${w.z}"><div class="rwin-bar" data-drag-win="${w.id}"><div class="mac-lights"><span class="mac-light r" data-win-close="${w.id}"></span><span class="mac-light y" data-win-min="${w.id}"></span><span class="mac-light g"></span></div><div class="rwin-title"><span style="width:8px;height:8px;border-radius:2px;background:${w.color};flex:none"></span><span>${escapeHtml(w.app)} — ${escapeHtml(w.title)}</span></div><div class="win-ctrls"><button type="button" class="win-ctrl-btn" data-win-min="${w.id}">–</button><button type="button" class="win-ctrl-btn close" data-win-close="${w.id}">×</button></div></div><div class="rwin-body">${body}</div></div>`;
     }).join('');
     const np = $('remoteNotepad');
-    if (np) np.addEventListener('input', () => { state.notepadText = np.value; });
+    if (np) {
+      np.addEventListener('input', () => { state.notepadText = np.value; });
+      np.addEventListener('focus', () => {
+        if (state.tf.autoIme && !state.keybarOpen) {
+          state.keybarOpen = true;
+          renderKeyBar();
+          wakeToolbar();
+        }
+      });
+    }
     document.querySelectorAll('.tb-ico[data-rwin]').forEach(btn => btn.classList.toggle('active', btn.dataset.rwin === state.activeRemoteWinId));
     updateRemoteCursor();
   }
@@ -1558,10 +1695,13 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     const zoomed = state.zoom > 1.02;
     $('btnZoomReset').textContent = `${state.zoom.toFixed(1)}×`;
     $('btnZoomReset').classList.toggle('show', zoomed);
-    $('panWheel').classList.toggle('show', zoomed && !state.mouseLocked);
+    $('panWheel').classList.toggle('show', zoomed && !state.mouseLocked && state.tf.panWheel);
+    $('scrollWheel').style.display = (!state.mouseLocked && state.tf.scrollWheel) ? '' : 'none';
   }
   function updateRemoteCursor() { $('remoteCursor').style.left = `${state.cursorX}%`; $('remoteCursor').style.top = `${state.cursorY}%`; }
-  function spawnRipple(x, y, isRight = false) {
+  function spawnRipple(x, y, isRight = false, source = null) {
+    const src = source || state.touchMode;
+    if (state.tf && state.tf.ripple && state.tf.ripple[src] === false) return;
     const r = document.createElement('div');
     r.className = 'click-ripple' + (isRight ? ' right' : '');
     r.style.left = `${x}px`; r.style.top = `${y}px`;
@@ -1632,30 +1772,105 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     if (ch) renderKeyBar();
   }
 
-  // ==================== Sheets & Alerts ====================
-  function openSheet(type, targetDevId = null) { state.activeSheet = type; state.sheetTargetDevId = targetDevId; renderSheet(); $('sheetBackdrop').classList.add('open'); }
-  function closeSheet() { state.activeSheet = null; $('sheetBackdrop').classList.remove('open'); }
+  // ==================== Release Notes & Lock Overlay ====================
+  function openReleaseNotes(mode = 'current') {
+    state.rnMode = mode;
+    const isUpd = mode === 'availableUpdate';
+    const isPost = mode === 'postUpdate';
+    const title = isUpd ? t('rnTitleUpdate') : isPost ? t('rnTitlePostUpdate') : t('rnTitleCurrent');
+    const sub = isUpd ? t('rnSubUpdate') : isPost ? t('rnSubPostUpdate') : t('rnSubCurrent');
+    const ver = isUpd ? 'v1.3.8' : 'v1.3.7';
+    const items = t('rnItems') || [];
+    $('rnCard').innerHTML = `
+      <span class="rn-badge">Remote Control iOS · ${ver}</span>
+      <div class="rn-title">${escapeHtml(title)}</div>
+      <div class="rn-sub">${escapeHtml(sub)}</div>
+      <div class="rn-list">${items.map(it => `<div class="rn-item"><span class="rn-dot"></span><span>${escapeHtml(it)}</span></div>`).join('')}</div>
+      <div class="rn-actions">${isUpd
+        ? `<button type="button" class="ios-btn neutral" id="btnRnClose">${t('rnBtnLater')}</button><button type="button" class="ios-btn prominent" id="btnRnDownload">${t('rnBtnDownload')}</button>`
+        : `<button type="button" class="ios-btn prominent" id="btnRnClose">${t('rnBtnGotIt')}</button>`}</div>`;
+    $('rnBackdrop').classList.add('open');
+    if ($('btnRnClose')) $('btnRnClose').addEventListener('click', closeReleaseNotes);
+    if ($('btnRnDownload')) $('btnRnDownload').addEventListener('click', () => { closeReleaseNotes(); showToast('GitHub Releases · v1.3.8'); });
+  }
+  function closeReleaseNotes() { state.rnMode = null; $('rnBackdrop').classList.remove('open'); }
 
-  function renderMonitorSectionHtml() {
+  function showConnOverlay(mode = 'lost') {
+    const ico = $('connIco');
+    if (mode === 'locked') {
+      state.remoteLocked = true;
+      const dev = getActiveDevice();
+      const cred = dev && state.autoUnlock[dev.id];
+      ico.classList.add('locked');
+      ico.innerHTML = '<svg class="ic" style="width:26px;height:26px" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
+      $('connTitle').textContent = t('connLockedTitle');
+      $('connSub').textContent = (cred && cred.auto) ? t('connLockedAutoSub') : t('connLockedSub');
+      $('btnConnRetry').style.display = 'none';
+      $('btnConnUnlock').style.display = '';
+      $('connectingOverlay').classList.add('open');
+      if (cred && cred.auto) {
+        setTimeout(() => {
+          if ($('connectingOverlay').classList.contains('open') && state.remoteLocked) {
+            state.remoteLocked = false;
+            $('connectingOverlay').classList.remove('open');
+            showToast(t('toastUnlocked'));
+          }
+        }, 1100);
+      }
+    } else {
+      state.remoteLocked = false;
+      ico.classList.remove('locked');
+      ico.innerHTML = '<svg class="ic" style="width:26px;height:26px" viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+      $('connTitle').textContent = t('connLostTitle');
+      $('connSub').textContent = t('connLostSub');
+      $('btnConnUnlock').style.display = 'none';
+      $('btnConnRetry').style.display = '';
+      $('connectingOverlay').classList.add('open');
+    }
+  }
+
+  // ==================== Sheets & Alerts ====================
+  function openSheet(type, targetDevId = null, backTarget = null) { state.activeSheet = type; state.sheetTargetDevId = targetDevId; state.sheetBackTarget = backTarget; renderSheet(); $('sheetBackdrop').classList.add('open'); }
+  function closeSheet() { state.activeSheet = null; state.sheetBackTarget = null; $('sheetBackdrop').classList.remove('open'); }
+
+  function renderMonitorSectionHtml(showScale = false) {
     const dev = getActiveDevice();
     if (!dev) return '';
-    return `<div class="form-sec"><div class="form-sec-head">${t('secMonitor')}</div><div class="form-group">${dev.monitors.map(m => `<div class="form-row"><button type="button" class="form-row-left" style="text-align:left" data-sheet-mon="${m.id}"><div><div class="form-row-title">${state.lang === 'zh' ? m.title : m.titleEn}</div><div class="form-row-sub tabnums">${m.w}×${m.h} · ${m.hz} Hz${m.virtual ? (state.lang === 'zh' ? ' · 虚拟屏' : ' · Virtual') : ''}</div></div></button><div style="display:flex;align-items:center;gap:8px">${m.id === state.activeMonitorId ? '<span style="color:var(--accent);font-weight:700">✓</span>' : ''}${m.virtual ? `<button type="button" class="ios-btn destructive" style="padding:3px 8px" data-del-vmon="${m.id}">×</button>` : ''}</div></div>`).join('')}${dev.os === 'win' && dev.monitors.filter(m => m.virtual).length < 4 ? `<button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" data-open-vdisp="1">+ ${t('btnNewVdisp')}</button>` : ''}</div></div>`;
+    const scales = ['default', '100', '125', '150', '175', '200'];
+    const scaleHtml = showScale ? `
+      <div class="form-row" style="flex-direction:column;align-items:stretch;gap:4px;padding:10px 14px 4px">
+        <div style="display:flex;justify-content:space-between;align-items:center"><span class="form-row-title">${t('lblDisplayScale')}</span><span class="tabnums" style="font-size:12.5px;color:var(--label-2)">${state.displayScale === 'default' ? t('scaleDefault') : state.displayScale + '%'}</span></div>
+        <div class="dpi-chips" style="padding:6px 0 4px">${scales.map(sc => `<button type="button" class="dpi-chip ${state.displayScale === sc ? 'active' : ''}" data-dpi-scale="${sc}">${sc === 'default' ? t('scaleDefault') : sc + '%'}</button>`).join('')}</div>
+      </div>
+      <div class="form-row"><span class="form-row-title">${t('lblRememberScale')}</span><button type="button" class="ios-switch ${state.rememberScale ? 'on' : ''}" data-tog="rememberScale"></button></div>` : '';
+    return `<div class="form-sec"><div class="form-sec-head">${t('secMonitor')}</div><div class="form-group">${dev.monitors.map(m => `<div class="form-row"><button type="button" class="form-row-left" style="text-align:left" data-sheet-mon="${m.id}"><div><div class="form-row-title">${state.lang === 'zh' ? m.title : m.titleEn}</div><div class="form-row-sub tabnums">${m.w}×${m.h} · ${m.hz} Hz${m.virtual ? (state.lang === 'zh' ? ' · 虚拟屏' : ' · Virtual') : ''}</div></div></button><div style="display:flex;align-items:center;gap:8px">${m.id === state.activeMonitorId ? '<span style="color:var(--accent);font-weight:700">✓</span>' : ''}${m.virtual ? `<button type="button" class="ios-btn destructive" style="padding:3px 8px" data-del-vmon="${m.id}">×</button>` : ''}</div></div>`).join('')}${dev.os === 'win' && dev.monitors.filter(m => m.virtual).length < 4 ? `<button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" data-open-vdisp="1">+ ${t('btnNewVdisp')}</button>` : ''}${scaleHtml}</div></div>`;
+  }
+
+  function isTfDefault() {
+    const tf = state.tf;
+    return tf.ripple.trackpad && tf.ripple.direct && tf.ripple.keys && !tf.ripple.ui
+      && tf.haptic.trackpad === 1 && tf.haptic.direct === 2 && tf.haptic.keys === 1 && tf.haptic.ui === 1
+      && tf.scrollWheel && tf.panWheel && tf.threeFingerKbd && tf.autoIme;
   }
 
   function renderSheet() {
     const type = state.activeSheet; if (!type) return;
     const left = $('sheetLeftBtn'), title = $('sheetTitle'), right = $('sheetRightBtn'), body = $('sheetBody');
-    left.textContent = ''; right.textContent = t('btnDone');
+    left.textContent = state.sheetBackTarget ? t('btnBack') : ''; right.textContent = t('btnDone');
 
     if (type === 'settings') {
       title.textContent = t('settingsTitle');
+      const zh = state.lang === 'zh';
+      const activeEtNodes = state.easytier.presets.filter(p => p.on).length + state.easytier.customNodes.length;
       const netRows = [
-        { ok: 'green', title: 'NAT / UDP', val: 'Full Cone', detail: 'Direct QUIC hole-punching available' },
-        { ok: 'green', title: 'IPv6', val: 'Dual-Stack', detail: '240e:3b4:… reachable (11 ms)' },
-        { ok: 'green', title: 'LAN mDNS', val: 'Authorized', detail: '2 local hosts discovered' },
-        { ok: 'green', title: 'sg-relay.peteroooooooo.com', val: '18 ms', detail: 'TLS 1.3 + UDP Relay fast path' },
-        { ok: 'orange', title: 'sgnew-relay.peteroooooooo.com', val: '26 ms', detail: 'Standby relay healthy' }
+        { ok: 'green', title: 'NAT / UDP', val: 'Full Cone', detail: zh ? '支持 QUIC P2P 直连打洞' : 'Direct QUIC hole-punching available' },
+        { ok: 'green', title: 'IPv6', val: zh ? '双栈' : 'Dual-Stack', detail: zh ? '240e:3b4:… 可达 (11 ms)' : '240e:3b4:… reachable (11 ms)' },
+        { ok: 'green', title: 'LAN mDNS', val: zh ? '已授权' : 'Authorized', detail: zh ? '发现 2 台局域网主机' : '2 local hosts discovered' },
+        { ok: 'green', title: 'sg-relay.peteroooooooo.com', val: '18 ms', detail: zh ? 'TLS 1.3 + UDP 中转快路径' : 'TLS 1.3 + UDP Relay fast path' },
+        { ok: 'orange', title: 'sgnew-relay.peteroooooooo.com', val: '26 ms', detail: zh ? '备用中转节点健康' : 'Standby relay healthy' },
+        { ok: state.easytier.enabled ? 'green' : 'orange', title: zh ? 'EasyTier 组网（内置）' : 'EasyTier Mesh (Built-in)', val: state.easytier.enabled ? '12 ms' : t('etStatusOff'), detail: state.easytier.enabled ? `${state.easytier.room || 'default'} · ${t('etStatusConnected', activeEtNodes)}` : t('etStatusOff') }
       ];
+      const updSub = state.updateStatus === 'checking' ? t('updChecking') : state.updateStatus === 'found' ? t('updFound') : state.updateStatus === 'latest' ? t('updLatest') : t('updIdle');
       body.innerHTML = `
         <div class="form-sec"><div class="form-sec-head">${t('secThisDevice')}</div><div class="form-group">
           <div class="form-row"><span class="form-row-title">${t('lblDeviceName')}</span><input type="text" class="form-input" id="setDevName" maxlength="32" value="${escapeAttr(state.deviceName)}"></div>
@@ -1674,21 +1889,90 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
           <div class="form-row"><span class="form-row-title">${t('lblClipSync')}</span><button type="button" class="ios-switch ${state.clipSync ? 'on' : ''}" data-tog="clipSync"></button></div>
           ${state.clipSync ? `<div class="form-row"><span class="form-row-title">${t('lblClipAuto')}</span><button type="button" class="ios-switch ${state.clipAutoSend ? 'on' : ''}" data-tog="clipAutoSend"></button></div>` : ''}
         </div><div class="form-sec-foot">${t('footClip')}</div></div>
+        <div class="form-sec"><div class="form-sec-head">${t('secAutoUnlock')}</div><div class="form-group">
+          ${state.devices.map(d => {
+            const cred = state.autoUnlock[d.id];
+            const stTxt = cred ? (cred.type === 'pin' ? t('unlockSavedPin') : t('unlockSavedPwd')) : t('unlockNotSet');
+            return `<div class="form-row"><div style="min-width:0"><div class="form-row-title">${escapeHtml(getDevDisplayName(d))}</div><div class="form-row-sub" style="color:${cred ? 'var(--green)' : 'var(--label-2)'}">${stTxt}</div></div><div style="display:flex;align-items:center;gap:8px">${cred ? `<button type="button" class="ios-switch ${cred.auto ? 'on' : ''}" data-unlock-auto="${d.id}" title="${t('lblAutoUnlockOnLock')}"></button>` : ''}<button type="button" class="ios-btn bordered" data-unlock-edit="${d.id}">${cred ? t('btnEdit') : t('btnSetup')}</button></div></div>`;
+          }).join('')}
+        </div><div class="form-sec-foot">${t('footAutoUnlock')}</div></div>
         <div class="form-sec"><div class="form-sec-head">${t('secRelays')}</div><div class="form-group">
           ${state.relays.map(r => `<div class="form-row"><div style="min-width:0"><div class="form-row-title mono" style="font-size:13px">${escapeHtml(r.host)}</div><div class="form-row-sub" style="color:${r.primary ? 'var(--accent)' : 'var(--label-2)'}">${r.primary ? t('lblPrimary') : t('lblAutoSelect')} · ${r.rtt} ms</div></div><div style="display:flex;gap:6px"><button type="button" class="ios-btn bordered" data-relay-primary="${r.id}">${r.primary ? t('btnUnsetPrimary') : t('btnSetPrimary')}</button><button type="button" class="ios-btn destructive" style="padding:4px 9px" data-relay-del="${r.id}">×</button></div></div>`).join('')}
           <button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" id="btnSetAddRelay">+ ${t('btnAddRelay')}</button>
         </div><div class="form-sec-foot">${t('footRelays')}</div></div>
+        <div class="form-sec" id="secEasyTierBox"><div class="form-sec-head">${t('secEasyTier')}</div><div class="form-group">
+          <div class="form-row"><span class="form-row-title">${t('lblEtEnable')}</span><button type="button" class="ios-switch ${state.easytier.enabled ? 'on' : ''}" id="btnEtToggle"></button></div>
+          <div class="form-row"><span class="form-row-title">${t('lblEtRoom')}</span><input type="text" class="form-input mono" id="etRoomInp" placeholder="${t('etRoomPh')}" value="${escapeAttr(state.easytier.room)}"></div>
+          <div class="form-row"><span class="form-row-title">${t('lblEtPwd')}</span><div class="input-eye-wrap"><input type="${state.easytier.showPwd ? 'text' : 'password'}" class="form-input mono" id="etPwdInp" placeholder="${t('etPwdPh')}" value="${escapeAttr(state.easytier.password)}"><button type="button" class="input-eye-btn" id="btnEtEye" aria-label="Toggle Password">${state.easytier.showPwd ? '◉' : '○'}</button></div></div>
+          <button type="button" class="form-row" style="width:100%" id="btnEtNodes"><span class="form-row-title">${t('lblEtNodes')}</span><span style="color:var(--label-2);font-size:13px">${activeEtNodes} ›</span></button>
+          <div class="form-row" style="gap:8px;justify-content:flex-end"><button type="button" class="ios-btn neutral" id="btnEtScan">${t('btnEtScan')}</button><button type="button" class="ios-btn neutral" id="btnEtPaste">${t('btnEtPaste')}</button><button type="button" class="ios-btn prominent" id="btnEtSave">${t('btnSave')}</button></div>
+          ${state.easytier.feedback ? `<div class="form-row" style="color:var(--green);font-size:13px;font-weight:560">${escapeHtml(state.easytier.feedback)}</div>` : ''}
+        </div><div class="form-sec-foot">${t('footEasyTier')}</div></div>
         <div class="form-sec"><div class="form-sec-head">${t('secNet')}</div><div class="form-group">
           <div class="form-row"><div><div class="form-row-title">${t('lblNetCheck')}</div><div class="form-row-sub">${state.netStatus === 'running' ? t('netRunning') : state.netStatus === 'done' ? t('netDone') : t('netIdle')}</div></div><div style="display:flex;gap:6px;align-items:center">${state.netStatus === 'running' ? '<div class="scan-spinner" style="width:18px;height:18px"></div>' : ''}${state.netStatus === 'done' ? `<button type="button" class="ios-btn neutral" id="btnNetToggle">${state.netExpanded ? t('btnCollapse') : t('btnExpand')}</button>` : ''}${state.netStatus !== 'running' ? `<button type="button" class="ios-btn bordered" id="btnNetRun">${state.netStatus === 'done' ? t('btnRetest') : t('btnStartCheck')}</button>` : ''}</div></div>
-          ${state.netStatus === 'done' && state.netExpanded ? `${netRows.map(nr => `<div class="form-row"><div class="form-row-left"><span class="status-dot ${nr.ok === 'green' ? 'online' : 'attention'}"></span><div><div class="form-row-title" style="font-size:13.5px">${nr.title}</div><div class="form-row-sub">${nr.detail}</div></div></div><span class="tabnums" style="font-size:12.5px;color:var(--label-2)">${nr.val}</span></div>`).join('')}<button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" id="btnCopyNetReport">${t('btnCopyReport')}</button>` : ''}
+          ${state.netStatus === 'done' && state.netExpanded ? `${netRows.map(nr => `<div class="form-row"><div class="form-row-left"><span class="status-dot ${nr.ok === 'green' ? 'online' : 'attention'}"></span><div><div class="form-row-title" style="font-size:13.5px">${nr.title}</div><div class="form-row-sub">${nr.detail}</div></div></div><span class="tabnums" style="font-size:12.5px;color:var(--label-2)">${nr.val}</span></div>`).join('')}<button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" id="btnCopyAiCtx">${t('btnCopyAiCtx')}</button><button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" id="btnCopyNetReport">${t('btnCopyReport')}</button>` : ''}
         </div><div class="form-sec-foot">${t('footNet')}</div></div>
         <div class="form-sec"><div class="form-sec-head">${t('secAbout')}</div><div class="form-group">
-          <div class="form-row"><span class="form-row-title">${t('lblVersion')}</span><span class="tabnums" style="color:var(--label-2)">v0.6.0 (2601)</span></div>
-          <div class="form-row"><div><div class="form-row-title">${t('lblCheckUpdate')}</div><div class="form-row-sub">${state.updateStatus === 'checking' ? t('updChecking') : state.updateStatus === 'latest' ? t('updLatest') : t('updIdle')}</div></div><button type="button" class="ios-btn bordered" id="btnCheckUpd">${t('btnCheck')}</button></div>
+          <div class="form-row"><span class="form-row-title">${t('lblVersion')}</span><span class="tabnums" style="color:var(--label-2)">1.3.7 (1)</span></div>
+          <button type="button" class="form-row" style="width:100%" id="btnAboutReleaseNotes"><span class="form-row-title">${t('lblReleaseNotes')}</span><span style="color:var(--label-2);font-size:13px">v1.3.7 ›</span></button>
+          <div class="form-row"><div><div class="form-row-title">${t('lblCheckUpdate')}</div><div class="form-row-sub" style="color:${state.updateStatus === 'found' ? 'var(--accent)' : 'var(--label-2)'}">${updSub}</div></div><div style="display:flex;gap:6px">${state.updateStatus === 'found' ? `<button type="button" class="ios-btn neutral" id="btnUpdNotes">${t('btnNotes')}</button><button type="button" class="ios-btn prominent" id="btnUpdDownload">${t('btnDownload')}</button>` : `<button type="button" class="ios-btn bordered" id="btnCheckUpd">${t('btnCheck')}</button>`}</div></div>
         </div></div>`;
+    } else if (type === 'unlockEdit') {
+      const dev = state.devices.find(d => d.id === state.sheetTargetDevId) || getActiveDevice();
+      const d = state.unlockEditDraft;
+      const existing = dev && state.autoUnlock[dev.id];
+      left.textContent = t('btnBack'); title.textContent = t('unlockTitle', dev ? getDevDisplayName(dev) : ''); right.textContent = t('btnSave');
+      body.innerHTML = `
+        <div class="form-sec"><div class="form-group">
+          <div class="form-row"><div class="mon-seg" style="width:100%"><button type="button" style="flex:1" class="${d.type === 'pin' ? 'active' : ''}" data-ul-type="pin">${t('unlockTypePin')}</button><button type="button" style="flex:1" class="${d.type === 'pwd' ? 'active' : ''}" data-ul-type="pwd">${t('unlockTypePwd')}</button></div></div>
+          <div class="form-row"><span class="form-row-title">${d.type === 'pin' ? t('unlockTypePin') : t('unlockTypePwd')}</span><div class="input-eye-wrap"><input type="${d.showVal ? 'text' : 'password'}" class="form-input mono" id="ulValInp" placeholder="${d.type === 'pin' ? t('unlockPhPin') : t('unlockPhPwd')}" value="${escapeAttr(d.value)}"><button type="button" class="input-eye-btn" id="btnUlEye">${d.showVal ? '◉' : '○'}</button></div></div>
+          <div class="form-row"><span class="form-row-title">${t('lblAutoUnlockOnLock')}</span><button type="button" class="ios-switch ${d.auto ? 'on' : ''}" id="btnUlAuto"></button></div>
+        </div><div class="form-sec-foot">${t('footAutoUnlock')}</div></div>
+        ${existing ? `<div class="form-group"><button type="button" class="form-row" style="width:100%;justify-content:center;color:var(--red);font-weight:600" id="btnUlRemove">${t('btnRemoveCred')}</button></div>` : ''}`;
+    } else if (type === 'easytierNodes') {
+      left.textContent = t('btnBack'); title.textContent = t('etNodesTitle'); right.textContent = t('btnDone');
+      body.innerHTML = `
+        <div class="form-sec"><div class="form-sec-head">${t('etPresetHead')}</div><div class="form-group">
+          ${state.easytier.presets.map(p => `<div class="form-row"><div style="min-width:0"><div class="form-row-title">${state.lang === 'zh' ? p.nameZh : p.nameEn}</div><div class="form-row-sub mono" style="font-size:11.5px">${escapeHtml(p.url)}</div></div><button type="button" class="ios-switch ${p.on ? 'on' : ''}" data-et-preset="${p.id}"></button></div>`).join('')}
+        </div></div>
+        <div class="form-sec"><div class="form-sec-head">${t('etCustomHead')}</div><div class="form-group">
+          ${state.easytier.customNodes.map((u, idx) => `<div class="form-row"><span class="form-row-title mono" style="font-size:12.5px">${escapeHtml(u)}</span><button type="button" class="ios-btn destructive" style="padding:3px 8px" data-et-cdel="${idx}">×</button></div>`).join('')}
+          <div class="form-row" style="gap:8px"><input type="text" class="form-input mono" style="text-align:left" id="etCustomInp" placeholder="${t('etCustomPh')}"><button type="button" class="ios-btn bordered" id="btnEtAddCustom">${t('btnAdd')}</button></div>
+        </div></div>`;
+    } else if (type === 'touchFeedback') {
+      left.textContent = t('btnBack'); title.textContent = t('tfTitle'); right.textContent = t('btnDone');
+      const hLbls = t('tfHaptics');
+      const rows = [
+        { k: 'trackpad', lbl: t('tfRowTrackpad') },
+        { k: 'direct', lbl: t('tfRowDirect') },
+        { k: 'keys', lbl: t('tfRowKeys') },
+        { k: 'ui', lbl: t('tfRowUi') }
+      ];
+      body.innerHTML = `
+        <div class="form-sec"><div class="form-sec-head">${t('tfMatrixHead')}</div><div class="form-group">
+          ${rows.map(r => {
+            const ripOn = !!state.tf.ripple[r.k];
+            const hLvl = state.tf.haptic[r.k] || 0;
+            return `<div class="form-row"><span class="form-row-title">${r.lbl}</span><div style="display:flex;gap:6px"><button type="button" class="tf-pill ${ripOn ? 'on' : ''}" data-tf-rip="${r.k}">${t('tfRipple')}: ${ripOn ? 'ON' : 'OFF'}</button><button type="button" class="tf-pill ${hLvl > 0 ? 'haptic-' + hLvl : ''}" data-tf-hap="${r.k}">${t('tfHaptic')}: ${hLbls[hLvl]}</button></div></div>`;
+          }).join('')}
+        </div></div>
+        <div class="form-sec"><div class="form-sec-head">${t('tfControlsHead')}</div><div class="form-group">
+          <div class="form-row"><span class="form-row-title">${t('tfFloatScroll')}</span><button type="button" class="ios-switch ${state.tf.scrollWheel ? 'on' : ''}" data-tf-tog="scrollWheel"></button></div>
+          <div class="form-row"><span class="form-row-title">${t('tfPanWheel')}</span><button type="button" class="ios-switch ${state.tf.panWheel ? 'on' : ''}" data-tf-tog="panWheel"></button></div>
+          <div class="form-row"><span class="form-row-title">${t('tfThreeFingerKbd')}</span><button type="button" class="ios-switch ${state.tf.threeFingerKbd ? 'on' : ''}" data-tf-tog="threeFingerKbd"></button></div>
+          <div class="form-row"><span class="form-row-title">${t('tfAutoIme')}</span><button type="button" class="ios-switch ${state.tf.autoIme ? 'on' : ''}" data-tf-tog="autoIme"></button></div>
+        </div></div>
+        ${!isTfDefault() ? `<div class="form-group"><button type="button" class="form-row" style="width:100%;justify-content:center;color:var(--accent);font-weight:600" id="btnTfReset">${t('btnResetDefaults')}</button></div>` : ''}`;
+    } else if (type === 'sendFiles' || type === 'sendPhotos') {
+      const dev = state.devices.find(d => d.id === state.sheetTargetDevId) || getActiveDevice();
+      const isPhoto = type === 'sendPhotos';
+      left.textContent = t('btnCancel');
+      title.textContent = isPhoto ? t('sendPhotosTitle', getDevDisplayName(dev)) : t('sendFilesTitle', getDevDisplayName(dev));
+      right.textContent = t('btnStartSend');
+      body.innerHTML = `<div class="form-sec"><div class="form-group">${state.sendPickItems.map((it, idx) => `<button type="button" class="file-pick-row" data-fp-idx="${idx}"><div><div class="form-row-title">${escapeHtml(it.name)}</div><div class="form-row-sub tabnums">${escapeHtml(it.size)}</div></div><span class="file-pick-chk ${it.sel ? 'on' : ''}">${it.sel ? '✓' : ''}</span></button>`).join('')}</div><div class="form-sec-foot">${t('sendPickHint')}</div></div>`;
     } else if (type === 'add') {
       left.textContent = t('btnClose'); title.textContent = t('addDeviceTitle'); right.textContent = t('btnAdd');
-      body.innerHTML = `<div class="form-sec"><div class="form-group"><button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:600" id="btnOpenQr"><span>${t('scanQrBtn')}</span><svg class="ic" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="4" height="4"/><rect x="13" y="13" width="4" height="4"/></svg></button><div class="form-row" style="display:block;padding:0"><textarea class="form-textarea mono" id="addCodeInput" placeholder="${t('addCodePh')}"></textarea></div><div class="form-row"><span class="form-row-sub">rc1… / rcr1…</span><button type="button" class="ios-btn bordered" id="btnPasteSample">${t('btnPaste')}</button></div></div><div class="form-sec-foot">${t('addFooter')}</div></div>${state.addFeedback ? `<div class="form-group"><div class="form-row" style="color:${state.addFeedback.ok ? 'var(--green)' : 'var(--orange)'};font-weight:560"><span>${escapeHtml(state.addFeedback.msg)}</span></div></div>` : ''}`;
+      body.innerHTML = `<div class="form-sec"><div class="form-group"><button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:600" id="btnOpenQr"><span>${t('scanQrBtn')}</span><svg class="ic" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="4" height="4"/><rect x="13" y="13" width="4" height="4"/></svg></button><div class="form-row" style="display:block;padding:0"><textarea class="form-textarea mono" id="addCodeInput" placeholder="${t('addCodePh')}"></textarea></div><div class="form-row"><span class="form-row-sub">rc1… / rcr1… / rcet1:…</span><button type="button" class="ios-btn bordered" id="btnPasteSample">${t('btnPaste')}</button></div></div><div class="form-sec-foot">${t('addFooter')}</div></div>${state.addFeedback ? `<div class="form-group"><div class="form-row" style="color:${state.addFeedback.ok ? 'var(--green)' : 'var(--orange)'};font-weight:560"><span>${escapeHtml(state.addFeedback.msg)}</span></div></div>` : ''}`;
     } else if (type === 'qr') {
       left.textContent = t('btnBack'); title.textContent = t('scanQrTitle'); right.textContent = t('qrAlbum');
       body.innerHTML = `<div class="qr-stage"><div class="qr-mask"></div><div class="qr-guide"><div class="qr-laser"></div><button type="button" class="ios-btn prominent" id="btnQrSimDetect" style="font-size:12px">${t('qrSimTap')}</button></div><button type="button" class="qr-torch ${state.qrTorch ? 'on' : ''}" id="btnQrTorch"><svg class="ic" viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg></button></div><div class="form-sec-foot" style="text-align:center">${t('qrHint')}</div><div style="display:flex;gap:10px;justify-content:center"><button type="button" class="ios-btn bordered" id="btnQrAlbum">${t('qrAlbum')}</button><button type="button" class="ios-btn neutral" id="btnQrPaste">${t('qrPaste')}</button></div>`;
@@ -1697,7 +1981,7 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       left.textContent = t('btnCancel'); title.textContent = t('sendTextTitle', getDevDisplayName(dev)); right.textContent = t('btnSend');
       body.innerHTML = `<div class="form-group"><textarea class="form-textarea" id="sendTextInput" placeholder="${t('sendTextPh')}" style="min-height:140px"></textarea></div>`;
     } else if (type === 'monitors') {
-      title.textContent = t('hubManageMon'); body.innerHTML = renderMonitorSectionHtml();
+      title.textContent = t('hubManageMon'); body.innerHTML = renderMonitorSectionHtml(true);
     } else if (type === 'vdisp') {
       left.textContent = t('btnCancel'); title.textContent = t('vdispTitle'); right.textContent = t('vdispCreate');
       body.innerHTML = `<div class="form-sec"><div class="form-group"><div class="form-row"><div class="mon-seg" style="width:100%"><button type="button" style="flex:1" class="${state.vdispMode === 'follow' ? 'active' : ''}" data-vdmode="follow">${t('vdispFollow')}</button><button type="button" style="flex:1" class="${state.vdispMode === 'custom' ? 'active' : ''}" data-vdmode="custom">${t('vdispCustom')}</button></div></div><div class="form-row"><span class="form-row-title">${t('vdispRes')}</span><select class="form-select" id="vdResSel">${['1920x1080','2560x1440','2560x1600','3440x1440','3840x2160'].map(r => `<option value="${r}" ${state.vdispRes === r ? 'selected' : ''}>${r.replace('x','×')}</option>`).join('')}</select></div><div class="form-row"><span class="form-row-title">${t('vdispHz')}</span><select class="form-select" id="vdHzSel">${['60','90','120','144','165','240'].map(h => `<option value="${h}" ${state.vdispHz === h ? 'selected' : ''}>${h} Hz</option>`).join('')}</select></div></div></div>`;
@@ -1706,25 +1990,39 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       if (!dev) { closeSheet(); return; }
       const mon = dev.monitors.find(m => m.id === state.activeMonitorId) || dev.monitors[0];
       const pLabel = dev.path === 'lan' ? t('pathLan') : dev.path === 'relay' ? t('pathRelay') : t('pathDirect');
+      const lockForced = state.privacyOn;
+      const lockOn = lockForced || state.lockOnDisconnect;
       title.textContent = t('moreTitle');
       body.innerHTML = `
         <div class="form-group"><div class="form-row"><div><div class="form-row-title" style="font-weight:600">${escapeHtml(getDevDisplayName(dev))} · ${state.lang === 'zh' ? mon.title : mon.titleEn}</div><div class="form-row-sub tabnums">${mon.w}×${mon.h} · ${state.fpsOpt === 'auto' ? '120' : state.fpsOpt} fps · ${dev.rtt} ms · ${pLabel}</div></div>${state.privacyOn ? `<span class="privacy-pill">${t('privacyBadge')}</span>` : ''}</div></div>
-        ${renderMonitorSectionHtml()}
-        <div class="form-sec"><div class="form-sec-head">${t('secPrivacy')}</div><div class="form-group"><button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" id="btnTogglePrivacy"><span>${state.privacyOn ? t('btnPrivacyOff') : t('btnPrivacyOn')}</span>${state.privacyOn ? '<span>●</span>' : ''}</button><div class="form-row"><span class="form-row-title">${t('lblAutoPrivacy')}</span><button type="button" class="ios-switch ${state.autoPrivacy ? 'on' : ''}" data-tog="autoPrivacy"></button></div></div></div>
+        ${renderMonitorSectionHtml(true)}
+        <div class="form-sec"><div class="form-sec-head">${t('secPrivacy')}</div><div class="form-group">
+          <button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" id="btnTogglePrivacy"><span>${state.privacyOn ? t('btnPrivacyOff') : t('btnPrivacyOn')}</span>${state.privacyOn ? '<span>●</span>' : ''}</button>
+          <div class="form-row"><span class="form-row-title">${t('lblAutoPrivacy')}</span><button type="button" class="ios-switch ${state.autoPrivacy ? 'on' : ''}" data-tog="autoPrivacy"></button></div>
+          <div class="form-row"><span class="form-row-title">${t('lblLockOnDisc')}</span><button type="button" class="ios-switch ${lockOn ? 'on' : ''} ${lockForced ? 'disabled' : ''}" ${lockForced ? 'disabled' : 'data-tog="lockOnDisconnect"'}></button></div>
+          ${state.remoteLocked ? `<button type="button" class="form-row" style="width:100%;color:var(--orange);font-weight:600" id="btnMoreUnlockHost"><span>${t('btnUnlockHost')}</span></button>` : ''}
+        </div>${lockForced ? `<div class="form-sec-foot">${t('footPrivacyLock')}</div>` : ''}</div>
         <div class="form-group"><button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" id="btnTogglePip"><span>${state.pip ? t('btnPipOff') : t('btnPipOn')}</span></button></div>
         <div class="form-sec"><div class="form-sec-head">${t('secQuality')}</div><div class="form-group">
           <div class="form-row"><span class="form-row-title">${t('lblRes')}</span><select class="form-select" id="optResSel"><option value="auto" ${state.resOpt === 'auto' ? 'selected' : ''}>${t('optAuto')}</option><option value="native" ${state.resOpt === 'native' ? 'selected' : ''}>${t('optNative')}</option><option value="1440p" ${state.resOpt === '1440p' ? 'selected' : ''}>1440p</option><option value="1080p" ${state.resOpt === '1080p' ? 'selected' : ''}>1080p</option><option value="720p" ${state.resOpt === '720p' ? 'selected' : ''}>720p</option></select></div>
-          <div class="form-row"><span class="form-row-title">${t('lblFps')}</span><select class="form-select" id="optFpsSel"><option value="auto" ${state.fpsOpt === 'auto' ? 'selected' : ''}>${t('optAuto')}</option><option value="60" ${state.fpsOpt === '60' ? 'selected' : ''}>60 fps</option><option value="120" ${state.fpsOpt === '120' ? 'selected' : ''}>120 fps</option><option value="144" ${state.fpsOpt === '144' ? 'selected' : ''}>144 fps</option></select></div>
+          <div class="form-row"><span class="form-row-title">${t('lblFps')}</span><select class="form-select" id="optFpsSel"><option value="auto" ${state.fpsOpt === 'auto' ? 'selected' : ''}>${t('optAuto')}</option><option value="30" ${state.fpsOpt === '30' ? 'selected' : ''}>30 fps</option><option value="60" ${state.fpsOpt === '60' ? 'selected' : ''}>60 fps</option><option value="120" ${state.fpsOpt === '120' ? 'selected' : ''}>120 fps</option><option value="144" ${state.fpsOpt === '144' ? 'selected' : ''}>144 fps</option></select></div>
           <div class="form-row"><span class="form-row-title">${t('lblBitrate')}</span><select class="form-select" id="optBitSel"><option value="auto" ${state.bitrateOpt === 'auto' ? 'selected' : ''}>${t('optAuto')}</option><option value="10M" ${state.bitrateOpt === '10M' ? 'selected' : ''}>10M</option><option value="20M" ${state.bitrateOpt === '20M' ? 'selected' : ''}>20M</option><option value="40M" ${state.bitrateOpt === '40M' ? 'selected' : ''}>40M</option><option value="80M" ${state.bitrateOpt === '80M' ? 'selected' : ''}>80M</option></select></div>
         </div></div>
-        ${state.form === 'ipad' ? `<div class="form-group"><button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" id="btnLockMouse"><span>${t('btnLockMouse')}</span></button></div>` : ''}
+        <div class="form-group">
+          <button type="button" class="form-row" style="width:100%" id="btnOpenTouchFeedback"><span class="form-row-title">${t('lblTouchFeedback')}</span><span style="color:var(--label-2);font-size:13px">›</span></button>
+          ${state.form === 'ipad' ? `<button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" id="btnLockMouse"><span>${t('btnLockMouse')}</span></button>` : ''}
+        </div>
         <div class="form-sec"><div class="form-sec-head">${t('secSound')}</div><div class="form-group">
           <div class="form-row"><span class="form-row-title" style="min-width:74px">${t('lblVolLocal')}</span><input type="range" class="ios-slider" id="slVolLocal" min="0" max="100" value="${state.volLocal}"><span class="tabnums" style="min-width:34px;text-align:right;color:var(--label-2)" id="lblVolLocalVal">${state.volLocal}%</span></div>
           <div class="form-row"><span class="form-row-title">${t('lblLossless')}</span><button type="button" class="ios-switch ${state.losslessPcm ? 'on' : ''}" data-tog="losslessPcm"></button></div>
           <div class="form-row"><span class="form-row-title">${t('lblChannel')}</span><select class="form-select" id="optChSel"><option value="mono" ${state.audioChannel === 'mono' ? 'selected' : ''}>${t('optMono')}</option><option value="stereo" ${state.audioChannel === 'stereo' ? 'selected' : ''}>${t('optStereo')}</option></select></div>
           <div class="form-row"><span class="form-row-title" style="min-width:74px">${t('lblVolHost')}</span><input type="range" class="ios-slider" id="slVolHost" min="0" max="100" value="${state.volHost}"><span class="tabnums" style="min-width:34px;text-align:right;color:var(--label-2)" id="lblVolHostVal">${state.volHost}%</span></div>
         </div><div class="form-sec-foot">${state.losslessPcm ? 'PCM' : 'Opus'} · ${state.audioChannel === 'mono' ? t('optMono') : t('optStereo')} · 48 kHz</div></div>
-        <div class="form-sec"><div class="form-sec-head">${t('secClip')}</div><div class="form-group"><div class="form-row"><span class="form-row-title">${t('lblClipSync')}</span><button type="button" class="ios-switch ${state.clipSync ? 'on' : ''}" data-tog="clipSync"></button></div><div class="form-row"><span class="form-row-title">${t('btnSendClip')}</span><button type="button" class="ios-btn bordered" id="btnMoreSendClip">${t('btnPaste')}</button></div></div></div>
+        <div class="form-sec"><div class="form-sec-head">${t('secClip')}</div><div class="form-group">
+          <div class="form-row"><span class="form-row-title">${t('lblClipSync')}</span><button type="button" class="ios-switch ${state.clipSync ? 'on' : ''}" data-tog="clipSync"></button></div>
+          ${state.clipSync ? `<div class="form-row"><span class="form-row-title">${t('lblClipAuto')}</span><button type="button" class="ios-switch ${state.clipAutoSend ? 'on' : ''}" data-tog="clipAutoSend"></button></div>` : ''}
+          <div class="form-row"><span class="form-row-title">${t('btnSendClip')}</span><button type="button" class="ios-btn bordered" id="btnMoreSendClip">${t('btnPaste')}</button></div>
+        </div><div class="form-sec-foot">${state.clipSync ? t('clipStatusSynced') : t('clipStatusOff')}</div></div>
         <div class="form-group"><div class="form-row"><span class="form-row-title">${t('lblRelayOnly')}</span><button type="button" class="ios-switch ${state.relayOnly ? 'on' : ''}" data-tog="relayOnly"></button></div><div class="form-row"><span class="form-row-title">${t('lblShowHud')}</span><button type="button" class="ios-switch ${state.statsHud ? 'on' : ''}" data-tog="statsHud"></button></div><button type="button" class="form-row" style="width:100%;color:var(--accent);font-weight:560" id="btnMoreRotate"><span>${t('btnRotateScreen')}</span></button></div>
         <div class="form-group"><button type="button" class="form-row" style="width:100%;justify-content:center;color:var(--red);font-weight:600" id="btnMoreDisconnect"><span>${t('btnDisconnect')}</span></button></div>`;
     }
@@ -1739,14 +2037,40 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     if ($('setThemeSel')) $('setThemeSel').addEventListener('change', e => setTheme(e.target.value, true));
     if ($('setLangSel')) $('setLangSel').addEventListener('change', e => setLang(e.target.value, true));
     if ($('setTouchSel')) $('setTouchSel').addEventListener('change', e => { state.touchMode = e.target.value; updateTouchModeUI(); });
+    b.querySelectorAll('[data-unlock-auto]').forEach(sw => sw.addEventListener('click', () => { const c = state.autoUnlock[sw.dataset.unlockAuto]; if (c) { c.auto = !c.auto; renderSheet(); } }));
+    b.querySelectorAll('[data-unlock-edit]').forEach(btn => btn.addEventListener('click', () => {
+      const id = btn.dataset.unlockEdit, existing = state.autoUnlock[id];
+      state.unlockEditDraft = existing ? { ...existing, showVal: false } : { type: 'pin', value: '', auto: true, showVal: false };
+      openSheet('unlockEdit', id, 'settings');
+    }));
+    b.querySelectorAll('[data-ul-type]').forEach(btn => btn.addEventListener('click', () => { state.unlockEditDraft.type = btn.dataset.ulType; renderSheet(); }));
+    if ($('ulValInp')) $('ulValInp').addEventListener('input', e => { state.unlockEditDraft.value = e.target.value; });
+    if ($('btnUlEye')) $('btnUlEye').addEventListener('click', () => { state.unlockEditDraft.showVal = !state.unlockEditDraft.showVal; renderSheet(); });
+    if ($('btnUlAuto')) $('btnUlAuto').addEventListener('click', () => { state.unlockEditDraft.auto = !state.unlockEditDraft.auto; renderSheet(); });
+    if ($('btnUlRemove')) $('btnUlRemove').addEventListener('click', () => { delete state.autoUnlock[state.sheetTargetDevId]; openSheet('settings'); });
     b.querySelectorAll('[data-relay-primary]').forEach(btn => btn.addEventListener('click', () => { const id = btn.dataset.relayPrimary, cur = state.relays.find(r => r.id === id); if (!cur) return; const next = !cur.primary; state.relays.forEach(r => { r.primary = r.id === id ? next : false; }); renderSheet(); }));
     b.querySelectorAll('[data-relay-del]').forEach(btn => btn.addEventListener('click', () => { state.relays = state.relays.filter(r => r.id !== btn.dataset.relayDel); renderSheet(); }));
     if ($('btnSetAddRelay')) $('btnSetAddRelay').addEventListener('click', () => openSheet('add'));
+    if ($('btnEtToggle')) $('btnEtToggle').addEventListener('click', () => { state.easytier.enabled = !state.easytier.enabled; state.easytier.feedback = null; renderSheet(); });
+    if ($('etRoomInp')) $('etRoomInp').addEventListener('input', e => { state.easytier.room = e.target.value; });
+    if ($('etPwdInp')) $('etPwdInp').addEventListener('input', e => { state.easytier.password = e.target.value; });
+    if ($('btnEtEye')) $('btnEtEye').addEventListener('click', () => { state.easytier.showPwd = !state.easytier.showPwd; renderSheet(); });
+    if ($('btnEtNodes')) $('btnEtNodes').addEventListener('click', () => openSheet('easytierNodes', null, 'settings'));
+    if ($('btnEtScan')) $('btnEtScan').addEventListener('click', () => { state.qrContext = 'easytier'; openSheet('qr', null, 'settings'); });
+    if ($('btnEtPaste')) $('btnEtPaste').addEventListener('click', () => { state.easytier.enabled = true; state.easytier.room = 'studio-mesh-2026'; state.easytier.password = 'rcet-demo-key'; state.easytier.feedback = t('toastEtPasted'); renderSheet(); showToast(t('toastEtPasted')); });
+    if ($('btnEtSave')) $('btnEtSave').addEventListener('click', () => { state.easytier.feedback = t('toastEtSaved'); renderSheet(); showToast(t('toastEtSaved')); });
+    b.querySelectorAll('[data-et-preset]').forEach(sw => sw.addEventListener('click', () => { const p = state.easytier.presets.find(x => x.id === sw.dataset.etPreset); if (p) { p.on = !p.on; renderSheet(); } }));
+    b.querySelectorAll('[data-et-cdel]').forEach(btn => btn.addEventListener('click', () => { state.easytier.customNodes.splice(Number(btn.dataset.etCdel), 1); renderSheet(); }));
+    if ($('btnEtAddCustom')) $('btnEtAddCustom').addEventListener('click', () => { const v = ($('etCustomInp')?.value || '').trim(); if (v && (v.startsWith('tcp://') || v.startsWith('udp://'))) { state.easytier.customNodes.push(v); renderSheet(); } else { showToast('tcp://host:11010'); } });
     if ($('btnNetRun')) $('btnNetRun').addEventListener('click', () => { state.netStatus = 'running'; renderSheet(); setTimeout(() => { state.netStatus = 'done'; state.netExpanded = true; if (state.activeSheet === 'settings') renderSheet(); }, 2200); });
     if ($('btnNetToggle')) $('btnNetToggle').addEventListener('click', () => { state.netExpanded = !state.netExpanded; renderSheet(); });
+    if ($('btnCopyAiCtx')) $('btnCopyAiCtx').addEventListener('click', () => { $('btnCopyAiCtx').textContent = t('btnCopied'); showToast(t('toastCopied')); setTimeout(() => { if ($('btnCopyAiCtx')) $('btnCopyAiCtx').textContent = t('btnCopyAiCtx'); }, 1600); });
     if ($('btnCopyNetReport')) $('btnCopyNetReport').addEventListener('click', () => { $('btnCopyNetReport').textContent = t('btnCopied'); showToast(t('toastCopied')); setTimeout(() => { if ($('btnCopyNetReport')) $('btnCopyNetReport').textContent = t('btnCopyReport'); }, 1600); });
-    if ($('btnCheckUpd')) $('btnCheckUpd').addEventListener('click', () => { state.updateStatus = 'checking'; renderSheet(); setTimeout(() => { state.updateStatus = 'latest'; if (state.activeSheet === 'settings') renderSheet(); }, 1100); });
-    if ($('btnOpenQr')) $('btnOpenQr').addEventListener('click', () => openSheet('qr'));
+    if ($('btnAboutReleaseNotes')) $('btnAboutReleaseNotes').addEventListener('click', () => openReleaseNotes('current'));
+    if ($('btnCheckUpd')) $('btnCheckUpd').addEventListener('click', () => { state.updateStatus = 'checking'; renderSheet(); setTimeout(() => { state.updateStatus = 'found'; if (state.activeSheet === 'settings') renderSheet(); }, 900); });
+    if ($('btnUpdNotes')) $('btnUpdNotes').addEventListener('click', () => openReleaseNotes('availableUpdate'));
+    if ($('btnUpdDownload')) $('btnUpdDownload').addEventListener('click', () => showToast('GitHub Releases · v1.3.8'));
+    if ($('btnOpenQr')) $('btnOpenQr').addEventListener('click', () => { state.qrContext = 'add'; openSheet('qr', null, 'add'); });
     if ($('btnPasteSample')) $('btnPasteSample').addEventListener('click', () => { if ($('addCodeInput')) $('addCodeInput').value = 'rc1q9x7k2m8v4p6n3w5z8j2h7c4d9f6g3t5y8u2i4o7p9'; });
     if ($('btnQrTorch')) $('btnQrTorch').addEventListener('click', () => { state.qrTorch = !state.qrTorch; renderSheet(); });
     if ($('btnQrPaste')) $('btnQrPaste').addEventListener('click', () => openSheet('add'));
@@ -1754,12 +2078,23 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     if ($('btnQrSimDetect')) $('btnQrSimDetect').addEventListener('click', () => completeQrAdd('Office-Desktop'));
     b.querySelectorAll('[data-sheet-mon]').forEach(btn => btn.addEventListener('click', () => { state.activeMonitorId = btn.dataset.sheetMon; renderHub(); renderSheet(); updateDynamicIsland(); }));
     b.querySelectorAll('[data-del-vmon]').forEach(btn => btn.addEventListener('click', () => { const dev = getActiveDevice(); if (!dev) return; dev.monitors = dev.monitors.filter(m => m.id !== btn.dataset.delVmon); if (!dev.monitors.some(m => m.id === state.activeMonitorId) && dev.monitors[0]) state.activeMonitorId = dev.monitors[0].id; renderHub(); renderSheet(); }));
+    b.querySelectorAll('[data-dpi-scale]').forEach(btn => btn.addEventListener('click', () => { state.displayScale = btn.dataset.dpiScale; renderSheet(); showToast(`${t('lblDisplayScale')}: ${state.displayScale === 'default' ? t('scaleDefault') : state.displayScale + '%'}`); }));
     b.querySelectorAll('[data-open-vdisp]').forEach(btn => btn.addEventListener('click', () => openSheet('vdisp')));
     b.querySelectorAll('[data-vdmode]').forEach(btn => btn.addEventListener('click', () => { state.vdispMode = btn.dataset.vdmode; renderSheet(); }));
     if ($('vdResSel')) $('vdResSel').addEventListener('change', e => { state.vdispRes = e.target.value; });
     if ($('vdHzSel')) $('vdHzSel').addEventListener('change', e => { state.vdispHz = e.target.value; });
     if ($('btnTogglePrivacy')) $('btnTogglePrivacy').addEventListener('click', () => { state.privacyOn = !state.privacyOn; renderHub(); renderRemoteDesktop(); renderSheet(); });
+    if ($('btnMoreUnlockHost')) $('btnMoreUnlockHost').addEventListener('click', () => { state.remoteLocked = false; $('connectingOverlay').classList.remove('open'); renderSheet(); showToast(t('toastUnlocked')); });
     if ($('btnTogglePip')) $('btnTogglePip').addEventListener('click', () => { closeSheet(); togglePip(!state.pip); });
+    if ($('btnOpenTouchFeedback')) $('btnOpenTouchFeedback').addEventListener('click', () => openSheet('touchFeedback', null, 'more'));
+    b.querySelectorAll('[data-tf-rip]').forEach(btn => btn.addEventListener('click', () => { const k = btn.dataset.tfRip; state.tf.ripple[k] = !state.tf.ripple[k]; renderSheet(); }));
+    b.querySelectorAll('[data-tf-hap]').forEach(btn => btn.addEventListener('click', () => { const k = btn.dataset.tfHap; state.tf.haptic[k] = ((state.tf.haptic[k] || 0) + 1) % 4; renderSheet(); }));
+    b.querySelectorAll('[data-tf-tog]').forEach(sw => sw.addEventListener('click', () => { const k = sw.dataset.tfTog; state.tf[k] = !state.tf[k]; applyZoomTransform(); renderSheet(); }));
+    if ($('btnTfReset')) $('btnTfReset').addEventListener('click', () => {
+      state.tf = { ripple: { trackpad: true, direct: true, keys: true, ui: false }, haptic: { trackpad: 1, direct: 2, keys: 1, ui: 1 }, scrollWheel: true, panWheel: true, threeFingerKbd: true, autoIme: true };
+      applyZoomTransform(); renderSheet(); showToast(t('toastResetDefaults'));
+    });
+    b.querySelectorAll('[data-fp-idx]').forEach(btn => btn.addEventListener('click', () => { const it = state.sendPickItems[Number(btn.dataset.fpIdx)]; if (it) { it.sel = !it.sel; renderSheet(); } }));
     if ($('optResSel')) $('optResSel').addEventListener('change', e => { state.resOpt = e.target.value; });
     if ($('optFpsSel')) $('optFpsSel').addEventListener('change', e => { state.fpsOpt = e.target.value; updateStatsHud(); updateDynamicIsland(); });
     if ($('optBitSel')) $('optBitSel').addEventListener('change', e => { state.bitrateOpt = e.target.value; });
@@ -1773,6 +2108,16 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
   }
 
   function completeQrAdd(name) {
+    if (state.qrContext === 'easytier') {
+      state.qrContext = 'add';
+      state.easytier.enabled = true;
+      state.easytier.room = 'studio-mesh-qr';
+      state.easytier.password = 'rcet-qr-2026';
+      state.easytier.feedback = t('toastEtPasted');
+      openSheet('settings');
+      showToast(t('toastEtPasted'));
+      return;
+    }
     if (!state.devices.some(d => d.name === name)) {
       state.devices.unshift({ id: 'dev-' + Date.now(), name, alias: '', os: 'win', icon: 'desktop', status: 'online', path: 'direct', rtt: 11, remembered: true, ask: 'none', monitors: [{ id: 'm1', title: '主屏 1', titleEn: 'Display 1', short: '1440p', w: 2560, h: 1440, hz: 144, virtual: false }] });
     }
@@ -2256,7 +2601,21 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     const d = state.devices.find(x => x.id === id);
     closeContextMenu();
     if (!d) return;
-    if (act === 'files' || act === 'photos') showToast(t('toastFileSent'));
+    if (act === 'files') {
+      state.sendPickItems = [
+        { name: 'design-spec-v1.3.7.pdf', size: '3.2 MB', sel: true },
+        { name: 'crash-trace.log', size: '420 KB', sel: true },
+        { name: 'easytier-config.toml', size: '4 KB', sel: false }
+      ];
+      openSheet('sendFiles', id);
+    } else if (act === 'photos') {
+      state.sendPickItems = [
+        { name: 'IMG_4021.HEIC', size: '2.8 MB', sel: true },
+        { name: 'ScreenRecording_iPad.mov', size: '18.4 MB', sel: true },
+        { name: 'IMG_4025.PNG', size: '1.1 MB', sel: false }
+      ];
+      openSheet('sendPhotos', id);
+    }
     else if (act === 'text') openSheet('sendText', id);
     else if (act === 'rename') openRenameAlert(id);
     else if (act === 'remember') { d.status = 'askOut'; d.ask = 'out'; renderDevices(); }
@@ -2409,21 +2768,28 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     if (pb) { pb.status = 'online'; pb.remembered = true; pb.ask = 'none'; }
     renderDevices(); showToast(t('chipRemembered'));
   });
+  $('btnConnUnlock').addEventListener('click', () => { state.remoteLocked = false; $('connectingOverlay').classList.remove('open'); showToast(t('toastUnlocked')); });
   $('btnConnRetry').addEventListener('click', () => { $('connectingOverlay').classList.remove('open'); showToast(t('stOnline')); });
   $('btnConnBack').addEventListener('click', disconnectSession);
+  $('rnBackdrop').addEventListener('click', e => { if (e.target === $('rnBackdrop')) closeReleaseNotes(); });
 
   // Sheet Nav Buttons
   $('sheetBackdrop').addEventListener('click', e => { if (e.target === $('sheetBackdrop')) closeSheet(); });
   $('alertBackdrop').addEventListener('click', e => { if (e.target === $('alertBackdrop')) closeAlert(); });
   $('sheetLeftBtn').addEventListener('click', () => {
-    if (state.activeSheet === 'qr') openSheet('add');
+    if (state.sheetBackTarget) openSheet(state.sheetBackTarget);
+    else if (state.activeSheet === 'qr') openSheet('add');
     else closeSheet();
   });
   $('sheetRightBtn').addEventListener('click', () => {
     if (state.activeSheet === 'add') {
       const val = ($('addCodeInput')?.value || '').trim();
-      if (!val) { state.addFeedback = { ok: false, msg: state.lang === 'zh' ? '请先粘贴 rc1… 或 rcr1… 配对码' : 'Paste an rc1… or rcr1… code first' }; renderSheet(); return; }
-      if (val.startsWith('rcr1')) {
+      if (!val) { state.addFeedback = { ok: false, msg: state.lang === 'zh' ? '请先粘贴 rc1…、rcr1… 或 rcet1:… 配对码' : 'Paste an rc1…, rcr1…, or rcet1:… code first' }; renderSheet(); return; }
+      if (val.startsWith('rcet1:')) {
+        state.easytier.enabled = true;
+        state.easytier.room = val.slice(6).split(':')[0] || 'easytier-room';
+        state.addFeedback = { ok: true, msg: t('toastEtPasted') };
+      } else if (val.startsWith('rcr1')) {
         state.relays.push({ id: 'r-' + Date.now(), host: 'custom-relay.local', primary: false, rtt: 19 });
         state.addFeedback = { ok: true, msg: state.lang === 'zh' ? '已添加自建中转服务器' : 'Self-hosted relay added' };
       } else {
@@ -2435,6 +2801,21 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       setTimeout(() => { if (state.activeSheet === 'add') closeSheet(); }, 800);
     } else if (state.activeSheet === 'qr') {
       completeQrAdd('ROG-Zephyrus');
+    } else if (state.activeSheet === 'unlockEdit') {
+      const d = state.unlockEditDraft;
+      if (state.sheetTargetDevId && d.value.trim()) {
+        state.autoUnlock[state.sheetTargetDevId] = { type: d.type, value: d.value.trim(), auto: !!d.auto };
+      }
+      openSheet('settings');
+    } else if (state.activeSheet === 'sendFiles' || state.activeSheet === 'sendPhotos') {
+      const picked = state.sendPickItems.filter(it => it.sel);
+      if (!picked.length) { closeSheet(); return; }
+      const dev = state.devices.find(d => d.id === state.sheetTargetDevId) || getActiveDevice();
+      const offer = { id: 'of-' + Date.now(), from: `→ ${getDevDisplayName(dev)}`, count: picked.length, size: picked.map(x => x.size).join(' + '), names: picked.map(x => x.name).join(', '), receiving: true, progress: 22, _iv: null };
+      state.inboxOffers.unshift(offer);
+      closeSheet();
+      startOfferTransfer(offer);
+      showToast(t('toastSendingFiles', picked.length));
     } else if (state.activeSheet === 'sendText') {
       const txt = ($('sendTextInput')?.value || '').trim();
       if (txt) { typeIntoRemote(txt + '\n'); showToast(t('toastSentText')); }
@@ -2448,6 +2829,8 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       dev.monitors.push(nm); state.activeMonitorId = nm.id;
       renderHub(); updateDynamicIsland(); closeSheet();
       showToast(`${state.lang === 'zh' ? nm.title : nm.titleEn} · ${w}×${h}`);
+    } else if (state.sheetBackTarget) {
+      openSheet(state.sheetBackTarget);
     } else {
       closeSheet();
     }
@@ -2455,12 +2838,13 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
 
   // ==================== Guided Tour ====================
   const TOUR_STEPS = [
-    { zh: ['iOS 26 液态玻璃大厅', '点击在线设备卡片进入多窗口总览，或点右上角 + 扫码配对与配置自建中转。'], en: ['iOS 26 Liquid Glass Lobby', 'Tap an online device card to open the Hub, or tap + to scan QR pairing codes and relays.'], run: () => { closeSheet(); disconnectSession(); } },
-    { zh: ['Hub 桌面预览与 Mission Control', '上方实时预览桌面，下方窗口卡片点一次选中、点两次全屏；底部悬浮玻璃 Dock 一键筛选应用。'], en: ['Hub Live Preview & Mission Control', 'Tap a window card once to focus and twice to enter fullscreen; filter apps from the floating glass Dock.'], run: () => { closeSheet(); connectToDevice('peter-ws', false); } },
-    { zh: ['全屏远程桌面与双模式触控', '顶部 5 键液态玻璃工具栏（2.4 秒自动变淡），支持触控板/直触切换、缩放 PanWheel 与右下角 ScrollWheel。'], en: ['Fullscreen Session & Dual Touch Modes', 'Top 5-control Liquid Glass toolbar auto-dims after 2.4s, with Trackpad/Direct toggle, PanWheel and ScrollWheel.'], run: () => { closeSheet(); connectToDevice('peter-ws', true); state.keybarOpen = false; renderKeyBar(); } },
-    { zh: ['自适应 KeyBar 与 6 行全键盘', '支持 Windows / Mac 专属快捷键簇、粘滞修饰键（单击武装 / 双击锁定）与实时打字到远程窗口。'], en: ['Adaptive KeyBar & 6-Row Keyboard', 'Windows & Mac shortcut clusters, sticky modifiers (tap to arm, double-tap to lock), and live typing into remote apps.'], run: () => { connectToDevice('peter-ws', true); state.keybarOpen = true; state.pcKbdOpen = true; renderKeyBar(); } },
-    { zh: ['画中画（PiP）与灵动岛实时活动', '退出全屏仍可通过可拖拽画中画悬浮窗与灵动岛 Live Activity 查看实时帧率与延迟。'], en: ['Picture in Picture & Dynamic Island', 'Keep monitoring your desktop in a draggable PiP window and expandable Dynamic Island Live Activity.'], run: () => { state.keybarOpen = false; renderKeyBar(); togglePip(true); } },
-    { zh: ['设置、自建中转与网络诊断', '8 个分组设置项：自定义中转首选、只读网络体检（NAT/IPv6/mDNS/中转延迟）与剪贴板双向同步。'], en: ['Settings, Relays & Network Doctor', 'All 8 settings sections including primary relay selection, read-only network diagnostics, and clipboard sync.'], run: () => { togglePip(false); openSheet('settings'); } }
+    { zh: ['iOS 26 液态玻璃大厅 (v1.3.7)', '点击在线设备卡片进入多窗口总览，或点右上角 + 扫码添加电脑、自建中转或 EasyTier 房间码。'], en: ['iOS 26 Liquid Glass Lobby (v1.3.7)', 'Tap an online device card to open the Hub, or tap + to scan pairing, relay, or EasyTier room codes.'], run: () => { closeReleaseNotes(); closeSheet(); disconnectSession(); } },
+    { zh: ['Hub 桌面预览与 Mission Control', '上方实时预览桌面，下方窗口卡片点一次选中、点两次全屏；底部悬浮玻璃 Dock 一键筛选应用。'], en: ['Hub Live Preview & Mission Control', 'Tap a window card once to focus and twice to enter fullscreen; filter apps from the floating glass Dock.'], run: () => { closeReleaseNotes(); closeSheet(); connectToDevice('peter-ws', false); } },
+    { zh: ['全屏桌面、显示缩放与触控反馈', '顶部 5 键液态玻璃工具栏支持触控板/直触切换；更多选项内含显示缩放（100%–200%）与 4×2 触控波纹/震动矩阵。'], en: ['Fullscreen, Display Scale & Touch Feedback', 'Top 5-control Liquid Glass toolbar with Trackpad/Direct toggle, plus Display Scale (100%–200%) and 4×2 Ripple/Haptic matrix in More Options.'], run: () => { closeReleaseNotes(); closeSheet(); connectToDevice('peter-ws', true); state.keybarOpen = false; renderKeyBar(); } },
+    { zh: ['自适应 KeyBar 与 6 行全键盘', '支持 Windows / Mac 专属快捷键簇、粘滞修饰键（单击武装 / 双击锁定）与点击输入框自动弹出键盘。'], en: ['Adaptive KeyBar & 6-Row Keyboard', 'Windows & Mac shortcut clusters, sticky modifiers (tap to arm, double-tap to lock), and Auto-IME on input focus.'], run: () => { closeReleaseNotes(); connectToDevice('peter-ws', true); state.keybarOpen = true; state.pcKbdOpen = true; renderKeyBar(); } },
+    { zh: ['画中画（PiP）与灵动岛实时活动', '退出全屏仍可通过可拖拽画中画悬浮窗与灵动岛 Live Activity 查看实时帧率与延迟。'], en: ['Picture in Picture & Dynamic Island', 'Keep monitoring your desktop in a draggable PiP window and expandable Dynamic Island Live Activity.'], run: () => { closeReleaseNotes(); state.keybarOpen = false; renderKeyBar(); togglePip(true); } },
+    { zh: ['内置 EasyTier 组网与自动解锁', 'v1.3.7 直接内置 EasyTier 核心（含 4 个公共节点预设与扫码导入）以及 Auto-Unlock 钥匙串自动解锁。'], en: ['Built-in EasyTier Mesh & Auto-Unlock', 'v1.3.7 bundles EasyTier natively (with 4 public node presets & QR import) plus Keychain Auto-Unlock.'], run: () => { closeReleaseNotes(); togglePip(false); openSheet('settings'); setTimeout(() => { const el = $('secEasyTierBox'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 80); } },
+    { zh: ['更新日志弹窗与版本检查', '版本升级后自动弹出精简更新日志，设置 → 关于中可随时回看或检查新版本日志。'], en: ['Release Notes Popup & Update Check', 'Quiet post-update release notes popup on upgrade, always accessible from Settings → About.'], run: () => { closeSheet(); openReleaseNotes('postUpdate'); } }
   ];
 
   function startTour() { state.tourActive = true; state.tourIndex = 0; $('tourOverlay').classList.add('open'); renderTourStep(); postParent({ rc: 'tour-state', active: true }); }
@@ -2500,21 +2884,34 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
         $('rbSub').textContent = t('rbSub');
         $('rememberBanner').classList.add('show');
       }
+    } else if (action === 'easytier') {
+      closeReleaseNotes();
+      openSheet('settings');
+      setTimeout(() => { const el = $('secEasyTierBox'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 80);
+    } else if (action === 'release-notes') {
+      closeSheet();
+      openReleaseNotes('postUpdate');
+    } else if (action === 'locked') {
+      closeReleaseNotes(); closeSheet();
+      if (state.layer === 'devices') connectToDevice(state.activeDeviceId, true);
+      showConnOverlay('locked');
     } else if (action === 'drop') {
       if (state.layer === 'devices') connectToDevice(state.activeDeviceId, true);
-      $('connTitle').textContent = t('connLostTitle');
-      $('connSub').textContent = t('connLostSub');
-      $('connectingOverlay').classList.add('open');
+      showConnOverlay('lost');
     } else if (action === 'empty') {
       state.empty = !state.empty; setLayer('devices'); renderDevices(); emitState();
     } else if (action === 'back') {
-      if (state.activeSheet) closeSheet();
+      if (state.rnMode) closeReleaseNotes();
+      else if (state.sheetBackTarget) openSheet(state.sheetBackTarget);
+      else if (state.activeSheet) closeSheet();
       else if (state.layer === 'fullscreen') setLayer('hub');
       else if (state.layer === 'hub') disconnectSession();
     } else if (action === 'reset') {
-      closeSheet(); closeAlert(); closeContextMenu(); stopTour();
+      closeReleaseNotes(); closeSheet(); closeAlert(); closeContextMenu(); stopTour();
       state.empty = false; state.devices = makeDefaultDevices(); state.activeDeviceId = 'peter-ws';
-      state.privacyOn = false; state.pip = false; state.pencilMode = false; state.zoom = 1.0; state.panX = 0; state.panY = 0;
+      state.privacyOn = false; state.lockOnDisconnect = false; state.remoteLocked = false;
+      state.pip = false; state.pencilMode = false; state.zoom = 1.0; state.panX = 0; state.panY = 0;
+      state.displayScale = 'default'; state.updateStatus = 'idle';
       disconnectSession();
     }
   }

@@ -110,7 +110,22 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Build RcCore.xcframework (Rust engine)
+      - name: Checkout EasyTier core
+        uses: actions/checkout@v4
+        with:
+          repository: Peteroooooooo/rc-easytier-plugin
+          ref: d40da93284aceb21f227b778691faa5fad124e4d
+          path: .easytier-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-easytier
+          workspaces: .easytier-src -> target
+          cache-on-failure: true
+
+      - name: Build RcCore & RcEasyTier xcframeworks (Rust engine)
+        env:
+          RC_EASYTIER_DIR: ${{ github.workspace }}/.easytier-src
         run: bash apps/rc-ios/scripts/build-core.sh
 
       - name: Build unsigned IPA

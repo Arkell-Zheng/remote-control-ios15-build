@@ -134,7 +134,7 @@ struct PairingScannerSheet: View {
     private var scannerHint: String {
         if let photoError { return photoError }
         if cameraState == .interrupted { return "相机暂时不可用，恢复后会继续扫描。" }
-        if unrelated { return "这不是连接码或中转码，请扫描电脑上的配对二维码。" }
+        if unrelated { return "这不是连接码、中转码或 EasyTier 房间码，请扫描电脑上的二维码。" }
         return "将电脑上的配对二维码放入框内，或从相册选择截图。"
     }
 
@@ -157,7 +157,7 @@ struct PairingScannerSheet: View {
                 onCode(code)
             case .unrelated:
                 unrelated = true
-                photoError = "图片中的二维码不是连接码或中转码。"
+                photoError = "图片中的二维码不是连接码、中转码或 EasyTier 房间码。"
             case nil:
                 photoError = "未在图片中识别到二维码，请换一张清晰截图或直接粘贴连接码。"
             }

@@ -191,6 +191,17 @@ final class RcBridge {
         return try? JSONDecoder().decode(PasteResponse.self, from: Data(json.utf8))
     }
 
+    func decodeRoom(_ code: String) -> EasyTierRoom? {
+        let json = RcBridge.take(rc_decode_room(code))
+        guard !json.isEmpty else { return nil }
+        return try? JSONDecoder().decode(EasyTierRoom.self, from: Data(json.utf8))
+    }
+
+    @discardableResult
+    func setEasyTier(_ code: String) -> Bool {
+        rc_set_easytier(code)
+    }
+
     /// Returns an error text, or nil on success.
     func connect(id: String, fitW: Int, fitH: Int, fps: Int, relayOnly: Bool,
                  screenW: Int = 1920, screenH: Int = 1080, screenHz: Int = 60,

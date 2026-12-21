@@ -733,6 +733,35 @@ pub unsafe extern "C" fn rc_paste_code(text: *const c_char) -> *mut c_char {
     })
 }
 
+/// Decodes an EasyTier room code (`rcet1:…`) into JSON `{"n":str,"s":str,"p":[str]}`.
+/// Returns an empty string if the code is invalid.
+///
+/// # Safety
+/// `code` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_decode_room(code: *const c_char) -> *mut c_char {
+    ffi(|| out(""), || {
+        let code = unsafe { rstr(code) };
+        let json = rc_mobile::easytier_plugin::decode_room(&code)
+            .ok()
+            .and_then(|r| serde_json::to_string(&r).ok())
+            .unwrap_or_default();
+        out(&json)
+    })
+}
+
+/// Sets or clears (when empty) the built-in EasyTier room code (`rcet1:…`).
+///
+/// # Safety
+/// `code` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_easytier(code: *const c_char) -> bool {
+    ffi(|| false, || {
+        let code = unsafe { rstr(code) };
+        get_engine().is_some_and(|eng| eng.set_easytier(&code).is_ok())
+    })
+}
+
 /// Returns an empty string on success, otherwise the error text.
 ///
 /// # Safety

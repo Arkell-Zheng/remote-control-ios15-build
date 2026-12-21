@@ -143,17 +143,78 @@ mod native {
         }
     }
 }
-#[cfg(target_os = "android")]
+#[cfg(target_os = "ios")]
+mod native {
+    use super::*;
+    use std::ffi::{CStr, CString, c_char};
+
+    unsafe extern "C" {
+        fn rc_et_start(config_json: *const c_char) -> i32;
+        fn rc_et_stop() -> i32;
+        fn rc_et_ensure_forward(name: *const c_char) -> i32;
+        fn rc_et_status_json() -> *mut c_char;
+        fn rc_et_free_string(p: *mut c_char);
+    }
+
+    pub struct Api;
+    static API: Api = Api;
+
+    impl Api {
+        pub fn load(_: &Path) -> Result<&'static Self> {
+            Ok(&API)
+        }
+
+        pub fn start(&self, cfg: &str) -> Result<()> {
+            let cfg = CString::new(cfg)?;
+            let r = unsafe { rc_et_start(cfg.as_ptr()) };
+            ensure!(r == 0, "EasyTier start failed ({r})");
+            let val = self.status_value()?;
+            ensure!(val["running"].as_bool() == Some(true), "EasyTier is not running");
+            Ok(())
+        }
+
+        pub fn ensure_forward(&self, target: &str) -> Result<u16> {
+            let hostname = CString::new(target)?;
+            let port = unsafe { rc_et_ensure_forward(hostname.as_ptr()) };
+            ensure!((1..=65535).contains(&port), "EasyTier forward failed");
+            Ok(port as u16)
+        }
+
+        pub fn status_peers(&self, me: EndpointId) -> Result<Vec<EndpointId>> {
+            let val = self.status_value()?;
+            parse_status_peers(&val, me)
+        }
+
+        fn status_value(&self) -> Result<serde_json::Value> {
+            let status = unsafe { rc_et_status_json() };
+            ensure!(!status.is_null(), "EasyTier status unavailable");
+            let parsed = unsafe {
+                let json = serde_json::from_slice::<serde_json::Value>(CStr::from_ptr(status).to_bytes());
+                rc_et_free_string(status);
+                json
+            };
+            Ok(parsed?)
+        }
+
+        pub fn stop(&self) -> Result<()> {
+            let r = unsafe { rc_et_stop() };
+            ensure!(r == 0, "EasyTier stop failed ({r})");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub use native::Api;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub struct Api;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl Api {
-    pub fn load(_: &Path) -> Result<&'static Self> { anyhow::bail!("Android plugin unavailable") }
-    pub fn start(&self, _: &str) -> Result<()> { anyhow::bail!("Android plugin unavailable") }
-    pub fn ensure_forward(&self, _: &str) -> Result<u16> { anyhow::bail!("Android plugin unavailable") }
-    pub fn status_peers(&self, _: EndpointId) -> Result<Vec<EndpointId>> { anyhow::bail!("Android plugin unavailable") }
+    pub fn load(_: &Path) -> Result<&'static Self> { anyhow::bail!("EasyTier unavailable") }
+    pub fn start(&self, _: &str) -> Result<()> { anyhow::bail!("EasyTier unavailable") }
+    pub fn ensure_forward(&self, _: &str) -> Result<u16> { anyhow::bail!("EasyTier unavailable") }
+    pub fn status_peers(&self, _: EndpointId) -> Result<Vec<EndpointId>> { anyhow::bail!("EasyTier unavailable") }
     pub fn stop(&self) -> Result<()> { Ok(()) }
 }
 

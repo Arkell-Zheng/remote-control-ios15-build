@@ -100,6 +100,9 @@ final class AppModel: ObservableObject {
     @Published var initError: String?
     @Published var customName = ""
     @Published var relayOnly = false
+    /// Built-in EasyTier mesh room configuration (no external plugin install required on iOS).
+    @Published private(set) var easyTierEnabled = false
+    @Published private(set) var easyTierRoom = EasyTierRoom(name: "", secret: "", peers: EasyTierPublicPeer.defaultURLs)
     /// Controller-wide audio opt-in, separate from the per-computer stream volume and mute.
     @Published private(set) var audioEnabled = false
     @Published private(set) var audio = SessionAudioState()
@@ -114,6 +117,9 @@ final class AppModel: ObservableObject {
     @Published var feedbackPrefs = FeedbackPrefs()
     @Published var networkCheck: NetworkCheckPhase = .idle
     @Published var updatePhase: AppUpdatePhase = .idle
+    /// One-shot post-update changelog card shown on the devices screen after an upgrade.
+    @Published var postUpdateReleaseNotes: ReleaseNotesPayload?
+    private var checkedLaunchReleaseNotes = false
     /// The user denied Local Network access: LAN discovery and same-network direct paths fail.
     @Published var localNetworkDenied = false
     @Published private(set) var hasLanTargets = false
@@ -200,6 +206,13 @@ final class AppModel: ObservableObject {
         modelName = UIDevice.current.model // "iPad" / "iPhone"
         customName = defaults.string(forKey: "device_name") ?? ""
         relayOnly = defaults.bool(forKey: "relay_only")
+        if let savedCode = defaults.string(forKey: Self.easyTierCodeKey),
+           let decoded = EasyTierRoomCodec.decode(savedCode) {
+            easyTierRoom = decoded
+            easyTierEnabled = defaults.bool(forKey: Self.easyTierEnabledKey)
+        } else {
+            easyTierEnabled = false
+        }
         audioEnabled = defaults.bool(forKey: "audio_enabled")
         clipboardSyncEnabled = (defaults.object(forKey: "clipboard_sync_enabled") as? Bool) ?? true
         clipboardAutoPush = (defaults.object(forKey: "clipboard_auto_push") as? Bool) ?? true
@@ -348,6 +361,14 @@ final class AppModel: ObservableObject {
 
     @MainActor
     func start() {
+        if !checkedLaunchReleaseNotes {
+            checkedLaunchReleaseNotes = true
+            postUpdateReleaseNotes = ReleaseNotesStore.pendingOnLaunch(
+                defaults: defaults,
+                currentVersion: Self.appVersion,
+                isEnglish: isEnglish
+            )
+        }
         switch initState {
         case .ready:
             refreshLan()
@@ -364,6 +385,7 @@ final class AppModel: ObservableObject {
         let selfForm = UIDevice.current.userInterfaceIdiom == .pad ? 4 : 3
         let hevcSupported = VideoPipeline.supportsHevcDecoding()
         let audioOptIn = audioEnabled
+        let etCode = activeEasyTierCode
         let lan = refreshLanSnapshot()
         io.async {
             self.bridge.setLanguage(lang)
@@ -375,6 +397,9 @@ final class AppModel: ObservableObject {
                 self.bridge.setLanTargets(lan.csv)
                 self.bridge.triggerScan()
                 self.bridge.setAudioEnabled(audioOptIn)
+                if !etCode.isEmpty {
+                    self.bridge.setEasyTier(etCode)
+                }
             }
             DispatchQueue.main.async {
                 self.initState = error == nil ? .ready : .failed
@@ -538,7 +563,13 @@ final class AppModel: ObservableObject {
     func pasteCode(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
-            pasteFeedback = Feedback(ok: false, message: "请先粘贴连接码或自建中转码")
+            pasteFeedback = Feedback(ok: false, message: tr("请先粘贴连接码、中转码或房间码", "Paste a connection, relay, or room code first"))
+            return
+        }
+        if text.hasPrefix(EasyTierRoomCodec.prefix) {
+            pasteSeq += 1
+            pasteBusy = false
+            pasteFeedback = applyEasyTierRoomCode(text, enable: true)
             return
         }
         pasteSeq += 1
@@ -598,6 +629,72 @@ final class AppModel: ObservableObject {
     /// Removes a configured self-hosted relay by its URL.
     func removeOwnRelay(_ url: String) {
         io.async { self.bridge.removeOwnRelay(url) }
+    }
+
+    // MARK: - Built-in EasyTier
+
+    private static let easyTierEnabledKey = "easytier_enabled"
+    private static let easyTierCodeKey = "easytier_room_code"
+
+    var activeEasyTierCode: String {
+        guard easyTierEnabled, let code = EasyTierRoomCodec.encode(easyTierRoom) else { return "" }
+        return code
+    }
+
+    func setEasyTierEnabled(_ enabled: Bool) {
+        guard enabled != easyTierEnabled else { return }
+        if enabled {
+            guard let code = EasyTierRoomCodec.encode(easyTierRoom) else {
+                showToast(tr("请先填写房间名称、密码和至少一个有效节点", "Enter a room name, password, and at least one valid node first"))
+                return
+            }
+            easyTierEnabled = true
+            defaults.set(true, forKey: Self.easyTierEnabledKey)
+            defaults.set(code, forKey: Self.easyTierCodeKey)
+            io.async { self.bridge.setEasyTier(code) }
+        } else {
+            easyTierEnabled = false
+            defaults.set(false, forKey: Self.easyTierEnabledKey)
+            io.async { self.bridge.setEasyTier("") }
+        }
+    }
+
+    @discardableResult
+    func saveEasyTierRoom(_ room: EasyTierRoom, enable: Bool? = nil) -> Bool {
+        let cleaned = EasyTierRoom(
+            name: room.name.trimmingCharacters(in: .whitespacesAndNewlines),
+            secret: room.secret,
+            peers: EasyTierRoomCodec.normalizedPeers(room.peers)
+        )
+        guard let code = EasyTierRoomCodec.encode(cleaned) else { return false }
+        easyTierRoom = cleaned
+        if let enable { easyTierEnabled = enable }
+        defaults.set(code, forKey: Self.easyTierCodeKey)
+        defaults.set(easyTierEnabled, forKey: Self.easyTierEnabledKey)
+        let active = easyTierEnabled ? code : ""
+        io.async { self.bridge.setEasyTier(active) }
+        return true
+    }
+
+    @discardableResult
+    func applyEasyTierRoomCode(_ raw: String, enable: Bool = true) -> Feedback {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let decoded = EasyTierRoomCodec.decode(trimmed) ?? bridge.decodeRoom(trimmed),
+              saveEasyTierRoom(decoded, enable: enable) else {
+            return Feedback(ok: false, message: tr("EasyTier 房间码无效，请检查后重试", "Invalid EasyTier room code"))
+        }
+        return Feedback(
+            ok: true,
+            message: tr("已导入并启用 EasyTier 房间「\(decoded.name)」", "Imported and enabled EasyTier room \"\(decoded.name)\"")
+        )
+    }
+
+    func clearEasyTierRoom() {
+        easyTierEnabled = false
+        easyTierRoom = EasyTierRoom(name: "", secret: "", peers: EasyTierPublicPeer.defaultURLs)
+        defaults.set(false, forKey: Self.easyTierEnabledKey)
+        defaults.removeObject(forKey: Self.easyTierCodeKey)
+        io.async { self.bridge.setEasyTier("") }
     }
 
     // MARK: - Network check
@@ -660,8 +757,32 @@ final class AppModel: ObservableObject {
         let version = Self.appVersion
         Task { [weak self] in
             let phase = await UpdateChecker.check(currentVersion: version)
-            self?.updatePhase = phase
+            guard let self else { return }
+            if case .available(let release) = phase {
+                ReleaseNotesStore.cacheNotes(defaults: self.defaults, version: release.version, notes: release.notes)
+            }
+            self.updatePhase = phase
         }
+    }
+
+    @MainActor
+    func dismissPostUpdateReleaseNotes() {
+        ReleaseNotesStore.markSeen(defaults: defaults, currentVersion: Self.appVersion)
+        postUpdateReleaseNotes = nil
+    }
+
+    @MainActor
+    func currentReleaseNotesPayload() -> ReleaseNotesPayload {
+        ReleaseNotesStore.currentNotes(
+            defaults: defaults,
+            currentVersion: Self.appVersion,
+            isEnglish: isEnglish
+        )
+    }
+
+    @MainActor
+    func availableReleaseNotesPayload(for release: AppReleaseInfo) -> ReleaseNotesPayload {
+        ReleaseNotesStore.availableNotes(for: release, isEnglish: isEnglish)
     }
 
     // MARK: - Session

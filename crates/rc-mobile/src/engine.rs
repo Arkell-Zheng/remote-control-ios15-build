@@ -817,9 +817,9 @@ fn save_confirmed_display(inner: &Inner, device_id: &str, revision: u64) -> Opti
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const ET_POLL_EVERY: Duration = Duration::from_secs(2);
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
 const ET_FORGET: Duration = Duration::from_secs(10);
 
 fn room_port(desktop: Option<Desktop>, ports: &BTreeMap<EndpointId, u16>, target: EndpointId) -> Option<u16> {
@@ -829,7 +829,7 @@ fn room_port(desktop: Option<Desktop>, ports: &BTreeMap<EndpointId, u16>, target
     ports.get(&target).copied()
 }
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
 fn desired_room(inner: &Inner) -> Option<(crate::easytier_plugin::Room, bool)> {
     let desktop = *inner.desktop.borrow();
     if desktop.is_some_and(|d| d.relay_only) {
@@ -843,7 +843,7 @@ fn desired_room(inner: &Inner) -> Option<(crate::easytier_plugin::Room, bool)> {
     Some((room, allow))
 }
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
 fn sync_room_peers(inner: &Arc<Inner>, seen: &[(EndpointId, u16)], spawn_loops: bool) {
     let now = Instant::now();
     let prev_ports = {
@@ -934,7 +934,7 @@ fn sync_room_peers(inner: &Arc<Inner>, seen: &[(EndpointId, u16)], spawn_loops: 
 }
 
 // One owner serializes start/stop, never on the UI or the normal RC dialing path.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
     use crate::easytier_plugin::Api;
     let mut desktops = inner.desktop.subscribe();
@@ -1191,7 +1191,7 @@ impl Engine {
         rt.spawn(async move {
             lan_discovery_loop(lan_inner).await;
         });
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         rt.spawn(room_worker(inner.clone(), files_dir.join("easytier/librc_easytier.so")));
         rt.spawn(keep_loop(inner.clone()));
         rt.spawn(guests_loop(inner.clone()));

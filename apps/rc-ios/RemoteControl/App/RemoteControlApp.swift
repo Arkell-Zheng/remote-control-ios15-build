@@ -23,6 +23,13 @@ struct RemoteControlApp: App {
                 }
             }
             .animation(Theme.Motion.fade, value: model.layer)
+            .overlay {
+                ReleaseNotesOverlay(
+                    payload: model.layer == .devices ? model.postUpdateReleaseNotes : nil,
+                    isEnglish: model.isEnglish,
+                    onDismiss: model.dismissPostUpdateReleaseNotes
+                )
+            }
             .modifier(AppAppearanceModifier())
             .modifier(FileReceiveConsent(model: model))
             .sheet(isPresented: Binding(

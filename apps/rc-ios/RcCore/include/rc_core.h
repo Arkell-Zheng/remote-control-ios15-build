@@ -109,6 +109,10 @@ void rc_on_background(void);
 char *rc_diagnose_network(const char *net_info_json, const char *platform);
 /// Returns JSON {"ok":bool,"kind":str,"message":str,"device_id":str|null}.
 char *rc_paste_code(const char *text);
+/// Decodes an EasyTier room code (`rcet1:…`) into JSON `{"n":str,"s":str,"p":[str]}`, or "" if invalid.
+char *rc_decode_room(const char *code);
+/// Sets or clears (when empty) the built-in EasyTier room code (`rcet1:…`).
+bool rc_set_easytier(const char *code);
 /// Returns "" on success, otherwise the error text.
 /// screen_w/screen_h are physical pixels; screen_hz is the screen's refresh-rate limit.
 /// watch_windows: 0 off, 1 list and icons, 2 list, icons and thumbnails.

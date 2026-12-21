@@ -10,6 +10,7 @@ struct SettingsSheet: View {
     @State private var idCopied = false
     @State private var showAddRelay = false
     @State private var relayToRemove: OwnRelay?
+    @State private var releaseNotesPayload: ReleaseNotesPayload?
     @FocusState private var nameFocused: Bool
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system
 
@@ -139,6 +140,8 @@ struct SettingsSheet: View {
 
                 ownRelaysSection
 
+                EasyTierSettingsSection(model: model)
+
                 NetworkCheckSection(model: model)
 
                 Section(model.tr("关于", "About")) {
@@ -147,7 +150,21 @@ struct SettingsSheet: View {
                     } label: {
                         Label(model.tr("版本", "Version"), systemImage: "info.circle")
                     }
-                    UpdateCheckRow(model: model)
+                    Button {
+                        releaseNotesPayload = model.currentReleaseNotesPayload()
+                    } label: {
+                        HStack {
+                            Label(model.tr("更新日志", "Release Notes"), systemImage: "doc.text")
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    UpdateCheckRow(model: model) { release in
+                        releaseNotesPayload = model.availableReleaseNotesPayload(for: release)
+                    }
                 }
             }
             .navigationTitle(model.tr("设置", "Settings"))
@@ -202,6 +219,14 @@ struct SettingsSheet: View {
                     "将从本机中转列表移除（电脑端提供的邀请线路仍可能使用它），可随时重新粘贴中转码添加。",
                     "Removes this server from your relay list (peer-provided invite routes may still use it). You can add it again anytime."
                 ))
+            }
+        }
+        .overlay {
+            ReleaseNotesOverlay(
+                payload: releaseNotesPayload,
+                isEnglish: model.isEnglish
+            ) {
+                releaseNotesPayload = nil
             }
         }
         // Swiping the sheet away or tapping outside it saves too, as Android commits on blur.
@@ -566,13 +591,14 @@ struct NetworkCheckSection: View {
 /// download the latest IPA for sideloading.
 struct UpdateCheckRow: View {
     @ObservedObject var model: AppModel
+    var onShowNotes: ((AppReleaseInfo) -> Void)? = nil
     @Environment(\.openURL) private var openURL
 
     var body: some View {
         HStack(spacing: Theme.Spacing.m) {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("检查更新")
+                    Text(model.tr("检查更新", "Check for Updates"))
                     Text(statusText)
                         .font(.footnote)
                         .foregroundStyle(statusColor)
@@ -589,26 +615,32 @@ struct UpdateCheckRow: View {
     private var actionButton: some View {
         switch model.updatePhase {
         case .idle, .upToDate:
-            Button("检查") { model.checkForUpdates() }
+            Button(model.tr("检查", "Check")) { model.checkForUpdates() }
                 .buttonStyle(.bordered)
         case .checking:
             ProgressView()
                 .accessibilityHidden(true)
         case .available(let release):
-            Button("前往下载") { openURL(release.htmlURL) }
-                .buttonStyle(.borderedProminent)
+            HStack(spacing: Theme.Spacing.xs) {
+                if let onShowNotes {
+                    Button(model.tr("日志", "Notes")) { onShowNotes(release) }
+                        .buttonStyle(.bordered)
+                }
+                Button(model.tr("前往下载", "Download")) { openURL(release.htmlURL) }
+                    .buttonStyle(.borderedProminent)
+            }
         case .failed:
-            Button("重试") { model.checkForUpdates() }
+            Button(model.tr("重试", "Retry")) { model.checkForUpdates() }
                 .buttonStyle(.bordered)
         }
     }
 
     private var statusText: String {
         switch model.updatePhase {
-        case .idle: return "手动检查 GitHub 最新版本"
-        case .checking: return "正在检查更新…"
-        case .upToDate: return "已是最新版本"
-        case .available(let release): return "发现新版本 v\(release.version)"
+        case .idle: return model.tr("手动检查 GitHub 最新版本", "Check GitHub for the latest release")
+        case .checking: return model.tr("正在检查更新…", "Checking for updates…")
+        case .upToDate: return model.tr("已是最新版本", "Up to date")
+        case .available(let release): return model.tr("发现新版本 v\(release.version)", "Update available: v\(release.version)")
         case .failed(let message): return message
         }
     }
