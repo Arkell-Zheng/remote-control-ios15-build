@@ -703,47 +703,58 @@ pub fn cf_string(s: &str) -> CFStringRef {
 /// Draws `text` centred on one line into an opaque RGBA picture `w`×`h`
 /// (`bottom_pad` pixels kept free at the bottom), `px` pixels high.
 pub fn draw_text_line(rgba: &mut [u8], w: usize, h: usize, bottom_pad: usize, text: &str, px: f64, bold: bool, rgb: (u8, u8, u8)) {
-    if rgba.len() < w * h * 4 || w == 0 || h == 0 {
+    if w == 0 || h == 0 || !px.is_finite() || px <= 0.0 {
         return;
     }
+    let Some(stride) = w.checked_mul(4) else { return };
+    let Some(required) = stride.checked_mul(h) else { return };
+    if required > rgba.len() { return; }
+
+    // Each Create result owns a +1 reference. Early failures unwind the prefix already created.
+    struct Owned(CFTypeRef);
+    impl Owned {
+        fn new(ptr: CFTypeRef) -> Option<Self> { (!ptr.is_null()).then(|| Self(ptr)) }
+    }
+    impl Drop for Owned {
+        fn drop(&mut self) { unsafe { CFRelease(self.0) }; }
+    }
+
     unsafe {
-        let cs = CGColorSpaceCreateDeviceRGB();
-        // kCGImageAlphaPremultipliedLast: RGBA, as the picture is (opaque here).
-        let ctx = CGBitmapContextCreate(rgba.as_mut_ptr() as *mut c_void, w, h, 8, w * 4, cs, 1);
-        CGColorSpaceRelease(cs);
-        if ctx.is_null() {
-            return;
-        }
-        let name = cf_string(if bold { "PingFangSC-Semibold" } else { "PingFangSC-Regular" });
-        let font = CTFontCreateWithName(name, px, std::ptr::null());
-        CFRelease(name as CFTypeRef);
-        let color = CGColorCreateGenericRGB(rgb.0 as f64 / 255.0, rgb.1 as f64 / 255.0, rgb.2 as f64 / 255.0, 1.0);
-        let keys = [kCTFontAttributeName as *const c_void, kCTForegroundColorAttributeName as *const c_void];
-        let values = [font as *const c_void, color as *const c_void];
-        let attrs = CFDictionaryCreate(
+        let Some(name) = Owned::new(cf_string(if bold { "PingFangSC-Semibold" } else { "PingFangSC-Regular" })) else { return };
+        let Some(font) = Owned::new(CTFontCreateWithName(name.0, px, std::ptr::null())) else { return };
+        let Some(color) = Owned::new(CGColorCreateGenericRGB(rgb.0 as f64 / 255.0, rgb.1 as f64 / 255.0, rgb.2 as f64 / 255.0, 1.0)) else { return };
+        let keys = [kCTFontAttributeName, kCTForegroundColorAttributeName];
+        if keys.iter().any(|k| k.is_null()) { return; }
+        let values = [font.0, color.0];
+        let Some(attrs) = Owned::new(CFDictionaryCreate(
             std::ptr::null(),
             keys.as_ptr(),
             values.as_ptr(),
             2,
             &kCFTypeDictionaryKeyCallBacks as *const c_void,
             &kCFTypeDictionaryValueCallBacks as *const c_void,
-        );
-        let s = cf_string(text);
-        let astr = CFAttributedStringCreate(std::ptr::null(), s, attrs);
-        let line = CTLineCreateWithAttributedString(astr);
+        )) else { return };
+        let Some(s) = Owned::new(cf_string(text)) else { return };
+        let Some(astr) = Owned::new(CFAttributedStringCreate(std::ptr::null(), s.0, attrs.0)) else { return };
+        let Some(line) = Owned::new(CTLineCreateWithAttributedString(astr.0)) else { return };
         let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-        let width = CTLineGetTypographicBounds(line, &mut ascent, &mut descent, &mut leading);
+        let width = CTLineGetTypographicBounds(line.0, &mut ascent, &mut descent, &mut leading);
+        if !width.is_finite() || !ascent.is_finite() || !descent.is_finite() { return; }
+
+        let cs = CGColorSpaceCreateDeviceRGB();
+        if cs.is_null() { return; }
+        // kCGImageAlphaPremultipliedLast: RGBA, as the picture is (opaque here).
+        let ctx = CGBitmapContextCreate(rgba.as_mut_ptr().cast(), w, h, 8, stride, cs, 1);
+        CGColorSpaceRelease(cs);
+        if ctx.is_null() { return; }
+
         // CoreGraphics counts y up from the bottom row.
         let x = ((w as f64 - width) / 2.0).max(0.0);
-        let mid = bottom_pad as f64 + (h - bottom_pad.min(h)) as f64 / 2.0;
+        let bottom = bottom_pad.min(h);
+        let mid = bottom as f64 + (h - bottom) as f64 / 2.0;
         let y = mid - (ascent - descent) / 2.0;
         CGContextSetTextPosition(ctx, x, y);
-        CTLineDraw(line, ctx);
-        for r in [line, astr, s as CFTypeRef, attrs as CFTypeRef, color, font] {
-            if !r.is_null() {
-                CFRelease(r);
-            }
-        }
+        CTLineDraw(line.0, ctx);
         CGContextRelease(ctx);
     }
 }

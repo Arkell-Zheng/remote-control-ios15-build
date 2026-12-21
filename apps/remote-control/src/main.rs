@@ -399,8 +399,8 @@ enum DesktopCmd {
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     PrivacyCover {
-        /// The controller's name, shown on the cover.
-        #[arg(long, default_value = "")]
+        /// The controller's name, shown on the cover (it may start with `-`).
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         name: String,
     },
     /// Started by the helper as the user: capture this display (`\\.\DISPLAY1`)
@@ -614,6 +614,23 @@ fn attach_parent_console() {
     }
 }
 
+/// Helpers whose stdout talks to their parent (the audio agent, the Windows
+/// privacy overlay, the macOS privacy cover's `ready:` handshake) keep
+/// `tracing` output (a `WARN`, `RUST_LOG`) on stderr, out of that channel.
+fn tracing_to_stderr(cmd: Option<&Cmd>) -> bool {
+    #[cfg(win_mac_desktop)]
+    if let Some(Cmd::Desktop(helper)) = cmd {
+        return match helper {
+            DesktopCmd::AudioAgent | DesktopCmd::PrivacyOverlay => true,
+            #[cfg(target_os = "macos")]
+            DesktopCmd::PrivacyCover { .. } => true,
+            _ => false,
+        };
+    }
+    let _ = cmd;
+    false
+}
+
 #[cfg(unix)]
 fn setup_process() {}
 
@@ -641,15 +658,9 @@ fn main() -> Result<()> {
         } else {
             tracing_subscriber::filter::LevelFilter::WARN
         });
-    #[cfg(win_mac_desktop)]
-    let audio_agent = matches!(
-        parsed.cmd,
-        Some(Cmd::Desktop(DesktopCmd::AudioAgent | DesktopCmd::PrivacyOverlay))
-    );
-    #[cfg(not(win_mac_desktop))]
-    let audio_agent = false;
+    let stderr_tracing = tracing_to_stderr(parsed.cmd.as_ref());
     let tracing = tracing_subscriber::fmt().with_max_level(level);
-    if audio_agent {
+    if stderr_tracing {
         tracing.with_writer(std::io::stderr).init();
     } else {
         tracing.init();
@@ -906,4 +917,49 @@ fn leave_after_goodbye(r: Result<()>) -> Result<()> {
         std::process::exit(code);
     }
     r
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("remote-control").chain(args.iter().copied()))
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    #[cfg(all(target_os = "macos", win_mac_desktop))]
+    fn cover_name(args: &[&str]) -> String {
+        match parse(args).cmd {
+            Some(Cmd::Desktop(DesktopCmd::PrivacyCover { name })) => name,
+            _ => panic!("{args:?} is not privacy-cover"),
+        }
+    }
+
+    #[cfg(all(target_os = "macos", win_mac_desktop))]
+    #[test]
+    fn privacy_cover_name_may_start_with_a_hyphen() {
+        assert_eq!(cover_name(&["privacy-cover", "--name=-peer"]), "-peer");
+        assert_eq!(cover_name(&["privacy-cover", "--name", "-peer"]), "-peer");
+        assert_eq!(cover_name(&["privacy-cover", "--name", "--peer"]), "--peer");
+        assert_eq!(cover_name(&["privacy-cover", "--name", "Mac mini"]), "Mac mini");
+        assert_eq!(cover_name(&["privacy-cover"]), "");
+    }
+
+    #[cfg(all(target_os = "macos", win_mac_desktop))]
+    #[test]
+    fn privacy_cover_traces_to_stderr() {
+        assert!(tracing_to_stderr(parse(&["privacy-cover", "--name", "-peer"]).cmd.as_ref()));
+    }
+
+    #[test]
+    fn only_stdout_protocol_helpers_trace_to_stderr() {
+        #[cfg(win_mac_desktop)]
+        for helper in ["audio-agent", "privacy-overlay"] {
+            assert!(tracing_to_stderr(parse(&[helper]).cmd.as_ref()), "{helper}");
+        }
+        assert!(!tracing_to_stderr(parse(&["id"]).cmd.as_ref()));
+        assert!(!tracing_to_stderr(parse(&["shell", "mac"]).cmd.as_ref()));
+        assert!(!tracing_to_stderr(None));
+    }
 }

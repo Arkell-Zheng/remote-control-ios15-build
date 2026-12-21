@@ -16,7 +16,9 @@
 //! waits `RECONNECT_GRACE` for it to come back, then locks the screen first
 //! and only then takes the cover away, so nobody at the Mac sees the
 //! unlocked desktop. The cover does the same by itself when the host goes
-//! away without a word (a crash: its stdin closes; a hang: no ping for 15 s).
+//! away without a word (a crash: its stdin closes; a hang: no ping for 15 s)
+//! or when it is told to stop by a signal, and it never goes before the lock
+//! screen is confirmed up.
 
 #![allow(dead_code)]
 
@@ -191,6 +193,8 @@ pub(crate) struct HostDisconnectToken {
 enum StopGuard {
     Grace(u64),
     Active(HostDisconnectToken),
+    // The local console retries only an unconfirmed exit, never a live cover.
+    Unconfirmed,
 }
 
 #[derive(Default)]
@@ -213,9 +217,23 @@ struct Control {
     // Authorized inbound file sessions per peer, which a screen lock would cut.
     file_sessions: HashMap<String, usize>,
     generation: u64,
+    // Idle-grace screen locks running outside op_lock; a takeover waits for them.
+    idle_locks: u32,
+    // A thread looks for the lock screen an unconfirmed cover still owes.
+    lock_watch: bool,
 }
 
 impl Control {
+    // A lock screen seen at any time settles the lock an unconfirmed cover
+    // still owed, even if the screen is unlocked again before the next
+    // connection asks. Without that sighting nothing changes.
+    fn witness_lock(&mut self, locked: impl FnOnce() -> bool) {
+        if let Cover::Unconfirmed { lock_pending, .. } = &mut self.cover && *lock_pending && locked() {
+            *lock_pending = false;
+            log!("privacy: screen lock confirmed for the unconfirmed cover");
+        }
+    }
+
     fn invalidate(&mut self) -> u64 {
         self.pending_lock_peer = None;
         self.lock_deferred = false;
@@ -336,6 +354,7 @@ impl Drop for FileSessionGuard {
 const STOP_BUDGET: Duration = Duration::from_secs(10);
 const REAP_RESERVE: Duration = Duration::from_millis(500);
 const LOCK_RESERVE: Duration = Duration::from_secs(3);
+const LOCK_WATCH_EVERY: Duration = Duration::from_secs(1);
 
 fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
@@ -434,9 +453,30 @@ fn drain_cover_stdout(
     stdout: impl std::io::Read,
     tx: std::sync::mpsc::Sender<std::io::Result<Option<String>>>,
 ) -> std::io::Result<u64> {
+    drain_cover_events(stdout, tx, || {
+        // The capture left out the old windows by id: start it again.
+        log!("privacy: cover windows replaced");
+        COVER_GEN.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+// The ready line first; after it, each `WINDOWS_CHANGED` line calls
+// `windows_changed`. Answers the bytes read after the ready line.
+fn drain_cover_events(
+    stdout: impl std::io::Read,
+    tx: std::sync::mpsc::Sender<std::io::Result<Option<String>>>,
+    mut windows_changed: impl FnMut(),
+) -> std::io::Result<u64> {
     let mut reader = BufReader::new(stdout);
     let _ = tx.send((&mut reader).lines().next().transpose());
-    std::io::copy(&mut reader, &mut std::io::sink())
+    let (mut total, mut line) = (0u64, Vec::new());
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 { return Ok(total); }
+        total += n as u64;
+        if line.trim_ascii() == WINDOWS_CHANGED.as_bytes() { windows_changed(); }
+    }
 }
 
 fn ready(child: &mut Child, deadline: Instant, cancelled: impl Fn() -> bool) -> Result<std::process::ChildStdin> {
@@ -491,7 +531,10 @@ impl PrivacyController {
     // the lock; neither a delayed ping nor a reconnect may adopt its state.
     fn checked(&self, ping: Option<(u64, bool)>) -> std::sync::MutexGuard<'_, Control> {
         let mut state = self.op_lock.lock().unwrap();
-        let Some(mut lost) = state.take_lost(ping) else { return state; };
+        let Some(mut lost) = state.take_lost(ping) else {
+            state.witness_lock(cover_screen_locked);
+            return state;
+        };
         drop(state);
         crate::host::stop_desktops_for_recovery();
         log!("privacy: helper lost; remote desktop stopped, cover not confirmed");
@@ -511,7 +554,31 @@ impl PrivacyController {
         if exit.gone { COVER_PID.store(0, Ordering::SeqCst); }
         COVER_GEN.fetch_add(1, Ordering::SeqCst);
         state.cover = Cover::Unconfirmed { owner: lost.owner_peer_id, child: lost.child, lock_pending: exit.lock_pending };
+        state.witness_lock(cover_screen_locked);
+        self.watch_owed_lock(&mut state);
         state
+    }
+
+    /// While an unconfirmed cover still owes a lock, looks for the lock
+    /// screen every second (`witness_lock`): a lock that came after the host
+    /// stopped waiting must not leave every later connection refused.
+    fn watch_owed_lock(&self, state: &mut Control) {
+        if state.lock_watch || !matches!(state.cover, Cover::Unconfirmed { lock_pending: true, .. }) { return; }
+        let control = Arc::downgrade(&self.op_lock);
+        let watch = thread::Builder::new().name("privacy-lock-watch".into()).spawn(move || loop {
+            thread::sleep(LOCK_WATCH_EVERY);
+            let Some(op_lock) = control.upgrade() else { break; };
+            let ctrl = PrivacyController { op_lock, vdisplay: None };
+            let mut state = ctrl.checked(None);
+            if !matches!(state.cover, Cover::Unconfirmed { lock_pending: true, .. }) {
+                state.lock_watch = false;
+                break;
+            }
+        });
+        match watch {
+            Ok(_) => state.lock_watch = true,
+            Err(e) => log!("privacy: cannot watch for the owed screen lock: {e}"),
+        }
     }
 
     pub fn set_overlay_mode(&self, _on: bool) {}
@@ -532,6 +599,12 @@ impl PrivacyController {
         if from == to { return; }
         {
             let mut state = self.checked(None);
+            // An idle lock decided before this takeover lands before it too,
+            // never on the new owner's session (see finish_idle_grace).
+            if state.idle_locks > 0 {
+                let done = state.start_finished.clone();
+                state = done.wait_timeout_while(state, STOP_BUDGET, |s| s.idle_locks > 0).unwrap().0;
+            }
             match &mut state.cover {
                 Cover::Active(a) if a.owner_peer_id == from => {
                     a.owner_peer_id = to.to_owned();
@@ -563,7 +636,7 @@ impl PrivacyController {
         // handoff; only a fresh connection can start an uncovered session.
         if let Cover::Unconfirmed { child, lock_pending, .. } = &mut state.cover && child.try_wait()?.is_some() {
             if COVER_PID.swap(0, Ordering::SeqCst) != 0 { COVER_GEN.fetch_add(1, Ordering::SeqCst); }
-            if !*lock_pending || crate::desktop::screen_locked() { state.cover = Cover::Idle; }
+            if !*lock_pending || cover_screen_locked() { state.cover = Cover::Idle; }
             bail!("{}", restore_incomplete());
         }
         match &state.cover {
@@ -609,12 +682,23 @@ impl PrivacyController {
         Err(crate::monitors::DisplayUnavailable.into())
     }
 
+    /// The local console's way out of an unconfirmed cover (the lobby's
+    /// "Restore display layout"): reaps the helper, and when it still owed a
+    /// lock, locks the screen first. Nothing is released before that lock is
+    /// confirmed.
     pub(crate) fn recover_local_layout(&self) -> Result<()> {
-        Err(no_virtual_displays())
+        if !self.is_recovering() { return Ok(()); }
+        // Only a fresh connection may start an uncovered session.
+        crate::host::stop_desktops_for_recovery();
+        let stopped = self.stop(None, Some(StopGuard::Unconfirmed), false);
+        if !self.is_recovering() { return Ok(()); }
+        let error = stopped.err().unwrap_or_else(|| anyhow!("privacy cover exit still in progress"));
+        Err(error.context(restore_incomplete()))
     }
 
+    /// No display layout to accept on a Mac: the same lock-confirmed recovery.
     pub(crate) fn accept_current_layout_local(&self) -> Result<()> {
-        Err(no_virtual_displays())
+        self.recover_local_layout()
     }
 
     pub(crate) fn create_local_display(
@@ -736,9 +820,16 @@ impl PrivacyController {
             state.cover = Cover::Starting { owner: peer_id.into(), cancelled: false, lock_first: false };
         }
         let deadline = Instant::now() + STOP_BUDGET;
-        let spawn = std::env::current_exe().and_then(|exe| Command::new(exe)
-            .args(["privacy-cover", "--name", peer_name])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn());
+        let spawn = std::env::current_exe().and_then(|exe| {
+            use std::os::unix::process::CommandExt;
+            Command::new(exe)
+                // One argument: a name starting with '-' is still the name.
+                .arg("privacy-cover").arg(format!("--name={peer_name}"))
+                // Its own process group: a terminal's ^C goes to the host's
+                // group, and the cover must outlive it long enough to lock.
+                .process_group(0)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
+        });
         let mut child = match spawn {
             Ok(child) => child,
             Err(e) => {
@@ -773,7 +864,7 @@ impl PrivacyController {
         let mut state = self.op_lock.lock().unwrap();
         if !lock_first && !exit.lock_pending && matches!(state.cover, Cover::Starting { lock_first: true, .. }) {
             drop(state);
-            if !crate::desktop::screen_locked() {
+            if !cover_screen_locked() {
                 let wait = remaining(deadline).min(LOCK_RESERVE);
                 if !lock_and_wait(wait) {
                     exit.lock_pending = true;
@@ -784,6 +875,7 @@ impl PrivacyController {
         let error = exit.result.expect_err("failed startup cannot become a successful stop");
         if exit.gone && !exit.lock_pending { return Err(state.failed_start(error)); }
         state.cover = Cover::Unconfirmed { owner: peer_id.into(), child, lock_pending: exit.lock_pending };
+        self.watch_owed_lock(&mut state);
         state.start_finished.notify_all();
         Err(error)
     }
@@ -804,6 +896,7 @@ impl PrivacyController {
                 Some(StopGuard::Grace(generation)) => peer.is_some_and(|p|
                     state.expired(p, generation) && !crate::host::peer_has_desktop(p)),
                 Some(StopGuard::Active(token)) => state.host_disconnected(token),
+                Some(StopGuard::Unconfirmed) => matches!(state.cover, Cover::Unconfirmed { .. }),
                 None => true,
             };
             if !allowed { return Ok(()); }
@@ -856,6 +949,7 @@ impl PrivacyController {
         } else {
             Cover::Unconfirmed { owner, child, lock_pending: exit.lock_pending }
         };
+        self.watch_owed_lock(&mut state);
         exit.result
     }
 
@@ -932,18 +1026,34 @@ impl PrivacyController {
     }
 
     fn finish_idle_grace(&self, peer: &str, epoch: u64, action: impl FnOnce()) {
-        // Serialize both the decision and the lock with transfer_owner. The host
-        // queries release their own locks before the OS action begins.
-        let mut state = self.op_lock.lock().unwrap();
-        let busy = crate::host::session_count() != 0 || crate::host::any_desktop_active();
-        if state.take_idle_grace(peer, epoch, busy) {
-            action();
+        // Decide under op_lock; the host queries release their own locks
+        // before the OS action begins.
+        {
+            let mut state = self.op_lock.lock().unwrap();
+            let busy = crate::host::session_count() != 0 || crate::host::any_desktop_active();
+            if !state.take_idle_grace(peer, epoch, busy) { return; }
+            state.idle_locks += 1;
         }
+        // The OS lock can take seconds (the pmset fallback): never hold op_lock
+        // through it. transfer_owner still waits until it is done.
+        struct Done<'a>(&'a Mutex<Control>);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                state.idle_locks -= 1;
+                state.start_finished.notify_all();
+            }
+        }
+        let _done = Done(&self.op_lock);
+        action();
     }
 
-    /// Cancel before the local request returns. Only a live cover needs a stop worker.
+    /// Pure in-memory snapshot taken while the caller holds the node state lock `st`.
+    /// Never calls `checked()` or reaps here; if the helper already exited, the
+    /// background worker's `on_host_disconnect_token` -> `stop(StopGuard::Active(token), true)`
+    /// reaps it and locks the screen outside `st`.
     pub(crate) fn prepare_host_disconnect(&self) -> Option<HostDisconnectToken> {
-        let mut state = self.checked(None);
+        let mut state = self.op_lock.lock().unwrap();
         let generation = state.generation;
         match &mut state.cover {
             Cover::Active(a) => Some(HostDisconnectToken { epoch: a.epoch, generation }),
@@ -1045,6 +1155,46 @@ mod exit_tests {
             thread::sleep(Duration::from_millis(10));
         }
         waiter.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn prepare_host_disconnect_cancels_pending_start_without_requesting_a_lock() {
+        let ctrl = PrivacyController::default();
+        ctrl.op_lock.lock().unwrap().cover = Cover::Starting {
+            owner: "peer".into(),
+            cancelled: false,
+            lock_first: false,
+        };
+
+        assert!(ctrl.prepare_host_disconnect().is_none());
+        assert!(matches!(
+            &ctrl.op_lock.lock().unwrap().cover,
+            Cover::Starting { cancelled: true, lock_first: false, .. }
+        ));
+    }
+
+    #[test]
+    fn prepare_host_disconnect_snapshots_exited_active_cover_without_reaping() {
+        let ctrl = PrivacyController::default();
+        let (stop, _rx) = std::sync::mpsc::channel();
+        {
+            let mut state = ctrl.op_lock.lock().unwrap();
+            state.generation = 9;
+            state.cover = Cover::Active(Active {
+                epoch: 7,
+                owner_peer_id: "peer".into(),
+                child: exited_child(),
+                stop,
+            });
+        }
+        let token = ctrl.prepare_host_disconnect().expect("active cover returns token");
+        assert_eq!((token.epoch, token.generation), (7, 9));
+        let state = ctrl.op_lock.lock().unwrap();
+        assert_eq!(state.generation, 9);
+        assert!(matches!(
+            &state.cover,
+            Cover::Active(a) if a.epoch == 7 && a.owner_peer_id == "peer"
+        ));
     }
 
     #[test]
@@ -1212,23 +1362,27 @@ mod exit_tests {
         assert!(ctrl.op_lock.lock().unwrap().pending_lock_peer.is_none());
     }
 
-    struct FakeScreenLocked;
-    impl FakeScreenLocked {
-        fn new() -> Self {
-            TEST_SCREEN_LOCKED.store(true, Ordering::SeqCst);
+    /// Stands in for the screen's lock state (`TEST_SCREEN`) while it lives.
+    struct FakeScreen;
+    impl FakeScreen {
+        fn new(state: u8) -> Self {
+            TEST_SCREEN.store(state, Ordering::SeqCst);
             Self
         }
+        fn set(&self, state: u8) {
+            TEST_SCREEN.store(state, Ordering::SeqCst);
+        }
     }
-    impl Drop for FakeScreenLocked {
+    impl Drop for FakeScreen {
         fn drop(&mut self) {
-            TEST_SCREEN_LOCKED.store(false, Ordering::SeqCst);
+            TEST_SCREEN.store(SCREEN_REAL, Ordering::SeqCst);
         }
     }
 
     #[test]
     fn failed_cover_grace_spawn_stops_only_the_disconnected_generation() {
         let _transition = TEST_COVER_TRANSITION.lock().unwrap();
-        let _locked = FakeScreenLocked::new();
+        let _locked = FakeScreen::new(SCREEN_LOCKED);
         let ctrl = PrivacyController::default();
         // A harmless pipe reader stands in for the helper. No windows or OS lock.
         let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
@@ -1260,7 +1414,7 @@ mod exit_tests {
     static TEST_IDLE_GRACE: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn idle_grace_action_runs_once_under_op_lock_without_sessions_lock() {
+    fn idle_grace_action_runs_once_outside_op_lock_and_sessions_lock() {
         let _guard = TEST_IDLE_GRACE.lock().unwrap();
         let ctrl = PrivacyController::default();
         let reserve = || ctrl.op_lock.lock().unwrap().reserve_grace("test-owner", false).unwrap();
@@ -1271,10 +1425,12 @@ mod exit_tests {
         let mut ran = false;
         ctrl.finish_idle_grace("test-owner", current, || {
             assert!(crate::sessions::SESSIONS.try_lock().is_ok());
-            assert!(ctrl.op_lock.try_lock().is_err());
+            // The OS lock runs with op_lock free, but marked for transfer_owner.
+            assert!(ctrl.op_lock.try_lock().is_ok_and(|s| s.idle_locks == 1));
             ran = true;
         });
         assert!(ran);
+        assert_eq!(ctrl.op_lock.lock().unwrap().idle_locks, 0);
         ctrl.finish_idle_grace("test-owner", current, || panic!("duplicate"));
     }
 
@@ -1297,7 +1453,7 @@ mod exit_tests {
             let ctrl_ref = &ctrl;
             scope.spawn(move || {
                 started.recv_timeout(timeout).unwrap();
-                assert!(ctrl_ref.op_lock.try_lock().is_err());
+                assert!(ctrl_ref.op_lock.try_lock().is_ok_and(|s| s.idle_locks == 1));
                 attempt.send(()).unwrap();
                 ctrl_ref.transfer_owner("old", "new", "New Mac");
                 done.send(()).unwrap();
@@ -1395,6 +1551,145 @@ mod exit_tests {
         state.cover = Cover::Stopping;
         assert!(!state.expired("old", 1));
     }
+
+    fn exited_child() -> Child {
+        // No cover windows, screen lock, notification or live session.
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        child
+    }
+
+    fn owe_lock(ctrl: &PrivacyController) {
+        ctrl.op_lock.lock().unwrap().cover =
+            Cover::Unconfirmed { owner: "peer".into(), child: exited_child(), lock_pending: true };
+    }
+
+    #[test]
+    fn only_the_hosts_word_replaces_a_requested_exit() {
+        let exit = AtomicU32::new(EXIT_NONE);
+        let mut pings = 0;
+        assert!(host_line(&exit, "ping\n", || pings += 1));
+        assert!(host_line(&exit, "noise", || panic!("not a ping")));
+        assert_eq!((pings, exit.load(Ordering::SeqCst)), (1, EXIT_NONE));
+
+        // A missed ping, a closed pipe or a signal asks for the lock once.
+        assert!(request_lock(&exit));
+        assert!(!request_lock(&exit));
+        assert_eq!(exit.load(Ordering::SeqCst), EXIT_LOCK);
+        // The host's own "off" still ends that lock wait...
+        assert!(!host_line(&exit, " off\r\n", || panic!("not a ping")));
+        assert_eq!(exit.load(Ordering::SeqCst), EXIT_OFF);
+        // ...and a ping timeout after it never turns it back into a lock.
+        assert!(!request_lock(&exit));
+        assert_eq!(exit.load(Ordering::SeqCst), EXIT_OFF);
+
+        let exit = AtomicU32::new(EXIT_NONE);
+        assert!(!host_line(&exit, "lock", || panic!("not a ping")));
+        assert!(!request_lock(&exit));
+        assert_eq!(exit.load(Ordering::SeqCst), EXIT_LOCK);
+    }
+
+    #[test]
+    fn a_stop_signal_asks_for_the_lock_but_never_replaces_off() {
+        // Only the signal handler and this test touch the cover's own EXIT.
+        EXIT.store(EXIT_NONE, Ordering::SeqCst);
+        on_exit_signal(libc::SIGTERM);
+        assert_eq!(EXIT.load(Ordering::SeqCst), EXIT_LOCK);
+        EXIT.store(EXIT_OFF, Ordering::SeqCst);
+        on_exit_signal(libc::SIGINT);
+        assert_eq!(EXIT.load(Ordering::SeqCst), EXIT_OFF);
+        EXIT.store(EXIT_NONE, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_cover_waits_for_the_lock_screen_and_keeps_asking() {
+        let now = Instant::now();
+        assert_eq!(lock_step(false, None, now), LockStep::Ask);
+        assert_eq!(lock_step(false, Some(now), now + Duration::from_secs(1)), LockStep::Wait);
+        assert_eq!(lock_step(false, Some(now), now + LOCK_RETRY), LockStep::Ask);
+        // It never gives up and goes on an unconfirmed lock.
+        assert_eq!(lock_step(false, Some(now), now + Duration::from_secs(3600)), LockStep::Ask);
+        assert_eq!(lock_step(true, None, now), LockStep::Done);
+        assert_eq!(lock_step(true, Some(now), now), LockStep::Done);
+    }
+
+    #[test]
+    fn new_cover_windows_reach_the_host_after_ready() -> Result<()> {
+        let (reader, mut writer) = std::io::pipe()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let changed = Arc::new(AtomicU32::new(0));
+        let seen = changed.clone();
+        let drain = thread::spawn(move || drain_cover_events(reader, tx, || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        writer.write_all(b"ready: 2\n")?;
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2))??.as_deref(), Some("ready: 2"));
+        writer.write_all(b"windows-changed\nnoise\nwindows-changed\r\n")?;
+        drop(writer);
+        assert_eq!(drain.join().unwrap()?, 39);
+        assert_eq!(changed.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_witnessed_lock_lets_a_fresh_connection_start_after_the_cover_is_lost() {
+        let _transition = TEST_COVER_TRANSITION.lock().unwrap();
+        let ctrl = PrivacyController::default();
+        owe_lock(&ctrl);
+        let screen = FakeScreen::new(SCREEN_UNLOCKED);
+        // No lock seen: every connection is refused, however often it asks.
+        for _ in 0..2 {
+            assert!(ctrl.prepare_primary("peer", true).is_err());
+            assert!(matches!(ctrl.op_lock.lock().unwrap().cover, Cover::Unconfirmed { lock_pending: true, .. }));
+        }
+        // The lock screen came up at some point, and is gone again later.
+        screen.set(SCREEN_LOCKED);
+        assert!(ctrl.is_recovering());
+        screen.set(SCREEN_UNLOCKED);
+        assert!(matches!(ctrl.op_lock.lock().unwrap().cover, Cover::Unconfirmed { lock_pending: false, .. }));
+        // The handoff is still refused once; a fresh connection then starts.
+        assert!(ctrl.prepare_primary("peer", true).is_err());
+        assert!(!ctrl.prepare_primary("peer", true).unwrap());
+        assert!(!ctrl.is_recovering());
+    }
+
+    #[test]
+    fn local_recovery_locks_before_it_releases_an_owed_lock() {
+        let _transition = TEST_COVER_TRANSITION.lock().unwrap();
+        let ctrl = PrivacyController::default();
+        ctrl.recover_local_layout().unwrap();
+        assert!(matches!(ctrl.op_lock.lock().unwrap().cover, Cover::Idle));
+
+        // A lock that does not come releases nothing.
+        owe_lock(&ctrl);
+        let screen = FakeScreen::new(SCREEN_UNLOCKED);
+        assert!(ctrl.recover_local_layout().is_err());
+        assert!(matches!(ctrl.op_lock.lock().unwrap().cover, Cover::Unconfirmed { lock_pending: true, .. }));
+        assert!(ctrl.is_recovering());
+
+        // Locking on request lets the local console release it.
+        screen.set(SCREEN_LOCKS_ON_REQUEST);
+        ctrl.accept_current_layout_local().unwrap();
+        assert_eq!(TEST_SCREEN.load(Ordering::SeqCst), SCREEN_LOCKED);
+        assert!(matches!(ctrl.op_lock.lock().unwrap().cover, Cover::Idle));
+
+        // An exit still in progress is not the local console's to release.
+        ctrl.op_lock.lock().unwrap().cover = Cover::Stopping;
+        assert!(ctrl.recover_local_layout().is_err());
+        ctrl.op_lock.lock().unwrap().cover = Cover::Idle;
+    }
+
+    #[test]
+    fn an_exit_that_owes_no_lock_is_released_without_one() {
+        let _transition = TEST_COVER_TRANSITION.lock().unwrap();
+        let ctrl = PrivacyController::default();
+        ctrl.op_lock.lock().unwrap().cover =
+            Cover::Unconfirmed { owner: "peer".into(), child: exited_child(), lock_pending: false };
+        // Unlocked, and a lock request would change nothing: none is made.
+        let _screen = FakeScreen::new(SCREEN_UNLOCKED);
+        ctrl.recover_local_layout().unwrap();
+        assert!(matches!(ctrl.op_lock.lock().unwrap().cover, Cover::Idle));
+    }
 }
 
 /// Locks the screen (as ⌃⌘Q does): `SACLockScreenImmediate` from the
@@ -1425,28 +1720,50 @@ pub fn lock_screen() {
     }
 }
 
+// What unit tests see as the screen: never the lock of the Mac they run on.
 #[cfg(test)]
-static TEST_SCREEN_LOCKED: AtomicBool = AtomicBool::new(false);
+const SCREEN_REAL: u8 = 0;
+#[cfg(test)]
+const SCREEN_LOCKED: u8 = 1;
+#[cfg(test)]
+const SCREEN_UNLOCKED: u8 = 2;
+// Unlocked until a lock is requested, then locked.
+#[cfg(test)]
+const SCREEN_LOCKS_ON_REQUEST: u8 = 3;
+#[cfg(test)]
+static TEST_SCREEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SCREEN_REAL);
 
 fn cover_screen_locked() -> bool {
     #[cfg(test)]
-    if TEST_SCREEN_LOCKED.load(Ordering::SeqCst) {
-        return true;
+    match TEST_SCREEN.load(Ordering::SeqCst) {
+        SCREEN_LOCKED => return true,
+        SCREEN_UNLOCKED | SCREEN_LOCKS_ON_REQUEST => return false,
+        _ => {}
     }
     crate::desktop::screen_locked()
 }
 
-/// Locks the screen and waits (up to `wait`) until the lock screen is up.
-fn lock_and_wait(wait: Duration) -> bool {
+/// `lock_screen`, except that unit tests never lock the Mac they run on.
+fn request_screen_lock() {
+    #[cfg(not(test))]
     lock_screen();
+    #[cfg(test)]
+    let _ = TEST_SCREEN.compare_exchange(SCREEN_LOCKS_ON_REQUEST, SCREEN_LOCKED, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+/// Locks the screen and waits (up to `wait`) until the lock screen is up.
+/// For the host's threads only: the cover's main thread must keep its run
+/// loop going instead (see `run_cover`).
+fn lock_and_wait(wait: Duration) -> bool {
+    request_screen_lock();
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline {
-        if crate::desktop::screen_locked() {
+        if cover_screen_locked() {
             return true;
         }
         thread::sleep(Duration::from_millis(100));
     }
-    crate::desktop::screen_locked()
+    cover_screen_locked()
 }
 
 // ---- the cover process
@@ -1484,6 +1801,8 @@ unsafe extern "C" {
     fn CFMachPortCreateRunLoopSource(alloc: *const c_void, port: CFMachPortRef, order: isize) -> CFRunLoopSourceRef;
     fn CFRunLoopGetMain() -> *mut c_void;
     fn CFRunLoopAddSource(rl: *mut c_void, source: CFRunLoopSourceRef, mode: *const c_void);
+    fn CFMachPortInvalidate(port: CFMachPortRef);
+    fn CFRelease(cf: *const c_void);
     static kCFRunLoopCommonModes: *const c_void;
 }
 
@@ -1515,13 +1834,22 @@ fn block_local_input() -> Result<&'static str> {
         if port.is_null() {
             continue;
         }
+        // Before enabling: a disable event at once must find the tap to turn it back on.
+        TAP.store(port as u64, Ordering::SeqCst);
         unsafe {
             let src = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
-            if src.is_null() { bail!("privacy cover: event tap has no run loop source"); }
+            if src.is_null() {
+                TAP.store(0, Ordering::SeqCst);
+                // Nothing would ever answer this tap: stop it before it stalls input.
+                CFMachPortInvalidate(port);
+                CFRelease(port);
+                bail!("privacy cover: event tap has no run loop source");
+            }
             CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+            // The run loop keeps its own reference.
+            CFRelease(src);
             CGEventTapEnable(port, true);
         }
-        TAP.store(port as u64, Ordering::SeqCst);
         return Ok(name);
     }
     bail!("no event tap (Accessibility permission missing?)")
@@ -1529,8 +1857,89 @@ fn block_local_input() -> Result<&'static str> {
 
 /// What the host told the cover (stdin), as the main loop reads it.
 static LAST_PING: Mutex<Option<Instant>> = Mutex::new(None);
-/// 1: take the cover away; 2: lock first, then take it away.
-static EXIT: AtomicU32 = AtomicU32::new(0);
+/// What the cover does next: `EXIT_NONE`, `EXIT_OFF` or `EXIT_LOCK`.
+static EXIT: AtomicU32 = AtomicU32::new(EXIT_NONE);
+/// Stay up.
+const EXIT_NONE: u32 = 0;
+/// Take the cover away at once.
+const EXIT_OFF: u32 = 1;
+/// Lock first, then take the cover away.
+const EXIT_LOCK: u32 = 2;
+/// How long the cover waits for the lock screen before it asks again.
+const LOCK_RETRY: Duration = Duration::from_secs(5);
+/// The cover's stdout line after it replaced its windows: the capture leaves
+/// the cover out by window, so the host starts it again (`COVER_GEN`).
+const WINDOWS_CHANGED: &str = "windows-changed";
+
+/// A lock asked for by anything but the host's own word (a missed ping, a
+/// closed pipe, a signal): it never replaces an "off" or "lock" already
+/// received. True when it was the first request.
+fn request_lock(exit: &AtomicU32) -> bool {
+    exit.compare_exchange(EXIT_NONE, EXIT_LOCK, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
+/// Applies one line from the host. False once the host has said its last word.
+fn host_line(exit: &AtomicU32, line: &str, ping: impl FnOnce()) -> bool {
+    match line.trim() {
+        "ping" => ping(),
+        // The host's own "off" also ends a lock the cover asked for by itself.
+        "off" => {
+            exit.store(EXIT_OFF, Ordering::SeqCst);
+            return false;
+        }
+        "lock" => {
+            exit.store(EXIT_LOCK, Ordering::SeqCst);
+            return false;
+        }
+        _ => {}
+    }
+    true
+}
+
+/// SIGINT, SIGTERM and SIGHUP: lock first, as when the host goes away.
+/// Async-signal-safe: one lock-free atomic, read by the main loop.
+extern "C" fn on_exit_signal(_sig: libc::c_int) {
+    request_lock(&EXIT);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LockStep {
+    /// The lock screen is up: the cover may go.
+    Done,
+    /// Ask for the lock (again).
+    Ask,
+    /// Keep the cover up and look again.
+    Wait,
+}
+
+/// The cover goes only once the lock screen is up, however long that takes;
+/// until then it asks for the lock again every `LOCK_RETRY`.
+fn lock_step(locked: bool, asked: Option<Instant>, now: Instant) -> LockStep {
+    if locked {
+        LockStep::Done
+    } else if asked.is_none_or(|t| now.saturating_duration_since(t) >= LOCK_RETRY) {
+        LockStep::Ask
+    } else {
+        LockStep::Wait
+    }
+}
+
+/// Asks for the lock off the main thread: the pmset fallback can take
+/// seconds, and the event tap stops working while the run loop does.
+fn lock_in_background() {
+    if let Err(e) = thread::Builder::new().name("cover-lock".into()).spawn(lock_screen) {
+        log!("privacy cover: locking on the main thread: {e}");
+        lock_screen();
+    }
+}
+
+/// Tells the host the cover has new windows (`WINDOWS_CHANGED`).
+fn notify_windows_changed() {
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = writeln!(out, "{WINDOWS_CHANGED}").and_then(|()| out.flush()) {
+        log!("privacy cover: cannot tell the host about its new windows: {e}");
+    }
+}
 
 /// `remote-control privacy-cover --name <controller>`: the cover itself,
 /// until the host says "off" or "lock" (or goes away).
@@ -1539,8 +1948,19 @@ pub fn run_cover(name: &str) -> Result<()> {
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask};
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
 
-    // Only the ready handshake belongs on stdout.
+    // Only the ready handshake and window notices belong on stdout.
     crate::stats::LOG_STDERR.store(true, Ordering::Relaxed);
+    // The host starts the cover in its own process group, away from a
+    // terminal's ^C; whatever stop signal still comes locks the screen first.
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let handler = on_exit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        if unsafe { libc::signal(sig, handler) } == libc::SIG_ERR {
+            log!("privacy cover: cannot catch signal {sig}: {}", std::io::Error::last_os_error());
+        }
+    }
+    // Outside the terminal's foreground group, a log line on a `stty tostop`
+    // terminal would stop this process, and the event tap with it.
+    unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
     let mtm = MainThreadMarker::new().ok_or_else(|| anyhow!("the cover must run on the main thread"))?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -1549,59 +1969,76 @@ pub fn run_cover(name: &str) -> Result<()> {
     *LAST_PING.lock().unwrap() = Some(Instant::now());
     thread::Builder::new().name("cover-stdin".into()).spawn(|| {
         for line in std::io::stdin().lock().lines() {
-            match line.as_deref().map(str::trim) {
-                Ok("ping") => *LAST_PING.lock().unwrap() = Some(Instant::now()),
-                Ok("off") => return EXIT.store(1, Ordering::SeqCst),
-                Ok("lock") => return EXIT.store(2, Ordering::SeqCst),
-                Ok(_) => {}
-                Err(_) => break,
+            let Ok(line) = line else { break };
+            if !host_line(&EXIT, &line, || *LAST_PING.lock().unwrap() = Some(Instant::now())) {
+                return;
             }
         }
         // The host is gone without a word.
-        EXIT.store(2, Ordering::SeqCst);
+        if request_lock(&EXIT) {
+            log!("privacy cover: the host is gone");
+        }
     })?;
 
-    let mut windows = cover_windows(mtm, name);
+    let mut windows = autoreleasepool(|_| cover_windows(mtm, name));
     let level = block_local_input().context("privacy cover cannot block local input")?;
     println!("ready: {} display(s), local input blocked ({level} tap)", windows.len());
     std::io::stdout().flush()?;
 
-    let mut screens = screen_frames(mtm);
+    let mut screens = autoreleasepool(|_| screen_frames(mtm));
     let mut checked = Instant::now();
+    let mut lock_asked: Option<Instant> = None;
     loop {
+        // Never stall this loop, not even for the lock: the event tap only
+        // works while the run loop runs. Look sooner while a lock is owed.
+        let wait = if EXIT.load(Ordering::SeqCst) == EXIT_LOCK { 0.1 } else { 0.2 };
         autoreleasepool(|_| {
-            let until = NSDate::dateWithTimeIntervalSinceNow(0.2);
+            let until = NSDate::dateWithTimeIntervalSinceNow(wait);
             let mode = unsafe { NSDefaultRunLoopMode };
             if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
                 app.sendEvent(&ev);
             }
         });
         let pinged = LAST_PING.lock().unwrap().is_some_and(|t| t.elapsed() < PING_TIMEOUT);
-        if !pinged {
+        if !pinged && request_lock(&EXIT) {
             log!("privacy cover: no word from the host for {} s", PING_TIMEOUT.as_secs());
-            EXIT.store(2, Ordering::SeqCst);
         }
         match EXIT.load(Ordering::SeqCst) {
-            1 => return Ok(()),
-            2 => {
-                // The windows stay up until the lock screen is.
-                let locked = lock_and_wait(Duration::from_secs(5));
-                log!("privacy cover: screen {}", if locked { "locked" } else { "NOT confirmed locked" });
-                if !locked { bail!("screen lock not confirmed"); }
-                return Ok(());
-            }
+            EXIT_OFF => return Ok(()),
+            // The windows stay up until the lock screen is.
+            EXIT_LOCK => match lock_step(crate::desktop::screen_locked(), lock_asked, Instant::now()) {
+                LockStep::Done => {
+                    log!("privacy cover: screen locked");
+                    return Ok(());
+                }
+                LockStep::Ask => {
+                    if lock_asked.is_some() {
+                        log!("privacy cover: screen NOT confirmed locked; asking again");
+                    }
+                    lock_asked = Some(Instant::now());
+                    lock_in_background();
+                }
+                LockStep::Wait => {}
+            },
             _ => {}
         }
         // Displays come and go: cover what there is now.
         if checked.elapsed() >= Duration::from_secs(1) {
             checked = Instant::now();
-            let now = screen_frames(mtm);
-            if now != screens {
+            let replaced = autoreleasepool(|_| {
+                let now = screen_frames(mtm);
+                if now == screens { return false; }
                 screens = now;
-                for w in &windows {
+                // The new windows go up before the old ones come down, so
+                // no moment shows the desktop.
+                let old = std::mem::replace(&mut windows, cover_windows(mtm, name));
+                for w in &old {
                     w.orderOut(None);
                 }
-                windows = cover_windows(mtm, name);
+                true
+            });
+            if replaced {
+                notify_windows_changed();
             }
         }
     }

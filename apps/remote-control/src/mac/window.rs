@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
@@ -70,10 +70,41 @@ static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 static REMOTE_WINDOWS: Mutex<(u64, Vec<WindowDesc>)> = Mutex::new((0, Vec::new()));
 static CLOSING_DISPLAYS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
+/// Host cursor IDs, ordered from least to most recently selected.
+struct CursorCache<V, const CAP: usize>(VecDeque<(u32, V)>);
+
+impl<V, const CAP: usize> Default for CursorCache<V, CAP> {
+    fn default() -> Self { Self(VecDeque::new()) }
+}
+
+impl<V, const CAP: usize> CursorCache<V, CAP> {
+    fn peek(&self, id: u32) -> Option<&V> {
+        self.0.iter().rev().find(|(k, _)| *k == id).map(|(_, v)| v)
+    }
+
+    fn select(&mut self, id: u32) {
+        if self.0.back().is_some_and(|(k, _)| *k == id) { return; }
+        if let Some(i) = self.0.iter().rposition(|(k, _)| *k == id)
+            && let Some(hit) = self.0.remove(i) {
+            self.0.push_back(hit);
+        }
+    }
+
+    fn insert(&mut self, id: u32, value: V) {
+        if CAP == 0 { return; }
+        if let Some(i) = self.0.iter().rposition(|(k, _)| *k == id) {
+            self.0.remove(i);
+        } else if self.0.len() == CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, value));
+    }
+}
+
 /// A missing shape uses the system arrow. Only CursorHidden makes it transparent.
 #[derive(Default)]
 pub(crate) struct Cursors {
-    pub shapes: std::collections::HashMap<u32, crate::cursor::CursorImage>,
+    shapes: CursorCache<crate::cursor::CursorImage, 512>,
     pub current: Option<u32>,
     pub hidden: bool,
     /// Bumped on every change, so the window updates its cursor once.
@@ -92,12 +123,27 @@ impl Cursors {
     pub(crate) fn choice(&self) -> CursorChoice {
         if self.hidden {
             CursorChoice::Hidden
-        } else if let Some(img) = self.current.and_then(|id| self.shapes.get(&id)) {
+        } else if let Some(img) = self.current.and_then(|id| self.shapes.peek(id)) {
             CursorChoice::Image(img.clone())
         } else {
             CursorChoice::Arrow
         }
     }
+}
+
+#[test]
+fn cursor_cache_promotes_hits_evicts_one_and_replaces_existing_ids() {
+    let mut c = CursorCache::<_, 3>::default();
+    for id in 1..=3 { c.insert(id, id); }
+    c.select(1);
+    c.select(1);
+    c.select(99);
+    c.insert(4, 4);
+    assert_eq!((c.peek(1), c.peek(2), c.peek(3), c.peek(4)), (Some(&1), None, Some(&3), Some(&4)));
+    c.insert(3, 30);
+    c.insert(5, 5);
+    assert_eq!((c.peek(1), c.peek(3), c.peek(4), c.peek(5)), (None, Some(&30), Some(&4), Some(&5)));
+    assert_eq!(c.0.len(), 3);
 }
 
 #[test]
@@ -403,14 +449,12 @@ pub fn remote_cursor(m: Msg) {
             if let Some(dir) = CURSOR_DUMP.get() {
                 let _ = crate::cursor::dump(&image, &dir.join(format!("cursor-{id}.png")));
             }
-            if c.shapes.len() >= 512 {
-                c.shapes.clear();
-            }
             c.shapes.insert(id, image);
             c.current = Some(id);
             c.hidden = false;
         }
         Msg::CursorUse { id } => {
+            c.shapes.select(id);
             c.current = Some(id);
             c.hidden = false;
         }

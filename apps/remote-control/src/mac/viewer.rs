@@ -1375,7 +1375,17 @@ define_class!(
         }
 
         #[unsafe(method(windowDidResize:))]
-        fn window_did_resize(&self, _n: &NSNotification) {
+        fn window_did_resize(&self, n: &NSNotification) {
+            // AppKit updates the cursor rectangles using the retained cursor during the drag.
+            if n.object().and_then(|o| o.downcast::<NSWindow>().ok()).is_some_and(|w| w.inLiveResize()) {
+                return;
+            }
+            cursor_changed();
+        }
+
+        #[unsafe(method(windowDidEndLiveResize:))]
+        fn window_did_end_live_resize(&self, _n: &NSNotification) {
+            // Rebuild at the final picture scale even if the last resize was delivered mid-drag.
             cursor_changed();
         }
     }

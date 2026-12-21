@@ -613,9 +613,37 @@ pub struct Capture {
     pub last: Option<Frame>,
     sound: bool,
     video: bool,
+    /// The display whose filter leaves out the privacy cover (None: one window).
+    display: Option<u32>,
+    /// The privacy cover generation (`privacy::cover_gen`) that filter leaves out.
+    cover_gen: u64,
 }
 
 unsafe impl Send for Capture {}
+
+/// Display `id` without the privacy screen's cover (the windows of
+/// `cover_pid()`): the cover is for the people at the Mac, not the controller.
+fn display_filter(content: &SCShareableContent, id: u32) -> Result<Retained<SCContentFilter>> {
+    unsafe {
+        let displays = content.displays();
+        let d: Retained<SCDisplay> = displays
+            .iter()
+            .find(|d| d.displayID() == id)
+            .ok_or(crate::monitors::DisplayPending)?;
+        let cover = crate::privacy::cover_pid();
+        let hide: Vec<Retained<SCWindow>> = if cover == 0 {
+            Vec::new()
+        } else {
+            content
+                .windows()
+                .iter()
+                .filter(|w| w.owningApplication().is_some_and(|a| a.processID() == cover as i32))
+                .collect()
+        };
+        let hide: Retained<NSArray<SCWindow>> = NSArray::from_retained_slice(&hide);
+        Ok(SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &hide))
+    }
+}
 
 impl Capture {
     /// Starts capturing a display (by CoreGraphics id) or a window.
@@ -635,37 +663,21 @@ impl Capture {
 
     fn start_with(target: Target, c: Config, video: bool, sound: Option<Box<dyn FnMut(Sound) + Send>>,
         pipe: Option<&PipeShared>) -> Result<Capture> {
+        // Read before the window list: a cover change after it is caught below.
+        let cover_gen = crate::privacy::cover_gen();
         let content = shareable_content(pipe)?;
-        let filter = unsafe {
-            match target {
-                Target::Display(id) => {
-                    let displays = content.displays();
-                    let d: Retained<SCDisplay> = displays
-                        .iter()
-                        .find(|d| d.displayID() == id)
-                        .ok_or(crate::monitors::DisplayPending)?;
-                    // The privacy screen's cover is for the people at the Mac, not the controller.
-                    let cover = crate::privacy::cover_pid();
-                    let hide: Vec<Retained<SCWindow>> = if cover == 0 {
-                        Vec::new()
-                    } else {
-                        content
-                            .windows()
-                            .iter()
-                            .filter(|w| w.owningApplication().is_some_and(|a| a.processID() == cover as i32))
-                            .collect()
-                    };
-                    let hide: Retained<NSArray<SCWindow>> = NSArray::from_retained_slice(&hide);
-                    SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &hide)
-                }
-                Target::Window(id) => {
+        let (filter, display) = match target {
+            Target::Display(id) => (display_filter(&content, id)?, Some(id)),
+            Target::Window(id) => {
+                let filter = unsafe {
                     let windows = content.windows();
                     let w: Retained<SCWindow> = windows
                         .iter()
                         .find(|w| w.windowID() == id)
                         .ok_or_else(|| anyhow!("window {id} cannot be captured"))?;
                     SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &w)
-                }
+                };
+                (filter, None)
             }
         };
         let shared = Arc::new(Shared::default());
@@ -696,7 +708,38 @@ impl Capture {
             unsafe { stream.stopCaptureWithCompletionHandler(None) };
             return Err(e);
         }
-        Ok(Capture { stream, output, _queue: queue, shared, config: c, last: None, sound: has_sound, video })
+        let mut capture = Capture {
+            stream, output, _queue: queue, shared, config: c, last: None, sound: has_sound, video, display, cover_gen,
+        };
+        // The capture loop compares cover generations only from its own
+        // start on: one that changed while this stream started is caught here.
+        capture.refresh_cover(pipe)?;
+        Ok(capture)
+    }
+
+    /// Leaves out the privacy cover's windows as they are now when they
+    /// changed since the filter was made. True when the filter was replaced.
+    fn refresh_cover(&mut self, pipe: Option<&PipeShared>) -> Result<bool> {
+        let Some(id) = self.display else { return Ok(false) };
+        let mut replaced = false;
+        // Bounded: the generation changes about once a second at most.
+        for _ in 0..3 {
+            let generation = crate::privacy::cover_gen();
+            if generation == self.cover_gen {
+                break;
+            }
+            let content = shareable_content(pipe)?;
+            let filter = display_filter(&content, id)?;
+            wait_done("filter", pipe, |b| unsafe { self.stream.updateContentFilter_completionHandler(&filter, Some(b)) })?;
+            self.cover_gen = generation;
+            replaced = true;
+        }
+        if replaced {
+            // A picture taken through the old filter may still show the cover.
+            self.last = None;
+            self.shared.expect_frames(self.config);
+        }
+        Ok(replaced)
     }
 
     /// Also wake the control waiter on a new picture or terminal notification.
@@ -721,8 +764,10 @@ impl Capture {
     /// True only when a successful update invalidated the old picture cache.
     pub(crate) fn reconfigure(&mut self, c: Config, pipe: &PipeShared) -> Result<bool> {
         self.check_running()?;
+        // The capture loop compares cover generations only from here on.
+        let refiltered = self.refresh_cover(Some(pipe))?;
         if c == self.config {
-            return Ok(false);
+            return Ok(refiltered);
         }
         let cfg = stream_config(c, self.sound);
         self.last = None;

@@ -755,6 +755,33 @@ fn take_boot_explicit(explicit_gen: &AtomicU64, applied_gen: u64) -> Option<bool
     }
 }
 
+/// Only background callers hold this across IPC. The last attempted open may
+/// have reached the node even if its reply was lost.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct ReportedWindow(Option<u32>);
+
+#[cfg(target_os = "macos")]
+impl ReportedWindow {
+    fn query(&mut self, (visible, showing): (bool, u32),
+             mut request: impl FnMut(&str) -> Result<String>) -> Result<String> {
+        let pid = std::process::id();
+        let wanted = visible.then_some(showing);
+        if let Some(old) = self.0 && Some(old) != wanted {
+            request(&format!("lobby-closed\t{pid}-{old}"))?;
+        }
+        self.0 = wanted;
+        let verb = if visible { "snapshot" } else { "peek" };
+        request(&format!("{verb}\t{pid}-{showing}\tfile-text"))
+    }
+
+    fn passive_wait(showing: u32, generation: Option<u64>, snapshot: &str) -> Option<String> {
+        let n = generation?;
+        let actual = snapshot.lines().find_map(|s| s.strip_prefix("gen\t"))?.parse::<u64>().ok()?;
+        (actual == n).then(|| format!("wait-snapshot\t{n}\t{}-{showing}\tfile-text\ttray", std::process::id()))
+    }
+}
+
 struct Sh {
     /// Snapshot generation of the latest local `set boot` mutation (0 = none).
     /// launchctl runs on the poll thread once `applied_snap_gen` catches up.
@@ -801,6 +828,13 @@ struct Sh {
     service_other: AtomicBool,
     service_missing: AtomicBool,
     retired: AtomicBool,
+    /// Only guards the local visibility counters, never IPC or a node lock.
+    #[cfg(target_os = "macos")]
+    visibility_input: Mutex<()>,
+    #[cfg(target_os = "macos")]
+    visibility_wake: std::sync::mpsc::SyncSender<()>,
+    #[cfg(target_os = "macos")]
+    reported_window: Mutex<ReportedWindow>,
     /// Whether the window shows (not only the tray icon).
     visible: AtomicBool,
     /// Counts the window's showings: the node takes a window shown again as
@@ -1321,6 +1355,24 @@ impl Sh {
         format!("{}-{}", std::process::id(), self.shown.load(Ordering::SeqCst))
     }
 
+    #[cfg(target_os = "macos")]
+    fn visibility_query(&self, generation: Option<u64>) -> Result<String> {
+        // Serialize only the immediate heartbeat/close. A passive long poll
+        // never announces a showing and must not delay the next close.
+        let mut reported = self.reported_window.lock().unwrap();
+        let desired = {
+            let _input = self.visibility_input.lock().unwrap();
+            (self.visible.load(Ordering::SeqCst), self.shown.load(Ordering::SeqCst))
+        };
+        let snap = reported.query(desired, |line| self.request(line))?;
+        drop(reported);
+        match ReportedWindow::passive_wait(desired.1, generation, &snap) {
+            Some(wait) => self.request(&wait),
+            None => Ok(snap),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn snapshot_query(&self) -> String {
         let verb = if self.visible.load(Ordering::SeqCst) { "snapshot" } else { "peek" };
         format!("{verb}\t{}\tfile-text", self.window_id())
@@ -1461,6 +1513,7 @@ impl Sh {
             self.reap_hidden_outbound(hidden_window.map(|(_, at)| at));
             // Hidden in the tray, the window does not count as open (`node::lobby_open`).
             let seq = self.snap_gen.load(Ordering::SeqCst);
+            #[cfg(not(target_os = "macos"))]
             let ask = match generation {
                 Some(n) => {
                     let tray = if self.visible.load(Ordering::SeqCst) { "" } else { "\ttray" };
@@ -1468,7 +1521,11 @@ impl Sh {
                 }
                 None => self.snapshot_query(),
             };
-            match self.request(&ask).and_then(|text| {
+            #[cfg(not(target_os = "macos"))]
+            let result = self.request(&ask);
+            #[cfg(target_os = "macos")]
+            let result = self.visibility_query(generation);
+            match result.and_then(|text| {
                 let n = text.lines().find_map(|s| s.strip_prefix("gen\t"))
                     .context("snapshot without generation")?.parse::<u64>()?;
                 Ok((n, parse_snap(&text)?, text))
@@ -1586,7 +1643,15 @@ impl Sh {
 impl Backend {
     pub fn start(key: PathBuf, view_args: Vec<String>, lan: bool, visible: bool, own_node: bool) -> Result<Backend> {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        #[cfg(target_os = "macos")]
+        let (visibility_wake, visibility_rx) = std::sync::mpsc::sync_channel(1);
         let sh = Arc::new(Sh {
+            #[cfg(target_os = "macos")]
+            visibility_wake,
+            #[cfg(target_os = "macos")]
+            visibility_input: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            reported_window: Mutex::default(),
             key,
             lan,
             #[cfg(target_os = "macos")]
@@ -1648,6 +1713,17 @@ impl Backend {
             }
             log!("lobby: preview: made-up devices, no node, no service");
             return Ok(Backend { sh });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let weak = Arc::downgrade(&sh);
+            std::thread::Builder::new().name("lobby-visible".into()).spawn(move || {
+                while visibility_rx.recv().is_ok() {
+                    let Some(sh) = weak.upgrade() else { break };
+                    let b = Backend { sh };
+                    b.refresh_from(|| b.sh.visibility_query(None));
+                }
+            })?;
         }
         #[cfg(windows)]
         if cached_hevc_hint(Some(&()), &sh.view_args).is_some() {
@@ -1982,9 +2058,17 @@ impl Backend {
 
     /// Takes a new snapshot now rather than at the next poll.
     fn refresh(&self) {
+        // The visibility worker and poll own Mac window heartbeats. Ordinary
+        // UI actions may read a snapshot but must not re-register an old window.
+        #[cfg(target_os = "macos")]
+        self.refresh_from(|| self.sh.request("peek"));
+        #[cfg(not(target_os = "macos"))]
+        self.refresh_from(|| self.sh.request(&self.sh.snapshot_query()));
+    }
+
+    fn refresh_from(&self, request: impl FnOnce() -> Result<String>) {
         let seq = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let ask = self.sh.snapshot_query();
-        if let Ok((s, has_lang, has_theme, has_axes)) = self.sh.request(&ask).and_then(|t| parse_snap(&t)) {
+        if let Ok((s, has_lang, has_theme, has_axes)) = request().and_then(|t| parse_snap(&t)) {
             let mut cur = self.sh.snap.lock().unwrap();
             if self.sh.snap_gen.load(Ordering::SeqCst) == seq {
                 if has_lang {
@@ -2312,16 +2396,28 @@ impl Backend {
     /// count as open: connection codes are void and the temporary devices
     /// forgotten, as when it closed before there was a tray.
     pub fn set_visible(&self, on: bool) {
+        #[cfg(target_os = "macos")]
+        let _input = self.sh.visibility_input.lock().unwrap();
         if self.sh.visible.swap(on, Ordering::SeqCst) == on {
             return;
         }
         self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
         if on {
             self.sh.shown.fetch_add(1, Ordering::SeqCst);
-        } else {
-            let _ = self.sh.request(&format!("lobby-closed\t{}", self.sh.window_id()));
         }
-        self.refresh();
+        #[cfg(target_os = "macos")]
+        {
+            // A queued wake already covers the latest counters. No I/O, thread
+            // creation or fallback to the UI thread, including under load.
+            let _ = self.sh.visibility_wake.try_send(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !on {
+                let _ = self.sh.request(&format!("lobby-closed\t{}", self.sh.window_id()));
+            }
+            self.refresh();
+        }
     }
 
     /// 退出 in the tray: offline until the lobby is opened again. The
@@ -2855,6 +2951,50 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn visibility_coalesced_reopens_retire_only_the_advertised_window() {
+        let pid = std::process::id();
+        let mut reported = ReportedWindow::default();
+        let mut lines = Vec::new();
+        // Several showings can come and go before the worker gets the node lock.
+        for state in [(true, 0), (true, 3), (false, 3)] {
+            reported.query(state, |s| { lines.push(s.to_owned()); Ok(String::new()) }).unwrap();
+        }
+        assert_eq!(lines, [
+            format!("snapshot\t{pid}-0\tfile-text"), format!("lobby-closed\t{pid}-0"),
+            format!("snapshot\t{pid}-3\tfile-text"), format!("lobby-closed\t{pid}-3"),
+            format!("peek\t{pid}-3\tfile-text"),
+        ]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn visibility_lost_open_reply_or_failed_close_never_skips_retirement() {
+        let mut reported = ReportedWindow::default();
+        assert!(reported.query((true, 2), |_| Err(anyhow!("lost reply"))).is_err());
+        let old = format!("lobby-closed\t{}-2", std::process::id());
+        let mut count = 0;
+        assert!(reported.query((true, 3), |s| {
+            count += 1; assert_eq!(s, old); Err(anyhow!("unavailable"))
+        }).is_err());
+        assert_eq!(count, 1);
+        assert_eq!(reported.0, Some(2));
+        let mut lines = Vec::new();
+        reported.query((false, 3), |s| { lines.push(s.to_owned()); Ok(String::new()) }).unwrap();
+        assert_eq!(lines, [old, format!("peek\t{}-3\tfile-text", std::process::id())]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn visibility_long_wait_cannot_announce_an_old_window() {
+        let snap = "name\tlocal\ngen\t17\n";
+        let wait = format!("wait-snapshot\t17\t{}-2\tfile-text\ttray", std::process::id());
+        assert_eq!(ReportedWindow::passive_wait(2, Some(17), snap), Some(wait));
+        assert_eq!(ReportedWindow::passive_wait(2, Some(16), snap), None);
+        assert_eq!(ReportedWindow::passive_wait(2, None, snap), None);
+    }
 
     #[cfg(windows)]
     #[test]

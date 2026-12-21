@@ -33,7 +33,54 @@ const MAX_REQ_BYTES: usize = 4 * 1024 * 1024;
 fn socket_path(name: &str) -> Result<PathBuf> {
     let base = name.rsplit(['\\', '/']).next().unwrap_or_default();
     ensure!(!base.is_empty(), "missing IPC socket name");
-    platform::socket_path(base)
+    let path = platform::socket_path(base)?;
+    #[cfg(target_os = "macos")]
+    let path = mac_socket_path(path, base, Path::new("/tmp"))?;
+    Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_socket_path(preferred: PathBuf, base: &str, tmp: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let uid = unsafe { libc::geteuid() };
+    let private = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| {
+        m.is_dir() && m.uid() == uid && m.mode() & 0o7777 == 0o700
+    });
+    if preferred.is_absolute() && preferred.parent().is_some_and(|p| p != tmp && private(p)) {
+        return Ok(preferred);
+    }
+    // In Darwin's sticky system temp directory, another user cannot replace
+    // our entry. Never chmod or follow a preexisting entry into compliance.
+    let dir = tmp.join(format!("rc-ipc-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).context("create private IPC directory"),
+    }
+    ensure!(private(&dir), "unsafe IPC directory: {}", dir.display());
+    let path = dir.join(format!("{base}.sock"));
+    ensure!(path.as_os_str().len() < 104, "IPC socket path exceeds the macOS limit");
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+use platform::verify_peer;
+
+#[cfg(target_os = "macos")]
+fn verify_peer(s: &UnixStream) -> Result<()> {
+    verify_mac_peer(s, unsafe { libc::geteuid() })
+}
+
+#[cfg(target_os = "macos")]
+fn verify_mac_peer(s: &UnixStream, owner: libc::uid_t) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let (mut uid, mut gid) = (0, 0);
+    if unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("IPC peer credentials");
+    }
+    ensure!(uid == owner, "IPC peer belongs to a different user");
+    Ok(())
 }
 
 fn bind(path: &Path) -> Result<UnixListener> {
@@ -126,8 +173,7 @@ fn serve_connections(listener: UnixListener, handler: impl Fn(&str) -> String + 
             Err(e) if e.kind() == ErrorKind::InvalidInput => break, // shutdown of the listening socket
             Err(_) => continue,
         };
-        #[cfg(target_os = "linux")]
-        if platform::verify_peer(&s).is_err() {
+        if verify_peer(&s).is_err() {
             continue;
         }
         let handler = handler.clone();
@@ -162,7 +208,7 @@ fn serve_connections(listener: UnixListener, handler: impl Fn(&str) -> String + 
 pub fn call(name: &str, msg: &str, wait: Duration) -> Result<String> {
     let path = socket_path(name)?;
     let until = Instant::now() + wait;
-    let mut s = loop {
+    let s = loop {
         match UnixStream::connect(&path) {
             Ok(s) => break s,
             Err(e)
@@ -174,8 +220,15 @@ pub fn call(name: &str, msg: &str, wait: Duration) -> Result<String> {
             Err(e) => return Err(anyhow!("{name}: {e}")),
         }
     };
-    #[cfg(target_os = "linux")]
-    platform::verify_peer(&s)?;
+    exchange(s, name, msg, wait)
+}
+
+fn exchange(mut s: UnixStream, name: &str, msg: &str, wait: Duration) -> Result<String> {
+    verify_peer(&s)?;
+    // Unix socket timeouts must be nonzero, even for a no-wait connect.
+    let io_wait = if wait.is_zero() { Duration::from_millis(1) } else { wait };
+    s.set_read_timeout(Some(io_wait))?;
+    s.set_write_timeout(Some(io_wait))?;
     s.write_all(msg.as_bytes())?;
     s.shutdown(std::net::Shutdown::Write)?;
     let mut out = Vec::new();
@@ -185,6 +238,85 @@ pub fn call(name: &str, msg: &str, wait: Duration) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::*;
+
+    #[test]
+    fn zero_wait_exchanges_a_ready_reply() -> Result<()> {
+        let (client, mut peer) = UnixStream::pair()?;
+        let options = client.try_clone()?;
+        // Queue the reply first so the test does not depend on thread scheduling.
+        peer.write_all(b"pong")?;
+        peer.shutdown(std::net::Shutdown::Write)?;
+        assert_eq!(exchange(client, "fixture", "ping", Duration::ZERO)?, "pong");
+        assert!(options.read_timeout()?.is_some() && options.write_timeout()?.is_some());
+        let mut request = String::new();
+        peer.read_to_string(&mut request)?;
+        assert_eq!(request, "ping");
+        Ok(())
+    }
+
+    #[test]
+    fn silent_peer_times_out_without_waiting_for_close() -> Result<()> {
+        let (client, silent) = UnixStream::pair()?;
+        let options = client.try_clone()?;
+        let (done, guard) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            // Even a timeout regression must not hang the test runner.
+            let _ = guard.recv_timeout(Duration::from_secs(3));
+            drop(silent);
+        });
+        let result = exchange(client, "fixture", "ping", Duration::from_millis(35));
+        drop(done);
+        peer.join().unwrap();
+        let err = result.unwrap_err();
+        assert!(options.read_timeout()?.is_some() && options.write_timeout()?.is_some());
+        let kind = err.downcast_ref::<std::io::Error>().map(|e| e.kind());
+        assert!(matches!(kind, Some(ErrorKind::TimedOut | ErrorKind::WouldBlock)), "{err:#}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_same_user_peer_and_private_fallback() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let (a, b) = UnixStream::pair()?;
+        verify_peer(&a)?;
+        verify_peer(&b)?;
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        assert!(verify_mac_peer(&a, other).is_err());
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = Path::new("/tmp").join(format!("rc-ipc-test-{}-{nonce}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let shared = root.join("shared");
+        fs::DirBuilder::new().mode(0o700).create(&shared)?;
+        let preferred = root.join("keep.sock");
+        assert_eq!(mac_socket_path(preferred.clone(), "keep", &shared)?, preferred);
+        let legacy = shared.join("old.sock");
+        let secure = mac_socket_path(legacy.clone(), "one", &shared)?;
+        let dir = secure.parent().unwrap();
+        assert_eq!(dir.parent(), Some(shared.as_path()));
+        assert_eq!(fs::symlink_metadata(dir)?.mode() & 0o7777, 0o700);
+        assert_eq!(secure, mac_socket_path(legacy.clone(), "one", &shared)?);
+        assert_ne!(secure, mac_socket_path(legacy.clone(), "two", &shared)?);
+        assert!(mac_socket_path(legacy.clone(), &"long".repeat(150), &shared).is_err());
+        for mode in [0o755, 0o1700] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+            assert!(mac_socket_path(legacy.clone(), "one", &shared).is_err());
+            assert_eq!(fs::metadata(dir)?.mode() & 0o7777, mode);
+        }
+        fs::remove_dir(dir)?;
+        symlink(&root, dir)?;
+        assert!(mac_socket_path(legacy, "one", &shared).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn closing_listener_from_client_still_delivers_reply() -> Result<()> {

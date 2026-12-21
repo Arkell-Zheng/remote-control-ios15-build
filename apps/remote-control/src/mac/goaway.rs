@@ -1,6 +1,11 @@
-//! macOS sleep and wake via IOKit system power notifications.
+//! macOS sleep and wake via IOKit system power notifications, and log-out,
+//! restart and power-off via AppKit's workspace notification.
 
-use std::{ffi::c_void, sync::OnceLock};
+use std::{
+    ffi::c_void,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 use super::notify_resume;
 use crate::log;
@@ -64,4 +69,86 @@ pub(super) fn ensure_power_watch() {
             CFRunLoopRun();
         });
     });
+}
+
+/// How long an `NSWorkspaceWillPowerOffNotification` remains valid for
+/// classifying a subsequent SIGTERM as an OS logout/restart/power-off.
+/// 90 s covers launchd's SIGTERM delivery during a normal macOS logout/shutdown
+/// while expiring if the user cancels logout (e.g. an app vetoes termination).
+const SHUTDOWN_NOTICE_WINDOW: Duration = Duration::from_secs(90);
+
+/// Timestamp of the last `NSWorkspaceWillPowerOffNotification`. Recording only
+/// the timestamp (without requesting goodbye) ensures a cancelled logout never
+/// drops the privacy cover unlocked.
+static SHUTDOWN_NOTIFIED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn is_shutdown_notice_fresh(notified_at: Option<Instant>, now: Instant) -> bool {
+    notified_at.is_some_and(|at| now.saturating_duration_since(at) <= SHUTDOWN_NOTICE_WINDOW)
+}
+
+/// Whether the OS recently announced that the session or the Mac is going down.
+/// Only within `SHUTDOWN_NOTICE_WINDOW` is a SIGTERM treated as an OS shutdown:
+/// `kill`, `launchctl bootout` and Activity Monitor send SIGTERM too, and those
+/// must lock the screen.
+pub(super) fn os_shutdown_notified() -> bool {
+    is_shutdown_notice_fresh(*SHUTDOWN_NOTIFIED_AT.lock().unwrap(), Instant::now())
+}
+
+fn on_will_power_off() {
+    *SHUTDOWN_NOTIFIED_AT.lock().unwrap() = Some(Instant::now());
+    log!("macOS announced log-out, restart or power-off; awaiting termination signal");
+}
+
+/// Watches for `NSWorkspaceWillPowerOffNotification` (log-out, restart and
+/// power-off). IOKit's `kIOMessageSystemWillPowerOff` and `WillRestart` never
+/// reach user space. AppKit posts the notification on the main thread, which
+/// the lobby and `remote-control host` keep running; the observer only records
+/// the timestamp so a cancelled logout never drops the privacy cover early.
+/// A terminal host without an `NSApplication` event loop may miss this notification,
+/// in which case it conservatively treats `SIGTERM` as a screen lock.
+pub(super) fn ensure_shutdown_watch() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        objc2::rc::autoreleasepool(|_| {
+            use objc2_app_kit::{NSWorkspace, NSWorkspaceWillPowerOffNotification};
+            use objc2_foundation::NSNotification;
+
+            let block = block2::RcBlock::new(|_n: std::ptr::NonNull<NSNotification>| on_will_power_off());
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            // SAFETY: no object filter and no queue (the block runs on the
+            // posting thread); the block captures nothing and is Send.
+            let token = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceWillPowerOffNotification),
+                    None,
+                    None,
+                    &block,
+                )
+            };
+            // The observer lives as long as the process.
+            std::mem::forget(token);
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_notice_is_fresh_only_within_bounded_window() {
+        let now = Instant::now();
+        assert!(!is_shutdown_notice_fresh(None, now));
+        assert!(is_shutdown_notice_fresh(Some(now), now));
+        assert!(is_shutdown_notice_fresh(Some(now), now + SHUTDOWN_NOTICE_WINDOW));
+        assert!(!is_shutdown_notice_fresh(Some(now), now + SHUTDOWN_NOTICE_WINDOW + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn registering_the_shutdown_watch_neither_marks_nor_requests_a_shutdown() {
+        ensure_shutdown_watch();
+        ensure_shutdown_watch();
+        assert!(!os_shutdown_notified());
+        assert!(!super::super::requested());
+    }
 }

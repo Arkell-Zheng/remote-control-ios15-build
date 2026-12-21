@@ -6,11 +6,13 @@ use super::state::{discovery_loop, housekeeping};
 /// At start, the devices are tried this far apart, not all at once.
 const START_STAGGER: Duration = Duration::from_millis(250);
 /// Going away: guest lists and codes on the own relays get this long, and
-/// everything including the endpoint's close `GOODBYE_BUDGET` (the service
-/// kills its helper 3 s after asking it to stop).
+/// everything including the endpoint's close `GOODBYE_BUDGET` (the Windows
+/// service kills its helper 3 s after asking it to stop). On Unix a signal
+/// waits the longer `goaway::GRACE` (15 s) for this plus `shutdown_displays`,
+/// where the macOS privacy cover may still lock the screen.
 const GOODBYE_RELAYS_WAIT: Duration = Duration::from_millis(1000);
 pub(super) const GOODBYE_BUDGET: Duration = Duration::from_millis(2500);
-/// Handing off: kept strictly below `goaway::GRACE` (2 s) and `service::STOP_WAIT`
+/// Handing off: kept strictly below the Windows `goaway::GRACE` (2 s) and `service::STOP_WAIT`
 /// (3 s) so `WM_ENDSESSION` logoff handoffs finish before Windows terminates the helper.
 const HANDOFF_CLOSE_WAIT: Duration = Duration::from_millis(1500);
 pub(super) const HANDOFF_TTL_SECS: u64 = 90;
@@ -516,6 +518,9 @@ impl Node {
         self.sh.close_endpoint(left).await;
         #[cfg(win_mac_desktop)]
         {
+            // Only an explicit OS log-out, restart or power-off notice asks
+            // for `CLOSE_SHUTDOWN` (on macOS a bare SIGTERM is `CLOSE_STOPPED`);
+            // every other goodbye locks the screen before the privacy cover goes.
             let os_shutdown = code == net::CLOSE_SHUTDOWN;
             // Keep persistent displays across helper switches; the watchdog
             // removes them if the service really stops.
@@ -550,6 +555,17 @@ fn unconfirmed_privacy_restore_does_not_remove_virtual_displays() {
     assert_eq!(calls, 0);
     shutdown_displays_after_privacy(Ok(()), || calls += 1);
     assert_eq!(calls, 1);
+}
+
+/// A signal must not end the process before the goodbye and the display
+/// shutdown after it (the macOS privacy cover's lock) are done.
+#[cfg(all(test, unix))]
+#[test]
+fn goaway_grace_outlasts_goodbye_and_display_shutdown() {
+    // `mac/privacy.rs` `STOP_BUDGET`: stopping the cover, lock included.
+    const PRIVACY_STOP_BUDGET: Duration = Duration::from_secs(10);
+    assert!(crate::goaway::GRACE > GOODBYE_BUDGET);
+    assert!(crate::goaway::GRACE > GOODBYE_BUDGET + PRIVACY_STOP_BUDGET);
 }
 
 pub(super) fn on_addr_change(sh: &Shared, ips_changed: bool) {
