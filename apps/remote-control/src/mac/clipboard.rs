@@ -114,7 +114,7 @@ impl Content {
 }
 
 fn check_size(width: u64, height: u64) -> Result<()> {
-    if width == 0 || height == 0 || width * height > MAX_PIXELS {
+    if height == 0 || width == 0 || width > MAX_PIXELS / height {
         bail!("image {width}x{height} is empty or larger than {MAX_PIXELS} pixels");
     }
     Ok(())
@@ -140,7 +140,7 @@ pub fn png_decode(data: &[u8]) -> Result<Image> {
     let frame = reader.next_frame(&mut buf)?;
     let (w, h) = (frame.width, frame.height);
     let rgba = match frame.color_type {
-        png::ColorType::Rgba => buf[..frame.buffer_size()].to_vec(),
+        png::ColorType::Rgba => { buf.truncate(frame.buffer_size()); buf },
         png::ColorType::Rgb => buf[..frame.buffer_size()].chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
         png::ColorType::GrayscaleAlpha => buf[..frame.buffer_size()].chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
         png::ColorType::Grayscale => buf[..frame.buffer_size()].iter().flat_map(|&g| [g, g, g, 255]).collect(),
@@ -194,16 +194,20 @@ fn read_with_root(pb: &NSPasteboard, root: &Path) -> Option<Content> {
 
 /// A PNG (or TIFF, through AppKit's image rep) as RGBA.
 fn image_from_data(data: &NSData, is_png: bool) -> Option<Image> {
-    let bytes = data.to_vec();
-    if is_png {
-        return png_decode(&bytes).ok();
-    }
-    // TIFF: let AppKit turn it into PNG.
+    image_from_data_bounded(data, is_png, MAX_TRANSFER, MAX_TRANSFER)
+}
+
+fn image_from_data_bounded(data: &NSData, is_png: bool, input_limit: usize, converted_limit: usize) -> Option<Image> {
+    if !(1..=input_limit).contains(&data.len()) { return None; }
+    // NSData can have mutable subclasses. Keep a bounded, owned snapshot for Rust's decoder.
+    if is_png { return png_decode(&data.to_vec()).ok(); }
     unsafe {
         use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
         let rep = NSBitmapImageRep::imageRepWithData(data)?;
+        check_size(rep.pixelsWide().try_into().ok()?, rep.pixelsHigh().try_into().ok()?).ok()?;
         let props = objc2_foundation::NSDictionary::new();
         let png = rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)?;
+        if !(1..=converted_limit).contains(&png.len()) { return None; }
         png_decode(&png.to_vec()).ok()
     }
 }
@@ -235,38 +239,92 @@ pub(crate) fn set_text(text: String) -> Result<()> {
     with_general_pasteboard(|pb| write(pb, &Content::Text(text)))
 }
 
+fn file_urls(paths: &[PathBuf]) -> Retained<NSArray<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> {
+    let urls: Vec<_> = paths.iter().map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))).collect();
+    let objs: Vec<_> = urls.into_iter().map(ProtocolObject::from_retained).collect();
+    NSArray::from_retained_slice(&objs)
+}
+
+// A failed replacement must not retire a still-published stage. If it already
+// cleared our board, restore its ordinary URLs, but never overwrite a newer local copy.
+fn replace_board(
+    pb: &NSPasteboard, seen: &mut isize, ready: &mut Option<Offer>,
+    apply: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+) -> Result<isize> {
+    replace_board_with_restore(pb, seen, ready, apply, |urls| pb.writeObjects(urls))
+}
+
+fn replace_board_with_restore(
+    pb: &NSPasteboard, seen: &mut isize, ready: &mut Option<Offer>,
+    apply: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    restore: impl FnOnce(&NSArray<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>) -> bool,
+) -> Result<isize> {
+    let expected = *seen;
+    let mut cleared = None;
+    let result = apply(&mut || {
+        anyhow::ensure!(pb.changeCount() == expected, "clipboard changed before write");
+        let count = pb.clearContents();
+        // Remember only the generation we claimed, even if writing or restoring fails.
+        // A later local generation still differs and must be picked up by the poll.
+        *seen = count;
+        cleared = Some(count);
+        Ok(())
+    });
+    if let Err(err) = result {
+        if let Some(count) = cleared && let Some(offer) = ready
+            && offer.count == expected && let Phase::Ready(stage) = &offer.phase
+            && let Some(paths) = &stage.published
+        {
+            let urls = file_urls(paths);
+            if pb.changeCount() == count {
+                if restore(&urls) {
+                    offer.count = count;
+                } else {
+                    log!("clipboard: could not restore prior file URLs");
+                    ready.take();
+                }
+            }
+        }
+        return Err(err);
+    }
+    let count = cleared.context("clipboard write did not claim the board")?;
+    ready.take();
+    Ok(count)
+}
+
 fn write(pb: &NSPasteboard, c: &Content) -> Result<()> {
-    unsafe {
+    write_owned(pb, c, &mut pb.changeCount(), &mut None).map(|_| ())
+}
+
+fn write_owned(pb: &NSPasteboard, c: &Content, seen: &mut isize, ready: &mut Option<Offer>) -> Result<isize> {
+    replace_board(pb, seen, ready, |claim| unsafe {
         match c {
             Content::Text(t) => {
-                pb.clearContents();
-                if !pb.setString_forType(&NSString::from_str(t), NSPasteboardTypeString) {
+                let text = NSString::from_str(t);
+                claim()?;
+                if !pb.setString_forType(&text, NSPasteboardTypeString) {
                     bail!("NSPasteboard refused the text");
                 }
             }
             Content::Image(i) => {
                 let png = png_encode(i)?;
-                pb.clearContents();
                 let data = NSData::with_bytes(&png);
+                claim()?;
                 if !pb.setData_forType(Some(&data), NSPasteboardTypePNG) {
                     bail!("NSPasteboard refused the image");
                 }
             }
             Content::Files(paths) => {
-                pb.clearContents();
-                let urls: Vec<Retained<NSURL>> =
-                    paths.iter().map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))).collect();
-                let objs: Vec<Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
-                    urls.into_iter().map(ProtocolObject::from_retained).collect();
-                let arr = NSArray::from_retained_slice(&objs);
+                let arr = file_urls(paths);
+                claim()?;
                 if !pb.writeObjects(&arr) {
                     bail!("NSPasteboard refused the file URLs");
                 }
             }
             Content::Remote(_) => bail!("remote files must finish staging before publication"),
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 // Finder's paste operation synchronously reads public.file-url. Do not make it
@@ -413,7 +471,7 @@ fn start_sweeper() -> Result<()> {
     Ok(())
 }
 
-struct Stage { dir: PathBuf, lock: fs::File, published: bool }
+struct Stage { dir: PathBuf, lock: fs::File, published: Option<Vec<PathBuf>> }
 impl Stage {
     fn create(root: &Path, bytes: u64) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
@@ -435,7 +493,7 @@ impl Stage {
             Ok(f) => f,
             Err(e) => { let _ = fs::remove_dir(&dir); return Err(e.into()); }
         };
-        let stage = Self { dir, lock, published: false };
+        let stage = Self { dir, lock, published: None };
         let init = fs::write(stage.dir.join(".reserved"), bytes.to_be_bytes())
             .and_then(|_| fs::create_dir(stage.dir.join("files")));
         drop(allocate); // Stage::drop may need the same root lock on init failure.
@@ -448,7 +506,7 @@ impl Drop for Stage {
         let result = (|| -> io::Result<()> {
             let root = fs::File::open(self.dir.parent().unwrap())?;
             root.lock()?; // synchronize disappearance and retirement timestamps with inventory
-            if self.published {
+            if self.published.is_some() {
                 // Finder does not signal copy completion. Start grace at retirement.
                 self.lock.set_modified(SystemTime::now())
             } else { fs::remove_dir_all(&self.dir) }
@@ -467,7 +525,74 @@ impl Drop for Pending {
 }
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
+const NOTICE_COOLDOWN: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+struct NoticeGate {
+    notifying: AtomicBool,
+    last: Mutex<Option<Instant>>,
+}
+
+struct NoticePermit<'a>(&'a NoticeGate);
+impl Drop for NoticePermit<'_> {
+    fn drop(&mut self) { self.0.notifying.store(false, Ordering::Release); }
+}
+
+impl NoticeGate {
+    fn begin(&self, now: Instant) -> Option<NoticePermit<'_>> {
+        if self.notifying.swap(true, Ordering::AcqRel) { return None; }
+        let permit = NoticePermit(self);
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| now.saturating_duration_since(t) < NOTICE_COOLDOWN) { return None; }
+        *last = Some(now);
+        Some(permit)
+    }
+}
+
+#[cfg(test)]
+thread_local! { static TEST_NOTICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn notify_sync_failure(stopping: Option<&Arc<AtomicBool>>) {
+    if stopping.is_some_and(|s| s.load(Ordering::Acquire)) { return; }
+    #[cfg(test)]
+    TEST_NOTICES.with(|n| n.set(n.get() + 1));
+    #[cfg(not(test))]
+    {
+        static GATE: std::sync::LazyLock<NoticeGate> = std::sync::LazyLock::new(NoticeGate::default);
+        let Some(permit) = GATE.begin(Instant::now()) else { return; };
+        let stopping = stopping.cloned();
+        let started = std::thread::Builder::new().name("clipboard-notice".into()).spawn(move || {
+            let _permit = permit; // Also releases the gate on thread creation failure or unwind.
+            if stopping.is_some_and(|s| s.load(Ordering::Acquire)) { return; }
+            let script = crate::i18n::tr(
+                r#"display notification "远程复制的文件没能同步到这台 Mac，请重试或改用文件传输。" with title "Remote Control""#,
+                r#"display notification "Copied files from the remote device could not sync to this Mac. Try again or use file transfer." with title "Remote Control""#,
+            );
+            if !std::process::Command::new("/usr/bin/osascript").args(["-e", script]).status().is_ok_and(|s| s.success()) {
+                log!("clipboard: local notification unavailable");
+            }
+        });
+        if started.is_err() { log!("clipboard: could not start local notification"); }
+    }
+}
+
+fn report_file_error(error: &anyhow::Error, current: bool, stopping: &Arc<AtomicBool>) {
+    // fetch_file can wrap the cancellation with staging context.
+    if current && !matches!(error.root_cause().to_string().as_str(),
+        "clipboard transfer cancelled" | "clipboard changed before staging" |
+        "clipboard changed while staging" | "clipboard changed before write" | "clipboard session closed"
+    ) {
+        notify_sync_failure(Some(stopping));
+    }
+}
+
+// The network receiver validates before queueing. Admission validates independently
+// and reports its errors at the point where the current board and session are known.
 pub(crate) fn validate_offer(entries: &[Entry]) -> Result<u64> {
+    validate_entries(entries).inspect_err(|_| notify_sync_failure(None))
+}
+
+fn validate_entries(entries: &[Entry]) -> Result<u64> {
     anyhow::ensure!(!entries.is_empty() && entries.len() <= clipfiles::MAX_ENTRIES, "invalid clipboard offer length");
     clipfiles::validate_tree(entries, true)?;
     let mut bytes = 0u64;
@@ -498,7 +623,7 @@ fn admit_offer<'a, T, P>(
     if matches!(held, Some(Offer { phase: Phase::Loading(_), .. })) {
         held.take(); // Signals cancellation and disconnects the obsolete result receiver.
     }
-    let bytes = validate_offer(entries)?;
+    let bytes = validate_entries(entries)?;
     anyhow::ensure!(pb.changeCount() == expected, "clipboard changed before staging");
     let Ok(permit) = slots.try_acquire() else {
         return Ok(Admit::Busy(payload));
@@ -569,20 +694,19 @@ impl Offer {
 
 // Return the pasteboard generation of our write (do not consume a later
 // local copy as our own). Never hand Finder a pending directory or partial URL.
-fn publish(pb: &NSPasteboard, paths: &[PathBuf], expected: isize, synced: &mut Option<u64>) -> Result<isize> {
-    let urls: Vec<_> = paths.iter().map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))).collect();
-    let objs: Vec<Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
-        urls.into_iter().map(ProtocolObject::from_retained).collect();
-    let arr = NSArray::from_retained_slice(&objs);
-    anyhow::ensure!(pb.changeCount() == expected, "clipboard changed while staging");
-    let count = pb.clearContents();
-    anyhow::ensure!(pb.writeObjects(&arr), "NSPasteboard refused the file URLs");
+fn publish(pb: &NSPasteboard, paths: &[PathBuf], seen: &mut isize, synced: &mut Option<u64>, ready: &mut Option<Offer>) -> Result<isize> {
+    let arr = file_urls(paths);
+    let count = replace_board(pb, seen, ready, |claim| {
+        claim()?;
+        anyhow::ensure!(pb.writeObjects(&arr), "NSPasteboard refused the file URLs");
+        Ok(())
+    })?;
     *synced = None;
     Ok(count)
 }
 
 
-fn retire_stale_offer(pb: &NSPasteboard, held: &mut Option<Offer>, synced: &mut Option<u64>) -> Option<isize> {
+fn retire_stale_offer(pb: &NSPasteboard, held: &mut Option<Offer>, synced: &mut Option<u64>, stopping: Option<&Arc<AtomicBool>>) -> Option<isize> {
     let count = pb.changeCount();
     if held.as_ref()?.current(count, Instant::now()) { return None; }
     let offer = held.take()?;
@@ -590,6 +714,7 @@ fn retire_stale_offer(pb: &NSPasteboard, held: &mut Option<Offer>, synced: &mut 
     if !matches!(offer.phase, Phase::Ready(_)) {
         // Staging never cleared or claimed the pasteboard; preserve whatever was there.
         log!("clipboard: file offer staging expired");
+        if pb.changeCount() == count { notify_sync_failure(stopping); }
         return None;
     }
     let seen = pb.clearContents();
@@ -604,6 +729,14 @@ fn retire_stale_offer(pb: &NSPasteboard, held: &mut Option<Offer>, synced: &mut 
 fn retire_on_disconnect<P>(held: &mut Option<Offer>, pending_next: &mut Option<P>) {
     pending_next.take();
     held.take();
+}
+
+fn take_local_change<P>(now: isize, seen: &mut isize, pending_next: &mut Option<P>, held: &mut Option<Offer>) -> bool {
+    if now == *seen { return false; }
+    *seen = now;
+    pending_next.take();
+    if matches!(held, Some(Offer { phase: Phase::Loading(_), .. })) { held.take(); }
+    true
 }
 
 fn should_forward_local(c: &Content, synced: &mut Option<u64>) -> bool {
@@ -633,6 +766,8 @@ impl Clipboard {
             // the pasteboard says so once more (our own write, or a clipboard
             // sharer such as a VM's or another remote tool putting it back).
             let mut synced: Option<u64> = None;
+            // Keep the published stage pinned independently while its replacement loads.
+            let mut ready: Option<Offer> = None;
             let mut held: Option<Offer> = None;
             let mut pending_next: Option<Remote> = None;
             loop {
@@ -661,19 +796,23 @@ impl Clipboard {
                                     held = Some(Offer { count, until: Instant::now() + TRANSFER_TTL, phase: Phase::Loading(p) });
                                 }
                                 Ok(None) => log!("clipboard: workers busy, queued latest file offer"),
-                                Err(e) => log!("clipboard: cannot start file offer: {e:#}"),
+                                Err(e) => {
+                                    report_file_error(&e, pb.changeCount() == seen, &stopping);
+                                    log!("clipboard: cannot start file offer: {e:#}");
+                                }
                             }
                         } else {
                             pending_next = None;
                             held.take();
-                            match write(pb, &c) {
-                                Ok(()) => synced = Some(c.digest()),
+                            match write_owned(pb, &c, &mut seen, &mut ready) {
+                                Ok(count) => { seen = count; synced = Some(c.digest()); }
                                 Err(e) => log!("clipboard: {e:#}"),
                             }
-                            seen = pb.changeCount();
                         }
                     }
-                    if let Some(count) = retire_stale_offer(pb, &mut held, &mut synced) { seen = count; }
+                    let _ = retire_stale_offer(pb, &mut held, &mut synced, Some(&stopping));
+                    // Do not clear the board out from under an accepted replacement.
+                    if held.is_none() && let Some(count) = retire_stale_offer(pb, &mut ready, &mut synced, Some(&stopping)) { seen = count; }
                     if pb.changeCount() == seen && let Some(r) = pending_next.take() {
                         let entries = Arc::clone(&r.entries);
                         match start_or_queue(
@@ -690,7 +829,10 @@ impl Clipboard {
                                 held = Some(Offer { count, until: Instant::now() + TRANSFER_TTL, phase: Phase::Loading(p) });
                             }
                             Ok(None) => {}
-                            Err(e) => log!("clipboard: cannot start queued file offer: {e:#}"),
+                            Err(e) => {
+                                report_file_error(&e, pb.changeCount() == seen, &stopping);
+                                log!("clipboard: cannot start queued file offer: {e:#}");
+                            }
                         }
                     }
                     let result = match held.as_ref().map(|h| &h.phase) {
@@ -703,32 +845,30 @@ impl Clipboard {
                     };
                     if let Some(result) = result {
                         let expected = held.take().unwrap().count;
-                        let ready = result.and_then(|mut p| {
+                        let next_ready = result.and_then(|mut p| {
                             anyhow::ensure!(!stopping.load(Ordering::Acquire), "clipboard session closed");
-                            let count = publish(pb, &p.paths, expected, &mut synced)?;
-                            p.stage.published = true;
+                            anyhow::ensure!(seen == expected, "clipboard changed while staging");
+                            let count = publish(pb, &p.paths, &mut seen, &mut synced, &mut ready)?;
+                            p.stage.published = Some(p.paths);
                             Ok((count, p.stage))
                         });
-                        match ready {
+                        match next_ready {
                             Ok((count, stage)) => {
                                 seen = count;
-                                held = Some(Offer { count, until: Instant::now() + OFFER_TTL, phase: Phase::Ready(stage) });
+                                ready = Some(Offer { count, until: Instant::now() + OFFER_TTL, phase: Phase::Ready(stage) });
                                 log!("clipboard: file URLs ready for Finder");
                             }
-                            Err(e) => log!("clipboard: file offer not published: {e:#}"),
+                            Err(e) => {
+                                report_file_error(&e, pb.changeCount() == seen, &stopping);
+                                log!("clipboard: file offer not published: {e:#}");
+                            }
                         }
                     }
-                    let now = pb.changeCount();
-                    if now != seen {
-                        seen = now;
-                        pending_next = None;
-                        if matches!(held, Some(Offer { phase: Phase::Loading(_), .. })) {
-                            held.take();
-                        }
-                        if let Some(c) = read(pb) {
-                            if !should_forward_local(&c, &mut synced) { return true; }
-                            if changed.send(c).is_err() { return false; }
-                        }
+                    if take_local_change(pb.changeCount(), &mut seen, &mut pending_next, &mut held)
+                        && let Some(c) = read(pb)
+                    {
+                        if !should_forward_local(&c, &mut synced) { return true; }
+                        if changed.send(c).is_err() { return false; }
                     }
                     true
                 });
@@ -836,6 +976,142 @@ mod paste_tests {
     }
 
     #[test]
+    fn failure_notices_are_not_reentrant_and_have_a_cooldown() {
+        let gate = NoticeGate::default();
+        let t = Instant::now();
+        let active = gate.begin(t).unwrap();
+        assert!(gate.begin(t + NOTICE_COOLDOWN).is_none());
+        drop(active);
+        assert!(gate.begin(t + NOTICE_COOLDOWN - Duration::from_millis(1)).is_none());
+        assert!(gate.begin(t + NOTICE_COOLDOWN).is_some());
+    }
+
+    #[test]
+    fn report_only_current_file_failures() {
+        let notices = || TEST_NOTICES.with(|n| n.get());
+        let before = notices();
+        let stopping = Arc::new(AtomicBool::new(false));
+        assert!(validate_offer(&[]).is_err());
+        assert_eq!(notices(), before + 1);
+        for (i, reason) in ["stage capacity", "network error", "clipboard transfer timed out", "size mismatch",
+                            "I/O error", "clipboard worker stopped", "NSPasteboard refused the file URLs"].iter().enumerate() {
+            let error = anyhow::anyhow!("{reason}").context("staging test");
+            report_file_error(&error, true, &stopping);
+            assert_eq!(notices(), before + i + 2);
+        }
+        let before = notices();
+        for reason in ["clipboard transfer cancelled", "clipboard changed before staging",
+                       "clipboard changed while staging", "clipboard changed before write", "clipboard session closed"] {
+            report_file_error(&anyhow::anyhow!(reason).context("staging test"), true, &stopping);
+        }
+        report_file_error(&anyhow::anyhow!("network error"), false, &stopping);
+        stopping.store(true, Ordering::Release);
+        report_file_error(&anyhow::anyhow!("clipboard worker stopped"), true, &stopping);
+        assert_eq!(notices(), before);
+    }
+
+    #[test]
+    fn failed_url_restore_retires_stage_without_consuming_a_newer_copy() -> Result<()> {
+        with_test_pasteboard(|pb| {
+            let root = TestRoot::new();
+            let mut stage = Stage::create(&root.0, 1)?;
+            let path = stage.dir.join("files/old");
+            fs::write(&path, b"x")?;
+            let mut seen = pb.changeCount();
+            publish(pb, std::slice::from_ref(&path), &mut seen, &mut None, &mut None)?;
+            let dir = stage.dir.clone();
+            stage.published = Some(vec![path]);
+            let mut ready = Some(Offer { count: seen, until: Instant::now() + OFFER_TTL, phase: Phase::Ready(stage) });
+            assert!(replace_board_with_restore(pb, &mut seen, &mut ready,
+                |claim| { claim()?; bail!("synthetic replacement failure") }, |_| false).is_err());
+            assert!(ready.is_none());
+            assert_eq!(seen, pb.changeCount());
+            assert!(read(pb).is_none());
+            assert!(dir.is_dir()); // Grace remains, but the stage lock no longer pins it.
+            sweep(&root.0, Duration::ZERO);
+            assert!(!dir.exists());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn bounded_png_and_tiff_round_trip_on_private_board() -> Result<()> {
+        with_test_pasteboard(|pb| unsafe {
+            use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+            let img = Image { width: 2, height: 1, rgba: vec![255, 0, 0, 255, 0, 255, 0, 255] };
+            let png = NSData::with_bytes(&png_encode(&img)?);
+            let rep = NSBitmapImageRep::imageRepWithData(&png).context("test image rep")?;
+            let tiff = rep.representationUsingType_properties(NSBitmapImageFileType::TIFF,
+                &objc2_foundation::NSDictionary::new()).context("test TIFF")?;
+            for (data, ty, is_png) in [(&png, NSPasteboardTypePNG, true), (&tiff, NSPasteboardTypeTIFF, false)] {
+                pb.clearContents();
+                assert!(pb.setData_forType(Some(data), ty));
+                assert_eq!(read(pb), Some(Content::Image(img.clone())));
+                assert!(image_from_data_bounded(data, is_png, data.len() - 1, MAX_TRANSFER).is_none());
+                assert!(image_from_data(&NSData::with_bytes(&[]), is_png).is_none());
+            }
+            // TIFF input is admitted but its converted PNG exceeds this independent budget.
+            assert!(image_from_data_bounded(&tiff, false, tiff.len(), 1).is_none());
+            assert_eq!(image_from_data_bounded(&png, true, png.len(), MAX_TRANSFER), Some(img));
+            assert!(check_size(MAX_PIXELS, 1).is_ok());
+            assert!(check_size(MAX_PIXELS + 1, 1).is_err());
+            assert!(check_size(u64::MAX, u64::MAX).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn failed_overwrite_pins_ready_and_does_not_undo_a_new_local_copy() -> Result<()> {
+        with_test_pasteboard(|pb| {
+            let root = TestRoot::new();
+            let mut stage = Stage::create(&root.0, 2)?;
+            let path = stage.dir.join("files/old.txt");
+            fs::write(&path, b"ok")?;
+            let mut synced = None;
+            let mut count = publish(pb, std::slice::from_ref(&path), &mut pb.changeCount(), &mut synced, &mut None)?;
+            stage.published = Some(vec![path.clone()]);
+            let mut ready = Some(Offer { count, until: Instant::now() + OFFER_TTL, phase: Phase::Ready(stage) });
+
+            let invalid_image = Content::Image(Image { width: 1, height: 1, rgba: Vec::new() });
+            assert!(write_owned(pb, &invalid_image, &mut count, &mut ready).is_err());
+            assert_eq!(pb.changeCount(), count);
+            assert!(ready.as_ref().is_some_and(|o| o.current(count, Instant::now())));
+            for after_clear in [false, true] {
+                let mut prior = pb.changeCount();
+                assert!(replace_board(pb, &mut prior, &mut ready, |claim| {
+                    if after_clear { claim()?; }
+                    bail!("synthetic replacement failure")
+                }).is_err());
+                let count = pb.changeCount();
+                let mut pending_next = Some(17);
+                assert_eq!(prior, count);
+                assert!(!take_local_change(count, &mut prior, &mut pending_next, &mut None));
+                assert_eq!(pending_next, Some(17));
+                assert!(ready.as_ref().is_some_and(|o| o.current(count, Instant::now())));
+                assert!(retire_stale_offer(pb, &mut ready, &mut synced, None).is_none());
+                sweep(&root.0, Duration::ZERO);
+                let Some(Content::Files(urls)) = read(pb) else { bail!("lost published URL") };
+                assert_eq!(urls.len(), 1);
+                assert_eq!(fs::read(&urls[0])?, b"ok");
+            }
+
+            let mut seen = pb.changeCount();
+            assert!(replace_board(pb, &mut seen, &mut ready, |claim| {
+                claim()?;
+                write(pb, &Content::Text("local".into()))?;
+                bail!("synthetic lost ownership")
+            }).is_err());
+            let mut queued = Some(19);
+            assert!(take_local_change(pb.changeCount(), &mut seen, &mut queued, &mut None));
+            assert!(queued.is_none());
+            assert_eq!(read(pb), Some(Content::Text("local".into())));
+            assert!(retire_stale_offer(pb, &mut ready, &mut synced, None).is_none());
+            assert!(ready.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn private_and_public_temp_spellings_are_not_reoffered() -> Result<()> {
         with_test_pasteboard(|pb| {
             for prefix in ["/var", "/tmp"] {
@@ -889,7 +1165,7 @@ mod paste_tests {
     fn retire(root: &Path, bytes: u64, age: Duration) -> Result<PathBuf> {
         let mut stage = Stage::create(root, bytes)?;
         let path = stage.dir.clone();
-        stage.published = true;
+        stage.published = Some(Vec::new());
         drop(stage);
         fs::File::open(&path)?.set_modified(SystemTime::now() - age)?;
         Ok(path)
@@ -949,16 +1225,16 @@ mod paste_tests {
             };
 
             recopy(&mut synced)?;
-            let expected = pb.changeCount();
+            let mut expected = pb.changeCount();
             let admitted = admit_offer(pb, expected, &mut None, &entries, (), &slots, |(), _, _| Ok(()))?;
             assert!(matches!(admitted, Admit::Started(c, ()) if c == expected));
             // Staging does not clear the pasteboard prematurely.
             assert_eq!(pb.changeCount(), expected);
             assert_eq!(read(pb), Some(text.clone()));
-            publish(pb, &paths, expected, &mut synced)?;
+            publish(pb, &paths, &mut expected, &mut synced, &mut None)?;
             recopy(&mut synced)?;
             let mut held = Some(Offer { count: pb.changeCount(), until: Instant::now(), phase: Phase::Ready(stage) });
-            assert!(retire_stale_offer(pb, &mut held, &mut synced).is_some());
+            assert!(retire_stale_offer(pb, &mut held, &mut synced, None).is_some());
             assert!(held.is_none());
             recopy(&mut synced)?;
             Ok(())
@@ -1041,7 +1317,7 @@ mod paste_tests {
             fs::write(&paths[0], b"A")?;
             fs::write(paths[1].join("sub/c.txt"), b"C")?;
             fs::write(&paths[2], b"B")?;
-            let count = publish(pb, &paths, pb.changeCount(), &mut None)?;
+            let count = publish(pb, &paths, &mut pb.changeCount(), &mut None, &mut None)?;
             assert_eq!(count, pb.changeCount());
             let Some(Content::Files(actual)) = read(pb) else { bail!("expected file URLs") };
             assert_eq!(actual.len(), 3);
@@ -1056,7 +1332,7 @@ mod paste_tests {
     fn only_expired_retired_stages_are_swept() -> Result<()> {
         let root = TestRoot::new();
         let mut published = Stage::create(&root.0, 1)?;
-        published.published = true;
+        published.published = Some(Vec::new());
         let path = published.dir.clone();
         let other = Stage::create(&root.0, 1)?;
         let partial = other.dir.clone();
@@ -1092,9 +1368,9 @@ mod paste_tests {
             let stage = Stage::create(&root.0, 1)?;
             let path = stage.dir.join("files/Finder test.txt");
             fs::write(&path, b"complete")?;
-            let first = pb.clearContents();
-            assert!(publish(pb, std::slice::from_ref(&path), first - 1, &mut None).is_err());
-            let count = publish(pb, std::slice::from_ref(&path), first, &mut None)?;
+            let mut first = pb.clearContents();
+            assert!(publish(pb, std::slice::from_ref(&path), &mut (first - 1), &mut None, &mut None).is_err());
+            let count = publish(pb, std::slice::from_ref(&path), &mut first, &mut None, &mut None)?;
             assert_eq!(count, pb.changeCount());
             let items = pb.pasteboardItems().context("no items")?;
             let url = items.iter().next().context("no URL item")?.stringForType(&NSString::from_str("public.file-url")).context("no file URL")?;
@@ -1112,7 +1388,7 @@ mod paste_tests {
             let path = stage.dir.join("files/ready.txt");
             fs::write(&path, b"ok")?;
             write(pb, &Content::Text("original".into()))?;
-            let expected = pb.changeCount();
+            let mut expected = pb.changeCount();
             let slots = tokio::sync::Semaphore::new(1);
             let entries = [Entry { rel: "ready.txt".into(), dir: false, size: 1, mtime: 0 }];
             let (stop, cancelled) = tokio::sync::watch::channel(false);
@@ -1127,14 +1403,16 @@ mod paste_tests {
 
             // If staging expires before completion, original pasteboard must remain intact.
             held = Some(Offer { count, until: Instant::now(), phase: Phase::Loading(pending) });
-            assert!(retire_stale_offer(pb, &mut held, &mut None).is_none());
+            let notices = TEST_NOTICES.with(|n| n.get());
+            assert!(retire_stale_offer(pb, &mut held, &mut None, None).is_none());
+            assert_eq!(TEST_NOTICES.with(|n| n.get()), notices + 1);
             assert!(held.is_none() && *cancelled.borrow());
             assert_eq!(pb.changeCount(), expected);
             assert_eq!(read(pb), Some(Content::Text("original".into())));
 
             // If the user copies something locally while staging, publish refuses to overwrite it.
             write(pb, &Content::Text("local copy".into()))?;
-            assert!(publish(pb, std::slice::from_ref(&path), expected, &mut None).is_err());
+            assert!(publish(pb, std::slice::from_ref(&path), &mut expected, &mut None, &mut None).is_err());
             assert_eq!(read(pb), Some(Content::Text("local copy".into())));
             Ok(())
         })
@@ -1152,11 +1430,13 @@ mod paste_tests {
             let e1 = [Entry { rel: "first.txt".into(), dir: false, size: 1, mtime: 0 }];
             let e2 = [Entry { rel: "second.txt".into(), dir: false, size: 2, mtime: 0 }];
 
+            let notices = TEST_NOTICES.with(|n| n.get());
             assert!(start_or_queue(pb, expected, &mut held, &mut pending_next, &e1, 1, &slots, |_, _, _| Ok(1))?.is_none());
             assert_eq!(pending_next, Some(1));
             // A newer offer overwrites the queued pending_next while slots remain full.
             assert!(start_or_queue(pb, expected, &mut held, &mut pending_next, &e2, 2, &slots, |_, _, _| Ok(2))?.is_none());
             assert_eq!(pending_next, Some(2));
+            assert_eq!(TEST_NOTICES.with(|n| n.get()), notices);
             assert_eq!(read(pb), Some(Content::Text("stay".into())));
 
             // Once a slot frees up, the next poll starts the latest queued offer.
@@ -1212,8 +1492,8 @@ mod paste_tests {
             let mut stage = Stage::create(&root.0, 4)?;
             let staged_file = stage.dir.join("files/keep.txt");
             fs::write(&staged_file, b"data")?;
-            let count = publish(pb, std::slice::from_ref(&staged_file), pb.changeCount(), &mut None)?;
-            stage.published = true;
+            let count = publish(pb, std::slice::from_ref(&staged_file), &mut pb.changeCount(), &mut None, &mut None)?;
+            stage.published = Some(vec![staged_file]);
             let stage_dir = stage.dir.clone();
             let mut held = Some(Offer { count, until: Instant::now() + OFFER_TTL, phase: Phase::Ready(stage) });
             let mut pending_next: Option<u32> = None;
