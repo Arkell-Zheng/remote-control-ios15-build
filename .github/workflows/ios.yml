@@ -79,6 +79,7 @@ jobs:
       - name: Rust tests
         run: |
           cargo test --locked -p rc-proto -p rc-stream -p rc-ios
+          cargo test --locked -p rc-net --test layer0_invariants
           cargo test --locked -p rc-android --lib
 
       - name: Generate Xcode project
@@ -116,6 +117,7 @@ jobs:
           repository: Peteroooooooo/rc-easytier-plugin
           ref: d40da93284aceb21f227b778691faa5fad124e4d
           path: .easytier-src
+          persist-credentials: false
 
       - uses: Swatinem/rust-cache@v2
         with:

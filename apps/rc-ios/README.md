@@ -82,10 +82,13 @@ launch iOS asks for that permission; without it only connection codes work.
 
 Needs macOS with Xcode 26 SDK (for Liquid Glass `#available(iOS 26.0, *)` APIs; deployment
 target remains iOS 16.0), [rustup](https://rustup.rs) and
-[XcodeGen](https://github.com/yonaskolb/XcodeGen):
+[XcodeGen](https://github.com/yonaskolb/XcodeGen). The app links the bundled EasyTier core even
+when mesh networking is turned off. Use a separate checkout of
+[rc-easytier-plugin](https://github.com/Peteroooooooo/rc-easytier-plugin) at the revision pinned
+in the iOS workflow, next to this checkout or at `RC_EASYTIER_DIR`:
 
 ```sh
-apps/rc-ios/scripts/build-core.sh          # Rust engine -> apps/rc-ios/build/RcCore.xcframework
+apps/rc-ios/scripts/build-core.sh          # Builds RcCore.xcframework and RcEasyTier.xcframework
 cd apps/rc-ios && xcodegen generate        # -> RemoteControl.xcodeproj
 open RemoteControl.xcodeproj               # pick your team under Signing, then run
 ```
@@ -94,9 +97,9 @@ open RemoteControl.xcodeproj               # pick your team under Signing, then 
 `x86_64-apple-ios` on Intel Macs); override with `IOS_SIM_TARGET=...` if needed.
 
 The `iOS` GitHub Actions workflow runs Rust tests, runs Swift logic tests (`RemoteControlLogicTests`
-scheme) on a simulator, builds `RcCore.xcframework`, and uploads an unsigned `remote-control.ipa`
+scheme) on a simulator, builds both frameworks, and uploads an unsigned `remote-control.ipa`
 as the `remote-control-ios-unsigned` artifact. Verify the downloaded file with
-`python3 -I scripts/verify-ipa.py <ipa> 0.5.6 <run-number>` from this directory.
+`python3 -I scripts/verify-ipa.py <ipa> <marketing-version> <run-number>` from this directory.
 For device/host acceptance scenarios, see the [session recovery and display switching checklist](TESTING-SESSION.md),
 [the 0.5.0 test checklist](TESTING-0.5.0.md), and [the QR scanner checklist](TESTING-QR.md).
 

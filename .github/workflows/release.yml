@@ -441,6 +441,8 @@ jobs:
   ios:
     needs: [plan]
     if: needs.plan.outputs.build_ios == 'true'
+    permissions:
+      contents: read
     runs-on: macos-26-intel
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
@@ -505,7 +507,17 @@ jobs:
           cd apps/rc-ios
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
 
-      - name: Build RcCore.xcframework
+      - name: Checkout EasyTier core
+        uses: actions/checkout@v4
+        with:
+          repository: Peteroooooooo/rc-easytier-plugin
+          ref: d40da93284aceb21f227b778691faa5fad124e4d
+          path: .easytier-src
+          persist-credentials: false
+
+      - name: Build RcCore & RcEasyTier xcframeworks (Rust engine)
+        env:
+          RC_EASYTIER_DIR: ${{ github.workspace }}/.easytier-src
         run: bash apps/rc-ios/scripts/build-core.sh
 
       - name: Build unsigned IPA
