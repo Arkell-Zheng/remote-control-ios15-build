@@ -7,10 +7,7 @@ use std::{
     time::Instant,
 };
 
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
-    UI::WindowsAndMessaging::PostMessageW,
-};
+use windows::Win32::Foundation::HWND;
 
 use crate::{
     keys, log,
@@ -18,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    WM_APP_CURSOR, detached, game_mouse, input, send_ctrl, set_detached,
+    cursor_state::invalidate_cursor, detached, game_mouse, input, send_ctrl, set_detached,
     show_title, try_send_ctrl,
 };
 
@@ -467,12 +464,7 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     if h != 0 {
         show_title(HWND(h as *mut _));
     }
-    let pic = win.picture.load(Ordering::Relaxed);
-    if pic != 0 {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(pic as *mut _)), WM_APP_CURSOR, WPARAM(0), LPARAM(0));
-        }
-    }
+    invalidate_cursor(&win);
 }
 
 pub fn reset_session_monitor_dpi() {
@@ -620,14 +612,10 @@ pub fn set_stream(size: (u32, u32)) {
     let Some(s) = win.state.get() else {
         return;
     };
-    *s.stream.lock().unwrap() = size;
+    let Some(size) = super::valid_stream_size(size) else { return };
+    *s.stream.lock().unwrap() = Some(size);
     s.invalidate_absolute_position();
-    let h = win.picture.load(Ordering::Relaxed);
-    if h != 0 {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_CURSOR, WPARAM(0), LPARAM(0));
-        }
-    }
+    invalidate_cursor(&win);
 }
 
 fn display_label(list: &[MonitorDesc], index: usize) -> Option<String> {

@@ -64,6 +64,7 @@ use url::Url;
 
 #[cfg(not(wasm_browser))]
 use crate::dns::DnsResolver;
+use crate::socket::transports::RelayCarrier;
 use crate::{endpoint::RelayStatus, net_report::Report, socket::Metrics as SocketMetrics};
 
 /// How long a non-home relay connection needs to be idle (last written to) before we close it.
@@ -444,6 +445,7 @@ impl ActiveRelayActor {
         if let Some(u) = self.udp.take() {
             u.send_bye_all();
         }
+        self.my_relay.udp_relays.write().expect("poisoned").remove(&self.url);
         debug!("exiting");
     }
 
@@ -599,10 +601,7 @@ impl ActiveRelayActor {
                     self.reset_inactive_timeout();
                     #[cfg(not(wasm_browser))]
                     {
-                        let unsent = self.send_udp_batch(&mut udp_send_buf);
-                        if unsent > 0 {
-                            debug!(unsent, "Dropping datagrams that do not fit the UDP fast path while reconnecting.");
-                        }
+                        self.send_udp_batch(&mut udp_send_buf);
                     }
                     udp_send_buf.clear();
                 }
@@ -761,6 +760,7 @@ impl ActiveRelayActor {
         // UDP fast path (READY keepalives, incoming UDP packets, or outgoing UDP).
         let (tcp_ctrl_tx, mut tcp_ctrl_rx) = mpsc::channel::<ClientToRelayMsg>(16);
         let (tcp_data_tx, mut tcp_data_rx) = mpsc::channel::<Vec<ClientToRelayMsg>>(2);
+        let writer_metrics = self.metrics.clone();
         let mut tcp_writer = AbortOnDropHandle::new(task::spawn(async move {
             loop {
                 let first_batch = tokio::select! {
@@ -780,13 +780,20 @@ impl ActiveRelayActor {
                     return Ok::<(), RunError>(());
                 };
                 time::timeout(SEND_TIMEOUT, async {
+                    let mut data_bytes = 0;
                     for msg in batch {
+                        if let ClientToRelayMsg::Datagrams { datagrams, .. } = &msg {
+                            data_bytes += datagrams.contents.len() as u64;
+                        }
                         client_sink.feed(msg).await?;
                     }
                     while let Ok(ctrl) = tcp_ctrl_rx.try_recv() {
                         client_sink.feed(ctrl).await?;
                     }
-                    client_sink.flush().await
+                    client_sink.flush().await?;
+                    writer_metrics.send_relay.inc_by(data_bytes);
+                    writer_metrics.send_relay_ws.inc_by(data_bytes);
+                    Ok::<(), RunError>(())
                 })
                 .await
                 .map_err(|_| e!(RunError::SendTimeout))??;
@@ -1031,30 +1038,28 @@ impl ActiveRelayActor {
                 count = self.relay_datagrams_send.recv_many(
                     &mut send_datagrams_buf,
                     SEND_DATAGRAM_BATCH_SIZE,
-                ), if !has_pending_tcp || (udp_active && pending_tcp_room) => {
+                ), if !has_pending_tcp || udp_active => {
                     if count == 0 {
                         warn!("Datagram inbox closed, shutdown");
                         break Ok(());
                     };
                     self.reset_inactive_timeout();
-                    // rc patch: datagrams go over the UDP fast path when it is up. Items it
-                    // cannot carry (over MAX_UDP_PAYLOAD, or after a send error) stay in the
-                    // buffer and go over TCP below, matching what the server does.
                     #[cfg(not(wasm_browser))]
-                    if self.udp.as_ref().is_some_and(|u| u.is_active())
-                        && self.send_udp_batch(&mut send_datagrams_buf) == 0
-                    {
+                    self.send_udp_batch(&mut send_datagrams_buf);
+                    if send_datagrams_buf.is_empty() {
                         continue;
                     }
-                    let metrics = self.metrics.clone();
-                    let batch: Vec<ClientToRelayMsg> = send_datagrams_buf
+                    // A stalled WebSocket writer must not stop the independent UDP path.
+                    // Its queue is bounded; QUIC will recover any dropped WS datagrams.
+                    if !pending_tcp_room {
+                        send_datagrams_buf.clear();
+                        continue;
+                    }
+                    let batch = send_datagrams_buf
                         .drain(..)
-                        .map(|item| {
-                            metrics.send_relay.inc_by(item.datagrams.contents.len() as _);
-                            ClientToRelayMsg::Datagrams {
-                                dst_endpoint_id: item.remote_endpoint,
-                                datagrams: item.datagrams,
-                            }
+                        .map(|item| ClientToRelayMsg::Datagrams {
+                            dst_endpoint_id: item.remote_endpoint,
+                            datagrams: item.datagrams,
                         })
                         .collect();
                     if let Err(mpsc::error::TrySendError::Full(batch)) = tcp_data_tx.try_send(batch) {
@@ -1093,7 +1098,9 @@ impl ActiveRelayActor {
                 datagrams,
             } => {
                 trace!(len = datagrams.contents.len(), "received msg");
+                self.metrics.recv_relay_ws.inc_by(datagrams.contents.len() as _);
                 match self.relay_datagrams_recv.try_send(RelayRecvDatagram {
+                    carrier: RelayCarrier::Ws,
                     url: self.url.clone(),
                     src: remote_endpoint_id,
                     datagrams,
@@ -1171,6 +1178,8 @@ impl ActiveRelayActor {
             self.udp = UdpFastPath::new(info, Instant::now(), &self.url).await;
             self.start_udp_dns();
         }
+        let mut urls = self.my_relay.udp_relays.write().expect("poisoned");
+        if self.udp.is_some() { urls.insert(self.url.clone()); } else { urls.remove(&self.url); }
     }
 
     /// Starts an A/AAAA lookup of the relay host when the UDP path only knows one IP family.
@@ -1236,6 +1245,7 @@ impl ActiveRelayActor {
                 let Some(src) = u.decode_src(src_bytes) else {
                     return true;
                 };
+                self.metrics.recv_relay_udp.inc_by(payload.len() as _);
                 let datagrams = Datagrams {
                     ecn: None,
                     segment_size,
@@ -1247,6 +1257,7 @@ impl ActiveRelayActor {
         };
         self.reset_inactive_timeout();
         match self.relay_datagrams_recv.try_send(RelayRecvDatagram {
+            carrier: RelayCarrier::Udp,
             url: self.url.clone(),
             src,
             datagrams,
@@ -1263,37 +1274,23 @@ impl ActiveRelayActor {
         }
     }
 
-    /// Sends what it can of `items` over the UDP fast path.
-    ///
-    /// Sent items are removed. Items over [`iroh_relay::udp_relay::MAX_UDP_PAYLOAD`] stay,
-    /// as does everything after a send error (which also fails the path over). Returns the
-    /// number of items left for TCP.
-    fn send_udp_batch(&mut self, items: &mut Vec<RelaySendItem>) -> usize {
-        let Some(u) = self.udp.as_mut() else {
-            return items.len();
-        };
-        let metrics = &self.metrics;
-        let mut failed = false;
+    /// Consume only UDP-addressed items. Loss or an oversized segment is loss on
+    /// that QUIC path; neither condition can enqueue the packet on WebSocket.
+    fn send_udp_batch(&mut self, items: &mut Vec<RelaySendItem>) {
         items.retain(|item| {
-            if failed {
+            if item.carrier == RelayCarrier::Ws {
                 return true;
             }
-            match u.send_datagrams(item.remote_endpoint, &item.datagrams) {
-                UdpSend::Sent => {
-                    metrics.send_relay.inc_by(item.datagrams.contents.len() as _);
-                    false
-                }
-                UdpSend::TooBig => true,
-                UdpSend::Failed => {
-                    failed = true;
-                    true
+            if let Some(u) = self.udp.as_mut() && let Some(idx) = u.cur {
+                let (sent, failed) = u.send_datagrams(item.remote_endpoint, &item.datagrams);
+                self.metrics.send_relay_udp.inc_by(sent);
+                self.metrics.send_relay.inc_by(sent);
+                if failed {
+                    u.on_socket_error(idx, Instant::now(), &self.url, "send error");
                 }
             }
+            false
         });
-        if failed && let Some(idx) = u.cur {
-            u.on_socket_error(idx, Instant::now(), &self.url, "send error");
-        }
-        items.len()
     }
 
     /// Drains up to [`UDP_RECV_BATCH_SIZE`] - 1 additional immediately available UDP
@@ -1455,6 +1452,8 @@ pub(super) enum RelayActorMessage {
 pub(crate) struct RelaySendItem {
     /// The destination for the datagrams.
     pub(crate) remote_endpoint: EndpointId,
+    /// End-to-end carrier selected by the QUIC path.
+    pub(crate) carrier: RelayCarrier,
     /// The home relay of the remote endpoint.
     pub(crate) url: RelayUrl,
     /// One or more datagrams to send.
@@ -1614,12 +1613,14 @@ fn auth_denied_reason(error: &RelayConnectionError) -> Option<&str> {
 #[derive(Debug, Clone)]
 pub(crate) struct HomeRelayWatch {
     inner: Watchable<Option<RelayStatus>>,
+    pub(crate) udp_relays: crate::socket::transports::UdpRelayUrls,
 }
 
 impl Default for HomeRelayWatch {
     fn default() -> Self {
         Self {
             inner: Watchable::new(None),
+            udp_relays: Default::default(),
         }
     }
 }
@@ -2005,21 +2006,10 @@ struct ActiveRelayHandle {
 /// This could be either a QUIC or DISCO packet.
 #[derive(Debug)]
 pub(crate) struct RelayRecvDatagram {
+    pub(crate) carrier: RelayCarrier,
     pub(crate) url: RelayUrl,
     pub(crate) src: EndpointId,
     pub(crate) datagrams: Datagrams,
-}
-
-/// rc patch: outcome of offering one [`Datagrams`] item to the UDP fast path.
-#[cfg(not(wasm_browser))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UdpSend {
-    /// Handed to the socket (or dropped on a full send buffer, like any UDP send).
-    Sent,
-    /// Larger than the UDP path carries; send it over TCP instead, as the server does.
-    TooBig,
-    /// The socket reported an error; send this item and the rest over TCP.
-    Failed,
 }
 
 /// rc patch: one relay IP family's connected socket towards the relay's UDP port.
@@ -2296,26 +2286,8 @@ impl UdpFastPath {
         let c = &mut self.cands[idx];
         c.rtt = Some(c.rtt.map_or(sample, |r| (r * 3 + sample) / 4));
         c.last_rx = Some(now);
-        match self.cur {
-            None => self.activate(idx, now, url),
-            Some(i) if i != idx => {
-                if let (Some(new), Some(old)) = (self.cands[idx].rtt, self.cands[i].rtt)
-                    && clearly_faster(new, old)
-                {
-                    self.cur = Some(idx);
-                    self.cur_since = now;
-                    self.send_ready(idx, now);
-                    info!(
-                        %url,
-                        from = %self.cands[i].addr,
-                        to = %self.cands[idx].addr,
-                        ?old,
-                        ?new,
-                        "relay UDP data channel moved to the faster IP family"
-                    );
-                }
-            }
-            Some(_) => {}
+        if self.cur.is_none() {
+            self.activate(idx, now, url);
         }
     }
 
@@ -2347,7 +2319,7 @@ impl UdpFastPath {
     }
 
     /// Takes candidate `i` out of service. If it carried data, moves data to a standby
-    /// family that answered recently, or else to TCP while probing restarts.
+    /// family that answered recently, or resumes probing without forwarding data.
     fn fail(&mut self, i: usize, now: Instant, url: &RelayUrl, reason: &str) {
         self.cands[i].last_rx = None;
         self.cands[i].rtt = None;
@@ -2378,12 +2350,11 @@ impl UdpFastPath {
             return;
         }
         self.cur = None;
-        self.send_bye_all();
         self.start_probing(now);
         match loud {
             Some(held_back) => warn!(%url, peer = %from, suppressed = held_back,
-                "relay UDP data channel {reason}, falling back to TCP"),
-            None => debug!(%url, peer = %from, "relay UDP data channel {reason}, falling back to TCP"),
+                "relay UDP data channel {reason}, probing"),
+            None => debug!(%url, peer = %from, "relay UDP data channel {reason}, probing"),
         }
     }
 
@@ -2414,20 +2385,19 @@ impl UdpFastPath {
         Some(id)
     }
 
-    fn send_datagrams(&mut self, dst: EndpointId, datagrams: &Datagrams) -> UdpSend {
+    /// Payload bytes accepted by the socket and whether a non-transient socket error occurred.
+    fn send_datagrams(&mut self, dst: EndpointId, datagrams: &Datagrams) -> (u64, bool) {
         use std::io::ErrorKind;
 
         use iroh_relay::udp_relay::{MAX_UDP_PAYLOAD, encode_send_into};
 
-        let Some(i) = self.cur else {
-            return UdpSend::Failed;
-        };
+        let i = self.cur.expect("active UDP carrier");
         let seg = match datagrams.segment_size {
             Some(ss) => ss.get() as usize,
             None => datagrams.contents.len().max(1),
         };
         if seg > MAX_UDP_PAYLOAD {
-            return UdpSend::TooBig;
+            return (0, false);
         }
         let Self {
             cands,
@@ -2436,27 +2406,22 @@ impl UdpFastPath {
             ..
         } = self;
         let socket = &cands[i].socket;
+        let mut sent = 0;
         for chunk in datagrams.contents.chunks(seg) {
             let Some(n) = encode_send_into(tx_buf, token, &dst, None, chunk) else {
-                return UdpSend::TooBig;
+                return (sent, false);
             };
             match socket.try_send(&tx_buf[..n]) {
-                Ok(_) => {}
+                Ok(_) => sent += chunk.len() as u64,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {}
                 Err(err) => {
                     debug!("relay UDP send error: {err}");
-                    return UdpSend::Failed;
+                    return (sent, true);
                 }
             }
         }
-        UdpSend::Sent
+        (sent, false)
     }
-}
-
-/// Whether RTT `new` beats `old` by enough (20% and 5 ms) to move the UDP path.
-#[cfg(not(wasm_browser))]
-fn clearly_faster(new: Duration, old: Duration) -> bool {
-    new + Duration::from_millis(5) < old && new * 5 < old * 4
 }
 
 #[cfg(test)]
@@ -2483,6 +2448,7 @@ mod tests {
         RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayConnectionOptions, RelayMap,
         RelayRecvDatagram, RelaySendItem, UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
+    use crate::socket::transports::RelayCarrier;
     use crate::{dns::DnsResolver, metrics::SocketMetrics, test_utils};
 
     /// Abort stands in for the runtime drop that triggers this in the wild:
@@ -2580,12 +2546,14 @@ mod tests {
                     let datagram = recv_datagram_rx.recv().await;
                     if let Some(recv) = datagram {
                         let RelayRecvDatagram {
+                            carrier: _,
                             url: _,
                             src,
                             datagrams,
                         } = recv;
                         info!(from = %src.fmt_short(), "Received datagram");
                         let send = RelaySendItem {
+                            carrier: RelayCarrier::Ws,
                             remote_endpoint: src,
                             url: relay_url.clone(),
                             datagrams,
@@ -2626,6 +2594,7 @@ mod tests {
                 let res = tokio::time::timeout(UNDELIVERABLE_DATAGRAM_TIMEOUT, async {
                     tx.send(item.clone()).await.std_context("send item")?;
                     let RelayRecvDatagram {
+                        carrier: _,
                         url: _,
                         src: _,
                         datagrams,
@@ -2672,6 +2641,7 @@ mod tests {
         // Send a datagram to our echo endpoint.
         info!("first echo");
         let hello_send_item = RelaySendItem {
+            carrier: RelayCarrier::Ws,
             remote_endpoint: peer_endpoint,
             url: relay_url.clone(),
             datagrams: Datagrams::from(b"hello"),
@@ -2964,6 +2934,16 @@ mod tests {
         };
         let mut actor = ActiveRelayActor::new(opts);
         actor.udp = Some(udp);
+        let metrics = actor.metrics.clone();
+        let item = |carrier, datagrams| RelaySendItem { carrier, remote_endpoint: peer, url: url.clone(), datagrams };
+        let mut mixed = vec![
+            item(RelayCarrier::Udp, Datagrams::from(bytes::Bytes::from(vec![0; iroh_relay::udp_relay::MAX_UDP_PAYLOAD + 1]))),
+            item(RelayCarrier::Ws, Datagrams::from(b"ws-only")),
+        ];
+        actor.send_udp_batch(&mut mixed);
+        assert_eq!(mixed.len(), 1, "oversized UDP must not spill into WS");
+        assert_eq!(mixed[0].carrier, RelayCarrier::Ws);
+        send_datagram_tx.send(mixed.pop().unwrap()).await.unwrap();
 
         let backoff = tokio::spawn(async move {
             let wake = actor.sleep_backoff(Duration::from_secs(10)).await;
@@ -2983,12 +2963,14 @@ mod tests {
             .expect("UDP recv stalled during backoff")
             .expect("channel open");
         assert_eq!(received.src, peer);
+        assert_eq!(received.carrier, RelayCarrier::Udp);
         assert_eq!(received.datagrams.contents.as_ref(), b"udp-downlink");
 
         // 2. Outgoing datagram is forwarded over UDP and periodic READY keepalive fires
         // during backoff.
         send_datagram_tx
             .send(RelaySendItem {
+                carrier: RelayCarrier::Udp,
                 remote_endpoint: peer,
                 url: url.clone(),
                 datagrams: Datagrams::from(b"udp-uplink"),
@@ -3020,6 +3002,9 @@ mod tests {
         })
         .await
         .expect("timed out waiting for UDP send + READY keepalive during backoff");
+        assert_eq!(metrics.send_relay_udp.get(), b"udp-uplink".len() as u64);
+        assert_eq!(metrics.recv_relay_udp.get(), b"udp-downlink".len() as u64);
+        assert_eq!(metrics.send_relay_ws.get(), 0);
 
         // 3. CheckConnection still immediately wakes backoff well before the 10s delay.
         inbox_tx
@@ -3100,6 +3085,7 @@ mod tests {
         let filler_src = SecretKey::from_bytes(&[7u8; 32]).public();
         datagram_recv_tx
             .try_send(RelayRecvDatagram {
+                carrier: RelayCarrier::Ws,
                 url: relay_url.clone(),
                 src: filler_src,
                 datagrams: Datagrams::from(b"filler"),
@@ -3158,6 +3144,7 @@ mod tests {
         for payload in [b"tcp-msg-1".as_slice(), b"tcp-msg-2".as_slice()] {
             sender_send_tx
                 .send(RelaySendItem {
+                    carrier: RelayCarrier::Ws,
                     remote_endpoint: receiver_id,
                     url: relay_url.clone(),
                     datagrams: Datagrams::from(payload),
@@ -3267,6 +3254,7 @@ mod tests {
                 while let Some(msg) = recv_rx.recv().await {
                     let _ = send_tx
                         .send(RelaySendItem {
+                            carrier: msg.carrier,
                             remote_endpoint: msg.src,
                             url: msg.url,
                             datagrams: msg.datagrams,
@@ -3302,6 +3290,7 @@ mod tests {
         // 1. Exchange via relay A first.
         send_recv_echo(
             RelaySendItem {
+                carrier: RelayCarrier::Ws,
                 remote_endpoint: peer_id,
                 url: url_a.clone(),
                 datagrams: Datagrams::from(b"via-a"),
@@ -3316,6 +3305,7 @@ mod tests {
             loop {
                 datagram_send_tx
                     .send(RelaySendItem {
+                        carrier: RelayCarrier::Ws,
                         remote_endpoint: peer_id,
                         url: url_b.clone(),
                         datagrams: Datagrams::from(b"via-b"),

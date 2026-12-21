@@ -678,17 +678,23 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
     const DPI_CACHE_TTL: Duration = Duration::from_secs(1);
 
     let mut ids: HashMap<u64, (u32, u64)> = HashMap::new();
-    let mut next_id = 1u32;
+    let mut next_id = 0u32;
     let mut tick = 0u64;
+    // None = nothing sent yet; Some(None) = Hidden; Some(Some(id)) = shape id.
+    let mut last_sent: Option<Option<u32>> = None;
+    let mut last_meta: Option<u8> = None;
+
+    let mut desktop_name: Option<String> = None;
+    let mut ever_showed = false;
+    let mut dpi_cache: Option<(bool, RECT, (i32, i32), u32, u32, Instant)> = None;
+    // Requested handle + size inputs, and whether its own pixels still need a retry.
+    let mut last_sample: Option<((HCURSOR, u32, u32, u32), bool)> = None;
     let mut base_size = read_console_cursor_base_size();
     let mut base_size_at = Instant::now();
     let mut mouse_present_cache: Option<(bool, Instant)> = None;
-    let mut dpi_cache: Option<(bool, RECT, (i32, i32), u32, u32, Instant)> = None;
-    let mut last: Option<(bool, isize, u32, u32)> = None;
-    let mut last_meta: Option<u8> = None;
     let mut last_screen_pos: Option<(i32, i32)> = None;
     let mut host_pointer = HostPointer::default();
-    let mut ever_showed = false;
+
     let mut relative_hint = RelativeMouseHint::for_viewer(caps);
     let mut shapes_sent = 0u64;
     let mut repeats = 0u32;
@@ -703,39 +709,46 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
         if previous != generation {
             previous = generation;
             ids.clear();
-            last = None;
+            last_sent = None;
             last_meta = None;
-            last_screen_pos = None;
+            last_sample = None;
             dpi_cache = None;
+            last_screen_pos = None;
             host_pointer = HostPointer::default();
             if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false)) && !send(m) { break; }
         }
         // In service mode the cursor of the UAC prompt or lock screen is only
         // visible from a thread on that desktop.
-        let mut desktop_result = crate::desktop::follow_cached(DESKTOP_FOLLOW_TTL);
+        let mut desktop = crate::desktop::follow_cached(DESKTOP_FOLLOW_TTL);
         let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
-        if unsafe { GetCursorInfo(&mut ci) }.is_err() {
-            desktop_result = crate::desktop::follow();
-            if unsafe { GetCursorInfo(&mut ci) }.is_err() {
-                if let Err(ref e) = desktop_result {
-                    follow_failed += 1;
-                    if follow_failed.is_power_of_two() {
-                        log!("cursor: cannot follow the input desktop ({follow_failed} times): {e:#}");
-                    }
+        let mut info = unsafe { GetCursorInfo(&mut ci) };
+        if info.is_err() {
+            desktop = crate::desktop::follow();
+            info = unsafe { GetCursorInfo(&mut ci) };
+        }
+        match &desktop {
+            Ok(name) if desktop_name != *name => {
+                desktop_name.clone_from(name);
+                ever_showed = false;
+                dpi_cache = None;
+                last_sample = None;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                desktop_name = None;
+                ever_showed = false;
+                dpi_cache = None;
+                last_sample = None;
+                follow_failed += 1;
+                if follow_failed.is_power_of_two() {
+                    log!("cursor: cannot follow the input desktop ({follow_failed} times): {e:#}");
                 }
-                if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false))
-                    && !send(m)
-                {
-                    break;
-                }
-                continue;
             }
         }
-        if let Err(ref e) = desktop_result {
-            follow_failed += 1;
-            if follow_failed.is_power_of_two() {
-                log!("cursor: cannot follow the input desktop ({follow_failed} times): {e:#}");
-            }
+        if desktop.is_err() || info.is_err() {
+            last_sample = None;
+            if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false)) && !send(m) { break; }
+            continue;
         }
         let now = Instant::now();
         let pt_now = (ci.ptScreenPos.x, ci.ptScreenPos.y);
@@ -753,7 +766,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
         if showing {
             ever_showed = true;
         }
-        let clipped_on_display = !showing && on_display && desktop_result.is_ok() && query_clipped_on_display(disp);
+        let clipped_on_display = !showing && on_display && query_clipped_on_display(disp);
         let mouse_present = if showing || !on_display || clipped_on_display {
             true
         } else {
@@ -780,8 +793,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             CursorDecision::Hidden => None,
         };
 
-        let wanted_relative = desktop_result.is_ok()
-            && !sh.viewer_away.load(Ordering::Relaxed)
+        let wanted_relative = !sh.viewer_away.load(Ordering::Relaxed)
             && decision == CursorDecision::Hidden
             && clipped_on_display;
         if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(wanted_relative))
@@ -792,7 +804,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
 
         let inside = showing && decision != CursorDecision::Hidden && !wanted_relative && on_display;
         let recently_injected = sh.ms_since_pointer_inject() < 150;
-        let hidden_here = on_display && desktop_result.is_ok() && decision == CursorDecision::Hidden;
+        let hidden_here = on_display && decision == CursorDecision::Hidden;
         if let Some(pos) = host_pointer.observe(inside, hidden_here, recently_injected, pt_changed, || {
             crate::inject::desktop_to_stream(&disp, pt_now.0, pt_now.1)
         }) && !send(pos) {
@@ -800,6 +812,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
         }
 
         let mut dpi_changed = false;
+        let mut dpi_refreshed = false;
         let (sys_metric, mon_metric) = match resolved_cursor {
             None => (0, 0),
             Some(_) => {
@@ -816,6 +829,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
                     prev => {
                         let (sm, mm) = cursor_dpi_metrics(dpi_pt);
                         dpi_changed = prev.is_some_and(|(_, _, _, psm, pmm, _)| psm != sm || pmm != mm);
+                        dpi_refreshed = true;
                         dpi_cache = Some((has_disp, disp, dpi_pt_xy, sm, mm, now));
                         (sm, mm)
                     }
@@ -826,24 +840,25 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             base_size = read_console_cursor_base_size();
             base_size_at = now;
         }
-        let key = match resolved_cursor {
-            None => (false, 0, 0, 0),
-            Some(h) => (true, h.0 as isize, mon_metric, base_size),
-        };
-        if last == Some(key) {
-            continue;
-        }
-        let (msg, meta_kind) = match resolved_cursor {
-            None if decision == CursorDecision::Hidden => (Msg::CursorHidden, 0u8),
+        let (image, meta_kind) = match resolved_cursor {
+            None if decision == CursorDecision::Hidden => {
+                last_sample = None;
+                (None, 0u8)
+            }
             None => continue,
             Some(h) => {
-                let (cursor_h, mut img) = match read(h) {
-                    Some(img) => (h, img),
-                    None => {
-                        let Some(arrow) = arrow_cursor.filter(|&a| a != h) else { continue };
-                        let Some(img) = read(arrow) else { continue };
-                        (arrow, img)
-                    }
+                let key = (h, sys_metric, mon_metric, base_size);
+                if let Some((prev, pending)) = last_sample && prev == key && !(pending && dpi_refreshed) {
+                    continue;
+                }
+                let direct = read(h);
+                last_sample = Some((key, direct.is_none()));
+                let (cursor_h, mut img) = if let Some(img) = direct {
+                    (h, img)
+                } else {
+                    let Some(a) = arrow_cursor.filter(|&a| a != h) else { continue };
+                    let Some(img) = read(a) else { continue };
+                    (a, img)
                 };
                 let (disp_w, disp_h) = compute_host_physical_cursor_size(
                     img.width,
@@ -867,41 +882,43 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
                 } else {
                     0u8
                 };
-                let mut hasher = DefaultHasher::new();
-                img.hash(&mut hasher);
-                let hash = hasher.finish();
-                tick += 1;
-                let msg = if let Some((id, last_tick)) = ids.get_mut(&hash) {
-                    *last_tick = tick;
-                    repeats += 1;
-                    Msg::CursorUse { id: *id }
-                } else {
-                    if ids.len() >= HOST_CURSOR_CACHE
-                        && let Some(evict) = ids.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k)
-                    {
-                        ids.remove(&evict);
-                    }
-                    let id = next_id;
-                    next_id = next_id.wrapping_add(1);
-                    if next_id == 0 {
-                        next_id = 1;
-                    }
-                    ids.insert(hash, (id, tick));
-                    shapes_sent += 1;
-                    Msg::CursorShape { id, image: img }
-                };
-                (msg, meta_kind)
+                (Some(img), meta_kind)
             }
         };
-        last = Some(key);
-        if !send(msg) {
-            break;
+        let (wire_state, msg) = if let Some(image) = image {
+            let mut hasher = DefaultHasher::new();
+            image.hash(&mut hasher);
+            let hash = hasher.finish();
+            tick += 1;
+            if let Some((id, last_tick)) = ids.get_mut(&hash) {
+                *last_tick = tick;
+                (Some(*id), Msg::CursorUse { id: *id })
+            } else {
+                if ids.len() >= HOST_CURSOR_CACHE
+                    && let Some(evict) = ids.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k)
+                {
+                    ids.remove(&evict);
+                }
+                next_id = next_id.wrapping_add(1).max(1);
+                let id = next_id;
+                ids.insert(hash, (id, tick));
+                (Some(id), Msg::CursorShape { id, image })
+            }
+        } else {
+            (None, Msg::CursorHidden)
+        };
+        if last_sent != Some(wire_state) {
+            last_sent = Some(wire_state);
+            match &msg {
+                Msg::CursorShape { .. } => shapes_sent += 1,
+                Msg::CursorUse { .. } => repeats += 1,
+                _ => {}
+            }
+            if !send(msg) { break; }
         }
         if last_meta != Some(meta_kind) {
             last_meta = Some(meta_kind);
-            if !send(Msg::CursorMeta { kind: meta_kind }) {
-                break;
-            }
+            if !send(Msg::CursorMeta { kind: meta_kind }) { break; }
         }
     }
     log!("cursor watch stopped: {shapes_sent} shapes sent, {repeats} repeats sent as ids");
@@ -935,6 +952,7 @@ mod tests {
         }
         CursorImage { width: w, height: h, hot_x: 1, hot_y: 2, disp_w: w, disp_h: h, color: vec![], mask }
     }
+
 
     #[test]
     fn system_cursors_read_build_and_draw() {

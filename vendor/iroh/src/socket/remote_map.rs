@@ -76,7 +76,9 @@ pub(crate) struct MappedAddrs {
     /// The mapping between [`EndpointId`]s and [`EndpointIdMappedAddr`]s.
     pub(super) endpoint_addrs: AddrMap<EndpointId, EndpointIdMappedAddr>,
     /// The mapping between endpoints via a relay and their [`RelayMappedAddr`]s.
-    pub(super) relay_addrs: AddrMap<(RelayUrl, EndpointId), RelayMappedAddr>,
+    pub(super) relay_addrs: AddrMap<(RelayUrl, EndpointId, transports::RelayCarrier), RelayMappedAddr>,
+    /// Relay URLs whose authenticated upgrade advertised the UDP carrier to this endpoint.
+    pub(super) udp_relays: transports::UdpRelayUrls,
     /// The mapping between custom transport addresses and their [`CustomMappedAddr`]s.
     pub(super) custom_addrs: AddrMap<CustomAddr, CustomMappedAddr>,
 }
@@ -105,9 +107,9 @@ impl MappedAddrs {
     pub(crate) fn to_mapped_tuple(&self, four_tuple: &transports::FourTuple) -> noq::FourTuple {
         let (remote, local) = match four_tuple {
             transports::FourTuple::Ip { remote, local } => (*remote, *local),
-            transports::FourTuple::Relay { url, endpoint_id } => (
+            transports::FourTuple::Relay { url, endpoint_id, carrier } => (
                 self.relay_addrs
-                    .get(&(url.clone(), *endpoint_id))
+                    .get(&(url.clone(), *endpoint_id, *carrier))
                     .private_socket_addr(),
                 None,
             ),
@@ -137,7 +139,7 @@ impl MappedAddrs {
 /// Returns `None` for [`MultipathMappedAddr::Mixed`] addresses or unknown mapped addresses.
 fn to_transport_addr(
     addr: impl Into<MultipathMappedAddr>,
-    relay_addrs: &AddrMap<(RelayUrl, EndpointId), RelayMappedAddr>,
+    relay_addrs: &AddrMap<(RelayUrl, EndpointId, transports::RelayCarrier), RelayMappedAddr>,
     custom_addrs: &AddrMap<CustomAddr, CustomMappedAddr>,
 ) -> Option<transports::Addr> {
     match addr.into() {
@@ -541,6 +543,7 @@ mod tests {
             segment_size: None,
         };
         let path = transports::FourTuple::Relay {
+            carrier: transports::RelayCarrier::Ws,
             url: relay_url,
             endpoint_id,
         };

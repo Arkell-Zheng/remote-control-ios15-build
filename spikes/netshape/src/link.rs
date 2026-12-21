@@ -1,5 +1,4 @@
-//! A bottleneck link: a tail-drop buffer served at a rate that follows a
-//! schedule and has hiccups, then a fixed delay.
+//! A scheduled bottleneck followed by propagation delay: FIFO or a drop-on-excess token bucket.
 
 use std::{collections::VecDeque, time::Duration};
 
@@ -9,6 +8,8 @@ pub struct LinkConfig {
     pub schedule: Vec<(f64, Duration)>,
     /// Buffer size, as time at the nominal rate.
     pub queue: Duration,
+    /// If set, replace FIFO service with a token bucket of this many bytes.
+    pub policer_burst: Option<usize>,
     pub delay: Duration,
     /// Chance per packet (0..=1) that a loss event starts, and its length.
     pub loss: f64,
@@ -28,6 +29,7 @@ impl LinkConfig {
         LinkConfig {
             schedule: vec![(bps, Duration::from_secs(1))],
             queue: Duration::from_millis(200),
+            policer_burst: None,
             delay: Duration::ZERO,
             loss: 0.0,
             loss_burst: 1,
@@ -46,16 +48,20 @@ pub struct Counters {
     pub out_bytes: u64,
     pub dropped_queue: u64,
     pub dropped_loss: u64,
+    pub dropped_policer: u64,
+    pub dropped_queue_bytes: u64,
+    pub dropped_loss_bytes: u64,
+    pub dropped_policer_bytes: u64,
 }
 
 pub struct Link<T> {
-    cfg: LinkConfig,
+    pub(super) cfg: LinkConfig,
     rng: fastrand::Rng,
     /// Time since the start up to which the link has been served.
     now: Duration,
     queue: VecDeque<(T, usize)>,
     queued: usize,
-    /// Bytes the link may still serve toward the head of the queue.
+    /// FIFO head service credit, or tokens currently available to the policer.
     credit: f64,
     delayed: VecDeque<(T, Duration)>,
     loss_left: u32,
@@ -70,13 +76,14 @@ impl<T> Link<T> {
     pub fn new(cfg: LinkConfig, seed: u64) -> Self {
         let mut rng = fastrand::Rng::with_seed(seed);
         let next_hiccup = cfg.hiccup_every.map(|e| e.mul_f64(rng.f64() * 0.4 + 0.8));
+        let credit = cfg.policer_burst.unwrap_or(0) as f64;
         Link {
             cfg,
             rng,
             now: Duration::ZERO,
             queue: VecDeque::new(),
             queued: 0,
-            credit: 0.0,
+            credit,
             delayed: VecDeque::new(),
             loss_left: 0,
             next_hiccup,
@@ -84,17 +91,21 @@ impl<T> Link<T> {
         }
     }
 
-    /// The schedule's rate at `t`, bits/s.
-    pub fn nominal(&self, t: Duration) -> f64 {
-        let cycle: Duration = self.cfg.schedule.iter().map(|s| s.1).sum();
-        let mut at = Duration::from_secs_f64(t.as_secs_f64() % cycle.as_secs_f64().max(1e-9));
-        for &(bps, len) in &self.cfg.schedule {
-            if at < len {
-                return bps;
-            }
+    /// Bits/s and time until the next scheduled rate change.
+    fn rate_span(&self, t: Duration) -> (f64, Duration) {
+        let steps = &self.cfg.schedule;
+        if steps.len() == 1 { return (steps[0].0, Duration::MAX); }
+        let cycle: u128 = steps.iter().map(|s| s.1.as_nanos()).sum();
+        let mut at = Duration::from_nanos_u128(t.as_nanos() % cycle);
+        for &(bps, len) in steps {
+            if at < len { return (bps, len - at); }
             at -= len;
         }
-        self.cfg.schedule[0].0
+        unreachable!("nonempty schedule with positive durations")
+    }
+
+    pub fn nominal(&self, t: Duration) -> f64 {
+        self.rate_span(t).0
     }
 
     /// The share of the nominal rate served at `t`, moving the hiccup
@@ -124,7 +135,25 @@ impl<T> Link<T> {
         self.queued as f64 * 8.0 / self.nominal(self.now) * 1000.0
     }
 
-    fn advance(&mut self, to: Duration) {
+    pub(super) fn advance(&mut self, to: Duration) {
+        if let Some(cap) = self.cfg.policer_burst {
+            // Refill only over elapsed time at each actual rate, never at a
+            // midpoint that could credit a faster future stage.
+            while self.now < to {
+                let (bps, span) = self.rate_span(self.now);
+                let factor = self.factor(self.now);
+                let mut dt = (to - self.now).min(span);
+                if let Some(start) = self.next_hiccup {
+                    let h = self.cfg.hiccup;
+                    let change = if self.now < start { start }
+                        else if self.now < start + h { start + h } else { start + 2 * h };
+                    dt = dt.min(change - self.now);
+                }
+                self.credit = (self.credit + bps * factor * dt.as_secs_f64() / 8.0).min(cap as f64);
+                self.now += dt;
+            }
+            return;
+        }
         while self.now < to {
             let step = SLICE.min(to - self.now);
             let mid = self.now + step / 2;
@@ -159,16 +188,30 @@ impl<T> Link<T> {
         if self.loss_left > 0 {
             self.loss_left -= 1;
             self.counters.dropped_loss += 1;
+            self.counters.dropped_loss_bytes += len as u64;
             return false;
         }
         if self.cfg.loss > 0.0 && self.rng.f64() < self.cfg.loss {
             self.loss_left = self.cfg.loss_burst.saturating_sub(1);
             self.counters.dropped_loss += 1;
+            self.counters.dropped_loss_bytes += len as u64;
             return false;
+        }
+        if self.cfg.policer_burst.is_some() {
+            if self.credit < len as f64 {
+                self.counters.dropped_policer += 1;
+                self.counters.dropped_policer_bytes += len as u64;
+                return false;
+            }
+            self.credit -= len as f64;
+            self.counters.out_bytes += len as u64;
+            self.delayed.push_back((item, t + self.cfg.delay));
+            return true;
         }
         let limit = self.nominal(t) * self.cfg.queue.as_secs_f64() / 8.0;
         if (self.queued + len) as f64 > limit {
             self.counters.dropped_queue += 1;
+            self.counters.dropped_queue_bytes += len as u64;
             return false;
         }
         self.queued += len;
@@ -212,6 +255,76 @@ mod tests {
             t += Duration::from_micros(100);
         }
         out
+    }
+
+    #[test]
+    fn policer_never_queues_or_borrows_tokens() {
+        let mut cfg = LinkConfig::fixed(1e6);
+        cfg.policer_burst = Some(1500);
+        cfg.queue = 5 * MS; // The same FIFO limit would be just 625 B.
+        cfg.delay = 7 * MS;
+        let mut l = Link::new(cfg, 0);
+        let t = Duration::from_secs(1);
+        assert!(l.push(t, 1, 1500));
+        assert!(!l.push(t, 2, 1500));
+        assert!(l.pop_ready(t + 6 * MS).is_empty());
+        assert_eq!(l.pop_ready(t + 7 * MS), vec![1]);
+        assert!(!l.push(t + 11 * MS, 3, 1500));
+        assert!(l.push(t + 12 * MS, 4, 1500));
+        assert_eq!(l.pop_ready(t + 19 * MS), vec![4]);
+        assert_eq!(l.counters.dropped_policer, 2);
+        assert_eq!(l.counters.dropped_policer_bytes, 3000);
+        assert_eq!(l.counters.dropped_queue, 0);
+        assert_eq!(l.queue_ms(), 0.0);
+    }
+
+    #[test]
+    fn policer_throughput_stays_inside_token_budget_at_every_prefix() {
+        let mut cfg = LinkConfig::fixed(1e6);
+        cfg.policer_burst = Some(3000);
+        let mut l = Link::new(cfg, 9);
+        let mut delivered = 0;
+        for ms in 0..=10_000 {
+            let t = Duration::from_millis(ms);
+            for len in [1200, 300, 1500] {
+                l.push(t, len, len);
+            }
+            delivered += l.pop_ready(t).into_iter().sum::<usize>() as u64;
+            assert!(delivered <= 3000 + 125 * ms);
+        }
+        assert!(delivered > 1_250_000);
+        assert_eq!(delivered, l.counters.out_bytes);
+        assert_eq!(l.counters.in_bytes, delivered + l.counters.dropped_policer_bytes);
+    }
+
+    #[test]
+    fn policer_earns_only_the_elapsed_portion_of_each_rate() {
+        let us = Duration::from_micros;
+        let mut cfg = LinkConfig::fixed(8e6);
+        cfg.schedule = vec![(8e6, us(125)), (24e6, us(375))];
+        cfg.policer_burst = Some(2000);
+        let mut l = Link::new(cfg, 1);
+        assert!(l.push(Duration::ZERO, (), 2000));
+        // 125 us at 1 B/us plus 375 us at 3 B/us. A midpoint would credit 1500 B.
+        assert!(!l.push(us(500), (), 1251));
+        assert!(l.push(us(500), (), 1250));
+    }
+
+    #[test]
+    fn seed_replays_the_same_loss_and_hiccup_trace() {
+        let trace = |seed| {
+            let mut cfg = LinkConfig::fixed(8e6);
+            cfg.loss = 0.05;
+            cfg.loss_burst = 2;
+            cfg.hiccup_every = Some(30 * MS);
+            cfg.hiccup = 8 * MS;
+            cfg.policer_burst = Some(1500);
+            drive(&mut Link::new(cfg, seed), MS, 300 * MS)
+        };
+        let a = trace(42);
+        assert!(!a.is_empty() && a.len() < 300);
+        assert_eq!(a, trace(42));
+        assert_ne!(a, trace(43));
     }
 
     #[test]

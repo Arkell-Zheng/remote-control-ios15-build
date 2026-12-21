@@ -30,6 +30,12 @@ struct LiveStats: Equatable {
 
 final class SessionTelemetry: ObservableObject {
     @Published var stats = LiveStats()
+    @Published var vpnActive = false
+
+    /// Active VPN while the session is stuck waiting for direct or on high-latency relay.
+    var isVpnDegraded: Bool {
+        vpnActive && (stats.pathKind == "public" || (stats.pathKind == "relay" && stats.rttMs >= 150))
+    }
 }
 
 struct Feedback: Equatable {
@@ -70,6 +76,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var creatingDisplayForNoDisplay = false
     @Published private(set) var privacyScreen = false
     @Published private(set) var privacyAllowed = false
+    @Published private(set) var privacyPhysical = false
     @Published private(set) var pendingPrivacy: Bool?
     @Published private(set) var remoteLocked = false
     @Published private(set) var remoteCanUnlock = false
@@ -289,6 +296,7 @@ final class AppModel: ObservableObject {
             self.io.async { _ = self.bridge.fallbackToH264(sessionToken: token) }
         }
         networkMonitor.onChange = { [weak self] in self?.networkChanged() }
+        telemetry.vpnActive = NetEnvCollector.vpnActive()
         clipboardBridge.onPasteboardChanged = { [weak self] in self?.autoPushLocalClipboardIfNeeded() }
     }
 
@@ -348,6 +356,7 @@ final class AppModel: ObservableObject {
         guard !monitorSwitch.isPending, phase == .connected || hasNoDisplay else { return false }
         // A Mac covers its own displays: no virtual display or driver involved.
         if hostMac { return privacyScreen || privacyAllowed }
+        if vdisplayPreferences.privacyOverlay { return privacyScreen || privacyAllowed }
         return privacyScreen || privacyAllowed || monitors.contains(where: \.isVirtual) || vdriverStatus == .installed
     }
     /// The computer in short English text: Mac for a Mac host, else PC.
@@ -443,6 +452,7 @@ final class AppModel: ObservableObject {
             return
         }
         let lan = refreshLanSnapshot()
+        telemetry.vpnActive = NetEnvCollector.vpnActive()
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
@@ -454,6 +464,7 @@ final class AppModel: ObservableObject {
     private func networkChanged() {
         // Empty too: the old Wi-Fi's addresses are no use on cellular.
         let lan = refreshLanSnapshot()
+        telemetry.vpnActive = NetEnvCollector.vpnActive()
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
@@ -1343,11 +1354,11 @@ final class AppModel: ObservableObject {
 
     func togglePrivacyScreen() {
         guard !monitorSwitch.isPending, phase == .connected || hasNoDisplay else { return }
-        if !hostMac && !privacyScreen && vdriverStatus != .installed {
+        if !hostMac && !privacyScreen && !vdisplayPreferences.privacyOverlay && vdriverStatus != .installed {
             if canOpenVirtualDisplay {
                 openCreateVirtualDisplay()
             }
-            showToast("启用隐私屏需要先在电脑上安装虚拟显示驱动")
+            showToast(tr("物理熄屏需要先在电脑上安装虚拟显示驱动", "Physical screen-off requires the virtual display driver on the host computer"))
             return
         }
         guard canTogglePrivacy, pendingPrivacy == nil else { return }
@@ -1370,6 +1381,12 @@ final class AppModel: ObservableObject {
         guard let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.autoPrivacy != on else { return }
         vdisplayPreferences.autoPrivacy = on
         io.async { self.bridge.setAutoPrivacy(id: id, on: on) }
+    }
+
+    func setPrivacyOverlay(_ overlay: Bool) {
+        guard !hostMac, privacyAllowed, !privacyScreen, pendingPrivacy == nil, let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.privacyOverlay != overlay else { return }
+        vdisplayPreferences.privacyOverlay = overlay
+        io.async { self.bridge.setPrivacyOverlay(id: id, overlay: overlay) }
     }
 
     func setLockOnDisconnect(_ on: Bool) {
@@ -1462,6 +1479,7 @@ final class AppModel: ObservableObject {
         privacyTimeoutWork = nil
         privacyScreen = false
         privacyAllowed = false
+        privacyPhysical = false
         pendingPrivacy = nil
         lockOnDisconnectSynced = false
         unlockPolicy.reset()
@@ -1910,13 +1928,14 @@ final class AppModel: ObservableObject {
         showToast(message)
     }
 
-    func onPrivacyScreenState(on: Bool, error: String, allowed: Bool) {
+    func onPrivacyScreenState(on: Bool, error: String, allowed: Bool, physical: Bool) {
         guard sessionIsAlive else { return }
         privacyTimeoutWork?.cancel()
         privacyTimeoutWork = nil
         pendingPrivacy = nil
         if privacyScreen != on { privacyScreen = on }
         if privacyAllowed != allowed { privacyAllowed = allowed }
+        if privacyPhysical != physical { privacyPhysical = physical }
         syncLockOnDisconnectIfNeeded()
         if !error.isEmpty {
             let adapted = Self.forThisDevice(error)

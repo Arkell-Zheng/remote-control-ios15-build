@@ -1048,6 +1048,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     // Init, callbacks, foreground and manual refresh all read and publish on lifecycleExecutor.
     private fun refreshNetwork(ctx: Context, force: Boolean = false): Boolean {
         val net = queryActiveNetwork(ctx)
+        _ui.update { if (it.proxyVpnActive == net.proxyVpnActive) it else it.copy(proxyVpnActive = net.proxyVpnActive) }
         val changed = net.key != lastNetworkKey
         if (!changed && !force) return false
         val (broadcasts, subnets) = collectLanBroadcastsAndSubnets(net.props)
@@ -1061,7 +1062,23 @@ class RcViewModel : ViewModel(), NativeCallback {
     private class ActiveNetworkQuery(
         val props: LinkProperties?,
         val key: String,
+        val proxyVpnActive: Boolean = false,
     )
+
+    private fun isDefaultRouteVpn(caps: NetworkCapabilities?, props: LinkProperties?): Boolean {
+        if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) return false
+        if (props == null) return true
+        val hasZeroDefault = props.routes.any { it.isDefaultRoute }
+        val slash1V4 = props.routes
+            .filter { it.destination.prefixLength == 1 && it.destination.address is Inet4Address }
+            .mapNotNull { it.destination.address.hostAddress }
+            .toSet()
+        val slash1V6 = props.routes
+            .filter { it.destination.prefixLength == 1 && it.destination.address is Inet6Address }
+            .mapNotNull { it.destination.address.hostAddress }
+            .toSet()
+        return hasZeroDefault || slash1V4.size >= 2 || slash1V6.size >= 2
+    }
 
     private fun queryActiveNetwork(context: Context): ActiveNetworkQuery {
         return try {
@@ -1090,7 +1107,11 @@ class RcViewModel : ViewModel(), NativeCallback {
                 .sorted()
             val key = "$active|$transports|${props?.interfaceName}|$addrs"
             val lan = isActiveLan(props?.interfaceName, caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true, isCellularOnly)
-            ActiveNetworkQuery(props = props.takeIf { lan }, key = key)
+            ActiveNetworkQuery(
+                props = props.takeIf { lan },
+                key = key,
+                proxyVpnActive = isDefaultRouteVpn(caps, props),
+            )
         } catch (e: Throwable) {
             Log.w(TAG, "queryActiveNetwork error: ${e.message}")
             ActiveNetworkQuery(props = null, key = "")
@@ -1635,6 +1656,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         sessionCtrlExecutor.execute { RcNative.nativeSetAutoPrivacy(devId, token, next) }
     }
 
+    fun setPrivacyOverlay(overlay: Boolean) {
+        val token = sessionGen.get()
+        val st = _ui.value
+        if (st.hostMac || !st.privacyAllowed || st.privacyScreen || st.pendingPrivacy != null || st.vdisplayPref.privacyOverlay == overlay) return
+        val devId = st.activeDevice?.id ?: return
+        _ui.update { it.copy(vdisplayPref = it.vdisplayPref.copy(privacyOverlay = overlay)) }
+        sessionCtrlExecutor.execute { RcNative.nativeSetPrivacyOverlay(devId, token, overlay) }
+    }
+
     fun toggleLockOnDisconnect() {
         val token = sessionGen.get()
         val st = _ui.value
@@ -1985,7 +2015,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     /** Local input moves the cursor: draw the phone's own until the computer reports again. */
-    private fun hideHostCursor() {
+    internal fun hideHostCursor() {
         _hostCursor.update { it.copy(visible = false) }
     }
 
@@ -2882,12 +2912,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean) {
+    override fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean, physical: Boolean) {
         if (sessionGen.get() != sessionToken) return
         mainHandler.post {
             if (sessionGen.get() != sessionToken) return@post
             mainHandler.removeCallbacks(privacyTimeout)
-            _ui.update { it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null, privacyNotice = error) }
+            _ui.update { it.copy(privacyScreen = on, privacyPhysical = on && physical, privacyAllowed = allowed, pendingPrivacy = null, privacyNotice = error) }
         }
         if (allowed) {
             val devId = _ui.value.activeDevice?.id ?: return
@@ -2931,7 +2961,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (!ok) {
             val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
             val msg = when (reason) {
-                2 -> if (en) "Remote auto-unlock is disabled on host" else "被控端未开启允许远程自动解锁"
+                2 -> if (en) "Host does not support remote auto-unlock (requires background service)" else "被控端不支持远程自动解锁（需安装后台服务）"
                 3 -> if (en) "Unlock rate-limited, try again shortly" else "解锁尝试过于频繁，请稍后重试"
                 4 -> if (en) "Lock screen did not respond in time" else "等待锁屏输入框超时"
                 5 -> if (en) "Unlock failed — check your PIN or password" else "自动解锁未成功，请核对 PIN 或密码"
@@ -2952,6 +2982,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             customH = o.optInt("custom_h", 1080),
             customHz = o.optInt("custom_hz", 60),
             autoPrivacy = o.optBoolean("auto_privacy", false),
+            privacyOverlay = o.optBoolean("privacy_overlay", true),
             lockOnDisconnect = o.optBoolean("lock_on_disconnect", false),
             rememberMonitorDpi = o.optBoolean("remember_monitor_dpi", false),
             monitorDpi = o.optJSONObject("monitor_dpi")?.let { values ->

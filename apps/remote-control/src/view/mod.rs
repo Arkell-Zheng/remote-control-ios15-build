@@ -58,7 +58,6 @@ mod stats;
 pub(crate) use connection::DialPlan;
 use connection::{parse_dial_reply, run_inner};
 
-pub(crate) const DEFAULT_FLOOR_PACING: f64 = 4.0;
 pub(crate) const DEFAULT_SIM_LOSS: f64 = 0.0;
 pub(crate) const DEFAULT_SIM_BURST: f64 = 1.0;
 
@@ -131,9 +130,6 @@ pub struct ViewArgs {
     /// Append one line of statistics per second to this CSV file.
     #[arg(long)]
     csv: Option<PathBuf>,
-    /// Lowest pacing rate, as a multiple of 2 Mbps; 0 = plain BBR (for comparison).
-    #[arg(long, default_value_t = DEFAULT_FLOOR_PACING)]
-    floor_pacing: f64,
     /// Run lines appended to this file during the session (for tests):
     /// `move X Y` and `click X Y` (fractions of the picture), `keys SCAN...`
     /// (hex scan codes, pressed in order, released in reverse), `sas`,
@@ -188,7 +184,6 @@ impl ViewArgs {
             probe: false,
             view_only: false,
             csv: None,
-            floor_pacing: DEFAULT_FLOOR_PACING,
             script: None,
             hook_test: false,
             cursor_dump: None,
@@ -409,6 +404,14 @@ struct Shared {
     gamepad: Mutex<Option<Arc<crate::gamepad::GamepadViewer>>>,
     /// Set once the host sends `Msg::GamepadDriverStatus` (proving it understands gamepad tags 90..93).
     gamepad_ready: Arc<AtomicBool>,
+    /// Active `video_rx::run` event channel for `KeyDecoded`, `RestartEpoch`, and `PathEpoch`.
+    rx_events: Mutex<Option<mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>>>,
+    /// Host path-epoch ACK channel fed into the per-session `PathReferee` loop.
+    path_ack_tx: mpsc::UnboundedSender<(u32, bool)>,
+    /// Configured stream max bitrate in bits per second (`Msg::Info.streaming.max_kbps * 1000`).
+    max_bps: AtomicU64,
+    /// Effective media demand in bits per second fed into `PathReferee`.
+    demanded_bps: AtomicU64,
 }
 
 impl Shared {
@@ -1255,10 +1258,16 @@ fn note_first_present(shown: bool, first: &Once, on_first: impl FnOnce()) {
     }
 }
 
+fn send_rx_event(sh: &Shared, ev: rc_viewer::video_rx::RxEvent) -> bool {
+    sh.rx_events.lock().unwrap().as_ref().is_some_and(|tx| tx.send(ev).is_ok())
+}
+
 fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Instant) {
     if last_key_req.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300)) {
         *last_key_req = Some(now);
-        let _ = sh.ctrl.send(Msg::RequestKeyframe);
+        if !send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch) {
+            let _ = sh.ctrl.send(Msg::NeedKey { epoch: 0 });
+        }
     }
 }
 

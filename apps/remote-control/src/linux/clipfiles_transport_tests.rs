@@ -79,7 +79,7 @@ async fn session_test(display: Display, scenario: impl AsyncFnOnce(&mut Peer) ->
         let (response, messages) = mpsc::channel(8);
         ch.response = response.clone();
         ch.gate = InputGate::new(true, response);
-        let tx = VideoTx::start(local.clone(), cc::Floor::default(), 60, 20e6, ch.key.clone(), ch.output.clone());
+        let tx = VideoTx::start(local.clone(), 60, 20e6, ch.key.clone(), ch.output.clone());
         let access = Access { display, control: true, clipboard: true };
         let files = matches!(display, Display::X11).then(|| {
             let (conn, away, ready, gate) = (local.clone(), ch.away.clone(), ch.ready.clone(), ch.gate.clone());

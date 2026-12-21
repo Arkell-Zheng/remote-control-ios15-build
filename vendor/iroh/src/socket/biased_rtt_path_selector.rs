@@ -220,6 +220,7 @@ mod tests {
         transports::FourTuple::from_remote(Addr::Relay(
             url,
             EndpointId::from_bytes(&[0u8; 32]).unwrap(),
+            transports::RelayCarrier::Ws,
         ))
     }
 

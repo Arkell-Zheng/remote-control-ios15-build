@@ -149,13 +149,48 @@ pub(super) fn privacy_status(s: PrivacyState) -> PrivacyStatus {
     } else if s.on && s.mac {
         tr("断开后先锁屏再移除遮挡", "Locks the Mac before uncovering it")
     } else if s.on {
-        tr("断开后自动锁屏并移除黑屏遮罩", "Locks PC and removes black overlay on disconnect")
+        tr("断开后自动锁屏并恢复对方显示", "Locks PC and restores display on disconnect")
     } else if s.mac {
         tr("开启后，Mac 屏幕被遮挡且本机键鼠失效", "Covers the Mac's screens and blocks its input")
     } else {
-        tr("开启后，对方屏幕黑屏遮罩且本地键鼠失效", "Blacks out remote screen and blocks local input")
+        tr("遮住对方桌面并阻止本地键鼠输入", "Covers the remote desktop and blocks local input")
     };
     PrivacyStatus { title, note, enabled: s.input && s.allowed && s.pending.is_none(), install: None }
+}
+
+/// What the "Privacy mode" switcher items depend on.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PrivacyModeState {
+    pub mac: bool,
+    pub input: bool,
+    pub allowed: bool,
+    pub pending: bool,
+    pub on: bool,
+    pub physical: bool,
+    pub overlay_pref: bool,
+}
+
+/// Presentation of the "Privacy mode" switcher (Windows hosts only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PrivacyModeMenu {
+    pub visible: bool,
+    pub header: String,
+    pub overlay_selected: bool,
+    pub enabled: bool,
+}
+
+pub(super) fn privacy_mode(s: PrivacyModeState) -> PrivacyModeMenu {
+    let header = if s.on {
+        format!("{} · {}", tr("隐私方式", "Privacy mode"), tr("关闭隐私屏后可切换", "Turn off privacy to switch"))
+    } else {
+        tr("隐私方式", "Privacy mode").into()
+    };
+    PrivacyModeMenu {
+        visible: !s.mac,
+        header,
+        overlay_selected: if s.on { !s.physical } else { s.overlay_pref },
+        enabled: !s.mac && s.input && s.allowed && !s.on && !s.pending,
+    }
 }
 
 // Cap advertised by the Windows vdisplay provider; the wire protocol has no limit field.
@@ -341,6 +376,39 @@ mod tests {
         assert!(privacy_status(PrivacyState { on: true, ..missing }).enabled);
         let mac = privacy_status(PrivacyState { mac: true, ..missing });
         assert!(mac.enabled && mac.install.is_none());
+    }
+
+    #[test]
+    fn privacy_mode_tracks_active_state_and_locks_while_on() {
+        let off_overlay = PrivacyModeState {
+            mac: false,
+            input: true,
+            allowed: true,
+            pending: false,
+            on: false,
+            physical: false,
+            overlay_pref: true,
+        };
+        let m = privacy_mode(off_overlay);
+        assert!(m.visible && m.enabled && m.overlay_selected);
+        assert!(!m.header.contains("·"));
+
+        let off_phys = privacy_mode(PrivacyModeState { overlay_pref: false, ..off_overlay });
+        assert!(off_phys.visible && off_phys.enabled && !off_phys.overlay_selected);
+
+        // When ON, reflects actual host privacy_physical and disables switching.
+        let on_phys = privacy_mode(PrivacyModeState { on: true, physical: true, overlay_pref: true, ..off_overlay });
+        assert!(on_phys.visible && !on_phys.enabled && !on_phys.overlay_selected);
+        assert!(on_phys.header.contains("·"));
+
+        let on_overlay = privacy_mode(PrivacyModeState { on: true, physical: false, overlay_pref: false, ..off_overlay });
+        assert!(on_overlay.visible && !on_overlay.enabled && on_overlay.overlay_selected);
+
+        // Pending or read-only disables switching; Mac host hides the switcher.
+        assert!(!privacy_mode(PrivacyModeState { pending: true, ..off_overlay }).enabled);
+        assert!(!privacy_mode(PrivacyModeState { input: false, ..off_overlay }).enabled);
+        let mac = privacy_mode(PrivacyModeState { mac: true, ..off_overlay });
+        assert!(!mac.visible && !mac.enabled);
     }
 
     #[test]

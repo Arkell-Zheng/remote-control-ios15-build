@@ -70,9 +70,19 @@ class UserPrefsMemoryTest {
     @Test
     fun privacyPermissionAndNoticeNeverCarryOverToAnotherHost() {
         assertFalse(RcUiState().privacyAllowed)
-        val next = RcUiState(privacyAllowed = true, privacyScreen = true, pendingPrivacy = false, privacyNotice = "host notice").withoutSession()
+        assertTrue(RcUiState().vdisplayPref.privacyOverlay)
+        val next = RcUiState(
+            privacyAllowed = true,
+            privacyScreen = true,
+            privacyPhysical = true,
+            pendingPrivacy = false,
+            privacyNotice = "host notice",
+            vdisplayPref = com.rc.android.model.VdisplayPref(privacyOverlay = false),
+        ).withoutSession()
         assertFalse(next.privacyAllowed)
         assertFalse(next.privacyScreen)
+        assertFalse(next.privacyPhysical)
+        assertTrue(next.vdisplayPref.privacyOverlay)
         assertEquals(null, next.pendingPrivacy)
         assertEquals("", next.privacyNotice)
     }

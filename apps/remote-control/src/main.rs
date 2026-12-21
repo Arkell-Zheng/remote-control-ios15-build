@@ -9,7 +9,6 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 mod batch;
-mod cc;
 mod discovery;
 mod files;
 #[cfg(feature = "desktop")]

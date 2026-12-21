@@ -686,7 +686,7 @@ impl Callback for DesktopCallback {
         on_vdisplay_pref(session_token: u64, pref_json: &str);
         on_audio_state(session_token: u64, audio_json: &str);
         on_audio_pcm(session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
-        on_privacy_screen_state(token: u64, on: bool, error: &str, allowed: bool);
+        on_privacy_screen_state(token: u64, on: bool, error: &str, allowed: bool, physical: bool);
         on_lock_state(token: u64, locked: bool, can_unlock: bool);
         on_unlock_result(token: u64, ok: bool, reason: u8);
         on_gamepad_rumble(session_token: u64, slot: i32, large_motor: i32, small_motor: i32);
@@ -1321,7 +1321,7 @@ impl Engine {
         self.inner.audio_runtime.set_away(false);
         if was_background && let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::Throttle { fps: 0 });
-            s.send(Msg::RequestKeyframe);
+            s.send(Msg::NeedKey { epoch: 0 });
         }
         self.rt.spawn(refresh_network(self.inner.clone(), true));
     }
@@ -1721,7 +1721,7 @@ impl Engine {
                     read_only: false,
                     auto_privacy: pref.auto_privacy,
                     rejoin: false,
-                    prefer_physical: false,
+                    prefer_physical: !pref.privacy_overlay,
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {
@@ -2286,7 +2286,7 @@ impl Engine {
 
     pub fn request_keyframe(&self) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::RequestKeyframe);
+            s.send(Msg::NeedKey { epoch: 0 });
         }
     }
 
@@ -2435,8 +2435,14 @@ impl Engine {
     }
 
     pub fn set_privacy_screen(&self, on: bool) {
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::SetPrivacyScreen { on, prefer_physical: false });
+        let target = {
+            let guard = self.inner.session.lock().unwrap();
+            guard.as_ref().map(|s| s.target)
+        };
+        let Some(target) = target else { return };
+        let prefer_physical = !self.inner.store.lock().unwrap().vdisplay_pref(&target.to_string()).privacy_overlay;
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.target == target) {
+            s.send(Msg::SetPrivacyScreen { on, prefer_physical });
         }
     }
 
@@ -2465,6 +2471,15 @@ impl Engine {
 
     pub fn set_session_auto_privacy(&self, id_hex: &str, token: u64, on: bool) {
         self.save_display_setting(id_hex, token, |p| p.auto_privacy = on);
+    }
+
+    pub fn set_privacy_overlay(&self, id_hex: &str, overlay: bool) {
+        let Some(token) = self.inner.session.lock().unwrap().as_ref().map(|s| s.token) else { return };
+        self.set_session_privacy_overlay(id_hex, token, overlay);
+    }
+
+    pub fn set_session_privacy_overlay(&self, id_hex: &str, token: u64, overlay: bool) {
+        self.save_display_setting(id_hex, token, |p| p.privacy_overlay = overlay);
     }
 
     pub fn set_lock_on_disconnect(&self, id_hex: &str, token: u64, on: bool) {
@@ -5189,7 +5204,7 @@ mod keep_tests {
             fn on_cursor_pos(&self, _: u64, _: bool, _: i32, _: i32) {}
             fn on_vdriver_status(&self, _: u64, _: i32, _: &str) {}
             fn on_vdisplay_error(&self, _: u64, _: &str) {}
-            fn on_privacy_screen_state(&self, _: u64, _: bool, _: &str, _: bool) {}
+            fn on_privacy_screen_state(&self, _: u64, _: bool, _: &str, _: bool, _: bool) {}
             fn on_vdisplay_pref(&self, _: u64, _: &str) {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }

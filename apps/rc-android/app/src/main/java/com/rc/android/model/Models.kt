@@ -441,6 +441,7 @@ data class VdisplayPref(
     val customH: Int = 1080,
     val customHz: Int = 60,
     val autoPrivacy: Boolean = false,
+    val privacyOverlay: Boolean = true,
     val lockOnDisconnect: Boolean = false,
     val rememberMonitorDpi: Boolean = false,
     val monitorDpi: Map<String, Int> = emptyMap(),
@@ -569,6 +570,7 @@ data class RcUiState(
     val virtualKbmRiskNoticeAcknowledged: Boolean = false,
     val physicalGamepadCount: Int = 0,
     val privacyScreen: Boolean = false,
+    val privacyPhysical: Boolean = false,
     val privacyAllowed: Boolean = false,
     val privacyNotice: String = "",
     val pendingPrivacy: Boolean? = null,
@@ -602,6 +604,8 @@ data class RcUiState(
     val appLanguage: AppLanguage = AppLanguage.System,
     val feedbackPrefs: FeedbackPrefs = FeedbackPrefs(),
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
+    /** Active default-route VPN detected (excludes subnet-only virtual LANs like EasyTier/Tailscale). */
+    val proxyVpnActive: Boolean = false,
 ) {
     val dpiMonitor: MonitorInfo?
         get() = monitors.getOrNull(currentMonitorIndex)?.takeIf {
@@ -628,6 +632,7 @@ data class RcUiState(
         virtualKbmOpen = false,
         physicalGamepadCount = 0,
         privacyScreen = false,
+        privacyPhysical = false,
         privacyAllowed = false,
         privacyNotice = "",
         pendingPrivacy = null,

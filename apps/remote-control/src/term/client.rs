@@ -317,7 +317,7 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
     let key = iroh::SecretKey::generate();
     let proof = ask(&format!("proof\t{}", key.public()))?;
     let relays = net::Relays { own: own.clone(), public, theirs: via.clone(), token: Some(proof.clone()), keep: false };
-    let ep = net::viewer_endpoint(key, &relays, true, None, None).await?;
+    let ep = net::viewer_endpoint(key, &relays, true, None).await?;
     let mut via = via;
     if via.is_empty() {
         via = own;

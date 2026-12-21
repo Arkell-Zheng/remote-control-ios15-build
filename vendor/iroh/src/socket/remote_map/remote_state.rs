@@ -391,8 +391,8 @@ impl RemoteStateActor {
                 _ = path_ping.tick(), if self.connections.values().any(|c| c.fast_failover) => {
                     self.ping_paths();
                 }
-                // Sessions only: a lobby-only remote keeps event-driven selection.
-                _ = reselect.tick(), if self.connections.values().any(|c| c.fast_failover) => {
+                // Sessions only: a lobby-only or server-only remote keeps event-driven selection.
+                _ = reselect.tick(), if self.connections.values().any(|c| c.fast_failover && c.is_client) => {
                     reselect_ticks = reselect_ticks.wrapping_add(1);
                     self.reselect(reselect_ticks);
                 }
@@ -460,6 +460,19 @@ impl RemoteStateActor {
             RemoteStateMessage::ClearIpAddrs(tx) => {
                 self.handle_msg_clear_ip_addrs(tx);
             }
+            RemoteStateMessage::NominatePath {
+                conn_id,
+                active_path_id,
+                keep_backup_path_id,
+                reply,
+            } => {
+                let ok = self.handle_msg_nominate_path(
+                    ConnId(conn_id),
+                    active_path_id,
+                    keep_backup_path_id,
+                );
+                let _ = reply.send(ok);
+            }
         }
     }
 
@@ -516,6 +529,7 @@ impl RemoteStateActor {
                 fast_failover: fast,
                 is_client,
                 _fast_guard: fast.then(crate::socket::FastConnGuard::new),
+                nominated: None,
             })
             .into_mut();
 
@@ -533,13 +547,7 @@ impl RemoteStateActor {
             if path_remote.is_some() && is_client {
                 // We may have raced this with a relay address.  Try and add any
                 // relay addresses we have back.
-                let relays = self
-                    .state
-                    .paths
-                    .addrs()
-                    .filter(|addr| addr.is_relay())
-                    .map(|addr| transports::FourTuple::from_remote(addr.clone()))
-                    .collect::<Vec<_>>();
+                let relays = self.state.relay_candidates(fast);
                 for open_addr in relays {
                     self.state
                         .open_path_on_conn(conn_id, conn_state, &conn, &open_addr);
@@ -587,13 +595,7 @@ impl RemoteStateActor {
             self.apply_selected_path();
         }
         if tick % RELAY_REOPEN_TICKS == 0 {
-            let relays = self
-                .state
-                .paths
-                .addrs()
-                .filter(|addr| addr.is_relay())
-                .map(|addr| transports::FourTuple::from_remote(addr.clone()))
-                .collect::<Vec<_>>();
+            let relays = self.state.relay_candidates(true);
             // Sessions only: an idle lobby link does not keep knocking on a relay.
             for (conn_id, conn_state) in self.connections.iter().filter(|(_, c)| c.fast_failover) {
                 let Some(conn) = conn_state.handle.upgrade() else {
@@ -745,6 +747,46 @@ impl RemoteStateActor {
         let _ = tx.send(());
     }
 
+    /// remote-control patch: applies a connection-scoped path nomination on a `fast_failover`
+    /// connection, setting `active_path_id` to `Available` and all other open paths to `Backup`
+    /// without disturbing sibling connections or closing `keep_backup_path_id`.
+    fn handle_msg_nominate_path(
+        &mut self,
+        conn_id: ConnId,
+        active_path_id: PathId,
+        keep_backup_path_id: Option<PathId>,
+    ) -> bool {
+        let Some(conn_state) = self.connections.get_mut(&conn_id) else {
+            return false;
+        };
+        if !conn_state.fast_failover || conn_state.closing_paths.contains(&active_path_id) {
+            return false;
+        }
+        let Some(active_4tuple) = conn_state.paths.get(&active_path_id).cloned() else {
+            return false;
+        };
+        let Some(conn) = conn_state.handle.upgrade() else {
+            return false;
+        };
+        conn_state.nominated = Some((active_path_id, keep_backup_path_id));
+        for (&path_id, _) in &conn_state.paths {
+            if conn_state.closing_paths.contains(&path_id) {
+                continue;
+            }
+            let Some(path) = conn.path(path_id) else {
+                continue;
+            };
+            let status = if path_id == active_path_id {
+                PathStatus::Available
+            } else {
+                PathStatus::Backup
+            };
+            let _ = path.set_status(status);
+        }
+        conn_state.path_state.record_selected(&active_4tuple);
+        true
+    }
+
     fn handle_connection_close(&mut self, conn_id: ConnId, closed: Closed) {
         event!(
             target: "iroh::_events::conn::closed",
@@ -767,9 +809,25 @@ impl RemoteStateActor {
             self.state.direct_retries_left = 0;
             self.state.last_holepunch = None;
             self.state.scheduled_holepunch = None;
-        } else if had_retry {
-            self.state.scheduled_holepunch = None;
-            self.trigger_holepunching();
+        } else {
+            if !self.connections.values().any(|c| c.fast_failover)
+                && let Some(transports::FourTuple::Relay {
+                    url,
+                    endpoint_id,
+                    carrier: transports::RelayCarrier::Udp,
+                }) = self.state.selected_path.clone()
+            {
+                self.state.selected_path = Some(transports::FourTuple::Relay {
+                    url,
+                    endpoint_id,
+                    carrier: transports::RelayCarrier::Ws,
+                });
+                self.apply_selected_path();
+            }
+            if had_retry {
+                self.state.scheduled_holepunch = None;
+                self.trigger_holepunching();
+            }
         }
     }
 
@@ -984,10 +1042,25 @@ impl RemoteStateActor {
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
+            if let Some((active_id, _)) = conn_state.nominated {
+                if conn_state.paths.contains_key(&active_id)
+                    && !conn_state.closing_paths.contains(&active_id)
+                {
+                    continue;
+                }
+                conn_state.nominated = None;
+            }
+            if conn_state.fast_failover && !conn_state.is_client {
+                continue;
+            }
+            let effective = self
+                .state
+                .effective_selected_for_conn(conn_state.fast_failover)
+                .unwrap_or_else(|| selected.clone());
 
             // Open path if it doesn't exist yet.
             self.state
-                .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
+                .open_path_on_conn(*conn_id, conn_state, &conn, &effective);
 
             // remote-control patch (see PATCHES.md): pick the single live (non-closing)
             // IP path to keep before closing redundant IP paths. Otherwise closing paths
@@ -998,13 +1071,14 @@ impl RemoteStateActor {
                 select_ip_path_to_keep(
                     &conn_state.paths,
                     &conn_state.closing_paths,
-                    &selected,
+                    &effective,
                     |path_id| conn.path_stats(path_id).map(|stats| stats.rtt),
                 )
             } else {
                 None
             };
 
+            let fast_failover = conn_state.fast_failover;
             let paths = &conn_state.paths;
             let closing_paths = &mut conn_state.closing_paths;
             for (path_id, path_fourtuple) in paths.iter() {
@@ -1021,7 +1095,7 @@ impl RemoteStateActor {
                 // to avoid the client and server independently closing different paths
                 // and racing to abandon the last one.
                 if is_client
-                    && should_close_ip_path(*path_id, path_fourtuple, &selected, keep_ip_id)
+                    && should_close_ip_path(*path_id, path_fourtuple, &effective, keep_ip_id)
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
                     match path.close() {
@@ -1044,11 +1118,12 @@ impl RemoteStateActor {
 
                 // Set path status: The selected path becomes Available, all other paths
                 // become Backup.
-                self.state.set_path_status(*conn_id, &path, path_fourtuple);
+                self.state
+                    .set_path_status(*conn_id, fast_failover, &path, path_fourtuple);
             }
 
             // Record the new selected path in the path watcher.
-            conn_state.path_state.record_selected(&selected);
+            conn_state.path_state.record_selected(&effective);
         }
     }
 
@@ -1101,6 +1176,23 @@ impl RemoteStateActor {
 }
 
 impl State {
+    /// Expand the advertised URL at the path layer only. Public WS-only relays never get a
+    /// synthetic UDP path, and a local UDP registration alone cannot validate a QUIC path.
+    fn relay_candidates(&self, session: bool) -> Vec<transports::FourTuple> {
+        use transports::{Addr, FourTuple, RelayCarrier};
+        let udp = self.mapped_addrs.udp_relays.read().expect("poisoned");
+        let mut candidates = Vec::new();
+        for addr in self.paths.addrs() {
+            if let Addr::Relay(url, peer, RelayCarrier::Ws) = addr {
+                candidates.push(FourTuple::from_remote(addr.clone()));
+                if session && udp.contains(url) {
+                    candidates.push(FourTuple::Relay { url: url.clone(), endpoint_id: *peer, carrier: RelayCarrier::Udp });
+                }
+            }
+        }
+        candidates
+    }
+
     /// Handles [`RemoteStateMessage::SendDatagram`].
     fn handle_msg_send_datagram(
         &mut self,
@@ -1383,7 +1475,13 @@ impl State {
             self.scheduled_holepunch = None;
         }
 
-        self.set_path_status(conn_id, path, &network_path);
+        if conn_state.nominated.is_some()
+            || (conn_state.fast_failover && !conn_state.is_client && conn_state.paths.len() > 1)
+        {
+            let _ = path.set_status(PathStatus::Backup);
+        } else {
+            self.set_path_status(conn_id, conn_state.fast_failover, path, &network_path);
+        }
         self.paths
             .insert_open_path(network_path.remote(), Source::Connection);
         Some(network_path)
@@ -1392,10 +1490,11 @@ impl State {
     fn set_path_status(
         &mut self,
         conn_id: ConnId,
+        fast_failover: bool,
         path: &noq::Path,
         network_path: &transports::FourTuple,
     ) {
-        let status = self.path_status_for_addr(network_path);
+        let status = self.path_status_for_addr(fast_failover, network_path);
         match path.set_status(status) {
             Err(error) => warn!(?error, ?network_path, ?status, "set_status failed"),
             Ok(prev_status) if prev_status != status => {
@@ -1432,7 +1531,7 @@ impl State {
         }
 
         let mapped_4tuple = self.mapped_addrs.to_mapped_tuple(open_4tuple);
-        let path_status = self.path_status_for_addr(open_4tuple);
+        let path_status = self.path_status_for_addr(conn_state.fast_failover, open_4tuple);
 
         let fut = conn.open_path_ensure(mapped_4tuple, path_status);
         match fut.path_id() {
@@ -1460,12 +1559,36 @@ impl State {
         }
     }
 
+    fn effective_selected_for_conn(&self, fast_failover: bool) -> Option<transports::FourTuple> {
+        self.selected_path.as_ref().map(|p| {
+            if !fast_failover
+                && let transports::FourTuple::Relay {
+                    url,
+                    endpoint_id,
+                    carrier: transports::RelayCarrier::Udp,
+                } = p
+            {
+                transports::FourTuple::Relay {
+                    url: url.clone(),
+                    endpoint_id: *endpoint_id,
+                    carrier: transports::RelayCarrier::Ws,
+                }
+            } else {
+                p.clone()
+            }
+        })
+    }
+
     /// Returns the [`PathStatus`] for `addr`.
     ///
     /// Returns [`PathStatus::Available`] if `addr` is the currently-selected path,
     /// or [`PathStatus::Backup`] otherwise.
-    fn path_status_for_addr(&self, addr: &transports::FourTuple) -> PathStatus {
-        if Some(addr) == self.selected_path.as_ref() {
+    fn path_status_for_addr(
+        &self,
+        fast_failover: bool,
+        addr: &transports::FourTuple,
+    ) -> PathStatus {
+        if self.effective_selected_for_conn(fast_failover).as_ref() == Some(addr) {
             PathStatus::Available
         } else {
             PathStatus::Backup
@@ -1643,6 +1766,14 @@ pub(crate) enum RemoteStateMessage {
     /// remote-control patch: drops all non-open cached IP paths (keeping relays and any
     /// currently open IP path) and acknowledges once applied.
     ClearIpAddrs(oneshot::Sender<()>),
+    /// remote-control patch: applies a connection-scoped path nomination on a `fast_failover`
+    /// connection without affecting sibling connections.
+    NominatePath {
+        conn_id: usize,
+        active_path_id: PathId,
+        keep_backup_path_id: Option<PathId>,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 enum HolepunchOutcome {
@@ -1747,6 +1878,9 @@ struct ConnectionState {
     /// remote-control patch: per open path, its received datagram count and when it
     /// last changed ([`DEAD_PATH_AFTER`]).
     heard: FxHashMap<PathId, (u64, Instant)>,
+    /// remote-control patch: active path nomination `(active, keep_backup)` owned by the
+    /// session's path referee; isolates this connection from remote-wide `selected_path`.
+    nominated: Option<(PathId, Option<PathId>)>,
 }
 
 /// The ALPN `conn` negotiated.
@@ -2172,7 +2306,7 @@ fn to_transports_addr(
     addrs: impl IntoIterator<Item = TransportAddr>,
 ) -> impl Iterator<Item = transports::Addr> {
     addrs.into_iter().filter_map(move |addr| match addr {
-        TransportAddr::Relay(relay_url) => Some(transports::Addr::from((relay_url, endpoint_id))),
+        TransportAddr::Relay(relay_url) => Some(transports::Addr::Relay(relay_url, endpoint_id, transports::RelayCarrier::Ws)),
         TransportAddr::Ip(sockaddr) => Some(transports::Addr::from(sockaddr)),
         TransportAddr::Custom(custom_addr) => Some(transports::Addr::from(custom_addr)),
         _ => {
@@ -2208,6 +2342,7 @@ mod tests {
             .into_iter(),
         );
         let relay = transports::FourTuple::Relay {
+            carrier: transports::RelayCarrier::Ws,
             url: "https://relay.example.invalid".parse().unwrap(),
             endpoint_id: iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
         };
@@ -2264,6 +2399,7 @@ mod tests {
     #[test]
     fn relay_selected_keeps_best_ip_hot_standby_across_repeated_apply() {
         let relay = transports::FourTuple::Relay {
+            carrier: transports::RelayCarrier::Ws,
             url: "https://relay.example.invalid".parse().unwrap(),
             endpoint_id: iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
         };
@@ -2320,6 +2456,7 @@ mod tests {
     #[test]
     fn closing_dead_ip_path_preserves_remaining_live_ip_and_tie_breaks() {
         let relay = transports::FourTuple::Relay {
+            carrier: transports::RelayCarrier::Ws,
             url: "https://relay.example.invalid".parse().unwrap(),
             endpoint_id: iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
         };

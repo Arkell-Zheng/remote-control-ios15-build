@@ -273,7 +273,7 @@ impl gui::App for Viewer {
                 return;
             }
             if ui.button(tr("请求关键帧", "Request IDR")).clicked() {
-                self.send(Msg::RequestKeyframe);
+                self.send(Msg::NeedKey { epoch: 0 });
             }
             if displays.len() > 1 {
                 egui::ComboBox::from_id_salt("display")

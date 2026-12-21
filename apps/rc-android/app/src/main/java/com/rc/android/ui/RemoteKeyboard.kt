@@ -318,12 +318,12 @@ internal fun shouldForwardHardwareKeyToRemote(
     isKeyboardSource: Boolean,
     flags: Int,
     keyCode: Int,
+    isAlphabeticOrExternal: Boolean = true,
 ): Boolean {
     if (!isFullscreen || editTextFocused) return false
-    if (deviceId <= 0 || !hasDevice || isVirtualDevice || !isKeyboardSource) return false
+    if (deviceId <= 0 || !hasDevice || isVirtualDevice || !isKeyboardSource || !isAlphabeticOrExternal) return false
     if ((flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) return false
-    return keyCode != KeyEvent.KEYCODE_BACK &&
-        keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
+    return keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
         keyCode != KeyEvent.KEYCODE_VOLUME_DOWN
 }
 
@@ -404,6 +404,11 @@ internal class DirectImeConnections {
         if (captured == generation) action()
     }
 }
+
+internal fun shouldSkipRedundantDirectImeShow(
+    imeVisible: Boolean,
+    hasLiveConnection: Boolean,
+): Boolean = imeVisible && hasLiveConnection
 
 /**
  * Zero-draft invisible IME sink (P2.3).
@@ -555,11 +560,16 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
         Selection.setSelection(buffer, 0)
     }
 
+    val hasLiveConnection: Boolean
+        get() = icGeneration.connected
+
     fun discardComposing(restartIme: Boolean = true) {
         icGeneration.discard()
         clearComposition()
         lastImeEnterMs = 0L
-        if (restartIme) imm.restartInput(this)
+        if (restartIme && isAttachedToWindow && hasWindowFocus() && hasFocus() && acceptsInput()) {
+            imm.restartInput(this)
+        }
     }
 
     fun clearBuffer() {

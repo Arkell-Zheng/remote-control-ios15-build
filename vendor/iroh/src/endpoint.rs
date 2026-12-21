@@ -54,7 +54,7 @@ pub use super::socket::{
         Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream, RemoteInfo,
         TransportAddrInfo, TransportAddrUsage,
     },
-    transports::LocalTransportAddr,
+    transports::{LocalTransportAddr, RelayCarrier},
 };
 #[cfg(wasm_browser)]
 use crate::address_lookup::PkarrResolver;
@@ -1722,6 +1722,28 @@ impl Endpoint {
             return;
         }
         self.inner.clear_ip_addrs(endpoint_id).await;
+    }
+
+    /// remote-control patch: explicitly nominates `active_path_id` as `Available` (and all other
+    /// open paths on `conn` as `Backup`) for a single `fast_failover` connection, without
+    /// affecting sibling connections to the same peer or closing `keep_backup_path_id`.
+    pub async fn apply_path_nomination(
+        &self,
+        conn: &Connection,
+        active_path_id: PathId,
+        keep_backup_path_id: Option<PathId>,
+    ) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        self.inner
+            .apply_path_nomination(
+                conn.remote_id(),
+                conn.stable_id(),
+                active_path_id,
+                keep_backup_path_id,
+            )
+            .await
     }
 
     // # Methods to update internal state.

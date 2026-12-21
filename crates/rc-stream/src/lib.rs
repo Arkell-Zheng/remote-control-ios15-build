@@ -1,10 +1,8 @@
 //! Transport logic for the video stream, kept free of I/O so it can be unit tested:
 //! - [`wire`]: datagram layout.
 //! - [`fec`]: split a frame into shards plus Reed-Solomon parity, and put it back together.
-//! - [`pacer`]: spread a frame's datagrams over part of the frame interval.
-//! - [`rate`]: pick the encoder bitrate and FEC share from delivery and loss feedback.
+//! - [`ledger`]: per-direction byte budgeting, repair evidence and deadline admission.
 
 pub mod fec;
-pub mod pacer;
-pub mod rate;
+pub mod ledger;
 pub mod wire;

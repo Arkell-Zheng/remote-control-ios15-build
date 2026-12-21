@@ -67,7 +67,7 @@ pub struct RcCallbacks {
     pub on_cursor_pos: extern "C" fn(ctx: *mut c_void, session_token: u64, visible: bool, x: i32, y: i32),
     pub on_vdriver_status: extern "C" fn(ctx: *mut c_void, session_token: u64, status: i32, error: *const c_char),
     pub on_vdisplay_error: extern "C" fn(ctx: *mut c_void, session_token: u64, message: *const c_char),
-    pub on_privacy_screen_state: extern "C" fn(ctx: *mut c_void, session_token: u64, on: bool, error: *const c_char, allowed: bool),
+    pub on_privacy_screen_state: extern "C" fn(ctx: *mut c_void, session_token: u64, on: bool, error: *const c_char, allowed: bool, physical: bool),
     pub on_vdisplay_pref: extern "C" fn(ctx: *mut c_void, session_token: u64, pref_json: *const c_char),
     pub on_audio_state: extern "C" fn(ctx: *mut c_void, session_token: u64, audio_json: *const c_char),
     pub on_route_changed: extern "C" fn(ctx: *mut c_void, session_token: u64, relay_only: bool),
@@ -263,10 +263,10 @@ impl Callback for CCallback {
         (cb.on_vdisplay_error)(cb.ctx, session_token, m.as_ptr());
     }
 
-    fn on_privacy_screen_state(&self, session_token: u64, on: bool, error: &str, allowed: bool) {
+    fn on_privacy_screen_state(&self, session_token: u64, on: bool, error: &str, allowed: bool, physical: bool) {
         let cb = self.current();
         let e = cs(error);
-        (cb.on_privacy_screen_state)(cb.ctx, session_token, on, e.as_ptr(), allowed);
+        (cb.on_privacy_screen_state)(cb.ctx, session_token, on, e.as_ptr(), allowed, physical);
     }
 
     fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str) {
@@ -686,7 +686,10 @@ pub unsafe extern "C" fn rc_diagnose_network(net_info_json: *const c_char, platf
         if platform.is_empty() {
             platform = "iOS".into();
         }
-        let info: AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
+        let mut info: AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
+        if info.platform.is_empty() {
+            info.platform = platform.clone();
+        }
         let report = match get_engine() {
             Some(eng) => retitle_report(eng.diagnose_network(info), &platform),
             None => DoctorReport {
@@ -1134,6 +1137,18 @@ pub unsafe extern "C" fn rc_set_auto_privacy(id_hex: *const c_char, on: bool) {
 /// # Safety
 /// `id_hex` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_privacy_overlay(id_hex: *const c_char, overlay: bool) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        if let Some(eng) = get_engine() {
+            eng.set_privacy_overlay(&id, overlay);
+        }
+    })
+}
+
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_set_lock_on_disconnect(id_hex: *const c_char, session_token: u64, on: bool) {
     ffi(|| (), || {
         let id = unsafe { rstr(id_hex) };
@@ -1286,7 +1301,7 @@ mod tests {
         extern "C" fn on_cursor_pos(_ctx: *mut c_void, _token: u64, _v: bool, _x: i32, _y: i32) {}
         extern "C" fn on_vdriver_status(_ctx: *mut c_void, _token: u64, _s: i32, _e: *const c_char) {}
         extern "C" fn on_vdisplay_error(_ctx: *mut c_void, _token: u64, _m: *const c_char) {}
-        extern "C" fn on_privacy_screen_state(_ctx: *mut c_void, _token: u64, _on: bool, _e: *const c_char, _a: bool) {}
+        extern "C" fn on_privacy_screen_state(_ctx: *mut c_void, _token: u64, _on: bool, _e: *const c_char, _a: bool, _p: bool) {}
         extern "C" fn on_vdisplay_pref(_ctx: *mut c_void, _token: u64, _p: *const c_char) {}
         extern "C" fn on_audio_state(_ctx: *mut c_void, _token: u64, _a: *const c_char) {}
         extern "C" fn on_route_changed(_ctx: *mut c_void, _token: u64, _r: bool) {}

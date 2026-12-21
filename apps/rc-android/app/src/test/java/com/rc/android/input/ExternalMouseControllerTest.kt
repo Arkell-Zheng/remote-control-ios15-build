@@ -316,12 +316,28 @@ class ExternalMouseControllerTest {
     }
 
     @Test
-    fun autoGameMousePolicyDoesNotStopManualCaptureOnRemoteUnlock() {
+    fun armedGameMouseAlwaysHidesCursor() {
+        assertEquals(GameMouseCursor.HIDDEN, gameMouseCursor(armed = true, relative = true, absoluteFallback = false, shapeVisible = false))
+        assertEquals(GameMouseCursor.HIDDEN, gameMouseCursor(armed = true, relative = false, absoluteFallback = false, shapeVisible = true))
+        assertEquals(GameMouseCursor.HIDDEN, gameMouseCursor(armed = true, relative = true, absoluteFallback = true, shapeVisible = true))
+    }
+
+    @Test
+    fun autoGameMousePolicyKeepsPureManualFallbackAndReleasesWhenStartedDuringHostLock() {
         val policy = AutoGameMousePolicy()
-        policy.onManualStart()
+        // Pure manual capture when host is not locked stays manual and armed.
+        policy.onManualStart(remoteActive = false)
         assertTrue(policy.manual)
         assertEquals(
             AutoGameMouseAction.NONE,
+            policy.sync(remoteActive = false, externalMouseActive = true, available = true, armed = true),
+        )
+        // Manual capture started while host is already locked behaves like auto-managed and unlocks when host unlocks.
+        policy.onManualStart(remoteActive = true)
+        assertEquals(false, policy.manual)
+        assertEquals(false, policy.suppressed)
+        assertEquals(
+            AutoGameMouseAction.STOP_AUTO,
             policy.sync(remoteActive = false, externalMouseActive = true, available = true, armed = true),
         )
     }

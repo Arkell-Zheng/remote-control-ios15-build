@@ -12,3 +12,7 @@ noq-proto = { version = "1.4.0", default-features = false }
 rc-proto = { path = "../rc-proto" }
 tokio = { version = "1", features = ["net", "time", "io-util"] }
 tracing = "0.1"
+
+[dev-dependencies]
+fastrand = "2"
+rc-stream = { path = "../rc-stream" }

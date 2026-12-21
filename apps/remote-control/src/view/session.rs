@@ -8,7 +8,7 @@ use super::control::{
 };
 #[cfg(windows)]
 use super::decode::render_loop;
-use super::stats::{script_loop, stats_loop};
+use super::stats::{referee_loop, script_loop, stats_loop};
 
 fn is_blocking_hint(hint: u8) -> bool {
     !matches!(hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED)
@@ -228,17 +228,12 @@ pub(super) fn run_connected(
                     }
                     None => break,
                 },
-                m = ctrl_rx.recv() => {
+                m = ctrl_rx.recv(), if current.is_some() => {
                     let Some(first) = m else { break };
                     batch.clear();
                     batch.push(first);
                     while let Ok(next) = ctrl_rx.try_recv() {
                         batch.push(next);
-                    }
-                    if current.is_none() {
-                        batch.clear();
-                        pacer = MousePacer::default();
-                        continue;
                     }
                     let now = input_epoch.elapsed().as_millis() as u64;
                     pacer.discard_stale(|t| window::game_mouse::accepts_motion(false, t, now));
@@ -252,16 +247,13 @@ pub(super) fn run_connected(
                     coalesce_ctrl(&mut batch);
                     pacer.pace(&mut batch, Instant::now());
                     if batch.is_empty() { continue; }
-                    if let Some(s) = current.as_mut() {
-                        wire.clear();
-                        encode_stamped_batch(&mut wire, batch.drain(..));
-                        if s.write_all(&wire).await.is_err() {
-                            window::enable_lock_keys(false);
-                            current = None;
-                            pacer = MousePacer::default();
-                        }
-                    } else {
-                        batch.clear();
+                    let s = current.as_mut().expect("guarded by if current.is_some()");
+                    wire.clear();
+                    encode_stamped_batch(&mut wire, batch.drain(..));
+                    if s.write_all(&wire).await.is_err() {
+                        window::enable_lock_keys(false);
+                        current = None;
+                        pacer = MousePacer::default();
                     }
                 }
                 _ = async {
@@ -288,6 +280,8 @@ pub(super) fn run_connected(
     if let Some(spec) = local().spec.get() {
         spec.caps.set(hello_caps.clone()).expect("single initial desktop session");
     }
+    let (path_ack_tx, path_ack_rx) = mpsc::unbounded_channel::<(u32, bool)>();
+    let (delivery_tx, delivery_rx) = mpsc::unbounded_channel::<rc_net::referee::DeliverySnapshot>();
     let sh = Arc::new(Shared {
         ctrl: ctrl_tx.clone(),
         caps,
@@ -312,6 +306,10 @@ pub(super) fn run_connected(
         no_sas: Mutex::default(),
         gamepad: Mutex::default(),
         gamepad_ready: Arc::new(AtomicBool::new(false)),
+        rx_events: Mutex::default(),
+        path_ack_tx,
+        max_bps: AtomicU64::new(0),
+        demanded_bps: AtomicU64::new(0),
     });
     let id = a.id.to_string();
     crate::quality::line_used(route.relay_only, !a.relay_only);
@@ -387,12 +385,15 @@ pub(super) fn run_connected(
             sh.waiting.store(false, Ordering::SeqCst);
             window::set_privacy_screen(false, String::new(), true, false);
             let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
+            let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel();
+            *sh.rx_events.lock().unwrap() = Some(rx_ev_tx.clone());
             let clip = clipboard.as_ref().map(|_| Arc::new(crate::clipsync::PendingClip::default()));
             let u_handle = rt
                 .spawn(crate::session_log::task(crate::uni_demux::dispatch(
                     conn.clone(),
                     crate::uni_demux::ClipTarget::Viewer(clip.as_ref().map(Arc::downgrade)),
                     primary.then(|| audio_tx.clone()),
+                    Some(rx_ev_tx),
                 )))
                 .abort_handle();
             let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
@@ -400,7 +401,7 @@ pub(super) fn run_connected(
                 rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
             }
             let v_handle = rt
-                .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()))));
+                .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), Some(rx_ev_rx), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()), Some(delivery_tx.clone()))));
             let asked = Instant::now();
             let res = rt.block_on(while_open(Some(&conn), async {
                 loop {
@@ -516,7 +517,8 @@ pub(super) fn run_connected(
         view.reveal();
         (state, view.picture(), Some(render), Some(view))
     } else {
-        let state = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
+        let stream = if encoder.is_empty() { (0, 0) } else { (sw, sh_) };
+        let state = WindowState::new(ctrl_tx.clone(), stream, !a.view_only, a.hook_test);
         let hwnd = window::create(state.clone(), &title, window::initial_client_size((sw, sh_)))?;
         (state, hwnd, None, None)
     };
@@ -578,7 +580,12 @@ pub(super) fn run_connected(
         }));
     }
     {
-        let (sh, wstate, clipboard, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset) = (
+        let sh = sh.clone();
+        let primary_relays = route.link.primary().to_vec();
+        rt.spawn(crate::session_log::task(referee_loop(sh, delivery_rx, path_ack_rx, primary_relays)));
+    }
+    {
+        let (sh, wstate, clipboard, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset, delivery_tx) = (
             sh.clone(),
             wstate.clone(),
             clipboard.clone(),
@@ -588,6 +595,7 @@ pub(super) fn run_connected(
             counters.clone(),
             audio_tx.clone(),
             audio.as_ref().map(|(signal, _)| signal.clone()),
+            delivery_tx.clone(),
         );
         let sim_loss = a.sim_loss;
         let sim_burst = a.sim_burst;
@@ -864,11 +872,15 @@ pub(super) fn run_connected(
                     sh.waiting.store(false, Ordering::SeqCst);
                     window::set_privacy_screen(false, String::new(), true, false);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
+                    let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel();
+                    let mut rx_ev_rx = Some(rx_ev_rx);
+                    *sh.rx_events.lock().unwrap() = Some(rx_ev_tx.clone());
                     let new_clip = clipboard.as_ref().map(|_| Arc::new(crate::clipsync::PendingClip::default()));
                     let new_uni = tokio::spawn(crate::session_log::task(crate::uni_demux::dispatch(
                         new_conn.clone(),
                         crate::uni_demux::ClipTarget::Viewer(new_clip.as_ref().map(Arc::downgrade)),
                         primary.then(|| audio_tx.clone()),
+                        Some(rx_ev_tx),
                     )))
                     .abort_handle();
                     let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip.clone(), info_tx, route.public_pause_route(&new_conn), !view_only);
@@ -876,11 +888,11 @@ pub(super) fn run_connected(
                         tokio::spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
                     }
                     let first_video = rc_viewer::session::FirstVideo::default();
-                    let start_video = || tokio::spawn(crate::session_log::task(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(),
-                        counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
-                        primary.then(|| audio_tx.clone()))));
+                    let mut start_video = || tokio::spawn(crate::session_log::task(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(),
+                        rx_ev_rx.take(), counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
+                        primary.then(|| audio_tx.clone()), Some(delivery_tx.clone()))));
                     // In a privacy handoff do not let a candidate produce pixels before the host accepts the exact display.
-                    let mut new_video = (!rescope).then(&start_video);
+                    let mut new_video = (!rescope).then(&mut start_video);
                     let info_started = Instant::now();
                     let info_deadline = info_started + Duration::from_secs(18);
                     let waiting_deadline = info_started + Duration::from_secs(55);
@@ -979,6 +991,7 @@ pub(super) fn run_connected(
                 log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", net::path_label(k));
                 if let Some(signal) = &audio_reset { signal.request_reset(); }
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
+                sh.demanded_bps.store(0, Ordering::Relaxed);
                 let _ = writer_tx.send(Some((new_send, lock_keys)));
                 dpi.lock().unwrap().connected(&sh.ctrl);
                 if window::privacy_allowed() && !window::detached() {

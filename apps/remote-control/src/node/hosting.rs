@@ -108,7 +108,7 @@ fn wake_on_admission_is_only_for_a_new_interactive_primary() {
 
 #[cfg(feature = "desktop")]
 /// A desktop session request: who it is (its proof), whether it may, then the session.
-pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floor) {
+pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Connection) {
     let remote = conn.remote_id();
     let streams = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await;
     let Ok(Ok((mut send, mut recv))) = streams else {
@@ -154,8 +154,6 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     let paired;
     #[cfg(win_mac_desktop)]
     let peer_id = device.to_string();
-    #[cfg(win_mac_desktop)]
-    let allow_remote_unlock;
     {
         // Approval can race a local downgrade or removal. Either revocation
         // already cut this slot, or it must see our registered connection.
@@ -176,10 +174,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             crate::sessions::track_slot(&conn, slot);
         }
         #[cfg(win_mac_desktop)]
-        {
-            allow_remote_unlock = st.settings.allow_remote_unlock;
-            host::register_desktop(&conn, &hello, &peer_id, slot);
-        }
+        host::register_desktop(&conn, &hello, &peer_id, slot);
     }
     #[cfg(windows)]
     let startup = crate::pipeline::StartupTiming::new(conn.stable_id(), hello_at, Instant::now());
@@ -202,10 +197,11 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     }
     #[cfg(linux_desktop)]
     let r = host::session(
-        conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept, floor,
+        ep, conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept,
     ).await;
     #[cfg(win_mac_desktop)]
     let r = host::session(
+        ep,
         conn.clone(),
         send,
         recv,
@@ -217,8 +213,6 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         sh.vdisplay.clone(),
         sh.privacy.clone(),
         allow_privacy,
-        allow_remote_unlock,
-        floor,
         #[cfg(windows)] startup,
     )
     .await;

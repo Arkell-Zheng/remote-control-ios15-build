@@ -36,7 +36,7 @@
 - **Xbox Gamepad**: Windows hosts support physical controller passthrough and Android on-screen virtual gamepads (up to 4 slots with rumble).
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex do two things across your machines—**directly click and drive desktop apps like a human** (screenshots, UI element recognition, clicking & typing without needing a CLI) and **run remote shell commands & file transfers**.
 - **Lightweight & Account-Free**: One ~24 MB portable Windows exe, a native macOS app ([macOS Guide (Chinese)](docs/guides/macos.md)), and Linux `desktop` / `desktop-legacy` (`.deb`) & `headless` (`.tar.gz`) packages—no sign-in required, with custom themes and QR pairing.
-- **Steady on Weak Networks**: End-to-end encrypted over QUIC with dynamic loss recovery; when direct connections fail, self-host `rc-relay` with automatic multi-relay failover and built-in Network Diagnostics.
+- **Steady on Weak Networks & Built-in EasyTier Plugin**: End-to-end encrypted over QUIC so hotspots and cross-border links stay smooth. When direct connections are blocked, Windows and Android can install the built-in **EasyTier** plugin in one click (enter the same room name and password, or scan the room QR code), or self-host `rc-relay` with automatic multi-relay failover and built-in Network Diagnostics.
 
 ---
 
@@ -46,7 +46,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **Platforms** | Win + macOS / Linux (Beta); Android + iOS (Beta, controller only) | All platforms (incl. Web) | All platforms (Apollo host is Win-only) | All platforms | All platforms |
 | **Account & Pricing** | No account · Open-source & free | No account · Open-source (Pro paid) | No account · Open-source & free | Login required · Closed-source (VIP for high quality) | Account required · Closed-source (paid tiers) |
-| **Connection** | Direct first · No free public relay (self-hostable) | Direct first · Free public relays or self-hosted | LAN / own VPN (no relay) | Built-in commercial relays | Built-in relays; Sunlogin adds wake hardware |
+| **Connection** | Direct first · Built-in EasyTier plugin (Win / Android) · Self-hostable relay | Direct first · Free public relays or self-hosted | LAN / own VPN (no relay) | Built-in commercial relays | Built-in relays; Sunlogin adds wake hardware |
 | **Video & Audio** | Up to 4K 144 fps · 4:4:4 · High-bitrate Opus audio (no HDR / mic) | Up to 120 fps · 4:4:4 · AV1 | 120+ fps · 4:4:4 · AV1 & True HDR | Free: 30 fps (with mic); VIP: 4K 144 fps / HDR | Free: 1080p 30 fps; Paid: 4K 144 Hz / HDR |
 | **Displays & Privacy** | Privacy Screen + window pulling; virtual screens & scaling Win-only | Virtual display + Privacy Mode + multi-monitor | Apollo auto virtual displays (with HDR) | Free privacy screen; VIP virtual & secondary displays | Virtual display & privacy screen (mostly paid) |
 | **Mobile UX** | PC Hub + Trackpad/Touch; Android adds virtual gamepad & custom Virtual KBM, iOS adds PiP & Pencil | Full-screen + trackpad/touch | Full-screen; Artemis adds trackpad/touch | Full-screen + game overlay (VIP cloud keymaps) | Full-screen + trackpad / Bluetooth KB & mouse |
@@ -59,14 +59,14 @@
 
 - Need **mobile hosting / web client**, or a **notarized, out-of-the-box commercial macOS / Linux suite** → **RustDesk** or commercial tools.
 - Primary goal is **AAA game streaming** (true HDR, AV1, PlayStation gyro) → **Sunshine / Apollo + Moonlight / Artemis**.
-- Want **zero network or relay setup** with built-in public relays, cloud game keymaps, kernel-level anti-cheat game compatibility, or wake hardware → **UU Remote, ToDesk, or Sunlogin**.
+- Want **built-in commercial relay servers**, cloud game keymaps, kernel-level anti-cheat game compatibility, or wake hardware → **UU Remote, ToDesk, or Sunlogin**.
 
 ---
 
 ## Current Limitations
 
 - **Platforms & Beta**: No Windows ARM64 or web client yet; mobile devices can only control computers, not be controlled. macOS, Linux, and iOS are currently in Beta—macOS and Linux do not yet support virtual displays, gamepads, or auto-updates (Linux desktop also lacks Privacy Screen and relies on system FFmpeg / PipeWire or X11 libraries), and iOS requires sideloading.
-- **No free public relay**: Relies on direct connections and basic NAT hole-punching; on strict corporate or campus networks, try [EasyTier](https://github.com/EasyTier/EasyTier) first or self-host `rc-relay`.
+- **No official free relay servers**: Relies on direct connections and hole-punching by default. On strict corporate or campus networks, Windows and Android can install the built-in [EasyTier](https://github.com/EasyTier/EasyTier) plugin right inside **Plugins** (just use the same room name and password); on macOS, Linux, or iOS, set up EasyTier manually or self-host `rc-relay`.
 - **Video & peripherals**: No true HDR, AV1 encoding, or USB / printer redirection; gamepad support emulates Xbox 360 on Windows hosts only (no PS gyro and no official cloud game-keymap library; Android supports local custom Virtual KBM with share codes); uses OS user-mode input without kernel drivers, so strict anti-cheat games may block input.
 - **Audio & sessions**: Audio streams one way from the remote computer (no mic passthrough); only one controller can connect at a time, and Wake-on-LAN is not supported.
 
@@ -77,14 +77,16 @@
 | Network Environment | Connection Method |
 | --- | --- |
 | Same LAN / Wi-Fi | Direct LAN (1–5 ms) |
-| Both IPv6 / Either public IP / Home broadband | Direct / NAT hole-punching |
-| [EasyTier](https://github.com/EasyTier/EasyTier) / Tailscale / virtual LAN | Direct over virtual adapter |
-| Strict symmetric NAT on both sides | **Try EasyTier first; self-host relay if still blocked** |
-| Firewall blocks all UDP | **Self-hosted relay required** (auto TCP fallback) |
+| Home broadband / IPv6 or public IP | Direct / automatic hole-punching |
+| Strict corporate or campus networks | **Enable the built-in EasyTier plugin** (Win / Android); manual mesh on other platforms |
+| Still blocked, UDP blocked by firewall, or want the steadiest link | **Self-host `rc-relay`** (auto TCP fallback if UDP is blocked) |
 
 > [!TIP]
-> **Recommended order for complex networks: Built-in P2P → [EasyTier](https://github.com/EasyTier/EasyTier) → Self-hosted Relay**
-> Public nodes only assist with discovery, lobby signaling, and hole-punching—never free desktop relaying (video, audio, and input never pass through them). If direct connection fails, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if still blocked, deploy a self-hosted `rc-relay`.
+> **Can't connect across networks? Try in this order: Direct → EasyTier Plugin → Self-Hosted Relay**
+>
+> - **No free public relay**: Public nodes only help devices find each other—video, audio, and input never pass through them.
+> - **Easiest fix (Windows / Android)**: Open **Plugins → EasyTier** inside the app, click **Install**, and enter the **same room name and password** on each device (or scan the room QR code). Devices discover and connect to each other automatically—direct first, falling back to public or custom peers when blocked, with no separate third-party app to install.
+> - **Lowest latency / all platforms**: Deploy your own `rc-relay` server ([Section 5](#5-deploy-a-private-relay-required-when-p2p-fails)) for dedicated bandwidth and full macOS / Linux / iOS support.
 
 Desktop nodes prefer UDP port `47820` so paired devices can reconnect at a stable LAN or VPN address. If the port is unavailable, the OS assigns a free port. This does not fix the router's public NAT port.
 
@@ -108,8 +110,11 @@ Computers on the same LAN appear automatically—click **Control** to connect. A
 
 Both mobile apps control **Windows, macOS, and Linux** hosts (automatically switching to Mac keymaps and shortcuts on Mac hosts) and exchange files, photos, and text both ways:
 
-- **Android**: Install `remote-control.apk` (~7.4 MB, Android 10+, arm64) for LAN discovery, offline QR scan, PC Hub, two-way clipboard sync, Trackpad / Direct-Touch modes, virtual display refresh-rate selector, external game mouse, virtual gamepads, and Virtual KBM (built-in FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, share-code import/export)—see the [Android Guide](docs/guides/android.en.md).
+- **Android**: Install `remote-control.apk` (~7.4 MB, Android 10+, arm64) for LAN discovery, offline QR scan, PC Hub, two-way clipboard sync, Trackpad / Direct-Touch modes, virtual display refresh-rate selector, external keyboard & game mouse, virtual gamepads, and Virtual KBM (built-in FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, share-code import/export)—see the [Android Guide](docs/guides/android.en.md).
 - **iOS / iPadOS (Beta, iOS 16+)**: Sideload the unsigned IPA from GitHub Actions for PC Hub, live Picture-in-Picture (PiP), Apple Pencil, and iPad external keyboard & mouse—see the [iOS Guide](docs/guides/ios.en.md).
+
+> [!TIP]
+> **Android External Keyboard & Game Mouse**: Plug in or pair a Bluetooth/USB keyboard and mouse to control your PC directly. 3D camera lock and in-game menus **switch automatically** by default; if a game won't turn the camera, toggle **Game Mouse** in Control Center or press `Ctrl+Alt+Shift+G` to take over manually. Tap `Esc` to send it to the PC (open menus / cancel), or **hold `Esc` for 1 second** to force-release the pointer.
 
 <p align="center">
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />

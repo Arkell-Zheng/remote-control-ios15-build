@@ -261,7 +261,7 @@ mod tests {
         let key = Arc::new(AtomicBool::new(true));
         let output = Arc::new(OutputFence::default());
         let ready = Arc::new(AtomicBool::new(false));
-        let tx = VideoTx::start(local, cc::Floor::new(), 60, 20e6, key.clone(), output.clone());
+        let tx = VideoTx::start(local, 60, 20e6, key.clone(), output.clone());
         let (response, _rx) = mpsc::channel(2);
         let video = Video {
             caps: 0,
@@ -310,7 +310,7 @@ mod tests {
         let (_host, _peer, local, remote) = test_pair(config, Default::default()).await?;
         let (ch, _input) = test_channels();
         let settings = ch.quality.subscribe();
-        let tx = VideoTx::start(local, crate::cc::Floor::new(), 60, 20e6, ch.key.clone(), ch.output.clone());
+        let tx = VideoTx::start(local, 60, 20e6, ch.key.clone(), ch.output.clone());
         let (response, _messages) = mpsc::channel(8);
         let video = Video { caps: crate::proto::CAN_HEVC, target_fps: Arc::new(AtomicU32::new(60)),
             tx: tx.clone(), key: ch.key.clone(), ready: ch.ready.clone(), output: ch.output.clone(), response };

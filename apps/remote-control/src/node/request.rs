@@ -87,7 +87,6 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
         format!("dial\t{}", node.sh.me),
         format!("dial-live-wan\t{}", node.sh.me),
         format!("dial-live-lan\t{}", node.sh.me),
-        format!("dial-live-alt\t{}", node.sh.me),
     ] {
         assert!(node.request(&q).starts_with("ok\t"), "{q} should succeed");
     }
@@ -101,7 +100,7 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
             let mut r = String::new();
             write_row(&mut r, &session, st.store.get(&session), st.peers.get(&session), false, false, input);
             let fields: Vec<_> = r.strip_suffix('\n').unwrap().split('\t').collect();
-            assert_eq!(fields.len(), 15);
+            assert_eq!(fields.len(), 16);
             assert_eq!((fields[9], fields[13]), (expected, expected));
         }
     }
@@ -315,6 +314,9 @@ impl Node {
             "revoke" => self.revoke(f.get(1).copied().unwrap_or("")),
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
+            "set-group" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.set_group(i, f.get(2).copied().unwrap_or(""))),
+            "rename-group" => Ok(self.rename_group(f.get(1).copied().unwrap_or(""), f.get(2).copied().unwrap_or(""))),
+            "reorder-groups" => Ok(self.reorder_groups(&f[1..])),
             "remove" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remove(i)),
             "allow-batch" if f.len() == 2 => self.allow_batch(f[1]),
             "allow-device" if f.len() <= 4 => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i|
@@ -361,24 +363,6 @@ impl Node {
                         .unwrap_or_default()
                 })
             }
-            "dial-live-alt" => {
-                notify = false;
-                id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
-                    let saved: Vec<SocketAddr> = {
-                        let st = self.sh.st.lock().unwrap();
-                        st.store.get(&i).map(|d| d.addrs.clone()).unwrap_or_default()
-                    };
-                    // Prefer a known virtual overlay address, else any non-physical direct address.
-                    let overlay = saved
-                        .iter()
-                        .copied()
-                        .find(|a| rc_net::select::egress_kind(*a) == rc_net::select::EgressKind::VirtualOverlay);
-                    let fallback = overlay.or_else(|| {
-                        saved.into_iter().find(|a| !rc_net::select::is_physical_on_link(*a))
-                    });
-                    fallback.map(|a| a.to_string()).unwrap_or_default()
-                })
-            }
             "direct-seen" => match (id(1), f.get(2).and_then(|s| s.parse::<SocketAddr>().ok())) {
                 (Some(i), Some(addr)) => self.direct_seen(i, addr),
                 (None, _) => Err(anyhow!("bad id")),
@@ -400,7 +384,6 @@ impl Node {
                         ["0" | "1"] => self.sh.set_wake_display_on_connect(on).map(|()| String::new()),
                         _ => Err(anyhow!("wake-display expects 0 or 1")),
                     },
-                    "remote-unlock" => Ok(self.settings(|s| s.allow_remote_unlock = on)),
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
                     "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
@@ -579,7 +562,7 @@ impl Node {
         }
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -596,8 +579,10 @@ impl Node {
             s.file_save_dir.as_deref().unwrap_or(""),
             s.primary as u8,
             s.wake_display_on_connect as u8,
-            s.allow_remote_unlock as u8,
         );
+        for g in &s.group_order {
+            out += &format!("group\t{g}\n");
+        }
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
         // round trip that answers, carrying the data meanwhile); on / down:
@@ -1359,7 +1344,8 @@ fn write_row(
     if let Some(r) = refused {
         let _ = write!(out, "{r}");
     }
-    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}");
+    let group = field(saved.map_or("", |d| d.group.as_str()));
+    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\t{group}");
 }
 
 /// The pipe the lobby uses to reach the node in the service's helper.

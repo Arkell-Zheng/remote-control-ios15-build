@@ -17,10 +17,17 @@ use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use rc_ident::proof::{DeviceProof, unix_now};
-use rc_net::net::{FastRtt, PathKind, has_self_hosted_relay, public_index, public_relays, selected_path, self_hosted_relays, transport_config};
+use rc_net::net::{
+    FastRtt, PathId, PathKind, has_self_hosted_relay, is_lan, public_index, public_relays,
+    selected_path, self_hosted_relays, transport_config,
+};
 #[cfg(test)]
 use rc_net::read_msg;
 use rc_net::frame::read_msg_into;
+use rc_net::referee::{
+    ActiveDemand, DeliverySnapshot, PathReferee, RefereeDecision, candidates_from_conn,
+    initial_path_id,
+};
 use rc_net::select::same_relay;
 use rc_proto::{
     i18n::{is_english, tr, tr_for},
@@ -30,7 +37,7 @@ use rc_proto::{
         CLOSE_STOPPED, CLOSE_TAKEN_OVER, CLOSE_USER_EXIT, CLOSE_PRIVACY_REBIND, CLOSE_LAYOUT_BUSY,
         CLOSE_REPLACED, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
         HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX,
-        STREAM_CLIPBOARD,
+        STREAM_CLIPBOARD, STREAM_KEYFRAME,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
     },
     reorder::Delivered,
@@ -39,7 +46,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::control::{InputCoalescer, MousePacer, StampedMsg, WheelPolicy, encode_stamped_batch, is_common_input};
-use crate::video_rx::{self, FramePush};
+use crate::video_rx::{self, FramePush, RxEvent, Sample};
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {
@@ -84,7 +91,7 @@ pub trait Callback: Send + Sync + 'static {
     fn on_audio_state(&self, session_token: u64, audio_json: &str);
     fn on_audio_pcm(&self, session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
     fn on_route_changed(&self, session_token: u64, relay_only: bool);
-    fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str, _allowed: bool) {}
+    fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str, _allowed: bool, _physical: bool) {}
     fn on_lock_state(&self, _token: u64, _locked: bool, _can_unlock: bool) {}
     fn on_unlock_result(&self, _token: u64, _ok: bool, _reason: u8) {}
     fn on_gamepad_rumble(&self, _session_token: u64, _slot: i32, _large_motor: i32, _small_motor: i32) {}
@@ -1101,6 +1108,8 @@ impl Drop for AbortOnDrop {
 struct ConnTasks {
     first_video: FirstVideo,
     out_tx: mpsc::UnboundedSender<Msg>,
+    rx_ev_tx: mpsc::UnboundedSender<RxEvent>,
+    delivery_rx: mpsc::UnboundedReceiver<DeliverySnapshot>,
     inbound_rx: mpsc::UnboundedReceiver<Msg>,
     aux_rx: mpsc::UnboundedReceiver<Msg>,
     clip: Arc<crate::clipboard::ClipSession>,
@@ -1206,14 +1215,17 @@ impl Drop for FrameQueueCloseGuard {
 }
 
 /// The host's one-way streams, each opened with its kind: clipboard transfers
-/// (`STREAM_CLIPBOARD`), lossless audio (`STREAM_AUDIO`), or messages kept off
-/// the control stream (`STREAM_AUX`). Only the control reader signals liveness.
+/// (`STREAM_CLIPBOARD`), lossless audio (`STREAM_AUDIO`), recovery keyframes
+/// (`STREAM_KEYFRAME`), or messages kept off the control stream (`STREAM_AUX`).
+/// Only the control reader signals liveness.
+#[allow(clippy::too_many_arguments)]
 async fn accept_uni_loop(
     conn: Connection,
     audio_tx: std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
     audio_runtime: Arc<crate::audio::AudioRuntime>,
     audio_gen: u64,
     aux_in_tx: mpsc::UnboundedSender<Msg>,
+    rx_ev_tx: mpsc::UnboundedSender<RxEvent>,
     clip: Arc<crate::clipboard::ClipSession>,
     cb: Arc<dyn Callback>,
     token: u64,
@@ -1224,6 +1236,7 @@ async fn accept_uni_loop(
         let audio_tx = audio_tx.clone();
         let audio_runtime = audio_runtime.clone();
         let aux_in_tx = aux_in_tx.clone();
+        let rx_ev_tx = rx_ev_tx.clone();
         let clip = clip.clone();
         let cb = cb.clone();
         children.spawn(async move {
@@ -1235,6 +1248,11 @@ async fn accept_uni_loop(
                 STREAM_CLIPBOARD => clip.receive_stream(recv, cb, token).await,
                 STREAM_AUDIO => {
                     crate::audio::recv_bounded_lossless(recv, audio_tx, audio_runtime, audio_gen).await
+                }
+                STREAM_KEYFRAME => {
+                    if let Some((header, payload)) = video_rx::read_keyframe_stream(&mut recv).await {
+                        let _ = rx_ev_tx.send(RxEvent::Keyframe { header, payload });
+                    }
                 }
                 STREAM_AUX => {
                     let mut scratch = Vec::new();
@@ -1361,7 +1379,6 @@ fn spawn_conn_tasks(
     send: SendStream,
     mut recv: RecvStream,
     writer_tx: &mpsc::UnboundedSender<WriterSwap>,
-    ctrl_tx: &mpsc::UnboundedSender<Msg>,
     frame_q: &Arc<FrameQueue>,
     audio_tx: &std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
     audio_runtime: &Arc<crate::audio::AudioRuntime>,
@@ -1370,6 +1387,8 @@ fn spawn_conn_tasks(
     token: u64,
 ) -> ConnTasks {
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Msg>();
+    let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel::<RxEvent>();
+    let (delivery_tx, delivery_rx) = mpsc::unbounded_channel::<DeliverySnapshot>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
     let (aux_in_tx, aux_rx) = mpsc::unbounded_channel::<Msg>();
     let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
@@ -1434,7 +1453,8 @@ fn spawn_conn_tasks(
     let mut first = Some(first_video.received.clone());
     let video = tokio::spawn(video_rx::run(
         conn.clone(),
-        ctrl_tx.clone(),
+        out_tx.clone(),
+        Some(rx_ev_rx),
         move |f| {
             let result = frames.push(f);
             if matches!(result, FramePush::Queued) && let Some(flag) = first.take() {
@@ -1465,7 +1485,19 @@ fn spawn_conn_tasks(
             }
         },
         || false,
-        |_| {},
+        move |sample| {
+            if let Sample::Report { path_epoch, rx_bytes_delta, span, .. } = sample {
+                let _ = delivery_tx.send(DeliverySnapshot {
+                    path_epoch: path_epoch as u32,
+                    offered_bytes: rx_bytes_delta,
+                    rx_bytes: rx_bytes_delta,
+                    valid_frames: 0,
+                    offered_frames: 0,
+                    span,
+                    control_ok: true,
+                });
+            }
+        },
     ));
 
     let audio_gen = audio_runtime.generation();
@@ -1475,6 +1507,7 @@ fn spawn_conn_tasks(
         audio_runtime.clone(),
         audio_gen,
         aux_in_tx,
+        rx_ev_tx.clone(),
         clip.clone(),
         cb.clone(),
         token,
@@ -1483,6 +1516,8 @@ fn spawn_conn_tasks(
     ConnTasks {
         first_video,
         out_tx,
+        rx_ev_tx,
+        delivery_rx,
         inbound_rx,
         aux_rx,
         clip,
@@ -1494,12 +1529,62 @@ fn spawn_conn_tasks(
     }
 }
 
+async fn apply_referee_decision(
+    line: &Line,
+    conn: &Connection,
+    tasks: &ConnTasks,
+    prev_active: u32,
+    decision: RefereeDecision,
+) {
+    match decision {
+        RefereeDecision::Keep => {}
+        RefereeDecision::Failover { epoch, path_id, reason }
+        | RefereeDecision::StartTrial { epoch, path_id, reason }
+        | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
+            let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
+                .then(|| PathId::from(prev_active));
+            let _ = line.ep.apply_path_nomination(conn, PathId::from(path_id), keep_backup).await;
+            let _ = tasks.out_tx.send(Msg::PathEpoch { epoch, path_id });
+            let open_paths: Vec<_> = conn
+                .paths()
+                .iter()
+                .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
+                .collect();
+            tracing::info!(
+                target: "path_referee",
+                ?decision,
+                epoch,
+                path_id,
+                reason,
+                ?open_paths,
+                "path_referee transition"
+            );
+        }
+        RefereeDecision::CommitTrial { epoch, path_id, reason } => {
+            let open_paths: Vec<_> = conn
+                .paths()
+                .iter()
+                .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
+                .collect();
+            tracing::info!(
+                target: "path_referee",
+                decision = "CommitTrial",
+                epoch,
+                path_id,
+                reason,
+                ?open_paths,
+                "path_referee commit"
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     mut peer: Peer,
     initial_display: DisplaySelection,
     initial_relay_only: bool,
-    ctrl_tx: mpsc::UnboundedSender<Msg>,
+    _ctrl_tx: mpsc::UnboundedSender<Msg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Msg>,
     input_rx: mpsc::UnboundedReceiver<StampedMsg>,
     mut clip_rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
@@ -1559,6 +1644,8 @@ async fn run_session(
     // Dedicated non-blocking frame queue so platform decoder callbacks never stall QUIC acks.
     let frame_q = Arc::new(FrameQueue::new());
     let _frame_q_guard = FrameQueueCloseGuard(frame_q.clone());
+    let key_decoded_slot: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>> = Arc::new(Mutex::new(None));
+    let key_decoded_tx = key_decoded_slot.clone();
     let frame_q_rx = frame_q.clone();
     let cb_frame = cb.clone();
     let cancel_frame = cancel.clone();
@@ -1581,6 +1668,11 @@ async fn run_session(
                     d.header.host_us as i64,
                     &d.data,
                 );
+                if d.header.key
+                    && let Some(tx) = key_decoded_tx.lock().unwrap().as_ref()
+                {
+                    let _ = tx.send(RxEvent::KeyDecoded { epoch: d.epoch, frame: d.frame });
+                }
             }
         })
     {
@@ -1614,7 +1706,6 @@ async fn run_session(
         send,
         recv,
         &writer_tx,
-        &ctrl_tx,
         &frame_q,
         &audio_tx,
         &peer.audio.runtime,
@@ -1622,6 +1713,7 @@ async fn run_session(
         &cb,
         token,
     );
+    *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
     let mut seen_dpi = HashSet::new();
@@ -1629,6 +1721,8 @@ async fn run_session(
     let mut fast_rtt = FastRtt::default();
     let mut last_fps: i32 = 0;
     let mut last_kbps: i32 = 0;
+    let mut max_bps: u64 = 0;
+    let mut demanded_bps: u64 = 0;
     let mut last_path_kind: String = selected_path(&conn).0.as_str().to_string();
     let mut last_emitted_rtt: i32 = 0;
     // The silence check (as on Windows): when the host last sent anything,
@@ -1640,6 +1734,10 @@ async fn run_session(
     let mut paused = false;
     let mut hint = HINT_NONE;
     let mut rejoin_since: Option<Instant> = None;
+    let mut referee = PathReferee::new(initial_path_id(&conn));
+    let mut ref_tick = tokio::time::interval(Duration::from_millis(250));
+    ref_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ref_tick.tick().await;
     let silence = tokio::time::sleep_until(last_heard + silence_limit(live, consent));
     tokio::pin!(silence);
 
@@ -1650,6 +1748,8 @@ async fn run_session(
             Outbound(Option<Msg>),
             Clipboard(Option<(u8, Vec<u8>)>),
             SwitchRoute(Option<bool>),
+            Delivery(DeliverySnapshot),
+            RefereeTick,
             CodecFallback,
             Watch,
         }
@@ -1664,9 +1764,11 @@ async fn run_session(
         let ev = tokio::select! {
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             Some(m) = tasks.aux_rx.recv() => LoopEvent::Aux(m),
+            Some(snap) = tasks.delivery_rx.recv() => LoopEvent::Delivery(snap),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             c = clip_rx.recv() => LoopEvent::Clipboard(c),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
+            _ = ref_tick.tick() => LoopEvent::RefereeTick,
             Ok(()) = peer.can_hevc.changed() => LoopEvent::CodecFallback,
             _ = &mut silence => LoopEvent::Watch,
         };
@@ -1691,6 +1793,9 @@ async fn run_session(
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
+            LoopEvent::Outbound(Some(Msg::NeedKey { epoch: 0 })) => {
+                let _ = tasks.rx_ev_tx.send(RxEvent::RestartEpoch);
+            }
             LoopEvent::Outbound(Some(msg)) => {
                 if let Msg::SetMonitorDpi { monitor_id, dpi_percent } = &msg {
                     let Some(steps) = dpi_ranges.get(monitor_id).copied() else { continue };
@@ -1707,6 +1812,28 @@ async fn run_session(
             }
             LoopEvent::Clipboard(None) => break,
             LoopEvent::SwitchRoute(None) => break,
+            LoopEvent::Delivery(mut snap) => {
+                if conn.close_reason().is_none() {
+                    let prev_active = referee.active_path();
+                    snap.control_ok =
+                        tokio::time::Instant::now().saturating_duration_since(last_heard)
+                            < Duration::from_secs(2);
+                    let decision = referee.on_delivery(Instant::now(), snap);
+                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
+                }
+            }
+            LoopEvent::RefereeTick => {
+                if conn.close_reason().is_none() {
+                    let primary_relays = rc_net::select::primary();
+                    let candidates = candidates_from_conn(&conn, &primary_relays, is_lan);
+                    let away = peer.throttle.load(Ordering::Relaxed) == THROTTLE_AWAY;
+                    let active = live && !paused && !away && demanded_bps > 0;
+                    let demand = ActiveDemand { demanded_bps, active };
+                    let prev_active = referee.active_path();
+                    let decision = referee.tick(Instant::now(), &candidates, demand);
+                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
+                }
+            }
             LoopEvent::CodecFallback => {
                 conn.close(0u32.into(), b"retry");
                 lost = Some(Rejoin::CodecFallback);
@@ -1854,6 +1981,7 @@ async fn run_session(
                     touch_supported.store(s.multi_touch_supported, Ordering::Relaxed);
                     cb.on_touch_capability(token, s.multi_touch_supported);
                     cb.on_host_mac(token, s.host_mac);
+                    max_bps = u64::from(s.max_kbps).saturating_mul(1000);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
@@ -1966,6 +2094,12 @@ async fn run_session(
                     let rtt = fast_rtt.get_i32().unwrap_or(host_rtt);
                     last_fps = s.fps as i32;
                     last_kbps = s.kbps as i32;
+                    demanded_bps = rc_net::referee::effective_demanded_bps(
+                        s.kbps,
+                        s.rate_kbps,
+                        s.skipped_pm,
+                        max_bps,
+                    );
                     last_path_kind = kind.as_str().to_string();
                     last_emitted_rtt = rtt;
                     cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
@@ -2022,8 +2156,8 @@ async fn run_session(
                     (peer.vdisplay.on_vdisplay_error)();
                     cb.on_vdisplay_error(token, &message);
                 }
-                Msg::PrivacyScreenState { on, error, allowed, .. } => {
-                    cb.on_privacy_screen_state(token, on, &error, allowed);
+                Msg::PrivacyScreenState { on, error, allowed, physical } => {
+                    cb.on_privacy_screen_state(token, on, &error, allowed, physical);
                 }
                 Msg::LockState { locked, can_unlock } => {
                     cb.on_lock_state(token, locked, can_unlock);
@@ -2052,6 +2186,17 @@ async fn run_session(
                 }
                 Msg::ClipOffer { seq, .. } => {
                     tasks.clip.on_offer(seq);
+                }
+                Msg::PathEpochAck { epoch, ok } => {
+                    if ok
+                        && (epoch == referee.active_epoch()
+                            || referee.trial_path().is_some_and(|(e, _)| e == epoch))
+                    {
+                        let _ = tasks.rx_ev_tx.send(RxEvent::PathEpoch(u64::from(epoch)));
+                    }
+                    let prev_active = referee.active_path();
+                    let decision = referee.on_nomination_ack(Instant::now(), epoch, ok);
+                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
                 }
                 _ => {}
             },
@@ -2139,11 +2284,15 @@ async fn run_session(
         last_emitted_rtt = 0;
         last_fps = 0;
         last_kbps = 0;
+        max_bps = 0;
+        demanded_bps = 0;
         last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
         touch_supported.store(false, Ordering::Relaxed);
-        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &ctrl_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
+        *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
+        referee = PathReferee::new(initial_path_id(&conn));
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -2228,7 +2377,7 @@ fn flush_takeover_ctrl(
                 resync_focus = false;
                 pending_select_monitor = Some(index);
             }
-            Msg::RequestKeyframe => resync_keyframe = true,
+            Msg::NeedKey { .. } => resync_keyframe = true,
             Msg::Throttle { .. } => {}
             other => {
                 let _ = out_tx.send(other);
@@ -2267,7 +2416,7 @@ fn flush_takeover_ctrl(
     // Reconcile with the new stream even if no lifecycle message was queued.
     let away = sync_viewer_lifecycle(&peer.throttle, out_tx);
     if resync_keyframe && !away {
-        let _ = out_tx.send(Msg::RequestKeyframe);
+        let _ = out_tx.send(Msg::NeedKey { epoch: 1 });
     }
 }
 
@@ -2386,6 +2535,7 @@ mod tests {
     fn mobile_queue_reports_overflow_and_keeps_the_new_keyframe() {
         let q = FrameQueue::new();
         let picture = |frame, key| Delivered {
+            epoch: 0,
             header: rc_proto::proto::FrameHeader { key, hevc: false, yuv444: false, width: 64, height: 48, host_us: 0 },
             data: bytes::Bytes::new(),
             complete_at: Instant::now(),
@@ -2709,6 +2859,7 @@ mod tests {
     fn takeover_clears_old_frames_without_closing_the_queue() {
         let queue = FrameQueue::new();
         let frame = |frame, key| Delivered {
+            epoch: 0,
             header: rc_proto::proto::FrameHeader {
                 key, hevc: false, yuv444: false, width: 1920, height: 1080, host_us: 0,
             },
@@ -2941,9 +3092,8 @@ mod tests {
             let (conn, send, recv) = dial.unwrap();
             assert!(line.shared && !line.relay_only && slot.lock().unwrap().is_none());
             let (writer_tx, _writer_rx) = mpsc::unbounded_channel();
-            let (ctrl, _ctrl_rx) = mpsc::unbounded_channel();
             let (audio, _audio_rx) = std::sync::mpsc::sync_channel(32);
-            let mut tasks = spawn_conn_tasks(&conn, send, recv, &writer_tx, &ctrl, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
+            let mut tasks = spawn_conn_tasks(&conn, send, recv, &writer_tx, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
             let mut aux = remote.open_uni().await.unwrap();
             aux.write_all(&[STREAM_AUX]).await.unwrap();
             let icon = Msg::AppIcon { app_key: "app".into(), png: vec![1] }.encode();
@@ -3131,11 +3281,11 @@ mod tests {
             // Commands in the queue may describe an earlier lifecycle or FPS state.
             peer.throttle.store(expected, Ordering::Relaxed);
             ctrl_tx.send(Msg::Throttle { fps: if away { 0 } else { THROTTLE_AWAY } }).unwrap();
-            ctrl_tx.send(Msg::RequestKeyframe).unwrap();
+            ctrl_tx.send(Msg::NeedKey { epoch: 0 }).unwrap();
             flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
             assert!(matches!(out_rx.try_recv(), Ok(Msg::Throttle { fps }) if fps == expected));
             if !away {
-                assert!(matches!(out_rx.try_recv(), Ok(Msg::RequestKeyframe)));
+                assert!(matches!(out_rx.try_recv(), Ok(Msg::NeedKey { epoch: 1 })));
             }
             assert!(out_rx.try_recv().is_err());
         }

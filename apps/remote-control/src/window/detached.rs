@@ -565,7 +565,7 @@ pub(super) fn hand_pointer_in(x: i32, y: i32) {
         return;
     }
     let lparam = LPARAM(((p.x as u32 & 0xffff) as isize) | (((p.y as u32 & 0xffff) as isize) << 16));
-    let (sx, sy, _) = to_stream(pic, lparam);
+    let Some((sx, sy, _)) = to_stream(pic, lparam) else { return };
     // A sibling's drag supersedes our last local point, even if it returns to the sibling.
     super::invalidate_absolute_position();
     set_host_cursor(None);

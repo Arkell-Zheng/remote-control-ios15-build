@@ -184,6 +184,7 @@ data class RcStrings(
     val fsMono: String,
     val fsRelayOnly: String,
     val fsStatsHud: String,
+    val fsVpnDegradeHint: String,
     val fsReturnHub: String,
     // Fullscreen Control Center (P2 1+4)
     val fsCurrentDisplay: String,
@@ -275,6 +276,14 @@ data class RcStrings(
     val incomingAskSubtitle: String,
 ) {
     val hevcRetryConnection get() = if (isEn) "HEVC decoding is unavailable. Try reconnecting." else "HEVC 解码不可用，请重试连接"
+
+    // Privacy Mode
+    val privacyModeLabel get() = if (isEn) "Privacy Mode" else "隐私方式"
+    val privacyModeSwitchHint get() = if (isEn) "Turn off to switch" else "关闭隐私屏后可切换"
+    val privacyModeOverlay get() = if (isEn) "Black Overlay" else "黑屏遮罩"
+    val privacyModePhysical get() = if (isEn) "Physical Off" else "物理熄屏"
+    val privacyModeOverlayDesc get() = if (isEn) "Covers screen in black & hides cursor; keeps display layout, best compatibility" else "叠加黑幕并隐藏光标，不改显示器布局，兼容性最好"
+    val privacyModePhysicalDesc get() = if (isEn) "Switches to virtual display & disconnects physical monitors; falls back to overlay if unavailable" else "切到虚拟屏并断开本地物理屏，不可用时自动回退遮罩"
 
     // Touch & Feedback Matrix
     val secTouchFeedback get() = if (isEn) "Touch & Feedback" else "触控与反馈"
@@ -780,6 +789,7 @@ val ZhRcStrings = RcStrings(
     fsMono = "单声道",
     fsRelayOnly = "仅走中转",
     fsStatsHud = "状态浮窗",
+    fsVpnDegradeHint = "检测到系统 VPN，可在代理 App「分应用代理」中排除 Remote Control",
     fsReturnHub = "返回导播台",
     fsCurrentDisplay = "当前显示器",
     fsManage = "管理",
@@ -1030,6 +1040,7 @@ val EnRcStrings = RcStrings(
     fsMono = "Mono",
     fsRelayOnly = "Relay Only",
     fsStatsHud = "Stats Overlay",
+    fsVpnDegradeHint = "System VPN active — exclude Remote Control in your proxy app's split-tunneling",
     fsReturnHub = "Stage",
     fsCurrentDisplay = "Current Display",
     fsManage = "Manage",

@@ -268,14 +268,17 @@ async fn stream(
     // Backpressure on whole encoded frames, never try_send/drop. FFmpeg is
     // confined to one dedicated worker. QUIC/reorder handles actual wire loss.
     let (packets, frames) = sync_channel::<rc_proto::reorder::Delivered>(2);
+    let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel();
     let decode_ui = ui.clone();
     let repair = ctrl.clone();
+    let decode_ev = rx_ev_tx.clone();
     let _worker = std::thread::Builder::new()
         .name("linux-h264".into())
-        .spawn(move || decode::run(frames, decode_ui, repair))?;
+        .spawn(move || decode::run(frames, decode_ui, repair, decode_ev))?;
     let video = video_rx::run(
         conn.clone(),
         ctrl.clone(),
+        Some(rx_ev_rx),
         move |f| {
             let result = match packets.try_send(f) {
                 Ok(()) => Ok(()),
@@ -301,7 +304,7 @@ async fn stream(
     tokio::select! {
         r=read(rx,ui.clone(),ctrl.clone(),clip.clone(),offer)=>r,
         r=write(tx,control,actions,clip.clone(),ui.clone())=>r,
-        r=receive(conn.clone(),ui.clone(),offers)=>r,
+        r=receive(conn.clone(),ui.clone(),offers,rx_ev_tx)=>r,
         _=video=>Err(anyhow::anyhow!("{}", tr("视频流已结束", "Video stream ended"))),
         reason=conn.closed()=>Err(reason.into()),
     }
@@ -422,44 +425,75 @@ pub(super) fn valid_text(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 * 1024 && !s.contains('\0')
 }
 
-async fn receive(conn: Connection, ui: Shared, mut offers: watch::Receiver<Option<Offer>>) -> Result<()> {
+async fn receive(
+    conn: Connection,
+    ui: Shared,
+    mut offers: watch::Receiver<Option<Offer>>,
+    rx_events: mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>,
+) -> Result<()> {
+    const MAX_KEYFRAME_BYTES: u32 = 16 * 1024 * 1024;
     let mut applied = 0;
     loop {
         let mut stream = conn.accept_uni().await?;
-        if ui.state.lock().unwrap().view_only {
-            let _ = stream.stop(0u32.into());
+        let mut tag = [0u8; 1];
+        if stream.read_exact(&mut tag).await.is_err() {
             continue;
         }
-        // Do not buffer images, files or unbounded payloads. Even valid UTF-8
-        // is held as a pending offer until the user explicitly clicks Copy.
-        let read_one = async {
-            let mut header = [0u8; 14];
-            stream.read_exact(&mut header).await.ok()?;
-            if header[0] != proto::STREAM_CLIPBOARD {
-                return None;
+        match tag[0] {
+            proto::STREAM_KEYFRAME => {
+                let tx = rx_events.clone();
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; proto::KeyframeStreamHeader::SIZE];
+                    if stream.read_exact(&mut hdr).await.is_err() { return; }
+                    let Some(header) = proto::KeyframeStreamHeader::parse(&hdr, MAX_KEYFRAME_BYTES) else {
+                        let _ = stream.stop(0u32.into());
+                        return;
+                    };
+                    let mut payload = vec![0u8; header.len as usize];
+                    if stream.read_exact(&mut payload).await.is_err() { return; }
+                    let _ = tx.send(rc_viewer::video_rx::RxEvent::Keyframe {
+                        header,
+                        payload: bytes::Bytes::from(payload),
+                    });
+                });
             }
-            let header @ (seq, _, format, len) =
-                rc_viewer::clipboard::decode_stream_header(header[1..].try_into().ok()?);
-            if seq <= applied || format != 1 || !(1..=65536).contains(&len) {
-                return None;
-            }
-            // The uni stream may arrive before the control message. Match
-            // the exact offer and reject stale, truncated or overlong data.
-            offers.wait_for(|o| *o == Some(header)).await.ok()?;
-            let data = stream.read_to_end(len).await.ok()?;
-            if data.len() != len || *offers.borrow() != Some(header) {
-                return None;
-            }
-            let text = String::from_utf8(data).ok().filter(|s| valid_text(s))?;
-            applied = seq;
-            Some(text)
-        };
-        if let Ok(Some(text)) = tokio::time::timeout(Duration::from_secs(3), read_one).await {
-            ui.update(|s| {
-                if !s.view_only && s.ready {
-                    s.received = Some(text);
+            proto::STREAM_CLIPBOARD => {
+                if ui.state.lock().unwrap().view_only {
+                    let _ = stream.stop(0u32.into());
+                    continue;
                 }
-            });
+                // Do not buffer images, files or unbounded payloads. Even valid UTF-8
+                // is held as a pending offer until the user explicitly clicks Copy.
+                let read_one = async {
+                    let mut header = [0u8; 13];
+                    stream.read_exact(&mut header).await.ok()?;
+                    let header @ (seq, _, format, len) =
+                        rc_viewer::clipboard::decode_stream_header(header);
+                    if seq <= applied || format != 1 || !(1..=65536).contains(&len) {
+                        return None;
+                    }
+                    // The uni stream may arrive before the control message. Match
+                    // the exact offer and reject stale, truncated or overlong data.
+                    offers.wait_for(|o| *o == Some(header)).await.ok()?;
+                    let data = stream.read_to_end(len).await.ok()?;
+                    if data.len() != len || *offers.borrow() != Some(header) {
+                        return None;
+                    }
+                    let text = String::from_utf8(data).ok().filter(|s| valid_text(s))?;
+                    applied = seq;
+                    Some(text)
+                };
+                if let Ok(Some(text)) = tokio::time::timeout(Duration::from_secs(3), read_one).await {
+                    ui.update(|s| {
+                        if !s.view_only && s.ready {
+                            s.received = Some(text);
+                        }
+                    });
+                }
+            }
+            _ => {
+                let _ = stream.stop(0u32.into());
+            }
         }
     }
 }

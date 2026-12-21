@@ -187,9 +187,17 @@ struct SessionToolbar: View {
                     Text(headerTitle)
                     if model.privacyScreen {
                         Spacer()
-                        Label(model.tr("隐私屏", "Privacy"), systemImage: "eye.slash.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
+                        Label(
+                            model.privacyPhysical
+                                ? model.tr("物理熄屏", "Physical Off")
+                                : model.tr("黑屏遮罩", "Black Overlay"),
+                            systemImage: model.privacyPhysical ? "power" : "eye.slash.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
                     }
                 }
                 if let w = model.activeWindow {
@@ -444,6 +452,12 @@ private struct SessionOptionsReadout: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("\(Int(streamSize.width))×\(Int(streamSize.height))")
             Text(metricsLine)
+            if telemetry.isVpnDegraded {
+                Text("检测到系统 VPN，请在代理 App 中将中转域名设为 DIRECT 或切到规则模式")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .monospacedDigit()
         .foregroundStyle(.secondary)
