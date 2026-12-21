@@ -477,10 +477,11 @@ pub(super) fn apply_theme(ctx: &egui::Context) {
     v.window_fill = c.pop;
     v.window_stroke = Stroke::new(1.0, c.stroke);
     v.window_corner_radius = CornerRadius::same(8);
-    // Menus and tooltips (`.menu`): 14-point corners, the near part of the
-    // demo's `--sh-md` (a menu adds the wide part itself), kept narrow
-    // enough for a tooltip's height.
-    v.menu_corner_radius = CornerRadius::same(14);
+    // Menus and tooltips (`.menu`): 16-point corners (`10` inner item radius +
+    // `6` menu_margin for concentric rounding), the near part of the demo's
+    // `--sh-md` (a menu adds the wide part itself), kept narrow enough for a
+    // tooltip's height.
+    v.menu_corner_radius = CornerRadius::same(16);
     v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: c.shadow };
     v.popup_shadow = if light {
         Shadow { offset: [0, 3], blur: 12, spread: 0, color: rgba(0x282c36, 0.07) }

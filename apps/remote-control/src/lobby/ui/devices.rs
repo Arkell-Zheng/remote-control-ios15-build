@@ -2290,40 +2290,21 @@ impl App {
                 ui.close();
             }
             let groups = self.all_groups(snap);
-            if groups.is_empty() {
-                if menu_item(ui, Some(ic::FOLDER), tr("移至新分组…", "Move to New Group…"), None, false, false).clicked() {
+            let sub_id = ui.id().with(("grp-sub", d.id));
+            match menu_group_picker(ui, sub_id, &groups, &d.group) {
+                Some(GroupMenuAction::Assign(g)) => {
+                    self.assign_device_group(snap, d.id, &g);
+                    ui.close();
+                }
+                Some(GroupMenuAction::Remove) => {
+                    self.assign_device_group(snap, d.id, "");
+                    ui.close();
+                }
+                Some(GroupMenuAction::CreateNew) => {
                     self.start_create_group(Some(d.id));
                     ui.close();
                 }
-            } else {
-                let sub_id = ui.id().with(("grp-sub", d.id));
-                let open = ui.ctx().data(|m| m.get_temp::<bool>(sub_id).unwrap_or(false));
-                let cur = (!d.group.is_empty()).then_some(d.group.as_str());
-                if menu_item(ui, Some(ic::FOLDER), tr("移至分组", "Move to Group"), cur, false, false).clicked() {
-                    ui.ctx().data_mut(|m| m.insert_temp(sub_id, !open));
-                }
-                if open {
-                    for g in &groups {
-                        let active = d.group == *g;
-                        if menu_item(ui, None, g, None, active, false).clicked() {
-                            self.assign_device_group(snap, d.id, g);
-                            ui.ctx().data_mut(|m| m.insert_temp(sub_id, false));
-                            ui.close();
-                        }
-                    }
-                    if !d.group.is_empty()
-                        && menu_item(ui, None, tr("移出分组", "Remove from Group"), None, false, false).clicked()
-                    {
-                        self.assign_device_group(snap, d.id, "");
-                        ui.ctx().data_mut(|m| m.insert_temp(sub_id, false));
-                        ui.close();
-                    }
-                    if menu_item(ui, Some(ic::PLUS), tr("新建分组…", "New Group…"), None, false, false).clicked() {
-                        self.start_create_group(Some(d.id));
-                        ui.ctx().data_mut(|m| m.insert_temp(sub_id, false));
-                        ui.close();
-                    }
-                }
+                None => {}
             }
             menu_sep(ui);
             let toggle_hint = tr(

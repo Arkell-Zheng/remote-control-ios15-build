@@ -1412,9 +1412,50 @@ pub(super) fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Optio
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Concentric inner radius for top-level popup menu rows (`menu_corner_radius 16 - menu_margin 6`).
+const MENU_ITEM_RADIUS: f32 = 10.0;
+
+/// Popup surface fills tuned for contrast against `c.pop` in both light and dark themes
+/// (in light mode `c.fill_hover` is near-white and vanishes over `c.pop`).
+fn menu_hover_fill() -> Color32 {
+    if theme::light() { rgba(0x0f172a, 0.068) } else { pal().fill_hover }
+}
+
+fn menu_tile_fill(enabled: bool) -> Color32 {
+    if theme::light() {
+        rgba(0x0f172a, if enabled { 0.044 } else { 0.024 })
+    } else {
+        let f = pal().fill;
+        if enabled { f } else { f.gamma_multiply(0.55) }
+    }
+}
+
+fn menu_tile_hover_fill() -> Color32 {
+    if theme::light() { rgba(0x0f172a, 0.09) } else { pal().fill_hover }
+}
+
+fn menu_tray_fill() -> Color32 {
+    if theme::light() { rgba(0x0f172a, 0.04) } else { rgba(0x000000, 0.22) }
+}
+
+fn menu_badge_fill() -> Color32 {
+    if theme::light() { rgba(0x0f172a, 0.065) } else { rgba(0xffffff, 0.09) }
+}
+
+fn menu_tray_active_fill() -> Color32 {
+    let c = pal();
+    if c.tinted {
+        c.accent_glow
+    } else if theme::light() {
+        rgba(0x0f172a, 0.075)
+    } else {
+        rgba(0xffffff, 0.10)
+    }
+}
+
 /// One line of a popup menu (`.menu .it`): clickable across its width, lit
-/// while the pointer is on it (red for `danger`). `sub`: dim text after the
-/// title; `tick`: the choice in force.
+/// while the pointer is on it (red for `danger`). `sub`: right-aligned dim
+/// metadata; `tick`: the choice in force.
 pub(super) fn menu_item_enabled(
     ui: &mut egui::Ui,
     icon: Option<char>,
@@ -1431,26 +1472,27 @@ pub(super) fn menu_item_enabled(
     let t = chrome_tween(ui.ctx(), r.id.with("hot"), hot as u8 as f32, 0.12, chrome_ease);
     let p = ui.painter();
     let c = pal();
-    let (fill, lit) = if danger { (c.red, Color32::WHITE) } else { (c.fill_hover, c.text) };
+    let (fill, lit) = if danger { (c.red, Color32::WHITE) } else { (menu_hover_fill(), c.text) };
     if t > 0.0 {
-        p.rect_filled(rect, 9.0, fill.gamma_multiply(t));
+        p.rect_filled(rect, MENU_ITEM_RADIUS, fill.gamma_multiply(t));
     }
     let fade = if enabled { 1.0 } else { 0.4 };
     let base = if danger { c.danger } else { c.text };
     let text_color = base.lerp_to_gamma(lit, t).gamma_multiply(fade);
-    let dim = (if danger { c.danger } else { c.text2 }).lerp_to_gamma(lit, t).gamma_multiply(fade);
+    let icon_color = (if danger { c.danger } else { c.text2 }).lerp_to_gamma(lit, if danger { t } else { t * 0.65 }).gamma_multiply(fade);
+    let sub_color = (if danger { c.danger.lerp_to_gamma(Color32::WHITE, t) } else { c.text3.lerp_to_gamma(c.text2, t) }).gamma_multiply(fade);
     if let Some(ch) = icon {
-        glyph(p, pos2(rect.left() + 17.5, rect.center().y), ch, 15.0, dim);
+        glyph(p, pos2(rect.left() + 17.5, rect.center().y), ch, 15.0, icon_color);
     }
-    let g = p.layout_no_wrap(text.to_string(), font(13.5), text_color);
     let x = rect.left() + 35.0;
-    let w = g.size().x;
+    let g = p.layout_no_wrap(text.to_string(), font(13.5), text_color);
     p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, text_color);
     if let Some(s) = sub {
-        p.text(pos2(x + w + 4.0, rect.center().y), Align2::LEFT_CENTER, s, font(12.0), dim);
+        let right = if tick { rect.right() - 28.0 } else { rect.right() - 10.0 };
+        p.text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, s, font(11.5), sub_color);
     }
     if tick {
-        glyph(p, pos2(rect.right() - 17.5, rect.center().y), ic::CHECK, 13.0, text_color);
+        glyph(p, pos2(rect.right() - 16.0, rect.center().y), ic::CHECK, 13.0, text_color);
     }
     if enabled { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
 }
@@ -1459,31 +1501,214 @@ pub(super) fn menu_item(ui: &mut egui::Ui, icon: Option<char>, text: &str, sub: 
     menu_item_enabled(ui, icon, text, sub, tick, danger, true)
 }
 
+pub(super) enum GroupMenuAction {
+    Assign(String),
+    Remove,
+    CreateNew,
+}
+
+/// Device-menu "Move to Group" row with a right-aligned current-group pill +
+/// chevron, expanding into an animated recessed rounded tray of group choices.
+pub(super) fn menu_group_picker(
+    ui: &mut egui::Ui,
+    sub_id: Id,
+    groups: &[String],
+    current: &str,
+) -> Option<GroupMenuAction> {
+    chrome_menu_motion(ui);
+    if groups.is_empty() {
+        return menu_item(ui, Some(ic::FOLDER), tr("移至新分组…", "Move to New Group…"), None, false, false)
+            .clicked()
+            .then_some(GroupMenuAction::CreateNew);
+    }
+
+    let open = ui.ctx().data(|m| m.get_temp::<bool>(sub_id).unwrap_or(false));
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, open, tr("移至分组", "Move to Group")));
+    let hot = ui.rect_contains_pointer(rect);
+    let ht = chrome_tween(ui.ctx(), r.id.with("hot"), hot as u8 as f32, 0.12, chrome_ease);
+    let open_t = chrome_tween(ui.ctx(), sub_id.with("anim"), open as u8 as f32, 0.16, chrome_ease);
+
+    let p = ui.painter();
+    let c = pal();
+    let bg_alpha = ht.max(open_t * 0.55);
+    if bg_alpha > 0.0 {
+        p.rect_filled(rect, MENU_ITEM_RADIUS, menu_hover_fill().gamma_multiply(bg_alpha));
+    }
+
+    let icon_col = c.text2.lerp_to_gamma(c.text, ht * 0.65);
+    glyph(p, pos2(rect.left() + 17.5, rect.center().y), ic::FOLDER, 15.0, icon_col);
+    let title_x = rect.left() + 35.0;
+    let title_g = p.layout_no_wrap(tr("移至分组", "Move to Group").to_string(), font(13.5), c.text);
+    let title_end = title_x + title_g.size().x;
+    p.galley(pos2(title_x, rect.center().y - title_g.size().y / 2.0), title_g, c.text);
+
+    // Far-right expand chevron.
+    let chev = if open { ic::CHEVRON_UP } else { ic::CHEVRON_DOWN };
+    let chev_col = c.text3.lerp_to_gamma(c.text2, ht.max(open_t * 0.6));
+    glyph(p, pos2(rect.right() - 14.0, rect.center().y), chev, 10.5, chev_col);
+
+    // Compact rounded badge for current group, right-aligned before chevron.
+    if !current.is_empty() {
+        let max_badge_w = (rect.right() - 26.0 - title_end - 8.0).max(28.0);
+        let max_text_w = (max_badge_w - 14.0).max(14.0);
+        let badge_g = one_line(ui, current, font(11.5), c.text2, max_text_w);
+        let pill_w = (badge_g.size().x + 14.0).min(max_badge_w);
+        let pill = Rect::from_min_size(
+            pos2(rect.right() - 26.0 - pill_w, rect.center().y - 10.0),
+            vec2(pill_w, 20.0),
+        );
+        p.rect_filled(pill, 6.0, menu_badge_fill());
+        p.rect_stroke(pill.shrink(0.5), 5.5, Stroke::new(1.0, c.stroke.gamma_multiply(0.8)), egui::StrokeKind::Middle);
+        p.galley(pos2(pill.left() + 7.0, pill.center().y - badge_g.size().y / 2.0), badge_g, c.text2);
+    }
+
+    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        ui.ctx().data_mut(|m| m.insert_temp(sub_id, !open));
+    }
+
+    if open_t <= 0.005 {
+        return None;
+    }
+
+    let assigned = !current.is_empty();
+    let tray_pad = 4.0;
+    let row_h = 28.0;
+    let sep_h = 9.0;
+    let tray_h = tray_pad * 2.0
+        + groups.len() as f32 * row_h
+        + sep_h
+        + if assigned { row_h } else { 0.0 }
+        + row_h;
+    let top_gap = 4.0;
+    let bot_gap = 2.0;
+    let full_h = top_gap + tray_h + bot_gap;
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), full_h * open_t), Sense::hover());
+
+    let tray_rect = Rect::from_min_size(pos2(outer.left(), outer.top() + top_gap), vec2(outer.width(), tray_h));
+    let cp = ui.painter().with_clip_rect(outer);
+    cp.rect_filled(tray_rect, MENU_ITEM_RADIUS, menu_tray_fill().gamma_multiply(open_t));
+    cp.rect_stroke(
+        tray_rect.shrink(0.5),
+        MENU_ITEM_RADIUS - 0.5,
+        Stroke::new(1.0, c.stroke.gamma_multiply(open_t)),
+        egui::StrokeKind::Middle,
+    );
+
+    let row_x = tray_rect.left() + tray_pad;
+    let row_w = (tray_rect.width() - tray_pad * 2.0).max(40.0);
+    // Concentric with tray: `10.0 - 4.0 = 6.0`.
+    let row_r = MENU_ITEM_RADIUS - tray_pad;
+    let mut y = tray_rect.top() + tray_pad;
+    let mut action = None;
+
+    for (idx, g) in groups.iter().enumerate() {
+        let row_rect = Rect::from_min_size(pos2(row_x, y), vec2(row_w, row_h));
+        let active = current == g;
+        let rid = sub_id.with(("grp-row", idx));
+        let hit = row_rect.intersect(outer);
+        let rr = ui.interact(hit, rid, if open_t > 0.5 { Sense::click() } else { Sense::hover() });
+        rr.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, active, g));
+        let r_hot = open_t > 0.5 && ui.rect_contains_pointer(hit);
+        let r_ht = chrome_tween(ui.ctx(), rid.with("hot"), r_hot as u8 as f32, 0.12, chrome_ease);
+
+        if active {
+            let base = menu_tray_active_fill();
+            let fill = if r_ht > 0.0 { base.lerp_to_gamma(menu_hover_fill(), r_ht * 0.5) } else { base };
+            cp.rect_filled(row_rect, row_r, fill.gamma_multiply(open_t));
+        } else if r_ht > 0.0 {
+            cp.rect_filled(row_rect, row_r, menu_hover_fill().gamma_multiply(r_ht * open_t));
+        }
+
+        let label_col = (if active { c.text } else { c.text2.lerp_to_gamma(c.text, r_ht) }).gamma_multiply(open_t);
+        let label_font = if active { bold(12.5) } else { font(12.5) };
+        let label_g = one_line(ui, g, label_font, label_col, (row_w - 34.0).max(20.0));
+        cp.galley(pos2(row_rect.left() + 10.0, row_rect.center().y - label_g.size().y / 2.0), label_g, label_col);
+
+        if active {
+            let check_col = (if c.tinted { c.accent_text } else { c.text }).gamma_multiply(open_t);
+            glyph(&cp, pos2(row_rect.right() - 14.0, row_rect.center().y), ic::CHECK, 12.0, check_col);
+        }
+
+        if open_t > 0.5 && rr.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            ui.ctx().data_mut(|m| m.insert_temp(sub_id, false));
+            action = Some(GroupMenuAction::Assign(g.clone()));
+        }
+        y += row_h;
+    }
+
+    // Hairline separator between groups and management actions.
+    cp.rect_filled(
+        Rect::from_min_max(pos2(row_x + 6.0, y + 4.0), pos2(row_x + row_w - 6.0, y + 5.0)),
+        0.0,
+        c.sep.gamma_multiply(open_t),
+    );
+    y += sep_h;
+
+    if assigned {
+        let row_rect = Rect::from_min_size(pos2(row_x, y), vec2(row_w, row_h));
+        let rid = sub_id.with("grp-remove");
+        let hit = row_rect.intersect(outer);
+        let rr = ui.interact(hit, rid, if open_t > 0.5 { Sense::click() } else { Sense::hover() });
+        let r_hot = open_t > 0.5 && ui.rect_contains_pointer(hit);
+        let r_ht = chrome_tween(ui.ctx(), rid.with("hot"), r_hot as u8 as f32, 0.12, chrome_ease);
+        if r_ht > 0.0 {
+            cp.rect_filled(row_rect, row_r, menu_hover_fill().gamma_multiply(r_ht * open_t));
+        }
+        let col = c.text2.lerp_to_gamma(c.text, r_ht).gamma_multiply(open_t);
+        cp.text(pos2(row_rect.left() + 10.0, row_rect.center().y), Align2::LEFT_CENTER, tr("移出分组", "Remove from Group"), font(12.5), col);
+        if open_t > 0.5 && rr.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            ui.ctx().data_mut(|m| m.insert_temp(sub_id, false));
+            action = Some(GroupMenuAction::Remove);
+        }
+        y += row_h;
+    }
+
+    {
+        let row_rect = Rect::from_min_size(pos2(row_x, y), vec2(row_w, row_h));
+        let rid = sub_id.with("grp-new");
+        let hit = row_rect.intersect(outer);
+        let rr = ui.interact(hit, rid, if open_t > 0.5 { Sense::click() } else { Sense::hover() });
+        let r_hot = open_t > 0.5 && ui.rect_contains_pointer(hit);
+        let r_ht = chrome_tween(ui.ctx(), rid.with("hot"), r_hot as u8 as f32, 0.12, chrome_ease);
+        if r_ht > 0.0 {
+            cp.rect_filled(row_rect, row_r, menu_hover_fill().gamma_multiply(r_ht * open_t));
+        }
+        let col = c.text2.lerp_to_gamma(c.text, r_ht).gamma_multiply(open_t);
+        glyph(&cp, pos2(row_rect.left() + 15.0, row_rect.center().y), ic::PLUS, 11.5, col);
+        cp.text(pos2(row_rect.left() + 27.0, row_rect.center().y), Align2::LEFT_CENTER, tr("新建分组…", "New Group…"), font(12.5), col);
+        if open_t > 0.5 && rr.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            ui.ctx().data_mut(|m| m.insert_temp(sub_id, false));
+            action = Some(GroupMenuAction::CreateNew);
+        }
+    }
+
+    action
+}
+
 /// Top horizontal 3-tile send bar inside a device card menu.
 /// Returns the clicked tile index (0..3) if any enabled tile was clicked.
 pub(super) fn menu_send_tiles(ui: &mut egui::Ui, tiles: [(char, &str, bool, Option<&str>); 3]) -> Option<usize> {
     chrome_menu_motion(ui);
-    let pad_x = 4.0;
     let gap = 5.0;
     let height = 52.0;
     let total_w = ui.available_width();
-    let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, height + 4.0), Sense::hover());
-    let inner_w = (total_w - pad_x * 2.0 - gap * 2.0).max(120.0);
+    let (row_rect, _) = ui.allocate_exact_size(vec2(total_w, height), Sense::hover());
+    let inner_w = (total_w - gap * 2.0).max(120.0);
     let tile_w = inner_w / 3.0;
     let c = pal();
     let mut clicked = None;
     for (idx, (_icon, label, enabled, hint)) in tiles.into_iter().enumerate() {
-        let left = row_rect.left() + pad_x + idx as f32 * (tile_w + gap);
-        let rect = Rect::from_min_size(pos2(left, row_rect.top() + 2.0), vec2(tile_w, height));
+        let left = row_rect.left() + idx as f32 * (tile_w + gap);
+        let rect = Rect::from_min_size(pos2(left, row_rect.top()), vec2(tile_w, height));
         let id = ui.id().with(("send_tile", idx));
         let mut r = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
         let hot = enabled && ui.rect_contains_pointer(rect);
         let t = chrome_tween(ui.ctx(), id.with("hot"), hot as u8 as f32, 0.12, chrome_ease);
         let p = ui.painter();
-        let base_fill = if enabled { c.fill } else { c.fill.gamma_multiply(0.55) };
-        let fill = base_fill.lerp_to_gamma(c.fill_hover, t);
-        p.rect_filled(rect, 10.0, fill);
+        let fill = menu_tile_fill(enabled).lerp_to_gamma(menu_tile_hover_fill(), t);
+        p.rect_filled(rect, MENU_ITEM_RADIUS, fill);
         let fade = if enabled { 1.0 } else { 0.36 };
         let icon_color = c.text2.lerp_to_gamma(c.text, t).gamma_multiply(fade);
         let label_color = c.text.gamma_multiply(fade);
@@ -1518,7 +1743,7 @@ pub(super) fn menu_toggle(ui: &mut egui::Ui, icon: char, text: &str, on: bool, w
     let p = ui.painter();
     let c = pal();
     if ht > 0.0 {
-        p.rect_filled(rect, 9.0, c.fill_hover.gamma_multiply(ht));
+        p.rect_filled(rect, MENU_ITEM_RADIUS, menu_hover_fill().gamma_multiply(ht));
     }
     let icon_on = if warn_on { c.amber_text } else { c.accent_text };
     let icon_col = c.text2.lerp_to_gamma(icon_on, on_t);

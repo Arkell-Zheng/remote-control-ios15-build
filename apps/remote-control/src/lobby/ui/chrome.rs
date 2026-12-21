@@ -17,7 +17,7 @@ pub(super) fn chrome_menu_motion(ui: &egui::Ui) {
     ctx.data_mut(|d| d.insert_temp(key, pass));
     let Some(st) = egui::AreaState::load(ctx, layer.id) else { return };
     let frame = if st.size.is_some() { st.rect() } else { ui.max_rect().expand(6.0) };
-    ctx.layer_painter(layer).add(chrome_top_light(frame, 14.0, pal().btn_rim));
+    ctx.layer_painter(layer).add(chrome_top_light(frame, 16.0, pal().btn_rim));
     let t = st.last_became_visible_at.map_or(1.0, |t0| ((ctx.input(|i| i.time) - t0) / 0.38) as f32);
     let p = chrome_spring_soft(t.clamp(0.0, 1.0));
     // Under every foreground layer, so under the menu.
@@ -27,7 +27,7 @@ pub(super) fn chrome_menu_motion(ui: &egui::Ui) {
     } else {
         (frame.shrink(8.0).translate(vec2(0.0, 18.0)), rgba(0x000000, 0.6))
     };
-    ctx.layer_painter(shade).add(chrome_shadow(rect, 14.0, 92.0, color.gamma_multiply(p.clamp(0.0, 1.0))));
+    ctx.layer_painter(shade).add(chrome_shadow(rect, 16.0, 92.0, color.gamma_multiply(p.clamp(0.0, 1.0))));
     if t >= 1.0 {
         ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
         ctx.set_transform_layer(shade, egui::emath::TSTransform::IDENTITY);
@@ -741,8 +741,7 @@ impl App {
             let is_grouped = snap.devs.iter().any(|d| d.id == drag_id && !d.group.is_empty());
             if is_grouped && ui.rect_contains_pointer(dev.rect) {
                 let p = ui.painter();
-                p.rect_filled(dev.rect, 10.0, pal().av_tint);
-                p.rect_stroke(dev.rect, 10.0, Stroke::new(1.0, pal().accent), StrokeKind::Inside);
+                p.rect_filled(dev.rect, 11.0, pal().av_tint);
                 if !ctx.input(|i| i.pointer.primary_down()) {
                     self.dragging_dev = None;
                     self.spring_expand_at = None;
@@ -858,7 +857,8 @@ impl App {
         let has_groups = !groups.is_empty() || is_editing;
         let is_open = has_groups && (self.groups_expanded || is_editing);
 
-        // Header row: 24px tall, title aligned at left + 16.0, frameless trailing 24x24 controls.
+        // Header row: 24px tall, leading disclosure chevron (aligned on x+24 icon rail),
+        // title aligned on x+44 text rail when groups exist (x+16 when empty), trailing `+`.
         let (head_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
         let head_hot = ui.rect_contains_pointer(head_rect);
 
@@ -868,11 +868,11 @@ impl App {
             if head_hot {
                 head_drop_hot = true;
                 let started = *self.spring_expand_at.get_or_insert_with(Instant::now);
-                if started.elapsed() >= Duration::from_millis(320) {
+                if started.elapsed() >= Duration::from_millis(80) {
                     self.groups_expanded = true;
                     self.spring_expand_at = None;
                 } else {
-                    ctx.request_repaint_after(Duration::from_millis(40));
+                    ctx.request_repaint_after(Duration::from_millis(16));
                 }
             } else {
                 self.spring_expand_at = None;
@@ -880,10 +880,10 @@ impl App {
         }
 
         let right_edge = head_rect.right() - 5.0;
-        let chev_rect = has_groups.then(|| Rect::from_min_size(pos2(right_edge - 24.0, head_rect.top()), vec2(24.0, 24.0)));
-        let add_right = if has_groups { right_edge - 24.0 - 2.0 } else { right_edge };
-        let add_rect = Rect::from_min_size(pos2(add_right - 24.0, head_rect.top()), vec2(24.0, 24.0));
-        let title_click_rect = Rect::from_min_max(head_rect.min, pos2(add_rect.left() - 2.0, head_rect.bottom()));
+        let chev_rect = has_groups.then(|| Rect::from_min_size(pos2(head_rect.left() + 12.0, head_rect.top()), vec2(24.0, 24.0)));
+        let add_rect = Rect::from_min_size(pos2(right_edge - 24.0, head_rect.top()), vec2(24.0, 24.0));
+        let title_click_left = chev_rect.map_or(head_rect.left(), |r| r.right());
+        let title_click_rect = Rect::from_min_max(pos2(title_click_left, head_rect.top()), pos2(add_rect.left() - 2.0, head_rect.bottom()));
 
         let add_r = ui.interact(add_rect, Id::new("sb-grp-add"), Sense::click());
         let chev_r = chev_rect.map(|r| ui.interact(r, Id::new("sb-grp-chev"), Sense::click()));
@@ -895,21 +895,14 @@ impl App {
 
         let p = ui.painter();
         if head_drop_hot {
-            p.rect_filled(head_rect, 6.0, pal().av_tint);
-            p.rect_stroke(head_rect, 6.0, Stroke::new(1.0, pal().accent), StrokeKind::Inside);
+            p.rect_filled(head_rect, 7.0, pal().av_tint);
         }
 
         let title_color = if has_groups && head_hot { pal().text2 } else { pal().text3 };
         let title_g = p.layout_no_wrap(tr("分组", "Groups").to_string(), bold(11.5), title_color);
-        let title_x = head_rect.left() + 16.0;
+        let title_x = head_rect.left() + if has_groups { 44.0 } else { 16.0 };
         let title_y = head_rect.center().y - title_g.size().y / 2.0;
-        let title_w = title_g.size().x;
         p.galley(pos2(title_x, title_y), title_g, title_color);
-
-        // Subtle accent dot when collapsed while filtering by a group.
-        if has_groups && !is_open && self.page == Page::Devices && self.active_group.is_some() {
-            p.circle_filled(pos2(title_x + title_w + 8.5, head_rect.center().y), 2.5, pal().accent);
-        }
 
         let btn_hover_bg = if theme::light() { rgba(0x0f172a, 0.065) } else { rgba(0xffffff, 0.09) };
         let paint_head_btn = |r: &egui::Response, rect: Rect, icon: char, size: f32, angle: f32| {
@@ -935,7 +928,7 @@ impl App {
             &ctx,
             Id::new("sb-grp-chev-ang"),
             if is_open { 0.0 } else { -std::f32::consts::FRAC_PI_2 },
-            0.20,
+            0.14,
             chrome_ease_demo,
         );
         if let (Some(cr), Some(crect)) = (chev_r, chev_rect) {
@@ -950,7 +943,7 @@ impl App {
             }
         }
 
-        let open_t = chrome_tween(&ctx, Id::new("sb-grp-open"), is_open as u8 as f32, 0.22, chrome_ease_demo);
+        let open_t = chrome_tween(&ctx, Id::new("sb-grp-open"), is_open as u8 as f32, 0.14, chrome_ease_demo);
         if open_t <= 0.01 || max_list_h < 4.0 {
             return;
         }
@@ -975,6 +968,7 @@ impl App {
         let mut dissolve_target: Option<String> = None;
         let mut drop_assign: Option<(EndpointId, String)> = None;
         let mut reorder_drop: Option<(String, usize)> = None;
+        let mut lifted_drag: Option<(Rect, String, usize, bool)> = None;
         let mut commit_edit: Option<GroupEdit> = None;
         let mut cancel_edit = false;
         let drag_src_idx = self
@@ -989,6 +983,13 @@ impl App {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(&mut child, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                let content_top = ui.cursor().top();
+                let drag_target_idx = drag_src_idx.map(|src_idx| {
+                    ctx.pointer_latest_pos().map_or(src_idx, |ptr| {
+                        let rel = ((ptr.y - content_top) / 31.0).floor() as isize;
+                        rel.clamp(0, groups.len().saturating_sub(1) as isize) as usize
+                    })
+                });
                 for (idx, g) in groups.iter().enumerate() {
                     if let Some(GroupEdit::Rename { old, text }) = &mut self.group_edit
                         && old == g
@@ -1021,38 +1022,66 @@ impl App {
                         self.dragging_group = Some(g.clone());
                     }
                     let is_drag_src = self.dragging_group.as_deref() == Some(g.as_str());
+                    let target_dy = match (drag_src_idx, drag_target_idx) {
+                        (Some(src), Some(dst)) if idx != src => {
+                            if src < idx && idx <= dst {
+                                -31.0
+                            } else if dst <= idx && idx < src {
+                                31.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    };
+                    let dy_id = Id::new(("sb-grp-dy", g));
+                    let anim_dy = if drag_src_idx.is_some() {
+                        chrome_tween(&ctx, dy_id, target_dy, 0.14, chrome_ease)
+                    } else {
+                        ctx.data_mut(|d| {
+                            d.insert_temp(dy_id, ChromeTween { from: 0.0, to: 0.0, t0: 0.0, dur: 0.01, ease: chrome_ease });
+                        });
+                        0.0
+                    };
+
+                    if is_drag_src {
+                        lifted_drag = Some((row_rect, g.clone(), cnt, on));
+                        ui.add_space(1.0);
+                        continue;
+                    }
+
+                    let paint_rect = row_rect.translate(vec2(0.0, anim_dy));
                     let hot = r.hovered() && self.dragging_group.is_none();
                     let bg = chrome_tween(&ctx, r.id.with("bg"), (hot && !on) as u8 as f32, 0.16, chrome_ease_demo);
                     let on_t = chrome_tween(&ctx, r.id.with("on"), on as u8 as f32, 0.16, chrome_ease);
-                    let drop_hot = self.dragging_dev.is_some() && ui.rect_contains_pointer(row_rect);
+                    let drop_hot = self.dragging_dev.is_some() && ui.rect_contains_pointer(paint_rect);
 
                     let rp = ui.painter();
                     if drop_hot {
-                        rp.rect_filled(row_rect, 9.0, pal().av_tint);
-                        rp.rect_stroke(row_rect, 9.0, Stroke::new(1.0, pal().accent), StrokeKind::Inside);
+                        rp.rect_filled(paint_rect, 9.0, pal().av_tint);
                     } else if bg > 0.0 {
-                        rp.rect_filled(row_rect, 9.0, chrome_row_hover().gamma_multiply(bg));
+                        rp.rect_filled(paint_rect, 9.0, chrome_row_hover().gamma_multiply(bg));
                     }
 
-                    let fade = if is_drag_src { 0.45 } else { 1.0 };
                     let active_icon = if pal().tinted { pal().accent_text } else { pal().text };
-                    let icon_col = pal().text2.lerp_to_gamma(active_icon, on_t).gamma_multiply(fade);
-                    glyph(rp, pos2(row_rect.left() + 24.0, row_rect.center().y), ic::FOLDER, 14.5, icon_col);
+                    let lit_t = if drop_hot { 1.0 } else { on_t };
+                    let icon_col = pal().text2.lerp_to_gamma(active_icon, lit_t);
+                    glyph(rp, pos2(paint_rect.left() + 24.0, paint_rect.center().y), ic::FOLDER, 14.5, icon_col);
 
                     let cnt_str = cnt.to_string();
-                    let cnt_col = pal().text3.lerp_to_gamma(pal().text2, on_t).gamma_multiply(fade);
+                    let cnt_col = pal().text3.lerp_to_gamma(pal().text2, lit_t);
                     let cnt_g = rp.layout_no_wrap(cnt_str, font(11.5), cnt_col);
-                    let cnt_x = row_rect.right() - 12.0 - cnt_g.size().x;
-                    rp.galley(pos2(cnt_x, row_rect.center().y - cnt_g.size().y / 2.0), cnt_g, cnt_col);
+                    let cnt_x = paint_rect.right() - 12.0 - cnt_g.size().x;
+                    rp.galley(pos2(cnt_x, paint_rect.center().y - cnt_g.size().y / 2.0), cnt_g, cnt_col);
 
-                    let label_col = pal().text2.lerp_to_gamma(pal().text, on_t.max(bg * 0.7)).gamma_multiply(fade);
+                    let label_col = pal().text2.lerp_to_gamma(pal().text, lit_t.max(bg * 0.7));
                     let label_font = if on { bold(13.0) } else { font(13.0) };
-                    let max_lbl_w = (cnt_x - (row_rect.left() + 44.0) - 8.0).max(20.0);
+                    let max_lbl_w = (cnt_x - (paint_rect.left() + 44.0) - 8.0).max(20.0);
                     let lbl_g = one_line(ui, g, label_font, label_col, max_lbl_w);
-                    rp.galley(pos2(row_rect.left() + 44.0, row_rect.center().y - lbl_g.size().y / 2.0), lbl_g, label_col);
+                    rp.galley(pos2(paint_rect.left() + 44.0, paint_rect.center().y - lbl_g.size().y / 2.0), lbl_g, label_col);
 
                     if on && is_open && open_t > 0.95 {
-                        *active_rect = Some(row_rect);
+                        *active_rect = Some(paint_rect);
                         *active_clip = Some(list_rect);
                     }
 
@@ -1060,24 +1089,6 @@ impl App {
                         && let Some((drag_id, _)) = self.dragging_dev.clone()
                     {
                         drop_assign = Some((drag_id, g.clone()));
-                    }
-
-                    if let (Some(drag_g), Some(src_idx)) = (self.dragging_group.as_ref(), drag_src_idx)
-                        && ui.rect_contains_pointer(row_rect)
-                        && let Some(ptr) = ctx.pointer_latest_pos()
-                    {
-                        let after = ptr.y >= row_rect.center().y;
-                        let insert_idx = idx + usize::from(after);
-                        if insert_idx != src_idx && insert_idx != src_idx + 1 {
-                            let line_y = if after { row_rect.bottom() } else { row_rect.top() };
-                            let line_x0 = row_rect.left() + 12.0;
-                            let line_x1 = row_rect.right() - 10.0;
-                            rp.line_segment([pos2(line_x0, line_y), pos2(line_x1, line_y)], Stroke::new(2.0, pal().accent));
-                            rp.circle_filled(pos2(line_x0, line_y), 3.0, pal().accent);
-                            if !ctx.input(|i| i.pointer.primary_down()) {
-                                reorder_drop = Some((drag_g.clone(), insert_idx));
-                            }
-                        }
                     }
 
                     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1103,6 +1114,13 @@ impl App {
                     ui.add_space(1.0);
                 }
 
+                if let (Some(drag_g), Some(src), Some(dst)) = (self.dragging_group.as_ref(), drag_src_idx, drag_target_idx)
+                    && !ctx.input(|i| i.pointer.primary_down())
+                    && src != dst
+                {
+                    reorder_drop = Some((drag_g.clone(), dst));
+                }
+
                 if let Some(GroupEdit::Create { text, assign_dev }) = &mut self.group_edit {
                     let ph = tr("分组名称…", "Group name…");
                     let (done, esc) = sidebar_group_inline_input(ui, Id::new("sb-grp-create"), text, ph);
@@ -1113,6 +1131,28 @@ impl App {
                     }
                 }
             });
+
+        if let Some((base_rect, name, cnt, was_on)) = lifted_drag {
+            let max_y = (list_rect.bottom() - base_rect.height()).max(list_rect.top());
+            let y = ctx
+                .pointer_latest_pos()
+                .map_or(base_rect.top(), |p| (p.y - base_rect.height() / 2.0).clamp(list_rect.top(), max_y));
+            let lift = Rect::from_min_size(pos2(base_rect.left(), y), base_rect.size());
+            let lp = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("sb-grp-drag-row")));
+            lp.add(chrome_shadow(lift.translate(vec2(0.0, 4.0)), 9.0, 16.0, chrome_nav_shadow()));
+            lp.rect_filled(lift, 9.0, pal().pop);
+            lp.rect_stroke(lift, 9.0, Stroke::new(1.0, pal().stroke), StrokeKind::Inside);
+            lp.add(chrome_top_light(lift, 9.0, pal().btn_rim));
+            let icon_col = if was_on && pal().tinted { pal().accent_text } else { pal().text };
+            glyph(&lp, pos2(lift.left() + 24.0, lift.center().y), ic::FOLDER, 14.5, icon_col);
+            let cnt_g = lp.layout_no_wrap(cnt.to_string(), font(11.5), pal().text2);
+            let cnt_x = lift.right() - 12.0 - cnt_g.size().x;
+            lp.galley(pos2(cnt_x, lift.center().y - cnt_g.size().y / 2.0), cnt_g, pal().text2);
+            let max_lbl_w = (cnt_x - (lift.left() + 44.0) - 8.0).max(20.0);
+            let lbl_font = if was_on { bold(13.0) } else { font(13.0) };
+            let lbl_g = one_line(ui, &name, lbl_font, pal().text, max_lbl_w);
+            lp.galley(pos2(lift.left() + 44.0, lift.center().y - lbl_g.size().y / 2.0), lbl_g, pal().text);
+        }
 
         if cancel_edit {
             self.group_edit = None;
@@ -1146,13 +1186,12 @@ impl App {
             self.spring_expand_at = None;
             self.assign_device_group(snap, drag_id, &g);
         }
-        if let Some((drag_g, insert_idx)) = reorder_drop {
+        if let Some((drag_g, dst)) = reorder_drop {
             self.dragging_group = None;
             if let Some(src_idx) = groups.iter().position(|x| x == &drag_g) {
                 let mut next = groups.clone();
                 let item = next.remove(src_idx);
-                let dst = if src_idx < insert_idx { insert_idx - 1 } else { insert_idx }.min(next.len());
-                next.insert(dst, item);
+                next.insert(dst.min(next.len()), item);
                 if next != groups {
                     self.reorder_groups(&next);
                 }

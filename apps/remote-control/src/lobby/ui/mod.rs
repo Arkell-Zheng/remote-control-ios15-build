@@ -775,22 +775,20 @@ impl host::LobbyApp for App {
         self.confirm_dialog(&ctx);
         self.text_send_dialog(&ctx);
         self.remote_config_dialog(&ctx, &snap);
-        let drag_label = self
-            .dragging_dev
-            .as_ref()
-            .map(|(_, n)| n.as_str())
-            .or(self.dragging_group.as_deref());
-        if let Some(drag_name) = drag_label {
+        if let Some((_, drag_name)) = self.dragging_dev.as_ref() {
             if let Some(pos) = ctx.pointer_latest_pos() {
                 let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("dev-drag-pill")));
                 let g = painter.layout_no_wrap(drag_name.to_owned(), bold(12.5), pal().text);
                 let pill = Rect::from_min_size(pos + vec2(12.0, 12.0), vec2(g.size().x + 22.0, 28.0));
                 painter.add(chrome_shadow(pill.translate(vec2(0.0, 4.0)), 10.0, 18.0, chrome_nav_shadow()));
                 painter.rect_filled(pill, 10.0, pal().pop);
-                painter.rect_stroke(pill, 10.0, Stroke::new(1.0, pal().accent), StrokeKind::Inside);
+                painter.rect_stroke(pill, 10.0, Stroke::new(1.0, pal().stroke), StrokeKind::Inside);
+                painter.add(chrome_top_light(pill, 10.0, pal().btn_rim));
                 painter.galley(pos2(pill.left() + 11.0, pill.center().y - g.size().y / 2.0), g, pal().text);
             }
-            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if self.dragging_dev.is_some() || self.dragging_group.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             if !ctx.input(|i| i.pointer.primary_down()) {
                 self.dragging_dev = None;
                 self.dragging_group = None;
