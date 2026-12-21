@@ -13,7 +13,7 @@ final class FeedbackPrefsTests: XCTestCase {
         XCTAssertEqual(prefs.uiHaptic, .medium)
         XCTAssertTrue(prefs.showScrollWheel)
         XCTAssertTrue(prefs.showPanWheel)
-        XCTAssertTrue(prefs.threeFingerAutoIme)
+        XCTAssertFalse(prefs.threeFingerAutoIme)
         XCTAssertFalse(prefs.tapTextAutoIme)
     }
 
@@ -33,7 +33,7 @@ final class FeedbackPrefsTests: XCTestCase {
         prefs.uiHaptic = .strong
         prefs.showScrollWheel = false
         prefs.showPanWheel = false
-        prefs.threeFingerAutoIme = false
+        prefs.threeFingerAutoIme = true
         prefs.tapTextAutoIme = true
         XCTAssertFalse(prefs.isDefault)
 

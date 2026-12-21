@@ -299,7 +299,7 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertEqual(host.events, ["rippleR", "move(0.50,0.50)", "R:down", "R:up", "relMod"])
     }
 
-    func testTrackpadLongPressFollowedBySecondFingerTransitionsToScrollWithoutDuplicateRightClick() {
+    func testTrackpadLongPressIgnoresSecondFingerWithoutDuplicateRightClick() {
         let host = FakeTrackpadHost()
         defer { withExtendedLifetime(host) {} }
         let ctrl = host.newController()
@@ -309,14 +309,14 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertEqual(ctrl.mode, .longPressed)
         XCTAssertEqual(host.events.filter { $0 == "R:down" }.count, 1)
 
-        // Second finger lands and drags in parallel -> 2-finger scroll, no second right-click
+        // Once right-click has already fired on timeout, a second finger is ignored (no scroll, no second right-click)
         ctrl.onPointerUpdate(pressed: [CGPoint(x: 500, y: 500), CGPoint(x: 600, y: 500)], nowMs: 480)
-        XCTAssertEqual(ctrl.mode, .twoPending)
+        XCTAssertEqual(ctrl.mode, .longPressed)
         ctrl.onPointerUpdate(pressed: [CGPoint(x: 500, y: 600), CGPoint(x: 600, y: 600)], nowMs: 540)
-        XCTAssertEqual(ctrl.mode, .twoScroll)
+        XCTAssertEqual(ctrl.mode, .longPressed)
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 600))
         XCTAssertEqual(host.events.filter { $0 == "R:down" }.count, 1)
-        XCTAssertFalse(host.wheels.isEmpty)
+        XCTAssertTrue(host.wheels.isEmpty)
         XCTAssertEqual(host.pinchPanCount, 0)
     }
 
