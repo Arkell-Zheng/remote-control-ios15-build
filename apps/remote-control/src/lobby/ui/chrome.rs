@@ -974,8 +974,13 @@ impl App {
         let mut rename_start: Option<String> = None;
         let mut dissolve_target: Option<String> = None;
         let mut drop_assign: Option<(EndpointId, String)> = None;
+        let mut reorder_drop: Option<(String, usize)> = None;
         let mut commit_edit: Option<GroupEdit> = None;
         let mut cancel_edit = false;
+        let drag_src_idx = self
+            .dragging_group
+            .as_deref()
+            .and_then(|src| groups.iter().position(|g| g == src));
 
         egui::ScrollArea::vertical()
             .id_salt("sb-grp-scroll")
@@ -984,7 +989,7 @@ impl App {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(&mut child, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for g in &groups {
+                for (idx, g) in groups.iter().enumerate() {
                     if let Some(GroupEdit::Rename { old, text }) = &mut self.group_edit
                         && old == g
                     {
@@ -1000,8 +1005,23 @@ impl App {
 
                     let on = self.page == Page::Devices && self.active_group.as_deref() == Some(g.as_str());
                     let cnt = snap.devs.iter().filter(|d| d.listed && d.group == *g).count();
-                    let (row_rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-                    let hot = r.hovered();
+                    let (row_rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click_and_drag());
+                    if groups.len() > 1
+                        && self.dragging_dev.is_none()
+                        && self.dragging_group.is_none()
+                        && self.group_edit.is_none()
+                        && r.dragged()
+                        && ctx.input(|i| {
+                            i.pointer
+                                .press_origin()
+                                .zip(i.pointer.interact_pos())
+                                .is_some_and(|(a, b)| a.distance(b) > 4.0)
+                        })
+                    {
+                        self.dragging_group = Some(g.clone());
+                    }
+                    let is_drag_src = self.dragging_group.as_deref() == Some(g.as_str());
+                    let hot = r.hovered() && self.dragging_group.is_none();
                     let bg = chrome_tween(&ctx, r.id.with("bg"), (hot && !on) as u8 as f32, 0.16, chrome_ease_demo);
                     let on_t = chrome_tween(&ctx, r.id.with("on"), on as u8 as f32, 0.16, chrome_ease);
                     let drop_hot = self.dragging_dev.is_some() && ui.rect_contains_pointer(row_rect);
@@ -1014,17 +1034,18 @@ impl App {
                         rp.rect_filled(row_rect, 9.0, chrome_row_hover().gamma_multiply(bg));
                     }
 
+                    let fade = if is_drag_src { 0.45 } else { 1.0 };
                     let active_icon = if pal().tinted { pal().accent_text } else { pal().text };
-                    let icon_col = pal().text2.lerp_to_gamma(active_icon, on_t);
+                    let icon_col = pal().text2.lerp_to_gamma(active_icon, on_t).gamma_multiply(fade);
                     glyph(rp, pos2(row_rect.left() + 24.0, row_rect.center().y), ic::FOLDER, 14.5, icon_col);
 
                     let cnt_str = cnt.to_string();
-                    let cnt_col = pal().text3.lerp_to_gamma(pal().text2, on_t);
+                    let cnt_col = pal().text3.lerp_to_gamma(pal().text2, on_t).gamma_multiply(fade);
                     let cnt_g = rp.layout_no_wrap(cnt_str, font(11.5), cnt_col);
                     let cnt_x = row_rect.right() - 12.0 - cnt_g.size().x;
                     rp.galley(pos2(cnt_x, row_rect.center().y - cnt_g.size().y / 2.0), cnt_g, cnt_col);
 
-                    let label_col = pal().text2.lerp_to_gamma(pal().text, on_t.max(bg * 0.7));
+                    let label_col = pal().text2.lerp_to_gamma(pal().text, on_t.max(bg * 0.7)).gamma_multiply(fade);
                     let label_font = if on { bold(13.0) } else { font(13.0) };
                     let max_lbl_w = (cnt_x - (row_rect.left() + 44.0) - 8.0).max(20.0);
                     let lbl_g = one_line(ui, g, label_font, label_col, max_lbl_w);
@@ -1039,6 +1060,24 @@ impl App {
                         && let Some((drag_id, _)) = self.dragging_dev.clone()
                     {
                         drop_assign = Some((drag_id, g.clone()));
+                    }
+
+                    if let (Some(drag_g), Some(src_idx)) = (self.dragging_group.as_ref(), drag_src_idx)
+                        && ui.rect_contains_pointer(row_rect)
+                        && let Some(ptr) = ctx.pointer_latest_pos()
+                    {
+                        let after = ptr.y >= row_rect.center().y;
+                        let insert_idx = idx + usize::from(after);
+                        if insert_idx != src_idx && insert_idx != src_idx + 1 {
+                            let line_y = if after { row_rect.bottom() } else { row_rect.top() };
+                            let line_x0 = row_rect.left() + 12.0;
+                            let line_x1 = row_rect.right() - 10.0;
+                            rp.line_segment([pos2(line_x0, line_y), pos2(line_x1, line_y)], Stroke::new(2.0, pal().accent));
+                            rp.circle_filled(pos2(line_x0, line_y), 3.0, pal().accent);
+                            if !ctx.input(|i| i.pointer.primary_down()) {
+                                reorder_drop = Some((drag_g.clone(), insert_idx));
+                            }
+                        }
                     }
 
                     let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1106,6 +1145,18 @@ impl App {
             self.dragging_dev = None;
             self.spring_expand_at = None;
             self.assign_device_group(snap, drag_id, &g);
+        }
+        if let Some((drag_g, insert_idx)) = reorder_drop {
+            self.dragging_group = None;
+            if let Some(src_idx) = groups.iter().position(|x| x == &drag_g) {
+                let mut next = groups.clone();
+                let item = next.remove(src_idx);
+                let dst = if src_idx < insert_idx { insert_idx - 1 } else { insert_idx }.min(next.len());
+                next.insert(dst, item);
+                if next != groups {
+                    self.reorder_groups(&next);
+                }
+            }
         }
         if let Some(g) = select_group {
             self.active_group = Some(g);

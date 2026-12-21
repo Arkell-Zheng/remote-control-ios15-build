@@ -317,6 +317,7 @@ impl Node {
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
             "set-group" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.set_group(i, f.get(2).copied().unwrap_or(""))),
             "rename-group" => Ok(self.rename_group(f.get(1).copied().unwrap_or(""), f.get(2).copied().unwrap_or(""))),
+            "reorder-groups" => Ok(self.reorder_groups(&f[1..])),
             "remove" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remove(i)),
             "allow-batch" if f.len() == 2 => self.allow_batch(f[1]),
             "allow-device" if f.len() <= 4 => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i|
@@ -598,6 +599,9 @@ impl Node {
             s.primary as u8,
             s.wake_display_on_connect as u8,
         );
+        for g in &s.group_order {
+            out += &format!("group\t{g}\n");
+        }
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
         // round trip that answers, carrying the data meanwhile); on / down:

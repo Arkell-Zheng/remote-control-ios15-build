@@ -2197,17 +2197,23 @@ impl App {
         if hide_more {
             egui::Popup::close_id(&ctx, more_id.with("popup"));
         } else {
-            egui::Popup::menu(&more).align(RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
+            egui::Popup::menu(&more)
+                .align(RectAlign::BOTTOM_END)
+                .gap(4.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_width(MENU_WIDTH);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    self.row_menu(ui, snap, d);
+                });
+        }
+        egui::Popup::context_menu(&card)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
                 ui.set_width(MENU_WIDTH);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 self.row_menu(ui, snap, d);
             });
-        }
-        egui::Popup::context_menu(&card).show(|ui| {
-            ui.set_width(MENU_WIDTH);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            self.row_menu(ui, snap, d);
-        });
     }
 
     /// What 「…」 and a right click on a card offer.

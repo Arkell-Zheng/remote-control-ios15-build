@@ -261,6 +261,7 @@ pub struct App {
     pub(super) extra_groups: Vec<String>,
     pub(super) group_edit: Option<GroupEdit>,
     pub(super) dragging_dev: Option<(EndpointId, String)>,
+    pub(super) dragging_group: Option<String>,
     pub(super) spring_expand_at: Option<Instant>,
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     hotkeys_load_failed: bool,
@@ -349,6 +350,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 extra_groups: Vec::new(),
                 group_edit: None,
                 dragging_dev: None,
+                dragging_group: None,
                 spring_expand_at: None,
                 hotkeys: None,
                 hotkeys_load_failed: false,
@@ -673,8 +675,9 @@ impl host::LobbyApp for App {
             self.paste_anywhere(&ctx);
         }
         let esc = ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if esc && self.dragging_dev.is_some() {
+        if esc && (self.dragging_dev.is_some() || self.dragging_group.is_some()) {
             self.dragging_dev = None;
+            self.dragging_group = None;
             self.spring_expand_at = None;
         } else if esc && self.group_edit.is_some() {
             self.group_edit = None;
@@ -772,10 +775,15 @@ impl host::LobbyApp for App {
         self.confirm_dialog(&ctx);
         self.text_send_dialog(&ctx);
         self.remote_config_dialog(&ctx, &snap);
-        if let Some((_, ref drag_name)) = self.dragging_dev {
+        let drag_label = self
+            .dragging_dev
+            .as_ref()
+            .map(|(_, n)| n.as_str())
+            .or(self.dragging_group.as_deref());
+        if let Some(drag_name) = drag_label {
             if let Some(pos) = ctx.pointer_latest_pos() {
                 let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("dev-drag-pill")));
-                let g = painter.layout_no_wrap(drag_name.clone(), bold(12.5), pal().text);
+                let g = painter.layout_no_wrap(drag_name.to_owned(), bold(12.5), pal().text);
                 let pill = Rect::from_min_size(pos + vec2(12.0, 12.0), vec2(g.size().x + 22.0, 28.0));
                 painter.add(chrome_shadow(pill.translate(vec2(0.0, 4.0)), 10.0, 18.0, chrome_nav_shadow()));
                 painter.rect_filled(pill, 10.0, pal().pop);
@@ -785,6 +793,7 @@ impl host::LobbyApp for App {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             if !ctx.input(|i| i.pointer.primary_down()) {
                 self.dragging_dev = None;
+                self.dragging_group = None;
                 self.spring_expand_at = None;
             }
         }
@@ -817,6 +826,7 @@ impl App {
         self.renaming = None;
         self.group_edit = None;
         self.dragging_dev = None;
+        self.dragging_group = None;
         self.spring_expand_at = None;
         self.confirm = None;
         if self.text_send.take().is_some() {
@@ -1082,8 +1092,21 @@ impl App {
                 push_unique(&d.group);
             }
         }
-        out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+        out.sort_by(|a, b| {
+            let pos = |name: &str| snap.group_order.iter().position(|g| g.eq_ignore_ascii_case(name));
+            match (pos(a), pos(b)) {
+                (Some(pa), Some(pb)) => pa.cmp(&pb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)),
+            }
+        });
         out
+    }
+
+    pub(super) fn reorder_groups(&mut self, order: &[String]) {
+        self.extra_groups.sort_by_key(|g| order.iter().position(|o| o.eq_ignore_ascii_case(g)).unwrap_or(usize::MAX));
+        self.b.act(&format!("reorder-groups\t{}", order.join("\t")));
     }
 
     pub(super) fn ensure_valid_active_group(&mut self, snap: &Snap) {

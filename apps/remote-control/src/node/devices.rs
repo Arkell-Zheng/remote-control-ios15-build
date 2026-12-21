@@ -263,15 +263,43 @@ impl Node {
         }
         let next = crate::store::clean_group(new);
         let mut st = self.sh.st.lock().unwrap();
-        let mut changed = false;
+        let mut dev_changed = false;
         for d in &mut st.store.devices {
             if !d.forgotten && d.group == old {
                 d.group = next.clone();
-                changed = true;
+                dev_changed = true;
             }
         }
-        if changed {
+        if dev_changed {
             self.sh.save(&mut st);
+        }
+        let mut order_changed = false;
+        if let Some(pos) = st.settings.group_order.iter().position(|g| g == &old) {
+            if next.is_empty() || st.settings.group_order.iter().any(|g| g != &old && g.eq_ignore_ascii_case(&next)) {
+                st.settings.group_order.remove(pos);
+            } else {
+                st.settings.group_order[pos] = next;
+            }
+            order_changed = true;
+        }
+        if order_changed {
+            let _ = st.settings.save_node(&crate::store::settings_path(&self.sh.opts.key));
+        }
+        String::new()
+    }
+
+    pub(super) fn reorder_groups(&self, names: &[&str]) -> String {
+        let mut order: Vec<String> = Vec::new();
+        for raw in names {
+            let g = crate::store::clean_group(raw);
+            if !g.is_empty() && !order.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
+                order.push(g);
+            }
+        }
+        let mut st = self.sh.st.lock().unwrap();
+        if st.settings.group_order != order {
+            st.settings.group_order = order;
+            let _ = st.settings.save_node(&crate::store::settings_path(&self.sh.opts.key));
         }
         String::new()
     }

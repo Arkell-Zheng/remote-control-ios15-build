@@ -66,6 +66,7 @@ pub struct Snap {
     pub codes: Vec<Code>,
     pub batch: Option<BatchSnap>,
     pub devs: Vec<Dev>,
+    pub group_order: Vec<String>,
     pub vdriver: Option<VDriverSnap>,
     pub vdisplays: Vec<VDispSnap>,
     pub gdriver: Option<GDriverSnap>,
@@ -269,7 +270,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
         let f: Vec<&str> = line.split('\t').collect();
         let width = match f[0] {
             "me" | "code" => 4, "settings" => 17, "dev" => 16, "batch" | "relay" => 5,
-            "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" => 2,
+            "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" | "group" => 2,
             "files-supported" | "files-active" | "file-text" => 1,
             "vdriver" => 6, "vdisp" => 12,
             tag => anyhow::bail!("unknown snapshot record: {tag}"),
@@ -316,6 +317,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
             "asking" => s.asking = Some(g(1)),
             "notice" => s.notice = Some((g(1), g(2))),
             "suggest" => s.suggest = Some(g(1)),
+            "group" => s.group_order.push(g(1)),
             "code" => s.codes.push(Code { token: g(1), age_s: f[2].parse().unwrap_or(0), text: g(3) }),
             "batch" => {
                 s.batch = Some(BatchSnap {
@@ -1554,6 +1556,26 @@ impl Backend {
                         d.group = next.clone();
                     }
                 }
+                if let Some(pos) = snap.group_order.iter().position(|g| g == &old) {
+                    if next.is_empty() || snap.group_order.iter().any(|g| g != &old && g.eq_ignore_ascii_case(&next)) {
+                        snap.group_order.remove(pos);
+                    } else {
+                        snap.group_order[pos] = next;
+                    }
+                }
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("reorder-groups\t") {
+                let mut order = Vec::new();
+                for raw in rest.split('\t') {
+                    let g = crate::store::clean_group(raw);
+                    if !g.is_empty() && !order.iter().any(|x: &String| x.eq_ignore_ascii_case(&g)) {
+                        order.push(g);
+                    }
+                }
+                snap.group_order = order;
                 drop(snap_guard);
                 self.sh.changed();
                 return;

@@ -472,6 +472,7 @@ pub struct Settings {
     /// Windows key and ⌃ is Ctrl. A Mac host always gets ⌘ as ⌘.
     pub cmd_as_ctrl: bool,
     pub file_save_dir: Option<String>,
+    pub group_order: Vec<String>,
     pub(crate) hotkeys: hotkeys::Hotkeys,
 }
 
@@ -497,6 +498,7 @@ impl Default for Settings {
             ai_admin: true,
             cmd_as_ctrl: false,
             file_save_dir: None,
+            group_order: Vec::new(),
             hotkeys: hotkeys::Hotkeys::default(),
         }
     }
@@ -569,6 +571,12 @@ impl Settings {
                     Some(("file_save_dir", v)) if !v.contains(['\t', '\r', '\0']) && Path::new(v).is_absolute() => {
                         s.file_save_dir = Some(v.to_owned());
                     }
+                    Some(("group_order", v)) => {
+                        let g = clean_group(v);
+                        if !g.is_empty() && !s.group_order.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
+                            s.group_order.push(g);
+                        }
+                    }
                     Some((key, value)) if key.starts_with("hk_") => {
                         if let Some(action) = hotkeys::Action::ALL.into_iter().find(|a| a.setting() == key) {
                             game_mouse_set |= action == hotkeys::Action::GameMouse;
@@ -620,6 +628,12 @@ impl Settings {
         if let Some(dir) = &self.file_save_dir {
             anyhow::ensure!(!dir.contains(['\t', '\r', '\n', '\0']), "invalid file save directory");
             text += &format!("file_save_dir={dir}\n");
+        }
+        for g in &self.group_order {
+            let g = clean_group(g);
+            if !g.is_empty() {
+                text += &format!("group_order={g}\n");
+            }
         }
         let defaults = hotkeys::Hotkeys::default();
         for action in hotkeys::Action::ALL {
@@ -1124,6 +1138,7 @@ mod tests {
             ai_admin: false,
             cmd_as_ctrl: true,
             file_save_dir: Some(if cfg!(windows) { "D:/收到的文件/Receipts=2026" } else { "/tmp/收到的文件/Receipts=2026" }.into()),
+            group_order: vec!["公司".into(), "家里".into()],
             hotkeys: hotkeys::Hotkeys::default()
                 .with(hotkeys::Action::Boss, None).unwrap()
                 .with(hotkeys::Action::Fullscreen, Some("F11".parse().unwrap())).unwrap(),
