@@ -150,14 +150,14 @@ enum NetEnvCollector {
         return NetEnvInfo(
             transport: path.map { transportName(for: $0) } ?? "none",
             hasVpn: hasVpn,
+            vpnDefaultRoute: vpnDefault,
             hasInternet: hasInternet,
             localV4: addrs.v4,
             localV6: addrs.v6,
             deviceModel: hardwareModel(),
             osVersion: UIDevice.current.systemVersion,
             appVersion: appVersion,
-            lang: lang,
-            vpnDefaultRoute: vpnDefault
+            lang: lang
         )
     }
 
