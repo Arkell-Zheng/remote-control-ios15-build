@@ -240,9 +240,9 @@ struct HubTopBar: View {
                 HubConnectionStatus(phase: model.phase, telemetry: model.telemetry)
                 if model.privacyScreen {
                     HStack(spacing: 3) {
-                        Image(systemName: "eye.slash.fill")
+                        Image(systemName: model.privacyPhysical ? "power" : "eye.slash.fill")
                             .font(.caption2.weight(.semibold))
-                        Text(model.tr("隐私屏", "Privacy"))
+                        Text(model.privacyPhysical ? model.tr("物理熄屏", "Physical") : model.tr("黑屏遮罩", "Overlay"))
                             .font(.caption2.weight(.semibold))
                     }
                     .foregroundStyle(.white)

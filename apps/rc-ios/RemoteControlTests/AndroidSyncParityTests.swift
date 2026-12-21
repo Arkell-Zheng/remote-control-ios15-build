@@ -28,8 +28,16 @@ final class AndroidSyncParityTests: XCTestCase {
         """
         let pref = try JSONDecoder().decode(VirtualDisplayPreferences.self, from: Data(json.utf8))
         XCTAssertTrue(pref.autoPrivacy)
+        XCTAssertTrue(pref.privacyOverlay)
         XCTAssertEqual(pref.lastDisplayID, "v1")
         XCTAssertEqual(pref.custom, VirtualDisplaySpec(width: 2560, height: 1440, hz: 120))
+
+        let physicalJson = """
+        {"last_display_id": "v1", "auto_privacy": false, "privacy_overlay": false}
+        """
+        let physicalPref = try JSONDecoder().decode(VirtualDisplayPreferences.self, from: Data(physicalJson.utf8))
+        XCTAssertFalse(physicalPref.autoPrivacy)
+        XCTAssertFalse(physicalPref.privacyOverlay)
     }
 
     func testHubStageFitMatchesWhenAspectMatchesAndInsetsWhenMismatched() {

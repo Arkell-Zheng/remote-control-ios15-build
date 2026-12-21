@@ -41,7 +41,7 @@ typedef struct RcCallbacks {
     void (*on_cursor_pos)(void *ctx, uint64_t session_token, bool visible, int32_t x, int32_t y);
     void (*on_vdriver_status)(void *ctx, uint64_t session_token, int32_t status, const char *error);
     void (*on_vdisplay_error)(void *ctx, uint64_t session_token, const char *message);
-    void (*on_privacy_screen_state)(void *ctx, uint64_t session_token, bool on, const char *error, bool allowed);
+    void (*on_privacy_screen_state)(void *ctx, uint64_t session_token, bool on, const char *error, bool allowed, bool physical);
     void (*on_vdisplay_pref)(void *ctx, uint64_t session_token, const char *pref_json);
     void (*on_audio_state)(void *ctx, uint64_t session_token, const char *audio_json);
     void (*on_route_changed)(void *ctx, uint64_t session_token, bool relay_only);
@@ -135,6 +135,7 @@ void rc_close_virtual_display(const char *id);
 void rc_install_virtual_display_driver(void);
 void rc_set_privacy_screen(bool on);
 void rc_set_auto_privacy(const char *id_hex, bool on);
+void rc_set_privacy_overlay(const char *id_hex, bool overlay);
 void rc_request_keyframe(void);
 void rc_set_quality(int32_t fit_w, int32_t fit_h, int32_t short_side, int32_t fps, int32_t kbps, bool yuv444,
                     bool auto_fps);

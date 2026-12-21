@@ -70,6 +70,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var creatingDisplayForNoDisplay = false
     @Published private(set) var privacyScreen = false
     @Published private(set) var privacyAllowed = false
+    @Published private(set) var privacyPhysical = false
     @Published private(set) var pendingPrivacy: Bool?
     /// The host is a Mac (`Streaming::host_mac`, sent with every stream info): the session shows
     /// the Mac keys, shortcuts and display controls instead of the Windows ones. Remembered per
@@ -322,6 +323,7 @@ final class AppModel: ObservableObject {
         guard !monitorSwitch.isPending, phase == .connected || hasNoDisplay else { return false }
         // A Mac covers its own displays: no virtual display or driver involved.
         if hostMac { return privacyScreen || privacyAllowed }
+        if vdisplayPreferences.privacyOverlay { return privacyScreen || privacyAllowed }
         return privacyScreen || privacyAllowed || monitors.contains(where: \.isVirtual) || vdriverStatus == .installed
     }
     /// The computer in short English text: Mac for a Mac host, else PC.
@@ -1242,11 +1244,11 @@ final class AppModel: ObservableObject {
 
     func togglePrivacyScreen() {
         guard !monitorSwitch.isPending, phase == .connected || hasNoDisplay else { return }
-        if !hostMac && !privacyScreen && vdriverStatus != .installed {
+        if !hostMac && !privacyScreen && !vdisplayPreferences.privacyOverlay && vdriverStatus != .installed {
             if canOpenVirtualDisplay {
                 openCreateVirtualDisplay()
             }
-            showToast("启用隐私屏需要先在电脑上安装虚拟显示驱动")
+            showToast(tr("物理熄屏需要先在电脑上安装虚拟显示驱动", "Physical screen-off requires the virtual display driver on the host computer"))
             return
         }
         guard canTogglePrivacy, pendingPrivacy == nil else { return }
@@ -1271,6 +1273,12 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.setAutoPrivacy(id: id, on: on) }
     }
 
+    func setPrivacyOverlay(_ overlay: Bool) {
+        guard !hostMac, privacyAllowed, !privacyScreen, pendingPrivacy == nil, let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.privacyOverlay != overlay else { return }
+        vdisplayPreferences.privacyOverlay = overlay
+        io.async { self.bridge.setPrivacyOverlay(id: id, overlay: overlay) }
+    }
+
     func setSessionSheetPresented(_ presented: Bool) {
         sessionSheetPresented = presented
         if !presented { maybeOpenNoDisplayPrompt() }
@@ -1290,6 +1298,7 @@ final class AppModel: ObservableObject {
         privacyTimeoutWork = nil
         privacyScreen = false
         privacyAllowed = false
+        privacyPhysical = false
         pendingPrivacy = nil
     }
 
@@ -1710,13 +1719,14 @@ final class AppModel: ObservableObject {
         showToast(message)
     }
 
-    func onPrivacyScreenState(on: Bool, error: String, allowed: Bool) {
+    func onPrivacyScreenState(on: Bool, error: String, allowed: Bool, physical: Bool) {
         guard sessionIsAlive else { return }
         privacyTimeoutWork?.cancel()
         privacyTimeoutWork = nil
         pendingPrivacy = nil
         if privacyScreen != on { privacyScreen = on }
         if privacyAllowed != allowed { privacyAllowed = allowed }
+        if privacyPhysical != physical { privacyPhysical = physical }
         if !error.isEmpty {
             let adapted = Self.forThisDevice(error)
             vdisplayError = adapted
