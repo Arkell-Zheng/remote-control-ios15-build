@@ -101,7 +101,7 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
             let mut r = String::new();
             write_row(&mut r, &session, st.store.get(&session), st.peers.get(&session), false, false, input);
             let fields: Vec<_> = r.strip_suffix('\n').unwrap().split('\t').collect();
-            assert_eq!(fields.len(), 15);
+            assert_eq!(fields.len(), 16);
             assert_eq!((fields[9], fields[13]), (expected, expected));
         }
     }
@@ -315,6 +315,8 @@ impl Node {
             "revoke" => self.revoke(f.get(1).copied().unwrap_or("")),
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
+            "set-group" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.set_group(i, f.get(2).copied().unwrap_or(""))),
+            "rename-group" => Ok(self.rename_group(f.get(1).copied().unwrap_or(""), f.get(2).copied().unwrap_or(""))),
             "remove" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remove(i)),
             "allow-batch" if f.len() == 2 => self.allow_batch(f[1]),
             "allow-device" if f.len() <= 4 => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i|
@@ -1357,7 +1359,8 @@ fn write_row(
     if let Some(r) = refused {
         let _ = write!(out, "{r}");
     }
-    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}");
+    let group = field(saved.map_or("", |d| d.group.as_str()));
+    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\t{group}");
 }
 
 /// The pipe the lobby uses to reach the node in the service's helper.

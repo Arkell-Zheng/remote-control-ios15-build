@@ -247,6 +247,35 @@ impl Node {
         String::new()
     }
 
+    pub(super) fn set_group(&self, id: EndpointId, group: &str) -> String {
+        let mut st = self.sh.st.lock().unwrap();
+        if let Some(d) = st.store.get_mut(&id) {
+            d.group = crate::store::clean_group(group);
+            self.sh.save(&mut st);
+        }
+        String::new()
+    }
+
+    pub(super) fn rename_group(&self, old: &str, new: &str) -> String {
+        let old = crate::store::clean_group(old);
+        if old.is_empty() {
+            return String::new();
+        }
+        let next = crate::store::clean_group(new);
+        let mut st = self.sh.st.lock().unwrap();
+        let mut changed = false;
+        for d in &mut st.store.devices {
+            if !d.forgotten && d.group == old {
+                d.group = next.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.sh.save(&mut st);
+        }
+        String::new()
+    }
+
     /// Deletes a device from the list, or a device met with a code; it is
     /// told (now, or when next reached) and forgets this computer too.
     pub(super) fn remove(&self, id: EndpointId) -> Result<String> {

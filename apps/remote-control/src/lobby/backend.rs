@@ -172,6 +172,8 @@ pub struct Dev {
     pub form: u8,
     /// App version reported by the peer in MeetHi/MeetWelcome (empty for older peers).
     pub version: String,
+    /// Optional user-defined sidebar group name (empty = ungrouped).
+    pub group: String,
 }
 
 impl Dev {
@@ -204,31 +206,34 @@ pub const PREVIEW: bool = cfg!(feature = "preview");
 fn preview_snap() -> String {
     let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
     let mut t = format!("me\t{}\t0\t{}\n", id(9), crate::discovery::local_device_form());
-    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\t0\t\t0\t\t0\t1\t0\n");
+    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\t0\t\t0\t\t0\t1\n");
     t.push_str("easytier\t运行中 · 2 个节点，其中 1 个直连\t1\n");
     t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
     t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
-    // (n, listed, auto, status, rtt, path, on_lan, name, ask, phone, form)
+    // (n, listed, auto, status, rtt, path, on_lan, name, ask, phone, form, group)
+    let no_groups = std::env::var_os("RC_PREVIEW_NO_GROUPS").is_some();
     let devs = [
-        (1, "1", "1", "online", "9.0", "1", "0", "笔记本", "-", "0", "2"),
-        (2, "1", "1", "online", "12.0", "1", "0", "我的手机", "-", "1", "3"),
-        (3, "1", "1", "online", "4.0", "1", "0", "无头服务器", "-", "0", "1"),
-        (4, "1", "0", "online", "3.0", "1", "0", "台式机", "-", "0", "1"),
-        (5, "1", "0", "unreachable", "0", "0", "0", "公司电脑", "-", "0", "1"),
-        (6, "0", "0", "online", "1.0", "1", "1", "书房笔记本", "in", "0", "2"),
+        (1, "1", "1", "online", "9.0", "1", "0", "笔记本", "-", "0", "2", "公司"),
+        (2, "1", "1", "online", "12.0", "1", "0", "我的手机", "-", "1", "3", ""),
+        (3, "1", "1", "online", "4.0", "1", "0", "无头服务器", "-", "0", "1", "家里"),
+        (4, "1", "0", "online", "3.0", "1", "0", "台式机", "-", "0", "1", "公司"),
+        (5, "1", "0", "unreachable", "0", "0", "0", "公司电脑", "-", "0", "1", "公司"),
+        (6, "0", "0", "online", "1.0", "1", "1", "书房笔记本", "in", "0", "2", ""),
     ];
     // `RC_PREVIEW_EMPTY=1`: no devices (the empty page); `RC_PREVIEW_STATES=1`:
     // more of what a card can show (see `Backend::start`).
     if std::env::var_os("RC_PREVIEW_EMPTY").is_some() {
         return t;
     }
-    for (n, listed, auto, st, rtt, path, lan, name, ask, phone, form) in devs {
-        t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t\t0\n", id(n)));
+    for (n, listed, auto, st, rtt, path, lan, name, ask, phone, form, grp) in devs {
+        let g = if no_groups { "" } else { grp };
+        t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t\t0\t{g}\n", id(n)));
     }
-    t.push_str(&format!("dev\t{}\t0\t0\troom\tonline\t18.0\t1\t0\t客厅电脑\t-\t0\t1\t\t0\n", id(10)));
+    t.push_str(&format!("dev\t{}\t0\t0\troom\tonline\t18.0\t1\t0\t客厅电脑\t-\t0\t1\t\t0\t\n", id(10)));
     if std::env::var_os("RC_PREVIEW_STATES").is_some() {
-        t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\t1\t\t0\n", id(7)));
-        t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\t2\t\t0\n", id(8)));
+        t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\t1\t\t0\t\n", id(7)));
+        let g = if no_groups { "" } else { "家里" };
+        t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\t2\t\t0\t{g}\n", id(8)));
         t.push_str("asking\t台式机\n");
         let (tok_a, txt_a) = preview_make_code([0xA1; 8]);
         let (tok_b, txt_b) = preview_make_code([0xB2; 8]);
@@ -263,7 +268,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let width = match f[0] {
-            "me" | "code" => 4, "settings" => 17, "dev" => 15, "batch" | "relay" => 5,
+            "me" | "code" => 4, "settings" => 17, "dev" => 16, "batch" | "relay" => 5,
             "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" => 2,
             "files-supported" | "files-active" | "file-text" => 1,
             "vdriver" => 6, "vdisp" => 12,
@@ -349,6 +354,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                     form: f[12].parse().unwrap_or(0),
                     version: g(13),
                     platform: f[14].parse().unwrap_or(rc_proto::proto::PLATFORM_PC),
+                    group: g(15),
                 });
             }
             "vdriver" => {
@@ -1518,12 +1524,71 @@ impl Backend {
 
     /// A request whose answer only matters if it failed (shown as a notice).
     pub fn act(&self, line: &str) {
-        if PREVIEW
-            && let Some(tok) = line.strip_prefix("revoke\t")
-        {
-            Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).codes.retain(|c| c.token != tok);
-            self.sh.changed();
-            return;
+        if PREVIEW {
+            let mut snap_guard = self.sh.snap.lock().unwrap();
+            let snap = Arc::make_mut(&mut *snap_guard);
+            if let Some(tok) = line.strip_prefix("revoke\t") {
+                snap.codes.retain(|c| c.token != tok);
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("set-group\t")
+                && let Some((id_s, grp)) = rest.split_once('\t')
+                && let Ok(id) = id_s.parse::<EndpointId>()
+            {
+                if let Some(d) = snap.devs.iter_mut().find(|d| d.id == id && d.listed) {
+                    d.group = crate::store::clean_group(grp);
+                }
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("rename-group\t")
+                && let Some((old, new)) = rest.split_once('\t')
+            {
+                let old = crate::store::clean_group(old);
+                let next = crate::store::clean_group(new);
+                for d in &mut snap.devs {
+                    if d.listed && d.group == old {
+                        d.group = next.clone();
+                    }
+                }
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("rename\t")
+                && let Some((id_s, name)) = rest.split_once('\t')
+                && let Ok(id) = id_s.parse::<EndpointId>()
+            {
+                if let Some(d) = snap.devs.iter_mut().find(|d| d.id == id && d.listed) {
+                    d.name = crate::store::clean(name);
+                }
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("auto\t")
+                && let Some((id_s, on)) = rest.split_once('\t')
+                && let Ok(id) = id_s.parse::<EndpointId>()
+            {
+                if let Some(d) = snap.devs.iter_mut().find(|d| d.id == id && d.listed) {
+                    d.auto = on == "1";
+                }
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(id_s) = line.strip_prefix("remove\t")
+                && let Ok(id) = id_s.parse::<EndpointId>()
+            {
+                snap.devs.retain(|d| d.id != id);
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            drop(snap_guard);
         }
         self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = self.sh.request(line) {
@@ -2618,7 +2683,7 @@ mod tests {
     #[test]
     fn text_send_follows_online_and_trust_changes() {
         let peer = SecretKey::generate().public();
-        let mut snap = parse(&format!("dev\t{peer}\t1\t0\tlan\tonline\t0\t0\t0\tPC\t-\t0\t0\t\t0\n"));
+        let mut snap = parse(&format!("dev\t{peer}\t1\t0\tlan\tonline\t0\t0\t0\tPC\t-\t0\t0\t\t0\t\n"));
         let device = &mut snap.devs[0];
         assert_eq!(device.send_online(), Some(true));
         device.status = Status::Offline;
@@ -2715,13 +2780,14 @@ mod tests {
     fn current_device_row_requires_all_fields_and_preserves_explicit_unknowns() {
         let id = SecretKey::generate().public();
         let base = format!("dev\t{id}\t1\t0\tlan\tonline\t2.0\t1\t1\tLaptop\t-");
-        for phone in [false, true] {
-            let s = parse(&format!("{base}\t{}\t0\t\t0", phone as u8));
+        for (phone, group) in [(false, ""), (true, "公司")] {
+            let s = parse(&format!("{base}\t{}\t0\t\t0\t{group}", phone as u8));
             assert_eq!(s.devs.len(), 1);
             assert_eq!(s.devs[0].phone, phone);
             assert!(s.devs[0].version.is_empty());
+            assert_eq!(s.devs[0].group, group);
         }
-        for suffix in ["", "\t1", "\t1\t0", "\t1\t0\t", "\t1\t0\t\t0\textra"] {
+        for suffix in ["", "\t1", "\t1\t0", "\t1\t0\t", "\t1\t0\t\t0", "\t1\t0\t\t0\t公司\textra"] {
             assert!(parse_snap(&format!("{base}{suffix}")).is_err());
         }
     }

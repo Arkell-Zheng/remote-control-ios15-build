@@ -34,11 +34,13 @@ pub struct Device {
     pub platform: u8,
     /// Hardware form factor (`rc_proto::proto::FORM_*`: 0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     pub form: u8,
+    /// Optional user-defined sidebar group name (empty = ungrouped).
+    pub group: String,
 }
 
 impl Device {
     pub fn new(id: EndpointId) -> Device {
-        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, platform: proto::PLATFORM_PC, form: 0 }
+        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, platform: proto::PLATFORM_PC, form: 0, group: String::new() }
     }
 }
 
@@ -92,11 +94,16 @@ pub fn settings_path(key: &Path) -> PathBuf {
     data_dir(key).join("settings.txt")
 }
 
-const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone, W/M/L/A = Windows/macOS/Linux/Android), name, relay addresses, addresses";
+const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone, W/M/L/A = Windows/macOS/Linux/Android), name, relay addresses, addresses, group";
 
 /// Names go in a tab-separated line.
 pub fn clean(name: &str) -> String {
     name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().chars().take(64).collect()
+}
+
+/// Group names go in a tab-separated line (max 24 chars).
+pub fn clean_group(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().chars().take(24).collect()
 }
 
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
@@ -312,6 +319,7 @@ impl Store {
                     phone: flags.contains('p') || proto::is_mobile(platform, form),
                     platform,
                     form,
+                    group: f.get(5).map_or(String::new(), |g| clean_group(g)),
                 }
             } else {
                 if flags.contains('s') {
@@ -358,7 +366,8 @@ impl Store {
             );
             let addrs: Vec<String> = d.addrs.iter().filter(|a| !a.ip().to_canonical().is_loopback()).map(|a| a.to_string()).collect();
             let relay = url_list(&d.relays);
-            text += &format!("{}\t{flags}\t{}\t{relay}\t{}\n", d.id, clean(&d.name), addrs.join(","));
+            let group = clean_group(&d.group);
+            text += &format!("{}\t{flags}\t{}\t{relay}\t{}\t{group}\n", d.id, clean(&d.name), addrs.join(","));
         }
         write_atomic(&self.path, text.as_bytes())
     }
@@ -734,6 +743,7 @@ mod tests {
             let d = s.add(id(1));
             d.name = "书房\t台式机\n".into();
             d.auto_accept = true;
+            d.group = " 家里\t书房 ".into();
         }
         {
             let d = s.add(id(2));
@@ -751,6 +761,8 @@ mod tests {
         assert_eq!(t.devices[1..], s.devices[1..]);
         assert_eq!(t.get(&id(1)).unwrap().name, "书房 台式机");
         assert!(t.get(&id(1)).unwrap().auto_accept);
+        assert_eq!(t.get(&id(1)).unwrap().group, "家里 书房");
+        assert!(t.get(&id(2)).unwrap().group.is_empty());
         assert!(t.get(&id(3)).is_none() && t.is_forgotten(&id(3)));
         assert_eq!(t.listed().count(), 2);
         let _ = std::fs::remove_dir_all(dir);

@@ -1376,9 +1376,9 @@ pub(super) fn set_num(ui: &mut egui::Ui, text: &mut String) {
     text.retain(|c| c.is_ascii_digit());
 }
 
-/// A line of the side pane (`.nav`): an icon, the page's name, `count` in a
-/// pill on the right. `on`: the page shown; the slider under it is drawn
-/// by the pane (`chrome_nav_ind`).
+/// A line of the side pane (`.nav`): an icon, the page's name, and an optional
+/// right-aligned tabular count. `on`: the page shown; the slider under it is
+/// drawn by the pane (`chrome_nav_ind`).
 pub(super) fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Option<usize>) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, text));
@@ -1386,7 +1386,6 @@ pub(super) fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Optio
     let hot = r.hovered();
     // The slider is under the page shown: no hover light there.
     let bg = chrome_tween(&ctx, r.id.with("bg"), (hot && !on) as u8 as f32, 0.2, chrome_ease_demo);
-    let icon_k = chrome_tween(&ctx, r.id.with("icon"), if hot { 1.1 } else { 1.0 }, 0.45, chrome_spring);
     let on_t = chrome_tween(&ctx, r.id.with("on"), on as u8 as f32, 0.2, chrome_ease);
     let press = chrome_press(&ctx, r.id, r.is_pointer_button_down_on());
     ui.with_visual_transform(chrome_scale_about(rect.center(), press), |ui| {
@@ -1398,20 +1397,16 @@ pub(super) fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Optio
         let icon_color = pal().text2.lerp_to_gamma(active_icon, on_t);
         let icon_at = pos2(rect.left() + 24.0, rect.center().y);
         if c == ic::DEVICES {
-            chrome_icon_devices(p, icon_at, icon_k, icon_color);
+            chrome_icon_devices(p, icon_at, 1.0, icon_color);
         } else {
-            glyph(p, icon_at, c, 16.0 * icon_k, icon_color);
+            glyph(p, icon_at, c, 16.0, icon_color);
         }
         let label_color = pal().text2.lerp_to_gamma(pal().text, on_t.max(bg * 0.7));
-        p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, text, font(14.0), label_color);
+        let label_font = if on { bold(14.0) } else { font(14.0) };
+        p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, text, label_font, label_color);
         if let Some(n) = count {
-            let g = p.layout_no_wrap(n.to_string(), font(11.5), Color32::PLACEHOLDER);
-            let w = (g.size().x + 14.0).max(22.0);
-            let pill = Rect::from_center_size(pos2(rect.right() - 12.0 - w / 2.0, rect.center().y), vec2(w, 20.0));
-            let active_fg = if pal().tinted { pal().accent_text } else { pal().text };
-            let (fill, color) = if on { (chrome_count_on(), active_fg) } else { (pal().fill, pal().text2) };
-            p.rect_filled(pill, 10.0, fill);
-            p.galley(pill.center() - g.size() / 2.0, g, color);
+            let color = pal().text3.lerp_to_gamma(pal().text2, on_t);
+            p.text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, n.to_string(), font(11.5), color);
         }
     });
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
