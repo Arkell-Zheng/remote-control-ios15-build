@@ -147,6 +147,18 @@ final class RcBridge {
         cb.on_host_mac = { ctx, token, mac in
             RcBridge.sessionMain(ctx, token: token) { $0.onHostMac(mac) }
         }
+        cb.on_relative_mouse = { ctx, token, active in
+            RcBridge.sessionMain(ctx, token: token) { $0.onRelativeMouse(active) }
+        }
+        cb.on_ime_target = { ctx, token, seq, field in
+            RcBridge.sessionMain(ctx, token: token) { $0.onImeTarget(seq: seq, field: field) }
+        }
+        cb.on_lock_state = { ctx, token, locked, canUnlock in
+            RcBridge.sessionMain(ctx, token: token) { $0.onLockState(locked: locked, canUnlock: canUnlock) }
+        }
+        cb.on_unlock_result = { ctx, token, ok, reason in
+            RcBridge.sessionMain(ctx, token: token) { $0.onUnlockResult(ok: ok, reason: reason) }
+        }
         let err = RcBridge.take(rc_init(filesDir, deviceName, cb))
         return err.isEmpty ? nil : err
     }
@@ -199,6 +211,12 @@ final class RcBridge {
         rc_confirm_initial_display(sessionToken)
     }
 
+    func setHevcSupported(_ supported: Bool) { rc_set_hevc_supported(supported) }
+
+    func fallbackToH264(sessionToken: UInt64) -> Bool {
+        rc_fallback_to_h264(sessionToken)
+    }
+
     func setRelayOnly(_ on: Bool) { rc_set_relay_only(on) }
     func disconnect() { rc_disconnect() }
     func selectMonitor(_ index: Int) { rc_select_monitor(Int32(clamping: index)) }
@@ -221,6 +239,13 @@ final class RcBridge {
 
     /// `hwnd` 0 goes back to the whole desktop.
     func focusWindow(_ hwnd: UInt64) { rc_focus_window(hwnd) }
+    func moveWindowToMonitor(_ hwnd: UInt64, monitor: Int) { rc_move_window_to_monitor(hwnd, Int32(clamping: monitor)) }
+    func setMonitorDpi(monitorId: String, dpiPercent: Int) {
+        rc_set_monitor_dpi(monitorId, UInt16(min(max(dpiPercent, 0), Int(UInt16.max))))
+    }
+    func setRememberMonitorDpi(id: String, sessionToken: UInt64, enabled: Bool) {
+        rc_set_remember_monitor_dpi(id, sessionToken, enabled)
+    }
 
     func focusWindowForPreview(_ hwnd: UInt64, sessionToken: UInt64) {
         rc_focus_window_for_preview(sessionToken, hwnd)
@@ -240,6 +265,12 @@ final class RcBridge {
     func installVirtualDisplayDriver() { rc_install_virtual_display_driver() }
     func setPrivacyScreen(_ on: Bool) { rc_set_privacy_screen(on) }
     func setAutoPrivacy(id: String, on: Bool) { rc_set_auto_privacy(id, on) }
+    func setLockOnDisconnect(id: String, sessionToken: UInt64, on: Bool) {
+        rc_set_lock_on_disconnect(id, sessionToken, on)
+    }
+    func sendLockOnDisconnect(id: String, sessionToken: UInt64, on: Bool) {
+        rc_send_lock_on_disconnect(id, sessionToken, on)
+    }
 
     func setQuality(fitW: Int, fitH: Int, shortSide: Int, fps: Int, kbps: Int, autoFps: Bool) {
         rc_set_quality(Int32(fitW), Int32(fitH), Int32(shortSide), Int32(fps), Int32(kbps), false, autoFps)
@@ -254,6 +285,12 @@ final class RcBridge {
 
     func mouseButton(_ button: Int, down: Bool) { rc_send_mouse_button(Int32(clamping: button), down) }
 
+    func imeTapUp(sessionToken: UInt64, seq: UInt32) { rc_ime_tap_up(sessionToken, seq) }
+
+    func imeProbe(sessionToken: UInt64, seq: UInt32, nx: Float, ny: Float) {
+        rc_ime_probe(sessionToken, seq, nx, ny)
+    }
+
     /// phase：0 悬停、1 落笔、2 移动、3 抬笔、4 取消；悬停压力始终为零。
     func pen(phase: Int, _ nx: CGFloat, _ ny: CGFloat, pressure: CGFloat,
              tiltX: Int = 0, tiltY: Int = 0, flags: Int = 0) {
@@ -266,6 +303,10 @@ final class RcBridge {
     func wheel(_ delta: Int, horizontal: Bool) { rc_send_wheel(Int32(delta), horizontal) }
     func key(_ scan: Int, down: Bool) { rc_send_key(Int32(scan), down) }
     func text(_ s: String) { if !s.isEmpty { rc_send_text(s) } }
+    func sendUnlock(secret: String, isPin: Bool, auto: Bool) {
+        guard !secret.isEmpty else { return }
+        rc_send_unlock(secret, isPin, auto)
+    }
     func releaseAll() { rc_release_all() }
 
     /// Sends a local clipboard payload (`format`: 1 = UTF-8 text, 2 = PNG image).

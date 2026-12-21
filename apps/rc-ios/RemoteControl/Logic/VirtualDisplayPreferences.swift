@@ -4,11 +4,17 @@ struct VirtualDisplayPreferences: Decodable, Equatable {
     var autoMode = true
     var custom = VirtualDisplaySpec()
     var autoPrivacy = false
+    var lockOnDisconnect = false
+    var rememberMonitorDpi = false
+    var monitorDpi: [String: Int] = [:]
 
     enum CodingKeys: String, CodingKey {
         case lastDisplayID = "last_display_id", hasAuto = "has_auto", autoMode = "auto_mode"
         case customW = "custom_w", customH = "custom_h", customHz = "custom_hz"
         case autoPrivacy = "auto_privacy"
+        case lockOnDisconnect = "lock_on_disconnect"
+        case rememberMonitorDpi = "remember_monitor_dpi"
+        case monitorDpi = "monitor_dpi"
     }
 
     init() {}
@@ -24,5 +30,8 @@ struct VirtualDisplayPreferences: Decodable, Equatable {
             hz: try c.decodeIfPresent(Int.self, forKey: .customHz) ?? 60
         )
         autoPrivacy = try c.decodeIfPresent(Bool.self, forKey: .autoPrivacy) ?? false
+        lockOnDisconnect = try c.decodeIfPresent(Bool.self, forKey: .lockOnDisconnect) ?? false
+        rememberMonitorDpi = try c.decodeIfPresent(Bool.self, forKey: .rememberMonitorDpi) ?? false
+        monitorDpi = try c.decodeIfPresent([String: Int].self, forKey: .monitorDpi) ?? [:]
     }
 }

@@ -12,6 +12,7 @@ struct KeyBar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var modifiers: KeyModifiers
     @Binding var draft: String
+    @Binding var focused: Bool
     let onClose: () -> Void
     /// The draft field gave up the keyboard: the remote screen must take the hardware
     /// keyboard back, or its keys go nowhere.
@@ -20,7 +21,6 @@ struct KeyBar: View {
     var beforeRemoteInput: () -> Void = {}
 
     @State private var pcKeyboardOpen = false
-    @State private var focused = false
     @State private var isComposing = false
     @State private var draftHandle = DraftFieldHandle()
     @State private var showDraftSendError = false
@@ -140,6 +140,11 @@ struct KeyBar: View {
         // Rows and icon buttons stop growing here; the icon buttons offer the large content
         // viewer for the larger accessibility sizes.
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .onChange(of: focused) { isFocused in
+            if isFocused && pcKeyboardOpen {
+                pcKeyboardOpen = false
+            }
+        }
         .onDisappear { focused = false }
         .alert("未能发送草稿", isPresented: $showDraftSendError) {
             Button("好", role: .cancel) {}

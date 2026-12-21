@@ -135,6 +135,8 @@ struct SettingsSheet: View {
                     ))
                 }
 
+                AutoUnlockSettingsSection(model: model)
+
                 ownRelaysSection
 
                 NetworkCheckSection(model: model)
@@ -330,6 +332,7 @@ struct SettingsSheet: View {
 struct NetworkCheckSection: View {
     @ObservedObject var model: AppModel
     @State private var copied = false
+    @State private var aiCopied = false
     @State private var collapsed = false
 
     private var hasItems: Bool {
@@ -361,8 +364,16 @@ struct NetworkCheckSection: View {
                     checkRow(item)
                 }
                 if !report.plainText.isEmpty {
-                    HStack {
+                    HStack(spacing: Theme.Spacing.s) {
                         Spacer()
+                        if DoctorReportAdapter.aiContextOnly(report) != nil {
+                            Button(
+                                aiCopied ? model.tr("已复制 AI 上下文", "AI Context Copied") : model.tr("复制 AI 诊断上下文", "Copy AI Context"),
+                                action: copyAiContext
+                            )
+                            .buttonStyle(.bordered)
+                            .disabled(aiCopied)
+                        }
                         Button(copied ? model.tr("已复制", "Copied") : model.tr("复制诊断报告", "Copy Report"), action: copyReport)
                             .buttonStyle(.bordered)
                             .disabled(copied)
@@ -381,6 +392,7 @@ struct NetworkCheckSection: View {
             if case .running = phase {
                 collapsed = false
                 copied = false
+                aiCopied = false
             }
         }
         .task(id: copied) {
@@ -390,6 +402,14 @@ struct NetworkCheckSection: View {
                 copied = false
             } catch {
                 // A new report or dismissal cancels the confirmation.
+            }
+        }
+        .task(id: aiCopied) {
+            guard aiCopied else { return }
+            do {
+                try await Task.sleep(nanoseconds: 1_600_000_000)
+                aiCopied = false
+            } catch {
             }
         }
     }
@@ -450,6 +470,12 @@ struct NetworkCheckSection: View {
         model.copyNetworkReport()
         copied = true
         UIAccessibility.post(notification: .announcement, argument: model.tr("已复制诊断报告", "Diagnostic report copied"))
+    }
+
+    private func copyAiContext() {
+        guard model.copyNetworkAiContext() else { return }
+        aiCopied = true
+        UIAccessibility.post(notification: .announcement, argument: model.tr("已复制 AI 诊断上下文", "AI diagnostic context copied"))
     }
 
     /// iOS-only check: Local Network access (the shared engine cannot see it).
@@ -593,6 +619,124 @@ struct UpdateCheckRow: View {
         case .upToDate: return .green
         case .failed: return .red
         default: return .secondary
+        }
+    }
+}
+
+/// Manages per-host Windows Auto-Unlock credentials stored in the iOS Keychain.
+struct AutoUnlockSettingsSection: View {
+    @ObservedObject var model: AppModel
+    @State private var editingDevice: DeviceItem?
+    @State private var secret = ""
+    @State private var isPin = true
+    @State private var autoUnlock = true
+
+    var body: some View {
+        Section {
+            if model.devices.isEmpty {
+                Text(model.tr("暂无已配对电脑", "No paired computers yet"))
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(model.devices) { device in
+                    let meta = model.unlockCredentials[device.id]
+                    HStack(spacing: Theme.Spacing.s) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(device.displayName)
+                                .lineLimit(1)
+                            if let meta {
+                                Text(meta.isPin ? model.tr("已保存 PIN", "PIN saved") : model.tr("已保存密码", "Password saved"))
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text(model.tr("未设置", "Not configured"))
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer(minLength: Theme.Spacing.s)
+                        if let meta {
+                            Toggle("", isOn: Binding(
+                                get: { meta.auto },
+                                set: { model.setUnlockCredentialAuto(hostId: device.id, auto: $0) }
+                            ))
+                            .labelsHidden()
+                            .accessibilityLabel(model.tr("自动解锁 \(device.displayName)", "Auto-unlock \(device.displayName)"))
+                        }
+                        Button(meta == nil ? model.tr("设置", "Set") : model.tr("修改", "Edit")) {
+                            secret = ""
+                            isPin = meta?.isPin ?? true
+                            autoUnlock = meta?.auto ?? true
+                            editingDevice = device
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if meta != nil {
+                            Button(role: .destructive) {
+                                model.removeUnlockCredential(hostId: device.id)
+                            } label: {
+                                Label(model.tr("删除", "Remove"), systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text(model.tr("自动解锁", "Auto-Unlock"))
+        } footer: {
+            Text(model.tr(
+                "仅保存在本机钥匙串中（不随 iCloud 备份）。需在被控端开启允许远程自动解锁。",
+                "Stored only in this device's Keychain (excluded from iCloud backups). Remote auto-unlock must also be enabled on the host."
+            ))
+        }
+        .sheet(item: $editingDevice) { device in
+            NavigationStack {
+                Form {
+                    Section(device.displayName) {
+                        Picker(model.tr("凭据类型", "Credential Type"), selection: $isPin) {
+                            Text("PIN").tag(true)
+                            Text(model.tr("密码", "Password")).tag(false)
+                        }
+                        .pickerStyle(.segmented)
+
+                        SecureField(
+                            isPin ? model.tr("输入 Windows PIN", "Enter Windows PIN") : model.tr("输入 Windows 密码", "Enter Windows Password"),
+                            text: $secret
+                        )
+                        .textContentType(.password)
+                        .keyboardType(isPin ? .numberPad : .default)
+
+                        Toggle(model.tr("锁屏时自动解锁", "Unlock automatically when locked"), isOn: $autoUnlock)
+                    }
+
+                    if model.unlockCredentials[device.id] != nil {
+                        Section {
+                            Button(role: .destructive) {
+                                model.removeUnlockCredential(hostId: device.id)
+                                editingDevice = nil
+                            } label: {
+                                Label(model.tr("移除已保存凭据", "Remove Saved Credential"), systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+                .navigationTitle(model.tr("解锁凭据", "Unlock Credential"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(model.tr("取消", "Cancel")) { editingDevice = nil }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(model.tr("保存", "Save")) {
+                            if model.saveUnlockCredential(hostId: device.id, secret: secret, isPin: isPin, auto: autoUnlock) {
+                                editingDevice = nil
+                            }
+                        }
+                        .disabled(secret.isEmpty)
+                    }
+                }
+            }
         }
     }
 }

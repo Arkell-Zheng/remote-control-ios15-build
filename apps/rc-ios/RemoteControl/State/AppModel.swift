@@ -71,6 +71,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var privacyScreen = false
     @Published private(set) var privacyAllowed = false
     @Published private(set) var pendingPrivacy: Bool?
+    @Published private(set) var remoteLocked = false
+    @Published private(set) var remoteCanUnlock = false
+    @Published private(set) var remoteRelativeMouse = false
+    @Published private(set) var unlockCredentials: [String: UnlockCredentialMeta] = [:]
     /// The host is a Mac (`Streaming::host_mac`, sent with every stream info): the session shows
     /// the Mac keys, shortcuts and display controls instead of the Windows ones. Remembered per
     /// computer, so a reconnect does not flash the Windows controls first.
@@ -130,6 +134,10 @@ final class AppModel: ObservableObject {
     private var localAudioVolume = LocalAudioVolume()
     private let clipboardBridge = ClipboardBridge()
     private var clipboardSync = ClipboardSyncEngine()
+    private let unlockVault = UnlockVault()
+    private var unlockPolicy = AutoUnlockPolicy()
+    private var autoImePolicy = AutoImePolicy()
+    private var lockOnDisconnectSynced = false
     @Published private var monitorSwitch = MonitorSwitchGate() {
         didSet { updateFirstFrameTimeout() }
     }
@@ -215,6 +223,7 @@ final class AppModel: ObservableObject {
            let decoded = try? JSONDecoder().decode(FeedbackPrefs.self, from: data) {
             feedbackPrefs = decoded
         }
+        unlockCredentials = unlockVault.listMeta()
         bridge.model = self
         audioPlayer.onMediaServicesReset = { [weak self] in
             guard let self else { return }
@@ -262,6 +271,10 @@ final class AppModel: ObservableObject {
             self?.pictureInPicture.rendererWasReplaced(layer)
         }
         bridge.video.onDecodeError = { [weak self] message in self?.showToast(message) }
+        bridge.video.onHevcFallbackNeeded = { [weak self] token in
+            guard let self, self.matchesSessionToken(token) else { return }
+            self.io.async { _ = self.bridge.fallbackToH264(sessionToken: token) }
+        }
         networkMonitor.onChange = { [weak self] in self?.networkChanged() }
         clipboardBridge.onPasteboardChanged = { [weak self] in self?.autoPushLocalClipboardIfNeeded() }
     }
@@ -349,12 +362,14 @@ final class AppModel: ObservableObject {
         let name = deviceName
         let lang = isEnglish ? "en" : "zh"
         let selfForm = UIDevice.current.userInterfaceIdiom == .pad ? 4 : 3
+        let hevcSupported = VideoPipeline.supportsHevcDecoding()
         let audioOptIn = audioEnabled
         let lan = refreshLanSnapshot()
         io.async {
             self.bridge.setLanguage(lang)
             let error = self.bridge.start(filesDir: dir, deviceName: name)
             if error == nil {
+                self.bridge.setHevcSupported(hevcSupported)
                 self.bridge.setSelfForm(selfForm)
                 self.bridge.setLocalSubnets(lan.subnets)
                 self.bridge.setLanTargets(lan.csv)
@@ -593,11 +608,12 @@ final class AppModel: ObservableObject {
         networkCheck = .running
         let env = NetEnvCollector.collect(path: networkMonitor.lastPath, appVersion: Self.appVersion, lang: isEnglish ? "en" : "zh")
         let platform = NetEnvCollector.platformName
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
         checkQueue.async {
             let json = (try? JSONEncoder().encode(env)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             let raw = self.bridge.diagnoseNetwork(netInfoJson: json, platform: platform)
             let report = (try? JSONDecoder().decode(NetworkCheckReport.self, from: Data(raw.utf8)))
-                .map(Self.adaptDoctorReport)
+                .map { DoctorReportAdapter.adaptReport($0, platform: platform, isPad: isPad) }
             DispatchQueue.main.async {
                 if let report {
                     self.networkCheck = .done(report)
@@ -611,62 +627,26 @@ final class AppModel: ObservableObject {
     /// The check is shared with Android: say 设备 instead of 手机, and replace the per-app
     /// VPN bypass advice, which iOS proxy apps cannot do, with rules they do support.
     static func adaptDoctorText(_ text: String) -> String {
-        let adviceZh = "在代理 App 中为电脑地址和中转域名添加直连（DIRECT）规则，或暂时关闭 VPN 后重测"
-        let adviceEn = "Add DIRECT rules for your computer and relay host in your proxy app, or temporarily turn off VPN and retest."
-        let androidAdviceZh = [
-            "最简单零规则解法：在 Clash / v2rayNG / NekoBox 的「分应用代理」里把本应用设为绕过代理",
-            "最简单零规则解法：在代理 App 的「分应用代理」里把本应用加入绕过列表",
-            "在代理 App 的「分应用代理」里绕过本应用后通常可恢复",
-            "将本应用加入分应用白名单后重试",
-            "将本应用加入代理分应用白名单后通常可恢复 IPv4 直连",
-            "将本应用加入分应用白名单（绕过代理）",
-            "将本应用加入代理分应用白名单",
-            "将本应用加入分应用白名单",
-        ]
-        let androidAdviceEn = [
-            "Bypass this app in your proxy app's split-tunneling settings.",
-            "Bypass this app in your proxy app's split-tunneling list.",
-            "bypassing this app in split-tunneling usually restores IPv4.",
-            "Bypass this app in split-tunneling.",
-            "bypass this app in split-tunneling and retry.",
-            "try bypassing this app in split-tunneling.",
-        ]
-        var out = text
-        for phrase in androidAdviceZh {
-            out = out.replacingOccurrences(of: phrase, with: adviceZh)
-        }
-        for phrase in androidAdviceEn {
-            out = out.replacingOccurrences(of: phrase, with: adviceEn)
-        }
-        out = out.replacingOccurrences(of: "检测到系统 VPN 正在运行", with: "检测到可能的系统 VPN 或隧道接口")
-        out = out.replacingOccurrences(of: "System VPN is active", with: "Possible system VPN or tunnel interface is active")
-        return forThisDevice(out)
-    }
-
-    private static func adaptDoctorReport(_ report: NetworkCheckReport) -> NetworkCheckReport {
-        var r = report
-        r.summary = adaptDoctorText(r.summary)
-        r.plainText = adaptDoctorText(r.plainText)
-        r.checks = r.checks.map { item in
-            var item = item
-            item.title = adaptDoctorText(item.title)
-            item.value = adaptDoctorText(item.value)
-            item.detail = adaptDoctorText(item.detail)
-            return item
-        }
-        return r
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let platform = isPad ? "iPadOS" : "iOS"
+        return DoctorReportAdapter.adaptText(text, platform: platform, isPad: isPad)
     }
 
     func copyNetworkReport() {
         guard case .done(let report) = networkCheck, !report.plainText.isEmpty else { return }
-        var text = report.plainText
-        if localNetworkDenied {
-            text += tr(
-                "\n[注意] 本地网络权限: 未开启（请在「设置 › 隐私与安全性 › 本地网络」中打开 Remote Control）\n",
-                "\n[Warn] Local Network Permission: Off (enable Remote Control in Settings › Privacy & Security › Local Network)\n"
-            )
-        }
-        UIPasteboard.general.string = text
+        UIPasteboard.general.string = DoctorReportAdapter.copyableReport(
+            report,
+            localNetworkDenied: localNetworkDenied,
+            isEnglish: isEnglish
+        )
+    }
+
+    @discardableResult
+    func copyNetworkAiContext() -> Bool {
+        guard case .done(let report) = networkCheck,
+              let ai = DoctorReportAdapter.aiContextOnly(report) else { return false }
+        UIPasteboard.general.string = ai
+        return true
     }
 
     static var appVersion: String {
@@ -1271,6 +1251,77 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.setAutoPrivacy(id: id, on: on) }
     }
 
+    func setLockOnDisconnect(_ on: Bool) {
+        guard let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.lockOnDisconnect != on else { return }
+        vdisplayPreferences.lockOnDisconnect = on
+        let token = sessionGeneration
+        lockOnDisconnectSynced = true
+        io.async { self.bridge.setLockOnDisconnect(id: id, sessionToken: token, on: on) }
+    }
+
+    func setMonitorDpi(monitorId: String, dpiPercent: Int) {
+        guard phase == .connected, !monitorId.isEmpty else { return }
+        io.async { self.bridge.setMonitorDpi(monitorId: monitorId, dpiPercent: dpiPercent) }
+    }
+
+    func setRememberMonitorDpi(_ enabled: Bool) {
+        guard let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.rememberMonitorDpi != enabled else { return }
+        vdisplayPreferences.rememberMonitorDpi = enabled
+        let token = sessionGeneration
+        io.async { self.bridge.setRememberMonitorDpi(id: id, sessionToken: token, enabled: enabled) }
+    }
+
+    // MARK: - Auto-Unlock Vault
+
+    @discardableResult
+    func saveUnlockCredential(hostId: String, secret: String, isPin: Bool, auto: Bool) -> Bool {
+        let ok = unlockVault.save(hostId: hostId, secret: secret, isPin: isPin, auto: auto)
+        if ok { unlockCredentials = unlockVault.listMeta() }
+        return ok
+    }
+
+    func setUnlockCredentialAuto(hostId: String, auto: Bool) {
+        if unlockVault.setAuto(hostId: hostId, auto: auto) {
+            unlockCredentials = unlockVault.listMeta()
+        }
+    }
+
+    func removeUnlockCredential(hostId: String) {
+        if unlockVault.remove(hostId: hostId) {
+            unlockCredentials = unlockVault.listMeta()
+        }
+    }
+
+    var hasActiveUnlockCredential: Bool {
+        guard let id = activeDevice?.id, !id.isEmpty else { return false }
+        return unlockCredentials[id] != nil
+    }
+
+    func triggerManualUnlock() {
+        guard sessionIsAlive, remoteLocked, remoteCanUnlock,
+              let hostId = activeDevice?.id, !hostId.isEmpty else { return }
+        guard let cred = unlockVault.read(hostId: hostId) else {
+            showToast(tr("请先在「设置 › 自动解锁」中为这台电脑保存 PIN 或密码", "Save a PIN or password for this computer in Settings › Auto-Unlock first."))
+            return
+        }
+        let secret = cred.secret
+        let isPin = cred.meta.isPin
+        io.async {
+            self.bridge.sendUnlock(secret: secret, isPin: isPin, auto: false)
+        }
+    }
+
+    private func syncLockOnDisconnectIfNeeded() {
+        guard sessionIsAlive, privacyAllowed, hasVdisplayPreferences, !lockOnDisconnectSynced,
+              let id = activeDevice?.id, !id.isEmpty else { return }
+        lockOnDisconnectSynced = true
+        let on = vdisplayPreferences.lockOnDisconnect
+        let token = sessionGeneration
+        if on {
+            io.async { self.bridge.sendLockOnDisconnect(id: id, sessionToken: token, on: true) }
+        }
+    }
+
     func setSessionSheetPresented(_ presented: Bool) {
         sessionSheetPresented = presented
         if !presented { maybeOpenNoDisplayPrompt() }
@@ -1291,6 +1342,12 @@ final class AppModel: ObservableObject {
         privacyScreen = false
         privacyAllowed = false
         pendingPrivacy = nil
+        lockOnDisconnectSynced = false
+        unlockPolicy.reset()
+        remoteLocked = false
+        remoteCanUnlock = false
+        remoteRelativeMouse = false
+        autoImePolicy.reset()
     }
 
     private func maybeOpenNoDisplayPrompt() {
@@ -1380,6 +1437,18 @@ final class AppModel: ObservableObject {
         bridge.text(s)
     }
 
+    func sendImeTapUp() {
+        guard canSendSessionInput, feedbackPrefs.tapTextAutoIme else { return }
+        let seq = autoImePolicy.nextSequence()
+        bridge.imeTapUp(sessionToken: sessionGeneration, seq: seq)
+    }
+
+    func sendImeProbe(nx: CGFloat, ny: CGFloat) {
+        guard canSendSessionInput, feedbackPrefs.tapTextAutoIme else { return }
+        let seq = autoImePolicy.nextSequence()
+        bridge.imeProbe(sessionToken: sessionGeneration, seq: seq, nx: Float(nx), ny: Float(ny))
+    }
+
     func releaseAllInput() {
         bridge.releaseAll()
         onReleasedAll()
@@ -1392,14 +1461,23 @@ final class AppModel: ObservableObject {
     /// Main queue: the stream is switching to another monitor; gestures in progress end.
     var onPictureChange: () -> Void = {}
 
+    /// Main queue: host Auto-IME probe requested opening or closing the system keyboard.
+    var onAutoImeAction: (AutoImePolicy.Action) -> Void = { _ in }
+
     /// The session view that installed `onReleasedAll` / `onPictureChange`. A view fading out
     /// after a quick fullscreen → hub → fullscreen must not clear the new view's hooks.
     private var inputHooksOwner: UUID?
 
-    func installInputHooks(owner: UUID, releasedAll: @escaping () -> Void, pictureChange: @escaping () -> Void) {
+    func installInputHooks(
+        owner: UUID,
+        releasedAll: @escaping () -> Void,
+        pictureChange: @escaping () -> Void,
+        autoImeAction: @escaping (AutoImePolicy.Action) -> Void = { _ in }
+    ) {
         inputHooksOwner = owner
         onReleasedAll = releasedAll
         onPictureChange = pictureChange
+        onAutoImeAction = autoImeAction
     }
 
     func removeInputHooks(owner: UUID) {
@@ -1407,6 +1485,7 @@ final class AppModel: ObservableObject {
         inputHooksOwner = nil
         onReleasedAll = {}
         onPictureChange = {}
+        onAutoImeAction = { _ in }
     }
 
     /// Until the new monitor's first frame shows, the old picture is not what input lands on:
@@ -1717,6 +1796,7 @@ final class AppModel: ObservableObject {
         pendingPrivacy = nil
         if privacyScreen != on { privacyScreen = on }
         if privacyAllowed != allowed { privacyAllowed = allowed }
+        syncLockOnDisconnectIfNeeded()
         if !error.isEmpty {
             let adapted = Self.forThisDevice(error)
             vdisplayError = adapted
@@ -1751,6 +1831,7 @@ final class AppModel: ObservableObject {
               let pref = try? JSONDecoder().decode(VirtualDisplayPreferences.self, from: Data(json.utf8)) else { return }
         vdisplayPreferences = pref
         hasVdisplayPreferences = true
+        syncLockOnDisconnectIfNeeded()
         maybeOpenNoDisplayPrompt()
     }
 
@@ -1847,6 +1928,44 @@ final class AppModel: ObservableObject {
         if self.relayOnly != relayOnly {
             self.relayOnly = relayOnly
             defaults.set(relayOnly, forKey: "relay_only")
+        }
+    }
+
+    func onRelativeMouse(_ active: Bool) {
+        guard sessionIsAlive else { return }
+        if remoteRelativeMouse != active {
+            remoteRelativeMouse = active
+        }
+    }
+
+    func onImeTarget(seq: UInt32, field: UInt32) {
+        guard sessionIsAlive else { return }
+        let action = autoImePolicy.onTarget(seq: seq, field: field, enabled: feedbackPrefs.tapTextAutoIme)
+        if action != .none {
+            onAutoImeAction(action)
+        }
+    }
+
+    func onLockState(locked: Bool, canUnlock: Bool) {
+        guard sessionIsAlive else { return }
+        let hostId = activeDevice?.id ?? ""
+        let hasAuto = !hostId.isEmpty && unlockCredentials[hostId]?.auto == true
+        let shouldAuto = unlockPolicy.onLockState(locked: locked, canUnlock: canUnlock, hasAutoCredential: hasAuto)
+        if remoteLocked != unlockPolicy.remoteLocked { remoteLocked = unlockPolicy.remoteLocked }
+        if remoteCanUnlock != unlockPolicy.remoteCanUnlock { remoteCanUnlock = unlockPolicy.remoteCanUnlock }
+        if shouldAuto, let cred = unlockVault.read(hostId: hostId) {
+            let secret = cred.secret
+            let isPin = cred.meta.isPin
+            io.async {
+                self.bridge.sendUnlock(secret: secret, isPin: isPin, auto: true)
+            }
+        }
+    }
+
+    func onUnlockResult(ok: Bool, reason: UInt8) {
+        guard sessionIsAlive else { return }
+        if !ok {
+            showToast(AutoUnlockPolicy.failureMessage(reason: reason, isEnglish: isEnglish))
         }
     }
 }

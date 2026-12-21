@@ -9,6 +9,10 @@ struct SessionMonitorSection: View {
 
     @State private var pendingRemoval: MonitorInfo?
 
+    private var activeDpiMonitor: MonitorInfo? {
+        model.monitors.first { $0.index == model.currentMonitor && $0.supportsDpiScaling }
+    }
+
     var body: some View {
         if !model.hostMac || !model.monitors.isEmpty || model.vdisplayError != nil {
             Section("显示器") {
@@ -58,6 +62,9 @@ struct SessionMonitorSection: View {
                 }
             }
         }
+        if let dpiMonitor = activeDpiMonitor {
+            dpiScalingSection(for: dpiMonitor)
+        }
         Section {
             Button(action: model.togglePrivacyScreen) {
                 HStack {
@@ -90,21 +97,34 @@ struct SessionMonitorSection: View {
             ) {
                 Label(model.tr("连接时自动开启隐私屏", "Auto-Enable Privacy Screen on Connect"), systemImage: "lock.display")
             }
-        } header: {
-            Text(model.tr("隐私屏", "Privacy Screen"))
-        } footer: {
-            if model.hostMac {
-                Text(model.tr(
-                    "开启后遮住 Mac 的所有屏幕并停用它本机的键盘和鼠标，你仍可照常远程操作；断开连接后 Mac 会先锁屏，再撤下遮挡。",
-                    "Covers all of the Mac's screens and blocks its own keyboard and mouse while you keep control. After you disconnect, the Mac locks before the cover is removed."
-                ))
-            } else {
-                Text(
-                    !model.privacyScreen && model.vdriverStatus != .installed
-                        ? model.tr("启用隐私屏需要先在电脑上安装虚拟显示驱动（点击上方按钮可打开驱动安装页）。", "Requires the virtual display driver on the host computer.")
-                        : model.tr("开启后将关闭电脑的物理显示器画面，仅在本设备显示，断开连接后自动恢复。", "Blanks the host's physical monitors while connected and restores them on disconnect.")
+
+            Toggle(
+                isOn: Binding(
+                    get: { model.privacyScreen || model.vdisplayPreferences.lockOnDisconnect },
+                    set: { model.setLockOnDisconnect($0) }
                 )
+            ) {
+                Label(model.tr("断开连接时自动锁屏", "Lock on Disconnect"), systemImage: "lock.fill")
             }
+            .disabled(model.privacyScreen || model.phase != .connected)
+
+            if model.remoteLocked && model.remoteCanUnlock {
+                Button(action: model.triggerManualUnlock) {
+                    HStack {
+                        Label(model.tr("解锁电脑", "Unlock Computer"), systemImage: "lock.open.fill")
+                        Spacer()
+                        if !model.hasActiveUnlockCredential {
+                            Text(model.tr("未配置凭据", "Not Set"))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text(model.tr("隐私与安全", "Privacy & Security"))
+        } footer: {
+            Text(privacyNotice)
         }
         .confirmationDialog("关闭虚拟屏", isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible, presenting: pendingRemoval) { monitor in
             Button("关闭 \(monitor.title)", role: .destructive) {
@@ -116,5 +136,82 @@ struct SessionMonitorSection: View {
         } message: { monitor in
             Text(monitor.kind == .persistent ? "关闭常驻虚拟屏会同时删除电脑上保存的显示器配置。" : "该虚拟屏将从电脑上移除。")
         }
+    }
+
+    private var privacyNotice: String {
+        if model.hostMac {
+            return model.tr(
+                "开启后遮住 Mac 的所有屏幕并停用本机键鼠；断开后先锁屏再撤下遮挡。",
+                "Covers all Mac screens and blocks local input; locks before uncovering on disconnect."
+            )
+        }
+        if !model.privacyScreen && model.vdriverStatus != .installed {
+            return model.tr(
+                "启用隐私屏需要先在电脑上安装虚拟显示驱动。隐私屏开启时会自动启用断开锁屏。",
+                "Privacy Screen requires the virtual display driver on the host. Lock on Disconnect is always active while Privacy Screen is on."
+            )
+        }
+        return model.tr(
+            "开启隐私屏后将隐藏电脑物理屏幕，并在断开连接时自动锁屏。",
+            "Privacy Screen hides physical host displays and forces Lock on Disconnect while active."
+        )
+    }
+
+    private func dpiScalingSection(for monitor: MonitorInfo) -> some View {
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.Spacing.xs) {
+                    dpiChip(
+                        title: model.tr("恢复默认", "Reset Default"),
+                        selected: false
+                    ) {
+                        model.setMonitorDpi(monitorId: monitor.displayID, dpiPercent: 0)
+                    }
+                    ForEach(monitor.dpiSteps, id: \.self) { step in
+                        dpiChip(
+                            title: "\(step)%",
+                            selected: monitor.dpiPercent == step
+                        ) {
+                            model.setMonitorDpi(monitorId: monitor.displayID, dpiPercent: step)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            Toggle(
+                isOn: Binding(
+                    get: { model.vdisplayPreferences.rememberMonitorDpi },
+                    set: { model.setRememberMonitorDpi($0) }
+                )
+            ) {
+                Label(model.tr("记住缩放比例", "Remember Scaling"), systemImage: "textformat.size")
+            }
+        } header: {
+            HStack {
+                Text(model.tr("显示缩放", "Display Scale"))
+                if let label = monitor.scaleLabel {
+                    Spacer()
+                    Text(label)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func dpiChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(selected ? Color.accentColor : Color.secondary.opacity(0.14))
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(model.phase != .connected)
     }
 }

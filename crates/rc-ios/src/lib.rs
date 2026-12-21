@@ -95,9 +95,17 @@ pub struct RcCallbacks {
     pub on_host_mac: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, mac: bool)>,
     pub on_file_pending: Option<extern "C" fn(ctx: *mut c_void, json: *const c_char)>,
     pub on_file_transfers_updated: Option<extern "C" fn(ctx: *mut c_void, json: *const c_char)>,
+    /// Optional. Host toggled relative mouse (pointer lock / FPS game mode).
+    pub on_relative_mouse: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, active: bool)>,
+    /// Optional. Host reply for an Auto-IME tap/probe (`seq == 0 && field == 0` clears state).
+    pub on_ime_target: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, seq: u32, field: u32)>,
+    /// Optional. Host lock screen state and whether remote unlock is permitted.
+    pub on_lock_state: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, locked: bool, can_unlock: bool)>,
+    /// Optional. Outcome of a remote unlock request (`reason`: `UNLOCK_*`).
+    pub on_unlock_result: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, ok: bool, reason: u8)>,
 }
 
-const _: () = assert!(size_of::<RcCallbacks>() == 28 * size_of::<usize>());
+const _: () = assert!(size_of::<RcCallbacks>() == 32 * size_of::<usize>());
 
 // SAFETY: the app promises `ctx` may be used from any thread and stays valid for callbacks
 // already in flight even when the table is replaced.
@@ -316,6 +324,34 @@ impl Callback for CCallback {
         let cb = self.current();
         let Some(callback) = cb.on_host_mac else { return };
         callback(cb.ctx, session_token, mac);
+    }
+
+    fn on_relative_mouse(&self, session_token: u64, active: bool) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_relative_mouse {
+            callback(cb.ctx, session_token, active);
+        }
+    }
+
+    fn on_ime_target(&self, session_token: u64, seq: u32, field: u32) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_ime_target {
+            callback(cb.ctx, session_token, seq, field);
+        }
+    }
+
+    fn on_lock_state(&self, session_token: u64, locked: bool, can_unlock: bool) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_lock_state {
+            callback(cb.ctx, session_token, locked, can_unlock);
+        }
+    }
+
+    fn on_unlock_result(&self, session_token: u64, ok: bool, reason: u8) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_unlock_result {
+            callback(cb.ctx, session_token, ok, reason);
+        }
     }
 }
 
@@ -739,6 +775,11 @@ pub extern "C" fn rc_confirm_initial_display(session_token: u64) -> bool {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rc_fallback_to_h264(session_token: u64) -> bool {
+    ffi(|| false, || get_engine().is_some_and(|eng| eng.fallback_to_h264(session_token)))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rc_set_relay_only(relay_only: bool) {
     ffi(|| (), || {
         if let Some(eng) = get_engine() {
@@ -806,6 +847,39 @@ pub extern "C" fn rc_focus_window(hwnd: u64) {
     ffi(|| (), || {
         if let Some(eng) = get_engine() {
             eng.focus_window(hwnd);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_move_window_to_monitor(hwnd: u64, monitor: i32) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.move_window_to_monitor(hwnd, monitor.clamp(0, 255) as u8);
+        }
+    })
+}
+
+/// # Safety
+/// `monitor_id` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_monitor_dpi(monitor_id: *const c_char, dpi_percent: u16) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(monitor_id) };
+        if let Some(eng) = get_engine() {
+            eng.set_monitor_dpi(id, dpi_percent);
+        }
+    })
+}
+
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_remember_monitor_dpi(id_hex: *const c_char, session_token: u64, enabled: bool) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        if let Some(eng) = get_engine() {
+            eng.set_remember_monitor_dpi(&id, session_token, enabled);
         }
     })
 }
@@ -1003,6 +1077,20 @@ macro_rules! engine_call {
 }
 
 /// # Safety
+/// `secret` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_send_unlock(secret: *const c_char, is_pin: bool, auto_unlock: bool) {
+    ffi(|| (), || {
+        let secret = unsafe { rstr(secret) };
+        if !secret.is_empty()
+            && let Some(eng) = get_engine()
+        {
+            eng.send_unlock(secret, is_pin, auto_unlock);
+        }
+    })
+}
+
+/// # Safety
 /// `id_hex` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_set_auto_privacy(id_hex: *const c_char, on: bool) {
@@ -1014,6 +1102,33 @@ pub unsafe extern "C" fn rc_set_auto_privacy(id_hex: *const c_char, on: bool) {
     })
 }
 
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_lock_on_disconnect(id_hex: *const c_char, session_token: u64, on: bool) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        if let Some(eng) = get_engine() {
+            eng.set_lock_on_disconnect(&id, session_token, on);
+        }
+    })
+}
+
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_send_lock_on_disconnect(id_hex: *const c_char, session_token: u64, on: bool) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        if let Some(eng) = get_engine() {
+            eng.send_lock_on_disconnect(&id, session_token, on);
+        }
+    })
+}
+
+engine_call!(rc_set_hevc_supported(supported: bool) => set_hevc_supported);
+engine_call!(rc_ime_tap_up(session_token: u64, seq: u32) => ime_tap_up);
+engine_call!(rc_ime_probe(session_token: u64, seq: u32, x: f32, y: f32) => ime_probe);
 engine_call!(rc_install_virtual_display_driver() => install_virtual_display_driver);
 engine_call!(rc_set_privacy_screen(on: bool) => set_privacy_screen);
 engine_call!(rc_set_audio_device_rate(rate_hz: i32) => set_audio_device_rate);
@@ -1066,6 +1181,10 @@ mod tests {
             offset_of!(RcCallbacks, on_host_mac),
             offset_of!(RcCallbacks, on_file_pending),
             offset_of!(RcCallbacks, on_file_transfers_updated),
+            offset_of!(RcCallbacks, on_relative_mouse),
+            offset_of!(RcCallbacks, on_ime_target),
+            offset_of!(RcCallbacks, on_lock_state),
+            offset_of!(RcCallbacks, on_unlock_result),
         ];
         for (index, offset) in offsets.into_iter().enumerate() {
             assert_eq!(offset, index * size_of::<usize>());
@@ -1177,6 +1296,10 @@ mod tests {
             on_host_mac: None,
             on_file_pending: None,
             on_file_transfers_updated: None,
+            on_relative_mouse: None,
+            on_ime_target: None,
+            on_lock_state: None,
+            on_unlock_result: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

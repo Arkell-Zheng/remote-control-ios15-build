@@ -57,12 +57,20 @@ typedef struct RcCallbacks {
     void (*on_host_mac)(void *ctx, uint64_t session_token, bool mac);
     void (*on_file_pending)(void *ctx, const char *json);
     void (*on_file_transfers_updated)(void *ctx, const char *json);
+    /// Optional. Host toggled relative mouse (pointer lock / FPS game mode).
+    void (*on_relative_mouse)(void *ctx, uint64_t session_token, bool active);
+    /// Optional. Host reply for an Auto-IME tap/probe (seq == 0 && field == 0 clears state).
+    void (*on_ime_target)(void *ctx, uint64_t session_token, uint32_t seq, uint32_t field);
+    /// Optional. Host lock screen state and whether remote unlock is allowed.
+    void (*on_lock_state)(void *ctx, uint64_t session_token, bool locked, bool can_unlock);
+    /// Optional. Outcome of a remote unlock request (reason: UNLOCK_*).
+    void (*on_unlock_result)(void *ctx, uint64_t session_token, bool ok, uint8_t reason);
 } RcCallbacks;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 28 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 32 * sizeof(void *), "Unexpected RcCallbacks layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 28 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 32 * sizeof(void *), "Unexpected RcCallbacks layout");
 #endif
 
 void rc_string_free(char *s);
@@ -110,6 +118,10 @@ char *rc_connect(const char *id_hex, int32_t fit_w, int32_t fit_h, int32_t fps, 
                  uint64_t session_token, const char *display_override);
 /// Confirms a presented picture from the requested initial display and releases the input gate.
 bool rc_confirm_initial_display(uint64_t session_token);
+/// Advertises whether this device supports hardware HEVC decoding before connecting.
+void rc_set_hevc_supported(bool supported);
+/// Requests an in-session fallback from HEVC to H.264 on decoder failure.
+bool rc_fallback_to_h264(uint64_t session_token);
 void rc_set_relay_only(bool relay_only);
 void rc_disconnect(void);
 void rc_select_monitor(int32_t index);
@@ -125,6 +137,9 @@ void rc_toggle_host_audio_mute(void);
 void rc_set_audio_options(bool lossless, int32_t channels);
 /// hwnd 0 returns to the entire desktop.
 void rc_focus_window(uint64_t hwnd);
+void rc_move_window_to_monitor(uint64_t hwnd, int32_t monitor);
+void rc_set_monitor_dpi(const char *monitor_id, uint16_t dpi_percent);
+void rc_set_remember_monitor_dpi(const char *id_hex, uint64_t session_token, bool enabled);
 /// One-shot raise on the matching session; its monitor reports do not update the saved display.
 void rc_focus_window_for_preview(uint64_t session_token, uint64_t hwnd);
 /// Resume normal preference tracking after a same-capture raise has been confirmed.
@@ -135,6 +150,8 @@ void rc_close_virtual_display(const char *id);
 void rc_install_virtual_display_driver(void);
 void rc_set_privacy_screen(bool on);
 void rc_set_auto_privacy(const char *id_hex, bool on);
+void rc_set_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
+void rc_send_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
 void rc_request_keyframe(void);
 void rc_set_quality(int32_t fit_w, int32_t fit_h, int32_t short_side, int32_t fps, int32_t kbps, bool yuv444,
                     bool auto_fps);
@@ -144,12 +161,15 @@ void rc_send_mouse_move(int32_t x, int32_t y);
 void rc_send_mouse_delta(int32_t dx, int32_t dy);
 /// button: 0 left, 1 right, 2 middle, 3/4 side.
 void rc_send_mouse_button(int32_t button, bool down);
+void rc_ime_tap_up(uint64_t session_token, uint32_t seq);
+void rc_ime_probe(uint64_t session_token, uint32_t seq, float x, float y);
 void rc_send_pen(int32_t phase, int32_t x, int32_t y, int32_t pressure, int32_t tilt_x, int32_t tilt_y, int32_t flags);
 /// delta: 120 per notch, positive = up (or right when horizontal).
 void rc_send_wheel(int32_t delta, bool horizontal);
 /// scan: PC set 1 scan code, 0xE0xx for extended keys.
 void rc_send_key(int32_t scan, bool down);
 void rc_send_text(const char *text);
+void rc_send_unlock(const char *secret, bool is_pin, bool auto_unlock);
 void rc_release_all(void);
 /// Sends local clipboard data to the host (format: 1 = UTF-8 text, 2 = PNG image).
 void rc_send_clipboard(uint8_t format, const uint8_t *data, size_t len);

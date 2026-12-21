@@ -15,6 +15,8 @@ struct SessionView: View {
     @StateObject private var screen = ScreenController()
     @StateObject private var modifiers = KeyModifiers()
     @State private var keyBarOpen = false
+    @State private var keyBarSystemKeyboard = false
+    @State private var keyBarAutoOpened = false
     @State private var toolbarDimmed = false
     @State private var dimWork: DispatchWorkItem?
     @State private var lastToolbarWake: TimeInterval = 0
@@ -35,7 +37,7 @@ struct SessionView: View {
                     active: model.layer == .fullscreen,
                     topCoveredInset: keyBarOpen && isStreaming ? max(0, topControlsBottom - geo.frame(in: .global).minY) : 0,
                     keyboardFrame: keyBarOpen && isStreaming ? keyboardFrame : nil,
-                    onToggleKeyboard: { toggleKeyBar() },
+                    onToggleKeyboard: { handleThreeFingerKeyboard() },
                     onReleaseModifiers: { modifiers.releaseArmed() },
                     onScreenInteraction: { dimToolbar() },
                     latchedModifier: { scan in modifiers.state(scan) != .off }
@@ -70,8 +72,16 @@ struct SessionView: View {
                             onKeyboard: { toggleKeyBar() }
                         )
                         if keyBarOpen && isStreaming {
-                            KeyBar(model: model, modifiers: modifiers, draft: model.draftBinding(for: model.activeDevice?.id ?? ""), onClose: { closeKeyBar() }, onReleaseFocus: { screen.focusScreen() }, beforeRemoteInput: { screen.flushPendingTap() })
-                                .glassMaterializeTransition(fallback: keyBarFallbackTransition)
+                            KeyBar(
+                                model: model,
+                                modifiers: modifiers,
+                                draft: model.draftBinding(for: model.activeDevice?.id ?? ""),
+                                focused: $keyBarSystemKeyboard,
+                                onClose: { closeKeyBar() },
+                                onReleaseFocus: { screen.focusScreen() },
+                                beforeRemoteInput: { screen.flushPendingTap() }
+                            )
+                            .glassMaterializeTransition(fallback: keyBarFallbackTransition)
                         }
                     }
                 }
@@ -138,7 +148,8 @@ struct SessionView: View {
             model.installInputHooks(
                 owner: hooksOwner,
                 releasedAll: { [weak m = modifiers] in m?.forget() },
-                pictureChange: { [weak s = screen] in s?.cancelInput() }
+                pictureChange: { [weak s = screen] in s?.cancelInput() },
+                autoImeAction: { action in handleAutoImeAction(action) }
             )
             modifiers.beforeChange = { [weak s = screen] in s?.flushPendingTap() }
             wakeToolbar()
@@ -159,6 +170,9 @@ struct SessionView: View {
         .onChange(of: keyBarOpen) { _ in wakeToolbar() }
         .onChange(of: isStreaming) { streaming in
             if !streaming && keyBarOpen { closeKeyBar(restoreFocus: false) }
+        }
+        .onChange(of: model.feedbackPrefs.tapTextAutoIme) { enabled in
+            if !enabled { keyBarAutoOpened = false }
         }
     }
 
@@ -247,13 +261,54 @@ struct SessionView: View {
         if keyBarOpen {
             closeKeyBar()
         } else {
+            keyBarAutoOpened = false
             withAnimation(keyBarAnimation) {
                 keyBarOpen = true
             }
         }
     }
 
+    private func handleThreeFingerKeyboard() {
+        guard isStreaming else { return }
+        if keyBarOpen {
+            closeKeyBar()
+        } else {
+            keyBarAutoOpened = false
+            withAnimation(keyBarAnimation) {
+                keyBarOpen = true
+            }
+            if model.feedbackPrefs.threeFingerAutoIme {
+                keyBarSystemKeyboard = true
+            }
+        }
+    }
+
+    private func handleAutoImeAction(_ action: AutoImePolicy.Action) {
+        guard isStreaming, !screen.capturingMouse else { return }
+        switch action {
+        case .openKeyboard:
+            if !keyBarOpen {
+                keyBarAutoOpened = true
+                withAnimation(keyBarAnimation) {
+                    keyBarOpen = true
+                }
+            }
+            keyBarSystemKeyboard = true
+        case .closeKeyboard:
+            keyBarSystemKeyboard = false
+            if keyBarAutoOpened && keyBarOpen {
+                closeKeyBar()
+            } else {
+                keyBarAutoOpened = false
+            }
+        case .none:
+            break
+        }
+    }
+
     private func closeKeyBar(restoreFocus: Bool = true) {
+        keyBarSystemKeyboard = false
+        keyBarAutoOpened = false
         withAnimation(keyBarAnimation) {
             keyBarOpen = false
         }
