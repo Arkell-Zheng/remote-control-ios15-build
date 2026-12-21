@@ -2152,6 +2152,8 @@ impl Actor {
         // Filter after merging: a stale QAD entry can mask a local address.
         let prefixes = netmon_state.interfaces.values().flat_map(|i| i.addrs());
         filter_ipv6_candidates(&mut addrs, prefixes);
+        // Never advertise proxy Fake-IP (198.18.0.0/15) as direct candidates.
+        addrs.retain(|addr, _| !matches!(addr.ip(), IpAddr::V4(v4) if matches!(v4.octets(), [198, 18..=19, ..])));
         let stored_addrs: BTreeSet<DirectAddr> = addrs
             .into_iter()
             .map(|(addr, typ)| DirectAddr { addr, typ })

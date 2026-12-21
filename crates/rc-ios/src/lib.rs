@@ -650,7 +650,10 @@ pub unsafe extern "C" fn rc_diagnose_network(net_info_json: *const c_char, platf
         if platform.is_empty() {
             platform = "iOS".into();
         }
-        let info: AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
+        let mut info: AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
+        if info.platform.is_empty() {
+            info.platform = platform.clone();
+        }
         let report = match get_engine() {
             Some(eng) => retitle_report(eng.diagnose_network(info), &platform),
             None => DoctorReport {

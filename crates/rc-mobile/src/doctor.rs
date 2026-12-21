@@ -43,6 +43,13 @@ pub struct AndroidNetInfo {
     /// Optional UI language (`"zh"` or `"en"`). Uses the app language when empty.
     #[serde(default)]
     pub lang: String,
+    /// Optional platform identifier (`"iOS"`, `"iPadOS"`, or empty/`"Android"`).
+    #[serde(default)]
+    pub platform: String,
+}
+
+fn is_ios(env: &AndroidNetInfo) -> bool {
+    matches!(env.platform.trim().to_ascii_lowercase().as_str(), "ios" | "ipados")
 }
 
 fn is_en(env: &AndroidNetInfo) -> bool {
@@ -220,7 +227,17 @@ fn build_report(
             } else {
                 format!("{transport_label} · 代理/VPN")
             },
-            detail: if en {
+            detail: if is_ios(env) {
+                if en {
+                    format!(
+                        "Proxy Fake-IP detected ({host} -> {ip}); VPN may intercept UDP and break hole-punching. Add relay.n0.iroh.link, easytier.cn (and any self-hosted relay host) to DIRECT / Fake-IP skip rules in your proxy app."
+                    )
+                } else {
+                    format!(
+                        "检测到代理 Fake-IP（{host} → {ip}），VPN 可能接管 UDP 导致打洞失败；请在 Shadowrocket / Surge / Stash 等代理 App 中将 relay.n0.iroh.link、easytier.cn（及自建中转域名）加入直连 / Fake-IP 跳过列表，或切到规则模式"
+                    )
+                }
+            } else if en {
                 format!(
                     "Proxy Fake-IP detected ({host} -> {ip}); VPN may intercept UDP and break hole-punching. Bypass this app in your proxy app's split-tunneling settings."
                 )
@@ -257,12 +274,21 @@ fn build_report(
             } else {
                 format!("{transport_label} · VPN 已开启")
             },
-            detail: tr(
-                en,
-                "检测到系统 VPN 正在运行，可能接管 UDP 流量或增加延迟；最简单零规则解法：在代理 App 的「分应用代理」里把本应用加入绕过列表",
-                "System VPN is active and may intercept UDP or add latency. Bypass this app in your proxy app's split-tunneling list.",
-            )
-            .into(),
+            detail: if is_ios(env) {
+                tr(
+                    en,
+                    "检测到系统 VPN 正在运行，可能接管 UDP 流量或增加延迟；请在代理 App 中切换为规则模式，并将 relay.n0.iroh.link（及自建中转域名）设为 DIRECT，或临时关闭 VPN",
+                    "System VPN is active and may intercept UDP or add latency. Switch your proxy app to Rule mode and set relay.n0.iroh.link (and any self-hosted relay host) to DIRECT, or pause the VPN.",
+                )
+                .into()
+            } else {
+                tr(
+                    en,
+                    "检测到系统 VPN 正在运行，可能接管 UDP 流量或增加延迟；最简单零规则解法：在代理 App 的「分应用代理」里把本应用加入绕过列表",
+                    "System VPN is active and may intercept UDP or add latency. Bypass this app in your proxy app's split-tunneling list.",
+                )
+                .into()
+            },
         });
     } else {
         let ip_hint = match (env.local_v4.first(), !env.local_v6.is_empty()) {
@@ -1020,6 +1046,7 @@ mod tests {
             android_version: "14".into(),
             app_version: "0.9.5".into(),
             lang: String::new(),
+            platform: String::new(),
         }
     }
 
@@ -1200,6 +1227,29 @@ mod tests {
         let relay = rep.checks.iter().find(|c| c.id == "relay-own-0").unwrap();
         assert_eq!(relay.level, Level::Error);
         assert!(relay.detail.contains("502"));
+    }
+
+    #[test]
+    fn ios_vpn_and_fake_ip_use_domain_rules_instead_of_android_split_tunnel() {
+        let mut env = sample_env("wifi");
+        env.platform = "iOS".into();
+        env.has_vpn = true;
+        let rep = build_report(&env, None, None, &[], &PublicRelaySummary::default(), false, 100);
+        let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
+        assert_eq!(net.level, Level::Warn);
+        assert!(net.detail.contains("DIRECT"));
+        assert!(!net.detail.contains("分应用代理"));
+
+        let fake = DnsAnomaly::FakeIp {
+            host: "relay.n0.iroh.link".into(),
+            ip: Ipv4Addr::new(198, 18, 0, 10),
+        };
+        let rep_fake =
+            build_report(&env, Some(&fake), None, &[], &PublicRelaySummary::default(), false, 100);
+        let net_fake = rep_fake.checks.iter().find(|c| c.id == "network").unwrap();
+        assert_eq!(net_fake.level, Level::Warn);
+        assert!(net_fake.detail.contains("relay.n0.iroh.link"));
+        assert!(!net_fake.detail.contains("分应用代理"));
     }
 
     #[test]

@@ -334,13 +334,25 @@ internal fun FullscreenTapRippleOverlay(
 
 /** Live FPS + RTT badge (never intercepts touch). Reads [liveStats] here so its 4 Hz updates recompose only the badge. */
 @Composable
-internal fun StatsHudBadge(liveStats: State<LiveStats>, modifier: Modifier = Modifier) {
+internal fun StatsHudBadge(
+    liveStats: State<LiveStats>,
+    modifier: Modifier = Modifier,
+    vpnActive: Boolean = false,
+) {
     val stats = liveStats.value
+    val vpnDegraded = vpnActive && (
+        stats.pathKind == "public" ||
+            (stats.pathKind == "relay" && stats.rttMs >= 150)
+        )
     val hudText = buildString {
         if (stats.fps > 0) append("${stats.fps} fps")
         if (stats.rttMs > 0) {
             if (isNotEmpty()) append(" · ")
             append("${stats.rttMs} ms")
+        }
+        if (vpnDegraded) {
+            if (isNotEmpty()) append(" · ")
+            append("VPN")
         }
     }
     if (hudText.isEmpty()) return
@@ -355,7 +367,7 @@ internal fun StatsHudBadge(liveStats: State<LiveStats>, modifier: Modifier = Mod
     ) {
         Text(
             text = hudText,
-            color = Color(0xE6FFFFFF),
+            color = if (vpnDegraded) Color(0xFFFFD60A) else Color(0xE6FFFFFF),
             style = TextStyle(
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,

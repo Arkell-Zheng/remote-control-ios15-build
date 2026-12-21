@@ -444,6 +444,22 @@ private fun ControlCenterRootPage(
                 maxLines = 1,
             )
         }
+        val showVpnHint = state.proxyVpnActive && (
+            state.sessionPhase == SessionPhase.Paused ||
+                stats.pathKind == "public" ||
+                (stats.pathKind == "relay" && stats.rttMs >= 150)
+            )
+        if (showVpnHint) {
+            Text(
+                text = s.fsVpnDegradeHint,
+                color = Color(0xFFFFD60A),
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 7.dp),
+            )
+        }
         P2MenuSep(verticalPadding = 0.dp)
         Spacer(modifier = Modifier.height(7.dp))
 

@@ -452,6 +452,12 @@ private struct SessionOptionsReadout: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("\(Int(streamSize.width))×\(Int(streamSize.height))")
             Text(metricsLine)
+            if telemetry.isVpnDegraded {
+                Text("检测到系统 VPN，请在代理 App 中将中转域名设为 DIRECT 或切到规则模式")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .monospacedDigit()
         .foregroundStyle(.secondary)
