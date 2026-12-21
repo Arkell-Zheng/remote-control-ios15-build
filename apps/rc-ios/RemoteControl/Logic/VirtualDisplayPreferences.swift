@@ -20,6 +20,16 @@ struct VirtualDisplayPreferences: Decodable, Equatable {
 
     init() {}
 
+    var requiresPhysicalPrivacyOnConnect: Bool { autoPrivacy && !privacyOverlay }
+
+    func canEnableAutoPrivacy(hostMac: Bool, driver: VirtualDisplayDriverStatus) -> Bool {
+        hostMac || privacyOverlay || driver == .installed
+    }
+
+    func canSelectPhysicalPrivacy(driver: VirtualDisplayDriverStatus) -> Bool {
+        !autoPrivacy || driver == .installed
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         lastDisplayID = try c.decodeIfPresent(String.self, forKey: .lastDisplayID) ?? ""

@@ -519,6 +519,13 @@ struct HubDesktopTile: View {
                 Label("重新连接", systemImage: "arrow.clockwise")
             }
             .glassButtonStyle(prominent: true)
+            if model.canRetryPrivacyWithOverlay {
+                Button(action: model.retryPrivacyWithOverlay) {
+                    Label(model.tr("改用黑屏遮罩并重试", "Retry with Black Overlay"), systemImage: "eye.slash")
+                }
+                .glassButtonStyle()
+                .accessibilityHint(model.tr("保留自动隐私，改用黑屏遮罩代替物理熄屏。", "Keep auto-privacy enabled and use an overlay instead of turning off the displays."))
+            }
         case .idle:
             EmptyView()
         }

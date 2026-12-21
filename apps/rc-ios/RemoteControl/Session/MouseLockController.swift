@@ -24,9 +24,13 @@ final class MouseLockController: UIViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
+    var escapeHeld: Bool { escapeHold != nil }
+
     func endEscapeHold() {
-        escapeHold?.cancel()
+        guard let work = escapeHold else { return }
+        work.cancel()
         escapeHold = nil
+        if requesting { screen?.scheduleMouseLockSync() }
     }
 
     init(
@@ -128,6 +132,7 @@ final class MouseLockController: UIViewController {
         dismiss(animated: false) { [weak screen] in
             guard screen?.canCaptureMouse == true else { return }
             _ = screen?.becomeFirstResponder()
+            screen?.scheduleMouseLockSync()
         }
     }
 

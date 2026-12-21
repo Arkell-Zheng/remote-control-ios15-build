@@ -40,6 +40,18 @@ final class SessionIsolationRegressionTests: XCTestCase {
         XCTAssertTrue(gate.awaitsFreshPicture)
     }
 
+    func testDelayedShortcutFocusIsNotAManualDisplaySwitch() throws {
+        var gate = MonitorSwitchGate()
+        let screen = try monitor("A", index: 0)
+        gate.requestFocus(screen, liveDisplay: screen, fromShortcut: true)
+        XCTAssertEqual(gate.focusReport(screen, captureChanged: true), .reconnect)
+        XCTAssertTrue(gate.shortcutFocus)
+        gate.reset()
+        XCTAssertFalse(gate.shortcutFocus)
+        gate.requestFocus(screen)
+        XCTAssertFalse(gate.shortcutFocus)
+    }
+
     func testLiveFocusKeepsOnlyAnUnchangedCapture() throws {
         var gate = MonitorSwitchGate()
         let a = try monitor("A", index: 0)

@@ -507,6 +507,11 @@ jobs:
           cd apps/rc-ios
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
 
+      - name: Install protobuf compiler for EasyTier
+        run: |
+          command -v protoc >/dev/null || brew install protobuf
+          protoc --version
+
       - name: Checkout EasyTier core
         uses: actions/checkout@v4
         with:

@@ -26,6 +26,30 @@ final class ShortcutWorkspaceTests: XCTestCase {
         XCTAssertNotEqual(catalog.computers[0].link, original)
     }
 
+    func testSuccessfulPreviewRestoreUpdatesRecentComputerWithoutInventingMembership() throws {
+        var catalog = ShortcutCatalog()
+        try catalog.reconcile([makeDevice("a"), makeDevice("b")])
+        let a = catalog.computers[0].link, b = catalog.computers[1].link
+        let preview = ShortcutWorkspace(display: "A", fullscreen: false, windowFingerprint: "window")
+        catalog.remember(preview, for: a)
+        catalog.remember(ShortcutWorkspace(display: "B", fullscreen: true, windowFingerprint: nil), for: b)
+        XCTAssertEqual(catalog.recent, b)
+        catalog.remember(preview, for: a)
+        XCTAssertEqual(catalog.recent, a)
+        catalog.remember(preview, for: UUID())
+        XCTAssertEqual(catalog.recent, a)
+        XCTAssertEqual(catalog.computers.count, 2)
+    }
+
+    func testShortcutCannotReconnectBeforePrivacyConfirmationOrWhileProtected() {
+        XCTAssertFalse(ShortcutWorkspace.canReconnect(privacyReported: false, privacyActive: false, pendingPrivacy: nil))
+        XCTAssertFalse(ShortcutWorkspace.canReconnect(privacyReported: true, privacyActive: true, pendingPrivacy: nil))
+        for pending in [true, false] {
+            XCTAssertFalse(ShortcutWorkspace.canReconnect(privacyReported: true, privacyActive: false, pendingPrivacy: pending))
+        }
+        XCTAssertTrue(ShortcutWorkspace.canReconnect(privacyReported: true, privacyActive: false, pendingPrivacy: nil))
+    }
+
     func testSpotlightRoutesAreOpaqueAndStrict() {
         let link = UUID()
         for restore in [true, false] {

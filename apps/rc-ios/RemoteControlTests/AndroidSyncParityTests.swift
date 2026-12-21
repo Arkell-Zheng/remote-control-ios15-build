@@ -44,6 +44,23 @@ final class AndroidSyncParityTests: XCTestCase {
         XCTAssertEqual(physicalPref.monitorDpi["v1"], 150)
     }
 
+    func testAutoPrivacyCannotRequireAnUnavailableDriver() {
+        var pref = VirtualDisplayPreferences()
+        XCTAssertTrue(pref.canEnableAutoPrivacy(hostMac: false, driver: .failed))
+        pref.privacyOverlay = false
+        for status in [VirtualDisplayDriverStatus.notInstalled, .installing, .failed] {
+            XCTAssertFalse(pref.canEnableAutoPrivacy(hostMac: false, driver: status))
+            XCTAssertTrue(pref.canEnableAutoPrivacy(hostMac: true, driver: status))
+        }
+        XCTAssertTrue(pref.canEnableAutoPrivacy(hostMac: false, driver: .installed))
+        pref.autoPrivacy = true
+        XCTAssertTrue(pref.requiresPhysicalPrivacyOnConnect)
+        pref.privacyOverlay = true
+        XCTAssertFalse(pref.requiresPhysicalPrivacyOnConnect)
+        XCTAssertFalse(pref.canSelectPhysicalPrivacy(driver: .failed))
+        XCTAssertTrue(pref.canSelectPhysicalPrivacy(driver: .installed))
+    }
+
     func testHubStageFitMatchesWhenAspectMatchesAndInsetsWhenMismatched() {
         let matched = HubStageFit.compute(fw: 320, fh: 180, pw: 1920, ph: 1080, outerR: 12)
         XCTAssertFalse(matched.hasStage)

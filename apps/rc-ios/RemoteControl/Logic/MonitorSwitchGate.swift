@@ -21,8 +21,11 @@ struct MonitorSwitchGate {
     var isPending: Bool { step != nil }
 
     private(set) var keepsLivePreview = false
+    private(set) var shortcutFocus = false
 
-    mutating func requestFocus(_ monitor: MonitorInfo, liveDisplay: MonitorInfo? = nil) {
+    mutating func requestFocus(_ monitor: MonitorInfo, liveDisplay: MonitorInfo? = nil, fromShortcut: Bool = false) {
+        // A late focus acknowledgement must not become a manual reconnect after cancellation.
+        shortcutFocus = fromShortcut
         keepsLivePreview = liveDisplay.map { Target(monitor).matches($0) } ?? false
         target = Target(monitor)
         step = .waitingForFocus
@@ -41,6 +44,7 @@ struct MonitorSwitchGate {
     mutating func requestFreshConnection(_ monitor: MonitorInfo) {
         target = Target(monitor)
         keepsLivePreview = false
+        shortcutFocus = false
         step = .waitingForDisplay
     }
 
@@ -60,6 +64,7 @@ struct MonitorSwitchGate {
     mutating func reset() {
         target = nil
         keepsLivePreview = false
+        shortcutFocus = false
         step = nil
     }
 }

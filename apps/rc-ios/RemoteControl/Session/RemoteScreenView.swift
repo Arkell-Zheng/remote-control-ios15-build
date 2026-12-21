@@ -149,7 +149,7 @@ final class RemoteScreenView: UIView {
             guard let model, model.matchesSessionToken(token), self.canCaptureMouse else { return }
             let action = self.autoMouseLock.onHostRelativeMouse(
                 active: model.remoteRelativeMouse, canAutoLock: self.mouseLock == nil && self.canAutoCaptureMouse,
-                cursorVisible: model.cursorVisible
+                cursorVisible: model.cursorVisible, escapeHeld: self.mouseLock?.escapeHeld == true
             )
             switch action {
             case .startAutoLock:

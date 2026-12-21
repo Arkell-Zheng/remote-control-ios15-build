@@ -86,11 +86,35 @@ enum RemoteControlSpotlight {
     // A batch is serialized with the next one. A forget during an initial rebuild must win.
     private static var running = false
     private static var latest: [ShortcutComputerRecord]?
+    private static var retryCount = 0
+    private static var retryWork: DispatchWorkItem?
 
     static func update(_ computers: [ShortcutComputerRecord]) {
         latest = computers
+        retryCount = 0
+        retryWork?.cancel()
+        retryWork = nil
         guard !running else { return }
         drain()
+    }
+
+    static func retryIfNeeded() {
+        guard !running, let latest else { return }
+        update(latest)
+    }
+
+    private static func finish(_ computers: [ShortcutComputerRecord], failed: Bool) {
+        running = false
+        // A newer snapshot (especially a forget) always supersedes the failed batch.
+        if latest != nil { drain(); return }
+        guard failed else { return }
+        latest = computers
+        guard retryCount < 3 else { return }
+        let delay = 1 << retryCount
+        retryCount += 1
+        let work = DispatchWorkItem { drain() }
+        retryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: work)
     }
 
     private static func drain() {
@@ -109,10 +133,12 @@ enum RemoteControlSpotlight {
         }
         index.deleteSearchableItems(withDomainIdentifiers: [domain]) { error in
             guard error == nil, !items.isEmpty else {
-                DispatchQueue.main.async { drain() }
+                DispatchQueue.main.async { finish(computers, failed: error != nil) }
                 return
             }
-            index.indexSearchableItems(items) { _ in DispatchQueue.main.async { drain() } }
+            index.indexSearchableItems(items) { error in
+                DispatchQueue.main.async { finish(computers, failed: error != nil) }
+            }
         }
     }
 }

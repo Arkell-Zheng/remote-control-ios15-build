@@ -11,7 +11,8 @@ import UIKit
 final class NetworkMonitor {
     /// Main queue, once per settled change.
     var onChange: @MainActor () -> Void = {}
-    /// Main queue, every update: the latest path for the network check.
+    /// The initial path is not a network change but still determines session VPN warnings.
+    var onVpnRoute: @MainActor (_ active: Bool, _ usesDefaultRoute: Bool?) -> Void = { _, _ in }
     private(set) var lastPath: NWPath?
 
     private let monitor = NWPathMonitor()
@@ -31,6 +32,8 @@ final class NetworkMonitor {
 
     private func update(_ path: NWPath) {
         lastPath = path
+        let vpn = path.status == .satisfied && NetEnvCollector.vpnActive()
+        onVpnRoute(vpn, NetEnvCollector.vpnDefaultRoute(for: path, hasVpn: vpn))
         let key = Self.key(path)
         // The first update describes the network the app started on: nothing changed yet.
         guard let previous = lastKey else {

@@ -31,6 +31,10 @@ struct ShortcutWorkspace: Codable, Equatable {
         return matches.first
     }
 
+    static func canReconnect(privacyReported: Bool, privacyActive: Bool, pendingPrivacy: Bool?) -> Bool {
+        privacyReported && !privacyActive && pendingPrivacy == nil
+    }
+
     static func monitor(_ id: String, in monitors: [MonitorInfo]) -> MonitorInfo? {
         guard !id.isEmpty else { return nil }
         let matches = monitors.filter { $0.displayID == id && !$0.displayID.isEmpty }
@@ -58,6 +62,12 @@ struct ShortcutCatalog: Codable, Equatable {
         }
         computers = next.sorted { $0.host < $1.host }
         if !computers.contains(where: { $0.link == recent }) { recent = nil }
+    }
+
+    mutating func remember(_ workspace: ShortcutWorkspace, for link: UUID) {
+        guard let index = computers.firstIndex(where: { $0.link == link }) else { return }
+        computers[index].workspace = workspace
+        recent = link
     }
 
     static let defaultsKey = "remembered-computer-shortcuts.v1"

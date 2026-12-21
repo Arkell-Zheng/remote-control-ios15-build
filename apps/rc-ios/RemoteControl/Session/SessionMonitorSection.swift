@@ -8,6 +8,7 @@ struct SessionMonitorSection: View {
     let onCreate: () -> Void
 
     @State private var pendingRemoval: MonitorInfo?
+    @State private var showPrivacyDriverHint = false
 
     private var activeDpiMonitor: MonitorInfo? {
         model.monitors.first { $0.index == model.currentMonitor && $0.supportsDpiScaling }
@@ -132,6 +133,10 @@ struct SessionMonitorSection: View {
                         overlayTitle: model.tr("黑屏遮罩", "Black Overlay"),
                         physicalTitle: model.tr("物理熄屏", "Physical Off"),
                         onSelect: { overlay in
+                            if !overlay && !model.vdisplayPreferences.canSelectPhysicalPrivacy(driver: model.vdriverStatus) {
+                                showPrivacyDriverHint = true
+                                return
+                            }
                             playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                             model.setPrivacyOverlay(overlay)
                         }
@@ -153,7 +158,8 @@ struct SessionMonitorSection: View {
             ) {
                 Label(model.tr("连接时自动开启隐私屏", "Auto-Enable Privacy Screen on Connect"), systemImage: "lock.display")
             }
-            .disabled(!model.privacyAllowed)
+            .disabled(!model.privacyAllowed || (!model.vdisplayPreferences.autoPrivacy &&
+                !model.vdisplayPreferences.canEnableAutoPrivacy(hostMac: model.hostMac, driver: model.vdriverStatus)))
 
             Toggle(
                 isOn: Binding(
@@ -182,6 +188,12 @@ struct SessionMonitorSection: View {
             Text(model.tr("隐私与安全", "Privacy & Security"))
         } footer: {
             Text(privacySectionFooter)
+        }
+        .alert(model.tr("物理熄屏需要虚拟显示驱动", "Physical Screen-Off Requires a Driver"), isPresented: $showPrivacyDriverHint) {
+            Button(model.tr("好", "OK"), role: .cancel) {}
+        } message: {
+            Text(model.tr("请先在电脑上安装虚拟显示驱动，或继续使用黑屏遮罩。已保留自动隐私设置。",
+                          "Install the virtual display driver on the computer or keep using Black Overlay. Auto-privacy has not changed."))
         }
         .confirmationDialog("关闭虚拟屏", isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible, presenting: pendingRemoval) { monitor in
             Button("关闭 \(monitor.title)", role: .destructive) {

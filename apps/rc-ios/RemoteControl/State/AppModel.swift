@@ -33,10 +33,11 @@ struct LiveStats: Equatable {
 final class SessionTelemetry: ObservableObject {
     @Published var stats = LiveStats()
     @Published var vpnActive = false
+    @Published var vpnDefaultRoute: Bool?
 
     /// Active VPN while the session is stuck waiting for direct or on high-latency relay.
     var isVpnDegraded: Bool {
-        VpnRouteClassifier.shouldWarnInSession(vpnActive: vpnActive, path: stats.pathKind, rttMs: stats.rttMs)
+        VpnRouteClassifier.shouldWarnInSession(vpnActive: vpnActive, defaultRoute: vpnDefaultRoute, path: stats.pathKind, rttMs: stats.rttMs)
     }
 }
 
@@ -80,6 +81,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var privacyAllowed = false
     @Published private(set) var privacyPhysical = false
     @Published private(set) var pendingPrivacy: Bool?
+    @Published private(set) var canRetryPrivacyWithOverlay = false
+    private var privacyReported = false
     @Published private(set) var remoteLocked = false
     @Published private(set) var remoteCanUnlock = false
     @Published private(set) var remoteRelativeMouse = false
@@ -199,6 +202,7 @@ final class AppModel: ObservableObject {
     private var queuedShortcut: ShortcutLaunchRequest?
     private var activeShortcut: ShortcutLaunchRequest?
     private var shortcutTimeout: DispatchWorkItem?
+    private var shortcutSnapshotTimeout: DispatchWorkItem?
     private var shortcutHasWindows = false
     private var shortcutLiveDisplayID: String?
     private var shortcutSelectedDisplay = false
@@ -317,7 +321,11 @@ final class AppModel: ObservableObject {
             self.io.async { _ = self.bridge.fallbackToH264(sessionToken: token) }
         }
         networkMonitor.onChange = { [weak self] in self?.networkChanged() }
-        telemetry.vpnActive = NetEnvCollector.vpnActive()
+        networkMonitor.onVpnRoute = { [weak self] active, route in
+            guard let telemetry = self?.telemetry else { return }
+            if telemetry.vpnActive != active { telemetry.vpnActive = active }
+            if telemetry.vpnDefaultRoute != route { telemetry.vpnDefaultRoute = route }
+        }
         clipboardBridge.onPasteboardChanged = { [weak self] in self?.autoPushLocalClipboardIfNeeded() }
     }
 
@@ -329,7 +337,12 @@ final class AppModel: ObservableObject {
 
     func setShortcutForeground(_ active: Bool) {
         shortcutForeground = active
-        if active { advanceShortcut() } else if activeShortcut != nil { cancelShortcut() }
+        if active {
+            RemoteControlSpotlight.retryIfNeeded()
+            advanceShortcut()
+        } else if activeShortcut != nil {
+            cancelShortcut()
+        }
     }
 
     func enqueueShortcutLaunch(_ request: ShortcutLaunchRequest) {
@@ -351,6 +364,8 @@ final class AppModel: ObservableObject {
         shortcutRaisedWindow = false
         shortcutTimeout?.cancel()
         shortcutTimeout = nil
+        shortcutSnapshotTimeout?.cancel()
+        shortcutSnapshotTimeout = nil
         if let message { showToast(message) }
     }
 
@@ -389,15 +404,28 @@ final class AppModel: ObservableObject {
         let link = shortcutCatalog.computers[i].link
         let fingerprint: String?
         if let w = activeWindow {
-            guard w.monitor == m.index, let fresh = streamWindowList.first(where: { $0 == w }),
+            guard shortcutHasWindows, w.monitor == m.index, let fresh = streamWindowList.first(where: { $0 == w }),
                   let key = ShortcutWorkspace.fingerprint(fresh, link: link) else { return }
             fingerprint = key
         } else { fingerprint = nil }
         let workspace = ShortcutWorkspace(display: m.displayID, fullscreen: layer == .fullscreen, windowFingerprint: fingerprint)
         guard shortcutCatalog.recent != link || shortcutCatalog.computers[i].workspace != workspace else { return }
-        shortcutCatalog.computers[i].workspace = workspace
-        shortcutCatalog.recent = link
+        shortcutCatalog.remember(workspace, for: link)
         shortcutCatalog.save()
+    }
+
+    private func requestShortcutWindowSnapshot() {
+        guard shortcutSnapshotTimeout == nil else { return }
+        let token = sessionGeneration
+        io.async { self.bridge.setWatchWindows(WindowWatchMode.full.rawValue) }
+        // Older hosts may not resend an unchanged list. Never focus a cached handle.
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.matchesSessionToken(token), self.activeShortcut != nil, !self.shortcutHasWindows else { return }
+            self.cancelShortcut(self.tr("未收到最新窗口列表，已保留预览。请手动选择窗口。",
+                                        "No fresh window list. Select a window in the preview."))
+        }
+        shortcutSnapshotTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: timeout)
     }
 
     private func advanceShortcut() {
@@ -436,13 +464,17 @@ final class AppModel: ObservableObject {
         let id = saved?.display ?? record.defaultDisplay ?? monitors.first(where: { $0.primary })?.displayID ?? ""
         guard let target = ShortcutWorkspace.monitor(id, in: monitors) else { cancelShortcut(tr("原显示器不可用，已保留当前预览。", "Display unavailable. Staying in preview.")); return }
         if target.displayID != liveID {
+            if !privacyReported && pendingPrivacy == nil && !privacyScreen { return }
             guard !shortcutSelectedDisplay else { cancelShortcut(tr("显示器已改变，请手动选择。", "Display changed. Select it manually.")); return }
             shortcutSelectedDisplay = true
             reconnectForDisplay(target)
             return
         }
         if let saved, saved.windowFingerprint != nil {
-            guard shortcutHasWindows else { return }
+            guard shortcutHasWindows else {
+                requestShortcutWindowSnapshot()
+                return
+            }
             guard let w = saved.match(in: streamWindowList, link: record.link, monitor: currentMonitor) else {
                 cancelShortcut(tr("未找到唯一匹配的窗口，已保留电脑预览。", "No unique window match. Staying in preview.")); return
             }
@@ -453,13 +485,15 @@ final class AppModel: ObservableObject {
                 return
             }
             cancelShortcut()
-            if saved.fullscreen { focusWindow(w) }
+            if saved.fullscreen { focusWindow(w) } else { rememberWorkspace() }
         } else {
             cancelShortcut()
             if saved?.fullscreen != false {
                 enterFullscreen()
             } else if activeWindow != nil {
                 selectMonitor(target.index)
+            } else {
+                rememberWorkspace()
             }
         }
     }
@@ -611,7 +645,6 @@ final class AppModel: ObservableObject {
             return
         }
         let lan = refreshLanSnapshot()
-        telemetry.vpnActive = NetEnvCollector.vpnActive()
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
@@ -623,7 +656,6 @@ final class AppModel: ObservableObject {
     private func networkChanged() {
         // Empty too: the old Wi-Fi's addresses are no use on cellular.
         let lan = refreshLanSnapshot()
-        telemetry.vpnActive = NetEnvCollector.vpnActive()
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
@@ -682,6 +714,11 @@ final class AppModel: ObservableObject {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
             self.bridge.onForeground()
+        }
+        if wasBackground && layer == .hub && sessionIsAlive {
+            // Re-subscribe even for a short suspension (the host may not have polled while away).
+            shortcutHasWindows = false
+            io.async { self.bridge.setWatchWindows(WindowWatchMode.full.rawValue) }
         }
         if inSession && sessionIsAlive && wasBackground && monitorSwitch.awaitsFreshPicture {
             armMonitorSwitchTimeout(seconds: 15)
@@ -972,6 +1009,7 @@ final class AppModel: ObservableObject {
     private func connect(_ device: DeviceItem, initialDisplay: MonitorInfo?, window: RunningWindowItem? = nil,
                          retryingFirstFrame: Bool = false) {
         if !retryingFirstFrame { firstFrameDeadline = FirstFrameDeadline() }
+        canRetryPrivacyWithOverlay = false
         pictureInPicture.cancel()
         let targetLayer: AppLayer = initialDisplay == nil ? .hub : layer
         let watchMode: WindowWatchMode = targetLayer == .hub ? .full : (window == nil ? .off : .list)
@@ -982,6 +1020,8 @@ final class AppModel: ObservableObject {
         resetMonitorSwitch()
         if let initialDisplay { monitorSwitch.requestFreshConnection(initialDisplay) }
         hasReportedMonitors = false
+        shortcutSnapshotTimeout?.cancel()
+        shortcutSnapshotTimeout = nil
         shortcutHasWindows = false
         shortcutLiveDisplayID = nil
         localAudioVolume = LocalAudioVolume()
@@ -1047,6 +1087,25 @@ final class AppModel: ObservableObject {
         if let d = activeDevice { connect(d) }
     }
 
+    /// Explicit user action only: never retry an auto-private connection in the clear.
+    func retryPrivacyWithOverlay() {
+        guard canRetryPrivacyWithOverlay, !sessionIsAlive, let device = activeDevice else { return }
+        let token = sessionGeneration
+        canRetryPrivacyWithOverlay = false
+        io.async {
+            let changed = self.bridge.retryPrivacyWithOverlay(id: device.id)
+            DispatchQueue.main.async {
+                guard self.sessionGeneration == token, self.activeDevice?.id == device.id, !self.sessionIsAlive else { return }
+                if changed {
+                    self.connect(device)
+                } else {
+                    self.canRetryPrivacyWithOverlay = true
+                    self.showToast(self.tr("未能切换隐私方式，请稍后重试。", "Could not change privacy mode. Try again shortly."))
+                }
+            }
+        }
+    }
+
     private static func controllerScreenSpec() -> VirtualDisplaySpec {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
@@ -1063,6 +1122,7 @@ final class AppModel: ObservableObject {
     func disconnect() {
         pictureInPicture.cancel()
         cancelShortcut()
+        canRetryPrivacyWithOverlay = false
         sessionGeneration += 1
         sessionDrafts.removeAll()
         localAudioVolume = LocalAudioVolume()
@@ -1168,7 +1228,7 @@ final class AppModel: ObservableObject {
         onPictureChange()
         let liveDisplay = hasFirstFrame && !hasBlockingHint && !previewNeedsFreshCapture
             ? monitors.first(where: { $0.index == currentMonitor }) : nil
-        monitorSwitch.requestFocus(target, liveDisplay: liveDisplay)
+        monitorSwitch.requestFocus(target, liveDisplay: liveDisplay, fromShortcut: fromShortcut)
         if !monitorSwitch.keepsLivePreview {
             hasFirstFrame = false
             hostCursor.update(nil)
@@ -1248,6 +1308,15 @@ final class AppModel: ObservableObject {
     /// Start capture on the selected display of a fresh connection with a new callback token.
     private func reconnectForDisplay(_ target: MonitorInfo, window: RunningWindowItem? = nil) {
         guard let device = activeDevice, !target.displayID.isEmpty else { return }
+        if activeShortcut != nil && !ShortcutWorkspace.canReconnect(
+            privacyReported: privacyReported, privacyActive: privacyScreen, pendingPrivacy: pendingPrivacy
+        ) {
+            let reason = tr("为保护隐私，快捷指令未重连切屏。请确认隐私屏已关闭后再试。",
+                            "To preserve privacy, the shortcut did not reconnect. Confirm Privacy Screen is off before switching displays.")
+            cancelShortcut(reason)
+            if monitorSwitch.step == .waitingForFocus { recoverPreviewAfterFocusFailure(reason) }
+            return
+        }
         releaseAllInput()
         onPictureChange()
         connect(device, initialDisplay: target, window: window)
@@ -1542,6 +1611,7 @@ final class AppModel: ObservableObject {
         }
         let want = !privacyScreen
         pendingPrivacy = want
+        privacyReported = false
         vdisplayError = nil
         privacyTimeoutWork?.cancel()
         let generation = sessionGeneration
@@ -1556,12 +1626,14 @@ final class AppModel: ObservableObject {
     }
 
     func setAutoPrivacy(_ on: Bool) {
+        guard !on || vdisplayPreferences.canEnableAutoPrivacy(hostMac: hostMac, driver: vdriverStatus) else { return }
         guard privacyAllowed, let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.autoPrivacy != on else { return }
         vdisplayPreferences.autoPrivacy = on
         io.async { self.bridge.setAutoPrivacy(id: id, on: on) }
     }
 
     func setPrivacyOverlay(_ overlay: Bool) {
+        guard overlay || vdisplayPreferences.canSelectPhysicalPrivacy(driver: vdriverStatus) else { return }
         guard !hostMac, privacyAllowed, !privacyScreen, pendingPrivacy == nil, let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.privacyOverlay != overlay else { return }
         vdisplayPreferences.privacyOverlay = overlay
         io.async { self.bridge.setPrivacyOverlay(id: id, overlay: overlay) }
@@ -1640,6 +1712,7 @@ final class AppModel: ObservableObject {
 
     func setSessionSheetPresented(_ presented: Bool) {
         sessionSheetPresented = presented
+        if presented { cancelShortcut() }
         if !presented { maybeOpenNoDisplayPrompt() }
     }
 
@@ -1655,6 +1728,7 @@ final class AppModel: ObservableObject {
         autoDisplayPromptHandled = false
         privacyTimeoutWork?.cancel()
         privacyTimeoutWork = nil
+        privacyReported = false
         privacyScreen = false
         privacyAllowed = false
         privacyPhysical = false
@@ -1840,6 +1914,14 @@ final class AppModel: ObservableObject {
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.sessionGeneration == generation, self.waitingForFirstFrame else { return }
             self.firstFrameTimeout = nil
+            // A failed focus or cancelled shortcut can still leave a frame timer armed.
+            // Redialling tears down the current host's privacy screen.
+            let needsConfirmation = self.activeShortcut != nil || self.previewNeedsFreshCapture || self.vdisplayPreferences.autoPrivacy
+            if self.privacyScreen || self.pendingPrivacy != nil || (needsConfirmation && !self.privacyReported) {
+                self.cancelShortcut(self.tr("隐私屏已开启或状态未确认，未自动重连。", "Privacy is active or unknown. Automatic reconnect skipped."))
+                self.bridge.requestKeyframe()
+                return
+            }
             if let device = self.activeDevice, self.firstFrameDeadline.takeRetry() {
                 let targetDisplay: MonitorInfo? = self.layer == .fullscreen
                     ? self.monitors.first(where: { $0.index == self.currentMonitor })
@@ -1912,6 +1994,7 @@ final class AppModel: ObservableObject {
             hostCursor.update(nil)
         }
         if redialing {
+            privacyReported = false
             shortcutLiveDisplayID = nil
             shortcutHasWindows = false
             cancelShortcut()
@@ -1940,6 +2023,9 @@ final class AppModel: ObservableObject {
             sessionMessage = Self.forThisDevice(message)
         }
         if p == .disconnected || p == .error {
+            if hasVdisplayPreferences {
+                canRetryPrivacyWithOverlay = !hostMac && vdisplayPreferences.requiresPhysicalPrivacyOnConnect
+            }
             cancelShortcut()
             resetMonitorSwitch()
             audioPlayer.reset(sessionToken: 0)
@@ -2021,7 +2107,14 @@ final class AppModel: ObservableObject {
                 io.async { self.bridge.finishLivePreviewFocus(sessionToken: token) }
                 resetMonitorSwitch()
             case .reconnect:
-                if let selected { reconnectForDisplay(selected, window: activeWindow) }
+                // Shortcuts only focus a window on the verified live display. A changed
+                // capture invalidates that match, even if the shortcut has since ended.
+                if monitorSwitch.shortcutFocus {
+                    cancelShortcut()
+                    recoverPreviewAfterFocusFailure(tr("画面已改变，请重新选择窗口。", "Capture changed. Select the window again."))
+                } else if let selected {
+                    reconnectForDisplay(selected, window: activeWindow)
+                }
             case .wait:
                 if wasLive && !monitorSwitch.keepsLivePreview {
                     hasFirstFrame = false
@@ -2060,8 +2153,13 @@ final class AppModel: ObservableObject {
                 recoverPreviewAfterFocusFailure("The selected window moved to another display. Select it again to preview it there.")
             }
         }
-        shortcutHasWindows = true
-        defer { advanceShortcut() }
+        shortcutHasWindows = backgroundSince == nil
+        shortcutSnapshotTimeout?.cancel()
+        shortcutSnapshotTimeout = nil
+        defer {
+            if activeWindow != nil && shortcutHasWindows { rememberWorkspace() }
+            advanceShortcut()
+        }
         streamWindowList = list
         if layer == .hub {
             let ordered = WindowCardOrder.reconcile(shown: hubWindows, incoming: list)
@@ -2127,11 +2225,15 @@ final class AppModel: ObservableObject {
         if privacyScreen != on { privacyScreen = on }
         if privacyAllowed != allowed { privacyAllowed = allowed }
         if privacyPhysical != physical { privacyPhysical = physical }
+        privacyReported = true
         syncLockOnDisconnectIfNeeded()
         if !error.isEmpty {
+            cancelShortcut()
             let adapted = Self.forThisDevice(error)
             vdisplayError = adapted
             showToast(adapted)
+        } else {
+            advanceShortcut()
         }
     }
 

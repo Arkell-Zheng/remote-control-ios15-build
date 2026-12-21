@@ -155,6 +155,8 @@ void rc_install_virtual_display_driver(void);
 void rc_set_privacy_screen(bool on);
 void rc_set_auto_privacy(const char *id_hex, bool on);
 void rc_set_privacy_overlay(const char *id_hex, bool overlay);
+/// After a failed connection, change physical screen-off to overlay without disabling auto-privacy.
+bool rc_retry_privacy_with_overlay(const char *id_hex);
 void rc_set_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
 void rc_send_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
 void rc_request_keyframe(void);

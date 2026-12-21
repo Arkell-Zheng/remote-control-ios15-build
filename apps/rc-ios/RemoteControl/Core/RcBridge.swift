@@ -277,6 +277,7 @@ final class RcBridge {
     func setPrivacyScreen(_ on: Bool) { rc_set_privacy_screen(on) }
     func setAutoPrivacy(id: String, on: Bool) { rc_set_auto_privacy(id, on) }
     func setPrivacyOverlay(id: String, overlay: Bool) { rc_set_privacy_overlay(id, overlay) }
+    func retryPrivacyWithOverlay(id: String) -> Bool { rc_retry_privacy_with_overlay(id) }
     func setLockOnDisconnect(id: String, sessionToken: UInt64, on: Bool) {
         rc_set_lock_on_disconnect(id, sessionToken, on)
     }

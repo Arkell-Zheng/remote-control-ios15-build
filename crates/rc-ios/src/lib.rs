@@ -1137,6 +1137,16 @@ pub unsafe extern "C" fn rc_set_auto_privacy(id_hex: *const c_char, on: bool) {
 /// # Safety
 /// `id_hex` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_retry_privacy_with_overlay(id_hex: *const c_char) -> bool {
+    ffi(|| false, || {
+        let id = unsafe { rstr(id_hex) };
+        get_engine().is_some_and(|eng| eng.retry_privacy_with_overlay(&id))
+    })
+}
+
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_set_privacy_overlay(id_hex: *const c_char, overlay: bool) {
     ffi(|| (), || {
         let id = unsafe { rstr(id_hex) };

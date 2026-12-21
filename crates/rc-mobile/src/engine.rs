@@ -2473,6 +2473,21 @@ impl Engine {
         self.save_display_setting(id_hex, token, |p| p.auto_privacy = on);
     }
 
+    /// Explicit recovery after an auto-privacy connection failed. Never drop privacy or
+    /// apply a preference change to a running session.
+    pub fn retry_privacy_with_overlay(&self, id_hex: &str) -> bool {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else { return false };
+        let generation = self.inner.session_gen.load(Ordering::SeqCst);
+        if self.inner.session.lock().unwrap().is_some() { return false; }
+        let mut store = self.inner.store.lock().unwrap();
+        if self.inner.session_gen.load(Ordering::SeqCst) != generation { return false; }
+        let id = target.to_string();
+        let pref = store.vdisplay_pref(&id);
+        if !pref.auto_privacy || pref.privacy_overlay { return false; }
+        store.save_vdisplay_pref(&id, |p| p.privacy_overlay = true);
+        true
+    }
+
     pub fn set_privacy_overlay(&self, id_hex: &str, overlay: bool) {
         let Some(token) = self.inner.session.lock().unwrap().as_ref().map(|s| s.token) else { return };
         self.set_session_privacy_overlay(id_hex, token, overlay);
@@ -5168,6 +5183,29 @@ mod keep_tests {
         assert!(!should_upgrade_public_relay(PathKind::Relay, false, s10, true, true, true));
         assert!(!should_upgrade_public_relay(PathKind::Public, false, s10, true, true, false));
         assert!(!should_upgrade_public_relay(PathKind::Public, false, s10, false, false, true));
+    }
+
+    #[test]
+    fn failed_physical_privacy_retry_preserves_auto_privacy_and_other_settings() {
+        let dir = std::env::temp_dir().join(format!("rc-privacy-retry-{}", SecretKey::generate().public()));
+        let engine = Engine {
+            inner: offline_inner(&dir),
+            rt: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
+        };
+        let id = SecretKey::generate().public().to_string();
+        assert!(!engine.retry_privacy_with_overlay(&id));
+        let mut expected = engine.inner.store.lock().unwrap().save_vdisplay_pref(&id, |p| {
+            p.privacy_overlay = false;
+            p.auto_privacy = true;
+            p.lock_on_disconnect = true;
+            p.last_display_id = "B".to_owned();
+        });
+        assert!(!engine.retry_privacy_with_overlay("invalid"));
+        assert!(engine.retry_privacy_with_overlay(&id));
+        assert!(!engine.retry_privacy_with_overlay(&id));
+        expected.privacy_overlay = true;
+        assert_eq!(engine.inner.store.lock().unwrap().vdisplay_pref(&id), expected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

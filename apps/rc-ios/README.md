@@ -81,7 +81,7 @@ launch iOS asks for that permission; without it only connection codes work.
 ## Build
 
 Needs macOS with Xcode 26 SDK (for Liquid Glass `#available(iOS 26.0, *)` APIs; deployment
-target remains iOS 16.0), [rustup](https://rustup.rs) and
+target remains iOS 16.0), [rustup](https://rustup.rs), `protoc` (`brew install protobuf`) and
 [XcodeGen](https://github.com/yonaskolb/XcodeGen). The app links the bundled EasyTier core even
 when mesh networking is turned off. Use a separate checkout of
 [rc-easytier-plugin](https://github.com/Peteroooooooo/rc-easytier-plugin) at the revision pinned

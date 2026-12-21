@@ -11,13 +11,15 @@ struct AutoMouseLockPolicy: Equatable {
     private(set) var manualPaused = false
     private var manualSawHidden = false
 
-    mutating func onHostRelativeMouse(active: Bool, canAutoLock: Bool, cursorVisible: Bool = true) -> Action {
+    mutating func onHostRelativeMouse(active: Bool, canAutoLock: Bool, cursorVisible: Bool = true, escapeHeld: Bool = false) -> Action {
         hostRequested = active
         if !active { suppressedUntilHostReleases = false }
         if isLocked {
+            if !lockedAutomatically && !cursorVisible { manualSawHidden = true }
+            // A game can open its menu on Esc-down, before the user's one-second hold ends.
+            if escapeHeld { return .none }
             if lockedAutomatically { return active ? .none : .stopAutoLock }
             // Starting on an ordinary desktop must not immediately release a manual lock.
-            if !cursorVisible { manualSawHidden = true }
             if !active && manualSawHidden && cursorVisible {
                 manualPaused = true
                 return .pauseManualLock

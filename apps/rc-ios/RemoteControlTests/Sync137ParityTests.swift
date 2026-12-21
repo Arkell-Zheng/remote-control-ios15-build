@@ -94,6 +94,19 @@ final class Sync137ParityTests: XCTestCase {
         XCTAssertEqual(policy.onHostRelativeMouse(active: false, canAutoLock: true, cursorVisible: false), .none)
     }
 
+    func testEscapeHoldSurvivesMenuAppearingBeforeDeadline() {
+        for automatic in [false, true] {
+            var policy = AutoMouseLockPolicy()
+            policy.didStartLock(automatic: automatic, cursorVisible: false)
+            XCTAssertEqual(policy.onHostRelativeMouse(active: false, canAutoLock: false, cursorVisible: true, escapeHeld: true), .none)
+            XCTAssertFalse(policy.manualPaused)
+            var shortPress = policy
+            XCTAssertEqual(shortPress.onHostRelativeMouse(active: false, canAutoLock: false), automatic ? .stopAutoLock : .pauseManualLock)
+            policy.didEndLock(userInitiated: true)
+            XCTAssertEqual(policy.onHostRelativeMouse(active: false, canAutoLock: true, cursorVisible: false), .none)
+        }
+    }
+
     func testCaptureCancellationDoesNotRearmUntilHostExits() {
         var policy = AutoMouseLockPolicy()
         XCTAssertEqual(Scan.forHIDUsage(0x29), Scan.esc)
@@ -136,11 +149,13 @@ final class Sync137ParityTests: XCTestCase {
     // MARK: - VpnRouteClassifier & DoctorReportAdapter
 
     func testVpnWarningOnlyWhileWaitingForDirectOrOnSlowRelay() {
-        XCTAssertTrue(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, path: "public", rttMs: 0))
-        XCTAssertTrue(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, path: "relay", rttMs: 150))
-        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, path: "relay", rttMs: 149))
-        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, path: "direct", rttMs: 250))
-        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: false, path: "public", rttMs: 200))
+        XCTAssertTrue(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, defaultRoute: true, path: "public", rttMs: 0))
+        XCTAssertTrue(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, defaultRoute: true, path: "relay", rttMs: 150))
+        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, defaultRoute: true, path: "relay", rttMs: 149))
+        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, defaultRoute: true, path: "direct", rttMs: 250))
+        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: false, defaultRoute: nil, path: "public", rttMs: 200))
+        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, defaultRoute: false, path: "relay", rttMs: 200))
+        XCTAssertFalse(VpnRouteClassifier.shouldWarnInSession(vpnActive: true, defaultRoute: nil, path: "public", rttMs: 200))
     }
 
     func testVpnRouteClassifierDetectsTunnelInterfacesAndDefaultRoute() {

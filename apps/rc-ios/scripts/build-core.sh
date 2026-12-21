@@ -20,6 +20,11 @@ if [ ! -f "$ET_DIR/rc-easytier/Cargo.toml" ]; then
   exit 1
 fi
 
+if ! "${PROTOC:-protoc}" --version; then
+  echo "error: EasyTier requires protoc (brew install protobuf or set PROTOC)" >&2
+  exit 1
+fi
+
 LOCKED="${CARGO_LOCKED:---locked}"
 ET_LOCKED=""
 if [ -f "$ET_DIR/Cargo.lock" ]; then
@@ -55,10 +60,10 @@ build_easytier_slice() {
     cd "$ET_DIR"
     if [ -n "$bindgen_args" ]; then
       BINDGEN_EXTRA_CLANG_ARGS="$bindgen_args" RUSTFLAGS="$et_rustflags" \
-        cargo build $ET_LOCKED --profile "$ET_PROFILE" -p rc-easytier --target "$target"
+        cargo build $ET_LOCKED --profile "$ET_PROFILE" -p rc-easytier --lib --target "$target"
     else
       RUSTFLAGS="$et_rustflags" \
-        cargo build $ET_LOCKED --profile "$ET_PROFILE" -p rc-easytier --target "$target"
+        cargo build $ET_LOCKED --profile "$ET_PROFILE" -p rc-easytier --lib --target "$target"
     fi
   )
 }

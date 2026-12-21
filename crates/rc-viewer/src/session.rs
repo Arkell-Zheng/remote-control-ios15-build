@@ -675,6 +675,14 @@ impl DialErr {
     }
 }
 
+fn hello_caps(hevc: bool, os: &str) -> u8 {
+    let video = if hevc { CAN_HEVC } else { 0 };
+    match os {
+        "ios" | "android" => video | rc_proto::proto::CAN_RELATIVE_MOUSE,
+        _ => video,
+    }
+}
+
 impl Peer {
     fn can_relay_only(&self) -> bool {
         let (_, own, extra) = (self.candidates)();
@@ -853,9 +861,9 @@ impl Peer {
         }
         // Mark exactly what this Hello advertises. A fallback racing another dial
         // only restarts it if that dial still advertised HEVC.
-        let hevc = if *self.can_hevc.borrow_and_update() { CAN_HEVC } else { 0 };
+        let caps = hello_caps(*self.can_hevc.borrow_and_update(), std::env::consts::OS);
         let hello = Msg::Hello {
-            caps: hevc | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
+            caps,
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay,
@@ -2511,6 +2519,21 @@ fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mobile_hello_advertises_relative_mouse_even_after_hevc_fallback() {
+        for os in ["ios", "android", "macos"] {
+            for hevc in [true, false] {
+                let wire = Msg::Hello {
+                    caps: hello_caps(hevc, os), proof: String::new(),
+                    quality: Quality::default(), vdisplay: VdisplayHello::default(),
+                }.encode();
+                let Msg::Hello { caps, .. } = Msg::decode(&wire[4..]).unwrap() else { panic!("expected Hello") };
+                assert_eq!(caps & rc_proto::proto::CAN_RELATIVE_MOUSE != 0, os != "macos");
+                assert_eq!(caps & CAN_HEVC != 0, hevc);
+            }
+        }
+    }
+
     fn test_net_hook() -> NetHook {
         NetHook {
             create_session_endpoint: Arc::new(|secret, _own, _extra, relay_only, _proof| {
@@ -3143,6 +3166,7 @@ mod tests {
                     };
                     let offered = supported && attempt == 0;
                     assert_eq!(caps & CAN_HEVC != 0, offered);
+                    assert_eq!(caps & rc_proto::proto::CAN_RELATIVE_MOUSE != 0, cfg!(any(target_os = "ios", target_os = "android")));
                     assert_eq!(vdisplay.rejoin, attempt != 0);
                     assert_eq!(session.fallback_to_h264(), offered);
                     assert!(!session.fallback_to_h264());

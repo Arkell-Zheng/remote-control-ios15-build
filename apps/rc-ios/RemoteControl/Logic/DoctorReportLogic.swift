@@ -5,8 +5,8 @@ import Foundation
 enum VpnRouteClassifier {
     static let tunnelPrefixes = ["tap", "tun", "ppp", "ipsec", "utun"]
 
-    static func shouldWarnInSession(vpnActive: Bool, path: String, rttMs: Int) -> Bool {
-        vpnActive && (path == "public" || (path == "relay" && rttMs >= 150))
+    static func shouldWarnInSession(vpnActive: Bool, defaultRoute: Bool?, path: String, rttMs: Int) -> Bool {
+        vpnActive && defaultRoute == true && (path == "public" || (path == "relay" && rttMs >= 150))
     }
 
     static func isTunnelInterfaceName(_ name: String) -> Bool {
