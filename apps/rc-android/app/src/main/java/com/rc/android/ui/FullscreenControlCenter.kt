@@ -760,7 +760,7 @@ private fun ControlCenterDisplayPage(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
-        if (state.dpiMonitor != null && !state.hostMac) {
+        if (state.dpiMonitor != null) {
             MonitorDpiRow(
                 state = state,
                 onSet = onSetMonitorDpi,

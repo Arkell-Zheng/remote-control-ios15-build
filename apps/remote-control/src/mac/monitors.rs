@@ -299,17 +299,17 @@ fn describe_from(
         is_virtual: false,
         kind: crate::proto::VDISP_KIND_NONE,
         slot: 0,
-        // No remote scaling control on the Mac.
         dpi_percent: 0,
         dpi_min_percent: 0,
         dpi_max_percent: 0,
+        dpi_two_step: false,
         protected: false,
         is_privacy_auto: false,
     }
 }
 
-fn describe(d: CGDirectDisplayID) -> MonitorDesc {
-    describe_from(
+fn describe(d: CGDirectDisplayID, is_own_vdisp: bool) -> MonitorDesc {
+    let mut desc = describe_from(
         d.to_string(),
         stable_id(d),
         macsys::display_bounds(d),
@@ -317,7 +317,14 @@ fn describe(d: CGDirectDisplayID) -> MonitorDesc {
         unsafe { macsys::CGDisplayIsMain(d) } != 0,
         unsafe { macsys::CGDisplayRotation(d) },
         macsys::display_hz(d),
-    )
+    );
+    if !is_own_vdisp {
+        let (dpi, min, max) = macsys::display_dpi_info(d);
+        desc.dpi_percent = dpi;
+        desc.dpi_min_percent = min;
+        desc.dpi_max_percent = max;
+    }
+    desc
 }
 
 fn active(d: CGDirectDisplayID) -> bool {
@@ -394,16 +401,16 @@ fn enumerate_with(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<MonitorDe
 }
 
 fn enumerate_snapshot(ids: Result<Vec<CGDirectDisplayID>>, online: impl FnOnce() -> Result<bool>,
-    sleeping: impl FnMut(CGDirectDisplayID) -> bool, describe: impl FnMut(CGDirectDisplayID) -> MonitorDesc,
+    sleeping: impl FnMut(CGDirectDisplayID) -> bool, mut describe: impl FnMut(CGDirectDisplayID) -> MonitorDesc,
 ) -> Result<Vec<MonitorDesc>> {
-    enumerate_snapshot_with(ids, online, sleeping, describe, &[])
+    enumerate_snapshot_with(ids, online, sleeping, |d, _| describe(d), &[])
 }
 
 fn enumerate_snapshot_with(
     ids: Result<Vec<CGDirectDisplayID>>,
     online: impl FnOnce() -> Result<bool>,
     mut sleeping: impl FnMut(CGDirectDisplayID) -> bool,
-    mut describe: impl FnMut(CGDirectDisplayID) -> MonitorDesc,
+    mut describe: impl FnMut(CGDirectDisplayID, bool) -> MonitorDesc,
     vdisplays: &[crate::vdisplay::VirtualDisplayInfo],
 ) -> Result<Vec<MonitorDesc>> {
     let ids = ids.context(DisplayQueryFailed)?;
@@ -415,8 +422,9 @@ fn enumerate_snapshot_with(
         .into_iter()
         .filter(|&d| !sleeping(d))
         .map(|d| {
-            let mut desc = describe(d);
-            if let Some(vd) = vdisplays.iter().find(|v| v.target_id == d) {
+            let vd = vdisplays.iter().find(|v| v.target_id == d);
+            let mut desc = describe(d, vd.is_some());
+            if let Some(vd) = vd {
                 desc.id = vd.id.clone();
                 desc.is_virtual = true;
                 desc.kind = vd.kind.to_wire();
@@ -424,7 +432,17 @@ fn enumerate_snapshot_with(
                 if vd.hz > 0 {
                     desc.hz = vd.hz;
                 }
-                desc.dpi_percent = vd.dpi_percent;
+                if crate::vdisplay_driver::supports_hidpi(vd.width, vd.height) {
+                    desc.dpi_percent = if vd.dpi_percent >= 150 { 200 } else { 100 };
+                    desc.dpi_min_percent = 100;
+                    desc.dpi_max_percent = 200;
+                    desc.dpi_two_step = true;
+                } else {
+                    desc.dpi_percent = 0;
+                    desc.dpi_min_percent = 0;
+                    desc.dpi_max_percent = 0;
+                    desc.dpi_two_step = false;
+                }
             }
             desc
         })
@@ -1027,35 +1045,38 @@ mod tests {
             Ok(vec![300, 100, 200]),
             || unreachable!(),
             |_| false,
-            |d| match d {
-                100 => describe_from(
-                    "100".into(),
-                    "mac-builtin-1".into(),
-                    Rect { left: 0, top: 0, right: 1512, bottom: 982 },
-                    (3024, 1964),
-                    true,
-                    0.0,
-                    120,
-                ),
-                200 => describe_from(
-                    "200".into(),
-                    "mac-virt-a".into(),
-                    Rect { left: -2560, top: 0, right: 0, bottom: 1440 },
-                    (2560, 1440),
-                    false,
-                    0.0,
-                    60,
-                ),
-                300 => describe_from(
-                    "300".into(),
-                    "mac-virt-b".into(),
-                    Rect { left: 1512, top: 0, right: 3432, bottom: 1080 },
-                    (1920, 1080),
-                    false,
-                    0.0,
-                    60,
-                ),
-                _ => unreachable!(),
+            |d, is_own_vdisp| {
+                assert_eq!(is_own_vdisp, d != 100);
+                match d {
+                    100 => describe_from(
+                        "100".into(),
+                        "mac-builtin-1".into(),
+                        Rect { left: 0, top: 0, right: 1512, bottom: 982 },
+                        (3024, 1964),
+                        true,
+                        0.0,
+                        120,
+                    ),
+                    200 => describe_from(
+                        "200".into(),
+                        "mac-virt-a".into(),
+                        Rect { left: -2560, top: 0, right: 0, bottom: 1440 },
+                        (2560, 1440),
+                        false,
+                        0.0,
+                        60,
+                    ),
+                    300 => describe_from(
+                        "300".into(),
+                        "mac-virt-b".into(),
+                        Rect { left: 1512, top: 0, right: 3432, bottom: 1080 },
+                        (1920, 1080),
+                        false,
+                        0.0,
+                        60,
+                    ),
+                    _ => unreachable!(),
+                }
             },
             &vdisplays,
         )
@@ -1073,11 +1094,13 @@ mod tests {
         assert_eq!(list[1].slot, 1);
         assert_eq!(list[1].hz, 120);
         assert_eq!(list[1].kind, crate::proto::VDISP_KIND_TEMP);
+        assert_eq!((list[1].dpi_percent, list[1].dpi_min_percent, list[1].dpi_max_percent, list[1].dpi_two_step), (100, 100, 200, true));
         assert!(list[2].is_virtual);
         assert_eq!(list[2].id, "vd-slot2");
         assert_eq!(list[2].name, "300");
         assert_eq!(list[2].slot, 2);
         assert_eq!(list[2].kind, crate::proto::VDISP_KIND_PERSISTENT);
+        assert_eq!((list[2].dpi_percent, list[2].dpi_min_percent, list[2].dpi_max_percent, list[2].dpi_two_step), (0, 0, 0, false));
     }
 
     #[test]

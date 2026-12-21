@@ -270,6 +270,111 @@ impl KeyRouter {
     }
 }
 
+/// Parses a human-readable key combo (e.g. `ctrl+shift+s`, `cmd+v`, `alt+f4`, `enter`)
+/// into Set-1 scan codes (with `0xE000` extended prefix when needed).
+///
+/// When `mac_host` is true, `meta`/`cmd`/`win` map to `0x1D` (which `mac/inject.rs`
+/// translates to macOS Command) and `ctrl` maps to `0xE05B` (which `mac/inject.rs`
+/// translates to macOS Control). When false (Windows host), `ctrl` is `0x1D` and
+/// `meta`/`cmd`/`win` is `0xE05B` (Win key).
+#[cfg(any(test, target_os = "macos"))]
+pub fn parse_key_combo(combo: &str, mac_host: bool) -> anyhow::Result<Vec<u16>> {
+    let mut scans = Vec::new();
+    for raw in combo.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        let sc: u16 = match lower.as_str() {
+            "ctrl" | "control" | "lctrl" => if mac_host { 0xE05B } else { 0x1D },
+            "rctrl" => if mac_host { 0xE05C } else { 0xE01D },
+            "cmd" | "command" | "meta" | "super" | "win" | "lwin" => if mac_host { 0x1D } else { 0xE05B },
+            "rcmd" | "rwin" => if mac_host { 0xE01D } else { 0xE05C },
+            "shift" | "lshift" => 0x2A,
+            "rshift" => 0x36,
+            "alt" | "lalt" | "opt" | "option" => 0x38,
+            "ralt" | "ropt" => 0xE038,
+            "enter" | "return" => 0x1C,
+            "esc" | "escape" => 0x01,
+            "tab" => 0x0F,
+            "space" => 0x39,
+            "backspace" | "bs" => 0x0E,
+            "delete" | "del" => 0xE053,
+            "insert" | "ins" => 0xE052,
+            "home" => 0xE047,
+            "end" => 0xE04F,
+            "pageup" | "pgup" => 0xE049,
+            "pagedown" | "pgdn" => 0xE051,
+            "up" => 0xE048,
+            "down" => 0xE050,
+            "left" => 0xE04B,
+            "right" => 0xE04D,
+            "f1" => 0x3B,
+            "f2" => 0x3C,
+            "f3" => 0x3D,
+            "f4" => 0x3E,
+            "f5" => 0x3F,
+            "f6" => 0x40,
+            "f7" => 0x41,
+            "f8" => 0x42,
+            "f9" => 0x43,
+            "f10" => 0x44,
+            "f11" => 0x57,
+            "f12" => 0x58,
+            "a" => 0x1E,
+            "b" => 0x30,
+            "c" => 0x2E,
+            "d" => 0x20,
+            "e" => 0x12,
+            "f" => 0x21,
+            "g" => 0x22,
+            "h" => 0x23,
+            "i" => 0x17,
+            "j" => 0x24,
+            "k" => 0x25,
+            "l" => 0x26,
+            "m" => 0x32,
+            "n" => 0x31,
+            "o" => 0x18,
+            "p" => 0x19,
+            "q" => 0x10,
+            "r" => 0x13,
+            "s" => 0x1F,
+            "t" => 0x14,
+            "u" => 0x16,
+            "v" => 0x2F,
+            "w" => 0x11,
+            "x" => 0x2D,
+            "y" => 0x15,
+            "z" => 0x2C,
+            "1" => 0x02,
+            "2" => 0x03,
+            "3" => 0x04,
+            "4" => 0x05,
+            "5" => 0x06,
+            "6" => 0x07,
+            "7" => 0x08,
+            "8" => 0x09,
+            "9" => 0x0A,
+            "0" => 0x0B,
+            "-" => 0x0C,
+            "=" => 0x0D,
+            "[" => 0x1A,
+            "]" => 0x1B,
+            ";" => 0x27,
+            "'" => 0x28,
+            "`" => 0x29,
+            "\\" => 0x2B,
+            "," => 0x33,
+            "." => 0x34,
+            "/" => 0x35,
+            _ => anyhow::bail!("unknown key `{raw}` in combo `{combo}`"),
+        };
+        scans.push(sc);
+    }
+    if scans.is_empty() {
+        anyhow::bail!("empty key combo");
+    }
+    Ok(scans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +622,25 @@ mod tests {
         assert_eq!(scan_code(0x21D, false), 0);
         let mut r = KeyRouter::default();
         assert_eq!(route(&mut r, 0xA2, 0, true, NONE), Route::Drop);
+    }
+
+    #[test]
+    fn parse_key_combo_windows_and_macos_semantics() {
+        assert_eq!(parse_key_combo("ctrl+s", false).unwrap(), vec![0x1D, 0x1F]);
+        assert_eq!(parse_key_combo("meta+v", false).unwrap(), vec![0xE05B, 0x2F]);
+        assert_eq!(parse_key_combo("win+r", false).unwrap(), vec![0xE05B, 0x13]);
+        assert_eq!(parse_key_combo("ctrl+shift+p", false).unwrap(), vec![0x1D, 0x2A, 0x19]);
+        assert_eq!(parse_key_combo("alt+f4", false).unwrap(), vec![0x38, 0x3E]);
+        assert_eq!(parse_key_combo("enter", false).unwrap(), vec![0x1C]);
+
+        assert_eq!(parse_key_combo("cmd+v", true).unwrap(), vec![0x1D, 0x2F]);
+        assert_eq!(parse_key_combo("meta+s", true).unwrap(), vec![0x1D, 0x1F]);
+        assert_eq!(parse_key_combo("ctrl+c", true).unwrap(), vec![0xE05B, 0x2E]);
+        assert_eq!(parse_key_combo("opt+left", true).unwrap(), vec![0x38, 0xE04B]);
+        assert_eq!(parse_key_combo("rcmd+f12", true).unwrap(), vec![0xE01D, 0x58]);
+
+        assert!(parse_key_combo("", false).is_err());
+        assert!(parse_key_combo("  +  ", true).is_err());
+        assert!(parse_key_combo("ctrl+nonexistentkey", false).is_err());
     }
 }

@@ -835,7 +835,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
                 Ok((_, st)) => st,
                 Err(code) => return reject(peer, code, "text permission refused"),
             };
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
             let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), false, true);
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
@@ -857,7 +857,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
             let Ok(grant) = outbound_file_access(&sh, &st, peer) else {
                 return reject(peer, net::CLOSE_DENIED, "file offer denied");
             };
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
             let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), true, false);
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
@@ -884,7 +884,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     };
     let (configured, _tracked) = {
         let st = sh.st.lock().unwrap();
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
         let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), false, true);
         sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
@@ -1365,12 +1365,12 @@ pub(super) fn check_access(
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 fn check_update_handoff(update: &tokio::sync::Semaphore) -> Result<(), u32> {
     if update.is_closed() { Err(net::CLOSE_HANDOFF) } else { Ok(()) }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, win_mac_desktop))]
 #[test]
 fn only_committed_update_hands_off_new_sessions() {
     let update = tokio::sync::Semaphore::new(1);
@@ -1419,7 +1419,7 @@ async fn admit_inner(
         }
         if conn.close_reason().is_some() { return Err(net::CLOSE_DISCONNECTED); }
         check_access(&st, &device, access, desktop_shown)?;
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         check_update_handoff(&sh.pending_update)?;
         let name = sh.shown_name(&st, &device);
         let listed = st.store.get(&device).cloned();
@@ -1583,7 +1583,7 @@ async fn admit_inner(
         log!("answer for {name}: {answer:?}");
         let mut st = sh.st.lock().unwrap();
         st.asking = None;
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         check_update_handoff(&sh.pending_update)?;
         if !desktop_shown() { return Err(net::CLOSE_LOCKED); }
         match answer {

@@ -513,6 +513,7 @@ pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 fn verify_pe_header(path: &Path) -> Result<()> {
     let mut buf = [0u8; 4096];
     let n = std::fs::File::open(path)
@@ -669,10 +670,14 @@ fn package_destination(name: &str) -> Result<(PathBuf, PackagePart)> {
         Ok((dir.join(name), PackagePart { path, file, private_temp_dir: None }))
     };
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
-        let downloads = home.join("Downloads");
-        if let Ok(dest) = make_part(&downloads) { return Ok(dest); }
-        let cache = home.join("Library/Caches/Remote Control/Updates");
-        if std::fs::create_dir_all(&cache).is_ok() && let Ok(dest) = make_part(&cache) { return Ok(dest); }
+        let cache = (home.join("Library/Caches/Remote Control/Updates"), true);
+        let downloads = (home.join("Downloads"), false);
+        let candidates = if can_apply_in_place() { [cache, downloads] } else { [downloads, cache] };
+        for (dir, create) in candidates {
+            if (!create || std::fs::create_dir_all(&dir).is_ok()) && let Ok(dest) = make_part(&dir) {
+                return Ok(dest);
+            }
+        }
     }
     // Never put a predictable final filename directly in a shared temp directory.
     let tmp = std::env::temp_dir();
@@ -797,6 +802,20 @@ pub fn spawn_apply_for_attempt(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     cmd.spawn().with_context(|| format!("launch {}", target.display()))?;
     Ok(())
 }
@@ -839,6 +858,104 @@ fn wait_pid_exit(pid: u32, timeout_ms: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn mac_app_bundle(exe: &Path) -> Option<PathBuf> {
+    exe.file_name()?;
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    let has_app_ext = app_bundle.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("app"));
+    let has_stem = app_bundle.file_stem().is_some_and(|s| !s.is_empty());
+    (has_app_ext && has_stem).then(|| app_bundle.to_path_buf())
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn is_translocated(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, std::path::Component::Normal(s) if s == "AppTranslocation"))
+}
+
+#[cfg(target_os = "macos")]
+fn probe_writable_dir(dir: &Path) -> io::Result<()> {
+    let probe = dir.join(format!(".remote-control-probe.{}", std::process::id()));
+    let f = std::fs::File::create(&probe)?;
+    drop(f);
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_in_place_target(exe: &Path) -> Result<PathBuf> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let bundle = mac_app_bundle(exe).with_context(|| {
+        crate::i18n::tr(
+            "当前程序未在 .app 应用包中运行，不支持原地更新",
+            "Not running from a .app bundle; in-place update is unavailable",
+        )
+    })?;
+    if is_translocated(exe) {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "应用正处于 macOS App Translocation 只读隔离路径，请先移入「应用程序」再更新",
+                "App is running under macOS App Translocation; move it to Applications before updating",
+            )
+        );
+    }
+    let parent = bundle.parent().filter(|p| !p.as_os_str().is_empty()).context("resolve .app parent directory")?;
+    probe_writable_dir(parent).with_context(|| {
+        format!(
+            "{} ({})",
+            crate::i18n::tr("无权写入应用所在目录，请手动替换或调整权限", "No write permission to application directory"),
+            parent.display()
+        )
+    })?;
+    let c_bundle = CString::new(bundle.as_os_str().as_bytes())
+        .context("application bundle path contains interior NUL byte")?;
+    if unsafe { libc::access(c_bundle.as_ptr(), libc::W_OK) } != 0 {
+        let err = io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "{} ({})",
+                crate::i18n::tr("无权修改当前应用包，请手动替换或调整权限", "No write permission to current app bundle"),
+                bundle.display()
+            )
+        });
+    }
+    Ok(bundle)
+}
+
+pub fn can_apply_in_place() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::install::live_exe().ok().and_then(|e| mac_in_place_target(&e).ok()).is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn can_apply_in_place_cached() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(can_apply_in_place)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn probe_writable(exe: &Path) -> io::Result<()> {
     let probe = with_suffix(exe, &format!(".probe.{}", std::process::id()));
     let f = std::fs::File::create(&probe)?;
@@ -848,34 +965,44 @@ fn probe_writable(exe: &Path) -> io::Result<()> {
 }
 
 pub fn can_apply_unattended(service_mode: bool) -> Result<()> {
-    let exe = if service_mode {
-        crate::install::service_exe()
-            .or_else(|| crate::install::live_exe().ok())
-            .context("locate service executable")?
-    } else {
-        crate::install::live_exe().context("locate current executable")?
-    };
-    match probe_writable(&exe) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => bail!(
-            "{}",
-            crate::i18n::tr(
-                "当前安装目录需要管理员权限（会弹出 UAC），远控中无法无人值守更新，请在本机手动更新",
-                "Current install directory requires administrator permission (UAC); unattended remote update is unavailable",
-            )
-        ),
-        Err(e) => return Err(e).with_context(|| format!("check write access to {}", exe.display())),
+    #[cfg(target_os = "macos")]
+    {
+        let _ = service_mode;
+        let exe = crate::install::live_exe().context("locate current executable")?;
+        mac_in_place_target(&exe)?;
+        Ok(())
     }
-    if service_mode && !crate::install::can_control_service() {
-        bail!(
-            "{}",
-            crate::i18n::tr(
-                "当前用户无法免 UAC 控制后台服务，远控中无法无人值守更新，请在本机手动更新或重新安装后台服务",
-                "Current user cannot control the background service without UAC; update locally or reinstall the service",
-            )
-        );
+    #[cfg(not(target_os = "macos"))]
+    {
+        let exe = if service_mode {
+            crate::install::service_exe()
+                .or_else(|| crate::install::live_exe().ok())
+                .context("locate service executable")?
+        } else {
+            crate::install::live_exe().context("locate current executable")?
+        };
+        match probe_writable(&exe) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => bail!(
+                "{}",
+                crate::i18n::tr(
+                    "当前安装目录需要管理员权限（会弹出 UAC），远控中无法无人值守更新，请在本机手动更新",
+                    "Current install directory requires administrator permission (UAC); unattended remote update is unavailable",
+                )
+            ),
+            Err(e) => return Err(e).with_context(|| format!("check write access to {}", exe.display())),
+        }
+        if service_mode && !crate::install::can_control_service() {
+            bail!(
+                "{}",
+                crate::i18n::tr(
+                    "当前用户无法免 UAC 控制后台服务，远控中无法无人值守更新，请在本机手动更新或重新安装后台服务",
+                    "Current user cannot control the background service without UAC; update locally or reinstall the service",
+                )
+            );
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn now_unix() -> u64 {
@@ -887,15 +1014,23 @@ fn now_unix() -> u64 {
 
 /// Single canonical state directory shared across SYSTEM, Admin CLI, and Lobby.
 fn canonical_state_dir(explicit: Option<&Path>, target: &Path, service: bool) -> PathBuf {
-    if service {
-        if let Some(dir) = crate::install::service_data_dir() {
-            return dir;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (target, service);
+        explicit.map(Path::to_path_buf).unwrap_or_else(crate::service::data_dir)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if service {
+            if let Some(dir) = crate::install::service_data_dir() {
+                return dir;
+            }
         }
+        if let Some(dir) = explicit {
+            return dir.to_path_buf();
+        }
+        target.parent().map(Path::to_path_buf).unwrap_or_else(crate::service::data_dir)
     }
-    if let Some(dir) = explicit {
-        return dir.to_path_buf();
-    }
-    target.parent().map(Path::to_path_buf).unwrap_or_else(crate::service::data_dir)
 }
 
 pub fn read_update_result(dir: &Path) -> Option<UpdateResult> {
@@ -992,6 +1127,7 @@ fn retire_completed_backup(target: &Path, backup: &Path) -> Result<()> {
 
 /// Two-step same-volume MoveFileExW swap. Works even while `target` is mapped
 /// by the calling process or an open lobby window.
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn replace_installed(target: &Path, staged: &Path, backup: &Path) -> Result<()> {
     retire_completed_backup(target, backup)?;
     move_file_replace(target, backup).context("move current executable to backup")?;
@@ -1002,6 +1138,7 @@ pub(crate) fn replace_installed(target: &Path, staged: &Path, backup: &Path) -> 
     Ok(())
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 fn restore_original(target: &Path, backup: &Path, old_sha: &str) -> Result<()> {
     if file_sha256(target).is_ok_and(|s| s == old_sha) {
         return Ok(());
@@ -1187,6 +1324,7 @@ fn verify_service_healthy(target: &Path, pid: u32, expected_version: Option<&str
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn spawn_lobby_for_current_context(exe: &Path) -> Result<()> {
     if crate::install::current_process_is_system() {
         #[cfg(windows)]
@@ -1204,6 +1342,7 @@ fn spawn_lobby_for_current_context(exe: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn spawn_lobby_checked(exe: &Path) -> Result<()> {
     let mut child = Command::new(exe)
         .stdin(std::process::Stdio::null())
@@ -1236,6 +1375,7 @@ fn finish_attempt(target: &Path, state_dir: &Path, state: &UpdateState, status: 
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn restore_attempt(target: &Path, state: &UpdateState, open_lobby: bool) -> Result<()> {
     if state.service {
         crate::install::stop_service_and_wait_exit()?;
@@ -1307,21 +1447,210 @@ fn confirm_interrupted_start(target: &Path, state: &UpdateState, state_dir: &Pat
     Ok(true)
 }
 
-pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
-    if cfg!(target_os = "macos") {
-        bail!("{}", crate::i18n::tr("macOS 不支持原地更新。请解压 .zip，将 Remote Control.app 拖入「应用程序」替换旧版。", "macOS does not support in-place updates. Unzip the package and replace Remote Control.app in Applications."));
+#[cfg(target_os = "macos")]
+struct TempDirGuard(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn atomic_swap_paths(a: &Path, b: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let ca = CString::new(a.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL byte"))?;
+    let cb = CString::new(b.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL byte"))?;
+    if unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn find_extracted_app(staging_dir: &Path) -> Result<PathBuf> {
+    let preferred = staging_dir.join("Remote Control.app");
+    if preferred.is_dir() {
+        return Ok(preferred);
+    }
+    let mut apps = Vec::new();
+    for entry in std::fs::read_dir(staging_dir).with_context(|| format!("read {}", staging_dir.display()))? {
+        let path = entry?.path();
+        if path.is_dir() && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("app")) {
+            apps.push(path);
+        }
+    }
+    if apps.len() == 1 {
+        Ok(apps.remove(0))
+    } else {
+        bail!("expected one .app bundle in update archive, found {}", apps.len())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launch_macos_app(app_bundle: &Path, open_lobby: bool) -> Result<()> {
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.arg("-n").arg(app_bundle);
+    if !open_lobby {
+        cmd.args(["--args", "lobby", "--hidden"]);
+    }
+    let status = cmd.status().with_context(|| format!("launch {}", app_bundle.display()))?;
+    if !status.success() {
+        bail!("/usr/bin/open exited with {status}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn is_disposable_staged_package(staged: &Path) -> bool {
+    let in_cache = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .is_some_and(|h| staged.starts_with(h.join("Library/Caches/Remote Control/Updates")));
+    let in_tmp = staged.starts_with(std::env::temp_dir()) || staged.starts_with("/tmp");
+    in_cache || in_tmp
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_update(args: ApplyUpdateArgs, state_dir: PathBuf, launch_after: bool) -> Result<()> {
+    use std::io::Seek as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let expected_ver = args.expected_version.as_deref().unwrap_or("");
+    let record_fail = |e: &anyhow::Error| {
+        let _ = write_update_result(&state_dir, expected_ver, args.attempt_id.as_deref(), "failed", &format!("{e:#}"));
+    };
+
+    let _lock = match acquire_update_lock_with_retry(&state_dir, Duration::from_secs(3)) {
+        Ok(lock) => lock,
+        Err(e) => {
+            record_fail(&e);
+            return Err(e);
+        }
+    };
+
+    if let Err(e) = wait_pid_exit(args.pid, 15_000) {
+        record_fail(&e);
+        return Err(e);
+    }
+
+    let app_bundle = match mac_in_place_target(&args.target) {
+        Ok(b) => b,
+        Err(e) => {
+            record_fail(&e);
+            if launch_after && let Some(bundle) = mac_app_bundle(&args.target) {
+                let _ = launch_macos_app(&bundle, args.open_lobby);
+            }
+            return Err(e);
+        }
+    };
+
+    let prepared = (|| -> Result<(TempDirGuard, PathBuf, PathBuf)> {
+        let staged = args.staged.as_deref().context("staged update package path missing")?;
+        {
+            let mut f = std::fs::File::open(staged).with_context(|| format!("open staged {}", staged.display()))?;
+            verify_zip_header(&mut f)?;
+            f.rewind()?;
+            let actual = reader_sha256(&mut f)?;
+            if let Some(exp) = args.expected_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !actual.eq_ignore_ascii_case(exp)
+            {
+                bail!("staged package sha256 mismatch: expected {exp}, got {actual}");
+            }
+        }
+        let parent = app_bundle.parent().context("resolve .app parent directory")?;
+        let staging_dir = parent.join(format!(".remote-control-update-{}", package_nonce()?));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging_dir)
+            .with_context(|| format!("create staging dir {}", staging_dir.display()))?;
+        let staging_guard = TempDirGuard(staging_dir.clone());
+
+        let ditto = Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(staged)
+            .arg(&staging_dir)
+            .status()
+            .context("run /usr/bin/ditto")?;
+        if !ditto.success() {
+            bail!("/usr/bin/ditto exited with {ditto}");
+        }
+        let new_app = find_extracted_app(&staging_dir)?;
+        let new_exe = new_app.join("Contents/MacOS/remote-control");
+        if !new_exe.is_file() {
+            bail!("extracted app missing {}", new_exe.display());
+        }
+        verify_binary_runnable(&new_exe, args.expected_version.as_deref())?;
+        atomic_swap_paths(&new_app, &app_bundle)
+            .with_context(|| format!("atomic swap {} <-> {}", new_app.display(), app_bundle.display()))?;
+        Ok((staging_guard, new_app, staged.to_path_buf()))
+    })();
+
+    let (staging_guard, swapped_old_app, staged) = match prepared {
+        Ok(v) => v,
+        Err(e) => {
+            record_fail(&e);
+            if launch_after {
+                let _ = launch_macos_app(&app_bundle, args.open_lobby);
+            }
+            return Err(e);
+        }
+    };
+
+    write_update_result(&state_dir, expected_ver, args.attempt_id.as_deref(), "ok", "")?;
+
+    if launch_after
+        && let Err(e) = launch_macos_app(&app_bundle, args.open_lobby)
+    {
+        if let Err(rb) = atomic_swap_paths(&swapped_old_app, &app_bundle) {
+            std::mem::forget(staging_guard);
+            let msg = format!("{e:#}; rollback swap failed: {rb:#}");
+            let _ = write_update_result(&state_dir, expected_ver, args.attempt_id.as_deref(), "failed", &msg);
+            bail!("{msg}");
+        }
+        let _ = write_update_result(&state_dir, expected_ver, args.attempt_id.as_deref(), "rolled_back", &format!("{e:#}"));
+        let _ = launch_macos_app(&app_bundle, args.open_lobby);
+        return Err(e);
+    }
+
+    drop(staging_guard);
+    if is_disposable_staged_package(&staged) {
+        let _ = std::fs::remove_file(&staged);
+        if let Some(parent) = staged.parent()
+            && parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("remote-control-update-"))
+        {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
     let target = resolve_apply_target(&args)?;
+    #[cfg(not(target_os = "macos"))]
     let state_dir = canonical_state_dir(args.state_dir.as_deref(), &target, args.service);
+    #[cfg(target_os = "macos")]
+    let state_dir = canonical_state_dir(args.state_dir.as_deref(), &args.target, args.service);
+
     let _ = std::fs::create_dir_all(&state_dir);
     let _ = crate::service::redirect_to(&state_dir.join("update.log"));
+
+    #[cfg(target_os = "macos")]
+    let r = apply_macos_update(args, state_dir, true);
+    #[cfg(not(target_os = "macos"))]
     let r = apply_update_inner(args, target, state_dir, false);
+
     if let Err(e) = &r {
         crate::log!("apply-update failed: {e:#}");
     }
     r
 }
 
+#[cfg(not(target_os = "macos"))]
 fn resolve_apply_target(args: &ApplyUpdateArgs) -> Result<PathBuf> {
     if args.service {
         let target = crate::install::service_exe().context("read configured service executable")?;
@@ -1351,6 +1680,7 @@ fn acquire_update_lock_with_retry(state_dir: &Path, timeout: Duration) -> Result
 /// Resolve the staged binary path. When invoked by <= v1.3.3 without `--staged`,
 /// the old updater executes the downloaded `*.new.exe` directly; bridge it onto
 /// `<target>.new` on the target volume so the same two-step swap path applies.
+#[cfg(any(test, not(target_os = "macos")))]
 fn resolve_staged_path(explicit: Option<&Path>, target: &Path, current_exe: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
@@ -1376,6 +1706,7 @@ fn resolve_staged_path(explicit: Option<&Path>, target: &Path, current_exe: Opti
     Ok(default_staged)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn apply_update_inner(
     args: ApplyUpdateArgs,
     target: PathBuf,
@@ -1629,12 +1960,27 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
             if args.check {
                 return Ok(());
             }
+            #[cfg(target_os = "macos")]
+            let in_place = can_apply_in_place();
+            #[cfg(target_os = "macos")]
+            if in_place && crate::lobby::is_running_instance_locked() {
+                bail!(
+                    "{}",
+                    crate::i18n::tr(
+                        "大厅正在运行，请先退出运行中的大厅，或直接在大厅设置页中更新",
+                        "Lobby is currently running; quit it first or update from the Lobby UI",
+                    )
+                );
+            }
             if !args.yes {
-                if cfg!(target_os = "macos") {
+                #[cfg(target_os = "macos")]
+                if !in_place {
                     print!("{} v{next}? [y/N]: ", crate::i18n::tr("下载并校验安装包", "Download and verify package"));
                 } else {
                     print!("Download and install v{next}? [y/N]: ");
                 }
+                #[cfg(not(target_os = "macos"))]
+                print!("Download and install v{next}? [y/N]: ");
                 io::stdout().flush()?;
                 let mut line = String::new();
                 io::stdin().read_line(&mut line)?;
@@ -1654,57 +2000,84 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
                     }
                 }
             };
-            if cfg!(target_os = "macos") {
-                let path = rt.block_on(download_and_stage(&manifest, on_progress))?;
-                println!("{}: {}", crate::i18n::tr("安装包已下载并校验", "Downloaded and verified"), path.display());
-                println!("{}", crate::i18n::tr("请解压 .zip，将 Remote Control.app 拖入「应用程序」替换旧版。", "Unzip the package and drag Remote Control.app into Applications to replace the old version."));
+            #[cfg(target_os = "macos")]
+            {
+                if !in_place {
+                    let path = rt.block_on(download_and_stage(&manifest, on_progress))?;
+                    println!("{}: {}", crate::i18n::tr("安装包已下载并校验", "Downloaded and verified"), path.display());
+                    println!("{}", crate::i18n::tr("请解压 .zip，将 Remote Control.app 拖入「应用程序」替换旧版。", "Unzip the package and drag Remote Control.app into Applications to replace the old version."));
+                    return Ok(());
+                }
+                let target = crate::install::live_exe()?;
+                let staged = rt.block_on(download_and_stage(&manifest, on_progress))?;
+                println!("Applying update...");
+                let state_dir = canonical_state_dir(None, &target, false);
+                apply_macos_update(
+                    ApplyUpdateArgs {
+                        target,
+                        staged: Some(staged),
+                        expected_sha256: Some(manifest.sha256.clone()),
+                        pid: 0,
+                        service: false,
+                        open_lobby: false,
+                        expected_version: Some(next.clone()),
+                        state_dir: Some(state_dir.clone()),
+                        attempt_id: None,
+                    },
+                    state_dir,
+                    false,
+                )?;
+                println!("Updated to v{next}.");
                 return Ok(());
             }
-            let service = service_uses_current_exe();
-            let target = if service {
-                crate::install::service_exe().context("read configured service executable")?
-            } else {
-                crate::install::live_exe()?
-            };
+            #[cfg(not(target_os = "macos"))]
+            {
+                let service = service_uses_current_exe();
+                let target = if service {
+                    crate::install::service_exe().context("read configured service executable")?
+                } else {
+                    crate::install::live_exe()?
+                };
 
-            if let Err(e) = probe_writable(&target) {
-                if e.kind() == io::ErrorKind::PermissionDenied && !is_user_admin() {
-                    #[cfg(windows)]
-                    if is_interactive_console() {
-                        run_elevated_update(&target)?;
-                        println!("Updated to v{next}.");
-                        return Ok(());
+                if let Err(e) = probe_writable(&target) {
+                    if e.kind() == io::ErrorKind::PermissionDenied && !is_user_admin() {
+                        #[cfg(windows)]
+                        if is_interactive_console() {
+                            run_elevated_update(&target)?;
+                            println!("Updated to v{next}.");
+                            return Ok(());
+                        }
+                        bail!(
+                            "Permission denied writing to {}. Re-run in an administrator terminal.",
+                            target.display()
+                        );
                     }
-                    bail!(
-                        "Permission denied writing to {}. Re-run in an administrator terminal.",
-                        target.display()
-                    );
+                    return Err(e).with_context(|| format!("check write access to {}", target.display()));
                 }
-                return Err(e).with_context(|| format!("check write access to {}", target.display()));
+
+                let staged = rt.block_on(download_and_stage(&manifest, on_progress))?;
+
+                println!("Applying update...");
+                let state_dir = canonical_state_dir(None, &target, service);
+                apply_update_inner(
+                    ApplyUpdateArgs {
+                        target: target.clone(),
+                        staged: Some(staged),
+                        expected_sha256: Some(manifest.sha256.clone()),
+                        pid: 0,
+                        service,
+                        open_lobby: false,
+                        expected_version: Some(next.clone()),
+                        state_dir: Some(state_dir.clone()),
+                        attempt_id: None,
+                    },
+                    target,
+                    state_dir,
+                    true,
+                )?;
+                println!("Updated to v{next}.");
+                Ok(())
             }
-
-            let staged = rt.block_on(download_and_stage(&manifest, on_progress))?;
-
-            println!("Applying update...");
-            let state_dir = canonical_state_dir(None, &target, service);
-            apply_update_inner(
-                ApplyUpdateArgs {
-                    target: target.clone(),
-                    staged: Some(staged),
-                    expected_sha256: Some(manifest.sha256.clone()),
-                    pid: 0,
-                    service,
-                    open_lobby: false,
-                    expected_version: Some(next.clone()),
-                    state_dir: Some(state_dir.clone()),
-                    attempt_id: None,
-                },
-                target,
-                state_dir,
-                true,
-            )?;
-            println!("Updated to v{next}.");
-            Ok(())
         }
     }
 }
@@ -1851,18 +2224,46 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    #[test]
+    fn mac_app_bundle_and_translocation_helpers() {
+        assert_eq!(
+            mac_app_bundle(Path::new("/Applications/Remote Control.app/Contents/MacOS/remote-control")),
+            Some(PathBuf::from("/Applications/Remote Control.app"))
+        );
+        assert_eq!(
+            mac_app_bundle(Path::new("/Users/me/Applications/Custom.app/Contents/MacOS/remote-control")),
+            Some(PathBuf::from("/Users/me/Applications/Custom.app"))
+        );
+        assert_eq!(mac_app_bundle(Path::new("/usr/local/bin/remote-control")), None);
+        assert_eq!(mac_app_bundle(Path::new("/Applications/Remote Control.app/Contents/Resources/remote-control")), None);
+        assert_eq!(mac_app_bundle(Path::new("/Applications/NotABundle/Contents/MacOS/remote-control")), None);
+        assert_eq!(mac_app_bundle(Path::new("/Applications/.app/Contents/MacOS/remote-control")), None);
+
+        assert!(is_translocated(Path::new(
+            "/private/var/folders/xx/yy/T/AppTranslocation/ABCD/d/Remote Control.app/Contents/MacOS/remote-control"
+        )));
+        assert!(!is_translocated(Path::new("/Applications/Remote Control.app/Contents/MacOS/remote-control")));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn mac_apply_update_refuses_in_place_replacement() {
-        let dir = std::env::temp_dir().join(format!("rc-apply-refusal-{}", package_nonce().unwrap()));
+    fn mac_apply_update_rejects_non_app_target() {
+        let dir = std::env::temp_dir().join(format!("rc-apply-nonapp-{}", package_nonce().unwrap()));
+        assert!(mac_in_place_target(&dir.join("remote-control")).is_err());
+        assert!(mac_in_place_target(Path::new(
+            "/private/var/folders/xx/yy/T/AppTranslocation/ABCD/d/Remote Control.app/Contents/MacOS/remote-control"
+        )).is_err());
         let args = ApplyUpdateArgs {
-            target: dir.join("target"), staged: Some(dir.join("staged")), expected_sha256: None,
-            pid: 0, service: false, open_lobby: false, expected_version: None,
-            state_dir: Some(dir.clone()), attempt_id: None,
+            target: dir.join("remote-control"), staged: Some(dir.join("staged.zip")), expected_sha256: None,
+            pid: 0, service: false, open_lobby: false, expected_version: Some("1.4.0".into()),
+            state_dir: Some(dir.clone()), attempt_id: Some("t1".into()),
         };
-        let error = apply_update(args).unwrap_err().to_string();
-        assert!(error.contains("不支持原地更新") || error.contains("does not support in-place updates"), "{error}");
-        assert!(!dir.exists(), "refusal must precede filesystem changes");
+        let err = apply_macos_update(args, dir.clone(), false).unwrap_err().to_string();
+        assert!(err.contains(".app"), "{err}");
+        let res = read_update_result(&dir).expect("failed update-result.json recorded");
+        assert_eq!(res.status, "failed");
+        assert_eq!(res.attempt_id.as_deref(), Some("t1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "macos")]

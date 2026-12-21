@@ -913,3 +913,122 @@ pub fn window_png(id: u32, max_w: u32, max_h: u32) -> Option<Vec<u8>> {
         Some(png.to_vec())
     })
 }
+
+pub(crate) enum ShotTarget {
+    Window(u32),
+    Display { id: u32, source_rect: Option<crate::macsys::CGRect> },
+}
+
+pub(crate) struct ShotImage {
+    pub bytes: Vec<u8>,
+    pub format: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub src_width: u32,
+    pub src_height: u32,
+}
+
+/// Captures a window or display (or display-local sub-rect in points) via
+/// `SCScreenshotManager` (macOS 14+) and encodes it as JPEG or PNG.
+pub(crate) fn capture_shot(target: ShotTarget, max_width: u32, want_jpg: bool, quality: u8) -> Result<ShotImage> {
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
+    use objc2_core_graphics::CGImage;
+    use objc2_foundation::{NSDictionary, NSNumber};
+    use objc2_screen_capture_kit::SCScreenshotManager;
+
+    ensure_permission()?;
+    objc2::rc::autoreleasepool(|_| {
+        if objc2::runtime::AnyClass::get(c"SCScreenshotManager").is_none() {
+            bail!("screenshots via `shot` require macOS 14+ (SCScreenshotManager unavailable)");
+        }
+        let content = shareable_content(None)?;
+        let (filter, src_w, src_h, is_window, source_rect) = match target {
+            ShotTarget::Window(id) => {
+                let window = unsafe { content.windows() }
+                    .iter()
+                    .find(|w| unsafe { w.windowID() } == id)
+                    .ok_or_else(|| anyhow!("window {id} not found in ScreenCaptureKit shareable content"))?;
+                let frame = unsafe { window.frame() };
+                if frame.size.width < 1.0 || frame.size.height < 1.0 {
+                    bail!("window {id} has empty frame");
+                }
+                let filter = unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) };
+                (filter, frame.size.width, frame.size.height, true, None)
+            }
+            ShotTarget::Display { id, source_rect } => {
+                let filter = display_filter(&content, id)?;
+                let (w, h) = if let Some(sr) = source_rect {
+                    if sr.size.width < 1.0 || sr.size.height < 1.0 {
+                        bail!("capture region has empty size");
+                    }
+                    (sr.size.width, sr.size.height)
+                } else {
+                    let b = crate::macsys::display_bounds(id);
+                    if b.width() < 1 || b.height() < 1 {
+                        bail!("display {id} has empty bounds");
+                    }
+                    (b.width() as f64, b.height() as f64)
+                };
+                (filter, w, h, false, source_rect)
+            }
+        };
+
+        let src_width = src_w.round().max(1.0) as u32;
+        let src_height = src_h.round().max(1.0) as u32;
+        let (width, height) = if max_width > 0 && src_width > max_width {
+            let scale = max_width as f64 / src_w;
+            (max_width, (src_h * scale).round().max(1.0) as u32)
+        } else {
+            (src_width, src_height)
+        };
+
+        let config = unsafe { SCStreamConfiguration::new() };
+        unsafe {
+            config.setWidth(width as usize);
+            config.setHeight(height as usize);
+            config.setShowsCursor(false);
+            config.setScalesToFit(true);
+            if is_window {
+                config.setIgnoreShadowsSingleWindow(true);
+            }
+            if let Some(sr) = source_rect {
+                config.setSourceRect(objc2_core_foundation::CGRect {
+                    origin: objc2_core_foundation::CGPoint { x: sr.origin.x, y: sr.origin.y },
+                    size: objc2_core_foundation::CGSize { width: sr.size.width, height: sr.size.height },
+                });
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Retained<CGImage>>>(1);
+        let block = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+            let res = if let Some(e) = unsafe { error.as_ref() } {
+                Err(Failure::from_error("screenshot", e).into())
+            } else {
+                unsafe { Retained::retain(image) }.ok_or_else(|| anyhow!("ScreenCaptureKit returned no image"))
+            };
+            let _ = tx.try_send(res);
+        });
+        unsafe { SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&filter, &config, Some(&block)) };
+        let image = rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow!("ScreenCaptureKit screenshot timed out"))??;
+
+        let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+        let (bytes, format) = if want_jpg {
+            let q = NSNumber::new_f64(f64::from(quality.clamp(10, 100)) / 100.0);
+            let val: &AnyObject = &q;
+            let props = NSDictionary::from_slices(&[unsafe { NSImageCompressionFactor }], &[val]);
+            let jpg = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &props) }
+                .ok_or_else(|| anyhow!("failed to encode JPEG screenshot"))?;
+            (jpg.to_vec(), "jpg")
+        } else {
+            let props = NSDictionary::new();
+            let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
+                .ok_or_else(|| anyhow!("failed to encode PNG screenshot"))?;
+            (png.to_vec(), "png")
+        };
+
+        Ok(ShotImage { bytes, format, width, height, src_width, src_height })
+    })
+}

@@ -14,8 +14,9 @@ use objc2_foundation::NSDictionary;
 
 use crate::{
     macmedia::{
-        CFArrayGetCount, CFArrayGetValueAtIndex, CFDictionaryGetValue, CFDictionaryRef, CFNumberGetValue, CFRelease,
-        CFStringRef, CFTypeRef, Cf, cf_str, kCFNumberFloat64Type, kCFNumberSInt64Type, string_of,
+        CFArrayGetCount, CFArrayGetValueAtIndex, CFBooleanGetValue, CFDictionaryGetValue, CFDictionaryRef,
+        CFGetTypeID, CFNumberGetValue, CFRelease, CFStringRef, CFTypeRef, Cf, cf_str, kCFNumberFloat64Type,
+        kCFNumberSInt64Type, string_of,
     },
     macsys::{self, CGPoint, CGRect, CGSize, Rect},
     proto::{MonitorDesc, WindowDesc},
@@ -40,13 +41,14 @@ unsafe extern "C" {
     fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> bool;
 }
 
-type AXUIElementRef = *const c_void;
+pub(crate) type AXUIElementRef = *const c_void;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(e: AXUIElementRef, attr: CFStringRef, out: *mut CFTypeRef) -> i32;
     fn AXUIElementSetAttributeValue(e: AXUIElementRef, attr: CFStringRef, value: CFTypeRef) -> i32;
+    fn AXUIElementIsAttributeSettable(e: AXUIElementRef, attr: CFStringRef, settable: *mut u8) -> i32;
     fn AXUIElementPerformAction(e: AXUIElementRef, action: CFStringRef) -> i32;
     fn AXValueCreate(ty: u32, value: *const c_void) -> CFTypeRef;
     fn AXValueGetValue(v: CFTypeRef, ty: u32, out: *mut c_void) -> bool;
@@ -64,21 +66,37 @@ const kAXValueCGSizeType: u32 = 2;
 unsafe extern "C" {
     static kCFBooleanTrue: CFTypeRef;
     static kCFBooleanFalse: CFTypeRef;
-    fn CFBooleanGetValue(b: CFTypeRef) -> bool;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFStringGetTypeID() -> usize;
+}
+
+/// Copies an Accessibility attribute value as an owned `Cf` handle.
+pub(crate) fn ax_copy_attr(e: AXUIElementRef, attr: &str) -> Option<Cf> {
+    let key = cf_str(attr);
+    let mut v: CFTypeRef = std::ptr::null();
+    if unsafe { AXUIElementCopyAttributeValue(e, key.ptr(), &mut v) } != 0 || v.is_null() {
+        return None;
+    }
+    Some(Cf(v))
+}
+
+/// A string attribute of an Accessibility element.
+pub(crate) fn ax_string(e: AXUIElementRef, attr: &str) -> Option<String> {
+    let v = ax_copy_attr(e, attr)?;
+    (unsafe { CFGetTypeID(v.ptr()) == CFStringGetTypeID() }).then(|| string_of(v.ptr())).flatten()
 }
 
 /// A true/false attribute of an Accessibility element.
-fn ax_bool(e: AXUIElementRef, attr: &str) -> Option<bool> {
-    let attr = cf_str(attr);
-    let mut v: CFTypeRef = std::ptr::null();
-    unsafe {
-        if AXUIElementCopyAttributeValue(e, attr.ptr(), &mut v) != 0 || v.is_null() {
-            return None;
-        }
-        let on = CFBooleanGetValue(v);
-        CFRelease(v);
-        Some(on)
-    }
+pub(crate) fn ax_bool(e: AXUIElementRef, attr: &str) -> Option<bool> {
+    let v = ax_copy_attr(e, attr)?;
+    (unsafe { CFGetTypeID(v.ptr()) == CFBooleanGetTypeID() }).then(|| unsafe { CFBooleanGetValue(v.ptr()) })
+}
+
+/// Whether an Accessibility attribute is settable on `e`.
+pub(crate) fn ax_settable(e: AXUIElementRef, attr: &str) -> Option<bool> {
+    let key = cf_str(attr);
+    let mut settable = 0u8;
+    unsafe { (AXUIElementIsAttributeSettable(e, key.ptr(), &mut settable) == 0).then_some(settable != 0) }
 }
 
 fn ax_set_bool(e: AXUIElementRef, attr: &str, on: bool) -> bool {
@@ -110,15 +128,15 @@ fn ax_set_size(e: AXUIElementRef, s: CGSize) -> bool {
     }
 }
 
-struct Info {
-    id: u32,
-    pid: i32,
-    owner: String,
-    title: String,
-    layer: i64,
-    alpha: f64,
-    frame: CGRect,
-    onscreen: bool,
+pub(crate) struct Info {
+    pub(crate) id: u32,
+    pub(crate) pid: i32,
+    pub(crate) owner: String,
+    pub(crate) title: String,
+    pub(crate) layer: i64,
+    pub(crate) alpha: f64,
+    pub(crate) frame: CGRect,
+    pub(crate) onscreen: bool,
 }
 
 fn number(d: CFDictionaryRef, key: CFStringRef) -> Option<i64> {
@@ -312,9 +330,14 @@ fn window_number(hwnd: u64) -> Option<u32> {
     u32::try_from(hwnd).ok()
 }
 
-fn window_by_id(hwnd: u64) -> Option<Info> {
+pub(crate) fn window_by_id(hwnd: u64) -> Option<Info> {
     let id = window_number(hwnd)?;
     windows(Some(id)).into_iter().find(|w| w.id == id)
+}
+
+/// Whether `pid` currently owns any normal-layer on-screen window.
+pub(crate) fn pid_has_onscreen_window(pid: u32) -> bool {
+    i32::try_from(pid).is_ok_and(|pid| windows(None).iter().any(|w| w.pid == pid && w.layer == 0))
 }
 
 /// A window's frame on the desktop, in points: (x, y, width, height).
@@ -338,7 +361,7 @@ pub fn window_rect_matching_size(hwnd: u64, _cap_w: u32, _cap_h: u32) -> Option<
 }
 
 /// The Accessibility element of the window with this frame, of app `pid`.
-fn ax_window(pid: i32, frame: &CGRect, title: &str) -> Option<Cf> {
+pub(crate) fn ax_window(pid: i32, frame: &CGRect, title: &str) -> Option<Cf> {
     unsafe {
         let app = Cf(AXUIElementCreateApplication(pid));
         if app.is_null() {

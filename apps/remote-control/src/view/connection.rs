@@ -171,12 +171,12 @@ impl Link {
         self.relays.public = allow_public;
 
         // A previous plugin generation's local port is never a fallback.
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         self.addrs.retain(|a| !a.ip().to_canonical().is_loopback());
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         let (ephemeral, ordinary): (Vec<_>, Vec<_>) = plan.addrs.into_iter()
             .partition(|a| a.ip().to_canonical().is_loopback());
-        #[cfg(not(windows))]
+        #[cfg(not(win_mac_desktop))]
         let (ephemeral, ordinary) = (Vec::<SocketAddr>::new(), plan.addrs);
         if !ordinary.is_empty() {
             let max_addrs = 8usize.max(ordinary.len());
@@ -694,9 +694,6 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             } else {
                 crate::proto::CAN_PRIVATE_POPOUT | if a.view_only { 0 } else { crate::proto::CAN_VDISPLAY_MEMORY }
             };
-        // The Mac viewer has no pop-out windows yet: it never asks for them.
-        #[cfg(target_os = "macos")]
-        let caps = caps & !(crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT);
         #[cfg(not(any(windows, target_os = "macos")))]
         let caps = caps & !(crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS
             | crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT | crate::proto::CAN_VDISPLAY_MEMORY);
@@ -1068,7 +1065,7 @@ mod tests {
         assert_eq!(link.relays.theirs, link.via);
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     #[test]
     fn easytier_fresh_and_stale_local_ports_never_evict_an_existing_vpn() {
         let mut link = cli_link(&["--proof-stdin"]);

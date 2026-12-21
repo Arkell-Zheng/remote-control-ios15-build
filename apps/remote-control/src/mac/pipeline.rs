@@ -853,8 +853,8 @@ fn stream(
             max_kbps: max_bps / 1000,
             can444,
             yuv444: enc.yuv444,
-            // No pop-out windows, private display switching or native touch on a Mac host.
-            detached_display_supported: false,
+            // Pop-out windows are supported; no private display switching or native touch on a Mac host.
+            detached_display_supported: true,
             private_primary_switch: false,
             multi_touch_supported: false,
             host_mac: true,

@@ -157,14 +157,6 @@ struct MonitorJson<'a> {
     dpi_steps: &'static [u16],
 }
 
-fn dpi_steps(m: &rc_proto::proto::MonitorDesc) -> &'static [u16] {
-    let steps = rc_proto::proto::DPI_SCALE_STEPS;
-    if m.dpi_percent == 0 || m.dpi_min_percent == 0 || m.dpi_max_percent < m.dpi_min_percent {
-        return &[];
-    }
-    &steps[steps.partition_point(|&d| d < m.dpi_min_percent)..steps.partition_point(|&d| d <= m.dpi_max_percent)]
-}
-
 #[derive(Serialize)]
 struct WindowJson<'a> {
     hwnd: u64,
@@ -1886,7 +1878,7 @@ async fn run_session(
                     let remembered_dpi = (peer.vdisplay.on_monitors)(&list);
                     dpi_ranges.clear();
                     for m in &list {
-                        let steps = dpi_steps(m);
+                        let steps = rc_proto::proto::dpi_steps_for(m);
                         if m.id.is_empty() || steps.is_empty() { continue; }
                         dpi_ranges.insert(m.id.clone(), steps);
                         if seen_dpi.insert(m.id.clone())
@@ -1919,7 +1911,7 @@ async fn run_session(
                             dpi_percent: m.dpi_percent,
                             dpi_min_percent: m.dpi_min_percent,
                             dpi_max_percent: m.dpi_max_percent,
-                            dpi_steps: dpi_steps(m),
+                            dpi_steps: rc_proto::proto::dpi_steps_for(m),
                         })
                         .collect();
                     if let Ok(json) = serde_json::to_string(&items) {
@@ -2408,10 +2400,13 @@ mod tests {
         let mut m = rc_proto::proto::MonitorDesc {
             dpi_percent: 225, dpi_min_percent: 175, dpi_max_percent: 300, ..Default::default()
         };
-        assert_eq!(dpi_steps(&m), &[175, 200, 225, 250, 300]);
+        assert_eq!(rc_proto::proto::dpi_steps_for(&m), &[175, 200, 225, 250, 300]);
+        m.dpi_two_step = true;
+        assert_eq!(rc_proto::proto::dpi_steps_for(&m), &[100, 200]);
+        m.dpi_two_step = false;
         m.dpi_min_percent = 0;
         m.dpi_max_percent = 0;
-        assert!(dpi_steps(&m).is_empty());
+        assert!(rc_proto::proto::dpi_steps_for(&m).is_empty());
     }
 
     fn app_close(code: u32) -> ConnectionError {

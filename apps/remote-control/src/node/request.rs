@@ -220,7 +220,7 @@ impl Node {
                     Err(e) => format!("err\t{e:#}"),
                 };
             }
-            #[cfg(all(windows, feature = "desktop"))]
+            #[cfg(win_mac_desktop)]
             "easytier-install" | "easytier-remove" | "easytier-save" => {
                 let r = match f[0] {
                     "easytier-save" => f.get(1).filter(|p| p.len() <= 8192)
@@ -599,7 +599,7 @@ impl Node {
             sh.opts.service as u8,
             crate::discovery::local_device_form()
         );
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(win_mac_desktop)]
         { out += &format!("easytier\t{}\t{}\n", sh.easytier.status(), sh.easytier.available() as u8); }
         out += "files-supported\n";
         #[cfg(win_mac_desktop)]
@@ -888,9 +888,9 @@ impl Node {
             let st = self.sh.st.lock().unwrap();
             let peer = st.peers.get(&id);
             if matches!(kind, proto::ADMIN_CHECK_UPDATE | proto::ADMIN_TRIGGER_UPDATE)
-                && !peer.is_some_and(|p| p.platform == proto::PLATFORM_WINDOWS && !p.phone)
+                && !peer.is_some_and(|p| matches!(p.platform, proto::PLATFORM_WINDOWS | proto::PLATFORM_MACOS) && !p.phone)
             {
-                return Err(anyhow!("{}", crate::i18n::tr("仅支持远程升级 Windows 设备", "Only Windows targets support remote update")));
+                return Err(anyhow!("{}", crate::i18n::tr("仅支持远程升级 Windows / macOS 设备", "Only Windows and macOS targets support remote update")));
             }
             peer.and_then(|p| p.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned())
         }
@@ -1114,7 +1114,7 @@ impl Shared {
                 bail!("{}", crate::i18n::tr("远程设置保存失败", "Failed to save remote settings"));
             }
             rc_relay::tls::learn_all(next.relays.iter().flatten());
-            #[cfg(all(windows, feature = "desktop"))]
+            #[cfg(win_mac_desktop)]
             self.sync_easytier(&next, false);
             st.settings = next;
             #[cfg(win_mac_desktop)]
@@ -1131,16 +1131,21 @@ impl Shared {
         Ok(self.admin_config_text())
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     fn ensure_update_idle(&self, st: &St, from: EndpointId) -> Result<()> {
         ensure_admin_write(st, from, hosting::desktop_unlocked)?;
         let controller = st.hosting.as_ref().filter(|h| h.uses != 0).map(|h| h.id);
         let owner = controller.filter(|id| *id == from).map(|id| id.to_string());
         let files = self.files.connections.lock().unwrap().len();
-        check_update_idle(st.active_terms, files, controller, from, self.privacy.blocks_remote_update(owner.as_deref()))
+        #[cfg(windows)]
+        let privacy_busy = self.privacy.blocks_remote_update(owner.as_deref());
+        #[cfg(target_os = "macos")]
+        let privacy_busy = self.privacy.is_recovering()
+            || (self.privacy.is_active() && !owner.as_deref().is_some_and(|id| self.privacy.is_active_for(id)));
+        check_update_idle(st.active_terms, files, controller, from, privacy_busy)
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     async fn trigger_update(self: &Arc<Self>, from: EndpointId, controller_version: &str) -> Result<String> {
         let _permit = self.pending_update.try_acquire()
             .map_err(|_| anyhow!("{}", crate::i18n::tr("更新正在进行", "An update is already in progress")))?;
@@ -1150,7 +1155,9 @@ impl Shared {
         let manifest = match crate::update::check().await? {
             crate::update::CheckResult::UpToDate { current } => return Ok(format!("up_to_date\t{current}")),
             crate::update::CheckResult::Available(m) => m,
-            crate::update::CheckResult::ManualUpdate { .. } => bail!("unexpected manual update on Windows"),
+            crate::update::CheckResult::ManualUpdate { version, release_url, .. } => {
+                bail!("{}", manual_update_msg(&version, &release_url))
+            }
         };
         // A newer release may have appeared after the controller's preflight.
         crate::update::check_controller_version(controller_version, &manifest.version)?;
@@ -1168,7 +1175,7 @@ impl Shared {
             crate::update::spawn_apply_for_attempt(
                 &stage,
                 svc,
-                !svc || self.lobby_open(&st),
+                if cfg!(target_os = "macos") { self.lobby_open(&st) } else { !svc || self.lobby_open(&st) },
                 Some(next_ver),
                 Some(&manifest.sha256),
                 self.opts.key.parent(),
@@ -1208,24 +1215,25 @@ impl Shared {
                 Ok(cfg) => Msg::AdminResp { ok: true, payload: cfg },
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
             },
-            #[cfg(not(windows))]
+            #[cfg(not(win_mac_desktop))]
             proto::ADMIN_CHECK_UPDATE | proto::ADMIN_TRIGGER_UPDATE => {
-                Msg::AdminResp { ok: false, payload: "Remote self-update is available only on Windows".into() }
+                Msg::AdminResp { ok: false, payload: "Remote self-update is available only on Windows and macOS".into() }
             }
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             proto::ADMIN_CHECK_UPDATE => match crate::update::check().await {
                 Ok(crate::update::CheckResult::UpToDate { current }) => {
                     Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
                 }
-                Ok(crate::update::CheckResult::ManualUpdate { .. }) =>
-                    Msg::AdminResp { ok: false, payload: "unexpected manual update on Windows".into() },
+                Ok(crate::update::CheckResult::ManualUpdate { version, release_url, .. }) => {
+                    Msg::AdminResp { ok: false, payload: manual_update_msg(&version, &release_url) }
+                }
                 Ok(crate::update::CheckResult::Available(m)) => {
                     let note = m.notes.lines().next().unwrap_or("").trim();
                     Msg::AdminResp { ok: true, payload: format!("available\t{}\t{note}", m.version) }
                 }
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
             },
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             proto::ADMIN_TRIGGER_UPDATE => match self.trigger_update(from, &payload).await {
                 Ok(reply) => Msg::AdminResp { ok: true, payload: reply },
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
@@ -1293,7 +1301,16 @@ fn ensure_admin_write(st: &St, from: EndpointId, unlocked: impl FnOnce() -> bool
     )))
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
+fn manual_update_msg(version: &str, release_url: &str) -> String {
+    if crate::i18n::is_en() {
+        format!("Version {version} requires a manual update: {release_url}")
+    } else {
+        format!("版本 {version} 需要手动更新，请访问：{release_url}")
+    }
+}
+
+#[cfg(win_mac_desktop)]
 fn check_update_idle(terms: usize, files: usize, controller: Option<EndpointId>, from: EndpointId, privacy_busy: bool) -> Result<()> {
     use crate::i18n::tr;
     if terms != 0 || files != 0 {
@@ -1308,7 +1325,7 @@ fn check_update_idle(terms: usize, files: usize, controller: Option<EndpointId>,
     Ok(())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, win_mac_desktop))]
 #[test]
 fn update_only_interrupts_requesters_own_desktop() {
     let me = iroh::SecretKey::from_bytes(&[11; 32]).public();

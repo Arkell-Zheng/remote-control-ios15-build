@@ -195,6 +195,13 @@ fn first_lobby(key: &std::path::Path, hidden: bool) -> Result<Option<std::fs::Fi
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn is_running_instance_locked() -> bool {
+    let path = crate::store::data_dir(&net::default_key_path()).join("lobby.lock");
+    std::fs::OpenOptions::new().write(true).open(path)
+        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn lobby_lock_excludes_other_keys_only_in_the_same_directory() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("rc-lobby-lock-{}", std::process::id()));

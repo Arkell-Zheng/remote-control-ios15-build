@@ -1191,6 +1191,36 @@ impl VirtualDisplayManager {
             .with_context(|| format!("虚拟屏不存在: {id}"))
     }
 
+    /// Applies a 1x (100%) or 2x (200%) HiDPI scale in-place on a live virtual display.
+    pub fn set_dpi(&self, id: &str, dpi_percent: u16) -> Result<()> {
+        anyhow::ensure!(
+            matches!(dpi_percent, 100 | 200),
+            "{}",
+            crate::i18n::tr("macOS 虚拟屏仅支持 100% 或 200% 缩放", "macOS virtual displays only support 100% or 200% scaling")
+        );
+        {
+            let _op = self.inner.op_lock.lock().unwrap();
+            let mut st = self.inner.state.lock().unwrap();
+            let pos = st
+                .displays
+                .iter()
+                .position(|d| !d.handle.is_terminated() && d.info.id.eq_ignore_ascii_case(id))
+                .with_context(|| format!("虚拟屏不存在: {id}"))?;
+            let (w, h, hz) = {
+                let d = &st.displays[pos];
+                (d.info.width, d.info.height, d.info.hz)
+            };
+            st.displays[pos].handle.apply_dpi(w, h, hz, dpi_percent)?;
+            st.displays[pos].info.dpi_percent = dpi_percent;
+            let info = st.displays[pos].info.clone();
+            if info.kind == DisplayKind::Persistent {
+                upsert_persistent_config(&mut st.config, &info, &self.inner.config_path);
+            }
+        }
+        self.notify();
+        Ok(())
+    }
+
     pub fn close_by_id_if_present(&self, id: &str) -> Result<Option<VirtualDisplayInfo>> {
         let (closed, changed) = {
             let _op = self.inner.op_lock.lock().unwrap();

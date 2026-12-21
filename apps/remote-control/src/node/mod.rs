@@ -284,10 +284,10 @@ impl Drop for TermLease {
 
 struct Shared {
     opts: Options,
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(win_mac_desktop)]
     easytier: Arc<crate::plugin_easytier::Plugin>,
     files: crate::files::Host,
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     pending_update: tokio::sync::Semaphore,
     secret: SecretKey,
     me: EndpointId,

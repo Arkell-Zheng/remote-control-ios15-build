@@ -329,6 +329,7 @@ impl Control {
 pub struct PrivacyController {
     op_lock: Arc<Mutex<Control>>,
     vdisplay: Option<VirtualDisplayManager>,
+    original_modes: Arc<Mutex<HashMap<u32, crate::macsys::DisplayModeSpec>>>,
 }
 
 /// An authorized inbound file session (an admitted upload, or text after
@@ -517,7 +518,7 @@ fn start_ping(control: &Arc<Mutex<Control>>, epoch: u64, mut stdin: std::process
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 let broken = stdin.write_all(b"ping\n").is_err();
                 let Some(op_lock) = control.upgrade() else { break; };
-                drop(PrivacyController { op_lock, vdisplay: None }.checked(Some((epoch, broken))));
+                drop(PrivacyController { op_lock, vdisplay: None, original_modes: Arc::default() }.checked(Some((epoch, broken))));
                 if broken { break; }
             }
             Err(_) => break,
@@ -528,7 +529,7 @@ fn start_ping(control: &Arc<Mutex<Control>>, epoch: u64, mut stdin: std::process
 
 impl PrivacyController {
     pub fn new(_key_path: PathBuf, _service: bool, vdisplay: Option<VirtualDisplayManager>) -> Self {
-        PrivacyController { op_lock: Arc::default(), vdisplay }
+        PrivacyController { op_lock: Arc::default(), vdisplay, original_modes: Arc::default() }
     }
 
     // The first observer of a dead helper reserves Stopping. Reap outside
@@ -572,7 +573,7 @@ impl PrivacyController {
         let watch = thread::Builder::new().name("privacy-lock-watch".into()).spawn(move || loop {
             thread::sleep(LOCK_WATCH_EVERY);
             let Some(op_lock) = control.upgrade() else { break; };
-            let ctrl = PrivacyController { op_lock, vdisplay: None };
+            let ctrl = PrivacyController { op_lock, vdisplay: None, original_modes: Arc::default() };
             let mut state = ctrl.checked(None);
             if !matches!(state.cover, Cover::Unconfirmed { lock_pending: true, .. }) {
                 state.lock_watch = false;
@@ -664,15 +665,68 @@ impl PrivacyController {
         Ok(state.connected(peer))
     }
 
-    /// No remote scaling on the Mac (the host offers no range).
-    pub(crate) fn set_display_dpi(&self, _m: &crate::proto::MonitorDesc, _percent: u16, _peer: &str, _session_id: usize) -> Result<()> {
-        bail!("{}", tr("这台 Mac 不支持远程调整缩放", "This Mac does not support remote display scaling"))
+    /// Applies remote HiDPI scaling on a virtual or physical macOS display.
+    /// `percent == 0` restores a physical display's first pre-change mode or resets a virtual display to 100%.
+    pub(crate) fn set_display_dpi(&self, m: &crate::proto::MonitorDesc, percent: u16, _peer: &str, _session_id: usize) -> Result<()> {
+        if m.is_virtual {
+            let vd = self.vdisplay.as_ref().context("Virtual display manager unavailable")?;
+            let target = if percent == 0 { 100 } else { percent };
+            return vd.set_dpi(&m.id, target);
+        }
+        let display_id: u32 = m.name.parse().context("invalid macOS display id")?;
+        if percent == 0 {
+            let saved = self.original_modes.lock().unwrap().get(&display_id).copied();
+            if let Some(spec) = saved {
+                crate::macsys::restore_display_mode(display_id, spec)?;
+                self.original_modes.lock().unwrap().remove(&display_id);
+            }
+            return Ok(());
+        }
+        let prev = crate::macsys::set_display_dpi(display_id, percent)?;
+        self.original_modes.lock().unwrap().entry(display_id).or_insert(prev);
+        Ok(())
     }
 
-    pub(crate) fn restore_dpi_if_idle(&self) {}
+    pub(crate) fn restore_dpi_if_idle(&self) {
+        if self.is_active() || self.original_modes.lock().unwrap().is_empty() {
+            return;
+        }
+        let _ = crate::host::with_dpi_session(None, || {
+            let saved: Vec<(u32, crate::macsys::DisplayModeSpec)> =
+                self.original_modes.lock().unwrap().iter().map(|(&id, &spec)| (id, spec)).collect();
+            for (display_id, spec) in saved {
+                match crate::macsys::restore_display_mode(display_id, spec) {
+                    Ok(()) => {
+                        self.original_modes.lock().unwrap().remove(&display_id);
+                    }
+                    Err(e) => {
+                        log!("dpi: failed to restore display {display_id}: {e:#}");
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
 
-    pub fn admit_detached(&self, _peer: &str, _id: &str, _grant: Option<&str>, _register: impl FnOnce(Option<(&str, bool)>)) -> Result<()> {
-        Err(crate::monitors::DisplayUnavailable.into())
+    pub fn admit_detached(
+        &self,
+        peer: &str,
+        _id: &str,
+        _grant: Option<&str>,
+        register: impl FnOnce(Option<(&str, bool)>),
+    ) -> Result<()> {
+        let state = self.checked(None);
+        match &state.cover {
+            Cover::Idle => {
+                register(None);
+                Ok(())
+            }
+            Cover::Active(a) if !peer.is_empty() && a.owner_peer_id == peer => {
+                register(None);
+                Ok(())
+            }
+            _ => Err(crate::monitors::DisplayUnavailable.into()),
+        }
     }
 
     /// The local console's way out of an unconfirmed cover (the lobby's
@@ -723,16 +777,16 @@ impl PrivacyController {
     /// Turns the privacy screen on for `peer_id`. The answer is the display
     /// the controller should look at: always `Some("")` here, whichever it
     /// looks at now (Windows answers its private virtual display, or `None`
-    /// when it did not turn on). There are no pop-out windows to close first.
+    /// when it did not turn on).
     pub fn enable(
         &self,
         peer_id: &str,
         peer_name: &str,
         _preferred: Option<VdisplaySpec>,
         _request: PrivacyRequest,
-        _close_detached: impl FnOnce(),
+        close_detached: impl FnOnce(),
     ) -> Result<Option<String>> {
-        self.cover(None, peer_id, peer_name).map(Some)
+        self.cover(None, peer_id, peer_name, close_detached).map(Some)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -745,9 +799,9 @@ impl PrivacyController {
         _prefer_physical: bool,
         _restore_vdisplays: &[VdisplaySpec],
         _request: PrivacyRequest,
-        _close_detached: impl FnOnce(),
+        close_detached: impl FnOnce(),
     ) -> Result<PrivacyEnableOutcome> {
-        self.cover(Some(session_id), peer_id, peer_name).map(|id| PrivacyEnableOutcome {
+        self.cover(Some(session_id), peer_id, peer_name, close_detached).map(|id| PrivacyEnableOutcome {
             lease_id: 0,
             display_id: Some(id),
             notice: String::new(),
@@ -766,7 +820,13 @@ impl PrivacyController {
         }
     }
 
-    fn cover(&self, session_id: Option<usize>, peer_id: &str, peer_name: &str) -> Result<String> {
+    fn cover(
+        &self,
+        session_id: Option<usize>,
+        peer_id: &str,
+        peer_name: &str,
+        close_detached: impl FnOnce(),
+    ) -> Result<String> {
         {
             let mut state = self.checked(None);
             if let Some(sid) = session_id
@@ -786,6 +846,7 @@ impl PrivacyController {
             state.invalidate();
             state.cover = Cover::Starting { owner: peer_id.into(), cancelled: false, lock_first: false };
         }
+        close_detached();
         let deadline = Instant::now() + STOP_BUDGET;
         let spawn = std::env::current_exe().and_then(|exe| {
             use std::os::unix::process::CommandExt;
@@ -891,7 +952,11 @@ impl PrivacyController {
                 let (state, _) = done.wait_timeout_while(state, remaining(deadline), |s| {
                     s.generation == generation && matches!(s.cover, Cover::Starting { .. })
                 }).unwrap();
-                if state.generation == generation && matches!(state.cover, Cover::Idle) { return Ok(()); }
+                if state.generation == generation && matches!(state.cover, Cover::Idle) {
+                    drop(state);
+                    self.restore_dpi_if_idle();
+                    return Ok(());
+                }
                 bail!("{}", restore_incomplete());
             }
             state.invalidate();
@@ -911,12 +976,17 @@ impl PrivacyController {
             COVER_PID.store(0, Ordering::SeqCst);
             COVER_GEN.fetch_add(1, Ordering::SeqCst);
         }
-        state.cover = if exit.gone && !exit.lock_pending {
+        let became_idle = exit.gone && !exit.lock_pending;
+        state.cover = if became_idle {
             Cover::Idle
         } else {
             Cover::Unconfirmed { owner, child, lock_pending: exit.lock_pending }
         };
         self.watch_owed_lock(&mut state);
+        drop(state);
+        if became_idle {
+            self.restore_dpi_if_idle();
+        }
         exit.result
     }
 
@@ -1243,7 +1313,7 @@ mod exit_tests {
         // Reserve without arming a real screen lock or starting a helper.
         let epoch = ctrl.op_lock.lock().unwrap().reserve_grace("owner", false).unwrap();
         assert!(!ctrl.prepare_primary("other", true).unwrap());
-        assert!(ctrl.cover(None, "other", "Other").unwrap_err().is::<CoverNotStarted>());
+        assert!(ctrl.cover(None, "other", "Other", || panic!("must not close detached on rejected cover")).unwrap_err().is::<CoverNotStarted>());
         assert!(ctrl.op_lock.lock().unwrap().expired("owner", epoch));
         ctrl.stop(Some("other"), None, false).unwrap();
         assert!(ctrl.op_lock.lock().unwrap().expired("owner", epoch));
@@ -1656,6 +1726,61 @@ mod exit_tests {
         let _screen = FakeScreen::new(SCREEN_UNLOCKED);
         ctrl.recover_local_layout().unwrap();
         assert!(matches!(ctrl.op_lock.lock().unwrap().cover, Cover::Idle));
+    }
+
+    #[test]
+    fn admit_detached_allows_idle_and_same_peer_active_only() {
+        let ctrl = PrivacyController::default();
+
+        // Idle admits and invokes register(None).
+        let mut called = false;
+        ctrl.admit_detached("peer-a", "d1", None, |lease| {
+            assert!(lease.is_none());
+            called = true;
+        }).unwrap();
+        assert!(called);
+
+        // Active for peer-a admits peer-a, rejects other peers and empty peer.
+        let (stop, _rx) = std::sync::mpsc::channel();
+        let child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        ctrl.op_lock.lock().unwrap().cover = Cover::Active(Active {
+            epoch: 1,
+            owner_peer_id: "peer-a".into(),
+            child,
+            stop,
+        });
+        let mut called = false;
+        ctrl.admit_detached("peer-a", "d1", None, |lease| {
+            assert!(lease.is_none());
+            called = true;
+        }).unwrap();
+        assert!(called);
+
+        let mut called = false;
+        assert!(ctrl.admit_detached("peer-b", "d1", None, |_| called = true).is_err());
+        assert!(!called);
+        assert!(ctrl.admit_detached("", "d1", None, |_| called = true).is_err());
+        assert!(!called);
+
+        // Reap the sleep child before testing transitional states.
+        if let Cover::Active(mut a) = std::mem::replace(&mut ctrl.op_lock.lock().unwrap().cover, Cover::Idle) {
+            let _ = a.child.kill();
+            let _ = a.child.wait();
+        }
+
+        // Starting, Stopping, and Unconfirmed all reject detached admission.
+        ctrl.op_lock.lock().unwrap().cover =
+            Cover::Starting { owner: "peer-a".into(), cancelled: false, lock_first: false };
+        assert!(ctrl.admit_detached("peer-a", "d1", None, |_| panic!("must not register")).is_err());
+
+        ctrl.op_lock.lock().unwrap().cover = Cover::Stopping;
+        assert!(ctrl.admit_detached("peer-a", "d1", None, |_| panic!("must not register")).is_err());
+
+        ctrl.op_lock.lock().unwrap().cover =
+            Cover::Unconfirmed { owner: "peer-a".into(), child: exited_child(), lock_pending: true };
+        assert!(ctrl.admit_detached("peer-a", "d1", None, |_| panic!("must not register")).is_err());
+
+        ctrl.op_lock.lock().unwrap().cover = Cover::Idle;
     }
 }
 

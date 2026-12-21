@@ -1,18 +1,15 @@
 //! macOS: no virtual Xbox controller on the Mac (ViGEmBus is Windows only),
-//! and the Mac viewer does not forward controllers yet. The host reports the
-//! driver as missing, so controllers do not offer the virtual gamepad.
+//! so the host reports the driver as missing. The viewer side forwards local
+//! physical gamepads via the shared `gamepad_viewer` (`gilrs`).
 
 #![allow(dead_code)]
-
-use std::sync::{Arc, atomic::AtomicBool};
 
 use anyhow::{Result, bail};
 use tokio::sync::mpsc;
 
-use crate::{
-    proto::{GamepadState, Msg},
-    view::CtrlTx,
-};
+use crate::proto::{GamepadState, Msg};
+
+pub use crate::gamepad_viewer::GamepadViewer;
 
 pub fn is_driver_installing() -> bool {
     false
@@ -50,14 +47,4 @@ impl GamepadHost {
     pub fn apply(&mut self, _state: GamepadState) {}
 
     pub fn release_all(&mut self) {}
-}
-
-pub struct GamepadViewer;
-
-impl GamepadViewer {
-    pub fn start(_ctrl_tx: CtrlTx, _focused: Arc<AtomicBool>, _host_ready: Arc<AtomicBool>) -> Self {
-        GamepadViewer
-    }
-
-    pub fn rumble(&self, _slot: u8, _large_motor: u8, _small_motor: u8) {}
 }

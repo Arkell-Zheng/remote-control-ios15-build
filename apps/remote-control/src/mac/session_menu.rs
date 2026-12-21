@@ -2,8 +2,8 @@
 use crate::{
     i18n::tr,
     proto::{
-        AudioCfg, DPI_SCALE_STEPS, MonitorDesc, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT, VDRIVER_FAILED,
-        VDRIVER_INSTALLED, VDRIVER_INSTALLING, VdisplaySpec, WindowDesc,
+        AudioCfg, MonitorDesc, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT, VDRIVER_FAILED,
+        VDRIVER_INSTALLED, VDRIVER_INSTALLING, VdisplaySpec, WindowDesc, dpi_steps_for,
     },
     quality::{self, Choice, Res},
 };
@@ -18,9 +18,8 @@ pub(super) enum Action {
     Sound(bool),
     Lossless(bool),
     Channels(u8),
-    Volume(u8),
-    HostVolume(u8),
     Display(usize, String),
+    PopOut(String, String),
     Dpi(String, u16),
     RememberDpi,
     RememberVdisplays,
@@ -28,9 +27,16 @@ pub(super) enum Action {
     DismissPrivacyError,
     Move(u64, String, u64),
     Create(VdisplaySpec, bool),
+    CustomVdisplay,
     Close(String),
     /// Install (or retry) the virtual display driver on a Windows host.
     InstallDriver,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SliderKind {
+    Viewer,
+    Host,
 }
 
 #[derive(Debug)]
@@ -40,6 +46,13 @@ pub(super) enum Row {
         action: Action,
         checked: bool,
         enabled: bool,
+    },
+    Slider {
+        title: String,
+        kind: SliderKind,
+        value: u8,
+        enabled: bool,
+        muted: bool,
     },
     Group(String, Vec<Row>),
     Note(String),
@@ -88,8 +101,14 @@ pub(super) fn picture(c: Choice, sharp: bool, route: bool, footer: String) -> Ve
     rows
 }
 
-pub(super) fn sound(c: AudioCfg, vol: u8, host_vol: u8, interactive: bool, footer: String) -> Vec<Row> {
-    const STEPS: [u8; 5] = [0, 25, 50, 75, 100];
+pub(super) fn sound(
+    c: AudioCfg,
+    vol: u8,
+    host_vol: u8,
+    host_muted: bool,
+    interactive: bool,
+    footer: String,
+) -> Vec<Row> {
     vec![
         opt(tr("声音传回本机", "Play Remote Audio"), Action::Sound(!c.enabled), c.enabled, true),
         group(
@@ -106,14 +125,20 @@ pub(super) fn sound(c: AudioCfg, vol: u8, host_vol: u8, interactive: bool, foote
                 opt(tr("单声道", "Mono"), Action::Channels(1), c.channels == 1, true),
             ],
         ),
-        group(
-            format!("{} · {vol}%", tr("传回音量", "Playback Volume")),
-            STEPS.map(|v| opt(format!("{v}%"), Action::Volume(v), v == vol, true)),
-        ),
-        group(
-            format!("{} · {host_vol}%", tr("对方扬声器", "Host Speakers")),
-            STEPS.map(|v| opt(format!("{v}%"), Action::HostVolume(v), v == host_vol, interactive)),
-        ),
+        Row::Slider {
+            title: tr("传回音量", "Playback Volume").into(),
+            kind: SliderKind::Viewer,
+            value: vol,
+            enabled: true,
+            muted: !c.enabled || vol == 0,
+        },
+        Row::Slider {
+            title: tr("对方扬声器", "Host Speakers").into(),
+            kind: SliderKind::Host,
+            value: host_vol,
+            enabled: interactive,
+            muted: host_muted || host_vol == 0,
+        },
         Row::Note(footer),
     ]
 }
@@ -210,10 +235,15 @@ pub(super) struct DisplayState<'a> {
     pub remember_vdisplays: bool,
     pub remembered_vdisplay_count: usize,
     pub privacy: bool,
+    pub privacy_physical: bool,
     pub can_switch: bool,
     pub closing: &'a std::collections::HashSet<String>,
     pub driver: u8,
     pub follow: VdisplaySpec,
+    pub detached: bool,
+    pub can_popout: bool,
+    pub opening: &'a [String],
+    pub failed: &'a [String],
 }
 
 pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
@@ -251,20 +281,40 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
     if s.list.is_empty() {
         rows.push(Row::Note(tr("暂无显示器", "No Displays Available").into()));
     }
-    if !s.mac
-        && let Some(m) = s.list.get(s.current).filter(|m| !m.id.is_empty() && (m.dpi_min_percent != 0 || s.scale != 0))
-    {
-        let mut options = vec![opt(tr("还原", "Restore"), Action::Dpi(m.id.clone(), 0), s.scale == 0, s.input)];
-        options.extend(
-            DPI_SCALE_STEPS
-                .iter()
-                .copied()
-                .filter(|d| m.dpi_min_percent != 0 && (m.dpi_min_percent..=m.dpi_max_percent).contains(d))
-                .map(|d| opt(format!("{d}%"), Action::Dpi(m.id.clone(), d), d == s.scale, s.input)),
-        );
-        rows.push(group(tr("显示器缩放", "Display Scale"), options));
-        if m.dpi_min_percent != 0 {
-            rows.push(opt(tr("记住缩放", "Remember Scale"), Action::RememberDpi, s.remember, s.input));
+    if !s.detached && s.can_popout && s.list.len() > 1 {
+        let mut popouts = Vec::new();
+        for (idx, m) in s.list.iter().enumerate() {
+            if m.id.is_empty() {
+                continue;
+            }
+            if !s.mac && s.privacy_physical && !crate::view::private_target(m, idx == s.current) {
+                continue;
+            }
+            let label = monitor_label(s.list, idx);
+            let is_opening = s.opening.iter().any(|id| id == &m.id);
+            let is_failed = s.failed.iter().any(|id| id == &m.id);
+            let title = if is_opening {
+                format!("{label} · {}", tr("正在打开…", "Opening…"))
+            } else if is_failed {
+                format!("{label} · {}", tr("打开失败", "Failed to open"))
+            } else {
+                format!("{label} · {}×{}", m.width, m.height)
+            };
+            popouts.push(opt(title, Action::PopOut(m.id.clone(), label), false, !is_opening));
+        }
+        if !popouts.is_empty() {
+            rows.push(group(tr("独立窗口打开", "Pop Out Display"), popouts));
+        }
+    }
+    if let Some(m) = s.list.get(s.current).filter(|m| !m.id.is_empty()) {
+        let steps = dpi_steps_for(m);
+        if !steps.is_empty() || s.scale != 0 {
+            let mut options = vec![opt(tr("还原", "Restore"), Action::Dpi(m.id.clone(), 0), s.scale == 0, s.input)];
+            options.extend(steps.iter().copied().map(|d| opt(format!("{d}%"), Action::Dpi(m.id.clone(), d), d == s.scale, s.input)));
+            rows.push(group(tr("显示器缩放", "Display Scale"), options));
+            if !steps.is_empty() {
+                rows.push(opt(tr("记住缩放", "Remember Scale"), Action::RememberDpi, s.remember, s.input));
+            }
         }
     }
     if s.input {
@@ -296,6 +346,7 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
                     }),
                 ));
             }
+            choices.push(opt(tr("自定义…", "Custom…"), Action::CustomVdisplay, false, true));
             rows.push(group(tr("新建虚拟显示器", "Create Virtual Display"), choices));
         } else if !s.mac {
             // As the Windows viewer: say so, and offer to install it there (toolbar.rs, InstallDriver).
@@ -348,7 +399,7 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
     rows
 }
 
-fn monitor_label(displays: &[MonitorDesc], index: usize) -> String {
+pub(super) fn monitor_label(displays: &[MonitorDesc], index: usize) -> String {
     let Some(m) = displays.get(index) else { return String::new() };
     if m.is_virtual {
         let n = if m.slot > 0 {
@@ -484,6 +535,7 @@ mod tests {
         let list = [MonitorDesc {
             id: "screen".into(),
             is_virtual: true,
+            dpi_percent: 150,
             dpi_min_percent: 125,
             dpi_max_percent: 150,
             ..Default::default()
@@ -499,21 +551,39 @@ mod tests {
             remember_vdisplays: false,
             remembered_vdisplay_count: 0,
             privacy: true,
+            privacy_physical: true,
             can_switch: false,
             closing: &Default::default(),
             driver: VDRIVER_INSTALLED,
             follow: Default::default(),
+            detached: false,
+            can_popout: false,
+            opening: &[],
+            failed: &[],
         };
         let rows = displays(&s);
         assert!(has(&rows, &|a, on, _| matches!(a, Action::Dpi(_, 150)) && on));
         assert!(!has(&rows, &|a, _, _| matches!(a, Action::Dpi(_, 100))));
         assert!(has(&rows, &|a, _, enabled| matches!(a, Action::Close(_)) && !enabled));
+        let mac_virt = [MonitorDesc {
+            id: "mac-vd".into(),
+            is_virtual: true,
+            dpi_percent: 100,
+            dpi_min_percent: 100,
+            dpi_max_percent: 200,
+            dpi_two_step: true,
+            ..Default::default()
+        }];
         s.mac = true;
+        s.list = &mac_virt;
         let mac_rows = displays(&s);
-        assert!(!has(&mac_rows, &|a, _, _| matches!(a, Action::Dpi(..))));
+        assert!(has(&mac_rows, &|a, _, enabled| matches!(a, Action::Dpi(_, 100)) && enabled));
+        assert!(has(&mac_rows, &|a, _, enabled| matches!(a, Action::Dpi(_, 200)) && enabled));
+        assert!(!has(&mac_rows, &|a, _, _| matches!(a, Action::Dpi(_, 125 | 150 | 175))));
         assert!(has(&mac_rows, &|a, _, enabled| matches!(a, Action::Create(..)) && enabled));
         assert!(has(&mac_rows, &|a, _, _| matches!(a, Action::Close(_))));
         s.mac = false;
+        s.list = &list;
         s.input = false;
         assert!(!has(&displays(&s), &|a, _, enabled| matches!(a, Action::Create(..) | Action::Dpi(..)) && enabled));
     }
@@ -525,8 +595,9 @@ mod tests {
         let state = DisplayState {
             mac: false, input: true, current: 0, list: std::slice::from_ref(&monitor),
             scale: 150, remember: true, vdisp_mem_supported: false, remember_vdisplays: false, remembered_vdisplay_count: 0,
-            privacy: false, can_switch: true,
+            privacy: false, privacy_physical: false, can_switch: true,
             closing: &["mirror".to_string()].into_iter().collect(), driver: VDRIVER_INSTALLED, follow: Default::default(),
+            detached: false, can_popout: false, opening: &[], failed: &[],
         };
         let rows = displays(&state);
         assert!(has(&rows, &|a, _, en| matches!(a, Action::Dpi(_, 0)) && en));
@@ -542,8 +613,9 @@ mod tests {
         let state = DisplayState {
             mac: false, input: true, current: 0, list: &list, scale: 0, remember: false,
             vdisp_mem_supported: false, remember_vdisplays: false, remembered_vdisplay_count: 0,
-            privacy: true, can_switch: false, closing: &Default::default(),
+            privacy: true, privacy_physical: true, can_switch: false, closing: &Default::default(),
             driver: VDRIVER_INSTALLED, follow: Default::default(),
+            detached: false, can_popout: false, opening: &[], failed: &[],
         };
         let rows = displays(&state);
         assert!(!has(&rows, &|a, _, en| matches!(a, Action::Create(..)) && en));
@@ -563,10 +635,15 @@ mod tests {
             remember_vdisplays: false,
             remembered_vdisplay_count: 0,
             privacy: false,
+            privacy_physical: false,
             can_switch: true,
             closing: &Default::default(),
             driver: crate::proto::VDRIVER_NOT_INSTALLED,
             follow: Default::default(),
+            detached: false,
+            can_popout: false,
+            opening: &[],
+            failed: &[],
         };
         for (driver, install) in
             [(crate::proto::VDRIVER_NOT_INSTALLED, true), (VDRIVER_INSTALLING, false), (VDRIVER_FAILED, true)]
@@ -588,9 +665,68 @@ mod tests {
 
     #[test]
     fn playback_does_not_require_host_input() {
-        let rows = sound(Default::default(), 50, 75, false, String::new());
-        assert!(has(&rows, &|a, on, en| *a == Action::Volume(50) && on && en));
-        assert!(has(&rows, &|a, on, en| *a == Action::HostVolume(75) && on && !en));
+        let rows = sound(Default::default(), 50, 75, false, false, String::new());
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            Row::Slider { kind: SliderKind::Viewer, value: 50, enabled: true, muted: false, .. }
+        )));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            Row::Slider { kind: SliderKind::Host, value: 75, enabled: false, muted: false, .. }
+        )));
+    }
+
+    #[test]
+    fn popout_submenu_tracks_opening_failed_detached_and_privacy_filter() {
+        let list = [
+            MonitorDesc { id: "p1".into(), primary: true, width: 1920, height: 1080, ..Default::default() },
+            MonitorDesc { id: "v1".into(), is_virtual: true, slot: 1, width: 2560, height: 1440, ..Default::default() },
+        ];
+        let opening = vec!["p1".to_string()];
+        let failed = vec!["v1".to_string()];
+        let mut s = DisplayState {
+            mac: false,
+            input: true,
+            current: 0,
+            list: &list,
+            scale: 0,
+            remember: false,
+            vdisp_mem_supported: true,
+            remember_vdisplays: false,
+            remembered_vdisplay_count: 0,
+            privacy: false,
+            privacy_physical: false,
+            can_switch: true,
+            closing: &Default::default(),
+            driver: VDRIVER_INSTALLED,
+            follow: Default::default(),
+            detached: false,
+            can_popout: true,
+            opening: &opening,
+            failed: &failed,
+        };
+        let rows = displays(&s);
+        assert!(has(&rows, &|a, _, en| matches!(a, Action::PopOut(id, _) if id == "p1") && !en));
+        assert!(has(&rows, &|a, _, en| matches!(a, Action::PopOut(id, _) if id == "v1") && en));
+        assert!(has(&rows, &|a, _, en| *a == Action::CustomVdisplay && en));
+
+        // Windows black-overlay privacy keeps physical displays popout-eligible.
+        s.privacy = true;
+        let overlay_rows = displays(&s);
+        assert!(has(&overlay_rows, &|a, _, _| matches!(a, Action::PopOut(id, _) if id == "p1")));
+        assert!(has(&overlay_rows, &|a, _, _| matches!(a, Action::PopOut(id, _) if id == "v1")));
+
+        // Windows physical screen-off privacy filters to non-current virtual displays only.
+        s.privacy_physical = true;
+        let priv_rows = displays(&s);
+        assert!(!has(&priv_rows, &|a, _, _| matches!(a, Action::PopOut(id, _) if id == "p1")));
+        assert!(has(&priv_rows, &|a, _, _| matches!(a, Action::PopOut(id, _) if id == "v1")));
+
+        // Detached windows hide Pop Out Display.
+        s.privacy = false;
+        s.privacy_physical = false;
+        s.detached = true;
+        assert!(!has(&displays(&s), &|a, _, _| matches!(a, Action::PopOut(..))));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InstallPhase {
     Unavailable,
@@ -11,7 +11,7 @@ enum InstallPhase {
     Installed,
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PreviewSim {
     NotInstalled,
@@ -20,7 +20,7 @@ enum PreviewSim {
     Removing(Instant),
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 impl PreviewSim {
     /// 预览模式本地推进「未安装 → 安装中 → 已安装 → 卸载中 → 未安装」动效状态。
     fn step<'a>(
@@ -55,14 +55,14 @@ impl PreviewSim {
     }
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 const EASYTIER_PLUGIN_REPO_URL: &str = "https://github.com/Peteroooooooo/rc-easytier-plugin";
 #[cfg(windows)]
 const SUDOVDA_REPO_URL: &str = "https://github.com/SudoMaker/SudoVDA";
 #[cfg(windows)]
 const VIGEMBUS_REPO_URL: &str = crate::gamepad::VIGEMBUS_REPO_URL;
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 pub(super) struct RoomEditor {
     id: iroh::EndpointId,
     service: bool,
@@ -79,7 +79,7 @@ pub(super) struct RoomEditor {
     preview: PreviewSim,
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 impl RoomEditor {
     pub(super) fn clear_qr(&mut self) {
         self.qr = None;
@@ -311,7 +311,7 @@ fn skill_badge(st: crate::term::SkillState, c: &Pal) -> Option<(&'static str, Co
     }
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 fn easytier_phase(status: &str) -> InstallPhase {
     match status {
         "未安装" => InstallPhase::NotInstalled,
@@ -324,7 +324,7 @@ fn easytier_phase(status: &str) -> InstallPhase {
     }
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 fn easytier_status_badge(status: &str, available: bool, c: &Pal) -> (&'static str, Color32, Color32) {
     if !available || status == "无 IPv4 监听端口" {
         return (tr("未就绪", "Unavailable"), c.fill, c.text2);
@@ -361,9 +361,9 @@ impl App {
             tr("扩展插件", "Extensions"),
             Some(tr("按需安装，点击展开配置", "Install on demand, expand to configure")),
         );
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         self.easytier_card(ui, snap);
-        #[cfg(not(windows))]
+        #[cfg(not(win_mac_desktop))]
         {
             group(ui, |ui| {
                 Item::new(Lead::Icon(ic::GLOBE), "EasyTier")
@@ -398,7 +398,7 @@ impl App {
         ui.spacing_mut().item_spacing = spacing;
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     fn easytier_card(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         let mut install_plugin = false;
         let mut remove_plugin = false;

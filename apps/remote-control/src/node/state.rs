@@ -189,11 +189,11 @@ impl Shared {
     }
 
     pub(super) fn easytier_has_peer(&self, id: EndpointId) -> bool {
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(win_mac_desktop)]
         {
             self.easytier.has_peer(id)
         }
-        #[cfg(not(all(windows, feature = "desktop")))]
+        #[cfg(not(win_mac_desktop))]
         {
             let _ = id;
             false
@@ -484,7 +484,7 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
     }
 }
 
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(win_mac_desktop)]
 pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
     let mut rx = sh.easytier.subscribe_peers();
     loop {

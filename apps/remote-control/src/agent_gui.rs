@@ -607,20 +607,21 @@ fn post_bg_click(hwnd_raw: u64, x: i32, y: i32, button: u8, double: bool) -> Res
     Ok(())
 }
 
-/// Parses a human-readable key combo (e.g. `ctrl+shift+s`, `alt+f4`, `enter`) into
-/// Windows scan codes (with `0xE000` extended prefix when needed).
+/// Parses a human-readable key combo (e.g. `ctrl+shift+s`, `alt+f4`, `enter`)
+/// into Set-1 scan codes using the active Windows keyboard layout via `MapVirtualKeyW`.
 pub fn parse_key_combo(combo: &str) -> Result<Vec<u16>> {
     let mut scans = Vec::new();
     for raw in combo.split('+').map(str::trim).filter(|s| !s.is_empty()) {
         let lower = raw.to_ascii_lowercase();
         let (vk, ext): (u32, bool) = match lower.as_str() {
-            "ctrl" | "control" | "lctrl" => (0x11, false),
+            "ctrl" | "control" | "lctrl" => (0xA2, false),
             "rctrl" => (0xA3, true),
-            "shift" | "lshift" => (0x10, false),
+            "shift" | "lshift" => (0xA0, false),
             "rshift" => (0xA1, false),
-            "alt" | "lalt" => (0x12, false),
-            "ralt" => (0xA5, true),
-            "win" | "meta" | "super" | "lwin" => (0x5B, true),
+            "alt" | "lalt" | "opt" | "option" => (0xA4, false),
+            "ralt" | "ropt" => (0xA5, true),
+            "win" | "meta" | "super" | "lwin" | "cmd" | "command" => (0x5B, true),
+            "rwin" | "rcmd" => (0x5C, true),
             "enter" | "return" => (0x0D, false),
             "esc" | "escape" => (0x1B, false),
             "tab" => (0x09, false),
@@ -648,23 +649,33 @@ pub fn parse_key_combo(combo: &str) -> Result<Vec<u16>> {
             "f10" => (0x79, false),
             "f11" => (0x7A, false),
             "f12" => (0x7B, false),
+            "-" => (0xBD, false),
+            "=" => (0xBB, false),
+            "[" => (0xDB, false),
+            "]" => (0xDD, false),
+            ";" => (0xBA, false),
+            "'" => (0xDE, false),
+            "`" => (0xC0, false),
+            "\\" => (0xDC, false),
+            "," => (0xBC, false),
+            "." => (0xBE, false),
+            "/" => (0xBF, false),
             s if s.len() == 1 => {
-                let c = s.as_bytes()[0];
-                if c.is_ascii_alphabetic() {
-                    (c.to_ascii_uppercase() as u32, false)
-                } else if c.is_ascii_digit() {
-                    (c as u32, false)
-                } else {
-                    bail!("unsupported key `{raw}` in combo `{combo}`")
+                let b = s.as_bytes()[0];
+                match b {
+                    b'a'..=b'z' => (u32::from(b.to_ascii_uppercase()), false),
+                    b'0'..=b'9' => (u32::from(b), false),
+                    _ => bail!("unknown key `{raw}` in combo `{combo}`"),
                 }
             }
             _ => bail!("unknown key `{raw}` in combo `{combo}`"),
         };
         let sc = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) };
-        if sc == 0 {
-            bail!("could not map key `{raw}` to scan code");
+        let wire = crate::keys::scan_code(sc, ext);
+        if wire == 0 {
+            bail!("could not map key `{raw}` (vk={vk:#x}) to scan code");
         }
-        scans.push(crate::keys::scan_code(sc, ext));
+        scans.push(wire);
     }
     if scans.is_empty() {
         bail!("empty key combo");

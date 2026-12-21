@@ -210,6 +210,65 @@ impl VirtualDisplayHandle {
     pub(crate) fn is_terminated(&self) -> bool {
         self.terminated.load(Ordering::Acquire)
     }
+
+    /// Updates HiDPI / point-resolution settings in-place via `applySettings:`
+    /// without tearing down or recreating the virtual display.
+    pub(crate) fn apply_dpi(&self, w: u16, h: u16, hz: u16, dpi_percent: u16) -> Result<()> {
+        if self.raw_display.is_null() || self.is_terminated() {
+            bail!("virtual display {} is no longer active", self.display_id);
+        }
+        if dpi_percent >= 150 && !supports_hidpi(w, h) {
+            bail!(
+                "{}",
+                crate::i18n::tr(
+                    "此虚拟屏分辨率不支持 HiDPI 缩放",
+                    "Virtual display resolution does not support HiDPI scaling",
+                )
+            );
+        }
+        let classes = lookup_classes()
+            .filter(supports_required_selectors)
+            .ok_or_else(|| anyhow!("CGVirtualDisplay classes unavailable"))?;
+        autoreleasepool(|_| unsafe {
+            apply_display_settings(&classes, self.raw_display, w, h, hz, dpi_percent)
+        })
+    }
+}
+
+unsafe fn apply_display_settings(
+    classes: &VirtualDisplayClasses,
+    display: *mut AnyObject,
+    w: u16,
+    h: u16,
+    hz: u16,
+    dpi_percent: u16,
+) -> Result<()> {
+    let (hidpi, mode_w, mode_h) = mode_params(w, h, dpi_percent);
+    unsafe {
+        let settings_alloc: *mut AnyObject = msg_send![classes.settings, alloc];
+        let settings_ptr: *mut AnyObject = msg_send![settings_alloc, init];
+        let settings = Retained::from_raw(settings_ptr)
+            .ok_or_else(|| anyhow!("CGVirtualDisplaySettings init returned nil"))?;
+        let _: () = msg_send![&*settings, setHiDPI: hidpi];
+
+        let mode_alloc: *mut AnyObject = msg_send![classes.mode, alloc];
+        let mode_ptr: *mut AnyObject = msg_send![
+            mode_alloc,
+            initWithWidth: mode_w,
+            height: mode_h,
+            refreshRate: hz as f64,
+        ];
+        let mode = Retained::from_raw(mode_ptr)
+            .ok_or_else(|| anyhow!("CGVirtualDisplayMode init returned nil"))?;
+        let modes = NSArray::from_retained_slice(&[mode]);
+        let _: () = msg_send![&*settings, setModes: &*modes];
+
+        let applied: bool = msg_send![display, applySettings: &*settings];
+        if !applied {
+            bail!("CGVirtualDisplay applySettings failed for {w}x{h}@{hz}Hz (hiDPI={hidpi})");
+        }
+        Ok(())
+    }
 }
 
 impl Drop for VirtualDisplayHandle {
@@ -223,23 +282,21 @@ impl Drop for VirtualDisplayHandle {
     }
 }
 
+/// Returns `true` when `CGVirtualDisplay` supports 2x HiDPI at `w × h`
+/// (at least 2560×1440 in landscape or portrait, with even dimensions).
+pub fn supports_hidpi(w: u16, h: u16) -> bool {
+    w.max(h) >= 2560 && w.min(h) >= 1440 && w % 2 == 0 && h % 2 == 0
+}
+
 /// Computes `(hidpi_flag, mode_width, mode_height)` for `CGVirtualDisplaySettings`.
 ///
-/// When `dpi_percent >= 150` and dimensions are at least 1440p (`long >= 2560`,
-/// `short >= 1440`, landscape or portrait) with even width/height, we enable
+/// When `dpi_percent >= 150` and `supports_hidpi(width, height)` is true, we enable
 /// HiDPI (`hiDPI = 1`) and pass half-resolution point dimensions so WindowServer
 /// backs the display with the full `width x height` pixel framebuffer at 2x scale.
 /// Smaller resolutions (such as 1920x1080) stay at 1x because WindowServer
 /// silently downgrades them from 2x HiDPI.
 pub(crate) fn mode_params(width: u16, height: u16, dpi_percent: u16) -> (u32, u32, u32) {
-    let long = width.max(height);
-    let short = width.min(height);
-    let hidpi = dpi_percent >= 150
-        && long >= 2560
-        && short >= 1440
-        && width % 2 == 0
-        && height % 2 == 0;
-    if hidpi {
+    if dpi_percent >= 150 && supports_hidpi(width, height) {
         (1, (width / 2) as u32, (height / 2) as u32)
     } else {
         (0, width as u32, height as u32)
@@ -278,7 +335,7 @@ pub(crate) fn create_virtual_display(
         ),
     }))?;
 
-    let (hidpi, mode_w, mode_h) = mode_params(width, height, dpi_percent);
+    let (hidpi, _, _) = mode_params(width, height, dpi_percent);
     let size_mm = size_in_millimeters(width, height, hidpi != 0);
     let queue_label = format!("com.rc.vdisplay.{serial}");
     let queue = DispatchQueue::new(&queue_label, None);
@@ -327,29 +384,7 @@ pub(crate) fn create_virtual_display(
             let disp = Retained::from_raw(disp_ptr)
                 .ok_or_else(|| anyhow!("CGVirtualDisplay initWithDescriptor returned nil"))?;
 
-            let settings_alloc: *mut AnyObject = msg_send![classes.settings, alloc];
-            let settings_ptr: *mut AnyObject = msg_send![settings_alloc, init];
-            let settings = Retained::from_raw(settings_ptr)
-                .ok_or_else(|| anyhow!("CGVirtualDisplaySettings init returned nil"))?;
-
-            let _: () = msg_send![&*settings, setHiDPI: hidpi];
-
-            let mode_alloc: *mut AnyObject = msg_send![classes.mode, alloc];
-            let mode_ptr: *mut AnyObject = msg_send![
-                mode_alloc,
-                initWithWidth: mode_w,
-                height: mode_h,
-                refreshRate: hz as f64,
-            ];
-            let mode = Retained::from_raw(mode_ptr)
-                .ok_or_else(|| anyhow!("CGVirtualDisplayMode init returned nil"))?;
-            let modes = NSArray::from_retained_slice(&[mode]);
-            let _: () = msg_send![&*settings, setModes: &*modes];
-
-            let applied: bool = msg_send![&*disp, applySettings: &*settings];
-            if !applied {
-                bail!("CGVirtualDisplay applySettings failed for {width}x{height}@{hz}Hz (hiDPI={hidpi})");
-            }
+            apply_display_settings(&classes, &*disp as *const AnyObject as *mut AnyObject, width, height, hz, dpi_percent)?;
 
             let display_id: CGDirectDisplayID = msg_send![&*disp, displayID];
             if display_id == 0 {

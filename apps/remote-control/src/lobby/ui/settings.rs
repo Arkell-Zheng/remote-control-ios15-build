@@ -717,7 +717,7 @@ impl App {
             let online_pcs: Vec<_> = snap.devs.iter()
                 .filter(|d| d.listed && !d.phone && matches!(d.status, Status::Online { .. }))
                 .collect();
-            let windows: Vec<_> = online_pcs.iter().filter(|d| d.can_remote_update()).collect();
+            let updatable: Vec<_> = online_pcs.iter().filter(|d| d.can_remote_update()).collect();
             set_head(
                 ui,
                 tr("远程运维与批量部署", "Fleet Management & Batch Deploy"),
@@ -728,15 +728,15 @@ impl App {
             );
             group(ui, |ui| {
                 let updating = self.remote_update.upgrade().is_some();
-                if !windows.is_empty() || updating {
-                    let targets: Vec<_> = windows.iter()
+                if !updatable.is_empty() || updating {
+                    let targets: Vec<_> = updatable.iter()
                         .filter(|d| d.version.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, &d.version))
                         .map(|d| d.id)
                         .collect();
                     let batch_desc = if is_en() {
-                        format!("{} Windows PCs online, {} older/unknown version", windows.len(), targets.len())
+                        format!("{} updatable PCs online, {} older/unknown version", updatable.len(), targets.len())
                     } else {
-                        format!("当前 {} 台 Windows 电脑在线，其中 {} 台版本较旧或未知", windows.len(), targets.len())
+                        format!("当前 {} 台可远程升级电脑在线，其中 {} 台版本较旧或未知", updatable.len(), targets.len())
                     };
                     Item::new(Lead::Icon(ic::REFRESH), tr("批量远程升级", "Batch Remote Update"))
                         .desc(&batch_desc)
@@ -759,7 +759,7 @@ impl App {
                 };
                 Item::new(Lead::Icon(ic::SERVER), tr("批量同步中转配置", "Sync Relay Config"))
                     .desc(sync_desc)
-                    .first(windows.is_empty() && !updating)
+                    .first(updatable.is_empty() && !updating)
                     .show(ui, |ui| {
                         let targets: Vec<(EndpointId, String)> =
                             online_pcs.iter().map(|d| (d.id, d.name.clone())).collect();
@@ -963,7 +963,7 @@ impl App {
                     if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() {
                         self.self_update.start_check(ui.ctx());
                     }
-                    if cfg!(target_os = "macos") {
+                    if !crate::update::can_apply_in_place_cached() {
                         if Btn::new(tr("下载安装包", "Download Package")).look(Look::Primary).show(ui).clicked() {
                             self.self_update.start_download(ui.ctx(), m.clone());
                         }
@@ -1010,14 +1010,14 @@ impl App {
                         }
                     }
                 }
-                UpdatePhase::Downloading { .. } if cfg!(target_os = "macos") => {
+                UpdatePhase::Downloading { .. } if !crate::update::can_apply_in_place_cached() => {
                     Btn::new(tr("下载中…", "Downloading…")).enabled(false).show(ui);
                 }
                 UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..) => {
                     Btn::new(tr("更新中…", "Updating…")).enabled(false).show(ui);
                 }
                 UpdatePhase::Error(_) => {
-                    if cfg!(target_os = "macos") && Btn::new(tr("打开发布页", "Open Releases")).show(ui).clicked() {
+                    if !crate::update::can_apply_in_place_cached() && Btn::new(tr("打开发布页", "Open Releases")).show(ui).clicked() {
                         let url = format!("{}/releases/latest", crate::update::GITHUB_URL);
                         if let Err(e) = crate::doctor::open_shell_target(&url) { self.toast(Tone::Warn, format!("{e:#}")); }
                     }

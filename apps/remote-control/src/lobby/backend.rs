@@ -24,9 +24,9 @@ use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, host::
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snap {
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     pub easytier: String,
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     pub easytier_available: bool,
     pub me: String,
     /// The node runs in the service's helper.
@@ -187,7 +187,9 @@ pub struct Dev {
 impl Dev {
     // The controller's local auto-accept flag describes the opposite direction.
     pub fn can_remote_update(&self) -> bool {
-        self.listed && !self.phone && self.platform == rc_proto::proto::PLATFORM_WINDOWS
+        self.listed
+            && !self.phone
+            && matches!(self.platform, rc_proto::proto::PLATFORM_WINDOWS | rc_proto::proto::PLATFORM_MACOS)
     }
 
     /// Online sends now, offline queues only for My Devices. None disables submission.
@@ -287,7 +289,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                 s.service = f[2] == "1";
                 s.form = f[3].parse().unwrap_or(0);
             }
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             "easytier" => {s.easytier = g(1); s.easytier_available = g(2) == "1";}
             "settings" => {
                 s.name = g(1);
@@ -3232,5 +3234,33 @@ mod tests {
 
         assert!(parse_snap(&format!("me\t{me}\t0\n")).is_err());
         assert_eq!(parse(&format!("me\t{me}\t0\t\n")).form, rc_proto::proto::FORM_UNKNOWN);
+    }
+
+    #[test]
+    fn can_remote_update_allows_windows_and_macos_desktops_only() {
+        use rc_proto::proto::*;
+        let make = |listed, phone, platform| Dev {
+            id: SecretKey::from_bytes(&[10u8; 32]).public(),
+            listed,
+            auto: false,
+            met: "-".into(),
+            status: Status::Online { rtt_ms: 1.0, path: PathKind::Direct },
+            on_lan: true,
+            name: "host".into(),
+            ask: Ask::None,
+            phone,
+            platform,
+            form: FORM_UNKNOWN,
+            version: String::new(),
+        };
+        assert!(make(true, false, PLATFORM_WINDOWS).can_remote_update());
+        assert!(make(true, false, PLATFORM_MACOS).can_remote_update());
+        for platform in [PLATFORM_PC, PLATFORM_LINUX, PLATFORM_ANDROID] {
+            assert!(!make(true, false, platform).can_remote_update());
+        }
+        assert!(!make(false, false, PLATFORM_WINDOWS).can_remote_update());
+        assert!(!make(false, false, PLATFORM_MACOS).can_remote_update());
+        assert!(!make(true, true, PLATFORM_WINDOWS).can_remote_update());
+        assert!(!make(true, true, PLATFORM_MACOS).can_remote_update());
     }
 }

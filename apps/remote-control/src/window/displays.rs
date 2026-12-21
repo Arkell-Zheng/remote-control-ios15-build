@@ -577,9 +577,7 @@ fn remember_confirmed_dpi(id: &str, dpi: u16) {
 }
 
 pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {
-    m.dpi_min_percent != 0
-        && (m.dpi_min_percent..=m.dpi_max_percent).contains(&dpi)
-        && crate::proto::DPI_SCALE_STEPS.contains(&dpi)
+    crate::proto::dpi_steps_for(m).contains(&dpi)
 }
 
 pub(super) fn current_monitor_wh() -> Option<(u32, u32)> {
@@ -847,6 +845,7 @@ mod tests {
                 dpi_percent: 0,
                 dpi_min_percent: 0,
                 dpi_max_percent: 0,
+                dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
             },
@@ -866,6 +865,7 @@ mod tests {
                 dpi_percent: 0,
                 dpi_min_percent: 0,
                 dpi_max_percent: 0,
+                dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
             },
@@ -891,6 +891,7 @@ mod tests {
             dpi_percent: 0,
             dpi_min_percent: 0,
             dpi_max_percent: 0,
+            dpi_two_step: false,
             protected: false,
             is_privacy_auto: false,
         }

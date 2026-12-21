@@ -9,13 +9,37 @@
 
 use std::{
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use tokio::sync::oneshot;
 
 use crate::i18n::{is_en, tr};
+
+static ACTIVE_PROMPTS: AtomicUsize = AtomicUsize::new(0);
+
+struct PromptGuard;
+
+impl PromptGuard {
+    fn enter() -> Self {
+        ACTIVE_PROMPTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for PromptGuard {
+    fn drop(&mut self) {
+        ACTIVE_PROMPTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn is_prompt_active() -> bool {
+    ACTIVE_PROMPTS.load(Ordering::Acquire) > 0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -143,9 +167,11 @@ pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -
     );
     let worker = prompt.clone();
     let allow = allow.to_string();
+    let guard = PromptGuard::enter();
     if let Err(e) = std::thread::Builder::new()
         .name("consent".into())
         .spawn(move || {
+            let _guard = guard;
             if worker.lock().unwrap().cancelled || tx.is_closed() {
                 let _ = tx.send(Answer::Cancelled);
                 return;
@@ -273,5 +299,17 @@ mod tests {
         assert_eq!(prompt.answer(Answer::Deny), Answer::Deny);
         assert_eq!(prompt.answer(Answer::NoAnswer), Answer::NoAnswer);
         assert_eq!(prompt.answer(Answer::Allow), Answer::Allow);
+    }
+
+    #[test]
+    fn prompt_guard_tracks_active_dialog_count() {
+        let g1 = PromptGuard::enter();
+        assert!(is_prompt_active());
+        let g2 = PromptGuard::enter();
+        assert!(is_prompt_active());
+        drop(g1);
+        assert!(is_prompt_active());
+        drop(g2);
+        assert!(!is_prompt_active());
     }
 }

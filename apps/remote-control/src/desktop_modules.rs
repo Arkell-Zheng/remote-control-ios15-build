@@ -28,6 +28,8 @@ mod desktop_icons;
 mod encode;
 #[cfg_attr(target_os = "macos", path = "mac/gamepad.rs")]
 mod gamepad;
+#[cfg(any(windows, target_os = "macos"))]
+mod gamepad_viewer;
 #[cfg(windows)]
 mod gdi;
 #[cfg_attr(target_os = "macos", path = "mac/enctest.rs")]
@@ -37,7 +39,8 @@ mod gpu;
 #[cfg(windows)]
 mod hdr;
 mod host;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(target_os = "macos", path = "mac/ime_target.rs")]
 pub(crate) mod ime_target;
 #[cfg_attr(target_os = "macos", path = "mac/inject.rs")]
 mod inject;

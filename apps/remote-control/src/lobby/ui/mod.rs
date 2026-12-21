@@ -233,7 +233,7 @@ impl SelfUpdate {
                         worker_ctx.request_repaint();
                     }
                 })) {
-                    Ok(path) if cfg!(target_os = "macos") =>
+                    Ok(path) if !crate::update::can_apply_in_place() =>
                         UpdatePhase::DownloadedPackage { version: version.clone(), path },
                     Ok(path) => UpdatePhase::ReadyToApply(path, version.clone(), manifest.sha256.clone()),
                     Err(e) => UpdatePhase::Error(format!("{e:#}")),
@@ -303,7 +303,7 @@ pub struct App {
     page: Page,
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     hotkeys_load_failed: bool,
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     easytier: Option<plugins::RoomEditor>,
     recording: Option<settings::HotkeyRecording>,
     hotkeys_open: bool,
@@ -387,7 +387,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 page: Page::Devices,
                 hotkeys: None,
                 hotkeys_load_failed: false,
-                #[cfg(windows)]
+                #[cfg(win_mac_desktop)]
                 easytier: None,
                 recording: None,
                 hotkeys_open: false,
@@ -864,7 +864,7 @@ impl App {
             card_files::clear_text_input(ctx);
         }
         self.qr = None;
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         if let Some(e) = &mut self.easytier {
             e.clear_qr();
         }
@@ -933,7 +933,7 @@ impl App {
             if page != Page::Devices {
                 self.renaming = None;
             }
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             if page != Page::Plugins
                 && let Some(e) = &mut self.easytier
             {
@@ -1173,15 +1173,18 @@ mod tests {
     fn remote_update_uses_peer_os_not_reverse_trust() {
         use rc_proto::proto::*;
         let mut d = test_device(false, Status::Online { path: PathKind::Direct, rtt_ms: 1.0 });
-        for platform in [PLATFORM_PC, PLATFORM_MACOS, PLATFORM_LINUX, PLATFORM_ANDROID] {
+        for platform in [PLATFORM_PC, PLATFORM_LINUX, PLATFORM_ANDROID] {
             d.platform = platform;
             assert!(!d.can_remote_update());
         }
-        d.platform = PLATFORM_WINDOWS;
-        d.auto = false;
-        assert!(d.can_remote_update());
-        d.phone = true;
-        assert!(!d.can_remote_update());
+        for platform in [PLATFORM_WINDOWS, PLATFORM_MACOS] {
+            d.platform = platform;
+            d.auto = false;
+            d.phone = false;
+            assert!(d.can_remote_update());
+            d.phone = true;
+            assert!(!d.can_remote_update());
+        }
     }
 
     #[test]

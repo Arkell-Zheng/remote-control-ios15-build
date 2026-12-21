@@ -82,10 +82,16 @@ unsafe extern "C" {
     pub fn CGDisplayIsMain(display: CGDirectDisplayID) -> u32;
     pub fn CGDisplayIsAsleep(display: CGDirectDisplayID) -> u32;
     pub fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
+    pub fn CGDisplayCopyAllDisplayModes(display: CGDirectDisplayID, options: CFDictionaryRef) -> CFArrayRef;
+    pub fn CGDisplaySetDisplayMode(display: CGDirectDisplayID, mode: CGDisplayModeRef, options: CFDictionaryRef) -> i32;
+    pub fn CGDisplayModeGetWidth(mode: CGDisplayModeRef) -> usize;
+    pub fn CGDisplayModeGetHeight(mode: CGDisplayModeRef) -> usize;
     pub fn CGDisplayModeGetRefreshRate(mode: CGDisplayModeRef) -> f64;
     pub fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
     pub fn CGDisplayModeGetPixelHeight(mode: CGDisplayModeRef) -> usize;
+    pub fn CGDisplayModeIsUsableForDesktopGUI(mode: CGDisplayModeRef) -> bool;
     pub fn CGDisplayModeRelease(mode: CGDisplayModeRef);
+    pub static kCGDisplayShowDuplicateLowResolutionModes: CFStringRef;
     pub fn CGDisplayVendorNumber(display: CGDirectDisplayID) -> u32;
     pub fn CGDisplayModelNumber(display: CGDirectDisplayID) -> u32;
     pub fn CGDisplaySerialNumber(display: CGDirectDisplayID) -> u32;
@@ -263,6 +269,219 @@ pub fn display_hz(d: CGDirectDisplayID) -> u32 {
         CGDisplayModeRelease(mode);
         if hz >= 1.0 { hz.round() as u32 } else { 60 }
     }
+}
+
+/// Snapshot of a `CGDisplayMode` used to restore a physical display's prior mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayModeSpec {
+    pub pt_w: usize,
+    pub pt_h: usize,
+    pub px_w: usize,
+    pub px_h: usize,
+    pub hz: f64,
+}
+
+unsafe fn mode_spec(mode: CGDisplayModeRef) -> DisplayModeSpec {
+    unsafe {
+        DisplayModeSpec {
+            pt_w: CGDisplayModeGetWidth(mode),
+            pt_h: CGDisplayModeGetHeight(mode),
+            px_w: CGDisplayModeGetPixelWidth(mode),
+            px_h: CGDisplayModeGetPixelHeight(mode),
+            hz: CGDisplayModeGetRefreshRate(mode),
+        }
+    }
+}
+
+fn current_display_mode(d: CGDirectDisplayID) -> Option<DisplayModeSpec> {
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(d);
+        if mode.is_null() {
+            return None;
+        }
+        let spec = mode_spec(mode);
+        CGDisplayModeRelease(mode);
+        Some(spec)
+    }
+}
+
+fn copy_all_display_modes(d: CGDirectDisplayID) -> Option<crate::macmedia::Cf> {
+    unsafe {
+        let keys = [kCGDisplayShowDuplicateLowResolutionModes as *const c_void];
+        let values = [kCFBooleanTrue];
+        let opts = crate::macmedia::Cf(CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks as *const c_void,
+            &kCFTypeDictionaryValueCallBacks as *const c_void,
+        ));
+        if opts.is_null() {
+            return None;
+        }
+        let arr = crate::macmedia::Cf(CGDisplayCopyAllDisplayModes(d, opts.ptr()));
+        (!arr.is_null()).then_some(arr)
+    }
+}
+
+fn usable_modes(arr: &crate::macmedia::Cf) -> Vec<(CGDisplayModeRef, DisplayModeSpec)> {
+    unsafe {
+        let count = crate::macmedia::CFArrayGetCount(arr.ptr()).max(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let mode = crate::macmedia::CFArrayGetValueAtIndex(arr.ptr(), i) as CGDisplayModeRef;
+            if mode.is_null() || !CGDisplayModeIsUsableForDesktopGUI(mode) {
+                continue;
+            }
+            let spec = mode_spec(mode);
+            if spec.pt_w > 0 && spec.pt_h > 0 && spec.px_w > 0 && spec.px_h > 0 {
+                out.push((mode, spec));
+            }
+        }
+        out
+    }
+}
+
+fn native_size(modes: &[(CGDisplayModeRef, DisplayModeSpec)]) -> Option<(usize, usize)> {
+    modes
+        .iter()
+        .filter(|(_, m)| m.px_w == m.pt_w && m.px_h == m.pt_h)
+        .max_by_key(|(_, m)| m.px_w.saturating_mul(m.px_h))
+        .or_else(|| modes.iter().max_by_key(|(_, m)| m.px_w.saturating_mul(m.px_h)))
+        .map(|(_, m)| (m.px_w, m.px_h))
+}
+
+fn aspect_matches(pt_w: usize, pt_h: usize, nat_w: usize, nat_h: usize) -> bool {
+    if pt_w == 0 || pt_h == 0 || nat_w == 0 || nat_h == 0 {
+        return false;
+    }
+    let lhs = (pt_w as u128) * (nat_h as u128);
+    let rhs = (pt_h as u128) * (nat_w as u128);
+    lhs.abs_diff(rhs) * 50 <= (pt_h as u128) * (nat_w as u128)
+}
+
+/// Maps a mode's logical point width relative to the display's native pixel width
+/// onto the nearest standard `DPI_SCALE_STEPS` entry (`0` when out of range).
+pub fn scale_percent_for_mode(native_pw: usize, pt_w: usize) -> u16 {
+    if native_pw == 0 || pt_w == 0 {
+        return 0;
+    }
+    let raw = (native_pw as f64 / pt_w as f64) * 100.0;
+    let steps = crate::proto::DPI_SCALE_STEPS;
+    if raw < steps[0] as f64 * 0.85 || raw > *steps.last().unwrap() as f64 * 1.15 {
+        return 0;
+    }
+    *steps
+        .iter()
+        .min_by(|&&a, &&b| (a as f64 - raw).abs().total_cmp(&(b as f64 - raw).abs()))
+        .unwrap()
+}
+
+/// Queries `(current_dpi, min_dpi, max_dpi)` for a physical display.
+/// Returns `(current_dpi, 0, 0)` when no adjustable HiDPI scaling range exists.
+pub fn display_dpi_info(d: CGDirectDisplayID) -> (u16, u16, u16) {
+    let Some(cur) = current_display_mode(d) else { return (0, 0, 0); };
+    let Some(arr) = copy_all_display_modes(d) else { return (0, 0, 0); };
+    let modes = usable_modes(&arr);
+    let Some((nat_w, nat_h)) = native_size(&modes) else { return (0, 0, 0); };
+    let cur_pct = scale_percent_for_mode(nat_w, cur.pt_w);
+    if cur_pct == 0 {
+        return (0, 0, 0);
+    }
+    let (mut min_pct, mut max_pct) = (u16::MAX, 0u16);
+    for (_, m) in &modes {
+        if !aspect_matches(m.pt_w, m.pt_h, nat_w, nat_h) {
+            continue;
+        }
+        let pct = scale_percent_for_mode(nat_w, m.pt_w);
+        if pct == 0 {
+            continue;
+        }
+        if pct > 100 && m.px_w <= m.pt_w {
+            continue;
+        }
+        min_pct = min_pct.min(pct);
+        max_pct = max_pct.max(pct);
+    }
+    if min_pct < max_pct {
+        (cur_pct, min_pct, max_pct)
+    } else {
+        (cur_pct, 0, 0)
+    }
+}
+
+/// Switches a physical display to the best matching mode for `percent` and returns
+/// the mode that was active beforehand so callers can restore it.
+pub fn set_display_dpi(d: CGDirectDisplayID, percent: u16) -> anyhow::Result<DisplayModeSpec> {
+    let prev = current_display_mode(d).ok_or_else(|| anyhow::anyhow!("cannot read current display mode"))?;
+    let arr = copy_all_display_modes(d).ok_or_else(|| anyhow::anyhow!("cannot enumerate display modes"))?;
+    let modes = usable_modes(&arr);
+    let (nat_w, nat_h) = native_size(&modes).ok_or_else(|| anyhow::anyhow!("no usable display modes"))?;
+    let want = percent as f64;
+    let best = modes
+        .iter()
+        .filter(|(_, m)| aspect_matches(m.pt_w, m.pt_h, nat_w, nat_h))
+        .filter(|(_, m)| {
+            let pct = scale_percent_for_mode(nat_w, m.pt_w);
+            pct > 0 && (percent == 100 || m.px_w > m.pt_w)
+        })
+        .min_by(|(_, a), (_, b)| {
+            let key = |m: &DisplayModeSpec| {
+                let pct = scale_percent_for_mode(nat_w, m.pt_w);
+                let step_diff = pct.abs_diff(percent);
+                let hidpi_penalty = u8::from((percent == 100) != (m.px_w == m.pt_w));
+                let raw = (nat_w as f64 / m.pt_w as f64) * 100.0;
+                let raw_diff = ((raw - want).abs() * 100.0).round() as u32;
+                let hz_diff = ((m.hz - prev.hz).abs() * 100.0).round() as u32;
+                (step_diff, hidpi_penalty, raw_diff, hz_diff)
+            };
+            key(a).cmp(&key(b))
+        })
+        .map(|&(mode, _)| mode)
+        .ok_or_else(|| anyhow::anyhow!("no display mode matching {percent}%"))?;
+    let status = unsafe { CGDisplaySetDisplayMode(d, best, std::ptr::null()) };
+    anyhow::ensure!(status == 0, "CGDisplaySetDisplayMode failed ({status})");
+    Ok(prev)
+}
+
+/// Restores a physical display to a previously captured `DisplayModeSpec`.
+pub fn restore_display_mode(d: CGDirectDisplayID, spec: DisplayModeSpec) -> anyhow::Result<()> {
+    let arr = copy_all_display_modes(d).ok_or_else(|| anyhow::anyhow!("cannot enumerate display modes"))?;
+    let modes = usable_modes(&arr);
+    let best = modes
+        .iter()
+        .filter(|(_, m)| {
+            m.pt_w == spec.pt_w && m.pt_h == spec.pt_h && m.px_w == spec.px_w && m.px_h == spec.px_h
+        })
+        .min_by(|(_, a), (_, b)| (a.hz - spec.hz).abs().total_cmp(&(b.hz - spec.hz).abs()))
+        .map(|&(mode, _)| mode)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "saved display mode {}x{} ({}x{}px) unavailable",
+                spec.pt_w,
+                spec.pt_h,
+                spec.px_w,
+                spec.px_h
+            )
+        })?;
+    let status = unsafe { CGDisplaySetDisplayMode(d, best, std::ptr::null()) };
+    anyhow::ensure!(status == 0, "CGDisplaySetDisplayMode restore failed ({status})");
+    Ok(())
+}
+
+#[test]
+fn scale_percent_for_mode_maps_native_and_hidpi_modes() {
+    assert_eq!(scale_percent_for_mode(3840, 3840), 100);
+    assert_eq!(scale_percent_for_mode(3840, 3008), 125);
+    assert_eq!(scale_percent_for_mode(3840, 2560), 150);
+    assert_eq!(scale_percent_for_mode(3840, 1920), 200);
+    assert_eq!(scale_percent_for_mode(3024, 1512), 200);
+    assert_eq!(scale_percent_for_mode(3024, 1800), 175);
+    assert_eq!(scale_percent_for_mode(3024, 1352), 225);
+    assert_eq!(scale_percent_for_mode(0, 1920), 0);
+    assert_eq!(scale_percent_for_mode(1920, 0), 0);
+    assert_eq!(scale_percent_for_mode(1920, 3840), 0);
 }
 
 /// Whether this process may read the screen (Screen Recording permission).

@@ -28,7 +28,6 @@ pub struct PipeConfig {
 }
 
 pub struct PipeShared {
-    #[cfg(windows)]
     pub(crate) read_only: bool,
     pub output: Arc<crate::video_tx::OutputFence>,
     /// Serializes background display restoration with interactive display operations so
@@ -79,7 +78,6 @@ pub struct PipeShared {
 impl Default for PipeShared {
     fn default() -> Self {
         Self {
-            #[cfg(windows)]
             read_only: true,
             output: Default::default(),
             display_op_lock: tokio::sync::Mutex::new(()),

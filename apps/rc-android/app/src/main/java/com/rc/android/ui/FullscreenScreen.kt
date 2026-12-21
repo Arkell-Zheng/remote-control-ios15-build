@@ -1053,7 +1053,7 @@ fun FullscreenScreen(
     val nativeInteractive = nativeMode && !menuExpanded && !state.createDisplayOpen &&
         !state.virtualKbmOpen && !kbmEditing &&
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
-    val probeContext = state.feedbackPrefs.tapTextAutoIme && !state.hostMac &&
+    val probeContext = state.feedbackPrefs.tapTextAutoIme &&
         state.layer == AppLayer.Fullscreen && state.sessionPhase == SessionPhase.Connected &&
         state.hasFirstFrame && !hasHardwareKeyboard && !externalMouseActive &&
         !state.remoteRelativeMouse && gameMouse?.armed != true && !state.virtualGamepadOpen &&

@@ -20,7 +20,7 @@ use std::{
 
 #[path = "session_menu.rs"]
 mod session_menu;
-use session_menu::{Action, Row};
+use session_menu::{Action, Row, SliderKind};
 
 use anyhow::{Result, bail};
 use objc2::{
@@ -31,11 +31,12 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationPresentationOptions, NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSMenuItemValidation, NSMenuToolbarItem, NSModalResponse, NSResponder, NSScreen, NSToolbar, NSToolbarDelegate,
-    NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier, NSView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowToolbarStyle,
+    NSApplicationPresentationOptions, NSBackingStoreType, NSBezelStyle, NSButton, NSCellImagePosition, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSFont, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuItemValidation, NSMenuToolbarItem, NSModalResponse,
+    NSResponder, NSScreen, NSSlider, NSTextAlignment, NSTextField, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
@@ -946,10 +947,204 @@ define_class!(
     unsafe impl NSObjectProtocol for Command {}
 );
 
+struct SliderRowState {
+    kind: SliderKind,
+    slider: RefCell<Option<Retained<NSSlider>>>,
+    button: RefCell<Option<Retained<NSButton>>>,
+    pct: RefCell<Option<Retained<NSTextField>>>,
+}
+
+define_class!(
+    // SAFETY: NSView subclass on main thread; no Drop.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RcSliderRowView"]
+    #[ivars = SliderRowState]
+    struct SliderRow;
+
+    unsafe impl NSObjectProtocol for SliderRow {}
+
+    impl SliderRow {
+        #[unsafe(method(sliderChanged:))]
+        fn slider_changed(&self, sender: &NSSlider) {
+            let val = sender.doubleValue().round().clamp(0.0, 100.0) as u8;
+            self.sync_ui(val, val == 0, false);
+            let commit = NSApplication::sharedApplication(self.mtm())
+                .currentEvent()
+                .is_none_or(|ev| ev.r#type() == NSEventType::LeftMouseUp);
+            match self.ivars().kind {
+                SliderKind::Viewer => {
+                    crate::audio::config::set_volume_live(val);
+                    if commit {
+                        crate::audio::config::commit_volume();
+                    }
+                }
+                SliderKind::Host => {
+                    if window::input() {
+                        crate::audio::config::set_host_volume_live(val);
+                        if commit {
+                            crate::audio::config::commit_host_volume();
+                        }
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(muteClicked:))]
+        fn mute_clicked(&self, _sender: &NSButton) {
+            let (vol, muted) = match self.ivars().kind {
+                SliderKind::Viewer => {
+                    crate::audio::config::toggle_enabled();
+                    let vol = crate::audio::config::display_volume();
+                    (vol, !crate::audio::config::viewer_enabled() || vol == 0)
+                }
+                SliderKind::Host => {
+                    if !window::input() {
+                        return;
+                    }
+                    crate::audio::config::toggle_host_mute();
+                    let vol = crate::audio::config::display_host_volume();
+                    (vol, crate::audio::config::host_muted() || vol == 0)
+                }
+            };
+            self.sync_ui(vol, muted, true);
+        }
+    }
+);
+
+fn sf_symbol(name: &str, desc: Option<&str>) -> Option<Retained<NSImage>> {
+    let d = desc.map(NSString::from_str);
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), d.as_deref())
+}
+
+impl SliderRow {
+    fn sync_ui(&self, vol: u8, muted: bool, update_slider: bool) {
+        if update_slider
+            && let Some(slider) = self.ivars().slider.borrow().as_ref()
+        {
+            slider.setDoubleValue(f64::from(vol));
+        }
+        if let Some(pct) = self.ivars().pct.borrow().as_ref() {
+            pct.setStringValue(&NSString::from_str(&format!("{vol}%")));
+        }
+        if let Some(btn) = self.ivars().button.borrow().as_ref()
+            && let Some(img) = sf_symbol(if muted { "speaker.slash" } else { "speaker.wave.2" }, None)
+        {
+            btn.setImage(Some(&img));
+        }
+    }
+
+    fn new(
+        mtm: MainThreadMarker,
+        title: &str,
+        kind: SliderKind,
+        value: u8,
+        enabled: bool,
+        muted: bool,
+    ) -> Retained<Self> {
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(248.0, 48.0));
+        let this = Self::alloc(mtm).set_ivars(SliderRowState {
+            kind,
+            slider: RefCell::new(None),
+            button: RefCell::new(None),
+            pct: RefCell::new(None),
+        });
+        let row: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+
+        let btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(title),
+                Some(&*row),
+                Some(sel!(muteClicked:)),
+                mtm,
+            )
+        };
+        btn.setFrame(NSRect::new(NSPoint::new(14.0, 24.0), NSSize::new(174.0, 20.0)));
+        btn.setBordered(false);
+        btn.setAlignment(NSTextAlignment::Left);
+        btn.setImagePosition(NSCellImagePosition::ImageLeading);
+        btn.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        btn.setEnabled(enabled);
+        if let Some(img) = sf_symbol(if muted { "speaker.slash" } else { "speaker.wave.2" }, Some(title)) {
+            btn.setImage(Some(&img));
+        }
+        row.addSubview(&btn);
+
+        let pct = NSTextField::labelWithString(&NSString::from_str(&format!("{value}%")), mtm);
+        pct.setFrame(NSRect::new(NSPoint::new(192.0, 24.0), NSSize::new(42.0, 18.0)));
+        pct.setAlignment(NSTextAlignment::Right);
+        pct.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        pct.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        row.addSubview(&pct);
+
+        let slider = unsafe {
+            NSSlider::sliderWithValue_minValue_maxValue_target_action(
+                f64::from(value),
+                0.0,
+                100.0,
+                Some(&*row),
+                Some(sel!(sliderChanged:)),
+                mtm,
+            )
+        };
+        slider.setFrame(NSRect::new(NSPoint::new(14.0, 4.0), NSSize::new(220.0, 20.0)));
+        slider.setContinuous(true);
+        slider.setEnabled(enabled);
+        row.addSubview(&slider);
+
+        row.ivars().button.replace(Some(btn));
+        row.ivars().pct.replace(Some(pct));
+        row.ivars().slider.replace(Some(slider));
+        row
+    }
+}
+
+define_class!(
+    // SAFETY: NSButton subclass on main thread; no Drop.
+    #[unsafe(super(NSButton))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RcSoundToolbarButton"]
+    #[ivars = Retained<NSMenu>]
+    struct SoundButton;
+
+    unsafe impl NSObjectProtocol for SoundButton {}
+
+    impl SoundButton {
+        #[unsafe(method(openSoundMenu:))]
+        fn open_sound_menu(&self, _sender: Option<&AnyObject>) {
+            let pt = NSPoint::new(0.0, self.bounds().size.height);
+            self.ivars().popUpMenuPositioningItem_atLocation_inView(None, pt, Some(self));
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _ev: &NSEvent) {
+            crate::audio::config::toggle_enabled();
+        }
+    }
+);
+
+impl SoundButton {
+    fn new(mtm: MainThreadMarker, menu: Retained<NSMenu>) -> Retained<Self> {
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(36.0, 24.0));
+        let this = Self::alloc(mtm).set_ivars(menu);
+        let btn: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        #[allow(deprecated)]
+        btn.setBezelStyle(NSBezelStyle::TexturedRounded);
+        btn.setImagePosition(NSCellImagePosition::ImageOnly);
+        unsafe {
+            btn.setTarget(Some(&*btn));
+            btn.setAction(Some(sel!(openSoundMenu:)));
+        }
+        btn
+    }
+}
+
 #[derive(Default)]
 struct TargetState {
     sessions: RefCell<Vec<HostMenus>>,
     badge: RefCell<Option<Retained<NSToolbarItem>>>,
+    sound_item: RefCell<Option<Retained<NSToolbarItem>>>,
+    sound_button: RefCell<Option<Retained<SoundButton>>>,
     watching: Cell<bool>,
     window_baseline: Cell<Option<u64>>,
     guide: Cell<Option<Retained<NSWindow>>>,
@@ -1080,6 +1275,12 @@ fn add_rows(mtm: MainThreadMarker, dst: &NSMenu, target: &Target, rows: Vec<Row>
                 it.setEnabled(enabled);
                 dst.addItem(&it);
             }
+            Row::Slider { title, kind, value, enabled, muted } => {
+                let it = item(mtm, &title, None, "", None);
+                let view = SliderRow::new(mtm, &title, kind, value, enabled, muted);
+                it.setView(Some(&view));
+                dst.addItem(&it);
+            }
             Row::Group(title, children) => {
                 let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&title));
                 submenu.setAutoenablesItems(false);
@@ -1130,12 +1331,20 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
                     audio::active_rate_hz() as f64 / 1000.,
                 )
             };
-            let footer = if audio::host_muted() {
+            let host_muted = audio::host_muted();
+            let footer = if host_muted {
                 format!("{footer} · {}", tr("对方已静音", "Host muted"))
             } else {
                 footer
             };
-            session_menu::sound(c, audio::display_volume(), audio::display_host_volume(), window::input(), footer)
+            session_menu::sound(
+                c,
+                audio::display_volume(),
+                audio::display_host_volume(),
+                host_muted,
+                window::input(),
+                footer,
+            )
         }
         Panel::Status => {
             let i = crate::toolbar::info();
@@ -1192,6 +1401,13 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
             if !driver_error.is_empty() {
                 rows.push(Row::Note(driver_error));
             }
+            let mut opening = window::opening_ids();
+            for id in crate::view::pending_popouts() {
+                if !opening.contains(&id) {
+                    opening.push(id);
+                }
+            }
+            let failed = window::failed_ids();
             rows.extend(session_menu::displays(&session_menu::DisplayState {
                 mac: quality::host_mac(),
                 input: window::input(),
@@ -1203,10 +1419,15 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
                 remember_vdisplays: pref.remember_vdisplays,
                 remembered_vdisplay_count: pref.remembered_vdisplays.len(),
                 privacy: window::privacy_screen() || window::pending_privacy().is_some(),
+                privacy_physical: window::privacy_physical() || window::pending_privacy() == Some(true),
                 can_switch: window::other_displays_selectable(&list),
                 closing: &window::closing_displays(),
                 driver,
                 follow: quality::follow_vdisplay_spec(),
+                detached: window::detached(),
+                can_popout: crate::view::can_detach_display() && window::pending_privacy() != Some(false),
+                opening: &opening,
+                failed: &failed,
             }));
             rows
         }
@@ -1228,14 +1449,6 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
         Sound(on) => audio::choose(|c| c.enabled = *on),
         Lossless(on) => audio::choose(|c| c.lossless = *on),
         Channels(n) => audio::choose(|c| c.channels = *n),
-        Volume(v) => {
-            audio::set_volume_live(*v);
-            audio::commit_volume();
-        }
-        HostVolume(v) if window::input() => {
-            audio::set_host_volume_live(*v);
-            audio::commit_host_volume();
-        }
         Display(idx, id) => {
             let (_, ms) = window::monitors_list();
             // Legacy peers may omit IDs. In that case require the original row to still lack an ID.
@@ -1248,8 +1461,9 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
                 window::select_monitor_index(i);
             }
         }
-        Dpi(id, d) if !quality::host_mac() && window::input() => window::set_monitor_dpi(id.clone(), *d),
-        RememberDpi if !quality::host_mac() && window::input() => {
+        PopOut(id, label) => crate::view::detach_display(id.clone(), label.clone(), false),
+        Dpi(id, d) if window::input() => window::set_monitor_dpi(id.clone(), *d),
+        RememberDpi if window::input() => {
             window::toggle_remember_monitor_dpi();
         }
         RememberVdisplays if window::input() => {
@@ -1307,17 +1521,105 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
                 window::set_vdisplay_error(tr("未发送创建请求：连接已断开", "Disconnected; display creation was not sent").into());
             }
         }
+        CustomVdisplay
+            if window::input()
+                && window::vdriver_status().0 == crate::proto::VDRIVER_INSTALLED =>
+        {
+            show_custom_vdisplay_dialog();
+        }
         Close(id) => window::request_close_virtual(id),
         InstallDriver => install_driver(),
         _ => {}
     }
 }
 
+fn show_custom_vdisplay_dialog() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let owner = UI.with(|cell| {
+        cell.try_borrow().ok().and_then(|ui| ui.as_ref().map(|ui| (ui.window.clone(), ui.target.clone())))
+    });
+    let Some((win, target)) = owner else { return };
+    if window::is_closed() || win.attachedSheet().is_some() {
+        return;
+    }
+    let pref = crate::quality::current_device_id()
+        .map(|d| crate::quality::vdisp_pref(&d))
+        .unwrap_or_default();
+    let def_w = if pref.custom_w > 0 { pref.custom_w } else { 1920 };
+    let def_h = if pref.custom_h > 0 { pref.custom_h } else { 1080 };
+    let def_hz = if pref.custom_hz > 0 { pref.custom_hz } else { 60 };
+
+    let accessory = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 96.0)),
+    );
+    let make_row = |y: f64, label_text: &str, val: u16| -> Retained<NSTextField> {
+        let lbl = NSTextField::labelWithString(&NSString::from_str(label_text), mtm);
+        lbl.setFrame(NSRect::new(NSPoint::new(0.0, y + 2.0), NSSize::new(112.0, 20.0)));
+        lbl.setAlignment(NSTextAlignment::Right);
+        accessory.addSubview(&lbl);
+        let field = NSTextField::initWithFrame(
+            NSTextField::alloc(mtm),
+            NSRect::new(NSPoint::new(120.0, y), NSSize::new(128.0, 24.0)),
+        );
+        field.setStringValue(&NSString::from_str(&val.to_string()));
+        accessory.addSubview(&field);
+        field
+    };
+    let w_field = make_row(66.0, tr("宽度（像素）", "Width (px)"), def_w);
+    let h_field = make_row(34.0, tr("高度（像素）", "Height (px)"), def_h);
+    let hz_field = make_row(2.0, tr("刷新率（Hz）", "Refresh Rate (Hz)"), def_hz);
+
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(tr("自定义虚拟显示器", "Custom Virtual Display")));
+    alert.setInformativeText(&NSString::from_str(tr(
+        "输入分辨率与刷新率后点击创建。",
+        "Enter resolution and refresh rate, then click Create.",
+    )));
+    alert.setAccessoryView(Some(&accessory));
+    alert.addButtonWithTitle(&NSString::from_str(tr("创建", "Create")));
+    alert.addButtonWithTitle(&NSString::from_str(tr("取消", "Cancel")));
+    target.ivars().guide.set(Some(alert.window()));
+    let block = block2::RcBlock::new(move |resp: NSModalResponse| {
+        if resp != NSAlertFirstButtonReturn {
+            return;
+        }
+        let parse = |f: &NSTextField| f.stringValue().to_string().trim().parse::<u16>().ok();
+        let Some((w, h, hz)) = parse(&w_field).zip(parse(&h_field)).zip(parse(&hz_field)).map(|((w, h), hz)| (w, h, hz)) else {
+            window::set_vdisplay_error(tr("请输入有效的宽度、高度和刷新率", "Enter valid width, height, and refresh rate").into());
+            refresh_chrome();
+            return;
+        };
+        match crate::vdisplay::validate_spec(w, h, hz) {
+            Ok((w, h, hz)) => {
+                let dpi_percent = crate::quality::follow_vdisplay_spec().dpi_percent;
+                choose_session(
+                    &Action::Create(crate::proto::VdisplaySpec { width: w, height: h, hz, dpi_percent }, false),
+                    None,
+                );
+            }
+            Err(e) => {
+                window::set_vdisplay_error(e.to_string());
+                refresh_chrome();
+            }
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(&win, Some(&*block));
+    wake_ui();
+}
+
 const TOOL_IDS: [&str; 7] = ["rc.status", "rc.displays", "rc.picture", "rc.sound", "rc.session", "rc.full", "rc.leave"];
 
 fn toolbar_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
-    let mut ids: Vec<_> = TOOL_IDS.iter().map(|id| NSString::from_str(id)).collect();
-    ids.insert(5, NSString::from_str(&unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string()));
+    let detached = window::detached();
+    let mut ids: Vec<_> = TOOL_IDS
+        .iter()
+        .filter(|id| !detached || !matches!(**id, "rc.displays" | "rc.sound"))
+        .map(|id| NSString::from_str(id))
+        .collect();
+    if let Some(pos) = ids.iter().position(|id| id.to_string() == "rc.full") {
+        ids.insert(pos, NSString::from_str(&unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string()));
+    }
     NSArray::from_retained_slice(&ids)
 }
 
@@ -1343,7 +1645,18 @@ fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> 
         "rc.leave" => (tr("断开连接", "Disconnect"), "xmark.circle", None),
         _ => return None,
     };
-    let it = if kind.is_some() || key == "rc.session" {
+    let it = if key == "rc.sound" {
+        let menu = dynamic_menu(mtm, target, Panel::Sound);
+        let btn = SoundButton::new(mtm, menu);
+        let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), id);
+        item.setView(Some(&btn));
+        update_sound_chrome(&item, &btn);
+        if insert {
+            target.ivars().sound_item.replace(Some(item.clone()));
+            target.ivars().sound_button.replace(Some(btn));
+        }
+        item
+    } else if kind.is_some() || key == "rc.session" {
         let button = NSMenuToolbarItem::initWithItemIdentifier(NSMenuToolbarItem::alloc(mtm), id);
         let menu = if let Some(k) = kind {
             dynamic_menu(mtm, target, k)
@@ -1361,14 +1674,19 @@ fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> 
         }
         button
     };
-    it.setLabel(&NSString::from_str(title));
-    it.setPaletteLabel(&NSString::from_str(title));
-    it.setToolTip(Some(&NSString::from_str(title)));
-    if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str(symbol),
-        Some(&NSString::from_str(title)),
-    ) {
-        it.setImage(Some(&img));
+    if key != "rc.sound" {
+        it.setLabel(&NSString::from_str(title));
+        it.setPaletteLabel(&NSString::from_str(title));
+        it.setToolTip(Some(&NSString::from_str(title)));
+        if let Some(img) = sf_symbol(symbol, Some(title)) {
+            it.setImage(Some(&img));
+        }
+    } else {
+        it.setPaletteLabel(&NSString::from_str(title));
+        it.setToolTip(Some(&NSString::from_str(tr(
+            "声音（右键静音）",
+            "Sound (right-click to mute)",
+        ))));
     }
     if insert && key == "rc.status" {
         let badge = crate::toolbar::info().badge;
@@ -1378,6 +1696,31 @@ fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> 
         target.ivars().badge.replace(Some(it.clone()));
     }
     Some(it)
+}
+
+fn update_sound_chrome(item: &NSToolbarItem, btn: &SoundButton) {
+    let local_muted = !crate::audio::config::viewer_enabled();
+    let host_muted = crate::audio::config::host_muted();
+    let (symbol, badge) = if local_muted {
+        ("speaker.slash", None)
+    } else if host_muted {
+        ("speaker.slash.fill", Some(tr("对方静音", "Host muted")))
+    } else {
+        ("speaker.wave.2", None)
+    };
+    let label = badge.unwrap_or_else(|| Panel::Sound.title());
+    item.setLabel(&NSString::from_str(label));
+    if let Some(img) = sf_symbol(symbol, Some(label)) {
+        btn.setImage(Some(&img));
+    }
+    if let Some(text) = badge {
+        btn.setTitle(&NSString::from_str(text));
+        btn.setImagePosition(NSCellImagePosition::ImageLeading);
+    } else {
+        btn.setTitle(&NSString::from_str(""));
+        btn.setImagePosition(NSCellImagePosition::ImageOnly);
+    }
+    btn.sizeToFit();
 }
 
 // ---- window delegate and menu actions
@@ -1855,7 +2198,12 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     app_item.setSubmenu(Some(&app_menu));
     bar.addItem(&app_item);
 
-    for kind in [Panel::Displays, Panel::Picture, Panel::Sound] {
+    let panels: &[Panel] = if window::detached() {
+        &[Panel::Picture]
+    } else {
+        &[Panel::Displays, Panel::Picture, Panel::Sound]
+    };
+    for &kind in panels {
         let it = item(mtm, kind.title(), None, "", None);
         it.setSubmenu(Some(&dynamic_menu(mtm, target, kind)));
         bar.addItem(&it);
@@ -2030,6 +2378,14 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     } else {
         (None, false)
     };
+    if window::detached() {
+        extern "C" fn on_sigterm(_sig: libc::c_int) {
+            CLOSE_REQ.store(true, Ordering::SeqCst);
+        }
+        unsafe {
+            libc::signal(libc::SIGTERM, on_sigterm as *const () as libc::sighandler_t);
+        }
+    }
     *state.title.lock().unwrap() = title.to_string();
     window::init_state(state)?;
     let app = NSApplication::sharedApplication(mtm);
@@ -2211,6 +2567,13 @@ fn macviewer_fullscreen_exit_wakes_after_transition_and_cursor_are_published() {
 fn update_chrome(win: &NSWindow, target: &Target) {
     let info = crate::toolbar::info();
     let mut title = window::name();
+    if window::detached() {
+        let (current, list) = window::monitors_list();
+        let label = session_menu::monitor_label(&list, current);
+        if !label.is_empty() && !title.contains(&label) {
+            title = if title.is_empty() { label } else { format!("{title} · {label}") };
+        }
+    }
     if let Some(why) = &info.closed {
         title = format!("{title} — {why}");
     } else if window::no_display() {
@@ -2229,6 +2592,11 @@ fn update_chrome(win: &NSWindow, target: &Target) {
     if let Some(status) = status {
         let label = if info.badge.is_empty() { Panel::Status.title() } else { &info.badge };
         set_badge_text(&status, &NSString::from_str(label));
+    }
+    let sound_item = target.ivars().sound_item.borrow().clone();
+    let sound_btn = target.ivars().sound_button.borrow().clone();
+    if let (Some(item), Some(btn)) = (sound_item, sound_btn) {
+        update_sound_chrome(&item, &btn);
     }
 }
 
@@ -2547,8 +2915,8 @@ pub fn run_loop() {
         autoreleasepool(|_| {
             let app = NSApplication::sharedApplication(mtm);
             if !std::mem::take(&mut first) {
-                let until = if socket.fallback.is_some() {
-                    NSDate::dateWithTimeIntervalSinceNow(0.03)
+                let until = if socket.fallback.is_some() || window::detached() {
+                    NSDate::dateWithTimeIntervalSinceNow(0.05)
                 } else { NSDate::distantFuture() };
                 let mode = unsafe { NSDefaultRunLoopMode };
                 if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {

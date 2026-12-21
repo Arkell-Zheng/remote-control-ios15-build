@@ -205,6 +205,16 @@ pub fn choose(f: impl FnOnce(&mut AudioCfg)) {
     current().choose(f)
 }
 
+#[cfg(not(windows))]
+pub fn toggle_enabled() {
+    current().toggle_enabled()
+}
+
+#[cfg(not(windows))]
+pub fn toggle_host_mute() {
+    current().toggle_host_mute()
+}
+
 #[cfg(any(not(windows), test))]
 pub fn set_volume_live(vol: u8) {
     current().set_volume_live(vol)
@@ -550,6 +560,22 @@ impl AudioSession {
         }
     }
 
+    /// Toggles remote host speaker mute between `0%` and the last non-zero host volume.
+    #[cfg(any(not(windows), test))]
+    pub fn toggle_host_mute(&self) {
+        let target = {
+            let g = self.state.lock().unwrap();
+            let Some(s) = g.as_ref() else { return };
+            if self.host_muted() || self.display_host_volume() == 0 {
+                s.last_nonzero_host_vol.max(1)
+            } else {
+                0
+            }
+        };
+        self.set_host_volume_live(target);
+        self.commit_host_volume();
+    }
+
     /// Finalises a host speaker slider interaction: flushes the final target if
     /// throttled during drag, then persists `audio.txt`.
     pub fn commit_host_volume(&self) {
@@ -848,5 +874,46 @@ mod tests {
         assert_eq!(parse_line("dev\t1\tstereo\t0\topus\t80\t101"), None);
         assert_eq!(parse_line("dev\t1\tstereo\t0\topus\t80\tabc"), None);
         assert_eq!(parse_line("dev\t1\tstereo\t0\topus\t80\t50\textra"), None);
+    }
+
+    #[test]
+    fn toggle_host_mute_round_trips_last_nonzero_volume() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = AudioSession::empty();
+        *session.state.lock().unwrap() = Some(State {
+            device: "test-mute".into(),
+            choice: AudioCfg { host_volume: 65, ..Default::default() },
+            volume: 100,
+            last_nonzero_vol: 100,
+            reported_host_vol: None,
+            reported_host_muted: None,
+            last_nonzero_host_vol: 65,
+            host_vol_dragging: false,
+            last_host_vol_sent: None,
+            last_host_vol_sent_val: None,
+            last_host_vol_cmd_at: None,
+            ctrl: Some(tx),
+        });
+        session.host_display_volume.store(65, Ordering::Relaxed);
+        session.host_muted.store(false, Ordering::Relaxed);
+
+        session.toggle_host_mute();
+        assert!(session.host_muted());
+        assert_eq!(session.display_host_volume(), 0);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Audio(c)) if c.host_volume == 0));
+
+        session.toggle_host_mute();
+        assert!(!session.host_muted());
+        assert_eq!(session.display_host_volume(), 65);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Audio(c)) if c.host_volume == 65));
+
+        // External host mute report updates last_nonzero_host_vol; toggling unmutes to it.
+        session.state.lock().unwrap().as_mut().unwrap().last_host_vol_cmd_at = None;
+        session.on_host_audio_state(73, true);
+        assert!(session.host_muted());
+        session.toggle_host_mute();
+        assert!(!session.host_muted());
+        assert_eq!(session.display_host_volume(), 73);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Audio(c)) if c.host_volume == 73));
     }
 }

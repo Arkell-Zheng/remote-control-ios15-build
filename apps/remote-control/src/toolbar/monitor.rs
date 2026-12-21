@@ -860,7 +860,7 @@ pub(super) fn monitor_menu_layout_with_dc(
     look: &Look,
     pal: &Pal,
 ) -> MonLayout {
-    let popouts_supported = !look.host_mac && !window::detached() && crate::view::can_detach_display();
+    let popouts_supported = !window::detached() && crate::view::can_detach_display();
     monitor_menu_layout_inner_with_dc(c, fonts, px, st, look, pal, popouts_supported)
 }
 
@@ -1320,8 +1320,12 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
         }
     }
 
-    if !look.host_mac && look.input && let Some(mon) = look.monitor_list.get(look.monitor_idx)
-        && !mon.id.is_empty() && (mon.dpi_min_percent != 0 || look.remembered_dpi != 0)
+    let dpi_steps = look.monitor_list.get(look.monitor_idx)
+        .filter(|m| !m.id.is_empty())
+        .map(crate::proto::dpi_steps_for)
+        .unwrap_or(&[]);
+    if look.input && let Some(mon) = look.monitor_list.get(look.monitor_idx)
+        && !mon.id.is_empty() && (!dpi_steps.is_empty() || look.remembered_dpi != 0)
     {
         let left = pad + px(6);
         let right = w - left;
@@ -1355,8 +1359,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
         switch(&mut elems, px, pal, sw_r, y, h, look.remember_monitor_dpi);
         y += h;
         let mut x = left;
-        for dpi in std::iter::once(0).chain(crate::proto::DPI_SCALE_STEPS.iter().copied()
-            .filter(|v| mon.dpi_min_percent != 0 && (mon.dpi_min_percent..=mon.dpi_max_percent).contains(v)))
+        for dpi in std::iter::once(0).chain(dpi_steps.iter().copied())
         {
             let text = if dpi == 0 { tr("还原", "Restore").into() } else { format!("{dpi}%") };
             let width = c.text_width(&text, f_sm) + px(16);

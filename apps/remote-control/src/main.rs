@@ -28,7 +28,7 @@ mod proto;
 mod reg;
 #[cfg(windows)]
 mod winlogon_ui;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(win_mac_desktop)]
 mod plugin_easytier;
 #[cfg(win_mac_desktop)]
 mod unlock_vault;

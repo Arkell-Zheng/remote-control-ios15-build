@@ -617,6 +617,7 @@ fn enumerate_outputs(vlist: &[crate::vdisplay::VirtualDisplayInfo], paths: &[Act
                         dpi_percent,
                         dpi_min_percent,
                         dpi_max_percent,
+                        dpi_two_step: false,
                         protected,
                         is_privacy_auto,
                     };
@@ -1357,7 +1358,7 @@ mod tests {
         MonitorDesc {
             name: name.into(),
             id: name.into(),
-            dpi_percent: 0, dpi_min_percent: 0, dpi_max_percent: 0,
+            dpi_percent: 0, dpi_min_percent: 0, dpi_max_percent: 0, dpi_two_step: false,
             x,
             y: 0,
             width: 1920,
@@ -1377,7 +1378,7 @@ mod tests {
         MonitorDesc {
             name: name.into(),
             id: id.into(),
-            dpi_percent: 0, dpi_min_percent: 0, dpi_max_percent: 0,
+            dpi_percent: 0, dpi_min_percent: 0, dpi_max_percent: 0, dpi_two_step: false,
             x: 1920,
             y: 0,
             width: 2400,

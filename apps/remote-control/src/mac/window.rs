@@ -14,6 +14,8 @@ use std::{
 };
 
 use anyhow::Result;
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 
 use crate::{
     keys, log,
@@ -607,10 +609,28 @@ pub fn is_closed() -> bool {
     STATE.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
 }
 
-/// The Windows viewer's remembered-DPI check, for a Windows host's displays.
+pub fn gamepad_focus_state(self_focused: &AtomicBool) -> (bool, bool, u64) {
+    let input_ok = input();
+    let self_on = input_ok && self_focused.load(Ordering::Acquire);
+    let child_pids: Vec<u32> = {
+        let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        prune_detached(&mut g);
+        g.iter().map(|d| d.child.id()).collect()
+    };
+    let has_siblings = !child_pids.is_empty();
+    let sibling_on = !self_on && input_ok && has_siblings && {
+        let front_pid = autoreleasepool(|_| {
+            NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .map(|app| app.processIdentifier())
+        });
+        front_pid.is_some_and(|pid| pid > 0 && child_pids.contains(&(pid as u32)))
+    };
+    (self_on || sibling_on, has_siblings, 0)
+}
+
 pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {
-    m.dpi_min_percent != 0 && (m.dpi_min_percent..=m.dpi_max_percent).contains(&dpi)
-        && crate::proto::DPI_SCALE_STEPS.contains(&dpi)
+    crate::proto::dpi_steps_for(m).contains(&dpi)
 }
 
 pub fn reset_session_monitor_dpi() {
@@ -911,36 +931,122 @@ pub(crate) fn sync_lock_keys_mask(caps_on: bool) {
     }
 }
 
-// Pop-out windows are Windows only.
+// ---- pop-out display windows (child viewer processes)
 
-/// How long a pop-out window may take to show itself (Windows).
+struct DetachedChild {
+    display: String,
+    child: std::process::Child,
+    _pipe: crate::popout_link::Pipe,
+    since: Instant,
+    shown: bool,
+}
+
+/// How long a pop-out window may take to show itself before its display counts as free again.
 pub(crate) const START_GRACE: Duration = Duration::from_secs(120);
+
+/// How long the menu says a window could not be opened.
+const FAILED_SHOW: Duration = Duration::from_secs(10);
+
+static PINNED: Mutex<Option<String>> = Mutex::new(None);
+static DETACHED_CHILDREN: Mutex<Vec<DetachedChild>> = Mutex::new(Vec::new());
+static DETACHED_FAILED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
 pub fn set_parent(_parent: isize) {}
 
-pub fn set_detached(_display: &str) {}
+pub fn set_detached(display: &str) {
+    *PINNED.lock().unwrap_or_else(|e| e.into_inner()) = Some(display.to_owned());
+}
 
 pub fn detached() -> bool {
-    false
+    PINNED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 pub fn pinned_display() -> Option<String> {
-    None
+    PINNED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn this_window() -> isize {
-    0
+    std::process::id() as isize
 }
 
-pub fn track_detached(_display: String, mut child: std::process::Child, _pipe: crate::popout_link::Pipe) {
-    let _ = child.kill();
+pub fn track_detached(display: String, mut child: std::process::Child, pipe: crate::popout_link::Pipe) {
+    if is_closed() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
+    DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).push(DetachedChild {
+        display,
+        child,
+        _pipe: pipe,
+        since: Instant::now(),
+        shown: false,
+    });
 }
 
-pub fn tracked_child(_display: &str) -> Option<u32> {
-    None
+fn prune_detached(g: &mut Vec<DetachedChild>) {
+    g.retain_mut(|d| {
+        match d.child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(code)) => {
+                if !code.success() && !d.shown {
+                    mark_failed(&d.display);
+                }
+                return false;
+            }
+            Err(_) => return false,
+        }
+        if d.shown || d.since.elapsed() < START_GRACE {
+            return true;
+        }
+        if crate::winlist::pid_has_onscreen_window(d.child.id()) {
+            d.shown = true;
+            return true;
+        }
+        mark_failed(&d.display);
+        let _ = d.child.kill();
+        let _ = d.child.wait();
+        false
+    });
 }
 
-pub fn focus_tracked_child(_pid: u32, _display: &str) {}
+pub fn tracked_child(display: &str) -> Option<u32> {
+    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    prune_detached(&mut g);
+    g.iter().find_map(|d| (d.display == display).then_some(d.child.id()))
+}
+
+pub fn opening_ids() -> Vec<String> {
+    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    prune_detached(&mut g);
+    let mut out = Vec::new();
+    for d in g.iter_mut() {
+        if d.shown {
+            continue;
+        }
+        if crate::winlist::pid_has_onscreen_window(d.child.id()) {
+            d.shown = true;
+        } else {
+            out.push(d.display.clone());
+        }
+    }
+    out
+}
+
+pub fn failed_ids() -> Vec<String> {
+    let mut g = DETACHED_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(_, at)| at.elapsed() < FAILED_SHOW);
+    g.iter().map(|(d, _)| d.clone()).collect()
+}
+
+pub fn focus_tracked_child(pid: u32, _display: &str) {
+    autoreleasepool(|_| {
+        if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32) {
+            #[allow(deprecated)]
+            let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        }
+    });
+}
 
 pub fn preparing_display(_label: &str, open: impl FnOnce(&dyn Fn() -> bool) -> Result<()>) -> Result<()> {
     open(&is_closed)
@@ -950,15 +1056,91 @@ pub fn show_popout_error(_label: &str, message: String) {
     set_vdisplay_error(message);
 }
 
-pub fn starting_child_shown(_pid: u32) -> Option<bool> {
-    None
+pub fn starting_child_shown(pid: u32) -> Option<bool> {
+    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let d = g.iter_mut().find(|d| d.child.id() == pid)?;
+    if !matches!(d.child.try_wait(), Ok(None)) {
+        return None;
+    }
+    if d.shown {
+        return Some(true);
+    }
+    drop(g);
+    let shown = crate::winlist::pid_has_onscreen_window(pid);
+    if shown {
+        let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = g.iter_mut().find(|d| d.child.id() == pid) {
+            d.shown = true;
+        }
+    }
+    Some(shown)
 }
 
-pub fn cancel_starting_child(_pid: u32) {}
+pub fn cancel_starting_child(pid: u32) {
+    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = g.iter().position(|d| d.child.id() == pid) else {
+        return;
+    };
+    let mut d = g.swap_remove(i);
+    drop(g);
+    drop(d._pipe);
+    if !matches!(d.child.try_wait(), Ok(None)) {
+        return;
+    }
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if !matches!(d.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = d.child.kill();
+    let _ = d.child.wait();
+}
 
-pub fn mark_failed(_display: &str) {}
+pub fn mark_failed(display: &str) {
+    DETACHED_FAILED.lock().unwrap_or_else(|e| e.into_inner()).push((display.to_string(), Instant::now()));
+}
 
-pub fn close_all_detached(_timeout: Duration) {}
+pub fn close_all_detached(timeout: Duration) {
+    if detached() {
+        return;
+    }
+    let children = std::mem::take(&mut *DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner()));
+    if children.is_empty() {
+        return;
+    }
+    let mut closing = Vec::new();
+    for DetachedChild { display, mut child, _pipe, .. } in children {
+        drop(_pipe);
+        if !matches!(child.try_wait(), Ok(None)) {
+            continue;
+        }
+        let pid = child.id();
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
+            closing.push((display, child));
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    while !closing.is_empty() && Instant::now() < deadline {
+        closing.retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
+        if !closing.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    for (display, mut child) in closing {
+        if matches!(child.try_wait(), Ok(None)) {
+            log!("window for {display}: did not close in {}ms, ending it", timeout.as_millis());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 /// Relative (game) mouse state shared between the control session and AppKit UI.
 pub(crate) mod game_mouse {

@@ -499,6 +499,21 @@ impl VdisplayHello {
 /// Windows per-monitor scale steps, ordered by DisplayConfigDpiGet relative index.
 pub const DPI_SCALE_STEPS: &[u16] = &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 
+const MONITOR_FLAG_PRIVACY_AUTO: u8 = 1 << 0;
+const MONITOR_FLAG_DPI_TWO_STEP: u8 = 1 << 1;
+
+/// Valid scale steps for `m`, or empty when scaling is unavailable.
+pub fn dpi_steps_for(m: &MonitorDesc) -> &'static [u16] {
+    if m.dpi_percent == 0 || m.dpi_min_percent == 0 || m.dpi_max_percent < m.dpi_min_percent {
+        return &[];
+    }
+    if m.dpi_two_step {
+        return &[100, 200];
+    }
+    let steps = DPI_SCALE_STEPS;
+    &steps[steps.partition_point(|&d| d < m.dpi_min_percent)..steps.partition_point(|&d| d <= m.dpi_max_percent)]
+}
+
 /// One of the host's displays, as placed on its virtual desktop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MonitorDesc {
@@ -521,10 +536,12 @@ pub struct MonitorDesc {
     pub kind: u8,
     /// 1-based virtual display slot (`虚拟屏 1`, ...); 0 for physical displays.
     pub slot: u8,
-    /// Effective Windows scale and range; zero means unavailable.
+    /// Effective display scale and range; zero means unavailable.
     pub dpi_percent: u16,
     pub dpi_min_percent: u16,
     pub dpi_max_percent: u16,
+    /// True when only 100% (1x) and 200% (2x) scale steps are supported (macOS virtual displays).
+    pub dpi_two_step: bool,
     /// True when closing this display is forbidden (sole active display under physical privacy).
     pub protected: bool,
     /// True for the auto-created privacy display (slot 0), which does not count toward the normal limit.
@@ -1261,7 +1278,8 @@ impl Msg {
                         .u16(m.dpi_min_percent)
                         .u16(m.dpi_max_percent)
                         .u8(m.protected as u8)
-                        .u8(m.is_privacy_auto as u8);
+                        .u8((if m.is_privacy_auto { MONITOR_FLAG_PRIVACY_AUTO } else { 0 })
+                            | (if m.dpi_two_step { MONITOR_FLAG_DPI_TWO_STEP } else { 0 }));
                 }
             }
             Msg::SelectMonitor { index } | Msg::Hint { what: index } => {
@@ -1529,9 +1547,11 @@ impl Msg {
                     let (primary, rotation, name) = (r.u8()? != 0, r.u16()?, r.str()?);
                     let (id, hz, is_virtual, kind, slot) = (r.str()?, r.u16()?, r.u8()? != 0, r.u8()?, r.u8()?);
                     let (dpi_percent, dpi_min_percent, dpi_max_percent) = (r.u16()?, r.u16()?, r.u16()?);
-                    let (protected, is_privacy_auto) = (r.u8()? != 0, r.u8()? != 0);
+                    let (protected, flags) = (r.u8()? != 0, r.u8()?);
+                    let is_privacy_auto = flags & MONITOR_FLAG_PRIVACY_AUTO != 0;
+                    let dpi_two_step = flags & MONITOR_FLAG_DPI_TWO_STEP != 0;
                     list.push(MonitorDesc { name, id, x, y, width, height, primary, rotation, hz, is_virtual, kind, slot,
-                        dpi_percent, dpi_min_percent, dpi_max_percent, protected, is_privacy_auto });
+                        dpi_percent, dpi_min_percent, dpi_max_percent, dpi_two_step, protected, is_privacy_auto });
                 }
                 Msg::Monitors { list, current }
             }
@@ -1823,9 +1843,9 @@ mod tests {
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
                 list: vec![
-                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 225, protected: false, is_privacy_auto: false },
-                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 500, protected: false, is_privacy_auto: false },
-                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1, protected: true, is_privacy_auto: false, ..Default::default() },
+                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 225, dpi_two_step: false, protected: false, is_privacy_auto: false },
+                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 500, dpi_two_step: false, protected: false, is_privacy_auto: false },
+                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1, dpi_percent: 200, dpi_min_percent: 100, dpi_max_percent: 200, dpi_two_step: true, protected: true, is_privacy_auto: true },
                 ],
                 current: 1,
             },
@@ -1979,6 +1999,42 @@ mod tests {
         let packet = private.encode();
         assert_eq!(packet[4], 89);
         assert_eq!(Msg::decode(&packet[4..]).unwrap(), private);
+    }
+
+    #[test]
+    fn dpi_steps_for_handles_ranges_two_step_and_unavailable() {
+        let mut m = MonitorDesc {
+            dpi_percent: 150,
+            dpi_min_percent: 100,
+            dpi_max_percent: 250,
+            ..Default::default()
+        };
+        assert_eq!(dpi_steps_for(&m), &[100, 125, 150, 175, 200, 225, 250]);
+
+        // Two-step macOS virtual display exposes only 100% and 200%, never intermediate steps.
+        m.dpi_min_percent = 100;
+        m.dpi_max_percent = 200;
+        m.dpi_two_step = true;
+        assert_eq!(dpi_steps_for(&m), &[100, 200]);
+
+        // Zero current DPI disables scaling even if dpi_two_step is set.
+        m.dpi_percent = 0;
+        assert!(dpi_steps_for(&m).is_empty());
+
+        // Read-only session (zero range) disables scaling even if dpi_two_step is set.
+        m.dpi_percent = 200;
+        m.dpi_min_percent = 0;
+        m.dpi_max_percent = 0;
+        assert!(dpi_steps_for(&m).is_empty());
+
+        // Unavailable or inverted ranges return empty.
+        m.dpi_two_step = false;
+        m.dpi_percent = 100;
+        m.dpi_min_percent = 0;
+        assert!(dpi_steps_for(&m).is_empty());
+        m.dpi_min_percent = 200;
+        m.dpi_max_percent = 100;
+        assert!(dpi_steps_for(&m).is_empty());
     }
 
     #[test]
