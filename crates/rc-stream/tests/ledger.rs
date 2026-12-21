@@ -301,3 +301,60 @@ fn mild_random_loss_does_not_false_trigger_undersupplied() {
     });
     assert_eq!(l.signal(t + 2 * TICK), PathSignal::NoEvidence);
 }
+
+#[test]
+fn mild_random_loss_with_rtx_saves_enters_repair_and_accumulates_parity_across_frames() {
+    let t = Instant::now();
+    let playout = Duration::from_millis(80);
+    let mut l = ByteLedger::new(1, 4_000_000, t, playout);
+    l.observe(DeliverySample {
+        at: t, sent_shard_bytes: 0, offered_frames: 0, repaired_on_time: 0,
+        report: Report { path_epoch: 1, ..Default::default() },
+    });
+    // Tick 1: 3% random loss, 1 frame missed deadline while 1 was saved by RTX.
+    l.observe(DeliverySample {
+        at: t + TICK, sent_shard_bytes: 50_000, offered_frames: 3, repaired_on_time: 1,
+        report: Report { path_epoch: 1, rx_bytes: 48_500, valid_frames: 2, shards_expected: 100, shards_received: 97, ..Default::default() },
+    });
+    // Tick 2: rate dipped slightly (w.s < prev.s) and 1 frame still missed, yet rx/tx = 0.97 and RTX saved a frame.
+    let at = t + 2 * TICK;
+    l.observe(DeliverySample {
+        at, sent_shard_bytes: 95_000, offered_frames: 6, repaired_on_time: 2,
+        report: Report { path_epoch: 1, rx_bytes: 92_150, valid_frames: 4, shards_expected: 100, shards_received: 97, ..Default::default() },
+    });
+    assert_eq!(l.signal(at), PathSignal::Repair { missing: 3, expected: 100 });
+    // Even with an 80 ms playout window and 3% loss, sub-datagram credit must carry across frames (>80 ms) to emit parity.
+    let mut parity_total = 0;
+    for i in 0..8 {
+        let now = at + Duration::from_millis(i * 40);
+        let g = l.frame_grant(now, Duration::from_millis(40), 0, 0, 1).unwrap();
+        let mut f = l.commit_frame(now, g, ShardLayout::new(12_000, 1200), 12_000).unwrap();
+        parity_total += f.layout().parity_shards();
+        let count = f.layout().data_shards() + f.layout().parity_shards();
+        l.shards_sent(now, &mut f, count);
+    }
+    assert!(parity_total >= 1, "expected at least one parity shard across 8 frames at 3% loss");
+}
+
+#[test]
+fn repair_triggers_when_linger_delays_shard_loss_report_behind_rtx_save() {
+    let t = Instant::now();
+    let mut l = ByteLedger::new(1, 10_000_000, t, Duration::from_millis(80));
+    l.observe(DeliverySample {
+        at: t, sent_shard_bytes: 0, offered_frames: 0, repaired_on_time: 0,
+        report: Report { path_epoch: 1, ..Default::default() },
+    });
+    // Tick 1: RTX saves a frame immediately, while the frame is still lingering so missing == 0.
+    l.observe(DeliverySample {
+        at: t + TICK, sent_shard_bytes: 50_000, offered_frames: 3, repaired_on_time: 1,
+        report: Report { path_epoch: 1, rx_bytes: 49_000, valid_frames: 3, shards_expected: 40, shards_received: 40, ..Default::default() },
+    });
+    assert_eq!(l.signal(t + TICK), PathSignal::NoEvidence);
+    // Tick 2: 100 ms later the lingered frame expires with missing == 2, while no new save happened this tick.
+    let at = t + 2 * TICK;
+    l.observe(DeliverySample {
+        at, sent_shard_bytes: 100_000, offered_frames: 6, repaired_on_time: 1,
+        report: Report { path_epoch: 1, rx_bytes: 97_500, valid_frames: 6, shards_expected: 50, shards_received: 48, ..Default::default() },
+    });
+    assert_eq!(l.signal(at), PathSignal::Repair { missing: 2, expected: 50 });
+}

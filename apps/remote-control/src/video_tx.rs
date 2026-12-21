@@ -613,9 +613,8 @@ impl VideoTx {
             let ratio = payload_len as f64 / budget.max(1) as f64;
             s.sec.size_ratio.push(ratio);
             if !is_key {
-                let sample = ratio.clamp(1.0, 4.0);
-                let alpha = if sample > s.overshoot { 0.25 } else { 0.1 };
-                s.overshoot = (s.overshoot * (1.0 - alpha) + sample * alpha).clamp(1.0, 4.0);
+                let sample = ratio.clamp(0.5, 2.0);
+                s.overshoot = (s.overshoot * 0.9 + sample * 0.1).clamp(1.0, 2.0);
             }
             if payload_len > 3 * budget {
                 s.sec.big.push((payload_len, budget, is_key));

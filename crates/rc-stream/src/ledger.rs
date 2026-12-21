@@ -69,12 +69,15 @@ pub struct ByteLedger {
     last: Option<DeliverySample>,
     previous: Option<Window>,
     evidence: Option<(Instant, PathSignal)>,
+    recent_saved_until: Option<Instant>,
+    recent_loss: Option<(Instant, u32, u32)>,
 }
 
 impl ByteLedger {
     pub fn new(epoch: u64, bps: u64, now: Instant, playout: Duration) -> Self {
         Self { epoch, bps, at: now, outstanding: 0, reserved_shards: 0, overhead: (1, 1), playout,
-            parity: ParityBudget::new(playout), last: None, previous: None, evidence: None }
+            parity: ParityBudget::new(playout.max(Duration::from_secs(1))), last: None, previous: None,
+            evidence: None, recent_saved_until: None, recent_loss: None }
     }
 
     fn advance(&mut self, now: Instant) {
@@ -194,12 +197,22 @@ impl ByteLedger {
         if offered == 0 || tx == 0 {
             return;
         }
+        let expected = next.report.shards_expected;
+        let missing = expected.saturating_sub(next.report.shards_received);
+        let pair_window = span.saturating_mul(4);
+        if saved != 0 {
+            self.recent_saved_until = Some(next.at + pair_window);
+        }
+        if missing != 0 {
+            self.recent_loss = Some((next.at + pair_window, missing, expected));
+        }
         let prior_signal = self.evidence.take();
         let w = Window { s: tx as f64 / span.as_secs_f64(), d: rx as f64 / span.as_secs_f64(),
             completion: (valid as f64 / offered as f64).min(1.0) };
         let Some(prev) = self.previous.replace(w) else { return };
-        let expected = next.report.shards_expected;
-        let missing = expected.saturating_sub(next.report.shards_received);
+        let has_recent_save = self.recent_saved_until.is_some_and(|u| next.at <= u);
+        let effective_loss = self.recent_loss.filter(|(u, _, _)| next.at <= *u).map(|(_, m, e)| (m, e));
+        let fresh_repair = (saved != 0 && effective_loss.is_some()) || (missing != 0 && has_recent_save);
         let unassisted = (valid.saturating_sub(saved) as f64 / offered as f64).min(1.0);
         let improvement = w.s > prev.s && w.d > prev.d && w.completion > prev.completion &&
             unassisted <= prev.completion;
@@ -207,14 +220,19 @@ impl ByteLedger {
         let active_repair = prior_signal.filter(|(until, s)| next.at <= *until && matches!(s, PathSignal::Repair { .. }));
         let sustained_repair = active_repair.is_some() && w.d > 0.0 && w.completion >= prev.completion;
         let severe_gap = rx > 0 && rx.saturating_mul(10) < tx.saturating_mul(9);
+        let mild_repair = !severe_gap && rx > 0 && w.d > 0.0;
         let sustained_undersupplied = prior_signal.is_some_and(|(until, s)| next.at <= until && matches!(s, PathSignal::Undersupplied { .. }))
             && severe_gap && valid < offered && w.d <= prev.d;
         if (w.s > prev.s && w.d <= prev.d && severe_gap && valid < offered && w.completion <= prev.completion)
             || sustained_undersupplied
         {
+            self.recent_saved_until = None;
             self.evidence = Some((next.at + span.saturating_mul(2), PathSignal::Undersupplied { media_bps: (w.d * 8.0) as u64 }));
-        } else if saved != 0 && missing != 0 && (improvement || steady_repair || sustained_repair) {
-            self.evidence = Some((next.at + span.saturating_mul(3), PathSignal::Repair { missing, expected }));
+        } else if fresh_repair
+            && let Some((m, e)) = effective_loss
+            && (improvement || steady_repair || sustained_repair || mild_repair)
+        {
+            self.evidence = Some((next.at + span.saturating_mul(3), PathSignal::Repair { missing: m, expected: e }));
         } else if let Some((until, sig)) = active_repair {
             self.evidence = Some((until, sig));
         } else {

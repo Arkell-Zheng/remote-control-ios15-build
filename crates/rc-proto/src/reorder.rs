@@ -19,7 +19,7 @@ const RESEND_AFTER: Duration = Duration::from_millis(3);
 /// them again.
 const TAIL_WAIT: Duration = Duration::from_millis(50);
 /// What shards sent again may take beyond one and a half round trips.
-pub const RESEND_SLACK: Duration = Duration::from_millis(25);
+pub const RESEND_SLACK: Duration = Duration::from_millis(60);
 /// No shard of an incomplete frame for this long, and nothing came after it.
 /// Counted from the latest shard, so a large frame on a slow link may take
 /// as long as it needs.
@@ -498,8 +498,9 @@ mod tests {
         r.on_shard(1, 2, ms(500));
         assert!(r.resends(ms(540)).is_empty());
         assert_eq!(r.resends(ms(551)), [2]);
-        assert_eq!(r.tick(ms(620)), None);
-        assert_eq!(r.tick(ms(630)), need(2));
+        let expire = r.next_deadline(ms(551)).unwrap();
+        assert_eq!(r.tick(expire - Duration::from_nanos(1)), None);
+        assert_eq!(r.tick(expire), need(2));
         assert_eq!(r.lost, 1);
     }
 
