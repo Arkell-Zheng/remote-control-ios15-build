@@ -228,17 +228,12 @@ pub(super) fn run_connected(
                     }
                     None => break,
                 },
-                m = ctrl_rx.recv() => {
+                m = ctrl_rx.recv(), if current.is_some() => {
                     let Some(first) = m else { break };
                     batch.clear();
                     batch.push(first);
                     while let Ok(next) = ctrl_rx.try_recv() {
                         batch.push(next);
-                    }
-                    if current.is_none() {
-                        batch.clear();
-                        pacer = MousePacer::default();
-                        continue;
                     }
                     let now = input_epoch.elapsed().as_millis() as u64;
                     pacer.discard_stale(|t| window::game_mouse::accepts_motion(false, t, now));
@@ -252,16 +247,13 @@ pub(super) fn run_connected(
                     coalesce_ctrl(&mut batch);
                     pacer.pace(&mut batch, Instant::now());
                     if batch.is_empty() { continue; }
-                    if let Some(s) = current.as_mut() {
-                        wire.clear();
-                        encode_stamped_batch(&mut wire, batch.drain(..));
-                        if s.write_all(&wire).await.is_err() {
-                            window::enable_lock_keys(false);
-                            current = None;
-                            pacer = MousePacer::default();
-                        }
-                    } else {
-                        batch.clear();
+                    let s = current.as_mut().expect("guarded by if current.is_some()");
+                    wire.clear();
+                    encode_stamped_batch(&mut wire, batch.drain(..));
+                    if s.write_all(&wire).await.is_err() {
+                        window::enable_lock_keys(false);
+                        current = None;
+                        pacer = MousePacer::default();
                     }
                 }
                 _ = async {
@@ -316,6 +308,7 @@ pub(super) fn run_connected(
         gamepad_ready: Arc::new(AtomicBool::new(false)),
         rx_events: Mutex::default(),
         path_ack_tx,
+        max_bps: AtomicU64::new(0),
         demanded_bps: AtomicU64::new(0),
     });
     let id = a.id.to_string();

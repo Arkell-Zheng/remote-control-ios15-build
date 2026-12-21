@@ -253,3 +253,51 @@ fn a_new_path_cannot_spend_the_old_paths_fractional_repair_credit() {
         l.shards_sent(at, &mut f, count);
     }
 }
+
+#[test]
+fn steady_random_loss_enters_and_sustains_repair_across_rate_jitter_and_clean_tick() {
+    let t = Instant::now();
+    let mut l = ByteLedger::new(1, 20_000_000, t, TICK);
+    l.observe(sample(t, 1, 0, 0, 0, 0, 0));
+    // Tick 1: RTX kept completion at 1.0 under 20% shard loss.
+    l.observe(sample(t + TICK, 1, 20_000, 19_000, 2, 2, 1));
+    assert_eq!(l.signal(t + TICK), PathSignal::NoEvidence);
+    // Tick 2: smaller frame (lower s/d than tick 1), still 100% completion via repair -> Repair.
+    l.observe(sample(t + 2 * TICK, 1, 35_000, 33_000, 4, 4, 2));
+    assert_eq!(l.signal(t + 2 * TICK), PathSignal::Repair { missing: 2, expected: 10 });
+    // Tick 3: single clean 100 ms tick (missing == 0) preserves unexpired Repair without extending it.
+    l.observe(DeliverySample {
+        at: t + 3 * TICK,
+        sent_shard_bytes: 50_000,
+        offered_frames: 6,
+        repaired_on_time: 2,
+        report: Report { path_epoch: 1, rx_bytes: 48_000, valid_frames: 6, shards_expected: 10, shards_received: 10, ..Default::default() },
+    });
+    assert_eq!(l.signal(t + 3 * TICK), PathSignal::Repair { missing: 2, expected: 10 });
+    // After expiry with no further loss, Repair clears cleanly.
+    assert_eq!(l.signal(t + 5 * TICK), PathSignal::NoEvidence);
+}
+
+#[test]
+fn mild_random_loss_does_not_false_trigger_undersupplied() {
+    let t = Instant::now();
+    let mut l = ByteLedger::new(1, 20_000_000, t, TICK);
+    l.observe(sample(t, 1, 0, 0, 0, 0, 0));
+    // 3% random loss on a high-capacity link: rx/tx = 0.97 (>= 0.90).
+    l.observe(DeliverySample {
+        at: t + TICK,
+        sent_shard_bytes: 100_000,
+        offered_frames: 3,
+        repaired_on_time: 0,
+        report: Report { path_epoch: 1, rx_bytes: 97_000, valid_frames: 2, shards_expected: 100, shards_received: 97, ..Default::default() },
+    });
+    // Slight send increase with 1-RTT rx jitter must not classify as Undersupplied.
+    l.observe(DeliverySample {
+        at: t + 2 * TICK,
+        sent_shard_bytes: 205_000,
+        offered_frames: 6,
+        repaired_on_time: 0,
+        report: Report { path_epoch: 1, rx_bytes: 193_500, valid_frames: 4, shards_expected: 100, shards_received: 97, ..Default::default() },
+    });
+    assert_eq!(l.signal(t + 2 * TICK), PathSignal::NoEvidence);
+}

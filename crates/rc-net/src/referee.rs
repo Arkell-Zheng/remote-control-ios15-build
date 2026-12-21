@@ -47,6 +47,29 @@ pub struct ActiveDemand {
     pub active: bool,
 }
 
+/// Computes effective media demand in bps from host stats and configured stream cap.
+///
+/// Healthy application-limited streams (no skips, encoder below rate ceiling) demand
+/// what they actually send (`kbps`), avoiding false undersupply on low-bitrate scenes.
+/// Congestion-limited streams (skipping frames, or encoder saturating a squeezed rate
+/// ceiling below `max_bps`) demand up to `max_bps` so throttled paths cannot look
+/// satisfied merely because the rate controller backed off.
+pub fn effective_demanded_bps(kbps: u32, rate_kbps: u32, skipped_pm: u16, max_bps: u64) -> u64 {
+    let sent_bps = u64::from(kbps).saturating_mul(1000);
+    let rate_bps = u64::from(rate_kbps).saturating_mul(1000);
+    let cap_bps = if max_bps > 0 { max_bps } else { rate_bps };
+    let congested = skipped_pm >= 50
+        || (rate_bps > 0
+            && sent_bps > 0
+            && sent_bps.saturating_mul(10) >= rate_bps.saturating_mul(8)
+            && rate_bps.saturating_mul(10) < cap_bps.saturating_mul(9));
+    if congested {
+        cap_bps.max(sent_bps)
+    } else {
+        sent_bps.saturating_mul(3) / 4
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeliverySnapshot {
     pub path_epoch: u32,
@@ -456,6 +479,9 @@ impl PathReferee {
         match reason {
             Some(reason) => {
                 self.trial = None;
+                if !active_satisfied {
+                    self.record_failure(now, trial.prev_active);
+                }
                 self.active_path = trial.path_id;
                 self.active_epoch = trial.epoch;
                 self.active_window.clear();
@@ -485,6 +511,7 @@ impl PathReferee {
         let epoch = self.next_epoch();
         self.active_path = trial.prev_active;
         self.active_epoch = epoch;
+        self.active_degraded = self.active_window.snapshot().undersupplied(self.demand.demanded_bps);
         RefereeDecision::RollbackTrial {
             epoch,
             path_id: trial.prev_active,
@@ -910,5 +937,97 @@ mod tests {
             }
             other => panic!("expected CommitTrial, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn commit_from_degraded_path_puts_replaced_path_in_backoff() {
+        let t0 = Instant::now();
+        let mut r = PathReferee::new(0);
+        let demand = ActiveDemand { demanded_bps: 10_000_000, active: true };
+        let cands = [
+            cand(0, PathTier::PhysicalOnLink, true, true, 10),
+            cand(2, PathTier::OwnRelayPrimary, true, true, 10),
+        ];
+
+        r.update_demand(demand);
+        assert_eq!(r.on_delivery(t0, snap(0, 1_000_000, 1000, true)), RefereeDecision::Keep);
+        let e1 = match r.tick(t0, &cands, demand) {
+            RefereeDecision::StartTrial { epoch, path_id: 2, .. } => epoch,
+            other => panic!("expected StartTrial for relay, got {other:?}"),
+        };
+        assert_eq!(r.on_nomination_ack(t0, e1, true), RefereeDecision::Keep);
+        assert_eq!(r.on_delivery(t0, snap(e1, 10_000_000, 1000, true)), RefereeDecision::Keep);
+        assert_eq!(
+            r.tick(t0 + Duration::from_millis(1500), &cands, demand),
+            RefereeDecision::CommitTrial {
+                epoch: e1,
+                path_id: 2,
+                reason: "trial_meets_demand",
+            }
+        );
+
+        // Even though path 0 is lower cost, it was just replaced for undersupply and must wait out backoff.
+        assert_eq!(
+            r.tick(t0 + Duration::from_millis(1600), &cands, demand),
+            RefereeDecision::Keep
+        );
+        assert_eq!(
+            r.tick(t0 + Duration::from_millis(6400), &cands, demand),
+            RefereeDecision::Keep
+        );
+        assert!(matches!(
+            r.tick(t0 + Duration::from_millis(6500), &cands, demand),
+            RefereeDecision::StartTrial { path_id: 0, reason: "lower_cost_tier", .. }
+        ));
+    }
+
+    #[test]
+    fn effective_demanded_bps_distinguishes_app_limited_from_congested() {
+        let cap = 20_000_000;
+        // Still screen -> no active demand.
+        assert_eq!(effective_demanded_bps(0, 20_000, 0, cap), 0);
+        // Healthy app-limited scene (6.6 Mbps on a 16.5 Mbps ceiling) -> 75% headroom floor.
+        assert_eq!(effective_demanded_bps(6_600, 16_500, 0, cap), 4_950_000);
+        // Healthy LAN near max ceiling (17.5 Mbps on 20 Mbps ceiling) -> 75% headroom floor.
+        assert_eq!(effective_demanded_bps(17_500, 20_000, 0, cap), 13_125_000);
+        // Skipping frames on throttled path -> demands full stream cap, not collapsed rate.
+        assert_eq!(effective_demanded_bps(800, 800, 400, cap), cap);
+        // Squeezed rate ceiling without skips (encoder hitting 0.2 Mbps cap) -> demands full cap.
+        assert_eq!(effective_demanded_bps(800, 200, 0, cap), cap);
+    }
+
+    #[test]
+    fn rollback_under_stale_trial_demand_preserves_failed_path_backoff() {
+        let t0 = Instant::now();
+        let mut r = PathReferee::new(2);
+        let healthy = ActiveDemand { demanded_bps: 7_500_000, active: true };
+        let trial_congested = ActiveDemand { demanded_bps: 20_000_000, active: true };
+        let cands = [
+            cand(0, PathTier::PhysicalOnLink, true, true, 10),
+            cand(2, PathTier::OwnRelayPrimary, true, true, 10),
+        ];
+
+        r.update_demand(healthy);
+        assert_eq!(r.on_delivery(t0, snap(0, 10_000_000, 1000, true)), RefereeDecision::Keep);
+        let e1 = match r.tick(t0, &cands, healthy) {
+            RefereeDecision::StartTrial { epoch, path_id: 0, reason: "lower_cost_tier" } => epoch,
+            other => panic!("expected lower_cost_tier trial, got {other:?}"),
+        };
+        assert_eq!(r.on_nomination_ack(t0, e1, true), RefereeDecision::Keep);
+        assert_eq!(r.on_delivery(t0, snap(e1, 800_000, 1000, true)), RefereeDecision::Keep);
+        assert!(matches!(
+            r.tick(t0 + Duration::from_millis(1500), &cands, trial_congested),
+            RefereeDecision::RollbackTrial { path_id: 2, reason: "trial_not_better", .. }
+        ));
+        // Next tick still sees stale trial demand briefly: must NOT clear path 0's backoff.
+        assert_eq!(
+            r.tick(t0 + Duration::from_millis(1750), &cands, trial_congested),
+            RefereeDecision::Keep
+        );
+        // Once healthy demand resumes, path 0 must still respect its 5s backoff.
+        assert_eq!(
+            r.tick(t0 + Duration::from_millis(2000), &cands, healthy),
+            RefereeDecision::Keep
+        );
     }
 }

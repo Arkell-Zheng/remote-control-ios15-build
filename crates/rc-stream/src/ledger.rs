@@ -191,26 +191,35 @@ impl ByteLedger {
         let valid = next.report.valid_frames - old.report.valid_frames;
         let saved = next.repaired_on_time - old.repaired_on_time;
         self.last = Some(next);
-        let prior_signal = self.evidence.take();
         if offered == 0 || tx == 0 {
-            self.previous = None;
             return;
         }
+        let prior_signal = self.evidence.take();
         let w = Window { s: tx as f64 / span.as_secs_f64(), d: rx as f64 / span.as_secs_f64(),
             completion: (valid as f64 / offered as f64).min(1.0) };
         let Some(prev) = self.previous.replace(w) else { return };
         let expected = next.report.shards_expected;
         let missing = expected.saturating_sub(next.report.shards_received);
+        let unassisted = (valid.saturating_sub(saved) as f64 / offered as f64).min(1.0);
         let improvement = w.s > prev.s && w.d > prev.d && w.completion > prev.completion &&
-            (valid.saturating_sub(saved) as f64 / offered as f64).min(1.0) <= prev.completion;
-        let sustained = prior_signal.is_some_and(|(until, s)| next.at <= until && matches!(s, PathSignal::Repair { .. }))
-            && w.s >= prev.s && w.d >= prev.d && w.completion >= prev.completion;
-        let signal = if w.s > prev.s && w.d <= prev.d && rx < tx && valid < offered && w.completion <= prev.completion {
-            PathSignal::Undersupplied { media_bps: (w.d * 8.0) as u64 }
-        } else if saved != 0 && missing != 0 && (improvement || sustained) {
-            PathSignal::Repair { missing, expected }
-        } else { PathSignal::NoEvidence };
-        self.evidence = Some((next.at + span.saturating_mul(2), signal));
+            unassisted <= prev.completion;
+        let steady_repair = valid == offered && prev.completion >= 1.0 && unassisted < 1.0 && w.d > 0.0;
+        let active_repair = prior_signal.filter(|(until, s)| next.at <= *until && matches!(s, PathSignal::Repair { .. }));
+        let sustained_repair = active_repair.is_some() && w.d > 0.0 && w.completion >= prev.completion;
+        let severe_gap = rx > 0 && rx.saturating_mul(10) < tx.saturating_mul(9);
+        let sustained_undersupplied = prior_signal.is_some_and(|(until, s)| next.at <= until && matches!(s, PathSignal::Undersupplied { .. }))
+            && severe_gap && valid < offered && w.d <= prev.d;
+        if (w.s > prev.s && w.d <= prev.d && severe_gap && valid < offered && w.completion <= prev.completion)
+            || sustained_undersupplied
+        {
+            self.evidence = Some((next.at + span.saturating_mul(2), PathSignal::Undersupplied { media_bps: (w.d * 8.0) as u64 }));
+        } else if saved != 0 && missing != 0 && (improvement || steady_repair || sustained_repair) {
+            self.evidence = Some((next.at + span.saturating_mul(3), PathSignal::Repair { missing, expected }));
+        } else if let Some((until, sig)) = active_repair {
+            self.evidence = Some((until, sig));
+        } else {
+            self.evidence = Some((next.at + span.saturating_mul(2), PathSignal::NoEvidence));
+        }
     }
 
     /// A snapshot for the current send attempt; pass the real unsent queue size.

@@ -33,8 +33,8 @@ const FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_DATAGRAM: usize = 1400;
 const MIN_PAYLOAD_BYTES: usize = 512;
-const INITIAL_BPS: u64 = 8_000_000;
 const MIN_ENCODER_BPS: u64 = 250_000;
+const IDLE_BW_HOLD: Duration = Duration::from_millis(300);
 const RESEND_KEEP: Duration = Duration::from_secs(2);
 const RESEND_KEEP_BYTES: usize = 16 << 20;
 
@@ -221,6 +221,8 @@ struct State {
     recovery_abort: Option<AbortHandle>,
     red_ctrl: crate::audio::red::RedLevelCtrl,
     started_at: Instant,
+    last_tx_at: Option<Instant>,
+    overshoot: f64,
 }
 
 impl State {
@@ -229,13 +231,35 @@ impl State {
             PathSignal::Undersupplied { media_bps } => self.last_bw_bps.min(media_bps),
             _ => self.last_bw_bps,
         };
-        raw.clamp(MIN_ENCODER_BPS.min(self.max_bps), self.max_bps)
+        // Reserve 20% wire headroom for QUIC/UDP/shard headers, audio, and encoder VBR overshoot,
+        // and back off encoder target proportionally when P-frames persistently overshoot budget.
+        let target = ((raw.saturating_mul(4) / 5) as f64 / self.overshoot) as u64;
+        target.clamp(MIN_ENCODER_BPS.min(self.max_bps), self.max_bps)
+    }
+
+    fn on_native_bw(&mut self, native_bps: u64, queued: usize, now: Instant) {
+        let floor = MIN_ENCODER_BPS.min(self.max_bps);
+        let wire_cap = self.max_bps.saturating_mul(5) / 4;
+        let capped = native_bps.clamp(floor, wire_cap);
+        let active = queued > 0 || self.last_tx_at.is_some_and(|t| now.saturating_duration_since(t) <= IDLE_BW_HOLD);
+        if capped < self.last_bw_bps && !active {
+            return;
+        }
+        self.last_bw_bps = capped;
+        let epoch = self.path_epoch;
+        self.ledger.set_path(epoch, capped, now);
+    }
+
+    fn grant_window(&self, now: Instant, interval: Duration) -> Duration {
+        self.last_tx_at
+            .map_or(interval, |t| now.saturating_duration_since(t).clamp(interval, PLAYOUT_BUDGET))
     }
 }
 
 pub struct VideoTx {
     output: Arc<OutputFence>,
     conn: Connection,
+    rt: tokio::runtime::Handle,
     st: Arc<Mutex<State>>,
     encoder: Mutex<FrameEncoder>,
     sent: Mutex<Sent>,
@@ -263,10 +287,11 @@ impl VideoTx {
         let (first_frame_tx, _) = tokio::sync::watch::channel(false);
         let now = Instant::now();
         let max_u64 = (max_bps.max(MIN_ENCODER_BPS as f64)) as u64;
-        let init_bps = INITIAL_BPS.min(max_u64);
+        let init_bps = max_u64.saturating_mul(5) / 4;
         let tx = Arc::new(VideoTx {
             output,
             conn,
+            rt: tokio::runtime::Handle::current(),
             st: Arc::new(Mutex::new(State {
                 ledger: ByteLedger::new(0, init_bps, now, PLAYOUT_BUDGET),
                 max_bps: max_u64,
@@ -284,6 +309,8 @@ impl VideoTx {
                 recovery_abort: None,
                 red_ctrl: crate::audio::red::RedLevelCtrl::new(),
                 started_at: now,
+                last_tx_at: None,
+                overshoot: 1.0,
             })),
             encoder: Mutex::new(FrameEncoder::new()),
             sent: Mutex::new(Sent::default()),
@@ -309,10 +336,11 @@ impl VideoTx {
         let max_u64 = (max_bps.max(MIN_ENCODER_BPS as f64)) as u64;
         let mut s = self.st.lock().unwrap();
         s.max_bps = max_u64;
-        if s.last_bw_bps > max_u64 {
-            s.last_bw_bps = max_u64;
+        let wire_cap = max_u64.saturating_mul(5) / 4;
+        if s.last_bw_bps > wire_cap {
+            s.last_bw_bps = wire_cap;
             let epoch = s.path_epoch;
-            s.ledger.set_path(epoch, max_u64, Instant::now());
+            s.ledger.set_path(epoch, wire_cap, Instant::now());
         }
     }
 
@@ -355,11 +383,12 @@ impl VideoTx {
         if s.path_epoch == epoch {
             return;
         }
-        let bps = s.last_bw_bps.min(s.max_bps);
+        let bps = s.last_bw_bps.min(s.max_bps.saturating_mul(5) / 4);
         s.path_epoch = epoch;
         s.pending_grant = None;
         s.sent_shard_bytes = 0;
         s.offered_frames = 0;
+        s.overshoot = 1.0;
         s.ledger.set_path(epoch, bps, now);
         let now_ms = now.saturating_duration_since(s.started_at).as_millis() as u64;
         s.red_ctrl.on_path_change(now_ms);
@@ -411,7 +440,20 @@ impl VideoTx {
         }
 
         let interval = Duration::from_secs_f64(1.0 / fps as f64);
-        if let Some(grant) = s.ledger.frame_grant(now, interval, 0, 0, MIN_PAYLOAD_BYTES) {
+        let window = s.grant_window(now, interval);
+        if let Some(grant) = s.ledger.frame_grant(now, window, 0, 0, MIN_PAYLOAD_BYTES) {
+            // Gate P-frames against real QUIC datagram backlog BEFORE encoding:
+            // skipping before encode preserves the encoder reference chain with zero keyframes.
+            if !self.want_key.load(Ordering::Relaxed) && queued > 0 {
+                let max = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
+                let admitter = s.ledger.admitter(now, max);
+                let frame_budget = (u64::from(chosen) / (8 * u64::from(fps))) as usize;
+                let expected = frame_budget.min(grant.payload_bytes).max(MIN_PAYLOAD_BYTES);
+                if !admitter.admits(queued, expected, now, now + FRAME_DEADLINE) {
+                    s.sec.skipped += 1;
+                    return Plan::Skip;
+                }
+            }
             s.pending_grant = Some(grant);
             return Plan::Encode { chosen };
         }
@@ -446,6 +488,7 @@ impl VideoTx {
                 let epoch = s.recovery_epoch;
                 let path_epoch = s.path_epoch;
                 s.recovery_sent = Some((epoch, f));
+                s.last_tx_at = Some(now);
                 s.ledger.charge_sent(path_epoch, now, 1 + KeyframeStreamHeader::SIZE + payload_len);
                 s.sec.sent += 1;
                 s.sec.bytes += payload_len as u64;
@@ -470,7 +513,7 @@ impl VideoTx {
             let output = self.output.clone();
             let st = self.st.clone();
             let want_key = self.want_key.clone();
-            let handle = tokio::spawn(async move {
+            let handle = self.rt.spawn(async move {
                 let mut ok = false;
                 if output.permits(generation)
                     && let Ok(mut send) = conn.open_uni().await
@@ -506,9 +549,10 @@ impl VideoTx {
             return SubmitOutcome::Accepted(f);
         }
 
-        // Ordinary datagram frame accounted through ByteLedger + DeadlineAdmitter.
+        // Ordinary datagram frame accounted through ByteLedger (backlog admission ran pre-encode in plan()).
         let data_layout = ShardLayout::new(payload_len, max);
-        let (f, path_epoch, mut committed, admitter) = {
+        let deadline = now + FRAME_DEADLINE;
+        let (f, path_epoch, mut committed) = {
             let mut s = self.st.lock().unwrap();
             let grant = match s.pending_grant.take() {
                 Some(g) => g,
@@ -527,8 +571,7 @@ impl VideoTx {
             let f = s.frame;
             s.frame = s.frame.wrapping_add(1);
             let path_epoch = s.path_epoch;
-            let admitter = s.ledger.admitter(now, max);
-            (f, path_epoch, committed, admitter)
+            (f, path_epoch, committed)
         };
 
         let layout = committed.layout();
@@ -536,17 +579,7 @@ impl VideoTx {
             f, path_epoch as u32, &hdr, body, layout,
         );
         let pkt_len = encoded.pkt_len;
-        let total_bytes = encoded.slab.len();
         let packets = PacketSlab::new(Bytes::from(encoded.slab), pkt_len);
-        let deadline = now + FRAME_DEADLINE;
-        let queued = self.queued_bytes();
-
-        if !is_key && !admitter.admits(queued, total_bytes, now, deadline) {
-            let mut s = self.st.lock().unwrap();
-            s.ledger.discard_unsent(committed);
-            s.sec.skipped += 1;
-            return SubmitOutcome::Rejected;
-        }
 
         let mut sent_shards = 0usize;
         let mut sent_bytes = 0usize;
@@ -569,6 +602,7 @@ impl VideoTx {
                 s.sec.skipped += 1;
                 return SubmitOutcome::Rejected;
             }
+            s.last_tx_at = Some(now);
             s.sent_shard_bytes += sent_bytes as u64;
             s.offered_frames += 1;
             s.in_flight.insert(f, (now, payload_len as u64));
@@ -576,7 +610,13 @@ impl VideoTx {
             s.sec.bytes += payload_len as u64;
             s.sec.host_us.push(host_us as f64);
             s.sec.encode_us.push(encode_us as f64);
-            s.sec.size_ratio.push(payload_len as f64 / budget.max(1) as f64);
+            let ratio = payload_len as f64 / budget.max(1) as f64;
+            s.sec.size_ratio.push(ratio);
+            if !is_key {
+                let sample = ratio.clamp(1.0, 4.0);
+                let alpha = if sample > s.overshoot { 0.25 } else { 0.1 };
+                s.overshoot = (s.overshoot * (1.0 - alpha) + sample * alpha).clamp(1.0, 4.0);
+            }
             if payload_len > 3 * budget {
                 s.sec.big.push((payload_len, budget, is_key));
             }
@@ -745,10 +785,8 @@ impl VideoTx {
                 s.red_ctrl.on_timeout(now_ms);
             }
             if let Some(native_bps) = bw.filter(|&b| b > 0) {
-                let capped = native_bps.min(s.max_bps);
-                s.last_bw_bps = capped;
-                let epoch = s.path_epoch;
-                s.ledger.set_path(epoch, capped, now);
+                let queued = self.queued_bytes();
+                s.on_native_bw(native_bps, queued, now);
             }
             let red_lv = s.red_ctrl.tick(now_ms);
             self.audio_red_level.store(red_lv, Ordering::Relaxed);
@@ -842,6 +880,50 @@ mod tests {
         assert_eq!(transport_queued(SEND_BUFFER), 0);
     }
 
+    #[test]
+    fn idle_bbr_decay_does_not_collapse_rate_or_deadlock_low_bps_cadence() {
+        let t0 = Instant::now();
+        let mut s = State {
+            ledger: ByteLedger::new(0, 20_000_000, t0, PLAYOUT_BUDGET),
+            max_bps: 20_000_000,
+            last_bw_bps: 20_000_000,
+            path_epoch: 0,
+            pending_grant: None,
+            in_flight: HashMap::new(),
+            frame: 0,
+            sent_shard_bytes: 0,
+            offered_frames: 0,
+            sec: Second::default(),
+            recovery_epoch: 0,
+            recovery_acked_epoch: 0,
+            recovery_sent: None,
+            recovery_abort: None,
+            red_ctrl: crate::audio::red::RedLevelCtrl::new(),
+            started_at: t0,
+            last_tx_at: Some(t0),
+            overshoot: 1.0,
+        };
+        // After >IDLE_BW_HOLD of static screen with empty queue, app-limited BBR decay must not crush rate.
+        let t_idle = t0 + IDLE_BW_HOLD + Duration::from_secs(5);
+        s.on_native_bw(5_000, 0, t_idle);
+        assert_eq!(s.last_bw_bps, 20_000_000);
+        assert!(s.ledger.frame_grant(t_idle, s.grant_window(t_idle, Duration::from_millis(33)), 0, 0, MIN_PAYLOAD_BYTES).is_some());
+
+        // Under active backlog (queued > 0) even after >IDLE_BW_HOLD since last submit, BBR drop applies.
+        s.on_native_bw(4_000_000, 16_000, t_idle + Duration::from_millis(50));
+        assert_eq!(s.last_bw_bps, 4_000_000);
+
+        // Under active media demand at 120 fps and severe bottleneck, floor + cadence widening avoids 0 fps deadlock.
+        s.last_tx_at = Some(t_idle);
+        s.on_native_bw(5_000, 0, t_idle + Duration::from_millis(100));
+        assert_eq!(s.last_bw_bps, MIN_ENCODER_BPS);
+        let interval_120 = Duration::from_secs_f64(1.0 / 120.0);
+        let t_one = t_idle + Duration::from_millis(8);
+        assert!(s.ledger.frame_grant(t_one, s.grant_window(t_one, interval_120), 0, 0, MIN_PAYLOAD_BYTES).is_none());
+        let t_two = t_idle + Duration::from_millis(20);
+        assert!(s.ledger.frame_grant(t_two, s.grant_window(t_two, interval_120), 0, 0, MIN_PAYLOAD_BYTES).is_some());
+    }
+
     #[tokio::test]
     async fn acked_recovery_epoch_does_not_reenter_recovery_on_normal_keyframe() {
         use iroh::{Endpoint, SecretKey, endpoint::presets};
@@ -858,6 +940,7 @@ mod tests {
             .unwrap();
         let client = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::generate())
+            .transport_config(net::transport_config())
             .clear_ip_transports()
             .bind_addr("127.0.0.1:0")
             .unwrap()
@@ -878,7 +961,14 @@ mod tests {
         tx.on_need_key(1);
         assert!(want_key.load(Ordering::Acquire));
         assert!(!tx.key_frame_queued());
-        let SubmitOutcome::Accepted(f1) = tx.submit(generation, hdr, &[1u8; 64], 1024, 0, 0) else {
+        // Must work from an OS thread outside any Tokio runtime (the real 'capture' thread).
+        let tx_cap = tx.clone();
+        let SubmitOutcome::Accepted(f1) = std::thread::spawn(move || {
+            tx_cap.submit(generation, hdr, &[1u8; 64], 1024, 0, 0)
+        })
+        .join()
+        .unwrap()
+        else {
             panic!("recovery keyframe should be accepted");
         };
         assert!(matches!(tx.plan(), Plan::Skip));

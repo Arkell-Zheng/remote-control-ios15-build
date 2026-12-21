@@ -1721,6 +1721,8 @@ async fn run_session(
     let mut fast_rtt = FastRtt::default();
     let mut last_fps: i32 = 0;
     let mut last_kbps: i32 = 0;
+    let mut max_bps: u64 = 0;
+    let mut demanded_bps: u64 = 0;
     let mut last_path_kind: String = selected_path(&conn).0.as_str().to_string();
     let mut last_emitted_rtt: i32 = 0;
     // The silence check (as on Windows): when the host last sent anything,
@@ -1824,7 +1826,6 @@ async fn run_session(
                 if conn.close_reason().is_none() {
                     let primary_relays = rc_net::select::primary();
                     let candidates = candidates_from_conn(&conn, &primary_relays, is_lan);
-                    let demanded_bps = (last_kbps.max(0) as u64) * 1000;
                     let away = peer.throttle.load(Ordering::Relaxed) == THROTTLE_AWAY;
                     let active = live && !paused && !away && demanded_bps > 0;
                     let demand = ActiveDemand { demanded_bps, active };
@@ -1980,6 +1981,7 @@ async fn run_session(
                     touch_supported.store(s.multi_touch_supported, Ordering::Relaxed);
                     cb.on_touch_capability(token, s.multi_touch_supported);
                     cb.on_host_mac(token, s.host_mac);
+                    max_bps = u64::from(s.max_kbps).saturating_mul(1000);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
@@ -2092,6 +2094,12 @@ async fn run_session(
                     let rtt = fast_rtt.get_i32().unwrap_or(host_rtt);
                     last_fps = s.fps as i32;
                     last_kbps = s.kbps as i32;
+                    demanded_bps = rc_net::referee::effective_demanded_bps(
+                        s.kbps,
+                        s.rate_kbps,
+                        s.skipped_pm,
+                        max_bps,
+                    );
                     last_path_kind = kind.as_str().to_string();
                     last_emitted_rtt = rtt;
                     cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
@@ -2276,6 +2284,8 @@ async fn run_session(
         last_emitted_rtt = 0;
         last_fps = 0;
         last_kbps = 0;
+        max_bps = 0;
+        demanded_bps = 0;
         last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}

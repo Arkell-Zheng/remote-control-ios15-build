@@ -337,6 +337,7 @@ fn run_deadline(
         }
     }
     let lost = rx.ro.lost;
+    let prev_next = rx.ro.next();
     let asked_msg = rx.ro.tick(now);
     let asked = asked_msg.is_some();
     if let Some(msg) = asked_msg {
@@ -344,7 +345,7 @@ fn run_deadline(
         let _ = ctrl.send(msg);
     }
     if rx.ro.lost > lost || asked {
-        let missing = (rx.ro.lost > lost).then(|| rx.ro.next().unwrap_or(0));
+        let missing = (rx.ro.lost > lost).then(|| prev_next.unwrap_or(0));
         sample(Sample::Loss { missing, asked });
     }
 }

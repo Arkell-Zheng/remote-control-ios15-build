@@ -408,7 +408,9 @@ struct Shared {
     rx_events: Mutex<Option<mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>>>,
     /// Host path-epoch ACK channel fed into the per-session `PathReferee` loop.
     path_ack_tx: mpsc::UnboundedSender<(u32, bool)>,
-    /// Latest host-reported target bitrate in bits per second (`rate_kbps * 1000`).
+    /// Configured stream max bitrate in bits per second (`Msg::Info.streaming.max_kbps * 1000`).
+    max_bps: AtomicU64,
+    /// Effective media demand in bits per second fed into `PathReferee`.
     demanded_bps: AtomicU64,
 }
 

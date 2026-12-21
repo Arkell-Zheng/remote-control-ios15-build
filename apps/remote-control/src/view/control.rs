@@ -162,11 +162,19 @@ pub(super) fn spawn_ctrl_read(
                         s.max_kbps as f64 / 1000.0,
                         if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
                     );
+                    sh.max_bps.store(u64::from(s.max_kbps).saturating_mul(1000), Ordering::Relaxed);
                     crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::Stats(s) => {
-                    sh.demanded_bps.store(u64::from(s.rate_kbps).saturating_mul(1000), Ordering::Relaxed);
+                    let max_bps = sh.max_bps.load(Ordering::Relaxed);
+                    let demand = rc_net::referee::effective_demanded_bps(
+                        s.kbps,
+                        s.rate_kbps,
+                        s.skipped_pm,
+                        max_bps,
+                    );
+                    sh.demanded_bps.store(demand, Ordering::Relaxed);
                     *sh.host.lock().unwrap() = Some(s);
                 }
                 Msg::PathEpochAck { epoch, ok } => {
