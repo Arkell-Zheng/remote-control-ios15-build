@@ -318,12 +318,12 @@ internal fun shouldForwardHardwareKeyToRemote(
     isKeyboardSource: Boolean,
     flags: Int,
     keyCode: Int,
+    isAlphabeticOrExternal: Boolean = true,
 ): Boolean {
     if (!isFullscreen || editTextFocused) return false
-    if (deviceId <= 0 || !hasDevice || isVirtualDevice || !isKeyboardSource) return false
+    if (deviceId <= 0 || !hasDevice || isVirtualDevice || !isKeyboardSource || !isAlphabeticOrExternal) return false
     if ((flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) return false
-    return keyCode != KeyEvent.KEYCODE_BACK &&
-        keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
+    return keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
         keyCode != KeyEvent.KEYCODE_VOLUME_DOWN
 }
 

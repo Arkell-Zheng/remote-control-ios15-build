@@ -1994,7 +1994,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     /** Local input moves the cursor: draw the phone's own until the computer reports again. */
-    private fun hideHostCursor() {
+    internal fun hideHostCursor() {
         _hostCursor.update { it.copy(visible = false) }
     }
 

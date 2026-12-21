@@ -116,9 +116,10 @@ internal fun FullscreenCursorOverlay(
     liveStreamToScreen: (Float, Float) -> Offset?,
 ) {
     if (mouseCursor != GameMouseCursor.SESSION) return
+    if (externalMouseActive) return
     val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
     if (!hasContainer) return
-    val showLocalCursor = state.touchMode == TouchMode.Trackpad || externalMouseActive
+    val showLocalCursor = state.touchMode == TouchMode.Trackpad
     if (!showLocalCursor) {
         val showHostCursor by remember(hostCursor) { derivedStateOf { hostCursor.value.visible } }
         if (!showHostCursor) return

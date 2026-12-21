@@ -595,7 +595,11 @@ private fun ControlCenterRootPage(
         if (onCaptureMouse != null) P2NavRow(
             icon = Icons.Rounded.Mouse,
             title = if (s.isEn) "Game mouse" else "游戏鼠标",
-            subtitle = if (s.isEn) "Capture external mouse · Ctrl+Alt+Shift+G or Back releases" else "捕获外接鼠标 · Ctrl+Alt+Shift+G 或返回释放",
+            subtitle = if (s.isEn) {
+                "Auto-switches for most games; enable manually if camera won't turn"
+            } else {
+                "大部分游戏自动切换；仅在视角转不动时手动开启"
+            },
             summary = if (s.isEn) "Capture" else "启用",
             onClick = onCaptureMouse,
         )

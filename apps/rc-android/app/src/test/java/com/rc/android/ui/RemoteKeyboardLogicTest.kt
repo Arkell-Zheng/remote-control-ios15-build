@@ -1,6 +1,8 @@
 package com.rc.android.ui
 
+import android.view.InputDevice
 import android.view.KeyEvent
+import com.rc.android.shouldHandleMouseBackKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -129,7 +131,21 @@ class RemoteKeyboardLogicTest {
                 keyCode = KeyEvent.KEYCODE_DEL,
             ),
         )
-        // System navigation / volume keys remain local.
+        // External / alphabetic keyboard KEYCODE_BACK (tablet keyboards mapping Esc -> Back) forwards as ESC.
+        assertTrue(
+            shouldForwardHardwareKeyToRemote(
+                isFullscreen = true,
+                editTextFocused = false,
+                deviceId = 5,
+                hasDevice = true,
+                isVirtualDevice = false,
+                isKeyboardSource = true,
+                flags = 0,
+                keyCode = KeyEvent.KEYCODE_BACK,
+                isAlphabeticOrExternal = true,
+            ),
+        )
+        // Built-in non-alphabetic tablet Back / Volume keys remain local.
         assertFalse(
             shouldForwardHardwareKeyToRemote(
                 isFullscreen = true,
@@ -140,8 +156,33 @@ class RemoteKeyboardLogicTest {
                 isKeyboardSource = true,
                 flags = 0,
                 keyCode = KeyEvent.KEYCODE_BACK,
+                isAlphabeticOrExternal = false,
             ),
         )
+        assertFalse(
+            shouldForwardHardwareKeyToRemote(
+                isFullscreen = true,
+                editTextFocused = false,
+                deviceId = 5,
+                hasDevice = true,
+                isVirtualDevice = false,
+                isKeyboardSource = true,
+                flags = 0,
+                keyCode = KeyEvent.KEYCODE_VOLUME_DOWN,
+                isAlphabeticOrExternal = true,
+            ),
+        )
+    }
+
+    @Test
+    fun mouseBackSideButtonRejectsComboDongleAndEscScanCode() {
+        // Pure mouse side-button (non-alphabetic, scanCode != 1) -> handled as mouse back/right-click.
+        assertTrue(shouldHandleMouseBackKey(scanCode = 275, keyboardType = InputDevice.KEYBOARD_TYPE_NONE))
+        assertTrue(shouldHandleMouseBackKey(scanCode = 158, keyboardType = InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC))
+        // Combo keyboard+mouse dongle (alphabetic) -> must fall through to keyboard Esc forwarding.
+        assertFalse(shouldHandleMouseBackKey(scanCode = 158, keyboardType = InputDevice.KEYBOARD_TYPE_ALPHABETIC))
+        // Hardware Esc scanCode == 1 -> never treated as mouse right-click.
+        assertFalse(shouldHandleMouseBackKey(scanCode = 1, keyboardType = InputDevice.KEYBOARD_TYPE_NONE))
     }
 
     @Test
