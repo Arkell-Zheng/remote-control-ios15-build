@@ -53,6 +53,14 @@ class RemoteKeyboardLogicTest {
     }
 
     @Test
+    fun draftEmptyBackspaceForwardsOnlyWhenBufferEmptyAndNotComposing() {
+        assertTrue(shouldForwardDraftEmptyBackspace(textLength = 0, composingStart = -1, composingEnd = -1))
+        assertFalse(shouldForwardDraftEmptyBackspace(textLength = 1, composingStart = -1, composingEnd = -1))
+        assertFalse(shouldForwardDraftEmptyBackspace(textLength = 0, composingStart = 0, composingEnd = 1))
+        assertFalse(shouldForwardDraftEmptyBackspace(textLength = 2, composingStart = 0, composingEnd = 2))
+    }
+
+    @Test
     fun hardwareKeyDispatchRejectsSoftKeyboardDeviceZeroAndFocusedEditText() {
         // Real external hardware keyboard in fullscreen with no EditText focused -> forward.
         assertTrue(

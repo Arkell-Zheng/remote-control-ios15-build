@@ -14,14 +14,11 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,14 +35,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal enum class KeyBarModState { Off, Armed, Locked }
-
-internal enum class KbTab { Ime, Pc }
 
 /** One key on the full PC keyboard. `mod` marks Ctrl/Alt/Shift/Win (sticky). */
 internal data class K(
@@ -98,24 +92,14 @@ private val PcRows: List<List<K>> = listOf(
     ),
 )
 
-/** Remote PC keyboard and direct IME controls. */@Composable
+/** Remote PC full keyboard panel. */
+@Composable
 internal fun RemoteKeyBar(
     compact: Boolean,
-    phoneKeyboardOn: Boolean,
-    pcKeyboardOpen: Boolean,
-    hasHardwareKeyboard: Boolean,
     modStates: Map<Int, KeyBarModState>,
     onToggleModifier: (Int) -> Unit,
     onKey: (Int) -> Unit,
-    onSendDraft: (text: String, withEnter: Boolean) -> Unit,
-    onModifierChordText: (String) -> Unit,
-    onDraftFocused: () -> Unit,
-    onTogglePhoneKeyboard: () -> Unit,
-    onTogglePcKeyboard: () -> Unit,
     modifier: Modifier = Modifier,
-    activeTab: KbTab = if (pcKeyboardOpen) KbTab.Pc else KbTab.Ime,
-    suspendDirectIme: Boolean = false,
-    panelDragModifier: Modifier = Modifier,
     onCollapse: (() -> Unit)? = null,
     onModifierDown: ((Int) -> Long)? = null,
     onModifierUp: ((Int, Boolean, Long) -> Unit)? = null,
@@ -125,116 +109,11 @@ internal fun RemoteKeyBar(
     val gap = if (compact) 4.dp else 5.dp
     val shift = (modStates[Scan.SHIFT] ?: KeyBarModState.Off) != KeyBarModState.Off
     var capsOn by remember { mutableStateOf(false) }
-    var kbTab by remember(activeTab) { mutableStateOf(activeTab) }
-    var imeView by remember { mutableStateOf<RemoteDirectImeView?>(null) }
-
     val currentOnKey by rememberUpdatedState(onKey)
-    val currentOnSendDraft by rememberUpdatedState(onSendDraft)
-    val currentOnModifierChordText by rememberUpdatedState(onModifierChordText)
-    val currentOnDraftFocused by rememberUpdatedState(onDraftFocused)
-    val currentModStates by rememberUpdatedState(modStates)
 
-    val imeListener = remember {
-        object : RemoteDirectImeView.Listener {
-            override fun onCommitText(text: String, withEnter: Boolean) {
-                currentOnSendDraft(text, withEnter)
-            }
-
-            override fun onKey(scan: Int) {
-                currentOnKey(scan)
-            }
-
-            override fun onModifierChordText(text: String) {
-                currentOnModifierChordText(text)
-            }
-
-            override fun modifierActive(): Boolean = currentModStates.values.any { it != KeyBarModState.Off }
-
-            override fun onFocused() {
-                currentOnDraftFocused()
-            }
-        }
-    }
-
-    val currentSuspendDirectIme by rememberUpdatedState(suspendDirectIme)
-
-    // Show/hide the real Android native IME when on the System IME tab (paused when floating draft pill is focused).
-    LaunchedEffect(kbTab, phoneKeyboardOn, pcKeyboardOpen, hasHardwareKeyboard, suspendDirectIme, imeView) {
-        val view = imeView ?: return@LaunchedEffect
-        if (suspendDirectIme) return@LaunchedEffect
-        if (kbTab == KbTab.Ime && !pcKeyboardOpen) {
-            if (phoneKeyboardOn) {
-                if (hasHardwareKeyboard) {
-                    view.requestFocus()
-                } else {
-                    view.showKeyboard()
-                    // Re-assert focus after a short beat in case a closing Draft Pill BasicTextField
-                    // just detached and Android IMM was mid-transition.
-                    delay(80L)
-                    if (!currentSuspendDirectIme && kbTab == KbTab.Ime && !pcKeyboardOpen && phoneKeyboardOn) {
-                        view.showKeyboard()
-                    }
-                }
-            } else {
-                view.hideKeyboard()
-            }
-        } else {
-            view.hideKeyboard()
-        }
-    }
-
-    LaunchedEffect(imeView, kbTab, suspendDirectIme) {
-        val view = imeView ?: return@LaunchedEffect
-        if (suspendDirectIme) return@LaunchedEffect
-        if (kbTab == KbTab.Ime && !pcKeyboardOpen && !phoneKeyboardOn) {
-            currentOnDraftFocused()
-            if (hasHardwareKeyboard) view.requestFocus() else view.showKeyboard()
-        }
-    }
-
-    // Only hide the Android IME when RemoteKeyBar itself leaves composition (NOT when swapping
-    // imeView instances during Draft Pill open/close, which must keep the System IME open).
-    DisposableEffect(Unit) {
-        onDispose {
-            if (!currentSuspendDirectIme) {
-                imeView?.hideKeyboard()
-            }
-            imeView?.clearBuffer()
-        }
-    }
-
-    fun collapseKeyboard() {
-        imeView?.hideKeyboard()
-        if (onCollapse != null) {
-            onCollapse()
-            return
-        }
-        if (pcKeyboardOpen) onTogglePcKeyboard()
-        if (phoneKeyboardOn) onTogglePhoneKeyboard()
-    }
-
-    // Hidden 1dp native IME sink: ONLY mounted in System IME mode when the floating Draft Pill is NOT open,
-    // so BasicTextField in the Draft Pill gets 100% exclusive Android IME focus with zero keystroke leakage.
     Box(modifier = modifier) {
-        if (kbTab == KbTab.Ime && !suspendDirectIme) {
-            AndroidView(
-                factory = { ctx ->
-                    RemoteDirectImeView(ctx).also {
-                        it.listener = imeListener
-                        imeView = it
-                    }
-                },
-                update = { view ->
-                    view.listener = imeListener
-                },
-                modifier = Modifier.size(1.dp),
-            )
-        }
-
-        // 2. Pure PC Full Keyboard (bottom-docked, red-tinted × close separated from Del at end of Row 0)
-        if (kbTab == KbTab.Pc) {
-            val shape = RoundedCornerShape(20.dp)
-            Column(
+        val shape = RoundedCornerShape(20.dp)
+        Column(
                 modifier = Modifier
                     .widthIn(max = 740.dp)
                     .fillMaxWidth()
@@ -293,7 +172,7 @@ internal fun RemoteKeyBar(
                                         .clip(RoundedCornerShape(7.dp))
                                         .background(Color(0x2EFF453A))
                                         .border(0.5.dp, Color(0x4DFF453A), RoundedCornerShape(7.dp))
-                                        .clickable { collapseKeyboard() },
+                                        .clickable { onCollapse?.invoke() },
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
@@ -310,7 +189,6 @@ internal fun RemoteKeyBar(
             }
         }
     }
-}
 
 @Composable
 private fun RowScope.PcKey(
