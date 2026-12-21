@@ -351,6 +351,7 @@ pub struct VdisplayPref {
     pub custom_hz: u16,
     pub auto_privacy: bool,
     pub lock_on_disconnect: bool,
+    pub privacy_overlay: bool,
     pub remember_vdisplays: bool,
     pub remembered_vdisplays: Vec<VdisplaySpec>,
     pub monitor_dpi: BTreeMap<String, u16>,
@@ -368,6 +369,7 @@ impl Default for VdisplayPref {
             custom_hz: crate::vdisplay::DEFAULT_HZ,
             auto_privacy: false,
             lock_on_disconnect: false,
+            privacy_overlay: true,
             remember_vdisplays: false,
             remembered_vdisplays: Vec::new(),
             monitor_dpi: BTreeMap::new(),
@@ -443,7 +445,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
     let remembered = format_remembered_vdisplays(&p.remembered_vdisplays);
     let dpi = serde_json::to_string(&p.monitor_dpi).expect("string keys and integer values");
     format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}",
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}\t{}",
         p.has_auto as u8,
         p.auto_mode as u8,
         p.custom_w,
@@ -453,6 +455,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
         p.lock_on_disconnect as u8,
         p.remember_vdisplays as u8,
         p.remember_monitor_dpi as u8,
+        p.privacy_overlay as u8,
     )
 }
 
@@ -480,6 +483,7 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             remembered_vdisplays: f.get(10).map(|s| parse_remembered_vdisplays(s)).unwrap_or_default(),
             monitor_dpi: f.get(11).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
             remember_monitor_dpi: f.get(12).is_some_and(|s| *s == "1"),
+            privacy_overlay: f.get(13).is_none_or(|s| *s != "0"),
         },
     ))
 }
@@ -579,6 +583,7 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         read_only,
         auto_privacy: pref.auto_privacy,
         rejoin: false,
+        prefer_physical: !pref.privacy_overlay,
     }
 }
 
@@ -801,6 +806,16 @@ impl QualitySession {
             next = p.lock_on_disconnect;
         });
         next
+    }
+
+    pub fn privacy_overlay(&self) -> bool {
+        self.with_display_pref(|p| p.privacy_overlay).unwrap_or(true)
+    }
+
+    pub fn set_privacy_overlay(&self, on: bool) {
+        self.update_display_pref(|p| {
+            p.privacy_overlay = on;
+        });
     }
 
     pub fn remember_vdisplays(&self) -> bool {

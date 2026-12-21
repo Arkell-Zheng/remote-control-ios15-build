@@ -64,6 +64,7 @@ mod headless;
 
 pub(crate) mod session_log {
     use std::{cell::RefCell, fs::File, future::Future, io::Write, sync::{Arc, Mutex}};
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     #[derive(Clone)]
     pub(crate) enum Sink { File(Arc<Mutex<File>>), Stderr }
 
@@ -71,6 +72,7 @@ pub(crate) mod session_log {
     thread_local! { static THREAD: RefCell<Option<Sink>> = const { RefCell::new(None) }; }
 
     impl Sink {
+        #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
         pub(crate) fn new(file: File) -> Self { Self::File(Arc::new(Mutex::new(file))) }
     }
 
@@ -83,6 +85,7 @@ pub(crate) mod session_log {
         TASK.sync_scope(Some(sink.clone()), || thread(Some(sink), f))
     }
 
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn thread<R>(sink: Option<Sink>, f: impl FnOnce() -> R) -> R {
         struct Restore(Option<Sink>);
         impl Drop for Restore {
@@ -111,6 +114,7 @@ pub(crate) mod session_log {
         })
     }
 
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn task<F: Future>(f: F) -> impl Future<Output = F::Output> {
         #[cfg(all(windows, feature = "desktop"))]
         let f = crate::window::task(f);

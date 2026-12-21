@@ -140,7 +140,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
         autoreleasepool(|_| {
             // Asked by name: without an NSApplication (the `host` command)
             // AppKit may answer nil, which the typed bindings do not allow.
-            let list: [(objc2::runtime::Sel, u8); 7] = [
+            let list: [(objc2::runtime::Sel, u8); 8] = [
                 (objc2::sel!(IBeamCursor), 2),
                 (objc2::sel!(pointingHandCursor), 1),
                 (objc2::sel!(resizeLeftRightCursor), 1),
@@ -148,6 +148,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
                 (objc2::sel!(crosshairCursor), 1),
                 (objc2::sel!(openHandCursor), 1),
                 (objc2::sel!(closedHandCursor), 1),
+                (objc2::sel!(arrowCursor), 3),
             ];
             for (sel, k) in list {
                 let c: Option<objc2::rc::Retained<NSCursor>> = unsafe { objc2::msg_send![NSCursor::class(), performSelector: sel] };

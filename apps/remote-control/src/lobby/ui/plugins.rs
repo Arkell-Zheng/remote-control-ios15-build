@@ -315,7 +315,7 @@ impl App {
             });
         }
         #[cfg(windows)]
-        {
+        if !snap.host_only {
             ui.add_space(12.0);
             self.auto_unlock_plugin_card(ui, snap);
         }
@@ -856,21 +856,6 @@ impl App {
                 }
             });
 
-            if snap.vdisplay_recovery {
-                drawer_section(ui, Margin { left: 48, right: 14, top: 8, bottom: 8 }, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if Btn::new(tr("恢复显示布局", "Restore display layout")).enabled(!busy).height(28.0).show(ui).clicked() {
-                            self.b.vdisplay_recover(false);
-                        }
-                        if self.b.vdisplay_recover_failed()
-                            && Btn::new(tr("接受当前布局", "Accept current layout")).enabled(!busy).height(28.0).show(ui).clicked()
-                        {
-                            self.b.vdisplay_recover(true);
-                        }
-                    });
-                });
-            }
             if !installed {
                 return;
             }
@@ -940,7 +925,7 @@ impl App {
                         });
                 }
 
-                let at_limit = snap.vdisplays.len() >= crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
+                let at_limit = snap.vdisplays.iter().filter(|d| d.slot != 0).count() >= crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
                 let form_open = self.vdisp.add_open && !at_limit;
                 if form_open && !self.vdisp.form_init {
                     let (lw, lh, lhz) = vd
@@ -1209,21 +1194,11 @@ impl App {
             self.auto_unlock.loaded = true;
         }
         let mut toast_msg: Option<(Tone, String)> = None;
-        let mut set_remote_unlock: Option<bool> = None;
 
         group(ui, |ui| {
             let c = pal();
-            let host_on = snap.service && snap.allow_remote_unlock;
             let saved_n = self.auto_unlock.meta.len();
-            let summary = if host_on && saved_n > 0 {
-                if is_en() {
-                    format!("Host unlock ON · {saved_n} saved device(s)")
-                } else {
-                    format!("本机已开启 · 已保存 {saved_n} 台设备凭据")
-                }
-            } else if host_on {
-                tr("本机已允许「我的设备」在锁屏时自动解锁", "Host allows \"My Devices\" to unlock on lock screen").to_string()
-            } else if saved_n > 0 {
+            let summary = if saved_n > 0 {
                 if is_en() {
                     format!("{saved_n} saved device credential(s)")
                 } else {
@@ -1238,12 +1213,8 @@ impl App {
                 .first(true)
                 .right_width(140.0)
                 .title_info(self.auto_unlock.info_open, tr("自动解锁说明", "About auto-unlock"));
-            if host_on || saved_n > 0 {
-                line = line.title_badge(
-                    if host_on { tr("已启用", "On") } else { tr("已配置", "Ready") },
-                    c.green_tint,
-                    c.green,
-                );
+            if saved_n > 0 {
+                line = line.title_badge(tr("已配置", "Ready"), c.green_tint, c.green);
             } else {
                 line = line.title_badge(tr("未启用", "Off"), c.fill, c.text2);
             }
@@ -1262,8 +1233,8 @@ impl App {
                 if set_band(
                     ui,
                     tr(
-                        "· 凭据使用 Windows DPAPI 仅加密保存在当前控制端本机，绝不上传或写入被控端硬盘\n· 支持 Windows Hello PIN、Microsoft 账号密码与本地密码，连入锁屏桌面时自动解锁\n· 被控端需安装后台服务、开启此开关，且仅对「我的设备」免确认连接生效",
-                        "· Credentials are encrypted locally with Windows DPAPI on the controller only — never synced or stored on the host\n· Supports Windows Hello PIN, Microsoft account, and local passwords\n· Host requires background service, this toggle enabled, and \"My Devices\" auto-accept",
+                        "· 凭据使用 Windows DPAPI 仅加密保存在当前控制端本机，绝不上传或写入被控端硬盘\n· 支持 Windows Hello PIN、Microsoft 账号密码与本地密码，连入锁屏桌面时自动解锁\n· 被控端需安装后台服务，且仅对「我的设备」免确认连接生效",
+                        "· Credentials are encrypted locally with Windows DPAPI on the controller only — never synced or stored on the host\n· Supports Windows Hello PIN, Microsoft account, and local passwords\n· Host requires background service and \"My Devices\" auto-accept",
                     ),
                     c.text2,
                     tr("单次锁屏最多自动尝试 1 次，防止触发账号锁定", "Max 1 auto-attempt per lock cycle to prevent lockout"),
@@ -1274,31 +1245,12 @@ impl App {
             });
 
             reveal(ui, Id::new("unlock-drawer"), self.auto_unlock.expanded, 0.0, |ui| {
-                // 1. 作为被控端开关
-                let mut v = snap.service && snap.allow_remote_unlock;
-                let host_desc = if snap.service {
-                    tr("仅允许「我的设备」在锁屏状态下自动解锁本机", "Only \"My Devices\" can unlock this PC on the lock screen")
-                } else {
-                    tr("安装后台服务后可用", "Available after installing the background service")
-                };
-                Item::new(Lead::Icon(ic::SHIELD), tr("允许远程自动解锁本机", "Allow Remote Auto-Unlock"))
-                    .sub()
-                    .desc(host_desc)
-                    .enabled(snap.service)
-                    .show(ui, |ui| {
-                        if switch(ui, &mut v, snap.service, tr("允许远程自动解锁本机", "Allow Remote Auto-Unlock")).changed() {
-                            set_remote_unlock = Some(v);
-                        }
-                    });
-
-                // 2. 作为控制端：管理已配对 Windows 设备的解锁凭据
-                if !snap.host_only {
-                    let win_devs: Vec<_> = snap
-                        .devs
-                        .iter()
-                        .filter(|d| d.listed && !d.phone && d.platform == rc_proto::proto::PLATFORM_WINDOWS)
-                        .collect();
-                    drawer_section(ui, Margin { left: 48, right: 14, top: 8, bottom: 10 }, |ui| {
+                let win_devs: Vec<_> = snap
+                    .devs
+                    .iter()
+                    .filter(|d| d.listed && !d.phone && d.platform == rc_proto::proto::PLATFORM_WINDOWS)
+                    .collect();
+                drawer_section(ui, Margin { left: 48, right: 14, top: 8, bottom: 10 }, |ui| {
                         ui.label(
                             RichText::new(tr("已保存的 Windows 设备凭据（默认连入自动解锁）", "Saved Windows Device Credentials (auto-unlock on connect)"))
                                 .font(font(12.0))
@@ -1440,13 +1392,9 @@ impl App {
                             }
                         }
                     });
-                }
             });
         });
 
-        if let Some(on) = set_remote_unlock {
-            self.b.act(&format!("set\tremote-unlock\t{}", on as u8));
-        }
         if let Some((tone, msg)) = toast_msg {
             self.toast(tone, msg);
         }

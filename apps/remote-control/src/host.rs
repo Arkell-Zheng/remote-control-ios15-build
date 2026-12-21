@@ -150,11 +150,6 @@ fn close_detached(conn: &Connection) {
     conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"detached display unavailable");
 }
 
-struct ParentLease<'a>(&'a crate::privacy::PrivacyController, usize);
-impl Drop for ParentLease<'_> {
-    fn drop(&mut self) { self.0.end_popout_parent(self.1); }
-}
-
 struct DetachedLease(usize);
 
 impl DetachedLease {
@@ -165,19 +160,11 @@ impl DetachedLease {
         sh: Arc<PipeShared>,
         wtx: mpsc::UnboundedSender<Msg>,
     ) -> Result<Self> {
-        let until = std::time::Instant::now() + Duration::from_secs(6);
-        loop {
-            if conn.close_reason().is_some() { return Err(crate::monitors::DisplayUnavailable.into()); }
-            let result = privacy.admit_detached(peer, target, grant, |private| {
-                Self::insert(conn, peer, target, private, sh.clone(), wtx.clone());
-            });
-            match result {
-                Ok(()) => return Ok(Self(conn.stable_id())),
-                Err(e) if grant.is_some() && e.is::<crate::privacy::LayoutNotReady>() &&
-                    std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(150)),
-                Err(e) => return Err(e),
-            }
-        }
+        if conn.close_reason().is_some() { return Err(crate::monitors::DisplayUnavailable.into()); }
+        privacy.admit_detached(peer, target, grant, |private| {
+            Self::insert(conn, peer, target, private, sh.clone(), wtx.clone());
+        })?;
+        Ok(Self(conn.stable_id()))
     }
 
     fn insert(conn: &Connection, owner: &str, target: &str, private: Option<(&str, bool)>,
@@ -231,7 +218,7 @@ pub(crate) fn rebind_private_popouts() {
 pub(crate) fn stop_desktops_for_recovery() {
     for e in &SESSIONS.lock().unwrap().entries {
         if e.desktop.as_ref().is_some_and(|(_, w)| *w != Window::Scoped) {
-            e.conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), crate::privacy::RESTORE_INCOMPLETE);
+            e.conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"privacy display unavailable");
         }
     }
     close_private_popouts();
@@ -308,47 +295,6 @@ pub(crate) fn close_detached_for_display(closed_id: &str) {
     }
 }
 
-// Retire the old output only after capture has reopened and confirmed its exact replacement.
-fn handoff_before_close(sh: &PipeShared, privacy: &crate::privacy::PrivacyController, peer: &str,
-    sid: usize, closing: &str) -> Result<()> {
-    let mut candidates: Vec<_> = crate::monitors::snapshot(&sh.monitors).into_iter().enumerate()
-        .filter(|(_, m)| m.is_virtual && m.id != closing).collect();
-    candidates.sort_by_key(|(_, m)| private_popout_uses(&m.id));
-    for (i, candidate) in candidates {
-        let mut receipt = None;
-        let switched = sh.monitors.switch_private_primary(i as u8, |old, target, bound| {
-            if old != closing || target.id != candidate.id { return Err(crate::monitors::DisplayUnavailable.into()); }
-            let guarded = privacy.move_primary(peer, sid, old, target, bound, true)?;
-            receipt = Some(bound.clone());
-            Ok(guarded)
-        });
-        if let (Ok(true), Some(bound)) = (switched, receipt) {
-            if sh.target_window.swap(0, Ordering::AcqRel) != 0 { sh.target_window_changed.store(true, Ordering::Release); }
-            sh.notify_wake();
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while !bound.load(Ordering::Acquire) {
-                if sh.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    anyhow::bail!("替代虚拟屏尚未出画面，原屏未关闭 / Replacement capture not confirmed; original display kept");
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            return Ok(());
-        }
-    }
-    anyhow::bail!("没有可安全切换的虚拟屏，已保留当前屏 / No safe replacement; current display kept")
-}
-
-#[cfg(windows)]
-fn uncovered_screen(sh: &PipeShared) -> Option<crate::proto::MonitorDesc> {
-    if sh.target_window.load(Ordering::Acquire) != 0 || sh.no_display.load(Ordering::Relaxed)
-        || sh.monitors.requires_exact_output() || crate::monitors::switch_pending(&sh.monitors)
-    {
-        return None;
-    }
-    let Msg::Monitors { list, current } = crate::monitors::message(&sh.monitors) else { return None };
-    list.get(current as usize).cloned()
-}
-
 fn during_private_display_change<T>(conn: &Connection, sh: &PipeShared, privacy: &crate::privacy::PrivacyController,
     vd: Option<&VirtualDisplayManager>, change: impl FnOnce() -> T) -> T {
     let blocked = (privacy.is_active() && sh.monitors.requires_exact_output() && sh.output.block())
@@ -356,7 +302,7 @@ fn during_private_display_change<T>(conn: &Connection, sh: &PipeShared, privacy:
     let result = change();
     if let Some(blocked) = blocked {
         let live = crate::monitors::observe_now(&sh.monitors);
-        let verified = !privacy.is_recovering() && sh.monitors.active_id().is_some_and(|id|
+        let verified = sh.monitors.active_id().is_some_and(|id|
             crate::monitors::private_index(&live, &id).is_ok_and(|i|
                 crate::monitors::confirm_private_source(vd, &id, &live[i].name).is_ok()));
         if !sh.output.resume_verified(blocked, verified) {
@@ -443,7 +389,6 @@ pub async fn session(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
-    allow_remote_unlock: bool,
     #[cfg(windows)] startup: pipeline::StartupTiming,
 ) -> Result<()> {
     let id = conn.stable_id();
@@ -463,7 +408,6 @@ pub async fn session(
         vdisplay.clone(),
         privacy.clone(),
         allow_privacy,
-        allow_remote_unlock,
         &mut disconnect_grace,
         &mut cancelled_prepare,
         #[cfg(windows)] startup,
@@ -474,6 +418,7 @@ pub async fn session(
         let disconnect = r.unregister(id, &peer_id);
         (r.count() == 0, r.taken_over.remove(&id), disconnect)
     };
+    privacy.clear_pending_for_session(&peer_id, id as u64);
     if idle && !taken_over && cancelled_prepare.is_none() {
         restore_idle_dpi(privacy.clone()).await;
     }
@@ -490,7 +435,8 @@ pub async fn session(
             privacy.lock_on_disconnect(&peer_id, disconnect_grace);
         }
         if let Some(vd) = &vdisplay {
-            vd.on_peer_disconnected(&peer_id, &privacy.restore_targets(vd));
+            let protected: Vec<String> = privacy.protected_display().into_iter().collect();
+            vd.on_peer_disconnected(&peer_id, &protected);
         }
     };
     if let Some(task) = cancelled_prepare {
@@ -526,7 +472,7 @@ fn is_clean_viewer_close(reason: Option<&iroh::endpoint::ConnectionError>) -> bo
 /// How long privacy screen should wait before locking & restoring physical
 /// displays after a session ends.
 fn disconnect_grace_for(reason: Option<&iroh::endpoint::ConnectionError>) -> Duration {
-    if is_clean_viewer_close(reason) {
+    if is_clean_viewer_close(reason) || matches!(reason, Some(iroh::endpoint::ConnectionError::LocallyClosed)) {
         Duration::ZERO
     } else if matches!(reason, Some(iroh::endpoint::ConnectionError::TimedOut)) {
         crate::privacy::TIMEOUT_RECONNECT_GRACE
@@ -553,131 +499,14 @@ fn private_target_ready(target: Option<&str>, monitors: &[crate::proto::MonitorD
     target.is_some_and(|id| crate::monitors::private_index(monitors, id).is_ok())
 }
 
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecoveryFailure { StaleSession, Deadline, VerifySource, CcdLost, FenceCas, TransientWait }
-
-#[cfg(windows)]
-impl RecoveryFailure {
-    fn stage(self) -> &'static str {
-        match self {
-            Self::StaleSession => "stale_session",
-            Self::Deadline => "deadline",
-            Self::VerifySource => "verify_source",
-            Self::CcdLost => "ccd_lost",
-            Self::FenceCas => "fence_cas",
-            Self::TransientWait => "transient_wait",
-        }
-    }
-}
-
-#[cfg(windows)]
-fn check_private_poll(deadline: Instant, current: impl Fn() -> bool) -> Result<(), RecoveryFailure> {
-    if !current() { return Err(RecoveryFailure::StaleSession); }
-    if Instant::now() >= deadline { return Err(RecoveryFailure::Deadline); }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn finish_private_poll(name: Option<&str>, source: &str, deadline: Instant, current: impl Fn() -> bool,
-    output: &crate::video_tx::OutputFence, blocked: u64) -> Result<(), RecoveryFailure> {
-    let Some(name) = name else { return Ok(()); };
-    let verified = source.eq_ignore_ascii_case(name);
-    if !verified { return Err(RecoveryFailure::VerifySource); }
-    check_private_poll(deadline, current)?;
-    if !output.resume_verified(blocked, verified) { return Err(RecoveryFailure::FenceCas); }
-    Ok(())
-}
-
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecoveryLoopError {
-    ResuppressFailed,
-    Settle(RecoveryFailure),
-}
-
-// Re-enter the outer write transaction if a known physical display bounces
-// again during DXGI settle, while keeping the original deadline and fence.
-#[cfg(windows)]
-fn recover_private_loop<T>(
-    seq: u64,
-    deadline: Instant,
-    may_write: bool,
-    current: impl Fn() -> bool,
-    mut resuppress: impl FnMut() -> Result<(T, bool), ()>,
-    mut settle: impl FnMut(&T) -> Result<(), RecoveryFailure>,
-    mut stop: impl FnMut(),
-) -> Result<bool, RecoveryLoopError> {
-    let mut wrote_any = false;
-    loop {
-        let (outcome, wrote) = resuppress().map_err(|()| RecoveryLoopError::ResuppressFailed)?;
-        wrote_any |= wrote;
-        match settle(&outcome) {
-            Ok(()) => return Ok(wrote_any),
-            Err(RecoveryFailure::CcdLost) if may_write && current() && Instant::now() < deadline => {
-                log!(
-                    "privacy: recovery seq={seq} stage=rebounce_during_settle remaining_ms={}",
-                    deadline.saturating_duration_since(Instant::now()).as_millis()
-                );
-                continue;
-            }
-            Err(failure) => {
-                if failure == RecoveryFailure::CcdLost && current() {
-                    stop();
-                }
-                return Err(RecoveryLoopError::Settle(failure));
-            }
-        }
-    }
-}
-
-// The write transaction is deliberately outside this loop. verify() must prove
-// CCD isolation even when DXGI failed or returned no usable target.
-#[cfg(windows)]
-fn settle_private(seq: u64, deadline: Instant, current: impl Fn() -> bool,
-    mut observe: impl FnMut() -> Result<crate::monitors::RecoveryObservation, crate::monitors::DisplayUnavailable>,
-    mut verify: impl FnMut(Option<&str>) -> Result<(), RecoveryFailure>,
-    stop: impl FnOnce()) -> Result<(), RecoveryFailure> {
-    use crate::monitors::RecoveryObservation;
-    let mut previous = None;
-    loop {
-        check_private_poll(deadline, &current)?;
-        let Ok(observation) = observe() else {
-            if !current() { return Err(RecoveryFailure::StaleSession); }
-            stop();
-            return Err(RecoveryFailure::CcdLost);
-        };
-        let state = observation.stage();
-        if previous != Some(state) {
-            let pending = matches!(&observation, RecoveryObservation::EnumError(e) if e.is::<crate::monitors::DisplayPending>());
-            log!("privacy: recovery seq={seq} stage=index dxgi={state} pending={pending}");
-            previous = Some(state);
-        }
-        if !current() { return Err(RecoveryFailure::StaleSession); }
-        let name = match &observation { RecoveryObservation::Ready(name) => Some(name.as_str()), _ => None };
-        match verify(name) {
-            Ok(()) => if name.is_some() { return Ok(()); },
-            Err(RecoveryFailure::TransientWait) => {}
-            Err(failure) => {
-                // Selection and both topology guards are gone before lock-first restore.
-                if failure == RecoveryFailure::CcdLost && current() { stop(); }
-                return Err(failure);
-            }
-        }
-        check_private_poll(deadline, &current)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(Duration::from_millis(120).min(remaining));
-    }
-}
-
-async fn refuse_private_start(conn: &Connection, send: &mut SendStream, reason: String, allowed: bool, restricted: bool) -> Result<()> {
-    refuse_private_start_with_reason(conn, send, reason, allowed, restricted, crate::proto::CLOSE_DISPLAY_UNAVAILABLE, b"privacy screen unavailable").await
+async fn refuse_private_start(conn: &Connection, send: &mut SendStream, reason: String, allowed: bool, restricted: bool, physical: bool) -> Result<()> {
+    refuse_private_start_with_reason(conn, send, reason, allowed, restricted, physical, crate::proto::CLOSE_DISPLAY_UNAVAILABLE, b"privacy screen unavailable").await
 }
 
 async fn refuse_private_start_with_reason(conn: &Connection, send: &mut SendStream, reason: String,
-    allowed: bool, restricted: bool, code: u32, close_reason: &'static [u8]) -> Result<()> {
+    allowed: bool, restricted: bool, physical: bool, code: u32, close_reason: &'static [u8]) -> Result<()> {
     log!("privacy: refusing session before capture: {reason}");
-    let msg = Msg::PrivacyScreenState { on: restricted, error: reason.clone(), allowed };
+    let msg = Msg::PrivacyScreenState { on: restricted, error: reason.clone(), allowed, physical };
     // An immediate QUIC close can discard the detailed control message. Finish the
     // stream and give the peer a bounded chance to ACK it before the terminal close.
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -779,7 +608,6 @@ async fn stream(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
-    allow_remote_unlock: bool,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
     #[cfg(windows)] mut startup: pipeline::StartupTiming,
@@ -794,7 +622,7 @@ async fn stream(
     let private_grant = hello.private_grant.as_deref();
     let read_only = vdisp_hello.read_only;
     let allow_privacy = shared_services && allow_privacy && !read_only;
-    let can_unlock = cfg!(windows) && service && allow_privacy && allow_remote_unlock;
+    let can_unlock = cfg!(windows) && service && allow_privacy;
     let sh = Arc::new(PipeShared {
         #[cfg(windows)]
         read_only,
@@ -802,86 +630,6 @@ async fn stream(
         privacy: Some(privacy.clone()),
         #[cfg(windows)]
         allow_privacy,
-        #[cfg(windows)]
-        recover_private: if allow_privacy {
-            let (p, peer, c) = (privacy.clone(), peer_id.clone(), conn.clone());
-            Some(Box::new(move |sh, id, blocked, deadline, may_write| {
-                use crate::privacy::ResuppressAction;
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-                let start = Instant::now();
-                let session = p.session_generation();
-                let connected = || sh.output.generation() == blocked && !sh.stop.load(Ordering::Acquire)
-                    && c.close_reason().is_none() && unique_primary(&peer, c.stable_id());
-                let current = || connected() && p.owns_recovery_target(&peer, id, session);
-                log!("privacy: recovery seq={seq} stage=enter remaining_ms={} may_write={may_write}",
-                    deadline.saturating_duration_since(start).as_millis());
-                let settled = recover_private_loop(
-                    seq,
-                    deadline,
-                    may_write,
-                    current,
-                    || {
-                        let outcome = p.try_resuppress_bounced_physical(seq, &peer, id, deadline, may_write, current)
-                            .map_err(|e| {
-                                let stage = if let Some(err) = e.downcast_ref::<crate::privacy::ResuppressError>() {
-                                    err.kind.stage()
-                                } else if e.is::<crate::privacy::LayoutNotReady>() {
-                                    if Instant::now() >= deadline { "safe_timeout" } else { "stale_session" }
-                                } else {
-                                    "ccd_lost"
-                                };
-                                log!("privacy: recovery seq={seq} resuppress=failed elapsed_ms={} failure={stage}",
-                                    start.elapsed().as_millis());
-                            })?;
-                        let action = match outcome.action {
-                            ResuppressAction::AlreadyPrivate => "already_private",
-                            ResuppressAction::AppliedVerified => "applied_verified",
-                        };
-                        log!("privacy: recovery seq={seq} resuppress={action} elapsed_ms={} driver_ms={} ccd_managed={} ccd_physical={}",
-                            start.elapsed().as_millis(), outcome.elapsed.as_millis(), outcome.managed, outcome.physical);
-                        let wrote = outcome.action == ResuppressAction::AppliedVerified;
-                        Ok((outcome, wrote))
-                    },
-                    |outcome| {
-                        settle_private(seq, deadline, current,
-                            || crate::monitors::observe_for_private_recovery(&sh.monitors, id),
-                            |name| {
-                                // Selection -> privacy -> vd; verify the same primary/handoff
-                                // witness as verify_private_sibling_output, through the CAS.
-                                sh.monitors.with_private_recovery_pin(id, |handoff| {
-                                    p.with_recovery_source(outcome, handoff, current, |source| {
-                                        finish_private_poll(name, source, deadline, current, &sh.output, blocked)
-                                    })
-                                }).ok_or(RecoveryFailure::StaleSession)?
-                                    .map_err(|e| if !current() {
-                                        RecoveryFailure::StaleSession
-                                    } else if e.is::<crate::privacy::LayoutNotReady>()
-                                        || e.is::<crate::monitors::DisplayPending>() {
-                                        RecoveryFailure::TransientWait
-                                    } else {
-                                        RecoveryFailure::CcdLost
-                                    })?
-                            },
-                            || {})
-                    },
-                    || {
-                        if let Err(e) = p.stop_for_recovery_isolation_loss(&peer, id, session, connected) {
-                            log!("privacy: recovery seq={seq} stage=isolation_stop stale={} lock_unconfirmed={} restore_pending={}",
-                                e.is::<crate::privacy::LayoutNotReady>(), !p.lock_error().is_empty(), p.is_recovering());
-                        }
-                    },
-                );
-                match settled {
-                    Ok(wrote) => Ok(wrote),
-                    Err(RecoveryLoopError::ResuppressFailed) => Err(crate::monitors::DisplayUnavailable.into()),
-                    Err(RecoveryLoopError::Settle(failure)) => {
-                        log!("privacy: recovery seq={seq} failure={} elapsed_ms={}", failure.stage(), start.elapsed().as_millis());
-                        Err(crate::monitors::DisplayUnavailable.into())
-                    }
-                }
-            }))
-        } else { None },
         monitors: if shared_services {
             Default::default()
         } else {
@@ -897,10 +645,6 @@ async fn stream(
         match tokio::task::spawn_blocking(move ||
             DetachedLease::register(&child, &p, &peer, &target, grant.as_deref(), sh, wtx)).await? {
             Ok(lease) => Some(lease),
-            Err(e) if e.is::<crate::privacy::LayoutNotReady>() =>
-                return refuse_private_start_with_reason(conn, &mut send, e.to_string(), false, privacy.is_active(), net::CLOSE_LAYOUT_BUSY, POPOUT_LAYOUT_BUSY).await,
-            Err(e) if e.is::<crate::privacy::PrivatePopoutNeedsGrant>() =>
-                return refuse_private_start(conn, &mut send, e.to_string(), false, true).await,
             Err(e) => { close_detached(conn); return Err(e); }
         }
     } else { None };
@@ -920,8 +664,8 @@ async fn stream(
         };
         match prepared {
             Ok(Ok(active)) => active,
-            Ok(Err(e)) => return refuse_private_start(conn, &mut send, format!("{e:#}"), allow_privacy, true).await,
-            Err(e) => return refuse_private_start(conn, &mut send, format!("internal error: {e}"), allow_privacy, true).await,
+            Ok(Err(e)) => return refuse_private_start(conn, &mut send, format!("{e:#}"), allow_privacy, true, privacy.is_physical_active()).await,
+            Err(e) => return refuse_private_start(conn, &mut send, format!("internal error: {e}"), allow_privacy, true, privacy.is_physical_active()).await,
         }
     } else {
         if !shared_services && private_grant.is_none() && !privacy.is_active() { privacy.on_peer_connected(&peer_id); }
@@ -934,21 +678,23 @@ async fn stream(
     // Read-only and detached clients may echo the saved preference; neither can enable it.
     let auto_privacy = shared_services && !read_only && vdisp_hello.auto_privacy;
     if auto_privacy && !allow_privacy {
-        let reason = crate::i18n::tr("仅免确认设备可自动开启隐私屏", "Only auto-accept devices can start a private session");
-        return refuse_private_start(conn, &mut send, reason.into(), false, privacy.is_active()).await;
+        let reason = crate::i18n::tr("仅免确认设备可自动开启隐私屏", "Only auto-accept devices can start a private session").into();
+        return refuse_private_start(conn, &mut send, reason, allow_privacy, privacy.is_active(), privacy.is_physical_active()).await;
     }
-    let needs_private_target = auto_privacy || active_for_peer || private_grant.is_some();
+    let mut privacy_notice = String::new();
+    let try_auto_privacy = auto_privacy;
+    let tentative_private = try_auto_privacy || active_for_peer || private_grant.is_some();
     let preferred_spec = crate::privacy::preferred_spec(&vdisp_hello);
 
     #[cfg(windows)]
-    let normal_primary = shared_services && !needs_private_target;
-    let (rdp_active, pre_snapshot, pre_winlogon) = {
+    let pre_normal_primary = shared_services && !tentative_private;
+    let (rdp_active, pre_snapshot) = {
         #[cfg(windows)]
         let vd = vdisplay.clone();
         let probe = tokio::task::spawn_blocking(move || {
             let rdp = crate::desktop::active_rdp_session();
             #[cfg(windows)]
-            let snap = if normal_primary {
+            let snap = if pre_normal_primary {
                 match crate::monitors::DisplaySnapshot::read(vd.as_ref()) {
                     Ok(s) => Some(s),
                     Err(e) => { log!("initial desktop selection pending: {e:#}"); None }
@@ -958,12 +704,7 @@ async fn stream(
             };
             #[cfg(not(windows))]
             let snap: Option<()> = None;
-            #[cfg(windows)]
-            let check_lock = shared_services && (!normal_primary || snap.as_ref().is_none_or(|s| s.len() > 1));
-            #[cfg(not(windows))]
-            let check_lock = shared_services;
-            let locked = check_lock.then(crate::desktop::lock_screen_shown);
-            (rdp, snap, locked)
+            (rdp, snap)
         });
         tokio::select! {
             biased;
@@ -982,33 +723,10 @@ async fn stream(
         log!("vdisplay: active Windows RDP session detected; skipping auto virtual display creation");
     }
 
-    // Reconcile virtual displays against Windows CCD before privacy screen or initial
-    // monitor probe so missing/CCD-inactive persistent displays self-heal and stale
-    // ephemeral ghost entries are pruned.
     #[cfg(windows)]
     let physical = first_snapshot.as_ref().is_some_and(|s| s.selects_physical(&vdisp_hello.last_display_id));
     #[cfg(not(windows))]
     let physical = false;
-    #[cfg(windows)]
-    let mut reconciled = false;
-    if allow_privacy && !needs_private_target && !rdp_active && !physical
-        && let Some(vd) = vdisplay.clone()
-    {
-        match tokio::task::spawn_blocking(move || vd.reconcile_displays()).await {
-            Ok(Ok(rep)) => {
-                #[cfg(windows)]
-                {
-                    reconciled = true;
-                    if rep.changed() { first_snapshot = None; }
-                }
-                if rep.changed() {
-                    log!("vdisplay: reconciled on connect: {rep:?}");
-                }
-            }
-            Ok(Err(e)) => log!("vdisplay: reconcile on connect failed: {e:#}"),
-            Err(e) => log!("vdisplay: reconcile on connect task panicked: {e}"),
-        }
-    }
 
     let supports_vdisplay_memory = cfg!(windows) && allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
     let want_vdisplay_restore = supports_vdisplay_memory
@@ -1027,7 +745,7 @@ async fn stream(
         Some(_) if headless_restore.is_none() => None,
         Some(vd) => {
             let vd = vd.clone();
-            Some(tokio::task::spawn_blocking(move || vd.driver_state(!reconciled)).await?)
+            Some(tokio::task::spawn_blocking(move || vd.driver_state(true)).await?)
         }
         None => Some(DriverState::NotInstalled),
     };
@@ -1037,49 +755,68 @@ async fn stream(
         && let Some((kind, spec)) = headless_restore
         && let Some(vd) = vdisplay.clone()
     {
-        let (cid, pname, p, selection, connection) =
-            (peer_id.clone(), peer_name.clone(), privacy.clone(), sh.clone(), conn.clone());
+        let (cid, pname, selection, connection) =
+            (peer_id.clone(), peer_name.clone(), sh.clone(), conn.clone());
         let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
             if !crate::privacy::confirmed_headless(Some(&vd))? { return Ok(None); }
             if kind == DisplayKind::Temporary {
-                let out = p.restore_remembered_displays(&vd, &cid, &pname, &[spec], || connection.close_reason().is_some());
+                let out = vd.restore_remote_displays(&cid, &pname, &[spec], || connection.close_reason().is_some());
                 if let Some(err) = out.error { log!("vdisplay: first remembered display: {err}"); }
                 return Ok(out.snapshot.into_iter().find(|e| e.saved_index == Some(0)).map(|e| e.id));
             }
             if crate::monitors::observe_now(&selection.monitors).iter().any(|m| m.is_virtual) { return Ok(None); }
-            Ok(Some(p.create_display(&vd, &cid, &pname, kind,
+            Ok(Some(vd.add_remote(&cid, &pname, kind,
                 spec.width, spec.height, spec.hz, spec.dpi_percent)?.id))
         }).await?;
         match prepared {
             Ok(target) => target,
-            Err(e) if auto_privacy =>
-                return refuse_private_start(conn, &mut send, format!("{e:#}"), allow_privacy, privacy.is_active()).await,
             Err(e) => { log!("vdisplay: could not prepare a headless output: {e:#}"); None }
         }
     } else { None };
 
-    let privacy_target_id = if auto_privacy {
+    let mut auto_privacy_enabled = false;
+    let mut privacy_lease_id = privacy.active_lease_id();
+    let privacy_target_id = if try_auto_privacy {
         let p = privacy.clone();
         let cid = peer_id.clone();
         let pname = peer_name.clone();
         let request = crate::privacy::PrivacyRequest::Automatic;
         let spec = first.or(preferred_spec);
+        let prefer_physical = vdisp_hello.prefer_physical;
+        let restore_specs = if want_vdisplay_restore { hello.restore_vdisplays.clone() } else { Vec::new() };
         let sid = conn.stable_id();
-        match tokio::task::spawn_blocking(move || p.enable_for_session(sid, &cid, &pname, spec, request, || close_detached_for_privacy(sid))).await {
-            Ok(Ok(Some(target))) => Some(target),
-            Ok(Ok(None)) => return refuse_private_start(conn, &mut send,
-                crate::i18n::tr("未能开启自动隐私屏，连接已停止", "Automatic privacy did not start; connection stopped").into(),
-                true, privacy.is_active()).await,
-            Ok(Err(e)) => return refuse_private_start(conn, &mut send, format!("{e:#}"), true, privacy.is_active()).await,
-            Err(e) => return refuse_private_start(conn, &mut send, format!("internal error: {e}"), true, privacy.is_active()).await,
+        match tokio::task::spawn_blocking(move || p.enable_for_session(sid, &cid, &pname, spec, prefer_physical, &restore_specs, request, || close_detached_for_privacy(sid))).await {
+            Ok(Ok(outcome)) => {
+                privacy_notice = outcome.notice;
+                if outcome.pending {
+                    None
+                } else {
+                    auto_privacy_enabled = true;
+                    privacy_lease_id = Some(outcome.lease_id);
+                    outcome.display_id
+                }
+            }
+            Ok(Err(e)) => {
+                return refuse_private_start(conn, &mut send, format!("{e:#}"), allow_privacy, privacy.is_active(), privacy.is_physical_active()).await;
+            }
+            Err(e) => {
+                return refuse_private_start(conn, &mut send, format!("internal error: {e}"), allow_privacy, privacy.is_active(), privacy.is_physical_active()).await;
+            }
         }
     } else if private_grant.is_some() {
         Some(vdisp_hello.last_display_id.clone())
     } else if active_for_peer {
-        privacy.protected_display()
+        if privacy.is_physical_active() {
+            vdisplay.as_ref().and_then(|vd| vd.privacy_target_display_id())
+        } else {
+            privacy.protected_display()
+        }
     } else {
         None
     };
+    let needs_private_target = auto_privacy_enabled || active_for_peer || private_grant.is_some();
+    #[cfg(windows)]
+    let normal_primary = shared_services && !needs_private_target;
 
     #[cfg(windows)]
     let overlay_privacy_active = privacy.is_overlay_active();
@@ -1132,66 +869,39 @@ async fn stream(
     };
     let overlay_ready = {
         #[cfg(windows)]
-        { overlay_privacy_active && privacy.overlay_alive() && !initial_mons.is_empty() }
+        { overlay_privacy_active && privacy.overlay_healthy() && !initial_mons.is_empty() }
         #[cfg(not(windows))]
         { false }
     };
     if needs_private_target && !overlay_ready && !private_target_ready(privacy_target_id.as_deref(), &initial_mons) {
         if overlay_privacy_active {
             #[cfg(windows)]
-            privacy.disable_overlay_on_break("overlay_not_ready_on_start");
+            if let Some(lid) = privacy_lease_id.or_else(|| privacy.active_lease_id()) {
+                privacy.disable_overlay_on_break(lid, "overlay_not_ready_on_start");
+            }
             let reason = crate::i18n::tr(
                 "未确认黑屏遮罩兼容模式已就绪或没有可用显示器，已停止连接",
                 "Could not confirm black-screen overlay compatibility mode is ready or an active display is available; session stopped",
             );
-            return refuse_private_start(conn, &mut send, reason.into(), allow_privacy, false).await;
+            return refuse_private_start(conn, &mut send, reason.into(), allow_privacy, false, false).await;
         }
         let reason = crate::i18n::tr(
             "未确认隐私虚拟屏已就绪且物理屏已关闭，已停止连接",
             "Could not confirm the private display and that all physical displays are off; session stopped",
         );
         if !shared_services && private_grant.is_some() {
-            return refuse_private_start_with_reason(conn, &mut send, reason.into(), false, true, net::CLOSE_LAYOUT_BUSY, POPOUT_LAYOUT_BUSY).await;
+            return refuse_private_start_with_reason(conn, &mut send, reason.into(), false, true, true, net::CLOSE_LAYOUT_BUSY, POPOUT_LAYOUT_BUSY).await;
         }
-        return refuse_private_start(conn, &mut send, reason.into(), allow_privacy, privacy.is_active()).await;
+        return refuse_private_start(conn, &mut send, reason.into(), allow_privacy, privacy.is_active(), privacy.is_physical_active()).await;
     }
-    let on_winlogon = if shared_services && initial_mons.len() > 1 {
-        match pre_winlogon {
-            Some(v) => v,
-            None => tokio::task::spawn_blocking(crate::desktop::lock_screen_shown).await.unwrap_or(false),
-        }
-    } else {
-        false
-    };
     let last_id = vdisp_hello.last_display_id.as_str();
     if !shared_services {
         if last_id.is_empty() || !initial_mons.iter().any(|m| m.id == last_id) {
             close_detached(conn);
             return Err(crate::monitors::DisplayUnavailable.into());
         }
-    } else if let Some(mut target_id) = privacy_target_id.filter(|t| !t.is_empty()) {
-        // (An empty answer is a Mac: its privacy screen covers every display.)
-        // Windows only renders the Winlogon lock/login UI on the primary display.
-        // If privacy kept a secondary virtual screen selected across a lock, move
-        // the protected primary back to the Windows primary virtual display.
-        if on_winlogon
-            && allow_privacy
-            && !read_only
-            && let Some(primary) = initial_mons.iter().find(|m| m.primary && m.is_virtual && m.id != target_id).cloned()
-        {
-            let (p, peer, sid, old) = (privacy.clone(), peer_id.clone(), conn.stable_id(), target_id.clone());
-            let moved = tokio::task::spawn_blocking(move || {
-                let bound = Arc::new(AtomicBool::new(true));
-                p.move_primary(&peer, sid, &old, &primary, &bound, false).map(|_| primary.id)
-            }).await;
-            if let Ok(Ok(new_id)) = moved {
-                target_id = new_id;
-            }
-        }
+    } else if let Some(target_id) = privacy_target_id.filter(|t| !t.is_empty()) {
         sh.monitors.protect(target_id, false);
-    } else if cfg!(windows) && on_winlogon && let Some(primary) = initial_mons.iter().find(|m| m.primary) {
-        // Windows only renders the Winlogon lock/login UI on the primary display.
-        crate::monitors::set_wanted_id(&sh.monitors, Some(primary.id.clone()), false);
     } else if cfg!(target_os = "macos") {
         // A Mac privacy cover has no fixed target. A missing remembered screen
         // must still go through the capture thread's replacement confirmation.
@@ -1308,16 +1018,19 @@ async fn stream(
         let _ = wtx.send(crate::vdisplay::unsupported_message());
     }
     let gamepad_install_seen = Arc::new(AtomicBool::new(false));
+    let initial_privacy_error = if !privacy_notice.is_empty() {
+        privacy_notice
+    } else if needs_private_target {
+        privacy.lock_error()
+    } else {
+        String::new()
+    };
     let _ = wtx.send(Msg::PrivacyScreenState {
         on: needs_private_target,
-        error: if needs_private_target { privacy.lock_error() } else { String::new() },
+        error: initial_privacy_error,
         allowed: allow_privacy,
+        physical: needs_private_target && privacy.is_physical_active(),
     });
-    let parent = shared_services.then(|| ParentLease(&privacy, conn.stable_id()));
-    let eligible_parent = (shared_services && allow_privacy && hello.caps & crate::proto::CAN_PRIVATE_POPOUT != 0).then_some(conn);
-    if needs_private_target && !overlay_privacy_active && let Some(c) = eligible_parent && let Some(grant) = privacy.popout_grant(&peer_id, c) {
-        let _ = wtx.send(grant);
-    }
     #[cfg(windows)]
     let _host_wlan = tokio::task::spawn_blocking(crate::wlan::LowLatency::enter);
     let mut workers = StreamWorkers::new(sh.clone());
@@ -1358,14 +1071,6 @@ async fn stream(
         })?;
     }
     #[cfg(windows)]
-    if physical && allow_privacy && !rdp_active && let Some(vd) = vdisplay.clone() {
-        tokio::task::spawn_blocking(move || match vd.reconcile_displays() {
-            Ok(rep) if rep.changed() => log!("vdisplay: reconciled after selection: {rep:?}"),
-            Err(e) => log!("vdisplay: reconcile after selection failed: {e:#}"),
-            _ => {}
-        });
-    }
-    #[cfg(windows)]
     if supports_vdisplay_memory && !want_vdisplay_restore {
         let initial_snap = if let Some(vd) = vdisplay.clone() {
             let (cid, req) = (peer_id.clone(), hello.restore_vdisplays.clone());
@@ -1402,17 +1107,42 @@ async fn stream(
             });
         });
     }
-    let mut restore_task = if want_vdisplay_restore && let Some(vd) = vdisplay.clone() {
+    // Deferred post-first-frame housekeeping & remembered virtual display restore.
+    let restore_task = if let Some(vd) = vdisplay.clone()
+        && (want_vdisplay_restore || (cfg!(windows) && allow_privacy && !rdp_active))
+    {
         let p = privacy.clone();
         let (conn, wtx, sh) = (conn.clone(), wtx.clone(), sh.clone());
         let (cid, pname, req) = (peer_id.clone(), peer_name.clone(), hello.restore_vdisplays.clone());
+        let mut first_frame_rx = tx.subscribe_first_frame();
         Some(tokio::spawn(async move {
+            // Wait until the first video frame has been queued (or channel closes) so
+            // startup time-to-first-frame is never blocked by CCD/vdisplay mutations.
+            while !*first_frame_rx.borrow() {
+                if first_frame_rx.changed().await.is_err() {
+                    return;
+                }
+            }
+            if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if !want_vdisplay_restore {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = vd.cleanup_expired();
+                    if physical {
+                        let _ = vd.retire_auto_if_physical();
+                    }
+                }).await;
+                return;
+            }
+            let _display_op_guard = sh.display_op_lock.lock().await;
             if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
                 return;
             }
             let (conn_cancel, sh_cancel) = (conn.clone(), sh.clone());
             match tokio::task::spawn_blocking(move || {
-                during_private_display_change(&conn_cancel, &sh_cancel, &p, Some(&vd), || p.restore_remembered_displays(&vd, &cid, &pname, &req, ||
+                let _ = vd.cleanup_expired();
+                during_private_display_change(&conn_cancel, &sh_cancel, &p, Some(&vd), || vd.restore_remote_displays(&cid, &pname, &req, ||
                     conn_cancel.close_reason().is_some() || sh_cancel.stop.load(Ordering::Relaxed)))
             }).await {
                 Ok(out) => {
@@ -1516,7 +1246,6 @@ async fn stream(
         &peer_id,
         &peer_name,
         preferred_spec,
-        eligible_parent,
         conn,
         allow_privacy,
         can_unlock,
@@ -1524,11 +1253,9 @@ async fn stream(
         lock_keys,
         want_windows,
         supports_vdisplay_memory,
-        &mut restore_task,
         &gamepad_install_seen,
     )
     .await;
-    drop(parent); // revoke and close children before cleanup or any topology restore
     // Inspect the peer's close reason BEFORE calling `conn.close()` locally,
     // because calling `conn.close()` first would record `LocallyClosed` and hide
     // a clean viewer disconnect (CLOSE_USER_EXIT).
@@ -1557,7 +1284,7 @@ async fn stream(
     workers.signal_stop();
     let _ = tokio::task::spawn_blocking(move || workers.join()).await;
     if let Some(task) = restore_task {
-        let _ = task.await;
+        task.abort();
     }
     result
 }
@@ -1901,6 +1628,8 @@ enum InjectCmd {
     MouseDelta { display: DisplayRect, dx: i16, dy: i16 },
     Button { display: DisplayRect, button: u8, down: bool,
         #[cfg(windows)] seq: Option<u32>, #[cfg(windows)] screen: Option<crate::ime_target::Screen> },
+    #[cfg(windows)]
+    ImeProbe { seq: u32, x: u16, y: u16, screen: crate::ime_target::Screen },
     Touch { display: DisplayRect, frame: crate::proto::TouchFrame, rejection: Option<&'static str> },
     CancelTouch(&'static str),
     Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
@@ -1983,7 +1712,7 @@ fn touch_wait(now: Instant, poll_at: Instant, flush_at: Option<Instant>, peer_de
 type DisplayOp = (Msg, Option<crate::video_tx::PrivacyHold>);
 
 fn enqueue_display(tx: &mpsc::Sender<DisplayOp>, output: &Arc<crate::video_tx::OutputFence>, msg: Msg) -> Result<()> {
-    let hold = matches!(msg, Msg::SetPrivacyScreen { on: true }).then(|| output.hold());
+    let hold = matches!(msg, Msg::SetPrivacyScreen { on: true, .. }).then(|| output.hold());
     if let Err(_unsent) = tx.try_send((msg, hold)) {
         output.close(); // before a rejected enable drops its hold
         anyhow::bail!("display operation queue unavailable");
@@ -1994,20 +1723,19 @@ fn enqueue_display(tx: &mpsc::Sender<DisplayOp>, output: &Arc<crate::video_tx::O
 #[allow(clippy::too_many_arguments)]
 async fn display_op_worker(
     mut queue: mpsc::Receiver<DisplayOp>,
-    restore: Option<tokio::task::JoinHandle<()>>,
     sh: Arc<PipeShared>, conn: Connection, privacy: crate::privacy::PrivacyController,
     wtx: mpsc::UnboundedSender<Msg>,
     #[cfg(target_os = "macos")] sampled: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>,
-    vdisplay: Option<VirtualDisplayManager>, eligible_parent: Option<Connection>,
+    vdisplay: Option<VirtualDisplayManager>,
     peer_id: String, peer_name: String, read_only: bool, shared_services: bool, allow_privacy: bool,
     preferred_spec: Option<VdisplaySpec>, supports_vdisplay_memory: bool,
     inj_tx: Arc<std::sync::mpsc::Sender<(u64, Option<u64>, InjectCmd)>>,
 ) -> Result<()> {
-    if let Some(task) = restore { task.await?; }
     let session_id = conn.stable_id();
-    let (vdisplay, eligible_parent) = (vdisplay.as_ref(), eligible_parent.as_ref());
+    let vdisplay = vdisplay.as_ref();
     let (peer_id, peer_name) = (peer_id.as_str(), peer_name.as_str());
     while let Some((msg, privacy_hold)) = queue.recv().await {
+        let _display_op_guard = sh.display_op_lock.lock().await;
         if queue.is_closed() || conn.close_reason().is_some() { break; }
         let generation = sh.output.generation();
         #[cfg(windows)]
@@ -2053,11 +1781,18 @@ async fn display_op_worker(
                 let pname = peer_name.to_string();
                 let (conn, p, state) = (conn.clone(), privacy.clone(), sh.clone());
                 let res = tokio::task::spawn_blocking(move || during_private_display_change(&conn, &state, &p, Some(&vd), ||
-                    p.create_display(&vd, &cid, &pname, d_kind, width, height, hz, dpi_percent)))
+                    vd.add_remote(&cid, &pname, d_kind, width, height, hz, dpi_percent)))
                 .await;
                 match res {
                     Ok(Ok(info)) => {
                         sh.target_window.store(0, Ordering::Release);
+                        #[cfg(windows)]
+                        if sh.monitors.private_primary().is_some() {
+                            sh.monitors.protect(info.id.clone(), true);
+                        } else {
+                            crate::monitors::set_wanted_id(&sh.monitors, Some(info.id.clone()), true);
+                        }
+                        #[cfg(not(windows))]
                         crate::monitors::set_wanted_id(&sh.monitors, Some(info.id.clone()), true);
                         if supports_vdisplay_memory && info.kind == DisplayKind::Temporary {
                             let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Created {
@@ -2088,21 +1823,55 @@ async fn display_op_worker(
                     });
                     continue;
                 };
-                let closing_primary = allow_privacy && sh.monitors.requires_exact_output()
-                    && sh.monitors.active_id().as_deref() == Some(&id);
-                if closing_primary {
-                    let _ = inj_tx.send((generation, revision, InjectCmd::CancelTouch("private_display_closing")));
+                let live = vd.list();
+                if live.iter().any(|d| d.id.eq_ignore_ascii_case(&id) && d.kind == DisplayKind::Persistent) {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr(
+                            "常驻虚拟屏只能由被控端在设置中关闭",
+                            "Persistent virtual displays can only be closed in host settings",
+                        ).into(),
+                    });
+                    continue;
+                }
+                #[cfg(windows)]
+                {
+                    if live.iter().any(|d| d.id.eq_ignore_ascii_case(&id) && d.protected) {
+                        let _ = wtx.send(Msg::VirtualDisplayError {
+                            message: crate::i18n::tr(
+                                "当前隐私保护屏正在使用，请先关闭隐私屏再关闭该虚拟屏",
+                                "Protected privacy display is in use; turn off privacy screen before closing it",
+                            ).into(),
+                        });
+                        continue;
+                    }
+                    if live.len() == 1
+                        && live[0].id.eq_ignore_ascii_case(&id)
+                        && !vd.has_active_physical_output()
+                    {
+                        let _ = wtx.send(Msg::VirtualDisplayError {
+                            message: crate::i18n::tr(
+                                "当前无可用物理显示器，不能关闭最后一个虚拟屏",
+                                "Cannot close the last virtual display when no physical display is active",
+                            ).into(),
+                        });
+                        continue;
+                    }
+                    if sh.monitors.private_primary().as_deref().is_some_and(|cur| cur.eq_ignore_ascii_case(&id))
+                        && let Some(fallback) = live.iter().find(|d| !d.id.eq_ignore_ascii_case(&id))
+                    {
+                        sh.monitors.protect(fallback.id.clone(), true);
+                    }
                 }
                 let closed_id = id.clone();
-                let (conn, p, peer, state) = (conn.clone(), privacy.clone(), peer_id.to_owned(), sh.clone());
+                let (conn, p, state) = (conn.clone(), privacy.clone(), sh.clone());
                 let res = tokio::task::spawn_blocking(move || {
-                    if closing_primary { handoff_before_close(&state, &p, &peer, session_id, &id)?; }
-                    during_private_display_change(&conn, &state, &p, Some(&vd), ||
-                        p.close_display_if_present(&vd, &id, || close_detached_for_display(&id)))
+                    during_private_display_change(&conn, &state, &p, Some(&vd), || {
+                        if vd.list().iter().any(|d| d.id.eq_ignore_ascii_case(&id)) {
+                            close_detached_for_display(&id);
+                        }
+                        vd.close_by_id_if_present(&id)
+                    })
                 }).await;
-                if closing_primary && let Some(c) = eligible_parent && let Some(grant) = privacy.popout_grant(peer_id, c) {
-                    let _ = wtx.send(grant);
-                }
                 match res {
                     Ok(Ok(closed)) => {
                         if supports_vdisplay_memory
@@ -2178,12 +1947,12 @@ async fn display_op_worker(
                     }
                 }
             }
-            Msg::SetPrivacyScreen { on } if shared_services => {
+            Msg::SetPrivacyScreen { on, prefer_physical } if shared_services => {
                 #[cfg(target_os = "macos")]
                 if on && !sh.monitors.pin_for_privacy(generation) {
                     let error = crate::i18n::tr("显示来源尚未确认，请等画面出现后再开启隐私屏。",
                         "Display not confirmed. Wait for the first frame before enabling privacy mode.");
-                    let _ = wtx.send(Msg::PrivacyScreenState { on: privacy.is_active(), error: error.into(), allowed: allow_privacy });
+                    let _ = wtx.send(Msg::PrivacyScreenState { on: privacy.is_active(), error: error.into(), allowed: allow_privacy, physical: false });
                     continue;
                 }
                 #[cfg(target_os = "macos")]
@@ -2200,76 +1969,84 @@ async fn display_op_worker(
                 let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
                 if on {
-                    #[cfg(windows)]
-                    let state = sh.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        #[cfg(windows)]
-                        let previous = if !p.is_active() {
-                            uncovered_screen(&state).zip(crate::desktop::follow().ok())
-                        } else { None };
-                        let result = p.enable_for_session(session_id, &cid, &pname, preferred_spec, crate::privacy::PrivacyRequest::Manual,
-                            || close_detached_for_privacy(session_id));
-                        #[cfg(windows)]
-                        if let Err(e) = &result && let Some((before, desktop)) = previous {
-                            p.resume_failed_enable(e, &state.output, generation | 1, &before, || {
-                                if crate::desktop::follow().ok()? != desktop || uncovered_screen(&state)? != before { return None; }
-                                crate::monitors::observe_now(&state.monitors).into_iter().find(|m| m.id == before.id)
-                            });
-                        }
-                        result
+                        p.enable_for_session(
+                            session_id,
+                            &cid,
+                            &pname,
+                            preferred_spec,
+                            prefer_physical,
+                            &[],
+                            crate::privacy::PrivacyRequest::Manual,
+                            || close_detached_for_privacy(session_id),
+                        )
                     }).await;
                     match res {
-                        Ok(Ok(None)) => {
-                            sh.output.resume();
-                            let notice = crate::i18n::tr("当前只有虚拟屏在显示，本次未开启隐私屏。", "Only virtual displays are active. Privacy mode was not turned on.");
-                            let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: notice.into(), allowed: allow_privacy });
-                        }
-                        Ok(Ok(Some(target_id))) => {
-                            // The Mac and Windows black-screen overlay mode return an empty id.
-                            let has_target = !target_id.is_empty();
-                            #[cfg(windows)]
-                            let overlay_broken = !has_target
-                                && (sh.stop.load(Ordering::Acquire)
-                                    || !privacy.is_overlay_active()
-                                    || !privacy.overlay_alive()
-                                    || !crate::desktop::user_desktop_shown());
-                            #[cfg(not(windows))]
-                            let overlay_broken = false;
-                            if overlay_broken {
-                                sh.output.block();
-                                #[cfg(windows)]
-                                privacy.disable_overlay_on_break("enable_post_check");
+                        Ok(Ok(outcome)) => {
+                            if outcome.pending {
+                                sh.output.resume();
                                 let _ = wtx.send(Msg::PrivacyScreenState {
                                     on: false,
-                                    error: crate::i18n::tr(
-                                        "黑屏遮罩窗口已失效或切换到安全桌面，隐私屏已自动关闭",
-                                        "Black-screen overlay exited or switched to a secure desktop; privacy screen was turned off",
-                                    )
-                                    .into(),
+                                    error: outcome.notice,
                                     allowed: allow_privacy,
+                                    physical: false,
                                 });
                             } else {
-                                if has_target {
-                                    sh.target_window.store(0, Ordering::Release);
-                                    sh.monitors.protect(target_id, true);
+                                let target_id = outcome.display_id.unwrap_or_default();
+                                // The Mac and Windows black-screen overlay mode return an empty id.
+                                let has_target = !target_id.is_empty();
+                                #[cfg(windows)]
+                                let overlay_broken = !has_target
+                                    && (sh.stop.load(Ordering::Acquire)
+                                        || !privacy.is_overlay_active()
+                                        || !privacy.overlay_healthy()
+                                        || !crate::desktop::user_desktop_shown());
+                                #[cfg(not(windows))]
+                                let overlay_broken = false;
+                                if overlay_broken {
+                                    sh.output.block();
+                                    #[cfg(windows)]
+                                    privacy.disable_overlay_on_break(outcome.lease_id, "enable_post_check");
+                                    let _ = wtx.send(Msg::PrivacyScreenState {
+                                        on: false,
+                                        error: crate::i18n::tr(
+                                            "黑屏遮罩窗口已失效或切换到安全桌面，隐私屏已自动关闭",
+                                            "Black-screen overlay exited or switched to a secure desktop; privacy screen was turned off",
+                                        )
+                                        .into(),
+                                        allowed: allow_privacy,
+                                        physical: false,
+                                    });
+                                } else {
+                                    if has_target {
+                                        sh.target_window.store(0, Ordering::Release);
+                                        sh.monitors.protect(target_id, true);
+                                    }
+                                    sh.output.resume();
+                                    let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: outcome.notice, allowed: allow_privacy, physical: has_target });
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                    let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                                 }
-                                sh.output.resume();
-                                let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });
-                                if has_target
-                                    && let Some(c) = eligible_parent
-                                    && let Some(msg) = privacy.popout_grant(peer_id, c)
-                                {
-                                    let _ = wtx.send(msg);
-                                }
-                                tokio::time::sleep(Duration::from_millis(150)).await;
-                                let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                             }
                         }
                         Ok(Err(e)) => {
+                            #[cfg(windows)]
+                            {
+                                let topology_uncertain = e.is::<crate::privacy::PhysicalTopologyUncertain>()
+                                    || vdisplay.as_ref().is_some_and(|vd| vd.is_physical_privacy_active());
+                                let keep_running = !topology_uncertain
+                                    && (!privacy.is_active()
+                                        || (privacy.is_active_for(peer_id)
+                                            && (!privacy.is_overlay_active() || privacy.overlay_healthy())));
+                                if keep_running {
+                                    sh.output.resume();
+                                }
+                            }
                             let _ = wtx.send(Msg::PrivacyScreenState {
                                 on: privacy.is_active(),
                                 error: format!("{e:#}"),
                                 allowed: allow_privacy,
+                                physical: privacy.is_physical_active(),
                             });
                             #[cfg(target_os = "macos")]
                             if let Some((epoch, screen)) = previous && sh.uncovered_output() == Some(screen) {
@@ -2277,10 +2054,15 @@ async fn display_op_worker(
                             }
                         }
                         Err(e) => {
+                            #[cfg(windows)]
+                            if !privacy.is_active() {
+                                sh.output.resume();
+                            }
                             let _ = wtx.send(Msg::PrivacyScreenState {
                                 on: privacy.is_active(),
                                 error: format!("internal error: {e}"),
                                 allowed: allow_privacy,
+                                physical: privacy.is_physical_active(),
                             });
                         }
                     }
@@ -2293,7 +2075,7 @@ async fn display_op_worker(
                         Ok(Ok(())) => {
                             sh.target_window.store(0, Ordering::Release);
                             sh.output.resume();
-                            let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new(), allowed: allow_privacy });
+                            let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new(), allowed: allow_privacy, physical: false });
                             let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         }
                         Ok(Err(e)) => {
@@ -2301,17 +2083,15 @@ async fn display_op_worker(
                                 on: privacy.is_active(),
                                 error: format!("{e:#}"),
                                 allowed: allow_privacy,
+                                physical: privacy.is_physical_active(),
                             });
-                            if privacy.is_recovering() {
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                                stop_desktops_for_recovery();
-                            }
                         }
                         Err(e) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {
                                 on: privacy.is_active(),
                                 error: format!("internal error: {e}"),
                                 allowed: allow_privacy,
+                                physical: privacy.is_physical_active(),
                             });
                         }
                     }
@@ -2335,22 +2115,7 @@ async fn display_op_worker(
                 if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                     sh.target_window_changed.store(true, Ordering::Release);
                 }
-                let private_main = shared_services && sh.monitors.requires_exact_output();
-                let changed = if private_main && allow_privacy && !read_only {
-                    let (sel, policy, peer) = (sh.clone(), privacy.clone(), peer_id.to_owned());
-                    tokio::task::spawn_blocking(move || sel.monitors.switch_private_primary(index,
-                        |old, m, bound| policy.move_primary(&peer, session_id, old, m, bound, false))).await?
-                } else { select_monitor(&sh, index) };
-                if private_main {
-                    if matches!(changed, Ok(true)) {
-                        sh.notify_wake();
-                        if let Some(c) = eligible_parent && let Some(msg) = privacy.popout_grant(peer_id, c) {
-                            let _ = wtx.send(msg);
-                        }
-                    } else if let Err(e) = &changed {
-                        let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") });
-                    }
-                }
+                let changed = select_monitor(&sh, index);
                 match changed {
                     // The capture loop reopens and sends the new list itself.
                     Ok(true) => {
@@ -2410,7 +2175,6 @@ async fn control_loop(
     peer_id: &str,
     peer_name: &str,
     preferred_spec: Option<VdisplaySpec>,
-    eligible_parent: Option<&Connection>,
     conn: &Connection,
     allow_privacy: bool,
     can_unlock: bool,
@@ -2418,7 +2182,6 @@ async fn control_loop(
     lock_keys: bool,
     want_windows: bool,
     supports_vdisplay_memory: bool,
-    restore_task: &mut Option<tokio::task::JoinHandle<()>>,
     gamepad_install_seen: &Arc<AtomicBool>,
 ) -> Result<()> {
     let _session_id = conn.stable_id();
@@ -2546,7 +2309,8 @@ async fn control_loop(
                     #[cfg(windows)]
                     {
                         // The real up is unconditional; probe failures can only suppress the IME hint.
-                        let before = seq.and(left_down.as_ref()).filter(|held| Some(*held) == screen.as_ref())
+                        let before = seq.and(left_down.as_ref())
+                            .filter(|held| screen.as_ref().is_some_and(|s| s.matches(held)))
                             .and_then(|held| held.point());
                         let inserted = inj.button(button, down);
                         if button == 0 {
@@ -2555,7 +2319,7 @@ async fn control_loop(
                                 left_down = current.filter(|_| inserted);
                             } else if let Some(s) = crate::ime_target::paired(&mut left_down, current, inserted)
                                 && let (Some(seq), Some(point)) = (seq, before)
-                                && s.point() == Some(point)
+                                && s.point().is_some_and(|after| after.same_pos(point))
                             {
                                 crate::ime_target::submit(ime.clone(), s, point, seq);
                             }
@@ -2563,6 +2327,14 @@ async fn control_loop(
                     }
                     #[cfg(not(windows))]
                     inj.button(button, down);
+                }
+                #[cfg(windows)]
+                InjectCmd::ImeProbe { seq, x, y, screen } => {
+                    if ime.upgrade().is_some_and(|ctx| ctx.matches(&screen))
+                        && let Some(hit) = screen.hit_norm(x, y)
+                    {
+                        crate::ime_target::submit(ime.clone(), screen, hit, seq);
+                    }
                 }
                 InjectCmd::Pen { display, phase, x, y, pressure, tilt_x, tilt_y, flags } => {
                     inj.set_display(display);
@@ -2658,9 +2430,9 @@ async fn control_loop(
     // queue fails closed instead of blocking input or dropping a topology edit.
     let (display_tx, display_rx) = mpsc::channel(32);
     let mut worker = tokio::spawn(display_op_worker(
-        display_rx, restore_task.take(), sh.clone(), conn.clone(), privacy.clone(), wtx.clone(),
+        display_rx, sh.clone(), conn.clone(), privacy.clone(), wtx.clone(),
         #[cfg(target_os = "macos")] sampled.clone(),
-        vdisplay.cloned(), eligible_parent.cloned(), peer_id.to_owned(), peer_name.to_owned(),
+        vdisplay.cloned(), peer_id.to_owned(), peer_name.to_owned(),
         read_only, shared_services, allow_privacy, preferred_spec, supports_vdisplay_memory, inj_tx.clone(),
     ));
     let reader = async {
@@ -2696,7 +2468,7 @@ async fn control_loop(
                 Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::SetMonitorDpi { .. } =>
                     Msg::VirtualDisplayError { message: error.into() },
                 Msg::SetPrivacyScreen { .. } => Msg::PrivacyScreenState {
-                    on: privacy.is_active(), error: error.into(), allowed: false,
+                    on: privacy.is_active(), error: error.into(), allowed: false, physical: privacy.is_physical_active(),
                 },
                 Msg::Unlock { secret, .. } => {
                     drop(WipeString(secret));
@@ -2718,10 +2490,10 @@ async fn control_loop(
             // Pin the already-confirmed Mac source before the queued hold makes
             // the capture pipeline invalidate its current ready revision.
             #[cfg(target_os = "macos")]
-            if matches!(msg, Msg::SetPrivacyScreen { on: true }) && !sh.monitors.pin_for_privacy(sh.output.generation()) {
+            if matches!(msg, Msg::SetPrivacyScreen { on: true, .. }) && !sh.monitors.pin_for_privacy(sh.output.generation()) {
                 let error = crate::i18n::tr("显示来源尚未确认，请等画面出现后再开启隐私屏。",
                     "Display not confirmed. Wait for the first frame before enabling privacy mode.");
-                let _ = wtx.send(Msg::PrivacyScreenState { on: privacy.is_active(), error: error.into(), allowed: allow_privacy });
+                let _ = wtx.send(Msg::PrivacyScreenState { on: privacy.is_active(), error: error.into(), allowed: allow_privacy, physical: false });
                 continue;
             }
             enqueue_display(&display_tx, &sh.output, msg)?;
@@ -2781,6 +2553,14 @@ async fn control_loop(
                         #[cfg(windows)] screen: (button == 0 && (down || _ime_seq.is_some()))
                             .then(|| ime_session.screen(generation, display)).flatten(),
                     });
+                }
+            }
+            #[cfg(windows)]
+            Msg::ImeProbe { seq, x, y } => {
+                if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept)
+                    && let Some(screen) = ime_session.screen(generation, display)
+                {
+                    let _ = send_input(InjectCmd::ImeProbe { seq, x, y, screen });
                 }
             }
             Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => {
@@ -3033,9 +2813,7 @@ async fn control_loop(
                         continue;
                     }
                     rate.in_flight = true;
-                    if auto {
-                        rate.auto_attempted_while_locked = true;
-                    } else {
+                    if !auto {
                         rate.last_manual_at = Some(Instant::now());
                     }
                 }
@@ -3122,6 +2900,9 @@ async fn control_loop(
                             return;
                         }
                         Err(_) => {
+                            if auto {
+                                unlock_rate().lock().unwrap().auto_attempted_while_locked = true;
+                            }
                             let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_DISABLED });
                             return;
                         }
@@ -3144,6 +2925,9 @@ async fn control_loop(
                         let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_OK });
                         let _ = wtx.send(Msg::LockState { locked: false, can_unlock });
                     } else {
+                        if auto {
+                            unlock_rate().lock().unwrap().auto_attempted_while_locked = true;
+                        }
                         log!("remote unlock: session still locked after attempt (auto={auto})");
                         let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_STILL_LOCKED });
                     }
@@ -3215,22 +2999,22 @@ mod tests {
     fn queued_privacy_on_is_held_before_the_worker_polls() {
         let out = std::sync::Arc::new(crate::video_tx::OutputFence::default());
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        super::enqueue_display(&tx, &out, Msg::SetPrivacyScreen { on: false }).unwrap();
-        super::enqueue_display(&tx, &out, Msg::SetPrivacyScreen { on: true }).unwrap();
+        super::enqueue_display(&tx, &out, Msg::SetPrivacyScreen { on: false, prefer_physical: false }).unwrap();
+        super::enqueue_display(&tx, &out, Msg::SetPrivacyScreen { on: true, prefer_physical: false }).unwrap();
         assert!(!out.permits(out.generation()));
-        assert!(matches!(rx.try_recv().unwrap(), (Msg::SetPrivacyScreen { on: false }, None)));
+        assert!(matches!(rx.try_recv().unwrap(), (Msg::SetPrivacyScreen { on: false, .. }, None)));
         assert!(out.block());
         out.resume();
         assert!(!out.permits(out.generation()));
         let (msg, hold) = rx.try_recv().unwrap();
-        assert!(matches!(msg, Msg::SetPrivacyScreen { on: true }));
+        assert!(matches!(msg, Msg::SetPrivacyScreen { on: true, .. }));
         assert!(out.block());
         drop(hold);
         assert!(!out.permits(out.generation()));
         assert!(out.resume_verified(out.generation(), true));
         assert!(out.permits(out.generation()));
         drop(rx);
-        assert!(super::enqueue_display(&tx, &out, Msg::SetPrivacyScreen { on: true }).is_err());
+        assert!(super::enqueue_display(&tx, &out, Msg::SetPrivacyScreen { on: true, prefer_physical: false }).is_err());
         assert!(!out.permits(out.generation()));
     }
 
@@ -3368,124 +3152,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn issue68_read_only_settle_resumes_once_after_late_dxgi_convergence() {
-        use super::{Duration, Instant, finish_private_poll, settle_private};
-        use crate::monitors::{DisplayPending, RecoveryObservation::*};
-
-        let output = crate::video_tx::OutputFence::default();
-        assert!(output.block());
-        let blocked = output.generation();
-        let current = || output.generation() == blocked;
-        let mut states = [Mixed, Empty, EnumError(anyhow::anyhow!(DisplayPending)), PinMissing,
-            StaleMapping, Ready("DISPLAY1".into())].into_iter();
-        let mut checks = 0;
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(8);
-        settle_private(1, deadline, current, || Ok(states.next().unwrap()), |name| {
-            assert!(current());
-            checks += 1;
-            finish_private_poll(name, "display1", deadline, current, &output, blocked)
-        }, || panic!("isolated")).unwrap();
-        assert!(start.elapsed() >= Duration::from_millis(600));
-        assert_eq!(checks, 6);
-        assert!(output.permits(blocked + 1));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn issue68_isolation_loss_stops_without_retry_while_safe_timeout_stays_fenced() {
-        use super::{Duration, Instant, RecoveryFailure::*, finish_private_poll, settle_private};
-        use crate::monitors::RecoveryObservation::*;
-
-        let output = crate::video_tx::OutputFence::default();
-        assert!(output.block());
-        let blocked = output.generation();
-        let current = || output.generation() == blocked;
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let mut polls = 0;
-        let mut stops = 0;
-        let mut sources = [Some("DISPLAY1"), None].into_iter();
-        let result = settle_private(2, deadline, current, || {
-            polls += 1;
-            assert!(polls <= 2, "must not retry after loss");
-            Ok(Mixed)
-        }, |name| finish_private_poll(name, sources.next().unwrap().ok_or(CcdLost)?,
-            deadline, current, &output, blocked), || stops += 1);
-        assert_eq!(result, Err(CcdLost));
-        assert_eq!((polls, stops, output.generation()), (2, 1, blocked));
-        let result = settle_private(3, deadline, current, || Err(crate::monitors::DisplayUnavailable),
-            |_| panic!("positive CCD loss must not be retried"), || stops += 1);
-        assert_eq!(result, Err(CcdLost));
-        assert_eq!((stops, output.generation()), (2, blocked));
-
-        let end = Instant::now() + Duration::from_millis(25);
-        let result = settle_private(4, end, current, || Ok(Empty), |name|
-            finish_private_poll(name, "DISPLAY1", end, current, &output, blocked), || panic!("isolated"));
-        assert_eq!(result, Err(Deadline));
-        assert_eq!(finish_private_poll(Some("DISPLAY1"), "DISPLAY1", end, current, &output, blocked), Err(Deadline));
-        assert_eq!(finish_private_poll(Some("DISPLAY1"), "DISPLAY2", deadline, current, &output, blocked), Err(VerifySource));
-        assert_eq!(finish_private_poll(Some("DISPLAY1"), "DISPLAY1", deadline, || false, &output, blocked), Err(StaleSession));
-        assert_eq!(finish_private_poll(Some("DISPLAY1"), "DISPLAY1", deadline, current, &output, blocked + 2), Err(FenceCas));
-        assert_eq!(output.generation(), blocked);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn issue68_rebounce_during_settle_reenters_write_transaction_without_extending_deadline() {
-        use super::{Duration, Instant, RecoveryFailure::*, RecoveryLoopError::*, recover_private_loop};
-
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let mut attempts = 0;
-        let mut stops = 0;
-        let wrote = recover_private_loop(
-            10,
-            deadline,
-            true,
-            || true,
-            || {
-                attempts += 1;
-                Ok((attempts, true))
-            },
-            |&attempt| if attempt == 1 { Err(CcdLost) } else { Ok(()) },
-            || stops += 1,
-        ).unwrap();
-        assert!(wrote);
-        assert_eq!((attempts, stops), (2, 0));
-
-        // When writes are restricted, CcdLost during settle stops immediately without retrying.
-        let mut restricted_attempts = 0;
-        let err = recover_private_loop(
-            11,
-            deadline,
-            false,
-            || true,
-            || {
-                restricted_attempts += 1;
-                Ok((restricted_attempts, false))
-            },
-            |_| Err(CcdLost),
-            || stops += 1,
-        ).unwrap_err();
-        assert_eq!(err, Settle(CcdLost));
-        assert_eq!((restricted_attempts, stops), (1, 1));
-
-        // When resuppress itself aborts (e.g. budget exhausted / unrecognized output),
-        // it already logged and stopped; the outer loop must not double-stop.
-        let err = recover_private_loop(
-            12,
-            deadline,
-            true,
-            || true,
-            || Err::<(usize, bool), ()>(()),
-            |_| panic!("settle must not run after resuppress failure"),
-            || stops += 1,
-        ).unwrap_err();
-        assert_eq!(err, ResuppressFailed);
-        assert_eq!(stops, 1);
-    }
-
     #[test]
     fn touch_wait_does_not_schedule_a_heartbeat_past_peer_expiry() {
         use super::{Duration, Instant, TOUCH_PEER_TIMEOUT, touch_wait};
@@ -3509,7 +3175,7 @@ mod tests {
             Msg::VirtualDisplayDriverInstall,
             Msg::SetMonitorDpi { monitor_id: "a".into(), dpi_percent: 125 },
             Msg::GamepadDriverInstall,
-            Msg::SetPrivacyScreen { on: false },
+            Msg::SetPrivacyScreen { on: false, prefer_physical: false },
             Msg::Unlock { secret: String::new(), is_pin: true, auto: true },
         ] {
             for (ro, grant) in [(false, false), (true, false), (true, true), (false, true)] {
@@ -3641,6 +3307,7 @@ mod tests {
         assert!(!super::is_clean_viewer_close(None));
 
         assert_eq!(super::disconnect_grace_for(Some(&app_close(crate::net::CLOSE_USER_EXIT, b"unrelated diagnostic"))), std::time::Duration::ZERO);
+        assert_eq!(super::disconnect_grace_for(Some(&ConnectionError::LocallyClosed)), std::time::Duration::ZERO);
         assert_eq!(super::disconnect_grace_for(Some(&ConnectionError::TimedOut)), crate::privacy::TIMEOUT_RECONNECT_GRACE);
         assert_eq!(super::disconnect_grace_for(Some(&app_close(0, b"route"))), crate::privacy::RECONNECT_GRACE);
         assert_eq!(super::disconnect_grace_for(None), crate::privacy::RECONNECT_GRACE);

@@ -441,6 +441,7 @@ data class VdisplayPref(
     val customH: Int = 1080,
     val customHz: Int = 60,
     val autoPrivacy: Boolean = false,
+    val privacyOverlay: Boolean = true,
     val lockOnDisconnect: Boolean = false,
     val rememberMonitorDpi: Boolean = false,
     val monitorDpi: Map<String, Int> = emptyMap(),
@@ -515,7 +516,8 @@ data class CursorVisualState(
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
     val cursorHiddenSeq: Long = 0L,
-    val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
+    val cursorMetaKind: Int = 0, // 0 other/custom, 1 interactive/hand/resize, 2 text ibeam, 3 standard arrow
+    val arrowGlyph: CursorGlyph? = null,
 )
 
 @Immutable
@@ -568,7 +570,9 @@ data class RcUiState(
     val virtualKbmRiskNoticeAcknowledged: Boolean = false,
     val physicalGamepadCount: Int = 0,
     val privacyScreen: Boolean = false,
-    val privacyAllowed: Boolean = true,
+    val privacyPhysical: Boolean = false,
+    val privacyAllowed: Boolean = false,
+    val privacyNotice: String = "",
     val pendingPrivacy: Boolean? = null,
     val remoteLocked: Boolean = false,
     val remoteCanUnlock: Boolean = false,
@@ -626,7 +630,9 @@ data class RcUiState(
         virtualKbmOpen = false,
         physicalGamepadCount = 0,
         privacyScreen = false,
-        privacyAllowed = true,
+        privacyPhysical = false,
+        privacyAllowed = false,
+        privacyNotice = "",
         pendingPrivacy = null,
         remoteLocked = false,
         remoteCanUnlock = false,

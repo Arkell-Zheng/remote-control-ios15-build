@@ -492,6 +492,8 @@ pub struct VdisplayHello {
     pub auto_privacy: bool,
     /// Automatic background reconnect/rejoin (never preempts another active device).
     pub rejoin: bool,
+    /// Prefer physical screen-off over the default overlay; not an authorization.
+    pub prefer_physical: bool,
 }
 
 impl VdisplayHello {
@@ -500,7 +502,7 @@ impl VdisplayHello {
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
         w.str(&self.last_display_id).u8(self.read_only as u8);
-        let flags = (self.auto_privacy as u8) | ((self.rejoin as u8) << 1);
+        let flags = (self.auto_privacy as u8) | ((self.rejoin as u8) << 1) | ((self.prefer_physical as u8) << 2);
         if flags != 0 || !restore.is_empty() {
             w.u8(flags);
         }
@@ -527,6 +529,7 @@ impl VdisplayHello {
             read_only,
             auto_privacy,
             rejoin,
+            prefer_physical: flags & 4 != 0,
         })
     }
 }
@@ -560,6 +563,10 @@ pub struct MonitorDesc {
     pub dpi_percent: u16,
     pub dpi_min_percent: u16,
     pub dpi_max_percent: u16,
+    /// True when closing this display is forbidden (sole active display under physical privacy).
+    pub protected: bool,
+    /// True for the auto-created privacy display (slot 0), which does not count toward the normal limit.
+    pub is_privacy_auto: bool,
 }
 
 /// One visible top-level window running on the host desktop.
@@ -602,6 +609,8 @@ pub enum Msg {
     ImeTapUp { seq: u32 },
     /// Host -> viewer: reply to that tap. Zero field means a confirmed non-input target.
     ImeTarget { seq: u32, field: u32 },
+    /// Viewer -> host: native-touch tap probe at normalized 0..=65535 screen coords.
+    ImeProbe { seq: u32, x: u16, y: u16 },
     /// Wheel delta in WHEEL_DELTA units (120 per notch).
     Wheel { delta: i16, horizontal: bool },
     /// Set-1 scan code; 0xE0xx for extended keys.
@@ -648,7 +657,7 @@ pub enum Msg {
     /// Host -> viewer: show the image sent earlier under `id`.
     CursorUse { id: u32 },
     CursorHidden,
-    /// Host -> viewer: semantic cursor kind (`0` normal, `1` interactive/hand/resize, `2` text/ibeam).
+    /// Host -> viewer: semantic cursor kind (`0` other/custom, `1` interactive/hand/resize, `2` text/ibeam, `3` standard arrow).
     CursorMeta { kind: u8 },
     /// Host -> viewer: host physical cursor moved locally on the streamed display (`0..=65535`).
     CursorPos { visible: bool, x: u16, y: u16 },
@@ -726,12 +735,10 @@ pub enum Msg {
     HostAudioState { volume: u8, muted: bool },
     /// Viewer -> host: move top-level window `hwnd` onto display `monitor` and bring it to front.
     MoveWindowToMonitor { hwnd: u64, monitor: u8 },
-    /// Viewer -> host: turn privacy screen on or off (exclusive virtual display + physical displays off).
-    SetPrivacyScreen { on: bool },
-    /// Host -> viewer: current privacy screen active state, optional error message, and whether this peer is allowed to toggle it.
-    PrivacyScreenState { on: bool, error: String, allowed: bool },
-    /// Sent only to capable, authenticated parent windows, never to legacy viewers.
-    PrivatePopout { grant: String, primary: String },
+    /// Viewer -> host: request privacy; the host enforces permission and chooses the available mode.
+    SetPrivacyScreen { on: bool, prefer_physical: bool },
+    /// Host -> viewer: current privacy screen active state, optional error or mode notice, and whether this peer is allowed to toggle it.
+    PrivacyScreenState { on: bool, error: String, allowed: bool, physical: bool },
     /// Viewer -> host: whether to automatically lock the host workstation when this session disconnects (auto-accept devices only).
     SetLockOnDisconnect { on: bool },
     /// Viewer -> host: canonical XInput gamepad state snapshot (14-byte payload).
@@ -1059,9 +1066,9 @@ impl Msg {
             Msg::TouchFrame(_) => 48,
             Msg::ReleaseAll => 6,
             Msg::NeedKey { .. } => 7,
-            Msg::KeyReady { .. } => 102,
-            Msg::PathEpoch { .. } => 103,
-            Msg::PathEpochAck { .. } => 104,
+            Msg::KeyReady { .. } => 103,
+            Msg::PathEpoch { .. } => 104,
+            Msg::PathEpochAck { .. } => 105,
             Msg::Ping { .. } => 8,
             Msg::Pong { .. } => 9,
             Msg::Info { .. } => 10,
@@ -1111,7 +1118,6 @@ impl Msg {
             Msg::MoveWindowToMonitor { .. } => 84,
             Msg::SetPrivacyScreen { .. } => 85,
             Msg::PrivacyScreenState { .. } => 86,
-            Msg::PrivatePopout { .. } => 88,
             Msg::SetLockOnDisconnect { .. } => 87,
             Msg::GamepadState(_) => 90,
             Msg::GamepadRumble { .. } => 91,
@@ -1123,6 +1129,7 @@ impl Msg {
             Msg::SetCodec { .. } => 99,
             Msg::ImeTapUp { .. } => 100,
             Msg::ImeTarget { .. } => 101,
+            Msg::ImeProbe { .. } => 102,
         }
     }
 
@@ -1137,7 +1144,7 @@ impl Msg {
     pub fn append_encoded(&self, dst: &mut Vec<u8>) {
         let reserve = match self {
             Msg::MouseMove { .. } | Msg::MouseDelta { .. } | Msg::InputTick { .. } | Msg::ImeTapUp { .. } => 9,
-            Msg::ImeTarget { .. } => 13,
+            Msg::ImeTarget { .. } | Msg::ImeProbe { .. } => 13,
             Msg::Key { .. } | Msg::Wheel { .. } => 8,
             Msg::MouseButton { .. } => 7,
             Msg::Pen { .. } => 15,
@@ -1173,10 +1180,14 @@ impl Msg {
             Msg::MouseMove { x, y } | Msg::Probe { x, y } | Msg::ProbeReply { x, y } => {
                 w.u16(*x).u16(*y);
             }
-            Msg::ImeTapUp { seq } | Msg::ImeTarget { seq, .. } => {
+            Msg::ImeTapUp { seq } | Msg::ImeTarget { seq, .. } | Msg::ImeProbe { seq, .. } => {
                 assert_ne!(*seq, 0, "zero IME sequence is reserved for local reset");
                 w.u32(*seq);
-                if let Msg::ImeTarget { field, .. } = self { w.u32(*field); }
+                match self {
+                    Msg::ImeTarget { field, .. } => { w.u32(*field); }
+                    Msg::ImeProbe { x, y, .. } => { w.u16(*x).u16(*y); }
+                    _ => {}
+                }
             }
             Msg::MouseButton { button, down } => {
                 w.u8(*button).u8(*down as u8);
@@ -1301,7 +1312,9 @@ impl Msg {
                         .u8(m.slot)
                         .u16(m.dpi_percent)
                         .u16(m.dpi_min_percent)
-                        .u16(m.dpi_max_percent);
+                        .u16(m.dpi_max_percent)
+                        .u8(m.protected as u8)
+                        .u8(m.is_privacy_auto as u8);
                 }
             }
             Msg::SelectMonitor { index } | Msg::Hint { what: index } => {
@@ -1381,13 +1394,12 @@ impl Msg {
             Msg::MoveWindowToMonitor { hwnd, monitor } => {
                 w.u64(*hwnd).u8(*monitor);
             }
-            Msg::SetPrivacyScreen { on } => {
-                w.u8(*on as u8);
+            Msg::SetPrivacyScreen { on, prefer_physical } => {
+                w.u8(*on as u8).u8(*prefer_physical as u8);
             }
-            Msg::PrivacyScreenState { on, error, allowed } => {
-                w.u8(*on as u8).long_str(error).u8(*allowed as u8);
+            Msg::PrivacyScreenState { on, error, allowed, physical } => {
+                w.u8(*on as u8).long_str(error).u8(*allowed as u8).u8(*physical as u8);
             }
-            Msg::PrivatePopout { grant, primary } => { w.str(grant).str(primary); }
             Msg::SetLockOnDisconnect { on } => {
                 w.u8(*on as u8);
             }
@@ -1471,12 +1483,12 @@ impl Msg {
             46 => Msg::LockKeysReady,
             47 => Msg::LockKeys { mask: r.u8()? },
             6 => Msg::ReleaseAll,
-            7 | 102 | 103 | 104 => {
+            7 | 103 | 104 | 105 => {
                 let epoch = r.u32()?;
                 let msg = match tag {
                     7 => Msg::NeedKey { epoch },
-                    102 => Msg::KeyReady { epoch, frame: r.u32()? },
-                    103 => Msg::PathEpoch { epoch, path_id: r.u32()? },
+                    103 => Msg::KeyReady { epoch, frame: r.u32()? },
+                    104 => Msg::PathEpoch { epoch, path_id: r.u32()? },
                     _ => Msg::PathEpochAck { epoch, ok: r.u8()? != 0 },
                 };
                 if !r.0.is_empty() { bail!("trailing key/path epoch bytes"); }
@@ -1580,8 +1592,9 @@ impl Msg {
                     let (primary, rotation, name) = (r.u8()? != 0, r.u16()?, r.str()?);
                     let (id, hz, is_virtual, kind, slot) = (r.str()?, r.u16()?, r.u8()? != 0, r.u8()?, r.u8()?);
                     let (dpi_percent, dpi_min_percent, dpi_max_percent) = (r.u16()?, r.u16()?, r.u16()?);
+                    let (protected, is_privacy_auto) = (r.u8()? != 0, r.u8()? != 0);
                     list.push(MonitorDesc { name, id, x, y, width, height, primary, rotation, hz, is_virtual, kind, slot,
-                        dpi_percent, dpi_min_percent, dpi_max_percent });
+                        dpi_percent, dpi_min_percent, dpi_max_percent, protected, is_privacy_auto });
                 }
                 Msg::Monitors { list, current }
             }
@@ -1653,15 +1666,18 @@ impl Msg {
             82 => Msg::WatchWindows { mode: r.u8()? },
             83 => Msg::HostAudioState { volume: r.u8()?.min(100), muted: r.u8()? != 0 },
             84 => Msg::MoveWindowToMonitor { hwnd: r.u64()?, monitor: r.u8()? },
-            85 => Msg::SetPrivacyScreen { on: r.u8()? != 0 },
+            85 => match r.0 {
+                [on @ 0..=1, prefer @ 0..=1] => Msg::SetPrivacyScreen { on: *on == 1, prefer_physical: *prefer == 1 },
+                _ => bail!("invalid privacy request"),
+            },
             86 => {
                 let on = r.u8()? != 0;
                 let error = r.long_str()?;
-                let allowed = if r.0.is_empty() { true } else { r.u8()? != 0 };
-                Msg::PrivacyScreenState { on, error, allowed }
+                let allowed = r.u8()? != 0;
+                let physical = r.u8()? != 0;
+                Msg::PrivacyScreenState { on, error, allowed, physical }
             }
             87 => Msg::SetLockOnDisconnect { on: r.u8()? != 0 },
-            88 => Msg::PrivatePopout { grant: r.str()?, primary: r.str()? },
             90 => Msg::GamepadState(GamepadState {
                 slot: r.u8()?.min((MAX_GAMEPAD_SLOTS - 1) as u8),
                 active_mask: r.u8()? & 0x0F,
@@ -1688,10 +1704,14 @@ impl Msg {
                 yuv444: r.u8()? != 0,
                 epoch: r.u32()?,
             },
-            100 | 101 => {
+            100..=102 => {
                 let seq = r.u32()?;
                 if seq == 0 { bail!("zero IME sequence"); }
-                let msg = if tag == 100 { Msg::ImeTapUp { seq } } else { Msg::ImeTarget { seq, field: r.u32()? } };
+                let msg = match tag {
+                    100 => Msg::ImeTapUp { seq },
+                    101 => Msg::ImeTarget { seq, field: r.u32()? },
+                    _ => Msg::ImeProbe { seq, x: r.u16()?, y: r.u16()? },
+                };
                 if !r.0.is_empty() { bail!("trailing IME frame bytes"); }
                 msg
             }
@@ -1710,7 +1730,9 @@ mod tests {
         let frame = 0x90ab_cdef;
         for (msg, wire) in [
             (Msg::NeedKey { epoch }, vec![0, 0, 0, 5, 7, 1, 2, 3, 4]),
-            (Msg::KeyReady { epoch, frame }, vec![0, 0, 0, 9, 102, 1, 2, 3, 4, 0x90, 0xab, 0xcd, 0xef]),
+            (Msg::KeyReady { epoch, frame }, vec![0, 0, 0, 9, 103, 1, 2, 3, 4, 0x90, 0xab, 0xcd, 0xef]),
+            (Msg::PathEpoch { epoch, path_id: frame }, vec![0, 0, 0, 9, 104, 1, 2, 3, 4, 0x90, 0xab, 0xcd, 0xef]),
+            (Msg::PathEpochAck { epoch, ok: true }, vec![0, 0, 0, 6, 105, 1, 2, 3, 4, 1]),
         ] {
             assert_eq!(msg.encode(), wire);
             let body = &wire[4..];
@@ -1736,12 +1758,25 @@ mod tests {
     }
 
     #[test]
+    fn privacy_preference_wire_contract() {
+        let hello = Msg::Hello { caps: 0, proof: String::new(), quality: Default::default(),
+            vdisplay: VdisplayHello { prefer_physical: true, ..Default::default() } };
+        assert_eq!(hello.encode().last(), Some(&0b100));
+        assert_eq!(Msg::decode(&[85, 1, 0]).unwrap(), Msg::SetPrivacyScreen { on: true, prefer_physical: false });
+        assert!(Msg::decode(&[85, 1]).is_err());
+        assert!(Msg::decode(&[85, 1, 2]).is_err());
+        assert!(Msg::decode(&[85, 1, 0, 1]).is_err());
+        assert!(Msg::decode(&[88, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
     fn ime_wire_contract() {
         let seq = 0x8123_4567;
         for (msg, frame) in [
             (Msg::ImeTapUp { seq }, vec![0, 0, 0, 5, 100, 0x81, 0x23, 0x45, 0x67]),
             (Msg::ImeTarget { seq, field: 0xfedc_ba98 }, vec![0, 0, 0, 9, 101, 0x81, 0x23, 0x45, 0x67, 0xfe, 0xdc, 0xba, 0x98]),
             (Msg::ImeTarget { seq, field: 0 }, vec![0, 0, 0, 9, 101, 0x81, 0x23, 0x45, 0x67, 0, 0, 0, 0]),
+            (Msg::ImeProbe { seq, x: 0x1234, y: 0xabcd }, vec![0, 0, 0, 9, 102, 0x81, 0x23, 0x45, 0x67, 0x12, 0x34, 0xab, 0xcd]),
         ] {
             assert_eq!(msg.encode(), frame);
             let mut body = frame[4..].to_vec();
@@ -1753,7 +1788,11 @@ mod tests {
             body[1..5].fill(0);
             assert!(Msg::decode(&body).is_err());
         }
-        for msg in [Msg::ImeTapUp { seq: 0 }, Msg::ImeTarget { seq: 0, field: 0 }] {
+        for msg in [
+            Msg::ImeTapUp { seq: 0 },
+            Msg::ImeTarget { seq: 0, field: 0 },
+            Msg::ImeProbe { seq: 0, x: 0, y: 0 },
+        ] {
             assert!(std::panic::catch_unwind(|| msg.encode()).is_err());
         }
     }
@@ -1824,6 +1863,7 @@ mod tests {
                     read_only: true,
                     auto_privacy: false,
                     rejoin: true,
+                    prefer_physical: true,
                 },
             },
             Msg::Quality(Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 30, kbps: 5_000, yuv444: false, auto_fps: false }),
@@ -1880,9 +1920,9 @@ mod tests {
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
                 list: vec![
-                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 225 },
-                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 500 },
-                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1, ..Default::default() },
+                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 225, protected: false, is_privacy_auto: false },
+                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 500, protected: false, is_privacy_auto: false },
+                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1, protected: true, is_privacy_auto: false, ..Default::default() },
                 ],
                 current: 1,
             },
@@ -1902,12 +1942,13 @@ mod tests {
             ])),
             Msg::VdisplayMemory(VdisplayMemoryEvent::Created { id: "b".into(), spec: Default::default() }),
             Msg::VdisplayMemory(VdisplayMemoryEvent::Closed { id: "b".into() }),
-            Msg::SetPrivacyScreen { on: true },
-            Msg::SetPrivacyScreen { on: false },
-            Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true },
-            Msg::PrivatePopout { grant: "new-session".into(), primary: "screen-a".into() },
-            Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into(), allowed: true },
-            Msg::PrivacyScreenState { on: false, error: String::new(), allowed: false },
+            Msg::SetPrivacyScreen { on: true, prefer_physical: false },
+            Msg::SetPrivacyScreen { on: true, prefer_physical: true },
+            Msg::SetPrivacyScreen { on: false, prefer_physical: false },
+            Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true, physical: true },
+            Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true, physical: false },
+            Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into(), allowed: true, physical: false },
+            Msg::PrivacyScreenState { on: false, error: String::new(), allowed: false, physical: false },
             Msg::SetLockOnDisconnect { on: true },
             Msg::SetLockOnDisconnect { on: false },
             Msg::Unlock { secret: "246810".into(), is_pin: true, auto: true },

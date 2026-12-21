@@ -7,10 +7,7 @@ use std::{
     time::Instant,
 };
 
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
-    UI::WindowsAndMessaging::PostMessageW,
-};
+use windows::Win32::Foundation::HWND;
 
 use crate::{
     keys, log,
@@ -18,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    WM_APP_CURSOR, detached, game_mouse, input, send_ctrl, set_detached,
+    cursor_state::invalidate_cursor, detached, game_mouse, input, send_ctrl, set_detached,
     show_title, try_send_ctrl,
 };
 
@@ -58,6 +55,8 @@ impl DisplayState {
 struct PrivacyState {
     /// True when host privacy screen is active (`Msg::PrivacyScreenState`).
     active: AtomicBool,
+    /// True when host privacy screen is using physical display isolation.
+    physical: AtomicBool,
     allowed: AtomicBool,
     request: Mutex<Option<(bool, Instant)>>,
     /// Last privacy screen error sent by host (`Msg::PrivacyScreenState`).
@@ -68,6 +67,7 @@ impl PrivacyState {
     const fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
+            physical: AtomicBool::new(false),
             allowed: AtomicBool::new(true),
             request: Mutex::new(None),
             error: Mutex::new(None),
@@ -128,7 +128,13 @@ fn apply_vdisplay_memory_event(
 ) -> bool {
     match event {
         crate::proto::VdisplayMemoryEvent::Snapshot(entries) => {
-            *owned = entries;
+            for entry in entries {
+                if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&entry.id)) {
+                    *existing = entry;
+                } else {
+                    owned.push(entry);
+                }
+            }
             false
         }
         crate::proto::VdisplayMemoryEvent::Created { id, spec } => {
@@ -240,7 +246,7 @@ pub fn no_display() -> bool {
     win.displays.roster.no_display.load(Ordering::SeqCst)
 }
 
-pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
+pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool) {
     let win = crate::window::current_instance();
     *win.displays.privacy.request.lock().unwrap() = None;
     {
@@ -248,7 +254,8 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
         if win.displays.privacy.active.swap(on, Ordering::SeqCst) != on {
             super::invalidate_absolute_position();
         }
-        if !crate::monitors::roster_allowed(on && !crate::quality::host_mac(), &monitors.1) {
+        win.displays.privacy.physical.store(on && physical, Ordering::SeqCst);
+        if !crate::monitors::roster_allowed(on && physical, &monitors.1) {
             *monitors = (0, Vec::new());
         }
     }
@@ -260,6 +267,11 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
 pub fn privacy_screen() -> bool {
     let win = crate::window::current_instance();
     win.displays.privacy.active.load(Ordering::SeqCst)
+}
+
+pub fn privacy_physical() -> bool {
+    let win = crate::window::current_instance();
+    win.displays.privacy.physical.load(Ordering::SeqCst)
 }
 
 pub fn privacy_allowed() -> bool {
@@ -295,7 +307,8 @@ pub fn request_privacy_screen(on: bool) {
     }
     clear_privacy_error();
     let mut request = win.displays.privacy.request.lock().unwrap();
-    if win.state.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on }).is_ok()) {
+    let prefer_physical = !crate::quality::current().privacy_overlay();
+    if win.state.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on, prefer_physical }).is_ok()) {
         super::invalidate_absolute_position();
         *request = Some((on, Instant::now()));
     }
@@ -341,29 +354,27 @@ pub(crate) fn can_switch_private() -> bool {
 }
 
 fn monitor_switch_blocked(
-    privacy_on: bool,
-    host_mac: bool,
+    privacy_physical: bool,
     current_index: usize,
     target_index: usize,
     can_switch_private: bool,
     all_virtual: bool,
 ) -> bool {
-    privacy_on && !host_mac && target_index != current_index && (!can_switch_private || !all_virtual)
+    privacy_physical && target_index != current_index && (!can_switch_private || !all_virtual)
 }
 
-fn should_save_selected_display(privacy_on: bool, host_mac: bool) -> bool {
-    !privacy_on || host_mac
+fn should_save_selected_display(privacy_physical: bool) -> bool {
+    !privacy_physical
 }
 
 pub fn select_monitor_index(index: usize) {
     let win = crate::window::current_instance();
     game_mouse::request_stop(); // also invalidate a queued auto-start for the old screen
-    let host_mac = crate::quality::host_mac();
+    let phys_privacy = privacy_physical();
     let id_to_save = {
         let g = win.displays.roster.monitors.lock().unwrap();
         if monitor_switch_blocked(
-            privacy_screen(),
-            host_mac,
+            phys_privacy,
             g.0,
             index,
             can_switch_private(),
@@ -380,7 +391,7 @@ pub fn select_monitor_index(index: usize) {
         if let Some(id) = id_to_save.as_deref() {
             set_detached(id);
         }
-    } else if should_save_selected_display(privacy_screen(), host_mac)
+    } else if should_save_selected_display(phys_privacy)
         && let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save)
     {
         crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
@@ -392,8 +403,12 @@ fn remember_reported_monitor(
     pref: &mut crate::quality::VdisplayPref,
     id: &str,
     is_virtual: bool,
+    is_privacy_auto: bool,
     host_mac: bool,
 ) {
+    if is_privacy_auto {
+        return;
+    }
     if !pref.auto_privacy || is_virtual || host_mac || pref.last_display_id.is_empty() {
         id.clone_into(&mut pref.last_display_id);
     }
@@ -441,7 +456,7 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
             let quality = crate::quality::current();
             let host_mac = quality.host_mac();
             quality.update_display_pref(|p| {
-                remember_reported_monitor(p, &m.id, m.is_virtual, host_mac)
+                remember_reported_monitor(p, &m.id, m.is_virtual, m.is_privacy_auto, host_mac)
             });
         }
     }
@@ -449,12 +464,7 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     if h != 0 {
         show_title(HWND(h as *mut _));
     }
-    let pic = win.picture.load(Ordering::Relaxed);
-    if pic != 0 {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(pic as *mut _)), WM_APP_CURSOR, WPARAM(0), LPARAM(0));
-        }
-    }
+    invalidate_cursor(&win);
 }
 
 pub fn reset_session_monitor_dpi() {
@@ -602,14 +612,10 @@ pub fn set_stream(size: (u32, u32)) {
     let Some(s) = win.state.get() else {
         return;
     };
-    *s.stream.lock().unwrap() = size;
+    let Some(size) = super::valid_stream_size(size) else { return };
+    *s.stream.lock().unwrap() = Some(size);
     s.invalidate_absolute_position();
-    let h = win.picture.load(Ordering::Relaxed);
-    if h != 0 {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_CURSOR, WPARAM(0), LPARAM(0));
-        }
-    }
+    invalidate_cursor(&win);
 }
 
 fn display_label(list: &[MonitorDesc], index: usize) -> Option<String> {
@@ -680,13 +686,17 @@ mod tests {
     #[test]
     fn passive_physical_fallback_preserves_remembered_privacy_display() {
         let mut p = crate::quality::VdisplayPref { auto_privacy: true, ..Default::default() };
-        remember_reported_monitor(&mut p, "first-physical", false, false);
+        remember_reported_monitor(&mut p, "first-physical", false, false, false);
         assert_eq!(p.last_display_id, "first-physical");
-        remember_reported_monitor(&mut p, "remembered-virtual", true, false);
-        remember_reported_monitor(&mut p, "temporary-physical", false, false);
+        remember_reported_monitor(&mut p, "remembered-virtual", true, false, false);
+        remember_reported_monitor(&mut p, "temporary-physical", false, false, false);
+        assert_eq!(p.last_display_id, "remembered-virtual");
+        remember_reported_monitor(&mut p, "privacy-slot-0", true, true, false);
         assert_eq!(p.last_display_id, "remembered-virtual");
         p.auto_privacy = false;
-        remember_reported_monitor(&mut p, "normal-physical", false, false);
+        remember_reported_monitor(&mut p, "privacy-slot-0", true, true, false);
+        assert_eq!(p.last_display_id, "remembered-virtual");
+        remember_reported_monitor(&mut p, "normal-physical", false, false, false);
         assert_eq!(p.last_display_id, "normal-physical");
     }
 
@@ -697,7 +707,7 @@ mod tests {
             last_display_id: "mac-primary".into(),
             ..Default::default()
         };
-        remember_reported_monitor(&mut mac_pref, "mac-secondary", false, true);
+        remember_reported_monitor(&mut mac_pref, "mac-secondary", false, false, true);
         assert_eq!(mac_pref.last_display_id, "mac-secondary");
 
         let mut win_pref = crate::quality::VdisplayPref {
@@ -705,7 +715,7 @@ mod tests {
             last_display_id: "win-virtual".into(),
             ..Default::default()
         };
-        remember_reported_monitor(&mut win_pref, "win-transient-physical", false, false);
+        remember_reported_monitor(&mut win_pref, "win-transient-physical", false, false, false);
         assert_eq!(win_pref.last_display_id, "win-virtual");
     }
 
@@ -802,23 +812,20 @@ mod tests {
     }
 
     #[test]
-    fn mac_host_allows_monitor_switch_during_privacy_screen() {
-        assert!(!monitor_switch_blocked(true, true, 0, 1, false, false));
-        assert!(!monitor_switch_blocked(true, true, 0, 1, true, false));
-        assert!(should_save_selected_display(true, true));
-        assert!(should_save_selected_display(false, true));
+    fn non_physical_privacy_allows_monitor_switch() {
+        assert!(!monitor_switch_blocked(false, 0, 1, false, false));
+        assert!(!monitor_switch_blocked(false, 0, 1, true, false));
+        assert!(should_save_selected_display(false));
     }
 
     #[test]
-    fn windows_host_privacy_screen_still_blocks_physical_monitor_switch() {
-        assert!(monitor_switch_blocked(true, false, 0, 1, false, false));
-        assert!(monitor_switch_blocked(true, false, 0, 1, true, false));
-        assert!(monitor_switch_blocked(true, false, 0, 1, false, true));
-        assert!(!monitor_switch_blocked(true, false, 0, 1, true, true));
-        assert!(!monitor_switch_blocked(true, false, 0, 0, false, false));
-        assert!(!monitor_switch_blocked(false, false, 0, 1, false, false));
-        assert!(!should_save_selected_display(true, false));
-        assert!(should_save_selected_display(false, false));
+    fn physical_privacy_screen_blocks_physical_monitor_switch() {
+        assert!(monitor_switch_blocked(true, 0, 1, false, false));
+        assert!(monitor_switch_blocked(true, 0, 1, true, false));
+        assert!(monitor_switch_blocked(true, 0, 1, false, true));
+        assert!(!monitor_switch_blocked(true, 0, 1, true, true));
+        assert!(!monitor_switch_blocked(true, 0, 0, false, false));
+        assert!(!should_save_selected_display(true));
     }
 
     #[test]
@@ -840,6 +847,8 @@ mod tests {
                 dpi_percent: 0,
                 dpi_min_percent: 0,
                 dpi_max_percent: 0,
+                protected: false,
+                is_privacy_auto: false,
             },
             MonitorDesc {
                 name: "DISPLAY2".into(),
@@ -857,6 +866,8 @@ mod tests {
                 dpi_percent: 0,
                 dpi_min_percent: 0,
                 dpi_max_percent: 0,
+                protected: false,
+                is_privacy_auto: false,
             },
         ];
         assert_eq!(display_label(&list, 0).as_deref(), Some(crate::i18n::tr("屏幕 1", "Display 1")));
@@ -880,6 +891,8 @@ mod tests {
             dpi_percent: 0,
             dpi_min_percent: 0,
             dpi_max_percent: 0,
+            protected: false,
+            is_privacy_auto: false,
         }
     }
 

@@ -406,21 +406,21 @@ pub(super) fn outside(x: i32, y: i32, c: RECT) -> bool {
 /// Window position to stream position (0..=65535), clamped to the picture, and
 /// whether the pointer has left the window altogether (as it does while the
 /// drag it started is captured).
-pub(super) fn to_stream(hwnd: HWND, lparam: LPARAM) -> (u16, u16, bool) {
+pub(super) fn to_stream(hwnd: HWND, lparam: LPARAM) -> Option<(u16, u16, bool)> {
     let win = crate::window::current_instance();
+    let stream = win.state.get()?.stream_size()?;
     let x = (lparam.0 & 0xffff) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
     let mut c = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut c);
     }
-    let stream = win.state.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
     let r = letterbox(stream, (c.right.max(1) as u32, c.bottom.max(1) as u32));
     let norm = |v: i32, a: i32, b: i32| -> u16 {
         let span = (b - a - 1).max(1) as i64;
         ((v - a).clamp(0, span as i32) as i64 * 65535 / span) as u16
     };
-    (norm(x, r.left, r.right), norm(y, r.top, r.bottom), outside(x, y, c))
+    Some((norm(x, r.left, r.right), norm(y, r.top, r.bottom), outside(x, y, c)))
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -545,8 +545,8 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     }
 }
 
-pub(super) fn mouse_move(hwnd: HWND, lparam: LPARAM) -> LastPos {
-    let (x, y, outside) = to_stream(hwnd, lparam);
+pub(super) fn mouse_move(hwnd: HWND, lparam: LPARAM) -> Option<LastPos> {
+    let (x, y, outside) = to_stream(hwnd, lparam)?;
     let mut p = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut p);
@@ -562,9 +562,9 @@ pub(super) fn mouse_move(hwnd: HWND, lparam: LPARAM) -> LastPos {
         // The receiver is chosen asynchronously. The same point may have a
         // different window under it now, or no window may have accepted it.
         hand_off(sx, sy);
-        LastPos::Away
+        Some(LastPos::Away)
     } else {
-        LastPos::Stream(x, y)
+        Some(LastPos::Stream(x, y))
     }
 }
 
@@ -618,6 +618,12 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         }
     }
     if !was_captured { return; }
+    let Some(pos) = mouse_move(pic, lparam) else {
+        if pressed {
+            native_ctx.input.skip_up.set(native_ctx.input.skip_up.get() | bit);
+        }
+        return;
+    };
     unsafe {
         if pressed {
             SetCapture(pic);
@@ -627,7 +633,7 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         }
     }
     if let Some(s) = win.state.get() {
-        s.queue_pointer(mouse_move(pic, lparam), Some(Msg::MouseButton { button: b, down: pressed }));
+        s.queue_pointer(pos, Some(Msg::MouseButton { button: b, down: pressed }));
     }
 }
 
@@ -808,6 +814,7 @@ mod tests {
         assert!(rx.is_empty());
     }
 
+
     #[test]
     fn ordinary_pointer_boundaries_restore_the_next_click() {
         let win = crate::window::current_instance();
@@ -842,9 +849,9 @@ mod tests {
         reanchor();
         window::set_no_display(false);
         reanchor();
-        window::set_privacy_screen(true, String::new(), true);
+        window::set_privacy_screen(true, String::new(), true, true);
         reanchor();
-        window::set_privacy_screen(false, String::new(), true);
+        window::set_privacy_screen(false, String::new(), true, false);
         reanchor();
         let mut display = MonitorDesc { id: "a".into(), width: 800, height: 600, ..Default::default() };
         window::set_monitors(0, std::slice::from_ref(&display));
@@ -871,14 +878,14 @@ mod tests {
             window::picture_proc(pic, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
             reanchor();
             let inside = LPARAM(300 << 16 | 400);
-            assert!(s.queue_pointer(super::mouse_move(pic, inside), None));
-            assert!(!s.queue_pointer(super::mouse_move(pic, inside), None));
+            assert!(s.queue_pointer(super::mouse_move(pic, inside).unwrap(), None));
+            assert!(!s.queue_pointer(super::mouse_move(pic, inside).unwrap(), None));
             for _ in 0..2 {
-                s.queue_pointer(super::mouse_move(pic, LPARAM(800)), None);
+                s.queue_pointer(super::mouse_move(pic, LPARAM(800)).unwrap(), None);
                 let mut msg = MSG::default();
                 assert!(PeekMessageW(&mut msg, Some(pic), window::WM_APP_POINT, window::WM_APP_POINT, PM_REMOVE).as_bool());
             }
-            assert!(s.queue_pointer(super::mouse_move(pic, inside), None));
+            assert!(s.queue_pointer(super::mouse_move(pic, inside).unwrap(), None));
             win.window.store(0, Ordering::Relaxed);
             DestroyWindow(pic).unwrap();
         }

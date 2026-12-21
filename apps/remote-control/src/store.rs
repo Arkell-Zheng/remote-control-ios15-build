@@ -34,11 +34,13 @@ pub struct Device {
     pub platform: u8,
     /// Hardware form factor (`rc_proto::proto::FORM_*`: 0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     pub form: u8,
+    /// Optional user-defined sidebar group name (empty = ungrouped).
+    pub group: String,
 }
 
 impl Device {
     pub fn new(id: EndpointId) -> Device {
-        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, platform: proto::PLATFORM_PC, form: 0 }
+        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, platform: proto::PLATFORM_PC, form: 0, group: String::new() }
     }
 }
 
@@ -92,11 +94,16 @@ pub fn settings_path(key: &Path) -> PathBuf {
     data_dir(key).join("settings.txt")
 }
 
-const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone, W/M/L/A = Windows/macOS/Linux/Android), name, relay addresses, addresses";
+const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone, W/M/L/A = Windows/macOS/Linux/Android), name, relay addresses, addresses, group";
 
 /// Names go in a tab-separated line.
 pub fn clean(name: &str) -> String {
     name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().chars().take(64).collect()
+}
+
+/// Group names go in a tab-separated line (max 24 chars).
+pub fn clean_group(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().chars().take(24).collect()
 }
 
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
@@ -312,6 +319,7 @@ impl Store {
                     phone: flags.contains('p') || proto::is_mobile(platform, form),
                     platform,
                     form,
+                    group: f.get(5).map_or(String::new(), |g| clean_group(g)),
                 }
             } else {
                 if flags.contains('s') {
@@ -358,7 +366,8 @@ impl Store {
             );
             let addrs: Vec<String> = d.addrs.iter().filter(|a| !a.ip().to_canonical().is_loopback()).map(|a| a.to_string()).collect();
             let relay = url_list(&d.relays);
-            text += &format!("{}\t{flags}\t{}\t{relay}\t{}\n", d.id, clean(&d.name), addrs.join(","));
+            let group = clean_group(&d.group);
+            text += &format!("{}\t{flags}\t{}\t{relay}\t{}\t{group}\n", d.id, clean(&d.name), addrs.join(","));
         }
         write_atomic(&self.path, text.as_bytes())
     }
@@ -438,14 +447,10 @@ pub struct Settings {
     pub boot_online: bool,
     /// Allow remote control while the computer is locked.
     pub lock_control: bool,
-    /// Allow paired auto-accept controllers to remotely unlock the Windows lock screen.
-    pub allow_remote_unlock: bool,
     /// Prevent computer from sleeping while on mains power.
     pub stay_awake: bool,
     /// Wake a sleeping display on connection, independently of mains power.
     pub wake_display_on_connect: bool,
-    /// Use black-screen overlay compatibility mode (`WDA_EXCLUDEFROMCAPTURE`) instead of CCD physical-off.
-    pub privacy_overlay: bool,
     /// UI language preference (auto follows Windows UI language).
     pub language: crate::i18n::LangPref,
     /// UI appearance preference (auto follows Windows app theme).
@@ -467,6 +472,7 @@ pub struct Settings {
     /// Windows key and ⌃ is Ctrl. A Mac host always gets ⌘ as ⌘.
     pub cmd_as_ctrl: bool,
     pub file_save_dir: Option<String>,
+    pub group_order: Vec<String>,
     pub(crate) hotkeys: hotkeys::Hotkeys,
 }
 
@@ -480,10 +486,8 @@ impl Default for Settings {
             lan_visible: true,
             boot_online: true,
             lock_control: true,
-            allow_remote_unlock: false,
             stay_awake: true,
             wake_display_on_connect: true,
-            privacy_overlay: false,
             language: crate::i18n::LangPref::Auto,
             theme: crate::theme::ThemePref::Auto,
             theme_axes: crate::theme::ThemeAxes::default(),
@@ -494,6 +498,7 @@ impl Default for Settings {
             ai_admin: true,
             cmd_as_ctrl: false,
             file_save_dir: None,
+            group_order: Vec::new(),
             hotkeys: hotkeys::Hotkeys::default(),
         }
     }
@@ -505,6 +510,7 @@ impl Settings {
     }
 
     /// Read a viewer profile without teaching its relay pins to the node.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub fn load_read_only(path: &Path) -> Result<Self> {
         Ok(Self::read_profile(path, parse_relay_urls)?.unwrap_or_default())
     }
@@ -543,14 +549,12 @@ impl Settings {
                     Some(("lan_visible", v)) => s.lan_visible = v.trim() != "0",
                     Some(("boot_online", v)) => s.boot_online = v.trim() != "0",
                     Some(("lock_control", v)) => s.lock_control = v.trim() != "0",
-                    Some(("allow_remote_unlock", v)) => s.allow_remote_unlock = v.trim() == "1",
                     Some(("stay_awake", v)) => s.stay_awake = v.trim() != "0",
                     Some(("wake_display_on_connect", v)) => match v.trim() {
                         "0" => s.wake_display_on_connect = false,
                         "1" => s.wake_display_on_connect = true,
                         _ => {}
                     },
-                    Some(("privacy_overlay", v)) => s.privacy_overlay = v.trim() == "1",
                     Some(("language", v)) => s.language = crate::i18n::LangPref::parse(v),
                     Some(("theme", v)) => s.theme = crate::theme::ThemePref::parse(v),
                     Some(("theme_axis", v)) => {
@@ -566,6 +570,12 @@ impl Settings {
                     Some(("cmd_as_ctrl", v)) => s.cmd_as_ctrl = v.trim() == "1",
                     Some(("file_save_dir", v)) if !v.contains(['\t', '\r', '\0']) && Path::new(v).is_absolute() => {
                         s.file_save_dir = Some(v.to_owned());
+                    }
+                    Some(("group_order", v)) => {
+                        let g = clean_group(v);
+                        if !g.is_empty() && !s.group_order.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
+                            s.group_order.push(g);
+                        }
                     }
                     Some((key, value)) if key.starts_with("hk_") => {
                         if let Some(action) = hotkeys::Action::ALL.into_iter().find(|a| a.setting() == key) {
@@ -598,15 +608,13 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nallow_remote_unlock={}\nstay_awake={}\nwake_display_on_connect={}\nprivacy_overlay={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nwake_display_on_connect={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
             self.lock_control as u8,
-            self.allow_remote_unlock as u8,
             self.stay_awake as u8,
             self.wake_display_on_connect as u8,
-            self.privacy_overlay as u8,
             self.language.as_str(),
             self.theme.as_str(),
             self.theme_axes.as_str(),
@@ -620,6 +628,12 @@ impl Settings {
         if let Some(dir) = &self.file_save_dir {
             anyhow::ensure!(!dir.contains(['\t', '\r', '\n', '\0']), "invalid file save directory");
             text += &format!("file_save_dir={dir}\n");
+        }
+        for g in &self.group_order {
+            let g = clean_group(g);
+            if !g.is_empty() {
+                text += &format!("group_order={g}\n");
+            }
         }
         let defaults = hotkeys::Hotkeys::default();
         for action in hotkeys::Action::ALL {
@@ -743,6 +757,7 @@ mod tests {
             let d = s.add(id(1));
             d.name = "书房\t台式机\n".into();
             d.auto_accept = true;
+            d.group = " 家里\t书房 ".into();
         }
         {
             let d = s.add(id(2));
@@ -760,6 +775,8 @@ mod tests {
         assert_eq!(t.devices[1..], s.devices[1..]);
         assert_eq!(t.get(&id(1)).unwrap().name, "书房 台式机");
         assert!(t.get(&id(1)).unwrap().auto_accept);
+        assert_eq!(t.get(&id(1)).unwrap().group, "家里 书房");
+        assert!(t.get(&id(2)).unwrap().group.is_empty());
         assert!(t.get(&id(3)).is_none() && t.is_forgotten(&id(3)));
         assert_eq!(t.listed().count(), 2);
         let _ = std::fs::remove_dir_all(dir);
@@ -1085,7 +1102,6 @@ mod tests {
         assert!(Settings::default().boot_online);
         assert!(Settings::default().lock_control);
         assert!(Settings::default().stay_awake);
-        assert!(!Settings::default().privacy_overlay);
         assert!(!Settings::default().host_only);
         assert!(!Settings::default().hide_trans_tip);
         assert!(!Settings::default().hide_service_tip);
@@ -1105,7 +1121,6 @@ mod tests {
             lock_control: false,
             stay_awake: true,
             wake_display_on_connect: false,
-            privacy_overlay: true,
             language: crate::i18n::LangPref::En,
             theme: crate::theme::ThemePref::Light,
             theme_axes: crate::theme::ThemeAxes {
@@ -1119,11 +1134,11 @@ mod tests {
             host_only: true,
             hide_trans_tip: true,
             hide_service_tip: true,
-            allow_remote_unlock: true,
             fleet_mode: true,
             ai_admin: false,
             cmd_as_ctrl: true,
             file_save_dir: Some(if cfg!(windows) { "D:/收到的文件/Receipts=2026" } else { "/tmp/收到的文件/Receipts=2026" }.into()),
+            group_order: vec!["公司".into(), "家里".into()],
             hotkeys: hotkeys::Hotkeys::default()
                 .with(hotkeys::Action::Boss, None).unwrap()
                 .with(hotkeys::Action::Fullscreen, Some("F11".parse().unwrap())).unwrap(),

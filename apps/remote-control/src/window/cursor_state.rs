@@ -265,10 +265,14 @@ pub fn remote_cursor(m: Msg) {
             _ => return,
         }
     }
-    win.cursor.generation.fetch_add(1, Ordering::Release);
     if hidden {
         set_host_cursor(None);
     }
+    invalidate_cursor(&win);
+}
+
+pub(super) fn invalidate_cursor(win: &super::WindowInstance) {
+    win.cursor.generation.fetch_add(1, Ordering::Release);
     let h = win.picture.load(Ordering::Relaxed);
     if h != 0 {
         unsafe {
@@ -379,7 +383,9 @@ fn remote_hcursor(
         }
         Shown::Remote(id) => id,
     };
-    let stream = win.state.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
+    let Some(stream) = win.state.get().and_then(|s| s.stream_size()) else {
+        return (None, false, FULLSCREEN_TOP_CURSOR_SAFE_PX, to_destroy);
+    };
     let mon_wh = current_monitor_wh();
     let res = (|| {
         let mut built = native_ctx.cursor.built.borrow_mut();
@@ -536,6 +542,47 @@ pub(super) fn clear_built_cursors() {
 #[cfg(test)]
 mod tests {
     use super::{should_hide_cursor_at, viewer_cursor_target_size};
+
+    #[test]
+    fn cursor_waits_for_real_stream_and_rebuilds_with_the_same_shape() {
+        use super::*;
+        use crate::{audio::config::AudioSession, proto::MonitorDesc, quality::QualitySession, view::CtrlTx, window};
+        let win = Arc::new(window::WindowInstance::empty());
+        win.bind_sessions(Arc::new(QualitySession::empty()), Arc::new(AudioSession::empty())).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = window::WindowState::new(CtrlTx::new(tx, std::time::Instant::now()), (0, 0), true, false);
+        assert!(win.state.set(state.clone()).is_ok());
+        window::ViewerWindowHandle(win.clone()).with(|| {
+            let resolve = || remote_hcursor(HWND::default(), (960, 540), false, false);
+            let built_size = || window::ui_ctx().cursor.built.borrow().get(&7).map(|&(w, h, _)| (w, h));
+            remote_cursor(Msg::CursorShape { id: 7, image: CursorImage {
+                width: 32, height: 32, disp_w: 32, disp_h: 32, hot_x: 0, hot_y: 0,
+                color: vec![255; 32 * 32 * 4], mask: vec![0; CursorImage::stride(32) * 32],
+            }});
+            assert!(resolve().0.is_none());
+            window::set_stream((0, 1080));
+            let before = win.cursor.generation.load(Ordering::Acquire);
+            let mut monitor = MonitorDesc { width: 1920, height: 1080, ..Default::default() };
+            window::set_monitors(0, std::slice::from_ref(&monitor));
+            assert!(win.cursor.generation.load(Ordering::Acquire) > before);
+            assert!(state.stream_size().is_none() && resolve().0.is_none() && built_size().is_none());
+            let before = win.cursor.generation.load(Ordering::Acquire);
+            window::set_stream((1920, 1080));
+            assert!(win.cursor.generation.load(Ordering::Acquire) > before);
+            assert!(resolve().0.flatten().is_some());
+            assert_eq!(built_size(), Some((16, 16)));
+            monitor.width = 3840;
+            monitor.height = 2160;
+            window::set_monitors(0, &[monitor]);
+            let (h, _, _, old) = resolve();
+            assert!(h.flatten().is_some());
+            assert_eq!(built_size(), Some((8, 8)));
+            assert_eq!(old.len(), 1);
+            destroy_cursors(old);
+            clear_built_cursors();
+        });
+    }
+
 
     #[test]
     fn cursor_target_size_matches_host_physical_screen_proportion() {

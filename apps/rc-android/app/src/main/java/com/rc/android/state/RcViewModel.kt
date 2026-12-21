@@ -368,6 +368,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun beginSessionGeneration(): Long = synchronized(visualLock) {
         val token = sessionGen.incrementAndGet()
+        mainHandler.removeCallbacks(privacyTimeout)
         glyphs.clear()
         icons.clear()
         docks.clear()
@@ -404,6 +405,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (!appInForeground || st.layer != AppLayer.Fullscreen || st.sessionPhase != SessionPhase.Connected) return null
         imeSeq = if (imeSeq == 0xffff_ffffL) 1L else imeSeq + 1
         RcNative.nativeImeTapUp(sessionGen.get(), imeSeq)
+        return imeSeq
+    }
+
+    fun sendImeProbe(x: Float, y: Float): Long? {
+        val st = _ui.value
+        if (!appInForeground || st.layer != AppLayer.Fullscreen || st.sessionPhase != SessionPhase.Connected) return null
+        imeSeq = if (imeSeq >= Int.MAX_VALUE.toLong()) 1L else imeSeq + 1
+        RcNative.nativeImeProbe(sessionGen.get(), imeSeq.toInt(), x, y)
         return imeSeq
     }
 
@@ -1599,24 +1608,21 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val privacyTimeout = Runnable {
         val st = _ui.value
         if (st.pendingPrivacy != null) {
-            _ui.update { it.copy(pendingPrivacy = null) }
-            showToast(com.rc.android.ui.resolveRcStrings(st.appLanguage).privacyTimeout)
+            _ui.update { it.copy(pendingPrivacy = null, privacyNotice = com.rc.android.ui.resolveRcStrings(st.appLanguage).privacyTimeout) }
         }
     }
 
     fun togglePrivacyScreen() {
+        val token = sessionGen.get()
         val st = _ui.value
-        if (!st.privacyAllowed || st.pendingPrivacy != null) return
-        // A Mac host reports no virtual display driver, but its privacy cover works without one.
-        if (!st.privacyScreen && st.vdriverStatus != VDRIVER_INSTALLED && !st.hostMac) {
-            openCreateVirtualDisplay(forNoDisplay = false)
-            return
-        }
+        if (st.sessionPhase != SessionPhase.Connected || !st.privacyAllowed || st.pendingPrivacy != null) return
         val next = !st.privacyScreen
-        _ui.update { it.copy(vdisplayError = null, pendingPrivacy = next) }
+        _ui.update { it.copy(privacyNotice = "", pendingPrivacy = next) }
         mainHandler.removeCallbacks(privacyTimeout)
         mainHandler.postDelayed(privacyTimeout, 15_000L)
-        ioExecutor.execute { RcNative.nativeSetPrivacyScreen(next) }
+        sessionCtrlExecutor.execute {
+            if (sessionGen.get() == token) RcNative.nativeSetPrivacyScreen(next)
+        }
     }
 
     fun toggleAutoPrivacy() {
@@ -1627,6 +1633,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         val next = !st.vdisplayPref.autoPrivacy
         _ui.update { it.copy(vdisplayPref = it.vdisplayPref.copy(autoPrivacy = next)) }
         sessionCtrlExecutor.execute { RcNative.nativeSetAutoPrivacy(devId, token, next) }
+    }
+
+    fun setPrivacyOverlay(overlay: Boolean) {
+        val token = sessionGen.get()
+        val st = _ui.value
+        if (st.hostMac || !st.privacyAllowed || st.privacyScreen || st.pendingPrivacy != null || st.vdisplayPref.privacyOverlay == overlay) return
+        val devId = st.activeDevice?.id ?: return
+        _ui.update { it.copy(vdisplayPref = it.vdisplayPref.copy(privacyOverlay = overlay)) }
+        sessionCtrlExecutor.execute { RcNative.nativeSetPrivacyOverlay(devId, token, overlay) }
     }
 
     fun toggleLockOnDisconnect() {
@@ -1979,7 +1994,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     /** Local input moves the cursor: draw the phone's own until the computer reports again. */
-    private fun hideHostCursor() {
+    internal fun hideHostCursor() {
         _hostCursor.update { it.copy(visible = false) }
     }
 
@@ -2695,6 +2710,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    private fun CursorVisualState.withArrow(): CursorVisualState =
+        if (cursorMetaKind == 3 && cursorVisible) {
+            val g = cursorGlyphs[currentCursorId]
+            if (g != null && g != arrowGlyph) copy(arrowGlyph = g) else this
+        } else this
+
     override fun onCursorShape(
         sessionToken: Long,
         id: Int,
@@ -2729,10 +2750,10 @@ class RcViewModel : ViewModel(), NativeCallback {
                 glyphs.putLimited(id, glyph, 64)
                 val st = _cursorVisual.value
                 // A subsequent Use/Hidden takes precedence over the asynchronous decode.
-                _cursorVisual.value = if (selection == cursorSelection) {
+                _cursorVisual.value = (if (selection == cursorSelection) {
                     localCursorOverride = false
                     st.copy(cursorGlyphs = glyphs.toMap(), currentCursorId = id, cursorVisible = true)
-                } else st.copy(cursorGlyphs = glyphs.toMap())
+                } else st.copy(cursorGlyphs = glyphs.toMap())).withArrow()
             }
         }
     }
@@ -2744,9 +2765,11 @@ class RcViewModel : ViewModel(), NativeCallback {
             localCursorOverride = false
             glyphs[id] // refresh LRU order on reuse
             val st = _cursorVisual.value
-            if (st.currentCursorId != id || !st.cursorVisible) {
-                _cursorVisual.value = st.copy(currentCursorId = id, cursorVisible = true)
-            }
+            val next = if (st.currentCursorId != id || !st.cursorVisible) {
+                st.copy(currentCursorId = id, cursorVisible = true)
+            } else st
+            val updated = next.withArrow()
+            if (updated !== st) _cursorVisual.value = updated
         }
     }
 
@@ -2768,7 +2791,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         synchronized(visualLock) {
             if (sessionGen.get() != sessionToken) return
             val st = _cursorVisual.value
-            if (st.cursorMetaKind != kind) _cursorVisual.value = st.copy(cursorMetaKind = kind)
+            val next = if (st.cursorMetaKind != kind) st.copy(cursorMetaKind = kind) else st
+            val updated = next.withArrow()
+            if (updated !== st) _cursorVisual.value = updated
         }
     }
 
@@ -2866,12 +2891,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean) {
+    override fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean, physical: Boolean) {
         if (sessionGen.get() != sessionToken) return
-        mainHandler.removeCallbacks(privacyTimeout)
-        _ui.update {
-            if (sessionGen.get() != sessionToken) it
-            else it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null)
+        mainHandler.post {
+            if (sessionGen.get() != sessionToken) return@post
+            mainHandler.removeCallbacks(privacyTimeout)
+            _ui.update { it.copy(privacyScreen = on, privacyPhysical = on && physical, privacyAllowed = allowed, pendingPrivacy = null, privacyNotice = error) }
         }
         if (allowed) {
             val devId = _ui.value.activeDevice?.id ?: return
@@ -2881,9 +2906,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                     RcNative.nativeSendLockOnDisconnect(devId, sessionToken, lockOn)
                 }
             }
-        }
-        if (error.isNotEmpty()) {
-            mainHandler.post { if (sessionGen.get() == sessionToken) showToast(error) }
         }
     }
 
@@ -2918,7 +2940,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (!ok) {
             val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
             val msg = when (reason) {
-                2 -> if (en) "Remote auto-unlock is disabled on host" else "被控端未开启允许远程自动解锁"
+                2 -> if (en) "Host does not support remote auto-unlock (requires background service)" else "被控端不支持远程自动解锁（需安装后台服务）"
                 3 -> if (en) "Unlock rate-limited, try again shortly" else "解锁尝试过于频繁，请稍后重试"
                 4 -> if (en) "Lock screen did not respond in time" else "等待锁屏输入框超时"
                 5 -> if (en) "Unlock failed — check your PIN or password" else "自动解锁未成功，请核对 PIN 或密码"
@@ -2939,6 +2961,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             customH = o.optInt("custom_h", 1080),
             customHz = o.optInt("custom_hz", 60),
             autoPrivacy = o.optBoolean("auto_privacy", false),
+            privacyOverlay = o.optBoolean("privacy_overlay", true),
             lockOnDisconnect = o.optBoolean("lock_on_disconnect", false),
             rememberMonitorDpi = o.optBoolean("remember_monitor_dpi", false),
             monitorDpi = o.optJSONObject("monitor_dpi")?.let { values ->
@@ -3041,6 +3064,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             runCatching { cm?.unregisterNetworkCallback(cb) }
         }
         networkCallback = null
+        mainHandler.removeCallbacks(privacyTimeout)
         mainHandler.removeCallbacks(launchScan)
         releaseMulticastLock()
         gamepadController?.disconnectAll()

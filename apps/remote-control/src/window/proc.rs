@@ -134,8 +134,9 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             game_mouse::sync_auto();
             if !game_mouse::active() && active() && !crate::toolbar::has_popup()
                 && !crate::toolbar::has_modal_popup() && let Some(s) = win.state.get()
+                && let Some(pos) = mouse_move(hwnd, lparam)
             {
-                s.queue_pointer(mouse_move(hwnd, lparam), None);
+                s.queue_pointer(pos, None);
             }
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP

@@ -22,7 +22,8 @@ while (($#)); do
     shift 2
 done
 [[ -f "$bin" && -x "$bin" ]] || { echo 'Executable required' >&2; exit 1; }
-[[ "$version" =~ ^[0-9][0-9a-zA-Z.+~-]*$ ]] && dpkg --validate-version "$version" || { echo 'Invalid package version' >&2; exit 1; }
+deb_version="${version/-/\~}"
+[[ "$version" =~ ^[0-9][0-9a-zA-Z.+~-]*$ ]] && dpkg --validate-version "$deb_version" || { echo 'Invalid package version' >&2; exit 1; }
 case "$arch" in
     amd64) machine='Advanced Micro Devices X86-64' ;;
     arm64) machine='AArch64' ;;
@@ -99,7 +100,7 @@ install -m 0755 "$bin" "$work/$name/remote-control"
 install -m 0644 "$repo/LICENSE" "$root/usr/share/doc/$pkg/copyright"
 install -m 0644 "$repo/LICENSE" "$work/$name/LICENSE"
 printf 'Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: Remote Control project\nDepends: %s\nConflicts: remote-control-%s\nDescription: Remote Control Linux (%s)\n' \
-    "$pkg" "$version" "$arch" "$depends" "$other" "$kind" > "$root/DEBIAN/control"
+    "$pkg" "$deb_version" "$arch" "$depends" "$other" "$kind" > "$root/DEBIAN/control"
 if [[ "$kind" == desktop ]]; then
     printf ' .\n Uses system FFmpeg shared libraries (may include GPL components).\nRecommends: %s\n' "$recommends" >> "$root/DEBIAN/control"
     {

@@ -276,6 +276,14 @@ data class RcStrings(
 ) {
     val hevcRetryConnection get() = if (isEn) "HEVC decoding is unavailable. Try reconnecting." else "HEVC 解码不可用，请重试连接"
 
+    // Privacy Mode
+    val privacyModeLabel get() = if (isEn) "Privacy Mode" else "隐私方式"
+    val privacyModeSwitchHint get() = if (isEn) "Turn off to switch" else "关闭隐私屏后可切换"
+    val privacyModeOverlay get() = if (isEn) "Black Overlay" else "黑屏遮罩"
+    val privacyModePhysical get() = if (isEn) "Physical Off" else "物理熄屏"
+    val privacyModeOverlayDesc get() = if (isEn) "Covers screen in black & hides cursor; keeps display layout, best compatibility" else "叠加黑幕并隐藏光标，不改显示器布局，兼容性最好"
+    val privacyModePhysicalDesc get() = if (isEn) "Switches to virtual display & disconnects physical monitors; falls back to overlay if unavailable" else "切到虚拟屏并断开本地物理屏，不可用时自动回退遮罩"
+
     // Touch & Feedback Matrix
     val secTouchFeedback get() = if (isEn) "Touch & Feedback" else "触控与反馈"
     val fbColMode get() = if (isEn) "Mode" else "操作方式"

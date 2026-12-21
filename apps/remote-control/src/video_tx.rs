@@ -245,6 +245,10 @@ pub struct VideoTx {
     want_key: Arc<AtomicBool>,
     pub paused: AtomicBool,
     audio_red_level: Arc<AtomicU8>,
+    /// Value-preserving signal flipped to `true` as soon as the first frame is
+    /// accepted (`send_replace` retains the value even before any subscriber
+    /// attaches).
+    first_frame_tx: tokio::sync::watch::Sender<bool>,
 }
 
 pub(crate) enum SubmitOutcome {
@@ -256,6 +260,7 @@ impl VideoTx {
     pub fn start(conn: Connection, fps: u32, max_bps: f64, want_key: Arc<AtomicBool>, output: Arc<OutputFence>) -> Arc<Self> {
         let fps = Arc::new(AtomicU32::new(fps.max(1)));
         let audio_red_level = Arc::new(AtomicU8::new(0));
+        let (first_frame_tx, _) = tokio::sync::watch::channel(false);
         let now = Instant::now();
         let max_u64 = (max_bps.max(MIN_ENCODER_BPS as f64)) as u64;
         let init_bps = INITIAL_BPS.min(max_u64);
@@ -288,6 +293,7 @@ impl VideoTx {
             want_key,
             paused: AtomicBool::new(false),
             audio_red_level,
+            first_frame_tx,
         });
         tokio::spawn(tx.clone().read_feedback());
         tokio::spawn(tx.clone().control());
@@ -494,6 +500,9 @@ impl VideoTx {
             } else {
                 handle.abort();
             }
+            if !*self.first_frame_tx.borrow() {
+                let _ = self.first_frame_tx.send_replace(true);
+            }
             return SubmitOutcome::Accepted(f);
         }
 
@@ -578,7 +587,15 @@ impl VideoTx {
             self.key_end.store(wire_total, Ordering::Relaxed);
         }
         self.sent.lock().unwrap().add(generation, f, path_epoch, now, deadline, packets);
+        if !*self.first_frame_tx.borrow() {
+            let _ = self.first_frame_tx.send_replace(true);
+        }
         SubmitOutcome::Accepted(f)
+    }
+
+    /// Subscribes to the single value-preserving first-frame-accepted signal.
+    pub fn subscribe_first_frame(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.first_frame_tx.subscribe()
     }
 
     pub fn take_stats(&self) -> HostStats {

@@ -93,6 +93,14 @@ pub(crate) fn confirmed_headless(_vd: Option<&VirtualDisplayManager>) -> Result<
 /// (the viewer's `VdisplayHello::auto_mode`; same value as on Windows).
 pub(crate) const PRIVACY_CUSTOM_ONLY: u8 = 3;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrivacyEnableOutcome {
+    pub lease_id: u64,
+    pub display_id: Option<String>,
+    pub notice: String,
+    pub pending: bool,
+}
+
 /// The privacy screen needs no virtual display on the Mac.
 pub(crate) fn preferred_spec(_hello: &VdisplayHello) -> Option<VdisplaySpec> {
     None
@@ -514,6 +522,18 @@ impl PrivacyController {
         matches!(self.checked(None).cover, Cover::Active(_))
     }
 
+    pub fn is_physical_active(&self) -> bool {
+        false
+    }
+
+    pub fn is_active_for(&self, peer_id: &str) -> bool {
+        matches!(&self.checked(None).cover, Cover::Active(a) if a.owner_peer_id == peer_id)
+    }
+
+    pub fn active_lease_id(&self) -> Option<u64> {
+        None
+    }
+
     pub(crate) fn is_recovering(&self) -> bool {
         matches!(self.checked(None).cover,
             Cover::Stopping | Cover::Unconfirmed { .. } | Cover::Starting { cancelled: true, .. })
@@ -596,14 +616,6 @@ impl PrivacyController {
         Err(crate::monitors::DisplayUnavailable.into())
     }
 
-    pub(crate) fn recover_local_layout(&self) -> Result<()> {
-        Err(no_virtual_displays())
-    }
-
-    pub(crate) fn accept_current_layout_local(&self) -> Result<()> {
-        Err(no_virtual_displays())
-    }
-
     pub(crate) fn create_local_display(
         &self,
         _vd: &VirtualDisplayManager,
@@ -675,17 +687,27 @@ impl PrivacyController {
         self.cover(None, peer_id, peer_name).map(Some)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn enable_for_session(
         &self,
         session_id: usize,
         peer_id: &str,
         peer_name: &str,
         _preferred: Option<VdisplaySpec>,
+        _prefer_physical: bool,
+        _restore_vdisplays: &[VdisplaySpec],
         _request: PrivacyRequest,
         _close_detached: impl FnOnce(),
-    ) -> Result<Option<String>> {
-        self.cover(Some(session_id), peer_id, peer_name).map(Some)
+    ) -> Result<PrivacyEnableOutcome> {
+        self.cover(Some(session_id), peer_id, peer_name).map(|id| PrivacyEnableOutcome {
+            lease_id: 0,
+            display_id: Some(id),
+            notice: String::new(),
+            pending: false,
+        })
     }
+
+    pub fn clear_pending_for_session(&self, _peer_id: &str, _session_id: u64) {}
 
     pub(crate) fn resume_failed_cover(&self, err: &anyhow::Error, epoch: u64,
         output: &crate::video_tx::OutputFence, blocked: u64) {

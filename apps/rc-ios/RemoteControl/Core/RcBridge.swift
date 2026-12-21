@@ -110,9 +110,9 @@ final class RcBridge {
             let s = RcBridge.str(message)
             RcBridge.sessionMain(ctx, token: token) { $0.onVdisplayError(s) }
         }
-        cb.on_privacy_screen_state = { ctx, token, on, error, allowed in
+        cb.on_privacy_screen_state = { ctx, token, on, error, allowed, physical in
             let e = RcBridge.str(error)
-            RcBridge.sessionMain(ctx, token: token) { $0.onPrivacyScreenState(on: on, error: e, allowed: allowed) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onPrivacyScreenState(on: on, error: e, allowed: allowed, physical: physical) }
         }
         cb.on_vdisplay_pref = { ctx, token, json in
             let s = RcBridge.str(json)
@@ -240,6 +240,7 @@ final class RcBridge {
     func installVirtualDisplayDriver() { rc_install_virtual_display_driver() }
     func setPrivacyScreen(_ on: Bool) { rc_set_privacy_screen(on) }
     func setAutoPrivacy(id: String, on: Bool) { rc_set_auto_privacy(id, on) }
+    func setPrivacyOverlay(id: String, overlay: Bool) { rc_set_privacy_overlay(id, overlay) }
 
     func setQuality(fitW: Int, fitH: Int, shortSide: Int, fps: Int, kbps: Int, autoFps: Bool) {
         rc_set_quality(Int32(fitW), Int32(fitH), Int32(shortSide), Int32(fps), Int32(kbps), false, autoFps)

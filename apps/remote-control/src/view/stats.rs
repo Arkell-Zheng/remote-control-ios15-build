@@ -220,7 +220,7 @@ fn format_first_frame(english: bool, metrics: Option<FirstFrameMetrics>) -> Stri
 fn stats_panel(
     english: bool,
     paused: bool,
-    (sw, sh): (u32, u32),
+    stream: Option<(u32, u32)>,
     (fps, mbps, skipped): (u64, f64, f64),
     (path, path_rtt): (net::PathKind, f64),
     [host_ms, net_ms, local_ms]: [f64; 3],
@@ -258,10 +258,11 @@ fn stats_panel(
     let net_ms = if rtt.is_some() { net_ms } else { f64::NAN };
     let ms = |v: f64| if v.is_finite() { format!("{v:.0} ms") } else { "—".to_string() };
     let part = |v: f64| if v.is_finite() { format!("{v:.1}") } else { "—".to_string() };
+    let resolution = stream.map_or_else(|| "—".to_string(), |(w, h)| format!("{w}×{h}"));
     let rows = vec![
         (
             tr("画面", "Display").to_string(),
-            format!("{sw}×{sh} · {fps} {} · {mbps:.1} Mbps", tr("帧/秒", "fps")),
+            format!("{resolution} · {fps} {} · {mbps:.1} Mbps", tr("帧/秒", "fps")),
         ),
         (tr("会话线路", "Session route").to_string(), route),
         (tr("画面延迟约", "Display latency").to_string(), ms(host_ms + net_ms + local_ms)),
@@ -385,7 +386,10 @@ pub(super) async fn stats_loop(
         let mbps = k.bytes as f64 * 8.0 / 1e6;
         let rate_mbps = host.rate_kbps as f64 / 1000.0;
         let decode_ms = percentile(&r.decode_ms, 50.0);
-        let stream = *wstate.stream.lock().unwrap();
+        #[cfg(windows)]
+        let stream = wstate.stream_size();
+        #[cfg(not(windows))]
+        let stream = Some(*wstate.stream.lock().unwrap()).filter(|&(w, h)| w > 0 && h > 0);
         let paused = sh.paused.load(Ordering::Relaxed);
         let first_frame = *sh.startup.first_frame.lock().unwrap();
         let StatsPanel { tone, badge, rows } = stats_panel(
@@ -742,6 +746,14 @@ async fn script_line(sh: &Shared, line: &str) {
                 window::request_privacy_screen(false);
                 true
             }
+            Some("overlay") => {
+                crate::quality::current().set_privacy_overlay(true);
+                true
+            }
+            Some("physical") => {
+                crate::quality::current().set_privacy_overlay(false);
+                true
+            }
             _ => false,
         },
         _ => false,
@@ -760,7 +772,7 @@ mod tests {
         let panel = stats_panel(
             false,
             true,
-            (1920, 1080),
+            Some((1920, 1080)),
             (0, 0.0, 0.0),
             (PathKind::Public, 375.2),
             [empty, 187.6, empty],
@@ -783,7 +795,7 @@ mod tests {
         let panel = stats_panel(
             true,
             false,
-            (1280, 720),
+            Some((1280, 720)),
             (60, 8.1, 2.3),
             (PathKind::Relay, 20.0),
             [3.2, 10.0, 2.6],
@@ -815,8 +827,9 @@ mod tests {
             (PathKind::Relay, f64::INFINITY, "中转"),
         ] {
             let panel = stats_panel(
-                false, false, (0, 0), (0, 0.0, 0.0), (path, rtt), [f64::NAN, 0.0, f64::NAN], 3.0, None,
+                false, false, None, (0, 0.0, 0.0), (path, rtt), [f64::NAN, 0.0, f64::NAN], 3.0, None,
             );
+            assert_eq!(panel.rows[0].1, "— · 0 帧/秒 · 0.0 Mbps");
             assert_eq!(panel.badge, label);
             assert_eq!(panel.rows[1].1, label);
             assert_eq!(panel.rows[2].1, "—");
@@ -832,7 +845,7 @@ mod tests {
             ([1.0, 2.0, f64::NEG_INFINITY], "1.0 + 2.0 + — ms"),
         ] {
             let panel = stats_panel(
-                true, false, (800, 600), (1, 1.0, 0.0), (PathKind::Direct, 4.0), parts, f64::INFINITY, None,
+                true, false, Some((800, 600)), (1, 1.0, 0.0), (PathKind::Direct, 4.0), parts, f64::INFINITY, None,
             );
             assert_eq!(panel.rows[2].1, "—");
             assert_eq!(panel.rows[3].1, expected);
@@ -844,7 +857,7 @@ mod tests {
     fn direct_frame_and_input_samples_with_short_rtt() {
         for (rtt, expected) in [(0.1, "<1 ms"), (0.9, "<1 ms"), (1.0, "1 ms"), (2.7, "3 ms")] {
             let panel = stats_panel(
-                true, false, (800, 600), (30, 2.0, 0.0), (PathKind::Direct, rtt), [1.0, 2.0, 3.0], 4.8, None,
+                true, false, Some((800, 600)), (30, 2.0, 0.0), (PathKind::Direct, rtt), [1.0, 2.0, 3.0], 4.8, None,
             );
             assert_eq!(panel.badge, format!("Direct · {expected}"));
             assert_eq!(panel.rows[1].1, format!("Direct · RTT {expected}"));

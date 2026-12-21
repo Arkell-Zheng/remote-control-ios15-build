@@ -46,6 +46,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DesktopAccessDisabled
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mouse
@@ -54,6 +55,7 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -135,8 +137,7 @@ internal fun FullscreenControlCenterPopover(
     state: RcUiState,
     liveStats: State<LiveStats>,
     menuPage: ControlCenterPage,
-    gameMouseArmed: Boolean = false,
-    onCaptureMouse: ((Boolean) -> Unit)?,
+    onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
     gamepadLayout: VirtualGamepadLayoutConfig,
     onGamepadLayoutChange: (VirtualGamepadLayoutConfig) -> Unit,
@@ -178,6 +179,7 @@ internal fun FullscreenControlCenterPopover(
     onImportKbmShareCode: (String) -> KbmImportResult,
     onTogglePrivacyScreen: () -> Unit,
     onToggleAutoPrivacy: () -> Unit,
+    onSetPrivacyOverlay: (Boolean) -> Unit,
     onToggleLockOnDisconnect: () -> Unit,
     onUnlockNow: () -> Unit,
     onSendCtrlAltDel: () -> Unit,
@@ -256,7 +258,6 @@ internal fun FullscreenControlCenterPopover(
                         onToggleEdgeAutoHide = onToggleEdgeAutoHide,
                         onNativeMultiTouchChange = onNativeMultiTouchChange,
                         morphOrderCount = morphOrder.size,
-                        gameMouseArmed = gameMouseArmed,
                         onCaptureMouse = onCaptureMouse,
                         onNavigate = onNavigate,
                     )
@@ -340,6 +341,7 @@ internal fun FullscreenControlCenterPopover(
                         onBack = { onNavigate(ControlCenterPage.Root) },
                         onTogglePrivacyScreen = onTogglePrivacyScreen,
                         onToggleAutoPrivacy = onToggleAutoPrivacy,
+                        onSetPrivacyOverlay = onSetPrivacyOverlay,
                         onToggleLockOnDisconnect = onToggleLockOnDisconnect,
                         onUnlockNow = onUnlockNow,
                         onSendCtrlAltDel = onSendCtrlAltDel,
@@ -398,8 +400,7 @@ private fun ControlCenterRootPage(
     onToggleEdgeAutoHide: (Boolean) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
     morphOrderCount: Int,
-    gameMouseArmed: Boolean,
-    onCaptureMouse: ((Boolean) -> Unit)?,
+    onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
 ) {
     val s = RcL10n.current
@@ -591,11 +592,16 @@ private fun ControlCenterRootPage(
             summary = if (s.isEn) "$morphOrderCount keys" else "$morphOrderCount 键",
             onClick = { onNavigate(ControlCenterPage.KeyboardShortcuts) },
         )
-        if (onCaptureMouse != null) P2ToggleRow(
+        if (onCaptureMouse != null) P2NavRow(
+            icon = Icons.Rounded.Mouse,
             title = if (s.isEn) "Game mouse" else "游戏鼠标",
-            subtitle = if (s.isEn) "Capture external mouse · Esc or Back releases" else "捕获外接鼠标 · 按 Esc 或返回即可释放",
-            checked = gameMouseArmed,
-            onCheckedChange = onCaptureMouse,
+            subtitle = if (s.isEn) {
+                "Auto-switches for most games; enable manually if camera won't turn"
+            } else {
+                "大部分游戏自动切换；仅在视角转不动时手动开启"
+            },
+            summary = if (s.isEn) "Capture" else "启用",
+            onClick = onCaptureMouse,
         )
         P2ToggleRow(
             title = if (s.isEn) "Edge Pill Auto-Hide" else "胶囊贴边缩为光条",
@@ -1139,6 +1145,7 @@ private fun ControlCenterSecurityPage(
     onBack: () -> Unit,
     onTogglePrivacyScreen: () -> Unit,
     onToggleAutoPrivacy: () -> Unit,
+    onSetPrivacyOverlay: (Boolean) -> Unit,
     onToggleLockOnDisconnect: () -> Unit,
     onUnlockNow: () -> Unit,
     onSendCtrlAltDel: () -> Unit,
@@ -1150,6 +1157,8 @@ private fun ControlCenterSecurityPage(
         state.privacyAllowed &&
         state.pendingPrivacy == null
     val lockForced = state.privacyScreen
+    val canSwitchMode = state.privacyAllowed && !state.privacyScreen && state.pendingPrivacy == null
+    val activeOverlay = if (state.privacyScreen) !state.privacyPhysical else state.vdisplayPref.privacyOverlay
     val privacySub = when {
         !state.privacyAllowed -> s.privacyNoPerm
         state.pendingPrivacy == true -> s.privacyStarting
@@ -1157,45 +1166,175 @@ private fun ControlCenterSecurityPage(
         state.privacyScreen -> s.privacyOnDesc
         else -> s.privacyOffDesc
     }
+    val cardShape = RoundedCornerShape(14.dp)
 
     Column(modifier = Modifier.fillMaxWidth()) {
         P2SubHeader(title = s.fsNavSecurityTitle, onBack = onBack)
 
-        P2ToggleRow(
-            title = s.privacyScreen,
-            subtitle = privacySub,
-            checked = state.pendingPrivacy ?: state.privacyScreen,
-            enabled = canTogglePrivacy,
-            onCheckedChange = { onTogglePrivacyScreen() },
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(Color(0x0DFFFFFF))
+                .border(0.75.dp, Color(0x14FFFFFF), cardShape)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+        ) {
+            P2ToggleRow(
+                title = s.privacyScreen,
+                subtitle = privacySub,
+                checked = state.pendingPrivacy ?: state.privacyScreen,
+                enabled = canTogglePrivacy,
+                onCheckedChange = { onTogglePrivacyScreen() },
+            )
 
-        P2ToggleRow(
-            title = s.privacyAutoEnable,
-            subtitle = if (s.isEn) "Auto-enable privacy screen next time you connect" else "下次连入该主机时自动启用隐私屏",
-            checked = state.vdisplayPref.autoPrivacy,
-            enabled = state.privacyAllowed,
-            onCheckedChange = { onToggleAutoPrivacy() },
-        )
+            if (state.privacyNotice.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp, bottom = 6.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0x1AFF453A))
+                        .border(0.75.dp, Color(0x33FF453A), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = state.privacyNotice,
+                        color = Color(0xFFFF6961),
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                    )
+                }
+            }
 
-        P2ToggleRow(
-            title = s.lockOnDisconnect,
-            subtitle = when {
-                lockForced -> s.fsPrivacyForcedLockSub
-                state.hostMac -> s.fsLockOnDiscMacSub
-                else -> s.fsLockOnDiscNormalSub
-            },
-            checked = state.vdisplayPref.lockOnDisconnect || lockForced,
-            enabled = state.privacyAllowed && !lockForced,
-            lockedBadge = if (lockForced) s.fsPrivacyLockedBadge else null,
-            onDisabledClick = if (lockForced) {
-                { onShowToast(s.fsPrivacyForcedLockSub) }
-            } else {
-                null
-            },
-            onCheckedChange = { onToggleLockOnDisconnect() },
-        )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp)
+                    .height(0.75.dp)
+                    .background(Color(0x12FFFFFF)),
+            )
 
-        P2MenuSep()
+            P2ToggleRow(
+                title = s.privacyAutoEnable,
+                subtitle = if (s.isEn) "Auto-enable privacy screen next time you connect" else "下次连入该主机时自动启用隐私屏",
+                checked = state.vdisplayPref.autoPrivacy,
+                enabled = state.privacyAllowed,
+                onCheckedChange = { onToggleAutoPrivacy() },
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp)
+                    .height(0.75.dp)
+                    .background(Color(0x12FFFFFF)),
+            )
+
+            P2ToggleRow(
+                title = s.lockOnDisconnect,
+                subtitle = when {
+                    lockForced -> s.fsPrivacyForcedLockSub
+                    state.hostMac -> s.fsLockOnDiscMacSub
+                    else -> s.fsLockOnDiscNormalSub
+                },
+                checked = state.vdisplayPref.lockOnDisconnect || lockForced,
+                enabled = state.privacyAllowed && !lockForced,
+                lockedBadge = if (lockForced) s.fsPrivacyLockedBadge else null,
+                onDisabledClick = if (lockForced) {
+                    { onShowToast(s.fsPrivacyForcedLockSub) }
+                } else {
+                    null
+                },
+                onCheckedChange = { onToggleLockOnDisconnect() },
+            )
+        }
+
+        if (!state.hostMac) {
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(cardShape)
+                    .background(Color(0x0DFFFFFF))
+                    .border(0.75.dp, Color(0x14FFFFFF), cardShape)
+                    .padding(horizontal = 11.dp, vertical = 10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = s.privacyModeLabel,
+                        color = Color.White,
+                        fontSize = 12.5.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                    if (state.privacyScreen) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0x17FFFFFF))
+                                .border(0.5.dp, Color(0x21FFFFFF), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 7.dp, vertical = 2.5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = Color(0xC7FFFFFF),
+                                modifier = Modifier.size(10.dp),
+                            )
+                            Text(
+                                text = s.privacyModeSwitchHint,
+                                color = Color(0xC7FFFFFF),
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                P2PrivacyModeSelector(
+                    overlaySelected = activeOverlay,
+                    overlayLabel = s.privacyModeOverlay,
+                    physicalLabel = s.privacyModePhysical,
+                    enabled = canSwitchMode,
+                    onSelect = onSetPrivacyOverlay,
+                    onDisabledClick = if (state.privacyScreen) {
+                        { onShowToast(s.privacyModeSwitchHint) }
+                    } else {
+                        null
+                    },
+                )
+
+                Spacer(modifier = Modifier.height(7.dp))
+
+                AnimatedContent(
+                    targetState = activeOverlay,
+                    transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(110)) },
+                    label = "privacyModeDesc",
+                ) { isOverlay ->
+                    Text(
+                        text = if (isOverlay) s.privacyModeOverlayDesc else s.privacyModePhysicalDesc,
+                        color = Color(0x8CEBEBF5),
+                        fontSize = 10.5.sp,
+                        lineHeight = 14.5.sp,
+                        modifier = Modifier.padding(horizontal = 2.dp),
+                    )
+                }
+            }
+        }
+
+        P2MenuSep(verticalPadding = 10.dp)
 
         if (!state.hostMac && state.remoteLocked && state.remoteCanUnlock) {
             P2ActionRow(
@@ -1203,7 +1342,7 @@ private fun ControlCenterSecurityPage(
                 trailingText = if (s.isEn) "PIN / Password" else "发送已存凭据",
                 onClick = onUnlockNow,
             )
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(7.dp))
         }
         if (state.hostMac) {
             P2ActionRow(
@@ -1218,13 +1357,112 @@ private fun ControlCenterSecurityPage(
                 onClick = onSendCtrlAltDel,
             )
         }
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(7.dp))
         P2ActionRow(
             title = s.fsDisconnectRemote,
             danger = true,
             trailingIcon = Icons.Rounded.PowerSettingsNew,
             onClick = onDisconnect,
         )
+    }
+}
+
+@Composable
+private fun P2PrivacyModeSelector(
+    overlaySelected: Boolean,
+    overlayLabel: String,
+    physicalLabel: String,
+    enabled: Boolean,
+    onSelect: (Boolean) -> Unit,
+    onDisabledClick: (() -> Unit)? = null,
+) {
+    val currentOnSelect by rememberUpdatedState(onSelect)
+    val context = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
+    val thumbPos by animateFloatAsState(
+        targetValue = if (overlaySelected) 0f else 1f,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+        label = "privacyModeThumb",
+    )
+    val pillShape = RoundedCornerShape(999.dp)
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(36.dp)
+            .alpha(if (enabled) 1f else 0.52f)
+            .clip(pillShape)
+            .background(Color(0x14FFFFFF))
+            .border(0.75.dp, Color(0x1AFFFFFF), pillShape)
+            .padding(3.dp),
+    ) {
+        val segW = maxWidth / 2
+        Box(
+            modifier = Modifier
+                .offset { IntOffset((segW.toPx() * thumbPos).roundToInt(), 0) }
+                .width(segW)
+                .fillMaxHeight()
+                .clip(pillShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0x45FFFFFF), Color(0x26FFFFFF)),
+                    ),
+                )
+                .border(0.75.dp, Color(0x3DFFFFFF), pillShape),
+        )
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            listOf(
+                Triple(true, Icons.Rounded.VisibilityOff, overlayLabel),
+                Triple(false, Icons.Rounded.DesktopAccessDisabled, physicalLabel),
+            ).forEach { (isOverlay, icon, label) ->
+                val selected = overlaySelected == isOverlay
+                val contentColor by animateColorAsState(
+                    targetValue = if (selected) Color.White else Color(0xADFFFFFF),
+                    animationSpec = tween(150),
+                    label = "privacyModeOptionColor",
+                )
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clickable(
+                            enabled = enabled || onDisabledClick != null,
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            if (enabled) {
+                                if (!selected) {
+                                    playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
+                                    currentOnSelect(isOverlay)
+                                }
+                            } else {
+                                onDisabledClick?.invoke()
+                            }
+                        }
+                        .padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = contentColor,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = label,
+                        color = contentColor,
+                        fontSize = 11.5.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 

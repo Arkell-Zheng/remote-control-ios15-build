@@ -47,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.State
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +61,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -68,6 +70,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -188,7 +191,7 @@ internal fun FullscreenCapsuleOverlay(
     edgePadPx: Float,
     topSafePx: Float,
     bottomSafePx: Float,
-    capsuleAlpha: Float,
+    capsuleAlphaState: State<Float>,
     capsuleGrow: Float,
     capsuleDimmed: Boolean,
     edgeAutoHide: Boolean,
@@ -453,6 +456,7 @@ internal fun FullscreenCapsuleOverlay(
     val capsuleLongPressDragModifier = Modifier.pointerInput(Unit) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (down.type == PointerType.Mouse) return@awaitEachGesture
             val startCoords = capCoords?.takeIf { it.isAttached } ?: return@awaitEachGesture
             val downRoot = startCoords.localToRoot(down.position)
             var lastRoot = downRoot
@@ -702,14 +706,15 @@ internal fun FullscreenCapsuleOverlay(
                     val sc = if (capDragging) 1.05f else 1f
                     scaleX = sc
                     scaleY = sc
+                    alpha = if (capDragging) 1f else capsuleAlphaState.value
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
                 },
         ) {
             FloatingGlass(
                 cornerRadius = 999.dp,
                 darkOverlay = true,
-                elevation = if (capDragging) 18.dp else 12.dp,
+                elevation = if (capDragging) 18.dp else 0.dp,
                 modifier = Modifier
-                    .alpha(if (capDragging) 1f else capsuleAlpha)
                     .then(
                         if (capDragging) {
                             Modifier.border(

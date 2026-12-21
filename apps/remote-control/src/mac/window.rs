@@ -62,6 +62,7 @@ static VDRIVER: Mutex<(u8, String)> = Mutex::new((0, String::new()));
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
 static NO_DISPLAY: AtomicBool = AtomicBool::new(false);
 static PRIVACY_SCREEN: AtomicBool = AtomicBool::new(false);
+static PRIVACY_PHYSICAL: AtomicBool = AtomicBool::new(false);
 static PRIVACY_ALLOWED: AtomicBool = AtomicBool::new(true);
 static PRIVACY_ERR: Mutex<Option<String>> = Mutex::new(None);
 static PRIVACY_REQUEST: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
@@ -174,9 +175,10 @@ pub fn no_display() -> bool {
     NO_DISPLAY.load(Ordering::SeqCst)
 }
 
-pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
+pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool) {
     *PRIVACY_REQUEST.lock().unwrap() = None;
     PRIVACY_SCREEN.store(on, Ordering::SeqCst);
+    PRIVACY_PHYSICAL.store(on && physical, Ordering::SeqCst);
     PRIVACY_ALLOWED.store(allowed, Ordering::SeqCst);
     *PRIVACY_ERR.lock().unwrap() = (!error.is_empty()).then_some(error);
     crate::toolbar::refresh();
@@ -184,6 +186,10 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
 
 pub fn privacy_screen() -> bool {
     PRIVACY_SCREEN.load(Ordering::SeqCst)
+}
+
+pub fn privacy_physical() -> bool {
+    PRIVACY_PHYSICAL.load(Ordering::SeqCst)
 }
 
 pub fn privacy_allowed() -> bool {
@@ -209,7 +215,8 @@ pub fn request_privacy_screen(on: bool) {
         return;
     }
     *PRIVACY_ERR.lock().unwrap() = None;
-    if STATE.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on }).is_ok()) {
+    let prefer_physical = !crate::quality::current().privacy_overlay();
+    if STATE.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on, prefer_physical }).is_ok()) {
         *PRIVACY_REQUEST.lock().unwrap() = Some((on, Instant::now()));
     }
 }
@@ -255,6 +262,8 @@ pub fn set_remote_windows(list: Vec<WindowDesc>) {
     }
     crate::toolbar::refresh();
 }
+
+pub fn set_remote_lock_state(_locked: bool, _can_unlock: bool) {}
 
 pub fn remote_windows() -> Vec<WindowDesc> {
     REMOTE_WINDOWS.lock().unwrap().1.clone()
@@ -340,7 +349,7 @@ pub fn select_monitor_index(index: usize) {
 }
 
 fn remember_reported_monitor(pref: &mut crate::quality::VdisplayPref, m: &MonitorDesc, host_mac: bool) {
-    if !m.id.is_empty() && (!pref.auto_privacy || m.is_virtual || host_mac || pref.last_display_id.is_empty()) {
+    if !m.id.is_empty() && !m.is_privacy_auto && (!pref.auto_privacy || m.is_virtual || host_mac || pref.last_display_id.is_empty()) {
         m.id.clone_into(&mut pref.last_display_id);
     }
 }

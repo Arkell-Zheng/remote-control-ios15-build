@@ -11,7 +11,7 @@ use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue},
     signature::{Primitive, ReturnType},
-    sys::{jboolean, jint, jlong, jstring},
+    sys::{jboolean, jfloat, jint, jlong, jstring},
 };
 
 use rc_mobile::{
@@ -454,18 +454,19 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_privacy_screen_state(&self, token: u64, on: bool, error: &str, allowed: bool) {
+    fn on_privacy_screen_state(&self, token: u64, on: bool, error: &str, allowed: bool, physical: bool) {
         self.with_env(|env, obj| {
             if let Ok(err) = env.new_string(error) {
                 let _ = env.call_method(
                     obj,
                     "onPrivacyScreenState",
-                    "(JZLjava/lang/String;Z)V",
+                    "(JZLjava/lang/String;ZZ)V",
                     &[
                         JValue::Long(token as jlong),
                         JValue::Bool(if on { 1 } else { 0 }),
                         JValue::Object(&err),
                         JValue::Bool(if allowed { 1 } else { 0 }),
+                        JValue::Bool(if physical { 1 } else { 0 }),
                     ],
                 );
             }
@@ -1252,6 +1253,15 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeTapUp(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeProbe(
+    _env: JNIEnv<'_>, _cls: JClass<'_>, session_id: jlong, seq: jint, x: jfloat, y: jfloat,
+) {
+    if let (Some(eng), Ok(seq)) = (get_engine(), u32::try_from(seq)) {
+        eng.ime_probe(session_id as u64, seq, x, y);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendTouchFrame(
     env: JNIEnv<'_>, _cls: JClass<'_>, words: jni::objects::JIntArray<'_>,
 ) {
@@ -1422,6 +1432,20 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAutoPr
     let id = jstr(&mut env, id_hex);
     if let Some(eng) = get_engine() {
         eng.set_session_auto_privacy(&id, session_token as u64, on != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrivacyOverlay(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    session_token: jlong,
+    overlay: jboolean,
+) {
+    let id = jstr(&mut env, id_hex);
+    if let Some(eng) = get_engine() {
+        eng.set_session_privacy_overlay(&id, session_token as u64, overlay != 0);
     }
 }
 

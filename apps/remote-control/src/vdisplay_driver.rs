@@ -290,6 +290,18 @@ pub fn driver_installed() -> bool {
     driver_version().is_some()
 }
 
+/// Distinguishes confirmed NotInstalled from an installed/broken driver probe failure.
+pub fn driver_probe() -> crate::vdisplay::DriverState {
+    if driver_version().is_some() {
+        return crate::vdisplay::DriverState::Installed;
+    }
+    match has_sudovda_devnode() {
+        Ok(false) => crate::vdisplay::DriverState::NotInstalled,
+        Ok(true) => crate::vdisplay::DriverState::Failed("虚拟屏驱动已安装但接口未响应".into()),
+        Err(e) => crate::vdisplay::DriverState::Failed(format!("检测虚拟屏驱动状态失败: {e:#}")),
+    }
+}
+
 /// Silently installs the embedded SudoVDA driver using pure Win32 APIs.
 ///
 /// Idempotent: if SudoVDA is already installed and responding (e.g. from Apollo),

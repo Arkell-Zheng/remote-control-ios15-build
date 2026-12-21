@@ -149,7 +149,7 @@ jobs:
           Test-DisplayFallback remote-control @('--bin', 'remote-control') issue11_
           Test-DisplayFallback remote-control @('--bin', 'remote-control') privacy::tests
           Test-DisplayFallback remote-control @('--bin', 'remote-control') display_matrix_tests::
-          Test-DisplayFallback remote-control @('--bin', 'remote-control') plan_remote_restore_fills_missing_slots_and_respects_cap
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') vdisplay::tests
           Test-DisplayFallback rc-viewer @('--lib') issue11_
 
       - name: Build remote-control.exe

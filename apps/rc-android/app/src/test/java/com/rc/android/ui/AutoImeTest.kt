@@ -7,8 +7,8 @@ import org.junit.Test
 class AutoImeTest {
     private val ime = AutoIme()
     private val anchor = Offset(0.4f, 0.99f)
-    private fun send(seq: Long, at: Long = 100L) {
-        assertTrue(ime.confirm(ime.interaction, anchor, at) { seq })
+    private fun send(seq: Long) {
+        assertTrue(ime.confirm(ime.interaction, anchor, 100L) { seq })
     }
 
     @Test fun matchesOnlyLatestUnexpiredTapAndDoesNotReplay() {
@@ -17,12 +17,12 @@ class AutoImeTest {
         send(2)
         ime.receive(1, 99, 110, false)
         assertNull(ime.owner)
-        ime.receive(2, 7, 900, false)
+        ime.receive(2, 7, 1100, false)
         assertEquals(AutoIme.Owner(7, anchor, true), ime.owner)
-        ime.receive(2, 0, 901, true)
+        ime.receive(2, 0, 1101, true)
         assertEquals(7L, ime.owner?.field)
         send(3)
-        ime.receive(3, 0, 901, true)
+        ime.receive(3, 0, 1101, true)
         assertEquals(7L, ime.owner?.field)
         send(4)
         ime.receive(4, 0, 150, true)

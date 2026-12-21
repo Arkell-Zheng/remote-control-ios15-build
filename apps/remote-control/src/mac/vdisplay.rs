@@ -322,6 +322,24 @@ impl VirtualDisplayManager {
 
     pub fn restore_persistent(&self) {}
 
+    pub fn cleanup_expired(&self) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn retire_auto_if_physical(&self) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn restore_remote_displays(
+        &self,
+        _peer_id: &str,
+        _peer_name: &str,
+        _requested: &[crate::proto::VdisplaySpec],
+        _cancel: impl Fn() -> bool,
+    ) -> RestoreOutcome {
+        RestoreOutcome { snapshot: Vec::new(), error: Some(Unsupported.to_string()) }
+    }
+
     pub fn driver_state(&self, _fresh: bool) -> DriverState {
         // Legacy local management API only; never serialize this as VDRIVER_FAILED.
         DriverState::Failed(Unsupported.to_string())
@@ -356,6 +374,14 @@ impl VirtualDisplayManager {
 
     pub fn close_by_slot(&self, _slot: u8) -> Result<VirtualDisplayInfo> {
         Err(unsupported())
+    }
+
+    pub fn close_by_id_if_present(&self, _id: &str) -> Result<Option<VirtualDisplayInfo>> {
+        Err(unsupported())
+    }
+
+    pub(crate) fn privacy_target_display_id(&self) -> Option<String> {
+        None
     }
 
     pub fn on_peer_connected(&self, _peer_id: &str) {}

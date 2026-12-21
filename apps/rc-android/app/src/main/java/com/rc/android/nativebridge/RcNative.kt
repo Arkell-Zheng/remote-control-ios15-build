@@ -38,7 +38,7 @@ interface NativeCallback {
     fun onVdisplayError(sessionToken: Long, message: String)
     fun onGamepadRumble(sessionToken: Long, slot: Int, largeMotor: Int, smallMotor: Int)
     fun onGamepadDriverStatus(sessionToken: Long, status: Int, error: String)
-    fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean)
+    fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean, physical: Boolean)
     fun onLockState(sessionToken: Long, locked: Boolean, canUnlock: Boolean) {}
     fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {}
     fun onVdisplayPref(sessionToken: Long, prefJson: String)
@@ -114,6 +114,7 @@ object RcNative {
     external fun nativeInstallGamepadDriver()
     external fun nativeSetPrivacyScreen(on: Boolean)
     external fun nativeSetAutoPrivacy(idHex: String, sessionToken: Long, on: Boolean)
+    external fun nativeSetPrivacyOverlay(idHex: String, sessionToken: Long, overlay: Boolean)
     external fun nativeSetLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)
     external fun nativeSendLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)
     const val WIN_WATCH_OFF = 0
@@ -134,6 +135,7 @@ object RcNative {
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)
     external fun nativeImeTapUp(token: Long, seq: Long)
+    external fun nativeImeProbe(sessionId: Long, seq: Int, x: Float, y: Float)
     external fun nativeSendMouseButton(button: Int, down: Boolean)
     external fun nativeSendTouchFrame(words: IntArray)
     external fun nativeSendPen(

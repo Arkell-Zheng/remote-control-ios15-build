@@ -603,12 +603,6 @@ enum VdisplayCmd {
     Close {
         slot: u8,
     },
-    /// Attempt to restore the display layout on the running local node.
-    Recover {
-        /// Verify and accept the current layout rather than restoring the old one.
-        #[arg(long)]
-        accept_current: bool,
-    },
 }
 
 fn parse_node_reply(reply: &str) -> Result<&str> {
@@ -633,13 +627,6 @@ pub fn vdisplay(a: VdisplayArgs) -> Result<()> {
         VdisplayCmd::Add { width, height, hz } => vdisplay_add(&cfg_path, width, height, hz),
         VdisplayCmd::List => vdisplay_list(&cfg_path),
         VdisplayCmd::Close { slot } => vdisplay_close(&cfg_path, slot),
-        VdisplayCmd::Recover { accept_current } => {
-            let request = if accept_current { "vdisplay-recover\taccept" } else { "vdisplay-recover" };
-            let raw = node::call_here_with_wait(request, std::time::Duration::from_secs(30))
-                .context("Could not reach the local node or receive its recovery response")?;
-            parse_node_reply(&raw)?;
-            Ok(())
-        }
     }
 }
 

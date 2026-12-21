@@ -46,7 +46,77 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+internal data class NativeTap(val gesture: Long?, val norm: Offset)
+
+internal class NativeTapTracker(
+    private val touchSlopPx: Float,
+    private val maxDurationMs: Long = 300L,
+) {
+    private var armed = false
+    private var downX = 0f
+    private var downY = 0f
+    private var downTimeMs = 0L
+    private var downNorm = Offset.Zero
+    private var gesture: Long? = null
+
+    fun onDown(
+        x: Float,
+        y: Float,
+        timeMs: Long,
+        pointerCount: Int,
+        isFinger: Boolean,
+        hasModifiers: Boolean,
+        norm: Pair<Float, Float>?,
+        gesture: Long?,
+    ) {
+        if (pointerCount != 1 || !isFinger || hasModifiers || norm == null) {
+            cancel()
+            return
+        }
+        armed = true
+        downX = x
+        downY = y
+        downTimeMs = timeMs
+        downNorm = Offset(norm.first, norm.second)
+        this.gesture = gesture
+    }
+
+    fun onMove(x: Float, y: Float, pointerCount: Int) {
+        if (!armed) return
+        if (pointerCount != 1 || hypot(x - downX, y - downY) > touchSlopPx) {
+            cancel()
+        }
+    }
+
+    fun onUp(
+        x: Float,
+        y: Float,
+        timeMs: Long,
+        pointerCount: Int,
+        norm: Pair<Float, Float>?,
+    ): NativeTap? {
+        if (!armed) return null
+        val capturedGesture = gesture
+        val fallbackNorm = downNorm
+        val dx = x - downX
+        val dy = y - downY
+        val dt = timeMs - downTimeMs
+        cancel()
+        if (pointerCount != 1 || hypot(dx, dy) > touchSlopPx || dt !in 0L until maxDurationMs) {
+            return null
+        }
+        val finalNorm = norm?.let { Offset(it.first, it.second) } ?: fallbackNorm
+        return NativeTap(capturedGesture, finalNorm)
+    }
+
+    fun cancel() {
+        armed = false
+        gesture = null
+    }
+}
 
 internal class FullscreenGestureBridge(
     val scope: CoroutineScope,
@@ -97,13 +167,14 @@ internal fun Modifier.externalMousePointerInput(
     externalMouseState: ExternalMouseState,
     gameMouse: GameMouseCapture?,
     bridge: FullscreenGestureBridge,
+    enabled: () -> Boolean = { true },
 ): Modifier = this.pointerInput(externalMouseState) {
     awaitPointerEventScope {
         while (true) {
             val event = awaitPointerEvent(PointerEventPass.Initial)
             val mouseChange = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
             // Ordinary events still belong to this handler until the OS grants capture.
-            if (gameMouse?.granted == true) continue
+            if (!enabled() || gameMouse?.granted == true) continue
             val now = SystemClock.uptimeMillis()
             val buttons = ExternalMouseButtons.fromFlags(
                 primary = event.buttons.isPrimaryPressed,
@@ -113,10 +184,10 @@ internal fun Modifier.externalMousePointerInput(
                 forward = event.buttons.isForwardPressed,
             )
 
-            fun moveMouseTo(pos: Offset) {
+            fun moveMouseTo(pos: Offset, updateLastTap: Boolean = false) {
                 bridge.liveMapToStream(pos, true)?.let { (nx, ny) ->
                     bridge.setCursorNorm(nx, ny)
-                    bridge.setLastTapNorm(nx, ny)
+                    if (updateLastTap) bridge.setLastTapNorm(nx, ny)
                     bridge.onMouseMove(nx, ny)
                 }
             }
@@ -149,7 +220,7 @@ internal fun Modifier.externalMousePointerInput(
                         bridge.onMenuExpandedChange(false)
                         continue
                     }
-                    moveMouseTo(mouseChange.position)
+                    moveMouseTo(mouseChange.position, updateLastTap = true)
                     externalMouseState.onPress(
                         buttons = buttons,
                         nowMs = now,
@@ -182,16 +253,7 @@ internal fun Modifier.trackpadGestureInput(
     nativeInteractive: Boolean,
     bridge: FullscreenGestureBridge,
     cancelPendingTapAction: MutableState<(() -> Unit)?>,
-    cancelTapSignal: Int = 0,
-): Modifier = composed {
-    var lastCancelSignal by remember { mutableStateOf(cancelTapSignal) }
-    LaunchedEffect(cancelTapSignal) {
-        if (cancelTapSignal != lastCancelSignal) {
-            lastCancelSignal = cancelTapSignal
-            cancelPendingTapAction.value?.invoke()
-        }
-    }
-    this.pointerInput(allowDirectMultiTouch, nativeInteractive, bridge.currentState().touchMode) {
+): Modifier = this.pointerInput(allowDirectMultiTouch, nativeInteractive, bridge.currentState().touchMode) {
         val touchSlop = viewConfiguration.touchSlop
         val dragMicroSlopPx = with(bridge.density) { 6.dp.toPx() }
         var imeGesture: Long? = null
@@ -618,7 +680,6 @@ internal fun Modifier.trackpadGestureInput(
         bridge.onDirectDragPos(null)
         trackpadCtrl.cancelPendingTap()
     }
-}
 }
 
 internal data class AutoFocusViewport(

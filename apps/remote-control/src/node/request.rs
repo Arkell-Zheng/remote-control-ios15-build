@@ -100,7 +100,7 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
             let mut r = String::new();
             write_row(&mut r, &session, st.store.get(&session), st.peers.get(&session), false, false, input);
             let fields: Vec<_> = r.strip_suffix('\n').unwrap().split('\t').collect();
-            assert_eq!(fields.len(), 15);
+            assert_eq!(fields.len(), 16);
             assert_eq!((fields[9], fields[13]), (expected, expected));
         }
     }
@@ -314,6 +314,9 @@ impl Node {
             "revoke" => self.revoke(f.get(1).copied().unwrap_or("")),
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
+            "set-group" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.set_group(i, f.get(2).copied().unwrap_or(""))),
+            "rename-group" => Ok(self.rename_group(f.get(1).copied().unwrap_or(""), f.get(2).copied().unwrap_or(""))),
+            "reorder-groups" => Ok(self.reorder_groups(&f[1..])),
             "remove" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remove(i)),
             "allow-batch" if f.len() == 2 => self.allow_batch(f[1]),
             "allow-device" if f.len() <= 4 => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i|
@@ -381,8 +384,6 @@ impl Node {
                         ["0" | "1"] => self.sh.set_wake_display_on_connect(on).map(|()| String::new()),
                         _ => Err(anyhow!("wake-display expects 0 or 1")),
                     },
-                    "privacy-overlay" => Ok(self.settings(|s| s.privacy_overlay = on)),
-                    "remote-unlock" => Ok(self.settings(|s| s.allow_remote_unlock = on)),
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
                     "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
@@ -468,12 +469,6 @@ impl Node {
             },
             #[cfg(win_mac_desktop)]
             "vdisplay-close" => self.vdisplay_close(f.get(1).copied().unwrap_or("")),
-            #[cfg(win_mac_desktop)]
-            "vdisplay-recover" => match f.get(1).copied() {
-                None | Some("") => self.sh.privacy.recover_local_layout().map(|()| String::new()),
-                Some("accept") => self.sh.privacy.accept_current_layout_local().map(|()| String::new()),
-                Some(other) => Err(anyhow!("unknown vdisplay-recover mode {other}")),
-            },
             #[cfg(win_mac_desktop)]
             "vdisplay-install" => self.vdisplay_install(),
             #[cfg(win_mac_desktop)]
@@ -567,7 +562,7 @@ impl Node {
         }
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -584,9 +579,10 @@ impl Node {
             s.file_save_dir.as_deref().unwrap_or(""),
             s.primary as u8,
             s.wake_display_on_connect as u8,
-            s.privacy_overlay as u8,
-            s.allow_remote_unlock as u8,
         );
+        for g in &s.group_order {
+            out += &format!("group\t{g}\n");
+        }
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
         // round trip that answers, carrying the data meanwhile); on / down:
@@ -673,10 +669,6 @@ impl Node {
             }
         }
         #[cfg(win_mac_desktop)]
-        if sh.privacy.is_recovering() {
-            out += "vdisplay-recovery\n";
-        }
-        #[cfg(win_mac_desktop)]
         if let Some(vd) = &sh.vdisplay {
             let (state, err) = format_driver_state(&vd.driver_state(false));
             let (lw, lh, lhz) = vd.last_local_spec();
@@ -716,7 +708,7 @@ impl Node {
     fn vdisplay_status(&self) -> Result<String> {
         let vd = self.vdisplay_mgr()?;
         let (state, err) = format_driver_state(&vd.driver_state(true));
-        let count = vd.list().len();
+        let count = vd.list().iter().filter(|d| d.slot != 0).count();
         let (lw, lh, lhz) = vd.last_local_spec();
         Ok(format!("{state}\t{count}\t{lw}\t{lh}\t{lhz}\t{err}"))
     }
@@ -732,6 +724,9 @@ impl Node {
 
     fn vdisplay_add(&self, w: u16, h: u16, hz: u16) -> Result<String> {
         let vd = self.vdisplay_mgr()?;
+        #[cfg(windows)]
+        let info = vd.add_persistent(w, h, hz)?;
+        #[cfg(target_os = "macos")]
         let info = self.sh.privacy.create_local_display(vd, w, h, hz)?;
         Ok(format!(
             "{}\t{}\t{}\t{}\t{}\t{}",
@@ -745,6 +740,14 @@ impl Node {
         if target.is_empty() {
             return Err(anyhow!("missing virtual display slot or id"));
         }
+        #[cfg(windows)]
+        let removed = if let Ok(slot) = target.parse::<u8>() {
+            vd.close_by_slot(slot)?
+        } else {
+            vd.close_by_id_if_present(target)?
+                .ok_or_else(|| anyhow!("virtual display not found: {target}"))?
+        };
+        #[cfg(target_os = "macos")]
         let removed = if let Ok(slot) = target.parse::<u8>() {
             self.sh.privacy.close_display_by_slot(vd, slot)?
         } else {
@@ -859,8 +862,6 @@ fn admin_settings_text(s: &Settings, _service: bool) -> String {
         out += &format!("lock_control={}\n", s.lock_control as u8);
         out += &format!("stay_awake={}\n", s.stay_awake as u8);
     }
-    #[cfg(windows)]
-    out.push_str(&format!("privacy_overlay={}\n", s.privacy_overlay as u8));
     #[cfg(feature = "desktop")]
     out.push_str(&format!("host_only={}\n", s.host_only as u8));
     out
@@ -923,8 +924,6 @@ impl<'a> AdminConfig<'a> {
                 "lock_control" => s.lock_control = enabled,
                 #[cfg(win_mac_desktop)]
                 "stay_awake" => s.stay_awake = enabled,
-                #[cfg(windows)]
-                "privacy_overlay" => s.privacy_overlay = matches!(v, "1" | "true"),
                 #[cfg(feature = "desktop")]
                 "host_only" => s.host_only = matches!(v, "1" | "true"),
                 _ => {}
@@ -1005,14 +1004,12 @@ mod admin_tests {
         for (key, supported) in [
             ("service=1", cfg!(windows)), ("boot_online=1", cfg!(win_mac_desktop)),
             ("lock_control=1", cfg!(win_mac_desktop)), ("stay_awake=1", cfg!(win_mac_desktop)),
-            ("privacy_overlay=0", cfg!(windows)),
             ("host_only=0", cfg!(feature = "desktop")), ("public_relays=1", true), ("lan_visible=1", true),
         ] {
             assert_eq!(text.lines().any(|line| line == key), supported, "{key}");
         }
-        AdminConfig::parse("boot_online=0\nlock_control=0\nstay_awake=0\nprivacy_overlay=1\nhost_only=1\nlan_visible=0").unwrap().apply(&mut s);
+        AdminConfig::parse("boot_online=0\nlock_control=0\nstay_awake=0\nhost_only=1\nlan_visible=0").unwrap().apply(&mut s);
         assert_eq!((s.boot_online, s.lock_control, s.stay_awake), (!cfg!(win_mac_desktop), !cfg!(win_mac_desktop), !cfg!(win_mac_desktop)));
-        assert_eq!(s.privacy_overlay, cfg!(windows));
         assert_eq!(s.host_only, cfg!(feature = "desktop"));
         assert!(!s.lan_visible);
     }
@@ -1062,8 +1059,6 @@ impl Shared {
             st.settings = next;
             #[cfg(win_mac_desktop)]
             crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
-            #[cfg(win_mac_desktop)]
-            self.privacy.set_overlay_mode(st.settings.privacy_overlay);
             #[cfg(win_mac_desktop)]
             if self.opts.service
                 && before_boot != st.settings.boot_online
@@ -1349,7 +1344,8 @@ fn write_row(
     if let Some(r) = refused {
         let _ = write!(out, "{r}");
     }
-    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}");
+    let group = field(saved.map_or("", |d| d.group.as_str()));
+    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\t{group}");
 }
 
 /// The pipe the lobby uses to reach the node in the service's helper.
@@ -1429,7 +1425,7 @@ pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
         "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
         "code" | "batch-code" | "batch-code-reuse" | "batch-revoke" | "revoke" |
         "paste" | "allow-batch" | "relay-claim" | "relay-use" | "vdisplay-install" | "vdisplay-uninstall" |
-        "vdisplay-recover" | "vdisplay-add" | "vdisplay-close" => 60,
+        "vdisplay-add" | "vdisplay-close" => 60,
         _ => 0,
     };
     default.max(Duration::from_secs(seconds))

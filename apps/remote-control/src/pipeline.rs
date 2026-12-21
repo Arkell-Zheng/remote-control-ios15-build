@@ -71,6 +71,8 @@ use crate::pipeline_core::{
 
 /// HEVC encoders built before H.264 takes over for the session.
 const HEVC_TRIES: u32 = 2;
+/// Transient H.264 encoder rebuild attempts before rejecting the current encoder.
+const ENCODE_TRIES: u32 = 3;
 
 fn qpc() -> i64 {
     let mut v = 0;
@@ -260,11 +262,36 @@ fn overlay_active(sh: &PipeShared) -> bool {
     sh.privacy.as_ref().is_some_and(|p| p.is_overlay_active())
 }
 
-fn check_overlay_integrity(sh: &PipeShared, info: &UnboundedSender<Msg>, users_desktop: bool) -> Result<()> {
+fn check_overlay_integrity(
+    sh: &PipeShared,
+    info: &UnboundedSender<Msg>,
+    users_desktop: bool,
+    bound_overlay_lease: &mut Option<u64>,
+) -> Result<()> {
     let Some(p) = &sh.privacy else { return Ok(()); };
-    if !p.is_overlay_active() {
-        return Ok(());
+    let current_overlay = p.is_overlay_active().then(|| p.active_lease_id()).flatten();
+    if let Some(prev_id) = *bound_overlay_lease && current_overlay != Some(prev_id) {
+        *bound_overlay_lease = current_overlay;
+        if p.was_overlay_lease_broken(prev_id) {
+            sh.output.block();
+            sh.stop.store(true, Ordering::Release);
+            sh.notify_wake();
+            let _ = info.send(Msg::PrivacyScreenState {
+                on: false,
+                error: crate::i18n::tr(
+                    "黑屏遮罩隐私保护已中断，画面已停止",
+                    "Black-screen overlay privacy protection ended; streaming stopped",
+                )
+                .into(),
+                allowed: sh.allow_privacy,
+                physical: false,
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            return Err(OverlayPrivacyBroken("Overlay privacy lease broken").into());
+        }
     }
+    let Some(lease_id) = current_overlay else { return Ok(()); };
+    *bound_overlay_lease = Some(lease_id);
     let broken = if !users_desktop || !crate::desktop::user_desktop_shown() {
         Some((
             "secure_desktop",
@@ -274,7 +301,7 @@ fn check_overlay_integrity(sh: &PipeShared, info: &UnboundedSender<Msg>, users_d
                 "Switched to lock screen or UAC secure desktop; black-screen overlay mode was disabled and streaming stopped",
             ),
         ))
-    } else if !p.overlay_alive() {
+    } else if !p.overlay_healthy() {
         Some((
             "overlay_exited",
             "Overlay privacy process exited",
@@ -290,11 +317,12 @@ fn check_overlay_integrity(sh: &PipeShared, info: &UnboundedSender<Msg>, users_d
         sh.output.block();
         sh.stop.store(true, Ordering::Release);
         sh.notify_wake();
-        p.disable_overlay_on_break(reason);
+        p.disable_overlay_on_break(lease_id, reason);
         let _ = info.send(Msg::PrivacyScreenState {
             on: false,
             error: user_msg.into(),
             allowed: sh.allow_privacy,
+            physical: false,
         });
         std::thread::sleep(Duration::from_millis(50));
         return Err(OverlayPrivacyBroken(code).into());
@@ -331,6 +359,20 @@ fn capture_changed(sh: &PipeShared, generation: u64) -> bool {
         || crate::monitors::switch_pending(&sh.monitors) || sh.target_window_changed.load(Ordering::Acquire)
 }
 
+const MAX_PRIVACY_RECONCILE_ATTEMPTS: u8 = 3;
+const PRIVACY_RECONCILE_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivacyReconcileStep {
+    Reconcile,
+    Throttle,
+    Exhausted,
+}
+
+fn is_ccd_physical_active(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.to_string() == crate::monitors::CCD_PHYSICAL_ACTIVE)
+}
+
 // One deadline across opens, device rebuilds and quality changes. Only an encoded
 // picture for the current output (not Info or a mouse-only update) ends recovery.
 #[derive(Default)]
@@ -338,11 +380,14 @@ struct Recovery {
     deadline: Option<Instant>,
     retry: Option<Backend>,
     restricted: bool,
+    blocked_wait: bool,
     wgc_retry_target: Option<WgcTarget>,
     // Reserved at most once per recovery, including any pre-frame format reopen.
     dxgi_attempted: bool,
     // Survives retries and encoder restarts, not an output generation change.
     streamed: bool,
+    privacy_reconcile_attempts: u8,
+    last_privacy_reconcile: Option<Instant>,
 }
 
 impl Recovery {
@@ -399,6 +444,7 @@ impl Recovery {
 
     fn desktop_unavailable(&mut self, e: anyhow::Error) {
         self.restrict(Instant::now());
+        self.blocked_wait = true;
         log!("input desktop unavailable: {e:#}; rechecking");
         std::thread::sleep(Duration::from_millis(180));
     }
@@ -446,16 +492,6 @@ impl Recovery {
         matches!(hr, E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED | DXGI_ERROR_SESSION_DISCONNECTED)
     }
 
-    fn may_resuppress(&self) -> bool {
-        !self.restricted
-    }
-
-    fn revalidated(&mut self) {
-        // A new output generation invalidates the open attempt, not the
-        // interruption, access restriction or original deadline.
-        self.discard_wgc();
-    }
-
     fn discard_wgc(&mut self) {
         if self.wgc_retry_target.take().is_some() && !self.restricted { self.retry = None; }
     }
@@ -465,6 +501,45 @@ impl Recovery {
         self.wgc_retry_target = None;
         self.dxgi_attempted = false;
         if self.restricted { self.restrict(now); } else { self.retry = None; }
+    }
+
+    fn clear_restricted(&mut self) {
+        if self.restricted || self.blocked_wait {
+            self.restricted = false;
+            self.blocked_wait = false;
+            self.deadline = None;
+            self.dxgi_attempted = false;
+            self.retry = None;
+            self.wgc_retry_target = None;
+        }
+    }
+
+    fn privacy_reconcile_step(&self, now: Instant) -> PrivacyReconcileStep {
+        let cooled_down = self
+            .last_privacy_reconcile
+            .is_none_or(|t| now.saturating_duration_since(t) >= PRIVACY_RECONCILE_INTERVAL);
+        if self.privacy_reconcile_attempts >= MAX_PRIVACY_RECONCILE_ATTEMPTS {
+            if cooled_down {
+                PrivacyReconcileStep::Exhausted
+            } else {
+                PrivacyReconcileStep::Throttle
+            }
+        } else if cooled_down {
+            PrivacyReconcileStep::Reconcile
+        } else {
+            PrivacyReconcileStep::Throttle
+        }
+    }
+
+    fn record_privacy_reconcile(&mut self, at: Instant) {
+        self.privacy_reconcile_attempts = self.privacy_reconcile_attempts.saturating_add(1);
+        self.last_privacy_reconcile = Some(at);
+    }
+
+    fn extend_deadline(&mut self, elapsed: Duration) {
+        if let Some(d) = &mut self.deadline {
+            *d += elapsed;
+        }
     }
 
     fn before_open(&mut self, sh: &PipeShared, desktop_changed: bool) {
@@ -544,10 +619,10 @@ impl Recovery {
         true
     }
 
-    fn wait_for_output(&self, exact: bool, e: &anyhow::Error, rdp: bool) -> bool {
+    fn wait_for_output(&self, exact: bool, e: &anyhow::Error, blocked_desktop: bool) -> bool {
         if exact { return false; }
         if e.is::<crate::monitors::NoDisplay>() { return !self.restricted; }
-        rdp && self.restricted && (e.is::<CaptureFailed>() ||
+        blocked_desktop && self.restricted && (e.is::<CaptureFailed>() ||
             e.downcast_ref::<windows::core::Error>().is_some_and(|e| Self::denied(e.code())))
     }
 
@@ -627,26 +702,41 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     let mut result = Ok(());
     const MAX_DISPLAY_WAKE_ATTEMPTS: u8 = 4;
     let mut previous = sh.output.generation();
+    let mut private_blocked: Option<u64> = None;
+    let mut bound_overlay_lease: Option<u64> = sh
+        .privacy
+        .as_ref()
+        .and_then(|p| p.is_overlay_active().then(|| p.active_lease_id()).flatten());
     let mut next_display_wake = Instant::now();
     let mut display_wake_attempts = 0u8;
     while !sh.stop.load(Ordering::Relaxed) {
-        let generation = sh.output.generation();
+        let mut generation = sh.output.generation();
         if generation != previous {
             parked = None;
             recovery = Recovery::default();
             display_wake_attempts = 0;
+            private_blocked = None;
             previous = generation;
         }
         let Err(e) = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu,
-            &mut previous_desktop, &mut parked, generation, &mut recovery, &mut snapshot, &mut startup) else {
+            &mut previous_desktop, &mut parked, &mut generation, &mut private_blocked,
+            &mut bound_overlay_lease, &mut recovery, &mut snapshot, &mut startup) else {
+            if private_blocked.is_none() {
+                previous = generation;
+            }
             display_wake_attempts = 0;
             continue;
         };
+        if private_blocked.is_none() {
+            previous = generation;
+        }
         if e.is::<OverlayPrivacyBroken>() {
             result = Err(e);
             break;
         }
-        if !sh.output.permits(generation) || sh.stop.load(Ordering::Relaxed) { continue; }
+        let still_ours = sh.output.permits(generation)
+            || (private_blocked == Some(generation) && sh.output.generation() == generation);
+        if !still_ours || sh.stop.load(Ordering::Relaxed) { continue; }
         parked = None;
         let now = Instant::now();
         let exact = sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture();
@@ -655,43 +745,27 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
         let no_display = e.is::<crate::monitors::NoDisplay>();
         let missing = e.is::<crate::monitors::DisplayUnavailable>();
         if missing && sh.monitors.is_detached() { result = Err(e); break; }
-        if missing && let Some(id) = sh.monitors.private_primary() {
-            if crate::monitors::switch_pending(&sh.monitors) { continue; }
-            // Revoke queued video, cursor and thumbnails before debouncing.
-            let Some(blocked) = sh.output.block_generation(generation) else { continue; };
-            sh.wake_win_watch();
-            let deadline = recovery.begin(now);
-            let may_write = recovery.may_resuppress();
-            let Some(recover) = &sh.recover_private else { result = Err(e); break; };
-            log!("privacy: recovery trigger (desktop={:?}, gen={blocked}): {e:#}", previous_desktop);
-            match recover(&sh, &id, blocked, deadline, may_write) {
-                Ok(wrote) => {
-                    recovery.revalidated();
-                    if wrote {
-                        log!("privacy: re-suppressed previously active physical outputs");
-                    }
-                    // Our own fence transition must not grant another eight seconds.
-                    previous = blocked.wrapping_add(1);
-                    sh.want_key.store(true, Ordering::Release);
-                    sh.notify_wake();
-                    sh.wake_win_watch();
-                    continue;
-                }
-                Err(cause) => {
-                    log!("privacy: capture recovery stopped: {cause:#}");
-                    result = Err(e);
-                    break;
-                }
+        if missing && sh.monitors.private_primary().is_some() && private_blocked.is_none() {
+            if let Some(blocked) = sh.output.block_generation(generation) {
+                private_blocked = Some(blocked);
+                previous = blocked;
+                sh.wake_win_watch();
+            } else {
+                continue;
             }
         }
-        if let Err(err) = check_overlay_integrity(&sh, &info, true) {
+        if let Err(err) = check_overlay_integrity(&sh, &info, true, &mut bound_overlay_lease) {
             result = Err(err);
             break;
         }
         let recheck = recovery.recheck(now, &e);
-        let rdp = recovery.restricted && !exact && sh.target_window.load(Ordering::Acquire) == 0
-            && crate::desktop::active_rdp_session();
-        if recovery.wait_for_output(exact || overlay_active(&sh), &e, rdp) {
+        if code.is_some_and(Recovery::denied) { cached_gpu = None; }
+        let full_display_restricted =
+            recovery.restricted && !exact && sh.target_window.load(Ordering::Acquire) == 0;
+        let rdp = full_display_restricted && crate::desktop::active_rdp_session();
+        let blocked_desktop = rdp || (full_display_restricted && !crate::desktop::user_desktop_shown());
+        if recovery.wait_for_output(exact || overlay_active(&sh), &e, blocked_desktop) {
+            if blocked_desktop { recovery.blocked_wait = true; }
             if no_display && !sh.no_display.swap(true, Ordering::Relaxed) {
                 log!("capture: no display attached; waiting for an output");
                 let _ = info.send(crate::monitors::message(&sh.monitors));
@@ -708,8 +782,9 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                     }
                 }
             }
-            // Deliberate waits are not failed capture attempts. A denied desktop
-            // must still be revalidated on the same backend when RDP releases it.
+            // Deliberate waits are not failed capture attempts. Only RDP holds the
+            // console structurally; non-RDP secure/locked desktops re-probe every tick
+            // so transient Winlogon/UAC denials recover immediately.
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if !rdp || sh.stop.load(Ordering::Relaxed) || !sh.output.permits(generation)
@@ -733,6 +808,48 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             let lost = matches!(code, Some(DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET))
                 || cached_gpu.as_ref().is_some_and(|g| g.device_removed_reason().is_some());
             if recheck || lost || missing || e.is::<crate::monitors::DisplayPending>() {
+                if missing && private_blocked.is_some() && is_ccd_physical_active(&e)
+                    && let Some(vd) = sh.privacy.as_ref().and_then(|p| p.vdisplay())
+                    && vd.is_physical_privacy_active()
+                {
+                    match recovery.privacy_reconcile_step(now) {
+                        PrivacyReconcileStep::Reconcile => {
+                            let attempt = recovery.privacy_reconcile_attempts + 1;
+                            log!("privacy: physical output active during privacy; reconciling ({attempt}/{MAX_PRIVACY_RECONCILE_ATTEMPTS})");
+                            let reconcile_start = Instant::now();
+                            if let Err(re) = vd.reconcile() {
+                                log!("privacy: reconcile failed: {re:#}");
+                            }
+                            recovery.record_privacy_reconcile(Instant::now());
+                            std::thread::sleep(Duration::from_millis(180));
+                            recovery.extend_deadline(reconcile_start.elapsed());
+                            continue;
+                        }
+                        PrivacyReconcileStep::Throttle => {
+                            log!("capture: {e:#}; waiting before next privacy reconcile");
+                            std::thread::sleep(Duration::from_millis(180));
+                            continue;
+                        }
+                        PrivacyReconcileStep::Exhausted => {
+                            log!("privacy: physical output still active after {} reconciles; stopping capture",
+                                recovery.privacy_reconcile_attempts);
+                            result = Err(recovery.failure(exact, e));
+                            break;
+                        }
+                    }
+                }
+                if missing
+                    && private_blocked.is_some()
+                    && format!("{e:#}").contains("ccd_pin_missing")
+                    && let Some(vd) = sh.privacy.as_ref().and_then(|p| p.vdisplay())
+                    && let Some(fallback_id) = vd.privacy_target_display_id()
+                    && sh.monitors.private_primary().as_deref() != Some(fallback_id.as_str())
+                {
+                    log!("privacy: pinned virtual display closed; switching pin to {fallback_id}");
+                    sh.monitors.protect(fallback_id, false);
+                    recovery = Recovery::default();
+                    continue;
+                }
                 if lost { cached_gpu = None; }
                 log!("capture: {e:#}; rechecking desktop and output");
                 std::thread::sleep(Duration::from_millis(180));
@@ -769,6 +886,8 @@ struct RateQuirks {
     /// HEVC encode failures so far; a single slow frame (sync timeout) gets a
     /// fresh HEVC encoder before H.264 takes over for good.
     hevc_failures: u32,
+    /// Transient post-first-frame H.264 encode failures (e.g. QSV sync timeout).
+    encode_failures: u32,
     /// 4:4:4 failed: 4:2:0 for the rest of the session.
     no_444: bool,
     /// Suppress DXGI FP16 capture for this `(desktop_name, display_device_name)`
@@ -1241,6 +1360,7 @@ fn open_encoder_with_fallback(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_once(
     cfg: PipeConfig,
     tx: &VideoTx,
@@ -1251,46 +1371,114 @@ fn run_once(
     cached_gpu: &mut Option<Gpu>,
     previous_desktop: &mut Option<String>,
     parked: &mut Option<crate::wgc::Agent>,
-    generation: u64,
+    generation: &mut u64,
+    private_blocked: &mut Option<u64>,
+    bound_overlay_lease: &mut Option<u64>,
     recovery: &mut Recovery,
     snapshot: &mut Option<crate::monitors::DisplaySnapshot>,
     startup: &mut StartupTiming,
 ) -> Result<()> {
-    if !sh.output.permits(generation) {
+    let blocked_for_recheck = *private_blocked == Some(*generation);
+    if !blocked_for_recheck && !sh.output.permits(*generation) {
         let (lock, cv) = &sh.pause_wake;
         let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(1), |_| {
-            sh.output.generation() == generation && !sh.output.permits(generation) && !sh.stop.load(Ordering::Relaxed)
+            sh.output.generation() == *generation && !sh.output.permits(*generation) && !sh.stop.load(Ordering::Relaxed)
         });
         return Ok(());
     }
     let now = Instant::now();
-    let deadline = recovery.begin(now);
+    let mut deadline = recovery.begin(now);
+    let changed = if blocked_for_recheck {
+        sh.output.generation() != *generation || sh.stop.load(Ordering::Relaxed)
+    } else {
+        capture_changed(sh, *generation)
+    };
     // An expired WGC attempt may queue one fresh selection for DXGI. Start
     // its grace only after selection succeeds, not while enumerating.
-    if recovery.retry != Some(Backend::Dxgi) || !recovery.can_reserve_dxgi() || capture_changed(sh, generation) {
+    if recovery.retry != Some(Backend::Dxgi) || !recovery.can_reserve_dxgi() || changed {
         recovery.check(now)?;
     }
     // A failed desktop query must never be interpreted as the user desktop.
     let desktop = match crate::desktop::follow() {
         Ok(d) => d,
         Err(e) => {
-            check_overlay_integrity(sh, info, false)?;
+            check_overlay_integrity(sh, info, false, bound_overlay_lease)?;
             recovery.desktop_unavailable(e);
             return Ok(());
         }
     };
     let users_desktop = desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default"));
-    check_overlay_integrity(sh, info, users_desktop)?;
+    check_overlay_integrity(sh, info, users_desktop, bound_overlay_lease)?;
+    let returned_from_non_default = previous_desktop
+        .as_deref()
+        .is_some_and(|d| !d.eq_ignore_ascii_case("Default"));
     let desktop_changed = *previous_desktop != desktop;
     if desktop_changed {
-        if cached_gpu.as_ref().is_some_and(|g| g.is_warp) { *cached_gpu = None; }
+        *cached_gpu = None;
         previous_desktop.clone_from(&desktop);
         *parked = None;
+        if users_desktop && returned_from_non_default {
+            recovery.clear_restricted();
+            deadline = recovery.begin(Instant::now());
+            if let Some(vd) = sh.privacy.as_ref().and_then(|p| p.vdisplay())
+                && let Err(e) = vd.reconcile()
+            {
+                log!("vdisplay: unlock reconcile failed: {e:#}");
+            }
+        }
+    }
+    if recovery.blocked_wait
+        && users_desktop
+        && crate::desktop::user_desktop_shown()
+        && !crate::desktop::active_rdp_session()
+    {
+        recovery.clear_restricted();
+        deadline = recovery.begin(Instant::now());
+    }
+    if sh.allow_privacy
+        && users_desktop
+        && crate::desktop::user_desktop_shown()
+        && let Some(p) = &sh.privacy
+        && p.has_pending_overlay()
+        && let Some(res) = p.activate_pending_overlay()
+    {
+        match res {
+            Ok(outcome) => {
+                *bound_overlay_lease = Some(outcome.lease_id);
+                let _ = info.send(Msg::PrivacyScreenState {
+                    on: true,
+                    error: outcome.notice,
+                    allowed: sh.allow_privacy,
+                    physical: false,
+                });
+            }
+            Err(e) => {
+                sh.output.block();
+                sh.stop.store(true, Ordering::Release);
+                sh.notify_wake();
+                let _ = info.send(Msg::PrivacyScreenState {
+                    on: false,
+                    error: format!("{e:#}"),
+                    allowed: sh.allow_privacy,
+                    physical: false,
+                });
+                std::thread::sleep(Duration::from_millis(50));
+                return Err(OverlayPrivacyBroken("Pending overlay activation failed").into());
+            }
+        }
     }
     recovery.before_open(sh, desktop_changed);
     let other_retry = recovery.wgc_retry_target.is_none() && recovery.retry.is_some();
     let retry_target = if other_retry { sh.monitors.active_id() } else { None };
     let (output, rect, bind_receipt) = crate::monitors::open_snapshot(&sh.monitors, cached_gpu, snapshot.take())?;
+    if let Some(blocked) = private_blocked.take() {
+        if !sh.output.resume_verified(blocked, true) {
+            return Ok(());
+        }
+        *generation = blocked.wrapping_add(1);
+        sh.wake_win_watch();
+    }
+    let generation = *generation;
     // A headless session can acquire its first display here rather than at admission.
     if startup.display.is_none() { startup.selected(); }
     let expected_monitor = unsafe { output.GetDesc()? }.Monitor;
@@ -1304,7 +1492,7 @@ fn run_once(
     let target_hwnd = sh.target_window.load(Ordering::Acquire);
     let bound = sh.monitors.needs_output_bound_capture();
     let exact = sh.monitors.requires_exact_output() || bound;
-    check_overlay_integrity(sh, info, users_desktop)?;
+    check_overlay_integrity(sh, info, users_desktop, bound_overlay_lease)?;
     let overlay_on = overlay_active(sh);
     let wgc_target = recovery.wgc_target(&sh.monitors, &snapshot, exact, target_hwnd,
         users_desktop && (desktop.is_some() || crate::desktop::user_desktop_shown()));
@@ -1427,7 +1615,7 @@ fn run_once(
         recovery.begin(Instant::now());
         recovery.check(Instant::now())?;
         if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(),
-            &display_name, generation, backend, recovery, &mut opened, startup)? {
+            &display_name, generation, backend, bound_overlay_lease, recovery, &mut opened, startup)? {
             break;
         }
     }
@@ -1468,6 +1656,7 @@ fn stream(
     display_name: &str,
     generation: u64,
     backend: Backend,
+    bound_overlay_lease: &mut Option<u64>,
     recovery: &mut Recovery,
     opened: &mut Instant,
     startup: &mut StartupTiming,
@@ -1650,6 +1839,7 @@ fn stream(
     let mut no_output_since: Option<Instant> = None;
     let mut inflight: Option<InFlightFrame> = None;
     let mut frames = 0u64;
+    let mut frames_since_rebuild = 0u64;
     let mut wake_stage = 0u8;
     let mut desktop_checked = Instant::now();
     let mut verify_on_resume = true;
@@ -1729,6 +1919,7 @@ fn stream(
                 sh,
                 info,
                 desktop.is_none_or(|d| d.eq_ignore_ascii_case("Default")),
+                bound_overlay_lease,
             )?;
             if crate::desktop::switched() {
                 return Ok(Next::Capture);
@@ -2168,11 +2359,58 @@ fn stream(
                 }
                 continue;
             }
+            Err(err) if frames > 0 => {
+                quirks.encode_failures += 1;
+                if quirks.encode_failures <= ENCODE_TRIES {
+                    log!(
+                        "{}{} transient encode failure ({err:#}); rebuilding encoder ({}/{ENCODE_TRIES})",
+                        enc.name, bridge.tag(), quirks.encode_failures
+                    );
+                    frames_since_rebuild = 0;
+                    changed_at = None;
+                    rate_cooldown_until = None;
+                    no_output_since = None;
+                    inflight = None;
+                    let prev_bitrate = enc.bitrate;
+                    let init_bitrate = if quirks.dies { prev_bitrate } else { max_bps };
+                    drop(enc);
+                    enc = match bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, yuv444) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            log!("encoder rebuild failed ({e:#}); reopening picture");
+                            let _ = bridge.reject_first(gpu, &mut quirks.failed_encoders);
+                            return Ok(Next::Picture);
+                        }
+                    };
+                    quirks.bind_rate(rate_adapter, &mut enc);
+                    if !quirks.dies && prev_bitrate < max_bps {
+                        enc.set_bitrate(prev_bitrate);
+                    }
+                    if enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
+                        return Ok(Next::Picture);
+                    }
+                    let _ = info.send(info_msg(&enc, can444, max_bps));
+                    if pending.is_none() {
+                        pending = Some(frame_meta.shown_at);
+                    }
+                    continue;
+                }
+                if bridge.reject_first(gpu, &mut quirks.failed_encoders) {
+                    log!("{}{} failed repeatedly ({err:#}); trying the next encoder", enc.name, bridge.tag());
+                    quirks.encode_failures = 0;
+                    return Ok(Next::Picture);
+                }
+                return Err(err);
+            }
             Err(err) => return Err(err),
         };
         no_output_since = None;
         let encoded_qpc = qpc();
         frames += 1;
+        frames_since_rebuild += 1;
+        if quirks.encode_failures > 0 && frames_since_rebuild >= 60 {
+            quirks.encode_failures = 0;
+        }
         let encode_us = frame_meta.t_enc.elapsed().as_micros() as u32;
         let host_us = ((qpc() - frame_meta.shown_at).max(0) as i128 * 1_000_000 / freq as i128) as u32;
         let budget = (enc.bitrate as usize / 8 / fps as usize).max(1);
@@ -2489,26 +2727,6 @@ mod tests {
         assert!(super::allow_dxgi_fp16(true, &default_d1, reenabled.as_ref()));
     }
 
-    #[test]
-    fn issue68_fence_revalidation_preserves_the_deadline_and_allows_rebounce_before_first_frame() {
-        let now = Instant::now();
-        let mut r = Recovery { streamed: true, wgc_retry_target: Some(WgcTarget::Private("a".into())),
-            retry: Some(Backend::Wgc), ..Recovery::default() };
-        let deadline = r.begin(now);
-        assert!(r.may_resuppress());
-        r.revalidated();
-        assert!(r.may_resuppress(), "a second bounce before the first accepted frame must remain eligible for session-scoped budget");
-        r.revalidated();
-        assert!(r.may_resuppress());
-        assert!(r.streamed && r.retry.is_none() && r.wgc_retry_target.is_none());
-        assert_eq!(r.begin(now + Duration::from_secs(7)), deadline);
-        assert!(r.check(deadline).is_err());
-        r.submitted(SubmitOutcome::Accepted(1));
-        assert!(r.may_resuppress());
-        r.restrict(now);
-        assert!(!r.may_resuppress());
-    }
-
     fn wgc_open_error(hr: windows::core::HRESULT, target: Option<WgcTarget>) -> anyhow::Error {
         anyhow::Error::new(windows::core::Error::from_hresult(hr))
             .context(WgcOpen(target)).context(Backend::Wgc)
@@ -2719,7 +2937,6 @@ mod tests {
             assert_eq!(r.deadline, Some(end));
             assert!(r.check(end - Duration::from_millis(1)).is_ok());
             r.submitted(SubmitOutcome::Rejected);
-            r.revalidated();
             assert!(!r.reserve_dxgi(end));
             assert_eq!(r.deadline, Some(end));
             assert!(r.check(end).is_err());
@@ -2849,7 +3066,6 @@ mod tests {
         assert!(r.recheck(now, &denied));
         r.before_open(&sh, false);
         r.prepare_wgc(None, "DISPLAY2").unwrap();
-        r.revalidated();
         assert!(r.restricted && r.retry == Some(Backend::Dxgi));
         assert_eq!(r.deadline, Some(now + Duration::from_secs(3)));
     }
@@ -2990,5 +3206,74 @@ mod tests {
             assert_eq!(r.begin(now + Duration::from_secs(2)), deadline);
         }
         assert!(r.check(deadline).is_err());
+    }
+
+    #[test]
+    fn issue90_returning_to_default_clears_restricted_state_after_wait() {
+        let now = Instant::now();
+        let mut r = Recovery::default();
+        let denied = anyhow::Error::new(windows::core::Error::from_hresult(E_ACCESSDENIED)).context(Backend::Dxgi);
+        assert!(r.recheck(now, &denied));
+        assert!(r.wait_for_output(false, &denied, true));
+        assert!(!r.wait_for_output(true, &denied, true));
+        r.after_output_wait(now + Duration::from_millis(500));
+        assert!(r.restricted);
+        assert!(!r.can_reserve_dxgi());
+        r.clear_restricted();
+        assert!(!r.restricted);
+        assert!(r.deadline.is_none());
+        assert!(r.can_reserve_dxgi());
+        let sel = crate::monitors::Selection::default();
+        let snapshot = selected_monitor("a", "DISPLAY2");
+        assert!(r.wgc_target(&sel, &snapshot, false, 0, true).is_some());
+    }
+
+    #[test]
+    fn privacy_physical_active_reconcile_is_bounded_and_throttled() {
+        let phys_err = anyhow::Error::new(crate::monitors::DisplayUnavailable)
+            .context(crate::monitors::CCD_PHYSICAL_ACTIVE)
+            .context("open:confirm_private");
+        let reopen_phys_err = anyhow::Error::new(crate::monitors::DisplayUnavailable)
+            .context(crate::monitors::CCD_PHYSICAL_ACTIVE)
+            .context("should_reopen");
+        let empty_err = anyhow::Error::new(crate::monitors::DisplayUnavailable)
+            .context(crate::monitors::CCD_EMPTY)
+            .context("open:confirm_private");
+        let pin_err = anyhow::Error::new(crate::monitors::DisplayUnavailable)
+            .context("ccd_pin_missing")
+            .context("should_reopen");
+
+        assert!(is_ccd_physical_active(&phys_err));
+        assert!(is_ccd_physical_active(&reopen_phys_err));
+        assert!(!is_ccd_physical_active(&empty_err));
+        assert!(!is_ccd_physical_active(&pin_err));
+
+        let mut r = Recovery::default();
+        let t0 = Instant::now();
+        let d0 = r.begin(t0);
+        // Attempt 1 allowed immediately, then throttled until PRIVACY_RECONCILE_INTERVAL elapses.
+        assert_eq!(r.privacy_reconcile_step(t0), PrivacyReconcileStep::Reconcile);
+        r.record_privacy_reconcile(t0);
+        let shift = Duration::from_secs(2);
+        r.extend_deadline(shift);
+        assert_eq!(r.deadline, Some(d0 + shift));
+        assert_eq!(r.privacy_reconcile_step(t0 + Duration::from_millis(200)), PrivacyReconcileStep::Throttle);
+
+        // Attempt 2 and Attempt 3 succeed after cooldown.
+        let t1 = t0 + PRIVACY_RECONCILE_INTERVAL;
+        assert_eq!(r.privacy_reconcile_step(t1), PrivacyReconcileStep::Reconcile);
+        r.record_privacy_reconcile(t1);
+        let t2 = t1 + PRIVACY_RECONCILE_INTERVAL;
+        assert_eq!(r.privacy_reconcile_step(t2), PrivacyReconcileStep::Reconcile);
+        r.record_privacy_reconcile(t2);
+
+        // After hitting MAX_PRIVACY_RECONCILE_ATTEMPTS, allow one settle window then fail-closed.
+        assert_eq!(r.privacy_reconcile_step(t2 + Duration::from_millis(200)), PrivacyReconcileStep::Throttle);
+        assert_eq!(r.privacy_reconcile_step(t2 + PRIVACY_RECONCILE_INTERVAL), PrivacyReconcileStep::Exhausted);
+
+        // A successful picture resets the reconcile budget for future incidents.
+        assert_eq!(r.submitted(SubmitOutcome::Accepted(1)), Some(1));
+        assert_eq!(r.privacy_reconcile_attempts, 0);
+        assert_eq!(r.privacy_reconcile_step(t2 + PRIVACY_RECONCILE_INTERVAL), PrivacyReconcileStep::Reconcile);
     }
 }

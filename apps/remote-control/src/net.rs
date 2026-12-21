@@ -23,10 +23,12 @@ use crate::proto::ALPN;
 pub use rc_net::net::*;
 
 pub use rc_proto::proto::{
-    CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LAYOUT_BUSY, CLOSE_LOCKED,
-    CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_PRIVACY_REBIND, CLOSE_REPLACED,
-    CLOSE_SHUTDOWN, CLOSE_STOPPED, CLOSE_TAKEN_OVER, CLOSE_USER_EXIT,
+    CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LOCKED,
+    CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_REPLACED,
+    CLOSE_SHUTDOWN, CLOSE_STOPPED, CLOSE_TAKEN_OVER,
 };
+#[cfg(any(test, win_mac_desktop))]
+pub use rc_proto::proto::{CLOSE_LAYOUT_BUSY, CLOSE_PRIVACY_REBIND, CLOSE_USER_EXIT};
 
 /// Why the host closed the connection, in words.
 pub fn close_text(code: u32) -> &'static str {
@@ -92,6 +94,7 @@ impl Relays {
             .chain(self.theirs.iter().filter(|u| public_index(u).is_none() && !self.own.contains(u)).map(|u| (u, false)))
     }
 
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub fn has_auth_token_relays(&self) -> bool {
         self.token.is_some() && self.configured().next().is_some()
     }
@@ -118,6 +121,7 @@ pub fn set_primary(relay: Vec<RelayUrl>) {
 }
 
 /// An endpoint for dialing one session or terminal (the viewer, `exec`).
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub async fn endpoint(secret: SecretKey, relays: &Relays, ip: bool) -> Result<Endpoint> {
     let b = builder(secret, transport_config(), rc_relay::tls::ca(), rc_net::select::Prefer::new(is_public)).await;
     bind(b, relays.map(), ip).await
@@ -527,6 +531,7 @@ fn iface_snapshot() -> Arc<IfaceSnapshot> {
 /// Pure route-table verdict given the OS kernel's chosen egress interface index
 /// and whether the route's next hop is unspecified (i.e. directly on-link with
 /// no gateway hop). Fails closed to `Other` when the interface is unknown.
+#[cfg(any(test, windows))]
 fn classify_route_by_index(
     if_index: u32,
     next_hop_on_link: bool,
