@@ -30,7 +30,7 @@ impl AutoUnlock {
             self.sent = false;
             return;
         }
-        if self.connected {
+        if self.connected && self.can_unlock {
             self.try_send(ctrl);
         }
     }

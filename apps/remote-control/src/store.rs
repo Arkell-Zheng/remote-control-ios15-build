@@ -438,8 +438,6 @@ pub struct Settings {
     pub boot_online: bool,
     /// Allow remote control while the computer is locked.
     pub lock_control: bool,
-    /// Allow paired auto-accept controllers to remotely unlock the Windows lock screen.
-    pub allow_remote_unlock: bool,
     /// Prevent computer from sleeping while on mains power.
     pub stay_awake: bool,
     /// Wake a sleeping display on connection, independently of mains power.
@@ -478,7 +476,6 @@ impl Default for Settings {
             lan_visible: true,
             boot_online: true,
             lock_control: true,
-            allow_remote_unlock: false,
             stay_awake: true,
             wake_display_on_connect: true,
             language: crate::i18n::LangPref::Auto,
@@ -541,7 +538,6 @@ impl Settings {
                     Some(("lan_visible", v)) => s.lan_visible = v.trim() != "0",
                     Some(("boot_online", v)) => s.boot_online = v.trim() != "0",
                     Some(("lock_control", v)) => s.lock_control = v.trim() != "0",
-                    Some(("allow_remote_unlock", v)) => s.allow_remote_unlock = v.trim() == "1",
                     Some(("stay_awake", v)) => s.stay_awake = v.trim() != "0",
                     Some(("wake_display_on_connect", v)) => match v.trim() {
                         "0" => s.wake_display_on_connect = false,
@@ -595,12 +591,11 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nallow_remote_unlock={}\nstay_awake={}\nwake_display_on_connect={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nwake_display_on_connect={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
             self.lock_control as u8,
-            self.allow_remote_unlock as u8,
             self.stay_awake as u8,
             self.wake_display_on_connect as u8,
             self.language.as_str(),
@@ -1113,7 +1108,6 @@ mod tests {
             host_only: true,
             hide_trans_tip: true,
             hide_service_tip: true,
-            allow_remote_unlock: true,
             fleet_mode: true,
             ai_admin: false,
             cmd_as_ctrl: true,

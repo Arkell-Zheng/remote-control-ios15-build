@@ -43,7 +43,6 @@ pub struct Snap {
     pub lock: bool,
     pub awake: bool,
     pub wake_display_on_connect: bool,
-    pub allow_remote_unlock: bool,
     pub language: crate::i18n::LangPref,
     pub theme: crate::theme::ThemePref,
     pub theme_axes: crate::theme::ThemeAxes,
@@ -264,7 +263,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let width = match f[0] {
-            "me" | "code" => 4, "settings" => 18, "dev" => 15, "batch" | "relay" => 5,
+            "me" | "code" => 4, "settings" => 17, "dev" => 15, "batch" | "relay" => 5,
             "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" => 2,
             "files-supported" | "files-active" | "file-text" => 1,
             "vdriver" => 6, "vdisp" => 12,
@@ -304,7 +303,6 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                 s.file_save_dir = g(14);
                 s.relay_primary = on(15);
                 s.wake_display_on_connect = on(16);
-                s.allow_remote_unlock = on(17);
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: f[4].parse().ok() }),
             "files-active" => s.files_active = true,
@@ -2701,14 +2699,14 @@ mod tests {
         for primary in [false, true] {
             for wake in [false, true] {
                 for state in ["home", "pdown", "wait", "fail"] {
-                    let snap = parse(&format!("{row}\t{}\t{}\t0\nrelay\thttps://a.test/\t{state}\t\t\n", primary as u8, wake as u8));
+                    let snap = parse(&format!("{row}\t{}\t{}\nrelay\thttps://a.test/\t{state}\t\t\n", primary as u8, wake as u8));
                     assert_eq!(snap.file_save_dir, "folder");
                     assert!(snap.fleet_mode && !snap.awake);
                     assert_eq!((snap.relay_primary, snap.wake_display_on_connect), (primary, wake));
                 }
             }
         }
-        for suffix in ["", "\t0", "\t0\t1", "\t0\t1\t0\textra"] {
+        for suffix in ["", "\t0", "\t0\t1\textra"] {
             assert!(parse_snap(&format!("{row}{suffix}")).is_err());
         }
     }

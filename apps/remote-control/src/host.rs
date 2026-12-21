@@ -393,7 +393,6 @@ pub async fn session(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
-    allow_remote_unlock: bool,
     floor: crate::cc::Floor,
     #[cfg(windows)] startup: pipeline::StartupTiming,
 ) -> Result<()> {
@@ -413,7 +412,6 @@ pub async fn session(
         vdisplay.clone(),
         privacy.clone(),
         allow_privacy,
-        allow_remote_unlock,
         floor,
         &mut disconnect_grace,
         &mut cancelled_prepare,
@@ -614,7 +612,6 @@ async fn stream(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
-    allow_remote_unlock: bool,
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
@@ -630,7 +627,7 @@ async fn stream(
     let private_grant = hello.private_grant.as_deref();
     let read_only = vdisp_hello.read_only;
     let allow_privacy = shared_services && allow_privacy && !read_only;
-    let can_unlock = cfg!(windows) && service && allow_privacy && allow_remote_unlock;
+    let can_unlock = cfg!(windows) && service && allow_privacy;
     let sh = Arc::new(PipeShared {
         #[cfg(windows)]
         read_only,

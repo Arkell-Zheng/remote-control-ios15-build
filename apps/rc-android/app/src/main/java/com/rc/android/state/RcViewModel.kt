@@ -2931,7 +2931,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (!ok) {
             val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
             val msg = when (reason) {
-                2 -> if (en) "Remote auto-unlock is disabled on host" else "被控端未开启允许远程自动解锁"
+                2 -> if (en) "Host does not support remote auto-unlock (requires background service)" else "被控端不支持远程自动解锁（需安装后台服务）"
                 3 -> if (en) "Unlock rate-limited, try again shortly" else "解锁尝试过于频繁，请稍后重试"
                 4 -> if (en) "Lock screen did not respond in time" else "等待锁屏输入框超时"
                 5 -> if (en) "Unlock failed — check your PIN or password" else "自动解锁未成功，请核对 PIN 或密码"
