@@ -193,7 +193,7 @@ impl Shared {
         let live = peer.and_then(|p| p.conn.as_ref())
             .filter(|c| c.close_reason().is_none()).and_then(net::direct_addr);
         let lan = peer.and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         let live = live.filter(|a| !a.ip().to_canonical().is_loopback());
         if live.is_some() || lan.is_some() {
             addrs = net::merge_live_addrs(live, lan, &addrs);

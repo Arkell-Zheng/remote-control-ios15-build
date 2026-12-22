@@ -302,11 +302,11 @@ pub fn run(
             Ok(())
         };
         let now = Instant::now();
+        if now >= next_saver_check {
+            screen_active(&conn, root)?;
+            next_saver_check = now + Duration::from_millis(500);
+        }
         if now >= next_frame {
-            if now >= next_saver_check {
-                screen_active(&conn, root)?;
-                next_saver_check = now + Duration::from_millis(500);
-            }
             guard(&input)?;
             if cursor_dirty.replace(false) {
                 cursor.refresh_shape(&conn);

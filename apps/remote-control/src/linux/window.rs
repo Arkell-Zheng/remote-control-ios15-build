@@ -846,7 +846,9 @@ pub fn this_window() -> isize {
 pub fn track_detached(display: String, child: Child, pipe: Pipe) {
     let mut map = DETACHED_CHILDREN.lock().unwrap();
     map.retain(|_, entry| entry.child.try_wait().ok().flatten().is_none());
-    map.insert(display, TrackedChild { child, _pipe: pipe, shown: false, failed: false });
+    // Only private pop-outs wait on READY_LISTENER (`this_window() != 0`);
+    // ordinary pop-outs don't report readiness back and should not stay "Opening".
+    map.insert(display, TrackedChild { child, _pipe: pipe, shown: this_window() == 0, failed: false });
 }
 
 pub fn tracked_child(display: &str) -> Option<u32> {
@@ -2099,6 +2101,7 @@ struct ActiveViewer {
     local_cursor_visible: bool,
     chrome_buttons: u8,
     remote_buttons: u8,
+    local_keys: std::collections::HashSet<PhysicalKey>,
     touch: Option<(u64, TouchTarget)>,
     rel_rem: (f64, f64),
     esc_down_at: Option<Instant>,
@@ -2187,6 +2190,7 @@ impl ViewerApp {
             local_cursor_visible: true,
             chrome_buttons: 0,
             remote_buttons: 0,
+            local_keys: std::collections::HashSet::new(),
             touch: None,
             rel_rem: (0.0, 0.0),
             esc_down_at: None,
@@ -2538,10 +2542,10 @@ impl ActiveViewer {
         let pos = (touch.location.x, touch.location.y);
         if touch.phase == TouchPhase::Started {
             if self.touch.is_some() { return false; }
-            let target = if self.touch_resize(pos) {
-                TouchTarget::Ignored
-            } else if self.chrome_at(pos) {
+            let target = if self.chrome_at(pos) {
                 TouchTarget::Chrome
+            } else if self.touch_resize(pos) {
+                TouchTarget::Ignored
             } else if !self.game_mouse && self.chrome_buttons == 0
                 && self.remote_buttons & mouse_button_bit(MouseButton::Left) == 0
                 && self.canvas_button(MouseButton::Left, true, Some(pos))
@@ -2964,10 +2968,26 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                 }
             }
             WindowEvent::KeyboardInput { event: ref key_ev, is_synthetic: false, .. } => {
-                v.handle_key(key_ev, el);
+                let down = key_ev.state == ElementState::Pressed;
+                let local_focus = v.ctx.egui_wants_keyboard_input();
+                let owned_release = !down && v.local_keys.remove(&key_ev.physical_key);
+                if local_focus || owned_release {
+                    if down {
+                        v.local_keys.insert(key_ev.physical_key);
+                    }
+                    if v.egui_state.on_window_event(&v.window, &event).repaint {
+                        v.window.request_redraw();
+                    }
+                } else {
+                    v.handle_key(key_ev, el);
+                }
             }
-            WindowEvent::Ime(Ime::Commit(ref text)) => {
-                if captured() && !text.is_empty() {
+            WindowEvent::Ime(ref ime) => {
+                if v.ctx.egui_wants_keyboard_input() {
+                    if v.egui_state.on_window_event(&v.window, &event).repaint {
+                        v.window.request_redraw();
+                    }
+                } else if let Ime::Commit(text) = ime && captured() && !text.is_empty() {
                     send_input(Msg::TextInput { text: text.clone() });
                 }
             }

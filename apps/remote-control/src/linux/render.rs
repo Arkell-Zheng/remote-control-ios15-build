@@ -18,7 +18,7 @@ use std::{
 use anyhow::Result;
 use tokio::sync::watch;
 
-use super::{Shared, maybe_request_key, note_first_present, require_h264};
+use super::{Shared, maybe_request_key, note_first_present, require_h264, send_rx_event};
 use crate::{
     codec::{Decoder, Picture, PixelFormat},
     cursor::CursorImage,
@@ -456,6 +456,10 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
         let mut newest: Option<(Picture, Delivered)> = None;
         for f in batch.drain(..) {
             if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0) {
+                if f.header.key && f.epoch > 0 {
+                    last_key_req = Some(Instant::now());
+                    send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
+                }
                 continue;
             }
             let t0 = Instant::now();
@@ -483,6 +487,9 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
             match decoded {
                 Ok(Some(pic)) => {
                     dstate.note_decode_ok();
+                    if f.header.key {
+                        send_rx_event(sh, rc_viewer::video_rx::RxEvent::KeyDecoded { epoch: f.epoch, frame: f.frame });
+                    }
                     crate::trace::mark(f.frame, "decoded", None);
                     let mut rs = sh.render.lock().unwrap();
                     rs.decoded += 1;
@@ -497,7 +504,12 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
                     if was_hw || !dstate.prefer_software {
                         dstate.note_hw_err(&sh.caps);
                     }
-                    maybe_request_key(sh, &mut last_key_req, Instant::now());
+                    if f.header.key && f.epoch > 0 {
+                        last_key_req = Some(Instant::now());
+                        send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
+                    } else {
+                        maybe_request_key(sh, &mut last_key_req, Instant::now());
+                    }
                 }
             }
         }

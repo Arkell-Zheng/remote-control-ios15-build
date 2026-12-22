@@ -215,19 +215,23 @@ impl Video {
             };
             self.target_fps.store(pace_fps, Ordering::Relaxed);
             // Only a usable key of this format and generation can cover a
-            // duplicate request. Keep a required key pending across Plan::Skip.
-            if self.key.swap(false, Ordering::AcqRel)
-                && keyed_generation == Some(generation) && !self.tx.key_frame_queued()
-            {
-                keyed_generation = None;
-            }
-            let force_key = keyed_generation != Some(generation);
+            // duplicate request. Keep self.key set until tx.plan() grants the
+            // encode slot, because recovery keyframes check want_key inside plan().
+            let want_key = self.key.load(Ordering::Acquire);
+            let force_key = keyed_generation != Some(generation)
+                || (want_key && !self.tx.key_frame_queued());
             if !force_key
                 && started.duration_since(last).as_micros() + 750 < 1_000_000 / u128::from(pace_fps)
             {
                 continue;
             }
             let Plan::Encode { chosen } = self.tx.plan() else { continue };
+            if self.key.swap(false, Ordering::AcqRel)
+                && keyed_generation == Some(generation) && !self.tx.key_frame_queued()
+            {
+                keyed_generation = None;
+            }
+            let force_key = keyed_generation != Some(generation);
             let (_, mut encoder) = stream.take().expect("configured above");
             let chosen = chosen.min(limit);
             let backend = encoder.backend();
@@ -344,10 +348,10 @@ mod tests {
         use super::super::{Access, Display, handle, tests::{test_channels, test_pair}};
         use rc_stream::wire::ShardHeader;
         let config = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(crate::net::SEND_BUFFER).build();
-        let (_host, _peer, local, remote) = test_pair(config, Default::default()).await?;
+        let (host, _peer, local, remote) = test_pair(config, Default::default()).await?;
         let (ch, _input) = test_channels();
         let settings = ch.quality.subscribe();
-        let tx = VideoTx::start(local, 60, 20e6, ch.key.clone(), ch.output.clone());
+        let tx = VideoTx::start(local.clone(), 60, 20e6, ch.key.clone(), ch.output.clone());
         let (response, _messages) = mpsc::channel(8);
         let video = Video { caps: crate::proto::CAN_HEVC, target_fps: Arc::new(AtomicU32::new(60)),
             tx: tx.clone(), key: ch.key.clone(), key_wake: ch.key_wake.clone(), ready: ch.ready.clone(), output: ch.output.clone(), response };
@@ -357,7 +361,7 @@ mod tests {
         for n in 0..3 {
             if n > 0 {
                 handle(Msg::SetCodec { hevc: n == 2, yuv444: false, epoch: if n == 1 { 2 } else { 1 } },
-                    &access, &ch, &tx, &mut None).await?;
+                    &access, &host, &local, &ch, &tx, &mut None).await?;
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
             frames.send(Frame { width: 640, height: 360, stride: 2560, bgra: vec![0; 640*360*4] }).await?;

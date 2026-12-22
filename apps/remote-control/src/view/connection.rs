@@ -173,12 +173,12 @@ impl Link {
         self.relays.public = allow_public;
 
         // A previous plugin generation's local port is never a fallback.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.addrs.retain(|a| !a.ip().to_canonical().is_loopback());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let (ephemeral, ordinary): (Vec<_>, Vec<_>) = plan.addrs.into_iter()
             .partition(|a| a.ip().to_canonical().is_loopback());
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let (ephemeral, ordinary) = (Vec::<SocketAddr>::new(), plan.addrs);
         if !ordinary.is_empty() {
             let max_addrs = 8usize.max(ordinary.len());
@@ -1006,7 +1006,7 @@ mod tests {
         assert_eq!(link.relays.theirs, link.via);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn easytier_fresh_and_stale_local_ports_never_evict_an_existing_vpn() {
         let mut link = cli_link(&["--proof-stdin"]);
