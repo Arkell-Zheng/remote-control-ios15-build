@@ -150,6 +150,7 @@ final class AppModel: ObservableObject {
 
     let modelName: String
     let bridge = RcBridge.shared
+    let gamepads: GamepadController
     private let audioPlayer = AudioPlayer()
     private var playingAudio = false
     private let pictureInPicture = PictureInPictureCoordinator()
@@ -236,6 +237,7 @@ final class AppModel: ObservableObject {
     @MainActor
     init() {
         networkMonitor = NetworkMonitor()
+        gamepads = GamepadController()
         modelName = DeviceModelName.resolveDefaultName(
             systemDeviceName: UIDevice.current.name,
             hardwareIdentifier: NetEnvCollector.hardwareModel(),
@@ -2468,7 +2470,13 @@ final class AppModel: ObservableObject {
         guard sessionIsAlive else { return }
         let previous = autoImePolicy.activeField
         let action = autoImePolicy.onTarget(seq: seq, field: field, enabled: feedbackPrefs.tapTextAutoIme)
-        if (seq == 0 && field == 0) || (previous != 0 && previous != autoImePolicy.activeField) { retireDirectIme() }
+        if seq == 0 && field == 0 {
+            // A manual route takeover keeps the same session token and may skip connecting.
+            // The new stream must advertise touch and driver status again.
+            resetHostInputCapabilities()
+        } else if previous != 0 && previous != autoImePolicy.activeField {
+            retireDirectIme()
+        }
         if action != .none {
             onAutoImeAction(action)
         }

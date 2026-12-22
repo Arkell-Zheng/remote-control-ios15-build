@@ -97,6 +97,7 @@ targets:
       - path: RemoteControlTests
       - path: RemoteControl/Logic
       - path: RemoteControl/Session/KeyBarTopRowLayout.swift
+      - path: RemoteControl/Session/DraftTextField.swift
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES

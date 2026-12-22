@@ -2,12 +2,13 @@ import GameController
 import UIKit
 import Combine
 
-/// Owned by the fullscreen view. Device presence stays visible while the options sheet is open,
+/// One owner across fullscreen transitions. Device presence stays visible in the options sheet,
 /// but only a live, foreground session can own the event handlers or receive rumble.
 @MainActor
 final class GamepadController: NSObject, ObservableObject {
     @Published private(set) var names: [String] = []
     private weak var model: AppModel?
+    private var owner: UUID?
     private var token: UInt64?
     private var slots = GamepadSlots<ObjectIdentifier>()
     private var devices: [UInt8: GCController] = [:]
@@ -26,13 +27,17 @@ final class GamepadController: NSObject, ObservableObject {
         center.addObserver(self, selector: #selector(suspendInput), name: UIApplication.willResignActiveNotification, object: nil)
     }
 
-    func attach(_ model: AppModel) {
+    func attach(_ model: AppModel, owner: UUID) {
+        self.owner = owner
         self.model = model
         refresh()
     }
 
-    func detach() {
+    func detach(owner: UUID) {
+        // A fading SessionView can disappear after its replacement already attached.
+        guard owner == self.owner else { return }
         suspendInput()
+        self.owner = nil
         model = nil
     }
 

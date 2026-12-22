@@ -13,7 +13,7 @@ private struct TopControlsBottomKey: PreferenceKey {
 struct SessionView: View {
     @ObservedObject var model: AppModel
     @StateObject private var screen = ScreenController()
-    @StateObject private var gamepads = GamepadController()
+    private var gamepads: GamepadController { model.gamepads }
     @StateObject private var modifiers = KeyModifiers()
     @State private var keyBarOpen = false
     @State private var keyBarSystemKeyboard = false
@@ -147,7 +147,7 @@ struct SessionView: View {
         .defersSystemGestures(on: .all)
         .onAppear {
             modifiers.model = model
-            gamepads.attach(model)
+            gamepads.attach(model, owner: hooksOwner)
             model.installInputHooks(
                 owner: hooksOwner,
                 releasedAll: { [weak m = modifiers, weak pads = gamepads] in
@@ -167,7 +167,7 @@ struct SessionView: View {
             dimWork?.cancel()
             dimWork = nil
             modifiers.releaseAll()
-            gamepads.detach()
+            gamepads.detach(owner: hooksOwner)
             model.removeInputHooks(owner: hooksOwner)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in

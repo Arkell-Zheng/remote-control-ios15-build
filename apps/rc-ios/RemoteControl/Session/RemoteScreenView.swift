@@ -881,7 +881,11 @@ final class RemoteScreenView: UIView {
 
     // MARK: - Native touch
 
+    private var nativeHold: DispatchWorkItem?
+
     private func cancelNativeFingers() {
+        nativeHold?.cancel()
+        nativeHold = nil
         if nativeFingers.cancelAll() {
             bridge.touchFrame([], sessionToken: nativeToken)
         }
@@ -900,11 +904,28 @@ final class RemoteScreenView: UIView {
             guard phase != .down || frame.contains(point), let norm = toStream(point) else { return nil }
             return (ObjectIdentifier(touch), norm)
         }
+        if phase == .up, let final = nativeFingers.finalMove(points) {
+            bridge.touchFrame(final, sessionToken: nativeToken)
+        }
         guard let contacts = nativeFingers.update(points, phase: phase) else { return }
+        if !nativeFingers.holding {
+            nativeHold?.cancel()
+            nativeHold = nil
+        }
         if phase == .down {
             nativeToken = model.sessionGeneration
             model.retireDirectIme()
             if let first = contacts.first { lastTapNorm = first.point }
+            if nativeFingers.holding {
+                let token = nativeToken
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.nativeFingers.holding, self.nativeToken == token,
+                          self.model?.matchesSessionToken(token) == true, self.canSendInput else { return }
+                    self.onHoldBuzz()
+                }
+                nativeHold = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(580), execute: work)
+            }
         }
         bridge.touchFrame(contacts, sessionToken: nativeToken)
         if nativeFingers.isEmpty {

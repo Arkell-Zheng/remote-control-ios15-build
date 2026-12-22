@@ -21,6 +21,36 @@ final class Phase2InputTests: XCTestCase {
         XCTAssertTrue(fingers.isEmpty)
     }
 
+    func testFinalMovementPrecedesSimultaneousLiftsAndPreservesOtherContacts() throws {
+        var fingers = NativeTouchFrame<Int>()
+        let p = CGPoint.zero, end = CGPoint(x: 0.6, y: 0.8)
+        _ = fingers.update([(1, p), (3, p), (5, p)], phase: .down)
+        let ends = [(5, end), (1, end)]
+        let preflight = try XCTUnwrap(fingers.finalMove(ends))
+        XCTAssertEqual(preflight.map(\.phase), [.move, .move, .move])
+        XCTAssertEqual(preflight.map(\.point), [end, p, end])
+        XCTAssertNil(fingers.finalMove(ends))
+        let lifted = try XCTUnwrap(fingers.update(ends, phase: .up))
+        XCTAssertEqual(lifted.map(\.phase), [.up, .move, .up])
+        XCTAssertNil(fingers.finalMove([(1, p)]))
+    }
+
+    func testNativeHoldRejectsJitterUntilMovementOrSecondFinger() throws {
+        var fingers = NativeTouchFrame<Int>()
+        let start = CGPoint(x: 0.4, y: 0.5)
+        _ = fingers.update([(1, start)], phase: .down)
+        let jitter = [(1, CGPoint(x: 0.402, y: 0.5))]
+        XCTAssertEqual(fingers.update(jitter, phase: .move)?.first?.point, start)
+        XCTAssertTrue(fingers.holding)
+        XCTAssertNil(fingers.finalMove(jitter))
+        XCTAssertNotNil(fingers.finalMove([(1, CGPoint(x: 0.41, y: 0.5))]))
+        XCTAssertFalse(fingers.holding)
+        _ = fingers.cancelAll()
+        _ = fingers.update([(2, start)], phase: .down)
+        _ = fingers.update([(3, start)], phase: .down)
+        XCTAssertFalse(fingers.holding)
+    }
+
     func testNativeTouchLimitsAndStaleEvents() throws {
         var fingers = NativeTouchFrame<Int>()
         let p = CGPoint.zero
@@ -39,7 +69,7 @@ final class Phase2InputTests: XCTestCase {
         let size = CGSize(width: 100, height: 100), stream = CGSize(width: 200, height: 100)
         let pan = CGPoint(x: 10, y: 0)
         let frame = try XCTUnwrap(ViewMapping.videoFrame(container: size, stream: stream, scale: 1, pan: .zero))
-        XCTAssertFalse(frame.contains(.zero))
+        XCTAssertFalse(frame.contains(CGPoint.zero))
         XCTAssertEqual(ViewMapping.screenToStream(CGPoint(x: 60, y: 50), container: size, stream: stream, scale: 2, pan: pan), CGPoint(x: 0.5, y: 0.5))
         XCTAssertEqual(ViewMapping.screenToStream(CGPoint(x: 200, y: -20), container: size, stream: stream, scale: 2, pan: pan), CGPoint(x: 1, y: 0))
     }
