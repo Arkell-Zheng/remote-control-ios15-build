@@ -39,6 +39,11 @@ pub struct PathCandidate {
     pub alive: bool,
     pub verified: bool,
     pub rtt: Duration,
+    /// Non-zero key grouping addresses that share the same physical route
+    /// (e.g. multiple IPv6 privacy addresses in the same `/64`). Same-group
+    /// siblings remain eligible for dead-path failover, but are skipped for
+    /// `active_undersupplied` load trials.
+    pub route_group: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,7 +224,6 @@ pub struct PathReferee {
     demand: ActiveDemand,
     backoffs: HashMap<u32, BackoffState>,
     last_candidate_ids: Vec<u32>,
-    has_seen_candidates: bool,
 }
 
 impl PathReferee {
@@ -234,7 +238,6 @@ impl PathReferee {
             demand: ActiveDemand { demanded_bps: 0, active: false },
             backoffs: HashMap::new(),
             last_candidate_ids: Vec::new(),
-            has_seen_candidates: false,
         }
     }
 
@@ -330,10 +333,9 @@ impl PathReferee {
             .map(|c| c.id)
             .collect();
         verified_ids.sort_unstable();
-        if self.has_seen_candidates && verified_ids != self.last_candidate_ids {
-            self.backoffs.clear();
+        if verified_ids != self.last_candidate_ids {
+            self.backoffs.retain(|id, _| verified_ids.binary_search(id).is_ok());
         }
-        self.has_seen_candidates = true;
         self.last_candidate_ids = verified_ids;
 
         if let Some(pf) = self.pending_failover {
@@ -390,7 +392,9 @@ impl PathReferee {
             return self.maybe_decide_trial(now);
         }
 
-        let active_tier = active_cand.expect("checked alive").tier;
+        let active_cand = active_cand.expect("checked alive");
+        let active_tier = active_cand.tier;
+        let active_route_group = active_cand.route_group;
         // Host pauses video while on PublicRelay (setting demand_active = false), and even with
         // active demand we should leave PublicRelay as soon as any verified non-PublicRelay path exists.
         if active_tier == PathTier::PublicRelay {
@@ -435,6 +439,7 @@ impl PathReferee {
                         && c.alive
                         && c.verified
                         && c.tier != PathTier::PublicRelay
+                        && (active_route_group == 0 || c.route_group != active_route_group)
                         && !self.in_backoff(c.id, now)
                 })
                 .min_by_key(|c| (c.tier, c.rtt, c.id));
@@ -598,6 +603,23 @@ pub fn initial_path_id(conn: &iroh::endpoint::Connection) -> u32 {
         .map_or(0, |p| path_id_u32(p.id()))
 }
 
+fn route_group_for_addr(addr: &iroh::TransportAddr) -> u64 {
+    match addr {
+        iroh::TransportAddr::Ip(sa) => match sa.ip() {
+            std::net::IpAddr::V6(v6) => {
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&v6.octets()[..8]);
+                // Group only IPv6 privacy/temporary aliases sharing the same /64 and UDP port
+                // (same host socket); distinct ports or IPv4 mappings stay ungrouped (0).
+                let key = u64::from_be_bytes(prefix) ^ u64::from(sa.port()).rotate_left(17);
+                key.max(1)
+            }
+            std::net::IpAddr::V4(_) => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Snapshots open paths on `conn` into [`PathCandidate`] entries for [`PathReferee`].
 pub fn candidates_from_conn(
     conn: &iroh::endpoint::Connection,
@@ -633,6 +655,7 @@ pub fn candidates_from_conn(
                 alive: true,
                 verified: p.is_selected() || stats.cwnd > 0,
                 rtt: stats.rtt,
+                route_group: route_group_for_addr(p.remote_addr()),
             }
         })
         .collect()
@@ -649,6 +672,7 @@ mod tests {
             alive,
             verified,
             rtt: Duration::from_millis(rtt_ms),
+            route_group: 0,
         }
     }
 
@@ -831,10 +855,68 @@ mod tests {
             cand(2, PathTier::Direct, true, true, 20),
             cand(3, PathTier::OwnRelay, true, true, 40),
         ];
+        // Adding an unrelated candidate must not wipe path 2's backoff; the newly appeared path 3 is tried instead.
         assert!(matches!(
             r.tick(t1 + Duration::from_secs(9), &expanded, demand),
-            RefereeDecision::StartTrial { path_id: 2, .. }
+            RefereeDecision::StartTrial { path_id: 3, .. }
         ));
+    }
+
+    #[test]
+    fn same_route_group_skipped_for_undersupply_but_allowed_for_dead_failover() {
+        let t0 = Instant::now();
+        let mut r = PathReferee::new(11);
+        let group = 0x240e_03a8_4cbc_3210u64;
+        let p11 = PathCandidate { route_group: group, ..cand(11, PathTier::Direct, true, true, 40) };
+        let p12 = PathCandidate { route_group: group, ..cand(12, PathTier::Direct, true, true, 38) };
+        let demand = ActiveDemand { demanded_bps: 8_000_000, active: true };
+
+        r.update_demand(demand);
+        r.tick(t0, &[p11, p12], demand);
+        r.on_delivery(t0 + Duration::from_millis(500), snap(0, 1_000_000, 1000, true));
+        // Undersupplied active path must NOT trial a sibling IPv6 address in the same /64.
+        assert_eq!(r.tick(t0 + Duration::from_secs(1), &[p11, p12], demand), RefereeDecision::Keep);
+
+        // When a lower-RTT same-group sibling and a higher-RTT different-group path are
+        // both present on the same tick, undersupply must skip the sibling and trial the
+        // independent path.
+        let p13 = PathCandidate {
+            route_group: 0x2409_8924_505b_1891u64,
+            ..cand(13, PathTier::Direct, true, true, 65)
+        };
+        assert_eq!(
+            r.tick(t0 + Duration::from_millis(1200), &[p11, p12, p13], demand),
+            RefereeDecision::StartTrial {
+                epoch: 1,
+                path_id: 13,
+                reason: "active_undersupplied",
+            }
+        );
+
+        // If active path dies, same-group sibling IS still eligible for failover.
+        let p11_dead = PathCandidate { alive: false, ..p11 };
+        assert_eq!(
+            r.tick(t0 + Duration::from_secs(2), &[p11_dead, p12], demand),
+            RefereeDecision::Failover {
+                epoch: 2,
+                path_id: 12,
+                reason: "active_dead",
+            }
+        );
+    }
+
+    #[test]
+    fn route_group_groups_same_ipv6_slash64_and_port_only() {
+        let a1 = iroh::TransportAddr::Ip("[240e:3a8:4cbc:3210::b5f]:47820".parse().unwrap());
+        let a2 = iroh::TransportAddr::Ip("[240e:3a8:4cbc:3210:802b:32c9:37f:553f]:47820".parse().unwrap());
+        let a_diff_port = iroh::TransportAddr::Ip("[240e:3a8:4cbc:3210::b5f]:47821".parse().unwrap());
+        let b = iroh::TransportAddr::Ip("[2409:8924:505b:1891::1]:47820".parse().unwrap());
+        let v4 = iroh::TransportAddr::Ip("114.220.99.22:47820".parse().unwrap());
+        assert_eq!(route_group_for_addr(&a1), route_group_for_addr(&a2));
+        assert_ne!(route_group_for_addr(&a1), 0);
+        assert_ne!(route_group_for_addr(&a1), route_group_for_addr(&a_diff_port));
+        assert_ne!(route_group_for_addr(&a1), route_group_for_addr(&b));
+        assert_eq!(route_group_for_addr(&v4), 0);
     }
 
     #[test]
