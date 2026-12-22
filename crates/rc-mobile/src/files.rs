@@ -634,7 +634,7 @@ fn denied(err: &anyhow::Error) -> bool {
 }
 
 fn check_space(dir: &Path, total: u64) -> Result<()> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
     {
         use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
         let path = CString::new(dir.as_os_str().as_bytes())?;
@@ -646,7 +646,7 @@ fn check_space(dir: &Path, total: u64) -> Result<()> {
         let free = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
         ensure!(free >= total, tr("本机剩余空间不足", "not enough free space locally"));
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
     let _ = (dir, total);
     Ok(())
 }
@@ -676,8 +676,8 @@ impl Part {
         let ext = path.extension().map(|ext| format!(".{}", ext.to_string_lossy())).unwrap_or_default();
         let mut candidate = path.to_owned();
         for n in 1..=10_000 {
-            // Android app sandboxes deny hard links; publish without overwriting on every platform.
-            #[cfg(target_os = "android")]
+            // Android & HarmonyOS app sandboxes deny hard links; publish without overwriting on every platform.
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             let published = {
                 use std::{ffi::CString, os::unix::ffi::OsStrExt};
                 let from = CString::new(self.0.as_os_str().as_bytes())?;
@@ -688,7 +688,7 @@ impl Part {
                 };
                 if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
             };
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             let published = std::fs::hard_link(&self.0, &candidate);
             match published {
                 Ok(()) => {

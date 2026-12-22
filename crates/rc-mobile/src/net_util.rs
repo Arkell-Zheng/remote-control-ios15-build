@@ -57,7 +57,7 @@ pub fn is_lan_iface_name(name: &str) -> bool {
     }
     const EXCLUDE_PREFIXES: &[&str] = &[
         "rmnet", "r_rmnet", "ccmni", "pdp", "wwan", "seth_lte", "clat", "v4-",
-        "tun", "tap", "ppp", "wg", "tailscale", "dummy", "epdg", "ims",
+        "tun", "tap", "ppp", "wg", "tailscale", "dummy", "epdg", "ims", "anco",
     ];
     !EXCLUDE_PREFIXES.iter().any(|p| low.starts_with(p))
 }
@@ -75,49 +75,68 @@ pub fn v4_broadcast(ip: Ipv4Addr, prefix: u8) -> Option<Ipv4Addr> {
 /// Enumerated directly via Bionic `getifaddrs()` on Android so tethered AP interfaces (`ap0`,
 /// `swlan0`, `wlan1`, `rndis0`) and Wi-Fi beneath a VPN are always visible even though
 /// `ConnectivityManager.activeNetwork` omits them and fires no callback when hotspot toggles.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub fn local_lan_v4_ifaces() -> Vec<(Ipv4Addr, u8, Ipv4Addr)> {
     use std::ffi::CStr;
     let mut out = Vec::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `getifaddrs` writes a valid linked list pointer on success (return 0),
     // which we always release with `freeifaddrs` before returning.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
-        return out;
+    if unsafe { libc::getifaddrs(&mut head) } == 0 && !head.is_null() {
+        let mut cur = head;
+        while !cur.is_null() {
+            // SAFETY: `cur` walks the linked list allocated by `getifaddrs` until null.
+            let ifa = unsafe { &*cur };
+            cur = ifa.ifa_next;
+            if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+                continue;
+            }
+            let flags = ifa.ifa_flags as i32;
+            if flags != 0
+                && ((flags & libc::IFF_UP) == 0
+                    || (flags & libc::IFF_LOOPBACK) != 0
+                    || (flags & libc::IFF_POINTOPOINT) != 0)
+            {
+                continue;
+            }
+            // SAFETY: non-null `ifa_name` is a NUL-terminated C string from `getifaddrs`.
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+            if !is_lan_iface_name(&name) {
+                continue;
+            }
+            // SAFETY: `ifa_addr` and `ifa_netmask` are checked non-null and verified `AF_INET`.
+            let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+            let mask_family = unsafe { (*ifa.ifa_netmask).sa_family as i32 };
+            if family != libc::AF_INET || (mask_family != libc::AF_INET && mask_family != libc::AF_UNSPEC) {
+                continue;
+            }
+            let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+            let msin = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let mask = u32::from_be(msin.sin_addr.s_addr);
+            let prefix = mask.leading_ones() as u8;
+            if !ip.is_private() || !(16..=30).contains(&prefix) {
+                continue;
+            }
+            if let Some(bcast) = v4_broadcast(ip, prefix) {
+                let item = (ip, prefix, bcast);
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+        // SAFETY: `head` came from a successful `getifaddrs` call.
+        unsafe { libc::freeifaddrs(head) };
     }
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` walks the linked list allocated by `getifaddrs` until null.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
-            continue;
-        }
-        let flags = ifa.ifa_flags as i32;
-        if flags != 0
-            && ((flags & libc::IFF_UP) == 0
-                || (flags & libc::IFF_LOOPBACK) != 0
-                || (flags & libc::IFF_POINTOPOINT) != 0)
-        {
-            continue;
-        }
-        // SAFETY: non-null `ifa_name` is a NUL-terminated C string from `getifaddrs`.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        if !is_lan_iface_name(&name) {
-            continue;
-        }
-        // SAFETY: `ifa_addr` and `ifa_netmask` are checked non-null and verified `AF_INET`.
-        let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
-        let mask_family = unsafe { (*ifa.ifa_netmask).sa_family as i32 };
-        if family != libc::AF_INET || mask_family != libc::AF_INET {
-            continue;
-        }
-        let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-        let msin = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
-        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-        let mask = u32::from_be(msin.sin_addr.s_addr);
-        let prefix = mask.leading_ones() as u8;
+    // Fallback/supplement from platform-reported host IPv4 subnets (e.g. HarmonyOS
+    // where SELinux can block AF_NETLINK inside musl getifaddrs).
+    let reported = LOCAL_V4_SUBNETS.lock().unwrap().clone();
+    for (ip, prefix) in reported {
         if !ip.is_private() || !(16..=30).contains(&prefix) {
+            continue;
+        }
+        let mask = u32::MAX << (32 - prefix);
+        if (u32::from(ip) & !mask) == 0 {
             continue;
         }
         if let Some(bcast) = v4_broadcast(ip, prefix) {
@@ -127,22 +146,64 @@ pub fn local_lan_v4_ifaces() -> Vec<(Ipv4Addr, u8, Ipv4Addr)> {
             }
         }
     }
-    // SAFETY: `head` came from a successful `getifaddrs` call.
-    unsafe { libc::freeifaddrs(head) };
     out
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 pub fn local_lan_v4_ifaces() -> Vec<(Ipv4Addr, u8, Ipv4Addr)> {
     Vec::new()
+}
+
+/// Active system DNS servers reported by HarmonyOS (`connection.getConnectionProperties`).
+/// HarmonyOS app sandboxes lack `/etc/resolv.conf`, so feeding system DNS directly into
+/// `iroh::dns::DnsResolver` avoids falling back to unreachable foreign resolvers.
+static OHOS_DNS_SERVERS: std::sync::Mutex<Vec<IpAddr>> = std::sync::Mutex::new(Vec::new());
+static OHOS_DNS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn ohos_dns_gen() -> u64 {
+    OHOS_DNS_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn set_ohos_dns_servers(servers: Vec<IpAddr>) -> bool {
+    let mut guard = OHOS_DNS_SERVERS.lock().unwrap();
+    if *guard == servers {
+        return false;
+    }
+    *guard = servers;
+    OHOS_DNS_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+fn ohos_dns_resolver() -> Option<iroh::dns::DnsResolver> {
+    let servers = OHOS_DNS_SERVERS.lock().unwrap().clone();
+    if servers.is_empty() {
+        return None;
+    }
+    let mut configs = Vec::with_capacity(servers.len() * 2);
+    for ip in servers {
+        configs.push(iroh::dns::NameserverConfig::udp(ip));
+        configs.push(iroh::dns::NameserverConfig::tcp(ip));
+    }
+    Some(
+        iroh::dns::DnsResolver::builder()
+            .add_nameserver_configs(configs)
+            .build(),
+    )
 }
 
 /// The current network's IPv4 subnets (address, prefix length 16..=30) as
 /// Android reports them, set on every network change.
 static LOCAL_V4_SUBNETS: std::sync::Mutex<Vec<(Ipv4Addr, u8)>> = std::sync::Mutex::new(Vec::new());
 
-pub fn set_local_v4_subnets(subnets: Vec<(Ipv4Addr, u8)>) {
-    *LOCAL_V4_SUBNETS.lock().unwrap() = subnets;
+pub fn set_local_v4_subnets(subnets: Vec<(Ipv4Addr, u8)>) -> bool {
+    let mut guard = LOCAL_V4_SUBNETS.lock().unwrap();
+    if *guard == subnets {
+        return false;
+    }
+    #[cfg(target_env = "ohos")]
+    netwatch::interfaces::set_ohos_local_v4_subnets(subnets.clone());
+    *guard = subnets;
+    true
 }
 
 /// Whether a private address can be on this phone's current network: inside
@@ -218,6 +279,9 @@ pub async fn create_endpoint(
         .ca_tls_config(rc_relay::tls::ca())
         .path_selector(selector())
         .relay_mode(RelayMode::Custom(map));
+    if let Some(resolver) = ohos_dns_resolver() {
+        builder = builder.dns_resolver(resolver);
+    }
     if detoured {
         builder = without_v6(builder);
     }
@@ -242,6 +306,9 @@ pub async fn create_session_endpoint(
         .ca_tls_config(rc_relay::tls::ca())
         .path_selector(selector())
         .relay_mode(RelayMode::Custom(map));
+    if let Some(resolver) = ohos_dns_resolver() {
+        builder = builder.dns_resolver(resolver);
+    }
     if relay_only {
         builder = builder.clear_ip_transports();
     } else if ipv6_detour_async().await.is_some() {

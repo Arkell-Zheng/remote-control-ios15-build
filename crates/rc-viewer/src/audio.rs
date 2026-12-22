@@ -286,7 +286,7 @@ fn pcm24_to_pcm16(bytes: &[u8], ch: usize, rate: u32, gain: &mut f32, target: f3
     n
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub(crate) fn set_thread_nice(nice: i32) {
     unsafe extern "C" { fn setpriority(which: i32, who: u32, prio: i32) -> i32; }
     // PRIO_PROCESS and who=0 select the calling Linux thread. Permission is best-effort.
@@ -307,7 +307,7 @@ pub fn spawn_audio_worker(
     let _ = std::thread::Builder::new()
         .name("rc-audio-worker".into())
         .spawn(move || {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             set_thread_nice(-16);
             run_audio_worker(rx, runtime, stop, cb, on_rate_changed, session_token);
         });

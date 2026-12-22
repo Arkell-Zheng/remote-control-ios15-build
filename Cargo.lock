@@ -4877,6 +4877,7 @@ dependencies = [
  "iroh",
  "iroh-base",
  "libc",
+ "netwatch",
  "rc-audio",
  "rc-ident",
  "rc-net",
@@ -4916,6 +4917,19 @@ dependencies = [
  "rc-proto",
  "reqwest",
  "tokio",
+]
+
+[[package]]
+name = "rc-ohos"
+version = "1.3.6"
+dependencies = [
+ "anyhow",
+ "libc",
+ "rc-mobile",
+ "rc-proto",
+ "rc-viewer",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]

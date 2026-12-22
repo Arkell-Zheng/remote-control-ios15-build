@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "com.rc.harmonyos",
+    "vendor": "Remote Control",
+    "versionCode": 5,
+    "versionName": "0.5.1",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

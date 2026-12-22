@@ -347,10 +347,15 @@ pub fn extract_app_icon_png(hwnd_raw: u64) -> Option<Vec<u8>> {
         }
 
         // 1. Prefer high-res Shell/PE icon from the real executable path.
+        // Skip IShellItemImageFactory for retired self-update suffixes (e.g. .exe.old),
+        // since Windows Shell resolves icons by extension and returns a generic blank page.
         if let Some(exe) = real_window_exe_path(hwnd) {
-            if let Some((rgba, w, h)) = extract_shell_bitmap_rgba(&exe, ICON_FETCH_SIZE) {
-                if let Some(png) = finalize_icon_png(&rgba, w, h, ICON_OUT_SIZE) {
-                    return Some(png);
+            let is_exe = exe.to_ascii_lowercase().ends_with(".exe");
+            if is_exe {
+                if let Some((rgba, w, h)) = extract_shell_bitmap_rgba(&exe, ICON_FETCH_SIZE) {
+                    if let Some(png) = finalize_icon_png(&rgba, w, h, ICON_OUT_SIZE) {
+                        return Some(png);
+                    }
                 }
             }
             if let Some((rgba, w, h)) = extract_pe_hicon_rgba(&exe, ICON_FETCH_SIZE) {
@@ -1250,8 +1255,18 @@ fn real_window_exe_path(hwnd: HWND) -> Option<String> {
 
 fn process_app_key(pid: u32) -> Option<String> {
     let full = process_exe_path(pid)?;
-    let stem = Path::new(&full).file_stem()?.to_string_lossy().to_ascii_lowercase();
-    if stem.is_empty() { None } else { Some(stem) }
+    let file_name = Path::new(&full).file_name()?.to_string_lossy().to_ascii_lowercase();
+    let trimmed = file_name
+        .split_once(".exe.")
+        .map(|(head, _)| head)
+        .or_else(|| file_name.strip_suffix(".exe"))
+        .unwrap_or_else(|| {
+            Path::new(&file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&file_name)
+        });
+    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
 }
 
 fn friendly_app_name(app_key: &str) -> String {

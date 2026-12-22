@@ -6,11 +6,11 @@ use n0_watcher::Watchable;
 use tokio::sync::{mpsc, oneshot};
 
 mod actor;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 mod android;
 #[cfg(bsd)]
 mod bsd;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod linux;
 #[cfg(posix_minimal)]
 mod posix_minimal;
