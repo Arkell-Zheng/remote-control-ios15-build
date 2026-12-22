@@ -457,7 +457,7 @@ pub(super) fn run_connected(
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
                     let _ = writer_tx.send(Some((send, lock_keys.load(Ordering::Acquire))));
-                    dpi.lock().unwrap().connected(&sh.ctrl);
+                    dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
                     if window::privacy_allowed() && !window::detached() {
                         let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
                             on: crate::quality::lock_on_disconnect(),
@@ -995,7 +995,7 @@ pub(super) fn run_connected(
                 if let Some(signal) = &audio_reset { signal.request_reset(); }
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
                 let _ = writer_tx.send(Some((new_send, lock_keys)));
-                dpi.lock().unwrap().connected(&sh.ctrl);
+                dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
                 if window::privacy_allowed() && !window::detached() {
                     let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
                         on: crate::quality::lock_on_disconnect(),

@@ -7,10 +7,14 @@ use std::{
 
 use iroh::endpoint::Connection;
 pub use rc_proto::reorder::Delivered;
-use rc_viewer::video_rx::{self, FramePush, Sample};
+pub use rc_viewer::video_rx::FramePush;
+use rc_viewer::video_rx::{self, Sample};
 use tokio::sync::mpsc;
 
 use crate::proto::Msg;
+
+/// Maximum queued P-frames before dropping and requesting a recovery keyframe.
+const FRAME_QUEUE_CAP: usize = 8;
 
 #[derive(Default)]
 pub struct RxCounters {
@@ -45,6 +49,7 @@ struct FrameQueueState {
     generation: u64,
     first_idr: Option<Instant>,
     frames: Vec<Delivered>,
+    dropped_pframes: u64,
     woken: bool,
     closed: bool,
 }
@@ -56,7 +61,14 @@ impl FrameQueue {
         s.generation = s.generation.checked_add(1).expect("reader generation exhausted");
         s.first_idr = None;
         s.frames.clear();
+        s.dropped_pframes = 0;
         s.generation
+    }
+
+    /// Returns and clears the count of P-frames dropped due to queue overflow.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn take_dropped_pframes(&self) -> u64 {
+        std::mem::take(&mut self.inner.lock().unwrap().dropped_pframes)
     }
 
     /// Original completion time, even if another keyframe superseded the first before rendering.
@@ -64,22 +76,25 @@ impl FrameQueue {
         self.inner.lock().unwrap().first_idr
     }
 
-    pub fn push(&self, f: Delivered) -> bool {
+    pub fn push(&self, f: Delivered) -> FramePush {
         self.push_inner(None, f)
     }
 
-    fn push_inner(&self, generation: Option<u64>, f: Delivered) -> bool {
+    fn push_inner(&self, generation: Option<u64>, f: Delivered) -> FramePush {
         let mut s = self.inner.lock().unwrap();
         if s.closed || generation.is_some_and(|g| g != s.generation) {
-            return false;
+            return FramePush::Closed;
         }
         if f.header.key {
             if !f.data.is_empty() { s.first_idr.get_or_insert(f.complete_at); }
             s.frames.clear();
+        } else if s.frames.len() >= FRAME_QUEUE_CAP {
+            s.dropped_pframes += 1;
+            return FramePush::DroppedPFrame;
         }
         s.frames.push(f);
         self.cv.notify_one();
-        true
+        FramePush::Queued
     }
 
     pub fn wake(&self) {
@@ -154,9 +169,11 @@ async fn run_reader(
         conn,
         ctrl,
         |f| {
-            if !frames.push_inner(Some(generation), f) { return FramePush::Closed; }
-            if let Some(flag) = first.take() { flag.store(true, Ordering::Relaxed); }
-            FramePush::Queued
+            let r = frames.push_inner(Some(generation), f);
+            if matches!(r, FramePush::Queued) {
+                if let Some(flag) = first.take() { flag.store(true, Ordering::Relaxed); }
+            }
+            r
         },
         |d| {
             if let Some(a) = &audio {
@@ -245,10 +262,10 @@ mod tests {
         let q = FrameQueue::default();
         let a = Instant::now();
         let b = a + Duration::from_millis(1);
-        assert!(q.push(mk_frame(0, true)));
+        assert!(matches!(q.push(mk_frame(0, true)), FramePush::Queued));
         assert_eq!(q.first_idr_at(), None);
-        assert!(q.push(idr(1, a)));
-        assert!(q.push(idr(2, b)));
+        assert!(matches!(q.push(idr(1, a)), FramePush::Queued));
+        assert!(matches!(q.push(idr(2, b)), FramePush::Queued));
         assert_eq!(q.first_idr_at(), Some(a));
         let frames = q.take_wait(Duration::ZERO).unwrap();
         assert_eq!(frames.len(), 1);
@@ -260,14 +277,14 @@ mod tests {
         let q = FrameQueue::default();
         let t = Instant::now();
         let old = q.reset_generation();
-        assert!(q.push_inner(Some(old), idr(1, t)));
+        assert!(matches!(q.push_inner(Some(old), idr(1, t)), FramePush::Queued));
         let new = q.reset_generation();
-        assert!(!q.push_inner(Some(old), idr(2, t)));
+        assert!(matches!(q.push_inner(Some(old), idr(2, t)), FramePush::Closed));
         assert_eq!(q.first_idr_at(), None);
         assert!(q.take_wait(Duration::ZERO).unwrap().is_empty());
         let later = t + Duration::from_secs(1);
-        assert!(q.push_inner(Some(new), idr(3, later)));
-        assert!(!q.push_inner(Some(old), idr(4, t)));
+        assert!(matches!(q.push_inner(Some(new), idr(3, later)), FramePush::Queued));
+        assert!(matches!(q.push_inner(Some(old), idr(4, t)), FramePush::Closed));
         assert_eq!(q.first_idr_at(), Some(later));
         assert_eq!(q.take_wait(Duration::ZERO).unwrap()[0].frame, 3);
     }
@@ -275,36 +292,66 @@ mod tests {
     #[test]
     fn frame_queue_clears_superseded_frames_on_keyframe() {
         let q = FrameQueue::default();
-        assert!(q.push(mk_frame(1, true)));
-        assert!(q.push(mk_frame(2, false)));
-        assert!(q.push(mk_frame(3, false)));
+        assert!(matches!(q.push(mk_frame(1, true)), FramePush::Queued));
+        assert!(matches!(q.push(mk_frame(2, false)), FramePush::Queued));
+        assert!(matches!(q.push(mk_frame(3, false)), FramePush::Queued));
         // Keyframe supersedes all older queued frames.
-        assert!(q.push(mk_frame(4, true)));
+        assert!(matches!(q.push(mk_frame(4, true)), FramePush::Queued));
         // Subsequent delta frames stay behind the new keyframe.
-        assert!(q.push(mk_frame(5, false)));
+        assert!(matches!(q.push(mk_frame(5, false)), FramePush::Queued));
 
         let batch = q.take_wait(Duration::ZERO).expect("queue open");
         let ids: Vec<u32> = batch.iter().map(|f| f.frame).collect();
         assert_eq!(ids, vec![4, 5]);
 
         // Pushing P-frames without a keyframe preserves all of them in order.
-        assert!(q.push(mk_frame(6, false)));
-        assert!(q.push(mk_frame(7, false)));
+        assert!(matches!(q.push(mk_frame(6, false)), FramePush::Queued));
+        assert!(matches!(q.push(mk_frame(7, false)), FramePush::Queued));
         let batch = q.take_wait(Duration::ZERO).expect("queue open");
         let ids: Vec<u32> = batch.iter().map(|f| f.frame).collect();
         assert_eq!(ids, vec![6, 7]);
         assert!(q.take_wait(Duration::ZERO).expect("queue open").is_empty());
 
         // Back-to-back keys after a fresh drain retain only the latest.
-        assert!(q.push(mk_frame(8, true)));
-        assert!(q.push(mk_frame(9, true)));
+        assert!(matches!(q.push(mk_frame(8, true)), FramePush::Queued));
+        assert!(matches!(q.push(mk_frame(9, true)), FramePush::Queued));
         let batch = q.take_wait(Duration::ZERO).expect("queue open");
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].frame, 9);
         assert!(batch[0].header.key);
 
         q.close();
-        assert!(!q.push(mk_frame(10, true)));
+        assert!(matches!(q.push(mk_frame(10, true)), FramePush::Closed));
         assert!(q.take_wait(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn frame_queue_drops_pframes_at_cap_and_recovers_on_keyframe() {
+        let q = FrameQueue::default();
+        assert!(matches!(q.push(mk_frame(1, true)), FramePush::Queued));
+        for i in 2..=(FRAME_QUEUE_CAP as u32) {
+            assert!(matches!(q.push(mk_frame(i, false)), FramePush::Queued));
+        }
+        assert!(matches!(q.push(mk_frame(99, false)), FramePush::DroppedPFrame));
+        assert!(matches!(q.push(mk_frame(100, false)), FramePush::DroppedPFrame));
+
+        // A recovery keyframe clears the queued frames, but dropped_pframes stays
+        // observable until the render loop consumes it.
+        assert!(matches!(q.push(mk_frame(101, true)), FramePush::Queued));
+        assert_eq!(q.take_dropped_pframes(), 2);
+        assert_eq!(q.take_dropped_pframes(), 0);
+
+        let batch = q.take_wait(Duration::ZERO).expect("queue open");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].frame, 101);
+        assert!(batch[0].header.key);
+
+        // Generation reset clears any unconsumed dropped_pframes count.
+        for i in 0..FRAME_QUEUE_CAP as u32 {
+            assert!(matches!(q.push(mk_frame(200 + i, false)), FramePush::Queued));
+        }
+        assert!(matches!(q.push(mk_frame(300, false)), FramePush::DroppedPFrame));
+        q.reset_generation();
+        assert_eq!(q.take_dropped_pframes(), 0);
     }
 }

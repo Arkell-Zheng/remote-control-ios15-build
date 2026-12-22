@@ -15,7 +15,7 @@ use std::{
 };
 
 use rc_proto::proto::{
-    UNLOCK_DISABLED, UNLOCK_INVALID, UNLOCK_NOT_LOCKED, UNLOCK_OK, UNLOCK_RATE_LIMITED,
+    UNLOCK_CURTAIN_TIMEOUT, UNLOCK_DISABLED, UNLOCK_INVALID, UNLOCK_NOT_LOCKED, UNLOCK_OK, UNLOCK_RATE_LIMITED,
     UNLOCK_STILL_LOCKED,
 };
 
@@ -156,6 +156,18 @@ pub fn on_unlocked() {
     global_limiter().lock().unwrap().on_unlocked();
 }
 
+fn pre_unlock_result(state: crate::desktop::LockState) -> Option<(bool, u8)> {
+    use crate::desktop::LockState;
+    match state {
+        LockState::Locked => None,
+        LockState::Unlocked => {
+            on_unlocked();
+            Some((true, UNLOCK_NOT_LOCKED))
+        }
+        LockState::Unknown => Some((false, UNLOCK_CURTAIN_TIMEOUT)),
+    }
+}
+
 /// Attempts to unlock the macOS lock screen on behalf of `peer_id`.
 /// Returns `(ok, reason)` matching `Msg::UnlockResult { ok, reason }`.
 /// Plaintext secrets are wiped from memory immediately after typing and never logged.
@@ -170,9 +182,8 @@ pub fn try_unlock(peer_id: &str, secret: String, auto: bool, allowed: bool) -> (
     let Some(_in_flight) = InFlightGuard::try_acquire() else {
         return (false, UNLOCK_RATE_LIMITED);
     };
-    if crate::desktop::lock_state() != crate::desktop::LockState::Locked {
-        on_unlocked();
-        return (true, UNLOCK_NOT_LOCKED);
+    if let Some(result) = pre_unlock_result(crate::desktop::lock_state()) {
+        return result;
     }
     if !crate::macsys::can_post_events() {
         crate::log!("remote unlock: Accessibility permission not granted; cannot inject password");
@@ -201,9 +212,8 @@ pub fn try_unlock(peer_id: &str, secret: String, auto: bool, allowed: bool) -> (
     std::thread::sleep(Duration::from_millis(350));
 
     // Re-check lock state in case waking already revealed an unlocked session.
-    if crate::desktop::lock_state() != crate::desktop::LockState::Locked {
-        on_unlocked();
-        return (true, UNLOCK_NOT_LOCKED);
+    if let Some(result) = pre_unlock_result(crate::desktop::lock_state()) {
+        return result;
     }
 
     macos_hid::type_unlock_sequence(&secret.0);
@@ -344,6 +354,14 @@ mod macos_hid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_confirmed_unlocked_state_reports_not_locked() {
+        use crate::desktop::LockState::*;
+        assert_eq!(pre_unlock_result(Locked), None);
+        assert_eq!(pre_unlock_result(Unlocked), Some((true, UNLOCK_NOT_LOCKED)));
+        assert_eq!(pre_unlock_result(Unknown), Some((false, UNLOCK_CURTAIN_TIMEOUT)));
+    }
 
     #[test]
     fn validates_unicode_passwords_and_rejects_controls_empty_and_overlong() {

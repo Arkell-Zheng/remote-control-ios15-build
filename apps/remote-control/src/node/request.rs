@@ -114,6 +114,11 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     Node::check_local_ipc_version(|req| Ok(node.request(req)))?;
     assert_eq!(node.state_generation(), before, "version queries must not wake lobby polling");
     assert!(node.request("ipc-version\textra").starts_with("err\t"));
+    assert!(node.request("privacy-recover-local\textra").starts_with("err\t"));
+    #[cfg(all(win_mac_desktop, target_os = "macos"))]
+    assert_eq!(node.request("privacy-recover-local"), "ok\t"); // Idle node; no display manager.
+    #[cfg(not(all(win_mac_desktop, target_os = "macos")))]
+    assert!(node.request("privacy-recover-local").starts_with("err\tunknown request"));
     node.sh.changed();
     for mode in ["tray", "visible"] {
         let snapshot = node.request(&format!("wait-snapshot\t{before}\t{}-1\tfile-text\t{mode}", std::process::id()));
@@ -146,7 +151,7 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
             let mut r = String::new();
             write_row(&mut r, &session, st.store.get(&session), st.peers.get(&session), false, false, input);
             let fields: Vec<_> = r.strip_suffix('\n').unwrap().split('\t').collect();
-            assert_eq!(fields.len(), 15);
+            assert_eq!(fields.len(), 16);
             assert_eq!((fields[9], fields[13]), (expected, expected));
         }
     }
@@ -395,6 +400,9 @@ impl Node {
             "revoke" => self.revoke(f.get(1).copied().unwrap_or("")),
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
+            "set-group" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.set_group(i, f.get(2).copied().unwrap_or(""))),
+            "rename-group" => Ok(self.rename_group(f.get(1).copied().unwrap_or(""), f.get(2).copied().unwrap_or(""))),
+            "reorder-groups" => Ok(self.reorder_groups(&f[1..])),
             "remove" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remove(i)),
             "allow-batch" if f.len() == 2 => self.allow_batch(f[1]),
             "allow-device" if f.len() <= 4 => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i|
@@ -548,6 +556,8 @@ impl Node {
                     Ok(String::new())
                 }
             }
+            #[cfg(all(win_mac_desktop, target_os = "macos"))]
+            "privacy-recover-local" if f.len() == 1 => self.sh.privacy.recover_local_layout().map(|()| String::new()),
             #[cfg(win_mac_desktop)]
             "vdisplay-status" => self.vdisplay_status(),
             #[cfg(win_mac_desktop)]
@@ -671,6 +681,9 @@ impl Node {
             s.primary as u8,
             s.wake_display_on_connect as u8,
         );
+        for g in &s.group_order {
+            out += &format!("group\t{g}\n");
+        }
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
         // round trip that answers, carrying the data meanwhile); on / down:
@@ -1489,7 +1502,8 @@ fn write_row(
     if let Some(r) = refused {
         let _ = write!(out, "{r}");
     }
-    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}");
+    let group = field(saved.map_or("", |d| d.group.as_str()));
+    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\t{group}");
 }
 
 /// The pipe the lobby uses to reach the node in the service's helper.
@@ -1568,6 +1582,8 @@ pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
         "wait-snapshot" => {
             if parts.nth(3) == Some("tray") { 35 } else { 4 }
         }
+        #[cfg(all(win_mac_desktop, target_os = "macos"))]
+        "privacy-recover-local" => 30,
         "admin-trigger-update" => 200,
         "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
         "code" | "batch-code" | "batch-code-reuse" | "batch-revoke" | "revoke" |

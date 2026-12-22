@@ -32,7 +32,6 @@ unsafe extern "C" {
 const RGBA_PREMULTIPLIED: u32 = 1;
 
 const ICON_BADGE_SZ: f32 = 28.0;
-const ICON_BADGE_RADIUS: f32 = 7.0;
 const ICON_TEXT_GAP: f32 = 12.0;
 const ROW_TEXT_INSET: f32 = ICON_BADGE_SZ + ICON_TEXT_GAP;
 const ROW_HEIGHT_PT: f32 = 48.0;
@@ -284,61 +283,31 @@ fn header_action_hover_fill() -> Color32 {
     if theme::light() { rgba(0x000000, 0.06) } else { rgba(0xffffff, 0.10) }
 }
 
-/// Paints a macOS 26 Tahoe System Settings squircle badge with subtle vertical gloss gradient,
-/// top specular highlight, ambient shadow, and centered white SF Symbol texture (~66% optical fill).
+/// Paints a macOS 26 Tahoe System Settings continuous-curvature squircle badge with vertical gloss
+/// gradient, upper specular highlight, soft tinted shadow, and centered white SF Symbol (~66% fill).
 fn paint_squircle_icon(p: &egui::Painter, rect: Rect, perm: HostPermission, tex: Option<&egui::TextureHandle>) {
-    use egui::epaint::{CornerRadiusF32, tessellator::path::rounded_rectangle};
-
     let light = theme::light();
     let (top_col, bot_col) = match perm {
         HostPermission::Input => {
             if light {
-                (hex(0x1a8cff), hex(0x0066e6))
+                (hex(0x2ba0ff), hex(0x0066eb))
             } else {
-                (hex(0x2694ff), hex(0x006ee6))
+                (hex(0x38a6ff), hex(0x0070f3))
             }
         }
         HostPermission::Screen => {
             if light {
-                (hex(0x6e6ce8), hex(0x524fd0))
+                (hex(0x7d76f8), hex(0x4f46cc))
             } else {
-                (hex(0x7876f0), hex(0x5a57d8))
+                (hex(0x8982ff), hex(0x5a52db))
             }
         }
     };
 
-    let sh = if light {
-        WShadow::outer(0.0, 1.0, 3.0, -0.5, rgba(0x000000, 0.14))
-    } else {
-        WShadow::outer(0.0, 1.5, 4.0, -1.0, rgba(0x000000, 0.28))
-    };
-    p.add(w_shadow(rect, ICON_BADGE_RADIUS, sh));
-
-    let mut pts = Vec::new();
-    rounded_rectangle(&mut pts, rect, CornerRadiusF32::same(ICON_BADGE_RADIUS));
-    if pts.len() >= 3 {
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(rect.center(), top_col.lerp_to_gamma(bot_col, 0.5));
-        let h = rect.height().max(1.0);
-        for &pt in &pts {
-            let t = ((pt.y - rect.top()) / h).clamp(0.0, 1.0);
-            mesh.colored_vertex(pt, top_col.lerp_to_gamma(bot_col, t));
-        }
-        let n = pts.len() as u32;
-        for i in 0..n {
-            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
-        }
-        p.add(egui::Shape::mesh(mesh));
-    } else {
-        p.rect_filled(rect, ICON_BADGE_RADIUS, bot_col);
-    }
-
-    let gloss = rgba(0xffffff, if light { 0.52 } else { 0.34 });
-    p.add(w_edge_light(rect, ICON_BADGE_RADIUS, gloss, true, 0.5));
-    let border = if light { rgba(0x000000, 0.10) } else { rgba(0xffffff, 0.14) };
-    p.rect_stroke(rect, ICON_BADGE_RADIUS, Stroke::new(0.75, border), StrokeKind::Inside);
+    paint_macos_squircle_badge(p, rect, top_col, bot_col, light);
 
     let sym_r = Rect::from_center_size(rect.center(), Vec2::splat(18.5));
+    paint_sf_texture(p, tex, sym_r.translate(vec2(0.0, 0.75)), rgba(0x000000, 0.16));
     paint_sf_texture(p, tex, sym_r, Color32::WHITE);
 }
 

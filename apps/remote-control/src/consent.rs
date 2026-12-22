@@ -35,7 +35,7 @@ use windows::{
 };
 
 use crate::{
-    gdi::{Canvas, coverage, rect, rgb},
+    gdi::{Canvas, rect, rgb},
     i18n::{is_en, tr},
     log, theme,
 };
@@ -308,38 +308,7 @@ impl Popup {
     }
 }
 
-/// CSS `ease-out`: cubic-bezier(0, 0, .58, 1).
-fn ease_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    let curve = |u: f32, p1: f32, p2: f32| 3.0 * (1.0 - u) * (1.0 - u) * u * p1 + 3.0 * (1.0 - u) * u * u * p2 + u * u * u;
-    // Find where on the curve x is t, then read y there.
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..20 {
-        let mid = (lo + hi) / 2.0;
-        if curve(mid, 0.0, 0.58) < t {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    curve((lo + hi) / 2.0, 0.0, 1.0)
-}
-
-/// The error function (Abramowitz and Stegun 7.1.26, within 2e-7): how a
-/// blurred edge falls off.
-fn erf(x: f32) -> f32 {
-    let (s, x) = (x.signum(), x.abs());
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let poly = ((((1.061_405_4 * t - 1.453_152) * t + 1.421_413_7) * t - 0.284_496_74) * t + 0.254_829_6) * t;
-    s * (1.0 - poly * (-x * x).exp())
-}
-
-/// How much of a blurred span `a..b` (CSS blur `sigma` = blur / 2) reaches
-/// the point `v`.
-fn blurred(v: f32, a: f32, b: f32, sigma: f32) -> f32 {
-    let k = 1.0 / (sigma * std::f32::consts::SQRT_2);
-    0.5 * (erf((v - a) * k) - erf((v - b) * k))
-}
+use crate::gdi::ease_out;
 
 /// Shows the popup; the answer arrives on `Asking::rx`.
 pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
@@ -685,28 +654,7 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
         c.round(&b, font(7.0), Some(if lit { fill_lit } else { fill }), outline);
         c.text(&b, label, button, text, true);
     }
-    // The card, a one-pixel edge around it, and under both a shadow that is
-    // a smaller box blurred and moved down (`0 18px 48px -12px`).
     let card = [g.x(0.0), g.y(0.0), g.x(WIDTH), g.y(HEIGHT)];
-    let e = g.k;
-    let outer = [card[0] - e, card[1] - e, card[2] + e, card[3] + e];
-    let (radius, outer_radius) = (RADIUS * g.k, (RADIUS + 1.0) * g.k);
-    let (shadow_a, down, blur) = look.shadow;
-    let sigma = blur / 2.0 * g.k;
-    let (sl, sr) = (g.x(12.0), g.x(WIDTH - 12.0));
-    let (st, sb) = (g.y(12.0 + down), g.y(HEIGHT - 12.0 + down));
-    let fx: Vec<f32> = (0..w).map(|x| blurred(x as f32 + 0.5, sl, sr, sigma)).collect();
-    let fy: Vec<f32> = (0..h).map(|y| blurred(y as f32 + 0.5, st, sb, sigma)).collect();
-    let (edge, edge_a) = look.edge;
-    c.present_layered_with(hwnd, p.at.0, p.at.1, |x, y, rgb| {
-        let inside = coverage(card, radius, x, y);
-        let ring = (coverage(outer, outer_radius, x, y) - inside).max(0.0) * edge_a;
-        let shadow = shadow_a * fx[x as usize] * fy[y as usize];
-        // Stacked: the shadow (black), the edge over it, the card on top;
-        // like CSS, the shadow only shows outside the card.
-        let col: [f32; 3] = std::array::from_fn(|i| (rgb[i] * inside + edge[i] * ring * (1.0 - inside)) * opacity);
-        let a = inside + (ring + shadow * (1.0 - ring)) * (1.0 - inside);
-        (col, a * opacity)
-    });
+    c.present_card_layered(hwnd, p.at, card, RADIUS, g.k, look.edge, look.shadow, opacity);
     moving
 }

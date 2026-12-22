@@ -22,7 +22,7 @@ use crate::{
         VTIsHardwareDecodeSupported, kCMVideoCodecType_HEVC,
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     },
-    macviewer::{Handle, ShowResult},
+    macviewer::Handle,
     proto::{CAN_HEVC, CAN_HEVC444, Msg},
     video_rx::{Delivered, FrameQueue},
 };
@@ -37,11 +37,59 @@ pub fn hevc_caps() -> Result<u8> {
     })
 }
 
-/// Returns the index of the latest keyframe in `batch` (or `0` when none), so
-/// decoding skips older superseded frames and avoids spurious keyframe requests
-/// when a keyframe is already queued behind earlier delta frames.
-fn decode_batch_start(batch: &[Delivered]) -> usize {
-    batch.iter().rposition(|f| f.header.key).unwrap_or(0)
+/// Adaptive FPS cap when VideoToolbox decode falls behind the host's frame rate.
+#[derive(Default)]
+struct DecodeThrottle {
+    ewma_decode_ms: Option<f64>,
+    samples: u32,
+    cap_fps: u8,
+    last_change: Option<Instant>,
+    calm_since: Option<Instant>,
+    stream_key: Option<((u32, u32), bool, bool)>,
+}
+
+impl DecodeThrottle {
+    fn note_decode(&mut self, stream_key: ((u32, u32), bool, bool), decode_ms: f64) {
+        if self.stream_key != Some(stream_key) {
+            self.stream_key = Some(stream_key);
+            self.ewma_decode_ms = None;
+            self.samples = 0;
+            self.cap_fps = 0;
+            self.last_change = None;
+            self.calm_since = None;
+        }
+        self.ewma_decode_ms = Some(match self.ewma_decode_ms {
+            Some(prev) => prev * 0.875 + decode_ms * 0.125,
+            None => decode_ms,
+        });
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    fn on_batch(&mut self, batch_len: usize, dropped: u64, now: Instant) {
+        let Some(ewma) = self.ewma_decode_ms else { return };
+        let behind = dropped > 0 || (batch_len >= 3 && self.samples >= 8);
+        if behind {
+            self.calm_since = None;
+            if self.last_change.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
+                let target = (((850.0 / ewma) as u8) / 5 * 5).clamp(15, 120);
+                if self.cap_fps == 0 || target < self.cap_fps {
+                    self.cap_fps = target;
+                    self.last_change = Some(now);
+                }
+            }
+        } else if self.cap_fps > 0 {
+            if batch_len <= 1 && ewma < 700.0 / self.cap_fps as f64 {
+                let since = *self.calm_since.get_or_insert(now);
+                if now.duration_since(since) >= Duration::from_secs(5) {
+                    self.cap_fps = 0;
+                    self.last_change = Some(now);
+                    self.calm_since = None;
+                }
+            } else {
+                self.calm_since = None;
+            }
+        }
+    }
 }
 
 // A Mac viewer is a CLI-launched process. Only --script can queue a shot without
@@ -69,53 +117,52 @@ const MINIMIZE_THROTTLE_AFTER: Duration = Duration::from_secs(2);
 const MINIMIZE_THROTTLE_FPS: u8 = 5;
 const MAX_HW_DECODE_FAILS: u32 = 5;
 
-/// Decodes every frame and shows the newest, until the session ends.
+/// Decodes every frame and shows each picture asynchronously, until the session ends.
 pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<()> {
     let mut dec = crate::macdecode::Decoder::default();
     let mut last_key_req: Option<Instant> = None;
     let mut last_shown: Option<Instant> = None;
     let mut minimized_since: Option<Instant> = None;
-    let mut throttled = false;
-    let mut was_reconnecting = false;
+    let mut minimize_throttled = false;
+    let mut decode_throttle = DecodeThrottle::default();
+    let mut sent_throttle: u8 = 0;
     let mut decode_fails: u32 = 0;
     let mut reject_444 = false;
     let mut h264_only = false;
+    let mut batch: Vec<Delivered> = Vec::new();
     let base_wait = idle_wait(std::env::args_os().skip(1));
-    // Shared viewer setup installs a Windows-style cursor callback. AppKit
-    // consumes cursor changes on its own; do not wake or retain our frame queue.
-    crate::window::set_cursor_wake(Arc::new(|| {}));
     while !sh.quit.load(Ordering::Acquire) {
         let minimized = crate::macviewer::is_minimized();
         let reconnecting = sh.reconnecting.load(Ordering::Relaxed);
         if minimized {
             last_shown = None;
             let since = *minimized_since.get_or_insert_with(Instant::now);
-            if !throttled && since.elapsed() >= MINIMIZE_THROTTLE_AFTER {
-                throttled = true;
-                let _ = sh.ctrl.send(Msg::Throttle { fps: MINIMIZE_THROTTLE_FPS });
-            } else if throttled && was_reconnecting && !reconnecting {
-                let _ = sh.ctrl.send(Msg::Throttle { fps: MINIMIZE_THROTTLE_FPS });
+            if since.elapsed() >= MINIMIZE_THROTTLE_AFTER {
+                minimize_throttled = true;
             }
         } else {
             minimized_since = None;
-            if throttled {
-                throttled = false;
-                let _ = sh.ctrl.send(Msg::Throttle { fps: 0 });
-            }
+            minimize_throttled = false;
         }
-        was_reconnecting = reconnecting;
-        let wait = if minimized || throttled {
+        let desired = if minimize_throttled { MINIMIZE_THROTTLE_FPS } else { decode_throttle.cap_fps };
+        if reconnecting {
+            sent_throttle = 0;
+        } else if desired != sent_throttle {
+            sent_throttle = desired;
+            let _ = sh.ctrl.send(Msg::Throttle { fps: desired });
+        }
+        let wait = if minimized || reconnecting {
             base_wait.min(Duration::from_millis(200))
         } else {
             base_wait
         };
         // Frame arrival and queue close both notify, including a close before join.
-        let Some(batch) = frames.take_wait(wait) else { break };
+        if !frames.take_wait_into(wait, &mut batch) { break; }
         if sh.quit.load(Ordering::Acquire) { break; }
+        let batch_len = batch.len();
         autoreleasepool(|_| {
-            let start = decode_batch_start(&batch);
-            let mut newest = None;
-            for f in batch.into_iter().skip(start) {
+            let mut newest: Option<(Picture, Delivered, (u32, u32))> = None;
+            for f in batch.drain(..) {
                 if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && reject_444)) {
                     continue;
                 }
@@ -123,11 +170,16 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                 match dec.decode(&f.data, f.header.hevc, f.header.key, f.header.yuv444) {
                     Ok(Some(pic)) => {
                         decode_fails = 0;
+                        let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let size = (f.header.width as u32, f.header.height as u32);
+                        decode_throttle.note_decode((size, f.header.hevc, f.header.yuv444), decode_ms);
                         crate::trace::mark(f.frame, "decoded", None);
-                        let mut rs = sh.render.lock().unwrap();
-                        rs.decoded += 1;
-                        rs.decode_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                        newest = Some((pic, f));
+                        {
+                            let mut rs = sh.render.lock().unwrap();
+                            rs.decoded += 1;
+                            rs.decode_ms.push(decode_ms);
+                        }
+                        newest = Some((pic, f, size));
                     }
                     Ok(None) => maybe_request_key(sh, &mut last_key_req, Instant::now()),
                     Err(e) => {
@@ -154,16 +206,16 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                     }
                 }
             }
-            if let Some((pic, f)) = newest {
-                let size = (f.header.width as u32, f.header.height as u32);
-                let result = win.show(pic);
-                if result != ShowResult::Skipped {
-                    crate::window::set_stream(size);
-                }
-                if result == ShowResult::Presented {
+            if let Some((pic, f, size)) = newest
+                && let Some(displaced) = win.show(pic)
+            {
+                crate::window::set_stream(size);
+                if !crate::macviewer::is_minimized() {
                     crate::trace::mark(f.frame, "shown", None);
                     let mut rs = sh.render.lock().unwrap();
-                    rs.presented += 1;
+                    if !displaced {
+                        rs.presented += 1;
+                    }
                     rs.local_ms.push(f.complete_at.elapsed().as_secs_f64() * 1000.0);
                     rs.host_ms.push(f.header.host_us as f64 / 1000.0);
                     if win.take_gap_reset() {
@@ -185,6 +237,10 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                 log!("shot {}: {r:?}", path.display());
             }
         });
+        let dropped = frames.take_dropped_pframes();
+        if batch_len > 0 || dropped > 0 {
+            decode_throttle.on_batch(batch_len, dropped, Instant::now());
+        }
     }
     autoreleasepool(|_| drop(dec));
     Ok(())
@@ -193,6 +249,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
 #[cfg(test)]
 mod macrender {
     use super::*;
+    use crate::video_rx::FramePush;
 
     #[test]
     fn only_scripted_viewers_need_short_idle_waits() {
@@ -216,10 +273,10 @@ mod macrender {
             }
             tx.send(None).unwrap();
         });
-        assert!(q.push(Delivered {
+        assert!(matches!(q.push(Delivered {
             header: crate::proto::FrameHeader { key: true, hevc: false, yuv444: false, width: 2, height: 2, host_us: 0 },
             data: bytes::Bytes::new(), complete_at: Instant::now(), frame: 7,
-        }));
+        }), FramePush::Queued));
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(Some(7)));
         q.close();
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(None));
@@ -235,6 +292,48 @@ mod macrender {
         assert!(take_ready_shot::<u32>(&slot, || None).is_none());
         assert_eq!(take_ready_shot(&slot, || Some(7)), Some((path, 7)));
         assert!(take_ready_shot(&slot, || -> Option<u32> { panic!("already consumed") }).is_none());
+    }
+
+    #[test]
+    fn decode_throttle_steps_down_recovers_and_resets_on_stream_change() {
+        let mut dt = DecodeThrottle::default();
+        let key_a = ((2560, 1440), true, false);
+        let key_b = ((1920, 1080), true, false);
+        let t0 = Instant::now();
+
+        // Warm up at 11 ms decode time -> 850 / 11 = 77 -> quantized to 75 fps.
+        for _ in 0..8 {
+            dt.note_decode(key_a, 11.0);
+        }
+        dt.on_batch(3, 0, t0);
+        assert_eq!(dt.cap_fps, 75);
+
+        // Cooldown prevents another step-down within 1s.
+        dt.note_decode(key_a, 35.0);
+        dt.on_batch(1, 1, t0 + Duration::from_millis(500));
+        assert_eq!(dt.cap_fps, 75);
+
+        // After 1s cooldown with slower decode (14 ms -> 60 fps), steps down further.
+        let mut dt2 = DecodeThrottle::default();
+        dt2.note_decode(key_a, 14.0);
+        dt2.on_batch(1, 1, t0);
+        assert_eq!(dt2.cap_fps, 60);
+
+        // Fast decode (5 ms < 700/60 = 11.67 ms) for 5s clears cap_fps.
+        for _ in 0..32 {
+            dt2.note_decode(key_a, 5.0);
+        }
+        dt2.on_batch(1, 0, t0 + Duration::from_secs(2));
+        assert_eq!(dt2.cap_fps, 60);
+        dt2.on_batch(1, 0, t0 + Duration::from_secs(6));
+        assert_eq!(dt2.cap_fps, 60);
+        dt2.on_batch(1, 0, t0 + Duration::from_secs(7));
+        assert_eq!(dt2.cap_fps, 0);
+
+        // Stream change resets cap_fps and EWMA immediately.
+        dt.note_decode(key_b, 4.0);
+        assert_eq!(dt.cap_fps, 0);
+        assert_eq!(dt.samples, 1);
     }
 }
 

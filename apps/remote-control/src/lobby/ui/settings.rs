@@ -732,6 +732,16 @@ impl App {
                             b.set_wake_display_on_connect(wake);
                         }
                     });
+                Item::new(Lead::Icon(ic::DESKTOP), tr("恢复显示布局", "Restore display layout"))
+                    .desc(tr(
+                        "隐私屏未能退出时重试。恢复会断开远程桌面，并在需要时先锁定这台 Mac。",
+                        "Retry an incomplete privacy screen exit. Recovery disconnects remote desktops and locks this Mac first if required.",
+                    ))
+                    .show(ui, |ui| {
+                        if Btn::new(tr("恢复", "Restore")).enabled(!b.vdisplay_busy()).show(ui).clicked() {
+                            b.recover_local_layout();
+                        }
+                    });
             }
         });
 

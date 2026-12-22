@@ -1354,6 +1354,9 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if expand_pill_btn(ui, self.auto_unlock.expanded).clicked() {
                     self.auto_unlock.expanded = !self.auto_unlock.expanded;
+                    if self.auto_unlock.expanded {
+                        self.auto_unlock.meta = crate::unlock_vault::list_meta();
+                    }
                 }
             });
             if info.is_some_and(|r| r.clicked()) {
@@ -1394,13 +1397,14 @@ impl App {
                                 d.platform,
                                 rc_proto::proto::PLATFORM_WINDOWS | rc_proto::proto::PLATFORM_MACOS
                             )
+                            && (d.auto || self.auto_unlock.meta.contains_key(&d.id.to_string()))
                     })
                     .collect();
                 drawer_section(ui, Margin { left: 48, right: 14, top: 8, bottom: 10 }, |ui| {
                         ui.label(
                             RichText::new(tr(
-                                "已保存的设备解锁凭据（默认连入自动解锁）",
-                                "Saved Device Unlock Credentials (auto-unlock on connect)",
+                                "已保存的设备解锁凭据（仅对「我的设备」生效，默认连入自动解锁）",
+                                "Saved Device Unlock Credentials (My Devices only, auto-unlock on connect)",
                             ))
                             .font(font(12.0))
                             .color(c.text2),
@@ -1409,8 +1413,8 @@ impl App {
                         if target_devs.is_empty() {
                             ui.label(
                                 RichText::new(tr(
-                                    "暂无已配对的 Windows / macOS 设备",
-                                    "No paired Windows or macOS devices yet",
+                                    "暂无「我的设备」中的 Windows / macOS 设备",
+                                    "No Windows or macOS devices in My Devices yet",
                                 ))
                                 .font(font(12.0))
                                 .color(c.text3),

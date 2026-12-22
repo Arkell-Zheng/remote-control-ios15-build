@@ -28,7 +28,7 @@ use windows::{
             },
             Gdi::{
                 BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
-                DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
+                DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
                 SelectObject,
             },
         },
@@ -636,6 +636,9 @@ fn grab_gdi(gdi: &mut GdiCapture, image: &ID3D11Texture2D, gpu: &Gpu, timeout_ms
         );
         let _ = ReleaseDC(None, hdc_screen);
         ok.context("BitBlt desktop capture")?;
+        if !GdiFlush().as_bool() {
+            log!("GDI fallback: GdiFlush returned false");
+        }
         gdi.last_grab = Some(Instant::now());
         let byte_len = (gdi.width as usize) * (gdi.height as usize) * 4;
         let slice = std::slice::from_raw_parts(gdi.bits, byte_len);

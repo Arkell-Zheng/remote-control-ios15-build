@@ -232,6 +232,9 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     // the revocation recheck) is complete and the node lock is released.
     #[cfg(win_mac_desktop)]
     if wake_on_admission(new_slot, hello.vdisplay.read_only, hello.caps) {
+        #[cfg(windows)]
+        crate::power::request_display();
+        #[cfg(not(windows))]
         crate::power::wake_screen();
     }
     log!("desktop request from {name} ({})", device.fmt_short());

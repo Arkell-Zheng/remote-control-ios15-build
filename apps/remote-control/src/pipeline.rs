@@ -216,41 +216,6 @@ impl Drop for StreamingBoost {
     }
 }
 
-fn first_frame_nudge_allowed(backend: Backend, read_only: bool) -> bool {
-    backend == Backend::Dxgi && !read_only
-}
-
-/// Sends a benign 1-pixel round-trip relative mouse move as two separate
-/// `SendInput` calls separated by a short pause so Windows does not collapse
-/// the `(+1, -1)` delta in a single batch (zero net cursor displacement).
-/// Returns `(sent1, sent2, last_err)` for diagnostic logging.
-fn nudge_desktop_composition() -> (u32, u32, u32) {
-    use windows::Win32::Foundation::GetLastError;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
-    };
-    let forward = [INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT { dx: 1, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
-        },
-    }];
-    let back = [INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT { dx: -1, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
-        },
-    }];
-    unsafe {
-        let s1 = SendInput(&forward, size_of::<INPUT>() as i32);
-        let e1 = if s1 == 0 { GetLastError().0 } else { 0 };
-        std::thread::sleep(Duration::from_millis(30));
-        let s2 = SendInput(&back, size_of::<INPUT>() as i32);
-        let e2 = if s2 == 0 { GetLastError().0 } else { e1 };
-        (s1, s2, e2)
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct OverlayPrivacyBroken(pub(crate) &'static str);
 impl std::fmt::Display for OverlayPrivacyBroken {
@@ -685,9 +650,11 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     mf::init_thread().map_err(|e| anyhow::Error::new(e).context(CaptureFailed(e.host_reason())))?;
     let _boost = StreamingBoost::enter();
     let _display_awake = crate::power::DisplayAwakeGuard::enter();
-    // Keep the machine and its screen awake while someone is connected.
-    unsafe {
-        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+    let fallback_exec_state = !_display_awake.is_active();
+    if fallback_exec_state {
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        }
     }
     let mut recovery = Recovery::default();
     // What this machine's encoder does on a bitrate change; kept when the
@@ -775,11 +742,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 // The RDP wait above only checks restricted captures, not NoDisplay.
                 if !crate::desktop::active_rdp_session() {
                     display_wake_attempts += 1;
-                    if sh.read_only {
-                        crate::power::request_display();
-                    } else {
-                        crate::power::wake_screen();
-                    }
+                    crate::power::request_display();
                 }
             }
             // Deliberate waits are not failed capture attempts. Only RDP holds the
@@ -868,8 +831,10 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     }
     drop(parked);
     if let Some(gpu) = cached_gpu { gpu.park(); }
-    unsafe {
-        SetThreadExecutionState(ES_CONTINUOUS);
+    if fallback_exec_state {
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
     }
     result
 }
@@ -938,9 +903,16 @@ fn allow_dxgi_fp16(
     users_desktop && suppressed != Some(current_key)
 }
 
-fn capture_backend(retry: Option<Backend>, users_desktop: bool, warp: bool, exact: bool) -> Backend {
+fn capture_backend(
+    retry: Option<Backend>,
+    users_desktop: bool,
+    warp: bool,
+    exact: bool,
+    service_mode: bool,
+) -> Backend {
     if let Some(b) = retry { return b; }
     if warp && !exact { Backend::Gdi }
+    else if service_mode && !exact { Backend::Dxgi }
     else if users_desktop { Backend::Wgc }
     else { Backend::Dxgi }
 }
@@ -1509,7 +1481,13 @@ fn run_once(
         }
         Backend::Window
     } else {
-        capture_backend(recovery.retry, users_desktop, gpu.is_warp, exact || recovery.restricted || overlay_on)
+        capture_backend(
+            recovery.retry,
+            users_desktop,
+            gpu.is_warp,
+            exact || recovery.restricted || overlay_on,
+            desktop.is_some(),
+        )
     };
     let current_target = |r: &Recovery| r.wgc_target(&sh.monitors, &crate::monitors::message(&sh.monitors),
         sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture(),
@@ -1841,7 +1819,6 @@ fn stream(
     let mut inflight: Option<InFlightFrame> = None;
     let mut frames = 0u64;
     let mut frames_since_rebuild = 0u64;
-    let mut wake_stage = 0u8;
     let mut desktop_checked = Instant::now();
     let mut verify_on_resume = true;
     while !sh.stop.load(Ordering::Relaxed) {
@@ -2035,40 +2012,8 @@ fn stream(
                 refining = false;
             }
             Grab::Timeout => {
-                if frames == 0 && !have_image {
-                    let elapsed = opened.elapsed();
-                    if elapsed >= Duration::from_millis(2300) {
-                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no initial frame")).context(backend);
-                    }
-                    let due = if wake_stage == 0 && elapsed >= Duration::from_millis(500) {
-                        wake_stage = 1;
-                        let diag_note = cap.dxgi_diag().map_or_else(String::new, |d| {
-                            format!(
-                                " (dxgi timeouts={}, zero_present={}, mouse_only={}, zero_accum={})",
-                                d.wait_timeouts, d.zero_present_ok, d.mouse_only_updates, d.zero_accumulated
-                            )
-                        });
-                        log!("no initial frame after 0.5 s{diag_note}; refreshing display power request");
-                        crate::power::request_display();
-                        true
-                    } else if wake_stage == 1 && elapsed >= Duration::from_millis(1500) {
-                        wake_stage = 2;
-                        true
-                    } else {
-                        false
-                    };
-                    if due && first_frame_nudge_allowed(backend, sh.read_only) {
-                        match crate::desktop::follow() {
-                            Ok(current) if current.as_deref() == desktop => {
-                                let (s1, s2, err) = nudge_desktop_composition();
-                                if s1 == 0 || s2 == 0 {
-                                    log!("nudge SendInput partial/failed: sent=({s1}, {s2}), last_err={err}");
-                                }
-                            }
-                            Ok(_) => return Ok(Next::Capture),
-                            Err(e) => log!("skipping first-frame nudge: input desktop unavailable: {e:#}"),
-                        }
-                    }
+                if frames == 0 && !have_image && opened.elapsed() >= Duration::from_millis(2300) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no initial frame")).context(backend);
                 }
             }
             Grab::Lost => return Ok(Next::Capture),
@@ -2479,15 +2424,6 @@ mod tests {
         probe_hevc444(&gpu, (1920, 1080))
     }
 
-    #[test]
-    fn first_frame_nudge_is_only_for_interactive_dxgi() {
-        assert!(PipeShared::default().read_only);
-        for backend in [Backend::Dxgi, Backend::Wgc, Backend::Window, Backend::Gdi] {
-            assert!(!first_frame_nudge_allowed(backend, true));
-            assert_eq!(first_frame_nudge_allowed(backend, false), backend == Backend::Dxgi);
-        }
-    }
-
     fn assert_four_corners(
         gpu: &Gpu, enc: &mut Encoder, bridge: &mut EncodeBridge, (w, h): (u32, u32), padded: (u32, u32),
     ) -> Result<()> {
@@ -2768,13 +2704,13 @@ mod tests {
                 assert_eq!(r.retry_wgc_open(now, &error, Some(&changed), &sh, 0), Some(WgcStep::Reselect));
                 assert_eq!(r.retry_wgc_open(now, &error, None, &sh, 0), Some(WgcStep::Reselect));
                 assert!(r.retry.is_none() && r.wgc_retry_target.is_none());
-                assert_eq!(capture_backend(r.retry, true, false, exact), Backend::Wgc);
+                assert_eq!(capture_backend(r.retry, true, false, exact, false), Backend::Wgc);
                 for (step, backend) in [(WgcStep::Retry, Backend::Wgc), (WgcStep::Fallback, Backend::Dxgi)] {
                     assert_eq!(r.retry_wgc_open(now, &error, current, &sh, 0), Some(step));
                     assert!(r.check(deadline).is_err());
                     r.before_open(&sh, false);
                     r.prepare_wgc(selected(&r).as_ref(), "DISPLAY2").unwrap();
-                    assert_eq!(capture_backend(r.retry, true, false, exact), backend);
+                    assert_eq!(capture_backend(r.retry, true, false, exact, false), backend);
                     assert_eq!(r.submitted(SubmitOutcome::Rejected), None);
                     // A new picture (including a quality change) calls begin again.
                     assert_eq!(r.begin(now + Duration::from_secs(7)), deadline);
@@ -2902,12 +2838,12 @@ mod tests {
             let end = r.deadline.unwrap();
             assert!(end >= expired + Duration::from_millis(2500));
             r.after_capture();
-            assert_eq!(capture_backend(r.retry, true, false, false), Backend::Dxgi);
+            assert_eq!(capture_backend(r.retry, true, false, false, false), Backend::Dxgi);
             assert!(r.dispatch(&sh, 0, Backend::Dxgi, Ok(true)).unwrap());
             assert_eq!(r.deadline, Some(end));
             r.submitted(SubmitOutcome::Accepted(1));
             r.after_capture();
-            assert_eq!(capture_backend(r.retry, true, false, false), Backend::Wgc);
+            assert_eq!(capture_backend(r.retry, true, false, false, false), Backend::Wgc);
         }
     }
 
@@ -3140,8 +3076,11 @@ mod tests {
             assert_eq!(recovery.fallback(Window, false, e), None);
             assert_eq!(recovery.fallback(Gdi, false, e), None);
         }
-        assert_eq!(capture_backend(None, true, true, false), Gdi);
-        assert_ne!(capture_backend(None, true, true, true), Gdi);
+        assert_eq!(capture_backend(None, true, true, false, false), Gdi);
+        assert_eq!(capture_backend(None, true, true, false, true), Gdi);
+        assert_ne!(capture_backend(None, true, true, true, false), Gdi);
+        assert_eq!(capture_backend(None, true, false, false, true), Dxgi);
+        assert_eq!(capture_backend(None, true, false, true, true), Wgc);
         let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe).into();
         use windows::Win32::Foundation::{ERROR_NOT_SUPPORTED, ERROR_SERVICE_DOES_NOT_EXIST};
         let no_service = windows::core::Error::from_hresult(ERROR_SERVICE_DOES_NOT_EXIST.to_hresult()).into();
@@ -3196,7 +3135,7 @@ mod tests {
             assert!(!r.wait_for_output(true, &err, true));
             assert!(!r.wait_for_output(false, &err, false));
             assert!(r.recheck(now + Duration::from_secs(1), &err));
-            assert_eq!(capture_backend(r.retry, true, true, r.restricted), Dxgi);
+            assert_eq!(capture_backend(r.retry, true, true, r.restricted, false), Dxgi);
             assert_eq!(r.fallback(Dxgi, false, &windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED).into()), None);
             assert!(r.check(now + Duration::from_secs(2)).is_ok());
             assert!(r.check(now + Duration::from_secs(3)).is_err());

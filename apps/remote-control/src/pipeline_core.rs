@@ -118,8 +118,8 @@ impl PipeShared {
     }
 
     pub fn mark_pointer_inject(&self) {
-        let ms = self.session_epoch.elapsed().as_millis() as u64;
-        self.last_inject_ms.store(ms.max(1), Ordering::Relaxed);
+        let ms = (self.session_epoch.elapsed().as_millis() as u64).max(1);
+        self.last_inject_ms.store(ms, Ordering::Relaxed);
     }
 
     pub fn set_win_watch_mode(&self, mode: u8) {

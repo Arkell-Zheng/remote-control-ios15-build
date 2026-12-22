@@ -17,7 +17,8 @@ pub(super) fn chrome_menu_motion(ui: &egui::Ui) {
     ctx.data_mut(|d| d.insert_temp(key, pass));
     let Some(st) = egui::AreaState::load(ctx, layer.id) else { return };
     let frame = if st.size.is_some() { st.rect() } else { ui.max_rect().expand(6.0) };
-    ctx.layer_painter(layer).add(chrome_top_light(frame, 14.0, pal().btn_rim));
+    let menu_rad = if cfg!(target_os = "macos") { 10.0 } else { 16.0 };
+    ctx.layer_painter(layer).add(chrome_top_light(frame, menu_rad, pal().btn_rim));
     let t = st.last_became_visible_at.map_or(1.0, |t0| ((ctx.input(|i| i.time) - t0) / 0.38) as f32);
     let p = chrome_spring_soft(t.clamp(0.0, 1.0));
     // Under every foreground layer, so under the menu.
@@ -27,7 +28,7 @@ pub(super) fn chrome_menu_motion(ui: &egui::Ui) {
     } else {
         (frame.shrink(8.0).translate(vec2(0.0, 18.0)), rgba(0x000000, 0.6))
     };
-    ctx.layer_painter(shade).add(chrome_shadow(rect, 14.0, 92.0, color.gamma_multiply(p.clamp(0.0, 1.0))));
+    ctx.layer_painter(shade).add(chrome_shadow(rect, menu_rad, 92.0, color.gamma_multiply(p.clamp(0.0, 1.0))));
     if t >= 1.0 {
         ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
         ctx.set_transform_layer(shade, egui::emath::TSTransform::IDENTITY);
@@ -150,17 +151,7 @@ pub(super) fn chrome_scale_about(c: Pos2, s: f32) -> egui::emath::TSTransform {
 
 /// The side pane's colours that `Pal` does not have.
 pub(super) fn chrome_row_hover() -> Color32 {
-    if theme::light() { rgba(0xffffff, 0.5) } else { rgba(0xffffff, 0.035) }
-}
-pub(super) fn chrome_count_on() -> Color32 {
-    let c = pal();
-    if c.tinted {
-        c.av_tint
-    } else if theme::light() {
-        rgba(0x000000, 0.07)
-    } else {
-        rgba(0xffffff, 0.18)
-    }
+    if theme::light() { rgba(0x0f172a, 0.048) } else { rgba(0xffffff, 0.055) }
 }
 pub(super) fn chrome_accent_text() -> Color32 {
     pal().accent_text
@@ -233,24 +224,25 @@ pub(super) fn chrome_dot(p: &egui::Painter, at: Pos2, color: Color32, glow: bool
 
 /// The slider under the side pane's page shown (`.nav-ind`): when the page
 /// changes it runs to the new line, stretching on the way (`placeNavInd`).
-pub(super) fn chrome_nav_ind(ui: &egui::Ui, slot: egui::layers::ShapeIdx, on: Rect) {
-    #[derive(Clone, Copy)]
+pub(super) fn chrome_nav_ind(ui: &egui::Ui, slot: egui::layers::ShapeIdx, on: Option<Rect>, clip: Option<Rect>) {
+    #[derive(Clone, Copy, Default)]
     struct Ind {
         at: f32,
         from: f32,
+        h_at: f32,
+        h_from: f32,
         t0: f64,
     }
     impl Ind {
-        fn eval(self, now: f64) -> (f32, f32, f32, bool) {
-            let t = ((now - self.t0) / 0.56) as f32;
+        fn eval(self, now: f64) -> (f32, f32, f32, f32, bool) {
+            let t = ((now - self.t0) / 0.48) as f32;
             if t >= 1.0 {
-                return (self.at, 1.0, 1.0, false);
+                return (self.at, self.h_at, 1.0, 1.0, false);
             }
-            // The easing runs over the whole animation; the key frames are
-            // linear between them, and the overshoot runs past the last one.
             let p = chrome_bezier(0.3, 1.2, 0.45, 1.0, t);
             let mid = self.from + (self.at - self.from) * 0.62;
             let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
+            let h = lerp(self.h_from, self.h_at, p.clamp(0.0, 1.0));
             let (y, sx, sy) = if p <= 0.45 {
                 let k = p / 0.45;
                 (lerp(self.from, mid, k), lerp(1.0, 0.97, k), lerp(1.0, 1.22, k))
@@ -258,38 +250,66 @@ pub(super) fn chrome_nav_ind(ui: &egui::Ui, slot: egui::layers::ShapeIdx, on: Re
                 let k = (p - 0.45) / 0.55;
                 (lerp(mid, self.at, k), lerp(0.97, 1.0, k), lerp(1.22, 1.0, k))
             };
-            (y, sx, sy, true)
+            (y, h, sx, sy, true)
         }
     }
     let ctx = ui.ctx();
     let id = Id::new("chrome-nav-ind");
+    let Some(on) = on else {
+        ctx.data_mut(|d| d.remove_temp::<Ind>(id));
+        return;
+    };
+    if let Some(c) = clip
+        && (on.bottom() <= c.top() + 2.0 || on.top() >= c.bottom() - 2.0)
+    {
+        ctx.data_mut(|d| d.remove_temp::<Ind>(id));
+        return;
+    }
     let now = ctx.input(|i| i.time);
-    let mut st = ctx.data_mut(|d| d.get_temp::<Ind>(id)).unwrap_or(Ind { at: f32::NAN, from: on.top(), t0: f64::NEG_INFINITY });
-    if st.at != on.top() {
+    let mut st = ctx.data_mut(|d| d.get_temp::<Ind>(id)).unwrap_or(Ind {
+        at: f32::NAN,
+        from: on.top(),
+        h_at: on.height(),
+        h_from: on.height(),
+        t0: f64::NEG_INFINITY,
+    });
+    if st.at.is_nan() || (st.at - on.top()).abs() > 0.5 || (st.h_at - on.height()).abs() > 0.5 {
         st = if st.at.is_nan() {
-            Ind { at: on.top(), ..st }
+            Ind { at: on.top(), from: on.top(), h_at: on.height(), h_from: on.height(), t0: f64::NEG_INFINITY }
         } else {
-            let (cur_y, _, _, _) = st.eval(now);
-            Ind { at: on.top(), from: cur_y, t0: now }
+            let (cur_y, cur_h, _, _, _) = st.eval(now);
+            Ind { at: on.top(), from: cur_y, h_at: on.height(), h_from: cur_h, t0: now }
         };
         ctx.data_mut(|d| d.insert_temp(id, st));
     }
-    let (y, sx, sy, animating) = st.eval(now);
+    let (y, h, sx, sy, animating) = st.eval(now);
     if animating {
         ctx.request_repaint();
     }
-    let rect = Rect::from_center_size(pos2(on.center().x, y + on.height() / 2.0), vec2(on.width() * sx, on.height() * sy));
-    let c = pal();
-    let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 4.0)), 6.0, 28.0, chrome_nav_shadow());
-    let fill = egui::Shape::rect_filled(rect, 10.0, c.nav_ind);
-    #[allow(unused_mut)]
-    let mut shapes = vec![shadow, fill, chrome_top_light(rect, 10.0, c.btn_rim)];
-    #[cfg(not(target_os = "macos"))]
-    if c.tinted {
-        let bar = Rect::from_center_size(pos2(rect.left() + 4.5, rect.center().y), vec2(3.0, 18.0));
-        shapes.push(chrome_shadow(bar, 1.5, 8.0, c.accent_glow));
-        shapes.push(egui::Shape::rect_filled(bar, 1.5, c.accent));
+    let mut rect = Rect::from_center_size(pos2(on.center().x, y + h / 2.0), vec2(on.width() * sx, h * sy));
+    if let Some(c) = clip {
+        rect = rect.intersect(c);
+        if rect.height() < 4.0 {
+            return;
+        }
     }
+    let c = pal();
+    let rad: f32 = if h <= 32.0 { 9.0 } else { 10.0 };
+    let fill = egui::Shape::rect_filled(rect, rad, c.nav_ind);
+    #[cfg(target_os = "macos")]
+    let shapes = vec![fill, chrome_top_light(rect, rad, c.btn_rim)];
+    #[cfg(not(target_os = "macos"))]
+    let shapes = {
+        let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 4.0)), (rad - 4.0).max(2.0), 28.0, chrome_nav_shadow());
+        let mut shapes = vec![shadow, fill, chrome_top_light(rect, rad, c.btn_rim)];
+        if c.tinted {
+            let bar_h = if h <= 32.0 { 14.0 } else { 18.0 };
+            let bar = Rect::from_center_size(pos2(rect.left() + 4.5, rect.center().y), vec2(3.0, bar_h));
+            shapes.push(chrome_shadow(bar, 1.5, 8.0, c.accent_glow));
+            shapes.push(egui::Shape::rect_filled(bar, 1.5, c.accent));
+        }
+        shapes
+    };
     ui.painter().set(slot, egui::Shape::Vec(shapes));
 }
 
@@ -661,6 +681,45 @@ fn mac_titlebar_double_click(ctx: &egui::Context) {
     }
 }
 
+/// Inline 30px create/rename input row inside the sidebar groups section.
+/// Returns `(committed, cancelled)`.
+fn sidebar_group_inline_input(ui: &mut egui::Ui, id: Id, text: &mut String, hint: &str) -> (bool, bool) {
+    let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    let c = pal();
+    let p = ui.painter();
+    glyph(p, pos2(row_rect.left() + 24.0, row_rect.center().y), ic::FOLDER, 14.5, c.accent_text);
+    let field = Rect::from_min_max(
+        pos2(row_rect.left() + 38.0, row_rect.center().y - 12.0),
+        pos2(row_rect.right() - 8.0, row_rect.center().y + 12.0),
+    );
+    p.rect_stroke(field.expand(2.0), 8.0, Stroke::new(2.5, c.av_tint), StrokeKind::Middle);
+    p.rect_filled(field, 6.0, c.field_focus);
+    p.rect_stroke(field, 6.0, Stroke::new(1.0, c.accent), StrokeKind::Inside);
+
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(field.shrink2(vec2(6.0, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let e = child.add(
+        TextEdit::singleline(text)
+            .id(id)
+            .char_limit(24)
+            .frame(Frame::NONE)
+            .font(font(13.0))
+            .text_color(c.text)
+            .margin(Margin::ZERO)
+            .desired_width((field.width() - 12.0).max(20.0))
+            .hint_text(RichText::new(hint).color(c.text3)),
+    );
+    if !e.has_focus() && !e.lost_focus() {
+        e.request_focus();
+    }
+    let esc = child.input(|i| i.key_pressed(egui::Key::Escape));
+    let done = e.lost_focus();
+    (done && !esc, esc)
+}
+
 impl App {
     pub(super) fn left(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         #[cfg(target_os = "macos")]
@@ -682,7 +741,8 @@ impl App {
             let c = pal();
             let av = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
             let (av_bg, av_edge, av_fg) = if c.tinted { (c.av_tint, c.av_ring, c.av_fg) } else { (c.av, c.stroke, c.text) };
-            p.rect(av, 10.0, av_bg, Stroke::new(1.0, av_edge), StrokeKind::Inside);
+            let av_r = if cfg!(target_os = "macos") { 13.0 } else { 10.0 };
+            p.rect(av, av_r, av_bg, Stroke::new(1.0, av_edge), StrokeKind::Inside);
             glyph(p, av.center(), self_form_icon(snap.form), 17.0, av_fg);
             let x = av.right() + 12.0;
             let name = if snap.name.is_empty() { "…" } else { &snap.name };
@@ -715,20 +775,37 @@ impl App {
         }
         ui.add_space(14.0);
 
+        self.ensure_valid_active_group(snap);
+
         // The slider goes under the lines, where the page shown is.
         let ind = ui.painter().add(egui::Shape::Noop);
-        let dev = nav(ui, ic::DEVICES, tr("设备", "Devices"), self.page == Page::Devices, Some(snap.devs.len()));
+        let dev_on = self.page == Page::Devices && self.active_group.is_none();
+        let dev = nav(ui, ic::DEVICES, tr("设备", "Devices"), dev_on, Some(snap.devs.len()));
+        if let Some((drag_id, _)) = self.dragging_dev.clone() {
+            let is_grouped = snap.devs.iter().any(|d| d.id == drag_id && !d.group.is_empty());
+            if is_grouped && ui.rect_contains_pointer(dev.rect) {
+                let p = ui.painter();
+                p.rect_filled(dev.rect, 11.0, pal().av_tint);
+                if !ctx.input(|i| i.pointer.primary_down()) {
+                    self.dragging_dev = None;
+                    self.spring_expand_at = None;
+                    self.assign_device_group(snap, drag_id, "");
+                }
+            }
+        }
         ui.add_space(3.0);
         let plg = nav(ui, ic::PLUGIN, tr("插件", "Plugins"), self.page == Page::Plugins, None);
         ui.add_space(3.0);
         let set = nav(ui, ic::GEAR, tr("设置", "Settings"), self.page == Page::Settings, None);
-        let active_rect = match self.page {
-            Page::Devices => dev.rect,
-            Page::Plugins => plg.rect,
-            Page::Settings => set.rect,
+        let mut active_rect: Option<Rect> = match self.page {
+            Page::Devices if self.active_group.is_none() => Some(dev.rect),
+            Page::Plugins => Some(plg.rect),
+            Page::Settings => Some(set.rect),
+            _ => None,
         };
-        chrome_nav_ind(ui, ind, active_rect);
+        let mut active_clip: Option<Rect> = None;
         if dev.clicked() {
+            self.active_group = None;
             self.set_page(Page::Devices);
         }
         if plg.clicked() {
@@ -738,8 +815,30 @@ impl App {
             self.set_page(Page::Settings);
         }
 
-        // At the foot: the virtual displays on, then the relays.
+        // Reserve bottom space for virtual display / relay status pills so the
+        // collapsible groups list never collides with them.
         let relays: Vec<_> = snap.relays.iter().filter(|r| !self.hidden_relay(&r.url)).collect();
+        let side_card_h = |n: usize| 10.0 + 17.4 + 4.0 + 22.0 * n as f32 + 8.0;
+        let mut foot_h = 0.0f32;
+        if !relays.is_empty() {
+            foot_h += side_card_h(relays.len());
+        }
+        if !snap.vdisplays.is_empty() {
+            if foot_h > 0.0 {
+                foot_h += 4.0;
+            }
+            foot_h += side_card_h(snap.vdisplays.len());
+        }
+        if foot_h > 0.0 {
+            foot_h += 10.0;
+        }
+
+        ui.add_space(if cfg!(target_os = "macos") { 20.0 } else { 14.0 });
+        let max_groups_h = (ui.available_height() - foot_h - 26.0).max(0.0);
+        self.sidebar_groups(ui, snap, &mut active_rect, &mut active_clip, max_groups_h);
+        chrome_nav_ind(ui, ind, active_rect, active_clip);
+
+        // At the foot: the virtual displays on, then the relays.
         if relays.is_empty() && snap.vdisplays.is_empty() {
             return;
         }
@@ -786,6 +885,386 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Apple HIG collapsible sidebar groups section (collapsed by default,
+    /// whisper-quiet 0-group state, inline create/rename, drag-to-group + spring expand).
+    fn sidebar_groups(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &Snap,
+        active_rect: &mut Option<Rect>,
+        active_clip: &mut Option<Rect>,
+        max_list_h: f32,
+    ) {
+        let ctx = ui.ctx().clone();
+        let groups = self.all_groups(snap);
+        let is_editing = self.group_edit.is_some();
+        let has_groups = !groups.is_empty() || is_editing;
+        let is_open = has_groups && (self.groups_expanded || is_editing);
+
+        // Header row: 24px tall, leading disclosure chevron (aligned on x+24 icon rail),
+        // title aligned on x+44 text rail when groups exist (x+16 when empty), trailing `+`.
+        let (head_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+        let head_hot = ui.rect_contains_pointer(head_rect);
+
+        // Spring-loaded expand when dragging a device over the collapsed header.
+        let mut head_drop_hot = false;
+        if self.dragging_dev.is_some() && has_groups && !is_open {
+            if head_hot {
+                head_drop_hot = true;
+                let started = *self.spring_expand_at.get_or_insert_with(Instant::now);
+                if started.elapsed() >= Duration::from_millis(80) {
+                    self.groups_expanded = true;
+                    self.spring_expand_at = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+            } else {
+                self.spring_expand_at = None;
+            }
+        }
+
+        let right_edge = head_rect.right() - 5.0;
+        let chev_left = if cfg!(target_os = "macos") { 8.0 } else { 12.0 };
+        let chev_w = if cfg!(target_os = "macos") { 20.0 } else { 24.0 };
+        let chev_rect = has_groups.then(|| Rect::from_min_size(pos2(head_rect.left() + chev_left, head_rect.top()), vec2(chev_w, 24.0)));
+        let add_rect = Rect::from_min_size(pos2(right_edge - 24.0, head_rect.top()), vec2(24.0, 24.0));
+        let title_click_left = chev_rect.map_or(head_rect.left(), |r| r.right());
+        let title_click_rect = Rect::from_min_max(pos2(title_click_left, head_rect.top()), pos2(add_rect.left() - 2.0, head_rect.bottom()));
+
+        let add_r = ui.interact(add_rect, Id::new("sb-grp-add"), Sense::click());
+        let chev_r = chev_rect.map(|r| ui.interact(r, Id::new("sb-grp-chev"), Sense::click()));
+        let title_r = if has_groups {
+            Some(ui.interact(title_click_rect, Id::new("sb-grp-head"), Sense::click()))
+        } else {
+            None
+        };
+
+        let p = ui.painter();
+        if head_drop_hot {
+            p.rect_filled(head_rect, 7.0, pal().av_tint);
+        }
+
+        let title_color = if has_groups && head_hot {
+            pal().text2
+        } else if cfg!(target_os = "macos") && !theme::light() {
+            pal().text2.gamma_multiply(0.75)
+        } else {
+            pal().text3
+        };
+        let title_g = p.layout_no_wrap(tr("分组", "Groups").to_string(), bold(11.5), title_color);
+        let title_x = head_rect.left() + if has_groups {
+            if cfg!(target_os = "macos") { 28.0 } else { 44.0 }
+        } else {
+            16.0
+        };
+        let title_y = head_rect.center().y - title_g.size().y / 2.0;
+        p.galley(pos2(title_x, title_y), title_g, title_color);
+
+        let btn_hover_bg = if theme::light() { rgba(0x0f172a, 0.065) } else { rgba(0xffffff, 0.09) };
+        let paint_head_btn = |r: &egui::Response, rect: Rect, icon: char, size: f32, angle: f32| {
+            let hot = r.hovered();
+            if hot {
+                p.rect_filled(rect, 5.0, btn_hover_bg);
+            }
+            let op = if hot { 1.0 } else if head_hot { 0.92 } else { 0.68 };
+            let col = if hot { pal().text } else { pal().text2.gamma_multiply(op) };
+            w_glyph(p, rect.center(), icon, size, col, angle);
+        };
+
+        paint_head_btn(&add_r, add_rect, ic::PLUS, 11.0, 0.0);
+        if add_r
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tr("新建分组", "New Group"))
+            .clicked()
+        {
+            self.start_create_group(None);
+        }
+
+        let chev_ang = chrome_tween(
+            &ctx,
+            Id::new("sb-grp-chev-ang"),
+            if is_open { 0.0 } else { -std::f32::consts::FRAC_PI_2 },
+            0.14,
+            chrome_ease_demo,
+        );
+        if let (Some(cr), Some(crect)) = (chev_r, chev_rect) {
+            paint_head_btn(&cr, crect, ic::CHEVRON_DOWN, 10.0, chev_ang);
+            let tip = if is_open { tr("收起分组", "Collapse groups") } else { tr("展开分组", "Expand groups") };
+            let clicked_chev = cr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked();
+            let clicked_title = title_r
+                .map(|tr_r| tr_r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked())
+                .unwrap_or(false);
+            if clicked_chev || clicked_title {
+                self.groups_expanded = !self.groups_expanded;
+            }
+        }
+
+        let open_t = chrome_tween(&ctx, Id::new("sb-grp-open"), is_open as u8 as f32, 0.14, chrome_ease_demo);
+        if open_t <= 0.01 || max_list_h < 4.0 {
+            return;
+        }
+
+        ui.add_space(2.0);
+        let creating = matches!(self.group_edit, Some(GroupEdit::Create { .. }));
+        let row_count = groups.len() + usize::from(creating);
+        let full_h = (row_count as f32 * 31.0).min(max_list_h);
+        let anim_h = (full_h * open_t).max(0.0);
+        if anim_h < 1.0 {
+            return;
+        }
+
+        let (list_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), anim_h), Sense::hover());
+        let mut child = ui.new_child(UiBuilder::new().max_rect(list_rect).layout(Layout::top_down(Align::Min)));
+        child.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+        child.multiply_opacity(open_t.clamp(0.0, 1.0));
+        child.spacing_mut().item_spacing.y = 0.0;
+
+        let mut select_group: Option<String> = None;
+        let mut rename_start: Option<String> = None;
+        let mut dissolve_target: Option<String> = None;
+        let mut drop_assign: Option<(EndpointId, String)> = None;
+        let mut reorder_drop: Option<(String, usize)> = None;
+        let mut lifted_drag: Option<(Rect, String, usize, bool)> = None;
+        let mut commit_edit: Option<GroupEdit> = None;
+        let mut cancel_edit = false;
+        let drag_src_idx = self
+            .dragging_group
+            .as_deref()
+            .and_then(|src| groups.iter().position(|g| g == src));
+
+        egui::ScrollArea::vertical()
+            .id_salt("sb-grp-scroll")
+            .max_height(anim_h)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let content_top = ui.cursor().top();
+                let drag_target_idx = drag_src_idx.map(|src_idx| {
+                    ctx.pointer_latest_pos().map_or(src_idx, |ptr| {
+                        let rel = ((ptr.y - content_top) / 31.0).floor() as isize;
+                        rel.clamp(0, groups.len().saturating_sub(1) as isize) as usize
+                    })
+                });
+                for (idx, g) in groups.iter().enumerate() {
+                    if let Some(GroupEdit::Rename { old, text }) = &mut self.group_edit
+                        && old == g
+                    {
+                        let (done, esc) = sidebar_group_inline_input(ui, Id::new(("sb-grp-edit", g)), text, "");
+                        if esc {
+                            cancel_edit = true;
+                        } else if done {
+                            commit_edit = Some(GroupEdit::Rename { old: old.clone(), text: text.clone() });
+                        }
+                        ui.add_space(1.0);
+                        continue;
+                    }
+
+                    let on = self.page == Page::Devices && self.active_group.as_deref() == Some(g.as_str());
+                    let cnt = snap.devs.iter().filter(|d| d.listed && d.group == *g).count();
+                    let (row_rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click_and_drag());
+                    if groups.len() > 1
+                        && self.dragging_dev.is_none()
+                        && self.dragging_group.is_none()
+                        && self.group_edit.is_none()
+                        && r.dragged()
+                        && ctx.input(|i| {
+                            i.pointer
+                                .press_origin()
+                                .zip(i.pointer.interact_pos())
+                                .is_some_and(|(a, b)| a.distance(b) > 4.0)
+                        })
+                    {
+                        self.dragging_group = Some(g.clone());
+                    }
+                    let is_drag_src = self.dragging_group.as_deref() == Some(g.as_str());
+                    let target_dy = match (drag_src_idx, drag_target_idx) {
+                        (Some(src), Some(dst)) if idx != src => {
+                            if src < idx && idx <= dst {
+                                -31.0
+                            } else if dst <= idx && idx < src {
+                                31.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    };
+                    let dy_id = Id::new(("sb-grp-dy", g));
+                    let anim_dy = if drag_src_idx.is_some() {
+                        chrome_tween(&ctx, dy_id, target_dy, 0.14, chrome_ease)
+                    } else {
+                        ctx.data_mut(|d| {
+                            d.insert_temp(dy_id, ChromeTween { from: 0.0, to: 0.0, t0: 0.0, dur: 0.01, ease: chrome_ease });
+                        });
+                        0.0
+                    };
+
+                    if is_drag_src {
+                        lifted_drag = Some((row_rect, g.clone(), cnt, on));
+                        ui.add_space(1.0);
+                        continue;
+                    }
+
+                    let paint_rect = row_rect.translate(vec2(0.0, anim_dy));
+                    let hot = r.hovered() && self.dragging_group.is_none();
+                    let bg = chrome_tween(&ctx, r.id.with("bg"), (hot && !on) as u8 as f32, 0.16, chrome_ease_demo);
+                    let on_t = chrome_tween(&ctx, r.id.with("on"), on as u8 as f32, 0.16, chrome_ease);
+                    let drop_hot = self.dragging_dev.is_some() && ui.rect_contains_pointer(paint_rect);
+
+                    let rp = ui.painter();
+                    if drop_hot {
+                        rp.rect_filled(paint_rect, 9.0, pal().av_tint);
+                    } else if bg > 0.0 {
+                        rp.rect_filled(paint_rect, 9.0, chrome_row_hover().gamma_multiply(bg));
+                    }
+
+                    let active_icon = if pal().tinted { pal().accent_text } else { pal().text };
+                    let lit_t = if drop_hot { 1.0 } else { on_t };
+                    let icon_col = pal().text2.lerp_to_gamma(active_icon, lit_t);
+                    glyph(rp, pos2(paint_rect.left() + 24.0, paint_rect.center().y), ic::FOLDER, 14.5, icon_col);
+
+                    let cnt_str = cnt.to_string();
+                    let cnt_col = pal().text3.lerp_to_gamma(pal().text2, lit_t);
+                    let cnt_g = rp.layout_no_wrap(cnt_str, font(11.0), cnt_col);
+                    let cnt_x = paint_rect.right() - 12.0 - cnt_g.size().x;
+                    rp.galley(pos2(cnt_x, paint_rect.center().y - cnt_g.size().y / 2.0), cnt_g, cnt_col);
+
+                    let label_col = pal().text2.lerp_to_gamma(pal().text, lit_t.max(bg * 0.7));
+                    let label_font = if on { bold(13.0) } else { font(13.0) };
+                    let max_lbl_w = (cnt_x - (paint_rect.left() + 44.0) - 8.0).max(20.0);
+                    let lbl_g = one_line(ui, g, label_font, label_col, max_lbl_w);
+                    rp.galley(pos2(paint_rect.left() + 44.0, paint_rect.center().y - lbl_g.size().y / 2.0), lbl_g, label_col);
+
+                    if on && is_open && open_t > 0.95 {
+                        *active_rect = Some(paint_rect);
+                        *active_clip = Some(list_rect);
+                    }
+
+                    if drop_hot && !ctx.input(|i| i.pointer.primary_down())
+                        && let Some((drag_id, _)) = self.dragging_dev.clone()
+                    {
+                        drop_assign = Some((drag_id, g.clone()));
+                    }
+
+                    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if r.double_clicked() {
+                        rename_start = Some(g.clone());
+                    } else if r.clicked() {
+                        select_group = Some(g.clone());
+                    }
+
+                    egui::Popup::context_menu(&r).show(|ui| {
+                        ui.set_width(168.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if menu_item(ui, Some(ic::RENAME), tr("重命名分组", "Rename Group"), None, false, false).clicked() {
+                            rename_start = Some(g.clone());
+                            ui.close();
+                        }
+                        if menu_item(ui, Some(ic::DEL), tr("解散分组", "Delete Group"), None, false, true).clicked() {
+                            dissolve_target = Some(g.clone());
+                            ui.close();
+                        }
+                    });
+
+                    ui.add_space(1.0);
+                }
+
+                if let (Some(drag_g), Some(src), Some(dst)) = (self.dragging_group.as_ref(), drag_src_idx, drag_target_idx)
+                    && !ctx.input(|i| i.pointer.primary_down())
+                    && src != dst
+                {
+                    reorder_drop = Some((drag_g.clone(), dst));
+                }
+
+                if let Some(GroupEdit::Create { text, assign_dev }) = &mut self.group_edit {
+                    let ph = tr("分组名称…", "Group name…");
+                    let (done, esc) = sidebar_group_inline_input(ui, Id::new("sb-grp-create"), text, ph);
+                    if esc {
+                        cancel_edit = true;
+                    } else if done {
+                        commit_edit = Some(GroupEdit::Create { text: text.clone(), assign_dev: *assign_dev });
+                    }
+                }
+            });
+
+        if let Some((base_rect, name, cnt, was_on)) = lifted_drag {
+            let max_y = (list_rect.bottom() - base_rect.height()).max(list_rect.top());
+            let y = ctx
+                .pointer_latest_pos()
+                .map_or(base_rect.top(), |p| (p.y - base_rect.height() / 2.0).clamp(list_rect.top(), max_y));
+            let lift = Rect::from_min_size(pos2(base_rect.left(), y), base_rect.size());
+            let lp = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("sb-grp-drag-row")));
+            lp.add(chrome_shadow(lift.translate(vec2(0.0, 4.0)), 9.0, 16.0, chrome_nav_shadow()));
+            lp.rect_filled(lift, 9.0, pal().pop);
+            lp.rect_stroke(lift, 9.0, Stroke::new(1.0, pal().stroke), StrokeKind::Inside);
+            lp.add(chrome_top_light(lift, 9.0, pal().btn_rim));
+            let icon_col = if was_on && pal().tinted { pal().accent_text } else { pal().text };
+            glyph(&lp, pos2(lift.left() + 24.0, lift.center().y), ic::FOLDER, 14.5, icon_col);
+            let cnt_g = lp.layout_no_wrap(cnt.to_string(), font(11.0), pal().text2);
+            let cnt_x = lift.right() - 12.0 - cnt_g.size().x;
+            lp.galley(pos2(cnt_x, lift.center().y - cnt_g.size().y / 2.0), cnt_g, pal().text2);
+            let max_lbl_w = (cnt_x - (lift.left() + 44.0) - 8.0).max(20.0);
+            let lbl_font = if was_on { bold(13.0) } else { font(13.0) };
+            let lbl_g = one_line(ui, &name, lbl_font, pal().text, max_lbl_w);
+            lp.galley(pos2(lift.left() + 44.0, lift.center().y - lbl_g.size().y / 2.0), lbl_g, pal().text);
+        }
+
+        if cancel_edit {
+            self.group_edit = None;
+        } else if let Some(edit) = commit_edit {
+            self.group_edit = None;
+            match edit {
+                GroupEdit::Create { text, assign_dev } => {
+                    let target = self.ensure_group_exists(snap, &text);
+                    if !target.is_empty() {
+                        if let Some(dev_id) = assign_dev {
+                            self.assign_device_group(snap, dev_id, &target);
+                        } else {
+                            self.page = Page::Devices;
+                            self.active_group = Some(target.clone());
+                            let msg = if is_en() {
+                                format!("Created group \"{target}\"")
+                            } else {
+                                format!("已创建分组「{target}」，可拖拽设备归入")
+                            };
+                            self.toast(Tone::Ok, msg);
+                        }
+                    }
+                }
+                GroupEdit::Rename { old, text } => {
+                    self.rename_group(snap, &old, &text);
+                }
+            }
+        }
+        if let Some((drag_id, g)) = drop_assign {
+            self.dragging_dev = None;
+            self.spring_expand_at = None;
+            self.assign_device_group(snap, drag_id, &g);
+        }
+        if let Some((drag_g, dst)) = reorder_drop {
+            self.dragging_group = None;
+            if let Some(src_idx) = groups.iter().position(|x| x == &drag_g) {
+                let mut next = groups.clone();
+                let item = next.remove(src_idx);
+                next.insert(dst.min(next.len()), item);
+                if next != groups {
+                    self.reorder_groups(&next);
+                }
+            }
+        }
+        if let Some(g) = select_group {
+            self.active_group = Some(g);
+            self.set_page(Page::Devices);
+        }
+        if let Some(g) = rename_start {
+            self.start_rename_group(g);
+        }
+        if let Some(g) = dissolve_target {
+            self.dissolve_group(snap, &g);
+        }
     }
 
     /// What is going on now, above the device list; each banner folds away

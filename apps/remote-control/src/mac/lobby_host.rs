@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use egui::{Color32, ViewportId, epaint};
+use egui::{ViewportId, epaint};
 use egui_wgpu::wgpu;
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -41,8 +41,7 @@ use winit::{
 use super::tray;
 use crate::{i18n::tr, theme};
 
-/// The lobby's background wash (drawn on Windows by a shader under egui;
-/// here as a soft gradient mesh).
+/// The lobby's background wash (drawn by a fullscreen wgpu WGSL shader under egui).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BgAmbient {
     pub c1: [f32; 3],
@@ -203,6 +202,182 @@ fn winit_theme() -> Option<Theme> {
     }
 }
 
+const BG_WGSL: &str = r#"
+struct BgUniform {
+    c1_alpha: vec4<f32>,    // rgb = c1, w = base_alpha
+    c2_boost: vec4<f32>,    // rgb = c2, w = glow_boost
+    c3_vivid: vec4<f32>,    // rgb = c3, w = vivid (0..1)
+    base_solid: vec4<f32>,  // rgb = base, w = solid (0 or 1)
+    motion_info: vec4<f32>, // x = angle_rad, y = time, z = drift (0 or 1), w = style (0, 1, 2)
+};
+
+@group(0) @binding(0) var<uniform> u: BgUniform;
+
+struct BgVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_bg(@builtin(vertex_index) id: u32) -> BgVsOut {
+    let x = select(-1.0, 3.0, id == 1u);
+    let y = select(1.0, -3.0, id == 2u);
+    var o: BgVsOut;
+    o.pos = vec4<f32>(x, y, 0.0, 1.0);
+    o.uv = vec2<f32>((x + 1.0) * 0.5, (1.0 - y) * 0.5);
+    return o;
+}
+
+@fragment
+fn fs_bg(in: BgVsOut) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let base_a = u.c1_alpha.w;
+    let glow_boost = u.c2_boost.w;
+    let vivid = u.c3_vivid.w;
+    let is_solid = u.base_solid.w;
+    let ang = u.motion_info.x;
+    let t = u.motion_info.y;
+    let drift = u.motion_info.z;
+    let style = u.motion_info.w;
+
+    var rgb = u.base_solid.rgb;
+    var a = base_a;
+
+    if vivid > 0.001 {
+        let ca = cos(ang);
+        let sa = sin(ang);
+        var w1 = 0.0;
+        var w2 = 0.0;
+        var w3 = 0.0;
+
+        if style < 0.5 {
+            // Glow: three sculpted, well-separated luminous orbs with focused inner cores.
+            let o1 = vec2<f32>(
+                0.5 + 0.45 * ca + drift * 0.13 * sin(t * 0.65),
+                0.5 + 0.45 * sa + drift * 0.11 * cos(t * 0.52),
+            );
+            let o2 = vec2<f32>(
+                0.5 - 0.47 * ca + 0.10 * sa + drift * 0.14 * cos(t * 0.48 + 1.4),
+                0.5 - 0.47 * sa - 0.10 * ca + drift * 0.12 * sin(t * 0.61 + 0.8),
+            );
+            let o3 = vec2<f32>(
+                0.5 - 0.38 * sa + drift * 0.15 * sin(t * 0.41 + 2.6),
+                0.5 + 0.38 * ca + drift * 0.13 * cos(t * 0.57 + 2.1),
+            );
+            let d1 = (uv - o1) * vec2<f32>(1.18, 0.96);
+            let d2 = (uv - o2) * vec2<f32>(1.14, 0.96);
+            let d3 = (uv - o3) * vec2<f32>(1.32, 1.08);
+            let g1 = exp(-dot(d1, d1) * 4.2);
+            let g2 = exp(-dot(d2, d2) * 4.6);
+            let g3 = exp(-dot(d3, d3) * 5.6);
+            w1 = g1 * 0.82 + g1 * g1 * 0.36;
+            w2 = g2 * 0.78 + g2 * g2 * 0.34;
+            w3 = (g3 * 0.68 + g3 * g3 * 0.28) * 0.85;
+        } else if style < 1.5 {
+            // Aurora: layered silk ribbons with crisp luminous spines and soft outer halos.
+            let d = uv - 0.5;
+            let rx = d.x * ca + d.y * sa;
+            let ry = -d.x * sa + d.y * ca;
+            let wave1 = sin(rx * 3.4 + t * 0.85) * 0.16 + cos(rx * 5.3 - t * 0.55) * 0.065;
+            let wave2 = cos(rx * 2.8 - t * 0.65 + 1.2) * 0.17 - sin(rx * 4.6 + t * 0.42) * 0.05;
+            let dist1 = ry + 0.14 - wave1;
+            let dist2 = ry - 0.19 - wave2;
+            let core1 = exp(-(dist1 * 4.5) * (dist1 * 4.5));
+            let halo1 = exp(-(dist1 * 2.3) * (dist1 * 2.3));
+            let core2 = exp(-(dist2 * 4.8) * (dist2 * 4.8));
+            let halo2 = exp(-(dist2 * 2.4) * (dist2 * 2.4));
+            let b1 = core1 * 0.80 + halo1 * 0.34;
+            let b2 = core2 * 0.78 + halo2 * 0.32;
+            let along = clamp(rx + 0.55, 0.0, 1.0);
+            w1 = b1 * (1.05 - along * 0.52);
+            w2 = b2 * (0.42 + along * 0.62);
+            let crest = ry - 0.01 + wave1 * 0.45 - wave2 * 0.35;
+            w3 = (core1 * core2) * 1.35 + exp(-(crest * 3.8) * (crest * 3.8)) * 0.52;
+        } else {
+            // Beam: focused directional light shaft with luminous core and opposing tint flank.
+            let d = uv - 0.5;
+            let rx = d.x * ca + d.y * sa + 0.5;
+            let ry = -d.x * sa + d.y * ca;
+            let sway = drift * sin(t * 0.55) * 0.08;
+            let ray = clamp(rx + sway, 0.0, 1.0);
+            let axis = ry - sway * 1.4;
+            let shaft = exp(-(axis * 3.6) * (axis * 3.6));
+            let core = exp(-(axis * 6.8) * (axis * 6.8));
+            w1 = pow(ray, 1.7) * (0.62 + 0.55 * shaft);
+            w2 = pow(1.0 - ray, 2.0) * 0.85;
+            w3 = (shaft * 0.48 + core * 0.52) * sin(ray * 3.14159265) * 0.92;
+        }
+
+        let w_sum = w1 + w2 + w3;
+        if w_sum > 0.001 {
+            // Power-weighted normalization keeps each lobe's hue pure instead of muddying.
+            let p1 = w1 * sqrt(w1);
+            let p2 = w2 * sqrt(w2);
+            let p3 = w3 * sqrt(w3);
+            let p_sum = max(p1 + p2 + p3, 1e-4);
+            let g = (u.c1_alpha.rgb * p1 + u.c2_boost.rgb * p2 + u.c3_vivid.rgb * p3) / p_sum;
+            let mix_a = min(0.88, min(1.15, w_sum) * glow_boost);
+            if is_solid > 0.5 {
+                rgb = mix(u.base_solid.rgb, g, mix_a);
+                a = 1.0;
+            } else {
+                let out_a = mix_a + base_a * (1.0 - mix_a);
+                rgb = (g * mix_a + u.base_solid.rgb * base_a * (1.0 - mix_a)) / max(out_a, 1e-4);
+                a = min(0.40, out_a);
+            }
+        }
+    }
+
+    // Premultiplied alpha + interleaved gradient noise dithering (zero 8-bit banding).
+    var premul = rgb * a;
+    let noise = fract(52.9829189 * fract(0.06711056 * in.pos.x + 0.00583715 * in.pos.y));
+    let dither = (noise - 0.5) * (0.95 / 255.0);
+    premul = clamp(premul + dither * a, vec3<f32>(0.0), vec3<f32>(a));
+    return vec4<f32>(premul, a);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BgUniform {
+    c1_alpha: [f32; 4],
+    c2_boost: [f32; 4],
+    c3_vivid: [f32; 4],
+    base_solid: [f32; 4],
+    motion_info: [f32; 4],
+}
+const _: () = assert!(size_of::<BgUniform>() == 80);
+
+impl BgUniform {
+    fn from_bg(bg: &BgAmbient, bg_time: f32) -> Self {
+        // Keep base_alpha low over macOS Tahoe's NSVisualEffectView (Sidebar / BehindWindow)
+        // so behind-window wallpaper and apps visibly breathe through the frosted glass, while
+        // keeping glow_boost vivid enough for sculpted Glow/Aurora/Beam color presence.
+        let (base_alpha, glow_boost) = if bg.solid {
+            (bg.base_alpha, bg.glow_boost * 1.12)
+        } else {
+            ((bg.base_alpha * 0.52).min(0.20), bg.glow_boost * 1.22)
+        };
+        Self {
+            c1_alpha: [bg.c1[0], bg.c1[1], bg.c1[2], base_alpha],
+            c2_boost: [bg.c2[0], bg.c2[1], bg.c2[2], glow_boost],
+            c3_vivid: [bg.c3[0], bg.c3[1], bg.c3[2], bg.vivid],
+            base_solid: [bg.base[0], bg.base[1], bg.base[2], if bg.solid { 1.0 } else { 0.0 }],
+            motion_info: [
+                bg.angle_rad,
+                bg_time,
+                if bg.motion_speed > 0.0 { 1.0 } else { 0.0 },
+                bg.style as f32,
+            ],
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `BgUniform` is `#[repr(C)]` of `[f32; 4]` fields with no uninitialized padding.
+        unsafe { std::slice::from_raw_parts((self as *const Self).cast::<u8>(), size_of::<Self>()) }
+    }
+}
+
 struct Gpu {
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
@@ -210,6 +385,9 @@ struct Gpu {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     renderer: egui_wgpu::Renderer,
+    bg_pipeline: wgpu::RenderPipeline,
+    bg_buf: wgpu::Buffer,
+    bg_bind_group: wgpu::BindGroup,
 }
 
 impl Gpu {
@@ -255,7 +433,75 @@ impl Gpu {
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
         let renderer = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
-        Ok(Gpu { instance, surface, device, queue, config, renderer })
+
+        let bg_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lobby_bg"),
+            source: wgpu::ShaderSource::Wgsl(BG_WGSL.into()),
+        });
+        let bg_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lobby_bg_uniform"),
+            size: size_of::<BgUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lobby_bg_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(size_of::<BgUniform>() as u64),
+                },
+                count: None,
+            }],
+        });
+        let bg_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lobby_bg_bg"),
+            layout: &bg_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: bg_buf.as_entire_binding() }],
+        });
+        let bg_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lobby_bg_pl"),
+            bind_group_layouts: &[Some(&bg_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let bg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lobby_bg_pipeline"),
+            layout: Some(&bg_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &bg_shader,
+                entry_point: Some("vs_bg"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &bg_shader,
+                entry_point: Some("fs_bg"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Ok(Gpu { instance, surface, device, queue, config, renderer, bg_pipeline, bg_buf, bg_bind_group })
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -268,7 +514,17 @@ impl Gpu {
     }
 
     /// Returns true only if a transient surface failure needs another frame.
-    fn paint(&mut self, window: &Arc<Window>, clear: [f32; 4], ppp: f32, textures: &egui::TexturesDelta, prims: &[epaint::ClippedPrimitive]) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn paint(
+        &mut self,
+        window: &Arc<Window>,
+        clear: [f32; 4],
+        bg: &BgAmbient,
+        bg_time: f32,
+        ppp: f32,
+        textures: &egui::TexturesDelta,
+        prims: &[epaint::ClippedPrimitive],
+    ) -> bool {
         // Textures first, also when no frame can be drawn now (hidden,
         // occluded): egui sends each full upload only once.
         for (id, delta) in &textures.set {
@@ -300,10 +556,24 @@ impl Gpu {
                 return retry;
             }
         };
+        let draw_bg = bg.vivid > 0.001;
+        if draw_bg {
+            self.queue.write_buffer(&self.bg_buf, 0, BgUniform::from_bg(bg, bg_time).as_bytes());
+        }
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [self.config.width, self.config.height], pixels_per_point: ppp };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("lobby") });
         let extra = self.renderer.update_buffers(&self.device, &self.queue, &mut enc, prims, &screen);
+        let clear_color = if draw_bg {
+            wgpu::Color::TRANSPARENT
+        } else {
+            wgpu::Color {
+                r: clear[0] as f64,
+                g: clear[1] as f64,
+                b: clear[2] as f64,
+                a: clear[3] as f64,
+            }
+        };
         {
             let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lobby"),
@@ -312,12 +582,7 @@ impl Gpu {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: clear[0] as f64,
-                            g: clear[1] as f64,
-                            b: clear[2] as f64,
-                            a: clear[3] as f64,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -327,6 +592,11 @@ impl Gpu {
                 multiview_mask: None,
             });
             let mut pass = pass.forget_lifetime();
+            if draw_bg {
+                pass.set_pipeline(&self.bg_pipeline);
+                pass.set_bind_group(0, &self.bg_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
             self.renderer.render(&mut pass, prims, &screen);
         }
         self.queue.submit(extra.into_iter().chain([enc.finish()]));
@@ -338,34 +608,6 @@ impl Gpu {
     }
 }
 
-fn mix_translucent(a: [f32; 3], b: [f32; 3], t: f32, alpha: u8) -> Color32 {
-    let c = |i: usize| ((a[i] + (b[i] - a[i]) * t).clamp(0.0, 1.0) * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(c(0), c(1), c(2), alpha)
-}
-
-/// The translucent wash over the macOS `NSVisualEffectView` backdrop:
-/// tinted towards the theme's glow colours at the corners while keeping
-/// low alpha so the live frosted glass shows through.
-fn paint_ambient(ctx: &egui::Context, bg: &BgAmbient) {
-    if bg.solid || bg.vivid <= 0.001 { return; }
-    let rect = ctx.content_rect();
-    let alpha = ((0.08 + 0.10 * bg.vivid).clamp(0.08, 0.18) * 255.0).round() as u8;
-    let k = (0.16 * bg.glow_boost.max(0.5) * bg.vivid.max(0.5)).clamp(0.0, 0.35);
-    let mut mesh = epaint::Mesh::default();
-    let corners = [
-        (rect.left_top(), mix_translucent(bg.base, bg.c1, k, alpha)),
-        (rect.right_top(), mix_translucent(bg.base, bg.c2, k * 0.6, alpha)),
-        (rect.right_bottom(), mix_translucent(bg.base, bg.c3, k, alpha)),
-        (rect.left_bottom(), mix_translucent(bg.base, bg.base, 0.0, alpha)),
-    ];
-    for (p, c) in corners {
-        mesh.colored_vertex(p, c);
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    ctx.layer_painter(egui::LayerId::background()).add(egui::Shape::mesh(mesh));
-}
-
 fn native_window(window: &Window) -> Result<Retained<NSWindow>> {
     let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
         return Err(anyhow!("expected an AppKit lobby window"));
@@ -374,6 +616,8 @@ fn native_window(window: &Window) -> Result<Retained<NSWindow>> {
     let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
     view.window().context("lobby content view has no window")
 }
+
+const BG_FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 fps
 
 fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
     now.checked_add(delay)
@@ -384,6 +628,15 @@ fn repaint_wait(drawable: bool, next: &mut Option<Instant>, now: Instant) -> (Co
         Some(at) if drawable && at > now => (ControlFlow::WaitUntil(at), false),
         _ => (ControlFlow::Wait, next.take().is_some() && drawable),
     }
+}
+
+fn bg_step(last: &mut Option<Instant>, active: bool, now: Instant) -> f32 {
+    if !active {
+        *last = None;
+        return 0.0;
+    }
+    // Resume at the old phase and bound a stalled frame, not the animation's lifetime.
+    last.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1))
 }
 
 fn surface_retry_delay(failures: &mut u8, retry: bool) -> Option<Duration> {
@@ -411,6 +664,9 @@ struct ActiveHost<A: LobbyApp> {
     next_repaint: Option<Instant>,
     modifiers: ModifiersState,
     restore_lobby: bool,
+    window_focused: bool,
+    bg_time: f32,
+    bg_last_step: Option<Instant>,
 }
 
 impl<A: LobbyApp> ActiveHost<A> {
@@ -428,6 +684,10 @@ impl<A: LobbyApp> ActiveHost<A> {
     fn drawable(&self) -> bool {
         self.shown() && self.native.occlusionState().contains(NSWindowOcclusionState::Visible)
             && !crate::desktop::screen_locked()
+    }
+
+    fn bg_active(&self, bg: &BgAmbient) -> bool {
+        bg.animate && self.window_focused && self.drawable()
     }
 
     fn sync_backdrop(&self) {
@@ -492,10 +752,8 @@ impl<A: LobbyApp> ActiveHost<A> {
         let mut raw_input = self.egui_state.take_egui_input(&self.window);
         raw_input.viewports.insert(ViewportId::ROOT, self.viewport_info.clone());
 
-        let bg = self.app.bg_ambient();
         let app = &mut self.app;
         let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            paint_ambient(ui.ctx(), &bg);
             app.ui(ui);
         });
 
@@ -536,14 +794,21 @@ impl<A: LobbyApp> ActiveHost<A> {
 
         let ppp = full_output.pixels_per_point;
         let prims = self.egui_ctx.tessellate(full_output.shapes, ppp);
+        let bg = self.app.bg_ambient();
+        let bg_active = self.bg_active(&bg);
+        let dt = bg_step(&mut self.bg_last_step, bg_active, Instant::now());
+        self.bg_time = (self.bg_time + dt * bg.motion_speed) % 10_000.0;
         let clear = if bg.solid {
             [bg.base[0], bg.base[1], bg.base[2], 1.0]
         } else {
             self.app.clear_color()
         };
-        let retry = self.gpu.paint(&self.window, clear, ppp, &full_output.textures_delta, &prims);
+        let retry = self.gpu.paint(&self.window, clear, &bg, self.bg_time, ppp, &full_output.textures_delta, &prims);
         if let Some(delay) = surface_retry_delay(&mut self.surface_failures, retry) {
+            self.bg_last_step = None;
             repaint_delay = repaint_delay.min(delay);
+        } else if bg_active {
+            repaint_delay = repaint_delay.min(BG_FRAME_INTERVAL);
         }
 
         if let Some(when) = repaint_deadline(Instant::now(), repaint_delay) {
@@ -557,6 +822,7 @@ impl<A: LobbyApp> ActiveHost<A> {
             // A manual Dock restore in one viewer doesn't restore its peers.
             if self.shown() {
                 self.restore_lobby = true;
+                self.bg_last_step = None;
                 self.app.on_focus_lost();
                 self.window.set_minimized(true);
             }
@@ -981,6 +1247,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
             next_repaint: None,
             modifiers: ModifiersState::empty(),
             restore_lobby: false,
+            window_focused: false,
+            bg_time: 0.0,
+            bg_last_step: None,
         };
         host.sync_backdrop();
         Ok(host)
@@ -1045,6 +1314,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
             UserEvent::Tray(tray::Cmd::Show) => host.show(),
             UserEvent::Tray(tray::Cmd::Hide) => {
                 host.restore_lobby = false;
+                host.bg_last_step = None;
                 host.window.set_visible(false);
             }
             UserEvent::Tray(tray::Cmd::ToggleGroup) => host.set_group_minimized(!tray::group_minimized()),
@@ -1089,6 +1359,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
             }
             // winit forwards windowDidChangeOcclusionState: from this window's delegate.
             WindowEvent::Occluded(occluded) => {
+                if occluded {
+                    host.bg_last_step = None;
+                }
                 let _ = host.egui_state.on_window_event(&host.window, &event);
                 host.next_repaint = (!occluded).then(Instant::now);
             }
@@ -1097,6 +1370,8 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 let _ = host.egui_state.on_window_event(&host.window, &event);
             }
             WindowEvent::Focused(focused) => {
+                host.window_focused = focused;
+                host.bg_last_step = None;
                 if !focused {
                     host.app.on_focus_lost();
                     host.modifiers = ModifiersState::empty();
@@ -1195,6 +1470,18 @@ mod lobby_repaint_tests {
         next = Some(now);
         assert_eq!(repaint_wait(true, &mut next, now), (ControlFlow::Wait, true));
         assert!(next.is_none());
+    }
+
+    #[test]
+    fn bg_clock_pauses_without_catching_up_on_restore() {
+        let now = Instant::now();
+        let mut last = None;
+        assert_eq!(bg_step(&mut last, true, now), 0.0);
+        let frame = now + BG_FRAME_INTERVAL;
+        assert_eq!(bg_step(&mut last, true, frame), BG_FRAME_INTERVAL.as_secs_f32());
+        assert_eq!(bg_step(&mut last, true, frame + Duration::from_secs(1)), 0.1);
+        assert_eq!(bg_step(&mut last, false, frame + Duration::from_secs(2)), 0.0);
+        assert_eq!(bg_step(&mut last, true, frame + Duration::from_secs(3600)), 0.0);
     }
 }
 

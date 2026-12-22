@@ -23,33 +23,52 @@ impl AutoUnlock {
         Self { device, connected: false, locked: false, can_unlock: false, sent: false }
     }
 
-    fn on_lock_state(&mut self, locked: bool, can_unlock: bool, ctrl: &CtrlTx) {
+    fn maybe_prompt(&mut self, hint: u8, ctrl: &CtrlTx) {
+        if self.connected
+            && self.locked
+            && self.can_unlock
+            && !self.try_send(ctrl)
+            && !window::detached()
+            && hint == crate::proto::HINT_LOCKED
+        {
+            window::open_unlock_dialog();
+        }
+    }
+
+    fn on_hint(&mut self, hint: u8, ctrl: &CtrlTx) {
+        self.maybe_prompt(hint, ctrl);
+    }
+
+    fn on_lock_state(&mut self, locked: bool, can_unlock: bool, hint: u8, ctrl: &CtrlTx) {
         self.locked = locked;
         self.can_unlock = can_unlock;
-        if !locked {
-            self.sent = false;
+        if !locked || !can_unlock {
+            if !locked {
+                self.sent = false;
+            }
+            window::close_unlock_dialog();
             return;
         }
-        if self.connected && self.can_unlock {
-            self.try_send(ctrl);
-        }
+        self.maybe_prompt(hint, ctrl);
     }
 
-    fn connected(&mut self, ctrl: &CtrlTx) {
+    fn connected(&mut self, hint: u8, ctrl: &CtrlTx) {
         self.connected = true;
-        if self.locked && self.can_unlock {
-            self.try_send(ctrl);
-        }
+        self.maybe_prompt(hint, ctrl);
     }
 
-    fn try_send(&mut self, ctrl: &CtrlTx) {
+    fn on_unlock_result(&self, ok: bool, reason: u8) {
+        window::on_unlock_result(ok, reason);
+    }
+
+    fn try_send(&mut self, ctrl: &CtrlTx) -> bool {
         if self.sent || window::detached() {
-            return;
+            return self.sent;
         }
-        let Some(dev_id) = self.device.as_deref() else { return };
+        let Some(dev_id) = self.device.as_deref() else { return false };
         match crate::unlock_vault::decrypt(dev_id) {
             Some((mut secret, meta)) => {
-                if meta.auto {
+                let sent = if meta.auto {
                     self.sent = true;
                     log!("remote host is locked; sending auto-unlock credential (is_pin={})", meta.is_pin);
                     let _ = ctrl.send(Msg::Unlock {
@@ -57,13 +76,17 @@ impl AutoUnlock {
                         is_pin: meta.is_pin,
                         auto: true,
                     });
+                    true
                 } else {
                     log!("remote host is locked; skipping auto-unlock (auto=false in vault)");
-                }
+                    false
+                };
                 crate::unlock_vault::wipe_string(&mut secret);
+                sent
             }
             None => {
                 log!("remote host is locked; no saved unlock credential for this device");
+                false
             }
         }
     }
@@ -104,10 +127,10 @@ impl DpiRestore {
         }
     }
 
-    pub(super) fn connected(&mut self, ctrl: &CtrlTx) {
+    pub(super) fn connected(&mut self, ctrl: &CtrlTx, #[cfg_attr(not(win_mac_desktop), allow(unused_variables))] hint: u8) {
         if let Some(early) = self.early.take() { self.observe(&early, ctrl); }
         #[cfg(win_mac_desktop)]
-        self.unlock.connected(ctrl);
+        self.unlock.connected(hint, ctrl);
     }
 }
 
@@ -208,6 +231,10 @@ pub(super) fn spawn_ctrl_read(
                     log!("host hint: {}", hint_text(what).map_or("picture back", |t| t.0));
                     sh.hint.store(what, Ordering::SeqCst);
                     window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
+                    #[cfg(win_mac_desktop)]
+                    if what == crate::proto::HINT_LOCKED {
+                        reader_dpi.lock().unwrap().unlock.on_hint(what, &sh.ctrl);
+                    }
                 }
                 Msg::Pong { t_us } => {
                     sh.input_rtt.lock().unwrap().push(now_us().saturating_sub(t_us) as f64 / 1000.0)
@@ -327,7 +354,12 @@ pub(super) fn spawn_ctrl_read(
                     toolbar::refresh();
                     log!("remote lock state: locked={locked} can_unlock={can_unlock}");
                     #[cfg(win_mac_desktop)]
-                    reader_dpi.lock().unwrap().unlock.on_lock_state(locked, can_unlock, &sh.ctrl);
+                    reader_dpi.lock().unwrap().unlock.on_lock_state(
+                        locked,
+                        can_unlock,
+                        sh.hint.load(Ordering::Acquire),
+                        &sh.ctrl,
+                    );
                 }
                 Msg::UnlockResult { ok, reason } => {
                     if ok {
@@ -335,8 +367,8 @@ pub(super) fn spawn_ctrl_read(
                     } else {
                         log!("remote unlock failed (reason={reason})");
                     }
-                    #[cfg(target_os = "macos")]
-                    window::on_unlock_result(ok, reason);
+                    #[cfg(win_mac_desktop)]
+                    reader_dpi.lock().unwrap().unlock.on_unlock_result(ok, reason);
                 }
                 _ => {}
             }
@@ -602,5 +634,24 @@ mod tests {
         let item = rx.try_recv().unwrap();
         assert!(item.tick_ms.is_some());
         assert_eq!(item.msg, Msg::Key { scan: 0x20, down: false });
+    }
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn auto_unlock_tracks_lock_state_and_hint_order() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctrl = CtrlTx::new(tx, Instant::now());
+        let mut au = AutoUnlock::new(None);
+        au.connected(crate::proto::HINT_NONE, &ctrl);
+        assert!(au.connected);
+        au.on_lock_state(true, true, crate::proto::HINT_NONE, &ctrl);
+        assert!(au.locked && au.can_unlock);
+        au.sent = true;
+        au.on_hint(crate::proto::HINT_LOCKED, &ctrl);
+        assert!(au.sent);
+        au.on_lock_state(false, true, crate::proto::HINT_NONE, &ctrl);
+        assert!(!au.locked && !au.sent);
+        au.on_lock_state(true, false, crate::proto::HINT_LOCKED, &ctrl);
+        assert!(au.locked && !au.can_unlock);
     }
 }

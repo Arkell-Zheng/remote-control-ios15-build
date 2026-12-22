@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -57,8 +57,6 @@ pub(crate) static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
 
 static SESSION_MONITOR_DPI: LazyLock<Mutex<HashMap<String,u16>>> = LazyLock::new(Mutex::default);
 static HOST_CURSOR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
-static HOST_CURSOR_DIRTY: AtomicBool = AtomicBool::new(false);
-static CURSOR_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 static CURSOR_DUMP: OnceLock<PathBuf> = OnceLock::new();
 static VDRIVER: Mutex<(u8, String)> = Mutex::new((0, String::new()));
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
@@ -165,9 +163,8 @@ pub fn set_cursor_dump(dir: PathBuf) {
     let _ = CURSOR_DUMP.set(dir);
 }
 
-pub fn set_cursor_wake(cb: Arc<dyn Fn() + Send + Sync>) {
-    *CURSOR_WAKE.lock().unwrap() = Some(cb);
-}
+// Shared setup offers the decode queue; the AppKit overlay wakes the UI instead.
+pub fn set_cursor_wake(_cb: Arc<dyn Fn() + Send + Sync>) {}
 
 /// The host's own pointer, while someone moves it there (stream position).
 pub fn set_host_cursor(pos: Option<(u16, u16)>) {
@@ -178,15 +175,14 @@ pub fn set_host_cursor(pos: Option<(u16, u16)>) {
         changed
     };
     if changed {
-        HOST_CURSOR_DIRTY.store(true, Ordering::Relaxed);
-        if let Some(cb) = CURSOR_WAKE.lock().unwrap().clone() {
-            cb();
-        }
+        crate::macviewer::host_cursor_changed();
     }
 }
 
-pub fn take_host_cursor_dirty() -> bool {
-    HOST_CURSOR_DIRTY.swap(false, Ordering::Relaxed)
+pub(crate) fn host_cursor() -> Option<(u16, u16)> {
+    if game_mouse::active() || no_display() { return None; }
+    let pos = (*HOST_CURSOR.lock().unwrap())?;
+    (!CURSORS.lock().unwrap().as_ref().is_some_and(|c| c.hidden)).then_some(pos)
 }
 
 pub fn set_vdriver_status(status: u8, error: String) {
@@ -218,6 +214,7 @@ pub fn clear_vdisplay_error() {
 pub fn set_no_display(on: bool) {
     if NO_DISPLAY.swap(on, Ordering::SeqCst) != on {
         if on {
+            set_host_cursor(None);
             crate::macviewer::stop_game_mouse();
         }
         crate::toolbar::refresh();
@@ -409,7 +406,12 @@ fn remember_reported_monitor(pref: &mut crate::quality::VdisplayPref, m: &Monito
 
 /// The host sent its display list (any thread, also before the window exists).
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
-    *MONITORS.lock().unwrap() = (current, list.to_vec());
+    let mut previous = MONITORS.lock().unwrap();
+    if previous.0 != current || previous.1.get(previous.0).map(|m| &m.id) != list.get(current).map(|m| &m.id) {
+        set_host_cursor(None);
+    }
+    *previous = (current, list.to_vec());
+    drop(previous);
     crate::macviewer::cursor_changed();
     CLOSING_DISPLAYS.lock().unwrap().retain(|id| list.iter().any(|m| m.is_virtual && &m.id == id));
     if !list.is_empty() {
@@ -474,7 +476,10 @@ pub fn remote_cursor(m: Msg) {
             c.current = Some(id);
             c.hidden = false;
         }
-        Msg::CursorHidden => c.hidden = true,
+        Msg::CursorHidden => {
+            c.hidden = true;
+            set_host_cursor(None);
+        }
         _ => return,
     }
     c.generation += 1;
@@ -497,8 +502,78 @@ pub fn input() -> bool {
 }
 
 static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
+static UNLOCK_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static UNLOCK_DIALOG_CMD: Mutex<Option<UnlockDialogCmd>> = Mutex::new(None);
+static PENDING_SAVE: Mutex<Option<(String, String)>> = Mutex::new(None);
 static UNLOCK_FEEDBACK: Mutex<Option<(bool, String, Instant)>> = Mutex::new(None);
 const UNLOCK_FEEDBACK_TTL: Duration = Duration::from_secs(6);
+
+pub(crate) enum UnlockDialogCmd {
+    Open { error: Option<String> },
+    Close,
+}
+
+fn queue_unlock_cmd(slot: &mut Option<UnlockDialogCmd>, cmd: UnlockDialogCmd) {
+    *slot = Some(cmd);
+}
+
+fn clear_pending_save_in(slot: &mut Option<(String, String)>) {
+    if let Some((_dev_id, mut secret)) = slot.take() {
+        crate::unlock_vault::wipe_string(&mut secret);
+    }
+}
+
+pub(crate) fn clear_pending_save() {
+    clear_pending_save_in(&mut PENDING_SAVE.lock().unwrap());
+}
+
+pub(crate) fn take_unlock_dialog_cmd() -> Option<UnlockDialogCmd> {
+    UNLOCK_DIALOG_CMD.lock().unwrap().take()
+}
+
+pub(crate) fn set_unlock_dialog_active(active: bool) {
+    UNLOCK_DIALOG_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn unlock_dialog_active() -> bool {
+    UNLOCK_DIALOG_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn open_unlock_dialog() {
+    open_unlock_dialog_with_error(None);
+}
+
+fn open_unlock_dialog_with_error(error: Option<String>) {
+    if !UNLOCK_DIALOG_ACTIVE.load(Ordering::Acquire) {
+        queue_unlock_cmd(&mut UNLOCK_DIALOG_CMD.lock().unwrap(), UnlockDialogCmd::Open { error });
+        crate::macviewer::refresh_chrome();
+    }
+}
+
+pub fn close_unlock_dialog() {
+    queue_unlock_cmd(&mut UNLOCK_DIALOG_CMD.lock().unwrap(), UnlockDialogCmd::Close);
+    crate::macviewer::refresh_chrome();
+}
+
+pub(crate) fn submit_unlock_password(mut secret: String, remember: bool) {
+    if remember && let Some(dev_id) = crate::quality::current_device_id() {
+        let mut g = PENDING_SAVE.lock().unwrap();
+        clear_pending_save_in(&mut g);
+        *g = Some((dev_id, secret.clone()));
+    } else {
+        clear_pending_save();
+    }
+    send_ctrl(Msg::Unlock {
+        secret: std::mem::take(&mut secret),
+        is_pin: false,
+        auto: false,
+    });
+    crate::unlock_vault::wipe_string(&mut secret);
+    set_unlock_feedback(
+        true,
+        crate::i18n::tr("已发送解锁请求…", "Unlock request sent…").to_owned(),
+    );
+}
 
 pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
     REMOTE_CAN_UNLOCK.store(locked && can_unlock, Ordering::Release);
@@ -548,23 +623,32 @@ pub fn on_unlock_result(ok: bool, reason: u8) {
         (true, _) => tr("远程解锁成功", "Remote unlock succeeded"),
         (false, _) => tr("远程解锁失败", "Remote unlock failed"),
     };
-    set_unlock_feedback(ok, msg.to_owned());
+    if ok {
+        if let Some((dev_id, mut secret)) = PENDING_SAVE.lock().unwrap().take() {
+            let auto = crate::unlock_vault::list_meta().get(&dev_id).map_or(true, |m| m.auto);
+            if let Err(e) = crate::unlock_vault::save(&dev_id, &secret, false, auto) {
+                crate::log!("unlock vault save failed: {e:#}");
+            }
+            crate::unlock_vault::wipe_string(&mut secret);
+        }
+        close_unlock_dialog();
+        set_unlock_feedback(true, msg.to_owned());
+    } else {
+        clear_pending_save();
+        set_unlock_feedback(false, msg.to_owned());
+        if remote_can_unlock() && !unlock_dialog_active() {
+            open_unlock_dialog_with_error(Some(msg.to_owned()));
+        }
+    }
 }
 
 /// Sends the locally saved unlock credential for the current host (manual trigger).
 pub fn request_manual_unlock() -> bool {
     let Some(dev_id) = crate::quality::current_device_id() else { return false };
     let Some((mut secret, meta)) = crate::unlock_vault::decrypt(&dev_id) else {
-        set_unlock_feedback(
-            false,
-            crate::i18n::tr(
-                "未保存此设备的解锁凭据，请先在插件页设置",
-                "No saved unlock credential — set it in Plugins first",
-            )
-            .to_owned(),
-        );
         return false;
     };
+    clear_pending_save();
     send_ctrl(Msg::Unlock {
         secret: std::mem::take(&mut secret),
         is_pin: meta.is_pin,
@@ -576,6 +660,53 @@ pub fn request_manual_unlock() -> bool {
         crate::i18n::tr("已发送解锁请求…", "Unlock request sent…").to_owned(),
     );
     true
+}
+
+#[cfg(test)]
+mod unlock_dialog_tests {
+    use super::*;
+
+    #[test]
+    fn pending_save_is_wiped_on_clear_and_failure() {
+        let mut slot = Some(("dev-1".to_owned(), "secret-pw".to_owned()));
+        clear_pending_save_in(&mut slot);
+        assert!(slot.is_none());
+
+        *PENDING_SAVE.lock().unwrap() = Some(("dev-2".to_owned(), "wrong-pw".to_owned()));
+        close_unlock_dialog();
+        assert!(PENDING_SAVE.lock().unwrap().is_some());
+        on_unlock_result(false, crate::proto::UNLOCK_STILL_LOCKED);
+        assert!(PENDING_SAVE.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn unlock_dialog_commands_merge_and_active_flag_toggles() {
+        let mut cmd = None;
+        queue_unlock_cmd(&mut cmd, UnlockDialogCmd::Open { error: None });
+        assert!(matches!(cmd, Some(UnlockDialogCmd::Open { error: None })));
+
+        queue_unlock_cmd(&mut cmd, UnlockDialogCmd::Open { error: Some("bad".into()) });
+        assert!(matches!(cmd, Some(UnlockDialogCmd::Open { error: Some(ref e) }) if e == "bad"));
+
+        queue_unlock_cmd(&mut cmd, UnlockDialogCmd::Close);
+        assert!(matches!(cmd, Some(UnlockDialogCmd::Close)));
+
+        set_unlock_dialog_active(false);
+        assert!(!unlock_dialog_active());
+        open_unlock_dialog();
+        assert!(matches!(take_unlock_dialog_cmd(), Some(UnlockDialogCmd::Open { error: None })));
+        assert!(take_unlock_dialog_cmd().is_none());
+
+        set_unlock_dialog_active(true);
+        assert!(unlock_dialog_active());
+        open_unlock_dialog();
+        assert!(take_unlock_dialog_cmd().is_none());
+
+        close_unlock_dialog();
+        assert!(matches!(take_unlock_dialog_cmd(), Some(UnlockDialogCmd::Close)));
+        set_unlock_dialog_active(false);
+        assert!(!unlock_dialog_active());
+    }
 }
 
 /// Ctrl+Alt+Del on the host.
@@ -1162,6 +1293,7 @@ pub(crate) mod game_mouse {
     }
 
     pub(crate) fn set_active(on: bool) {
+        set_host_cursor(None);
         if let Some(s) = STATE.get() {
             MODE.store((s.ctrl.elapsed_ms() << 1) | u64::from(on), Ordering::Release);
         } else {
@@ -1190,6 +1322,7 @@ pub(crate) mod game_mouse {
     }
 
     pub(crate) fn begin_hint_stream() -> u32 {
+        set_host_cursor(None);
         let mut h = HINT.lock().unwrap();
         h.stream = h.stream.wrapping_add(1);
         h.want = false;

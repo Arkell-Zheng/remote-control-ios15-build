@@ -518,7 +518,9 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             crate::quality::follow_window(hwnd);
         }
         super::WM_APP_REVEAL => super::reveal_on_ui(hwnd),
+        super::WM_APP_UNLOCK_DIALOG => super::unlock_dialog::process_on_ui(hwnd),
         WM_DESTROY => {
+            super::unlock_dialog::destroy_on_ui();
             if win.state.get().is_some_and(|s| s.focused.load(Ordering::Acquire)) { release_on_focus_loss(); }
             release_mouse_capture();
             game_mouse::reset("window closed");

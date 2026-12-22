@@ -469,7 +469,7 @@ fn decode_vk_packet(pending_surrogate: &mut Option<u16>, scan_code: u32, down: b
 fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     let win = crate::window::current_instance();
     let native_ctx = crate::window::ui_ctx();
-    if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() {
+    if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() || super::unlock_dialog::is_active() {
         return false;
     }
     let hook_test = win.state.get().is_some_and(|s| s.hook_test);

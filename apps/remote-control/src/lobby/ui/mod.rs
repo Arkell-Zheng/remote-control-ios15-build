@@ -73,6 +73,11 @@ enum Page {
     Settings,
 }
 
+pub(super) enum GroupEdit {
+    Create { text: String, assign_dev: Option<EndpointId> },
+    Rename { old: String, text: String },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTarget {
     SelfName,
@@ -302,6 +307,13 @@ pub struct App {
     pub(super) hwnd: HWND,
     pub(super) b: Backend,
     page: Page,
+    pub(super) active_group: Option<String>,
+    pub(super) groups_expanded: bool,
+    pub(super) extra_groups: Vec<String>,
+    pub(super) group_edit: Option<GroupEdit>,
+    pub(super) dragging_dev: Option<(EndpointId, String)>,
+    pub(super) dragging_group: Option<String>,
+    pub(super) spring_expand_at: Option<Instant>,
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     hotkeys_load_failed: bool,
     #[cfg(win_mac_desktop)]
@@ -386,6 +398,13 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 hwnd,
                 b,
                 page: Page::Devices,
+                active_group: None,
+                groups_expanded: false,
+                extra_groups: Vec::new(),
+                group_edit: None,
+                dragging_dev: None,
+                dragging_group: None,
+                spring_expand_at: None,
                 hotkeys: None,
                 hotkeys_load_failed: false,
                 #[cfg(win_mac_desktop)]
@@ -752,7 +771,13 @@ impl host::LobbyApp for App {
             self.paste_anywhere(&ctx);
         }
         let esc = ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if esc && self.remote_cfg.is_some() {
+        if esc && (self.dragging_dev.is_some() || self.dragging_group.is_some()) {
+            self.dragging_dev = None;
+            self.dragging_group = None;
+            self.spring_expand_at = None;
+        } else if esc && self.group_edit.is_some() {
+            self.group_edit = None;
+        } else if esc && self.remote_cfg.is_some() {
             self.remote_cfg = None;
         } else if esc && self.confirm.is_some() {
             self.confirm = None;
@@ -851,6 +876,26 @@ impl host::LobbyApp for App {
         self.confirm_dialog(&ctx);
         self.text_send_dialog(&ctx);
         self.remote_config_dialog(&ctx, &snap);
+        if let Some((_, drag_name)) = self.dragging_dev.as_ref() {
+            if let Some(pos) = ctx.pointer_latest_pos() {
+                let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("dev-drag-pill")));
+                let g = painter.layout_no_wrap(drag_name.to_owned(), bold(12.5), pal().text);
+                let pill = Rect::from_min_size(pos + vec2(12.0, 12.0), vec2(g.size().x + 22.0, 28.0));
+                painter.add(chrome_shadow(pill.translate(vec2(0.0, 4.0)), 10.0, 18.0, chrome_nav_shadow()));
+                painter.rect_filled(pill, 10.0, pal().pop);
+                painter.rect_stroke(pill, 10.0, Stroke::new(1.0, pal().stroke), StrokeKind::Inside);
+                painter.add(chrome_top_light(pill, 10.0, pal().btn_rim));
+                painter.galley(pos2(pill.left() + 11.0, pill.center().y - g.size().y / 2.0), g, pal().text);
+            }
+        }
+        if self.dragging_dev.is_some() || self.dragging_group.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            if !ctx.input(|i| i.pointer.primary_down()) {
+                self.dragging_dev = None;
+                self.dragging_group = None;
+                self.spring_expand_at = None;
+            }
+        }
     }
 }
 
@@ -877,6 +922,10 @@ impl App {
         self.b.flush_undoables();
         self.toasts.clear();
         self.renaming = None;
+        self.group_edit = None;
+        self.dragging_dev = None;
+        self.dragging_group = None;
+        self.spring_expand_at = None;
         self.confirm = None;
         if self.text_send.take().is_some() {
             card_files::clear_text_input(ctx);
@@ -1079,6 +1128,7 @@ impl App {
         match self.b.request(&format!("paste\t{line}")) {
             Ok(id) => {
                 self.paste.clear();
+                self.active_group = None;
                 self.set_page(Page::Devices);
                 let trimmed = id.trim();
                 if let Ok(eid) = trimmed.parse::<EndpointId>() {
@@ -1109,6 +1159,145 @@ impl App {
             }
             Err(e) => self.toast(Tone::Err, format!("{e:#}")),
         }
+    }
+
+    pub(super) fn all_groups(&self, snap: &Snap) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let clean = crate::store::clean_group(raw);
+            if !clean.is_empty() && !out.iter().any(|g| g.eq_ignore_ascii_case(&clean)) {
+                out.push(clean);
+            }
+        };
+        for g in &self.extra_groups {
+            push_unique(g);
+        }
+        for d in &snap.devs {
+            if d.listed && !d.group.is_empty() {
+                push_unique(&d.group);
+            }
+        }
+        out.sort_by(|a, b| {
+            let pos = |name: &str| snap.group_order.iter().position(|g| g.eq_ignore_ascii_case(name));
+            match (pos(a), pos(b)) {
+                (Some(pa), Some(pb)) => pa.cmp(&pb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)),
+            }
+        });
+        out
+    }
+
+    pub(super) fn reorder_groups(&mut self, order: &[String]) {
+        self.extra_groups.sort_by_key(|g| order.iter().position(|o| o.eq_ignore_ascii_case(g)).unwrap_or(usize::MAX));
+        self.b.act(&format!("reorder-groups\t{}", order.join("\t")));
+    }
+
+    pub(super) fn ensure_valid_active_group(&mut self, snap: &Snap) {
+        if let Some(ref active) = self.active_group {
+            let groups = self.all_groups(snap);
+            if !groups.iter().any(|g| g == active) {
+                self.active_group = None;
+            }
+        }
+    }
+
+    pub(super) fn ensure_group_exists(&mut self, snap: &Snap, raw: &str) -> String {
+        let clean = crate::store::clean_group(raw);
+        if clean.is_empty() {
+            return String::new();
+        }
+        if let Some(existing) = self.all_groups(snap).into_iter().find(|g| g.eq_ignore_ascii_case(&clean)) {
+            return existing;
+        }
+        self.extra_groups.push(clean.clone());
+        clean
+    }
+
+    pub(super) fn start_create_group(&mut self, assign_dev: Option<EndpointId>) {
+        self.groups_expanded = true;
+        self.group_edit = Some(GroupEdit::Create { text: String::new(), assign_dev });
+    }
+
+    pub(super) fn start_rename_group(&mut self, old: String) {
+        self.groups_expanded = true;
+        self.group_edit = Some(GroupEdit::Rename { text: old.clone(), old });
+    }
+
+    pub(super) fn assign_device_group(&mut self, snap: &Snap, id: EndpointId, raw_group: &str) {
+        let Some(d) = snap.devs.iter().find(|d| d.id == id && d.listed) else { return };
+        let target = if raw_group.trim().is_empty() {
+            String::new()
+        } else {
+            self.ensure_group_exists(snap, raw_group)
+        };
+        if d.group == target {
+            return;
+        }
+        self.b.act(&format!("set-group\t{id}\t{target}"));
+        let msg = if target.is_empty() {
+            if is_en() {
+                format!("Removed \"{}\" from group", d.name)
+            } else {
+                format!("已将「{}」移出分组", d.name)
+            }
+        } else if is_en() {
+            format!("Moved \"{}\" to \"{target}\"", d.name)
+        } else {
+            format!("已将「{}」移入「{target}」", d.name)
+        };
+        self.toast(Tone::Ok, msg);
+    }
+
+    pub(super) fn rename_group(&mut self, snap: &Snap, old: &str, new_raw: &str) {
+        let trimmed = crate::store::clean_group(new_raw);
+        if trimmed.is_empty() || trimmed == old {
+            return;
+        }
+        let existing = self.all_groups(snap).into_iter().find(|g| g != old && g.eq_ignore_ascii_case(&trimmed));
+        let target = existing.clone().unwrap_or(trimmed);
+        self.extra_groups.retain(|g| g != old);
+        if !self.extra_groups.iter().any(|g| g.eq_ignore_ascii_case(&target)) {
+            self.extra_groups.push(target.clone());
+        }
+        if self.active_group.as_deref() == Some(old) {
+            self.active_group = Some(target.clone());
+        }
+        self.b.act(&format!("rename-group\t{old}\t{target}"));
+        let msg = if existing.is_some() {
+            if is_en() {
+                format!("Merged \"{old}\" into \"{target}\"")
+            } else {
+                format!("已合并分组「{old}」到「{target}」")
+            }
+        } else if is_en() {
+            format!("Renamed group to \"{target}\"")
+        } else {
+            format!("已重命名分组为「{target}」")
+        };
+        self.toast(Tone::Ok, msg);
+    }
+
+    pub(super) fn dissolve_group(&mut self, snap: &Snap, group: &str) {
+        let cnt = snap.devs.iter().filter(|d| d.listed && d.group == group).count();
+        self.extra_groups.retain(|g| g != group);
+        if self.active_group.as_deref() == Some(group) {
+            self.active_group = None;
+        }
+        self.b.act(&format!("rename-group\t{group}\t"));
+        let msg = if cnt > 0 {
+            if is_en() {
+                format!("Deleted \"{group}\" ({cnt} devices kept in Devices)")
+            } else {
+                format!("已解散分组「{group}」（{cnt} 台设备已保留在「设备」中）")
+            }
+        } else if is_en() {
+            format!("Deleted empty group \"{group}\"")
+        } else {
+            format!("已删除空分组「{group}」")
+        };
+        self.toast(Tone::Ok, msg);
     }
 }
 
@@ -1184,6 +1373,7 @@ mod tests {
             platform: rc_proto::proto::PLATFORM_PC,
             form: 0,
             version: String::new(),
+            group: String::new(),
         }
     }
 

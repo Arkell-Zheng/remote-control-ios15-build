@@ -436,7 +436,15 @@ pub(super) fn dev_edge_light(p: &egui::Painter, rect: Rect, r: f32, color: Color
 
 /// `--sh-sm`: the shadow under cards, (dy, blur, spread, colour).
 pub(super) fn dev_sh_sm() -> (f32, f32, f32, Color32) {
-    if theme::light() { (6.0, 16.0, -8.0, pal().shadow) } else { (6.0, 18.0, -6.0, pal().shadow) }
+    if theme::light() {
+        if cfg!(target_os = "macos") {
+            (3.0, 12.0, -4.0, pal().shadow)
+        } else {
+            (6.0, 16.0, -8.0, pal().shadow)
+        }
+    } else {
+        (6.0, 18.0, -6.0, pal().shadow)
+    }
 }
 
 /// `--sh-md`: popups, two shadows.
@@ -923,15 +931,23 @@ impl App {
 
             let sessions = self.b.sessions();
             let at_own_relay = snap.relays.iter().any(|r| matches!(r.state.as_str(), "home" | "on"));
-            type Kind = (&'static str, &'static str, fn(&Dev) -> bool);
+            let active_group = self.active_group.clone();
+            type Kind = (&'static str, &'static str, fn(&Dev) -> bool, bool);
             let kinds: [Kind; 3] = [
-                (tr("我的设备", "My Devices"), tr("连入本机免确认", "Auto-accept connections"), |d| d.listed && d.auto),
-                (tr("信任设备", "Trusted Devices"), tr("连入本机需确认", "Ask before connecting"), |d| d.listed && !d.auto),
-                (tr("临时设备", "Temporary Devices"), tr("关窗口后移除", "Removed when window closes"), |d| !d.listed),
+                (tr("我的设备", "My Devices"), tr("连入本机免确认", "Auto-accept connections"), |d| d.listed && d.auto, true),
+                (tr("信任设备", "Trusted Devices"), tr("连入本机需确认", "Ask before connecting"), |d| d.listed && !d.auto, true),
+                (tr("临时设备", "Temporary Devices"), tr("关窗口后移除", "Removed when window closes"), |d| !d.listed, false),
             ];
             let mut any = false;
-            for (title, note, is) in kinds {
-                let ds: Vec<&Dev> = snap.devs.iter().filter(|d| is(d)).collect();
+            for (title, note, is, allow_in_group) in kinds {
+                if active_group.is_some() && !allow_in_group {
+                    continue;
+                }
+                let ds: Vec<&Dev> = snap
+                    .devs
+                    .iter()
+                    .filter(|d| is(d) && active_group.as_deref().is_none_or(|g| d.group == g))
+                    .collect();
                 if ds.is_empty() {
                     continue;
                 }
@@ -940,12 +956,16 @@ impl App {
                 }
                 any = true;
                 section_head(ui, title, Some(note));
-                self.dev_grid(ui, &ds, &sessions, at_own_relay);
+                self.dev_grid(ui, snap, &ds, &sessions, at_own_relay);
             }
             let empty = !any && !snap.me.is_empty();
             dev_enter(ui.ctx(), Id::new("dev-empty"), empty, 0.5);
             if empty {
-                self.dev_empty(ui, snap.host_only, snap.lan);
+                if active_group.is_some() {
+                    self.dev_group_empty(ui);
+                } else {
+                    self.dev_empty(ui, snap.host_only, snap.lan);
+                }
             }
         });
     }
@@ -957,7 +977,8 @@ impl App {
         let ctx = ui.ctx().clone();
         let w = ui.available_width();
         let row = Rect::from_min_size(ui.cursor().min, vec2(w, 38.0));
-        let title = dev_text(ui, tr("设备", "Devices"), 22.0, true, c.text);
+        let head_label = self.active_group.as_deref().unwrap_or(tr("设备", "Devices"));
+        let title = dev_text(ui, head_label, 22.0, true, c.text);
         let title_w = title.size().x;
         ui.painter().galley(pos2(row.left(), row.center().y - title.size().y / 2.0), title, c.text);
 
@@ -1511,6 +1532,7 @@ impl App {
     pub(super) fn dev_grid(
         &mut self,
         ui: &mut egui::Ui,
+        snap: &Snap,
         ds: &[&Dev],
         sessions: &std::collections::BTreeMap<EndpointId, (String, SessionInfo)>,
         at_own_relay: bool,
@@ -1522,7 +1544,7 @@ impl App {
         let (mut y, mut col) = (top.y, 0usize);
         for d in ds {
             let rect = Rect::from_min_size(pos2(top.x + col as f32 * (cw + DEV_GAP), y), vec2(cw, ROW_HEIGHT));
-            self.row(ui, d, sessions.get(&d.id).map(|(_, info)| *info), rect);
+            self.row(ui, snap, d, sessions.get(&d.id).map(|(_, info)| *info), rect);
             col += 1;
             if col == cols {
                 col = 0;
@@ -1651,6 +1673,35 @@ impl App {
         ui.advance_cursor_after_rect(area);
     }
 
+    pub(super) fn dev_group_empty(&self, ui: &mut egui::Ui) {
+        let e = dev_ease_out(dev_enter(ui.ctx(), Id::new("dev-empty"), true, 0.5));
+        let c = pal();
+        let w = ui.available_width();
+        let top = ui.cursor().min;
+        let title = dev_text(ui, tr("此分组暂无设备", "No devices in this group"), 16.0, true, c.text);
+        let hint = tr(
+            "可从「设备」列表拖拽任意已保存设备到左侧分组，或通过设备菜单移入。",
+            "Drag any saved device from Devices onto this group, or use the device menu.",
+        );
+        let desc = ui.painter().layout(hint.to_string(), font(12.5), c.text2, w - 40.0);
+        let (th, dh) = (title.size().y, desc.size().y);
+        let h = 70.0 + 66.0 + 14.0 + th + 4.0 + dh + 70.0;
+        let area = Rect::from_min_size(top, vec2(w, h));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(area));
+        child.multiply_opacity(e);
+        let mark = dev_mark(&child);
+        let p = child.painter().clone();
+        let cx = area.center().x;
+        let icon = Rect::from_center_size(pos2(cx, top.y + 70.0 + 33.0), Vec2::splat(66.0));
+        p.rect_filled(icon, 22.0, c.fill);
+        dev_glyph(&p, icon.center(), ic::FOLDER, 28.0, c.text2, 0.0);
+        let y = icon.bottom() + 14.0;
+        p.galley(pos2(cx - title.size().x / 2.0, y), title, c.text);
+        p.galley(pos2(cx - desc.size().x / 2.0, y + th + 4.0), desc, c.text2);
+        dev_transform_since(&child, mark, egui::emath::TSTransform::from_translation(vec2(0.0, 12.0 * (1.0 - e))), false);
+        ui.advance_cursor_after_rect(area);
+    }
+
     /// Where the other side's connection code goes (`.connect`, a 38 high
     /// pill): a code goes in as soon as it is pasted (or typed whole).
     pub(super) fn connect_field(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -1741,7 +1792,7 @@ impl App {
     /// 「…」 showing while the pointer is on it. A click does what the card
     /// is for (control, or why it cannot connect); a right click opens the
     /// same menu as 「…」.
-    pub(super) fn row(&mut self, ui: &mut egui::Ui, d: &Dev, session: Option<SessionInfo>, rect: Rect) {
+    pub(super) fn row(&mut self, ui: &mut egui::Ui, snap: &Snap, d: &Dev, session: Option<SessionInfo>, rect: Rect) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Tap {
             Control,
@@ -1789,8 +1840,21 @@ impl App {
             Tap::Nothing
         };
 
-        let card = ui.interact(rect, id, Sense::click());
+        let can_drag = d.listed && !renaming;
+        let card = ui.interact(rect, id, if can_drag { Sense::click_and_drag() } else { Sense::click() });
         card.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &d.name));
+        if can_drag && card.dragged() {
+            let moved = ctx
+                .input(|i| {
+                    let origin = i.pointer.press_origin()?;
+                    let latest = i.pointer.latest_pos()?;
+                    Some(origin.distance(latest) > 6.0)
+                })
+                .unwrap_or(false);
+            if moved && self.dragging_dev.is_none() {
+                self.dragging_dev = Some((d.id, d.name.clone()));
+            }
+        }
         if self.scroll_to_dev == Some(d.id) {
             self.scroll_to_dev = None;
             ui.scroll_to_rect(rect, Some(Align::Center));
@@ -1879,16 +1943,22 @@ impl App {
         // The picture: a neutral tile, faded when the device is not there,
         // green while controlled, warm while it asks.
         let av = Rect::from_min_size(pos2(rect.left() + 12.0, rect.center().y - 18.0), Vec2::splat(36.0));
+        let av_r = if cfg!(target_os = "macos") { 12.0 } else { 11.0 };
         let av_mark = dev_mark(ui);
         let faded = !ctl && !online && (d.phone || !unreachable);
         let warm = asked && !ctl && !faded;
         if ctl {
-            dev_shadow(&p, av, 11.0, 4.0, 12.0, -4.0, c.green);
+            dev_shadow(&p, av, av_r, 4.0, 12.0, -4.0, c.green);
         } else if warm {
             let av_glow = 0.36 + 0.32 * (1.0 - ask_sway);
-            dev_shadow(&p, av, 11.0, 4.0, 14.0, -3.0, rgba(0xff9f0a, av_glow));
+            dev_shadow(&p, av, av_r, 4.0, 14.0, -3.0, rgba(0xff9f0a, av_glow));
         } else {
-            dev_shadow(&p, av, 11.0, 2.0, 6.0, -3.0, rgba(0x000000, 0.35));
+            let av_sh_a = if cfg!(target_os = "macos") {
+                if theme::light() { 0.06 } else { 0.18 }
+            } else {
+                0.35
+            };
+            dev_shadow(&p, av, av_r, 2.0, 6.0, -3.0, rgba(0x000000, av_sh_a));
         }
         let (fill, fg, edge) = if ctl {
             (c.green, Color32::WHITE, rgba(0xffffff, 0.35))
@@ -1903,11 +1973,11 @@ impl App {
         };
         if warm {
             let stops = [(0.0, hex(0xffd36b)), (1.0, hex(0xff9f0a))];
-            dev_fill(&p, av, 11.0, |q| lit(dev_linear(av, 150.0, &stops, q)));
+            dev_fill(&p, av, av_r, |q| lit(dev_linear(av, 150.0, &stops, q)));
         } else {
-            p.rect_filled(av, 11.0, lit(fill));
+            p.rect_filled(av, av_r, lit(fill));
         }
-        dev_edge_light(&p, av, 11.0, edge, true, 0.5);
+        dev_edge_light(&p, av, av_r, edge, true, 0.5);
         let form_glyph = match d.form {
             rc_proto::proto::FORM_TABLET => ic::TABLET,
             rc_proto::proto::FORM_PHONE => ic::PHONE,
@@ -2156,21 +2226,27 @@ impl App {
         if hide_more {
             egui::Popup::close_id(&ctx, more_id.with("popup"));
         } else {
-            egui::Popup::menu(&more).align(RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
+            egui::Popup::menu(&more)
+                .align(RectAlign::BOTTOM_END)
+                .gap(4.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_width(MENU_WIDTH);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    self.row_menu(ui, snap, d);
+                });
+        }
+        egui::Popup::context_menu(&card)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
                 ui.set_width(MENU_WIDTH);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                self.row_menu(ui, d);
+                self.row_menu(ui, snap, d);
             });
-        }
-        egui::Popup::context_menu(&card).show(|ui| {
-            ui.set_width(MENU_WIDTH);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            self.row_menu(ui, d);
-        });
     }
 
     /// What 「…」 and a right click on a card offer.
-    pub(super) fn row_menu(&mut self, ui: &mut egui::Ui, d: &Dev) {
+    pub(super) fn row_menu(&mut self, ui: &mut egui::Ui, snap: &Snap, d: &Dev) {
         let online = matches!(d.status, Status::Online { .. });
         let can_term = !self.host_only && !d.phone;
         if self.b.file_transfer().is_some() {
@@ -2241,6 +2317,23 @@ impl App {
             if menu_item(ui, Some(ic::RENAME), tr("重命名", "Rename"), None, false, false).clicked() {
                 self.renaming = Some((d.id, d.name.clone()));
                 ui.close();
+            }
+            let groups = self.all_groups(snap);
+            let sub_id = ui.id().with(("grp-sub", d.id));
+            match menu_group_picker(ui, sub_id, &groups, &d.group) {
+                Some(GroupMenuAction::Assign(g)) => {
+                    self.assign_device_group(snap, d.id, &g);
+                    ui.close();
+                }
+                Some(GroupMenuAction::Remove) => {
+                    self.assign_device_group(snap, d.id, "");
+                    ui.close();
+                }
+                Some(GroupMenuAction::CreateNew) => {
+                    self.start_create_group(Some(d.id));
+                    ui.close();
+                }
+                None => {}
             }
             menu_sep(ui);
             let toggle_hint = tr(

@@ -1600,15 +1600,19 @@ async fn watch_hint(
                 }
             };
             #[cfg(windows)]
-            let locked = crate::desktop::lock_screen_shown();
+            let locked = Some(crate::desktop::lock_screen_shown());
             #[cfg(target_os = "macos")]
-            let locked = crate::desktop::lock_state() == crate::desktop::LockState::Locked;
+            let locked = match crate::desktop::lock_state() {
+                crate::desktop::LockState::Locked => Some(true),
+                crate::desktop::LockState::Unlocked => Some(false),
+                crate::desktop::LockState::Unknown => None,
+            };
             #[cfg(not(win_mac_desktop))]
             let locked = false;
             (hint, locked)
         }).await else { continue; };
         #[cfg(win_mac_desktop)]
-        if last_locked != Some(locked) {
+        if let Some(locked) = locked && last_locked != Some(locked) {
             if !locked {
                 #[cfg(windows)]
                 {
@@ -2860,51 +2864,58 @@ async fn control_loop(
                         return;
                     }
                     let _ = tokio::task::spawn_blocking(crate::power::wake_screen).await;
-                    // Always send SAS to dismiss the Windows 10/11 lock screen curtain and focus
-                    // the PIN/password box even if the active desktop is already Winlogon.
-                    let _ = tokio::task::spawn_blocking(crate::service::request_sas).await;
-                    let deadline = Instant::now() + Duration::from_millis(2500);
-                    let mut ready = false;
-                    while Instant::now() < deadline {
-                        let (still_locked, winlogon) = tokio::task::spawn_blocking(|| {
-                            (crate::desktop::lock_screen_shown(), crate::desktop::is_winlogon_desktop())
+                    for attempt in 0..2 {
+                        // Always send SAS to dismiss the Windows 10/11 lock screen curtain and focus
+                        // the PIN/password box even if the active desktop is already Winlogon.
+                        let _ = tokio::task::spawn_blocking(crate::service::request_sas).await;
+                        let deadline = Instant::now() + Duration::from_millis(2500);
+                        let mut ready = false;
+                        while Instant::now() < deadline {
+                            let (still_locked, winlogon) = tokio::task::spawn_blocking(|| {
+                                (crate::desktop::lock_screen_shown(), crate::desktop::is_winlogon_desktop())
+                            })
+                            .await
+                            .unwrap_or((true, false));
+                            if !still_locked {
+                                unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                                let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
+                                return;
+                            }
+                            if winlogon {
+                                ready = true;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        if !ready {
+                            log!("remote unlock: Winlogon desktop did not appear within 2.5 s");
+                            let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_CURTAIN_TIMEOUT });
+                            return;
+                        }
+                        // Allow the lock screen curtain animation to finish, then ensure the
+                        // requested PIN/password box is shown and focused (switching away from
+                        // Fingerprint / Face / mismatched tiles via Winlogon UIA if needed).
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        let prep = tokio::task::spawn_blocking(move || {
+                            crate::winlogon_ui::prepare_credential_input(is_pin)
                         })
                         .await
-                        .unwrap_or((true, false));
-                        if !still_locked {
-                            unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
-                            let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
-                            return;
+                        .unwrap_or(crate::winlogon_ui::PrepareOutcome::Fallback);
+                        if prep == crate::winlogon_ui::PrepareOutcome::NotWinlogon {
+                            if !tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
+                                .await
+                                .unwrap_or(true)
+                            {
+                                unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                                let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
+                                return;
+                            }
+                            if attempt == 0 {
+                                log!("remote unlock: Winlogon desktop left during curtain settle; retrying SAS");
+                                continue;
+                            }
                         }
-                        if winlogon {
-                            ready = true;
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    if !ready {
-                        log!("remote unlock: Winlogon desktop did not appear within 2.5 s");
-                        let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_CURTAIN_TIMEOUT });
-                        return;
-                    }
-                    // Allow the lock screen curtain animation to finish, then ensure the
-                    // requested PIN/password box is shown and focused (switching away from
-                    // Fingerprint / Face / mismatched tiles via Winlogon UIA if needed).
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                    let prep = tokio::task::spawn_blocking(move || {
-                        crate::winlogon_ui::prepare_credential_input(is_pin)
-                    })
-                    .await
-                    .unwrap_or(crate::winlogon_ui::PrepareOutcome::Fallback);
-                    if prep == crate::winlogon_ui::PrepareOutcome::NotWinlogon {
-                        if !tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
-                            .await
-                            .unwrap_or(true)
-                        {
-                            unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
-                            let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
-                            return;
-                        }
+                        break;
                     }
                     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                     let cur_gen = sh.output.generation();

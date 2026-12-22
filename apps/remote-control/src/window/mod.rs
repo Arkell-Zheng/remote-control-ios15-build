@@ -46,6 +46,7 @@ mod displays;
 pub(crate) mod game_mouse;
 mod input;
 mod notice;
+mod unlock_dialog;
 mod placement;
 mod proc;
 
@@ -75,6 +76,9 @@ pub use input::{
     HOOK_TEST_MARK, captured, disconnect, enable_lock_keys, gamepad_focus_state, lock_keys_enabled,
     release_mouse_capture, release_remote_keys, remote_can_unlock, request_game_mouse, request_manual_unlock,
     send_chord, send_sas, set_inject_loop_guard, set_remote_lock_state,
+};
+pub use unlock_dialog::{
+    close as close_unlock_dialog, on_result as on_unlock_result, open as open_unlock_dialog,
 };
 pub use placement::{fullscreen, initial_client_size, toggle_fullscreen};
 
@@ -206,6 +210,7 @@ const WM_APP_LOCK_KEYS: u32 = WM_APP + 6;
 const WM_APP_PICK_MONITOR: u32 = WM_APP + 7;
 const WM_APP_SESSION_SHORTCUT: u32 = WM_APP + 8;
 const WM_APP_REVEAL: u32 = WM_APP + 9;
+const WM_APP_UNLOCK_DIALOG: u32 = WM_APP + 10;
 
 // Shared registered-message and profile contract with the lobby tray.
 use crate::hotkeys::win as hotkey_win;
@@ -320,9 +325,11 @@ fn sync_boss_window(hwnd: HWND, hidden: bool) {
             release_mouse_capture();
             game_mouse::manual_release(false);
             crate::toolbar::dismiss();
+            unlock_dialog::hide_for_boss();
             crate::audio::config::set_boss_muted(true);
             unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
         } else {
+            unlock_dialog::hide_for_boss();
             crate::audio::config::set_boss_muted(true);
         }
     } else {
@@ -574,6 +581,7 @@ fn open_on_ui(state: Arc<WindowState>, title: &str, client: (u32, u32), show: bo
         if show && start_fullscreen && !starts_hidden {
             toggle_fullscreen_on_ui(hwnd);
         }
+        let _ = PostMessageW(Some(hwnd), WM_APP_UNLOCK_DIALOG, WPARAM(0), LPARAM(0));
         opening.0 = HWND::default();
         Ok(pic)
     }
@@ -601,7 +609,9 @@ pub fn run_loop() {
                 0 => break,
                 -1 => { log!("viewer message loop: {}", std::io::Error::last_os_error()); break; }
                 _ => {
-                    if crate::toolbar::wants_keyboard() { let _ = TranslateMessage(&msg); }
+                    if crate::toolbar::wants_keyboard() || unlock_dialog::wants_msg(&msg) {
+                        let _ = TranslateMessage(&msg);
+                    }
                     DispatchMessageW(&msg);
                 }
             }
@@ -615,6 +625,7 @@ pub(crate) struct ViewerUiCtx {
     pub(crate) local: WindowUi,
     pub(crate) input: input::InputUi,
     pub(crate) notice: notice::NoticeState,
+    pub(crate) unlock: unlock_dialog::UnlockDialogState,
     pub(crate) game: game_mouse::GameMouseUi,
     pub(crate) cursor: cursor_state::CursorUi,
     pub(crate) toolbar: crate::toolbar::ToolbarUi,
@@ -627,6 +638,7 @@ impl ViewerUiCtx {
             local: WindowUi::new(),
             input: input::InputUi::new(),
             notice: notice::NoticeState::new(),
+            unlock: unlock_dialog::UnlockDialogState::new(),
             game: game_mouse::GameMouseUi::new(),
             cursor: cursor_state::CursorUi::new(),
             toolbar: crate::toolbar::ToolbarUi::new(),

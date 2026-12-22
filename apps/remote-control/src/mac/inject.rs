@@ -462,15 +462,12 @@ impl Injector {
     }
 
     /// The move event kind for the buttons held (macOS wants drags for drags).
-    fn move_kind(&self) -> (u32, u32) {
-        if self.buttons & 1 != 0 {
-            (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0)
-        } else if self.buttons & 2 != 0 {
-            (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
-        } else if self.buttons & 0b11100 != 0 {
-            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 2)
-        } else {
-            (K_CG_EVENT_MOUSE_MOVED, 0)
+    fn move_kind(buttons: u8) -> (u32, u32) {
+        match buttons.trailing_zeros() {
+            0 => (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0),
+            1 => (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1),
+            button @ 2..=4 => (K_CG_EVENT_OTHER_MOUSE_DRAGGED, button),
+            _ => (K_CG_EVENT_MOUSE_MOVED, 0),
         }
     }
 
@@ -478,7 +475,7 @@ impl Injector {
         if delta.is_some_and(|(dx, dy)| dx != 0 || dy != 0) {
             reveal_cursor_if_hidden();
         }
-        let (kind, button) = self.move_kind();
+        let (kind, button) = Self::move_kind(self.buttons);
         let e = self.mouse_event(kind, button, pos);
         if !e.is_null()
             && let Some((dx, dy)) = delta
@@ -576,7 +573,7 @@ impl Injector {
                 if (p.0 - self.pos.0).abs() > 1e-3 || (p.1 - self.pos.1).abs() > 1e-3 {
                     reveal_cursor_if_hidden();
                 }
-                let (kind, button) = self.move_kind();
+                let (kind, button) = Self::move_kind(self.buttons);
                 let e = self.mouse_event(kind, button, p);
                 if !e.is_null() && self.pen_down {
                     unsafe { CGEventSetDoubleValueField(e, K_CG_MOUSE_EVENT_PRESSURE, pressure as f64 / 1024.0) };
@@ -771,6 +768,16 @@ pub fn nudge() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_uses_the_held_button_number() {
+        assert_eq!(Injector::move_kind(0), (K_CG_EVENT_MOUSE_MOVED, 0));
+        assert_eq!(Injector::move_kind(1), (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0));
+        assert_eq!(Injector::move_kind(2), (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1));
+        for button in 2..=4 {
+            assert_eq!(Injector::move_kind(1 << button), (K_CG_EVENT_OTHER_MOUSE_DRAGGED, button));
+        }
+    }
 
     #[test]
     fn relative_point_rejects_empty_or_inverted_bounds_and_clamps_inside() {

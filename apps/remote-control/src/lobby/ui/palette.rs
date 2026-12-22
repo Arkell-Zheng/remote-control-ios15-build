@@ -103,14 +103,17 @@ pub(super) static DARK: Pal = Pal {
     tint: rgba(0x0a0c14, 0.30),
     solid: hex(0x15171f),
     text: hex(0xf5f5f7),
+    #[cfg(target_os = "macos")]
+    text2: rgba(0xebebf5, 0.72),
+    #[cfg(not(target_os = "macos"))]
     text2: rgba(0xebebf5, 0.64),
     text3: rgba(0xebebf5, 0.40),
     #[cfg(target_os = "macos")]
-    card: rgba(0xffffff, 0.075),
+    card: rgba(0xffffff, 0.065),
     #[cfg(not(target_os = "macos"))]
     card: rgba(0xffffff, 0.05),
     #[cfg(target_os = "macos")]
-    fill: rgba(0xffffff, 0.09),
+    fill: rgba(0xffffff, 0.08),
     #[cfg(not(target_os = "macos"))]
     fill: rgba(0xffffff, 0.07),
     #[cfg(target_os = "macos")]
@@ -164,7 +167,13 @@ pub(super) static LIGHT: Pal = Pal {
     text: hex(0x1d1d1f),
     text2: rgba(0x3c3c43, 0.72),
     text3: rgba(0x3c3c43, 0.46),
+    #[cfg(target_os = "macos")]
+    card: rgba(0xffffff, 0.52),
+    #[cfg(not(target_os = "macos"))]
     card: rgba(0xffffff, 0.64),
+    #[cfg(target_os = "macos")]
+    fill: rgba(0xffffff, 0.50),
+    #[cfg(not(target_os = "macos"))]
     fill: rgba(0xffffff, 0.62),
     fill_hover: rgba(0xffffff, 0.92),
     sheen: rgba(0xffffff, 0.90),
@@ -175,8 +184,14 @@ pub(super) static LIGHT: Pal = Pal {
     rim_hi: rgba(0xffffff, 1.0),
     rim_mid: rgba(0xffffff, 0.25),
     rim_lo: rgba(0xffffff, 0.70),
+    #[cfg(target_os = "macos")]
+    shadow: rgba(0x282c36, 0.10),
+    #[cfg(not(target_os = "macos"))]
     shadow: rgba(0x282c36, 0.20),
     pop: rgba(0xfcfcfe, 0.97),
+    #[cfg(target_os = "macos")]
+    nav_ind: rgba(0xffffff, 0.52),
+    #[cfg(not(target_os = "macos"))]
     nav_ind: rgba(0xffffff, 0.78),
     btn_primary: hex(0x6b6d71),
     btn_primary_hover: hex(0x5e6164),
@@ -230,8 +245,16 @@ pub(super) fn build_pal(light: bool, axes: theme::ThemeAxes) -> Pal {
     p.btn_primary_hover = rgb3(d.btn_hover);
     p.on_accent = rgb3(d.on_accent);
     p.switch_on = p.btn_primary;
-    p.shadow = rgba3(d.shadow, if light { 0.22 } else { 0.38 });
-    p.nav_ind = if light { rgba(0xffffff, 0.82) } else { rgba3(d.accent, 0.15) };
+    #[cfg(target_os = "macos")]
+    {
+        p.shadow = rgba3(d.shadow, if light { 0.11 } else { 0.36 });
+        p.nav_ind = if light { rgba(0xffffff, 0.54) } else { rgba3(d.accent, 0.16) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        p.shadow = rgba3(d.shadow, if light { 0.22 } else { 0.38 });
+        p.nav_ind = if light { rgba(0xffffff, 0.82) } else { rgba3(d.accent, 0.15) };
+    }
     p.av_tint = rgba3(d.accent, if light { 0.13 } else { 0.17 });
     p.av_fg = rgb3(if light { d.accent_lo } else { d.accent_hi });
     p.av_ring = rgba3(d.accent, if light { 0.22 } else { 0.25 });
@@ -306,6 +329,9 @@ pub(super) const ROW_TEXT: f32 = 59.0;
 pub(super) const DEV_CARD_MIN: f32 = 268.0;
 pub(super) const DEV_GAP: f32 = 8.0;
 /// Corners of a device card.
+#[cfg(target_os = "macos")]
+pub(super) const DEV_RADIUS: f32 = 18.0;
+#[cfg(not(target_os = "macos"))]
 pub(super) const DEV_RADIUS: f32 = 14.0;
 
 /// The font families besides egui's own.
@@ -416,7 +442,7 @@ fn build_fonts() -> egui::FontDefinitions {
         //   y_baseline = face_ascent + 0.5 * (primary_row_height - face_row_height) + y_offset
         // Calibrate each CJK face's `y_offset_factor` so its baseline matches the leading Latin face:
         // - SFNS.ttf (Proportional): asc=0.967, desc=-0.211, lg=0 -> row=1.178, y_base=0.967
-        // - HelveticaNeue.ttc#1 (BOLD): asc=0.975, desc=-0.217, lg=0 -> row=1.192, y_base=0.975
+        // - HelveticaNeue.ttc#10 (Medium, BOLD): asc=0.975, desc=-0.217, lg=0.029 -> row=1.221, y_base=0.975
         let read_face = |candidates: &[(&str, u32, f32)]| -> Option<FontData> {
             candidates.iter().find_map(|&(path, index, y_offset_factor)| {
                 let bytes = load_system_font(std::path::Path::new(path))?;
@@ -427,17 +453,18 @@ fn build_fonts() -> egui::FontDefinitions {
             })
         };
 
-        // San Francisco first for crisp Latin/UI typography, then static Hiragino / STHeiti for CJK
-        // (PingFangUI.ttc on macOS 26 is a private variable font whose outlines rasterize blank in epaint).
+        // San Francisco first for crisp Latin/UI typography, then .Hiragino Sans GB Interface W3
+        // (matching Interface W6 bold for true single-family Regular/Semibold weight contrast;
+        // PingFangUI.ttc on macOS 26 only has Apple's private `hvgl` outlines and rasterizes blank).
         if let Some(bytes) = read(&["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"]) {
             fonts.font_data.insert("sfns".into(), Arc::new(FontData::from_static(bytes)));
             fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "sfns".into());
         }
         if let Some(cjk) = read_face(&[
-            // Hiragino Sans GB W3 (asc=0.880, desc=-0.120, lg=0.500 -> row=1.500, untweaked y=0.719, delta=+0.248).
-            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0, 0.248),
-            // STHeiti Light (asc=0.860, desc=-0.140, lg=0.030 -> row=1.030, untweaked y=0.934, delta=+0.033).
-            ("/System/Library/Fonts/STHeiti Light.ttc", 0, 0.033),
+            // Face 1 = .Hiragino Sans GB Interface W3 (wght=300; asc=0.813, desc=-0.111, lg=0.462 -> row=1.385, untweaked y=0.710, delta=+0.258).
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 1, 0.258),
+            // Face 1 = STHeitiSC-Medium fallback (wght=400; asc=0.860, desc=-0.140, lg=0.030 -> row=1.030, untweaked y=0.934, delta=+0.033).
+            ("/System/Library/Fonts/STHeiti Medium.ttc", 1, 0.033),
         ]) {
             fonts.font_data.insert("cjk".into(), Arc::new(cjk));
             let prop = fonts.families.entry(FontFamily::Proportional).or_default();
@@ -455,17 +482,22 @@ fn build_fonts() -> egui::FontDefinitions {
 
         let regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
         let mut bold = Vec::new();
-        if let Some(bytes) = read(&["/System/Library/Fonts/HelveticaNeue.ttc", "/System/Library/Fonts/Helvetica.ttc"]) {
+        if let Some(bytes) = read(&["/System/Library/Fonts/HelveticaNeue.ttc"]) {
             let mut latin_bold = FontData::from_static(bytes);
-            latin_bold.index = 1; // Bold face
+            latin_bold.index = 10; // HelveticaNeue-Medium (wght=500, authentic macOS emphasis)
+            fonts.font_data.insert("latin-bold".into(), Arc::new(latin_bold));
+            bold.push("latin-bold".to_string());
+        } else if let Some(bytes) = read(&["/System/Library/Fonts/Helvetica.ttc"]) {
+            let mut latin_bold = FontData::from_static(bytes);
+            latin_bold.index = 1;
             fonts.font_data.insert("latin-bold".into(), Arc::new(latin_bold));
             bold.push("latin-bold".to_string());
         }
         if let Some(cjk_bold) = read_face(&[
-            // Face 2 = Hiragino Sans GB W6 (asc=0.880, desc=-0.120, lg=0.500 -> row=1.500, untweaked y=0.726, delta=+0.249).
-            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 2, 0.249),
-            // Face 1 = STHeitiSC-Medium (asc=0.860, desc=-0.140, lg=0.030 -> row=1.030, untweaked y=0.941, delta=+0.034).
-            ("/System/Library/Fonts/STHeiti Medium.ttc", 1, 0.034),
+            // Face 3 = .Hiragino Sans GB Interface W6 (wght=600; asc=0.794, desc=-0.108, lg=0.451 -> row=1.353, untweaked y=0.728, delta=+0.247).
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 3, 0.247),
+            // Face 1 = STHeitiSC-Medium fallback (asc=0.860, desc=-0.140, lg=0.030 -> row=1.030, untweaked y=0.956, delta=+0.020).
+            ("/System/Library/Fonts/STHeiti Medium.ttc", 1, 0.020),
         ]) {
             fonts.font_data.insert("cjk-bold".into(), Arc::new(cjk_bold));
             bold.push("cjk-bold".to_string());
@@ -575,10 +607,11 @@ pub(super) fn apply_theme(ctx: &egui::Context) {
     #[cfg(not(target_os = "macos"))]
     {
         v.window_corner_radius = CornerRadius::same(8);
-        // Menus and tooltips (`.menu`): 14-point corners, the near part of the
-        // demo's `--sh-md` (a menu adds the wide part itself), kept narrow
-        // enough for a tooltip's height.
-        v.menu_corner_radius = CornerRadius::same(14);
+        // Menus and tooltips (`.menu`): 16-point corners (`10` inner item radius +
+        // `6` menu_margin for concentric rounding), the near part of the demo's
+        // `--sh-md` (a menu adds the wide part itself), kept narrow enough for a
+        // tooltip's height.
+        v.menu_corner_radius = CornerRadius::same(16);
     }
     v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: c.shadow };
     v.popup_shadow = if light {

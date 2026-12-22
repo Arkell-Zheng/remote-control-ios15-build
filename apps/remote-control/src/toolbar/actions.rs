@@ -769,7 +769,9 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.more_menu = false;
             st.more_privacy = false;
             st.more_guide = false;
-            let _ = window::request_manual_unlock();
+            if !window::request_manual_unlock() {
+                window::open_unlock_dialog();
+            }
         }
         MonAction::MoreTerminal => {
             st.more_menu = false;

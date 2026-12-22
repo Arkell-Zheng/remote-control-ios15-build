@@ -574,6 +574,73 @@ impl Canvas {
     }
 }
 
+/// CSS `ease-out`: cubic-bezier(0, 0, .58, 1).
+pub fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let curve = |u: f32, p1: f32, p2: f32| {
+        3.0 * (1.0 - u) * (1.0 - u) * u * p1 + 3.0 * (1.0 - u) * u * u * p2 + u * u * u
+    };
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..20 {
+        let mid = (lo + hi) / 2.0;
+        if curve(mid, 0.0, 0.58) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    curve((lo + hi) / 2.0, 0.0, 1.0)
+}
+
+/// Error function (Abramowitz & Stegun 7.1.26, within 2e-7) for Gaussian blur falloff.
+fn erf(x: f32) -> f32 {
+    let (s, x) = (x.signum(), x.abs());
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = ((((1.061_405_4 * t - 1.453_152) * t + 1.421_413_7) * t - 0.284_496_74) * t + 0.254_829_6) * t;
+    s * (1.0 - poly * (-x * x).exp())
+}
+
+fn blurred(v: f32, a: f32, b: f32, sigma: f32) -> f32 {
+    let k = 1.0 / (sigma * std::f32::consts::SQRT_2);
+    0.5 * (erf((v - a) * k) - erf((v - b) * k))
+}
+
+impl Canvas {
+    /// Composites a solid rounded card, a 1px hairline border, and a Gaussian drop shadow
+    /// into a `WS_EX_LAYERED` window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_card_layered(
+        &self,
+        hwnd: HWND,
+        at: (i32, i32),
+        card: [f32; 4],
+        radius: f32,
+        k: f32,
+        edge: ([f32; 3], f32),
+        shadow: (f32, f32, f32),
+        opacity: f32,
+    ) {
+        let (w, h) = (self.size.right.max(1), self.size.bottom.max(1));
+        let outer = [card[0] - k, card[1] - k, card[2] + k, card[3] + k];
+        let (r_in, r_out) = (radius * k, (radius + 1.0) * k);
+        let (shadow_a, down, blur) = shadow;
+        let sigma = blur / 2.0 * k;
+        let (sl, sr) = (card[0] + 12.0 * k, card[2] - 12.0 * k);
+        let (st, sb) = (card[1] + (12.0 + down) * k, card[3] + (down - 12.0) * k);
+        let fx: Vec<f32> = (0..w).map(|x| blurred(x as f32 + 0.5, sl, sr, sigma)).collect();
+        let fy: Vec<f32> = (0..h).map(|y| blurred(y as f32 + 0.5, st, sb, sigma)).collect();
+        let (edge_col, edge_a) = edge;
+        self.present_layered_with(hwnd, at.0, at.1, |x, y, rgb| {
+            let inside = coverage(card, r_in, x, y);
+            let ring = (coverage(outer, r_out, x, y) - inside).max(0.0) * edge_a;
+            let sh = shadow_a * fx[x as usize] * fy[y as usize];
+            let col: [f32; 3] = std::array::from_fn(|i| (rgb[i] * inside + edge_col[i] * ring * (1.0 - inside)) * opacity);
+            let a = inside + (ring + sh * (1.0 - ring)) * (1.0 - inside);
+            (col, a * opacity)
+        });
+    }
+}
+
 /// How much of the pixel centred at (x, y) a rounded rectangle covers, 0..=1.
 pub fn coverage([l, t, r, b]: [f32; 4], radius: f32, x: f32, y: f32) -> f32 {
     let (hw, hh) = ((r - l) / 2.0, (b - t) / 2.0);
