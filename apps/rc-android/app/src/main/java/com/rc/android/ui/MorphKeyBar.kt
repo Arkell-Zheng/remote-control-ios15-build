@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
@@ -46,15 +47,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
@@ -67,11 +64,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreInterceptKeyBeforeSoftKeyboard
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -82,17 +74,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -397,23 +388,20 @@ internal object MorphKeyStore {
     }
 }
 
-internal const val MORPH_DRAFT_SENTINEL = "\u200B"
-
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun MorphKeyboardBar(
     isWide: Boolean,
     isPhoneLandscape: Boolean,
     isEn: Boolean,
-    draftField: TextFieldValue,
-    onDraftFieldChange: (TextFieldValue) -> Unit,
+    draftText: String,
+    onDraftTextChange: (String) -> Unit,
     imeMode: MorphImeMode,
     pcKeyboardOpen: Boolean,
     dragging: Boolean,
     shortcutOrder: List<String>,
     customKeys: List<MorphShortcutDef> = emptyList(),
     modStates: Map<Int, KeyBarModState>,
-    focusRequester: FocusRequester,
+    onDraftEditTextReady: (MorphDraftEditText?) -> Unit,
     onBackToCapsule: () -> Unit,
     onBackToShortcuts: () -> Unit,
     onFocusDraftInput: () -> Unit,
@@ -433,10 +421,9 @@ internal fun MorphKeyboardBar(
     modifier: Modifier = Modifier,
     macHost: Boolean = false,
 ) {
-    val cleanDraft = draftField.text.removePrefix(MORPH_DRAFT_SENTINEL)
-    val hasDraft = cleanDraft.isNotEmpty()
+    val hasDraft = draftText.isNotEmpty()
     // Wide-screen in-place horizontal takeover: when wide & focused on Draft Box, collapse shortcuts
-    // into a single [⚡] icon, temporarily hide [全键盘], and let the SAME BasicTextField span full width.
+    // into a single [⚡] icon, temporarily hide [全键盘], and let the SAME native EditText span full width.
     val wideTakeover = isWide && imeMode == MorphImeMode.Draft
     val wideIdle = isWide && !wideTakeover
     val barShape = RoundedCornerShape(
@@ -722,14 +709,14 @@ internal fun MorphKeyboardBar(
             }
         }
 
-        val latestDraftField by rememberUpdatedState(draftField)
-        val latestCleanDraft by rememberUpdatedState(cleanDraft)
+        val latestDraftText by rememberUpdatedState(draftText)
         val latestImeMode by rememberUpdatedState(imeMode)
         val latestWideIdle by rememberUpdatedState(wideIdle)
         val latestWideTakeover by rememberUpdatedState(wideTakeover)
         val latestIsPhoneLandscape by rememberUpdatedState(isPhoneLandscape)
         val latestIsEn by rememberUpdatedState(isEn)
-        val latestOnDraftFieldChange by rememberUpdatedState(onDraftFieldChange)
+        val latestOnDraftTextChange by rememberUpdatedState(onDraftTextChange)
+        val latestOnDraftEditTextReady by rememberUpdatedState(onDraftEditTextReady)
         val latestOnBackToCapsule by rememberUpdatedState(onBackToCapsule)
         val latestOnFocusDraftInput by rememberUpdatedState(onFocusDraftInput)
         val latestOnDraftFocusChanged by rememberUpdatedState(onDraftFocusChanged)
@@ -739,8 +726,7 @@ internal fun MorphKeyboardBar(
         val latestOnDraftBoxBoundsChanged by rememberUpdatedState(onDraftBoxBoundsChanged)
 
         val draftInputBox: @Composable (Modifier) -> Unit = { boxMod ->
-            val curDraft = latestDraftField
-            val curClean = latestCleanDraft
+            val curClean = latestDraftText
             val curHasDraft = curClean.isNotEmpty()
             val curWideIdle = latestWideIdle
             val curWideTakeover = latestWideTakeover
@@ -805,26 +791,7 @@ internal fun MorphKeyboardBar(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = if (curPhoneLand) 22.dp else 26.dp, max = draftMaxH)
-                        .pointerInput(Unit) {
-                            // Non-consuming tap watcher on Initial pass so tapping ANYWHERE on BasicTextField
-                            // (even when it already holds Compose focus) ALWAYS re-invokes onFocusDraftInput().
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                                val pid = down.id
-                                val downPos = down.position
-                                var moved = false
-                                while (true) {
-                                    val ev = awaitPointerEvent(PointerEventPass.Initial)
-                                    val ch = ev.changes.firstOrNull { it.id == pid } ?: break
-                                    if ((ch.position - downPos).getDistance() > 24f) moved = true
-                                    if (!ch.pressed) {
-                                        if (!moved) latestOnFocusDraftInput()
-                                        break
-                                    }
-                                }
-                            }
-                        },
+                        .heightIn(min = if (curPhoneLand) 22.dp else 26.dp, max = draftMaxH),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     if (curClean.isEmpty()) {
@@ -841,68 +808,35 @@ internal fun MorphKeyboardBar(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    BasicTextField(
-                        value = curDraft,
-                        onValueChange = { incoming ->
-                            if (!incoming.text.startsWith(MORPH_DRAFT_SENTINEL)) {
-                                if (curClean.isEmpty()) {
-                                    latestOnEmptyBackspace()
-                                }
-                                val restored = MORPH_DRAFT_SENTINEL + incoming.text
-                                val sel = incoming.selection
-                                latestOnDraftFieldChange(
-                                    TextFieldValue(
-                                        text = restored,
-                                        selection = TextRange(
-                                            (sel.start + 1).coerceIn(1, restored.length),
-                                            (sel.end + 1).coerceIn(1, restored.length),
-                                        ),
-                                        composition = null,
-                                    ),
-                                )
-                            } else {
-                                val s0 = incoming.selection.start.coerceAtLeast(1)
-                                val s1 = incoming.selection.end.coerceAtLeast(1)
-                                latestOnDraftFieldChange(
-                                    if (s0 != incoming.selection.start || s1 != incoming.selection.end) {
-                                        incoming.copy(selection = TextRange(s0, s1))
-                                    } else {
-                                        incoming
-                                    },
-                                )
+                    DisposableEffect(Unit) {
+                        onDispose { latestOnDraftEditTextReady(null) }
+                    }
+                    val draftTextSizeSp = if (curPhoneLand) 11.5f else 13f
+                    val draftLineHeightSp = if (curPhoneLand) 16f else 19f
+                    AndroidView(
+                        factory = { ctx ->
+                            MorphDraftEditText(ctx).also { edit ->
+                                edit.onTextChangedCallback = { latestOnDraftTextChange(it) }
+                                edit.onFocusChangedCallback = { focused -> latestOnDraftFocusChanged(focused) }
+                                edit.onEmptyBackspaceCallback = { latestOnEmptyBackspace() }
+                                edit.onBackPressedPreImeCallback = { latestOnBackToCapsule() }
+                                edit.onLineCountChangedCallback = { count -> draftLineCount = count }
+                                edit.setOnClickListener { latestOnFocusDraftInput() }
+                                edit.applyTypography(draftTextSizeSp, draftLineHeightSp, draftMaxLines)
+                                edit.syncText(curClean)
+                                latestOnDraftEditTextReady(edit)
                             }
                         },
-                        // NEVER flip singleLine between true/false — changing ImeOptions.singleLine
-                        // restarts TextInputSession and drops the Android soft keyboard on ColorOS/Gboard!
-                        singleLine = false,
-                        maxLines = draftMaxLines,
-                        textStyle = TextStyle(
-                            color = Color.White,
-                            fontSize = if (curPhoneLand) 11.5.sp else 13.sp,
-                            lineHeight = if (curPhoneLand) 16.sp else 19.sp,
-                        ),
-                        cursorBrush = SolidColor(Color(0xFFF5F5F7)),
-                        onTextLayout = { layoutResult ->
-                            draftLineCount = layoutResult.lineCount.coerceAtLeast(1)
+                        update = { edit ->
+                            edit.onTextChangedCallback = { latestOnDraftTextChange(it) }
+                            edit.onFocusChangedCallback = { focused -> latestOnDraftFocusChanged(focused) }
+                            edit.onEmptyBackspaceCallback = { latestOnEmptyBackspace() }
+                            edit.onBackPressedPreImeCallback = { latestOnBackToCapsule() }
+                            edit.onLineCountChangedCallback = { count -> draftLineCount = count }
+                            edit.applyTypography(draftTextSizeSp, draftLineHeightSp, draftMaxLines)
+                            edit.syncText(curClean)
                         },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(focusRequester)
-                            .onFocusChanged { st -> latestOnDraftFocusChanged(st.isFocused) }
-                            .onPreInterceptKeyBeforeSoftKeyboard { ev ->
-                                if (ev.key == Key.Back && !ev.nativeKeyEvent.isCanceled) {
-                                    when (ev.type) {
-                                        KeyEventType.KeyDown -> true
-                                        KeyEventType.KeyUp -> {
-                                            latestOnBackToCapsule()
-                                            true
-                                        }
-                                        else -> false
-                                    }
-                                } else {
-                                    false
-                                }
-                            },
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
 
@@ -948,10 +882,10 @@ internal fun MorphKeyboardBar(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                         ) {
-                            val txt = latestDraftField.text.removePrefix(MORPH_DRAFT_SENTINEL)
+                            val txt = latestDraftText
                             if (txt.isNotEmpty()) {
                                 latestOnSendDraft(txt, false)
-                                latestOnDraftFieldChange(TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1)))
+                                latestOnDraftTextChange("")
                             }
                         },
                     contentAlignment = Alignment.Center,
@@ -1084,7 +1018,7 @@ internal fun MorphKeyboardBar(
         }
 
         // Unified single Layout keeps draftInputBox (child 3) in the EXACT same fixed slot across
-        // wide-idle / wide-takeover / portrait layouts so BasicTextField NEVER detaches or drops IME!
+        // wide-idle / wide-takeover / portrait layouts so MorphDraftEditText NEVER detaches or drops IME!
         Layout(
             content = {
                 leftBtn() // 0: [‹] or [⚡] in wideTakeover
@@ -1095,7 +1029,7 @@ internal fun MorphKeyboardBar(
                         .height(if (slim) 16.dp else 20.dp)
                         .background(Color(0x29FFFFFF)),
                 ) // 2: divider in wideIdle only
-                draftInputBox(Modifier) // 3: SAME BasicTextField always
+                draftInputBox(Modifier) // 3: SAME MorphDraftEditText always
                 directImeBtn() // 4: [Aa] / [Aa 输入法]
                 pcBtn(isWide) // 5: hidden (0x0) in wideTakeover
                 rightGrabHandle() // 6: far-right 6-dot drag handle
