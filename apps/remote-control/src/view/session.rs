@@ -409,7 +409,7 @@ pub(super) fn run_connected(
                     primary.then(|| audio_tx.clone()),
                 )))
                 .abort_handle();
-            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
+            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), frames.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
             if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
                 rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
             }
@@ -886,7 +886,7 @@ pub(super) fn run_connected(
                         primary.then(|| audio_tx.clone()),
                     )))
                     .abort_handle();
-                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip.clone(), info_tx, route.public_pause_route(&new_conn), !view_only);
+                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), frames.clone(), new_recv, new_clip.clone(), info_tx, route.public_pause_route(&new_conn), !view_only);
                     if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
                         tokio::spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
                     }
@@ -1025,8 +1025,8 @@ pub(super) fn run_connected(
         }));
     }
     if let Some(path) = a.script.clone() {
-        let sh = sh.clone();
-        rt.spawn(crate::session_log::task(async move { script_loop(&sh, &path).await }));
+        let (sh, frames) = (sh.clone(), frames.clone());
+        rt.spawn(crate::session_log::task(async move { script_loop(&sh, &frames, &path).await }));
     }
     #[cfg(windows)]
     if let Some(viewer) = viewer { viewer.wait_closed(); } else { window::run_loop(); }

@@ -116,6 +116,11 @@ pub fn has_backdrop() -> bool {
     BACKDROP.load(Ordering::Relaxed)
 }
 
+#[cfg(target_os = "macos")]
+pub fn set_backdrop(on: bool) {
+    BACKDROP.store(on, Ordering::Relaxed);
+}
+
 /// Whether Windows' "Transparency effects" setting is enabled.
 pub fn transparency_enabled() -> bool {
     SYS_TRANSPARENCY_READ.call_once(|| SYS_TRANSPARENCY.store(read_system_transparency(), Ordering::Relaxed));
@@ -597,19 +602,22 @@ fn set<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) {
     let _ = set_ok(hwnd, attr, value);
 }
 
-/// macOS: "Reduce transparency" is not read; translucency stays on.
+/// macOS: translucency is enabled unless Accessibility > "Reduce transparency" is on.
 #[cfg(target_os = "macos")]
 fn read_system_transparency() -> bool {
-    true
+    objc2::rc::autoreleasepool(|_| {
+        !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+    })
 }
 
 /// macOS: light unless the system appearance is Dark (`AppleInterfaceStyle`).
 #[cfg(target_os = "macos")]
 fn read_system_light() -> bool {
-    std::process::Command::new("/usr/bin/defaults")
-        .args(["read", "-g", "AppleInterfaceStyle"])
-        .output()
-        .map_or(true, |o| !String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("dark"))
+    objc2::rc::autoreleasepool(|_| {
+        objc2_foundation::NSUserDefaults::standardUserDefaults()
+            .stringForKey(&objc2_foundation::NSString::from_str("AppleInterfaceStyle"))
+            .is_none_or(|style| !style.to_string().eq_ignore_ascii_case("dark"))
+    })
 }
 
 #[cfg(test)]

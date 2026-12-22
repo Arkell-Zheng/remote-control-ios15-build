@@ -2414,6 +2414,7 @@ fn stream(
             quirks.encode_failures = 0;
         }
         let encode_us = frame_meta.t_enc.elapsed().as_micros() as u32;
+        auto.observe_encode(encode_us, e.key, frame_meta.refining);
         let host_us = ((qpc() - frame_meta.shown_at).max(0) as i128 * 1_000_000 / freq as i128) as u32;
         let budget = (enc.bitrate as usize / 8 / fps as usize).max(1);
         if frame_meta.refining {

@@ -619,11 +619,11 @@ impl App {
                         let ver = if m.version.is_empty() { "?" } else { m.version.as_str() };
                         format!("v{ver} · {} · {} {}", m.platform_label(), m.relay_count, tr("个自建中转", "private relay(s)"))
                     };
-                    ui.add(egui::Label::new(RichText::new(meta).size(12.5).color(pal().text2)).wrap());
+                    ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(pal().text2)).wrap());
                     ui.add_space(12.0);
 
                     if let Some(err) = &m.error {
-                        ui.add(egui::Label::new(RichText::new(err).size(12.5).color(pal().danger)).wrap());
+                        ui.add(egui::Label::new(RichText::new(err).size(12.0).color(pal().danger)).wrap());
                         ui.add_space(10.0);
                     }
 

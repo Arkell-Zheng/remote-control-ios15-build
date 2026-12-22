@@ -199,20 +199,32 @@ pub fn display_bounds(d: CGDirectDisplayID) -> Rect {
 }
 
 /// Size in pixels of the display's current mode (Retina: twice its points).
-pub fn display_pixels(d: CGDirectDisplayID) -> (u32, u32) {
-    let (pw, ph) = unsafe {
+/// Returns oriented pixel dimensions and refresh rate from a single `CGDisplayCopyDisplayMode` call.
+pub fn display_pixels_and_hz(d: CGDirectDisplayID) -> ((u32, u32), u32) {
+    let (pw, ph, hz) = unsafe {
         let mode = CGDisplayCopyDisplayMode(d);
         if mode.is_null() {
-            (CGDisplayPixelsWide(d) as u32, CGDisplayPixelsHigh(d) as u32)
+            (CGDisplayPixelsWide(d) as u32, CGDisplayPixelsHigh(d) as u32, 60)
         } else {
-            let r = (CGDisplayModeGetPixelWidth(mode) as u32, CGDisplayModeGetPixelHeight(mode) as u32);
+            let r = (
+                CGDisplayModeGetPixelWidth(mode) as u32,
+                CGDisplayModeGetPixelHeight(mode) as u32,
+                {
+                    let rate = CGDisplayModeGetRefreshRate(mode);
+                    if rate >= 1.0 { rate.round() as u32 } else { 60 }
+                },
+            );
             CGDisplayModeRelease(mode);
             r
         }
     };
     let b = display_bounds(d);
     let rot = unsafe { CGDisplayRotation(d) };
-    orient_pixels(pw, ph, b.width(), b.height(), rot)
+    (orient_pixels(pw, ph, b.width(), b.height(), rot), hz)
+}
+
+pub fn display_pixels(d: CGDirectDisplayID) -> (u32, u32) {
+    display_pixels_and_hz(d).0
 }
 
 #[test]
@@ -260,14 +272,49 @@ fn orient_pixels_swaps_unrotated_mode_dimensions_for_quarter_turns() {
 /// Refresh rate in Hz; 60 when the display does not say (most built-in panels
 /// report 0, ProMotion ones 120).
 pub fn display_hz(d: CGDirectDisplayID) -> u32 {
-    unsafe {
-        let mode = CGDisplayCopyDisplayMode(d);
-        if mode.is_null() {
-            return 60;
+    display_pixels_and_hz(d).1
+}
+
+static DISPLAY_CONFIG_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DISPLAY_RECONFIG_ONCE: std::sync::Once = std::sync::Once::new();
+static DISPLAY_RECONFIG_WAKE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+unsafe extern "C-unwind" fn on_display_reconfig(
+    _display: objc2_core_graphics::CGDirectDisplayID,
+    _flags: objc2_core_graphics::CGDisplayChangeSummaryFlags,
+    _user_info: *mut c_void,
+) {
+    DISPLAY_CONFIG_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+    let wake = DISPLAY_RECONFIG_WAKE.lock().ok().and_then(|g| g.clone());
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+pub fn ensure_display_reconfig_watch() {
+    DISPLAY_RECONFIG_ONCE.call_once(|| {
+        unsafe {
+            let _ = objc2_core_graphics::CGDisplayRegisterReconfigurationCallback(
+                Some(on_display_reconfig),
+                std::ptr::null_mut(),
+            );
         }
-        let hz = CGDisplayModeGetRefreshRate(mode);
-        CGDisplayModeRelease(mode);
-        if hz >= 1.0 { hz.round() as u32 } else { 60 }
+    });
+}
+
+pub fn is_display_config_dirty() -> bool {
+    DISPLAY_CONFIG_DIRTY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn take_display_config_dirty() -> bool {
+    DISPLAY_CONFIG_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+pub fn set_display_reconfig_wake(wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    ensure_display_reconfig_watch();
+    if let Ok(mut slot) = DISPLAY_RECONFIG_WAKE.lock() {
+        *slot = wake;
     }
 }
 

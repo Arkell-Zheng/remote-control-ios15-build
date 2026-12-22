@@ -1,7 +1,7 @@
 //! macOS viewer: H.264 / HEVC decoding with VideoToolbox. The host sends
 //! Annex B with the parameter sets in front of key frames; a new set starts a
-//! new decompression session. Pictures come out as BGRA IOSurfaces, which
-//! the window shows as they are.
+//! new decompression session. 4:2:0 pictures come out as native NV12
+//! IOSurfaces (4:4:4 stays BGRA), which the window shows as they are.
 
 use std::{
     ffi::c_void,
@@ -12,7 +12,17 @@ use anyhow::{Result, bail};
 
 use crate::{macmedia::*, mf};
 
-/// A decoded picture (a retained `CVPixelBuffer`, IOSurface-backed BGRA).
+unsafe extern "C" {
+    fn CMBlockBufferGetDataPointer(
+        the_buffer: CMBlockBufferRef,
+        offset: usize,
+        length_at_offset_out: *mut usize,
+        total_length_out: *mut usize,
+        data_pointer_out: *mut *mut u8,
+    ) -> OSStatus;
+}
+
+/// A decoded picture (a retained `CVPixelBuffer`, IOSurface-backed NV12 or BGRA).
 pub struct Picture(pub Cf);
 
 impl Picture {
@@ -60,6 +70,7 @@ struct Session {
     slot: Arc<Slot>,
     refcon: *const Slot,
     hevc: bool,
+    yuv444: bool,
     params: Vec<Vec<u8>>,
 }
 
@@ -77,7 +88,6 @@ impl Drop for Session {
 #[derive(Default)]
 pub struct Decoder {
     s: Option<Session>,
-    avcc: Vec<u8>,
 }
 
 unsafe impl Send for Decoder {}
@@ -100,7 +110,7 @@ impl Session {
         self.slot.out.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    fn new(params: Vec<Vec<u8>>, hevc: bool) -> Result<Session> {
+    fn new(params: Vec<Vec<u8>>, hevc: bool, yuv444: bool) -> Result<Session> {
         let ptrs: Vec<*const u8> = params.iter().map(|p| p.as_ptr()).collect();
         let sizes: Vec<usize> = params.iter().map(|p| p.len()).collect();
         let mut fmt: CMFormatDescriptionRef = std::ptr::null_mut();
@@ -124,7 +134,12 @@ impl Session {
         }
         let format = Cf(fmt as CFTypeRef);
         let attrs = Dict::new();
-        let pf = cf_i32(kCVPixelFormatType_32BGRA as i32);
+        let pf_code = if yuv444 {
+            kCVPixelFormatType_32BGRA
+        } else {
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        };
+        let pf = cf_i32(pf_code as i32);
         let io = Dict::new();
         unsafe {
             attrs.set(kCVPixelBufferPixelFormatTypeKey, pf.ptr());
@@ -142,10 +157,16 @@ impl Session {
             unsafe { drop(Arc::from_raw(refcon)) };
             bail!("VideoToolbox could not start decoding {} ({st})", if hevc { "HEVC" } else { "H.264" });
         }
-        let s = Session { session, format, slot, refcon, hevc, params };
+        let s = Session { session, format, slot, refcon, hevc, yuv444, params };
         unsafe { VTSessionSetProperty(s.session, kVTDecompressionPropertyKey_RealTime, cf_bool(true)) };
         let dims = unsafe { CMVideoFormatDescriptionGetDimensions(s.format.ptr() as CMFormatDescriptionRef) };
-        crate::log!("decoding {}x{} {} with VideoToolbox", dims.width, dims.height, if s.hevc { "HEVC" } else { "H.264" });
+        crate::log!(
+            "decoding {}x{} {} ({}) with VideoToolbox",
+            dims.width,
+            dims.height,
+            if s.hevc { "HEVC" } else { "H.264" },
+            if s.yuv444 { "BGRA" } else { "NV12" },
+        );
         Ok(s)
     }
 }
@@ -171,12 +192,11 @@ impl Decoder {
 
     /// One frame (Annex B). `Ok(None)`: nothing to show yet (no key frame
     /// seen, or the decoder held it back): ask the host for a key frame.
-    pub fn decode(&mut self, data: &[u8], hevc: bool, key: bool) -> Result<Option<Picture>> {
+    pub fn decode(&mut self, data: &[u8], hevc: bool, key: bool, yuv444: bool) -> Result<Option<Picture>> {
         let codec = if hevc { mf::Codec::Hevc } else { mf::Codec::H264 };
         let mut params = Vec::new();
-        let avcc = &mut self.avcc;
-        avcc.clear();
-        avcc.reserve(data.len());
+        let mut nals: Vec<&[u8]> = Vec::new();
+        let mut total_len: usize = 0;
         for nal in mf::nal_units(data) {
             if nal.is_empty() {
                 continue;
@@ -185,50 +205,71 @@ impl Decoder {
             if is_param_set(t, hevc) {
                 params.push(nal.to_vec());
             } else if !skip(t, hevc) {
-                let Ok(len) = u32::try_from(nal.len()) else {
+                if u32::try_from(nal.len()).is_err() {
                     bail!("NAL unit too large ({} bytes)", nal.len());
-                };
-                avcc.extend_from_slice(&len.to_be_bytes());
-                avcc.extend_from_slice(nal);
+                }
+                total_len = total_len
+                    .checked_add(4 + nal.len())
+                    .ok_or_else(|| anyhow::anyhow!("frame too large"))?;
+                nals.push(nal);
             }
         }
-        if !params.is_empty() && self.s.as_ref().is_none_or(|s| s.params != params || s.hevc != hevc) {
+        if !params.is_empty()
+            && self.s.as_ref().is_none_or(|s| s.params != params || s.hevc != hevc || s.yuv444 != yuv444)
+        {
             self.s = None;
-            self.s = Some(Session::new(params, hevc)?);
+            self.s = Some(Session::new(params, hevc, yuv444)?);
         }
         let Some(s) = self.s.as_ref() else {
             return Ok(None);
         };
-        if s.hevc != hevc {
+        if s.hevc != hevc || s.yuv444 != yuv444 {
             self.s = None;
             return Ok(None);
         }
-        if avcc.is_empty() {
+        if total_len == 0 {
             return Ok(None);
         }
         unsafe {
+            const K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG: u32 = 1;
             let mut bb: CMBlockBufferRef = std::ptr::null_mut();
             let st = CMBlockBufferCreateWithMemoryBlock(
                 std::ptr::null(),
                 std::ptr::null_mut(),
-                avcc.len(),
+                total_len,
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
-                avcc.len(),
-                0,
+                total_len,
+                K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG,
                 &mut bb,
             );
             if st != 0 || bb.is_null() {
                 bail!("CMBlockBufferCreateWithMemoryBlock: {st}");
             }
             let bb = Cf(bb as CFTypeRef);
-            let st = CMBlockBufferReplaceDataBytes(avcc.as_ptr() as *const c_void, bb.ptr() as CMBlockBufferRef, 0, avcc.len());
-            if st != 0 {
-                bail!("CMBlockBufferReplaceDataBytes: {st}");
+            let mut len_at_offset: usize = 0;
+            let mut dst: *mut u8 = std::ptr::null_mut();
+            let st = CMBlockBufferGetDataPointer(
+                bb.ptr() as CMBlockBufferRef,
+                0,
+                &mut len_at_offset,
+                std::ptr::null_mut(),
+                &mut dst,
+            );
+            if st != 0 || dst.is_null() || len_at_offset < total_len {
+                bail!("CMBlockBufferGetDataPointer: status={st}, len={len_at_offset}, need={total_len}");
+            }
+            let mut offset = 0usize;
+            for nal in &nals {
+                let hdr = (nal.len() as u32).to_be_bytes();
+                std::ptr::copy_nonoverlapping(hdr.as_ptr(), dst.add(offset), 4);
+                offset += 4;
+                std::ptr::copy_nonoverlapping(nal.as_ptr(), dst.add(offset), nal.len());
+                offset += nal.len();
             }
             let mut sb: CMSampleBufferRef = std::ptr::null_mut();
-            let size = avcc.len();
+            let size = total_len;
             let st = CMSampleBufferCreateReady(
                 std::ptr::null(),
                 bb.ptr() as CMBlockBufferRef,
@@ -379,18 +420,18 @@ mod tests {
         // `finish_decoded_out_handles_all_outcomes_without_uaf`.
 
         // 1. Valid keyframe initializes session and produces a picture.
-        let pic = dec.decode(&keyframe, false, true).expect("decode valid keyframe");
+        let pic = dec.decode(&keyframe, false, true, false).expect("decode valid keyframe");
         assert!(pic.is_some(), "expected decoded picture for valid keyframe");
         assert!(dec.s.is_some());
 
         // 2. Corrupt IDR slice NAL triggers error/drop reset without UAF/SIGSEGV.
         let corrupt = [0x00, 0x00, 0x00, 0x01, 0x65, 0xff, 0xff, 0xff, 0xff, 0xde, 0xad, 0xbe, 0xef];
-        let res = dec.decode(&corrupt, false, true);
+        let res = dec.decode(&corrupt, false, true, false);
         assert!(matches!(res, Err(_) | Ok(None)), "expected error or drop on corrupt IDR slice, got picture");
         assert!(dec.s.is_none(), "session should be reset after corrupt IDR failure/drop");
 
         // 3. Subsequent valid keyframe rebuilds session and decodes cleanly.
-        let pic2 = dec.decode(&keyframe, false, true).expect("recover with valid keyframe");
+        let pic2 = dec.decode(&keyframe, false, true, false).expect("recover with valid keyframe");
         assert!(pic2.is_some(), "expected decoded picture after recovery");
         assert!(dec.s.is_some());
     }
@@ -400,7 +441,7 @@ mod tests {
         let keyframe = make_h264_keyframe();
         let mut dec = Decoder::default();
         let pic = dec
-            .decode(&keyframe, false, true)
+            .decode(&keyframe, false, true, false)
             .expect("decode valid keyframe")
             .expect("expected decoded picture for valid keyframe");
         assert!(dec.s.is_some());
@@ -463,7 +504,7 @@ mod tests {
         assert!(dec.s.is_none(), "session should be reset when a keyframe is dropped");
 
         // 5. Rebuild session, then inject status != 0 -> Err, session is reset without UAF.
-        let pic2 = dec.decode(&keyframe, false, true).expect("rebuild session with keyframe");
+        let pic2 = dec.decode(&keyframe, false, true, false).expect("rebuild session with keyframe");
         assert!(pic2.is_some());
         let refcon = dec.s.as_ref().expect("active session").refcon as *mut c_void;
         unsafe {
@@ -482,7 +523,7 @@ mod tests {
         assert!(dec.s.is_none(), "session should be reset on Out::Failed");
 
         // 6. Session can still be recreated cleanly afterwards.
-        let pic3 = dec.decode(&keyframe, false, true).expect("recover with valid keyframe");
+        let pic3 = dec.decode(&keyframe, false, true, false).expect("recover with valid keyframe");
         assert!(pic3.is_some());
         assert!(dec.s.is_some());
     }

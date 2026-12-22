@@ -111,6 +111,7 @@ impl Toast {
 struct Cards {
     pub(super) trouble: String,
     pub(super) busy: String,
+    #[cfg(not(target_os = "macos"))]
     pub(super) hosting: String,
     pub(super) asking: String,
 }
@@ -410,7 +411,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 update_later: false,
                 trans_tip_dismissed: false,
                 #[cfg(target_os = "macos")]
-                permissions: mac_permissions::PermissionGuide::default(),
+                permissions: mac_permissions::PermissionGuide::new(),
                 relay_probe_at: None,
                 page_anim: None,
                 scroll_to_dev: None,
@@ -476,7 +477,19 @@ impl host::LobbyApp for App {
     /// Under everything: the window's tint over the backdrop, or its solid
     /// colour where there is none; premultiplied.
     fn clear_color(&self) -> [f32; 4] {
-        if glass() { pal().tint } else { pal().solid }.to_normalized_gamma_f32()
+        if glass() {
+            #[cfg(target_os = "macos")]
+            {
+                Color32::TRANSPARENT
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                pal().tint
+            }
+        } else {
+            pal().solid
+        }
+        .to_normalized_gamma_f32()
     }
 
     fn bg_ambient(&self) -> host::BgAmbient {
@@ -807,8 +820,7 @@ impl host::LobbyApp for App {
                     // The padding is inside the scrolled part, so rows scroll
                     // up to the edges.
                     ui.set_width(ui.available_width() - 26.0);
-                    let lift = egui::emath::TSTransform::from_translation(vec2(0.0, rise));
-                    ui.with_visual_transform(lift, |ui| {
+                    let mut draw = |ui: &mut egui::Ui| {
                         if fade < 1.0 {
                             ui.multiply_opacity(fade);
                         }
@@ -819,7 +831,13 @@ impl host::LobbyApp for App {
                             Page::Settings => self.settings(ui, &snap),
                         }
                         ui.add_space(26.0);
-                    });
+                    };
+                    if rise != 0.0 {
+                        let lift = egui::emath::TSTransform::from_translation(vec2(0.0, rise));
+                        ui.with_visual_transform(lift, draw);
+                    } else {
+                        draw(ui);
+                    }
                 });
                 chrome_scrollbar(ui, &out, page_changed);
             })
@@ -1214,5 +1232,27 @@ mod tests {
             assert_eq!(phone, desktop);
             assert!(!phone.0.contains("移动端") && !phone.0.contains("Mobile"));
         }
+    }
+
+    #[test]
+    fn dev_spin_pauses_repaint_when_window_unfocused() {
+        let delay = |focused: bool| {
+            let ctx = egui::Context::default();
+            let mut last = Duration::ZERO;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0))),
+                    focused,
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| {
+                    dev_spin(ui, pos2(40.0, 40.0));
+                });
+                last = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            last
+        };
+        assert_eq!(delay(true), Duration::ZERO);
+        assert!(delay(false) > Duration::from_secs(1));
     }
 }

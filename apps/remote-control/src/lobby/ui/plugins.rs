@@ -318,6 +318,7 @@ fn easytier_phase(status: &str) -> InstallPhase {
         "正在下载并校验" => InstallPhase::Installing,
         "正在删除" => InstallPhase::Removing,
         "插件下载或校验失败" => InstallPhase::InstallFailed,
+        s if s.starts_with("插件安装失败") => InstallPhase::InstallFailed,
         "" | "已停用" | "正在检查插件" | "无 IPv4 监听端口" => InstallPhase::Unavailable,
         s if s.starts_with("插件不可用") => InstallPhase::Unavailable,
         _ => InstallPhase::Installed,
@@ -624,7 +625,7 @@ impl App {
                     .show(ui, |ui| {
                         let edit = TextEdit::singleline(&mut editor.room.room_name)
                             .hint_text(tr("输入房间名", "Enter room name"));
-                        if set_field(ui, edit, vec2(220.0, 32.0), 12, font(13.5), true).changed() {
+                        if set_field(ui, edit, vec2(220.0, 32.0), 12, font(14.0), true).changed() {
                             editor.dirty = true;
                             editor.qr = None;
                         }
@@ -638,7 +639,7 @@ impl App {
                         let edit = TextEdit::singleline(&mut editor.room.room_secret)
                             .password(true)
                             .hint_text(tr("输入房间密码", "Enter room password"));
-                        if set_field(ui, edit, vec2(220.0, 32.0), 12, font(13.5), true).changed() {
+                        if set_field(ui, edit, vec2(220.0, 32.0), 12, font(14.0), true).changed() {
                             editor.dirty = true;
                             editor.qr = None;
                         }
@@ -1102,7 +1103,7 @@ impl App {
                         };
                         let (err_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
                         if let Err(err) = &spec_ok {
-                            ui.painter().text(err_rect.left_center() + vec2(58.0, 0.0), Align2::LEFT_CENTER, format!("{err}"), font(11.5), c.danger);
+                            ui.painter().text(err_rect.left_center() + vec2(58.0, 0.0), Align2::LEFT_CENTER, format!("{err}"), font(12.0), c.danger);
                         }
 
                         ui.add_space(10.0);
@@ -1113,7 +1114,7 @@ impl App {
                             } else {
                                 tr("手动关闭前一直保留，重启后自动恢复", "Kept until closed; auto-restored on reboot")
                             };
-                            ui.label(RichText::new(persist_note).size(11.5).color(c.text2));
+                            ui.label(RichText::new(persist_note).size(12.0).color(c.text2));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 if Btn::new(tr("创建", "Create")).look(Look::Primary).height(30.0).enabled(!busy && spec_ok.is_ok()).show(ui).clicked()
@@ -1284,7 +1285,7 @@ impl App {
                             "支持最多 4 个虚拟 Xbox 360 手柄与震动反馈。远程连接时检测到控制端手柄会自动启用，无需额外设置。",
                             "Supports up to 4 virtual Xbox 360 controllers with rumble feedback. Activates automatically when a remote gamepad is connected.",
                         ))
-                        .font(font(12.5))
+                        .font(font(12.0))
                         .color(c.text2),
                     );
                 });
@@ -1362,8 +1363,8 @@ impl App {
             reveal(ui, Id::new("unlock-help"), self.auto_unlock.info_open, 0.0, |ui| {
                 let help_body = if cfg!(target_os = "macos") {
                     tr(
-                        "· 凭据使用 macOS 钥匙串（仅本机可用、不经 iCloud 同步）加密保存在当前控制端，绝不上传或写入被控端硬盘\n· 控制 Windows 时支持 PIN 或密码；控制 macOS 时使用系统登录密码（仅支持可见 ASCII 字符）\n· macOS 被控端需授予辅助功能权限，Windows 被控端需安装后台服务，且仅对「我的设备」免确认连接生效",
-                        "· Credentials are stored locally in the macOS Keychain (this device only, no iCloud sync) — never synced or stored on the host\n· Supports Windows Hello PIN/password for Windows hosts, and macOS login password (printable ASCII) for macOS hosts\n· macOS host requires Accessibility permission; Windows host requires background service; applies only to \"My Devices\" auto-accept",
+                        "· 凭据通过 macOS 钥匙串仅加密保存在本机（不同步至 iCloud），绝不上传或写入被控端\n· 控制 Windows 时支持 PIN 或密码；控制 macOS 时使用系统登录密码\n· macOS 被控端需授予「辅助功能」权限，Windows 被控端需安装后台服务，且仅对「我的设备」生效",
+                        "· Credentials are stored locally in macOS Keychain (never synced via iCloud or saved on the host)\n· Supports Windows Hello PIN/password for Windows hosts and login password for macOS hosts\n· Requires Accessibility permission on macOS hosts or the background service on Windows hosts, and applies only to \"My Devices\"",
                     )
                 } else {
                     tr(
@@ -1411,7 +1412,7 @@ impl App {
                                     "暂无已配对的 Windows / macOS 设备",
                                     "No paired Windows or macOS devices yet",
                                 ))
-                                .font(font(12.5))
+                                .font(font(12.0))
                                 .color(c.text3),
                             );
                         } else {
@@ -1525,10 +1526,10 @@ impl App {
                                         };
                                         let edit = TextEdit::singleline(&mut self.auto_unlock.secret)
                                             .password(true)
-                                            .hint_text(hint)
-                                            .desired_width(180.0);
-                                        ui.add(edit);
-                                        ui.checkbox(&mut self.auto_unlock.auto, tr("连入自动", "Auto"));
+                                            .hint_text(hint);
+                                        set_field(ui, edit, vec2(180.0, 28.0), 10, font(13.0), true);
+                                        switch(ui, &mut self.auto_unlock.auto, true, tr("连入自动", "Auto"));
+                                        ui.label(RichText::new(tr("连入自动", "Auto")).font(font(12.0)).color(c.text2));
                                         let can_save = !self.auto_unlock.secret.is_empty();
                                         if Btn::new(tr("保存", "Save"))
                                             .look(Look::Primary)
@@ -1711,7 +1712,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(tr("手动导入其他 AI 工具", "Manual import for other AI tools"))
-                                .size(11.5)
+                                .size(12.0)
                                 .color(c.text3),
                         );
                     });

@@ -544,7 +544,7 @@ pub fn on_unlock_result(ok: bool, reason: u8) {
         (false, UNLOCK_RATE_LIMITED) => tr("解锁尝试过于频繁，请稍后重试", "Too many unlock attempts — try again later"),
         (false, UNLOCK_CURTAIN_TIMEOUT) => tr("对方锁屏界面未就绪，请重试", "Remote lock screen did not respond — try again"),
         (false, UNLOCK_STILL_LOCKED) => tr("解锁未成功，请检查已保存的凭据", "Unlock failed — check saved credential"),
-        (false, UNLOCK_INVALID) => tr("解锁凭据格式无效（macOS 仅支持可见 ASCII）", "Invalid unlock credential (macOS requires printable ASCII)"),
+        (false, UNLOCK_INVALID) => tr("解锁凭据格式无效（不能为空、过长或包含控制字符）", "Invalid unlock credential (empty, too long, or contains control characters)"),
         (true, _) => tr("远程解锁成功", "Remote unlock succeeded"),
         (false, _) => tr("远程解锁失败", "Remote unlock failed"),
     };
@@ -1042,8 +1042,7 @@ pub fn failed_ids() -> Vec<String> {
 pub fn focus_tracked_child(pid: u32, _display: &str) {
     autoreleasepool(|_| {
         if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32) {
-            #[allow(deprecated)]
-            let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            let _ = app.activateWithOptions(NSApplicationActivationOptions::empty());
         }
     });
 }

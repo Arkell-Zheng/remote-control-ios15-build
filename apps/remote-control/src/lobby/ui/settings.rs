@@ -162,11 +162,17 @@ impl App {
                     ui.add_space(6.0);
                     let (foot_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
                     let hint = if current_rec.is_some() {
-                        tr("按组合键保存 · Backspace 禁用 · Esc 取消", "Press keys to save · Backspace disables · Esc cancels")
+                        if cfg!(target_os = "macos") {
+                            tr("按组合键保存 · ⌫ 禁用 · Esc 取消", "Press keys to save · Delete disables · Esc cancels")
+                        } else {
+                            tr("按组合键保存 · Backspace 禁用 · Esc 取消", "Press keys to save · Backspace disables · Esc cancels")
+                        }
+                    } else if cfg!(target_os = "macos") {
+                        tr("点击按键修改 · 录键时按 ⌫ 可禁用", "Click a key to change · Delete disables while recording")
                     } else {
                         tr("点击按键修改 · 录键时按 Backspace 可禁用", "Click a key to change · Backspace disables while recording")
                     };
-                    ui.painter().text(foot_rect.left_center(), Align2::LEFT_CENTER, hint, font(11.5), c.text2);
+                    ui.painter().text(foot_rect.left_center(), Align2::LEFT_CENTER, hint, font(12.0), c.text2);
                     if !keys.is_default() {
                         ui.scope_builder(
                             UiBuilder::new().max_rect(foot_rect).layout(Layout::right_to_left(Align::Center)),
@@ -427,11 +433,25 @@ impl App {
                 }
             }
             if show_trans_row {
-                Item::new(Lead::Icon(ic::INFO), tr("透明效果未开启", "Transparency Effects Off"))
-                    .desc(tr(
-                        "Windows 已关闭「透明效果」，当前以纯色显示；开启后将实时切换为毛玻璃",
-                        "Windows \"Transparency effects\" is off, showing a solid surface; turning it on switches to glass live",
-                    ))
+                let (trans_title, trans_desc) = if cfg!(target_os = "macos") {
+                    (
+                        tr("已开启「减弱透明度」", "Reduce Transparency Enabled"),
+                        tr(
+                            "macOS 已开启「减弱透明度」，当前以纯色显示；关闭后将实时切换为毛玻璃",
+                            "macOS \"Reduce transparency\" is on, showing a solid surface; turning it off switches to glass live",
+                        ),
+                    )
+                } else {
+                    (
+                        tr("透明效果未开启", "Transparency Effects Off"),
+                        tr(
+                            "Windows 已关闭「透明效果」，当前以纯色显示；开启后将实时切换为毛玻璃",
+                            "Windows \"Transparency effects\" is off, showing a solid surface; turning it on switches to glass live",
+                        ),
+                    )
+                };
+                Item::new(Lead::Icon(ic::INFO), trans_title)
+                    .desc(trans_desc)
                     .right_width(150.0)
                     .show(ui, |ui| {
                         if Btn::new(tr("打开系统设置", "Open Settings")).show(ui).clicked() {
@@ -450,6 +470,9 @@ impl App {
             self.scroll_to_settings = None;
             ui.scroll_to_rect(self_resp.rect, Some(Align::Center));
         }
+
+        #[cfg(target_os = "macos")]
+        self.mac_permission_settings(ui);
 
         if !backend::PREVIEW {
             ui.add_space(22.0);
@@ -833,14 +856,27 @@ impl App {
                             }
                         });
                 }
-                Item::new(Lead::Icon(ic::COPY), tr("导出批量部署配置", "Export Batch Deploy Config"))
-                    .desc(tr(
+                let deploy_desc = if cfg!(target_os = "macos") {
+                    tr(
+                        "生成含批量注册码与当前中转的 deploy.toml（用于批量部署 Windows 被控端）",
+                        "Generate deploy.toml or a PowerShell one-liner with a batch code and current relays for Windows hosts",
+                    )
+                } else {
+                    tr(
                         "生成含批量注册码与当前中转的 deploy.toml，放 exe 同目录双击或运行 deploy 命令即可",
                         "Generate deploy.toml with a batch enrollment code and current relays; place next to exe or run `deploy`",
-                    ))
+                    )
+                };
+                Item::new(Lead::Icon(ic::COPY), tr("导出批量部署配置", "Export Batch Deploy Config"))
+                    .desc(deploy_desc)
                     .show(ui, |ui| {
                         let export = Btn::new(tr("导出 deploy.toml", "Export deploy.toml")).show(ui).clicked();
-                        let copy = Btn::new(tr("复制 PowerShell 命令", "Copy PowerShell")).look(Look::Primary).show(ui).clicked();
+                        let copy_lbl = if cfg!(target_os = "macos") {
+                            tr("复制 Windows PowerShell 命令", "Copy Windows PowerShell")
+                        } else {
+                            tr("复制 PowerShell 命令", "Copy PowerShell")
+                        };
+                        let copy = Btn::new(copy_lbl).look(Look::Primary).show(ui).clicked();
                         if !export && !copy { return; }
                         if super::backend::PREVIEW { self.b.preview_only(); return; }
                         let Ok(code) = self.b.request("batch-code-reuse") else {
@@ -1207,10 +1243,7 @@ impl App {
                 let (before, after) = if is_en() { ("Run ", " on your relay server to get a relay code") } else { ("在自建中转服务器上运行 ", " 获取中转码") };
                 let fmt = |f: FontId| TextFormat { font_id: f, color: c.text2, line_height: Some(17.4), ..Default::default() };
                 let mono_fmt = if cfg!(target_os = "macos") {
-                    // Menlo has line_gap=0 (row_h≈14pt at 12pt) while Hiragino uses
-                    // y_offset_factor=0.25; letting epaint center Menlo within the
-                    // 17.4pt row aligns it with adjacent Hiragino text without shifting
-                    // standalone monospace pills/descenders globally.
+                    // Center Menlo within the 17.4pt row to align with adjacent CJK/Latin text.
                     TextFormat { font_id: FontId::monospace(12.0), color: c.text2, valign: Align::Center, ..Default::default() }
                 } else {
                     fmt(FontId::monospace(12.0))

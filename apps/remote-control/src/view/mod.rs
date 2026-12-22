@@ -1082,7 +1082,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 is_virtual: false,
                 kind: 0,
                 slot: 0,
-                dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 300,
+                dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
             },
@@ -1099,7 +1099,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 is_virtual: true,
                 kind: crate::proto::VDISP_KIND_TEMP,
                 slot: 1,
-                dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
+                dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
             },
@@ -1209,17 +1209,20 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                         is_virtual: true,
                         kind: if auto { crate::proto::VDISP_KIND_AUTO } else { crate::proto::VDISP_KIND_TEMP },
                         slot: mons.len() as u8,
-                        dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
+                        dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                         protected: false,
                         is_privacy_auto: false,
                     });
                     idx = mons.len() - 1;
                     window::set_no_display(false);
                     window::set_monitors(idx, &mons);
-                    let pic = window::picture();
-                    if !pic.is_invalid() {
-                        unsafe {
-                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(pic), None, false);
+                    #[cfg(windows)]
+                    {
+                        let pic = window::picture();
+                        if !pic.is_invalid() {
+                            unsafe {
+                                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(pic), None, false);
+                            }
                         }
                     }
                 }

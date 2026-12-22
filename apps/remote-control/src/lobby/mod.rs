@@ -299,19 +299,9 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         let (shown, quit) = (b.clone(), b.clone());
         tray::spawn(&key, move || shown.set_visible(true), move || quit.quit());
     }
-    {
-        // Closing the window (or Windows ending the session) ends the
-        // sessions this computer hosts, with a reason.
-        let b = b.clone();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-            let code = rt.block_on(crate::goaway::wait());
-            b.flush_undoables();
-            b.goodbye(code);
-            crate::goaway::done();
-            std::process::exit(0);
-        });
-    }
+    // Closing the window (or Windows ending the session) ends the
+    // sessions this computer hosts, with a reason.
+    b.spawn_goaway_watcher();
     let r = ui::run(b.clone(), hidden);
     b.flush_undoables();
     b.goodbye(net::CLOSE_STOPPED);

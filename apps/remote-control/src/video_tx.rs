@@ -254,6 +254,36 @@ impl Sent {
         }
     }
 
+    /// Removes only explicitly ACKed frames (`frame` and set bits in `prev_mask`).
+    /// Never evicts unACKed older frames: out-of-order frames may still request resend.
+    fn evict_acked(&mut self, frame: u32, prev_mask: u32) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let mut bytes = self.bytes;
+        self.frames.retain(|(f, _, p)| {
+            let delta = frame.wrapping_sub(*f);
+            let acked = delta == 0 || (delta <= 32 && (prev_mask & (1u32 << (delta - 1))) != 0);
+            if acked {
+                bytes -= p.byte_len();
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes = bytes;
+    }
+
+    /// Drops cached frames older than `RESEND_KEEP` even while no new frames are sent.
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some((_, at, p)) = self.frames.front()
+            && now.duration_since(*at) > RESEND_KEEP
+        {
+            self.bytes -= p.byte_len();
+            self.frames.pop_front();
+        }
+    }
+
     /// The datagrams `r` asks for, marked as sent again.
     fn wanted(&self, r: &Resend) -> Vec<Bytes> {
         let Some((_, _, packets)) = self.frames.iter().rev().find(|(f, _, _)| *f == r.frame) else {
@@ -343,6 +373,9 @@ pub struct VideoTx {
     /// frame was (`0` before any key frame): until that many have left our
     /// queues, it has not either.
     key_end: AtomicU64,
+    /// Latest video frame admission waterline (`wire_normal` from `plan`),
+    /// shared with active probes (`0` before first `plan` or after `configure`).
+    admission_limit: AtomicUsize,
     /// Frames per second the encoder runs at now (see `configure`).
     fps: Arc<AtomicU32>,
     pacer: mpsc::UnboundedSender<PaceFrame>,
@@ -415,6 +448,7 @@ impl VideoTx {
             wire_sent: AtomicU64::new(0),
             padding_sent: AtomicU64::new(0),
             key_end: AtomicU64::new(0),
+            admission_limit: AtomicUsize::new(0),
             fps: fps.clone(),
             pacer: ptx,
             pacer_bytes: pacer_bytes.clone(),
@@ -445,6 +479,7 @@ impl VideoTx {
     /// highest bitrate. Before the first frame the rate starts at the highest.
     pub fn configure(&self, fps: u32, max_bps: f64) {
         self.fps.store(fps.max(1), Ordering::Relaxed);
+        self.admission_limit.store(0, Ordering::Relaxed);
         let mut s = self.st.lock().unwrap();
         if s.frame == 0 {
             s.rc = RateController::new(RateConfig::new(MIN_BPS.min(max_bps), max_bps), Instant::now());
@@ -484,14 +519,25 @@ impl VideoTx {
     /// The frame is skipped while more than one frame is queued.
     pub fn plan(&self, encoder_bps: u32) -> Plan {
         let max_datagram = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
+        let (bw, path_kind, path_rtt) = net::pacing_path(&self.conn);
+        let fast_lan_bw = (path_kind == net::PathKind::Direct && path_rtt < 10.0)
+            .then(|| bw.filter(|&b| b > 0).map(|b| b as f64))
+            .flatten();
         let mut s = self.st.lock().unwrap();
         let chosen = s.rc.bitrate();
         let bits = encoder_bps as f64;
-        let normal = ((bits / 8.0 / self.fps.load(Ordering::Relaxed) as f64) as usize).max(1);
+        let fps = self.fps.load(Ordering::Relaxed).max(1);
+        let normal = ((bits / 8.0 / fps as f64) as usize).max(1);
         let wire_normal = wire_frame_bytes(normal, s.rc.fec_pct(), max_datagram, s.rc.min_parity());
+        let link_bps = match (s.rc.link(), fast_lan_bw) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let admission = admission_bytes(wire_normal, link_bps, fps);
+        self.admission_limit.store(wire_normal, Ordering::Relaxed);
         let queued = self.queued_bytes();
         s.sec.queued_max = s.sec.queued_max.max(queued);
-        if queued <= wire_normal {
+        if queued <= admission {
             return Plan::Encode { chosen: chosen as u32, normal };
         }
         s.sec.skipped += 1;
@@ -669,6 +715,8 @@ impl VideoTx {
                             s.rc.on_frame_acked_late(bytes.min(u32::MAX as u64) as u32);
                         }
                     }
+                    drop(s);
+                    self.sent.lock().unwrap().evict_acked(ack.frame, ack.prev_mask);
                 }
                 Some(&T_REPORT) => {
                     let Some(r) = Report::parse(&d) else { continue };
@@ -729,6 +777,7 @@ impl VideoTx {
             let (k, addr, rtt) = net::selected_path(&self.conn);
             let timeout = Duration::from_secs_f64(rtt.max(0.0) * 2.0 / 1000.0).clamp(FRAME_TIMEOUT, MAX_FRAME_TIMEOUT);
             let now = Instant::now();
+            self.sent.lock().unwrap().prune_expired(now);
             let mut s = self.st.lock().unwrap();
             let before = s.in_flight.len();
             let last_sent = (s.frame > 0).then(|| s.frame.wrapping_sub(1));
@@ -834,8 +883,11 @@ impl VideoTx {
         let wire_now = |sent: usize| self.wire_sent.load(Ordering::Relaxed) + sent as u64;
         let mut first: Option<(Instant, u64)> = None;
         let mut last: Option<(Instant, u64)> = None;
-        let mut tick = tokio::time::interval(PROBE_STEP);
+        let cap = effective_probe_cap(max_queue, self.admission_limit.load(Ordering::Relaxed));
+        let step = probe_step(pad_bps, cap);
+        let mut tick = tokio::time::interval(step);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut accounted = 0usize;
         let datagram = Bytes::from(probe_datagram(id, len));
         loop {
             tick.tick().await;
@@ -843,20 +895,21 @@ impl VideoTx {
             if elapsed >= PROBE_TIME || rtt() - rtt0 > PROBE_ABORT_MS || self.conn.close_reason().is_some() {
                 break;
             }
-            let due = (pad_bps / 8.0 * elapsed.as_secs_f64()) as usize;
+            let cap = effective_probe_cap(max_queue, self.admission_limit.load(Ordering::Relaxed));
+            let (pkt_budget, target) = probe_wakeup_packets(pad_bps, len, elapsed, step, accounted, cap);
             let before = sent;
-            while sent < due {
-                if self.queued_bytes().saturating_add(len) > max_queue {
+            for _ in 0..pkt_budget {
+                if self.queued_bytes().saturating_add(len) > cap {
                     held = true;
+                    accounted = accounted.max(target);
                     break;
                 }
                 if self.conn.send_datagram(datagram.clone()).is_err() {
-                    if sent > 0 {
-                        self.padding_sent.fetch_add(sent as u64, Ordering::Relaxed);
-                    }
                     return;
                 }
+                self.padding_sent.fetch_add(len as u64, Ordering::Relaxed);
                 sent += len;
+                accounted += len;
                 if first.is_none() {
                     first = Some((Instant::now(), wire_now(sent)));
                 }
@@ -864,9 +917,6 @@ impl VideoTx {
             if sent > before {
                 last = Some((Instant::now(), wire_now(sent)));
             }
-        }
-        if sent > 0 {
-            self.padding_sent.fetch_add(sent as u64, Ordering::Relaxed);
         }
         // Padding that all left within one step spans microseconds and reads
         // as Gbit/s; such probes use the whole run instead.
@@ -932,6 +982,36 @@ fn probe_max_queue(
         .min(SEND_BUFFER)
 }
 
+/// Bounds probe padding to the live video frame admission waterline when known.
+fn effective_probe_cap(probe_cap: usize, admission: usize) -> usize {
+    if admission > 0 { probe_cap.min(admission) } else { probe_cap }
+}
+
+/// Switches probe pacing from 5 ms to 1 ms when a single 5 ms burst would
+/// exceed half the send-queue cap.
+fn probe_step(pad_bps: f64, max_queue: usize) -> Duration {
+    if pad_bps / 8.0 * PROBE_STEP.as_secs_f64() > max_queue as f64 * 0.5 {
+        Duration::from_millis(1)
+    } else {
+        PROBE_STEP
+    }
+}
+
+/// Packet budget for one probe wakeup: preserves cumulative rate across OS
+/// timer jitter while capping any single wakeup burst to half the queue cap.
+fn probe_wakeup_packets(
+    pad_bps: f64,
+    len: usize,
+    elapsed: Duration,
+    step: Duration,
+    accounted: usize,
+    cap: usize,
+) -> (usize, usize) {
+    let target = (pad_bps / 8.0 * (elapsed + step).min(PROBE_TIME).as_secs_f64()) as usize;
+    let due = target.saturating_sub(accounted).min((cap / 2).max(len));
+    (due / len.max(1), target)
+}
+
 /// Whether the probe was genuinely limited by our own queue or cut short, as
 /// opposed to pausing for a single 5 ms tick when a video frame landed and
 /// catching back up to >=90% of the requested padding.
@@ -974,6 +1054,19 @@ fn wire_frame_bytes(payload: usize, fec_pct: u32, max_datagram: usize, min_parit
     let parity_shards = parity_count(data_shards, fec_pct, min_parity);
     let wire_payload = payload.saturating_mul(100 + fec_pct as usize).div_ceil(100);
     wire_payload.saturating_add((data_shards + parity_shards) * SHARD_HDR)
+}
+
+/// Send-queue admission waterline for one frame: allows at least one wire
+/// frame at the encoder's bitrate, and on a faster proven link allows up to
+/// one frame interval of proven link capacity (capped at 128 KB / quarter send
+/// buffer) so VBR overshoots on low-bitrate tiers do not trip false backlog
+/// skips and collapse the link estimate.
+fn admission_bytes(wire_normal: usize, link_bps: Option<f64>, fps: u32) -> usize {
+    let cap = (SEND_BUFFER / 4).min(128 * 1024);
+    let link_frame = link_bps
+        .map(|bps| ((bps / 8.0 / fps.max(1) as f64) as usize).min(cap))
+        .unwrap_or(0);
+    wire_normal.max(link_frame)
 }
 
 /// noq-proto reserves space for one Datagram even when no payload is queued.
@@ -1158,6 +1251,19 @@ mod tests {
         }
         assert_eq!(transport_queued(empty + 1), 0);
         assert_eq!(transport_queued(SEND_BUFFER), 0);
+    }
+
+    #[test]
+    fn admission_bytes_absorbs_vbr_overshoot_on_fast_link_without_loosening_slow_link() {
+        // Unknown or slow link: stays at wire_normal so bottlenecks still skip promptly.
+        assert_eq!(admission_bytes(7_500, None, 30), 7_500);
+        assert_eq!(admission_bytes(7_500, Some(1.5e6), 30), 7_500);
+        // Fast LAN with encoder capped at 4.4 Mbps / 30 fps (wire_normal ~21 KB):
+        // proven 50 Mbps link absorbs 36 KB VBR overshoots up to the 128 KB cap.
+        let lan = admission_bytes(21_000, Some(50e6), 30);
+        assert!(lan >= 36_000 && lan <= 128 * 1024, "lan admission {lan}");
+        // Mid-speed 8 Mbps link at 30 fps: allows ~33 KB (1 frame of link capacity).
+        assert_eq!(admission_bytes(21_000, Some(8e6), 30), (8e6 / 8.0 / 30.0) as usize);
     }
 
     #[tokio::test]
@@ -1620,5 +1726,160 @@ mod tests {
             }
         }
         assert_eq!(false_backlogs, 0, "1.10x P-frames on uncongested link must not false-alarm backlog");
+    }
+
+    #[test]
+    fn sent_evicts_only_explicit_acks_and_prunes_expired() {
+        let t0 = Instant::now();
+        let mk = |fill: u8, len: usize| PacketSlab::new(Bytes::from(vec![fill; len]), len);
+        let mut sent = Sent::default();
+        sent.add(0, 10, t0, mk(10, 100));
+        sent.add(0, 11, t0, mk(11, 200));
+        sent.add(0, 12, t0, mk(12, 300));
+        sent.add(0, 13, t0, mk(13, 400));
+        assert_eq!(sent.bytes, 1000);
+
+        // ACK frame 13 and frame 11 (bit 1 -> delta 2); frames 10 and 12 stay for resend.
+        sent.evict_acked(13, 1u32 << 1);
+        let kept: Vec<u32> = sent.frames.iter().map(|(f, _, _)| *f).collect();
+        assert_eq!(kept, vec![10, 12]);
+        assert_eq!(sent.bytes, 400);
+
+        // Wrap-around ACK: frame 0 with bit 0 clears u32::MAX.
+        sent.add(0, u32::MAX, t0 + Duration::from_secs(1), mk(255, 50));
+        sent.add(0, 0, t0 + Duration::from_secs(1), mk(0, 60));
+        sent.evict_acked(0, 1u32 << 0);
+        let kept: Vec<u32> = sent.frames.iter().map(|(f, _, _)| *f).collect();
+        assert_eq!(kept, vec![10, 12]);
+        assert_eq!(sent.bytes, 400);
+
+        // Pruning drops entries older than RESEND_KEEP.
+        sent.add(0, 14, t0 + RESEND_KEEP, mk(14, 150));
+        sent.prune_expired(t0 + RESEND_KEEP + Duration::from_millis(1));
+        let kept: Vec<u32> = sent.frames.iter().map(|(f, _, _)| *f).collect();
+        assert_eq!(kept, vec![14]);
+        assert_eq!(sent.bytes, 150);
+    }
+
+    #[test]
+    fn effective_probe_cap_respects_admission_waterline() {
+        // Explicit 50 Mbps / 120 fps / 35% FEC counterexample where probe_max_queue > B.
+        assert_eq!(effective_probe_cap(73_511, 71_093), 71_093);
+        assert_eq!(effective_probe_cap(50_000, 71_093), 50_000);
+        // Before first plan() or right after configure(), admission is 0 so probe_cap applies.
+        assert_eq!(effective_probe_cap(73_511, 0), 73_511);
+
+        let normal = (50.0e6 / 8.0 / 120.0) as usize;
+        let admission_b = wire_frame_bytes(normal, 35, 1200, MIN_PARITY);
+        let probe_cap = probe_max_queue(normal, 35, 1200, MIN_PARITY, 78.412e6, 50.0e6);
+        assert!(probe_cap > admission_b, "expected probe_cap ({probe_cap}) > admission B ({admission_b})");
+        assert_eq!(effective_probe_cap(probe_cap, admission_b), admission_b);
+    }
+
+    #[test]
+    fn probe_wakeup_packets_preserves_rate_across_jitter_and_caps_burst() {
+        let len = 1200usize;
+        let step = PROBE_STEP;
+        let slots = (PROBE_TIME.as_nanos() / step.as_nanos()) as u64;
+
+        // 3 Mbps -> 62 packets over 200 ms (fractional packet rate preserved).
+        let (mut total_3m, mut acc) = (0usize, 0usize);
+        for s in 0..slots {
+            let (pkts, _) = probe_wakeup_packets(3.0e6, len, step * s as u32, step, acc, 20_000);
+            total_3m += pkts;
+            acc += pkts * len;
+        }
+        assert_eq!(total_3m, 62);
+
+        // 0.8 Mbps -> 16 packets over 200 ms (not truncated to 0).
+        let (mut total_800k, mut acc) = (0usize, 0usize);
+        for s in 0..slots {
+            let (pkts, _) = probe_wakeup_packets(0.8e6, len, step * s as u32, step, acc, 8_192);
+            assert!(pkts <= 1);
+            total_800k += pkts;
+            acc += pkts * len;
+        }
+        assert_eq!(total_800k, 16);
+
+        // High-rate 80 Mbps on 1 ms step with 2 ms OS timer jitter still delivers full rate.
+        let step_1ms = Duration::from_millis(1);
+        let cap = 71_093usize;
+        let (mut total_80m, mut acc) = (0usize, 0usize);
+        for ms in (0..200u32).step_by(2) {
+            let (pkts, _) = probe_wakeup_packets(80.0e6, len, Duration::from_millis(ms as u64), step_1ms, acc, cap);
+            assert!(pkts * len <= cap / 2);
+            total_80m += pkts;
+            acc += pkts * len;
+        }
+        let expected_80m = (80.0e6 / 8.0 * 0.199) as usize / len;
+        assert_eq!(total_80m, expected_80m);
+
+        // Large wakeup stall caps a single wakeup burst to cap / 2.
+        let (pkts, _) = probe_wakeup_packets(80.0e6, len, Duration::from_millis(20), step_1ms, 0, cap);
+        assert_eq!(pkts, (cap / 2) / len);
+    }
+
+    #[test]
+    fn probe_step_switches_to_1ms_only_when_5ms_burst_exceeds_half_cap() {
+        // 10 Mbps * 5 ms = 6_250 B <= 10_000 B (C/2) -> stays 5 ms.
+        assert_eq!(probe_step(10.0e6, 20_000), PROBE_STEP);
+        // Exact boundary: 16 Mbps * 5 ms = 10_000 B == C/2 -> stays 5 ms.
+        assert_eq!(probe_step(16.0e6, 20_000), PROBE_STEP);
+        // Above C/2: 20 Mbps * 5 ms = 12_500 B > 10_000 B -> switches to 1 ms.
+        assert_eq!(probe_step(20.0e6, 20_000), Duration::from_millis(1));
+        // High-rate probe: 80 Mbps * 5 ms = 50_000 B > 35_546.5 B (71_093 / 2) -> 1 ms.
+        assert_eq!(probe_step(80.0e6, 71_093), Duration::from_millis(1));
+    }
+
+    #[tokio::test]
+    async fn key_frame_queued_ignores_immediately_accounted_probe_padding() {
+        use iroh::{Endpoint, RelayMode, endpoint::presets::Minimal};
+
+        let alpn = crate::proto::ALPN;
+        let bind = || Endpoint::builder(Minimal).clear_ip_transports()
+            .bind_addr("127.0.0.1:0").unwrap().alpns(vec![alpn.to_vec()])
+            .transport_config(net::transport_config()).relay_mode(RelayMode::Disabled).bind();
+        let (sender, receiver) = tokio::try_join!(bind(), bind()).unwrap();
+        let addr = net::dial_addr(receiver.id(), &receiver.bound_sockets(), &[]);
+        let (conn, peer) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(sender.connect(addr, alpn), async { receiver.accept().await.unwrap().await.unwrap() })
+        }).await.unwrap();
+        let tx = VideoTx::start(conn.unwrap(), cc::Floor::new(), 60, 20e6, Arc::default(), Arc::default());
+
+        // Queue a 6000 B keyframe directly in the transport send buffer.
+        let pkt = Bytes::from_static(&[0; 1000]);
+        for _ in 0..6 {
+            tx.conn.send_datagram(pkt.clone()).unwrap();
+        }
+        tx.wire_sent.store(6000, Ordering::Relaxed);
+        tx.key_end.store(6000, Ordering::Relaxed);
+        assert!(tx.key_frame_queued(), "keyframe still queued must report true");
+
+        // Drain the keyframe datagrams.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..6 { peer.read_datagram().await.unwrap(); }
+        }).await.unwrap();
+        assert!(!tx.key_frame_queued(), "drained keyframe must report false");
+
+        // Active probe queues 4000 B of padding and immediately accounts padding_sent per datagram.
+        for _ in 0..4 {
+            tx.conn.send_datagram(pkt.clone()).unwrap();
+            tx.padding_sent.fetch_add(1000, Ordering::Relaxed);
+        }
+        assert_eq!(tx.queued_bytes(), 4000);
+        assert!(
+            !tx.key_frame_queued(),
+            "queued probe padding must not falsely report keyframe still queued"
+        );
+
+        // A new keyframe submitted while probe padding is queued reports true until it drains.
+        for _ in 0..6 {
+            tx.conn.send_datagram(pkt.clone()).unwrap();
+        }
+        let wire_total = tx.wire_sent.fetch_add(6000, Ordering::Relaxed) + 6000;
+        tx.key_end.store(wire_total + tx.padding_sent.load(Ordering::Relaxed), Ordering::Relaxed);
+        assert!(tx.key_frame_queued(), "new keyframe queued behind padding must report true");
+
+        tokio::join!(sender.close(), receiver.close());
     }
 }

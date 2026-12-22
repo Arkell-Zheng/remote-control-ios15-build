@@ -322,6 +322,9 @@ const GROW_GRACE: Duration = Duration::from_millis(500);
 
 /// Lowest frame rate a slow link drops to when frame rate is 自动.
 const AUTO_FPS_FLOOR: u32 = 30;
+const ENC_MIN_SAMPLES: u32 = 6;
+const ENC_SHRINK_RATIO: f64 = 0.85;
+const ENC_GROW_RATIO: f64 = 0.60;
 
 #[derive(Clone, Copy)]
 struct PendingStep {
@@ -340,11 +343,15 @@ struct PendingStep {
 pub(crate) struct AutoSize {
     /// The picture the steps start from; a new choice starts at it.
     chosen: Option<(Quality, (u32, u32), u32)>,
-    /// 0 = the chosen picture, then smaller resolutions (if 自动), then 30 fps (if 自动).
+    /// 0 = the chosen picture, then smaller resolutions (if 自动), then lower fps (if 自动).
     level: usize,
-    /// The step the rate points to, and since when.
+    /// The step the rate or encoder load points to, and since when.
     pending: Option<PendingStep>,
     changed: Option<Instant>,
+    enc_ewma_us: f64,
+    enc_samples: u32,
+    enc_limited: bool,
+    active_fps: u32,
 }
 
 impl AutoSize {
@@ -362,6 +369,9 @@ impl AutoSize {
         }
         let smallest = sizes[sizes.len() - 1];
         let mut steps: Vec<((u32, u32), u32)> = sizes.into_iter().map(|s| (s, full_fps)).collect();
+        if q.auto_fps && full_fps > 60 {
+            steps.push((smallest, 60));
+        }
         if q.auto_fps && full_fps > AUTO_FPS_FLOOR {
             steps.push((smallest, AUTO_FPS_FLOOR));
         }
@@ -378,22 +388,65 @@ impl AutoSize {
         }
         let steps = Self::steps(key, full, full_fps);
         self.level = self.level.min(steps.len() - 1);
+        self.active_fps = 0;
         steps[self.level]
     }
 
-    /// Whether the rate now asks for another picture (then `pick` gives it).
-    /// Only a link that holds the rate under `max_bps` counts: a highest
-    /// bitrate the viewer chose keeps its picture.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn set_active_fps(&mut self, fps: u32) {
+        self.active_fps = fps;
+    }
+
+    pub(crate) fn observe_encode(&mut self, encode_us: u32, key: bool, refining: bool) {
+        if key || refining {
+            return;
+        }
+        self.enc_ewma_us = if self.enc_samples == 0 {
+            encode_us as f64
+        } else {
+            0.8 * self.enc_ewma_us + 0.2 * encode_us as f64
+        };
+        self.enc_samples = self.enc_samples.saturating_add(1);
+    }
+
+    /// Whether the rate or encoder load now asks for another picture (then `pick` gives it).
+    /// Only a link that holds the rate under `max_bps` counts for bitrate downshifts:
+    /// a highest bitrate the viewer chose keeps its picture unless the encoder is overloaded.
     pub(crate) fn step(&mut self, rate: f64, max_bps: f64, now: Instant) -> bool {
         let Some((q, full, full_fps)) = self.chosen else { return false };
         let steps = Self::steps(q, full, full_fps);
         let need = |i: usize| auto_bps(steps[i].0.0, steps[i].0.1, steps[i].1) as f64 * NEED_SHARE;
         let free = rate >= 0.9 * max_bps;
-        let want = if self.level + 1 < steps.len() && rate < need(self.level) && !free {
+        let ((cur_w, cur_h), step_fps) = steps[self.level];
+        let cur_fps = if self.active_fps > 0 { step_fps.min(self.active_fps) } else { step_fps };
+        let cur_budget_us = 1_000_000.0 / cur_fps.max(1) as f64;
+        let enc_overloaded = self.enc_samples >= ENC_MIN_SAMPLES && self.enc_ewma_us > cur_budget_us * ENC_SHRINK_RATIO;
+        let enc_can_grow = |i: usize| -> bool {
+            if self.enc_samples < ENC_MIN_SAMPLES {
+                return !self.enc_limited;
+            }
+            let ((tw, th), tfps) = steps[i];
+            let cur_px = (cur_w as f64 * cur_h as f64).max(1.0);
+            let tgt_px = (tw as f64 * th as f64).max(1.0);
+            let est_us = self.enc_ewma_us * (tgt_px / cur_px);
+            let tgt_budget_us = 1_000_000.0 / tfps.max(1) as f64;
+            est_us <= tgt_budget_us * ENC_GROW_RATIO
+        };
+        let want = if self.level + 1 < steps.len() && enc_overloaded {
+            let cur_px = (cur_w as f64 * cur_h as f64).max(1.0);
+            let target = ((self.level + 1)..steps.len())
+                .find(|&i| {
+                    let ((tw, th), tfps) = steps[i];
+                    let est_us = self.enc_ewma_us * ((tw as f64 * th as f64).max(1.0) / cur_px);
+                    est_us <= (1_000_000.0 / tfps.max(1) as f64) * ENC_SHRINK_RATIO
+                })
+                .unwrap_or(steps.len() - 1);
+            Some((target, SHRINK_AFTER))
+        } else if self.level + 1 < steps.len() && rate < need(self.level) && !free {
             Some((self.level + 1, SHRINK_AFTER))
         } else if self.level > 0 {
             (0..self.level)
-                .find(|&i| free || rate >= GROW_MARGIN * need(i))
+                .find(|&i| (free || rate >= GROW_MARGIN * need(i)) && enc_can_grow(i))
                 .map(|target| (target, GROW_AFTER))
         } else {
             None
@@ -423,6 +476,10 @@ impl AutoSize {
                         p.since += dip;
                     }
                 }
+                p.since
+            }
+            Some(p) if p.level > self.level && level > self.level => {
+                p.level = level;
                 p.since
             }
             // Brief dip from a higher upscale target (e.g. 1080p60) to a lower
@@ -455,9 +512,13 @@ impl AutoSize {
         if now.duration_since(since) < after || soon {
             return false;
         }
+        let reason = if enc_overloaded {
+            format!("encode {:.1} ms", self.enc_ewma_us / 1000.0)
+        } else {
+            format!("rate {:.1} Mbps", rate / 1e6)
+        };
         log!(
-            "rate {:.1} Mbps: streaming {}x{}@{} instead of {}x{}@{}",
-            rate / 1e6,
+            "{reason}: streaming {}x{}@{} instead of {}x{}@{}",
             steps[level].0.0,
             steps[level].0.1,
             steps[level].1,
@@ -465,6 +526,14 @@ impl AutoSize {
             steps[self.level].0.1,
             steps[self.level].1,
         );
+        if level > self.level {
+            self.enc_limited |= enc_overloaded;
+        } else if level == 0 {
+            self.enc_limited = false;
+        }
+        self.enc_ewma_us = 0.0;
+        self.enc_samples = 0;
+        self.active_fps = 0;
         self.level = level;
         self.pending = None;
         self.changed = Some(now);
@@ -768,6 +837,178 @@ mod tests {
         assert!(!a.step(1.0 * mbps, max, at(6_200)));
         assert!(!a.step(1.0 * mbps, max, at(20_000)));
         assert_eq!(a.pick(q_auto_res, full, 60), ((1080, 720), 60));
+    }
+
+    #[test]
+    fn slow_encoder_on_fast_lan_steps_down_and_stabilizes() {
+        let q = Quality { fit_w: 2560, fit_h: 1440, short: 0, fps: 120, kbps: 0, yuv444: false, auto_fps: true };
+        let full = (2560, 1440);
+        assert_eq!(
+            AutoSize::steps(q, full, 120),
+            vec![
+                ((2560, 1440), 120),
+                ((1920, 1080), 120),
+                ((1280, 720), 120),
+                ((1280, 720), 60),
+                ((1280, 720), 30),
+            ]
+        );
+        let max = auto_bps(2560, 1440, 120) as f64;
+        let mut a = AutoSize::default();
+        assert_eq!(a.pick(q, full, 120), ((2560, 1440), 120));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // 1440p@120 with 15 ms encode jumps directly to 720p@120 (1080p estimate
+        // 8.44 ms > 7.08 ms budget; 720p estimate 3.75 ms <= 7.08 ms).
+        for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(15_000, false, false); }
+        assert!(!a.step(max, max, at(0)));
+        assert!(!a.step(max, max, at(2_900)));
+        assert!(a.step(max, max, at(3_000)));
+        assert_eq!(a.pick(q, full, 120), ((1280, 720), 120));
+
+        // 720p@120 -> 720p@60 (8 ms > 85% of 8.33 ms).
+        for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(8_000, false, false); }
+        assert!(!a.step(max, max, at(3_100)));
+        assert!(a.step(max, max, at(6_100)));
+        assert_eq!(a.pick(q, full, 120), ((1280, 720), 60));
+
+        // Idle screen (0 new samples): enc_limited blocks upshift, no oscillation.
+        assert!(!a.step(max, max, at(7_000)));
+        assert!(!a.step(max, max, at(22_000)));
+        assert_eq!(a.pick(q, full, 120), ((1280, 720), 60));
+
+        // Active again at 720p@60 with 8 ms encode: comfortably within 16.67 ms
+        // budget, but above 60% of 120 Hz budget (5 ms), so stays at 720p@60.
+        for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(8_000, false, false); }
+        assert!(!a.step(max, max, at(23_000)));
+        assert!(!a.step(max, max, at(37_000)));
+        assert_eq!(a.pick(q, full, 120), ((1280, 720), 60));
+
+        // Very slow software encoder (100 ms at 1440p@120) jumps straight to
+        // 720p@30 in a single step instead of 4 consecutive rebuilds.
+        let mut sw = AutoSize::default();
+        assert_eq!(sw.pick(q, full, 120), ((2560, 1440), 120));
+        for _ in 0..ENC_MIN_SAMPLES { sw.observe_encode(100_000, false, false); }
+        assert!(!sw.step(max, max, at(0)));
+        assert!(sw.step(max, max, at(3_000)));
+        assert_eq!(sw.pick(q, full, 120), ((1280, 720), 30));
+    }
+
+    #[test]
+    fn fast_hw_encoder_never_triggers_encoder_downshift() {
+        let q = Quality { fit_w: 2560, fit_h: 1440, short: 0, fps: 120, kbps: 0, yuv444: false, auto_fps: true };
+        let full = (2560, 1440);
+        let max = auto_bps(2560, 1440, 120) as f64;
+        let mut a = AutoSize::default();
+        assert_eq!(a.pick(q, full, 120), (full, 120));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        for _ in 0..20 { a.observe_encode(2_000, false, false); }
+        assert!(!a.step(max, max, at(0)));
+        assert!(!a.step(max, max, at(10_000)));
+        assert_eq!(a.pick(q, full, 120), (full, 120));
+    }
+
+    #[test]
+    fn temporary_encoder_load_spike_recovers_and_upshifts() {
+        let q = Quality { fit_w: 2560, fit_h: 1440, short: 0, fps: 120, kbps: 0, yuv444: false, auto_fps: true };
+        let full = (2560, 1440);
+        let max = auto_bps(2560, 1440, 120) as f64;
+        let mut a = AutoSize::default();
+        assert_eq!(a.pick(q, full, 120), (full, 120));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Temporary spike forces downshift to 1080p@120.
+        for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(10_000, false, false); }
+        assert!(!a.step(max, max, at(0)));
+        assert!(a.step(max, max, at(3_000)));
+        assert_eq!(a.pick(q, full, 120), ((1920, 1080), 120));
+
+        // Load clears: 2 ms at 1080p scales to ~3.56 ms at 1440p (<= 60% of 8.33 ms).
+        for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(2_000, false, false); }
+        assert!(!a.step(max, max, at(4_000)));
+        assert!(!a.step(max, max, at(9_000)), "6 s since change < 8 s GROW_GAP");
+        assert!(!a.step(max, max, at(10_900)), "7.9 s since change < 8 s GROW_GAP");
+        assert!(a.step(max, max, at(11_000)));
+        assert_eq!(a.pick(q, full, 120), (full, 120));
+    }
+
+    #[test]
+    fn observe_encode_ignores_keyframes_and_refine_frames() {
+        let q = Quality { fit_w: 2560, fit_h: 1440, short: 0, fps: 120, kbps: 0, yuv444: false, auto_fps: true };
+        let full = (2560, 1440);
+        let max = auto_bps(2560, 1440, 120) as f64;
+        let mut a = AutoSize::default();
+        assert_eq!(a.pick(q, full, 120), (full, 120));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        for _ in 0..10 {
+            a.observe_encode(50_000, true, false);
+            a.observe_encode(50_000, false, true);
+        }
+        assert_eq!(a.enc_samples, 0);
+        assert!(!a.step(max, max, at(0)));
+        assert!(!a.step(max, max, at(5_000)));
+
+        for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(2_000, false, false); }
+        for _ in 0..10 {
+            a.observe_encode(50_000, true, false);
+            a.observe_encode(50_000, false, true);
+        }
+        assert_eq!(a.enc_samples, ENC_MIN_SAMPLES);
+        assert!((a.enc_ewma_us - 2_000.0).abs() < 1e-6);
+        assert!(!a.step(max, max, at(6_000)));
+        assert!(!a.step(max, max, at(10_000)));
+        assert_eq!(a.pick(q, full, 120), (full, 120));
+    }
+
+    #[test]
+    fn clamped_active_fps_uses_real_encoder_budget() {
+        let q = Quality { fit_w: 3840, fit_h: 2160, short: 0, fps: 120, kbps: 0, yuv444: false, auto_fps: true };
+        let full = (3840, 2160);
+        let max = auto_bps(3840, 2160, 120) as f64;
+        let mut a = AutoSize::default();
+        assert_eq!(a.pick(q, full, 120), (full, 120));
+        a.set_active_fps(60);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // 7.5 ms exceeds 85% of 8.33 ms (120 fps) but is only 45% of 16.67 ms (60 fps).
+        for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(7_500, false, false); }
+        assert!(!a.step(max, max, at(0)));
+        assert!(!a.step(max, max, at(5_000)));
+        assert_eq!(a.pick(q, full, 120), (full, 120));
+    }
+
+    #[test]
+    fn network_downshift_preserves_enc_limited_while_idle() {
+        let q = Quality { fit_w: 2560, fit_h: 1440, short: 0, fps: 120, kbps: 0, yuv444: false, auto_fps: true };
+        let full = (2560, 1440);
+        let max = auto_bps(2560, 1440, 120) as f64;
+        let mut a = AutoSize::default();
+        assert_eq!(a.pick(q, full, 120), (full, 120));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Level 0 -> 1 via encoder overload (10 ms at 1440p -> ~5.6 ms at 1080p, sustainable at 120 fps).
+        for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(10_000, false, false); }
+        assert!(!a.step(max, max, at(0)));
+        assert!(a.step(max, max, at(3_000)));
+        assert_eq!(a.pick(q, full, 120), ((1920, 1080), 120));
+
+        // Level 1 -> 2 via network rate drop (no encoder overload).
+        assert!(!a.step(1.0e6, max, at(4_000)));
+        assert!(a.step(1.0e6, max, at(7_000)));
+        assert_eq!(a.pick(q, full, 120), ((1280, 720), 120));
+
+        // Idle screen (0 encode samples) + full link recovery must not jump back to overloaded tier.
+        assert!(!a.step(max, max, at(16_000)));
+        assert!(!a.step(max, max, at(25_000)));
+        assert_eq!(a.pick(q, full, 120), ((1280, 720), 120));
     }
 
     #[test]

@@ -17,6 +17,10 @@ use crate::wire::{Report, SHARD_HDR, ShardHeader, T_SHARD_RESENT};
 
 /// Upper bound on data shards per frame (about 45 MB at 1400-byte datagrams).
 const MAX_DATA_SHARDS: usize = 32_768;
+const SLAB_POOL_BUDGET: usize = 8 << 20;
+const SLAB_POOL_IDLE_SHRINK: Duration = Duration::from_secs(30);
+const RS_IDLE_SHRINK: Duration = Duration::from_secs(30);
+const RS_SHRINK_MIN_CAP: usize = 256 << 10;
 
 /// Parity shards for `data` data shards at `parity_pct` percent; at least
 /// `min_parity` when FEC is on, so one-datagram frames are protected too.
@@ -52,6 +56,8 @@ impl std::ops::Index<usize> for EncodedFrame {
 #[derive(Default)]
 pub struct FrameEncoder {
     rs: Option<ReedSolomonEncoder>,
+    rs_cap: usize,
+    rs_last_at: Option<Instant>,
 }
 
 impl FrameEncoder {
@@ -100,12 +106,29 @@ impl FrameEncoder {
         let shard_len = (total_len.div_ceil(k).max(2) + 1) & !1;
         let m = parity_count(k, parity_pct, min_parity).min(u16::MAX as usize - k);
 
+        let now = Instant::now();
         let mut rs = if m > 0 {
+            let need = (k + m) * shard_len;
+            let shrink = (self.rs_cap > RS_SHRINK_MIN_CAP && need.saturating_mul(4) < self.rs_cap)
+                || self.rs_last_at.is_some_and(|t| now.duration_since(t) >= RS_IDLE_SHRINK);
+            if shrink {
+                self.rs = None;
+                self.rs_cap = 0;
+            }
             if self.rs.as_mut().is_none_or(|rs| rs.reset(k, m, shard_len).is_err()) {
                 self.rs = Some(ReedSolomonEncoder::new(k, m, shard_len).expect("shard counts and sizes are valid"));
+                self.rs_cap = need;
+            } else {
+                self.rs_cap = self.rs_cap.max(need);
             }
+            self.rs_last_at = Some(now);
             self.rs.as_mut()
         } else {
+            if self.rs_last_at.is_some_and(|t| now.duration_since(t) >= RS_IDLE_SHRINK) {
+                self.rs = None;
+                self.rs_cap = 0;
+                self.rs_last_at = None;
+            }
             None
         };
 
@@ -195,29 +218,47 @@ impl ShardBits {
     }
 }
 
+struct SlabPoolInner {
+    free: Vec<Vec<u8>>,
+    last_used: Instant,
+}
+
+impl Default for SlabPoolInner {
+    fn default() -> Self {
+        Self { free: Vec::new(), last_used: Instant::now() }
+    }
+}
+
 #[derive(Default)]
-struct SlabPool(Mutex<Vec<Vec<u8>>>);
+struct SlabPool(Mutex<SlabPoolInner>);
 
 impl SlabPool {
     fn take(&self, len: usize) -> Vec<u8> {
-        let mut free = self.0.lock().unwrap();
-        let mut slab = free.iter().enumerate().min_by_key(|(_, v)| {
+        let mut inner = self.0.lock().unwrap();
+        inner.last_used = Instant::now();
+        let mut slab = inner.free.iter().enumerate().min_by_key(|(_, v)| {
             (v.capacity() < len, v.capacity().abs_diff(len))
-        }).map(|(i, _)| i).map(|i| free.swap_remove(i)).unwrap_or_default();
-        drop(free);
-        if slab.len() < len {
-            slab.resize(len, 0);
-        }
+        }).map(|(i, _)| i).map(|i| inner.free.swap_remove(i)).unwrap_or_default();
+        drop(inner);
+        slab.resize(len, 0);
         slab
     }
 
     fn put(&self, slab: Vec<u8>) {
-        const BUDGET: usize = 8 << 20;
         let cap = slab.capacity();
-        if cap == 0 || cap > BUDGET { return; }
-        let mut free = self.0.lock().unwrap();
-        if free.len() < 32 && free.iter().map(Vec::capacity).sum::<usize>() <= BUDGET - cap {
-            free.push(slab);
+        if cap == 0 || cap > SLAB_POOL_BUDGET { return; }
+        let mut inner = self.0.lock().unwrap();
+        inner.last_used = Instant::now();
+        if inner.free.len() < 32 && inner.free.iter().map(Vec::capacity).sum::<usize>() <= SLAB_POOL_BUDGET - cap {
+            inner.free.push(slab);
+        }
+    }
+
+    fn shrink_idle(&self, now: Instant) {
+        let mut inner = self.0.lock().unwrap();
+        if !inner.free.is_empty() && now.duration_since(inner.last_used) >= SLAB_POOL_IDLE_SHRINK {
+            inner.free.clear();
+            inner.free.shrink_to_fit();
         }
     }
 }
@@ -263,22 +304,40 @@ impl Partial {
         out
     }
 
-    fn try_recover(&mut self, decoder: &mut Option<ReedSolomonDecoder>) -> Option<Vec<u8>> {
+    fn try_recover(&mut self, decoder: &mut Option<ReedSolomonDecoder>, decoder_cap: &mut usize) -> Option<Vec<u8>> {
         let (k, m, sl) = (self.data as usize, self.parity as usize, self.shard_len);
+        let need = (k + m) * sl;
+        if *decoder_cap > RS_SHRINK_MIN_CAP && need.saturating_mul(4) < *decoder_cap {
+            *decoder = None;
+            *decoder_cap = 0;
+        }
         if let Some(rs) = decoder.as_mut()
             && rs.reset(k, m, sl).is_err()
         {
             *decoder = None;
+            *decoder_cap = 0;
             return None;
         }
         let rs = match decoder {
-            Some(rs) => rs,
-            None => decoder.insert(ReedSolomonDecoder::new(k, m, sl).ok()?),
+            Some(rs) => {
+                *decoder_cap = (*decoder_cap).max(need);
+                rs
+            }
+            None => {
+                *decoder_cap = need;
+                decoder.insert(ReedSolomonDecoder::new(k, m, sl).ok()?)
+            }
         };
         for i in 0..k {
             if self.seen.has(i) {
                 rs.add_original_shard(i, &self.slab[i * sl..(i + 1) * sl]).ok()?;
+            } else {
+                self.slab[i * sl..(i + 1) * sl].fill(0);
             }
+        }
+        let tail = (self.frame_len as usize).min(k * sl);
+        if tail < k * sl {
+            self.slab[tail..k * sl].fill(0);
         }
         for j in 0..m {
             if self.seen.has(k + j) {
@@ -302,6 +361,8 @@ pub struct Assembler {
     pending: Report,
     pool: Arc<SlabPool>,
     decoder: Option<ReedSolomonDecoder>,
+    decoder_cap: usize,
+    decoder_last_used: Option<Instant>,
     expired: Vec<u32>,
 }
 
@@ -313,7 +374,8 @@ impl Assembler {
     pub fn new(linger: Duration) -> Self {
         Assembler {
             frames: HashMap::new(), retired: HashSet::new(), newest_retired: 0, linger,
-            pending: Report::default(), pool: Arc::default(), decoder: None, expired: Vec::new(),
+            pending: Report::default(), pool: Arc::default(), decoder: None, decoder_cap: 0,
+            decoder_last_used: None, expired: Vec::new(),
         }
     }
 
@@ -382,11 +444,13 @@ impl Assembler {
             if p.parity_slab.is_empty() { p.parity_slab = self.pool.take(parity_bytes); }
             (&mut p.parity_slab, i - h.data as usize)
         };
-        slab[index * p.shard_len..(index + 1) * p.shard_len].copy_from_slice(body);
+        let start = index * p.shard_len;
+        slab[start..start + body.len()].copy_from_slice(body);
         let (data, recovered) = if p.data_received == p.data {
             (p.assemble(), false)
         } else if p.parity > 0 && p.received >= p.data {
-            (p.try_recover(&mut self.decoder)?, true)
+            self.decoder_last_used = Some(now);
+            (p.try_recover(&mut self.decoder, &mut self.decoder_cap)?, true)
         } else {
             return None;
         };
@@ -451,6 +515,14 @@ impl Assembler {
         if self.retired.len() > 4096 {
             let floor = self.newest_retired.saturating_sub(2048);
             self.retired.retain(|f| *f >= floor);
+        }
+        if self.frames.is_empty() {
+            self.pool.shrink_idle(now);
+        }
+        if self.decoder_last_used.is_some_and(|t| now.duration_since(t) >= RS_IDLE_SHRINK) {
+            self.decoder = None;
+            self.decoder_cap = 0;
+            self.decoder_last_used = None;
         }
     }
 

@@ -30,8 +30,8 @@ use crate::{
 pub use crate::pipeline_core::{PipeConfig, PipeShared, picture_size};
 pub(crate) use crate::pipeline_core::{CaptureFailed, ExactCaptureUnavailable, effective_pace_fps};
 use crate::pipeline_core::{
-    AutoSize, ENCODE_TIMEOUT, Next, Pace, REFINE, REFINE_FLAT_RUN, REFINE_IDLE, capture_wait, log_refined,
-    normalize_quality_orientation, refine_done, refine_flat, refine_tiny_run, should_change, stream_bps, stream_fps,
+    AutoSize, ENCODE_TIMEOUT, Next, Pace, capture_wait, normalize_quality_orientation, should_change, stream_bps,
+    stream_fps,
 };
 
 impl PipeShared {
@@ -614,6 +614,18 @@ type Notifications = UnboundedSender<(u64, Option<u64>, Msg)>;
 /// Runs until stopped or this authorized source cannot be confirmed.
 pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notifications) -> Result<()> {
     let _wlan = crate::wlan::LowLatency::enter();
+    let wake_display = Arc::clone(&sh);
+    crate::macsys::set_display_reconfig_wake(Some(Arc::new(move || wake_display.notify_wake())));
+    let wake_cover = Arc::clone(&sh);
+    crate::privacy::set_cover_wake(Some(Arc::new(move || wake_cover.notify_wake())));
+    struct WakeGuard;
+    impl Drop for WakeGuard {
+        fn drop(&mut self) {
+            crate::macsys::set_display_reconfig_wake(None);
+            crate::privacy::set_cover_wake(None);
+        }
+    }
+    let _wake_guard = WakeGuard;
     let mut power = CapturePower::default();
     let mut quirks = Quirks::default();
     let mut auto = AutoSize::default();
@@ -808,14 +820,16 @@ fn stream(
     let full = picture_size(cw, ch, &quality, cfg.max_width);
     let refresh = source.refresh_hz();
     let full_fps = stream_fps(&quality, &cfg, refresh);
-    let max_bps = stream_bps(&quality, &cfg, full.0, full.1, full_fps);
     let ((w, h), requested_fps) = auto.pick(quality, full, full_fps);
+    let mut max_bps = stream_bps(&quality, &cfg, w, h, requested_fps);
     tx.configure(requested_fps, max_bps as f64);
     let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
     let can444 = cfg.viewer444 && cfg.hevc && !quirks.no_hevc && !quirks.no_444 && can_encode_444();
     let mut enc = new_encoder(w, h, requested_fps, &cfg, quirks, start_bps, can444 && quality.yuv444)?;
-    let fps = enc.fps;
+    let mut fps = enc.fps;
     if fps != requested_fps {
+        auto.set_active_fps(fps);
+        max_bps = stream_bps(&quality, &cfg, w, h, fps);
         tx.configure(fps, max_bps as f64);
     }
     let can444 = can444 && !quirks.no_444;
@@ -844,7 +858,7 @@ fn stream(
         enc.name,
         setup_t0.elapsed().as_millis()
     );
-    let info_msg = |enc: &Encoder| Msg::Info {
+    let info_msg = |enc: &Encoder, fps: u32, max_bps: u32| Msg::Info {
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
@@ -869,12 +883,6 @@ fn stream(
     let mut have_image = cap.last.is_some();
     let stream_start = Instant::now();
     let mut wake_checked = false;
-    let mut refine_until: Option<Instant> = None;
-    let mut tiny_run = 0u32;
-    let mut flat = FlatRefine::default();
-    let mut refining = false;
-    let mut refine_next: Option<Instant> = None;
-    let mut refined = (0u32, 0usize, Instant::now());
     let mut due: Option<Instant> = None;
     let mut last_new_frame = Instant::now();
     let mut last_change = Instant::now();
@@ -891,7 +899,6 @@ fn stream(
             PauseStep::Release => return Ok(Next::Capture),
             PauseStep::Waited => {
                 pending = None;
-                refine_until = None;
                 due = None;
                 continue;
             }
@@ -919,18 +926,36 @@ fn stream(
             }
         }
         if throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
-            return Ok(Next::Picture);
+            let ((nw, nh), nfps) = auto.pick(quality, full, full_fps);
+            if (nw, nh) != (w, h) {
+                return Ok(Next::Picture);
+            }
+            fps = enc.set_fps(nfps);
+            if fps != nfps {
+                auto.set_active_fps(fps);
+            }
+            max_bps = stream_bps(&quality, &cfg, w, h, fps);
+            tx.configure(fps, max_bps as f64);
+            let new_cfg = Config { width: w, height: h, fps, bgra: enc.yuv444 };
+            let invalidated = cap.reconfigure(new_cfg, sh)?;
+            sh.recovery().reconfigured(invalidated, Instant::now());
+            cur_pace_fps = effective_pace_fps(fps, throttle);
+            pace = Pace::new(cur_pace_fps, refresh);
+            due = None;
+            if sent_info {
+                let _ = info.send((generation, None, info_msg(&enc, fps, max_bps)));
+            }
+        }
+        if source.should_reopen(false)? {
+            return Ok(Next::Capture);
+        }
+        if crate::privacy::cover_gen() != cover_gen {
+            log!("privacy screen cover changed: capturing again without it");
+            return Ok(Next::Capture);
         }
         if checked.elapsed() >= SOURCE_CHECK {
             checked = Instant::now();
             crate::macsck::ensure_permission()?;
-            if source.should_reopen(false)? {
-                return Ok(Next::Capture);
-            }
-            if crate::privacy::cover_gen() != cover_gen {
-                log!("privacy screen cover changed: capturing again without it");
-                return Ok(Next::Capture);
-            }
             if let Target::Window(id) = target {
                 let id = *id as u64;
                 match crate::winlist::window_rect_matching_size(id, w, h) {
@@ -943,27 +968,20 @@ fn stream(
                 }
             }
         }
-        if throttle > 0 {
-            refine_until = None;
-        }
-        if refine_until.is_some_and(|t| Instant::now() >= t) {
-            log_refined(&refined, "time up");
-            refine_until = None;
-        }
         let since_new = last_new_frame.elapsed();
-        let next_slot = || due.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
-        let refine_slot = || refine_next.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
-        let slot = if pending.is_some() { next_slot() } else { next_slot().max(refine_slot()) };
+        let slot = due.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
         // SCK frame/stop and controller notifications now share this wait. Some
         // writers (e.g. RequestKeyframe) set only an atomic: bound the fallback
         // by the next source/permission check, rather than polling at 20 Hz.
         let maintenance = SOURCE_CHECK.saturating_sub(checked.elapsed());
-        let wait = if pending.is_none() && refine_until.is_none() { maintenance }
-            else { capture_wait(pending.is_some(), refine_until.is_some(), since_new, slot).min(maintenance) };
+        let wait = if pending.is_none() { maintenance }
+            else { capture_wait(true, false, since_new, slot).min(maintenance) };
         let got = wait_frame_or_control(sh, wait, || cap.grab(Duration::ZERO), || {
             sh.stop.load(Ordering::Acquire) || !sh.output.permits(generation) || tx.is_paused()
                 || sh.quality_changed.load(Ordering::Acquire) || sh.target_window_changed.load(Ordering::Acquire)
                 || sh.throttle_fps.load(Ordering::Relaxed) != throttle
+                || macsys::is_display_config_dirty()
+                || crate::privacy::cover_gen() != cover_gen
                 || (have_image && pending.is_none() && sh.want_key.load(Ordering::Relaxed))
         })?;
         if sh.stop.load(Ordering::Acquire) || !sh.output.permits(generation) || tx.is_paused() { continue; }
@@ -971,7 +989,6 @@ fn stream(
             pending = Some(cap.last.as_ref().map_or_else(macsys::host_time_ns, |f| f.at_ns));
             have_image = true;
             last_new_frame = Instant::now();
-            refining = false;
         } else if !have_image && !wake_checked && stream_start.elapsed() >= Duration::from_millis(500) {
             wake_checked = true;
             sh.wake_if_asleep(tx, generation)?;
@@ -982,27 +999,12 @@ fn stream(
         }
         if pending.is_none() && have_image && sh.want_key.load(Ordering::Relaxed) {
             pending = Some(macsys::host_time_ns());
-            refining = false;
-        }
-        if pending.is_none()
-            && have_image
-            && refine_until.is_some()
-            && last_new_frame.elapsed() >= REFINE_IDLE
-            && refine_next.is_none_or(|t| Instant::now() >= t)
-        {
-            pending = Some(macsys::host_time_ns());
-            refining = true;
         }
         let Some(shown_at) = pending else { continue };
         if due.is_some_and(|d| Instant::now() < d) {
             continue;
         }
         let Plan::Encode { chosen, normal } = tx.plan(enc.bitrate) else {
-            if refining {
-                pending = None;
-                refining = false;
-                refine_next = Some(pace.next_refine(Instant::now()));
-            }
             due = Some(pace.next(due, Instant::now()));
             continue;
         };
@@ -1016,9 +1018,6 @@ fn stream(
             continue;
         };
         due = Some(pace.next(due, Instant::now()));
-        if refining {
-            refine_next = Some(pace.next_refine(Instant::now()));
-        }
         if sh.want_key.swap(false, Ordering::Relaxed) {
             enc.request_key();
         }
@@ -1028,7 +1027,12 @@ fn stream(
         pending = None;
         let t_enc = Instant::now();
         let enc_start_ns = macsys::host_time_ns();
-        let e = match enc.encode(frame.pixel_buffer(), sh.limit(ENCODE_TIMEOUT)) {
+        let enc_timeout = if !enc.hardware || frames == 0 {
+            Duration::from_secs(2)
+        } else {
+            ENCODE_TIMEOUT
+        };
+        let e = match enc.encode(frame.pixel_buffer(), sh.limit(enc_timeout)) {
             Ok(Some(e)) => e,
             Ok(None) => {
                 if !sent_info {
@@ -1048,28 +1052,9 @@ fn stream(
         let encoded_ns = macsys::host_time_ns();
         frames += 1;
         let encode_us = t_enc.elapsed().as_micros() as u32;
+        auto.observe_encode(encode_us, e.key, false);
         let host_us = (encoded_ns.saturating_sub(shown_at) / 1000).min(u32::MAX as u64) as u32;
         let budget = (enc.bitrate as usize / 8 / fps as usize).max(1);
-        if refining {
-            tiny_run = if refine_done(e.data.len(), budget) { tiny_run + 1 } else { 0 };
-            refined.0 += 1;
-            refined.1 += e.data.len();
-            let padded = flat.observe(enc.format, &e.data, budget, e.key);
-            if tiny_run >= refine_tiny_run(fps) {
-                log_refined(&refined, "nothing left to add");
-                refine_until = None;
-            } else if padded {
-                log_refined(&refined, "the encoder pads instead of adding detail");
-                refine_until = None;
-            }
-        } else if !refine_done(e.data.len(), budget) {
-            if refine_until.is_none() {
-                refined = (0, 0, Instant::now());
-            }
-            refine_until = Some(Instant::now() + REFINE);
-            tiny_run = 0;
-            flat = FlatRefine::default();
-        }
         let hevc = enc.format == Codec::Hevc;
         if !checked_444 && e.key {
             // The encoder says 4:4:4 whatever it makes: look at what it made.
@@ -1098,7 +1083,7 @@ fn stream(
         };
         if !sent_info && let Some((rev, msg)) = crate::monitors::ready_message(&sh.monitors, generation) {
             // The viewer needs host_mac before it can accept a physical privacy roster.
-            let _ = info.send((generation, Some(rev), info_msg(&enc)));
+            let _ = info.send((generation, Some(rev), info_msg(&enc, fps, max_bps)));
             let _ = info.send((generation, Some(rev), msg));
             sent_info = true;
         }
@@ -1111,29 +1096,6 @@ fn stream(
         }
     }
     Ok(Next::Capture)
-}
-
-// VideoToolbox is not QSV: equally sized pictures alone are not evidence of
-// padding. Only cut a stable run short when its non-filler payload is tiny.
-#[derive(Default)]
-struct FlatRefine {
-    previous: usize,
-    count: u32,
-}
-
-impl FlatRefine {
-    fn observe(&mut self, codec: Codec, data: &[u8], budget: usize, key: bool) -> bool {
-        let flat = !key && refine_flat(data.len(), self.previous, budget);
-        self.previous = if key { 0 } else { data.len() };
-        let padded = flat && {
-            let filler: usize = crate::mf::nal_units(data).filter(|n| n.first().is_some_and(|&h| {
-                matches!((codec, codec.nal_type(h)), (Codec::H264, 12) | (Codec::Hevc, 38))
-            })).map(|n| n.len()).sum();
-            filler != 0 && refine_done(data.len().saturating_sub(filler), budget)
-        };
-        self.count = if padded { self.count.saturating_add(1) } else { 0 };
-        self.count >= REFINE_FLAT_RUN
-    }
 }
 
 // Both producers publish their state before taking pause_wake to notify. A
@@ -1203,23 +1165,6 @@ mod tests {
         // A request already pending before the waiter starts cannot be lost.
         assert!(!wait_frame_or_control(&sh, Duration::from_secs(10), || Ok(false), || true).unwrap());
         assert!(wait_frame_or_control(&sh, Duration::ZERO, || Ok(true), || false).unwrap());
-    }
-
-    #[test]
-    fn macpipeline_flat_refine_needs_repeated_filler_not_just_equal_lengths() {
-        for (codec, slice, filler) in [(Codec::H264, 1, 12), (Codec::Hevc, 2, 76)] {
-            let mut flat = FlatRefine::default();
-            let frame = |header| {
-                let mut bytes = vec![0, 0, 0, 1, slice, 1, 0, 0, 0, 1, header];
-                bytes.resize(1500, 0xff);
-                bytes
-            };
-            for _ in 0..16 { assert!(!flat.observe(codec, &frame(slice), 4000, false)); }
-            for _ in 1..REFINE_FLAT_RUN { assert!(!flat.observe(codec, &frame(filler), 4000, false)); }
-            assert!(flat.observe(codec, &frame(filler), 4000, false));
-            assert!(!flat.observe(codec, &frame(filler), 4000, true));
-            assert!(!flat.observe(codec, &frame(filler), 4000, false));
-        }
     }
 
     #[test]

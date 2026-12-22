@@ -457,10 +457,8 @@ impl<'a> Btn<'a> {
 
     pub(super) fn show(self, ui: &mut egui::Ui) -> egui::Response {
         let h = self.height.unwrap_or(if self.small { 22.0 } else { 32.0 });
-        let size = if h >= 32.0 {
+        let size = if h >= 29.0 {
             13.0
-        } else if h >= 29.0 {
-            12.5
         } else {
             12.0
         };
@@ -1003,7 +1001,7 @@ pub(super) fn set_seg(ui: &mut egui::Ui, labels: &[&str], on: usize) -> Option<u
     let c = pal();
     let gs: Vec<_> = labels
         .iter()
-        .map(|l| ui.painter().layout_no_wrap(l.to_string(), font(12.5), Color32::PLACEHOLDER))
+        .map(|l| ui.painter().layout_no_wrap(l.to_string(), font(13.0), Color32::PLACEHOLDER))
         .collect();
     let widths: Vec<f32> = gs.iter().map(|g| g.size().x + 28.0).collect();
     let total = widths.iter().sum::<f32>() + 2.0 * (labels.len().saturating_sub(1)) as f32 + 6.0;
@@ -1179,7 +1177,7 @@ impl<'a> Item<'a> {
         p.galley(pos2(x, y), title, c.text);
         let mut badge_extra = 0.0;
         if let Some((tag, bg, fg)) = self.title_badge {
-            let g = p.layout_no_wrap(tag.to_string(), font(10.5), fg);
+            let g = p.layout_no_wrap(tag.to_string(), font(11.0), fg);
             let bw = g.size().x + 14.0;
             let bh = g.size().y + 2.0;
             let bx = x + title_w + 7.0;
@@ -1403,9 +1401,9 @@ pub(super) fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Optio
             glyph(p, icon_at, c, 16.0 * icon_k, icon_color);
         }
         let label_color = pal().text2.lerp_to_gamma(pal().text, on_t.max(bg * 0.7));
-        p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, text, font(14.0), label_color);
+        p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, text, font(13.0), label_color);
         if let Some(n) = count {
-            let g = p.layout_no_wrap(n.to_string(), font(11.5), Color32::PLACEHOLDER);
+            let g = p.layout_no_wrap(n.to_string(), font(11.0), Color32::PLACEHOLDER);
             let w = (g.size().x + 14.0).max(22.0);
             let pill = Rect::from_center_size(pos2(rect.right() - 12.0 - w / 2.0, rect.center().y), vec2(w, 20.0));
             let active_fg = if pal().tinted { pal().accent_text } else { pal().text };
@@ -1447,7 +1445,7 @@ pub(super) fn menu_item_enabled(
     if let Some(ch) = icon {
         glyph(p, pos2(rect.left() + 17.5, rect.center().y), ch, 15.0, dim);
     }
-    let g = p.layout_no_wrap(text.to_string(), font(13.5), text_color);
+    let g = p.layout_no_wrap(text.to_string(), font(13.0), text_color);
     let x = rect.left() + 35.0;
     let w = g.size().x;
     p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, text_color);
@@ -1497,7 +1495,7 @@ pub(super) fn menu_send_tiles(ui: &mut egui::Ui, tiles: [(char, &str, bool, Opti
         glyph(p, at, _icon, 17.0, icon_color);
         #[cfg(not(windows))]
         card_files::send_icon(p, at, idx, icon_color);
-        p.text(pos2(rect.center().x, rect.bottom() - 12.5), Align2::CENTER_CENTER, label, font(11.5), label_color);
+        p.text(pos2(rect.center().x, rect.bottom() - 12.5), Align2::CENTER_CENTER, label, font(11.0), label_color);
         if let Some(tip) = hint {
             r = r.on_hover_text(tip);
         }
@@ -1528,7 +1526,7 @@ pub(super) fn menu_toggle(ui: &mut egui::Ui, icon: char, text: &str, on: bool, w
     let icon_on = if warn_on { c.amber_text } else { c.accent_text };
     let icon_col = c.text2.lerp_to_gamma(icon_on, on_t);
     glyph(p, pos2(rect.left() + 17.5, rect.center().y), icon, 15.0, icon_col);
-    p.text(pos2(rect.left() + 35.0, rect.center().y), Align2::LEFT_CENTER, text, font(13.5), c.text);
+    p.text(pos2(rect.left() + 35.0, rect.center().y), Align2::LEFT_CENTER, text, font(13.0), c.text);
 
     let track = Rect::from_min_size(pos2(rect.right() - 42.0, rect.center().y - 9.0), vec2(32.0, 18.0));
     let track_on = if warn_on { c.amber } else { c.switch_on };

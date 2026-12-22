@@ -16,9 +16,11 @@ use crate::{
     log,
     macdecode::Picture,
     macmedia::{
-        CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
-        CVPixelBufferLockBaseAddress, CVPixelBufferUnlockBaseAddress, VTIsHardwareDecodeSupported,
-        kCMVideoCodecType_HEVC,
+        CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
+        CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
+        CVPixelBufferLockBaseAddress, CVPixelBufferRef, CVPixelBufferUnlockBaseAddress,
+        VTIsHardwareDecodeSupported, kCMVideoCodecType_HEVC,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     },
     macviewer::{Handle, ShowResult},
     proto::{CAN_HEVC, CAN_HEVC444, Msg},
@@ -118,7 +120,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                     continue;
                 }
                 let t0 = Instant::now();
-                match dec.decode(&f.data, f.header.hevc, f.header.key) {
+                match dec.decode(&f.data, f.header.hevc, f.header.key, f.header.yuv444) {
                     Ok(Some(pic)) => {
                         decode_fails = 0;
                         crate::trace::mark(f.frame, "decoded", None);
@@ -236,46 +238,102 @@ mod macrender {
     }
 }
 
-/// Saves a decoded (BGRA) picture as a 24-bit BMP, every other pixel.
+unsafe extern "C" {
+    fn CVPixelBufferGetPixelFormatType(pixel_buffer: CVPixelBufferRef) -> u32;
+}
+
+const NV12_FULL_RANGE: u32 = u32::from_be_bytes(*b"420f");
+
+/// Saves a decoded (NV12 or BGRA) picture as a 24-bit BMP, every other pixel.
 fn save_bmp(pic: &Picture, path: &Path) -> Result<()> {
     let pb = pic.pixel_buffer();
-    let mut rows: Vec<Vec<u8>> = Vec::new();
-    let (w, h);
+    let out: Vec<u8>;
     unsafe {
         if CVPixelBufferLockBaseAddress(pb, 1) != 0 {
             bail!("the picture could not be read");
         }
-        let base = CVPixelBufferGetBaseAddress(pb);
-        let pitch = CVPixelBufferGetBytesPerRow(pb);
+        let fmt = CVPixelBufferGetPixelFormatType(pb);
         let (fw, fh) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb));
-        (w, h) = (fw / 2, fh / 2);
-        if !base.is_null() {
-            for y in 0..h {
-                let src = std::slice::from_raw_parts(base.add(y * 2 * pitch), fw * 4);
-                rows.push((0..w).flat_map(|x| [src[x * 8], src[x * 8 + 1], src[x * 8 + 2]]).collect());
-            }
+        let (w, h) = (fw / 2, fh / 2);
+        if w == 0 || h == 0 {
+            CVPixelBufferUnlockBaseAddress(pb, 1);
+            bail!("the picture could not be read");
         }
+        let stride = (w * 3).div_ceil(4) * 4;
+        let size = 54 + stride * h;
+        let mut buf = vec![0u8; size];
+        buf[0..2].copy_from_slice(b"BM");
+        buf[2..6].copy_from_slice(&(size as u32).to_le_bytes());
+        buf[10..14].copy_from_slice(&54u32.to_le_bytes());
+        buf[14..18].copy_from_slice(&40u32.to_le_bytes());
+        buf[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        buf[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+        buf[26..28].copy_from_slice(&1u16.to_le_bytes());
+        buf[28..30].copy_from_slice(&24u16.to_le_bytes());
+
+        let ok = if fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == NV12_FULL_RANGE {
+            let y_base = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+            let y_pitch = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+            let uv_base = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+            let uv_pitch = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+            let full = fmt == NV12_FULL_RANGE;
+            if !y_base.is_null() && !uv_base.is_null() {
+                for y in 0..h {
+                    let ys = std::slice::from_raw_parts(y_base.add(y * 2 * y_pitch), fw);
+                    let uvs = std::slice::from_raw_parts(uv_base.add(y * uv_pitch), w * 2);
+                    let dst_off = 54 + (h - 1 - y) * stride;
+                    let dst = &mut buf[dst_off..dst_off + w * 3];
+                    for x in 0..w {
+                        let yv = ys[x * 2] as i32;
+                        let d = uvs[x * 2] as i32 - 128;
+                        let e = uvs[x * 2 + 1] as i32 - 128;
+                        let (r, g, b) = if full {
+                            (
+                                yv + ((359 * e + 128) >> 8),
+                                yv - ((88 * d + 183 * e + 128) >> 8),
+                                yv + ((454 * d + 128) >> 8),
+                            )
+                        } else {
+                            let c = yv - 16;
+                            (
+                                (298 * c + 409 * e + 128) >> 8,
+                                (298 * c - 100 * d - 208 * e + 128) >> 8,
+                                (298 * c + 516 * d + 128) >> 8,
+                            )
+                        };
+                        dst[x * 3] = b.clamp(0, 255) as u8;
+                        dst[x * 3 + 1] = g.clamp(0, 255) as u8;
+                        dst[x * 3 + 2] = r.clamp(0, 255) as u8;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            let base = CVPixelBufferGetBaseAddress(pb);
+            let pitch = CVPixelBufferGetBytesPerRow(pb);
+            if !base.is_null() {
+                for y in 0..h {
+                    let src = std::slice::from_raw_parts(base.add(y * 2 * pitch), fw * 4);
+                    let dst_off = 54 + (h - 1 - y) * stride;
+                    let dst = &mut buf[dst_off..dst_off + w * 3];
+                    for x in 0..w {
+                        dst[x * 3] = src[x * 8];
+                        dst[x * 3 + 1] = src[x * 8 + 1];
+                        dst[x * 3 + 2] = src[x * 8 + 2];
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        };
         CVPixelBufferUnlockBaseAddress(pb, 1);
-    }
-    if rows.len() != h || w == 0 {
-        bail!("the picture could not be read");
-    }
-    let stride = (w * 3).div_ceil(4) * 4;
-    let size = 54 + stride * h;
-    let mut out = Vec::with_capacity(size);
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&(size as u32).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&54u32.to_le_bytes());
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(w as i32).to_le_bytes());
-    out.extend_from_slice(&(h as i32).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&24u16.to_le_bytes());
-    out.extend_from_slice(&[0u8; 24]);
-    for row in rows.iter().rev() {
-        out.extend_from_slice(row);
-        out.resize(out.len() + stride - row.len(), 0);
+        if !ok {
+            bail!("the picture could not be read");
+        }
+        out = buf;
     }
     std::fs::write(path, out)?;
     Ok(())

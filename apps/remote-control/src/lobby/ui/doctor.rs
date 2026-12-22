@@ -211,7 +211,7 @@ impl App {
                 let text_w = (acts.min_rect().left() - 10.0 - text_x).max(60.0);
                 glyph(ui.painter(), pos2(full.left() + 9.5, full.top() + 10.5), v_icon, 17.0, v_fg);
                 let mut y = full.top();
-                let h = set_text(ui, &rep.headline, font(13.5), c.text, 19.6, text_w);
+                let h = set_text(ui, &rep.headline, font(14.0), c.text, 19.6, text_w);
                 let hh = h.size().y;
                 ui.painter().galley(pos2(text_x, y), h, c.text);
                 y += hh;
@@ -246,7 +246,7 @@ impl App {
                     }
                     if !item.guidance.is_empty() {
                         ui.add_space(4.0);
-                        set_para(ui, &item.guidance, font(12.5), c.text, 18.1, 24.0);
+                        set_para(ui, &item.guidance, font(13.0), c.text, 18.85, 24.0);
                     }
                     if !item.actions.is_empty() {
                         ui.add_space(9.0);
@@ -302,7 +302,7 @@ impl App {
                     for item in compact {
                         let (icon, col) = if item.level == Level::Ok { (ic::OK, c.green) } else { (ic::INFO, w_accent_text()) };
                         let line = if item.detail.is_empty() { item.title.clone() } else { format!("{}  ·  {}", item.title, item.detail) };
-                        let g = set_text(ui, &line, font(12.5), c.text2, 24.4, w - 22.0);
+                        let g = set_text(ui, &line, font(12.0), c.text2, 24.4, w - 22.0);
                         let (rect, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
                         glyph(ui.painter(), pos2(rect.left() + 7.0, rect.top() + 12.2), icon, 13.0, col);
                         ui.painter().galley(pos2(rect.left() + 22.0, rect.top()), g, c.text2);
@@ -324,14 +324,14 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ms = rep.elapsed_ms;
                     let note = if is_en() { format!("Completed in {ms} ms") } else { format!("耗时 {ms} ms") };
-                    ui.label(RichText::new(note).size(11.5).color(c.text3));
+                    ui.label(RichText::new(note).size(12.0).color(c.text3));
                 });
             });
             if self.net_check.show_raw && !rep.raw_lines.is_empty() {
                 ui.add_space(4.0);
                 Frame::new().fill(c.field).corner_radius(10).inner_margin(Margin::symmetric(11, 9)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let g = set_text(ui, &rep.raw_lines.join("\n"), FontId::monospace(11.5), c.text2, 18.4, ui.available_width());
+                    let g = set_text(ui, &rep.raw_lines.join("\n"), FontId::monospace(12.0), c.text2, 18.4, ui.available_width());
                     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y), Sense::hover());
                     ui.painter().galley(rect.min, g, c.text2);
                 });

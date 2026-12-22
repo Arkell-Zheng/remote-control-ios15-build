@@ -13,22 +13,33 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use egui::{Color32, ViewportId, epaint};
 use egui_wgpu::wgpu;
-use objc2::{rc::Retained, runtime::AnyObject};
-use objc2_app_kit::{NSView, NSWindow, NSWindowOcclusionState};
-use objc2_foundation::NSNotificationCenter;
+use objc2::{
+    MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, NSObject, Sel},
+    sel,
+};
+use objc2_app_kit::{
+    NSApplication, NSAutoresizingMaskOptions, NSColor, NSEventModifierFlags, NSMenu,
+    NSMenuItem, NSToolbar, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowToolbarStyle, NSWorkspace,
+};
+use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSString};
+use objc2_quartz_core::CALayer;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{DeviceEvent, DeviceId, ElementState, WindowEvent},
+    event::{ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
+    keyboard::{Key, KeyCode, ModifiersState, PhysicalKey},
     platform::macos::WindowAttributesExtMacOS,
     window::{Theme, Window, WindowId},
 };
 
 use super::tray;
-use crate::theme;
+use crate::{i18n::tr, theme};
 
 /// The lobby's background wash (drawn on Windows by a shader under egui;
 /// here as a soft gradient mesh).
@@ -67,6 +78,7 @@ thread_local! {
 pub(super) fn record_hotkey(active: bool) {
     RECORDING.set(active);
     RECORDED.set(None);
+    set_edit_shortcuts_enabled(!active);
 }
 
 pub(super) fn recorded_hotkey() -> Option<(u8, u8)> {
@@ -121,9 +133,16 @@ pub struct Config {
     pub hidden: bool,
 }
 
-/// The title bar's height, and each caption button's width, in points.
-pub const CAPTION_H: f32 = 36.0;
+/// The title bar's height (matching `NSWindowToolbarStyle::UnifiedCompact`),
+/// and each caption button's width, in points.
+pub const CAPTION_H: f32 = 38.0;
 pub const CAPTION_BTN_W: f32 = 46.0;
+
+static OPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
+
+pub fn take_open_settings() -> bool {
+    OPEN_SETTINGS.swap(false, Ordering::AcqRel)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CaptionBtn {
@@ -143,11 +162,23 @@ pub fn maximized() -> bool {
     MAXIMIZED.load(Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy)]
+enum EditAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
 enum UserEvent {
     RequestRepaint { when: Instant },
     Tray(tray::Cmd),
     LobbyRestored,
     ScreenStateChanged,
+    AppearanceChanged,
+    Edit(EditAction),
     Refresh,
 }
 
@@ -164,8 +195,12 @@ pub fn refresh_frame() {
     send(UserEvent::Refresh);
 }
 
-fn winit_theme() -> Theme {
-    if theme::light() { Theme::Light } else { Theme::Dark }
+fn winit_theme() -> Option<Theme> {
+    match theme::pref() {
+        theme::ThemePref::Auto => None,
+        theme::ThemePref::Light => Some(Theme::Light),
+        theme::ThemePref::Dark => Some(Theme::Dark),
+    }
 }
 
 struct Gpu {
@@ -200,6 +235,22 @@ impl Gpu {
         if let Some(f) = caps.formats.iter().copied().find(|f| !f.is_srgb()) {
             config.format = f;
         }
+        // egui_wgpu outputs premultiplied alpha onto a transparent clear color,
+        // matching CAMetalLayer's native premultiplied compositing.
+        config.alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+            wgpu::CompositeAlphaMode::PostMultiplied
+        } else {
+            wgpu::CompositeAlphaMode::Opaque
+        };
+        theme::set_lobby_swap_alpha(config.alpha_mode != wgpu::CompositeAlphaMode::Opaque);
+        crate::log!(
+            "lobby gpu: format={:?} alpha_modes={:?} chosen={:?}",
+            config.format,
+            caps.alpha_modes,
+            config.alpha_mode,
+        );
         config.present_mode = wgpu::PresentMode::AutoVsync;
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
@@ -265,7 +316,7 @@ impl Gpu {
                             r: clear[0] as f64,
                             g: clear[1] as f64,
                             b: clear[2] as f64,
-                            a: 1.0,
+                            a: clear[3] as f64,
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -287,23 +338,25 @@ impl Gpu {
     }
 }
 
-fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> Color32 {
+fn mix_translucent(a: [f32; 3], b: [f32; 3], t: f32, alpha: u8) -> Color32 {
     let c = |i: usize| ((a[i] + (b[i] - a[i]) * t).clamp(0.0, 1.0) * 255.0).round() as u8;
-    Color32::from_rgb(c(0), c(1), c(2))
+    Color32::from_rgba_unmultiplied(c(0), c(1), c(2), alpha)
 }
 
-/// The wash under the lobby: the base colour, tinted towards the theme's
-/// glow colours at the corners.
+/// The translucent wash over the macOS `NSVisualEffectView` backdrop:
+/// tinted towards the theme's glow colours at the corners while keeping
+/// low alpha so the live frosted glass shows through.
 fn paint_ambient(ctx: &egui::Context, bg: &BgAmbient) {
-    if bg.solid { return; }
+    if bg.solid || bg.vivid <= 0.001 { return; }
     let rect = ctx.content_rect();
+    let alpha = ((0.08 + 0.10 * bg.vivid).clamp(0.08, 0.18) * 255.0).round() as u8;
     let k = (0.16 * bg.glow_boost.max(0.5) * bg.vivid.max(0.5)).clamp(0.0, 0.35);
     let mut mesh = epaint::Mesh::default();
     let corners = [
-        (rect.left_top(), mix(bg.base, bg.c1, k)),
-        (rect.right_top(), mix(bg.base, bg.c2, k * 0.6)),
-        (rect.right_bottom(), mix(bg.base, bg.c3, k)),
-        (rect.left_bottom(), mix(bg.base, bg.base, 0.0)),
+        (rect.left_top(), mix_translucent(bg.base, bg.c1, k, alpha)),
+        (rect.right_top(), mix_translucent(bg.base, bg.c2, k * 0.6, alpha)),
+        (rect.right_bottom(), mix_translucent(bg.base, bg.c3, k, alpha)),
+        (rect.left_bottom(), mix_translucent(bg.base, bg.base, 0.0, alpha)),
     ];
     for (p, c) in corners {
         mesh.colored_vertex(p, c);
@@ -346,6 +399,7 @@ fn surface_retry_delay(failures: &mut u8, retry: bool) -> Option<Duration> {
 
 struct ActiveHost<A: LobbyApp> {
     _observers: Vec<Observer>,
+    backdrop: Option<Retained<NSVisualEffectView>>,
     native: Retained<NSWindow>,
     window: Arc<Window>,
     egui_ctx: egui::Context,
@@ -376,11 +430,54 @@ impl<A: LobbyApp> ActiveHost<A> {
             && !crate::desktop::screen_locked()
     }
 
+    fn sync_backdrop(&self) {
+        let glass = theme::glass();
+        if let Some(vev) = &self.backdrop {
+            vev.setState(if glass {
+                NSVisualEffectState::Active
+            } else {
+                NSVisualEffectState::Inactive
+            });
+            vev.setHidden(!glass);
+        }
+    }
+
     fn paste_text(&mut self) {
         let contents = crate::clipboard::get_text();
         if let Some(contents) = contents.filter(|text| !text.is_empty()) {
             self.egui_state.egui_input_mut().events.push(egui::Event::Paste(contents.replace("\r\n", "\n")));
         }
+    }
+
+    fn handle_edit(&mut self, action: EditAction) {
+        let input = self.egui_state.egui_input_mut();
+        match action {
+            EditAction::Undo => input.events.push(egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: Some(egui::Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }),
+            EditAction::Redo => input.events.push(egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: Some(egui::Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers { shift: true, ..egui::Modifiers::COMMAND },
+            }),
+            EditAction::Cut => input.events.push(egui::Event::Cut),
+            EditAction::Copy => input.events.push(egui::Event::Copy),
+            EditAction::Paste => self.paste_text(),
+            EditAction::SelectAll => input.events.push(egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: Some(egui::Key::A),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }),
+        }
+        self.schedule_repaint(Instant::now());
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) {
@@ -439,7 +536,11 @@ impl<A: LobbyApp> ActiveHost<A> {
 
         let ppp = full_output.pixels_per_point;
         let prims = self.egui_ctx.tessellate(full_output.shapes, ppp);
-        let clear = if bg.solid { [bg.base[0], bg.base[1], bg.base[2], 1.0] } else { self.app.clear_color() };
+        let clear = if bg.solid {
+            [bg.base[0], bg.base[1], bg.base[2], 1.0]
+        } else {
+            self.app.clear_color()
+        };
         let retry = self.gpu.paint(&self.window, clear, ppp, &full_output.textures_delta, &prims);
         if let Some(delay) = surface_retry_delay(&mut self.surface_failures, retry) {
             repaint_delay = repaint_delay.min(delay);
@@ -479,10 +580,248 @@ impl<A: LobbyApp> ActiveHost<A> {
 
 /// Brings this app to the front (a menu bar item click does not).
 fn activate_app() {
-    if let Some(mtm) = objc2::MainThreadMarker::new() {
-        #[allow(deprecated)]
-        objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    if let Some(mtm) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(mtm).activate();
     }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RcLobbyMenuTarget"]
+    #[ivars = ()]
+    struct MenuTarget;
+
+    impl MenuTarget {
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            OPEN_SETTINGS.store(true, Ordering::Relaxed);
+            tray::show();
+            send(UserEvent::Refresh);
+        }
+
+        #[unsafe(method(editUndo:))]
+        fn edit_undo(&self, _sender: Option<&AnyObject>) {
+            send(UserEvent::Edit(EditAction::Undo));
+        }
+
+        #[unsafe(method(editRedo:))]
+        fn edit_redo(&self, _sender: Option<&AnyObject>) {
+            send(UserEvent::Edit(EditAction::Redo));
+        }
+
+        #[unsafe(method(editCut:))]
+        fn edit_cut(&self, _sender: Option<&AnyObject>) {
+            send(UserEvent::Edit(EditAction::Cut));
+        }
+
+        #[unsafe(method(editCopy:))]
+        fn edit_copy(&self, _sender: Option<&AnyObject>) {
+            send(UserEvent::Edit(EditAction::Copy));
+        }
+
+        #[unsafe(method(editPaste:))]
+        fn edit_paste(&self, _sender: Option<&AnyObject>) {
+            send(UserEvent::Edit(EditAction::Paste));
+        }
+
+        #[unsafe(method(editSelectAll:))]
+        fn edit_select_all(&self, _sender: Option<&AnyObject>) {
+            send(UserEvent::Edit(EditAction::SelectAll));
+        }
+
+        #[unsafe(method(handleReopen:withReplyEvent:))]
+        fn handle_reopen(&self, _event: Option<&AnyObject>, _reply: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                let has_visible = NSApplication::sharedApplication(mtm)
+                    .windows()
+                    .iter()
+                    .any(|w| w.isVisible() && w.canBecomeMainWindow());
+                if !has_visible {
+                    tray::show();
+                }
+            }
+        }
+    }
+);
+
+impl MenuTarget {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc().set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+thread_local! {
+    static EDIT_MENU_ITEMS: std::cell::RefCell<Vec<(Retained<NSMenuItem>, &'static str)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn set_edit_shortcuts_enabled(enabled: bool) {
+    EDIT_MENU_ITEMS.with(|items| {
+        for (item, key) in items.borrow().iter() {
+            item.setKeyEquivalent(&NSString::from_str(if enabled { key } else { "" }));
+        }
+    });
+}
+
+fn add_menu_item(
+    menu: &NSMenu,
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Sel,
+    key: &str,
+    mods: Option<NSEventModifierFlags>,
+    target: Option<&AnyObject>,
+) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            Some(action),
+            &NSString::from_str(key),
+        )
+    };
+    if let Some(m) = mods {
+        item.setKeyEquivalentModifierMask(m);
+    }
+    if let Some(t) = target {
+        unsafe { item.setTarget(Some(t)) };
+    }
+    menu.addItem(&item);
+    item
+}
+
+fn install_menu_bar(mtm: MainThreadMarker, target: &MenuTarget) {
+    let target_obj: &AnyObject = target;
+    let app = NSApplication::sharedApplication(mtm);
+    let menubar = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
+
+    // App menu
+    let app_item = NSMenuItem::new(mtm);
+    let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Remote Control"));
+    add_menu_item(&app_menu, mtm, tr("关于 Remote Control", "About Remote Control"), sel!(orderFrontStandardAboutPanel:), "", None, None);
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_menu_item(&app_menu, mtm, tr("设置…", "Settings…"), sel!(openSettings:), ",", None, Some(target_obj));
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let services_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("服务", "Services")));
+    let svc_item = NSMenuItem::new(mtm);
+    svc_item.setTitle(&NSString::from_str(tr("服务", "Services")));
+    svc_item.setSubmenu(Some(&services_menu));
+    app_menu.addItem(&svc_item);
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_menu_item(&app_menu, mtm, tr("隐藏 Remote Control", "Hide Remote Control"), sel!(hide:), "h", None, None);
+    add_menu_item(
+        &app_menu,
+        mtm,
+        tr("隐藏其他", "Hide Others"),
+        sel!(hideOtherApplications:),
+        "h",
+        Some(NSEventModifierFlags::Command | NSEventModifierFlags::Option),
+        None,
+    );
+    add_menu_item(&app_menu, mtm, tr("全部显示", "Show All"), sel!(unhideAllApplications:), "", None, None);
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_menu_item(&app_menu, mtm, tr("退出 Remote Control", "Quit Remote Control"), sel!(terminate:), "q", None, None);
+    app_item.setSubmenu(Some(&app_menu));
+    menubar.addItem(&app_item);
+
+    // Edit menu (key equivalents are suppressed while recording hotkeys)
+    let edit_item = NSMenuItem::new(mtm);
+    let edit_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("编辑", "Edit")));
+    let recording = RECORDING.get();
+    let k = |s: &'static str| if recording { "" } else { s };
+    let mut tracked = Vec::with_capacity(6);
+    tracked.push((add_menu_item(&edit_menu, mtm, tr("撤销", "Undo"), sel!(editUndo:), k("z"), None, Some(target_obj)), "z"));
+    tracked.push((
+        add_menu_item(
+            &edit_menu,
+            mtm,
+            tr("重做", "Redo"),
+            sel!(editRedo:),
+            k("z"),
+            Some(NSEventModifierFlags::Command | NSEventModifierFlags::Shift),
+            Some(target_obj),
+        ),
+        "z",
+    ));
+    edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    tracked.push((add_menu_item(&edit_menu, mtm, tr("剪切", "Cut"), sel!(editCut:), k("x"), None, Some(target_obj)), "x"));
+    tracked.push((add_menu_item(&edit_menu, mtm, tr("拷贝", "Copy"), sel!(editCopy:), k("c"), None, Some(target_obj)), "c"));
+    tracked.push((add_menu_item(&edit_menu, mtm, tr("粘贴", "Paste"), sel!(editPaste:), k("v"), None, Some(target_obj)), "v"));
+    tracked.push((add_menu_item(&edit_menu, mtm, tr("全选", "Select All"), sel!(editSelectAll:), k("a"), None, Some(target_obj)), "a"));
+    EDIT_MENU_ITEMS.with(|items| *items.borrow_mut() = tracked);
+    edit_item.setSubmenu(Some(&edit_menu));
+    menubar.addItem(&edit_item);
+
+    // Window menu
+    let win_item = NSMenuItem::new(mtm);
+    let win_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("窗口", "Window")));
+    add_menu_item(&win_menu, mtm, tr("最小化", "Minimize"), sel!(performMiniaturize:), "m", None, None);
+    add_menu_item(&win_menu, mtm, tr("缩放", "Zoom"), sel!(performZoom:), "", None, None);
+    add_menu_item(&win_menu, mtm, tr("关闭", "Close"), sel!(performClose:), "w", None, None);
+    win_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_menu_item(&win_menu, mtm, tr("前置全部窗口", "Bring All to Front"), sel!(arrangeInFront:), "", None, None);
+    win_item.setSubmenu(Some(&win_menu));
+    menubar.addItem(&win_item);
+
+    app.setMainMenu(Some(&menubar));
+    app.setServicesMenu(Some(&services_menu));
+    app.setWindowsMenu(Some(&win_menu));
+}
+
+/// Registers an Apple Event handler for Dock reopen (`kAEReopenApplication`)
+/// without replacing winit's `NSApplicationDelegate`.
+fn install_reopen_handler(target: &MenuTarget) {
+    unsafe {
+        let mgr: *mut AnyObject = msg_send![objc2::class!(NSAppleEventManager), sharedAppleEventManager];
+        if !mgr.is_null() {
+            let target_ptr: *const AnyObject = (target as *const MenuTarget).cast();
+            let _: () = msg_send![
+                mgr,
+                setEventHandler: target_ptr,
+                andSelector: sel!(handleReopen:withReplyEvent:),
+                forEventClass: u32::from_be_bytes(*b"aevt"),
+                andEventID: u32::from_be_bytes(*b"rapp"),
+            ];
+        }
+    }
+}
+
+fn make_layers_transparent(layer: &CALayer) {
+    layer.setOpaque(false);
+    if let Some(sublayers) = unsafe { layer.sublayers() } {
+        for sub in sublayers {
+            make_layers_transparent(&sub);
+        }
+    }
+}
+
+/// Configures the lobby window for native macOS Tahoe vibrancy, unified compact
+/// toolbar geometry, and a behind-window `NSVisualEffectView`.
+fn configure_native_window(native: &NSWindow, mtm: MainThreadMarker) -> Option<Retained<NSVisualEffectView>> {
+    native.setOpaque(false);
+    native.setBackgroundColor(Some(&NSColor::clearColor()));
+
+    let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("RcLobbyToolbar"));
+    native.setToolbar(Some(&toolbar));
+    native.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+
+    let content = native.contentView()?;
+    content.setWantsLayer(true);
+    if let Some(layer) = content.layer() {
+        make_layers_transparent(&layer);
+    }
+    let parent = unsafe { content.superview() }?;
+    let vev = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), content.frame());
+    vev.setMaterial(NSVisualEffectMaterial::Sidebar);
+    vev.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    vev.setState(NSVisualEffectState::Active);
+    vev.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    parent.addSubview_positioned_relativeTo(&vev, NSWindowOrderingMode::Below, Some(&content));
+    Some(vev)
 }
 
 struct Observer {
@@ -496,30 +835,14 @@ impl Drop for Observer {
     }
 }
 
-/// Clicking the Dock icon while the window is hidden shows it again: the app
-/// becomes active then (winit does not pass `applicationShouldHandleReopen`).
-/// Manually restoring a boss-minimized lobby window from the Dock also clears
-/// the group-minimized toggle without restoring minimized viewers.
+/// Observes Dock deminiaturize (clears boss-key group state), screen lock/unlock,
+/// and macOS Reduce Transparency changes on `NSWorkspace.notificationCenter`.
 fn watch_activation(native: &NSWindow, proxy: EventLoopProxy<UserEvent>) -> Vec<Observer> {
-    use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSString};
-    let active_block = block2::RcBlock::new(|_n: std::ptr::NonNull<NSNotification>| {
-        if !tray::want_visible() {
-            tray::show();
-        }
-    });
     let restore_proxy = proxy.clone();
     let restore_block = block2::RcBlock::new(move |_n: std::ptr::NonNull<NSNotification>| {
         let _ = restore_proxy.send_event(UserEvent::LobbyRestored);
     });
     let center = NSNotificationCenter::defaultCenter();
-    let active_token = unsafe {
-        center.addObserverForName_object_queue_usingBlock(
-            Some(&NSString::from_str("NSApplicationDidBecomeActiveNotification")),
-            None,
-            None,
-            &active_block,
-        )
-    };
     let restore_token = unsafe {
         center.addObserverForName_object_queue_usingBlock(
             Some(&NSString::from_str("NSWindowDidDeminiaturizeNotification")),
@@ -528,10 +851,24 @@ fn watch_activation(native: &NSWindow, proxy: EventLoopProxy<UserEvent>) -> Vec<
             &restore_block,
         )
     };
-    let mut observers = vec![
-        Observer { center: center.clone(), token: active_token.into() },
-        Observer { center, token: restore_token.into() },
-    ];
+    let mut observers = vec![Observer { center, token: restore_token.into() }];
+
+    // Reduce Transparency changes arrive on NSWorkspace's notification center.
+    let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let appearance_proxy = proxy.clone();
+    let appearance_block = block2::RcBlock::new(move |_n: std::ptr::NonNull<NSNotification>| {
+        let _ = appearance_proxy.send_event(UserEvent::AppearanceChanged);
+    });
+    let appearance_token = unsafe {
+        ws_center.addObserverForName_object_queue_usingBlock(
+            Some(&NSString::from_str("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification")),
+            None,
+            None,
+            &appearance_block,
+        )
+    };
+    observers.push(Observer { center: ws_center, token: appearance_token.into() });
+
     // Window occlusion notifications arrive via winit's WindowEvent::Occluded.
     // An unlock need not change occlusion or application focus.
     let distributed = NSDistributedNotificationCenter::defaultCenter().into_super();
@@ -554,17 +891,44 @@ struct Runner<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> {
     proxy: EventLoopProxy<UserEvent>,
     init: Option<F>,
     host: Option<ActiveHost<A>>,
+    menu_target: Option<Retained<MenuTarget>>,
+    menu_lang: Option<crate::i18n::Lang>,
     init_err: Option<anyhow::Error>,
 }
 
 impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
+    fn ensure_shell(&mut self) {
+        if self.menu_target.is_some() {
+            return;
+        }
+        let mtm = MainThreadMarker::new().expect("macOS lobby runs on the main thread");
+        tray::install(mtm);
+        let menu_target = MenuTarget::new(mtm);
+        install_menu_bar(mtm, &menu_target);
+        install_reopen_handler(&menu_target);
+        self.menu_lang = Some(crate::i18n::lang());
+        self.menu_target = Some(menu_target);
+    }
+
+    fn sync_menu_lang(&mut self) {
+        let lang = crate::i18n::lang();
+        if self.menu_lang != Some(lang)
+            && let Some(target) = self.menu_target.as_ref()
+        {
+            let mtm = MainThreadMarker::new().expect("macOS lobby runs on the main thread");
+            install_menu_bar(mtm, target);
+            self.menu_lang = Some(lang);
+        }
+    }
+
     fn create_host(&mut self, event_loop: &ActiveEventLoop) -> Result<ActiveHost<A>> {
         let attrs = Window::default_attributes()
             .with_title(self.cfg.title)
             .with_inner_size(LogicalSize::new(self.cfg.inner_size[0], self.cfg.inner_size[1]))
             .with_min_inner_size(LogicalSize::new(self.cfg.min_inner_size[0], self.cfg.min_inner_size[1]))
-            .with_theme(Some(winit_theme()))
+            .with_theme(winit_theme())
             .with_visible(false)
+            .with_transparent(true)
             .with_titlebar_transparent(true)
             .with_title_hidden(true)
             .with_fullsize_content_view(true);
@@ -584,7 +948,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
             ViewportId::ROOT,
             event_loop,
             Some(window.scale_factor() as f32),
-            Some(winit_theme()),
+            Some(if theme::light() { Theme::Light } else { Theme::Dark }),
             Some(max_side),
         );
         let mut viewport_info = egui::ViewportInfo::default();
@@ -593,12 +957,19 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
         let init = self.init.take().expect("init called once");
         let app = init(&egui_ctx, 0);
 
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            tray::install(mtm);
-        }
         let native = native_window(&window)?;
-        let mut host = ActiveHost {
+        let mtm = MainThreadMarker::new().expect("macOS lobby runs on the main thread");
+        let backdrop = configure_native_window(&native, mtm);
+        theme::set_backdrop(backdrop.is_some());
+        crate::log!(
+            "lobby backdrop: vev={} transparency={} glass={}",
+            backdrop.is_some(),
+            theme::transparency_enabled(),
+            theme::glass(),
+        );
+        let host = ActiveHost {
             _observers: watch_activation(&native, self.proxy.clone()),
+            backdrop,
             native,
             window,
             egui_ctx,
@@ -611,29 +982,62 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
             modifiers: ModifiersState::empty(),
             restore_lobby: false,
         };
-        if !self.cfg.hidden || tray::want_visible() {
-            host.show();
-        }
+        host.sync_backdrop();
         Ok(host)
     }
 }
 
 impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<UserEvent> for Runner<A, F> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.host.is_some() {
+        self.ensure_shell();
+        if self.host.is_some() || self.init_err.is_some() {
             return;
         }
-        match self.create_host(event_loop) {
-            Ok(host) => self.host = Some(host),
-            Err(e) => {
-                self.init_err = Some(e);
-                event_loop.exit();
+        if !self.cfg.hidden || tray::want_visible() {
+            match self.create_host(event_loop) {
+                Ok(mut host) => {
+                    host.show();
+                    self.host = Some(host);
+                }
+                Err(e) => {
+                    self.init_err = Some(e);
+                    event_loop.exit();
+                }
             }
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let Some(host) = self.host.as_mut() else {
+            match event {
+                UserEvent::Tray(tray::Cmd::Show) => {
+                    if self.init_err.is_some() {
+                        return;
+                    }
+                    match self.create_host(event_loop) {
+                        Ok(mut host) => {
+                            host.show();
+                            self.host = Some(host);
+                        }
+                        Err(e) => {
+                            self.init_err = Some(e);
+                            event_loop.exit();
+                        }
+                    }
+                }
+                UserEvent::Tray(tray::Cmd::Restore) => tray::set_group_minimized(false),
+                UserEvent::Tray(tray::Cmd::ToggleGroup) => {
+                    tray::set_group_minimized(!tray::group_minimized());
+                }
+                UserEvent::Tray(tray::Cmd::ViewerRestored) => tray::viewer_restored(),
+                UserEvent::Refresh => self.sync_menu_lang(),
+                UserEvent::Tray(tray::Cmd::Hide)
+                | UserEvent::LobbyRestored
+                | UserEvent::RequestRepaint { .. }
+                | UserEvent::ScreenStateChanged
+                | UserEvent::AppearanceChanged
+                | UserEvent::Edit(_) => {}
+            }
             return;
         };
         match event {
@@ -653,10 +1057,20 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 host.window.request_redraw();
             }
             UserEvent::ScreenStateChanged => host.schedule_repaint(Instant::now()),
+            UserEvent::AppearanceChanged => {
+                theme::refresh_light();
+                theme::refresh_transparency();
+                host.sync_backdrop();
+                host.window.set_theme(winit_theme());
+                host.schedule_repaint(Instant::now());
+            }
+            UserEvent::Edit(action) => host.handle_edit(action),
             UserEvent::Tray(tray::Cmd::Restore) => host.set_group_minimized(false),
             UserEvent::Refresh => {
-                host.window.set_theme(Some(winit_theme()));
+                host.sync_backdrop();
+                host.window.set_theme(winit_theme());
                 host.schedule_repaint(Instant::now());
+                self.sync_menu_lang();
             }
         }
     }
@@ -682,10 +1096,12 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 host.modifiers = m.state();
                 let _ = host.egui_state.on_window_event(&host.window, &event);
             }
-            WindowEvent::Focused(false) => {
-                host.app.on_focus_lost();
-                host.modifiers = ModifiersState::empty();
-                CONSUMED.set(None);
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    host.app.on_focus_lost();
+                    host.modifiers = ModifiersState::empty();
+                    CONSUMED.set(None);
+                }
                 let _ = host.egui_state.on_window_event(&host.window, &event);
                 host.schedule_repaint(Instant::now());
             }
@@ -694,35 +1110,25 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
             {
                 host.schedule_repaint(Instant::now());
             }
+            WindowEvent::ThemeChanged(_) => {
+                theme::refresh_light();
+                theme::refresh_transparency();
+                host.sync_backdrop();
+                host.schedule_repaint(Instant::now());
+            }
             // ⌘W closes the window (to the menu bar), as everywhere on a Mac.
             WindowEvent::KeyboardInput { event: ref k, .. }
                 if k.state == ElementState::Pressed
                     && host.modifiers.super_key()
+                    && !host.modifiers.shift_key()
+                    && !host.modifiers.control_key()
+                    && !host.modifiers.alt_key()
                     && matches!(&k.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("w")) =>
             {
                 host.app.on_close(&host.egui_ctx);
             }
             other => {
                 let resp = host.egui_state.on_window_event(&host.window, &other);
-                if let WindowEvent::KeyboardInput { event: key, is_synthetic: false, .. } = &other
-                    && key.state == ElementState::Pressed
-                {
-                    let modifiers = host.egui_state.egui_input().modifiers;
-                    let paste = match &key.logical_key {
-                        Key::Named(NamedKey::Paste) => true,
-                        logical => modifiers.command && match logical {
-                            Key::Character(text) => egui::Key::from_name(text).map_or(
-                                key.physical_key == PhysicalKey::Code(KeyCode::KeyV),
-                                |key| key == egui::Key::V,
-                            ),
-                            Key::Unidentified(_) | Key::Dead(_) => key.physical_key == PhysicalKey::Code(KeyCode::KeyV),
-                            _ => false,
-                        },
-                    };
-                    if paste {
-                        host.paste_text();
-                    }
-                }
                 if resp.repaint || matches!(other, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
                     host.schedule_repaint(Instant::now());
                 }
@@ -730,19 +1136,10 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
         }
     }
 
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        let Some(host) = self.host.as_mut() else {
-            return;
-        };
-        if let DeviceEvent::MouseMotion { delta } = event
-            && host.egui_state.on_mouse_motion(delta)
-        {
-            host.schedule_repaint(Instant::now());
-        }
-    }
-
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(host) = self.host.as_mut() else {
+            tray::set_drawable(false);
+            event_loop.set_control_flow(ControlFlow::Wait);
             return;
         };
         let drawable = host.drawable();
@@ -758,8 +1155,8 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
         if let Some(host) = self.host.as_mut() {
             host.app.on_exit();
             host.set_group_minimized(false);
-            let _ = tray::set_boss_key(None);
         }
+        let _ = tray::set_boss_key(None);
         // ⌘Q (the app menu's Quit): end the sessions with a reason first.
         tray::quit();
     }
@@ -810,7 +1207,15 @@ where
     let proxy = event_loop.create_proxy();
     let _ = PROXY.set(std::sync::Mutex::new(proxy.clone()));
     tray::set_host(|c| send(UserEvent::Tray(c)));
-    let mut runner = Runner { cfg, proxy, init: Some(init), host: None, init_err: None };
+    let mut runner = Runner {
+        cfg,
+        proxy,
+        init: Some(init),
+        host: None,
+        menu_target: None,
+        menu_lang: None,
+        init_err: None,
+    };
     event_loop.run_app(&mut runner).context("EventLoop::run_app")?;
     if let Some(err) = runner.init_err {
         return Err(err);

@@ -269,6 +269,7 @@ struct Ui {
     view: Retained<PictureView>,
     target: Retained<Target>,
     viewer: Option<ViewerSocket>,
+    sigterm: Option<SigtermGuard>,
     started_minimized: bool,
     /// What `menus` were last set up for (None: not yet).
     menus_mac: Option<bool>,
@@ -2191,6 +2192,12 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     let ctl_cmd = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
 
     let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Remote Control"));
+    app_menu.addItem(&item(mtm, tr("隐藏 Remote Control", "Hide Remote Control"), Some(sel!(hide:)), "h", None));
+    let hide_others = item(mtm, tr("隐藏其他", "Hide Others"), Some(sel!(hideOtherApplications:)), "h", None);
+    hide_others.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    app_menu.addItem(&hide_others);
+    app_menu.addItem(&item(mtm, tr("全部显示", "Show All"), Some(sel!(unhideAllApplications:)), "", None));
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     let quit = item(mtm, tr("断开并退出", "Disconnect and Quit"), Some(sel!(disconnect:)), "q", Some(target));
     quit.setKeyEquivalentModifierMask(ctl_cmd);
     app_menu.addItem(&quit);
@@ -2213,7 +2220,17 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     session_item.setSubmenu(Some(&session));
     bar.addItem(&session_item);
 
+    let win_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("窗口", "Window")));
+    win_menu.addItem(&item(mtm, tr("最小化", "Minimize"), Some(sel!(performMiniaturize:)), "m", None));
+    win_menu.addItem(&item(mtm, tr("缩放", "Zoom"), Some(sel!(performZoom:)), "", None));
+    win_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    win_menu.addItem(&item(mtm, tr("前置全部窗口", "Bring All to Front"), Some(sel!(arrangeInFront:)), "", None));
+    let win_item = item(mtm, tr("窗口", "Window"), None, "", None);
+    win_item.setSubmenu(Some(&win_menu));
+    bar.addItem(&win_item);
+
     app.setMainMenu(Some(&bar));
+    app.setWindowsMenu(Some(&win_menu));
 }
 
 fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) -> Retained<NSMenu> {
@@ -2378,14 +2395,15 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     } else {
         (None, false)
     };
-    if window::detached() {
-        extern "C" fn on_sigterm(_sig: libc::c_int) {
-            CLOSE_REQ.store(true, Ordering::SeqCst);
-        }
+    let sigterm = if window::detached() {
+        // Ignore default disposition and install the GCD SIGTERM source immediately.
         unsafe {
-            libc::signal(libc::SIGTERM, on_sigterm as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
         }
-    }
+        Some(SigtermGuard::start())
+    } else {
+        None
+    };
     *state.title.lock().unwrap() = title.to_string();
     window::init_state(state)?;
     let app = NSApplication::sharedApplication(mtm);
@@ -2444,12 +2462,11 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         win.orderOut(None);
     } else {
         win.makeKeyAndOrderFront(None);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
+        app.activate();
     }
     UI.with_borrow_mut(|ui| {
         *ui = Some(Ui {
-            app, generation, layer, window: win, view, target, viewer, started_minimized,
+            app, generation, layer, window: win, view, target, viewer, sigterm, started_minimized,
             menus_mac: None, cursor: None, cursor_gen: u64::MAX,
         });
     });
@@ -2734,8 +2751,7 @@ impl GroupWindows {
                 win.setAlphaValue(1.0);
                 win.makeKeyAndOrderFront(None);
                 if let Some(mtm) = MainThreadMarker::new() {
-                    #[allow(deprecated)]
-                    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+                    NSApplication::sharedApplication(mtm).activate();
                 }
             } else if win.isMiniaturized() {
                 win.deminiaturize(None);
@@ -2843,45 +2859,92 @@ fn macviewer_notices_keep_reload_and_latest_minimize_state() {
     assert_eq!((inbox.reload, inbox.minimize), (false, None));
 }
 
-// ViewerSocket exposes a nonblocking poll, but not its descriptor. Isolate
-// that compatibility poll from AppKit; only actual notices wake the GUI.
+thread_local! {
+    static SOCKET_PUMP_CTX: RefCell<Option<(Arc<ViewerSocket>, Arc<Mutex<Notices>>)>> = const { RefCell::new(None) };
+}
+
+extern "C" fn on_socket_readable(_ctx: *mut std::ffi::c_void) {
+    SOCKET_PUMP_CTX.with_borrow(|slot| {
+        if let Some((socket, inbox)) = slot {
+            let notices = socket.poll();
+            if notices != (false, None) {
+                inbox.lock().unwrap().merge(notices);
+                wake_ui();
+            }
+        }
+    });
+}
+
+extern "C" fn on_socket_cancel(ctx: *mut std::ffi::c_void) {
+    if !ctx.is_null() {
+        // Released only after libdispatch guarantees no more event callbacks will run.
+        unsafe { drop(Arc::from_raw(ctx.cast::<ViewerSocket>())); }
+    }
+}
+
+extern "C" fn on_sigterm_dispatch(_ctx: *mut std::ffi::c_void) {
+    CLOSE_REQ.store(true, Ordering::SeqCst);
+    wake_ui();
+}
+
+struct SigtermGuard(Option<dispatch2::DispatchRetained<dispatch2::DispatchSource>>);
+
+impl SigtermGuard {
+    fn start() -> Self {
+        use dispatch2::{DispatchObject, DispatchQueue, DispatchSource, _dispatch_source_type_signal};
+        let main_q = DispatchQueue::main();
+        let src = unsafe {
+            DispatchSource::new(&_dispatch_source_type_signal as *const _ as *mut _, libc::SIGTERM as usize, 0, Some(main_q))
+        };
+        src.set_event_handler_f(on_sigterm_dispatch);
+        src.activate();
+        Self(Some(src))
+    }
+}
+
+impl Drop for SigtermGuard {
+    fn drop(&mut self) {
+        if let Some(src) = self.0.take() {
+            src.cancel();
+        }
+    }
+}
+
+// Event-driven GCD read/signal sources on the main queue (zero polling threads).
 struct SocketPump {
     inbox: Arc<Mutex<Notices>>,
-    fallback: Option<Arc<ViewerSocket>>,
-    worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+    read_source: Option<dispatch2::DispatchRetained<dispatch2::DispatchSource>>,
+    _sigterm_source: Option<SigtermGuard>,
 }
 
 impl SocketPump {
-    fn start(socket: Option<ViewerSocket>) -> Self {
+    fn start(socket: Option<ViewerSocket>, sigterm_source: Option<SigtermGuard>) -> Self {
+        use std::os::unix::io::AsRawFd;
+        use dispatch2::{
+            DispatchObject, DispatchQueue, DispatchSource,
+            _dispatch_source_type_read,
+        };
         let inbox = Arc::new(Mutex::new(Notices::default()));
-        let mut pump = Self { inbox: inbox.clone(), fallback: None, worker: None };
-        let Some(socket) = socket.map(Arc::new) else { return pump };
-        let reader = socket.clone();
-        let (stop, stopped) = mpsc::channel();
-        match std::thread::Builder::new().name("viewer-notices".into()).spawn(move || {
-            loop {
-                let notices = reader.poll();
-                if notices != (false, None) {
-                    inbox.lock().unwrap().merge(notices);
-                    wake_ui();
-                }
-                match stopped.recv_timeout(std::time::Duration::from_millis(30)) {
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    _ => break,
-                }
+        let mut pump = Self { inbox: inbox.clone(), read_source: None, _sigterm_source: sigterm_source };
+        let main_q = DispatchQueue::main();
+        if let Some(socket) = socket.map(Arc::new) {
+            let fd = socket.as_raw_fd() as usize;
+            SOCKET_PUMP_CTX.with_borrow_mut(|slot| *slot = Some((socket.clone(), inbox)));
+            let src = unsafe {
+                DispatchSource::new(&_dispatch_source_type_read as *const _ as *mut _, fd, 0, Some(main_q))
+            };
+            unsafe {
+                src.set_context(Arc::into_raw(socket).cast_mut().cast());
             }
-        }) {
-            Ok(thread) => pump.worker = Some((stop, thread)),
-            Err(e) => {
-                log!("viewer: cannot start notification reader: {e}");
-                pump.fallback = Some(socket);
-            }
+            src.set_event_handler_f(on_socket_readable);
+            src.set_cancel_handler_f(on_socket_cancel);
+            src.activate();
+            pump.read_source = Some(src);
         }
         pump
     }
 
     fn take(&self) -> (bool, Option<bool>) {
-        if let Some(socket) = &self.fallback { return socket.poll(); }
         let notices = std::mem::take(&mut *self.inbox.lock().unwrap());
         (notices.reload, notices.minimize)
     }
@@ -2889,21 +2952,21 @@ impl SocketPump {
 
 impl Drop for SocketPump {
     fn drop(&mut self) {
-        if let Some((stop, thread)) = self.worker.take() {
-            let _ = stop.send(());
-            let _ = thread.join();
+        if let Some(src) = self.read_source.take() {
+            src.cancel();
         }
+        SOCKET_PUMP_CTX.with_borrow_mut(|slot| *slot = None);
     }
 }
 
 /// Runs the window's events until it is closed.
 pub fn run_loop() {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let (viewer, started_minimized) = UI.with_borrow_mut(|slot| {
+    let (viewer, sigterm, started_minimized) = UI.with_borrow_mut(|slot| {
         let ui = slot.as_mut().expect("run_loop after create");
-        (ui.viewer.take(), ui.started_minimized)
+        (ui.viewer.take(), ui.sigterm.take(), ui.started_minimized)
     });
-    let socket = SocketPump::start(viewer);
+    let socket = SocketPump::start(viewer, sigterm);
     reload_hotkeys();
     let mut first = true;
     let mut group = GroupWindows {
@@ -2915,9 +2978,7 @@ pub fn run_loop() {
         autoreleasepool(|_| {
             let app = NSApplication::sharedApplication(mtm);
             if !std::mem::take(&mut first) {
-                let until = if socket.fallback.is_some() || window::detached() {
-                    NSDate::dateWithTimeIntervalSinceNow(0.05)
-                } else { NSDate::distantFuture() };
+                let until = NSDate::distantFuture();
                 let mode = unsafe { NSDefaultRunLoopMode };
                 if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
                     app.sendEvent(&ev);

@@ -908,8 +908,15 @@ fn exit_with(r: Result<i32>) -> Result<()> {
     }
 }
 
+pub(crate) fn runtime_worker_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2)
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(runtime_worker_threads())
+        .enable_all()
+        .build()?)
 }
 
 /// After the goodbye the session threads may still be capturing or waiting

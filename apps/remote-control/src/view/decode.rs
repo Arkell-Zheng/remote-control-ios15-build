@@ -497,15 +497,10 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 log!("shot {}: {r:?}", path.display());
             });
         }
-        if !frames.take_wait_into(Duration::from_millis(50), &mut batch) {
-            break;
-        }
-        if epoch & 1 != 0 || current_epoch() != epoch {
-            continue;
-        }
         let reconnecting = sh.reconnecting.load(Ordering::Relaxed);
         let minimized = is_minimized(hwnd);
-        if was_minimized && !minimized && last.is_some() {
+        let restored = was_minimized && !minimized && last.is_some();
+        if restored {
             pending_present = true;
         }
         was_minimized = minimized;
@@ -527,6 +522,28 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             }
         }
         was_reconnecting = reconnecting;
+        let wait = if minimized && !throttled {
+            minimized_since
+                .map_or(Duration::from_millis(200), |s| {
+                    MINIMIZE_THROTTLE_AFTER
+                        .saturating_sub(s.elapsed())
+                        .min(Duration::from_millis(200))
+                })
+        } else if minimized || throttled {
+            Duration::from_millis(200)
+        } else if restored && pending_present {
+            Duration::ZERO
+        } else if pending_present || blank_pending {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_secs(60)
+        };
+        if !frames.take_wait_into(wait, &mut batch) {
+            break;
+        }
+        if epoch & 1 != 0 || current_epoch() != epoch {
+            continue;
+        }
 
         let mut newest = None;
         if !batch.is_empty() {

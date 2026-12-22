@@ -483,14 +483,14 @@ async fn run_probe(sh: &Shared) {
 }
 
 /// Runs the lines of `--script` as they are appended (see `ViewArgs::script`).
-pub(super) async fn script_loop(sh: &Shared, path: &std::path::Path) {
+pub(super) async fn script_loop(sh: &Shared, frames: &FrameQueue, path: &std::path::Path) {
     let mut done = 0usize;
     while !sh.quit.load(Ordering::Relaxed) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let Ok(text) = std::fs::read_to_string(path) else { continue };
         let lines: Vec<&str> = text.split_inclusive('\n').filter(|l| l.ends_with('\n')).collect();
         for line in lines.iter().skip(done) {
-            script_line(sh, line.trim()).await;
+            script_line(sh, frames, line.trim()).await;
         }
         done = done.max(lines.len());
     }
@@ -523,7 +523,7 @@ fn picture_line(f: &[&str]) -> bool {
     true
 }
 
-async fn script_line(sh: &Shared, line: &str) {
+async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
     let f: Vec<&str> = line.split_whitespace().collect();
     let pos = |i: usize| f.get(i)?.parse::<f64>().ok().map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16);
     let pause = || tokio::time::sleep(Duration::from_millis(40));
@@ -557,6 +557,7 @@ async fn script_line(sh: &Shared, line: &str) {
         Some("shot") if f.len() >= 2 => {
             // The rest of the line, so the path may contain spaces.
             *sh.shot.lock().unwrap() = Some(PathBuf::from(line["shot".len()..].trim()));
+            frames.wake();
             true
         }
         Some("sas") => {

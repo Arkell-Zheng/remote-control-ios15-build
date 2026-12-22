@@ -598,9 +598,19 @@ fn finalize_icon_png(rgba: &[u8], src_w: u32, src_h: u32, out_size: u32) -> Opti
     encode_rgba_png(&out, out_size, out_size)
 }
 
+fn fnv64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// Captures a real live thumbnail of `hwnd_raw` via `PrintWindow(PW_RENDERFULLCONTENT)`
-/// scaled down with `HALFTONE` filtering and encoded as a fast RGB PNG.
-pub fn capture_window_thumb_png(hwnd_raw: u64) -> Option<Vec<u8>> {
+/// scaled down with `HALFTONE` filtering, hashing the raw BGRA DIB bytes before
+/// PNG encoding so unchanged windows skip PNG compression completely.
+pub fn capture_window_thumb_png_if_changed(hwnd_raw: u64, prev_hash: Option<u64>) -> Option<(u64, Vec<u8>)> {
     if hwnd_raw == 0 {
         return None;
     }
@@ -700,7 +710,12 @@ pub fn capture_window_thumb_png(hwnd_raw: u64) -> Option<Vec<u8>> {
             .as_bool();
             let png = if blt_ok {
                 let raw = std::slice::from_raw_parts(bits as *const u8, (tw * th * 4) as usize);
-                encode_bgra_as_rgb_png(raw, tw as u32, th as u32)
+                let h = fnv64(raw);
+                if prev_hash == Some(h) {
+                    None
+                } else {
+                    encode_bgra_as_rgb_png(raw, tw as u32, th as u32).map(|p| (h, p))
+                }
             } else {
                 None
             };
@@ -721,6 +736,7 @@ pub fn capture_window_thumb_png(hwnd_raw: u64) -> Option<Vec<u8>> {
         result
     }
 }
+
 
 unsafe fn query_window_hicon(hwnd: HWND) -> HICON {
     unsafe {

@@ -10,6 +10,7 @@ use std::{
     io::{self, ErrorKind},
     os::unix::{
         fs::{DirBuilderExt, DirEntryExt, FileTypeExt, MetadataExt},
+        io::{AsRawFd, RawFd},
         net::UnixDatagram,
     },
     path::{Path, PathBuf},
@@ -26,7 +27,7 @@ use objc2::{
     runtime::{AnyObject, NSObject},
     sel,
 };
-use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
+use objc2_app_kit::{NSCellImagePosition, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
 use objc2_foundation::NSString;
 
 use crate::{
@@ -322,15 +323,36 @@ fn refresh_indicator(mtm: MainThreadMarker) {
         }
         if let Some(button) = ui.item.button(mtm) {
             if let Some((_, (tooltip, _))) = &current {
-                button.setImage(None);
-                button.setTitle(&NSString::from_str(tr("🔴 被控", "🔴 Controlled")));
+                let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str("record.circle.fill"),
+                    Some(&NSString::from_str(tooltip)),
+                )
+                .or_else(|| {
+                    NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                        &NSString::from_str("display.2"),
+                        Some(&NSString::from_str(tooltip)),
+                    )
+                });
+                if let Some(image) = image.as_ref() { image.setTemplate(true); }
+                button.setImage(image.as_deref());
+                button.setImagePosition(if image.is_some() {
+                    NSCellImagePosition::ImageLeading
+                } else {
+                    NSCellImagePosition::NoImage
+                });
+                button.setTitle(&NSString::from_str(tr(" 被控", " Controlled")));
                 button.setToolTip(Some(&NSString::from_str(tooltip)));
             } else {
                 let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
                     &NSString::from_str("display.2"), Some(&NSString::from_str("Remote Control")));
-                button.setTitle(&NSString::from_str(if image.is_some() { "" } else { "RC" }));
                 if let Some(image) = image.as_ref() { image.setTemplate(true); }
                 button.setImage(image.as_deref());
+                button.setImagePosition(if image.is_some() {
+                    NSCellImagePosition::ImageOnly
+                } else {
+                    NSCellImagePosition::NoImage
+                });
+                button.setTitle(&NSString::from_str(if image.is_some() { "" } else { "RC" }));
                 button.setToolTip(Some(&NSString::from_str("Remote Control")));
             }
         }
@@ -380,7 +402,7 @@ pub(crate) fn install(mtm: MainThreadMarker) {
     menu.addItem(&entry(tr("打开 Remote Control", "Open Remote Control"), sel!(openLobby:), ""));
     menu.addItem(&entry(tr("恢复最小化窗口", "Restore minimized windows"), sel!(restoreWindows:), ""));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    menu.addItem(&entry(tr("退出", "Quit"), sel!(quitLobby:), ""));
+    menu.addItem(&entry(tr("退出 Remote Control", "Quit Remote Control"), sel!(quitLobby:), "q"));
     item.setMenu(Some(&menu));
     ITEM.with(|i| *i.borrow_mut() = Some(Item { item, target, menu, stop: None }));
     refresh_indicator(mtm);
@@ -540,6 +562,12 @@ fn viewer_dir(profile: u64) -> std::io::Result<PathBuf> {
 pub(crate) struct ViewerSocket {
     socket: UnixDatagram,
     path: PathBuf,
+}
+
+impl AsRawFd for ViewerSocket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.socket.as_raw_fd()
+    }
 }
 
 impl ViewerSocket {

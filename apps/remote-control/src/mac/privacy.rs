@@ -61,6 +61,21 @@ const PING_TIMEOUT: Duration = Duration::from_secs(15);
 
 static COVER_PID: AtomicU32 = AtomicU32::new(0);
 static COVER_GEN: AtomicU64 = AtomicU64::new(0);
+static COVER_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+fn bump_cover_gen() {
+    COVER_GEN.fetch_add(1, Ordering::SeqCst);
+    let wake = COVER_WAKE.lock().ok().and_then(|g| g.clone());
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+pub fn set_cover_wake(wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+    if let Ok(mut slot) = COVER_WAKE.lock() {
+        *slot = wake;
+    }
+}
 
 /// The cover process while it is up (0: none): the capture leaves its windows out.
 pub fn cover_pid() -> u32 {
@@ -461,7 +476,7 @@ fn drain_cover_stdout(
     drain_cover_events(stdout, tx, || {
         // The capture left out the old windows by id: start it again.
         log!("privacy: cover windows replaced");
-        COVER_GEN.fetch_add(1, Ordering::SeqCst);
+        bump_cover_gen();
     })
 }
 
@@ -557,7 +572,7 @@ impl PrivacyController {
         if let Err(e) = exit.result { log!("privacy: lost cover recovery: {e:#}"); }
         state = self.op_lock.lock().unwrap();
         if exit.gone { COVER_PID.store(0, Ordering::SeqCst); }
-        COVER_GEN.fetch_add(1, Ordering::SeqCst);
+        bump_cover_gen();
         state.cover = Cover::Unconfirmed { owner: lost.owner_peer_id, child: lost.child, lock_pending: exit.lock_pending };
         state.witness_lock(cover_screen_locked);
         self.watch_owed_lock(&mut state);
@@ -652,7 +667,7 @@ impl PrivacyController {
         // A confirmed exit is not confirmation of privacy. Refuse this
         // handoff; only a fresh connection can start an uncovered session.
         if let Cover::Unconfirmed { child, lock_pending, .. } = &mut state.cover && child.try_wait()?.is_some() {
-            if COVER_PID.swap(0, Ordering::SeqCst) != 0 { COVER_GEN.fetch_add(1, Ordering::SeqCst); }
+            if COVER_PID.swap(0, Ordering::SeqCst) != 0 { bump_cover_gen(); }
             if !*lock_pending || cover_screen_locked() { state.cover = Cover::Idle; }
             bail!("{}", restore_incomplete());
         }
@@ -876,7 +891,7 @@ impl PrivacyController {
                     match start_ping(&self.op_lock, epoch, stdin) {
                         Ok(stop) => {
                             COVER_PID.store(child.id(), Ordering::SeqCst);
-                            COVER_GEN.fetch_add(1, Ordering::SeqCst);
+                            bump_cover_gen();
                             state.cover = Cover::Active(Active { epoch, owner_peer_id: peer_id.into(), child, stop });
                             return Ok(String::new());
                         }
@@ -974,7 +989,7 @@ impl PrivacyController {
         let mut state = self.op_lock.lock().unwrap();
         if exit.gone {
             COVER_PID.store(0, Ordering::SeqCst);
-            COVER_GEN.fetch_add(1, Ordering::SeqCst);
+            bump_cover_gen();
         }
         let became_idle = exit.gone && !exit.lock_pending;
         state.cover = if became_idle {
@@ -2035,10 +2050,37 @@ fn notify_windows_changed() {
 
 /// `remote-control privacy-cover --name <controller>`: the cover itself,
 /// until the host says "off" or "lock" (or goes away).
+static SCREENS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn post_cover_wake() {
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::NSPoint;
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        if let Some(ev) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        ) {
+            app.postEvent_atStart(&ev, true);
+        }
+    });
+}
+
 pub fn run_cover(name: &str) -> Result<()> {
     use objc2::{MainThreadMarker, rc::autoreleasepool};
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask};
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
+        NSEventMask,
+    };
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter};
 
     // Only the ready handshake and window notices belong on stdout.
     crate::stats::LOG_STDERR.store(true, Ordering::Relaxed);
@@ -2058,18 +2100,48 @@ pub fn run_cover(name: &str) -> Result<()> {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.finishLaunching();
 
+    let center = NSNotificationCenter::defaultCenter();
+    let screen_block = block2::RcBlock::new(|_n: std::ptr::NonNull<NSNotification>| {
+        SCREENS_DIRTY.store(true, Ordering::Release);
+        post_cover_wake();
+    });
+    let screen_obs = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidChangeScreenParametersNotification),
+            None,
+            None,
+            &screen_block,
+        )
+    };
+    struct ObserverGuard<'a> {
+        center: &'a NSNotificationCenter,
+        obs: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+    }
+    impl Drop for ObserverGuard<'_> {
+        fn drop(&mut self) {
+            let obj: &objc2::runtime::AnyObject = (&*self.obs).as_ref();
+            unsafe { self.center.removeObserver(obj) };
+        }
+    }
+    let _observer_guard = ObserverGuard { center: &center, obs: screen_obs };
+
     *LAST_PING.lock().unwrap() = Some(Instant::now());
     thread::Builder::new().name("cover-stdin".into()).spawn(|| {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
             if !host_line(&EXIT, &line, || *LAST_PING.lock().unwrap() = Some(Instant::now())) {
+                post_cover_wake();
                 return;
+            }
+            if EXIT.load(Ordering::SeqCst) != 0 {
+                post_cover_wake();
             }
         }
         // The host is gone without a word.
         if request_lock(&EXIT) {
             log!("privacy cover: the host is gone");
         }
+        post_cover_wake();
     })?;
 
     let mut windows = autoreleasepool(|_| cover_windows(mtm, name));
@@ -2078,12 +2150,19 @@ pub fn run_cover(name: &str) -> Result<()> {
     std::io::stdout().flush()?;
 
     let mut screens = autoreleasepool(|_| screen_frames(mtm));
-    let mut checked = Instant::now();
     let mut lock_asked: Option<Instant> = None;
     loop {
-        // Never stall this loop, not even for the lock: the event tap only
-        // works while the run loop runs. Look sooner while a lock is owed.
-        let wait = if EXIT.load(Ordering::SeqCst) == EXIT_LOCK { 0.1 } else { 0.2 };
+        // React to screen-parameter notifications, stdin commands, and ping/lock
+        // deadlines without 5 Hz AppKit polling.
+        let wait = if EXIT.load(Ordering::SeqCst) == EXIT_LOCK {
+            1.0
+        } else {
+            let left = LAST_PING
+                .lock()
+                .unwrap()
+                .map_or(Duration::ZERO, |t| PING_TIMEOUT.saturating_sub(t.elapsed()));
+            left.max(Duration::from_millis(250)).min(PING_TIMEOUT).as_secs_f64()
+        };
         autoreleasepool(|_| {
             let until = NSDate::dateWithTimeIntervalSinceNow(wait);
             let mode = unsafe { NSDefaultRunLoopMode };
@@ -2114,9 +2193,8 @@ pub fn run_cover(name: &str) -> Result<()> {
             },
             _ => {}
         }
-        // Displays come and go: cover what there is now.
-        if checked.elapsed() >= Duration::from_secs(1) {
-            checked = Instant::now();
+        // Displays come and go: react to NSApplicationDidChangeScreenParametersNotification.
+        if SCREENS_DIRTY.swap(false, Ordering::AcqRel) {
             let replaced = autoreleasepool(|_| {
                 let now = screen_frames(mtm);
                 if now == screens { return false; }
@@ -2148,14 +2226,17 @@ fn screen_frames(mtm: objc2::MainThreadMarker) -> Vec<(i64, i64, i64, i64)> {
 
 /// One cover window per screen: above everything, on every Space, clicks
 /// pass through, never key or main (the controller's typing goes to the app
-/// under it).
+/// under it). Layer-backed with a solid `CALayer` background and compact
+/// `CATextLayer` labels instead of full-screen bitmap text subviews.
 fn cover_windows(mtm: objc2::MainThreadMarker, name: &str) -> Vec<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
-    use objc2::{MainThreadOnly, rc::Retained};
+    use objc2::{MainThreadOnly, rc::Retained, runtime::AnyObject};
     use objc2_app_kit::{
-        NSBackingStoreType, NSColor, NSFont, NSScreen, NSTextAlignment, NSTextField, NSWindow, NSWindowCollectionBehavior,
+        NSBackingStoreType, NSColor, NSScreen, NSWindow, NSWindowCollectionBehavior,
         NSWindowSharingType, NSWindowStyleMask,
     };
+    use objc2_core_graphics::CGColor;
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2_quartz_core::{CATextLayer, kCAAlignmentCenter};
 
     let title = tr("这台 Mac 正在被远程控制", "This Mac is being controlled remotely");
     let sub = if crate::i18n::is_en() {
@@ -2163,6 +2244,7 @@ fn cover_windows(mtm: objc2::MainThreadMarker, name: &str) -> Vec<objc2::rc::Ret
     } else {
         format!("「{name}」开启了隐私屏，本机键盘鼠标暂时不可用")
     };
+    let bg_cg = CGColor::new_srgb(0.06, 0.07, 0.09, 1.0);
     let mut out = Vec::new();
     for screen in NSScreen::screens(mtm).iter() {
         let frame = screen.frame();
@@ -2190,17 +2272,27 @@ fn cover_windows(mtm: objc2::MainThreadMarker, name: &str) -> Vec<objc2::rc::Ret
         );
         win.setFrame_display(frame, false);
         if let Some(view) = win.contentView() {
-            let (w, h) = (frame.size.width, frame.size.height);
-            let label = |text: &str, font: Retained<NSFont>, alpha: f64, y: f64, height: f64| {
-                let l = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-                l.setFont(Some(&font));
-                l.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha)));
-                l.setAlignment(NSTextAlignment::Center);
-                l.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, height)));
-                view.addSubview(&l);
-            };
-            label(title, NSFont::boldSystemFontOfSize(34.0), 0.92, h / 2.0 + 4.0, 46.0);
-            label(&sub, NSFont::systemFontOfSize(17.0), 0.6, h / 2.0 - 34.0, 26.0);
+            view.setWantsLayer(true);
+            if let Some(root) = view.layer() {
+                root.setBackgroundColor(Some(&bg_cg));
+                let scale = screen.backingScaleFactor();
+                let (w, h) = (frame.size.width, frame.size.height);
+                let add_label = |text: &str, font_size: f64, alpha: f64, y: f64, height: f64| {
+                    let l = CATextLayer::new();
+                    let ns = NSString::from_str(text);
+                    let obj: &AnyObject = ns.as_ref();
+                    unsafe { l.setString(Some(obj)) };
+                    l.setFontSize(font_size);
+                    let fg = CGColor::new_srgb(1.0, 1.0, 1.0, alpha);
+                    l.setForegroundColor(Some(&fg));
+                    l.setAlignmentMode(unsafe { kCAAlignmentCenter });
+                    l.setContentsScale(scale);
+                    l.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, height)));
+                    root.addSublayer(&l);
+                };
+                add_label(title, 34.0, 0.92, h / 2.0 + 4.0, 46.0);
+                add_label(&sub, 17.0, 0.6, h / 2.0 - 34.0, 26.0);
+            }
         }
         win.orderFrontRegardless();
         out.push(win);

@@ -771,10 +771,11 @@ impl ReportedWindow {
         request(&format!("{verb}\t{pid}-{showing}\tfile-text"))
     }
 
-    fn passive_wait(showing: u32, generation: Option<u64>, snapshot: &str) -> Option<String> {
+    fn passive_wait(visible: bool, showing: u32, generation: Option<u64>, snapshot: &str) -> Option<String> {
         let n = generation?;
         let actual = snapshot.lines().find_map(|s| s.strip_prefix("gen\t"))?.parse::<u64>().ok()?;
-        (actual == n).then(|| format!("wait-snapshot\t{n}\t{}-{showing}\tfile-text\ttray", std::process::id()))
+        let mode = if visible { "visible" } else { "tray" };
+        (actual == n).then(|| format!("wait-snapshot\t{n}\t{}-{showing}\tfile-text\t{mode}", std::process::id()))
     }
 }
 
@@ -1361,7 +1362,7 @@ impl Sh {
         };
         let snap = reported.query(desired, |line| self.request(line))?;
         drop(reported);
-        match ReportedWindow::passive_wait(desired.1, generation, &snap) {
+        match ReportedWindow::passive_wait(desired.0, desired.1, generation, &snap) {
             Some(wait) => self.request(&wait),
             None => Ok(snap),
         }
@@ -1457,6 +1458,8 @@ impl Sh {
         let mut hidden_window: Option<(u32, Instant)> = None;
         let mut files_shown = self.shown.load(Ordering::SeqCst);
         let mut last_mode_check = Instant::now() - Duration::from_secs(10);
+        let mut last_scm_check = Instant::now() - Duration::from_secs(60);
+        let mut last_visible = self.visible.load(Ordering::SeqCst);
         let mut remote_failing: Option<Instant> = None;
         let (mut last_autostart_check, mut autostart) = (Instant::now() - Duration::from_secs(60), AutostartStatus::default());
         loop {
@@ -1472,14 +1475,26 @@ impl Sh {
             }
             if last_mode_check.elapsed() >= Duration::from_secs(1) {
                 last_mode_check = Instant::now();
-                let running = self.refresh_service_cache() && !self.own_node;
-                // A renamed lobby must not start a second node while the service restarts.
-                let busy = self.busy.lock().unwrap().is_some() || self.retired.load(Ordering::SeqCst);
                 let mode = match &*self.mode.lock().unwrap() {
                     Mode::Local(..) => 0,
                     Mode::Remote(_) => 1,
                     Mode::Off => 2,
                 };
+                let cur_visible = self.visible.load(Ordering::SeqCst);
+                let visible_changed = cur_visible != last_visible;
+                last_visible = cur_visible;
+                let remote_healthy = mode == 1 && remote_failing.is_none();
+                let need_scm = !remote_healthy
+                    || visible_changed
+                    || last_scm_check.elapsed() >= Duration::from_secs(20);
+                let running = if need_scm {
+                    last_scm_check = Instant::now();
+                    self.refresh_service_cache() && !self.own_node
+                } else {
+                    true
+                };
+                // A renamed lobby must not start a second node while the service restarts.
+                let busy = self.busy.lock().unwrap().is_some() || self.retired.load(Ordering::SeqCst);
                 match (running, mode) {
                     (true, 0) => {
                         log!("lobby: the service runs now: it takes over");
@@ -1637,7 +1652,10 @@ impl Sh {
 
 impl Backend {
     pub fn start(key: PathBuf, view_args: Vec<String>, lan: bool, visible: bool, own_node: bool) -> Result<Backend> {
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(crate::runtime_worker_threads())
+            .enable_all()
+            .build()?;
         #[cfg(target_os = "macos")]
         let (visibility_wake, visibility_rx) = std::sync::mpsc::sync_channel(1);
         let sh = Arc::new(Sh {
@@ -2339,19 +2357,13 @@ impl Backend {
                 let cmd = if install { "gamepad-install" } else { "gamepad-uninstall" };
                 b.sh.request(cmd).map(|_| ())
             } else {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(anyhow::Error::from)
-                    .and_then(|rt| {
-                        rt.block_on(async {
-                            if install {
-                                crate::gamepad::install_driver().await
-                            } else {
-                                crate::gamepad::uninstall_driver().await
-                            }
-                        })
-                    })
+                b.sh.rt.block_on(async {
+                    if install {
+                        crate::gamepad::install_driver().await
+                    } else {
+                        crate::gamepad::uninstall_driver().await
+                    }
+                })
             };
             match res {
                 Ok(()) => {
@@ -2450,6 +2462,20 @@ impl Backend {
         if let Some(n) = node {
             self.sh.rt.block_on(n.goodbye(code));
         }
+    }
+
+    pub(crate) fn spawn_goaway_watcher(&self) {
+        let b = self.clone();
+        self.sh.rt.spawn(async move {
+            let code = crate::goaway::wait().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                b.flush_undoables();
+                b.goodbye(code);
+                crate::goaway::done();
+                std::process::exit(0);
+            })
+            .await;
+        });
     }
 }
 
@@ -2972,10 +2998,13 @@ mod tests {
     #[test]
     fn visibility_long_wait_cannot_announce_an_old_window() {
         let snap = "name\tlocal\ngen\t17\n";
-        let wait = format!("wait-snapshot\t17\t{}-2\tfile-text\ttray", std::process::id());
-        assert_eq!(ReportedWindow::passive_wait(2, Some(17), snap), Some(wait));
-        assert_eq!(ReportedWindow::passive_wait(2, Some(16), snap), None);
-        assert_eq!(ReportedWindow::passive_wait(2, None, snap), None);
+        let pid = std::process::id();
+        let tray = format!("wait-snapshot\t17\t{pid}-2\tfile-text\ttray");
+        let visible = format!("wait-snapshot\t17\t{pid}-2\tfile-text\tvisible");
+        assert_eq!(ReportedWindow::passive_wait(false, 2, Some(17), snap), Some(tray));
+        assert_eq!(ReportedWindow::passive_wait(true, 2, Some(17), snap), Some(visible));
+        assert_eq!(ReportedWindow::passive_wait(false, 2, Some(16), snap), None);
+        assert_eq!(ReportedWindow::passive_wait(true, 2, None, snap), None);
     }
 
     #[cfg(windows)]

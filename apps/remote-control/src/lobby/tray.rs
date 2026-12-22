@@ -3,7 +3,7 @@
 //! only hides it. A second lobby started asks this one to show its window.
 
 use std::{cell::Cell, path::Path, sync::{
-    OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicIsize, Ordering},
 }};
 
@@ -145,6 +145,22 @@ struct Handlers {
 
 static HANDLERS: OnceLock<Handlers> = OnceLock::new();
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+static HOST_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+pub fn set_host_wake(f: impl Fn() + Send + Sync + 'static) {
+    *HOST_WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+}
+
+pub fn clear_host_wake() {
+    *HOST_WAKE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn wake_host() {
+    let cb = HOST_WAKE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(f) = cb {
+        f();
+    }
+}
 
 pub fn set_window(hwnd: HWND) {
     LOBBY.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -172,6 +188,8 @@ pub fn show() {
             let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(h);
         }
+    } else {
+        wake_host();
     }
     if let Some(hs) = HANDLERS.get() {
         (hs.shown)();

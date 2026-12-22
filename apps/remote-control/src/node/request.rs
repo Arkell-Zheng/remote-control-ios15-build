@@ -4,6 +4,11 @@ use super::pairing::{LOCAL_PLATFORM, fresh_wan_hints};
 use super::relay::relays_of;
 use super::state::process_alive;
 
+const WAIT_SNAPSHOT_VISIBLE: Duration = Duration::from_millis(2500);
+const WAIT_SNAPSHOT_TRAY: Duration = Duration::from_secs(30);
+#[cfg(win_mac_desktop)]
+const TRAY_LOBBY_GONE: Duration = Duration::from_secs(40);
+
 // A tray poll can receive text without making the window "open" for codes.
 // A replacement node must receive a fresh poll, even in the same process.
 #[cfg(win_mac_desktop)]
@@ -11,12 +16,14 @@ struct TextLobby {
     node: std::sync::Weak<Shared>,
     window: String,
     seen: Instant,
+    tray: bool,
 }
 
 #[cfg(win_mac_desktop)]
 impl TextLobby {
     fn alive(&self) -> bool {
-        self.seen.elapsed() < super::state::LOBBY_GONE && process_alive(&self.window)
+        let limit = if self.tray { TRAY_LOBBY_GONE } else { super::state::LOBBY_GONE };
+        self.seen.elapsed() < limit && process_alive(&self.window)
     }
 }
 
@@ -24,14 +31,50 @@ impl TextLobby {
 #[test]
 fn text_lobby_requires_live_process_and_recent_poll_even_in_tray() {
     let mut poll = TextLobby {
-        node: std::sync::Weak::new(), window: format!("{}-0", std::process::id()), seen: Instant::now(),
+        node: std::sync::Weak::new(), window: format!("{}-0", std::process::id()), seen: Instant::now(), tray: false,
     };
     assert!(poll.alive());
     poll.seen -= super::state::LOBBY_GONE;
     assert!(!poll.alive());
+    poll.tray = true;
+    assert!(poll.alive(), "tray long-poll uses relaxed liveness deadline");
+    poll.seen = Instant::now() - TRAY_LOBBY_GONE;
+    assert!(!poll.alive());
     poll.seen = Instant::now();
     poll.window = "0-1".into();
     assert!(!poll.alive());
+}
+
+/// Returns `(passive, tray)` for the tail of a `wait-snapshot` request.
+/// `visible` is a passive wait while the window is shown (short poll, no heartbeat);
+/// `tray` is a passive wait while hidden in the tray (long poll, no heartbeat).
+fn wait_snapshot_mode(args: &[&str]) -> Option<(bool, bool)> {
+    match args {
+        [] | [_] | [_, "file-text"] => Some((false, false)),
+        [_, "file-text", "visible"] => Some((true, false)),
+        [_, "file-text", "tray"] => Some((true, true)),
+        _ => None,
+    }
+}
+
+fn wait_snapshot_duration(tray: bool) -> Duration {
+    if tray { WAIT_SNAPSHOT_TRAY } else { WAIT_SNAPSHOT_VISIBLE }
+}
+
+#[cfg(test)]
+#[test]
+fn wait_snapshot_visible_passive_uses_short_timeout_and_tray_uses_long_timeout() {
+    let pid = std::process::id();
+    let default = Duration::from_secs(2);
+    assert_eq!(wait_snapshot_mode(&[]), Some((false, false)));
+    assert_eq!(wait_snapshot_mode(&["1-1", "file-text"]), Some((false, false)));
+    assert_eq!(wait_snapshot_mode(&["1-1", "file-text", "visible"]), Some((true, false)));
+    assert_eq!(wait_snapshot_mode(&["1-1", "file-text", "tray"]), Some((true, true)));
+    assert_eq!(wait_snapshot_mode(&["1-1", "file-text", "bogus"]), None);
+    assert_eq!(wait_snapshot_duration(false), WAIT_SNAPSHOT_VISIBLE);
+    assert_eq!(wait_snapshot_duration(true), WAIT_SNAPSHOT_TRAY);
+    assert_eq!(request_timeout(&format!("wait-snapshot\t1\t{pid}-1\tfile-text\tvisible"), default), Duration::from_secs(4));
+    assert_eq!(request_timeout(&format!("wait-snapshot\t1\t{pid}-1\tfile-text\ttray"), default), Duration::from_secs(35));
 }
 
 #[cfg(win_mac_desktop)]
@@ -72,9 +115,11 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     assert_eq!(node.state_generation(), before, "version queries must not wake lobby polling");
     assert!(node.request("ipc-version\textra").starts_with("err\t"));
     node.sh.changed();
-    let snapshot = node.request(&format!("wait-snapshot\t{before}\t{}-1\tfile-text\ttray", std::process::id()));
-    assert!(snapshot.lines().any(|s| s == format!("gen\t{}", node.state_generation())));
-    assert!(node.sh.st.lock().unwrap().lobby_seen.is_none());
+    for mode in ["tray", "visible"] {
+        let snapshot = node.request(&format!("wait-snapshot\t{before}\t{}-1\tfile-text\t{mode}", std::process::id()));
+        assert!(snapshot.lines().any(|s| s == format!("gen\t{}", node.state_generation())));
+        assert!(node.sh.st.lock().unwrap().lobby_seen.is_none(), "{mode} passive wait must not announce a window");
+    }
     assert!(node.request("wait-snapshot\tbad").starts_with("err\t"));
     let session = SecretKey::generate().public();
     let before_dial = node.state_generation();
@@ -168,23 +213,22 @@ impl Node {
             let Some(last) = f.get(1).and_then(|n| n.parse::<u64>().ok()) else {
                 return "err\tbad snapshot generation".into();
             };
-            let tray = match &f[2..] {
-                [] | [_] | [_, "file-text"] => false,
-                [_, "file-text", "tray"] => true,
-                _ => return "err\tbad wait-snapshot arguments".into(),
+            let Some((passive, tray)) = wait_snapshot_mode(&f[2..]) else {
+                return "err\tbad wait-snapshot arguments".into();
             };
             // Record the requesting window now. A long poll returning after a hide/show
             // must not revive an older window or overwrite a newer tray heartbeat.
             #[cfg(win_mac_desktop)]
-            if f.get(3) == Some(&"file-text") { self.text_heartbeat(f[2]); }
-            if !tray && self.lobby_heartbeat(&mut self.sh.st.lock().unwrap(), f.get(2).copied()) {
+            if f.get(3) == Some(&"file-text") { self.text_heartbeat(f[2], tray); }
+            if !passive && self.lobby_heartbeat(&mut self.sh.st.lock().unwrap(), f.get(2).copied()) {
                 self.sh.changed();
             }
             if self.state_generation() == last {
-                self.sh.rt.block_on(self.wait_generation(last, Duration::from_millis(2500)));
+                let wait = wait_snapshot_duration(tray);
+                self.sh.rt.block_on(self.wait_generation(last, wait));
             }
             // Refresh the heartbeat on return without reviving a closed or superseded
-            // window so an idle 2.5 s long poll does not consume the LOBBY_GONE budget.
+            // window so an idle long poll does not consume the liveness budget.
             let window = f.get(2).copied();
             #[cfg(win_mac_desktop)]
             if f.get(3) == Some(&"file-text") {
@@ -283,7 +327,7 @@ impl Node {
         let _rt = self.sh.rt.enter();
         #[cfg(win_mac_desktop)]
         if let ["snapshot" | "peek", window, "file-text"] = f.as_slice() {
-            self.text_heartbeat(window);
+            self.text_heartbeat(window, false);
         }
         let id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         let mut notify = true;
@@ -565,9 +609,9 @@ impl Node {
     }
 
     #[cfg(win_mac_desktop)]
-    fn text_heartbeat(&self, window: &str) {
+    fn text_heartbeat(&self, window: &str, tray: bool) {
         *TEXT_LOBBY.lock().unwrap() = Some(TextLobby {
-            node: Arc::downgrade(&self.sh), window: window.to_string(), seen: Instant::now(),
+            node: Arc::downgrade(&self.sh), window: window.to_string(), seen: Instant::now(), tray,
         });
     }
 
@@ -1519,8 +1563,11 @@ pub fn serve_pipe(node: &Node) {
 // Allow the node's bounded network/driver operations to deliver their authoritative
 // response rather than reporting an IPC timeout on an operation still running.
 pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
-    let seconds = match req.split('\t').next().unwrap() {
-        "wait-snapshot" => 4,
+    let mut parts = req.split('\t');
+    let seconds = match parts.next().unwrap_or("") {
+        "wait-snapshot" => {
+            if parts.nth(3) == Some("tray") { 35 } else { 4 }
+        }
         "admin-trigger-update" => 200,
         "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
         "code" | "batch-code" | "batch-code-reuse" | "batch-revoke" | "revoke" |

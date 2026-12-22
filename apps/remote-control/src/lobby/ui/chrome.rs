@@ -282,7 +282,9 @@ pub(super) fn chrome_nav_ind(ui: &egui::Ui, slot: egui::layers::ShapeIdx, on: Re
     let c = pal();
     let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 4.0)), 6.0, 28.0, chrome_nav_shadow());
     let fill = egui::Shape::rect_filled(rect, 10.0, c.nav_ind);
+    #[allow(unused_mut)]
     let mut shapes = vec![shadow, fill, chrome_top_light(rect, 10.0, c.btn_rim)];
+    #[cfg(not(target_os = "macos"))]
     if c.tinted {
         let bar = Rect::from_center_size(pos2(rect.left() + 4.5, rect.center().y), vec2(3.0, 18.0));
         shapes.push(chrome_shadow(bar, 1.5, 8.0, c.accent_glow));
@@ -355,12 +357,17 @@ pub(super) fn chrome_scrollbar(ui: &mut egui::Ui, out: &egui::scroll_area::Scrol
     if let Some(y) = set
         && let Some(mut st) = egui::scroll_area::State::load(&ctx, out.id)
     {
-        st.offset.y = y.clamp(0.0, max);
-        st.store(&ctx, out.id);
-        ctx.request_repaint();
+        let next_y = y.clamp(0.0, max);
+        if (next_y - st.offset.y).abs() > f32::EPSILON {
+            st.offset.y = next_y;
+            st.store(&ctx, out.id);
+            ctx.request_repaint();
+        }
     }
     let idle = bar.kicked.is_some_and(|k| now - k > 1.5) && bar.drag.is_none();
-    if let Some(k) = bar.kicked.filter(|_| !idle) {
+    if bar.drag.is_none()
+        && let Some(k) = bar.kicked.filter(|_| !idle)
+    {
         ctx.request_repaint_after(Duration::from_secs_f64((1.5 - (now - k)).max(0.0) + 0.01));
     }
     ctx.data_mut(|d| d.insert_temp(id, bar));
@@ -553,24 +560,24 @@ pub(super) fn chrome_app_icon(p: &egui::Painter, at: Pos2) {
 /// host makes it drag the window and hands it the buttons' pointer state.
 pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
     let bar = ui.max_rect();
-    // macOS: the window's own traffic lights are on the left; the bar moves
-    // the window, a double click zooms it.
+    // macOS: the window's own traffic lights sit in the left safe zone;
+    // the rest of the bar drags the window and follows AppleActionOnDoubleClick.
     #[cfg(target_os = "macos")]
     {
-        let r = ui.interact(bar, Id::new("chrome-drag"), Sense::click_and_drag());
+        let drag_rect = Rect::from_min_max(pos2((bar.left() + 84.0).min(bar.right()), bar.top()), bar.max);
+        let r = ui.interact(drag_rect, Id::new("chrome-drag"), Sense::click_and_drag());
         if r.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         if r.double_clicked() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!host::maximized()));
+            mac_titlebar_double_click(ui.ctx());
         }
         let p = ui.painter();
-        chrome_app_icon(p, pos2(bar.left() + 84.0, bar.center().y - 8.0));
         p.text(
-            pos2(bar.left() + 109.0, bar.center().y),
-            Align2::LEFT_CENTER,
+            bar.center(),
+            Align2::CENTER_CENTER,
             "Remote Control",
-            FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
+            bold(13.0),
             pal().text2,
         );
         return;
@@ -636,8 +643,30 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
 }
 
 
+#[cfg(target_os = "macos")]
+fn mac_titlebar_double_click(ctx: &egui::Context) {
+    let action = objc2::rc::autoreleasepool(|_| {
+        objc2_foundation::NSUserDefaults::standardUserDefaults()
+            .stringForKey(&objc2_foundation::NSString::from_str("AppleActionOnDoubleClick"))
+            .map(|s| s.to_string())
+    });
+    match action.as_deref() {
+        Some(s) if s.eq_ignore_ascii_case("Minimize") => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        Some(s) if s.eq_ignore_ascii_case("None") => {}
+        _ => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!host::maximized()));
+        }
+    }
+}
+
 impl App {
     pub(super) fn left(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        #[cfg(target_os = "macos")]
+        if host::take_open_settings() {
+            self.set_page(Page::Settings);
+        }
         ui.spacing_mut().item_spacing.y = 0.0;
         let ctx = ui.ctx().clone();
         // This computer (`.me`): a click goes to its name in Settings.
@@ -660,11 +689,20 @@ impl App {
             let g = one_line(ui, name, bold(16.0), pal().text, rect.right() - x - 8.0);
             p.galley(pos2(x, rect.top() + 19.3 - g.size().y / 2.0), g, pal().text);
             let state = if snap.me.is_empty() {
-                tr("本机 · 正在启动", "This PC · Starting")
+                #[cfg(target_os = "macos")]
+                { tr("本机 · 正在启动", "This Mac · Starting") }
+                #[cfg(not(target_os = "macos"))]
+                { tr("本机 · 正在启动", "This PC · Starting") }
             } else if snap.host_only {
-                tr("本机 · 只被控", "This PC · Host Only")
+                #[cfg(target_os = "macos")]
+                { tr("本机 · 只被控", "This Mac · Host Only") }
+                #[cfg(not(target_os = "macos"))]
+                { tr("本机 · 只被控", "This PC · Host Only") }
             } else {
-                tr("本机", "This PC")
+                #[cfg(target_os = "macos")]
+                { tr("本机", "This Mac") }
+                #[cfg(not(target_os = "macos"))]
+                { tr("本机", "This PC") }
             };
             p.text(pos2(x, rect.top() + 38.0), Align2::LEFT_CENTER, state, font(12.0), pal().text2);
         });
@@ -739,9 +777,11 @@ impl App {
                     })
                     .collect();
                 let r = chrome_side_card(ui, tr("虚拟屏", "Virtual Displays"), &lines, tr("管理虚拟屏", "Manage virtual displays"));
-                if r.on_hover_text(tr("本机当前开启了虚拟屏，点击管理", "Virtual displays are active on this PC — click to manage"))
-                    .clicked()
-                {
+                #[cfg(target_os = "macos")]
+                let vd_tip = tr("本机当前开启了虚拟屏，点击管理", "Virtual displays are active on this Mac — click to manage");
+                #[cfg(not(target_os = "macos"))]
+                let vd_tip = tr("本机当前开启了虚拟屏，点击管理", "Virtual displays are active on this PC — click to manage");
+                if r.on_hover_text(vd_tip).clicked() {
                     self.jump_settings(SettingsTarget::Vdisplay);
                 }
             }
@@ -770,22 +810,25 @@ impl App {
         let text = self.cards.busy.clone();
         dev_reveal(ui, Id::new("card-busy"), busy.is_some(), GAP, |ui| banner(ui, Tint::Blue, Lead::Spin, &text, |_| {}));
 
-        if let Some(n) = &snap.hosting {
-            self.cards.hosting = if is_en() {
-                format!("\"{n}\" is controlling this PC")
-            } else {
-                format!("「{n}」正在控制本机")
-            };
-        }
-        let text = self.cards.hosting.clone();
         let b = self.b.clone();
-        dev_reveal(ui, Id::new("card-hosting"), snap.hosting.is_some(), GAP, |ui| {
-            banner(ui, Tint::Red, Lead::Icon(self_form_icon(snap.form)), &text, |ui| {
-                if Btn::new(tr("断开", "Disconnect")).look(Look::Danger).show(ui).clicked() {
-                    b.act("disconnect");
-                }
-            })
-        });
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(n) = &snap.hosting {
+                self.cards.hosting = if is_en() {
+                    format!("\"{n}\" is controlling this PC")
+                } else {
+                    format!("「{n}」正在控制本机")
+                };
+            }
+            let text = self.cards.hosting.clone();
+            dev_reveal(ui, Id::new("card-hosting"), snap.hosting.is_some(), GAP, |ui| {
+                banner(ui, Tint::Red, Lead::Icon(self_form_icon(snap.form)), &text, |ui| {
+                    if Btn::new(tr("断开", "Disconnect")).look(Look::Danger).show(ui).clicked() {
+                        b.act("disconnect");
+                    }
+                })
+            });
+        }
 
         if let Some(n) = &snap.asking {
             self.cards.asking = n.clone();
@@ -862,16 +905,29 @@ impl App {
         let mut open_trans = false;
         let mut dismiss_trans = false;
         dev_reveal(ui, Id::new("card-trans"), show_trans_tip, GAP, |ui| {
-            banner(
-                ui,
-                Tint::Blue,
-                Lead::Icon(ic::THEME),
+            #[cfg(target_os = "macos")]
+            let (tip, btn_label) = (
+                tr(
+                    "关闭 macOS「减弱透明度」可体验毛玻璃界面",
+                    "Turn off macOS \"Reduce transparency\" for the translucent glass look",
+                ),
+                tr("前往设置", "Open Settings"),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let (tip, btn_label) = (
                 tr(
                     "开启 Windows「透明效果」可体验毛玻璃界面",
                     "Turn on Windows \"Transparency effects\" for the translucent glass look",
                 ),
+                tr("去开启", "Open Settings"),
+            );
+            banner(
+                ui,
+                Tint::Blue,
+                Lead::Icon(ic::THEME),
+                tip,
                 |ui| {
-                    if Btn::new(tr("去开启", "Open Settings")).look(Look::Primary).show(ui).clicked() {
+                    if Btn::new(btn_label).look(Look::Primary).show(ui).clicked() {
                         open_trans = true;
                     }
                     if Btn::new(tr("不再提示", "Dismiss")).look(Look::Ghost).show(ui).clicked() {
@@ -891,15 +947,38 @@ impl App {
     }
 
     pub(super) fn open_transparency_settings(&mut self) {
-        let res = crate::doctor::open_shell_target("ms-settings:easeofaccess-visualeffects")
-            .or_else(|_| crate::doctor::open_shell_target("ms-settings:personalization-colors"));
-        if let Err(e) = res {
-            let msg = if is_en() {
-                format!("Could not open Windows Settings: {e:#}")
-            } else {
-                format!("无法打开 Windows 设置：{e:#}")
-            };
-            self.toast(Tone::Err, msg);
+        #[cfg(target_os = "macos")]
+        {
+            let target = "x-apple.systempreferences:com.apple.Accessibility-Settings.extension";
+            match std::process::Command::new("/usr/bin/open").arg(target).spawn() {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(e) => {
+                    let msg = if is_en() {
+                        format!("Could not open System Settings: {e}")
+                    } else {
+                        format!("无法打开系统设置：{e}")
+                    };
+                    self.toast(Tone::Err, msg);
+                }
+            }
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let res = crate::doctor::open_shell_target("ms-settings:easeofaccess-visualeffects")
+                .or_else(|_| crate::doctor::open_shell_target("ms-settings:personalization-colors"));
+            if let Err(e) = res {
+                let msg = if is_en() {
+                    format!("Could not open Windows Settings: {e:#}")
+                } else {
+                    format!("无法打开 Windows 设置：{e:#}")
+                };
+                self.toast(Tone::Err, msg);
+            }
         }
     }
 

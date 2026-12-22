@@ -170,8 +170,10 @@ pub struct Encoder {
     sink: CallbackSink,
     frame_id: usize,
     skip_drain: bool,
+    flush_each_frame: bool,
     pub name: String,
     pub format: Codec,
+    pub hardware: bool,
     pub bitrate: u32,
     pub yuv444: bool,
     /// VideoToolbox follows rate changes without a key frame.
@@ -410,8 +412,13 @@ impl Encoder {
             return Self::try_new(width, height, fps, bitrate, Codec::Hevc, false, true, true);
         }
         let mut last = anyhow!("no encoder");
-        // Hardware with low-latency rate control, then hardware, then whatever there is.
-        for (low_latency, hw_only) in [(true, true), (false, true), (false, false)] {
+        // Hardware with low-latency rate control, then hardware; allow software
+        // fallback only for H.264 (software HEVC is far too slow for interactive desktop).
+        let modes: &[(bool, bool)] = match opts.codec {
+            Codec::Hevc => &[(true, true), (false, true)],
+            Codec::H264 => &[(true, true), (false, true), (false, false)],
+        };
+        for &(low_latency, hw_only) in modes {
             match Self::try_new(width, height, fps, bitrate, opts.codec, low_latency, hw_only, false) {
                 Ok(e) => return Ok(e),
                 Err(e) => last = e,
@@ -490,8 +497,10 @@ impl Encoder {
             sink,
             frame_id: 0,
             skip_drain: false,
+            flush_each_frame: false,
             name: String::new(),
             format: codec,
+            hardware: false,
             bitrate,
             yuv444,
             rekeys_on_rate_change: false,
@@ -505,9 +514,10 @@ impl Encoder {
         unsafe {
             set_property!(session, kVTCompressionPropertyKey_RealTime, cf_bool(true));
             set_property!(session, kVTCompressionPropertyKey_AllowFrameReordering, cf_bool(false));
-            let profile = match codec {
-                Codec::H264 => kVTProfileLevel_H264_High_AutoLevel,
-                Codec::Hevc => kVTProfileLevel_HEVC_Main_AutoLevel,
+            let profile = match (codec, hw_only) {
+                (Codec::H264, false) => kVTProfileLevel_H264_Baseline_AutoLevel,
+                (Codec::H264, true) => kVTProfileLevel_H264_High_AutoLevel,
+                (Codec::Hevc, _) => kVTProfileLevel_HEVC_Main_AutoLevel,
             };
             if yuv444 {
                 // Exported by VideoToolbox but not in its headers: named by its value.
@@ -529,7 +539,9 @@ impl Encoder {
             set_property!(session, kVTCompressionPropertyKey_ExpectedFrameRate, ef.ptr());
             if !low_latency {
                 let zero = cf_i32(0);
-                set_property!(session, kVTCompressionPropertyKey_MaxFrameDelayCount, zero.ptr());
+                if set_property!(session, kVTCompressionPropertyKey_MaxFrameDelayCount, zero.ptr()) != 0 {
+                    e.flush_each_frame = true;
+                }
             }
             set_property!(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
             set_property!(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
@@ -550,6 +562,7 @@ impl Encoder {
             // The low-latency encoder does not answer the question; it is hardware only.
             hw || hw_only
         };
+        e.hardware = hw;
         e.name = format!(
             "VideoToolbox {}{}{}{}",
             codec.name(),
@@ -583,6 +596,23 @@ impl Encoder {
         if bps != self.bitrate {
             self.apply_bitrate(bps);
         }
+    }
+
+    pub fn set_fps(&mut self, fps: u32) -> u32 {
+        let clamped = if self.format == Codec::H264 {
+            fps.min(h264_max_fps(self.width, self.height))
+        } else {
+            fps
+        }
+        .max(1);
+        if clamped != self.fps {
+            self.fps = clamped;
+            unsafe {
+                let ef = cf_i32(clamped as i32);
+                set_property!(self.session, kVTCompressionPropertyKey_ExpectedFrameRate, ef.ptr());
+            }
+        }
+        self.fps
     }
 
     pub fn request_key(&mut self) {
@@ -642,6 +672,9 @@ impl Encoder {
         }
         if info & kVTEncodeInfo_FrameDropped != 0 {
             self.sink.inner.finish(id, Out::Dropped);
+        } else if self.flush_each_frame {
+            // Software VideoToolbox refuses MaxFrameDelayCount=0 and otherwise buffers frame 1 indefinitely.
+            let _ = unsafe { VTCompressionSessionCompleteFrames(self.session, pts) };
         }
         match self.sink.inner.wait(id, t0, timeout) {
             Some(Out::Frame(e)) => {

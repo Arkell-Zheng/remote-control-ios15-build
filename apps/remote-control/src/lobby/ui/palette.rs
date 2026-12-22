@@ -105,12 +105,24 @@ pub(super) static DARK: Pal = Pal {
     text: hex(0xf5f5f7),
     text2: rgba(0xebebf5, 0.64),
     text3: rgba(0xebebf5, 0.40),
+    #[cfg(target_os = "macos")]
+    card: rgba(0xffffff, 0.075),
+    #[cfg(not(target_os = "macos"))]
     card: rgba(0xffffff, 0.05),
+    #[cfg(target_os = "macos")]
+    fill: rgba(0xffffff, 0.09),
+    #[cfg(not(target_os = "macos"))]
     fill: rgba(0xffffff, 0.07),
+    #[cfg(target_os = "macos")]
+    fill_hover: rgba(0xffffff, 0.13),
+    #[cfg(not(target_os = "macos"))]
     fill_hover: rgba(0xffffff, 0.11),
     sheen: rgba(0xffffff, 0.05),
     field: rgba(0x000000, 0.30),
     field_focus: rgba(0x000000, 0.40),
+    #[cfg(target_os = "macos")]
+    stroke: rgba(0xffffff, 0.10),
+    #[cfg(not(target_os = "macos"))]
     stroke: rgba(0xffffff, 0.08),
     sep: rgba(0xffffff, 0.06),
     rim_hi: rgba(0xffffff, 0.20),
@@ -272,6 +284,9 @@ pub(super) fn rim(p: &egui::Painter, rect: Rect, radius: f32) {
     p.add(egui::Shape::Path(PathShape { points, closed: true, fill: Color32::TRANSPARENT, stroke }));
 }
 /// Corners of buttons and text fields.
+#[cfg(target_os = "macos")]
+pub(super) const CONTROL_RADIUS: u8 = 8;
+#[cfg(not(target_os = "macos"))]
 pub(super) const CONTROL_RADIUS: u8 = 6;
 /// How long a toast stays, and one with 撤回.
 pub(super) const TOAST_LIFE: f32 = 4.8;
@@ -298,126 +313,140 @@ pub(super) const BOLD: &str = "bold";
 pub(super) const ICONS: &str = "icons";
 pub(super) const CHROME_LATIN: &str = "latin";
 
-/// Segoe Fluent Icons (Windows 11), or Segoe MDL2 Assets (Windows 10) at the same code points.
-#[cfg(not(target_os = "macos"))]
+/// Unified cross-platform Phosphor Icons Regular code points (subset embedded in `assets/fonts/phosphor-regular.ttf`).
 pub(super) mod ic {
-    pub const DESKTOP: char = '\u{E7F4}';
-    pub const COPY: char = '\u{E8C8}';
-    pub const LINK: char = '\u{E71B}';
-    pub const DEVICES: char = '\u{E772}';
-    pub const GEAR: char = '\u{E713}';
-    pub const MORE: char = '\u{E712}';
-    pub const DEL: char = '\u{E74D}';
-    pub const RENAME: char = '\u{E8AC}';
-    pub const TERM: char = '\u{E756}';
-    pub const CHECK: char = '\u{E73E}';
-    pub const WARN: char = '\u{E7BA}';
-    pub const INFO: char = '\u{E946}';
-    pub const OK: char = '\u{E930}';
-    pub const SHIELD: char = '\u{EA18}';
-    pub const PLUS: char = '\u{E710}';
-    pub const GLOBE: char = '\u{E774}';
-    pub const WIFI: char = '\u{E701}';
-    pub const SERVER: char = '\u{E968}';
-    pub const LOCK: char = '\u{E72E}';
-    pub const POWER: char = '\u{E7E8}';
-    pub const BOT: char = '\u{E99A}';
-    pub const SERVICE: char = '\u{E912}';
-    pub const BOLT: char = '\u{E945}';
-    pub const ERR: char = '\u{EA39}';
-    pub const REFRESH: char = '\u{E72C}';
-    pub const PHONE: char = '\u{E8EA}';
-    pub const LAPTOP: char = '\u{E7F8}';
-    pub const TABLET: char = '\u{E70A}';
-    pub const THEME: char = '\u{E790}';
-    pub const BRUSH: char = '\u{E771}';
-    pub const CHEVRON_DOWN: char = '\u{E70D}';
-    pub const CHEVRON_UP: char = '\u{E70E}';
-    pub const OPEN_EXTERNAL: char = '\u{E8A7}';
-    pub const FILE: char = '\u{E8A5}';
-    pub const FOLDER: char = '\u{E8B7}';
-    pub const TEXT: char = '\u{E8E4}';
-    pub const KEYBOARD: char = '\u{E765}';
-    pub const PLUGIN: char = '\u{EA86}';
-    pub const GAMEPAD: char = '\u{E7FC}';
+    pub const DESKTOP: char = '\u{E32E}';       // monitor
+    pub const COPY: char = '\u{E1CA}';          // copy
+    pub const LINK: char = '\u{E2E2}';          // link
+    pub const DEVICES: char = '\u{EBA4}';       // devices
+    pub const GEAR: char = '\u{E270}';          // gear
+    pub const MORE: char = '\u{E1FE}';          // dots-three
+    pub const DEL: char = '\u{E4A6}';           // trash
+    pub const RENAME: char = '\u{E3B4}';        // pencil-simple
+    pub const TERM: char = '\u{EAE8}';          // terminal-window
+    pub const CHECK: char = '\u{E182}';         // check
+    pub const WARN: char = '\u{E4E0}';          // warning
+    pub const INFO: char = '\u{E2CE}';          // info
+    pub const OK: char = '\u{E184}';            // check-circle
+    pub const SHIELD: char = '\u{E40A}';        // shield
+    pub const PLUS: char = '\u{E3D4}';          // plus
+    pub const GLOBE: char = '\u{E288}';         // globe
+    pub const WIFI: char = '\u{E4EA}';          // wifi-high
+    pub const SERVER: char = '\u{E2A0}';        // hard-drives
+    pub const LOCK: char = '\u{E2FA}';          // lock
+    pub const POWER: char = '\u{E3DA}';         // power
+    pub const BOT: char = '\u{E762}';           // robot
+    pub const SERVICE: char = '\u{E5D4}';       // wrench
+    pub const BOLT: char = '\u{E2DE}';          // lightning
+    pub const ERR: char = '\u{E4F8}';           // x-circle
+    pub const REFRESH: char = '\u{E036}';       // arrow-clockwise
+    pub const PHONE: char = '\u{E1E0}';         // device-mobile
+    pub const LAPTOP: char = '\u{E586}';        // laptop
+    pub const TABLET: char = '\u{E1E6}';        // device-tablet
+    pub const THEME: char = '\u{E6C8}';         // palette
+    pub const BRUSH: char = '\u{E6F0}';         // paint-brush
+    pub const CHEVRON_DOWN: char = '\u{E136}';  // caret-down
+    pub const CHEVRON_UP: char = '\u{E13C}';    // caret-up
+    pub const OPEN_EXTERNAL: char = '\u{E5DE}'; // arrow-square-out
+    pub const FILE: char = '\u{E23A}';          // file-text
+    pub const FOLDER: char = '\u{E24A}';        // folder
+    pub const TEXT: char = '\u{E484}';          // text-align-left
+    pub const KEYBOARD: char = '\u{E2D8}';      // keyboard
+    pub const PLUGIN: char = '\u{E596}';        // puzzle-piece
+    pub const GAMEPAD: char = '\u{E26E}';       // game-controller
 }
 
-/// macOS: no Segoe icons; Unicode symbols from Apple Symbols / SFNS / Arial Unicode instead.
-#[cfg(target_os = "macos")]
-pub(super) mod ic {
-    pub const DESKTOP: char = '\u{25AD}';
-    pub const COPY: char = '\u{2398}';
-    pub const LINK: char = '\u{26AD}';
-    pub const DEVICES: char = '\u{29C9}';
-    pub const GEAR: char = '\u{2699}';
-    pub const MORE: char = '\u{22EF}';
-    pub const DEL: char = '\u{2715}';
-    pub const RENAME: char = '\u{270E}';
-    pub const TERM: char = '\u{25B8}';
-    pub const CHECK: char = '\u{2713}';
-    pub const WARN: char = '\u{26A0}';
-    pub const INFO: char = '\u{24D8}';
-    pub const OK: char = '\u{2714}';
-    pub const SHIELD: char = '\u{25C8}';
-    pub const PLUS: char = '\u{FF0B}';
-    pub const GLOBE: char = '\u{25CE}';
-    pub const WIFI: char = '\u{2261}';
-    pub const SERVER: char = '\u{25A4}';
-    pub const LOCK: char = '\u{2299}';
-    pub const POWER: char = '\u{23FB}';
-    pub const BOT: char = '\u{263A}';
-    pub const SERVICE: char = '\u{2699}';
-    pub const BOLT: char = '\u{26A1}';
-    pub const ERR: char = '\u{2297}';
-    pub const REFRESH: char = '\u{21BB}';
-    pub const PHONE: char = '\u{25AF}';
-    pub const LAPTOP: char = '\u{2328}';
-    pub const TABLET: char = '\u{25AF}';
-    pub const THEME: char = '\u{25D0}';
-    pub const BRUSH: char = '\u{2710}';
-    pub const CHEVRON_DOWN: char = '\u{2304}';
-    pub const CHEVRON_UP: char = '\u{2303}';
-    pub const OPEN_EXTERNAL: char = '\u{2197}';
-    pub const FILE: char = '\u{25A1}';
-    pub const FOLDER: char = '\u{25A3}';
-    pub const TEXT: char = '\u{2261}';
-    pub const KEYBOARD: char = '\u{2328}';
-    pub const PLUGIN: char = '\u{25C8}';
-    pub const GAMEPAD: char = '\u{25C6}';
+fn load_system_font(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::{
+        collections::HashMap,
+        path::PathBuf,
+        sync::OnceLock,
+    };
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<&'static [u8]>>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    if let Some(&cached) = cache.get(path) {
+        return cached;
+    }
+
+    #[cfg(target_os = "macos")]
+    let loaded = (|| -> Option<&'static [u8]> {
+        use std::os::fd::AsRawFd;
+
+        let file = std::fs::File::open(path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        // Read-only SSV system fonts are mapped once with MAP_PRIVATE and never unmapped.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        drop(file);
+        Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
+    })();
+
+    #[cfg(not(target_os = "macos"))]
+    let loaded = std::fs::read(path)
+        .ok()
+        .map(|bytes| &*Box::leak(bytes.into_boxed_slice()));
+
+    cache.insert(path.to_path_buf(), loaded);
+    loaded
 }
 
 /// Build the platform `FontDefinitions` for the lobby UI.
 fn build_fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
-    let read = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
+    let read = |paths: &[&str]| paths.iter().find_map(|p| load_system_font(std::path::Path::new(p)));
 
     #[cfg(target_os = "macos")]
     {
-        // Hiragino Sans GB has hhea ascent=0.88, descent=-0.12, line_gap=0.50
-        // (row_height=1.50 em). epaint places the baseline at `ascent` and appends
-        // all `line_gap` below the row, shifting glyphs upward by +0.25 em inside
-        // every vertically-centered pill, button, input, and toast. `y_offset_factor`
-        // shifts glyphs down symmetrically without changing `row_height`.
-        let hiragino_tweak = egui::FontTweak { y_offset_factor: 0.25, ..Default::default() };
-        const HIRAGINO: &str = "/System/Library/Fonts/Hiragino Sans GB.ttc";
+        // epaint 0.35 vertical baseline formula (text_layout.rs:978, font.rs:302):
+        //   y_baseline = face_ascent + 0.5 * (primary_row_height - face_row_height) + y_offset
+        // Calibrate each CJK face's `y_offset_factor` so its baseline matches the leading Latin face:
+        // - SFNS.ttf (Proportional): asc=0.967, desc=-0.211, lg=0 -> row=1.178, y_base=0.967
+        // - HelveticaNeue.ttc#1 (BOLD): asc=0.975, desc=-0.217, lg=0 -> row=1.192, y_base=0.975
+        let read_face = |candidates: &[(&str, u32, f32)]| -> Option<FontData> {
+            candidates.iter().find_map(|&(path, index, y_offset_factor)| {
+                let bytes = load_system_font(std::path::Path::new(path))?;
+                let mut fd = FontData::from_static(bytes);
+                fd.index = index;
+                fd.tweak.y_offset_factor = y_offset_factor;
+                Some(fd)
+            })
+        };
 
-        if let Some(bytes) = std::fs::read(HIRAGINO).ok() {
-            let mut regular_fd = FontData::from_owned(bytes.clone()).tweak(hiragino_tweak.clone());
-            regular_fd.index = 0; // Hiragino Sans GB W3
-            fonts.font_data.insert("cjk".into(), Arc::new(regular_fd));
-            fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
-
-            let mut bold_fd = FontData::from_owned(bytes).tweak(hiragino_tweak);
-            bold_fd.index = 2; // Hiragino Sans GB W6
-            fonts.font_data.insert("cjk-bold".into(), Arc::new(bold_fd));
-        } else if let Some(bytes) = std::fs::read("/System/Library/Fonts/STHeiti Light.ttc").ok() {
-            // STHeiti Light has line_gap=0.03 em (already centered); no y_offset needed.
-            fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
-            fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
+        // San Francisco first for crisp Latin/UI typography, then static Hiragino / STHeiti for CJK
+        // (PingFangUI.ttc on macOS 26 is a private variable font whose outlines rasterize blank in epaint).
+        if let Some(bytes) = read(&["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"]) {
+            fonts.font_data.insert("sfns".into(), Arc::new(FontData::from_static(bytes)));
+            fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "sfns".into());
+        }
+        if let Some(cjk) = read_face(&[
+            // Hiragino Sans GB W3 (asc=0.880, desc=-0.120, lg=0.500 -> row=1.500, untweaked y=0.719, delta=+0.248).
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0, 0.248),
+            // STHeiti Light (asc=0.860, desc=-0.140, lg=0.030 -> row=1.030, untweaked y=0.934, delta=+0.033).
+            ("/System/Library/Fonts/STHeiti Light.ttc", 0, 0.033),
+        ]) {
+            fonts.font_data.insert("cjk".into(), Arc::new(cjk));
+            let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+            let pos = usize::from(fonts.font_data.contains_key("sfns"));
+            prop.insert(pos, "cjk".into());
         }
 
         if let Some(bytes) = read(&["/System/Library/Fonts/Menlo.ttc"]) {
-            fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert("mono".into(), Arc::new(FontData::from_static(bytes)));
             fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
         }
         if fonts.font_data.contains_key("cjk") {
@@ -426,45 +455,29 @@ fn build_fonts() -> egui::FontDefinitions {
 
         let regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
         let mut bold = Vec::new();
-        if fonts.font_data.contains_key("cjk-bold") {
-            bold.push("cjk-bold".to_string());
-        } else if let Some(bytes) = read(&["/System/Library/Fonts/STHeiti Medium.ttc"]) {
-            fonts.font_data.insert("cjk-bold".into(), Arc::new(FontData::from_owned(bytes)));
+        if let Some(bytes) = read(&["/System/Library/Fonts/HelveticaNeue.ttc", "/System/Library/Fonts/Helvetica.ttc"]) {
+            let mut latin_bold = FontData::from_static(bytes);
+            latin_bold.index = 1; // Bold face
+            fonts.font_data.insert("latin-bold".into(), Arc::new(latin_bold));
+            bold.push("latin-bold".to_string());
+        }
+        if let Some(cjk_bold) = read_face(&[
+            // Face 2 = Hiragino Sans GB W6 (asc=0.880, desc=-0.120, lg=0.500 -> row=1.500, untweaked y=0.726, delta=+0.249).
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 2, 0.249),
+            // Face 1 = STHeitiSC-Medium (asc=0.860, desc=-0.140, lg=0.030 -> row=1.030, untweaked y=0.941, delta=+0.034).
+            ("/System/Library/Fonts/STHeiti Medium.ttc", 1, 0.034),
+        ]) {
+            fonts.font_data.insert("cjk-bold".into(), Arc::new(cjk_bold));
             bold.push("cjk-bold".to_string());
         }
-        bold.extend(regular.iter().cloned());
+        for name in &regular {
+            if !bold.contains(name) {
+                bold.push(name.clone());
+            }
+        }
         fonts.families.insert(FontFamily::Name(BOLD.into()), bold);
 
-        // San Francisco for Latin title-bar text and system symbols (e.g. U+23FB power).
-        let mut latin = Vec::new();
-        if let Some(bytes) = read(&["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"]) {
-            fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(bytes)));
-            latin.push("segoe".to_string());
-        }
-        latin.extend(regular.iter().cloned());
-        fonts.families.insert(FontFamily::Name(CHROME_LATIN.into()), latin);
-
-        // Icon stack: Apple Symbols (y_offset +0.11 em to center its ascent=0.667/gap=0.083
-        // metrics), SFNS (provides U+23FB power symbol), Arial Unicode (y_offset -0.05 em),
-        // then CJK regular fallback.
-        let mut icons = Vec::new();
-        if let Some(bytes) = read(&["/System/Library/Fonts/Apple Symbols.ttf"]) {
-            let fd = FontData::from_owned(bytes)
-                .tweak(egui::FontTweak { y_offset_factor: 0.11, ..Default::default() });
-            fonts.font_data.insert("symbols".into(), Arc::new(fd));
-            icons.push("symbols".to_string());
-        }
-        if fonts.font_data.contains_key("segoe") {
-            icons.push("segoe".to_string());
-        }
-        if let Some(bytes) = read(&["/System/Library/Fonts/Supplemental/Arial Unicode.ttf"]) {
-            let fd = FontData::from_owned(bytes)
-                .tweak(egui::FontTweak { y_offset_factor: -0.05, ..Default::default() });
-            fonts.font_data.insert("unicode".into(), Arc::new(fd));
-            icons.push("unicode".to_string());
-        }
-        icons.extend(regular);
-        fonts.families.insert(FontFamily::Name(ICONS.into()), icons);
+        fonts.families.insert(FontFamily::Name(CHROME_LATIN.into()), regular.clone());
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -475,11 +488,11 @@ fn build_fonts() -> egui::FontDefinitions {
             r"C:\Windows\Fonts\simsun.ttc",
             r"C:\Windows\Fonts\segoeui.ttf",
         ]) {
-            fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_static(bytes)));
             fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
         }
         if let Some(bytes) = read(&[r"C:\Windows\Fonts\consola.ttf", r"C:\Windows\Fonts\lucon.ttf"]) {
-            fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert("mono".into(), Arc::new(FontData::from_static(bytes)));
             fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
         }
         if fonts.font_data.contains_key("cjk") {
@@ -488,34 +501,37 @@ fn build_fonts() -> egui::FontDefinitions {
         let regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
         let mut bold = Vec::new();
         if let Some(bytes) = read(&[r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\msyhbd.ttf"]) {
-            fonts.font_data.insert("cjk-bold".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert("cjk-bold".into(), Arc::new(FontData::from_static(bytes)));
             bold.push("cjk-bold".to_string());
         }
         bold.extend(regular.iter().cloned());
         fonts.families.insert(FontFamily::Name(BOLD.into()), bold);
-        let mut icons = Vec::new();
-        if let Some(bytes) = read(&[r"C:\Windows\Fonts\SegoeIcons.ttf", r"C:\Windows\Fonts\segmdl2.ttf"]) {
-            fonts.font_data.insert("icons".into(), Arc::new(FontData::from_owned(bytes)));
-            icons.push("icons".to_string());
-        }
-        icons.extend(regular.iter().cloned());
-        fonts.families.insert(FontFamily::Name(ICONS.into()), icons);
         // Segoe UI for the title bar's Latin title, as the demo has it.
         let mut latin = Vec::new();
         if let Some(bytes) = read(&[r"C:\Windows\Fonts\segoeui.ttf"]) {
-            fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_static(bytes)));
             latin.push("segoe".to_string());
         }
         latin.extend(regular);
         fonts.families.insert(FontFamily::Name(CHROME_LATIN.into()), latin);
     }
 
+    // Unified embedded Phosphor Regular icon font on all platforms.
+    let regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    fonts.font_data.insert(
+        "icons".into(),
+        Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/phosphor-regular.ttf"))),
+    );
+    let mut icons = vec!["icons".to_string()];
+    icons.extend(regular);
+    fonts.families.insert(FontFamily::Name(ICONS.into()), icons);
+
     fonts
 }
 
 /// egui draws its own text; `default_fonts` is disabled to keep the binary
-/// lean, so we load system fonts directly (Microsoft YaHei, Consolas, and
-/// Windows' UI icon font for `ICONS`).
+/// lean, so we load system fonts directly (and embed a subsetted Phosphor
+/// Regular font for `ICONS` on all platforms).
 pub(super) fn setup(ctx: &egui::Context) {
     ctx.set_fonts(build_fonts());
     apply_theme(ctx);
@@ -551,11 +567,19 @@ pub(super) fn apply_theme(ctx: &egui::Context) {
     v.panel_fill = Color32::TRANSPARENT;
     v.window_fill = c.pop;
     v.window_stroke = Stroke::new(1.0, c.stroke);
-    v.window_corner_radius = CornerRadius::same(8);
-    // Menus and tooltips (`.menu`): 14-point corners, the near part of the
-    // demo's `--sh-md` (a menu adds the wide part itself), kept narrow
-    // enough for a tooltip's height.
-    v.menu_corner_radius = CornerRadius::same(14);
+    #[cfg(target_os = "macos")]
+    {
+        v.window_corner_radius = CornerRadius::same(12);
+        v.menu_corner_radius = CornerRadius::same(10);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        v.window_corner_radius = CornerRadius::same(8);
+        // Menus and tooltips (`.menu`): 14-point corners, the near part of the
+        // demo's `--sh-md` (a menu adds the wide part itself), kept narrow
+        // enough for a tooltip's height.
+        v.menu_corner_radius = CornerRadius::same(14);
+    }
     v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: c.shadow };
     v.popup_shadow = if light {
         Shadow { offset: [0, 3], blur: 12, spread: 0, color: rgba(0x282c36, 0.07) }
@@ -590,19 +614,39 @@ pub(super) fn apply_theme(ctx: &egui::Context) {
         s.spacing.button_padding = Vec2::new(12.0, 6.0);
         s.spacing.menu_margin = Margin::same(6);
         s.interaction.tooltip_delay = 0.35;
-        // Win11-style floating scrollbar: thin at rest, widens smoothly on hover/drag.
-        s.spacing.scroll = egui::style::ScrollStyle {
-            floating: true,
-            bar_width: 8.0,
-            floating_width: 3.0,
-            floating_allocated_width: 0.0,
-            bar_inner_margin: 2.0,
-            bar_outer_margin: 3.0,
-            handle_min_length: 28.0,
-            ..egui::style::ScrollStyle::floating()
-        };
-        s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
-        s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
+        #[cfg(target_os = "macos")]
+        {
+            // macOS overlay scrollbar: slim rounded thumb that widens subtly on hover/drag.
+            s.spacing.scroll = egui::style::ScrollStyle {
+                floating: true,
+                bar_width: 7.0,
+                floating_width: 4.0,
+                floating_allocated_width: 0.0,
+                bar_inner_margin: 2.0,
+                bar_outer_margin: 2.0,
+                handle_min_length: 32.0,
+                ..egui::style::ScrollStyle::floating()
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Win11-style floating scrollbar: thin at rest, widens smoothly on hover/drag.
+            s.spacing.scroll = egui::style::ScrollStyle {
+                floating: true,
+                bar_width: 8.0,
+                floating_width: 3.0,
+                floating_allocated_width: 0.0,
+                bar_inner_margin: 2.0,
+                bar_outer_margin: 3.0,
+                handle_min_length: 28.0,
+                ..egui::style::ScrollStyle::floating()
+            };
+        }
+        s.text_styles.insert(egui::TextStyle::Heading, bold(22.0));
+        s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(13.0));
+        s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.0));
+        s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));
+        s.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(12.0));
     });
 }
 
@@ -877,7 +921,7 @@ pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_las
             // Row 1: Style segmented selector + Quick actions (Random / Copy / Reset)
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new(tr("光影形态", "Style")).font(font(12.5)).color(c.text2));
+                ui.label(RichText::new(tr("光影形态", "Style")).font(font(13.0)).color(c.text2));
                 let styles = [theme::ThemeStyle::Glow, theme::ThemeStyle::Aurora, theme::ThemeStyle::Beam];
                 let labels = [tr("柔雾", "Glow"), tr("极光", "Aurora"), tr("天光", "Beam")];
                 let on = styles.iter().position(|s| *s == axes.style).unwrap_or(0);
@@ -1065,7 +1109,7 @@ pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_las
                 } else {
                     tr("24 fps GPU 流光 · 失焦/远控自动休眠", "24 fps GPU drift · pauses when idle")
                 };
-                ui.label(RichText::new(perf_hint).font(font(11.5)).color(c.text3));
+                ui.label(RichText::new(perf_hint).font(font(12.0)).color(c.text3));
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let code = axes.code_str();
@@ -1202,7 +1246,7 @@ mod macos_font_tests {
     #[test]
     fn macos_fonts_and_tweaks_loaded() {
         let fonts = build_fonts();
-        for key in ["cjk", "cjk-bold", "mono", "segoe", "symbols"] {
+        for key in ["sfns", "cjk", "latin-bold", "cjk-bold", "mono", "icons"] {
             assert!(fonts.font_data.contains_key(key), "expected macOS font data '{key}' to be loaded");
         }
         for family in [
@@ -1215,18 +1259,30 @@ mod macos_font_tests {
             let stack = fonts.families.get(&family).expect("font family must exist");
             assert!(!stack.is_empty(), "font family {family:?} must not be empty");
         }
-        // When Hiragino Sans GB.ttc is present on macOS, verify the vertical-centering tweak
-        // and bold face index (W6 = face 2) are applied.
-        if std::path::Path::new("/System/Library/Fonts/Hiragino Sans GB.ttc").exists() {
-            let cjk = &fonts.font_data["cjk"];
-            let bold = &fonts.font_data["cjk-bold"];
-            assert_eq!(cjk.index, 0);
-            assert_eq!(bold.index, 2);
-            assert!((cjk.tweak.y_offset_factor - 0.25).abs() < 1e-4, "cjk y_offset_factor={}", cjk.tweak.y_offset_factor);
-            assert!((bold.tweak.y_offset_factor - 0.25).abs() < 1e-4, "bold y_offset_factor={}", bold.tweak.y_offset_factor);
+        let prop = &fonts.families[&FontFamily::Proportional];
+        assert_eq!(prop.first().map(String::as_str), Some("sfns"), "SFNS should lead Proportional stack");
+        assert_eq!(prop.get(1).map(String::as_str), Some("cjk"), "CJK fallback should follow SFNS");
+        let bold_stack = &fonts.families[&FontFamily::Name(BOLD.into())];
+        assert_eq!(bold_stack.first().map(String::as_str), Some("latin-bold"), "Latin bold should lead BOLD stack");
+        assert_eq!(bold_stack.get(1).map(String::as_str), Some("cjk-bold"), "CJK bold should follow Latin bold");
+        for key in ["cjk", "cjk-bold"] {
+            let fd = &fonts.font_data[key];
+            assert!(
+                fd.tweak.y_offset_factor > 0.0,
+                "expected calibrated positive baseline tweak for '{key}', got {}",
+                fd.tweak.y_offset_factor
+            );
+            assert!(
+                sfnt_glyph_id(&fd.font, fd.index, '设').is_some(),
+                "expected '{key}' (face {}) to map CJK glyph '设'",
+                fd.index
+            );
         }
-        let symbols = &fonts.font_data["symbols"];
-        assert!((symbols.tweak.y_offset_factor - 0.11).abs() < 1e-4, "symbols y_offset_factor={}", symbols.tweak.y_offset_factor);
+        assert_eq!(
+            fonts.families[&FontFamily::Name(ICONS.into())].first().map(String::as_str),
+            Some("icons"),
+            "embedded Phosphor font should lead ICONS stack"
+        );
     }
 
     #[test]
@@ -1275,6 +1331,8 @@ mod macos_font_tests {
             ("FOLDER", ic::FOLDER),
             ("TEXT", ic::TEXT),
             ("KEYBOARD", ic::KEYBOARD),
+            ("PLUGIN", ic::PLUGIN),
+            ("GAMEPAD", ic::GAMEPAD),
         ];
 
         let mut missing = Vec::new();

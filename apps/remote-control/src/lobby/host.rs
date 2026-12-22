@@ -77,7 +77,7 @@ use windows::{
                 HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsIconic, IsWindowVisible, IsZoomed, MF_BYCOMMAND,
                 MF_ENABLED, MF_GRAYED, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SC_CLOSE, SC_KEYMENU,
                 SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetMenuDefaultItem,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetMenuDefaultItem,
                 SetWindowLongPtrW, SetWindowLongW, SetWindowPos, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
                 WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
                 WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
@@ -133,6 +133,7 @@ pub struct Config {
 
 enum UserEvent {
     RequestRepaint { when: Instant },
+    Show,
 }
 
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -745,9 +746,6 @@ struct GpuTexture {
     width: u32,
     height: u32,
     options: TextureOptions,
-    /// CPU-side RGBA8 backup so GPU driver reset / device-lost can recreate
-    /// the font atlas and any UI textures without losing state.
-    pixels: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -800,6 +798,7 @@ struct Renderer {
     cached_draws: Vec<DrawCall>,
     cached_locals: Locals,
     has_cached_frame: bool,
+    textures_lost: bool,
 }
 
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEVEL)> {
@@ -1128,6 +1127,7 @@ impl Renderer {
             cached_draws: Vec::new(),
             cached_locals: Locals { screen_size_in_points: [1.0, 1.0], _pad: [0.0, 0.0] },
             has_cached_frame: false,
+            textures_lost: false,
         })
     }
 
@@ -1177,32 +1177,21 @@ impl Renderer {
         self.gpu.max_texture_side
     }
 
+    fn take_textures_lost(&mut self) -> bool {
+        std::mem::take(&mut self.textures_lost)
+    }
+
     fn recreate_after_device_lost(&mut self) -> Result<()> {
         self.release_swap_target();
-        let new_gpu = create_gpu_core(self.hwnd, self.size, self.swap_mode)?;
-        let mut rebuilt = HashMap::with_capacity(self.textures.len());
-        for (id, old) in &self.textures {
-            let (tex, srv) = create_texture_and_srv(&new_gpu.device, old.width, old.height, &old.pixels)?;
-            rebuilt.insert(
-                *id,
-                GpuTexture {
-                    tex,
-                    srv,
-                    width: old.width,
-                    height: old.height,
-                    options: old.options,
-                    pixels: old.pixels.clone(),
-                },
-            );
-        }
-        self.gpu = new_gpu;
-        self.textures = rebuilt;
+        self.gpu = create_gpu_core(self.hwnd, self.size, self.swap_mode)?;
+        self.textures.clear();
+        self.textures_lost = true;
         Ok(())
     }
 
     /// After a failed paint: a device that is gone (a driver reset or
-    /// update) is made again, with the textures. Any call can be the first to
-    /// fail then (`Map`, `CreateTexture2D`), not only `Present`.
+    /// update) is made again, and textures are marked for re-upload. Any call
+    /// can be the first to fail then (`Map`, `CreateTexture2D`), not only `Present`.
     fn recover(&mut self) -> Result<bool> {
         if unsafe { self.gpu.device.GetDeviceRemovedReason() }.is_ok() {
             return Ok(false);
@@ -1261,14 +1250,6 @@ impl Renderer {
             let x = x as u32;
             let y = y as u32;
             if x + w <= entry.width && y + h <= entry.height {
-                let dst_stride = (entry.width * 4) as usize;
-                let src_stride = (w * 4) as usize;
-                for row in 0..h as usize {
-                    let dst_off = (y as usize + row) * dst_stride + (x as usize) * 4;
-                    let src_off = row * src_stride;
-                    entry.pixels[dst_off..dst_off + src_stride]
-                        .copy_from_slice(&src_bytes[src_off..src_off + src_stride]);
-                }
                 let bx = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
                 unsafe {
                     self.gpu
@@ -1281,10 +1262,7 @@ impl Renderer {
         }
 
         let (tex, srv) = create_texture_and_srv(&self.gpu.device, w, h, src_bytes)?;
-        self.textures.insert(
-            id,
-            GpuTexture { tex, srv, width: w, height: h, options: delta.options, pixels: src_bytes.to_vec() },
-        );
+        self.textures.insert(id, GpuTexture { tex, srv, width: w, height: h, options: delta.options });
         Ok(())
     }
 
@@ -1632,10 +1610,29 @@ impl<A: LobbyApp> ActiveHost<A> {
         }
     }
 
+    fn reupload_textures(&mut self) {
+        if !self.renderer.take_textures_lost() {
+            return;
+        }
+        let font_image = self.egui_ctx.fonts(|f| f.image());
+        let tex_manager = self.egui_ctx.tex_manager();
+        let mut mgr = tex_manager.write();
+        let id = TextureId::default();
+        if let Some(meta) = mgr.meta(id) {
+            let options = meta.options;
+            mgr.set(id, epaint::ImageDelta::full(font_image, options));
+        }
+        drop(mgr);
+        self.egui_ctx.forget_all_images();
+    }
+
     fn handle_present_outcome(&mut self, outcome: PresentOutcome) {
         match outcome {
             PresentOutcome::Skipped => {}
-            PresentOutcome::Recreated => self.schedule_repaint(Instant::now()),
+            PresentOutcome::Recreated => {
+                self.reupload_textures();
+                self.schedule_repaint(Instant::now());
+            }
             PresentOutcome::Ok => {
                 let gpu = &mut self.renderer.gpu;
                 gpu.occluded_streak = 0;
@@ -1715,6 +1712,7 @@ impl<A: LobbyApp> ActiveHost<A> {
             self.retry_missing_target();
             return;
         }
+        self.reupload_textures();
 
         egui_winit::update_viewport_info(&mut self.viewport_info, &self.egui_ctx, &self.window, false);
         let mut raw_input = self.egui_state.take_egui_input(&self.window);
@@ -1791,6 +1789,7 @@ impl<A: LobbyApp> ActiveHost<A> {
                 match self.renderer.recover() {
                     Ok(true) => {
                         crate::log!("lobby: graphics device lost; made again");
+                        self.reupload_textures();
                         self.schedule_repaint(Instant::now());
                     }
                     Ok(false) => {}
@@ -1894,7 +1893,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             app,
             next_repaint: None,
             skip_next_redraw: false,
-            window_focused: true,
+            window_focused: false,
             bg_time: 0.0,
             bg_last_step: None,
             next_bg_tick: None,
@@ -1905,6 +1904,10 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
         host.paint(event_loop, false);
         if !self.cfg.hidden || super::tray::want_visible() {
             host.window.set_visible(true);
+            unsafe {
+                let _ = SetForegroundWindow(host.hwnd);
+            }
+            host.window_focused = host.window.has_focus();
             host.window.request_redraw();
         }
         Ok(host)
@@ -1913,7 +1916,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
 
 impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserEvent> for Runner<A, F> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.host.is_some() {
+        if self.host.is_some() || (self.cfg.hidden && !super::tray::want_visible()) {
             return;
         }
         match self.create_host(event_loop) {
@@ -1925,12 +1928,30 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        let Some(host) = self.host.as_mut() else {
-            return;
-        };
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::RequestRepaint { when } => host.schedule_repaint(when),
+            UserEvent::RequestRepaint { when } => {
+                if let Some(host) = self.host.as_mut() {
+                    host.schedule_repaint(when);
+                }
+            }
+            UserEvent::Show => {
+                if let Some(host) = self.host.as_mut() {
+                    host.window.set_visible(true);
+                    unsafe {
+                        let _ = SetForegroundWindow(host.hwnd);
+                    }
+                    host.window.request_redraw();
+                } else {
+                    match self.create_host(event_loop) {
+                        Ok(host) => self.host = Some(host),
+                        Err(e) => {
+                            self.init_err = Some(e);
+                            event_loop.exit();
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1957,10 +1978,8 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                 host.bg_last_step = None;
                 let bg = host.app.bg_ambient();
                 host.next_bg_tick = host.bg_active(&bg).then(|| Instant::now() + BG_FRAME_INTERVAL);
-                let resp = host.egui_state.on_window_event(&host.window, &event);
-                if resp.repaint {
-                    host.schedule_repaint(Instant::now());
-                }
+                let _ = host.egui_state.on_window_event(&host.window, &event);
+                host.schedule_repaint(Instant::now());
             }
             WindowEvent::RedrawRequested => {
                 if host.skip_next_redraw {
@@ -2001,6 +2020,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(host) = self.host.as_mut() else {
+            event_loop.set_control_flow(ControlFlow::Wait);
             return;
         };
         host.skip_next_redraw = false;
@@ -2040,6 +2060,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                         Err(e) => {
                             crate::log!("lobby bg paint failed: {e:#}");
                             if let Ok(true) = host.renderer.recover() {
+                                host.reupload_textures();
                                 host.schedule_repaint(Instant::now());
                             }
                             host.retry_missing_target();
@@ -2077,8 +2098,14 @@ where
     // viewer's WH_KEYBOARD_LL hook delivery and collides with game_mouse Raw Input.
     event_loop.listen_device_events(DeviceEvents::Never);
     let proxy = event_loop.create_proxy();
+    let wake_proxy = proxy.clone();
+    super::tray::set_host_wake(move || {
+        let _ = wake_proxy.send_event(UserEvent::Show);
+    });
     let mut runner = Runner { cfg, proxy, init: Some(init), host: None, init_err: None };
-    event_loop.run_app(&mut runner).context("EventLoop::run_app")?;
+    let res = event_loop.run_app(&mut runner).context("EventLoop::run_app");
+    super::tray::clear_host_wake();
+    res?;
     if let Some(err) = runner.init_err {
         return Err(err);
     }

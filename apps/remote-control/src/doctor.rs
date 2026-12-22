@@ -261,7 +261,10 @@ pub fn run_cli(args: DoctorArgs) -> Result<()> {
         lan_visible: settings.lan_visible,
         own_relays: settings.relays,
     };
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(crate::runtime_worker_threads())
+        .enable_all()
+        .build()?;
     let report = rt.block_on(diagnose(input));
     println!("\n{}", report.to_plain_text());
     Ok(())

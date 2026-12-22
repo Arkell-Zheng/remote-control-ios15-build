@@ -1221,7 +1221,8 @@ async fn stream(
         tx.audio_red_level(),
         wtx.clone(),
     ));
-    tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
+    let away_wake = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone(), away_wake.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only, can_unlock, no_display_hints));
     let result = control_loop(
         recv,
@@ -1244,6 +1245,7 @@ async fn stream(
         want_windows,
         supports_vdisplay_memory,
         &gamepad_install_seen,
+        &away_wake,
     )
     .await;
     // Inspect the peer's close reason BEFORE calling `conn.close()` locally,
@@ -1294,6 +1296,7 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
     let mut prev_mode: u8 = crate::proto::WIN_WATCH_OFF;
     let mut previous = sh.output.generation();
 
+    #[cfg(not(windows))]
     fn fnv64(data: &[u8]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for &b in data {
@@ -1380,6 +1383,17 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
                 if win.minimized {
                     continue;
                 }
+                #[cfg(windows)]
+                if let Some((h, png)) = crate::winlist::capture_window_thumb_png_if_changed(
+                    win.hwnd,
+                    thumb_hashes.get(&win.hwnd).copied(),
+                ) {
+                    thumb_hashes.insert(win.hwnd, h);
+                    if aux_out.send((generation, Msg::WindowThumb { hwnd: win.hwnd, png })).is_err() {
+                        return;
+                    }
+                }
+                #[cfg(not(windows))]
                 if let Some(png) = crate::winlist::capture_window_thumb_png(win.hwnd) {
                     let h = fnv64(&png);
                     if thumb_hashes.get(&win.hwnd) != Some(&h) {
@@ -1414,20 +1428,26 @@ async fn watch_path(
     audio_paused: Arc<AtomicBool>,
     sh: Arc<PipeShared>,
     wtx: mpsc::UnboundedSender<Msg>,
+    away_wake: Arc<tokio::sync::Notify>,
 ) {
+    use futures_util::StreamExt;
+    let mut paths = conn.paths_stream();
     let mut since: Option<Instant> = None;
     let mut paused = false;
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
-    while conn.close_reason().is_none() {
-        tick.tick().await;
+    let mut was_away = false;
+    loop {
+        if conn.close_reason().is_some() {
+            return;
+        }
         let (kind, _) = net::selected_path_kind_rtt(&conn);
         // Losing path selection while paused is not a recovery or a new grace period.
         let public = kind == net::PathKind::Public || (since.is_some() && kind == net::PathKind::None);
         let away = sh.viewer_away.load(Ordering::Relaxed);
         // Nothing is shown while the viewer is away: the limit runs once it is back.
-        if away && since.is_some() {
+        if (away || was_away) && since.is_some() {
             since = Some(Instant::now());
         }
+        was_away = away;
         match (public, since) {
             (true, None) => {
                 let (_, addr, _) = net::selected_path(&conn);
@@ -1435,7 +1455,7 @@ async fn watch_path(
                 since = Some(Instant::now());
                 let _ = wtx.send(Msg::Paused { on: true });
             }
-            (true, Some(t)) if t.elapsed() > PAUSE_LIMIT => {
+            (true, Some(t)) if t.elapsed() >= PAUSE_LIMIT => {
                 log!("no direct way back within {} s: ending the session", PAUSE_LIMIT.as_secs());
                 conn.close(net::CLOSE_NO_DIRECT.into(), b"no direct path");
                 return;
@@ -1459,6 +1479,24 @@ async fn watch_path(
                 sh.want_key.store(true, Ordering::Relaxed);
             }
             sh.notify_wake();
+        }
+        let deadline = match (since, away) {
+            (Some(t), false) => Some(tokio::time::Instant::from_std(t + PAUSE_LIMIT)),
+            _ => None,
+        };
+        tokio::select! {
+            biased;
+            _ = conn.closed() => return,
+            item = paths.next() => {
+                if item.is_none() { return; }
+            }
+            () = away_wake.notified() => {}
+            () = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
         }
     }
 }
@@ -2182,6 +2220,7 @@ async fn control_loop(
     want_windows: bool,
     supports_vdisplay_memory: bool,
     gamepad_install_seen: &Arc<AtomicBool>,
+    away_wake: &Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     let _session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
@@ -2703,6 +2742,7 @@ async fn control_loop(
             Msg::Throttle { fps } if fps == crate::proto::THROTTLE_AWAY => {
                 let _ = send_input(InjectCmd::CancelTouch("viewer_away"));
                 if !sh.viewer_away.swap(true, Ordering::Relaxed) {
+                    away_wake.notify_one();
                     log!("viewer went to the background: picture paused");
                 }
             }
@@ -2711,6 +2751,7 @@ async fn control_loop(
                     // Its clock may not have run while it slept: the next tick starts anew.
                     input_guard = crate::input_guard::InputGuard::new();
                     batch_verdict = crate::input_guard::InputVerdict::Accept;
+                    away_wake.notify_one();
                     sh.wake_win_watch();
                     log!("viewer is back: picture goes on");
                 }

@@ -123,6 +123,7 @@ pub(super) fn reset_key_on_stream_info(ctrl: &CtrlTx, readers: &PauseStatus, rea
 pub(super) fn spawn_ctrl_read(
     rt: &tokio::runtime::Handle,
     sh: Arc<Shared>,
+    frames: Arc<FrameQueue>,
     mut recv: RecvStream,
     clip: Option<Arc<crate::clipsync::PendingClip>>,
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
@@ -230,6 +231,7 @@ pub(super) fn spawn_ctrl_read(
                             // Only the host can distinguish a temporary topology change from deletion.
                             if missing_pin.is_none() && local().picture_epoch.load(Ordering::Acquire) & 1 == 0 {
                                 popout_picture_wait(true);
+                                frames.wake();
                                 missing_pin = Some(local().picture_epoch.load(Ordering::Acquire));
                             }
                             log!("display {pin} is unavailable; waiting for the host to rebind or close");
@@ -244,6 +246,7 @@ pub(super) fn spawn_ctrl_read(
                                 #[cfg(windows)]
                                 window::invalidate_absolute_position();
                                 popout_picture_wait(false);
+                                frames.wake();
                             }
                             reader_dpi.lock().unwrap().observe(&list, &sh.ctrl);
                             window::set_monitors(current as usize, &list);

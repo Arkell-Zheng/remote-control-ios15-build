@@ -416,7 +416,10 @@ pub fn set(a: SetArgs) -> Result<()> {
     let mut here = None;
     if offline {
         crate::stats::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(crate::runtime_worker_threads())
+            .enable_all()
+            .build()?;
         let mut opts = crate::host::HostArgs::defaults().node_options(false);
         opts.lan = false;
         opts.manage_vdisplays = false;

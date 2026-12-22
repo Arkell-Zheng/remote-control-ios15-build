@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     ffi::c_void,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
         mpsc,
     },
@@ -110,6 +110,18 @@ unsafe extern "C" {
     -> i32;
     fn AudioObjectHasProperty(obj: u32, addr: *const PropAddr) -> u8;
     fn AudioObjectIsPropertySettable(obj: u32, addr: *const PropAddr, out_is_settable: *mut u8) -> i32;
+    fn AudioObjectAddPropertyListenerBlock(
+        obj: u32,
+        addr: *const PropAddr,
+        queue: *const c_void,
+        listener: *const c_void,
+    ) -> i32;
+    fn AudioObjectRemovePropertyListenerBlock(
+        obj: u32,
+        addr: *const PropAddr,
+        queue: *const c_void,
+        listener: *const c_void,
+    ) -> i32;
 }
 
 #[link(name = "AudioToolbox", kind = "framework")]
@@ -266,6 +278,10 @@ impl HostVolumeGuard {
         self.last_applied = None;
     }
 
+    pub fn has_target(&self) -> bool {
+        self.target <= 100
+    }
+
     pub fn is_output_silenced(&self) -> bool {
         self.last_reported.is_some_and(|(vol, muted)| muted || vol == 0)
     }
@@ -348,6 +364,7 @@ pub struct CaptureState {
     pub host_volume: AtomicU8,
     pub host_volume_gen: AtomicU32,
     pub red_level: Arc<AtomicU8>,
+    wake: Arc<(Mutex<()>, Condvar)>,
 }
 
 impl CaptureState {
@@ -365,10 +382,92 @@ impl CaptureState {
             host_volume: AtomicU8::new(HOST_VOL_UNCHANGED),
             host_volume_gen: AtomicU32::new(0),
             red_level,
+            wake: Arc::new((Mutex::new(()), Condvar::new())),
         }
     }
 
-    pub fn notify(&self) {}
+    pub fn notify(&self) {
+        let _g = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake.1.notify_all();
+    }
+}
+
+struct VolumeWatch {
+    queue: dispatch2::DispatchRetained<dispatch2::DispatchQueue>,
+    sys_block: block2::RcBlock<dyn Fn(u32, *const c_void)>,
+    dev_block: block2::RcBlock<dyn Fn(u32, *const c_void)>,
+    dev: Option<u32>,
+    dev_addrs: Vec<PropAddr>,
+    sys_registered: bool,
+}
+
+impl VolumeWatch {
+    fn new(wake: Arc<(Mutex<()>, Condvar)>, hw_dirty: Arc<AtomicBool>, dev_dirty: Arc<AtomicBool>) -> Self {
+        let queue = dispatch2::DispatchQueue::new("remote-control.audio.vol", None);
+        let sys_wake = wake.clone();
+        let sys_hw = hw_dirty.clone();
+        let sys_block = block2::RcBlock::new(move |_count: u32, _addrs: *const c_void| {
+            sys_hw.store(true, Ordering::Release);
+            dev_dirty.store(true, Ordering::Release);
+            let _g = sys_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            sys_wake.1.notify_all();
+        });
+        let dev_block = block2::RcBlock::new(move |_count: u32, _addrs: *const c_void| {
+            hw_dirty.store(true, Ordering::Release);
+            let _g = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            wake.1.notify_all();
+        });
+        let mut this = Self { queue, sys_block, dev_block, dev: None, dev_addrs: Vec::new(), sys_registered: false };
+        let sys_addr = PropAddr { selector: DEFAULT_OUTPUT_DEVICE, scope: SCOPE_GLOBAL, element: ELEMENT_MAIN };
+        let q_ptr = (&*this.queue as *const dispatch2::DispatchQueue).cast::<c_void>();
+        let sys_b_ptr = (&*this.sys_block as *const block2::Block<dyn Fn(u32, *const c_void)>).cast::<c_void>();
+        if unsafe { AudioObjectAddPropertyListenerBlock(SYSTEM_OBJECT, &sys_addr, q_ptr, sys_b_ptr) } == 0 {
+            this.sys_registered = true;
+        }
+        this.rebind_device();
+        this
+    }
+
+    fn rebind_device(&mut self) {
+        let q_ptr = (&*self.queue as *const dispatch2::DispatchQueue).cast::<c_void>();
+        let dev_b_ptr = (&*self.dev_block as *const block2::Block<dyn Fn(u32, *const c_void)>).cast::<c_void>();
+        if let Some(old_dev) = self.dev.take() {
+            for addr in self.dev_addrs.drain(..) {
+                unsafe { AudioObjectRemovePropertyListenerBlock(old_dev, &addr, q_ptr, dev_b_ptr) };
+            }
+        }
+        let Some(dev) = default_output_device() else { return };
+        let candidates = [
+            PropAddr { selector: VIRTUAL_MAIN_VOLUME, scope: SCOPE_OUTPUT, element: ELEMENT_MAIN },
+            PropAddr { selector: VOLUME_SCALAR, scope: SCOPE_OUTPUT, element: ELEMENT_MAIN },
+            PropAddr { selector: MUTE, scope: SCOPE_OUTPUT, element: ELEMENT_MAIN },
+        ];
+        for addr in candidates {
+            if unsafe { AudioObjectHasProperty(dev, &addr) } != 0
+                && unsafe { AudioObjectAddPropertyListenerBlock(dev, &addr, q_ptr, dev_b_ptr) } == 0
+            {
+                self.dev_addrs.push(addr);
+            }
+        }
+        self.dev = Some(dev);
+    }
+}
+
+impl Drop for VolumeWatch {
+    fn drop(&mut self) {
+        let q_ptr = (&*self.queue as *const dispatch2::DispatchQueue).cast::<c_void>();
+        let dev_b_ptr = (&*self.dev_block as *const block2::Block<dyn Fn(u32, *const c_void)>).cast::<c_void>();
+        if let Some(dev) = self.dev.take() {
+            for addr in self.dev_addrs.drain(..) {
+                unsafe { AudioObjectRemovePropertyListenerBlock(dev, &addr, q_ptr, dev_b_ptr) };
+            }
+        }
+        if self.sys_registered {
+            let sys_b_ptr = (&*self.sys_block as *const block2::Block<dyn Fn(u32, *const c_void)>).cast::<c_void>();
+            let sys_addr = PropAddr { selector: DEFAULT_OUTPUT_DEVICE, scope: SCOPE_GLOBAL, element: ELEMENT_MAIN };
+            unsafe { AudioObjectRemovePropertyListenerBlock(SYSTEM_OBJECT, &sys_addr, q_ptr, sys_b_ptr) };
+        }
+    }
 }
 
 pub enum CaptureEvent<'a> {
@@ -442,6 +541,9 @@ pub struct CaptureLoop;
 impl CaptureLoop {
     /// Runs the capture loop and emits encoded audio packets and host speaker volume/mute updates.
     pub fn run(shared: &CaptureState, mut emit: impl FnMut(CaptureEvent<'_>) -> bool) -> Result<()> {
+        let hw_dirty = Arc::new(AtomicBool::new(false));
+        let dev_dirty = Arc::new(AtomicBool::new(false));
+        let mut vol_watch = VolumeWatch::new(Arc::clone(&shared.wake), Arc::clone(&hw_dirty), Arc::clone(&dev_dirty));
         let mut vol_guard = HostVolumeGuard::new();
         let mut last_vol_gen = shared.host_volume_gen.load(Ordering::Relaxed);
         let init_state = match vol_guard.set_target(shared.host_volume.load(Ordering::Relaxed)) {
@@ -479,10 +581,32 @@ impl CaptureLoop {
             {
                 return Ok(());
             }
+            if dev_dirty.swap(false, Ordering::AcqRel) {
+                vol_watch.rebind_device();
+            }
             if !shared.enabled.load(Ordering::Relaxed) {
                 tap_recovery = TapRecovery::default();
-                std::thread::sleep(Duration::from_millis(50));
-                if last_idle_poll.elapsed() >= Duration::from_secs(1) {
+                let wait = if vol_guard.has_target() {
+                    Duration::from_secs(1).saturating_sub(last_idle_poll.elapsed())
+                } else {
+                    Duration::from_secs(60)
+                };
+                if !wait.is_zero() && !hw_dirty.load(Ordering::Acquire) {
+                    let guard = shared.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = shared.wake.1.wait_timeout_while(guard, wait, |_| {
+                        !shared.stop.load(Ordering::Relaxed)
+                            && !shared.enabled.load(Ordering::Relaxed)
+                            && shared.host_volume_gen.load(Ordering::Relaxed) == last_vol_gen
+                            && !hw_dirty.load(Ordering::Acquire)
+                            && !dev_dirty.load(Ordering::Acquire)
+                    });
+                }
+                if dev_dirty.swap(false, Ordering::AcqRel) {
+                    vol_watch.rebind_device();
+                }
+                let need_poll = hw_dirty.swap(false, Ordering::AcqRel)
+                    || (vol_guard.has_target() && last_idle_poll.elapsed() >= Duration::from_secs(1));
+                if need_poll {
                     last_idle_poll = Instant::now();
                     if let Some((volume, muted)) = vol_guard.poll()
                         && !emit(CaptureEvent::HostState { volume, muted })
@@ -614,13 +738,20 @@ impl CaptureLoop {
                     }
                     last_tap_cb = cb;
                 }
-                if last_dev_check.elapsed().unwrap_or(Duration::MAX) >= Duration::from_secs(1) {
-                    last_dev_check = SystemTime::now();
+                if dev_dirty.swap(false, Ordering::AcqRel) {
+                    vol_watch.rebind_device();
+                }
+                let hw_changed = hw_dirty.swap(false, Ordering::AcqRel);
+                let tick_1s = last_dev_check.elapsed().unwrap_or(Duration::MAX) >= Duration::from_secs(1);
+                if hw_changed || (tick_1s && vol_guard.has_target()) {
                     if let Some((volume, muted)) = vol_guard.poll()
                         && !emit(CaptureEvent::HostState { volume, muted })
                     {
                         return Ok(());
                     }
+                }
+                if tick_1s {
+                    last_dev_check = SystemTime::now();
                     if let CaptureGuard::Tap(tap) = &mut cap && tap.format_changed() {
                         log!("audio capture: output device or tap format changed; reopening");
                         break 'reopen;

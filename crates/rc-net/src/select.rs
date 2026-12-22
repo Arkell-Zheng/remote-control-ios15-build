@@ -10,10 +10,9 @@
 //! [`PRIMARY_BACK_AFTER`].
 
 use std::{
-    borrow::Cow,
     collections::{HashMap, VecDeque},
     net::SocketAddr,
-    sync::{Mutex, RwLock},
+    sync::{Arc, LazyLock, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -66,9 +65,12 @@ const PRIMARY_BAD_LOSS: f64 = 0.2;
 pub const PRIMARY_BACK_AFTER: Duration = Duration::from_secs(30);
 /// History of a path not seen for this long is dropped.
 const FORGET_AFTER: Duration = Duration::from_secs(60);
+/// Minimum interval between stale-entry sweeps across selector maps.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 
 // The generation invalidates each endpoint selector's history, even on A -> B -> A.
-static PRIMARY: RwLock<(u64, Vec<RelayUrl>)> = RwLock::new((0, Vec::new()));
+static PRIMARY: LazyLock<RwLock<(u64, Arc<[RelayUrl]>)>> =
+    LazyLock::new(|| RwLock::new((0, Arc::from([]))));
 
 /// Verified OS egress classification for a remote IP socket address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,14 +104,14 @@ pub fn is_physical_on_link(addr: SocketAddr) -> bool {
 /// connection takes the best relay.
 pub fn set_primary(relay: Vec<RelayUrl>) {
     let mut current = PRIMARY.write().unwrap_or_else(|e| e.into_inner());
-    if current.1 != relay {
+    if &*current.1 != relay.as_slice() {
         current.0 += 1;
-        current.1 = relay;
+        current.1 = Arc::from(relay);
     }
 }
 
 pub fn primary() -> Vec<RelayUrl> {
-    PRIMARY.read().unwrap_or_else(|e| e.into_inner()).1.clone()
+    PRIMARY.read().unwrap_or_else(|e| e.into_inner()).1.to_vec()
 }
 
 /// Whether two relay URLs name the same relay (host and port; the
@@ -397,11 +399,19 @@ struct PreferState {
     primary_history: HashMap<(u64, EndpointId), PrimaryHistory>,
     /// When each remote last switched between two own relays, for cooldown.
     last_relay_switch: HashMap<EndpointId, Instant>,
+    /// Reusable per-tick candidate scratch buffers.
+    cands: Vec<Candidate>,
+    meta: Vec<(bool, u64)>,
+    last_prune: Option<Instant>,
+    last_primary_prune: Option<Instant>,
 }
 
 impl PreferState {
     fn primary_settled(&mut self, generation: u64, remote: EndpointId, paths: &[Candidate], now: Instant) -> bool {
-        self.primary_history.retain(|_, h| h.seen.or(h.bad_at).is_some_and(|at| now.duration_since(at) < FORGET_AFTER));
+        if self.last_primary_prune.is_none_or(|t| now.saturating_duration_since(t) >= PRUNE_INTERVAL) {
+            self.primary_history.retain(|_, h| h.seen.or(h.bad_at).is_some_and(|at| now.duration_since(at) < FORGET_AFTER));
+            self.last_primary_prune = Some(now);
+        }
         let key = (generation, remote);
         if paths.iter().any(|p| p.primary) {
             let h = self.primary_history.entry(key).or_default();
@@ -422,7 +432,7 @@ impl PreferState {
 
 /// The path selector set on every endpoint; see the module docs.
 pub struct Prefer {
-    primary_snapshot: Option<Vec<RelayUrl>>,
+    primary_snapshot: Option<Arc<[RelayUrl]>>,
     is_public: fn(&RelayUrl) -> bool,
     classify: Box<dyn Fn(SocketAddr) -> EgressKind + Send + Sync>,
     state: Mutex<PreferState>,
@@ -442,15 +452,15 @@ impl Prefer {
 
     /// A session selector never consults the node's mutable primary list.
     pub fn with_primary_snapshot(is_public: fn(&RelayUrl) -> bool, primary: Vec<RelayUrl>) -> Self {
-        Self { primary_snapshot: Some(primary), ..Self::new(is_public) }
+        Self { primary_snapshot: Some(Arc::from(primary)), ..Self::new(is_public) }
     }
 
-    fn primary_config(&self) -> (u64, Cow<'_, [RelayUrl]>) {
+    fn primary_config(&self) -> (u64, Arc<[RelayUrl]>) {
         if let Some(primary) = &self.primary_snapshot {
-            return (0, Cow::Borrowed(primary));
+            return (0, Arc::clone(primary));
         }
         let current = PRIMARY.read().unwrap_or_else(|e| e.into_inner());
-        (current.0, Cow::Owned(current.1.clone()))
+        (current.0, Arc::clone(&current.1))
     }
 
     fn relay_kind(&self, url: &RelayUrl, primary: &[RelayUrl]) -> (Way, bool) {
@@ -488,9 +498,11 @@ impl PathSelector for Prefer {
         let current = ctx.current();
         let (generation, primary) = self.primary_config();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cands = std::mem::take(&mut state.cands);
+        let mut meta = std::mem::take(&mut state.meta);
+        cands.clear();
+        meta.clear();
         let mut paths = Vec::new();
-        let mut cands: Vec<Candidate> = Vec::new();
-        let mut meta: Vec<(bool, u64)> = Vec::new();
         // From the context, not from a relay path: once the primary's dead
         // path is closed, only direct or public paths may be left.
         let remote = ctx.remote_endpoint_id();
@@ -543,13 +555,17 @@ impl PathSelector for Prefer {
                 meta.push((fast, d_sent));
             }
         }
-        state.tracks.retain(|_, t| now.duration_since(t.seen) < FORGET_AFTER);
+        let should_prune = state.last_prune.is_none_or(|t| now.saturating_duration_since(t) >= PRUNE_INTERVAL);
+        if should_prune {
+            state.tracks.retain(|_, t| now.duration_since(t.seen) < FORGET_AFTER);
+            state.last_relay_switch.retain(|_, t| now.duration_since(*t) < FORGET_AFTER);
+            state.last_prune = Some(now);
+        }
         let settled = remote.is_none_or(|r| state.primary_settled(generation, r, &cands, now));
         for c in cands.iter_mut().filter(|c| c.primary) {
             c.settled = settled;
         }
         let mut selection = PathSelection::none();
-        state.last_relay_switch.retain(|_, t| now.duration_since(*t) < FORGET_AFTER);
         let in_cooldown = remote
             .and_then(|r| state.last_relay_switch.get(&r))
             .is_some_and(|t| now.duration_since(*t) < RELAY_SWITCH_COOLDOWN);
@@ -565,6 +581,8 @@ impl PathSelector for Prefer {
                 selection.set(&paths[i]);
             }
         }
+        state.cands = cands;
+        state.meta = meta;
         selection
     }
 }

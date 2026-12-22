@@ -271,7 +271,7 @@ fn networks() -> Vec<(Ipv4Addr, Ipv4Addr, u8)> {
 /// Broadcasts one query on every network and collects answers for `wait`.
 /// Answers from this computer are left out.
 pub async fn scan(wait: Duration, me: &EndpointId) -> Result<Vec<Found>> {
-    let nets = networks();
+    let nets = tokio::task::spawn_blocking(networks).await.unwrap_or_default();
     proto_disc::scan_ranked_ifaces(wait, me, &nets, &[]).await
 }
 

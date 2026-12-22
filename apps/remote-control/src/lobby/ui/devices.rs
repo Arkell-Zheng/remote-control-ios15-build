@@ -678,7 +678,9 @@ pub(super) fn dev_spin(ui: &egui::Ui, at: Pos2) {
         })
         .collect();
     p.add(egui::Shape::line(points, Stroke::new(2.0, dev_blue_text())));
-    ui.ctx().request_repaint();
+    if ui.is_rect_visible(Rect::from_center_size(at, Vec2::splat(13.0))) && ui.ctx().input(|i| i.focused) {
+        ui.ctx().request_repaint();
+    }
 }
 
 /// `.tip-box` of the top split code capsule: under the hovered half's right end
@@ -830,7 +832,7 @@ pub(super) fn dev_quiet_banner(ui: &mut egui::Ui, name: &str) -> bool {
     p.rect_filled(rect, 10.0, c.card);
     p.rect_stroke(rect, 10.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
     p.circle_filled(pos2(rect.left() + 14.0 + 3.5, rect.center().y), 3.5, c.amber);
-    let r = DevBtn::new(tr("查看", "Show"), DevLook::Ghost, 30.0, 12.5, 12.0).radius(7.0).show_at(
+    let r = DevBtn::new(tr("查看", "Show"), DevLook::Ghost, 30.0, 13.0, 12.0).radius(7.0).show_at(
         ui,
         Id::new("dev-quiet-show"),
         rect.right() - 6.0,
@@ -841,7 +843,7 @@ pub(super) fn dev_quiet_banner(ui: &mut egui::Ui, name: &str) -> bool {
     let strong = TextFormat { font_id: font(13.0), color: c.text, ..Default::default() };
     let plain = TextFormat { font_id: font(13.0), color: c.text2, ..Default::default() };
     job.append(name, 0.0, strong);
-    job.append(tr(" 正在请求控制本机", " wants to control this PC"), 0.0, plain);
+    job.append(tr(" 正在请求控制本机", " wants to control this computer"), 0.0, plain);
     job.wrap.max_width = (r.rect.left() - 12.0 - tx).max(20.0);
     job.wrap.max_rows = 1;
     let g = ui.painter().layout_job(job);
@@ -1174,7 +1176,11 @@ impl App {
         let top = (split_rect.bottom() + 10.0).clamp(host::CAPTION_H + 8.0, (screen.bottom() - 376.0).max(host::CAPTION_H + 8.0));
         let c = pal();
         let light = theme::light();
-        let self_name = if snap.name.is_empty() { tr("本机", "This PC") } else { snap.name.as_str() };
+        #[cfg(target_os = "macos")]
+        let self_fallback = tr("本机", "This Mac");
+        #[cfg(not(target_os = "macos"))]
+        let self_fallback = tr("本机", "This PC");
+        let self_name = if snap.name.is_empty() { self_fallback } else { snap.name.as_str() };
         let short_code = short_qr_code(&q.code);
         let full_code = q.code.clone();
         let matrix = q.matrix.clone();
@@ -1217,13 +1223,13 @@ impl App {
                         act_close = true;
                     }
 
-                    let title_g = dev_text(ui, tr("扫码连接这台电脑", "Scan to Connect"), 14.5, true, c.text);
+                    let title_g = dev_text(ui, tr("扫码连接这台电脑", "Scan to Connect"), 14.0, true, c.text);
                     p.galley(hd_rect.min, title_g, c.text);
                     let sub_y = hd_rect.top() + 22.0;
                     p.circle_filled(pos2(hd_rect.left() + 3.0, sub_y + 6.5), 3.0, c.green);
                     let sub_txt = format!("{self_name} · {}", tr("一次性 · 1 小时有效", "Single-use · 1 hr"));
                     let mut sub_job = LayoutJob::default();
-                    sub_job.append(&sub_txt, 0.0, TextFormat { font_id: font(11.5), color: c.text2, ..Default::default() });
+                    sub_job.append(&sub_txt, 0.0, TextFormat { font_id: font(12.0), color: c.text2, ..Default::default() });
                     sub_job.wrap.max_width = (close_rect.left() - hd_rect.left() - 18.0).max(40.0);
                     sub_job.wrap.max_rows = 1;
                     let sub_g = p.layout_job(sub_job);
@@ -1276,7 +1282,7 @@ impl App {
                     code_job.append(
                         &short_code,
                         0.0,
-                        TextFormat { font_id: FontId::monospace(11.5), color: c.text2, ..Default::default() },
+                        TextFormat { font_id: FontId::monospace(12.0), color: c.text2, ..Default::default() },
                     );
                     code_job.wrap.max_width = code_rect.width().max(20.0);
                     code_job.wrap.max_rows = 1;
@@ -1304,7 +1310,7 @@ impl App {
                     p.rect_stroke(b_txt_rect, 11.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
                     let txt_lbl = if txt_ok { tr("已复制", "Copied") } else { tr("复制文字码", "Copy Text") };
                     let txt_fg = if txt_ok { c.green } else { c.text };
-                    let txt_g = dev_text(ui, txt_lbl, 12.5, true, txt_fg);
+                    let txt_g = dev_text(ui, txt_lbl, 13.0, true, txt_fg);
                     let txt_x = b_txt_rect.center().x - (14.0 + 6.0 + txt_g.size().x) * 0.5;
                     dev_glyph(&p, pos2(txt_x + 7.0, b_txt_rect.center().y), if txt_ok { ic::CHECK } else { ic::COPY }, 13.0, txt_fg, 0.0);
                     p.galley(pos2(txt_x + 20.0, b_txt_rect.center().y - txt_g.size().y * 0.5), txt_g, txt_fg);
@@ -1319,9 +1325,9 @@ impl App {
                         (dev_bright(hex(0xf2f2f4), 1.0 - 0.07 * img_ht), hex(0x16171b))
                     };
                     p.rect_filled(b_img_rect, 11.0, pri_bg);
-                    let img_lbl = if img_ok { tr("已复制图", "Copied") } else { tr("复制二维码图", "Copy Image") };
+                    let img_lbl = if img_ok { tr("已复制", "Copied") } else { tr("复制二维码图", "Copy Image") };
                     let img_fg = if img_ok { c.green } else { pri_fg };
-                    let img_g = dev_text(ui, img_lbl, 12.5, true, img_fg);
+                    let img_g = dev_text(ui, img_lbl, 13.0, true, img_fg);
                     let img_x = b_img_rect.center().x - (14.0 + 6.0 + img_g.size().x) * 0.5;
                     if img_ok {
                         dev_glyph(&p, pos2(img_x + 7.0, b_img_rect.center().y), ic::CHECK, 13.0, img_fg, 0.0);
@@ -1433,7 +1439,7 @@ impl App {
             if let Some(q) = &mut self.qr {
                 q.copied_text_at = Some(Instant::now());
             }
-            self.toast(Tone::Ok, tr("已复制同一枚文字连接码（未重复生成）", "Copied the exact same text code"));
+            self.toast(Tone::Ok, tr("已复制当前连接码", "Connection code copied"));
         } else if act_copy_img {
             let caption = tr("Remote Control · 扫码连接", "Remote Control · Scan to Connect");
             let img = matrix.to_share_image(caption);
@@ -1442,10 +1448,11 @@ impl App {
                     if let Some(q) = &mut self.qr {
                         q.copied_img_at = Some(Instant::now());
                     }
-                    self.toast(
-                        Tone::Ok,
-                        tr("已复制二维码图片，可直接 Ctrl+V 发到微信 / QQ", "QR image copied — paste directly into chat"),
-                    );
+                    #[cfg(target_os = "macos")]
+                    let copied_msg = tr("已复制二维码图片，可直接 ⌘V 发到微信 / QQ", "QR image copied — press ⌘V to paste into chat");
+                    #[cfg(not(target_os = "macos"))]
+                    let copied_msg = tr("已复制二维码图片，可直接 Ctrl+V 发到微信 / QQ", "QR image copied — paste directly into chat");
+                    self.toast(Tone::Ok, copied_msg);
                 }
                 Err(e) => self.toast(Tone::Err, format!("{e:#}")),
             }
@@ -1625,7 +1632,7 @@ impl App {
             ),
         };
         let title = dev_text(ui, tr("还没有设备", "No devices yet"), 16.0, true, c.text);
-        let desc = ui.painter().layout(hint.to_string(), font(12.5), c.text2, w - 40.0);
+        let desc = ui.painter().layout(hint.to_string(), font(12.0), c.text2, w - 40.0);
         let (th, dh) = (title.size().y, desc.size().y);
         let h = 70.0 + 66.0 + 14.0 + th + 4.0 + dh + 70.0;
         let area = Rect::from_min_size(top, vec2(w, h));
@@ -1679,7 +1686,7 @@ impl App {
         dev_transform_since(ui, mark, dev_scale_about(at, 1.0 + 0.1 * turn), false);
 
         let empty = self.paste.trim().is_empty();
-        let add = DevBtn::new(tr("添加", "Add"), DevLook::Soft, 32.0, 12.5, 14.0);
+        let add = DevBtn::new(tr("添加", "Add"), DevLook::Soft, 32.0, 13.0, 14.0);
         let add_w = if empty { 0.0 } else { add.width(ui) + 8.0 };
         let input = Rect::from_min_max(pos2(at.x + 8.0 + 8.0, rect.top()), pos2(rect.right() - 3.0 - add_w, rect.bottom()));
         let mut submit = None;
@@ -1689,7 +1696,7 @@ impl App {
             TextEdit::singleline(&mut self.paste)
                 .id(id)
                 .frame(Frame::NONE)
-                .font(font(13.5))
+                .font(font(14.0))
                 .text_color(c.text)
                 .margin(Margin::ZERO)
                 .desired_width(input.width())
@@ -1753,10 +1760,9 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let id = Id::new(("dev-card", d.id));
+        let visible = ui.is_rect_visible(rect);
+        let animate = visible && ctx.input(|i| i.focused);
         let state = session.map(|s| s.state);
-        if state == Some(SessionState::Waiting) {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
         let online = matches!(d.status, Status::Online { .. });
         let unreachable = d.status == Status::Unreachable;
         let asked = d.ask == Ask::In;
@@ -1821,7 +1827,9 @@ impl App {
         // Smooth left ↔ right warm wave for an asking card (~2.4 s full sway).
         let ask_sway = if asked {
             let phase = (ctx.input(|i| i.time) / 2.4).fract() as f32;
-            ctx.request_repaint_after(Duration::from_millis(16));
+            if animate {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
             0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
         } else {
             0.0
@@ -1863,7 +1871,9 @@ impl App {
             let clear = Color32::TRANSPARENT;
             let stops = [(0.0, clear), (0.35, clear), (0.5, c.sheen), (0.65, clear), (1.0, clear)];
             dev_fill(&p, rect, DEV_RADIUS, |q| dev_linear(band, 100.0, &stops, q));
-            ctx.request_repaint();
+            if animate {
+                ctx.request_repaint();
+            }
         }
 
         // The picture: a neutral tile, faded when the device is not there,
@@ -1915,7 +1925,7 @@ impl App {
         } else {
             (c.gone, false)
         };
-        dev_dot(ui, av.right_bottom() - vec2(3.5, 3.5), lit(dot), glow, ctl);
+        dev_dot(ui, av.right_bottom() - vec2(3.5, 3.5), lit(dot), glow, ctl && animate);
         dev_transform_since(ui, av_mark, dev_scale_about(av.center(), av_s), false);
 
         // From the right: 「…」, then 「控制」 (or 查看原因) when there are no
@@ -2042,7 +2052,7 @@ impl App {
             }
         }
         let spin_w = if spin { 13.0 + 6.0 } else { 0.0 };
-        let sub_g = one_line(ui, &sub, font(11.5), lit(sub_color), tw - spin_w);
+        let sub_g = one_line(ui, &sub, font(12.0), lit(sub_color), tw - spin_w);
         let sub_cy = rect.top() + if renaming { 45.5 } else { 41.3 };
         if renaming {
             let field = Rect::from_min_size(pos2(tx, rect.top() + 8.2), vec2(200f32.min(tw), 28.0));
@@ -2055,7 +2065,7 @@ impl App {
                 TextEdit::singleline(text)
                     .id(id.with("rename"))
                     .frame(Frame::NONE)
-                    .font(font(13.5))
+                    .font(font(14.0))
                     .text_color(c.text)
                     .margin(Margin::ZERO)
                     .desired_width(field.width() - 20.0),
@@ -2074,7 +2084,7 @@ impl App {
                 }
             }
         } else {
-            let name_g = one_line(ui, &d.name, font(13.5), lit(c.text), tw);
+            let name_g = one_line(ui, &d.name, font(14.0), lit(c.text), tw);
             p.galley(pos2(tx, rect.top() + 21.8 - name_g.size().y / 2.0), name_g, c.text);
         }
         if spin {
@@ -2245,7 +2255,7 @@ impl App {
                 let msg = if auto {
                     if is_en() {
                         if d.phone {
-                            format!("\"{}\" can now connect to this PC without confirmation", d.name)
+                            format!("\"{}\" can now connect to this computer without confirmation", d.name)
                         } else {
                             format!(
                                 "\"{}\" can now connect without confirmation (set it on the other device too for two-way auto-accept)",
@@ -2258,7 +2268,7 @@ impl App {
                         format!("「{}」以后连入本机免确认（如需双向免确认，请在对方设备同样设置）", d.name)
                     }
                 } else if is_en() {
-                    format!("\"{}\" will now ask before connecting to this PC", d.name)
+                    format!("\"{}\" will now ask before connecting to this computer", d.name)
                 } else {
                     format!("「{}」以后连入本机需确认", d.name)
                 };
@@ -2312,12 +2322,12 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         let title = if is_en() { format!("Remove \"{}\"?", c.name) } else { format!("删除「{}」？", c.name) };
-                        ui.add(egui::Label::new(RichText::new(title).font(bold(17.0)).color(pal().text)).wrap());
+                        ui.add(egui::Label::new(RichText::new(title).font(bold(16.0)).color(pal().text)).wrap());
                         ui.add(
                             egui::Label::new(
                                 RichText::new(tr(
                                     "双方设备列表将互相移除，本机中转也会立即停止为其转发；后续如需连接请重新发送连接码。",
-                                    "Both devices will forget each other, and this PC's relay will stop forwarding for it immediately. To reconnect later, share a new connection code.",
+                                    "Both devices will forget each other, and this computer's relay will stop forwarding for it immediately. To reconnect later, share a new connection code.",
                                 ))
                                 .size(13.0)
                                 .color(pal().text2),
@@ -2328,11 +2338,12 @@ impl App {
                 });
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
-                    // `.btns button { min-width: 88px; height: 36px }`.
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.add_space(ui.available_width() - 2.0 * 88.0 - 8.0);
-                    cancel = Btn::new(tr("取消", "Cancel")).height(36.0).min_width(88.0).show(ui).clicked();
-                    delete = Btn::new(tr("删除", "Remove")).look(Look::Danger).height(36.0).min_width(88.0).show(ui).clicked();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // `.btns button { min-width: 88px; height: 36px }`.
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        delete = Btn::new(tr("删除", "Remove")).look(Look::Danger).height(36.0).min_width(88.0).show(ui).clicked();
+                        cancel = Btn::new(tr("取消", "Cancel")).height(36.0).min_width(88.0).show(ui).clicked();
+                    });
                 });
             });
             // `--pop` with `inset 0 0 0 1px var(--stroke), inset 0 1px 0
@@ -2421,7 +2432,7 @@ impl App {
                                 TextEdit::multiline(&mut m.body)
                                     .id(Id::new("text_send_input"))
                                     .frame(Frame::NONE)
-                                    .font(font(13.5))
+                                    .font(font(14.0))
                                     .text_color(pal().text)
                                     .desired_width(f32::INFINITY)
                                     .desired_rows(4)
@@ -2436,7 +2447,7 @@ impl App {
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     let shortcut = if cfg!(target_os = "macos") {
-                        tr("⌘+Enter 发送", "⌘+Enter to send")
+                        tr("⌘↩ 发送", "⌘↩ to send")
                     } else {
                         tr("Ctrl+Enter 发送", "Ctrl+Enter to send")
                     };

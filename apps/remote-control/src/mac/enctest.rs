@@ -92,7 +92,12 @@ pub fn run(a: EncTestArgs) -> Result<()> {
                 enc.request_key();
             }
             let t = Instant::now();
-            if let Some(e) = enc.encode(pb, Duration::from_millis(250))? {
+            let timeout = if !enc.hardware || (i == 0 && n == 1) {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(250)
+            };
+            if let Some(e) = enc.encode(pb, timeout)? {
                 frames += 1;
                 bytes += e.data.len();
                 keys += e.key as u32;

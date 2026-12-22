@@ -588,7 +588,7 @@ fn stream_config(c: Config, sound: bool) -> Retained<SCStreamConfiguration> {
         cfg.setPixelFormat(format);
         cfg.setShowsCursor(false);
         cfg.setScalesToFit(true);
-        cfg.setQueueDepth(5);
+        cfg.setQueueDepth(3);
         let t = ObjcCMTime::new(1, c.fps.max(1) as i32);
         cfg.setMinimumFrameInterval(t);
         cfg.setColorMatrix(&*(kCVImageBufferYCbCrMatrix_ITU_R_709_2 as *const objc2_core_foundation::CFString));
@@ -770,11 +770,14 @@ impl Capture {
             return Ok(refiltered);
         }
         let cfg = stream_config(c, self.sound);
-        self.last = None;
-        self.shared.expect_frames(c);
+        let spec_changed = c.spec() != self.config.spec();
+        if spec_changed {
+            self.last = None;
+            self.shared.expect_frames(c);
+        }
         wait_done("update", Some(pipe), |b| unsafe { self.stream.updateConfiguration_completionHandler(&cfg, Some(b)) })?;
         self.config = c;
-        Ok(true)
+        Ok(refiltered || spec_changed)
     }
 
     /// Waits up to `wait` for a new picture; `Ok(true)` when there is one

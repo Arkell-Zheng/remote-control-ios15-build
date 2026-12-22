@@ -880,16 +880,20 @@ impl Plugin {
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r);
-            if save_res.is_err() {
+            if let Err(e) = save_res {
+                crate::log!("easytier: save room config failed: {e:#}");
                 let mut s = plugin.state.lock().unwrap();
                 s.busy = false;
-                s.status = "插件设置保存失败".into();
+                s.status = format!("插件设置保存失败：{e}");
                 return;
             }
-            if need_install && install(&dir, privileged).await.is_err() {
+            if need_install
+                && let Err(e) = install(&dir, privileged).await
+            {
+                crate::log!("easytier: install failed: {e:#}");
                 let mut s = plugin.state.lock().unwrap();
                 s.busy = false;
-                s.status = "插件下载或校验失败".into();
+                s.status = format!("插件安装失败：{e}");
                 return;
             }
             let mut s = plugin.state.lock().unwrap();
@@ -927,13 +931,14 @@ impl Plugin {
             s.busy = false;
             match r {
                 Ok(()) => plugin.restart(&mut s),
-                Err(_) => {
+                Err(e) => {
+                    let action = if download { "install" } else { "remove" };
+                    crate::log!("easytier: {action} failed: {e:#}");
                     s.status = if download {
-                        "插件下载或校验失败"
+                        format!("插件安装失败：{e}")
                     } else {
-                        "插件删除失败"
-                    }
-                    .into()
+                        format!("插件删除失败：{e}")
+                    };
                 }
             }
         });
