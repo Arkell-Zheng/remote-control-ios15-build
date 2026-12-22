@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, PollSender};
 use tracing::{Instrument, error, info_span, warn};
 
-use super::{RecvInfo, Transmit};
+use super::{RecvInfo, RelayCarrier, Transmit};
 use crate::endpoint::RelayStatus;
 
 mod actor;
@@ -135,6 +135,7 @@ impl RelayTransport {
             let empty_after = dm.datagrams.contents.is_empty();
 
             let dm = RelayRecvDatagram {
+                carrier: dm.carrier,
                 datagrams,
                 src: dm.src,
                 url: dm.url.clone(),
@@ -186,7 +187,7 @@ impl RelayTransport {
             meta_out.ecn = None;
             meta_out.dst_ip = None;
 
-            *recv_info = RecvInfo::from_addr((dm.url, dm.src).into());
+            *recv_info = RecvInfo::from_addr((dm.url, dm.src, dm.carrier).into());
             num_msgs += 1;
         }
 
@@ -299,12 +300,14 @@ impl RelaySender {
         cx: &mut Context,
         dest_url: RelayUrl,
         dest_endpoint: EndpointId,
+        carrier: RelayCarrier,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
         match ready!(self.sender.poll_reserve(cx)) {
             Ok(()) => {
                 let contents = datagrams_from_transmit(transmit);
                 let item = RelaySendItem {
+                    carrier,
                     remote_endpoint: dest_endpoint,
                     url: dest_url.clone(),
                     datagrams: contents,
@@ -410,6 +413,7 @@ mod tests {
                     debug!("Sending {i}");
                     sender
                         .try_send(RelayRecvDatagram {
+                            carrier: RelayCarrier::Ws,
                             url,
                             src: EndpointId::from_bytes(&[0u8; 32]).unwrap(),
                             datagrams: Datagrams::from(&i.to_le_bytes()),
@@ -478,6 +482,7 @@ mod tests {
             for (src, datagrams) in sources.into_iter().zip(messages.iter()) {
                 sender
                     .try_send(RelayRecvDatagram {
+                        carrier: RelayCarrier::Ws,
                         url: url.clone(),
                         src,
                         datagrams: Datagrams {
@@ -489,6 +494,7 @@ mod tests {
                     .unwrap();
                 sender
                     .try_send(RelayRecvDatagram {
+                        carrier: RelayCarrier::Ws,
                         url: url.clone(),
                         src,
                         datagrams: datagrams.clone(),
@@ -510,7 +516,7 @@ mod tests {
                 assert_eq!(metas[i].stride, if i == 0 { 5 } else { 3 });
                 assert_eq!(
                     recv_infos[i].remote(),
-                    &Addr::Relay(url.clone(), sources[i])
+                    &Addr::Relay(url.clone(), sources[i], RelayCarrier::Ws)
                 );
             }
         }
@@ -525,6 +531,7 @@ mod tests {
             for _ in 0..2 {
                 sender
                     .try_send(RelayRecvDatagram {
+                        carrier: RelayCarrier::Ws,
                         url: url.clone(),
                         src,
                         datagrams: Datagrams {
@@ -537,6 +544,7 @@ mod tests {
             }
             sender
                 .try_send(RelayRecvDatagram {
+                    carrier: RelayCarrier::Ws,
                     url: url.clone(),
                     src,
                     datagrams: Datagrams::from(b"usable"),
@@ -564,7 +572,7 @@ mod tests {
             ));
             assert_eq!(&bufs[0][..metas[0].len], b"usable");
             assert_eq!(metas[0].stride, 6);
-            assert_eq!(recv_infos[0].remote(), &Addr::Relay(url, src));
+            assert_eq!(recv_infos[0].remote(), &Addr::Relay(url, src, RelayCarrier::Ws));
             assert!(
                 transport
                     .poll_recv(&mut cx, &mut bufs, &mut metas, &mut recv_infos)

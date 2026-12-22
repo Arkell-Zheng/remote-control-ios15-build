@@ -1632,7 +1632,6 @@ struct InFlightFrame {
     shown_at: i64,
     t_enc: Instant,
     enc_start_qpc: i64,
-    normal: usize,
     refining: bool,
 }
 
@@ -1701,11 +1700,15 @@ fn stream(
             r => r?,
         }};
     }
+    let create_bps = if quirks.dies { start_bps } else { max_bps };
     let (mut enc, mut bridge, (pic_w, pic_h)) = picture_result!(
-        open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444));
+        open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, create_bps, yuv444));
     if !startup.reported { startup.encoder = Some(Instant::now()); }
     let rate_adapter = bridge.encoder_adapter(gpu).unwrap_or(gpu.luid);
     quirks.bind_rate(rate_adapter, &mut enc);
+    if !quirks.dies && start_bps < max_bps {
+        let _ = enc.set_bitrate(start_bps);
+    }
     if !bridge.is_direct() || (!yuv444 && cfg.hevc && enc.format != Codec::Hevc) {
         // HEVC 4:4:4 is only supported on the direct same-adapter hardware path.
         probe = None;
@@ -2087,7 +2090,6 @@ fn stream(
                 shown_at: qpc(),
                 t_enc: Instant::now(),
                 enc_start_qpc: qpc(),
-                normal: (enc.bitrate as usize / 8 / fps as usize).max(1),
                 refining: false,
             });
             let res = bridge.poll_output(&mut enc, ENCODE_TIMEOUT);
@@ -2116,7 +2118,7 @@ fn stream(
                 continue;
             }
             let expensive = enc.rekeys_on_rate_change || quirks.rekeys || quirks.dies;
-            let Plan::Encode { chosen, normal } = tx.plan(enc.bitrate) else {
+            let Plan::Encode { chosen } = tx.plan() else {
                 // Pace to the next frame slot so we don't spin-call tx.plan() while
                 // the send buffer drains. A real screen update stays pending: it
                 // may be the last one before the screen goes still.
@@ -2263,7 +2265,7 @@ fn stream(
                 ENCODE_TIMEOUT,
             );
             pic_slots.after_encode(encode_idx);
-            let meta = InFlightFrame { shown_at, t_enc, enc_start_qpc, normal, refining };
+            let meta = InFlightFrame { shown_at, t_enc, enc_start_qpc, refining };
             (res, meta)
         };
         let r = match enc_res {
@@ -2443,12 +2445,17 @@ fn stream(
         }
         let hevc = enc.format == Codec::Hevc;
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
-        if e.data.is_empty() { continue; }
+        if e.data.is_empty() {
+            if e.key {
+                sh.want_key.store(true, Ordering::Release);
+            }
+            continue;
+        }
         if announce_444 {
             let _ = info.send(info_msg(&enc, can444, max_bps));
             announce_444 = false;
         }
-        let outcome = tx.submit(generation, hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
+        let outcome = tx.submit(generation, hdr, &e.data, budget, host_us, encode_us);
         let Some(f) = recovery.submitted(outcome) else { continue; };
         if !startup.reported { startup.report(Some(Instant::now())); }
         if let Some(p) = &probe && !p.started.load(Ordering::Acquire) { p.start(gpu)?; }

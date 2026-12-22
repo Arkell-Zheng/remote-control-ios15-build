@@ -104,7 +104,9 @@ Tap ⌨ on the capsule or tap with three fingers to open the draggable floating 
 - **Customizable shortcuts & width**: in Control Center → **Customize Keyboard Shortcuts**, long-press to reorder keys and adjust landscape bar width.
 - **`Ctrl` / `Alt` / `Shift` / `Win`**: tap once (light blue) to apply to the next key only, e.g. `Ctrl` then `C`. Double-tap (solid blue) to keep it held; tap again to release.
 
-## 8. External mouse and Xbox gamepad
+## 8. External keyboard, mouse, and Xbox gamepad
 
-- **Bluetooth / USB mouse**: plug in or pair to control the remote PC directly (native pointer capture may vary on some OEM ROMs).
+- **Bluetooth / USB keyboard & game mouse**: plug in or pair to control the remote PC directly with the native desktop cursor. 3D camera capture and in-game menus **switch automatically** by default (native pointer capture may vary on some OEM ROMs):
+  - **If the camera won't turn**: toggle **Game Mouse** in Control Center or press `Ctrl+Alt+Shift+G` to lock the pointer manually.
+  - **Hardware `Esc` key**: tap to send `Esc` to the remote PC (open menus / cancel); **hold for 1 second** to force-release the pointer.
 - **Bluetooth / wired & virtual gamepad**: supports up to 4 Xbox 360 gamepad slots with rumble feedback (installs ViGEmBus on the Windows host on demand). Without a physical controller, tap the gamepad button on the capsule to toggle the customizable on-screen virtual gamepad, with layout/size/haptics controls and local try-out mode in Control Center.

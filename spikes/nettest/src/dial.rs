@@ -12,9 +12,8 @@ use bytes::Bytes;
 use clap::Args;
 use iroh::{EndpointId, RelayUrl, SecretKey, endpoint::Connection};
 use rc_stream::{
-    fec::encode_frame,
-    pacer,
-    rate::{RateConfig, RateController},
+    fec::{FrameEncoder, ShardLayout},
+    ledger::{ByteLedger, DeliverySample},
     wire::{Ack, Report, T_ACK, T_REPORT},
 };
 
@@ -22,10 +21,6 @@ use crate::{Cc, DEFAULT_RELAY_URL, INPUT_MSG, REPORT_EVERY, Shared, elapsed_ms};
 
 /// A frame not acked within this time counts as failed.
 const FRAME_TIMEOUT: Duration = Duration::from_millis(500);
-/// Gap between paced batches.
-const PACE_GAP: Duration = Duration::from_millis(1);
-/// Parity shards added even to one-datagram frames when FEC is on.
-const MIN_PARITY: u16 = 2;
 
 /// What to do with the next frame while earlier ones are still queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,18 +69,9 @@ pub struct DialArgs {
     /// Highest (and starting) video bitrate.
     #[arg(long, default_value_t = 20.0)]
     mbps: f64,
-    /// Lowest bitrate the controller may pick.
-    #[arg(long, default_value_t = 2.0)]
-    min_mbps: f64,
     /// Always send at --mbps instead of following delay and loss.
     #[arg(long)]
     fixed_rate: bool,
-    /// Parity shards as a percentage of data shards, or "auto" to follow measured loss.
-    #[arg(long, default_value = "auto")]
-    fec: String,
-    /// Spread each frame's datagrams over this fraction of the frame interval (0 = one burst).
-    #[arg(long, default_value_t = 0.25)]
-    pace: f64,
     #[arg(long, value_enum, default_value = "bbr")]
     cc: Cc,
     /// Allow this many times the congestion controller's window in flight.
@@ -178,7 +164,11 @@ struct State {
     in_flight: HashMap<u32, (Instant, u64)>,
     min_rtt: f64,
     interval_ms: f64,
-    rc: RateController,
+    ledger: ByteLedger,
+    target_bps: u64,
+    sent_shard_bytes: u64,
+    offered_frames: u64,
+    repaired_on_time: u64,
     sec: Bucket,
 }
 
@@ -195,21 +185,12 @@ fn ratio(a: u64, b: u64) -> f64 {
     if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 }
 }
 
-/// How the sender picks parity: a fixed percentage or following measured loss.
-#[derive(Clone, Copy)]
-enum Fec {
-    Auto,
-    Fixed(u32),
-}
-
 struct Sender {
     conn: Connection,
     st: Shared<State>,
     fps: u32,
     max_frame: usize,
     fixed_rate: Option<f64>,
-    fec: Fec,
-    pace: f64,
     send_buffer: usize,
     skip: bool,
     budget: Budget,
@@ -217,10 +198,6 @@ struct Sender {
 }
 
 pub async fn run(a: DialArgs) -> Result<()> {
-    let fec = match a.fec.as_str() {
-        "auto" => Fec::Auto,
-        n => Fec::Fixed(n.parse().map_err(|_| anyhow!("--fec takes a number or \"auto\""))?),
-    };
     let max_frame = (a.mbps * 1e6 / 8.0 / a.fps as f64) as usize;
     let send_buffer = match a.send_buffer_kb {
         0 => ((max_frame as f64 * (a.queue_limit + 0.5)) as usize).max(64 * 1024),
@@ -242,15 +219,20 @@ pub async fn run(a: DialArgs) -> Result<()> {
 
     let t0 = Instant::now();
     let interval = Duration::from_secs_f64(1.0 / a.fps as f64);
+    let max_bps = (a.mbps * 1e6) as u64;
     let st: Shared<State> = Arc::new(Mutex::new(State {
         in_flight: HashMap::new(),
         min_rtt: f64::INFINITY,
         interval_ms: interval.as_secs_f64() * 1000.0,
-        rc: RateController::new(RateConfig::new(a.min_mbps * 1e6, a.mbps * 1e6), t0),
+        ledger: ByteLedger::new(0, max_bps, t0, FRAME_TIMEOUT),
+        target_bps: max_bps,
+        sent_shard_bytes: 0,
+        offered_frames: 0,
+        repaired_on_time: 0,
         sec: Bucket::default(),
     }));
     spawn_feedback_reader(conn.clone(), st.clone());
-    spawn_controller(conn.clone(), st.clone(), !a.fixed_rate);
+    spawn_controller(conn.clone(), st.clone(), cc_stats.clone(), max_bps, !a.fixed_rate);
     spawn_input(conn.clone(), st.clone(), t0).await?;
     let sender = Sender {
         conn: conn.clone(),
@@ -258,8 +240,6 @@ pub async fn run(a: DialArgs) -> Result<()> {
         fps: a.fps,
         max_frame,
         fixed_rate: a.fixed_rate.then_some(a.mbps * 1e6),
-        fec,
-        pace: a.pace.clamp(0.0, 0.95),
         send_buffer,
         skip: !a.no_skip,
         budget: Budget { queue_limit: a.queue_limit.max(1.0), min_share: a.min_frame.clamp(0.05, 1.0) },
@@ -348,12 +328,10 @@ fn print_summary(
     let lost_shards = all.shards_expected - all.shards_received.min(all.shards_expected);
     println!("\n== summary ==");
     println!(
-        "target            up to {:.1} Mbps, {} fps, {} s, fec {}, pace {}, cc {:?}, window gain {}, queue limit {} frames, min frame {}{}{}",
+        "target            up to {:.1} Mbps, {} fps, {} s, cc {:?}, window gain {}, queue limit {} frames, min frame {}{}{}",
         a.mbps,
         a.fps,
         a.seconds,
-        a.fec,
-        a.pace,
         a.cc,
         a.window_gain,
         a.queue_limit,
@@ -392,12 +370,12 @@ fn print_summary(
 }
 
 impl Sender {
-    /// Simulated encoder output: one frame per tick at the controller's bitrate,
-    /// cut into shards with parity and paced over part of the frame interval.
+    /// Simulated encoder output: one frame per tick at the ledger's bitrate,
+    /// cut into shards with parity and handed to native QUIC pacing.
     async fn run(self) {
         let interval = Duration::from_secs_f64(1.0 / self.fps as f64);
-        let spread = interval.mul_f64(self.pace);
         let payload = vec![0u8; self.max_frame];
+        let mut encoder = FrameEncoder::new();
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let t0 = Instant::now();
@@ -405,17 +383,14 @@ impl Sender {
         while t0.elapsed() < self.dur && self.conn.close_reason().is_none() {
             tick.tick().await;
             let Some(max) = self.conn.max_datagram_size() else { break };
-            let (bits, parity_pct) = {
+            let mtu = max.min(1400);
+            let now = Instant::now();
+            let bits = {
                 let s = self.st.lock().unwrap();
-                let bits = self.fixed_rate.unwrap_or_else(|| s.rc.bitrate());
-                let p = match self.fec {
-                    Fec::Auto => s.rc.fec_pct(),
-                    Fec::Fixed(p) => p,
-                };
-                (bits, p)
+                self.fixed_rate.unwrap_or(s.target_bps as f64)
             };
             let normal = ((bits / 8.0 / self.fps as f64) as usize).clamp(1, self.max_frame);
-            self.st.lock().unwrap().rc.on_frame_offered(normal as u64);
+            self.st.lock().unwrap().offered_frames += 1;
             let mut bytes = normal;
             if self.skip {
                 // A real encoder would be asked for a smaller frame, or none at all:
@@ -424,38 +399,57 @@ impl Sender {
                 let queued = self.send_buffer.saturating_sub(self.conn.datagram_send_buffer_space());
                 match self.budget.decide(normal, queued) {
                     Frame::Skip => {
-                        let mut s = self.st.lock().unwrap();
-                        s.sec.skipped += 1;
-                        s.rc.on_backlog();
+                        self.st.lock().unwrap().sec.skipped += 1;
                         continue;
                     }
                     Frame::Send(n) if n < normal => {
                         bytes = n;
-                        let mut s = self.st.lock().unwrap();
-                        s.sec.shrunk += 1;
-                        s.rc.on_backlog();
+                        self.st.lock().unwrap().sec.shrunk += 1;
                     }
                     Frame::Send(_) => {}
                 }
             }
-            let packets = encode_frame(frame, &payload[..bytes], max.min(1400), parity_pct, MIN_PARITY);
+            let (layout, mut committed) = if self.fixed_rate.is_some() {
+                (ShardLayout::new(bytes, mtu), None)
+            } else {
+                let mut s = self.st.lock().unwrap();
+                let Some(grant) = s.ledger.frame_grant(now, interval, 0, 0, 1) else {
+                    s.sec.skipped += 1;
+                    continue;
+                };
+                bytes = bytes.min(grant.payload_bytes).clamp(1, self.max_frame);
+                let data = ShardLayout::new(bytes, mtu);
+                let Some(cf) = s.ledger.commit_frame(now, grant, data, bytes) else {
+                    continue;
+                };
+                (cf.layout(), Some(cf))
+            };
+            let encoded = encoder.encode_frame_parts_with_layout(frame, 0, &[], &payload[..bytes], layout);
+            let parity_pct = if layout.data_shards() == 0 {
+                0
+            } else {
+                (layout.parity_shards() * 100 / layout.data_shards()) as u64
+            };
             {
                 let mut s = self.st.lock().unwrap();
-                s.in_flight.insert(frame, (Instant::now(), bytes as u64));
+                s.in_flight.insert(frame, (now, bytes as u64));
                 s.sec.sent += 1;
                 s.sec.target_bits += bits;
-                s.sec.parity_pct += parity_pct as u64;
+                s.sec.parity_pct += parity_pct;
                 s.sec.size_pct += (bytes * 100 / normal) as u64;
             }
-            let plan = pacer::plan(packets.len(), spread, PACE_GAP);
-            let start = tokio::time::Instant::now();
-            let mut pkts = packets.into_iter().map(Bytes::from);
-            for (off, n) in plan {
-                if !off.is_zero() {
-                    tokio::time::sleep_until(start + off).await;
+            let mut sent_count = 0usize;
+            for p in encoded.iter() {
+                if self.conn.send_datagram(Bytes::copy_from_slice(p)).is_ok() {
+                    sent_count += 1;
                 }
-                for p in pkts.by_ref().take(n) {
-                    let _ = self.conn.send_datagram(p);
+            }
+            {
+                let mut s = self.st.lock().unwrap();
+                s.sent_shard_bytes += (sent_count * layout.datagram_size()) as u64;
+                if let Some(mut cf) = committed.take() {
+                    s.ledger.shards_sent(now, &mut cf, sent_count);
+                    s.ledger.discard_unsent(cf);
                 }
             }
             frame = frame.wrapping_add(1);
@@ -479,16 +473,23 @@ fn spawn_feedback_reader(conn: Connection, st: Shared<State>) {
                     }
                     if ack.recovered {
                         s.sec.recovered += 1;
+                        s.repaired_on_time += 1;
                     }
                     s.sec.frame_rtt.push(rtt);
                     s.sec.acked_bytes += bytes;
-                    s.rc.on_frame_acked(rtt, bytes);
                 }
                 Some(&T_REPORT) => {
                     let Some(r) = Report::parse(&d) else { continue };
                     s.sec.shards_expected += r.shards_expected as u64;
                     s.sec.shards_received += r.shards_received as u64;
-                    s.rc.on_report(&r);
+                    let sample = DeliverySample {
+                        at: Instant::now(),
+                        report: r,
+                        sent_shard_bytes: s.sent_shard_bytes,
+                        offered_frames: s.offered_frames,
+                        repaired_on_time: s.repaired_on_time,
+                    };
+                    s.ledger.observe(sample);
                 }
                 _ => {}
             }
@@ -496,29 +497,29 @@ fn spawn_feedback_reader(conn: Connection, st: Shared<State>) {
     });
 }
 
-/// Every 100 ms: time out unacked frames and let the controller pick a new bitrate.
-fn spawn_controller(conn: Connection, st: Shared<State>, adaptive: bool) {
+/// Every 100 ms: time out unacked frames and feed the native pacing estimate to the ledger.
+fn spawn_controller(
+    conn: Connection,
+    st: Shared<State>,
+    cc_stats: Arc<crate::cc::CcStats>,
+    max_bps: u64,
+    adaptive: bool,
+) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(REPORT_EVERY);
-        let mut last_path = "";
         while conn.close_reason().is_none() {
             tick.tick().await;
-            let (k, _, _) = crate::selected_path(&conn);
             let now = Instant::now();
             let mut s = st.lock().unwrap();
             let before = s.in_flight.len();
             s.in_flight.retain(|_, (at, _)| now.duration_since(*at) < FRAME_TIMEOUT);
             let failed = before - s.in_flight.len();
             s.sec.failed += failed as u64;
-            for _ in 0..failed {
-                s.rc.on_frame_failed();
-            }
-            if k != last_path {
-                s.rc.new_path();
-                last_path = k;
-            }
             if adaptive {
-                s.rc.update(now);
+                let cc_bps = cc_stats.pacing_rate.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(8);
+                let bps = if cc_bps > 0 { cc_bps.min(max_bps) } else { max_bps };
+                s.target_bps = bps;
+                s.ledger.set_path(0, bps, now);
             }
         }
     });

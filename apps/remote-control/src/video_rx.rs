@@ -16,6 +16,10 @@ use crate::proto::Msg;
 pub struct RxCounters {
     pub frames: u64,
     pub bytes: u64,
+    /// Video shard bytes entering assembly (excludes audio/probe/keepalives).
+    pub rx_shard_bytes: u64,
+    /// Non-empty reordered pictures handed to the decode queue.
+    pub ready_frames: u64,
     pub recovered: u64,
     pub key_requests: u64,
     pub lost: u64,
@@ -141,33 +145,45 @@ pub fn run(
     frames: Arc<FrameQueue>,
     first_video: Arc<AtomicBool>,
     ctrl: mpsc::UnboundedSender<Msg>,
+    rx_events: Option<mpsc::UnboundedReceiver<video_rx::RxEvent>>,
     counters: Arc<Mutex<RxCounters>>,
     sim: Option<crate::lossim::LossSim>,
     audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
+    referee: Option<mpsc::UnboundedSender<rc_net::referee::DeliverySnapshot>>,
 ) -> impl Future<Output = ()> {
     let generation = frames.reset_generation();
-    run_reader(conn, frames, generation, first_video, ctrl, counters, sim, audio)
+    run_reader(conn, frames, generation, first_video, ctrl, rx_events, counters, sim, audio, referee)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_reader(
     conn: Connection,
     frames: Arc<FrameQueue>,
     generation: u64,
     first_video: Arc<AtomicBool>,
     ctrl: mpsc::UnboundedSender<Msg>,
+    rx_events: Option<mpsc::UnboundedReceiver<video_rx::RxEvent>>,
     counters: Arc<Mutex<RxCounters>>,
     mut sim: Option<crate::lossim::LossSim>,
     audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
+    referee: Option<mpsc::UnboundedSender<rc_net::referee::DeliverySnapshot>>,
 ) {
     let mut last_first: Option<u32> = None;
     let mut first = Some(first_video);
     video_rx::run(
         conn,
         ctrl,
+        rx_events,
         |f| {
+            let non_empty = !f.data.is_empty();
             let result = frames.push_inner(Some(generation), f);
-            if matches!(result, FramePush::Queued) && let Some(flag) = first.take() {
-                flag.store(true, Ordering::Relaxed);
+            if matches!(result, FramePush::Queued) {
+                if non_empty {
+                    counters.lock().unwrap().ready_frames += 1;
+                }
+                if let Some(flag) = first.take() {
+                    flag.store(true, Ordering::Relaxed);
+                }
             }
             result
         },
@@ -184,10 +200,11 @@ async fn run_reader(
             drop
         },
         |sample| match sample {
-            Sample::Shard(h) => {
-                if h.index == 0 || h.index == h.data {
+            Sample::Shard(h, len) => {
+                {
                     let mut k = counters.lock().unwrap();
-                    if h.data >= k.largest {
+                    k.rx_shard_bytes += len as u64;
+                    if (h.index == 0 || h.index == h.data) && h.data >= k.largest {
                         k.largest = h.data;
                         k.fec_pct = h.parity as u32 * 100 / h.data.max(1) as u32;
                     }
@@ -216,13 +233,35 @@ async fn run_reader(
             Sample::Loss { missing: Some(f), asked: true } => crate::log!("video: frame {f} lost, asking for a key frame"),
             Sample::Loss { missing: Some(f), asked: false } => crate::log!("video: frame {f} lost, key frame asked for shortly before"),
             Sample::Loss { missing: None, .. } => crate::log!("video: asking for a key frame again"),
-            Sample::Report { key_requests, lost, resend_asked, resend_saved, failed } => {
-                let mut k = counters.lock().unwrap();
-                k.key_requests += key_requests;
-                k.lost += lost;
-                k.resend_asked += resend_asked;
-                k.resend_saved += resend_saved;
-                k.failed += failed as u64;
+            Sample::Report {
+                key_requests,
+                lost,
+                resend_asked,
+                resend_saved,
+                failed,
+                path_epoch,
+                rx_bytes_delta,
+                span,
+            } => {
+                {
+                    let mut k = counters.lock().unwrap();
+                    k.key_requests += key_requests;
+                    k.lost += lost;
+                    k.resend_asked += resend_asked;
+                    k.resend_saved += resend_saved;
+                    k.failed += failed as u64;
+                }
+                if let Some(ref_tx) = &referee {
+                    let _ = ref_tx.send(rc_net::referee::DeliverySnapshot {
+                        path_epoch: path_epoch as u32,
+                        offered_bytes: rx_bytes_delta,
+                        rx_bytes: rx_bytes_delta,
+                        valid_frames: 0,
+                        offered_frames: 0,
+                        span,
+                        control_ok: true,
+                    });
+                }
             }
         },
     ).await;
@@ -235,6 +274,7 @@ mod tests {
 
     fn mk_frame(frame: u32, key: bool) -> Delivered {
         Delivered {
+            epoch: 0,
             header: FrameHeader {
                 key,
                 hevc: false,

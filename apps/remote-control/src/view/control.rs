@@ -162,10 +162,24 @@ pub(super) fn spawn_ctrl_read(
                         s.max_kbps as f64 / 1000.0,
                         if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
                     );
+                    sh.max_bps.store(u64::from(s.max_kbps).saturating_mul(1000), Ordering::Relaxed);
                     crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
-                Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
+                Msg::Stats(s) => {
+                    let max_bps = sh.max_bps.load(Ordering::Relaxed);
+                    let demand = rc_net::referee::effective_demanded_bps(
+                        s.kbps,
+                        s.rate_kbps,
+                        s.skipped_pm,
+                        max_bps,
+                    );
+                    sh.demanded_bps.store(demand, Ordering::Relaxed);
+                    *sh.host.lock().unwrap() = Some(s);
+                }
+                Msg::PathEpochAck { epoch, ok } => {
+                    let _ = sh.path_ack_tx.send((epoch, ok));
+                }
                 Msg::Waiting => {
                     sh.waiting.store(true, Ordering::SeqCst);
                     sh.startup.saw_waiting.store(true, Ordering::Relaxed);
@@ -376,15 +390,32 @@ pub(super) fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
     InputCoalescer(WheelPolicy::SameDirectionChecked).compact(batch);
 }
 
-/// Drains `ctrl_rx` on stream reconnect, dropping any stale queued input events
-/// while keeping non-input control messages in order.
+/// Per-connection session-ephemeral control messages that must never leak onto a new QUIC connection.
+fn is_connection_ephemeral_msg(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::NeedKey { .. }
+            | Msg::KeyReady { .. }
+            | Msg::PathEpoch { .. }
+            | Msg::PathEpochAck { .. }
+            | Msg::Ping { .. }
+            | Msg::Pong { .. }
+    )
+}
+
+/// Drains `ctrl_rx`, dropping stale queued input events and per-connection epoch/ping
+/// messages while keeping persistent control messages in order. Connection-bound
+/// `NeedKey`/`KeyReady` messages travel on a dedicated per-connection channel.
 pub(super) fn drain_stale_inputs_for_reconnect(
     ctrl_rx: &mut mpsc::UnboundedReceiver<StampedMsg>,
     kept: &mut Vec<StampedMsg>,
 ) {
     kept.clear();
     while let Ok(item) = ctrl_rx.try_recv() {
-        if item.tick_ms.is_none() && !is_input_msg(&item.msg) {
+        if item.tick_ms.is_none()
+            && !is_input_msg(&item.msg)
+            && !is_connection_ephemeral_msg(&item.msg)
+        {
             kept.push(item);
         }
     }
@@ -555,10 +586,10 @@ mod tests {
             &mut wire,
             vec![
                 StampedMsg::plain(Msg::Ping { t_us: 42 }),
-                StampedMsg::plain(Msg::RequestKeyframe),
+                StampedMsg::plain(Msg::NeedKey { epoch: 1 }),
             ],
         );
-        assert_eq!(decode_wire(&wire), vec![Msg::Ping { t_us: 42 }, Msg::RequestKeyframe]);
+        assert_eq!(decode_wire(&wire), vec![Msg::Ping { t_us: 42 }, Msg::NeedKey { epoch: 1 }]);
     }
 
     #[test]
@@ -570,7 +601,9 @@ mod tests {
         ctrl.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl.send(Msg::LockKeys { mask: 2 }).unwrap();
-        ctrl.send(Msg::RequestKeyframe).unwrap();
+        ctrl.send(Msg::NeedKey { epoch: 5 }).unwrap();
+        ctrl.send(Msg::KeyReady { epoch: 5, frame: 10 }).unwrap();
+        ctrl.send(Msg::PathEpoch { epoch: 3, path_id: 2 }).unwrap();
         ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
         ctrl.send(Msg::ReleaseAll).unwrap();
 
@@ -580,7 +613,7 @@ mod tests {
             assert_eq!(s.tick_ms, None);
             s.msg
         }).collect();
-        assert_eq!(msgs, vec![Msg::Throttle { fps: 5 }, Msg::RequestKeyframe, Msg::ReleaseAll]);
+        assert_eq!(msgs, vec![Msg::Throttle { fps: 5 }, Msg::ReleaseAll]);
 
         // Verify stamping directly on a fresh send.
         ctrl.send(Msg::Key { scan: 0x20, down: false }).unwrap();

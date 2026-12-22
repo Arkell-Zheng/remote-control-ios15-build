@@ -604,6 +604,8 @@ data class RcUiState(
     val appLanguage: AppLanguage = AppLanguage.System,
     val feedbackPrefs: FeedbackPrefs = FeedbackPrefs(),
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
+    /** Active default-route VPN detected (excludes subnet-only virtual LANs like EasyTier/Tailscale). */
+    val proxyVpnActive: Boolean = false,
 ) {
     val dpiMonitor: MonitorInfo?
         get() = monitors.getOrNull(currentMonitorIndex)?.takeIf {

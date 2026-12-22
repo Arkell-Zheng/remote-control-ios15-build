@@ -624,15 +624,15 @@ pub(crate) struct ViewerSource {
 }
 
 #[cfg(windows)]
-fn viewer_cacheable(confirmed: bool, relay_only: bool, pacing: f64) -> bool {
-    confirmed && !relay_only && pacing == crate::view::DEFAULT_FLOOR_PACING
+fn viewer_cacheable(confirmed: bool, relay_only: bool) -> bool {
+    confirmed && !relay_only
 }
 
 #[cfg(windows)]
 impl ViewerSource {
-    pub(crate) async fn open(&self, policy: net::Relays, primary: Vec<iroh::RelayUrl>, relay_only: bool, pacing: f64, confirmed: bool) -> Result<OutboundEndpoint> {
+    pub(crate) async fn open(&self, policy: net::Relays, primary: Vec<iroh::RelayUrl>, relay_only: bool, confirmed: bool) -> Result<OutboundEndpoint> {
         let key = WarmKey { device: self.device, policy, primary };
-        self.sh.outbound(key, !relay_only, pacing, viewer_cacheable(confirmed, relay_only, pacing)).await
+        self.sh.outbound(key, !relay_only, viewer_cacheable(confirmed, relay_only)).await
     }
 
     pub(crate) async fn plan(&self, peer: EndpointId) -> Result<crate::view::DialPlan> {
@@ -891,10 +891,10 @@ mod admin_reply_tests {
         assert!(!plan.cacheable());
         plan.via = vec!["https://peer.example.invalid/".parse()?];
         assert!(plan.cacheable()); // peer-only self-hosted relay
-        for (confirmed, relay_only, pacing) in [(false,false,4.0),(true,true,4.0),(true,false,2.5)] {
-            assert!(!viewer_cacheable(confirmed, relay_only, pacing));
+        for (confirmed, relay_only) in [(false, false), (true, true)] {
+            assert!(!viewer_cacheable(confirmed, relay_only));
         }
-        assert!(viewer_cacheable(true, false, 4.0));
+        assert!(viewer_cacheable(true, false));
         Ok(())
     }
 
@@ -1036,11 +1036,11 @@ impl Sh {
     }
 
     /// The cache owns the bind runtime. A viewer runtime is free to stop at window close.
-    async fn outbound(self: &Arc<Self>, key: WarmKey, ip: bool, pacing: f64, reusable: bool) -> Result<OutboundEndpoint> {
+    async fn outbound(self: &Arc<Self>, key: WarmKey, ip: bool, reusable: bool) -> Result<OutboundEndpoint> {
         let sign = |id| self.request_async(format!("proof\t{id}"));
         let bind = |secret, signed, primary| async move {
             self.rt.spawn(crate::session_log::task(async move {
-                net::viewer_endpoint(secret, &signed, ip, Some(pacing), Some(primary)).await
+                net::viewer_endpoint(secret, &signed, ip, Some(primary)).await
             })).await?
         };
         if !reusable {
@@ -1063,7 +1063,7 @@ impl Sh {
         let key = WarmKey { device, policy, primary: snap_primary_relays(snap) };
         let sh = self.clone();
         self.rt.spawn(async move {
-            if let Err(e) = sh.outbound(key, true, crate::view::DEFAULT_FLOOR_PACING, true).await {
+            if let Err(e) = sh.outbound(key, true, true).await {
                 log!("lobby: warm outbound pre-warm skipped: {e:#}");
             }
         });
@@ -1097,7 +1097,7 @@ impl Sh {
         let plan = self.request_async(format!("dial\t{peer}")).await?;
         let plan = crate::view::DialPlan::from_node(&plan)?;
         let key = WarmKey { device, policy: plan.policy(), primary };
-        let link = self.outbound(key, true, crate::view::DEFAULT_FLOOR_PACING, self.confirms(&plan, device)).await?;
+        let link = self.outbound(key, true, self.confirms(&plan, device)).await?;
         let result = net::connect_with_fallback(
             &link.endpoint, peer, &plan.addrs, &plan.via, &[], rc_proto::files::FILES_ALPN, Duration::from_secs(15), || None,
         ).await;

@@ -1321,7 +1321,7 @@ impl Engine {
         self.inner.audio_runtime.set_away(false);
         if was_background && let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::Throttle { fps: 0 });
-            s.send(Msg::RequestKeyframe);
+            s.send(Msg::NeedKey { epoch: 0 });
         }
         self.rt.spawn(refresh_network(self.inner.clone(), true));
     }
@@ -2286,7 +2286,7 @@ impl Engine {
 
     pub fn request_keyframe(&self) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::RequestKeyframe);
+            s.send(Msg::NeedKey { epoch: 0 });
         }
     }
 

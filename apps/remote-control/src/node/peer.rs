@@ -741,10 +741,9 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
         let ep = ep.clone();
         tokio::spawn(async move {
             let from = sh.incoming_from(&incoming.remote_addr());
-            let floor = crate::cc::Floor::new();
             let server_cfg = ep
                 .create_server_config_builder(net::node_protocols())
-                .set_transport_config(net::meet_transport_config_with_floor(floor.clone()))
+                .set_transport_config(net::meet_transport_config())
                 .build();
             let accepting = match incoming.accept_with(Arc::new(server_cfg)) {
                 Ok(a) => a,
@@ -758,7 +757,7 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
                 serve_meet(sh, conn).await;
             } else if conn.alpn() == proto::ALPN {
                 #[cfg(feature = "desktop")]
-                super::hosting::serve_desktop(sh, conn, floor).await;
+                super::hosting::serve_desktop(sh, ep, conn).await;
                 #[cfg(not(feature = "desktop"))]
                 conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"headless host");
             } else if conn.alpn() == term::ALPN {

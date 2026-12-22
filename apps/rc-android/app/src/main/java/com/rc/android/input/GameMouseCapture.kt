@@ -20,7 +20,6 @@ class GameMouseCapture(private val vm: RcViewModel) {
     var granted by mutableStateOf(false)
         private set
     private var onDenied: (() -> Unit)? = null
-    private var returningToAbsolute = false
     private val motion = MouseDeltas(vm::sendMouseDelta)
     private val autoPolicy = AutoGameMousePolicy()
     internal val absoluteFallback get() = autoPolicy.suppressed
@@ -55,20 +54,19 @@ class GameMouseCapture(private val vm: RcViewModel) {
         }
     }
 
-    fun syncRemote(remoteActive: Boolean, externalMouseActive: Boolean, available: Boolean) {
-        when (autoPolicy.sync(remoteActive, externalMouseActive, available, armed)) {
+    fun syncRemote(
+        remoteActive: Boolean,
+        externalMouseActive: Boolean,
+        available: Boolean,
+        cursorVisible: Boolean = true,
+    ) {
+        when (autoPolicy.sync(remoteActive, externalMouseActive, available, armed, cursorVisible)) {
             AutoGameMouseAction.START_AUTO -> startCapture(manual = false) {
                 // Android declined. Keep absolute input usable; do not request again on this host hint.
                 autoPolicy.onManualRelease(vm.ui.value.remoteRelativeMouse)
             }
-            AutoGameMouseAction.STOP_AUTO -> {
-                val view = target
-                if (granted && view?.hasPointerCapture() == true) {
-                    // Keep receiving physical button-up events until Android actually gives capture back.
-                    returningToAbsolute = true
-                    view.releasePointerCapture()
-                } else finishCapture(keepButtons = true)
-            }
+            AutoGameMouseAction.STOP_AUTO -> finishCapture(keepButtons = true)
+            AutoGameMouseAction.PAUSE_MANUAL -> finishCapture(keepButtons = true, keepManual = true)
             AutoGameMouseAction.NONE -> Unit
         }
     }
@@ -93,7 +91,7 @@ class GameMouseCapture(private val vm: RcViewModel) {
         }
         // The same button tracker serves ordinary and captured input. In particular, keep
         // the physical right button held when its press is what made the host enter mouselook.
-        if (manual) autoPolicy.onManualStart()
+        if (manual) autoPolicy.onManualStart(state.remoteRelativeMouse)
         target = view
         onDenied = unavailable
         view.onFocusChangeListener = View.OnFocusChangeListener { _, focused -> if (!focused) releaseTransient() }
@@ -111,10 +109,11 @@ class GameMouseCapture(private val vm: RcViewModel) {
                 target?.removeCallbacks(releaseIfDenied)
             }
             CaptureNotice.REJECT -> {
+                autoPolicy.onManualRelease(vm.ui.value.remoteRelativeMouse)
                 releaseTransient()
                 decor.releasePointerCapture()
             }
-            CaptureNotice.LOSS -> if (returningToAbsolute) finishCapture(keepButtons = true) else releaseByUser()
+            CaptureNotice.LOSS -> releaseByUser()
             CaptureNotice.IGNORE -> Unit
         }
     }
@@ -131,12 +130,11 @@ class GameMouseCapture(private val vm: RcViewModel) {
 
     fun releaseTransient() = finishCapture(keepButtons = false)
 
-    private fun finishCapture(keepButtons: Boolean) {
-        autoPolicy.onSystemRelease()
+    private fun finishCapture(keepButtons: Boolean, keepManual: Boolean = false) {
+        if (!keepManual) autoPolicy.onSystemRelease()
         val view = target ?: return
         target = null
         granted = false
-        returningToAbsolute = false
         onDenied = null
         view.removeCallbacks(releaseIfDenied)
         view.onFocusChangeListener = null
@@ -144,6 +142,7 @@ class GameMouseCapture(private val vm: RcViewModel) {
         view.releasePointerCapture()
         view.clearCaptureFocus()
         motion.reset()
+        vm.hideHostCursor()
         if (!keepButtons) vm.externalMouseState.releaseAll(vm::sendMouseButton)
     }
 
@@ -166,7 +165,6 @@ class GameMouseCapture(private val vm: RcViewModel) {
         if (!relative && !e.isFromSource(InputDevice.SOURCE_MOUSE)) return false
         when (e.actionMasked) {
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
-                if (returningToAbsolute) return true
                 val ax = if (relative) MotionEvent.AXIS_X else MotionEvent.AXIS_RELATIVE_X
                 val ay = if (relative) MotionEvent.AXIS_Y else MotionEvent.AXIS_RELATIVE_Y
                 var dx = e.getAxisValue(ax)
@@ -255,6 +253,7 @@ internal enum class AutoGameMouseAction {
     NONE,
     START_AUTO,
     STOP_AUTO,
+    PAUSE_MANUAL,
 }
 
 internal class AutoGameMousePolicy {
@@ -262,24 +261,29 @@ internal class AutoGameMousePolicy {
         private set
     var manual by mutableStateOf(false)
         private set
+    private var manualSawHidden by mutableStateOf(false)
 
     fun reset() {
         suppressed = false
         manual = false
+        manualSawHidden = false
     }
 
-    fun onManualStart() {
+    fun onManualStart(remoteActive: Boolean = false) {
         suppressed = false
-        manual = true
+        manual = !remoteActive
+        manualSawHidden = false
     }
 
     fun onManualRelease(remoteActive: Boolean) {
         if (remoteActive) suppressed = true
         manual = false
+        manualSawHidden = false
     }
 
     fun onSystemRelease() {
         manual = false
+        manualSawHidden = false
     }
 
     fun sync(
@@ -287,17 +291,42 @@ internal class AutoGameMousePolicy {
         externalMouseActive: Boolean,
         available: Boolean,
         armed: Boolean,
+        cursorVisible: Boolean = true,
     ): AutoGameMouseAction {
         if (!remoteActive) {
             suppressed = false
-            return if (armed && !manual) AutoGameMouseAction.STOP_AUTO else AutoGameMouseAction.NONE
+            if (manual) {
+                if (!cursorVisible) {
+                    manualSawHidden = true
+                    return if (!armed && externalMouseActive && available) {
+                        AutoGameMouseAction.START_AUTO
+                    } else {
+                        AutoGameMouseAction.NONE
+                    }
+                }
+                return if (manualSawHidden && armed) {
+                    AutoGameMouseAction.PAUSE_MANUAL
+                } else {
+                    AutoGameMouseAction.NONE
+                }
+            }
+            return if (armed) AutoGameMouseAction.STOP_AUTO else AutoGameMouseAction.NONE
         }
         if (armed) return AutoGameMouseAction.NONE
         return if (externalMouseActive && available && !suppressed) {
             manual = false
+            manualSawHidden = false
             AutoGameMouseAction.START_AUTO
         } else {
             AutoGameMouseAction.NONE
         }
     }
 }
+
+internal fun hasPhysicalExternalMouse(): Boolean =
+    InputDevice.getDeviceIds().any { id ->
+        val dev = InputDevice.getDevice(id) ?: return@any false
+        !dev.isVirtual &&
+            dev.isExternal &&
+            (dev.supportsSource(InputDevice.SOURCE_MOUSE) || dev.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE))
+    }

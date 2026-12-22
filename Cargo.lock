@@ -4896,10 +4896,12 @@ name = "rc-net"
 version = "1.3.6"
 dependencies = [
  "anyhow",
+ "fastrand",
  "iroh",
  "iroh-base",
  "noq-proto",
  "rc-proto",
+ "rc-stream",
  "tokio",
  "tracing",
 ]

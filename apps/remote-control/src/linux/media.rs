@@ -227,7 +227,7 @@ impl Video {
             {
                 continue;
             }
-            let Plan::Encode { chosen, normal } = self.tx.plan(bitrate) else { continue };
+            let Plan::Encode { chosen } = self.tx.plan() else { continue };
             let (_, mut encoder) = stream.take().expect("configured above");
             let chosen = chosen.min(limit);
             let backend = encoder.backend();
@@ -265,7 +265,7 @@ impl Video {
                 hevc: encoder.is_hevc(), yuv444: false, key: packet.key, host_us,
             };
             let budget = (bitrate / 8 / format.fps).max(1) as usize;
-            let outcome = self.tx.submit(generation, header, &packet.data, normal, budget, host_us, encode_us);
+            let outcome = self.tx.submit(generation, header, &packet.data, budget, host_us, encode_us);
             stream = Some((format, encoder));
             if let SubmitOutcome::Accepted(_frame) = outcome && self.output.permits(generation) {
                 keyed_generation = Some(generation);
@@ -286,7 +286,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_queued_key_only_suppresses_duplicate_requests() -> Result<()> {
-        use crate::{cc, net};
+        use crate::net;
         use rc_stream::wire::ShardHeader;
 
         // Leave a small, deterministic queue bias: the previous key still
@@ -297,7 +297,7 @@ mod tests {
         let key = Arc::new(AtomicBool::new(true));
         let output = Arc::new(OutputFence::default());
         let ready = Arc::new(AtomicBool::new(false));
-        let tx = VideoTx::start(local, cc::Floor::new(), 60, 20e6, key.clone(), output.clone());
+        let tx = VideoTx::start(local, 60, 20e6, key.clone(), output.clone());
         let (response, _rx) = mpsc::channel(2);
         let video = Video {
             caps: 0,
@@ -347,7 +347,7 @@ mod tests {
         let (_host, _peer, local, remote) = test_pair(config, Default::default()).await?;
         let (ch, _input) = test_channels();
         let settings = ch.quality.subscribe();
-        let tx = VideoTx::start(local, crate::cc::Floor::new(), 60, 20e6, ch.key.clone(), ch.output.clone());
+        let tx = VideoTx::start(local, 60, 20e6, ch.key.clone(), ch.output.clone());
         let (response, _messages) = mpsc::channel(8);
         let video = Video { caps: crate::proto::CAN_HEVC, target_fps: Arc::new(AtomicU32::new(60)),
             tx: tx.clone(), key: ch.key.clone(), key_wake: ch.key_wake.clone(), ready: ch.ready.clone(), output: ch.output.clone(), response };

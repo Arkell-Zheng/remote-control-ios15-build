@@ -36,6 +36,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
@@ -142,6 +143,7 @@ import com.rc.android.input.VirtualKbmHapticsPlayer
 import com.rc.android.input.VirtualKbmTemplates
 import com.rc.android.input.gameMouseCursor
 import com.rc.android.model.AppLayer
+import com.rc.android.model.CursorGlyph
 import com.rc.android.model.FeedbackPrefs
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
@@ -230,6 +232,92 @@ private fun transferScrimVisible(vm: RcViewModel): Boolean {
     }
 }
 
+@Composable
+private fun FullscreenPointerHoverBox(
+    vm: RcViewModel,
+    hostToScreen: Float,
+    mouseToRemote: Boolean,
+    mouseCursor: GameMouseCursor,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val arrowGlyph by remember(vm) {
+        vm.cursorVisual.map { it.arrowGlyph }.distinctUntilChanged()
+    }.collectAsState(initial = vm.cursorVisual.value.arrowGlyph)
+    val currentCursorGlyph by remember(vm) {
+        vm.cursorVisual.map { it.cursorGlyphs[it.currentCursorId] }.distinctUntilChanged()
+    }.collectAsState(initial = vm.cursorVisual.value.let { it.cursorGlyphs[it.currentCursorId] })
+
+    val hiddenMousePointerIcon = remember(context) {
+        val nativeIcon = runCatching {
+            val emptyBmp = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+            AndroidPointerIcon.create(emptyBmp, 0f, 0f)
+        }.getOrElse {
+            AndroidPointerIcon.getSystemIcon(context, AndroidPointerIcon.TYPE_NULL)
+        }
+        PointerIcon(nativeIcon)
+    }
+    val pointerIconCache = remember(hostToScreen, density.density) {
+        mutableMapOf<CursorGlyph, PointerIcon>()
+    }
+    fun buildHostPointerIcon(glyph: CursorGlyph?): PointerIcon {
+        if (glyph == null || hostToScreen <= 0f) return PointerIcon.Default
+        pointerIconCache[glyph]?.let { return it }
+        val minCursorSidePx = with(density) { MIN_CURSOR_BOX_DP.dp.toPx() }
+        val rect = computeCursorOverlayRect(
+            cursorX = 0f,
+            cursorY = 0f,
+            rawW = glyph.width,
+            rawH = glyph.height,
+            dispW = glyph.displayWidth,
+            dispH = glyph.displayHeight,
+            hotX = glyph.hotX,
+            hotY = glyph.hotY,
+            hostToScreen = hostToScreen,
+            minCursorSidePx = minCursorSidePx,
+        )
+        val targetW = rect.drawW.coerceIn(1, 256)
+        val targetH = rect.drawH.coerceIn(1, 256)
+        val icon = runCatching {
+            val src = glyph.bitmap.asAndroidBitmap()
+            val bmp = if (src.width == targetW && src.height == targetH) {
+                src
+            } else {
+                Bitmap.createScaledBitmap(src, targetW, targetH, true)
+            }
+            val hotX = (glyph.hotX * (targetW.toFloat() / glyph.width.coerceAtLeast(1)))
+                .coerceIn(0f, (targetW - 1).toFloat())
+            val hotY = (glyph.hotY * (targetH.toFloat() / glyph.height.coerceAtLeast(1)))
+                .coerceIn(0f, (targetH - 1).toFloat())
+            PointerIcon(AndroidPointerIcon.create(bmp, hotX, hotY))
+        }.getOrDefault(PointerIcon.Default)
+        if (pointerIconCache.size >= 64) pointerIconCache.clear()
+        pointerIconCache[glyph] = icon
+        return icon
+    }
+    val hostArrowPointerIcon = remember(arrowGlyph, pointerIconCache) {
+        buildHostPointerIcon(arrowGlyph)
+    }
+    val currentHostPointerIcon = remember(currentCursorGlyph, hostArrowPointerIcon, pointerIconCache) {
+        if (currentCursorGlyph != null) buildHostPointerIcon(currentCursorGlyph) else hostArrowPointerIcon
+    }
+    val activePointerIcon = when {
+        !mouseToRemote -> hostArrowPointerIcon
+        mouseCursor == GameMouseCursor.HIDDEN -> hiddenMousePointerIcon
+        mouseCursor == GameMouseCursor.NATIVE -> hostArrowPointerIcon
+        else -> currentHostPointerIcon
+    }
+    Box(
+        modifier = modifier.pointerHoverIcon(
+            activePointerIcon,
+            overrideDescendants = mouseToRemote,
+        ),
+        content = content,
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun FullscreenScreen(
@@ -270,6 +358,7 @@ fun FullscreenScreen(
     onImeProbe: (Float, Float) -> Long? = { _, _ -> null },
     imeTargets: SharedFlow<ImeTargetEvent>? = null,
     onRegisterImeInvalidation: ((() -> Unit)?) -> Unit = {},
+    onRegisterHardwareKeyGate: ((() -> Boolean)?) -> Unit = {},
     onMouseDelta: (Int, Int) -> Unit = { _, _ -> },
     onReleaseAllInput: () -> Unit = {},
     externalMouseState: ExternalMouseState = remember { ExternalMouseState() },
@@ -322,9 +411,6 @@ fun FullscreenScreen(
     }.collectAsState(initial = vm.cursorVisual.value.let { it.cursorVisible to it.cursorHiddenSeq })
     val cursorVisible = cursorVisibility.first
     val cursorHiddenSeq = cursorVisibility.second
-    val arrowGlyph by remember(vm) {
-        vm.cursorVisual.map { it.arrowGlyph }.distinctUntilChanged()
-    }.collectAsState(initial = vm.cursorVisual.value.arrowGlyph)
     val imeInsets = WindowInsets.ime
     val imeTargetInsets = WindowInsets.imeAnimationTarget
     // Floating keyboards take no bottom inset, so their visibility has to come from the
@@ -628,7 +714,7 @@ fun FullscreenScreen(
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible && !transferScrimVisible(vm)
     LaunchedEffect(
         gameMouse, gameMouseAvailable, menuExpanded, menuHiddenIdle, gameMouseHostAttached,
-        state.remoteRelativeMouse, externalMouseActive,
+        state.remoteRelativeMouse, externalMouseActive, gameMouse?.armed, cursorVisible,
     ) {
         if (!gameMouseAvailable || menuExpanded) {
             pendingManualMouseCapture = false
@@ -643,21 +729,25 @@ fun FullscreenScreen(
                     )
                 }
             } else {
-                gameMouse?.syncRemote(state.remoteRelativeMouse, externalMouseActive, available = true)
+                val hasMouse = externalMouseActive || com.rc.android.input.hasPhysicalExternalMouse()
+                gameMouse?.syncRemote(state.remoteRelativeMouse, hasMouse, available = true, cursorVisible = cursorVisible)
             }
         }
     }
-    LaunchedEffect(gameMouse?.granted, gameMouse?.isManualCapture) {
-        if (gameMouse?.granted == true && gameMouse.isManualCapture) {
+    var gameMouseNoticeShown by remember(state.activeDevice?.id) { mutableStateOf(false) }
+    LaunchedEffect(gameMouse?.granted) {
+        if (gameMouse?.granted == true && !gameMouseNoticeShown) {
+            gameMouseNoticeShown = true
             onShowToast(
-                if (s.isEn) "Mouse captured · Ctrl+Alt+Shift+G or Back to release"
-                else "已捕获鼠标 · Ctrl+Alt+Shift+G 或返回释放",
+                if (s.isEn) "Game mouse active · Hold Esc 1s to release"
+                else "游戏视角已开启 · 长按 Esc 1 秒释放鼠标",
             )
         }
     }
     LaunchedEffect(state.sessionPhase) {
         if (state.sessionPhase != SessionPhase.Connected) {
             externalMouseActive = false
+            gameMouseNoticeShown = false
             gameMouse?.resetSession()
         }
     }
@@ -838,10 +928,10 @@ fun FullscreenScreen(
         // in the focus event itself, not on a later composition after new input could arrive.
         val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
             if (!focused) {
+                externalMouseActive = false
                 autoIme.invalidate()
                 cancelPendingTapAction.value?.invoke()
                 cancelScrollFling()
-                externalMouseActive = false
                 nativeTapTracker.cancel()
                 nativeInput.cancel()
                 modMachine.resetAfterGlobalRelease()
@@ -1617,64 +1707,17 @@ fun FullscreenScreen(
         touchTrackpad,
         trackpadMoved,
     )
-    val hiddenMousePointerIcon = remember(context) {
-        val nativeIcon = runCatching {
-            val emptyBmp = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-            AndroidPointerIcon.create(emptyBmp, 0f, 0f)
-        }.getOrElse {
-            AndroidPointerIcon.getSystemIcon(context, AndroidPointerIcon.TYPE_NULL)
-        }
-        PointerIcon(nativeIcon)
-    }
-    val hostArrowPointerIcon = remember(
-        arrowGlyph,
-        videoContainerSize,
-        state.streamMeta.width,
-        state.streamMeta.height,
-        state.monitors,
-        state.currentMonitorIndex,
-        density.density,
-    ) {
-        val glyph = arrowGlyph ?: return@remember PointerIcon.Default
-        val cw = videoContainerSize.width.toFloat()
-        val ch = videoContainerSize.height.toFloat()
-        if (cw <= 0f || ch <= 0f) return@remember PointerIcon.Default
-        val hostToScreen = hostDesktopToScreenScale(
-            cw = cw,
-            ch = ch,
+    val hostToScreen = if (videoContainerSize.width > 0 && videoContainerSize.height > 0) {
+        hostDesktopToScreenScale(
+            cw = videoContainerSize.width.toFloat(),
+            ch = videoContainerSize.height.toFloat(),
             sw = state.streamMeta.width,
             sh = state.streamMeta.height,
             monitor = state.monitors.getOrNull(state.currentMonitorIndex),
             zoom = 1f,
         )
-        val minCursorSidePx = with(density) { MIN_CURSOR_BOX_DP.dp.toPx() }
-        val rect = computeCursorOverlayRect(
-            cursorX = 0f,
-            cursorY = 0f,
-            rawW = glyph.width,
-            rawH = glyph.height,
-            dispW = glyph.displayWidth,
-            dispH = glyph.displayHeight,
-            hotX = glyph.hotX,
-            hotY = glyph.hotY,
-            hostToScreen = hostToScreen,
-            minCursorSidePx = minCursorSidePx,
-        )
-        val targetW = rect.drawW.coerceIn(1, 256)
-        val targetH = rect.drawH.coerceIn(1, 256)
-        runCatching {
-            val src = glyph.bitmap.asAndroidBitmap()
-            val bmp = if (src.width == targetW && src.height == targetH) {
-                src
-            } else {
-                Bitmap.createScaledBitmap(src, targetW, targetH, true)
-            }
-            val hotX = (glyph.hotX * (targetW.toFloat() / glyph.width.coerceAtLeast(1)))
-                .coerceIn(0f, (targetW - 1).toFloat())
-            val hotY = (glyph.hotY * (targetH.toFloat() / glyph.height.coerceAtLeast(1)))
-                .coerceIn(0f, (targetH - 1).toFloat())
-            PointerIcon(AndroidPointerIcon.create(bmp, hotX, hotY))
-        }.getOrDefault(PointerIcon.Default)
+    } else {
+        0f
     }
 
     val mouseToRemote = state.hintCode != HINT_NO_DISPLAY &&
@@ -1684,8 +1727,19 @@ fun FullscreenScreen(
         !state.createDisplayOpen && !touchTutorialVisible && !kbTutorialVisible &&
         !gamepadTutorialVisible && gameMouse?.armed != true
     val currentMouseToRemote by rememberUpdatedState(mouseToRemote)
+    val hardwareKeyToRemote = !menuExpanded && !state.createDisplayOpen && !kbmEditing && !gamepadEditing &&
+        !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible &&
+        !transferScrimVisible(vm) && pendingKbmEnableAction == null &&
+        morphImeMode != MorphImeMode.Draft
+    val currentHardwareKeyToRemote by rememberUpdatedState(hardwareKeyToRemote)
+    DisposableEffect(onRegisterHardwareKeyGate) {
+        onRegisterHardwareKeyGate { currentHardwareKeyToRemote }
+        onDispose { onRegisterHardwareKeyGate(null) }
+    }
     LaunchedEffect(mouseToRemote) {
-        if (!mouseToRemote) externalMouseState.releaseAll(currentOnMouseButton)
+        if (!mouseToRemote && gameMouse?.armed != true) {
+            externalMouseState.releaseAll(currentOnMouseButton)
+        }
     }
 
     DisposableEffect(externalMouseState) {
@@ -1703,13 +1757,13 @@ fun FullscreenScreen(
     }
 
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
-    Box(
+    FullscreenPointerHoverBox(
+        vm = vm,
+        hostToScreen = hostToScreen,
+        mouseToRemote = mouseToRemote,
+        mouseCursor = mouseCursor,
         modifier = Modifier
             .fillMaxSize()
-            .pointerHoverIcon(
-                if (!mouseToRemote || mouseCursor == GameMouseCursor.NATIVE) hostArrowPointerIcon else hiddenMousePointerIcon,
-                overrideDescendants = mouseToRemote,
-            )
             .externalMousePointerInput(externalMouseState, gameMouse, gestureBridge) { currentMouseToRemote }
             .onSizeChanged { rootSizePx = it },
     ) {
@@ -1899,7 +1953,7 @@ fun FullscreenScreen(
 
         // Optional lightweight live FPS + RTT HUD badge in Fullscreen (never intercepts touch)
         if (state.quality.showStatsHud && !kbmEditing) {
-            StatsHudBadge(liveStats, Modifier.align(Alignment.TopStart))
+            StatsHudBadge(liveStats, Modifier.align(Alignment.TopStart), vpnActive = state.proxyVpnActive)
         }
 
         // Virtual Gamepad overlay: sits ABOVE the remote video canvas so lockTouch / pureGamepadMode
@@ -2099,6 +2153,7 @@ fun FullscreenScreen(
                 liveStats = liveStats,
                 menuPage = menuPage,
                 onCaptureMouse = if (!gameMouseAvailable) null else ({
+                    gameMouseNoticeShown = false
                     pendingManualMouseCapture = true
                     onMenuExpandedChange(false)
                 }),

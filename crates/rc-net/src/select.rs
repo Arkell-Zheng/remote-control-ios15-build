@@ -501,7 +501,7 @@ impl PathSelector for Prefer {
                 continue;
             }
             let (way, is_primary, on_link) = match psd.network_path().remote() {
-                Addr::Relay(url, _) => {
+                Addr::Relay(url, _, _) => {
                     let (way, primary) = self.relay_kind(&url, &primary);
                     (way, primary, false)
                 }

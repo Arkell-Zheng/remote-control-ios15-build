@@ -510,13 +510,40 @@ impl Drop for Staging {
         let _ = fs::remove_file(&self.0);
     }
 }
-async fn fetch_manifest(client: &reqwest::Client) -> Result<Asset> {
+fn is_direct_mirror(url: &str) -> bool {
+    url.starts_with("https://cnb.cool/")
+}
+
+fn build_http_client(no_proxy: bool) -> Result<reqwest::Client> {
+    let tls = iroh_relay::tls::CaTlsConfig::embedded()
+        .client_config(iroh_relay::tls::default_provider())?;
+    let mut builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .https_only(true)
+        .user_agent("Remote-Control-EasyTier")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
+async fn fetch_manifest(direct: &reqwest::Client, proxied: &reqwest::Client) -> Result<Asset> {
     let mut last_err = None;
     for url in MANIFESTS {
-        match fetch(client, url, 32768)
-            .await
-            .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes)?.current_asset())
-        {
+        let parse = |res: Result<Vec<u8>>| {
+            res.and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes)?.current_asset())
+        };
+        let res = if is_direct_mirror(url) {
+            parse(fetch(direct, url, 32768).await)
+        } else {
+            match parse(fetch(proxied, url, 32768).await) {
+                Ok(asset) => Ok(asset),
+                Err(_) => parse(fetch(direct, url, 32768).await),
+            }
+        };
+        match res {
             Ok(asset) => return Ok(asset),
             Err(err) => last_err = Some(err),
         }
@@ -595,16 +622,9 @@ async fn install(dir: &Path, privileged: bool) -> Result<()> {
         cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
         "此插件仅支持 Linux x64 / ARM64"
     );
-    let tls = iroh_relay::tls::CaTlsConfig::embedded()
-        .client_config(iroh_relay::tls::default_provider())?;
-    let client = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .https_only(true)
-        .user_agent("Remote-Control-EasyTier")
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
-        .build()?;
-    let a = fetch_manifest(&client).await?;
+    let direct = build_http_client(true)?;
+    let proxied = build_http_client(false)?;
+    let a = fetch_manifest(&direct, &proxied).await?;
     ensure!(
         (1..=128 * 1024 * 1024).contains(&a.size)
             && a.sha256.len() == 64
@@ -615,7 +635,15 @@ async fn install(dir: &Path, privileged: bool) -> Result<()> {
     ensure!(!urls.is_empty(), "清单缺少下载地址");
     let mut last_err = None;
     for url in &urls {
-        match download_and_commit(&client, dir, privileged, &a, url).await {
+        let res = if is_direct_mirror(url) {
+            download_and_commit(&direct, dir, privileged, &a, url).await
+        } else {
+            match download_and_commit(&proxied, dir, privileged, &a, url).await {
+                Ok(()) => Ok(()),
+                Err(_) => download_and_commit(&direct, dir, privileged, &a, url).await,
+            }
+        };
+        match res {
             Ok(()) => return Ok(()),
             Err(err) => last_err = Some(err),
         }
@@ -725,6 +753,12 @@ impl Session {
             .arg("--stdio")
             .current_dir(dir)
             .creation_flags(0x08000000)
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

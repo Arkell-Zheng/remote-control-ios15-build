@@ -867,7 +867,7 @@ fn stream(
         if due.is_some_and(|d| Instant::now() < d) {
             continue;
         }
-        let Plan::Encode { chosen, normal } = tx.plan(enc.bitrate) else {
+        let Plan::Encode { chosen } = tx.plan() else {
             if refining {
                 pending = None;
                 refining = false;
@@ -955,7 +955,7 @@ fn stream(
             || crate::privacy::cover_gen() != cover_gen { return Ok(Next::Capture); }
         sh.recovery().check(Instant::now())?;
         let Some(outcome) = source.submit(sh, generation, *rect, ||
-            tx.submit(generation, hdr, &e.data, normal, budget, host_us, encode_us))
+            tx.submit(generation, hdr, &e.data, budget, host_us, encode_us))
         else { return Ok(Next::Capture); };
         let Some(f) = sh.recovery().submitted(outcome) else {
             if !sent_info { sh.want_key.store(true, Ordering::Relaxed); }

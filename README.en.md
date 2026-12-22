@@ -110,8 +110,11 @@ Computers on the same LAN appear automatically—click **Control** to connect. A
 
 Both mobile apps control **Windows, macOS, and Linux** hosts (automatically switching to Mac keymaps and shortcuts on Mac hosts) and exchange files, photos, and text both ways:
 
-- **Android**: Install `remote-control.apk` (~7.4 MB, Android 10+, arm64) for LAN discovery, offline QR scan, PC Hub, two-way clipboard sync, Trackpad / Direct-Touch modes, virtual display refresh-rate selector, external game mouse, virtual gamepads, and Virtual KBM (built-in FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, share-code import/export)—see the [Android Guide](docs/guides/android.en.md).
+- **Android**: Install `remote-control.apk` (~7.4 MB, Android 10+, arm64) for LAN discovery, offline QR scan, PC Hub, two-way clipboard sync, Trackpad / Direct-Touch modes, virtual display refresh-rate selector, external keyboard & game mouse, virtual gamepads, and Virtual KBM (built-in FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, share-code import/export)—see the [Android Guide](docs/guides/android.en.md).
 - **iOS / iPadOS (Beta, iOS 16+)**: Sideload the unsigned IPA from GitHub Actions for PC Hub, live Picture-in-Picture (PiP), Apple Pencil, and iPad external keyboard & mouse—see the [iOS Guide](docs/guides/ios.en.md).
+
+> [!TIP]
+> **Android External Keyboard & Game Mouse**: Plug in or pair a Bluetooth/USB keyboard and mouse to control your PC directly. 3D camera lock and in-game menus **switch automatically** by default; if a game won't turn the camera, toggle **Game Mouse** in Control Center or press `Ctrl+Alt+Shift+G` to take over manually. Tap `Esc` to send it to the PC (open menus / cancel), or **hold `Esc` for 1 second** to force-release the pointer.
 
 <p align="center">
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />

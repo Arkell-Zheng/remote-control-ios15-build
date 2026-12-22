@@ -2792,7 +2792,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                                             egui::epaint::ImageDelta::full(atlas, egui::TextureOptions::LINEAR),
                                         );
                                     }
-                                    send_ctrl(Msg::RequestKeyframe);
+                                    send_ctrl(Msg::NeedKey { epoch: 0 });
                                     v.window.request_redraw();
                                     self.active = Some(v);
                                 }

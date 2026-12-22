@@ -35,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.TouchApp
@@ -198,10 +199,27 @@ internal object GuideCatalog {
                 )
             },
         )
+        val externalMouseSection = GuideSection(
+            title = if (isEn) "External Mouse & Game Mode" else "外接键鼠与游戏鼠标",
+            icon = Icons.Rounded.Mouse,
+            items = if (isEn) {
+                listOf(
+                    GuideRowItem("Auto by default", "Most 3D games switch automatically; menus restore the cursor"),
+                    GuideRowItem("Camera won't turn", "Enable Game mouse in Control Center (⋯) or press Ctrl+Alt+Shift+G"),
+                    GuideRowItem("Esc & force release", "Tap Esc to send to the game; hold Esc 1s to release the mouse"),
+                )
+            } else {
+                listOf(
+                    GuideRowItem("默认全自动", "大部分 3D 游戏自动切视角，按 M / Esc 开菜单自动恢复指针"),
+                    GuideRowItem("视角转不动", "在控制中心（⋯）点「游戏鼠标」或按 Ctrl+Alt+Shift+G 手动开启"),
+                    GuideRowItem("短按 / 长按 Esc", "短按 Esc 直接发给电脑游戏；长按 Esc 1 秒强制释放鼠标"),
+                )
+            },
+        )
         return if (activeMode == TouchMode.Direct) {
-            listOf(directSection, trackpadSection, hubAndKeyboardSection, gamepadSection)
+            listOf(directSection, trackpadSection, hubAndKeyboardSection, externalMouseSection, gamepadSection)
         } else {
-            listOf(trackpadSection, directSection, hubAndKeyboardSection, gamepadSection)
+            listOf(trackpadSection, directSection, hubAndKeyboardSection, externalMouseSection, gamepadSection)
         }
     }
 }
