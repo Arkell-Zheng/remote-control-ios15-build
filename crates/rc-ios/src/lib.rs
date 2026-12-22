@@ -103,9 +103,23 @@ pub struct RcCallbacks {
     pub on_lock_state: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, locked: bool, can_unlock: bool)>,
     /// Optional. Outcome of a remote unlock request (`reason`: `UNLOCK_*`).
     pub on_unlock_result: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, ok: bool, reason: u8)>,
+    pub on_touch_capability: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, supported: bool)>,
+    pub on_gamepad_rumble: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, slot: i32, large_motor: i32, small_motor: i32)>,
+    pub on_gamepad_driver_status: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, status: i32, error: *const c_char)>,
 }
 
-const _: () = assert!(size_of::<RcCallbacks>() == 32 * size_of::<usize>());
+const _: () = assert!(size_of::<RcCallbacks>() == 35 * size_of::<usize>());
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RcTouchContact {
+    pub id: u8,
+    pub phase: u8,
+    pub x: u16,
+    pub y: u16,
+}
+
+const _: () = assert!(size_of::<RcTouchContact>() == 6);
 
 // SAFETY: the app promises `ctx` may be used from any thread and stays valid for callbacks
 // already in flight even when the table is replaced.
@@ -324,6 +338,24 @@ impl Callback for CCallback {
         let cb = self.current();
         let Some(callback) = cb.on_host_mac else { return };
         callback(cb.ctx, session_token, mac);
+    }
+
+    fn on_touch_capability(&self, token: u64, supported: bool) {
+        let cb = self.current();
+        if let Some(call) = cb.on_touch_capability { call(cb.ctx, token, supported); }
+    }
+
+    fn on_gamepad_rumble(&self, token: u64, slot: i32, large: i32, small: i32) {
+        let cb = self.current();
+        if let Some(call) = cb.on_gamepad_rumble { call(cb.ctx, token, slot, large, small); }
+    }
+
+    fn on_gamepad_driver_status(&self, token: u64, status: i32, error: &str) {
+        let cb = self.current();
+        if let Some(call) = cb.on_gamepad_driver_status {
+            let error = cs(error);
+            call(cb.ctx, token, status, error.as_ptr());
+        }
     }
 
     fn on_relative_mouse(&self, session_token: u64, active: bool) {
@@ -970,6 +1002,55 @@ pub extern "C" fn rc_set_quality(
     })
 }
 
+fn touch_frame(raw: &[RcTouchContact]) -> Option<rc_proto::proto::TouchFrame> {
+    use rc_proto::proto::{TouchContact, TouchFrame, MAX_TOUCH_CONTACTS};
+    if raw.len() > MAX_TOUCH_CONTACTS { return None; }
+    let mut contacts = Vec::with_capacity(raw.len());
+    for c in raw {
+        contacts.push(TouchContact { id: c.id, phase: c.phase.try_into().ok()?, x: c.x, y: c.y });
+    }
+    TouchFrame::new(contacts).ok()
+}
+
+/// # Safety
+/// For a nonzero count, `contacts` must point to that many initialized, aligned contacts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_send_touch_frame(session_token: u64, contacts: *const RcTouchContact, count: usize) {
+    ffi(|| (), || {
+        if session_token == 0 || count > rc_proto::proto::MAX_TOUCH_CONTACTS { return; }
+        let raw = if count == 0 { &[][..] } else {
+            if contacts.is_null() { return; }
+            unsafe { std::slice::from_raw_parts(contacts, count) }
+        };
+        if let (Some(frame), Some(eng)) = (touch_frame(raw), get_engine()) {
+            eng.send_session_touch_frame(session_token, frame);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_send_gamepad_state(
+    session_token: u64, slot: u8, active_mask: u8, buttons: u16,
+    lt: u8, rt: u8, lx: i16, ly: i16, rx: i16, ry: i16,
+) {
+    ffi(|| (), || {
+        if usize::from(slot) >= rc_proto::proto::MAX_GAMEPAD_SLOTS || active_mask > 15 { return; }
+        if active_mask != 0 && active_mask & (1 << slot) == 0 { return; }
+        if let Some(eng) = get_engine() {
+            eng.send_session_gamepad_state(session_token, rc_proto::proto::GamepadState {
+                slot, active_mask, buttons, lt, rt, lx, ly, rx, ry,
+            });
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_install_gamepad_driver(session_token: u64) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() { eng.install_session_gamepad_driver(session_token); }
+    })
+}
+
 /// `x`, `y`: 0..=65535 across the streamed monitor.
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_mouse_move(x: i32, y: i32) {
@@ -1204,6 +1285,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn touch_bridge_preserves_edges_and_rejects_invalid_frames_atomically() {
+        let one = RcTouchContact { id: 9, phase: 1, x: 0, y: u16::MAX };
+        let two = RcTouchContact { id: 0, phase: 3, ..one };
+        let frame = touch_frame(&[one, two]).unwrap();
+        assert_eq!(frame.contacts()[0].y, u16::MAX);
+        assert_eq!(frame.contacts()[1].phase, rc_proto::proto::TouchPhase::Up);
+        assert!(touch_frame(&[]).unwrap().contacts().is_empty());
+        assert!(touch_frame(&[one, one]).is_none());
+        assert!(touch_frame(&[one, RcTouchContact { phase: 5, ..two }]).is_none());
+        assert!(touch_frame(&[RcTouchContact { id: 10, ..two }]).is_none());
+        assert!(touch_frame(&[two; 11]).is_none());
+    }
+
+    #[test]
     fn callbacks_follow_c_header_order() {
         use std::mem::offset_of;
         let offsets = [
@@ -1239,6 +1334,9 @@ mod tests {
             offset_of!(RcCallbacks, on_ime_target),
             offset_of!(RcCallbacks, on_lock_state),
             offset_of!(RcCallbacks, on_unlock_result),
+            offset_of!(RcCallbacks, on_touch_capability),
+            offset_of!(RcCallbacks, on_gamepad_rumble),
+            offset_of!(RcCallbacks, on_gamepad_driver_status),
         ];
         for (index, offset) in offsets.into_iter().enumerate() {
             assert_eq!(offset, index * size_of::<usize>());
@@ -1354,6 +1452,9 @@ mod tests {
             on_ime_target: None,
             on_lock_state: None,
             on_unlock_result: None,
+            on_touch_capability: None,
+            on_gamepad_rumble: None,
+            on_gamepad_driver_status: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

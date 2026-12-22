@@ -82,6 +82,7 @@ targets:
       - sdk: Network.framework
       - sdk: CoreFoundation.framework
       - sdk: GameController.framework
+      - sdk: CoreHaptics.framework
       - sdk: VideoToolbox.framework
       - sdk: AVFoundation.framework
       - sdk: CoreMedia.framework

@@ -13,6 +13,7 @@ private struct TopControlsBottomKey: PreferenceKey {
 struct SessionView: View {
     @ObservedObject var model: AppModel
     @StateObject private var screen = ScreenController()
+    @StateObject private var gamepads = GamepadController()
     @StateObject private var modifiers = KeyModifiers()
     @State private var keyBarOpen = false
     @State private var keyBarSystemKeyboard = false
@@ -65,6 +66,7 @@ struct SessionView: View {
                         SessionToolbar(
                             model: model,
                             screen: screen,
+                            gamepads: gamepads,
                             keyBarOpen: keyBarOpen && isStreaming,
                             dimmed: toolbarDimmed && isStreaming,
                             isStreaming: isStreaming,
@@ -145,10 +147,17 @@ struct SessionView: View {
         .defersSystemGestures(on: .all)
         .onAppear {
             modifiers.model = model
+            gamepads.attach(model)
             model.installInputHooks(
                 owner: hooksOwner,
-                releasedAll: { [weak m = modifiers] in m?.forget() },
+                releasedAll: { [weak m = modifiers, weak pads = gamepads] in
+                    m?.forget()
+                    pads?.suspendInput()
+                },
                 pictureChange: { [weak s = screen] in s?.cancelInput() },
+                gamepadRumble: { [weak pads = gamepads] token, slot, large, small in
+                    pads?.rumble(token, slot: slot, large: large, small: small)
+                },
                 autoImeAction: { action in handleAutoImeAction(action) }
             )
             modifiers.beforeChange = { [weak s = screen] in s?.flushPendingTap() }
@@ -158,6 +167,7 @@ struct SessionView: View {
             dimWork?.cancel()
             dimWork = nil
             modifiers.releaseAll()
+            gamepads.detach()
             model.removeInputHooks(owner: hooksOwner)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
@@ -167,6 +177,8 @@ struct SessionView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
             if isKeyboardNotificationForScreen(note) { keyboardFrame = nil }
         }
+        .onChange(of: model.gamepadSessionToken) { _ in gamepads.refresh() }
+        .onChange(of: model.gamepadRumbleEnabled) { if !$0 { gamepads.stopRumble() } }
         .onChange(of: keyBarOpen) { _ in wakeToolbar() }
         .onChange(of: isStreaming) { streaming in
             if !streaming && keyBarOpen { closeKeyBar(restoreFocus: false) }
@@ -307,6 +319,7 @@ struct SessionView: View {
     }
 
     private func closeKeyBar(restoreFocus: Bool = true) {
+        model.retireDirectIme()
         keyBarSystemKeyboard = false
         keyBarAutoOpened = false
         withAnimation(keyBarAnimation) {

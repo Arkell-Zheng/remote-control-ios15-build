@@ -95,6 +95,7 @@ final class RemoteScreenView: UIView {
     private weak var mouseLock: MouseLockController?
     private var autoMouseLock = AutoMouseLockPolicy()
     private var pendingImeTapProbe = false
+    private var retiredTapEpoch: UInt64?
     var canCaptureMouse: Bool {
         canSendInput && isActive && video.isHost(self) && window?.isKeyWindow == true
     }
@@ -262,6 +263,8 @@ final class RemoteScreenView: UIView {
 
     private enum Route { case none, trackpad, direct }
 
+    private var nativeFingers = FingerFrame()
+    private var nativeToken: UInt64 = 0
     private var active: [UITouch] = []
     private var route = Route.none
     private var lastMouseSentMs: Double = 0
@@ -424,6 +427,7 @@ final class RemoteScreenView: UIView {
 
     /// Spotlight or a system alert can interrupt input without ending the UIKit touches.
     @objc private func appWillResignActive() {
+        if isActive && video.isHost(self) { model?.retireDirectIme() }
         cancelInput()
     }
 
@@ -458,7 +462,7 @@ final class RemoteScreenView: UIView {
 
     private func relayout() {
         pan = ViewMapping.clampPan(pan, scale: zoom, container: container, stream: streamSize)
-        let focus = touchMode == .direct ? lastTapNorm : cursorNorm
+        let focus = touchMode == .trackpad ? cursorNorm : lastTapNorm
         let lift = ImeLift.compute(
             focusNorm: focus,
             container: container,
@@ -575,7 +579,7 @@ final class RemoteScreenView: UIView {
         guard canSendInput else { return }
         stopScrollMomentum()
         trackpad.flushPendingTap()
-        if touchMode == .direct { bridge.mouseMove(lastTapNorm.x, lastTapNorm.y) }
+        if touchMode != .trackpad { bridge.mouseMove(lastTapNorm.x, lastTapNorm.y) }
     }
 
     private func toStream(_ p: CGPoint) -> CGPoint? {
@@ -875,6 +879,41 @@ final class RemoteScreenView: UIView {
         if touchMode == .trackpad { bridge.mouseMove(cursorNorm.x, cursorNorm.y) }
     }
 
+    // MARK: - Native touch
+
+    private func cancelNativeFingers() {
+        if nativeFingers.cancelAll() {
+            bridge.touchFrame([], sessionToken: nativeToken)
+        }
+        nativeToken = 0
+    }
+
+    private func nativeSample(_ touches: Set<UITouch>, phase: FingerFrame.Phase) {
+        guard touchMode == .native, penTouch == nil else { return }
+        guard let model, model.touchCapable, model.touchMode == .native, !model.sessionSheetPresented,
+              video.isHost(self), nativeToken == 0 || nativeToken == model.sessionGeneration,
+              let frame = ViewMapping.videoFrame(container: container, stream: streamSize, scale: zoom, pan: drawPan)
+        else { cancelNativeFingers(); return }
+        let points: [(ObjectIdentifier, CGPoint)] = touches.compactMap { touch in
+            guard touch.type == .direct else { return nil }
+            let point = touch.location(in: self)
+            guard phase != .down || frame.contains(point), let norm = toStream(point) else { return nil }
+            return (ObjectIdentifier(touch), norm)
+        }
+        guard let contacts = nativeFingers.update(points, phase: phase) else { return }
+        if phase == .down {
+            nativeToken = model.sessionGeneration
+            model.retireDirectIme()
+            if let first = contacts.first { lastTapNorm = first.point }
+        }
+        bridge.touchFrame(contacts, sessionToken: nativeToken)
+        if nativeFingers.isEmpty {
+            nativeToken = 0
+            releaseModifiersHandler()
+            if hasTypingOverlay { relayout() }
+        }
+    }
+
     // MARK: - UIKit touches
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -893,12 +932,13 @@ final class RemoteScreenView: UIView {
         for t in touches where t.type != .pencil {
             if t.type == .indirectPointer {
                 pointerBegan(t, event: event)
-            } else if penTouch == nil {
+            } else if penTouch == nil && touchMode != .native {
                 active.append(t)
                 added = true
             }
             // While the pen is down a palm or finger is ignored, as on Android.
         }
+        nativeSample(touches, phase: .down)
         guard added else { return }
         if route == .none {
             beginGesture(brakedMomentum: brakedMomentum)
@@ -929,6 +969,7 @@ final class RemoteScreenView: UIView {
                 moved = true
             }
         }
+        nativeSample(touches, phase: .move)
         if moved && route != .none { updateGesture() }
     }
 
@@ -957,6 +998,7 @@ final class RemoteScreenView: UIView {
                 fingerLifted = true
             }
         }
+        nativeSample(touches, phase: cancelled ? .cancel : .up)
         guard fingerLifted, route != .none else { return }
         if cancelled {
             // The system took the touches (a notification, a system gesture): nothing stays held.
@@ -1052,6 +1094,8 @@ final class RemoteScreenView: UIView {
     }
 
     private func cancelGesture() {
+        retiredTapEpoch = nil
+        cancelNativeFingers()
         pendingDirectFocus = nil
         switch route {
         case .trackpad: trackpad.onGestureFinally()
@@ -1255,7 +1299,8 @@ final class RemoteScreenView: UIView {
         trackpad.flushPendingTap()
         // The pen owns the screen, as on Android: a finger gesture in progress ends (buttons
         // come up) and fingers are ignored until the pen lifts.
-        if route != .none { cancelGesture() }
+        if route != .none || !nativeFingers.isEmpty { cancelGesture() }
+        model?.retireDirectIme()
         penTouch = t
         lastPenNorm = n
         // Windows consumes the eraser flag on the whole contact, from down through up.
@@ -1730,7 +1775,11 @@ extension RemoteScreenView: TrackpadCallbacks {
                 return
             }
         }
-        bridge.mouseButton(button, down: down)
+        // A pending trackpad click already retired the old candidate when the finger lifted.
+        // Flushing it before the first new character must not invalidate that character.
+        let alreadyRetired = button == 0 && down && retiredTapEpoch != nil && retiredTapEpoch == model?.imeEpoch
+        if down { retiredTapEpoch = nil }
+        bridge.mouseButton(button, down: down, resetIme: !alreadyRetired)
         if down && route != .none { pressedInGesture = true }
     }
 
@@ -1771,6 +1820,8 @@ extension RemoteScreenView: TrackpadCallbacks {
     }
 
     func schedulePendingTapFlush(token: Int64, delayMs: Int64) {
+        model?.retireDirectIme()
+        retiredTapEpoch = model?.imeEpoch
         pendingTapTimer?.invalidate()
         pendingTapTimer = Timer.scheduledTimer(
             timeInterval: Double(delayMs) / 1000,
@@ -1907,7 +1958,7 @@ struct RemoteScreen: UIViewRepresentable {
 
     func updateUIView(_ v: RemoteScreenView, context: Context) {
         v.isActive = active
-        v.inputEnabled = active && model.canSendSessionInput
+        v.inputEnabled = active && model.canSendSessionInput && !model.sessionSheetPresented
         if active && model.layer == .fullscreen {
             RcBridge.shared.video.claimHost(v)
         }

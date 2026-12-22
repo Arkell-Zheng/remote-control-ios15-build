@@ -159,6 +159,18 @@ final class RcBridge {
         cb.on_unlock_result = { ctx, token, ok, reason in
             RcBridge.sessionMain(ctx, token: token) { $0.onUnlockResult(ok: ok, reason: reason) }
         }
+        cb.on_touch_capability = { ctx, token, supported in
+            RcBridge.sessionMain(ctx, token: token) { $0.onTouchCapability(supported) }
+        }
+        cb.on_gamepad_rumble = { ctx, token, slot, large, small in
+            RcBridge.sessionMain(ctx, token: token) {
+                $0.onGamepadRumble(token, Int(slot), UInt8(clamping: large), UInt8(clamping: small))
+            }
+        }
+        cb.on_gamepad_driver_status = { ctx, token, status, error in
+            let message = RcBridge.str(error)
+            RcBridge.sessionMain(ctx, token: token) { $0.onGamepadDriverStatus(Int(status), error: message) }
+        }
         let err = RcBridge.take(rc_init(filesDir, deviceName, cb))
         return err.isEmpty ? nil : err
     }
@@ -296,7 +308,25 @@ final class RcBridge {
 
     func mouseDelta(_ dx: Int, _ dy: Int) { rc_send_mouse_delta(Int32(clamping: dx), Int32(clamping: dy)) }
 
-    func mouseButton(_ button: Int, down: Bool) { rc_send_mouse_button(Int32(clamping: button), down) }
+    func touchFrame(_ contacts: [FingerFrame.Contact], sessionToken: UInt64) {
+        let raw = contacts.map { contact in
+            RcTouchContact(id: contact.slot, phase: contact.phase.rawValue,
+                           x: UInt16(Self.u16(contact.point.x)), y: UInt16(Self.u16(contact.point.y)))
+        }
+        raw.withUnsafeBufferPointer { rc_send_touch_frame(sessionToken, $0.baseAddress, $0.count) }
+    }
+
+    func gamepad(_ input: GamepadInput, slot: UInt8, mask: UInt8, sessionToken: UInt64) {
+        rc_send_gamepad_state(sessionToken, slot, mask, input.buttons, input.lt, input.rt,
+                              input.lx, input.ly, input.rx, input.ry)
+    }
+
+    func installGamepadDriver(sessionToken: UInt64) { rc_install_gamepad_driver(sessionToken) }
+
+    func mouseButton(_ button: Int, down: Bool, resetIme: Bool = true) {
+        if down && resetIme { model?.retireDirectIme() }
+        rc_send_mouse_button(Int32(clamping: button), down)
+    }
 
     func imeTapUp(sessionToken: UInt64, seq: UInt32) { rc_ime_tap_up(sessionToken, seq) }
 

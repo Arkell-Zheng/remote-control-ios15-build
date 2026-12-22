@@ -2342,6 +2342,28 @@ impl Engine {
         }
     }
 
+    // Resolve the token and enqueue under the same lock. A late release must never
+    // cancel a new session's fingers or unplug its controllers.
+    fn with_input_session(&self, token: u64, f: impl FnOnce(&ActiveSession)) {
+        let session = self.inner.session.lock().unwrap();
+        if let Some(s) = session.as_ref().filter(|s| token != 0 && s.token == token
+            && s.generation == self.inner.session_gen.load(Ordering::SeqCst)) {
+            f(s);
+        }
+    }
+
+    pub fn send_session_touch_frame(&self, token: u64, frame: rc_proto::proto::TouchFrame) {
+        self.with_input_session(token, |s| s.send_input(Msg::TouchFrame(frame)));
+    }
+
+    pub fn send_session_gamepad_state(&self, token: u64, state: GamepadState) {
+        self.with_input_session(token, |s| s.send_input(Msg::GamepadState(state)));
+    }
+
+    pub fn install_session_gamepad_driver(&self, token: u64) {
+        self.with_input_session(token, |s| s.send(Msg::GamepadDriverInstall));
+    }
+
     pub fn send_touch_frame(&self, frame: rc_proto::proto::TouchFrame) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::TouchFrame(frame));

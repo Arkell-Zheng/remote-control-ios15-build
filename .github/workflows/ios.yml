@@ -9,7 +9,7 @@ on:
         default: macos-26-intel
         required: true
       test_windows_host:
-        description: Test window snapshot refresh when changing host integration
+        description: Test Windows window snapshots, touch and controller input
         type: boolean
         default: false
 
@@ -23,12 +23,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test window snapshot refresh
+      - name: Test window snapshots and input without hardware
         shell: bash
         run: |
-          set -o pipefail
-          cargo test --locked -p remote-control --bin remote-control unchanged_window_subscription_requests_another_snapshot | tee "$RUNNER_TEMP/host-test.log"
-          grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/host-test.log"
+          set -eo pipefail
+          for test in unchanged_window_subscription_requests_another_snapshot \
+                      touch_keeps_ids_through_partial_lift_and_rejects_stale_streams \
+                      unsafe_touch_desktop_discards_contacts_until_a_fresh_down \
+                      axis_deadzone_and_normalization trigger_normalization button_bitmask_mapping \
+                      rumble_gate_preserves_start_and_stop_but_throttles_strength_changes; do
+            cargo test --locked -p remote-control --bin remote-control "$test" | tee "$RUNNER_TEMP/host-test.log"
+            grep -q '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/host-test.log"
+          done
 
   ios:
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}

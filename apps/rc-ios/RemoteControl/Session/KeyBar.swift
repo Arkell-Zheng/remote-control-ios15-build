@@ -104,7 +104,14 @@ struct KeyBar: View {
                     // Keep the field mounted so resigning focus can finish marked text.
                     HStack(spacing: Theme.Spacing.s) {
                         draftField
-                        sendButtons
+                        if model.directIme {
+                            Button { tapKey(Scan.enter) } label: {
+                                Label(model.tr("发送回车", "Return"), systemImage: "return")
+                                    .labelStyle(.iconOnly)
+                                    .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
+                            }
+                            .disabled(isComposing)
+                        } else { sendButtons }
                     }
                     .opacity(pcKeyboardOpen ? 0 : 1)
                     .allowsHitTesting(!pcKeyboardOpen)
@@ -145,8 +152,9 @@ struct KeyBar: View {
                 pcKeyboardOpen = false
             }
         }
+        .onChange(of: model.imeEpoch) { _ in isComposing = false }
         .onDisappear { focused = false }
-        .alert("未能发送草稿", isPresented: $showDraftSendError) {
+        .alert(model.tr("未能发送文字", "Could Not Send Text"), isPresented: $showDraftSendError) {
             Button("好", role: .cancel) {}
         } message: {
             Text(draftSendErrorMessage)
@@ -154,9 +162,29 @@ struct KeyBar: View {
     }
 
     private var draftField: some View {
-        DraftTextField(
-            placeholder: "输入文字发送到电脑",
-            text: $draft,
+        let identity = model.directIme ? DirectIme(session: model.sessionGeneration, epoch: model.imeEpoch) : nil
+        return DraftTextField(
+            placeholder: model.directIme ? model.tr("实时输入到电脑", "Type directly on PC") : model.tr("输入文字发送到电脑", "Draft a message"),
+            direct: identity,
+            currentDirect: {
+                guard let identity, model.acceptsDirectIme(token: identity.session, epoch: identity.epoch),
+                      UIApplication.shared.applicationState == .active else { return nil }
+                return identity
+            },
+            onDirectCommit: { action in
+                switch action {
+                case .send(let segments):
+                    beforeRemoteInput()
+                    guard let identity, model.acceptsDirectIme(token: identity.session, epoch: identity.epoch) else { return }
+                    sendSegments(segments)
+                    modifiers.releaseArmed()
+                case .reject:
+                    draftSendErrorMessage = "文字含空字符或单个字符过长，未发送。"
+                    showDraftSendError = true
+                case .wait, .discard: break
+                }
+            },
+            text: model.directIme ? .constant("") : $draft,
             isFocused: $focused,
             isComposing: $isComposing,
             modifierActive: { modifiers.anyActive },
@@ -167,8 +195,9 @@ struct KeyBar: View {
             onFocusReleased: { onReleaseFocus() },
             handle: draftHandle
         )
-        .accessibilityLabel("文字输入框")
-        .accessibilityHint("输入后点发送；为空时退格直接发给电脑；按住修饰键时输入的字符直接作为组合键发出")
+        .id(identity)
+        .accessibilityLabel(model.tr("文字输入框", "Text input"))
+        .accessibilityHint(model.directIme ? model.tr("选字后立即发送，回车直接发给电脑", "Committed text and Return go directly to the computer") : model.tr("输入后点发送；为空时退格直接发给电脑；按住修饰键时输入的字符直接作为组合键发出", "Tap Send to submit the draft. Backspace on an empty draft goes to the computer."))
         // The field's own height follows the text size; it is padded to at least 44 pt.
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, Theme.Spacing.m)
@@ -320,6 +349,23 @@ struct KeyBar: View {
     private var keyRow: some View {
         ScrollView(.horizontal) {
             HStack(spacing: Theme.Spacing.s) {
+                if !pcKeyboardOpen {
+                    Button {
+                        beforeRemoteInput()
+                        model.setDirectIme(!model.directIme)
+                    } label: {
+                        Label(model.directIme ? model.tr("实时", "Direct") : model.tr("草稿", "Draft"),
+                              systemImage: model.directIme ? "bolt.fill" : "square.and.pencil")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, Theme.Spacing.s)
+                            .frame(minHeight: Theme.Size.hit)
+                            .background(Theme.Colors.onGlassFill, in: RoundedRectangle(cornerRadius: Theme.Radius.inner))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isComposing)
+                    .accessibilityHint(model.directIme ? model.tr("切回草稿模式", "Switch to draft mode") : model.tr("切换为选字后立即发送", "Switch to immediate sending"))
+                    clusterSeparator
+                }
                 let clusters = keyClusters
                 ForEach(clusters.indices, id: \.self) { index in
                     if index > 0 {
@@ -391,7 +437,7 @@ struct KeyBar: View {
         if k.scan == Scan.backspace {
             guard !isComposing else { return }
             // Under the open PC keyboard the draft is hidden: Backspace is the computer's.
-            if !pcKeyboardOpen && !draft.isEmpty {
+            if !model.directIme && !pcKeyboardOpen && !draft.isEmpty {
                 playFeedbackHaptic(level: model.feedbackPrefs.keyboardWheelHaptic, style: .selection)
                 // Delete at the caret through the field; without focus the caret is at the end.
                 if draftHandle.deleteBackward?() != true { draft.removeLast() }
@@ -448,7 +494,7 @@ struct KeyBar: View {
     /// Return on the system keyboard: send the draft, or a plain Enter when it is empty. The
     /// keyboard stays up for the next line.
     private func submitFromKeyboard() {
-        if draft.isEmpty {
+        if model.directIme || draft.isEmpty {
             tapKey(Scan.enter)
         } else {
             sendDraft(withEnter: false)
@@ -470,14 +516,18 @@ struct KeyBar: View {
             return
         }
         beforeRemoteInput()
+        sendSegments(segments)
+        if withEnter { model.tapKey(Scan.enter) }
+        modifiers.releaseArmed()
+        draft = ""
+    }
+
+    private func sendSegments(_ segments: [DraftWireChunks.Segment]) {
         for segment in segments {
             switch segment {
             case .text(let text): model.sendText(text)
             case .key(let scan): model.tapKey(scan)
             }
         }
-        if withEnter { model.tapKey(Scan.enter) }
-        modifiers.releaseArmed()
-        draft = ""
     }
 }

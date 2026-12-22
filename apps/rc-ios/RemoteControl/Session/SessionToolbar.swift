@@ -7,6 +7,7 @@ import UIKit
 struct SessionToolbar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var screen: ScreenController
+    let gamepads: GamepadController
     let keyBarOpen: Bool
     let dimmed: Bool
     let isStreaming: Bool
@@ -235,6 +236,7 @@ struct SessionToolbar: View {
                 }
             }
             if model.phase == .connected {
+                SessionInputSection(model: model, gamepads: gamepads)
                 SessionAudioSection(model: model)
                 SessionClipboardSection(model: model)
             }
@@ -294,15 +296,21 @@ struct SessionToolbar: View {
     // MARK: - State
 
     private var touchModeName: String {
-        model.touchMode == .trackpad ? "触控板" : "直触"
+        switch model.touchMode {
+        case .trackpad: return model.tr("触控板", "Trackpad")
+        case .direct: return model.tr("直触", "Direct")
+        case .native: return model.tr("多点触控", "Multi-Touch")
+        }
     }
 
     private var touchModeSymbol: String {
-        model.touchMode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.point.up.left"
+        if model.touchMode == .native { return "hand.draw" }
+        return model.touchMode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.point.up.left"
     }
 
     private var touchModeHint: String {
-        model.touchMode == .trackpad ? "轻点切换为直触" : "轻点切换为触控板"
+        if model.touchMode == .native { return model.tr("退出原生多点触控", "Exit native multi-touch") }
+        return model.touchMode == .trackpad ? model.tr("轻点切换为直触", "Switch to direct touch") : model.tr("轻点切换为触控板", "Switch to trackpad")
     }
 
     /// Accent glass on the keyboard button while the key bar is open: the one tinted control.
@@ -418,7 +426,11 @@ struct SessionToolbar: View {
     private func toggleTouchMode() {
         playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
         onTouch()
-        model.setTouchMode(model.touchMode == .trackpad ? .direct : .trackpad)
+        if model.touchMode == .native {
+            model.setTouchMode(model.defaultTouchMode)
+        } else {
+            model.setTouchMode(model.touchMode == .trackpad ? .direct : .trackpad)
+        }
     }
 
     private func resetZoom() {

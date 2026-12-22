@@ -7,7 +7,7 @@ import UIKit
 /// Android (AppLayer in Models.kt).
 enum AppLayer { case devices, hub, fullscreen }
 
-enum TouchMode { case trackpad, direct }
+enum TouchMode { case trackpad, direct, native }
 
 enum SessionPhase { case idle, connecting, waitingConsent, connected, paused, disconnected, error }
 
@@ -104,7 +104,16 @@ final class AppModel: ObservableObject {
             updateFirstFrameTimeout()
         }
     }
-    @Published var touchMode: TouchMode = .trackpad
+    @Published private(set) var touchMode: TouchMode = .trackpad
+    @Published private(set) var touchCapable = false
+    @Published private(set) var gamepadDriver = GamepadDriver.unknown
+    @Published private(set) var gamepadDriverError = ""
+    @Published var gamepadEnabled = true
+    @Published var gamepadRumbleEnabled = true
+    @Published private(set) var directIme = false
+    @Published private(set) var imeEpoch: UInt64 = 0
+    private var driverInstallTimeout: DispatchWorkItem?
+    var onGamepadRumble: (UInt64, Int, UInt8, UInt8) -> Void = { _, _, _, _ in }
     @Published var cursor: CursorGlyph?
     @Published var cursorVisible = true
     @Published var cursorMetaKind = 0
@@ -177,7 +186,7 @@ final class AppModel: ObservableObject {
     private var controllerSpec = VirtualDisplaySpec()
     private var hasVdisplayPreferences = false
     private var autoDisplayPromptHandled = false
-    private var sessionSheetPresented = false
+    @Published private(set) var sessionSheetPresented = false
     private var cursorGlyphs: [Int: CursorGlyph] = [:]
     /// Cursor ids, least recently used first. The host keeps 256 shapes by recent use and
     /// only sends an id for a shape it sent before, so the client must keep at least as many.
@@ -668,6 +677,7 @@ final class AppModel: ObservableObject {
         shortcutForeground = false
         shortcutHasWindows = false
         cancelShortcut()
+        retireDirectIme()
         if inSession { bridge.releaseAll() }
         onReleasedAll()
         volumeCommands.flushAll()
@@ -1016,7 +1026,12 @@ final class AppModel: ObservableObject {
         let request = targetLayer == .fullscreen ? quality.hostRequest : QualityPrefs.hubPreview
         sessionGeneration += 1
         let generation = sessionGeneration
-        if device.id != activeDevice?.id { sessionDrafts.removeAll() }
+        if device.id != activeDevice?.id {
+            sessionDrafts.removeAll()
+            setDirectIme(false)
+            gamepadEnabled = true
+            gamepadRumbleEnabled = true
+        }
         resetMonitorSwitch()
         if let initialDisplay { monitorSwitch.requestFreshConnection(initialDisplay) }
         hasReportedMonitors = false
@@ -1124,6 +1139,7 @@ final class AppModel: ObservableObject {
         cancelShortcut()
         canRetryPrivacyWithOverlay = false
         sessionGeneration += 1
+        setDirectIme(false)
         sessionDrafts.removeAll()
         localAudioVolume = LocalAudioVolume()
         resetMonitorSwitch()
@@ -1191,6 +1207,7 @@ final class AppModel: ObservableObject {
             return
         }
         let restore = activeWindow != nil
+        retireDirectIme()
         bridge.releaseAll()
         onReleasedAll()
         hubWindows = WindowCardOrder.reconcile(shown: [], incoming: streamWindowList)
@@ -1322,10 +1339,79 @@ final class AppModel: ObservableObject {
         connect(device, initialDisplay: target, window: window)
     }
 
-    func setTouchMode(_ mode: TouchMode) { setDefaultTouchMode(mode) }
+    func setTouchMode(_ mode: TouchMode) {
+        if mode == .native {
+            guard touchCapable, canSendSessionInput else { return }
+            touchMode = .native
+        } else {
+            setDefaultTouchMode(mode)
+        }
+    }
+
+    func onTouchCapability(_ supported: Bool) {
+        guard sessionIsAlive else { return }
+        if touchCapable != supported { touchCapable = supported }
+        if !supported && touchMode == .native { touchMode = preferredTouchMode }
+    }
+
+    var gamepadSessionToken: UInt64? {
+        guard gamepadEnabled, gamepadDriver == .installed, !hostMac, canSendSessionInput,
+              !sessionSheetPresented, !createVirtualDisplayOpen, !remoteLocked else { return nil }
+        return sessionGeneration
+    }
+
+    func installGamepadDriver(for token: UInt64) {
+        guard matchesSessionToken(token), !hostMac, gamepadDriver.canInstall,
+              phase == .connected, layer == .fullscreen, sessionSheetPresented else { return }
+        onGamepadDriverStatus(GamepadDriver.installing.rawValue, error: "")
+        bridge.installGamepadDriver(sessionToken: token)
+    }
+
+    func onGamepadDriverStatus(_ raw: Int, error: String) {
+        guard sessionIsAlive else { return }
+        driverInstallTimeout?.cancel()
+        driverInstallTimeout = nil
+        gamepadDriver = GamepadDriver(rawValue: raw) ?? .unknown
+        gamepadDriverError = Self.forThisDevice(error)
+        if gamepadDriver == .installing {
+            let token = sessionGeneration
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, self.matchesSessionToken(token), self.gamepadDriver == .installing else { return }
+                self.onGamepadDriverStatus(GamepadDriver.failed.rawValue,
+                    error: self.tr("未收到安装结果，请检查主机后重试。", "No install result. Check the host and retry."))
+            }
+            driverInstallTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: timeout)
+        }
+    }
+
+    private func resetHostInputCapabilities() {
+        driverInstallTimeout?.cancel()
+        driverInstallTimeout = nil
+        gamepadDriver = .unknown
+        gamepadDriverError = ""
+        touchCapable = false
+        if touchMode == .native { touchMode = preferredTouchMode }
+        retireDirectIme()
+    }
+
+    func setDirectIme(_ on: Bool) {
+        guard on != directIme else { return }
+        imeEpoch &+= 1
+        directIme = on
+    }
+
+    func retireDirectIme() {
+        if directIme { imeEpoch &+= 1 }
+    }
+
+    func acceptsDirectIme(token: UInt64, epoch: UInt64) -> Bool {
+        directIme && imeEpoch == epoch && matchesSessionToken(token) && canSendSessionInput && !sessionSheetPresented
+    }
 
     /// Default for new sessions, from Settings or the fullscreen toolbar.
     func setDefaultTouchMode(_ mode: TouchMode) {
+        guard mode != .native else { return }
         preferredTouchMode = mode
         touchMode = mode
         defaults.set(mode == .direct ? "direct" : "trackpad", forKey: "touch_mode")
@@ -1712,11 +1798,12 @@ final class AppModel: ObservableObject {
 
     func setSessionSheetPresented(_ presented: Bool) {
         sessionSheetPresented = presented
-        if presented { cancelShortcut() }
+        if presented { cancelShortcut(); retireDirectIme() }
         if !presented { maybeOpenNoDisplayPrompt() }
     }
 
     private func resetVirtualDisplayControls() {
+        resetHostInputCapabilities()
         sessionSheetPresented = false
         createVirtualDisplayOpen = false
         creatingDisplayForNoDisplay = false
@@ -1863,11 +1950,13 @@ final class AppModel: ObservableObject {
         owner: UUID,
         releasedAll: @escaping () -> Void,
         pictureChange: @escaping () -> Void,
+        gamepadRumble: @escaping (UInt64, Int, UInt8, UInt8) -> Void,
         autoImeAction: @escaping (AutoImePolicy.Action) -> Void = { _ in }
     ) {
         inputHooksOwner = owner
         onReleasedAll = releasedAll
         onPictureChange = pictureChange
+        onGamepadRumble = gamepadRumble
         onAutoImeAction = autoImeAction
     }
 
@@ -1876,6 +1965,7 @@ final class AppModel: ObservableObject {
         inputHooksOwner = nil
         onReleasedAll = {}
         onPictureChange = {}
+        onGamepadRumble = { _, _, _, _ in }
         onAutoImeAction = { _ in }
     }
 
@@ -1883,6 +1973,7 @@ final class AppModel: ObservableObject {
     /// clear it and wait (the connecting overlay covers the screen meanwhile).
     private func awaitNewPicture(redialing: Bool = false) {
         pictureInPicture.cancel()
+        retireDirectIme()
         if phase == .connected && hasFirstFrame { bridge.releaseAll() }
         onReleasedAll()
         onPictureChange()
@@ -1989,11 +2080,13 @@ final class AppModel: ObservableObject {
             }
         }
         if previous == .connected && p != .connected {
+            retireDirectIme()
             if !redialing { releaseAllInput() }
             if p == .paused || redialing { volumeCommands.flushAll() }
             hostCursor.update(nil)
         }
         if redialing {
+            resetHostInputCapabilities()
             privacyReported = false
             shortcutLiveDisplayID = nil
             shortcutHasWindows = false
@@ -2373,7 +2466,9 @@ final class AppModel: ObservableObject {
 
     func onImeTarget(seq: UInt32, field: UInt32) {
         guard sessionIsAlive else { return }
+        let previous = autoImePolicy.activeField
         let action = autoImePolicy.onTarget(seq: seq, field: field, enabled: feedbackPrefs.tapTextAutoIme)
+        if (seq == 0 && field == 0) || (previous != 0 && previous != autoImePolicy.activeField) { retireDirectIme() }
         if action != .none {
             onAutoImeAction(action)
         }
@@ -2384,7 +2479,7 @@ final class AppModel: ObservableObject {
         let hostId = activeDevice?.id ?? ""
         let hasAuto = !hostId.isEmpty && unlockCredentials[hostId]?.auto == true
         let shouldAuto = unlockPolicy.onLockState(locked: locked, canUnlock: canUnlock, hasAutoCredential: hasAuto)
-        if remoteLocked != unlockPolicy.remoteLocked { remoteLocked = unlockPolicy.remoteLocked }
+        if remoteLocked != unlockPolicy.remoteLocked { retireDirectIme(); remoteLocked = unlockPolicy.remoteLocked }
         if remoteCanUnlock != unlockPolicy.remoteCanUnlock { remoteCanUnlock = unlockPolicy.remoteCanUnlock }
         if shouldAuto, let cred = unlockVault.read(hostId: hostId) {
             let secret = cred.secret

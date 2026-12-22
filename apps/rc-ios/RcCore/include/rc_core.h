@@ -65,13 +65,29 @@ typedef struct RcCallbacks {
     void (*on_lock_state)(void *ctx, uint64_t session_token, bool locked, bool can_unlock);
     /// Optional. Outcome of a remote unlock request (reason: UNLOCK_*).
     void (*on_unlock_result)(void *ctx, uint64_t session_token, bool ok, uint8_t reason);
+    void (*on_touch_capability)(void *ctx, uint64_t session_token, bool supported);
+    void (*on_gamepad_rumble)(void *ctx, uint64_t session_token, int32_t slot, int32_t large_motor, int32_t small_motor);
+    void (*on_gamepad_driver_status)(void *ctx, uint64_t session_token, int32_t status, const char *error);
 } RcCallbacks;
 
+typedef struct RcTouchContact {
+    uint8_t id, phase;
+    uint16_t x, y;
+} RcTouchContact;
+
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 32 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 35 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcTouchContact) == 6, "Unexpected touch layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 32 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 35 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcTouchContact) == 6, "Unexpected touch layout");
 #endif
+
+/// All active and ending contacts, ids 0..9, phase 1 down / 2 move / 3 up / 4 cancel. Empty cancels all.
+void rc_send_touch_frame(uint64_t session_token, const RcTouchContact *contacts, size_t count);
+void rc_send_gamepad_state(uint64_t session_token, uint8_t slot, uint8_t active_mask, uint16_t buttons,
+                           uint8_t lt, uint8_t rt, int16_t lx, int16_t ly, int16_t rx, int16_t ry);
+void rc_install_gamepad_driver(uint64_t session_token);
 
 void rc_string_free(char *s);
 
