@@ -1,6 +1,8 @@
+#[cfg(windows)]
+use std::io::IsTerminal as _;
 use std::{
     ffi::OsString,
-    io::{self, IsTerminal as _, Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},

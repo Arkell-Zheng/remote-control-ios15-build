@@ -96,7 +96,7 @@ async fn session_test(display: Display, scenario: impl AsyncFnOnce(&mut Peer) ->
         let mut peer = Peer { conn: remote, send, recv, local: copies, writes, gate: ch.gate.clone(), fence: ch.output.clone() };
         tokio::select! {
             r = receive(host_recv, &access, &ch, &tx) => { r?; bail!("control receiver exited") }
-            r = transmit(host_send, messages, &tx) => { r?; bail!("control sender exited") }
+            r = transmit(host_send, messages, watch::channel(CursorSync::default()).1, &tx) => { r?; bail!("control sender exited") }
             r = share::file_streams(&local, files.as_ref()) => { r?; bail!("file service exited") }
             r = share::incoming(&local, ch.clips.subscribe(), sink, true, &ch.gate, files.as_ref()) => { r?; bail!("manifest receiver exited") }
             r = share::clipboard(&local, &ch, transfers, output, observations, local_gen, files.as_ref()) => {

@@ -28,7 +28,9 @@ pub use rc_proto::proto::{
     CLOSE_SHUTDOWN, CLOSE_STOPPED, CLOSE_TAKEN_OVER,
 };
 #[cfg(any(test, win_mac_desktop))]
-pub use rc_proto::proto::{CLOSE_LAYOUT_BUSY, CLOSE_PRIVACY_REBIND, CLOSE_USER_EXIT};
+pub use rc_proto::proto::{CLOSE_LAYOUT_BUSY, CLOSE_PRIVACY_REBIND};
+#[cfg(any(test, feature = "desktop"))]
+pub use rc_proto::proto::CLOSE_USER_EXIT;
 
 /// Why the host closed the connection, in words.
 pub fn close_text(code: u32) -> &'static str {
@@ -121,7 +123,7 @@ pub fn set_primary(relay: Vec<RelayUrl>) {
 }
 
 /// An endpoint for dialing one session or terminal (the viewer, `exec`).
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[cfg(test)]
 pub async fn endpoint(secret: SecretKey, relays: &Relays, ip: bool) -> Result<Endpoint> {
     let b = builder(secret, transport_config(), rc_relay::tls::ca(), rc_net::select::Prefer::new(is_public)).await;
     bind(b, relays.map(), ip).await

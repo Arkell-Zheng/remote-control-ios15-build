@@ -247,6 +247,63 @@ impl Node {
         String::new()
     }
 
+    pub(super) fn set_group(&self, id: EndpointId, group: &str) -> String {
+        let mut st = self.sh.st.lock().unwrap();
+        if let Some(d) = st.store.get_mut(&id) {
+            d.group = crate::store::clean_group(group);
+            self.sh.save(&mut st);
+        }
+        String::new()
+    }
+
+    pub(super) fn rename_group(&self, old: &str, new: &str) -> String {
+        let old = crate::store::clean_group(old);
+        if old.is_empty() {
+            return String::new();
+        }
+        let next = crate::store::clean_group(new);
+        let mut st = self.sh.st.lock().unwrap();
+        let mut dev_changed = false;
+        for d in &mut st.store.devices {
+            if !d.forgotten && d.group == old {
+                d.group = next.clone();
+                dev_changed = true;
+            }
+        }
+        if dev_changed {
+            self.sh.save(&mut st);
+        }
+        let mut order_changed = false;
+        if let Some(pos) = st.settings.group_order.iter().position(|g| g == &old) {
+            if next.is_empty() || st.settings.group_order.iter().any(|g| g != &old && g.eq_ignore_ascii_case(&next)) {
+                st.settings.group_order.remove(pos);
+            } else {
+                st.settings.group_order[pos] = next;
+            }
+            order_changed = true;
+        }
+        if order_changed {
+            let _ = st.settings.save_node(&crate::store::settings_path(&self.sh.opts.key));
+        }
+        String::new()
+    }
+
+    pub(super) fn reorder_groups(&self, names: &[&str]) -> String {
+        let mut order: Vec<String> = Vec::new();
+        for raw in names {
+            let g = crate::store::clean_group(raw);
+            if !g.is_empty() && !order.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
+                order.push(g);
+            }
+        }
+        let mut st = self.sh.st.lock().unwrap();
+        if st.settings.group_order != order {
+            st.settings.group_order = order;
+            let _ = st.settings.save_node(&crate::store::settings_path(&self.sh.opts.key));
+        }
+        String::new()
+    }
+
     /// Deletes a device from the list, or a device met with a code; it is
     /// told (now, or when next reached) and forgets this computer too.
     pub(super) fn remove(&self, id: EndpointId) -> Result<String> {
@@ -388,7 +445,7 @@ impl Node {
             let at = at.unwrap_or(st.settings.relays.len()).min(st.settings.relays.len());
             st.settings.relays.insert(at, relay);
         }
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         self.sh.sync_easytier(&st.settings, false);
         self.sh.settings_changed(&mut st, before);
     }
@@ -526,7 +583,7 @@ impl Node {
         let public=!local_only && st.settings.public_relays;
         let name=self.sh.shown_name(&st,&id);
         drop(st);
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         if !lan_only && let Some(a)=self.sh.easytier.viewer_candidate(id) { addrs.push(a); }
         format!(
             "{}\t{}\t{}\t{}\t{}",
@@ -580,14 +637,14 @@ impl Node {
         #[cfg(win_mac_desktop)]
         let before_boot = st.settings.boot_online;
         f(&mut st.settings);
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         self.sh.sync_easytier(&st.settings, false);
         #[cfg(win_mac_desktop)]
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
         crate::i18n::set_pref(st.settings.language);
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         crate::theme::set_pref(st.settings.theme);
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         crate::theme::set_axes(st.settings.theme_axes);
         #[cfg(win_mac_desktop)]
         if self.sh.opts.service

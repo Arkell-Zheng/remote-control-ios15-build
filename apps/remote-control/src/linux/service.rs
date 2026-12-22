@@ -1,7 +1,14 @@
 //! Linux keeps persistent user data separate from the runtime sockets.
 //! A systemd service can supply its own StateDirectory and RuntimeDirectory.
 
-use std::{env, path::{Path, PathBuf}, sync::OnceLock};
+use std::{
+    env,
+    fs::{File, OpenOptions},
+    io::Write,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 
 use anyhow::{Result, ensure};
 
@@ -47,7 +54,29 @@ pub fn data_dir() -> PathBuf {
     key_path().parent().map_or_else(user_data_dir, Path::to_path_buf)
 }
 
-/// Write to stdout; the foreground terminal or journald owns the log.
-pub fn write_log_line(_line: &str) -> bool {
-    false
+static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
+
+/// Write to redirected log file when active; otherwise stdout/journald owns the log.
+pub fn write_log_line(line: &str) -> bool {
+    let Ok(mut guard) = LOG_FILE.lock() else { return false };
+    let Some(f) = guard.as_mut() else { return false };
+    let _ = writeln!(f, "{line}");
+    let _ = f.flush();
+    true
+}
+
+/// Sends stdout and stderr to the end of `path` and logs there.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub fn redirect_to(path: &Path) -> Result<()> {
+    let f = OpenOptions::new().create(true).append(true).open(path)?;
+    if let Ok(cloned) = f.try_clone()
+        && let Ok(mut guard) = LOG_FILE.lock()
+    {
+        *guard = Some(cloned);
+    }
+    unsafe {
+        libc::dup2(f.as_raw_fd(), 1);
+        libc::dup2(f.as_raw_fd(), 2);
+    }
+    Ok(())
 }

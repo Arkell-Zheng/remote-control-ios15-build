@@ -37,7 +37,7 @@ struct Client {
     pending: Mutex<Vec<TransferSnapshot>>,
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub(crate) fn service_policy(cmd: &FileCommand) -> Result<Option<Vec<TransferSnapshot>>> {
     let reply = crate::node::call_here(&format!("file-action\t{}", serde_json::to_string(cmd)?))?;
     if let Some(e) = reply.strip_prefix("err\t") { bail!("{e}"); }

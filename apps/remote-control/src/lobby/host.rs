@@ -787,6 +787,11 @@ struct GpuCore {
     present_occluded: bool,
     occluded_streak: u32,
     flip_fallback_failed: bool,
+    /// Set only when `FlipDiscard` was entered via the `DXGI_STATUS_OCCLUDED`
+    /// fallback; holds the earliest time to retry switching back to `Sequential`.
+    sequential_recovery_at: Option<Instant>,
+    sequential_recovery_attempts: u32,
+    sequential_healthy_since: Option<Instant>,
 }
 
 struct Renderer {
@@ -1025,6 +1030,9 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32), mode: SwapMode) -> Result<GpuCo
         present_occluded: false,
         occluded_streak: 0,
         flip_fallback_failed: false,
+        sequential_recovery_at: None,
+        sequential_recovery_attempts: 0,
+        sequential_healthy_since: None,
     })
 }
 
@@ -1178,8 +1186,12 @@ impl Renderer {
     }
 
     fn recreate_after_device_lost(&mut self) -> Result<()> {
+        let had_sequential_recovery = self.gpu.sequential_recovery_at.is_some();
         self.release_swap_target();
-        let new_gpu = create_gpu_core(self.hwnd, self.size, self.swap_mode)?;
+        let mut new_gpu = create_gpu_core(self.hwnd, self.size, self.swap_mode)?;
+        if had_sequential_recovery && self.swap_mode == SwapMode::FlipDiscard {
+            new_gpu.sequential_recovery_at = Some(Instant::now() + SEQUENTIAL_RECOVERY_BASE_DELAY);
+        }
         let mut rebuilt = HashMap::with_capacity(self.textures.len());
         for (id, old) in &self.textures {
             let (tex, srv) = create_texture_and_srv(&new_gpu.device, old.width, old.height, &old.pixels)?;
@@ -1573,6 +1585,9 @@ const DXGI_STATUS_OCCLUDED: windows::core::HRESULT = windows::core::HRESULT(0x08
 const BG_FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 fps
 const OCCLUDED_FALLBACK_THRESHOLD: u32 = 3;
 const OCCLUDED_RETRY_DELAY: Duration = Duration::from_millis(50);
+const SEQUENTIAL_RECOVERY_BASE_DELAY: Duration = Duration::from_millis(500);
+const SEQUENTIAL_RECOVERY_MAX_ATTEMPTS: u32 = 3;
+const SEQUENTIAL_STABLE_RESET: Duration = Duration::from_secs(10);
 
 struct ActiveHost<A: LobbyApp> {
     window: Arc<Window>,
@@ -1613,18 +1628,52 @@ impl<A: LobbyApp> ActiveHost<A> {
             PresentOutcome::Skipped => {}
             PresentOutcome::Recreated => self.schedule_repaint(Instant::now()),
             PresentOutcome::Ok => {
+                let mode = self.renderer.swap_mode();
+                let drawable = self.is_window_drawable();
+                let now = Instant::now();
                 let gpu = &mut self.renderer.gpu;
                 gpu.occluded_streak = 0;
                 if gpu.present_occluded {
                     gpu.present_occluded = false;
                     gpu.flip_fallback_failed = false;
-                    crate::log!("lobby: Present recovered (S_OK, mode={:?})", self.renderer.swap_mode());
+                    crate::log!("lobby: Present recovered (S_OK, mode={mode:?})");
+                }
+                if mode == SwapMode::Sequential {
+                    if gpu.sequential_recovery_attempts > 0 {
+                        let since = *gpu.sequential_healthy_since.get_or_insert(now);
+                        if now.saturating_duration_since(since) >= SEQUENTIAL_STABLE_RESET {
+                            gpu.sequential_recovery_attempts = 0;
+                            gpu.sequential_healthy_since = None;
+                        }
+                    }
+                } else if let Some(retry_at) = gpu.sequential_recovery_at
+                    && drawable
+                {
+                    if now >= retry_at {
+                        gpu.sequential_recovery_at = None;
+                        gpu.sequential_recovery_attempts = gpu.sequential_recovery_attempts.saturating_add(1);
+                        let attempt = gpu.sequential_recovery_attempts;
+                        match self.renderer.switch_swap_mode(SwapMode::Sequential) {
+                            Ok(()) => {
+                                crate::log!(
+                                    "lobby: recovered swap chain to Sequential (attempt {attempt}/{SEQUENTIAL_RECOVERY_MAX_ATTEMPTS})"
+                                );
+                                self.schedule_repaint(Instant::now());
+                            }
+                            Err(e) => {
+                                crate::log!("lobby: failed to recover swap chain to Sequential: {e:#}");
+                            }
+                        }
+                    } else {
+                        self.schedule_repaint(retry_at);
+                    }
                 }
             }
             PresentOutcome::Occluded => {
                 let drawable = self.is_window_drawable();
                 let mode = self.renderer.swap_mode();
                 let gpu = &mut self.renderer.gpu;
+                gpu.sequential_healthy_since = None;
                 if !gpu.present_occluded {
                     gpu.present_occluded = true;
                     crate::log!("lobby: Present returned DXGI_STATUS_OCCLUDED (visible={drawable}, mode={mode:?})");
@@ -1635,7 +1684,22 @@ impl<A: LobbyApp> ActiveHost<A> {
                         gpu.occluded_streak = 0;
                         match self.renderer.switch_swap_mode(SwapMode::FlipDiscard) {
                             Ok(()) => {
-                                crate::log!("lobby: switched swap chain to FlipDiscard after repeated DXGI_STATUS_OCCLUDED");
+                                let gpu = &mut self.renderer.gpu;
+                                if gpu.sequential_recovery_attempts < SEQUENTIAL_RECOVERY_MAX_ATTEMPTS {
+                                    let delay = SEQUENTIAL_RECOVERY_BASE_DELAY
+                                        .saturating_mul(1u32 << gpu.sequential_recovery_attempts);
+                                    gpu.sequential_recovery_at = Some(Instant::now() + delay);
+                                    crate::log!(
+                                        "lobby: switched swap chain to FlipDiscard after repeated DXGI_STATUS_OCCLUDED (retry Sequential in {}ms)",
+                                        delay.as_millis()
+                                    );
+                                } else {
+                                    gpu.sequential_recovery_at = None;
+                                    crate::log!(
+                                        "lobby: switched swap chain to FlipDiscard after repeated DXGI_STATUS_OCCLUDED (Sequential recovery exhausted after {} attempts)",
+                                        gpu.sequential_recovery_attempts
+                                    );
+                                }
                                 self.schedule_repaint(Instant::now());
                             }
                             Err(e) => {

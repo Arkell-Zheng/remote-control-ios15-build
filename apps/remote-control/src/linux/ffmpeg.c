@@ -1,7 +1,6 @@
 /* Keep FFmpeg's versioned structs on the C side of the Rust boundary. */
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
-#include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
 
@@ -37,9 +36,9 @@
     X(util, av_opt_set) \
     X(util, av_frame_alloc) \
     X(util, av_frame_free) \
+    X(util, av_frame_unref) \
     X(util, av_frame_get_buffer) \
     X(util, av_frame_make_writable) \
-    X(util, av_image_copy_plane) \
     X(scale, swscale_version) \
     X(scale, sws_getCachedContext) \
     X(scale, sws_getCoefficients) \
@@ -49,13 +48,13 @@
 
 /* Optional: a decoder-only or software-only runtime remains usable. */
 #define HW_SYMBOLS(X) \
+    X(codec, avcodec_get_hw_config) \
     X(util, av_hwdevice_ctx_create) \
     X(util, av_hwframe_ctx_alloc) \
     X(util, av_hwframe_ctx_init) \
     X(util, av_hwframe_get_buffer) \
     X(util, av_hwframe_transfer_data) \
-    X(util, av_buffer_unref) \
-    X(util, av_frame_unref)
+    X(util, av_buffer_unref)
 
 typedef struct {
     int has_hw_syms;
@@ -130,6 +129,7 @@ typedef struct RcCodec {
     struct SwsContext *sws;
     int src_w, src_h; /* destination geometry and format are fixed at encoder open */
     int64_t pts;
+    enum AVPixelFormat hw_format; /* decoder's selected hardware format */
 } RcCodec;
 
 void FF(free)(RcCodec *c) {
@@ -218,11 +218,39 @@ static int open_encoder(RcCodec *c, int backend, const char *device,
     return ff->av_frame_get_buffer(c->frame, 0);
 }
 
-/* Width zero selects the software decoder. On failure nothing escapes. */
-static int open_codec(RcCodec **out, int backend, const char *device,
+/* A device can open even when it cannot decode the incoming profile. Never
+ * let libavcodec silently choose software for a hardware candidate. */
+static enum AVPixelFormat select_hw_format(AVCodecContext *ctx, const enum AVPixelFormat *p) {
+    const RcCodec *c = ctx->opaque;
+    for (; *p != AV_PIX_FMT_NONE; p++)
+        if (*p == c->hw_format) return *p;
+    return AV_PIX_FMT_NONE;
+}
+
+enum { RC_DEC_SW, RC_DEC_VAAPI, RC_DEC_CUDA };
+
+static int init_decoder(RcCodec *c, const AVCodec *codec, int backend, const char *device) {
+    c->ctx->err_recognition = AV_EF_EXPLODE;
+    if (backend == RC_DEC_SW) return 0;
+    if (!ff->has_hw_syms) return AVERROR(ENOSYS);
+    enum AVHWDeviceType type = backend == RC_DEC_VAAPI ? AV_HWDEVICE_TYPE_VAAPI : AV_HWDEVICE_TYPE_CUDA;
+    const AVCodecHWConfig *config;
+    for (int i = 0; (config = ff->avcodec_get_hw_config(codec, i)); i++) {
+        if (config->device_type == type && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+            c->hw_format = config->pix_fmt;
+            c->ctx->opaque = c;
+            c->ctx->get_format = select_hw_format;
+            return ff->av_hwdevice_ctx_create(&c->ctx->hw_device_ctx, type, device, NULL, 0);
+        }
+    }
+    return AVERROR(ENOSYS);
+}
+
+/* Width zero opens a decoder. On failure nothing escapes. */
+static int open_codec(RcCodec **out, int hevc, int backend, const char *device,
                       int w, int h, int fps, int bps) {
     const AVCodec *codec = w ? encoder(backend)
-                             : ff->avcodec_find_decoder_by_name("h264");
+                             : ff->avcodec_find_decoder_by_name(hevc ? "hevc" : "h264");
     if (!codec) return w ? AVERROR_ENCODER_NOT_FOUND : AVERROR_DECODER_NOT_FOUND;
     int prefer_cbr = w && is_vaapi(backend);
     RcCodec *c;
@@ -237,12 +265,9 @@ retry:
     c->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     c->ctx->thread_type = FF_THREAD_SLICE;
     c->ctx->max_pixels = 8192 * 4320;
-    if (w) {
-        r = open_encoder(c, backend, device, w, h, fps, bps);
-        if (r < 0) goto fail;
-    } else {
-        c->ctx->err_recognition = AV_EF_EXPLODE;
-    }
+    r = w ? open_encoder(c, backend, device, w, h, fps, bps)
+          : init_decoder(c, codec, backend, device);
+    if (r < 0) goto fail;
     int explicit_cbr = prefer_cbr && ff->av_opt_set(c->ctx->priv_data, "rc_mode", "CBR", 0) >= 0;
     r = ff->avcodec_open2(c->ctx, codec, NULL);
     if (r < 0 && explicit_cbr && r != AVERROR(ENOMEM)) {
@@ -260,12 +285,16 @@ fail:
 }
 
 int FF(open)(RcCodec **out, int w, int h, int fps, int bps) {
-    return open_codec(out, RC_BACKEND_X264, NULL, w, h, fps, bps);
+    return open_codec(out, 0, RC_BACKEND_X264, NULL, w, h, fps, bps);
 }
 
 int FF(open_ex)(RcCodec **out, int backend, const char *device, int w, int h, int fps, int bps) {
     if (w <= 0 || h <= 0 || fps <= 0 || fps > INT_MAX / 2 || bps <= 0) return AVERROR(EINVAL);
-    return open_codec(out, backend, device, w, h, fps, bps);
+    return open_codec(out, 0, backend, device, w, h, fps, bps);
+}
+
+int FF(open_decoder)(RcCodec **out, int hevc, int backend, const char *device) {
+    return open_codec(out, hevc, backend, device, 0, 0, 0, 0);
 }
 
 /* Return the first NAL header only when preceded by an Annex B start code. */
@@ -344,9 +373,22 @@ int FF(encode)(RcCodec *c, const uint8_t *pixels, int w, int h, int stride,
     return *key ? key_packet(c, bytes) : c->packet->size;
 }
 
+typedef struct RcPicture {
+    void *frame;
+    void (*free_fn)(void *);
+    const uint8_t *data[3];
+    int linesize[3];
+    int width, height, full, nv12;
+} RcPicture;
+
+static void free_av_frame(void *p) {
+    AVFrame *f = p;
+    ff->av_frame_free(&f);
+}
+
 /* Each network packet is one Annex B access unit. av_new_packet provides
  * the input padding required by libavcodec, unlike the caller's slice. */
-int FF(decode)(RcCodec *c, const uint8_t *bytes, int len, int *w, int *h, int *full) {
+int FF(decode)(RcCodec *c, const uint8_t *bytes, int len, RcPicture *pic) {
     int r = ff->av_new_packet(c->packet, len);
     if (r < 0) return r;
     memcpy(c->packet->data, bytes, len);
@@ -357,49 +399,49 @@ int FF(decode)(RcCodec *c, const uint8_t *bytes, int len, int *w, int *h, int *f
     r = ff->avcodec_receive_frame(c->ctx, f);
     if (r == AVERROR(EAGAIN)) return 0;
     if (r < 0) return r;
-    if (f->decode_error_flags || (f->flags & AV_FRAME_FLAG_CORRUPT)) return AVERROR_INVALIDDATA;
-    if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P)
-        return AVERROR(ENOSYS);
-    *w = f->width;
-    *h = f->height;
-    *full = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P;
-    return 1;
-}
-
-typedef struct {
-    void *frame;
-    void (*free_fn)(void *);
-    const uint8_t *data[3];
-    int linesize[3];
-} RcPicture;
-
-static void free_av_frame(void *p) {
-    AVFrame *f = (AVFrame *)p;
-    if (f) ff->av_frame_free(&f);
-}
-
-void FF(copy)(RcCodec *c, uint8_t *y, uint8_t *u, uint8_t *v) {
-    if (!u && !v) {
-        /* Zero-copy AVFrame ownership transfer into caller's RcPicture.
-         * Reusing the rc_codec_copy dispatch slot preserves the C ABI. */
-        RcPicture *pic = (RcPicture *)y;
-        memset(pic, 0, sizeof(*pic));
-        AVFrame *f = c->frame;
-        if (!f || !f->data[0] || !f->data[1] || !f->data[2]) return;
-        AVFrame *next = ff->av_frame_alloc();
-        if (!next) return;
-        c->frame = next;
-        pic->frame = f;
-        pic->free_fn = free_av_frame;
-        for (int i = 0; i < 3; i++) {
-            pic->data[i] = f->data[i];
-            pic->linesize[i] = f->linesize[i];
-        }
-        return;
+    if (f->decode_error_flags || (f->flags & AV_FRAME_FLAG_CORRUPT)) {
+        ff->av_frame_unref(f);
+        return AVERROR_INVALIDDATA;
     }
-    const AVFrame *f = c->frame;
-    int cw = (f->width + 1) / 2, ch = (f->height + 1) / 2;
-    ff->av_image_copy_plane(y, f->width, f->data[0], f->linesize[0], f->width, f->height);
-    ff->av_image_copy_plane(u, cw, f->data[1], f->linesize[1], cw, ch);
-    ff->av_image_copy_plane(v, cw, f->data[2], f->linesize[2], cw, ch);
+    pic->width = f->width;
+    pic->height = f->height;
+    pic->full = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P;
+    pic->nv12 = c->ctx->hw_device_ctx != NULL;
+    if (pic->nv12) {
+        if (f->format != c->hw_format) {
+            ff->av_frame_unref(f);
+            return AVERROR(ENOSYS);
+        }
+        AVFrame *cpu = ff->av_frame_alloc();
+        if (!cpu) {
+            ff->av_frame_unref(f);
+            return AVERROR(ENOMEM);
+        }
+        cpu->format = AV_PIX_FMT_NV12;
+        r = ff->av_hwframe_transfer_data(cpu, f, 0);
+        ff->av_frame_unref(f);
+        if (r < 0) {
+            ff->av_frame_free(&cpu);
+            return r;
+        }
+        f = cpu;
+    } else {
+        if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) {
+            ff->av_frame_unref(f);
+            return AVERROR(ENOSYS);
+        }
+        AVFrame *next = ff->av_frame_alloc();
+        if (!next) {
+            ff->av_frame_unref(f);
+            return AVERROR(ENOMEM);
+        }
+        c->frame = next;
+    }
+    pic->frame = f;
+    pic->free_fn = free_av_frame;
+    for (int i = 0; i < 3; i++) {
+        pic->data[i] = f->data[i];
+        pic->linesize[i] = f->linesize[i];
+    }
+    return 1;
 }

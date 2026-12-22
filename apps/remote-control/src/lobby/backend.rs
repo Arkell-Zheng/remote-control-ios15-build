@@ -20,13 +20,15 @@ use iroh::{EndpointId, SecretKey};
 use std::io::BufRead;
 #[cfg(any(not(windows), test))]
 use std::io::Write;
-use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, host::HostArgs, install, log, net::{self, PathKind}, node};
+#[cfg(win_mac_desktop)]
+use crate::host::HostArgs;
+use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, install, log, net::{self, PathKind}, node};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snap {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub easytier: String,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub easytier_available: bool,
     pub me: String,
     /// The node runs in the service's helper.
@@ -66,6 +68,7 @@ pub struct Snap {
     pub codes: Vec<Code>,
     pub batch: Option<BatchSnap>,
     pub devs: Vec<Dev>,
+    pub group_order: Vec<String>,
     pub vdriver: Option<VDriverSnap>,
     pub vdisplays: Vec<VDispSnap>,
     pub gdriver: Option<GDriverSnap>,
@@ -172,6 +175,8 @@ pub struct Dev {
     pub form: u8,
     /// App version reported by the peer in MeetHi/MeetWelcome (empty for older peers).
     pub version: String,
+    /// Optional user-defined sidebar group name (empty = ungrouped).
+    pub group: String,
 }
 
 impl Dev {
@@ -204,31 +209,34 @@ pub const PREVIEW: bool = cfg!(feature = "preview");
 fn preview_snap() -> String {
     let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
     let mut t = format!("me\t{}\t0\t{}\n", id(9), crate::discovery::local_device_form());
-    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\t0\t\t0\t\t0\t1\t0\n");
+    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\t0\t\t0\t\t0\t1\n");
     t.push_str("easytier\t运行中 · 2 个节点，其中 1 个直连\t1\n");
     t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
     t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
-    // (n, listed, auto, status, rtt, path, on_lan, name, ask, phone, form)
+    // (n, listed, auto, status, rtt, path, on_lan, name, ask, phone, form, group)
+    let no_groups = std::env::var_os("RC_PREVIEW_NO_GROUPS").is_some();
     let devs = [
-        (1, "1", "1", "online", "9.0", "1", "0", "笔记本", "-", "0", "2"),
-        (2, "1", "1", "online", "12.0", "1", "0", "我的手机", "-", "1", "3"),
-        (3, "1", "1", "online", "4.0", "1", "0", "无头服务器", "-", "0", "1"),
-        (4, "1", "0", "online", "3.0", "1", "0", "台式机", "-", "0", "1"),
-        (5, "1", "0", "unreachable", "0", "0", "0", "公司电脑", "-", "0", "1"),
-        (6, "0", "0", "online", "1.0", "1", "1", "书房笔记本", "in", "0", "2"),
+        (1, "1", "1", "online", "9.0", "1", "0", "笔记本", "-", "0", "2", "公司"),
+        (2, "1", "1", "online", "12.0", "1", "0", "我的手机", "-", "1", "3", ""),
+        (3, "1", "1", "online", "4.0", "1", "0", "无头服务器", "-", "0", "1", "家里"),
+        (4, "1", "0", "online", "3.0", "1", "0", "台式机", "-", "0", "1", "公司"),
+        (5, "1", "0", "unreachable", "0", "0", "0", "公司电脑", "-", "0", "1", "公司"),
+        (6, "0", "0", "online", "1.0", "1", "1", "书房笔记本", "in", "0", "2", ""),
     ];
     // `RC_PREVIEW_EMPTY=1`: no devices (the empty page); `RC_PREVIEW_STATES=1`:
     // more of what a card can show (see `Backend::start`).
     if std::env::var_os("RC_PREVIEW_EMPTY").is_some() {
         return t;
     }
-    for (n, listed, auto, st, rtt, path, lan, name, ask, phone, form) in devs {
-        t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t\t0\n", id(n)));
+    for (n, listed, auto, st, rtt, path, lan, name, ask, phone, form, grp) in devs {
+        let g = if no_groups { "" } else { grp };
+        t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t\t0\t{g}\n", id(n)));
     }
-    t.push_str(&format!("dev\t{}\t0\t0\troom\tonline\t18.0\t1\t0\t客厅电脑\t-\t0\t1\t\t0\n", id(10)));
+    t.push_str(&format!("dev\t{}\t0\t0\troom\tonline\t18.0\t1\t0\t客厅电脑\t-\t0\t1\t\t0\t\n", id(10)));
     if std::env::var_os("RC_PREVIEW_STATES").is_some() {
-        t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\t1\t\t0\n", id(7)));
-        t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\t2\t\t0\n", id(8)));
+        t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\t1\t\t0\t\n", id(7)));
+        let g = if no_groups { "" } else { "家里" };
+        t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\t2\t\t0\t{g}\n", id(8)));
         t.push_str("asking\t台式机\n");
         let (tok_a, txt_a) = preview_make_code([0xA1; 8]);
         let (tok_b, txt_b) = preview_make_code([0xB2; 8]);
@@ -263,8 +271,8 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let width = match f[0] {
-            "me" | "code" => 4, "settings" => 17, "dev" => 15, "batch" | "relay" => 5,
-            "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" => 2,
+            "me" | "code" => 4, "settings" => 17, "dev" => 16, "batch" | "relay" => 5,
+            "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" | "group" => 2,
             "files-supported" | "files-active" | "file-text" => 1,
             "vdriver" => 6, "vdisp" => 12,
             tag => anyhow::bail!("unknown snapshot record: {tag}"),
@@ -277,7 +285,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                 s.service = f[2] == "1";
                 s.form = f[3].parse().unwrap_or(0);
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             "easytier" => {s.easytier = g(1); s.easytier_available = g(2) == "1";}
             "settings" => {
                 s.name = g(1);
@@ -311,6 +319,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
             "asking" => s.asking = Some(g(1)),
             "notice" => s.notice = Some((g(1), g(2))),
             "suggest" => s.suggest = Some(g(1)),
+            "group" => s.group_order.push(g(1)),
             "code" => s.codes.push(Code { token: g(1), age_s: f[2].parse().unwrap_or(0), text: g(3) }),
             "batch" => {
                 s.batch = Some(BatchSnap {
@@ -349,6 +358,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                     form: f[12].parse().unwrap_or(0),
                     version: g(13),
                     platform: f[14].parse().unwrap_or(rc_proto::proto::PLATFORM_PC),
+                    group: g(15),
                 });
             }
             "vdriver" => {
@@ -963,10 +973,21 @@ impl Sh {
     }
 
     fn start_local(self: &Arc<Self>) {
-        let host = HostArgs::defaults();
-        let mut opts = host.node_options(false);
-        opts.key = self.key.clone();
-        opts.lan = self.lan;
+        #[cfg(win_mac_desktop)]
+        let opts = {
+            let host = HostArgs::defaults();
+            let mut opts = host.node_options(false);
+            opts.key = self.key.clone();
+            opts.lan = self.lan;
+            opts
+        };
+        #[cfg(not(win_mac_desktop))]
+        let opts = node::Options {
+            key: self.key.clone(),
+            service: false,
+            allow: Vec::new(),
+            lan: self.lan,
+        };
         match self.rt.block_on(node::Node::start(opts)) {
             Ok(n) => {
                 log!("lobby: node running here");
@@ -1157,7 +1178,7 @@ impl Sh {
             let s = self.snap.lock().unwrap();
             (!s.me.is_empty()).then_some(s.boot)
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         let Some(want) = boot else { return false };
         #[cfg(windows)]
         let want = {
@@ -1286,14 +1307,14 @@ impl Sh {
                         }
                         if **cur != s {
                             // This edge is a transfer session, not proof that a file was saved.
-                            #[cfg(target_os = "macos")]
+                            #[cfg(unix)]
                             let transfer_started = !cur.files_active && s.files_active
                                 && !text.lines().any(|line| line == "file-text");
                             let next = Arc::new(s);
                             *cur = Arc::clone(&next);
                             drop(cur);
                             self.maybe_prewarm_outbound(&next);
-                            #[cfg(target_os = "macos")]
+                            #[cfg(unix)]
                             if transfer_started { super::tray::notify_transfer(); }
                             self.changed();
                         }
@@ -1432,7 +1453,7 @@ impl Backend {
     /// The preview's stand-in for a device asking to control this computer:
     /// the lobby's banner and the real confirmation popup, its answer only
     /// shown as a note. Again while it is open: the popup pulses.
-    #[cfg(feature = "preview")]
+    #[cfg(all(feature = "preview", win_mac_desktop))]
     pub fn preview_incoming(&self, name: &str) {
         if self.sh.snap.lock().unwrap().asking.is_some() {
             crate::consent::peek();
@@ -1450,7 +1471,7 @@ impl Backend {
     }
 
     /// Toggles the real host "being controlled" floating dark-glass capsule in preview builds.
-    #[cfg(feature = "preview")]
+    #[cfg(all(feature = "preview", win_mac_desktop))]
     pub fn preview_ctlbar(&self, name: &str) {
         static BAR: Mutex<Option<crate::ctlbar::Bar>> = Mutex::new(None);
         let mut slot = BAR.lock().unwrap();
@@ -1518,12 +1539,91 @@ impl Backend {
 
     /// A request whose answer only matters if it failed (shown as a notice).
     pub fn act(&self, line: &str) {
-        if PREVIEW
-            && let Some(tok) = line.strip_prefix("revoke\t")
-        {
-            Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).codes.retain(|c| c.token != tok);
-            self.sh.changed();
-            return;
+        if PREVIEW {
+            let mut snap_guard = self.sh.snap.lock().unwrap();
+            let snap = Arc::make_mut(&mut *snap_guard);
+            if let Some(tok) = line.strip_prefix("revoke\t") {
+                snap.codes.retain(|c| c.token != tok);
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("set-group\t")
+                && let Some((id_s, grp)) = rest.split_once('\t')
+                && let Ok(id) = id_s.parse::<EndpointId>()
+            {
+                if let Some(d) = snap.devs.iter_mut().find(|d| d.id == id && d.listed) {
+                    d.group = crate::store::clean_group(grp);
+                }
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("rename-group\t")
+                && let Some((old, new)) = rest.split_once('\t')
+            {
+                let old = crate::store::clean_group(old);
+                let next = crate::store::clean_group(new);
+                for d in &mut snap.devs {
+                    if d.listed && d.group == old {
+                        d.group = next.clone();
+                    }
+                }
+                if let Some(pos) = snap.group_order.iter().position(|g| g == &old) {
+                    if next.is_empty() || snap.group_order.iter().any(|g| g != &old && g.eq_ignore_ascii_case(&next)) {
+                        snap.group_order.remove(pos);
+                    } else {
+                        snap.group_order[pos] = next;
+                    }
+                }
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("reorder-groups\t") {
+                let mut order = Vec::new();
+                for raw in rest.split('\t') {
+                    let g = crate::store::clean_group(raw);
+                    if !g.is_empty() && !order.iter().any(|x: &String| x.eq_ignore_ascii_case(&g)) {
+                        order.push(g);
+                    }
+                }
+                snap.group_order = order;
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("rename\t")
+                && let Some((id_s, name)) = rest.split_once('\t')
+                && let Ok(id) = id_s.parse::<EndpointId>()
+            {
+                if let Some(d) = snap.devs.iter_mut().find(|d| d.id == id && d.listed) {
+                    d.name = crate::store::clean(name);
+                }
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("auto\t")
+                && let Some((id_s, on)) = rest.split_once('\t')
+                && let Ok(id) = id_s.parse::<EndpointId>()
+            {
+                if let Some(d) = snap.devs.iter_mut().find(|d| d.id == id && d.listed) {
+                    d.auto = on == "1";
+                }
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            if let Some(id_s) = line.strip_prefix("remove\t")
+                && let Ok(id) = id_s.parse::<EndpointId>()
+            {
+                snap.devs.retain(|d| d.id != id);
+                drop(snap_guard);
+                self.sh.changed();
+                return;
+            }
+            drop(snap_guard);
         }
         self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = self.sh.request(line) {
@@ -1553,7 +1653,7 @@ impl Backend {
             }
             return Err(e);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         super::tray::reload_hotkeys();
         #[cfg(windows)]
         {
@@ -1788,15 +1888,29 @@ impl Backend {
         self.sh.changed();
     }
 
-    /// Installs (`true`) or removes the service: one UAC prompt.
+    #[cfg(not(win_mac_desktop))]
+    fn start_service_setup(&self, _install: bool) {
+        if PREVIEW {
+            return self.preview_only();
+        }
+        self.sh.note(
+            Tone::Warn,
+            crate::i18n::tr("Linux 不支持后台服务安装", "Background service installation is not supported on Linux"),
+        );
+    }
     pub fn service(&self, install: bool) {
+        #[cfg(win_mac_desktop)]
         self.start_service_setup(install, None);
+        #[cfg(not(win_mac_desktop))]
+        self.start_service_setup(install);
     }
 
+    #[cfg(win_mac_desktop)]
     pub fn service_after_deploy(&self, receipt: crate::deploy::DeployReceipt) {
         self.start_service_setup(true, Some(receipt));
     }
 
+    #[cfg(win_mac_desktop)]
     fn start_service_setup(&self, install: bool, receipt: Option<crate::deploy::DeployReceipt>) {
         if PREVIEW {
             return self.preview_only();
@@ -2618,7 +2732,7 @@ mod tests {
     #[test]
     fn text_send_follows_online_and_trust_changes() {
         let peer = SecretKey::generate().public();
-        let mut snap = parse(&format!("dev\t{peer}\t1\t0\tlan\tonline\t0\t0\t0\tPC\t-\t0\t0\t\t0\n"));
+        let mut snap = parse(&format!("dev\t{peer}\t1\t0\tlan\tonline\t0\t0\t0\tPC\t-\t0\t0\t\t0\t\n"));
         let device = &mut snap.devs[0];
         assert_eq!(device.send_online(), Some(true));
         device.status = Status::Offline;
@@ -2715,13 +2829,14 @@ mod tests {
     fn current_device_row_requires_all_fields_and_preserves_explicit_unknowns() {
         let id = SecretKey::generate().public();
         let base = format!("dev\t{id}\t1\t0\tlan\tonline\t2.0\t1\t1\tLaptop\t-");
-        for phone in [false, true] {
-            let s = parse(&format!("{base}\t{}\t0\t\t0", phone as u8));
+        for (phone, group) in [(false, ""), (true, "公司")] {
+            let s = parse(&format!("{base}\t{}\t0\t\t0\t{group}", phone as u8));
             assert_eq!(s.devs.len(), 1);
             assert_eq!(s.devs[0].phone, phone);
             assert!(s.devs[0].version.is_empty());
+            assert_eq!(s.devs[0].group, group);
         }
-        for suffix in ["", "\t1", "\t1\t0", "\t1\t0\t", "\t1\t0\t\t0\textra"] {
+        for suffix in ["", "\t1", "\t1\t0", "\t1\t0\t", "\t1\t0\t\t0", "\t1\t0\t\t0\t公司\textra"] {
             assert!(parse_snap(&format!("{base}{suffix}")).is_err());
         }
     }

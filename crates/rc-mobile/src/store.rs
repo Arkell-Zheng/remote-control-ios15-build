@@ -44,6 +44,8 @@ pub struct VdisplayPref {
     pub custom_hz: u16,
     #[serde(default)]
     pub auto_privacy: bool,
+    #[serde(default = "default_true")]
+    pub privacy_overlay: bool,
     #[serde(default)]
     pub lock_on_disconnect: bool,
     #[serde(default)]
@@ -62,6 +64,7 @@ impl Default for VdisplayPref {
             custom_h: 1080,
             custom_hz: 60,
             auto_privacy: false,
+            privacy_overlay: true,
             lock_on_disconnect: false,
             remember_monitor_dpi: false,
             monitor_dpi: BTreeMap::new(),

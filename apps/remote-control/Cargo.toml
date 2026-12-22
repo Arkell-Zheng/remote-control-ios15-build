@@ -10,7 +10,7 @@ publish.workspace = true
 # real lobby (`--features preview`, run with `lobby --key <a throwaway key>`).
 preview = ["desktop"]
 default = ["desktop", "wayland-host"]
-wayland-host = ["desktop", "dep:pipewire", "dep:ashpd"]
+wayland-host = ["desktop", "dep:pipewire", "dep:ashpd", "dep:reis"]
 desktop = [
     "dep:egui",
     "dep:egui-winit",
@@ -27,6 +27,9 @@ desktop = [
     "dep:zbus",
     "dep:futures-util",
     "dep:x11rb",
+    "dep:wayland-backend",
+    "dep:wayland-client",
+    "dep:wayland-protocols-plasma",
     "dep:pollster",
     "dep:ksni",
     "dep:arboard",
@@ -82,8 +85,12 @@ libc = "0.2"
 egui-winit = { version = "0.35", default-features = false, features = ["clipboard", "links"], optional = true }
 ashpd = { version = "=0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast", "clipboard"], optional = true }
 pipewire = { version = "=0.10.1", features = ["v0_3_65"], optional = true }
+reis = { version = "0.7", features = ["tokio"], optional = true }
 zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "proxy"], optional = true }
 x11rb = { version = "0.13", features = ["randr", "xtest", "shm", "screensaver", "xkb", "xfixes"], optional = true }
+wayland-backend = { version = "0.3", default-features = false, features = ["client_system", "dlopen"], optional = true }
+wayland-client = { version = "0.31", default-features = false, features = ["system"], optional = true }
+wayland-protocols-plasma = { version = "0.3", default-features = false, features = ["client"], optional = true }
 egui = { version = "0.35", default-features = false, features = ["default_fonts"], optional = true }
 winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen"], optional = true }
 egui-wgpu = { version = "0.35", features = ["winit"], optional = true }
@@ -194,6 +201,5 @@ pollster = { version = "0.4", optional = true }
 
 [build-dependencies]
 cc = "1"
-pkg-config = "0.3"
 # The exe's icon (build.rs); without toml it needs no TOML parser.
 winresource = { version = "0.1.34", default-features = false }

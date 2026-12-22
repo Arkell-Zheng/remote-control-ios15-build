@@ -809,6 +809,115 @@ impl Drop for GamepadHost {
 // Viewer-side physical gamepad poller (`gilrs`)
 // ---------------------------------------------------------------------------
 
+fn has_gamepad_input(state: &GamepadState) -> bool {
+    state.buttons != 0
+        || state.lt != 0
+        || state.rt != 0
+        || state.lx != 0
+        || state.ly != 0
+        || state.rx != 0
+        || state.ry != 0
+}
+
+/// Tracks lazy per-slot activation and change-triggered `GamepadState` emission.
+#[derive(Default)]
+struct ViewerForwarder {
+    activated_mask: u8,
+    last_sent: [Option<GamepadState>; MAX_GAMEPAD_SLOTS],
+}
+
+impl ViewerForwarder {
+    fn has_active(&self) -> bool {
+        self.activated_mask != 0
+    }
+
+    fn force_resync(&mut self) {
+        self.last_sent = [None; MAX_GAMEPAD_SLOTS];
+    }
+
+    fn on_disconnect(&mut self, disconnected_mask: u8, emit: &mut impl FnMut(GamepadState)) {
+        for slot_idx in 0..MAX_GAMEPAD_SLOTS {
+            if (disconnected_mask & (1u8 << slot_idx)) != 0 {
+                self.last_sent[slot_idx] = None;
+            }
+        }
+        let cleared = self.activated_mask & disconnected_mask;
+        if cleared == 0 {
+            return;
+        }
+        self.activated_mask &= !disconnected_mask;
+        if self.activated_mask == 0 {
+            self.last_sent = [None; MAX_GAMEPAD_SLOTS];
+            emit(GamepadState::default());
+        } else {
+            let slot = cleared.trailing_zeros() as u8;
+            emit(GamepadState {
+                slot,
+                active_mask: self.activated_mask,
+                ..Default::default()
+            });
+        }
+    }
+
+    fn on_focus_release(&mut self, emit: &mut impl FnMut(GamepadState)) {
+        if self.activated_mask == 0 {
+            return;
+        }
+        for slot_idx in 0..MAX_GAMEPAD_SLOTS {
+            if (self.activated_mask & (1u8 << slot_idx)) != 0 {
+                let neutral = GamepadState {
+                    slot: slot_idx as u8,
+                    active_mask: self.activated_mask,
+                    ..Default::default()
+                };
+                emit(neutral);
+                self.last_sent[slot_idx] = Some(neutral);
+            }
+        }
+    }
+
+    fn on_poll(
+        &mut self,
+        states: &[Option<GamepadState>; MAX_GAMEPAD_SLOTS],
+        emit: &mut impl FnMut(GamepadState),
+    ) {
+        for (slot_idx, maybe_state) in states.iter().enumerate() {
+            let Some(state) = maybe_state else {
+                continue;
+            };
+            let bit = 1u8 << slot_idx;
+            if (self.activated_mask & bit) == 0 && has_gamepad_input(state) {
+                self.activated_mask |= bit;
+            }
+        }
+        if self.activated_mask == 0 {
+            return;
+        }
+        for slot_idx in 0..MAX_GAMEPAD_SLOTS {
+            if (self.activated_mask & (1u8 << slot_idx)) == 0 {
+                continue;
+            }
+            let Some(mut state) = states[slot_idx] else {
+                continue;
+            };
+            state.slot = slot_idx as u8;
+            state.active_mask = self.activated_mask;
+            if self.last_sent[slot_idx] != Some(state) {
+                emit(state);
+                self.last_sent[slot_idx] = Some(state);
+            }
+        }
+    }
+
+    fn on_shutdown(&mut self, emit: &mut impl FnMut(GamepadState)) {
+        if self.activated_mask != 0 {
+            self.activated_mask = 0;
+            self.last_sent = [None; MAX_GAMEPAD_SLOTS];
+            emit(GamepadState::default());
+        }
+    }
+}
+
 /// Polls physical gamepads on the viewer and forwards changes as `Msg::GamepadState`.
 pub struct GamepadViewer {
     stop: Arc<AtomicBool>,
@@ -890,11 +999,10 @@ impl GamepadViewer {
         };
 
         let mut slots: [Option<GamepadId>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
-        let mut last_sent: [Option<GamepadState>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
+        let mut forwarder = ViewerForwarder::default();
         let mut active_effects: [Option<Effect>; MAX_GAMEPAD_SLOTS] = [None, None, None, None];
         let mut connected_ids: Vec<GamepadId> = Vec::with_capacity(MAX_GAMEPAD_SLOTS);
         let mut pending_rumble: Option<(u8, u8, u8)> = None;
-        let mut sent_any_active = false;
         let mut focus_gate = FocusGate::default();
 
         let wait_next = |dur: Duration, pending: &mut Option<(u8, u8, u8)>| {
@@ -908,15 +1016,21 @@ impl GamepadViewer {
             while gilrs.next_event().is_some() {}
 
             // 1. Remove disconnected gamepads from slots.
+            let mut disconnected_mask = 0u8;
             for slot_idx in 0..MAX_GAMEPAD_SLOTS {
                 if let Some(gid) = slots[slot_idx]
                     && !gilrs.gamepad(gid).is_connected()
                 {
                     log!("gamepad-viewer: slot {slot_idx} disconnected");
                     slots[slot_idx] = None;
-                    last_sent[slot_idx] = None;
                     active_effects[slot_idx] = None;
+                    disconnected_mask |= 1u8 << slot_idx;
                 }
+            }
+            if disconnected_mask != 0 {
+                forwarder.on_disconnect(disconnected_mask, &mut |state| {
+                    let _ = ctrl_tx.send(Msg::GamepadState(state));
+                });
             }
 
             // 2. Assign newly connected gamepads to free slots (reusing buffer).
@@ -938,15 +1052,10 @@ impl GamepadViewer {
                 }
             }
 
-            let mut active_mask = 0u8;
-            for (i, s) in slots.iter().enumerate() {
-                if s.is_some() {
-                    active_mask |= 1u8 << i;
-                }
-            }
+            let has_connected = slots.iter().any(|s| s.is_some());
 
             // Back off cleanly when no gamepad is connected (skip focus/detached queries).
-            if active_mask == 0 && !sent_any_active {
+            if !has_connected && !forwarder.has_active() {
                 pending_rumble = None;
                 while let Ok(cmd) = rumble_rx.try_recv() {
                     if matches!(cmd, ViewerCmd::Stop) {
@@ -1002,11 +1111,9 @@ impl GamepadViewer {
                     for eff in &mut active_effects {
                         *eff = None;
                     }
-                    if sent_any_active {
-                        let _ = ctrl_tx.send(Msg::GamepadState(GamepadState::default()));
-                        last_sent = [None; MAX_GAMEPAD_SLOTS];
-                        sent_any_active = false;
-                    }
+                    forwarder.on_focus_release(&mut |state| {
+                        let _ = ctrl_tx.send(Msg::GamepadState(state));
+                    });
                     wait_next(IDLE_POLL_INTERVAL, &mut pending_rumble);
                     continue;
                 }
@@ -1020,40 +1127,29 @@ impl GamepadViewer {
                 }
                 FocusDecision::Forward { force_resync } => {
                     if force_resync {
-                        last_sent = [None; MAX_GAMEPAD_SLOTS];
+                        forwarder.force_resync();
                     }
                 }
             }
 
-            // 5. Emit change-triggered state snapshots.
-            if active_mask == 0 {
-                if sent_any_active {
-                    let _ = ctrl_tx.send(Msg::GamepadState(GamepadState::default()));
-                    last_sent = [None; MAX_GAMEPAD_SLOTS];
-                    sent_any_active = false;
+            // 5. Emit change-triggered state snapshots (lazy activation on first real input).
+            let mut polled: [Option<GamepadState>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
+            for slot_idx in 0..MAX_GAMEPAD_SLOTS {
+                if let Some(gid) = slots[slot_idx] {
+                    polled[slot_idx] = Some(read_gamepad_state(&gilrs.gamepad(gid), slot_idx as u8, 0));
                 }
-                wait_next(IDLE_POLL_INTERVAL, &mut pending_rumble);
-            } else {
-                for slot_idx in 0..MAX_GAMEPAD_SLOTS {
-                    let Some(gid) = slots[slot_idx] else {
-                        continue;
-                    };
-                    let state = read_gamepad_state(&gilrs.gamepad(gid), slot_idx as u8, active_mask);
-                    if last_sent[slot_idx] != Some(state) {
-                        let _ = ctrl_tx.send(Msg::GamepadState(state));
-                        last_sent[slot_idx] = Some(state);
-                        sent_any_active = true;
-                    }
-                }
-                wait_next(POLL_INTERVAL, &mut pending_rumble);
             }
+            forwarder.on_poll(&polled, &mut |state| {
+                let _ = ctrl_tx.send(Msg::GamepadState(state));
+            });
+            wait_next(POLL_INTERVAL, &mut pending_rumble);
         }
 
         // Clean shutdown: stop rumble and clear any active virtual controllers on host.
         drop(active_effects);
-        if sent_any_active {
-            let _ = ctrl_tx.send(Msg::GamepadState(GamepadState::default()));
-        }
+        forwarder.on_shutdown(&mut |state| {
+            let _ = ctrl_tx.send(Msg::GamepadState(state));
+        });
     }
 }
 
@@ -1585,5 +1681,73 @@ mod tests {
         // Single-window mode (no siblings) releases immediately with zero grace.
         assert_eq!(gate.step(true, true, false, 1, t6), FocusDecision::Forward { force_resync: false });
         assert_eq!(gate.step(false, true, false, 1, t6), FocusDecision::Release);
+    }
+
+    #[test]
+    fn viewer_forwarder_lazy_activation_focus_loss_and_unplug() {
+        let mut fwd = ViewerForwarder::default();
+        let mut sent = Vec::new();
+        let neutral = |slot| GamepadState { slot, ..Default::default() };
+
+        // (a) Idle connected gamepad sends nothing on focus, focus loss, or shutdown.
+        let idle = [Some(neutral(0)), Some(neutral(1)), None, None];
+        fwd.on_poll(&idle, &mut |s| sent.push(s));
+        fwd.on_focus_release(&mut |s| sent.push(s));
+        fwd.on_shutdown(&mut |s| sent.push(s));
+        assert!(sent.is_empty());
+        assert!(!fwd.has_active());
+
+        // (b) First non-zero input on slot 0 activates only slot 0 (slot 1 stays excluded).
+        let pressed = GamepadState { slot: 0, buttons: GP_A, ..Default::default() };
+        fwd.on_poll(&[Some(pressed), Some(neutral(1)), None, None], &mut |s| sent.push(s));
+        assert_eq!(sent, vec![GamepadState { active_mask: 0b0001, ..pressed }]);
+        sent.clear();
+
+        // Identical poll emits nothing.
+        fwd.on_poll(&[Some(pressed), Some(neutral(1)), None, None], &mut |s| sent.push(s));
+        assert!(sent.is_empty());
+
+        // (c) Focus loss sends zeroed state preserving active_mask (does NOT unplug with active_mask = 0).
+        fwd.on_focus_release(&mut |s| sent.push(s));
+        assert_eq!(
+            sent,
+            vec![GamepadState { slot: 0, active_mask: 0b0001, ..Default::default() }]
+        );
+        sent.clear();
+
+        // Refocus with a new stick input on slot 1 activates slot 1 and updates active_mask to 0b0011.
+        let stick = GamepadState { slot: 1, lx: 16000, ..Default::default() };
+        fwd.on_poll(&[Some(neutral(0)), Some(stick), None, None], &mut |s| sent.push(s));
+        assert_eq!(
+            sent,
+            vec![
+                GamepadState { slot: 0, active_mask: 0b0011, ..Default::default() },
+                GamepadState { active_mask: 0b0011, ..stick },
+            ]
+        );
+        sent.clear();
+
+        // (d) Physical disconnect of slot 0 clears only bit 0; disconnecting slot 1 clears to 0.
+        fwd.on_disconnect(0b0001, &mut |s| sent.push(s));
+        assert_eq!(
+            sent,
+            vec![GamepadState { slot: 0, active_mask: 0b0010, ..Default::default() }]
+        );
+        sent.clear();
+
+        fwd.on_disconnect(0b0010, &mut |s| sent.push(s));
+        assert_eq!(sent, vec![GamepadState::default()]);
+        assert!(!fwd.has_active());
+        sent.clear();
+
+        // Shutdown unplugs any remaining active slots with active_mask = 0.
+        let trigger = GamepadState { slot: 2, rt: 128, ..Default::default() };
+        fwd.on_poll(&[None, None, Some(trigger), None], &mut |s| sent.push(s));
+        assert_eq!(sent, vec![GamepadState { active_mask: 0b0100, ..trigger }]);
+        sent.clear();
+
+        fwd.on_shutdown(&mut |s| sent.push(s));
+        assert_eq!(sent, vec![GamepadState::default()]);
+        assert!(!fwd.has_active());
     }
 }

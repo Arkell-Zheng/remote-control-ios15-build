@@ -11,21 +11,32 @@ mod image;
 mod controls;
 
 use std::{
+    cell::Cell,
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
     sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::sync::mpsc::{Receiver, Sender, error::TrySendError};
+use tokio::sync::{mpsc::{Receiver, Sender, error::TrySendError}, watch};
 use x11rb::{
     connection::Connection,
     protocol::{
-        Event as XEvent, screensaver::{self, ConnectionExt as _}, xproto::ConnectionExt as _,
+        Event as XEvent,
+        screensaver::{self, ConnectionExt as _},
+        xfixes::{ConnectionExt as _, CursorNotifyMask},
+        xproto::ConnectionExt as _,
     },
     rust_connection::RustConnection,
 };
 
-use crate::{host::{CaptureSink, ClipboardWrite, Input, LocalClip}, input, proto::Msg, wayland::Locked};
+use crate::{
+    host::{CaptureSink, ClipboardWrite, CursorShape, CursorSync, Input, LocalClip},
+    input,
+    proto::{CursorImage, MAX_CURSOR_SIDE, Msg},
+    wayland::Locked,
+};
 
 fn native_display(session: &str, display: &str, wayland: bool) -> bool {
     let Some(number) = display.strip_prefix(':') else { return false };
@@ -56,10 +67,10 @@ fn screen_active(conn: &RustConnection, root: u32) -> Result<()> {
 fn watch_saver(conn: &RustConnection, root: u32) -> Result<()> {
     conn.screensaver_select_input(root, screensaver::Event::NOTIFY_MASK | screensaver::Event::CYCLE_MASK)?.check()?;
     screen_active(conn, root)?;
-    check_display(conn)
+    check_display(conn, &Cell::new(false))
 }
 
-fn check_display(conn: &RustConnection) -> Result<()> {
+fn check_display(conn: &RustConnection, cursor_dirty: &Cell<bool>) -> Result<()> {
     while let Some(event) = conn.poll_for_event()? {
         match event {
             XEvent::RandrNotify(_) | XEvent::RandrScreenChangeNotify(_) =>
@@ -71,11 +82,143 @@ fn check_display(conn: &RustConnection) -> Result<()> {
                     bail!(Locked("X screen saver active"));
                 }
             }
+            XEvent::XfixesCursorNotify(_) => cursor_dirty.set(true),
             XEvent::Error(e) => bail!("Xorg protocol error: {e:?}"),
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Convert XFixes premultiplied ARGB32 cursor pixels to protocol straight-alpha BGRA + 1-bit AND mask.
+fn xfixes_to_cursor_image(width: u16, height: u16, xhot: u16, yhot: u16, pixels: &[u32]) -> Option<CursorImage> {
+    if width == 0 || height == 0 || width > MAX_CURSOR_SIDE || height > MAX_CURSOR_SIDE {
+        return None;
+    }
+    let w = usize::from(width);
+    let h = usize::from(height);
+    if pixels.len() != w * h {
+        return None;
+    }
+    let mask_stride = CursorImage::stride(width);
+    let mut color = vec![0u8; w * h * 4];
+    let mut mask = vec![0u8; mask_stride * h];
+    for (idx, &argb) in pixels.iter().enumerate() {
+        let a = (argb >> 24) as u8;
+        if a == 0 {
+            let y = idx / w;
+            let x = idx % w;
+            mask[y * mask_stride + (x >> 3)] |= 0x80 >> (x & 7);
+            continue;
+        }
+        let mut r = (argb >> 16) as u8;
+        let mut g = (argb >> 8) as u8;
+        let mut b = argb as u8;
+        if a < 255 {
+            let a32 = u32::from(a);
+            r = ((u32::from(r) * 255 + a32 / 2) / a32).min(255) as u8;
+            g = ((u32::from(g) * 255 + a32 / 2) / a32).min(255) as u8;
+            b = ((u32::from(b) * 255 + a32 / 2) / a32).min(255) as u8;
+        }
+        let off = idx * 4;
+        color[off] = b;
+        color[off + 1] = g;
+        color[off + 2] = r;
+        color[off + 3] = a;
+    }
+    let img = CursorImage {
+        width,
+        height,
+        hot_x: xhot.min(width - 1),
+        hot_y: yhot.min(height - 1),
+        disp_w: width,
+        disp_h: height,
+        color,
+        mask,
+    };
+    img.valid().then_some(img)
+}
+
+fn normalize_pos(x: i16, y: i16, width: u16, height: u16) -> Option<(u16, u16)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let norm = |p: i16, side: u16| -> u16 {
+        let max = u32::from(side - 1);
+        if max == 0 {
+            return 0;
+        }
+        let clamped = p.clamp(0, (side - 1) as i16) as u64;
+        ((clamped * 65535 + u64::from(max) / 2) / u64::from(max)).min(65535) as u16
+    };
+    Some((norm(x, width), norm(y, height)))
+}
+
+struct X11Cursor {
+    enabled: bool,
+    sync: watch::Sender<CursorSync>,
+    last_serial: Option<u32>,
+    last_hash: Option<u64>,
+    last_pos: Option<Option<(u16, u16)>>,
+}
+
+impl X11Cursor {
+    fn new(conn: &RustConnection, root: u32, width: u16, height: u16, sync: watch::Sender<CursorSync>) -> Self {
+        sync.send_modify(|s| s.monitors = Some((u32::from(width), u32::from(height))));
+        let enabled = conn.xfixes_query_version(2, 0).ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.major_version >= 2)
+            && conn.xfixes_select_cursor_input(root, CursorNotifyMask::DISPLAY_CURSOR).ok()
+                .and_then(|c| c.check().ok())
+                .is_some();
+        let mut this = Self { enabled, sync, last_serial: None, last_hash: None, last_pos: None };
+        if this.enabled {
+            this.refresh_shape(conn);
+        }
+        this
+    }
+
+    fn refresh_shape(&mut self, conn: &RustConnection) {
+        if !self.enabled {
+            return;
+        }
+        let Ok(cookie) = conn.xfixes_get_cursor_image() else { return };
+        let Ok(reply) = cookie.reply() else { return };
+        if self.last_serial == Some(reply.cursor_serial) {
+            return;
+        }
+        self.last_serial = Some(reply.cursor_serial);
+        let Some(image) = xfixes_to_cursor_image(
+            reply.width, reply.height, reply.xhot, reply.yhot, &reply.cursor_image,
+        ) else {
+            return;
+        };
+        let mut hasher = DefaultHasher::new();
+        image.hash(&mut hasher);
+        let hash = hasher.finish();
+        if self.last_hash == Some(hash) {
+            return;
+        }
+        self.last_hash = Some(hash);
+        let image = Arc::new(image);
+        self.sync.send_modify(|s| {
+            s.shape = Some(CursorShape::Visible { hash, image });
+            s.shape_seq += 1;
+        });
+    }
+
+    fn poll_pos(&mut self, conn: &RustConnection, root: u32, width: u16, height: u16) {
+        let Ok(cookie) = conn.query_pointer(root) else { return };
+        let Ok(reply) = cookie.reply() else { return };
+        let pos = if reply.same_screen { normalize_pos(reply.root_x, reply.root_y, width, height) } else { None };
+        if self.last_pos != Some(pos) {
+            self.last_pos = Some(pos);
+            self.sync.send_modify(|s| {
+                s.pos = Some(pos);
+                s.pos_seq += 1;
+            });
+        }
+    }
 }
 
 // Only wire validation and unsupported keyboard/pointer capabilities are
@@ -107,6 +250,7 @@ pub fn run(
     local_gen: Arc<AtomicU64>,
     ready: Arc<AtomicBool>,
     response: Sender<Msg>,
+    cursor: watch::Sender<CursorSync>,
     target_fps: Arc<AtomicU32>,
 ) -> Result<()> {
     local_session()?;
@@ -128,6 +272,8 @@ pub fn run(
     ensure!(!conn.query_extension(b"XWAYLAND")?.reply()?.present, "XWayland is not a desktop capture backend");
     watch_saver(&conn, root)?;
     let image = image::Image::new(&conn, screen)?;
+    let mut cursor = X11Cursor::new(&conn, root, image.width, image.height, cursor);
+    let cursor_dirty = Cell::new(false);
     let mut controls = control.then(|| controls::Controls::new(&conn, root)).transpose()?;
     if let Some(incoming) = clipboard {
         clipboard::Clipboard::spawn(incoming, local_clips, local_gen, ready, stopped.clone())?;
@@ -141,7 +287,7 @@ pub fn run(
             ensure!(!stopped.load(Ordering::Acquire) && !frames.is_closed() && !input.is_closed(),
                 "Xorg session ended");
             // Drain subscribed events before every input without an extra X round trip.
-            check_display(&conn)?;
+            check_display(&conn, &cursor_dirty)?;
             if revoked.is_finished() {
                 stopped.store(true, Ordering::Release);
                 let result = runtime.block_on(&mut revoked).context("login monitor task failed")?;
@@ -162,6 +308,12 @@ pub fn run(
                 next_saver_check = now + Duration::from_millis(500);
             }
             guard(&input)?;
+            if cursor_dirty.replace(false) {
+                cursor.refresh_shape(&conn);
+            }
+            if !control {
+                cursor.poll_pos(&conn, root, image.width, image.height);
+            }
             let fps = target_fps.load(Ordering::Relaxed).clamp(1, 144);
             let step = Duration::from_nanos(1_000_000_000 / u64::from(fps));
             next_frame += step;
@@ -180,29 +332,44 @@ pub fn run(
                 }
             }
         }
-        match input.try_recv() {
-            Ok(Input::Pause(ack)) => {
-                if let Some(controls) = &mut controls {
-                    controls.pause()?;
-                }
-                guard(&input)?;
-                let _ = ack.send(());
-            }
-            Ok(Input::Event(msg)) => {
-                if let Some(controls) = &mut controls
-                    && let Some(message) = apply(controls, &msg, image.width, image.height, || guard(&input))?
-                    && Instant::now() >= next_notice
-                {
-                    // A repeated unsupported key must not block releases or flood the viewer.
-                    if let Err(TrySendError::Closed(_)) = response.try_send(Msg::VirtualDisplayError { message }) {
-                        break;
-                    }
-                    next_notice = Instant::now() + Duration::from_secs(1);
-                }
-            }
+        let mut msg = match input.try_recv() {
+            Ok(m) => Some(m),
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                std::thread::sleep(next_frame.saturating_duration_since(Instant::now()).min(Duration::from_millis(2)));
+                let deadline = if (sink.paused)() { next_saver_check } else { next_frame.min(next_saver_check) };
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    None
+                } else {
+                    match runtime.block_on(tokio::time::timeout(wait, input.recv())) {
+                        Ok(Some(m)) => Some(m),
+                        Ok(None) => break,
+                        Err(_) => None,
+                    }
+                }
+            }
+        };
+        if let Some(m) = msg.take() {
+            match m {
+                Input::Pause(ack) => {
+                    if let Some(controls) = &mut controls {
+                        controls.pause()?;
+                    }
+                    guard(&input)?;
+                    let _ = ack.send(());
+                }
+                Input::Event(msg) => {
+                    if let Some(controls) = &mut controls
+                        && let Some(message) = apply(controls, &msg, image.width, image.height, || guard(&input))?
+                        && Instant::now() >= next_notice
+                    {
+                        // A repeated unsupported key must not block releases or flood the viewer.
+                        if let Err(TrySendError::Closed(_)) = response.try_send(Msg::VirtualDisplayError { message }) {
+                            break;
+                        }
+                        next_notice = Instant::now() + Duration::from_secs(1);
+                    }
+                }
             }
         }
     }
@@ -221,6 +388,22 @@ mod tests {
         assert!(!native_display("x11", ":0", true));
         assert!(!native_display("x11", "localhost:10.0", false));
         assert!(!native_display("", ":1", false));
+    }
+
+    #[test]
+    fn xfixes_cursor_unpremultiplies_and_sets_transparent_mask() {
+        // 2x1: pixel 0 is transparent (a=0), pixel 1 is 50% alpha premultiplied (a=128, r=64 -> ~128, g=0, b=32 -> ~64).
+        let pixels = [0x00112233u32, 0x80400020u32];
+        let img = xfixes_to_cursor_image(2, 1, 9, 5, &pixels).expect("valid cursor");
+        assert_eq!((img.width, img.height, img.disp_w, img.disp_h), (2, 1, 2, 1));
+        assert_eq!((img.hot_x, img.hot_y), (1, 0));
+        assert_eq!(&img.color[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&img.color[4..8], &[64, 0, 128, 128]);
+        assert_eq!(img.mask[0], 0x80);
+        assert!(xfixes_to_cursor_image(0, 1, 0, 0, &[]).is_none());
+        assert!(xfixes_to_cursor_image(2, 1, 0, 0, &[0]).is_none());
+        assert_eq!(normalize_pos(0, 0, 1920, 1080), Some((0, 0)));
+        assert_eq!(normalize_pos(1919, 1079, 1920, 1080), Some((65535, 65535)));
     }
 
     fn clipboard_roundtrip() -> Result<()> {
@@ -599,11 +782,12 @@ mod tests {
         assert!(!conn.query_pointer(root)?.reply()?.mask.contains(x11rb::protocol::xproto::KeyButMask::BUTTON1));
         // A complete saver cycle between two frames still invalidates the grant.
         use x11rb::protocol::xproto::ScreenSaver;
-        check_display(&conn)?;
+        let cursor_dirty = Cell::new(false);
+        check_display(&conn, &cursor_dirty)?;
         conn.force_screen_saver(ScreenSaver::ACTIVE)?.check()?;
         conn.force_screen_saver(ScreenSaver::RESET)?.check()?;
         screen_active(&conn, root)?;
-        assert!(check_display(&conn).unwrap_err().is::<Locked>(), "missed screen saver transition");
+        assert!(check_display(&conn, &cursor_dirty).unwrap_err().is::<Locked>(), "missed screen saver transition");
         Ok(())
     }
 }

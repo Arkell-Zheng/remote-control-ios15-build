@@ -7,7 +7,7 @@ use futures_util::StreamExt;
 use tokio::time::{sleep, timeout};
 
 #[cfg(feature = "wayland-host")]
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}};
 #[cfg(feature = "wayland-host")]
 use tokio::sync::mpsc;
 #[cfg(feature = "wayland-host")]
@@ -16,6 +16,9 @@ use crate::host::{CaptureSink, ClipboardWrite, Input, InputGate, LocalClip};
 #[cfg(feature = "wayland-host")]
 #[path = "capture.rs"]
 mod capture;
+#[cfg(feature = "wayland-host")]
+#[path = "eis.rs"]
+mod eis;
 #[cfg(feature = "wayland-host")]
 #[path = "portal.rs"]
 mod portal;
@@ -51,12 +54,22 @@ fn desktop_is(name: &str) -> bool {
 pub(crate) async fn can_control() -> bool {
     use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
     if !desktop_is("GNOME") && !desktop_is("KDE") { return false; }
-    matches!(timeout(Duration::from_secs(2), async {
-        let bus = zbus::Connection::session().await.ok()?;
-        let api = RemoteDesktop::with_connection(bus).await.ok()?;
-        let supported = api.available_device_types().await.ok()?;
-        Some(supported.contains(DeviceType::KEYBOARD | DeviceType::POINTER))
-    }).await, Ok(Some(true)))
+    match timeout(Duration::from_secs(5), async {
+        let bus = zbus::Connection::session().await?;
+        let api = RemoteDesktop::with_connection(bus).await?;
+        let supported = api.available_device_types().await?;
+        Ok::<_, anyhow::Error>(supported.contains(DeviceType::KEYBOARD | DeviceType::POINTER))
+    }).await {
+        Ok(Ok(yes)) => yes,
+        Ok(Err(e)) => {
+            crate::log!("Wayland RemoteDesktop probe failed: {e:#}");
+            false
+        }
+        Err(_) => {
+            crate::log!("Wayland RemoteDesktop probe timed out");
+            false
+        }
+    }
 }
 
 #[cfg(feature = "wayland-host")]
@@ -282,6 +295,9 @@ struct Job {
     clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
     outbound: Option<mpsc::Sender<LocalClip>>,
     stopped: Arc<AtomicBool>,
+    cursor_sync: tokio::sync::watch::Sender<crate::host::CursorSync>,
+    target_fps: Arc<AtomicU32>,
+    key: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "wayland-host")]
@@ -315,9 +331,22 @@ pub(crate) fn run(
     clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
     local_clip_tx: mpsc::Sender<LocalClip>,
     gate: InputGate,
+    cursor_sync: tokio::sync::watch::Sender<crate::host::CursorSync>,
+    target_fps: Arc<AtomicU32>,
+    key: Arc<AtomicBool>,
 ) -> Result<()> {
     let outbound = clipboard.is_some().then_some(local_clip_tx);
-    let mut job = Job { gate, frames: std::rc::Rc::new(frames), input, clipboard, outbound, stopped };
+    let mut job = Job {
+        gate,
+        frames: std::rc::Rc::new(frames),
+        input,
+        clipboard,
+        outbound,
+        stopped,
+        cursor_sync,
+        target_fps,
+        key,
+    };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = rt.block_on(async {
         ensure!(!control || desktop_is("GNOME") || desktop_is("KDE"), "this Wayland desktop supports view-only sharing");
@@ -341,8 +370,20 @@ mod tests {
         let (tx, input) = mpsc::channel(1);
         let (clipboard, rx) = mpsc::channel(1);
         let (outbound, mut requests) = mpsc::channel(1);
-        let gate = InputGate::new(true, mpsc::channel(1).0);
-        let mut job = Job { gate, frames, input, stopped: Arc::default(), clipboard: Some(rx), outbound: Some(outbound) };
+        let (response, _) = mpsc::channel(1);
+        let (cursor_sync, _) = tokio::sync::watch::channel(Default::default());
+        let gate = InputGate::new(true, response);
+        let mut job = Job {
+            gate,
+            frames,
+            input,
+            stopped: Arc::default(),
+            clipboard: Some(rx),
+            outbound: Some(outbound),
+            cursor_sync,
+            target_fps: Arc::new(AtomicU32::new(60)),
+            key: Arc::new(AtomicBool::new(false)),
+        };
         let (pause, mut ack) = tokio::sync::oneshot::channel();
         let (applied, mut reply) = tokio::sync::oneshot::channel();
         assert!(tx.try_send(Input::Pause(pause)).is_ok());

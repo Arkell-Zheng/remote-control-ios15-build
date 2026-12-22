@@ -235,6 +235,7 @@ impl Link {
     /// always finds the direct paths and one without never does, so another
     /// 线路 is another endpoint.
     async fn open(&mut self, relay_only: bool) -> Result<crate::lobby::OutboundEndpoint> {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut policy = self.endpoint_relays(relay_only);
         #[cfg(windows)]
         if let Some(source) = &self.source {
@@ -646,6 +647,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         let connected_at = Instant::now();
         let dial_ms = connected_at.duration_since(dial_start).as_millis() as u64;
         let (init_path, _, init_rtt_ms) = net::selected_path(&conn);
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut initial_dial = InitialDial {
             dial_at: dial_start, capability_wait: Duration::ZERO, warm_ep: lease.reused,
             t_start,
@@ -696,9 +698,13 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             };
         // The Mac viewer has no game mouse, lock-key sync, pop-out windows or
         // virtual display menu: it never asks for them.
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         let caps = caps & !(crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS
             | crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT | crate::proto::CAN_VDISPLAY_MEMORY);
+        // The Linux viewer supports game mouse, detached pop-out windows,
+        // and virtual-display memory, but does not sync lock-key LEDs yet.
+        #[cfg(target_os = "linux")]
+        let caps = caps & !crate::proto::CAN_LOCK_KEYS;
         let (_, mut initial_caps) = watch::channel(caps);
         let hello = desktop_hello(&mut initial_caps, link.proof(), hello_quality, hello_display, restore);
         let first_stream = rt.block_on(while_open(Some(&conn), super::session::send_hello(&conn, hello, primary)))?;

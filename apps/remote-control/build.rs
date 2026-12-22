@@ -5,14 +5,14 @@ fn linux_ffmpeg() {
     println!("cargo:rerun-if-changed=vendor/ffmpeg-headers");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let mut archive = cc::Build::new();
-    for (major, version) in [(58, "4.1"), (59, "5.1"), (60, "6.0"), (61, "7.0")] {
+    for (major, version) in [(58, "4.1"), (59, "5.1"), (60, "6.0"), (61, "7.0"), (62, "8.0")] {
         let prefix = format!("rc_ff{major}_");
         let objects = cc::Build::new()
             .flag("-isystem").flag(format!("vendor/ffmpeg-headers/{version}"))
             .define("RC_FF_PREFIX", prefix.as_str())
             .file("src/linux/ffmpeg.c")
             .compile_intermediates();
-        // cc derives the object name from the source path, identical on all four passes.
+        // cc derives the object name from the source path, identical on every pass.
         let object = out.join(format!("rc_ff{major}.o"));
         std::fs::rename(&objects[0], &object).expect("saving FFmpeg ABI object");
         archive.object(object);

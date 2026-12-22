@@ -163,6 +163,13 @@ pub fn set_cursor_wake(cb: Arc<dyn Fn() + Send + Sync>) {
     *win.cursor.host_cursor_state.wake.lock().unwrap() = Some(cb);
 }
 
+fn wake_host_cursor(win: &super::WindowInstance) {
+    win.cursor.host_cursor_state.dirty.store(true, Ordering::Relaxed);
+    if let Some(cb) = win.cursor.host_cursor_state.wake.lock().unwrap().clone() {
+        cb();
+    }
+}
+
 pub fn set_host_cursor(pos: Option<(u16, u16)>) {
     let win = crate::window::current_instance();
     let changed = {
@@ -175,10 +182,7 @@ pub fn set_host_cursor(pos: Option<(u16, u16)>) {
         }
     };
     if changed {
-        win.cursor.host_cursor_state.dirty.store(true, Ordering::Relaxed);
-        if let Some(cb) = win.cursor.host_cursor_state.wake.lock().unwrap().clone() {
-            cb();
-        }
+        wake_host_cursor(&win);
     }
 }
 
@@ -265,10 +269,16 @@ pub fn remote_cursor(m: Msg) {
             _ => return,
         }
     }
-    win.cursor.generation.fetch_add(1, Ordering::Release);
     if hidden {
         set_host_cursor(None);
+    } else if win.cursor.host_cursor_state.pos.lock().unwrap().is_some() {
+        wake_host_cursor(&win);
     }
+    invalidate_cursor(&win);
+}
+
+pub(super) fn invalidate_cursor(win: &super::WindowInstance) {
+    win.cursor.generation.fetch_add(1, Ordering::Release);
     let h = win.picture.load(Ordering::Relaxed);
     if h != 0 {
         unsafe {
@@ -379,7 +389,9 @@ fn remote_hcursor(
         }
         Shown::Remote(id) => id,
     };
-    let stream = win.state.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
+    let Some(stream) = win.state.get().and_then(|s| s.stream_size()) else {
+        return (None, false, FULLSCREEN_TOP_CURSOR_SAFE_PX, to_destroy);
+    };
     let mon_wh = current_monitor_wh();
     let res = (|| {
         let mut built = native_ctx.cursor.built.borrow_mut();
@@ -538,6 +550,47 @@ mod tests {
     use super::{should_hide_cursor_at, viewer_cursor_target_size};
 
     #[test]
+    fn cursor_waits_for_real_stream_and_rebuilds_with_the_same_shape() {
+        use super::*;
+        use crate::{audio::config::AudioSession, proto::MonitorDesc, quality::QualitySession, view::CtrlTx, window};
+        let win = Arc::new(window::WindowInstance::empty());
+        win.bind_sessions(Arc::new(QualitySession::empty()), Arc::new(AudioSession::empty())).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = window::WindowState::new(CtrlTx::new(tx, std::time::Instant::now()), (0, 0), true, false);
+        assert!(win.state.set(state.clone()).is_ok());
+        window::ViewerWindowHandle(win.clone()).with(|| {
+            let resolve = || remote_hcursor(HWND::default(), (960, 540), false, false);
+            let built_size = || window::ui_ctx().cursor.built.borrow().get(&7).map(|&(w, h, _)| (w, h));
+            remote_cursor(Msg::CursorShape { id: 7, image: CursorImage {
+                width: 32, height: 32, disp_w: 32, disp_h: 32, hot_x: 0, hot_y: 0,
+                color: vec![255; 32 * 32 * 4], mask: vec![0; CursorImage::stride(32) * 32],
+            }});
+            assert!(resolve().0.is_none());
+            window::set_stream((0, 1080));
+            let before = win.cursor.generation.load(Ordering::Acquire);
+            let mut monitor = MonitorDesc { width: 1920, height: 1080, ..Default::default() };
+            window::set_monitors(0, std::slice::from_ref(&monitor));
+            assert!(win.cursor.generation.load(Ordering::Acquire) > before);
+            assert!(state.stream_size().is_none() && resolve().0.is_none() && built_size().is_none());
+            let before = win.cursor.generation.load(Ordering::Acquire);
+            window::set_stream((1920, 1080));
+            assert!(win.cursor.generation.load(Ordering::Acquire) > before);
+            assert!(resolve().0.flatten().is_some());
+            assert_eq!(built_size(), Some((16, 16)));
+            monitor.width = 3840;
+            monitor.height = 2160;
+            window::set_monitors(0, &[monitor]);
+            let (h, _, _, old) = resolve();
+            assert!(h.flatten().is_some());
+            assert_eq!(built_size(), Some((8, 8)));
+            assert_eq!(old.len(), 1);
+            destroy_cursors(old);
+            clear_built_cursors();
+        });
+    }
+
+
+    #[test]
     fn cursor_target_size_matches_host_physical_screen_proportion() {
         // PETERBOOK (2880x1920, 175% DPI, CursorBaseSize=48 -> disp=72x72)
         // viewed fullscreen on 2560x1440 monitor -> letterboxed picture is 2160x1440 (0.75x) -> 54x54.
@@ -580,6 +633,51 @@ mod tests {
         assert!(!should_hide_cursor_at(true, Some(20), 20));
         assert!(should_hide_cursor_at(true, Some(21), 20));
         assert!(should_hide_cursor_at(true, None, 20));
+    }
+
+    #[test]
+    fn remote_cursor_shape_change_wakes_visible_host_cursor_overlay() {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::{audio::config::AudioSession, quality::QualitySession, view::CtrlTx, window};
+
+        let win = Arc::new(window::WindowInstance::empty());
+        win.bind_sessions(Arc::new(QualitySession::empty()), Arc::new(AudioSession::empty())).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = window::WindowState::new(CtrlTx::new(tx, std::time::Instant::now()), (0, 0), true, false);
+        assert!(win.state.set(state).is_ok());
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let img = |b: u8| CursorImage {
+            width: 2, height: 2, disp_w: 2, disp_h: 2, hot_x: 0, hot_y: 0,
+            color: vec![b; 2 * 2 * 4], mask: vec![0; CursorImage::stride(2) * 2],
+        };
+
+        window::ViewerWindowHandle(win).with(|| {
+            set_cursor_wake(Arc::new(move || { wakes_cb.fetch_add(1, Ordering::Relaxed); }));
+
+            // Without an active host cursor overlay, shape updates do not wake the overlay presenter.
+            remote_cursor(Msg::CursorShape { id: 1, image: img(10) });
+            assert!(!take_host_cursor_dirty());
+            assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+            // Once the overlay is visible, shape and use updates must dirty and wake it.
+            set_host_cursor(Some((1000, 2000)));
+            assert!(take_host_cursor_dirty());
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+            remote_cursor(Msg::CursorShape { id: 2, image: img(20) });
+            assert!(take_host_cursor_dirty());
+            assert_eq!(wakes.load(Ordering::Relaxed), 2);
+
+            remote_cursor(Msg::CursorUse { id: 1 });
+            assert!(take_host_cursor_dirty());
+            assert_eq!(wakes.load(Ordering::Relaxed), 3);
+
+            clear_cursor_wake();
+            clear_built_cursors();
+        });
     }
 }
 

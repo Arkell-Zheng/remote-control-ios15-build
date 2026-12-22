@@ -73,7 +73,6 @@ pub fn describe(entries: &[Entry]) -> String {
     format!("{files} files, {} folders ({:.1} MB)", entries.len() - files, bytes as f64 / 1e6)
 }
 
-#[cfg(any(not(linux_desktop), test))]
 fn filetime(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
 }
@@ -85,7 +84,6 @@ fn name_ok(rel: &str) -> bool {
 
 /// The copied files and folders, with everything in the folders: the list
 /// sent, and where each entry is here. Blocking (the host's runs as its user).
-#[cfg(any(not(linux_desktop), test))]
 pub fn scan(roots: &[PathBuf]) -> Result<(Vec<Entry>, Vec<PathBuf>)> {
     const MAX_DEPTH: usize = 64;
     let (mut entries, mut paths) = (Vec::new(), Vec::new());
@@ -143,7 +141,6 @@ pub fn encode_list(entries: &[Entry]) -> Vec<u8> {
     v
 }
 
-#[cfg(any(not(linux_desktop), test))]
 pub fn decode_list(b: &[u8]) -> Result<Vec<Entry>> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8]> {
@@ -328,7 +325,6 @@ pub fn dropfiles_paths(b: &[u8]) -> Vec<PathBuf> {
 
 /// Answers one file request whose kind byte was read; `path` finds the file.
 /// The number of bytes sent.
-#[cfg(not(linux_desktop))]
 pub async fn serve(mut send: SendStream, mut recv: RecvStream, path: impl FnOnce(u32, u32) -> Option<PathBuf>, service: bool) -> Result<u64> {
     let mut head = [0u8; 16];
     recv.read_exact(&mut head).await?;

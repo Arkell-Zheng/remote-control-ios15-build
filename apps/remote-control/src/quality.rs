@@ -291,7 +291,7 @@ fn screen_at_pointer() -> Screen {
 }
 
 /// The screen under the pointer (size in pixels).
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn screen_at_pointer() -> Screen {
     let (x, y) = crate::inject::cursor_location();
     let displays = crate::macsys::active_displays();
@@ -314,6 +314,11 @@ fn screen_at_pointer() -> Screen {
         hz: crate::monitors::normalize_refresh_hz(crate::macsys::display_hz(d)).min(1000),
         dpi_percent: ((scale * 100.0).round() as u16).clamp(100, 300),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn screen_at_pointer() -> Screen {
+    Screen { size: (0, 0), hz: 0, dpi_percent: 100 }
 }
 
 pub fn connect(ctrl: UnboundedSender<Msg>) {
@@ -784,6 +789,11 @@ impl QualitySession {
 
     pub fn device_id(&self) -> Option<String> {
         self.state.lock().unwrap().as_ref().map(|s| s.device.clone())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn auto_privacy(&self) -> bool {
+        self.with_display_pref(|p| p.auto_privacy).unwrap_or(false)
     }
 
     pub fn toggle_auto_privacy(&self) -> bool {

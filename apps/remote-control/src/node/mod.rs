@@ -54,7 +54,9 @@ use crate::{consent::{self, Answer, Kind}, ctlbar, desktop, pipeline::PipeConfig
 #[cfg(not(feature = "desktop"))]
 use crate::sessions as host;
 #[cfg(feature = "desktop")]
-use crate::{host, proto::read_msg};
+use crate::host;
+#[cfg(feature = "desktop")]
+use crate::proto::read_msg;
 
 use crate::{
     discovery, ident, log, meet, net,
@@ -77,10 +79,12 @@ pub use lifecycle::run_headless;
 #[cfg(linux_desktop)]
 pub(crate) use lifecycle::start_local;
 pub use request::call;
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub(crate) use request::request_timeout;
+#[cfg(feature = "desktop")]
+pub use request::{PIPE, call_here, call_here_with_wait};
 #[cfg(win_mac_desktop)]
-pub use request::{PIPE, call_here, call_here_with_wait, serve_pipe};
+pub use request::serve_pipe;
 
 pub struct Options {
     pub key: PathBuf,
@@ -284,7 +288,7 @@ impl Drop for TermLease {
 
 struct Shared {
     opts: Options,
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
     easytier: Arc<crate::plugin_easytier::Plugin>,
     files: crate::files::Host,
     #[cfg(windows)]

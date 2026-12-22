@@ -28,7 +28,7 @@
     public void onVdisplayError(long, java.lang.String);
     public void onGamepadRumble(long, int, int, int);
     public void onGamepadDriverStatus(long, int, java.lang.String);
-    public void onPrivacyScreenState(long, boolean, java.lang.String, boolean);
+    public void onPrivacyScreenState(long, boolean, java.lang.String, boolean, boolean);
     public void onVdisplayPref(long, java.lang.String);
     public void onRouteChanged(long, boolean);
     public void onVideoFrame(long, int, boolean, int, int, long, java.nio.ByteBuffer);

@@ -1,18 +1,19 @@
-//! Optional EasyTier mesh transport (per-user in normal mode, ACL-hardened ProgramData in service/elevated mode).
+//! Optional EasyTier mesh transport (per-user in normal mode, ACL-hardened ProgramData in Windows service/elevated mode, mode-0700 user data dir on Linux).
 //! No secrets, executable paths or download URLs in node IPC status.
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::os::windows::{
+    fs::MetadataExt,
+    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
     net::SocketAddr,
-    os::windows::{
-        fs::MetadataExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    },
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -24,6 +25,7 @@ use tokio::{
     sync::{mpsc, watch},
     time::timeout,
 };
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, LocalFree},
@@ -51,13 +53,19 @@ const MANIFESTS: &[&str] = &[
     "https://cnb.cool/peteroooooooo/rc-easytier-plugin/-/releases/download/latest/manifest.json",
     "https://github.com/Peteroooooooo/rc-easytier-plugin/releases/latest/download/manifest.json",
 ];
+#[cfg(windows)]
 const EXE: &str = "rc-easytier.exe";
+#[cfg(target_os = "linux")]
+const EXE: &str = "rc-easytier";
 const PIN: &str = "verified.json";
 // Protected DACL: SYSTEM and Administrators full control, Built-in Users read-only
 // (so a non-elevated lobby can display saved room settings without being able to tamper).
+#[cfg(windows)]
 const PRIVILEGED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
 
+#[cfg(windows)]
 struct LocalSd(PSECURITY_DESCRIPTOR);
+#[cfg(windows)]
 impl Drop for LocalSd {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
@@ -68,6 +76,7 @@ impl Drop for LocalSd {
     }
 }
 
+#[cfg(windows)]
 fn is_privileged() -> Result<bool> {
     // A failed token query is not evidence that we aren't SYSTEM or elevated.
     unsafe {
@@ -103,12 +112,26 @@ fn is_privileged() -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_privileged() -> Result<bool> {
+    Ok(unsafe { libc::geteuid() == 0 })
+}
+
+#[cfg(windows)]
 fn user_local_dir() -> Result<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("缺少 LOCALAPPDATA")?);
     ensure!(dir.is_absolute(), "无效的用户目录");
     Ok(dir.join("RemoteControl").join("plugins").join("easytier"))
 }
 
+#[cfg(target_os = "linux")]
+fn user_local_dir() -> Result<PathBuf> {
+    let dir = crate::service::user_data_dir();
+    ensure!(dir.is_absolute(), "无效的用户目录");
+    Ok(dir.join("plugins").join("easytier"))
+}
+
+#[cfg(windows)]
 fn program_data_base() -> Result<PathBuf> {
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
@@ -117,6 +140,7 @@ fn program_data_base() -> Result<PathBuf> {
     Ok(base)
 }
 
+#[cfg(windows)]
 fn program_data_dir() -> Result<PathBuf> {
     Ok(program_data_base()?
         .join("RemoteControl")
@@ -124,6 +148,7 @@ fn program_data_dir() -> Result<PathBuf> {
         .join("easytier"))
 }
 
+#[cfg(windows)]
 fn plugin_dir() -> Result<(PathBuf, bool)> {
     if is_privileged()? {
         Ok((program_data_dir()?, true))
@@ -132,6 +157,12 @@ fn plugin_dir() -> Result<(PathBuf, bool)> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn plugin_dir() -> Result<(PathBuf, bool)> {
+    Ok((user_local_dir()?, is_privileged()?))
+}
+
+#[cfg(windows)]
 fn check_not_reparse(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
@@ -141,6 +172,14 @@ fn check_not_reparse(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn check_not_reparse(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(!meta.file_type().is_symlink(), "插件路径不能是符号链接");
+    Ok(())
+}
+
+#[cfg(windows)]
 fn check_privileged_owner(path: &Path) -> Result<()> {
     let wpath = HSTRING::from(path.as_os_str());
     let mut owner = PSID::default();
@@ -166,6 +205,7 @@ fn check_privileged_owner(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn ensure_privileged_dir(create: bool) -> Result<PathBuf> {
     let base = program_data_base()?;
     let mut raw_sd = PSECURITY_DESCRIPTOR::default();
@@ -228,6 +268,7 @@ fn ensure_privileged_dir(create: bool) -> Result<PathBuf> {
     Ok(cur)
 }
 
+#[cfg(windows)]
 fn ensure_dir(dir: &Path, privileged: bool) -> Result<()> {
     if privileged {
         let hardened = ensure_privileged_dir(true)?;
@@ -236,6 +277,54 @@ fn ensure_dir(dir: &Path, privileged: bool) -> Result<()> {
         fs::create_dir_all(dir)?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_owner_and_mode(path: &Path, require_dir: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(!meta.file_type().is_symlink(), "插件路径不能是符号链接");
+    if require_dir {
+        ensure!(meta.is_dir(), "插件目录路径不是文件夹");
+    }
+    let euid = unsafe { libc::geteuid() };
+    ensure!(meta.uid() == euid, "插件路径所有者与当前用户不匹配");
+    ensure!(meta.mode() & 0o077 == 0, "插件路径权限过于宽松");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_dir(dir: &Path, _privileged: bool) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if fs::symlink_metadata(dir).is_err() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+    }
+    check_not_reparse(dir)?;
+    ensure!(fs::symlink_metadata(dir)?.is_dir(), "插件目录路径不是文件夹");
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    check_owner_and_mode(dir, true)?;
+    Ok(())
+}
+
+fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        crate::store::write_atomic_with(path, content, &opts)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::store::write_atomic(path, content)
+    }
 }
 
 pub(crate) const PUBLIC_PEERS: &[(&str, &str, &str)] = &[
@@ -281,9 +370,15 @@ impl Room {
         }
     }
     pub fn local(me: EndpointId, service: bool) -> Result<Self> {
+        #[cfg(windows)]
         let dir = if service || is_privileged()? {
             program_data_dir()?
         } else {
+            user_local_dir()?
+        };
+        #[cfg(target_os = "linux")]
+        let dir = {
+            let _ = service;
             user_local_dir()?
         };
         Self::read(&dir, me)
@@ -349,9 +444,31 @@ impl Asset {
         out
     }
 }
+#[allow(dead_code)]
 #[derive(Deserialize)]
 struct Manifest {
-    windows_x64: Asset,
+    #[serde(default)]
+    windows_x64: Option<Asset>,
+    #[serde(default)]
+    linux_x64: Option<Asset>,
+    #[serde(default)]
+    linux_arm64: Option<Asset>,
+}
+impl Manifest {
+    fn current_asset(self) -> Result<Asset> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let asset = self.windows_x64;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let asset = self.linux_x64;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let asset = self.linux_arm64;
+        #[cfg(not(any(
+            all(windows, target_arch = "x86_64"),
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        )))]
+        let asset: Option<Asset> = None;
+        asset.context("当前平台架构暂无可用插件版本")
+    }
 }
 
 async fn fetch(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>> {
@@ -398,7 +515,7 @@ async fn fetch_manifest(client: &reqwest::Client) -> Result<Asset> {
     for url in MANIFESTS {
         match fetch(client, url, 32768)
             .await
-            .and_then(|bytes| Ok(serde_json::from_slice::<Manifest>(&bytes)?.windows_x64))
+            .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes)?.current_asset())
         {
             Ok(asset) => return Ok(asset),
             Err(err) => last_err = Some(err),
@@ -413,10 +530,7 @@ async fn download_and_commit(
     a: &Asset,
     url: &str,
 ) -> Result<()> {
-    use std::{
-        io::{Seek, Write},
-        os::windows::fs::OpenOptionsExt,
-    };
+    use std::io::{Seek, Write};
     let mut response = client.get(url).send().await?.error_for_status()?;
     ensure!(
         response.content_length().is_none_or(|n| n == a.size as u64),
@@ -425,14 +539,28 @@ async fn download_and_commit(
     ensure_dir(dir, privileged)?;
     let nonce = getrandom::u64().map_err(|_| anyhow!("随机数不可用"))?;
     let tmp = dir.join(format!(".download-{nonce:016x}.tmp"));
-    let file = fs::OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(&tmp)?;
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&tmp)?
+    };
+    #[cfg(target_os = "linux")]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o700)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?
+    };
     let staging = Staging(tmp);
-    let mut file = file;
     let mut size = 0;
     while let Some(chunk) = response.chunk().await? {
         ensure!(chunk.len() <= a.size - size, "插件下载过大");
@@ -446,16 +574,27 @@ async fn download_and_commit(
         file.rewind()?;
         verify(&asset, &mut file)?;
         drop(file);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staging.0, fs::Permissions::from_mode(0o700))?;
+        }
         fs::rename(&staging.0, &dest)?;
         // A crash before this commit leaves the new binary untrusted.
         let pin = serde_json::to_vec(&json!({"size":asset.size,"sha256":asset.sha256}))?;
-        crate::store::write_atomic(&dest.with_file_name(PIN), &pin)
+        write_private_atomic(&dest.with_file_name(PIN), &pin)
     })
     .await??;
     Ok(())
 }
 async fn install(dir: &Path, privileged: bool) -> Result<()> {
+    #[cfg(windows)]
     ensure!(cfg!(target_arch = "x86_64"), "此插件仅支持 Windows x64");
+    #[cfg(target_os = "linux")]
+    ensure!(
+        cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
+        "此插件仅支持 Linux x64 / ARM64"
+    );
     let tls = iroh_relay::tls::CaTlsConfig::embedded()
         .client_config(iroh_relay::tls::default_provider())?;
     let client = reqwest::Client::builder()
@@ -487,6 +626,7 @@ async fn install(dir: &Path, privileged: bool) -> Result<()> {
 // Hold a non-writable, non-deletable read handle from verification through
 // CreateProcess. In service/elevated mode, also verify directory and files are
 // non-reparse and owned by SYSTEM/Administrators.
+#[cfg(windows)]
 fn verified_image(dir: &Path, privileged: bool) -> Result<fs::File> {
     use std::{io::Read, os::windows::fs::OpenOptionsExt};
     let exe_path = dir.join(EXE);
@@ -511,6 +651,54 @@ fn verified_image(dir: &Path, privileged: bool) -> Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(target_os = "linux")]
+fn verified_image(dir: &Path, privileged: bool) -> Result<fs::File> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let exe_path = dir.join(EXE);
+    let pin_path = dir.join(PIN);
+    check_not_reparse(dir)?;
+    if privileged {
+        check_owner_and_mode(dir, true)?;
+        check_owner_and_mode(&pin_path, false)?;
+        check_owner_and_mode(&exe_path, false)?;
+    } else {
+        check_not_reparse(&pin_path)?;
+        check_not_reparse(&exe_path)?;
+    }
+    let record = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&pin_path)
+        .context("缺少校验记录，请重新下载插件")?;
+    let pin: Asset = serde_json::from_reader(record.take(4096))
+        .map_err(|_| anyhow!("校验记录无效，请重新下载插件"))?;
+    ensure!((1..=128 * 1024 * 1024).contains(&pin.size), "校验记录无效");
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&exe_path)?;
+    verify(&pin, &mut file)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+struct ProcessGuard(#[allow(dead_code)] OwnedHandle);
+
+#[cfg(target_os = "linux")]
+struct ProcessGuard {
+    pgid: libc::pid_t,
+}
+#[cfg(target_os = "linux")]
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        if self.pgid > 0 {
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 struct Session {
     child: Child,
     input: tokio::process::ChildStdin,
@@ -518,7 +706,8 @@ struct Session {
     seq: u64,
 }
 impl Session {
-    fn spawn(dir: &Path) -> Result<(Self, OwnedHandle)> {
+    #[cfg(windows)]
+    fn spawn(dir: &Path) -> Result<(Self, ProcessGuard)> {
         let job = unsafe {
             let handle = CreateJobObjectW(None, None)?;
             let job = OwnedHandle::from_raw_handle(handle.0);
@@ -554,7 +743,43 @@ impl Session {
                 child,
                 seq: 0,
             },
-            job,
+            ProcessGuard(job),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn(dir: &Path) -> Result<(Self, ProcessGuard)> {
+        let mut cmd = Command::new(dir.join(EXE));
+        cmd.arg("--stdio")
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        let pgid = child
+            .id()
+            .and_then(|id| libc::pid_t::try_from(id).ok())
+            .context("missing child pid")?;
+        Ok((
+            Self {
+                input: child.stdin.take().unwrap(),
+                output: BufReader::new(child.stdout.take().unwrap()),
+                child,
+                seq: 0,
+            },
+            ProcessGuard { pgid },
         ))
     }
     async fn call(&mut self, mut req: Value) -> Result<Value> {
@@ -594,7 +819,7 @@ struct State {
     relay: bool,
     closed: bool,
     busy: bool,
-    job: Option<OwnedHandle>,
+    job: Option<ProcessGuard>,
     done: Option<tokio::sync::oneshot::Receiver<()>>,
     tx: Option<mpsc::Sender<Forward>>,
     ports: HashMap<EndpointId, u16>,
@@ -781,7 +1006,7 @@ impl Plugin {
             let dir_for_save = dir.clone();
             let save_res = tokio::task::spawn_blocking(move || {
                 ensure_dir(&dir_for_save, privileged)?;
-                crate::store::write_atomic(&path, &data)
+                write_private_atomic(&path, &data)
             })
                 .await
                 .map_err(anyhow::Error::from)
@@ -1040,6 +1265,7 @@ mod tests {
         assert!(verified_image(&root, false).is_err(), "untracked binary");
         fs::write(root.join(PIN), br#"{"size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#).unwrap();
         let guard = verified_image(&root, false).unwrap();
+        #[cfg(windows)]
         assert!(fs::OpenOptions::new().write(true).open(&exe).is_err());
         drop(guard);
         fs::write(&exe, b"abd").unwrap();
@@ -1083,5 +1309,29 @@ mod tests {
         let code = room.code().unwrap();
         assert!(code.starts_with("rcet1:"));
         assert!(code.len() <= 512, "code too long: {}", code.len());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn easytier_linux_pin_file_has_private_mode_for_privileged_verification() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!(
+            "rc-et-linux-mode-{}",
+            iroh::SecretKey::generate().public()
+        ));
+        ensure_dir(&root, true).unwrap();
+        let exe = root.join(EXE);
+        fs::write(&exe, b"abc").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let pin = root.join(PIN);
+        write_private_atomic(
+            &pin,
+            br#"{"size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#,
+        )
+        .unwrap();
+        assert_eq!(fs::symlink_metadata(&pin).unwrap().mode() & 0o777, 0o600);
+        drop(verified_image(&root, true).unwrap());
+        fs::set_permissions(&pin, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(verified_image(&root, true).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -176,11 +176,11 @@ impl Shared {
     }
 
     pub(super) fn easytier_has_peer(&self, id: EndpointId) -> bool {
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         {
             self.easytier.has_peer(id)
         }
-        #[cfg(not(all(windows, feature = "desktop")))]
+        #[cfg(not(all(any(windows, target_os = "linux"), feature = "desktop")))]
         {
             let _ = id;
             false
@@ -205,7 +205,7 @@ impl Shared {
     }
 
     /// Local UI preference only; never announces a relay or changes host state.
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     pub(super) fn set_hotkeys(&self, keys: crate::hotkeys::Hotkeys) -> Result<String> {
         let mut st = self.st.lock().unwrap();
         st.settings.save_hotkeys(&store::settings_path(&self.opts.key), keys)?;
@@ -430,7 +430,7 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
     }
 }
 
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
 pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
     let mut rx = sh.easytier.subscribe_peers();
     loop {

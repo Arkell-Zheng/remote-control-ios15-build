@@ -298,98 +298,53 @@ pub(super) const BOLD: &str = "bold";
 pub(super) const ICONS: &str = "icons";
 pub(super) const CHROME_LATIN: &str = "latin";
 
-/// Segoe Fluent Icons (Windows 11), or Segoe MDL2 Assets (Windows 10) at the same code points.
-#[cfg(not(target_os = "macos"))]
+/// Unified cross-platform Phosphor Icons Regular code points (subset embedded in `assets/fonts/phosphor-regular.ttf`).
 pub(super) mod ic {
-    pub const DESKTOP: char = '\u{E7F4}';
-    pub const COPY: char = '\u{E8C8}';
-    pub const LINK: char = '\u{E71B}';
-    pub const DEVICES: char = '\u{E772}';
-    pub const GEAR: char = '\u{E713}';
-    pub const MORE: char = '\u{E712}';
-    pub const DEL: char = '\u{E74D}';
-    pub const RENAME: char = '\u{E8AC}';
-    pub const TERM: char = '\u{E756}';
-    pub const CHECK: char = '\u{E73E}';
-    pub const WARN: char = '\u{E7BA}';
-    pub const INFO: char = '\u{E946}';
-    pub const OK: char = '\u{E930}';
-    pub const SHIELD: char = '\u{EA18}';
-    pub const PLUS: char = '\u{E710}';
-    pub const GLOBE: char = '\u{E774}';
-    pub const WIFI: char = '\u{E701}';
-    pub const SERVER: char = '\u{E968}';
-    pub const LOCK: char = '\u{E72E}';
-    pub const POWER: char = '\u{E7E8}';
-    pub const BOT: char = '\u{E99A}';
-    pub const SERVICE: char = '\u{E912}';
-    pub const BOLT: char = '\u{E945}';
-    pub const ERR: char = '\u{EA39}';
-    pub const REFRESH: char = '\u{E72C}';
-    pub const PHONE: char = '\u{E8EA}';
-    pub const LAPTOP: char = '\u{E7F8}';
-    pub const TABLET: char = '\u{E70A}';
-    pub const THEME: char = '\u{E790}';
-    pub const BRUSH: char = '\u{E771}';
-    pub const CHEVRON_DOWN: char = '\u{E70D}';
-    pub const CHEVRON_UP: char = '\u{E70E}';
-    pub const OPEN_EXTERNAL: char = '\u{E8A7}';
-    pub const FILE: char = '\u{E8A5}';
-    pub const FOLDER: char = '\u{E8B7}';
-    pub const TEXT: char = '\u{E8E4}';
-    pub const KEYBOARD: char = '\u{E765}';
-    pub const PLUGIN: char = '\u{EA86}';
-    pub const GAMEPAD: char = '\u{E7FC}';
-}
-
-/// macOS: no Segoe icons; Unicode symbols from Apple Symbols / Arial Unicode instead.
-#[cfg(target_os = "macos")]
-pub(super) mod ic {
-    pub const DESKTOP: char = '\u{25AD}';
-    pub const COPY: char = '\u{2398}';
-    pub const LINK: char = '\u{26AD}';
-    pub const DEVICES: char = '\u{29C9}';
-    pub const GEAR: char = '\u{2699}';
-    pub const MORE: char = '\u{22EF}';
-    pub const DEL: char = '\u{2715}';
-    pub const RENAME: char = '\u{270E}';
-    pub const TERM: char = '\u{276F}';
-    pub const CHECK: char = '\u{2713}';
-    pub const WARN: char = '\u{26A0}';
-    pub const INFO: char = '\u{24D8}';
-    pub const OK: char = '\u{2714}';
-    pub const SHIELD: char = '\u{26E8}';
-    pub const PLUS: char = '\u{FF0B}';
-    pub const GLOBE: char = '\u{25CE}';
-    pub const WIFI: char = '\u{2261}';
-    pub const SERVER: char = '\u{25A4}';
-    pub const LOCK: char = '\u{26BF}';
-    pub const POWER: char = '\u{23FB}';
-    pub const BOT: char = '\u{263A}';
-    pub const SERVICE: char = '\u{26ED}';
-    pub const BOLT: char = '\u{03DF}';
-    pub const ERR: char = '\u{2297}';
-    pub const REFRESH: char = '\u{21BB}';
-    pub const PHONE: char = '\u{25AF}';
-    pub const LAPTOP: char = '\u{2328}';
-    pub const TABLET: char = '\u{25AF}';
-    pub const THEME: char = '\u{25D0}';
-    pub const BRUSH: char = '\u{2710}';
-    pub const CHEVRON_DOWN: char = '\u{2304}';
-    pub const CHEVRON_UP: char = '\u{2303}';
-    pub const OPEN_EXTERNAL: char = '\u{2197}';
-    pub const FILE: char = '\u{25A1}';
-    pub const FOLDER: char = '\u{25A3}';
-    pub const TEXT: char = '\u{2261}';
-    pub const KEYBOARD: char = '\u{2328}';
-    pub const PLUGIN: char = '\u{25C8}';
-    pub const GAMEPAD: char = '\u{25C6}';
+    pub const DESKTOP: char = '\u{E32E}';       // monitor
+    pub const COPY: char = '\u{E1CA}';          // copy
+    pub const LINK: char = '\u{E2E2}';          // link
+    pub const DEVICES: char = '\u{EBA4}';       // devices
+    pub const GEAR: char = '\u{E270}';          // gear
+    pub const MORE: char = '\u{E1FE}';          // dots-three
+    pub const DEL: char = '\u{E4A6}';           // trash
+    pub const RENAME: char = '\u{E3B4}';        // pencil-simple
+    pub const TERM: char = '\u{EAE8}';          // terminal-window
+    pub const CHECK: char = '\u{E182}';         // check
+    pub const WARN: char = '\u{E4E0}';          // warning
+    pub const INFO: char = '\u{E2CE}';          // info
+    pub const OK: char = '\u{E184}';            // check-circle
+    pub const SHIELD: char = '\u{E40A}';        // shield
+    pub const PLUS: char = '\u{E3D4}';          // plus
+    pub const GLOBE: char = '\u{E288}';         // globe
+    pub const WIFI: char = '\u{E4EA}';          // wifi-high
+    pub const SERVER: char = '\u{E2A0}';        // hard-drives
+    pub const LOCK: char = '\u{E2FA}';          // lock
+    pub const POWER: char = '\u{E3DA}';         // power
+    pub const BOT: char = '\u{E762}';           // robot
+    pub const SERVICE: char = '\u{E5D4}';       // wrench
+    pub const BOLT: char = '\u{E2DE}';          // lightning
+    pub const ERR: char = '\u{E4F8}';           // x-circle
+    pub const REFRESH: char = '\u{E036}';       // arrow-clockwise
+    pub const PHONE: char = '\u{E1E0}';         // device-mobile
+    pub const LAPTOP: char = '\u{E586}';        // laptop
+    pub const TABLET: char = '\u{E1E6}';        // device-tablet
+    pub const THEME: char = '\u{E6C8}';         // palette
+    pub const BRUSH: char = '\u{E6F0}';         // paint-brush
+    pub const CHEVRON_DOWN: char = '\u{E136}';  // caret-down
+    pub const CHEVRON_UP: char = '\u{E13C}';    // caret-up
+    pub const OPEN_EXTERNAL: char = '\u{E5DE}'; // arrow-square-out
+    pub const FILE: char = '\u{E23A}';          // file-text
+    pub const FOLDER: char = '\u{E24A}';        // folder
+    pub const TEXT: char = '\u{E484}';          // text-align-left
+    pub const KEYBOARD: char = '\u{E2D8}';      // keyboard
+    pub const PLUGIN: char = '\u{E596}';        // puzzle-piece
+    pub const GAMEPAD: char = '\u{E26E}';       // game-controller
 }
 
 
 /// egui draws its own text; `default_fonts` is disabled to keep the binary
-/// lean, so we load system fonts directly (Microsoft YaHei, Consolas, and
-/// Windows' UI icon font for `ICONS`).
+/// lean, so we load system fonts directly (and embed a subsetted Phosphor
+/// Regular font for `ICONS` on all platforms).
 pub(super) fn setup(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let read = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
@@ -404,8 +359,22 @@ pub(super) fn setup(ctx: &egui::Context) {
         fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
     }
+    #[cfg(target_os = "linux")]
+    if !fonts.font_data.contains_key("cjk")
+        && let Some(fd) = crate::winit_util::load_cjk_font()
+    {
+        fonts.font_data.insert("cjk".into(), Arc::new(fd));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
+    }
     if let Some(bytes) = read(&[r"C:\Windows\Fonts\consola.ttf", r"C:\Windows\Fonts\lucon.ttf", "/System/Library/Fonts/Menlo.ttc"]) {
         fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
+    }
+    #[cfg(target_os = "linux")]
+    if !fonts.font_data.contains_key("mono")
+        && let Some(fd) = crate::winit_util::match_font("monospace")
+    {
+        fonts.font_data.insert("mono".into(), Arc::new(fd));
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
     }
     if fonts.font_data.contains_key("cjk") {
@@ -417,28 +386,35 @@ pub(super) fn setup(ctx: &egui::Context) {
         fonts.font_data.insert("cjk-bold".into(), Arc::new(FontData::from_owned(bytes)));
         bold.push("cjk-bold".to_string());
     }
+    #[cfg(target_os = "linux")]
+    if bold.is_empty()
+        && let Some(fd) = crate::winit_util::match_font(":lang=zh-cn:weight=bold")
+    {
+        fonts.font_data.insert("cjk-bold".into(), Arc::new(fd));
+        bold.push("cjk-bold".to_string());
+    }
     bold.extend(regular.iter().cloned());
     fonts.families.insert(FontFamily::Name(BOLD.into()), bold);
     let mut icons = Vec::new();
-    if let Some(bytes) = read(&[r"C:\Windows\Fonts\SegoeIcons.ttf", r"C:\Windows\Fonts\segmdl2.ttf"]) {
-        fonts.font_data.insert("icons".into(), Arc::new(FontData::from_owned(bytes)));
-        icons.push("icons".to_string());
-    }
-    // macOS: the symbols `ic` names there.
-    #[cfg(target_os = "macos")]
-    for (name, path) in [("symbols", "/System/Library/Fonts/Apple Symbols.ttf"), ("unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf")] {
-        if let Some(bytes) = read(&[path]) {
-            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
-            icons.push(name.to_string());
-        }
-    }
+    fonts.font_data.insert(
+        "icons".into(),
+        Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/phosphor-regular.ttf"))),
+    );
+    icons.push("icons".to_string());
     icons.extend(regular.iter().cloned());
     fonts.families.insert(FontFamily::Name(ICONS.into()), icons);
-    // Segoe UI for the title bar's Latin title, as the demo has it.
+    // System Latin UI sans for the title bar's Latin title.
     let mut latin = Vec::new();
     if let Some(bytes) = read(&[r"C:\Windows\Fonts\segoeui.ttf", "/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"]) {
         fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(bytes)));
         latin.push("segoe".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    if latin.is_empty()
+        && let Some(fd) = crate::winit_util::match_font("sans-serif")
+    {
+        fonts.font_data.insert("latin-sans".into(), Arc::new(fd));
+        latin.push("latin-sans".to_string());
     }
     latin.extend(regular);
     fonts.families.insert(FontFamily::Name(CHROME_LATIN.into()), latin);
@@ -477,10 +453,11 @@ pub(super) fn apply_theme(ctx: &egui::Context) {
     v.window_fill = c.pop;
     v.window_stroke = Stroke::new(1.0, c.stroke);
     v.window_corner_radius = CornerRadius::same(8);
-    // Menus and tooltips (`.menu`): 14-point corners, the near part of the
-    // demo's `--sh-md` (a menu adds the wide part itself), kept narrow
-    // enough for a tooltip's height.
-    v.menu_corner_radius = CornerRadius::same(14);
+    // Menus and tooltips (`.menu`): 16-point corners (`10` inner item radius +
+    // `6` menu_margin for concentric rounding), the near part of the demo's
+    // `--sh-md` (a menu adds the wide part itself), kept narrow enough for a
+    // tooltip's height.
+    v.menu_corner_radius = CornerRadius::same(16);
     v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: c.shadow };
     v.popup_shadow = if light {
         Shadow { offset: [0, 3], blur: 12, spread: 0, color: rgba(0x282c36, 0.07) }

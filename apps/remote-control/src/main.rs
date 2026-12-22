@@ -2,8 +2,8 @@
 //! With no arguments the desktop opens the lobby; headless builds show help.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
-// macOS: Windows-only parts of shared modules (service, drivers, D3D) are left unused.
-#![cfg_attr(target_os = "macos", allow(dead_code))]
+// macOS / Linux desktop: Windows-only parts of shared modules (service, drivers, D3D) are left unused.
+#![cfg_attr(any(target_os = "macos", linux_desktop), allow(dead_code))]
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -28,7 +28,7 @@ mod proto;
 mod reg;
 #[cfg(windows)]
 mod winlogon_ui;
-#[cfg(all(windows, feature = "desktop"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
 mod plugin_easytier;
 #[cfg(all(windows, feature = "desktop"))]
 mod unlock_vault;
@@ -42,23 +42,11 @@ mod store;
 mod term;
 #[cfg_attr(unix, path = "unix/term_proc.rs")]
 mod term_proc;
-#[cfg_attr(not(win_mac_desktop), path = "theme_settings.rs")]
+#[cfg_attr(not(feature = "desktop"), path = "theme_settings.rs")]
 mod theme;
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 include!("desktop_modules.rs");
-#[cfg(linux_desktop)]
-include!("linux/modules.rs");
-#[cfg(linux_desktop)]
-mod clipfiles;
-#[cfg(linux_desktop)]
-mod video_tx;
-#[cfg(linux_desktop)]
-pub mod audio {
-    #[cfg(test)]
-    pub mod codec;
-    pub mod red;
-}
 #[cfg(not(win_mac_desktop))]
 #[path = "linux/headless.rs"]
 mod headless;
@@ -97,13 +85,13 @@ pub(crate) mod session_log {
     }
 
     /// File watchers and pipe workers must not keep the window that owns them alive.
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     pub(crate) fn log_worker<F: FnOnce() -> R, R>(f: F) -> impl FnOnce() -> R {
         let sink = current();
         move || thread(sink, f)
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     pub(crate) fn worker<F: FnOnce() -> R, R>(f: F) -> impl FnOnce() -> R {
         let sink = current();
         #[cfg(all(windows, feature = "desktop"))]
@@ -710,7 +698,6 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "desktop")]
         Cmd::View(a) => {
-            #[cfg(win_mac_desktop)]
             trace::init("view");
             view::run(a)
         }

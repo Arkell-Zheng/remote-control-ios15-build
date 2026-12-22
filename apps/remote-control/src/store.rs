@@ -34,11 +34,13 @@ pub struct Device {
     pub platform: u8,
     /// Hardware form factor (`rc_proto::proto::FORM_*`: 0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     pub form: u8,
+    /// Optional user-defined sidebar group name (empty = ungrouped).
+    pub group: String,
 }
 
 impl Device {
     pub fn new(id: EndpointId) -> Device {
-        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, platform: proto::PLATFORM_PC, form: 0 }
+        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, platform: proto::PLATFORM_PC, form: 0, group: String::new() }
     }
 }
 
@@ -92,11 +94,16 @@ pub fn settings_path(key: &Path) -> PathBuf {
     data_dir(key).join("settings.txt")
 }
 
-const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone, W/M/L/A = Windows/macOS/Linux/Android), name, relay addresses, addresses";
+const HEADER: &str = "# remote-control devices v2: id, flags (a = may control without asking, f = deleted, other side not told yet, t = added, other side not told yet, p = a phone, W/M/L/A = Windows/macOS/Linux/Android), name, relay addresses, addresses, group";
 
 /// Names go in a tab-separated line.
 pub fn clean(name: &str) -> String {
     name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().chars().take(64).collect()
+}
+
+/// Group names go in a tab-separated line (max 24 chars).
+pub fn clean_group(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().chars().take(24).collect()
 }
 
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
@@ -145,7 +152,7 @@ pub(crate) fn write_atomic_with(path: &Path, content: &[u8], options: &std::fs::
 
 /// Serialize a read-modify-write across threads and processes using the
 /// companion lock, which survives atomic replacement of the data file.
-#[cfg(any(windows, test, win_mac_desktop))]
+#[cfg(any(windows, test, feature = "desktop"))]
 pub fn update_locked<F>(path: &Path, f: F) -> Result<()>
 where
     F: FnOnce(Option<&str>) -> Option<Vec<u8>>,
@@ -312,6 +319,7 @@ impl Store {
                     phone: flags.contains('p') || proto::is_mobile(platform, form),
                     platform,
                     form,
+                    group: f.get(5).map_or(String::new(), |g| clean_group(g)),
                 }
             } else {
                 if flags.contains('s') {
@@ -358,7 +366,8 @@ impl Store {
             );
             let addrs: Vec<String> = d.addrs.iter().filter(|a| !a.ip().to_canonical().is_loopback()).map(|a| a.to_string()).collect();
             let relay = url_list(&d.relays);
-            text += &format!("{}\t{flags}\t{}\t{relay}\t{}\n", d.id, clean(&d.name), addrs.join(","));
+            let group = clean_group(&d.group);
+            text += &format!("{}\t{flags}\t{}\t{relay}\t{}\t{group}\n", d.id, clean(&d.name), addrs.join(","));
         }
         write_atomic(&self.path, text.as_bytes())
     }
@@ -463,6 +472,7 @@ pub struct Settings {
     /// Windows key and ⌃ is Ctrl. A Mac host always gets ⌘ as ⌘.
     pub cmd_as_ctrl: bool,
     pub file_save_dir: Option<String>,
+    pub group_order: Vec<String>,
     pub(crate) hotkeys: hotkeys::Hotkeys,
 }
 
@@ -488,6 +498,7 @@ impl Default for Settings {
             ai_admin: true,
             cmd_as_ctrl: false,
             file_save_dir: None,
+            group_order: Vec::new(),
             hotkeys: hotkeys::Hotkeys::default(),
         }
     }
@@ -560,6 +571,12 @@ impl Settings {
                     Some(("file_save_dir", v)) if !v.contains(['\t', '\r', '\0']) && Path::new(v).is_absolute() => {
                         s.file_save_dir = Some(v.to_owned());
                     }
+                    Some(("group_order", v)) => {
+                        let g = clean_group(v);
+                        if !g.is_empty() && !s.group_order.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
+                            s.group_order.push(g);
+                        }
+                    }
                     Some((key, value)) if key.starts_with("hk_") => {
                         if let Some(action) = hotkeys::Action::ALL.into_iter().find(|a| a.setting() == key) {
                             game_mouse_set |= action == hotkeys::Action::GameMouse;
@@ -612,6 +629,12 @@ impl Settings {
             anyhow::ensure!(!dir.contains(['\t', '\r', '\n', '\0']), "invalid file save directory");
             text += &format!("file_save_dir={dir}\n");
         }
+        for g in &self.group_order {
+            let g = clean_group(g);
+            if !g.is_empty() {
+                text += &format!("group_order={g}\n");
+            }
+        }
         let defaults = hotkeys::Hotkeys::default();
         for action in hotkeys::Action::ALL {
             let value = self.hotkeys.get(action);
@@ -652,7 +675,7 @@ impl Settings {
         Ok(())
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     pub(crate) fn save_hotkeys(&mut self, path: &Path, keys: hotkeys::Hotkeys) -> Result<()> {
         let saved = Self::update(path, |disk| Self {
             hotkeys: keys,
@@ -734,6 +757,7 @@ mod tests {
             let d = s.add(id(1));
             d.name = "书房\t台式机\n".into();
             d.auto_accept = true;
+            d.group = " 家里\t书房 ".into();
         }
         {
             let d = s.add(id(2));
@@ -751,6 +775,8 @@ mod tests {
         assert_eq!(t.devices[1..], s.devices[1..]);
         assert_eq!(t.get(&id(1)).unwrap().name, "书房 台式机");
         assert!(t.get(&id(1)).unwrap().auto_accept);
+        assert_eq!(t.get(&id(1)).unwrap().group, "家里 书房");
+        assert!(t.get(&id(2)).unwrap().group.is_empty());
         assert!(t.get(&id(3)).is_none() && t.is_forgotten(&id(3)));
         assert_eq!(t.listed().count(), 2);
         let _ = std::fs::remove_dir_all(dir);
@@ -964,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     fn hotkeys_failed_save_preserves_current_snapshot() {
         let dir = temp("hotkey-save");
         let path = settings_path(&dir.join("device.key"));
@@ -1112,6 +1138,7 @@ mod tests {
             ai_admin: false,
             cmd_as_ctrl: true,
             file_save_dir: Some(if cfg!(windows) { "D:/收到的文件/Receipts=2026" } else { "/tmp/收到的文件/Receipts=2026" }.into()),
+            group_order: vec!["公司".into(), "家里".into()],
             hotkeys: hotkeys::Hotkeys::default()
                 .with(hotkeys::Action::Boss, None).unwrap()
                 .with(hotkeys::Action::Fullscreen, Some("F11".parse().unwrap())).unwrap(),

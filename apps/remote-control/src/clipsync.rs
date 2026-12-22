@@ -130,6 +130,8 @@ pub struct ClipSync {
     clip: Arc<Clipboard>,
     #[cfg(windows)]
     binding: mpsc::UnboundedSender<Content>,
+    #[cfg(target_os = "linux")]
+    decode: Arc<tokio::sync::Semaphore>,
     order: Mutex<ClipOrder>,
     /// Files copied here, by copy seq: where each entry of the list sent is.
     served: Mutex<VecDeque<(u32, Arc<Vec<PathBuf>>)>>,
@@ -157,6 +159,9 @@ impl ClipSync {
         session: &SessionClipboard,
     ) -> Result<Arc<ClipSync>> {
         let service = session.service;
+        #[cfg(target_os = "linux")]
+        let (changed_tx, changed_rx) = tokio::sync::watch::channel(Mutex::new(None));
+        #[cfg(not(target_os = "linux"))]
         let (changed_tx, changed_rx) = mpsc::unbounded_channel();
         #[cfg(windows)]
         session.sta.bind(Some(changed_tx.clone()))?;
@@ -167,6 +172,8 @@ impl ClipSync {
             binding: changed_tx,
             #[cfg(not(windows))]
             clip: Clipboard::start(changed_tx, service)?,
+            #[cfg(target_os = "linux")]
+            decode: Arc::new(tokio::sync::Semaphore::new(1)),
             order: Mutex::new(ClipOrder::new(host)),
             served: Mutex::default(),
             service,
@@ -196,17 +203,32 @@ impl Drop for AbortOnDrop {
     }
 }
 
+#[cfg(target_os = "linux")]
+type Changes = tokio::sync::watch::Receiver<Mutex<Option<Content>>>;
+#[cfg(not(target_os = "linux"))]
+type Changes = mpsc::UnboundedReceiver<Content>;
+
+#[cfg(target_os = "linux")]
+async fn next_change(changed: &mut Changes) -> Option<Content> {
+    changed.changed().await.ok()?;
+    changed.borrow_and_update().lock().unwrap().take()
+}
+
 async fn send_loop(
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Msg>,
-    mut changed: mpsc::UnboundedReceiver<Content>,
+    mut changed: Changes,
     sync: Weak<ClipSync>,
 ) {
     let mut current = AbortOnDrop(None);
     loop {
+        #[cfg(target_os = "linux")]
+        let next = next_change(&mut changed);
+        #[cfg(not(target_os = "linux"))]
+        let next = changed.recv();
         let content = tokio::select! {
             _ = conn.closed() => break,
-            c = changed.recv() => match c {
+            c = next => match c {
                 Some(c) => c,
                 None => break,
             },
@@ -355,6 +377,11 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
         bail!("{len} bytes is over the limit");
     }
     sync.order.lock().unwrap().heard(seq);
+    #[cfg(target_os = "linux")]
+    if format == FORMAT_FILES {
+        let _ = r.stop(0u32.into());
+        bail!("file selections are not supported by the Linux viewer clipboard");
+    }
     let superseded = || !sync.order.lock().unwrap().wanted(seq);
     let t0 = Instant::now();
     let mut data = Vec::with_capacity(len);
@@ -370,6 +397,8 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
         }
     }
     let recv_ms = t0.elapsed().as_millis();
+    #[cfg(target_os = "linux")]
+    let _decode_slot;
     let content = if format == FORMAT_FILES {
         let entries = Arc::new(clipfiles::decode_list(&data)?);
         let src = Arc::new(Source { conn: conn.clone(), rt: tokio::runtime::Handle::current(), seq });
@@ -389,13 +418,27 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     } else {
         #[cfg(windows)]
         { tokio::task::spawn_blocking(crate::session_log::worker(move || Content::decode_owned(format, data))).await?? }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let permit = sync.decode.clone().acquire_owned().await?;
+            if superseded() { return Ok(()); }
+            let (result, slot) = tokio::task::spawn_blocking(crate::session_log::worker(move || {
+                (Content::decode(format, &data), permit)
+            })).await?;
+            _decode_slot = slot;
+            result?
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         { tokio::task::spawn_blocking(crate::session_log::worker(move || Content::decode(format, &data))).await?? }
     };
-    if !sync.order.lock().unwrap().apply(seq, seen) {
+    // Keep the Linux latest-value slot and accepted sequence in the same order.
+    let mut order = sync.order.lock().unwrap();
+    if !order.apply(seq, seen) {
         log!("clipboard: dropped {}, a newer copy exists", content.describe());
         return Ok(());
     }
+    #[cfg(not(target_os = "linux"))]
+    drop(order);
     log!("clipboard: received {} ({} KB in {recv_ms} ms)", content.describe(), len.div_ceil(1024));
     #[cfg(windows)]
     sync.clip.set(&sync.binding, content)?;
@@ -407,6 +450,22 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
 #[cfg(test)]
 mod tests {
     use super::ClipOrder as Order;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_pending_encode_keeps_only_the_latest_copy() {
+        use super::{Content, Mutex, next_change};
+        let (tx, mut rx) = tokio::sync::watch::channel(Mutex::new(None));
+        for n in 0..3 {
+            tx.send(Mutex::new(Some(Content::Image(crate::clipboard::Image {
+                width: 1, height: 1, rgba: vec![n; 4],
+            })))).unwrap();
+        }
+        let Some(Content::Image(image)) = next_change(&mut rx).await else { panic!("missing image") };
+        assert_eq!(image.rgba, vec![2; 4]);
+        drop(tx);
+        assert!(next_change(&mut rx).await.is_none());
+    }
 
     #[test]
     fn a_copy_made_after_the_other_arrived_wins() {

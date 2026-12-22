@@ -688,10 +688,26 @@ fn privacy_status() -> session_menu::PrivacyStatus {
     })
 }
 
+fn privacy_mode() -> session_menu::PrivacyModeMenu {
+    session_menu::privacy_mode(session_menu::PrivacyModeState {
+        mac: crate::quality::host_mac(),
+        input: window::input(),
+        allowed: window::privacy_allowed(),
+        pending: window::pending_privacy().is_some(),
+        on: window::privacy_screen(),
+        physical: window::privacy_physical(),
+        overlay_pref: crate::quality::current().privacy_overlay(),
+    })
+}
+
 /// Tags of the rows under "Privacy Screen" in a session menu (found again by
 /// tag, also in a copy AppKit makes of a toolbar menu).
 const PRIVACY_NOTE_TAG: isize = 0x5243_0100;
 const PRIVACY_INSTALL_TAG: isize = 0x5243_0101;
+const PRIVACY_MODE_SEP_TAG: isize = 0x5243_0102;
+const PRIVACY_MODE_HEADER_TAG: isize = 0x5243_0103;
+const PRIVACY_MODE_OVERLAY_TAG: isize = 0x5243_0104;
+const PRIVACY_MODE_PHYSICAL_TAG: isize = 0x5243_0105;
 /// The "Privacy Screen" item's tag: what clicking it asks for, as shown when the
 /// menu opened (the state may change before the click).
 const PRIVACY_TURN_ON: isize = 1;
@@ -707,6 +723,14 @@ fn update_privacy_rows(menu: &NSMenu) {
             install.setTitle(&NSString::from_str(title));
         }
         install.setHidden(status.install.is_none());
+    }
+    let mode = privacy_mode();
+    if let Some(sep) = menu.itemWithTag(PRIVACY_MODE_SEP_TAG) {
+        sep.setHidden(!mode.visible);
+    }
+    if let Some(header) = menu.itemWithTag(PRIVACY_MODE_HEADER_TAG) {
+        header.setTitle(&NSString::from_str(&mode.header));
+        header.setHidden(!mode.visible);
     }
 }
 
@@ -1139,6 +1163,12 @@ define_class!(
             } else if action == Some(sel!(toggleLockOnDisconnect:)) {
                 item.setState(on(crate::quality::lock_on_disconnect()));
                 window::input() && window::privacy_allowed() && !window::privacy_screen()
+            } else if action == Some(sel!(selectPrivacyMode:)) {
+                let mode = privacy_mode();
+                let is_overlay = item.tag() == PRIVACY_MODE_OVERLAY_TAG;
+                item.setHidden(!mode.visible);
+                item.setState(on(if is_overlay { mode.overlay_selected } else { !mode.overlay_selected }));
+                mode.enabled
             } else if action == Some(sel!(sendSas:)) {
                 input_active() && !crate::quality::host_mac()
             } else if action == Some(sel!(sendShortcut:)) {
@@ -1406,6 +1436,19 @@ define_class!(
             }
         }
 
+        #[unsafe(method(selectPrivacyMode:))]
+        fn select_privacy_mode(&self, sender: Option<&NSMenuItem>) {
+            if !privacy_mode().enabled {
+                return;
+            }
+            let overlay = match sender.map(|it| it.tag()) {
+                Some(PRIVACY_MODE_OVERLAY_TAG) => true,
+                Some(PRIVACY_MODE_PHYSICAL_TAG) => false,
+                _ => return,
+            };
+            crate::quality::current().set_privacy_overlay(overlay);
+        }
+
         #[unsafe(method(toggleCmdAsCtrl:))]
         fn toggle_cmd_as_ctrl(&self, sender: Option<&NSMenuItem>) {
             let on = !CMD_AS_CTRL.load(Ordering::Relaxed);
@@ -1531,6 +1574,33 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
         "",
         Some(target),
     ));
+    let mode_sep = NSMenuItem::separatorItem(mtm);
+    mode_sep.setTag(PRIVACY_MODE_SEP_TAG);
+    session.addItem(&mode_sep);
+    let mode_header = item(mtm, tr("隐私方式", "Privacy mode"), None, "", None);
+    mode_header.setTag(PRIVACY_MODE_HEADER_TAG);
+    mode_header.setEnabled(false);
+    session.addItem(&mode_header);
+    let mode_overlay = item(
+        mtm,
+        tr("黑屏遮罩（兼容性强）", "Black-screen overlay (Best compatibility)"),
+        Some(sel!(selectPrivacyMode:)),
+        "",
+        Some(target),
+    );
+    mode_overlay.setTag(PRIVACY_MODE_OVERLAY_TAG);
+    mode_overlay.setIndentationLevel(1);
+    session.addItem(&mode_overlay);
+    let mode_physical = item(
+        mtm,
+        tr("物理熄屏", "Physical screen off"),
+        Some(sel!(selectPrivacyMode:)),
+        "",
+        Some(target),
+    );
+    mode_physical.setTag(PRIVACY_MODE_PHYSICAL_TAG);
+    mode_physical.setIndentationLevel(1);
+    session.addItem(&mode_physical);
     session.addItem(&NSMenuItem::separatorItem(mtm));
     update_privacy_rows(&session);
     session.setDelegate(Some(ProtocolObject::from_ref(target)));

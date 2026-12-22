@@ -101,7 +101,7 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
             let mut r = String::new();
             write_row(&mut r, &session, st.store.get(&session), st.peers.get(&session), false, false, input);
             let fields: Vec<_> = r.strip_suffix('\n').unwrap().split('\t').collect();
-            assert_eq!(fields.len(), 15);
+            assert_eq!(fields.len(), 16);
             assert_eq!((fields[9], fields[13]), (expected, expected));
         }
     }
@@ -115,7 +115,7 @@ impl Node {
     /// Version of the local node command protocol, independent of the release version.
     pub(crate) const LOCAL_IPC_VERSION: u32 = 1;
 
-    #[cfg(any(test, win_mac_desktop))]
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn check_local_ipc_version(request: impl FnOnce(&str) -> Result<String>) -> Result<()> {
         let reply = request("ipc-version").context("could not check the running node's local IPC version")?;
         if reply != format!("ok\t{}", Self::LOCAL_IPC_VERSION) {
@@ -184,7 +184,7 @@ impl Node {
                     Err(e) => format!("err\t{e:#}"),
                 };
             }
-            #[cfg(all(windows, feature = "desktop"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
             "easytier-install" | "easytier-remove" | "easytier-save" => {
                 let r = match f[0] {
                     "easytier-save" => f.get(1).filter(|p| p.len() <= 8192)
@@ -315,6 +315,9 @@ impl Node {
             "revoke" => self.revoke(f.get(1).copied().unwrap_or("")),
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
+            "set-group" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.set_group(i, f.get(2).copied().unwrap_or(""))),
+            "rename-group" => Ok(self.rename_group(f.get(1).copied().unwrap_or(""), f.get(2).copied().unwrap_or(""))),
+            "reorder-groups" => Ok(self.reorder_groups(&f[1..])),
             "remove" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remove(i)),
             "allow-batch" if f.len() == 2 => self.allow_batch(f[1]),
             "allow-device" if f.len() <= 4 => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i|
@@ -407,9 +410,9 @@ impl Node {
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
-            #[cfg(win_mac_desktop)]
+            #[cfg(feature = "desktop")]
             "hotkeys" if f.len() == 1 => Ok(self.sh.st.lock().unwrap().settings.hotkeys.ipc_fields()),
-            #[cfg(win_mac_desktop)]
+            #[cfg(feature = "desktop")]
             "set-hotkeys" => crate::hotkeys::Hotkeys::parse_fields(&f[1..])
                 .map_err(|err| anyhow!(err))
                 .and_then(|keys| self.sh.set_hotkeys(keys)),
@@ -568,7 +571,7 @@ impl Node {
             sh.opts.service as u8,
             crate::discovery::local_device_form()
         );
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         { out += &format!("easytier\t{}\t{}\n", sh.easytier.status(), sh.easytier.available() as u8); }
         out += "files-supported\n";
         #[cfg(win_mac_desktop)]
@@ -596,6 +599,9 @@ impl Node {
             s.primary as u8,
             s.wake_display_on_connect as u8,
         );
+        for g in &s.group_order {
+            out += &format!("group\t{g}\n");
+        }
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
         // round trip that answers, carrying the data meanwhile); on / down:
@@ -1067,7 +1073,7 @@ impl Shared {
                 bail!("{}", crate::i18n::tr("远程设置保存失败", "Failed to save remote settings"));
             }
             rc_relay::tls::learn_all(next.relays.iter().flatten());
-            #[cfg(all(windows, feature = "desktop"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
             self.sync_easytier(&next, false);
             st.settings = next;
             #[cfg(win_mac_desktop)]
@@ -1357,7 +1363,8 @@ fn write_row(
     if let Some(r) = refused {
         let _ = write!(out, "{r}");
     }
-    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}");
+    let group = field(saved.map_or("", |d| d.group.as_str()));
+    let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\t{group}");
 }
 
 /// The pipe the lobby uses to reach the node in the service's helper.
@@ -1369,7 +1376,7 @@ fn user_pipe(session: u32) -> String {
     format!(r"\\.\pipe\remote-control-node-s{session}")
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 impl Node {
     /// The local IPC pipe/socket name for a non-service node in the current session.
     pub(crate) fn current_user_pipe() -> String {
@@ -1407,7 +1414,7 @@ pub(super) fn listen() -> Result<crate::pipe::Listener> {
     crate::pipe::listen(&name)
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 /// Serves `node.request` on its pipe: the service's to the user signed in
 /// on the helper's session, else this session's to this user only.
 pub fn serve_pipe(node: &Node) {
@@ -1479,13 +1486,13 @@ pub fn call(req: &str) -> Result<String> {
 
 /// One request to the node whose settings are this user's: the service's,
 /// else the one in this Windows session, never another session's.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn call_here(req: &str) -> Result<String> {
     call_here_with_wait(req, request_timeout(req, Duration::from_secs(2)))
 }
 
 /// Like [`call_here`], with a custom pipe connect/reply timeout.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn call_here_with_wait(req: &str, wait: Duration) -> Result<String> {
     if let Some(p) = test_pipe() {
         return crate::pipe::call(&p, req, wait);

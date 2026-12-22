@@ -35,6 +35,8 @@ pub(super) const LIMIT: usize = 1024 * 1024;
 const READ_LIMIT: Duration = Duration::from_millis(400);
 const STEP: Duration = Duration::from_millis(50);
 const PAIRS: u32 = 32;
+// A blocked filesystem call can outlive its receiver or even its session.
+static ECHO_WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 x11rb::atom_manager! {
     Atoms: AtomCookies {
@@ -100,6 +102,7 @@ pub(super) struct Clipboard {
     local_gen: Arc<AtomicU64>,
     pending: Vec<Request>,
     grace: Vec<Grace>,
+    queued_echo: Option<(Vec<std::path::PathBuf>, CopyStamp, Vec<Data>)>,
     echo_check: Option<(u64, Instant, oneshot::Receiver<Result<Option<LocalClip>>>)>,
     conn: RustConnection,
     root: Window,
@@ -140,7 +143,7 @@ impl Clipboard {
                 | SelectionEventMask::SELECTION_CLIENT_CLOSE)?.check()?;
         Ok(Self {
             incoming, local_changes, ready, stopped: Arc::new(AtomicBool::new(false)),
-            local_gen, pending: Vec::new(), grace: Vec::new(), echo_check: None,
+            local_gen, pending: Vec::new(), grace: Vec::new(), queued_echo: None, echo_check: None,
             conn, root, atoms, window, generation: 0, owned: None, echo: None,
             sending: Vec::new(), chunk, changed: None,
         })
@@ -197,6 +200,7 @@ impl Clipboard {
         self.local_gen.fetch_add(1, Ordering::AcqRel);
         self.generation = generation;
         self.changed = None;
+        self.queued_echo = None;
         self.echo = None;
         let content = match copy.confirm(&mut self.local_changes) {
             IncomingClip::Text(text) => {
@@ -541,7 +545,8 @@ impl Clipboard {
         {
             return Ok(());
         }
-        let Some(mut change) = self.changed.take() else { return Ok(()) };
+        let Some(mut change) = self.changed.take() else { return self.start_echo_check() };
+        self.queued_echo = None;
         if change.owner == NONE { return Ok(()); }
         let start = Instant::now();
         if start < change.retry_at {
@@ -568,20 +573,9 @@ impl Clipboard {
                     && change.echo.as_ref().is_some_and(|(until, bytes)| Instant::now() <= *until && bytes.as_ref() == value.as_bytes()) {
                     return Ok(());
                 }
-                if let LocalClip::Files { observed, .. } = &text {
-                    let stages: Vec<_> = self.grace.iter().map(|g| g.data.clone()).collect();
-                    let (tx, rx) = oneshot::channel();
-                    self.echo_check = Some((observed.local_gen, Instant::now() + Duration::from_secs(2), rx));
-                    std::thread::Builder::new().name("x11-file-echo".into()).spawn(move || {
-                        let check = || -> Result<Option<LocalClip>> {
-                            let LocalClip::Files { roots, .. } = &text else { unreachable!() };
-                            if x11_clipfiles::from_staging(roots)? { return Ok(None); }
-                            for stage in stages { if stage.overlaps(roots)? { return Ok(None); } }
-                            Ok(Some(text))
-                        };
-                        let _ = tx.send(check());
-                    })?;
-                    return Ok(());
+                if let LocalClip::Files { roots, observed } = text {
+                    self.queued_echo = Some((roots, observed, self.grace.iter().map(|g| g.data.clone()).collect()));
+                    return self.start_echo_check();
                 }
                 // No other producer can consume the available slot during conversion.
                 self.local_changes.try_send(text).map_err(|_| anyhow::anyhow!("clipboard output closed"))?;
@@ -598,6 +592,24 @@ impl Clipboard {
         Ok(())
     }
 
+    fn start_echo_check(&mut self) -> Result<()> {
+        if self.queued_echo.is_none() { return Ok(()); }
+        let Ok(slot) = ECHO_WORKER.try_acquire() else { return Ok(()) };
+        let (roots, observed, stages) = self.queued_echo.take().unwrap();
+        let (tx, rx) = oneshot::channel();
+        self.echo_check = Some((observed.local_gen, Instant::now() + Duration::from_secs(2), rx));
+        std::thread::Builder::new().name("x11-file-echo".into()).spawn(move || {
+            let _slot = slot;
+            let check = || -> Result<Option<LocalClip>> {
+                if x11_clipfiles::from_staging(&roots)? { return Ok(None); }
+                for stage in stages { if stage.overlaps(&roots)? { return Ok(None); } }
+                Ok(Some(LocalClip::Files { roots, observed }))
+            };
+            let _ = tx.send(check());
+        })?;
+        Ok(())
+    }
+
     fn finish_echo_check(&mut self) -> Result<()> {
         let revoked = self.revoked();
         let Some((observed_gen, deadline, rx)) = &mut self.echo_check else { return Ok(()) };
@@ -605,14 +617,13 @@ impl Clipboard {
             self.echo_check = None;
             return Ok(());
         }
+        if Instant::now() >= *deadline {
+            crate::log!("File clipboard echo check timed out");
+            self.echo_check = None;
+            return Ok(());
+        }
         match rx.try_recv() {
-            Err(oneshot::error::TryRecvError::Empty) => {
-                if Instant::now() >= *deadline {
-                    crate::log!("File clipboard echo check timed out");
-                    self.echo_check = None;
-                }
-                return Ok(());
-            }
+            Err(oneshot::error::TryRecvError::Empty) => return Ok(()),
             Err(oneshot::error::TryRecvError::Closed) => crate::log!("File clipboard echo worker closed"),
             Ok(Err(e)) => crate::log!("File clipboard echo check failed: {e:#}"),
             Ok(Ok(Some(copy @ LocalClip::Files { observed, .. }))) if observed.local_gen == self.local_gen.load(Ordering::Acquire)

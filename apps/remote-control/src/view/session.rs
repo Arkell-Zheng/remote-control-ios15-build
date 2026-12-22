@@ -516,7 +516,8 @@ pub(super) fn run_connected(
         view.reveal();
         (state, view.picture(), Some(render), Some(view))
     } else {
-        let state = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
+        let stream = if encoder.is_empty() { (0, 0) } else { (sw, sh_) };
+        let state = WindowState::new(ctrl_tx.clone(), stream, !a.view_only, a.hook_test);
         let hwnd = window::create(state.clone(), &title, window::initial_client_size((sw, sh_)))?;
         (state, hwnd, None, None)
     };

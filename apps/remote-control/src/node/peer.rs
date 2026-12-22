@@ -175,7 +175,7 @@ impl Shared {
     /// distinct saved routes and the peer's advertised public fallback.
     pub(super) fn session_plan(&self, st: &St, id: &EndpointId) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let (addrs, relays)=self.session_base_plan(st,id);
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         let addrs = {
             let mut addrs=addrs;
             if !is_lan_temp(st,id) && let Some(a)=self.easytier.candidate(*id) && !addrs.contains(&a) { addrs.push(a); }
@@ -300,7 +300,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 return;
             }
             let (addrs, relays) = sh.dial_plan(&st, &id, round);
-            #[cfg(all(windows, feature = "desktop"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
             let addrs = { let mut ips = addrs; if !is_lan_temp(&st,&id) && let Some(a)=sh.easytier.candidate(id) && !ips.contains(&a) { ips.push(a); } ips };
             let lan_fallback = if relays.is_empty() {
                 st.peers

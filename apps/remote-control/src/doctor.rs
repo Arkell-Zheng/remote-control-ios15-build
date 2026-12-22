@@ -11,12 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 use std::process::Command;
 #[cfg(windows)]
 use anyhow::Context;
 use anyhow::Result;
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 use anyhow::anyhow;
 use clap::Args;
 #[cfg(win_mac_desktop)]
@@ -100,7 +100,7 @@ pub enum FixAction {
     JumpRelays,
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 impl FixAction {
     pub fn label(&self) -> &'static str {
         match self {
@@ -1479,9 +1479,9 @@ fn fix_set_private_network(network_id: &str) -> Result<String> {
 // macOS: the system checks and fixes the report uses
 // ---------------------------------------------------------------------------
 
-/// The Windows fixes (firewall rule, IPv6, network category) have no Mac
+/// The Windows fixes (firewall rule, IPv6, network category) have no Unix
 /// counterpart here.
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 pub fn run_fix_elevated(_action: &FixAction) -> Result<String> {
     Err(anyhow!("{}", tr("此修复仅适用于 Windows", "This fix is only available on Windows")))
 }
@@ -1493,6 +1493,19 @@ pub fn open_shell_target(target: &str) -> Result<()> {
         return Err(anyhow!("disallowed target"));
     }
     let mut child = Command::new("/usr/bin/open").arg(target).spawn().map_err(|e| anyhow!("open: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Opens an http/https URL in the browser.
+#[cfg(target_os = "linux")]
+pub fn open_shell_target(target: &str) -> Result<()> {
+    if !(target.starts_with("http://") || target.starts_with("https://")) {
+        return Err(anyhow!("disallowed target"));
+    }
+    let mut child = Command::new("xdg-open").arg(target).spawn().map_err(|e| anyhow!("xdg-open: {e}"))?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });

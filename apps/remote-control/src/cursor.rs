@@ -26,6 +26,7 @@ use windows::{
             GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         System::{
+            Environment::ExpandEnvironmentStringsW,
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
             Threading::{GetCurrentProcess, OpenProcessToken},
@@ -34,17 +35,17 @@ use windows::{
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{
                 CURSOR_CREATION_SCALING_NONE, CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateIconIndirect,
-                DI_NORMAL, DrawIconEx, GetClipCursor, GetCursorInfo, GetForegroundWindow, GetIconInfo,
-                GetSystemMetrics, GetWindowRect, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND,
-                IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, LoadCursorW,
-                SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN,
-                SM_YVIRTUALSCREEN,
+                DI_NORMAL, DestroyCursor, DrawIconEx, GetClipCursor, GetCursorInfo, GetForegroundWindow, GetIconInfo,
+                GetSystemMetrics, GetWindowRect, HCURSOR, HICON, ICONINFO, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS,
+                IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+                IDC_UPARROW, IDC_WAIT, IMAGE_CURSOR, IsIconic, LR_LOADFROMFILE, LoadCursorW, LoadImageW, SM_CXCURSOR,
+                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
             },
         },
     },
-    core::{PWSTR, s, w},
+    core::{HSTRING, PCWSTR, PWSTR, s, w},
 };
-use crate::reg::{Key, HKEY_CURRENT_USER, HKEY_USERS, HKEY};
+use crate::reg::{HKEY_CURRENT_USER, HKEY_USERS, Key};
 
 use crate::{log, pipeline::PipeShared, proto::Msg};
 
@@ -238,25 +239,19 @@ fn token_user_sid_string(tok: HANDLE) -> Option<String> {
     }
 }
 
-/// Reads the active console user's `CursorBaseSize` (32..=256, default 32).
+/// Opens the active console user's `Control Panel\Cursors` registry key.
 /// Works both from SYSTEM service `helper` (via `WTSQueryUserToken` -> `HKEY_USERS\<SID>`)
 /// and from a regular user process (`HKEY_CURRENT_USER`).
-pub fn read_console_cursor_base_size() -> u32 {
-    let reg_read = |root: HKEY, path: &str| -> Option<u32> {
-        let key = Key::open(root, path).ok()?;
-        let v: u32 = key.dword("CursorBaseSize").ok()?;
-        Some(v.clamp(32, 256))
-    };
-
+fn open_console_cursors_key() -> Option<Key> {
     unsafe {
         let mut tok = HANDLE::default();
         if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut tok).is_ok() {
             let sid = token_user_sid_string(tok);
             let _ = CloseHandle(tok);
             if let Some(sid) = sid
-                && let Some(v) = reg_read(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
+                && let Ok(key) = Key::open(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
             {
-                return v;
+                return Some(key);
             }
         }
         let mut own = HANDLE::default();
@@ -264,14 +259,78 @@ pub fn read_console_cursor_base_size() -> u32 {
             let sid = token_user_sid_string(own);
             let _ = CloseHandle(own);
             if let Some(sid) = sid
-                && let Some(v) = reg_read(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
+                && let Ok(key) = Key::open(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
             {
-                return v;
+                return Some(key);
             }
         }
     }
 
-    reg_read(HKEY_CURRENT_USER, r"Control Panel\Cursors").unwrap_or(32)
+    Key::open(HKEY_CURRENT_USER, r"Control Panel\Cursors").ok()
+}
+
+/// Reads the active console user's `CursorBaseSize` (32..=256, default 32).
+pub fn read_console_cursor_base_size() -> u32 {
+    open_console_cursors_key()
+        .and_then(|key| key.dword("CursorBaseSize").ok())
+        .map(|v| v.clamp(32, 256))
+        .unwrap_or(32)
+}
+
+fn expand_env_string(raw: &str) -> Option<String> {
+    let wide = HSTRING::from(raw);
+    unsafe {
+        let needed = ExpandEnvironmentStringsW(&wide, None);
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = ExpandEnvironmentStringsW(&wide, Some(&mut buf));
+        if written == 0 || written > needed {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+fn load_cur_file_at_size(path: &Path, target_w: u16, target_h: u16) -> Option<CursorImage> {
+    let is_cur = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cur"));
+    if !is_cur || !path.is_file() {
+        return None;
+    }
+    let wide = HSTRING::from(path.as_os_str());
+    let handle = unsafe {
+        LoadImageW(
+            None,
+            PCWSTR(wide.as_ptr()),
+            IMAGE_CURSOR,
+            target_w as i32,
+            target_h as i32,
+            LR_LOADFROMFILE,
+        )
+    }
+    .ok()?;
+    let hcursor = HCURSOR(handle.0);
+    let img = read(hcursor);
+    let _ = unsafe { DestroyCursor(hcursor) };
+    img
+}
+
+/// Loads a native hi-res static `.cur` frame for a standard system cursor from the
+/// active console user's `Control Panel\Cursors` registry path at `target_w x target_h`.
+/// Returns `None` for `.ani` cursors, empty/missing paths, or unreadable files.
+fn read_system_cursor_hires(reg_name: &str, target_w: u16, target_h: u16) -> Option<CursorImage> {
+    let raw_path = open_console_cursors_key()?.text(reg_name).ok()?;
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = expand_env_string(trimmed)?;
+    load_cur_file_at_size(Path::new(&expanded), target_w, target_h)
 }
 
 fn cursor_dpi_metrics(pt: POINT) -> (u32, u32) {
@@ -671,6 +730,25 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
     .into_iter()
     .filter_map(|id| unsafe { LoadCursorW(None, id) }.ok())
     .collect();
+    let standard_cursor_names: Vec<(HCURSOR, &'static str)> = [
+        (IDC_ARROW, "Arrow"),
+        (IDC_IBEAM, "IBeam"),
+        (IDC_HAND, "Hand"),
+        (IDC_SIZEWE, "SizeWE"),
+        (IDC_SIZENS, "SizeNS"),
+        (IDC_SIZENWSE, "SizeNWSE"),
+        (IDC_SIZENESW, "SizeNESW"),
+        (IDC_SIZEALL, "SizeAll"),
+        (IDC_CROSS, "Crosshair"),
+        (IDC_WAIT, "Wait"),
+        (IDC_APPSTARTING, "AppStarting"),
+        (IDC_NO, "No"),
+        (IDC_HELP, "Help"),
+        (IDC_UPARROW, "UpArrow"),
+    ]
+    .into_iter()
+    .filter_map(|(id, name)| unsafe { LoadCursorW(None, id) }.ok().map(|h| (h, name)))
+    .collect();
 
     const DESKTOP_FOLLOW_TTL: Duration = Duration::from_millis(250);
     const BASE_SIZE_TTL: Duration = Duration::from_secs(5);
@@ -678,17 +756,23 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
     const DPI_CACHE_TTL: Duration = Duration::from_secs(1);
 
     let mut ids: HashMap<u64, (u32, u64)> = HashMap::new();
-    let mut next_id = 1u32;
+    let mut next_id = 0u32;
     let mut tick = 0u64;
+    // None = nothing sent yet; Some(None) = Hidden; Some(Some(id)) = shape id.
+    let mut last_sent: Option<Option<u32>> = None;
+    let mut last_meta: Option<u8> = None;
+
+    let mut desktop_name: Option<String> = None;
+    let mut ever_showed = false;
+    let mut dpi_cache: Option<(bool, RECT, (i32, i32), u32, u32, Instant)> = None;
+    // Requested handle + size inputs, and whether its own pixels still need a retry.
+    let mut last_sample: Option<((HCURSOR, u32, u32, u32), bool)> = None;
     let mut base_size = read_console_cursor_base_size();
     let mut base_size_at = Instant::now();
     let mut mouse_present_cache: Option<(bool, Instant)> = None;
-    let mut dpi_cache: Option<(bool, RECT, (i32, i32), u32, u32, Instant)> = None;
-    let mut last: Option<(bool, isize, u32, u32)> = None;
-    let mut last_meta: Option<u8> = None;
     let mut last_screen_pos: Option<(i32, i32)> = None;
     let mut host_pointer = HostPointer::default();
-    let mut ever_showed = false;
+
     let mut relative_hint = RelativeMouseHint::for_viewer(caps);
     let mut shapes_sent = 0u64;
     let mut repeats = 0u32;
@@ -703,39 +787,46 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
         if previous != generation {
             previous = generation;
             ids.clear();
-            last = None;
+            last_sent = None;
             last_meta = None;
-            last_screen_pos = None;
+            last_sample = None;
             dpi_cache = None;
+            last_screen_pos = None;
             host_pointer = HostPointer::default();
             if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false)) && !send(m) { break; }
         }
         // In service mode the cursor of the UAC prompt or lock screen is only
         // visible from a thread on that desktop.
-        let mut desktop_result = crate::desktop::follow_cached(DESKTOP_FOLLOW_TTL);
+        let mut desktop = crate::desktop::follow_cached(DESKTOP_FOLLOW_TTL);
         let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
-        if unsafe { GetCursorInfo(&mut ci) }.is_err() {
-            desktop_result = crate::desktop::follow();
-            if unsafe { GetCursorInfo(&mut ci) }.is_err() {
-                if let Err(ref e) = desktop_result {
-                    follow_failed += 1;
-                    if follow_failed.is_power_of_two() {
-                        log!("cursor: cannot follow the input desktop ({follow_failed} times): {e:#}");
-                    }
+        let mut info = unsafe { GetCursorInfo(&mut ci) };
+        if info.is_err() {
+            desktop = crate::desktop::follow();
+            info = unsafe { GetCursorInfo(&mut ci) };
+        }
+        match &desktop {
+            Ok(name) if desktop_name != *name => {
+                desktop_name.clone_from(name);
+                ever_showed = false;
+                dpi_cache = None;
+                last_sample = None;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                desktop_name = None;
+                ever_showed = false;
+                dpi_cache = None;
+                last_sample = None;
+                follow_failed += 1;
+                if follow_failed.is_power_of_two() {
+                    log!("cursor: cannot follow the input desktop ({follow_failed} times): {e:#}");
                 }
-                if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false))
-                    && !send(m)
-                {
-                    break;
-                }
-                continue;
             }
         }
-        if let Err(ref e) = desktop_result {
-            follow_failed += 1;
-            if follow_failed.is_power_of_two() {
-                log!("cursor: cannot follow the input desktop ({follow_failed} times): {e:#}");
-            }
+        if desktop.is_err() || info.is_err() {
+            last_sample = None;
+            if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false)) && !send(m) { break; }
+            continue;
         }
         let now = Instant::now();
         let pt_now = (ci.ptScreenPos.x, ci.ptScreenPos.y);
@@ -753,7 +844,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
         if showing {
             ever_showed = true;
         }
-        let clipped_on_display = !showing && on_display && desktop_result.is_ok() && query_clipped_on_display(disp);
+        let clipped_on_display = !showing && on_display && query_clipped_on_display(disp);
         let mouse_present = if showing || !on_display || clipped_on_display {
             true
         } else {
@@ -780,8 +871,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             CursorDecision::Hidden => None,
         };
 
-        let wanted_relative = desktop_result.is_ok()
-            && !sh.viewer_away.load(Ordering::Relaxed)
+        let wanted_relative = !sh.viewer_away.load(Ordering::Relaxed)
             && decision == CursorDecision::Hidden
             && clipped_on_display;
         if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(wanted_relative))
@@ -792,7 +882,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
 
         let inside = showing && decision != CursorDecision::Hidden && !wanted_relative && on_display;
         let recently_injected = sh.ms_since_pointer_inject() < 150;
-        let hidden_here = on_display && desktop_result.is_ok() && decision == CursorDecision::Hidden;
+        let hidden_here = on_display && decision == CursorDecision::Hidden;
         if let Some(pos) = host_pointer.observe(inside, hidden_here, recently_injected, pt_changed, || {
             crate::inject::desktop_to_stream(&disp, pt_now.0, pt_now.1)
         }) && !send(pos) {
@@ -800,6 +890,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
         }
 
         let mut dpi_changed = false;
+        let mut dpi_refreshed = false;
         let (sys_metric, mon_metric) = match resolved_cursor {
             None => (0, 0),
             Some(_) => {
@@ -816,6 +907,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
                     prev => {
                         let (sm, mm) = cursor_dpi_metrics(dpi_pt);
                         dpi_changed = prev.is_some_and(|(_, _, _, psm, pmm, _)| psm != sm || pmm != mm);
+                        dpi_refreshed = true;
                         dpi_cache = Some((has_disp, disp, dpi_pt_xy, sm, mm, now));
                         (sm, mm)
                     }
@@ -826,24 +918,25 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
             base_size = read_console_cursor_base_size();
             base_size_at = now;
         }
-        let key = match resolved_cursor {
-            None => (false, 0, 0, 0),
-            Some(h) => (true, h.0 as isize, mon_metric, base_size),
-        };
-        if last == Some(key) {
-            continue;
-        }
-        let (msg, meta_kind) = match resolved_cursor {
-            None if decision == CursorDecision::Hidden => (Msg::CursorHidden, 0u8),
+        let (image, meta_kind) = match resolved_cursor {
+            None if decision == CursorDecision::Hidden => {
+                last_sample = None;
+                (None, 0u8)
+            }
             None => continue,
             Some(h) => {
-                let (cursor_h, mut img) = match read(h) {
-                    Some(img) => (h, img),
-                    None => {
-                        let Some(arrow) = arrow_cursor.filter(|&a| a != h) else { continue };
-                        let Some(img) = read(arrow) else { continue };
-                        (arrow, img)
-                    }
+                let key = (h, sys_metric, mon_metric, base_size);
+                if let Some((prev, pending)) = last_sample && prev == key && !(pending && dpi_refreshed) {
+                    continue;
+                }
+                let direct = read(h);
+                last_sample = Some((key, direct.is_none()));
+                let (cursor_h, mut img) = if let Some(img) = direct {
+                    (h, img)
+                } else {
+                    let Some(a) = arrow_cursor.filter(|&a| a != h) else { continue };
+                    let Some(img) = read(a) else { continue };
+                    (a, img)
                 };
                 let (disp_w, disp_h) = compute_host_physical_cursor_size(
                     img.width,
@@ -852,12 +945,21 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
                     mon_metric,
                     base_size,
                 );
-                img.disp_w = disp_w;
-                img.disp_h = disp_h;
                 let is_ibeam = ibeam_cursor.is_some_and(|ib| ib == cursor_h)
                     || ibeam_img.as_ref().is_some_and(|ref_img| *ref_img == img);
                 let is_interactive = interactive_cursors.iter().any(|&ic| ic == cursor_h);
                 let is_arrow = arrow_cursor.is_some_and(|a| a == cursor_h);
+                if (disp_w > img.width || disp_h > img.height)
+                    && disp_w <= MAX_SIDE
+                    && disp_h <= MAX_SIDE
+                    && let Some(&(_, reg_name)) = standard_cursor_names.iter().find(|&&(sh, _)| sh == cursor_h)
+                    && let Some(hires) = read_system_cursor_hires(reg_name, disp_w, disp_h)
+                    && (hires.width > img.width || hires.height > img.height)
+                {
+                    img = hires;
+                }
+                img.disp_w = disp_w;
+                img.disp_h = disp_h;
                 let meta_kind = if is_ibeam {
                     2u8
                 } else if is_interactive {
@@ -867,41 +969,43 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
                 } else {
                     0u8
                 };
-                let mut hasher = DefaultHasher::new();
-                img.hash(&mut hasher);
-                let hash = hasher.finish();
-                tick += 1;
-                let msg = if let Some((id, last_tick)) = ids.get_mut(&hash) {
-                    *last_tick = tick;
-                    repeats += 1;
-                    Msg::CursorUse { id: *id }
-                } else {
-                    if ids.len() >= HOST_CURSOR_CACHE
-                        && let Some(evict) = ids.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k)
-                    {
-                        ids.remove(&evict);
-                    }
-                    let id = next_id;
-                    next_id = next_id.wrapping_add(1);
-                    if next_id == 0 {
-                        next_id = 1;
-                    }
-                    ids.insert(hash, (id, tick));
-                    shapes_sent += 1;
-                    Msg::CursorShape { id, image: img }
-                };
-                (msg, meta_kind)
+                (Some(img), meta_kind)
             }
         };
-        last = Some(key);
-        if !send(msg) {
-            break;
+        let (wire_state, msg) = if let Some(image) = image {
+            let mut hasher = DefaultHasher::new();
+            image.hash(&mut hasher);
+            let hash = hasher.finish();
+            tick += 1;
+            if let Some((id, last_tick)) = ids.get_mut(&hash) {
+                *last_tick = tick;
+                (Some(*id), Msg::CursorUse { id: *id })
+            } else {
+                if ids.len() >= HOST_CURSOR_CACHE
+                    && let Some(evict) = ids.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k)
+                {
+                    ids.remove(&evict);
+                }
+                next_id = next_id.wrapping_add(1).max(1);
+                let id = next_id;
+                ids.insert(hash, (id, tick));
+                (Some(id), Msg::CursorShape { id, image })
+            }
+        } else {
+            (None, Msg::CursorHidden)
+        };
+        if last_sent != Some(wire_state) {
+            last_sent = Some(wire_state);
+            match &msg {
+                Msg::CursorShape { .. } => shapes_sent += 1,
+                Msg::CursorUse { .. } => repeats += 1,
+                _ => {}
+            }
+            if !send(msg) { break; }
         }
         if last_meta != Some(meta_kind) {
             last_meta = Some(meta_kind);
-            if !send(Msg::CursorMeta { kind: meta_kind }) {
-                break;
-            }
+            if !send(Msg::CursorMeta { kind: meta_kind }) { break; }
         }
     }
     log!("cursor watch stopped: {shapes_sent} shapes sent, {repeats} repeats sent as ids");
@@ -936,6 +1040,7 @@ mod tests {
         CursorImage { width: w, height: h, hot_x: 1, hot_y: 2, disp_w: w, disp_h: h, color: vec![], mask }
     }
 
+
     #[test]
     fn system_cursors_read_build_and_draw() {
         use windows::Win32::UI::WindowsAndMessaging::{DestroyCursor, IDC_ARROW, IDC_HAND, IDC_IBEAM, LoadCursorW};
@@ -952,6 +1057,24 @@ mod tests {
             unsafe { DestroyCursor(built) }.unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_cur_file_at_size_reads_native_hires_frame() {
+        let expanded = expand_env_string(r"%SystemRoot%\Cursors\aero_arrow.cur").unwrap();
+        let path = Path::new(&expanded);
+        if path.is_file() {
+            let img48 = load_cur_file_at_size(path, 48, 48).expect("48x48 aero_arrow.cur");
+            assert!(img48.valid());
+            assert_eq!((img48.width, img48.height), (48, 48));
+            let img64 = load_cur_file_at_size(path, 64, 64).expect("64x64 aero_arrow.cur");
+            assert!(img64.valid());
+            assert_eq!((img64.width, img64.height), (64, 64));
+        }
+        if let Some(arrow) = read_system_cursor_hires("Arrow", 48, 48) {
+            assert!(arrow.valid());
+            assert_eq!((arrow.width, arrow.height), (48, 48));
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@ pub mod codec;
 pub mod config;
 pub mod red;
 #[cfg_attr(target_os = "macos", path = "../mac/audio.rs")]
+#[cfg_attr(target_os = "linux", path = "../linux/audio.rs")]
 pub mod wasapi;
 
 /// RAII guard for Windows multimedia timer resolution (`timeBeginPeriod` / `timeEndPeriod`).

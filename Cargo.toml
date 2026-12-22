@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["apps/remote-control", "apps/rc-relay", "crates/rc-ident", "crates/rc-stream", "crates/rc-proto", "crates/rc-audio", "crates/rc-net", "crates/rc-node", "crates/rc-viewer", "crates/rc-mobile", "crates/rc-android", "crates/rc-ios", "spikes/nettest", "spikes/netshape"]
-exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch"]
+exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch", "vendor/winit"]
 
 [workspace.package]
 edition = "2024"
@@ -124,3 +124,5 @@ iroh = { path = "vendor/iroh" }
 netdev = { path = "vendor/netdev" }
 # Windows interface snapshots must not resolve gateway MACs before starting a session.
 netwatch = { path = "vendor/netwatch" }
+# Wayland touch serial support for interactive drag_window and drag_resize_window.
+winit = { path = "vendor/winit" }

@@ -1635,6 +1635,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         sessionCtrlExecutor.execute { RcNative.nativeSetAutoPrivacy(devId, token, next) }
     }
 
+    fun setPrivacyOverlay(overlay: Boolean) {
+        val token = sessionGen.get()
+        val st = _ui.value
+        if (st.hostMac || !st.privacyAllowed || st.privacyScreen || st.pendingPrivacy != null || st.vdisplayPref.privacyOverlay == overlay) return
+        val devId = st.activeDevice?.id ?: return
+        _ui.update { it.copy(vdisplayPref = it.vdisplayPref.copy(privacyOverlay = overlay)) }
+        sessionCtrlExecutor.execute { RcNative.nativeSetPrivacyOverlay(devId, token, overlay) }
+    }
+
     fun toggleLockOnDisconnect() {
         val token = sessionGen.get()
         val st = _ui.value
@@ -2882,12 +2891,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean) {
+    override fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean, physical: Boolean) {
         if (sessionGen.get() != sessionToken) return
         mainHandler.post {
             if (sessionGen.get() != sessionToken) return@post
             mainHandler.removeCallbacks(privacyTimeout)
-            _ui.update { it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null, privacyNotice = error) }
+            _ui.update { it.copy(privacyScreen = on, privacyPhysical = on && physical, privacyAllowed = allowed, pendingPrivacy = null, privacyNotice = error) }
         }
         if (allowed) {
             val devId = _ui.value.activeDevice?.id ?: return
@@ -2952,6 +2961,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             customH = o.optInt("custom_h", 1080),
             customHz = o.optInt("custom_hz", 60),
             autoPrivacy = o.optBoolean("auto_privacy", false),
+            privacyOverlay = o.optBoolean("privacy_overlay", true),
             lockOnDisconnect = o.optBoolean("lock_on_disconnect", false),
             rememberMonitorDpi = o.optBoolean("remember_monitor_dpi", false),
             monitorDpi = o.optJSONObject("monitor_dpi")?.let { values ->

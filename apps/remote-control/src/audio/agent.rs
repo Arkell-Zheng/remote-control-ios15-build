@@ -148,9 +148,15 @@ impl AudioHost {
             std::thread::Builder::new()
                 .name("audio-host".into())
                 .spawn(move || {
+                    #[cfg(win_mac_desktop)]
                     if crate::desktop::enabled() {
                         run_service_agent(conn, rt, paused, red_level, ctrl_tx, stop, cfg, agent_stdin);
                     } else {
+                        run_in_process(conn, rt, paused, red_level, ctrl_tx, stop, state);
+                    }
+                    #[cfg(not(win_mac_desktop))]
+                    {
+                        let _ = (&cfg, &agent_stdin);
                         run_in_process(conn, rt, paused, red_level, ctrl_tx, stop, state);
                     }
                 })

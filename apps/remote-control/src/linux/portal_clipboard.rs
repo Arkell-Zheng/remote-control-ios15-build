@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Result, bail, ensure};
 use ashpd::desktop::{
-    Session, clipboard::{Clipboard, SetSelectionOptions}, remote_desktop::RemoteDesktop,
+    Session, clipboard::{Clipboard, SelectionOwnerChanged, SetSelectionOptions}, remote_desktop::RemoteDesktop,
 };
 use futures_util::StreamExt;
 use tokio::{io::{Interest, unix::AsyncFd}, sync::mpsc::{Receiver, Sender}, time::timeout};
@@ -63,16 +63,43 @@ async fn read(fd: OwnedFd) -> Result<String> {
     String::from_utf8(text).map_err(|_| anyhow::anyhow!("clipboard is not UTF-8"))
 }
 
+#[derive(Default)]
+struct Publication {
+    text: Option<String>,
+    // Owner signals arrive in order, one for each successful SetSelection.
+    awaiting_owner: usize,
+}
+
+impl Publication {
+    fn publish(&mut self, text: String) {
+        self.text = Some(text);
+        self.awaiting_owner += 1;
+    }
+
+    // Return true only when an external selection may be read.
+    fn owner_changed(&mut self, ours: Option<bool>) -> bool {
+        if ours == Some(true) {
+            self.awaiting_owner = self.awaiting_owner.saturating_sub(1);
+        } else if self.awaiting_owner == 0 {
+            self.text = None;
+            return ours == Some(false);
+        }
+        false
+    }
+
+    fn current(&self) -> Option<&str> {
+        if self.awaiting_owner == 0 { self.text.as_deref() } else { None }
+    }
+}
+
 pub(super) async fn run(
     session: &Session<RemoteDesktop>, api: &Clipboard,
     mut rx: Receiver<ClipboardWrite>, mut local_clip_tx: Sender<LocalClip>, stopped: &AtomicBool,
 ) -> Result<()> {
-    let transfers = api.receive_selection_transfer::<RemoteDesktop>().await?;
-    let changes = api.receive_selection_owner_changed::<RemoteDesktop>().await?;
-    tokio::pin!(transfers, changes);
-    // Session serialization is the D-Bus object path. Never answer another session.
-    let path = serde_json::to_value(session)?;
-    let mut selection = String::new();
+    // Read both signals in bus order: an old transfer must not see a later publication.
+    let mut signals = api.receive_all_signals().await?;
+    let path: zbus::wire::OwnedObjectPath = serde_json::from_value(serde_json::to_value(session)?)?;
+    let mut selection = Publication::default();
     let mut pending = None;
     let fetch = |kind: String| Box::pin(timeout(WAIT, async move {
         let fd = api.selection_read(session, &kind).await?;
@@ -81,17 +108,34 @@ pub(super) async fn run(
     let mut reading = None;
     while !stopped.load(Ordering::Acquire) {
         tokio::select! {
-            change = changes.next() => {
-                let Some((owner, info)) = change else { bail!("clipboard portal disconnected") };
-                if serde_json::to_value(owner)? != path { continue; }
-                // A newer owner supersedes even a blocked pipe or a queued local copy.
-                pending = None;
-                reading = None;
-                if info.session_is_owner() != Some(false) { continue; }
-                selection.clear();
-                reading = TEXT.iter()
-                    .find_map(|t| info.mime_types().iter().find(|m| m.eq_ignore_ascii_case(t)))
-                    .cloned().map(fetch);
+            event = signals.next() => {
+                let Some(event) = event else { bail!("clipboard portal disconnected") };
+                let header = event.header();
+                match header.member().map(|m| m.as_str()) {
+                    Some("SelectionOwnerChanged") => {
+                        let (owner, info): (zbus::wire::OwnedObjectPath, SelectionOwnerChanged) = event.body().deserialize()?;
+                        if owner != path { continue; }
+                        pending = None;
+                        reading = None;
+                        if selection.owner_changed(info.session_is_owner()) {
+                            reading = TEXT.iter()
+                                .find_map(|t| info.mime_types().iter().find(|m| m.eq_ignore_ascii_case(t)))
+                                .cloned().map(fetch);
+                        }
+                    }
+                    Some("SelectionTransfer") => {
+                        let (owner, mime, serial): (zbus::wire::OwnedObjectPath, String, u32) = event.body().deserialize()?;
+                        if owner != path { continue; }
+                        let ok = if let Some(text) = selection.current()
+                            && TEXT.contains(&mime.as_str()) && !stopped.load(Ordering::Acquire)
+                        {
+                            let fd = api.selection_write(session, serial).await?;
+                            matches!(timeout(WAIT, write(fd.into(), text.as_bytes())).await, Ok(Ok(())))
+                        } else { false };
+                        api.selection_write_done(session, serial, ok).await?;
+                    }
+                    _ => {}
+                }
             }
             result = async { reading.as_mut().unwrap().await }, if reading.is_some() => {
                 reading = None;
@@ -114,17 +158,7 @@ pub(super) async fn run(
                 reading = None;
                 pending = None;
                 let IncomingClip::Text(text) = copy.confirm(&mut local_clip_tx) else { unreachable!() };
-                selection = text;
-            }
-            item = transfers.next() => {
-                let Some((owner, mime, serial)) = item else { bail!("clipboard portal disconnected") };
-                if serde_json::to_value(owner)? != path { continue; }
-                let accepted = TEXT.contains(&mime.as_str()) && !selection.is_empty() && !stopped.load(Ordering::Acquire);
-                let ok = if accepted {
-                    let fd = api.selection_write(session, serial).await?;
-                    matches!(timeout(WAIT, write(fd.into(), selection.as_bytes())).await, Ok(Ok(())))
-                } else { false };
-                api.selection_write_done(session, serial, ok).await?;
+                selection.publish(text);
             }
         }
     }
@@ -134,6 +168,22 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_owner_signals_cannot_clear_or_serve_a_newer_publication() {
+        let mut selection = Publication::default();
+        selection.publish("old".into());
+        selection.publish("new".into());
+        assert!(!selection.owner_changed(Some(false)));
+        assert!(selection.current().is_none());
+        assert!(!selection.owner_changed(Some(true)));
+        assert!(selection.current().is_none());
+        assert!(!selection.owner_changed(Some(false)));
+        assert!(!selection.owner_changed(Some(true)));
+        assert_eq!(selection.current(), Some("new"));
+        assert!(selection.owner_changed(Some(false)));
+        assert!(selection.current().is_none());
+    }
 
     #[tokio::test]
     async fn transfer_keeps_utf8_atomic_and_bounded() -> Result<()> {

@@ -111,7 +111,7 @@ pub(crate) fn listen(name: &str) -> Result<Listener> {
 
 
 /// The desktop entry point already starts its own thread.
-#[cfg(target_os = "macos")]
+#[cfg(feature = "desktop")]
 pub fn serve(name: &str, _access: Access, handler: impl Fn(&str) -> String + Send + Sync + 'static) -> Result<()> {
     serve_connections(bind(&socket_path(name)?)?, handler);
     Ok(())

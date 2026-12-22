@@ -116,6 +116,11 @@ pub fn has_backdrop() -> bool {
     BACKDROP.load(Ordering::Relaxed)
 }
 
+#[cfg(target_os = "linux")]
+pub fn set_backdrop(enabled: bool) {
+    BACKDROP.store(enabled, Ordering::Relaxed);
+}
+
 /// Whether Windows' "Transparency effects" setting is enabled.
 pub fn transparency_enabled() -> bool {
     SYS_TRANSPARENCY_READ.call_once(|| SYS_TRANSPARENCY.store(read_system_transparency(), Ordering::Relaxed));
@@ -561,6 +566,15 @@ pub fn refresh_light() -> bool {
     light() != before
 }
 
+/// Updates the cached Linux system theme directly from `winit::window::Theme`
+/// without spawning `gsettings`; true if the active light/dark state changed.
+#[cfg(target_os = "linux")]
+pub fn set_system_light(is_light: bool) -> bool {
+    SYS_LIGHT_READ.call_once(|| {});
+    let prev = SYS_LIGHT.swap(is_light, Ordering::Relaxed);
+    pref() == ThemePref::Auto && prev != is_light
+}
+
 #[cfg(windows)]
 fn read_system_light() -> bool {
     crate::reg::Key::open(crate::reg::HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
@@ -610,6 +624,52 @@ fn read_system_light() -> bool {
         .args(["read", "-g", "AppleInterfaceStyle"])
         .output()
         .map_or(true, |o| !String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("dark"))
+}
+
+#[cfg(target_os = "linux")]
+fn read_system_transparency() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn gsettings_get(key: &str) -> Option<String> {
+    let out = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", key])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_ascii_lowercase();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(target_os = "linux")]
+fn gtk_theme_is_light(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    !lower.ends_with("-dark") && !lower.ends_with(":dark")
+}
+
+#[cfg(target_os = "linux")]
+fn read_system_light() -> bool {
+    if let Some(scheme) = gsettings_get("color-scheme") {
+        match scheme.as_str() {
+            "prefer-dark" => return false,
+            "prefer-light" => return true,
+            "default" => {
+                if let Some(theme) = gsettings_get("gtk-theme") {
+                    return gtk_theme_is_light(&theme);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Ok(gtk_theme) = std::env::var("GTK_THEME")
+        && !gtk_theme.trim().is_empty()
+    {
+        return gtk_theme_is_light(&gtk_theme);
+    }
+    false
 }
 
 #[cfg(test)]
