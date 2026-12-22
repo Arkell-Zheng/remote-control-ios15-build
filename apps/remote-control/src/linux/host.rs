@@ -581,6 +581,7 @@ async fn stream(
         ),
         Display::X11 => crate::x11::run(
             access.control,
+            access.control && (caps & proto::CAN_LOCK_KEYS != 0),
             frame_tx,
             input_rx,
             stopped,
@@ -887,6 +888,9 @@ async fn handle(
                 "Linux text input only accepts printable ASCII; the entire text was rejected."
                     .into(),
             );
+        }
+        Msg::LockKeys { .. } if active && matches!(access.display, Display::X11) => {
+            ch.queue(pending, generation, msg).await?
         }
         Msg::MouseMove { .. }
         | Msg::MouseButton { .. }

@@ -20,12 +20,125 @@ pub(super) enum Delivery {
     Rejected(&'static str),
 }
 
+const XK_CAPS_LOCK: u32 = 0xffe5;
+const XK_NUM_LOCK: u32 = 0xff7f;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct XkbLockMap {
+    pub(super) caps_mod: u8,
+    pub(super) num_mod: u8,
+}
+
+pub(super) fn resolve_lock_mods(
+    min_keycode: u8,
+    keysyms_per_keycode: u8,
+    keysyms: &[u32],
+    mod_keycodes: &[u8],
+    keycodes_per_modifier: u8,
+) -> XkbLockMap {
+    let cols = usize::from(keysyms_per_keycode);
+    let kpm = usize::from(keycodes_per_modifier);
+    if cols == 0 || kpm == 0 {
+        return XkbLockMap::default();
+    }
+    let mut map = XkbLockMap::default();
+    for m in 0..8usize {
+        let Some(slice) = mod_keycodes.get(m * kpm..(m + 1) * kpm) else {
+            break;
+        };
+        for &kc in slice {
+            if kc == 0 || kc < min_keycode {
+                continue;
+            }
+            let idx = usize::from(kc - min_keycode);
+            let Some(syms) = keysyms.get(idx * cols..(idx + 1) * cols) else {
+                continue;
+            };
+            if syms.contains(&XK_CAPS_LOCK) {
+                map.caps_mod |= 1u8 << m;
+            }
+            if syms.contains(&XK_NUM_LOCK) {
+                map.num_mod |= 1u8 << m;
+            }
+        }
+    }
+    map
+}
+
+impl XkbLockMap {
+    pub(super) fn probe(conn: &RustConnection) -> Result<Self> {
+        let setup = conn.setup();
+        let first = setup.min_keycode;
+        let kmap = conn.get_keyboard_mapping(first, setup.max_keycode - first + 1)?.reply()?;
+        let mmap = conn.get_modifier_mapping()?.reply()?;
+        Ok(resolve_lock_mods(
+            first,
+            kmap.keysyms_per_keycode,
+            &kmap.keysyms,
+            &mmap.keycodes,
+            mmap.keycodes_per_modifier(),
+        ))
+    }
+
+    pub(super) fn supported_mask(self) -> u8 {
+        u8::from(self.caps_mod != 0) | (u8::from(self.num_mod != 0) << 1)
+    }
+
+    pub(super) fn read_state(self, conn: &RustConnection) -> Result<(u8, u8)> {
+        let valid = self.supported_mask();
+        if valid == 0 {
+            return Ok((0, 0));
+        }
+        let locked = u16::from(conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into())?.reply()?.locked_mods) as u8;
+        let mut mask = 0u8;
+        if self.caps_mod != 0 && (locked & self.caps_mod) != 0 {
+            mask |= 1;
+        }
+        if self.num_mod != 0 && (locked & self.num_mod) != 0 {
+            mask |= 2;
+        }
+        Ok((valid, mask))
+    }
+
+    pub(super) fn apply_state(self, conn: &RustConnection, valid: u8, mask: u8) -> Result<()> {
+        let mut affect = 0u8;
+        let mut values = 0u8;
+        if (valid & 1) != 0 && self.caps_mod != 0 {
+            affect |= self.caps_mod;
+            if (mask & 1) != 0 {
+                values |= self.caps_mod;
+            }
+        }
+        if (valid & 2) != 0 && self.num_mod != 0 {
+            affect |= self.num_mod;
+            if (mask & 2) != 0 {
+                values |= self.num_mod;
+            }
+        }
+        if affect != 0 {
+            conn.xkb_latch_lock_state(
+                xkb::ID::USE_CORE_KBD.into(),
+                xproto::ModMask::from(affect),
+                xproto::ModMask::from(values),
+                false,
+                xkb::Group::M1,
+                xproto::ModMask::default(),
+                false,
+                0,
+            )?
+            .check()?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Controls<'a> {
     conn: &'a RustConnection,
     root: u32,
     held: BTreeSet<(u8, u8)>,
     wheel: [f64; 2],
     buttons: usize,
+    locks: XkbLockMap,
 }
 
 impl<'a> Controls<'a> {
@@ -33,7 +146,16 @@ impl<'a> Controls<'a> {
         conn.xtest_get_version(2, 2)?.reply().context("XTEST not available")?;
         ensure!(conn.xkb_use_extension(1, 0)?.reply()?.supported, "XKB 1.0 required");
         let buttons = conn.get_pointer_mapping()?.reply()?.map.len();
-        Ok(Self { conn, root, held: BTreeSet::new(), wheel: [0.0; 2], buttons })
+        let locks = XkbLockMap::probe(conn).unwrap_or_default();
+        Ok(Self { conn, root, held: BTreeSet::new(), wheel: [0.0; 2], buttons, locks })
+    }
+
+    pub fn lock_keys_supported(&self) -> u8 {
+        self.locks.supported_mask()
+    }
+
+    pub fn sync_lock_keys(&self, valid: u8, mask: u8) -> Result<()> {
+        self.locks.apply_state(self.conn, valid, mask)
     }
 
     fn press(&mut self, kind: u8, code: u8, down: bool) -> Result<()> {
@@ -163,5 +285,29 @@ impl<'a> Controls<'a> {
 impl Drop for Controls<'_> {
     fn drop(&mut self) {
         let _ = self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_lock_mods_uses_modifier_mapping_not_fixed_mod2() {
+        // Keycodes 8..=11, 2 keysyms per keycode: 9 = CapsLock, 10 = NumLock.
+        let keysyms = vec![0, 0, XK_CAPS_LOCK, 0, XK_NUM_LOCK, 0, 0, 0];
+        // 8 modifiers, 2 keycodes per modifier: Lock(1)=9, Mod3(5)=10.
+        let mut mods = vec![0u8; 16];
+        mods[1 * 2] = 9;
+        mods[5 * 2] = 10;
+        let map = resolve_lock_mods(8, 2, &keysyms, &mods, 2);
+        assert_eq!(map, XkbLockMap { caps_mod: 1 << 1, num_mod: 1 << 5 });
+        assert_eq!(map.supported_mask(), 0x03);
+
+        // Without NumLock bound to any modifier, only CapsLock is advertised.
+        mods[5 * 2] = 0;
+        let caps_only = resolve_lock_mods(8, 2, &keysyms, &mods, 2);
+        assert_eq!(caps_only, XkbLockMap { caps_mod: 1 << 1, num_mod: 0 });
+        assert_eq!(caps_only.supported_mask(), 0x01);
     }
 }

@@ -118,7 +118,7 @@ pub const CAN_DETACHED_DISPLAY: u8 = 8;
 pub const CAN_PRIVATE_POPOUT: u8 = 16;
 /// This viewer understands the host-to-viewer RelativeMouse hint (tag 35).
 pub const CAN_RELATIVE_MOUSE: u8 = 32;
-/// Interactive Windows viewer supports LockKeysReady / LockKeys (tags 46/47).
+/// Interactive desktop viewer supports LockKeysReady / LockKeys (tags 46/47).
 pub const CAN_LOCK_KEYS: u8 = 64;
 /// Viewer accepts a snapshot and acknowledgements for its own temporary displays.
 pub const CAN_VDISPLAY_MEMORY: u8 = 128;
@@ -595,9 +595,9 @@ pub enum Msg {
     /// Set-1 scan code; 0xE0xx for extended keys.
     Key { scan: u16, down: bool },
     /// Host -> capable viewer, after accepting interactive input on this connection.
-    LockKeysReady,
-    /// Viewer -> host: desired toggles (Caps=1, Num=2, Scroll=4), not key presses.
-    LockKeys { mask: u8 },
+    LockKeysReady { supported: u8 },
+    /// Viewer -> host: known toggles and their values (Caps=1, Num=2, Scroll=4).
+    LockKeys { valid: u8, mask: u8 },
     /// Viewer -> host: direct UTF-8 text input (Chinese/voice IME), injected via KEYEVENTF_UNICODE.
     TextInput { text: String },
     /// Viewer -> host: stylus/pen input (`phase`: 0 hover, 1 down, 2 move, 3 up, 4 cancel).
@@ -1031,7 +1031,7 @@ impl Msg {
             Msg::MouseButton { .. } => 3,
             Msg::Wheel { .. } => 4,
             Msg::Key { .. } => 5,
-            Msg::LockKeysReady => 46,
+            Msg::LockKeysReady { .. } => 46,
             Msg::LockKeys { .. } => 47,
             Msg::TouchFrame(_) => 48,
             Msg::ReleaseAll => 6,
@@ -1139,8 +1139,9 @@ impl Msg {
                 });
             }
             Msg::Quality(q) => q.write(&mut w),
-            Msg::Waiting | Msg::LockKeysReady => {}
-            Msg::LockKeys { mask } => { w.u8(*mask); }
+            Msg::Waiting => {}
+            Msg::LockKeysReady { supported } => { w.u8(*supported); }
+            Msg::LockKeys { valid, mask } => { w.u8(*valid).u8(*mask); }
             Msg::Paused { on } => {
                 w.u8(*on as u8);
             }
@@ -1445,8 +1446,16 @@ impl Msg {
                 }
                 Msg::TouchFrame(TouchFrame::new(contacts)?)
             }
-            46 => Msg::LockKeysReady,
-            47 => Msg::LockKeys { mask: r.u8()? },
+            46 => {
+                let supported = r.u8()?;
+                if supported & !7 != 0 || !r.0.is_empty() { bail!("invalid lock-key capability"); }
+                Msg::LockKeysReady { supported }
+            }
+            47 => {
+                let (valid, mask) = (r.u8()?, r.u8()?);
+                if valid & !7 != 0 || mask & !valid != 0 || !r.0.is_empty() { bail!("invalid lock-key state"); }
+                Msg::LockKeys { valid, mask }
+            }
             6 => Msg::ReleaseAll,
             7 => Msg::RequestKeyframe,
             8 => Msg::Ping { t_us: r.u64()? },
@@ -1682,6 +1691,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lock_keys_validate_wire_masks_and_exact_lengths() {
+        for supported in 0u8..=7 {
+            let msg = Msg::LockKeysReady { supported };
+            assert_eq!(&msg.encode()[4..], &[46, supported]);
+            assert_eq!(Msg::decode(&[46, supported]).unwrap(), msg);
+            for mask in 0..=7 {
+                let body = [47, supported, mask];
+                if mask & !supported == 0 {
+                    let msg = Msg::LockKeys { valid: supported, mask };
+                    assert_eq!(&msg.encode()[4..], &body);
+                    assert_eq!(Msg::decode(&body).unwrap(), msg);
+                } else {
+                    assert!(Msg::decode(&body).is_err());
+                }
+            }
+        }
+        for body in [&[46][..], &[46, 8], &[46, 7, 0], &[47, 1], &[47, 8, 0], &[47, 7, 8], &[47, 7, 0, 0]] {
+            assert!(Msg::decode(body).is_err(), "{body:?}");
+        }
+        assert_eq!(&Msg::Key { scan: 0xE01D, down: true }.encode()[4..], &[5, 0xE0, 0x1D, 1]);
+    }
+
+    #[test]
     fn privacy_preference_wire_contract() {
         let hello = Msg::Hello { caps: 0, proof: String::new(), quality: Default::default(),
             vdisplay: VdisplayHello { prefer_physical: true, ..Default::default() } };
@@ -1798,9 +1830,9 @@ mod tests {
             Msg::MouseButton { button: 2, down: true },
             Msg::Wheel { delta: -120, horizontal: false },
             Msg::Key { scan: 0xE01D, down: false },
-            Msg::LockKeysReady,
-            Msg::LockKeys { mask: 0 },
-            Msg::LockKeys { mask: 7 },
+            Msg::LockKeysReady { supported: 1 },
+            Msg::LockKeys { valid: 2, mask: 0 },
+            Msg::LockKeys { valid: 7, mask: 7 },
             Msg::ReleaseAll,
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },

@@ -2,7 +2,7 @@
 //! view whose layer commits the latest decoded IOSurface on the main thread.
 //! Keyboard and mouse go to the host as on Windows. On a PC
 //! the modifiers go where they sit: ⌘ is the Windows key, ⌃ is Ctrl, ⌥ is
-//! Alt (or, with `Settings::cmd_as_ctrl`, ⌘ is Ctrl and ⌃ the Windows key);
+//! Alt (or, with this device’s swap preference, ⌘ is Ctrl and ⌃ the Windows key);
 //! a Mac host gets ⌘ as ⌘. Shortcuts with both ⌃ and ⌘ stay on the Mac (the
 //! Session menu: full screen ⌃⌘F, Ctrl+Alt+Del ⌃⌘⌫, disconnect ⌃⌘W).
 
@@ -235,7 +235,7 @@ struct Ui {
     viewer: Option<ViewerSocket>,
     sigterm: Option<SigtermGuard>,
     started_minimized: bool,
-    /// What `menus` were last set up for (None: not yet).
+    /// Last host classification shown in the session menus (None: no Info yet).
     menus_mac: Option<bool>,
     cursor: Option<Retained<NSCursor>>,
     cursor_gen: u64,
@@ -249,21 +249,24 @@ struct HostMenus {
     sas: Retained<NSMenuItem>,
     pc_only: Vec<Retained<NSMenuItem>>,
     mac_only: Vec<Retained<NSMenuItem>>,
+    cmd: Retained<NSMenuItem>,
 }
 
 impl HostMenus {
-    fn show(&self, mac: bool) {
-        self.sas.setTitle(&NSString::from_str(if mac {
+    fn show(&self, mac: Option<bool>, show_swap: bool) {
+        let is_mac = mac == Some(true);
+        self.sas.setTitle(&NSString::from_str(if is_mac {
             tr("强制退出", "Force Quit")
         } else {
             tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del")
         }));
         for it in &self.pc_only {
-            it.setHidden(mac);
+            it.setHidden(is_mac);
         }
         for it in &self.mac_only {
-            it.setHidden(!mac);
+            it.setHidden(!is_mac);
         }
+        self.cmd.setHidden(!show_swap);
     }
 }
 
@@ -458,6 +461,7 @@ impl EscHold {
 thread_local! {
     static ROUTER: RefCell<KeyRouter> = RefCell::new(KeyRouter::default());
     static MOD_TRACKER: Cell<ModifierTracker> = const { Cell::new(ModifierTracker::empty()) };
+    static MOD_SWAP: RefCell<keys::ModSwapLatch> = RefCell::new(keys::ModSwapLatch::default());
     static HOTKEYS: Cell<Hotkeys> = Cell::new(Hotkeys::default());
     static FORWARDED_BUTTONS: Cell<u8> = const { Cell::new(0) };
     static COMMITTED_SIZE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
@@ -473,8 +477,6 @@ static PROFILE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 static INPUT_RELEASED: AtomicBool = AtomicBool::new(false);
 static MINIMIZE_LOCAL: AtomicBool = AtomicBool::new(false);
 
-/// `Settings::cmd_as_ctrl`, and the settings file it is kept in.
-static CMD_AS_CTRL: AtomicBool = AtomicBool::new(false);
 static SETTINGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Local shortcuts use physical modifiers regardless of the PC command-key preference.
@@ -487,55 +489,75 @@ pub fn init_keys(key: &std::path::Path) {
 fn reload_hotkeys() {
     let Some(path) = SETTINGS.get() else { return };
     match crate::store::Settings::try_load(path) {
-        Ok(Some(settings)) => {
-            CMD_AS_CTRL.store(settings.cmd_as_ctrl, Ordering::Relaxed);
-            HOTKEYS.set(settings.hotkeys);
-        }
+        Ok(Some(settings)) => HOTKEYS.set(settings.hotkeys),
         Ok(None) => {}
         Err(e) => log!("settings: {e:#}"),
     }
 }
 
-fn set_cmd_as_ctrl(on: bool) -> Result<()> {
-    if let Some(path) = SETTINGS.get() {
-        crate::store::Settings::save_cmd_as_ctrl(path, on)?;
-    }
-    release_all();
-    CMD_AS_CTRL.store(on, Ordering::Relaxed);
-    Ok(())
+/// mac_to_scan is the inverse of the Mac injector: its wire Ctrl already means ⌘.
+fn map_mac_scan(latch: &mut keys::ModSwapLatch, scan: u16, down: bool, host: Option<bool>, swap: bool) -> u16 {
+    latch.map(scan, down, host == Some(false) && !swap)
 }
 
-/// The PC key a Mac key is sent as. `mac_to_scan` is the inverse of what a
-/// Mac host does (Ctrl is ⌘, Win is ⌃), so a Mac host gets ⌘ as ⌘. A PC
-/// gets the keys where they sit (⌘ is the Windows key, ⌃ is Ctrl), unless
-/// ⌘ should act as Ctrl there (`cmd_as_ctrl`).
-fn key_scan(key: u16) -> Option<u16> {
-    let scan = mac_to_scan(key)?;
-    let host_mac = crate::quality::streaming().is_some_and(|(_, s)| s.host_mac);
-    if host_mac || CMD_AS_CTRL.load(Ordering::Relaxed) {
-        return Some(scan);
+#[test]
+fn mac_modifiers_keep_their_destination_through_release() {
+    let mut latch = keys::ModSwapLatch::default();
+    for (key, pc_physical, pc_swapped) in [
+        (0x37, 0xE05B, 0x1D), (0x36, 0xE05C, 0xE01D),
+        (0x3B, 0x1D, 0xE05B), (0x3E, 0xE01D, 0xE05C),
+    ] {
+        let scan = mac_to_scan(key).unwrap();
+        for (host, swap, expected) in [
+            (Some(false), false, pc_physical), (Some(false), true, pc_swapped),
+            (Some(true), false, scan), (Some(true), true, scan), (None, false, scan),
+        ] {
+            assert_eq!(map_mac_scan(&mut latch, scan, true, host, swap), expected);
+            assert_eq!(map_mac_scan(&mut latch, scan, false, Some(false), !swap), expected);
+        }
     }
-    Some(match scan {
-        0x1D => 0xE05B,
-        0xE01D => 0xE05C,
-        0xE05B => 0x1D,
-        0xE05C => 0xE01D,
-        s => s,
-    })
+}
+
+fn key_scan(key: u16, down: bool) -> Option<u16> {
+    let scan = mac_to_scan(key)?;
+    let q = crate::quality::current();
+    Some(MOD_SWAP.with_borrow_mut(|latch| map_mac_scan(latch, scan, down, q.host_mac_state(), q.effective_swap_ctrl_cmd())))
 }
 
 fn reset_keys() {
     MOD_TRACKER.set(ModifierTracker::empty());
+    MOD_SWAP.with_borrow_mut(keys::ModSwapLatch::clear);
     ROUTER.with_borrow_mut(|router| {
         router.clear();
         router.reset_shortcuts();
     });
 }
 
-fn release_all() {
+pub fn release_all() {
     FORWARDED_BUTTONS.set(0);
     reset_keys();
     window::send_input(Msg::ReleaseAll);
+}
+
+fn caps_event(negotiated: bool, on: bool, mut send: impl FnMut(Msg)) {
+    if negotiated {
+        send(Msg::LockKeys { valid: 1, mask: u8::from(on) });
+    } else {
+        send(Msg::Key { scan: 0x3A, down: true });
+        send(Msg::Key { scan: 0x3A, down: false });
+    }
+}
+
+#[test]
+fn caps_event_never_sends_both_state_and_press() {
+    for on in [false, true] {
+        let mut sent = Vec::new();
+        caps_event(true, on, |m| sent.push(m));
+        assert_eq!(sent, [Msg::LockKeys { valid: 1, mask: u8::from(on) }]);
+        sent.clear();
+        caps_event(false, on, |m| sent.push(m));
+        assert_eq!(sent, [Msg::Key { scan: 0x3A, down: true }, Msg::Key { scan: 0x3A, down: false }]);
+    }
 }
 
 fn local_mods(ev: &NSEvent) -> Mods {
@@ -655,7 +677,6 @@ fn run_shortcut(action: Shortcut) {
         Shortcut::Fullscreen => toggle_fullscreen(),
         Shortcut::Release if window::input() => set_released(true),
         Shortcut::Sas if input_active() => {
-            reset_keys();
             window::send_sas();
         }
         Shortcut::GameMouse if input_active() && !window::no_display() => {
@@ -859,18 +880,10 @@ define_class!(
             }
             MOD_TRACKER.set(tracker);
             if key == 0x39 {
-                let Some(scan) = key_scan(key) else { return };
-                if window::lock_keys_enabled() {
-                    let caps = ev.modifierFlags().contains(NSEventModifierFlags::CapsLock);
-                    window::sync_lock_keys_mask(caps);
-                } else {
-                    // Caps Lock: one event per toggle.
-                    window::send_input(Msg::Key { scan, down: true });
-                    window::send_input(Msg::Key { scan, down: false });
-                }
+                caps_event(window::lock_keys_enabled(), ev.modifierFlags().contains(NSEventModifierFlags::CapsLock), window::send_input);
             } else {
                 for (k, down) in events {
-                    if let Some(scan) = key_scan(k) {
+                    if let Some(scan) = key_scan(k, down) {
                         window::send_input(Msg::Key { scan, down });
                     }
                 }
@@ -1014,7 +1027,7 @@ impl PictureView {
                 leave_game_mouse(true);
             }
         }
-        let Some(scan) = key_scan(key) else { return };
+        let Some(scan) = key_scan(key, down) else { return };
         let vk = u32::from(crate::hotkeys::mac::vk(key).unwrap_or(0));
         let mods = local_mods(ev);
         let repeat = down && ev.isARepeat();
@@ -2269,8 +2282,12 @@ define_class!(
                 item.setState(on(crate::quality::choice().sharp));
                 crate::quality::streaming().is_some_and(|(_, s)| s.can444)
             } else if action == Some(sel!(toggleCmdAsCtrl:)) {
-                item.setState(on(CMD_AS_CTRL.load(Ordering::Relaxed)));
-                true
+                let q = crate::quality::current();
+                item.setState(on(q.effective_swap_ctrl_cmd()));
+                window::input() && q.show_swap_ctrl_cmd()
+            } else if action == Some(sel!(toggleInvertScroll:)) {
+                item.setState(on(crate::quality::current().invert_scroll()));
+                window::input()
             } else {
                 true
             }
@@ -2471,18 +2488,18 @@ define_class!(
                 "切换显示器   Ctrl+Option+Shift+← / → / 1–9\n菜单：⌃⌘F 全屏，⌃⌘W / ⌃⌘Q 断开",
                 "Switch display   Ctrl+Option+Shift+← / → / 1–9\nMenu: ⌃⌘F full screen, ⌃⌘W / ⌃⌘Q disconnect",
             ));
-            let keys = if crate::quality::host_mac() {
-                tr("⌘、⌃、⌥ 原样发送到另一台 Mac。", "⌘, ⌃ and ⌥ retain their meanings on the remote Mac.")
-            } else if CMD_AS_CTRL.load(Ordering::Relaxed) {
-                tr(
+            let q = crate::quality::current();
+            let keys = match q.host_mac_state() {
+                Some(true) => tr("⌘、⌃、⌥ 原样发送到另一台 Mac。", "⌘, ⌃ and ⌥ retain their meanings on the remote Mac."),
+                Some(false) if q.effective_swap_ctrl_cmd() => tr(
                     "⌃⌘⌫ 发送 Ctrl+Alt+Del；⌘ → Ctrl，⌃ → Win，⌥ → Alt。",
                     "⌃⌘⌫ sends Ctrl+Alt+Del; ⌘ → Ctrl, ⌃ → Win, ⌥ → Alt.",
-                )
-            } else {
-                tr(
+                ),
+                Some(false) => tr(
                     "⌃⌘⌫ 发送 Ctrl+Alt+Del；⌘ → Win，⌃ → Ctrl，⌥ → Alt。",
                     "⌃⌘⌫ sends Ctrl+Alt+Del; ⌘ → Win, ⌃ → Ctrl, ⌥ → Alt.",
-                )
+                ),
+                None => tr("连接就绪后显示对端按键映射。", "Remote key mappings appear once connected."),
             };
             alert.setInformativeText(&NSString::from_str(&format!("{shortcuts}\n\n{keys}")));
             alert.addButtonWithTitle(&NSString::from_str(tr("好", "OK")));
@@ -2623,10 +2640,18 @@ define_class!(
 
         #[unsafe(method(toggleCmdAsCtrl:))]
         fn toggle_cmd_as_ctrl(&self, sender: Option<&NSMenuItem>) {
-            let on = !CMD_AS_CTRL.load(Ordering::Relaxed);
-            if let Err(e) = set_cmd_as_ctrl(on) {
-                log!("settings: {e:#}");
-            } else if let Some(item) = sender {
+            let q = crate::quality::current();
+            let on = !q.effective_swap_ctrl_cmd();
+            if window::input() && q.show_swap_ctrl_cmd() && q.set_swap_ctrl_cmd(on) && let Some(item) = sender {
+                item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            }
+        }
+
+        #[unsafe(method(toggleInvertScroll:))]
+        fn toggle_invert_scroll(&self, sender: Option<&NSMenuItem>) {
+            let q = crate::quality::current();
+            let on = !q.invert_scroll();
+            if window::input() && q.set_invert_scroll(on) && let Some(item) = sender {
                 item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
             }
         }
@@ -2865,11 +2890,22 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
         "",
         Some(target),
     );
-    cmd.setSubtitle(Some(&NSString::from_str(tr("Mac 习惯，控制 Windows 时", "Mac habits on Windows"))));
+    cmd.setSubtitle(Some(&NSString::from_str(tr("控制非 Mac 设备时", "On a non-Mac host"))));
     set_menu_icon(&cmd, "keyboard");
     session.addItem(&cmd);
-    let cmd_sep = NSMenuItem::separatorItem(mtm);
-    session.addItem(&cmd_sep);
+    if window::input() {
+        let invert = item(
+            mtm,
+            tr("反转滚轮方向", "Invert Scroll Direction"),
+            Some(sel!(toggleInvertScroll:)),
+            "",
+            Some(target),
+        );
+        invert.setSubtitle(Some(&NSString::from_str(tr("上下和左右", "Vertical & horizontal"))));
+        set_menu_icon(&invert, "arrow.up.arrow.down");
+        session.addItem(&invert);
+        session.addItem(&NSMenuItem::separatorItem(mtm));
+    }
     let status_item = item(mtm, Panel::Status.title(), None, "", None);
     set_menu_icon(&status_item, "info.circle");
     status_item.setSubmenu(Some(&dynamic_menu(mtm, target, Panel::Status)));
@@ -2897,8 +2933,9 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     }
     session.addItem(&close);
 
-    let items = HostMenus { sas, pc_only: vec![pc_keys_item, cmd, cmd_sep], mac_only: vec![keys_item] };
-    items.show(crate::quality::host_mac());
+    let items = HostMenus { sas, pc_only: vec![pc_keys_item], mac_only: vec![keys_item], cmd };
+    let q = crate::quality::current();
+    items.show(q.host_mac_state(), window::input() && q.show_swap_ctrl_cmd());
     if keep {
         target.ivars().sessions.borrow_mut().push(items);
     }
@@ -3572,12 +3609,13 @@ pub fn run_loop() {
             // Disarm before draining flags; a concurrent producer then either
             // belongs to this pass or posts another event for the next one.
             WAKE_PENDING.swap(false, Ordering::AcqRel);
-            let mac = crate::quality::host_mac();
+            let q = crate::quality::current();
+            let mac = q.host_mac_state();
             let generation = window::CURSORS.lock().unwrap().as_ref().map_or(0, |c| c.generation);
             let work = UI.with_borrow_mut(|slot| {
                 let ui = slot.as_mut()?;
-                let changed = ui.menus_mac != Some(mac);
-                ui.menus_mac = Some(mac);
+                let changed = ui.menus_mac != mac;
+                ui.menus_mac = mac;
                 let cursor = CURSOR_DIRTY.swap(false, Ordering::AcqRel) || generation != ui.cursor_gen;
                 ui.cursor_gen = generation;
                 Some((ui.window.clone(), ui.view.clone(), ui.hud.clone(), ui.target.clone(), changed, cursor))
@@ -3635,7 +3673,7 @@ pub fn run_loop() {
             if menus_changed {
                 let menus = target.ivars().sessions.borrow().clone();
                 for menu in menus {
-                    menu.show(mac);
+                    menu.show(mac, window::input() && q.show_swap_ctrl_cmd());
                 }
             }
             if HOST_CURSOR_DIRTY.swap(false, Ordering::AcqRel) || cursor_changed {

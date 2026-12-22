@@ -69,6 +69,35 @@ pub fn is_self_loop_inject(extra_info: usize, guard_tag: usize) -> bool {
     guard_tag != 0 && tagged && (diff & device == 0 || diff & session == 0)
 }
 
+/// Physical Ctrl and Command/Windows, preserving handedness.
+#[allow(dead_code)] // Shared with the upcoming native viewer mappings.
+pub fn swap_ctrl_cmd_scan(scan: u16) -> u16 {
+    match scan {
+        0x1D => 0xE05B, 0xE05B => 0x1D,
+        0xE01D => 0xE05C, 0xE05C => 0xE01D,
+        other => other,
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct ModSwapLatch {
+    held: u8,
+    swap: bool,
+}
+
+#[allow(dead_code)] // Platform input handlers consume this in wave 2.
+impl ModSwapLatch {
+    pub fn map(&mut self, scan: u16, down: bool, should_swap: bool) -> u16 {
+        let bit = match scan { 0x1D => 1, 0xE01D => 2, 0xE05B => 4, 0xE05C => 8, _ => return scan };
+        if self.held == 0 { self.swap = should_swap; }
+        if down { self.held |= bit; } else { self.held &= !bit; }
+        if self.swap { swap_ctrl_cmd_scan(scan) } else { scan }
+    }
+
+    pub fn clear(&mut self) { self.held = 0; }
+}
+
 const CTRL: [u16; 2] = [0x1D, 0xE01D];
 const ALT: [u16; 2] = [0x38, 0xE038];
 const SHIFT: [u16; 2] = [0x2A, 0x36];
@@ -378,6 +407,24 @@ pub fn parse_key_combo(combo: &str, mac_host: bool) -> anyhow::Result<Vec<u16>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_cmd_mapping_preserves_sides_and_latches_overlapping_keys() {
+        for (a, b) in [(0x1D, 0xE05B), (0xE01D, 0xE05C)] {
+            assert_eq!((swap_ctrl_cmd_scan(a), swap_ctrl_cmd_scan(b)), (b, a));
+        }
+        assert_eq!(swap_ctrl_cmd_scan(0x38), 0x38);
+        let mut l = ModSwapLatch::default();
+        for (scan, down, want, mapped) in [
+            (0x1D, true, true, 0xE05B), (0x1D, true, false, 0xE05B),
+            (0xE05C, true, false, 0xE01D), (0x1D, false, false, 0xE05B),
+            (0x38, true, false, 0x38), (0xE05C, false, false, 0xE01D),
+            (0xE01D, true, false, 0xE01D), (0xE01D, false, true, 0xE01D),
+        ] { assert_eq!(l.map(scan, down, want), mapped); }
+        assert_eq!(l.map(0xE05B, true, true), 0x1D);
+        l.clear();
+        assert_eq!(l.map(0xE05B, true, false), 0xE05B);
+    }
 
     #[cfg(windows)]
     #[tokio::test]

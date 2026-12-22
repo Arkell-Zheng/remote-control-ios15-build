@@ -14,6 +14,12 @@ use super::control::{
 use super::decode::render_loop;
 use super::stats::{script_loop, stats_loop};
 
+/// Only the active writer publishes its reader's negotiated mask.
+fn set_lock_keys_supported(supported: u8) {
+    local().lock_keys_supported.store(supported, Ordering::Release);
+    window::enable_lock_keys(supported != 0);
+}
+
 fn is_blocking_hint(hint: u8) -> bool {
     !matches!(hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED)
 }
@@ -177,7 +183,7 @@ pub(super) fn run_connected(
     let input_epoch = Instant::now();
     #[cfg(not(windows))]
     let (stamped_tx, mut ctrl_rx) = mpsc::unbounded_channel::<StampedMsg>();
-    let ctrl_tx = CtrlTx::new(stamped_tx, input_epoch);
+    let ctrl_tx = CtrlTx::with_scroll(stamped_tx, input_epoch, crate::quality::current().invert_scroll_flag());
     let plain_ctrl = ctrl_tx.clone();
     #[cfg(target_os = "macos")]
     let playback = Arc::new(PlaybackSignal::new()?);
@@ -193,7 +199,7 @@ pub(super) fn run_connected(
             }
         }
     }));
-    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<(SendStream, bool)>>();
+    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<(SendStream, watch::Receiver<u8>)>>();
     rt.spawn(crate::session_log::task(async move {
         // Coalesce high-polling-rate mouse moves (e.g. 500–1000 Hz gaming mice)
         // to ~125 Hz during continuous motion while sending the first move
@@ -202,14 +208,15 @@ pub(super) fn run_connected(
         // uplink floods and Windows 11 Explorer/WebView2 drag stutter.
         let mut pacer = MousePacer::default();
         let mut current: Option<SendStream> = None;
+        let mut active_lock_keys: Option<watch::Receiver<u8>> = None;
         let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
         let mut wire: Vec<u8> = Vec::with_capacity(256);
         loop {
             tokio::select! {
                 biased;
                 w = writer_rx.recv() => match w {
-                    Some(Some((mut stream, lock_keys))) => {
-                        window::enable_lock_keys(false);
+                    Some(Some((mut stream, mut lock_keys))) => {
+                        set_lock_keys_supported(0);
                         pacer = MousePacer::default();
                         // Prioritize input/control ahead of audio and clipboard streams.
                         let _ = stream.set_priority(100);
@@ -226,19 +233,32 @@ pub(super) fn run_connected(
                             encode_stamped_batch(&mut wire, batch.drain(..));
                             if stream.write_all(&wire).await.is_err() {
                                 current = None;
+                                active_lock_keys = None;
                                 continue;
                             }
                         }
                         current = Some(stream);
-                        window::enable_lock_keys(lock_keys);
+                        set_lock_keys_supported(*lock_keys.borrow_and_update());
+                        active_lock_keys = Some(lock_keys);
                     }
                     Some(None) => {
-                        window::enable_lock_keys(false);
+                        set_lock_keys_supported(0);
+                        active_lock_keys = None;
                         pacer = MousePacer::default();
                         current = None;
                     }
                     None => break,
                 },
+                changed = async {
+                    active_lock_keys.as_mut().expect("guarded").changed().await
+                }, if current.is_some() && active_lock_keys.is_some() => {
+                    if changed.is_ok() {
+                        set_lock_keys_supported(*active_lock_keys.as_mut().unwrap().borrow_and_update());
+                    } else {
+                        set_lock_keys_supported(0);
+                        active_lock_keys = None;
+                    }
+                }
                 m = ctrl_rx.recv() => {
                     let Some(first) = m else { break };
                     batch.clear();
@@ -254,7 +274,7 @@ pub(super) fn run_connected(
                     let now = input_epoch.elapsed().as_millis() as u64;
                     pacer.discard_stale(|t| window::game_mouse::accepts_motion(false, t, now));
                     batch.retain(|p| match p.msg {
-                        Msg::LockKeys { .. } => window::lock_keys_enabled(),
+                        Msg::LockKeys { valid, .. } => valid & local().lock_keys_supported.load(Ordering::Acquire) != 0,
                         Msg::MouseMove { .. } => window::game_mouse::accepts_motion(false, p.tick_ms, now),
                         Msg::MouseDelta { .. } => window::game_mouse::accepts_motion(true, p.tick_ms, now),
                         _ => true,
@@ -267,7 +287,8 @@ pub(super) fn run_connected(
                         wire.clear();
                         encode_stamped_batch(&mut wire, batch.drain(..));
                         if s.write_all(&wire).await.is_err() {
-                            window::enable_lock_keys(false);
+                            set_lock_keys_supported(0);
+                            active_lock_keys = None;
                             current = None;
                             pacer = MousePacer::default();
                         }
@@ -285,13 +306,14 @@ pub(super) fn run_connected(
                         wire.clear();
                         encode_stamped_batch(&mut wire, std::iter::once(m));
                         if s.write_all(&wire).await.is_err() {
-                            window::enable_lock_keys(false);
+                            set_lock_keys_supported(0);
                             current = None;
                         }
                     }
                 }
             }
         }
+        set_lock_keys_supported(0);
     }));
 
     let (caps, mut hello_caps) = watch::channel(caps);
@@ -456,7 +478,7 @@ pub(super) fn run_connected(
                     if let (Some(clipboard), Some(clip)) = (&clipboard, clip) { clipboard.bind(&conn, plain_tx.clone(), clip); }
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
-                    let _ = writer_tx.send(Some((send, lock_keys.load(Ordering::Acquire))));
+                    let _ = writer_tx.send(Some((send, lock_keys)));
                     dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
                     if window::privacy_allowed() && !window::detached() {
                         let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
@@ -944,7 +966,7 @@ pub(super) fn run_connected(
                             frames.wake();
                         }
                         let running = new_video.take().unwrap_or_else(start_video);
-                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), dpi, first_video));
+                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys, dpi, first_video));
                         break;
                     }
                     if let Some(clipboard) = &clipboard { clipboard.disconnect(); }

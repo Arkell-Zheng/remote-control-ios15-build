@@ -412,10 +412,11 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
     };
     let epoch = Instant::now();
     let (tx, rx) = mpsc::unbounded_channel();
-    let state = WindowState::new(CtrlTx::new(tx.clone(), epoch), (0, 0), !a.view_only, a.hook_test);
+    let quality = crate::quality::QualitySession::new(&id, a.fps, a.mbps);
+    let state = WindowState::new(CtrlTx::with_scroll(tx.clone(), epoch, quality.invert_scroll_flag()), (0, 0), !a.view_only, a.hook_test);
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     let key = a.key.clone().unwrap_or_else(net::default_key_path);
-    let window = window::create_instance(state.clone(), crate::quality::QualitySession::new(&id, a.fps, a.mbps),
+    let window = window::create_instance(state.clone(), quality,
         crate::audio::config::AudioSession::new(&id), &title, (960, 540), false, || {
             window::init_hotkeys(&key);
             window::set_parent(a.parent.unwrap_or_default());
@@ -507,7 +508,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     // choice is the device's line, so each window only watches that file.
     let id = a.id.to_string();
     if !in_process {
-        crate::quality::start(&id, a.fps, a.mbps);
+        #[cfg(windows)]
+        crate::quality::start(&id, a.fps, a.mbps, true);
         if a.display.is_none() { crate::audio::config::start(&id); }
     }
     crate::quality::follow_shared(id.clone());

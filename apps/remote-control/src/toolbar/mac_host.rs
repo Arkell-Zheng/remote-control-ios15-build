@@ -49,10 +49,10 @@ pub(super) fn more_menu_layout_with_dc(
     pal: &Pal,
 ) -> MonLayout {
     if st.more_guide {
-        return guide_layout(c, fonts, px, pal);
+        return guide_layout(c, fonts, px, pal, look.swap_ctrl_cmd);
     }
     if st.more_mac_keys {
-        return keys_layout(c, fonts, px, pal);
+        return keys_layout(c, fonts, px, pal, look.swap_ctrl_cmd);
     }
     let (f, f_xs) = (fonts.regular, fonts.tiny);
     let pad = px(6);
@@ -65,8 +65,9 @@ pub(super) fn more_menu_layout_with_dc(
             game_mouse.as_deref(),
             MonAction::MoreGameMouse,
         ));
+        input_preference_rows(&mut items, look);
         items.push((ActionIconKind::SendSas, tr("Mac 快捷键", "Mac shortcuts"), Some(tr("切换应用等 ›", "App switcher… ›")), MonAction::MoreOpenMacKeys));
-        items.push((ActionIconKind::ForceQuit, tr("强制退出应用", "Force Quit"), Some(mac_keys::FORCE_QUIT_PC), MonAction::MoreSendSas));
+        items.push((ActionIconKind::ForceQuit, tr("强制退出应用", "Force Quit"), Some(force_quit_hint(look.swap_ctrl_cmd)), MonAction::MoreSendSas));
     }
     items.push((ActionIconKind::Terminal, tr("打开远程终端", "Open remote terminal"), Some("zsh"), MonAction::MoreTerminal));
     items.push((ActionIconKind::Guide, tr("使用指南", "User guide"), Some(tr("按键对应 ›", "Key map ›")), MonAction::MoreOpenGuide));
@@ -107,14 +108,18 @@ pub(super) fn more_menu_layout_with_dc(
     MonLayout { size: (w, y + pad), radius: px(12), elems }
 }
 
+fn force_quit_hint(swap: bool) -> &'static str {
+    if swap { mac_keys::FORCE_QUIT_PC } else { "Win+Alt+Esc" }
+}
+
 /// ··· › Mac 快捷键: click one to send it; the keys to type it here beside it.
-fn keys_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
+fn keys_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pal, swap: bool) -> MonLayout {
     let (f_sm, f_xs) = (fonts.small, fonts.tiny);
     let pad = px(6);
     let note = tr("点按发送到 Mac；右侧是本机键盘的按法", "Click to send; right: the same keys here");
     let mut need_w = px(300).max(pad * 2 + px(24) + c.text_width(note, f_xs));
     for k in SHORTCUTS {
-        need_w = need_w.max(pad * 2 + px(16) + c.text_width(k.label(), f_sm) + px(24) + c.text_width(k.pc, f_xs) + px(20));
+        need_w = need_w.max(pad * 2 + px(16) + c.text_width(k.label(), f_sm) + px(24) + c.text_width(&k.pc_hint(swap), f_xs) + px(20));
     }
     let w = need_w.min(px(380));
     let mut elems = Vec::new();
@@ -133,20 +138,24 @@ fn keys_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pal
             disabled: false,
             font: MonFont::Small,
         });
-        key_row(c, f_xs, &mut elems, px, pal, pad, w, y, rh, k.label(), k.pc);
+        key_row(c, f_xs, &mut elems, px, pal, pad, w, y, rh, k.label(), &k.pc_hint(swap));
         y += rh;
     }
     MonLayout { size: (w, y + pad), radius: px(12), elems }
 }
 
 /// ··· › 使用指南: which key is which on the Mac, this window's shortcuts, tips.
-fn guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
+fn guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pal, swap: bool) -> MonLayout {
     let (f_sm, f_xs) = (fonts.small, fonts.tiny);
     let pad = px(6);
-    let map = mac_keys::key_map();
+    let map = mac_keys::key_map_for(swap);
     use crate::hotkeys::Action;
     let keys = crate::window::viewer_hotkeys();
     let label = |action| keys.get(action).map_or_else(|| tr("已禁用", "Disabled").to_owned(), |h| h.to_string());
+    let force_quit = match keys.get(Action::Sas) {
+        Some(h) => format!("{} {} {}", force_quit_hint(swap), tr("或", "or"), h),
+        None => force_quit_hint(swap).to_owned(),
+    };
     let shortcuts = [
         (tr("老板模式", "Boss mode"), label(Action::Boss)),
         (tr("全屏 / 退出全屏", "Toggle fullscreen"), label(Action::Fullscreen)),
@@ -155,10 +164,11 @@ fn guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pa
         (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc").to_owned()),
         (tr("退出远程会话", "Close remote session"), label(Action::Quit)),
         (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9".to_owned()),
-        (tr("强制退出应用", "Force Quit"), tr("Ctrl+Alt+Esc 或 End", "Ctrl+Alt+Esc or End").to_owned()),
+        (tr("强制退出应用", "Force Quit"), force_quit),
     ];
     let tips: [&str; 3] = [
-        tr("复制粘贴照常按 Ctrl+C / Ctrl+V", "Copy and paste: Ctrl+C / Ctrl+V as usual"),
+        if swap { tr("复制粘贴照常按 Ctrl+C / Ctrl+V", "Copy and paste: Ctrl+C / Ctrl+V as usual") }
+        else { tr("复制粘贴按 Win+C / Win+V", "Copy and paste: Win+C / Win+V") },
         tr("全屏：点击顶部白条展开工具栏，可左右拖动", "Fullscreen: click top pill to expand, drag to move"),
         tr("切回本机：窗口模式点窗外；释放后点画面恢复", "Switch back: click outside; click canvas to resume"),
     ];

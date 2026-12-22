@@ -28,6 +28,19 @@ pub struct Shortcut {
 }
 
 impl Shortcut {
+    /// Display only: the host shortcut's transmitted chord never changes.
+    #[allow(dead_code)]
+    pub fn pc_hint(&self, swap_ctrl_cmd: bool) -> std::borrow::Cow<'static, str> {
+        if !swap_ctrl_cmd {
+            for (prefix, replacement) in [("Ctrl+", "Win+"), ("Win+", "Ctrl+")] {
+                if let Some(rest) = self.pc.strip_prefix(prefix) {
+                    return format!("{replacement}{rest}").into();
+                }
+            }
+        }
+        self.pc.into()
+    }
+
     pub fn label(&self) -> &'static str {
         tr(self.zh, self.en)
     }
@@ -47,11 +60,10 @@ pub const SHORTCUTS: &[Shortcut] = &[
 
 /// Which PC key is which Mac key (`mac/inject.rs`), in words: the Windows
 /// UI font has no Mac key symbols.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn key_map() -> [(&'static str, &'static str); 5] {
+pub fn key_map_for(swap_ctrl_cmd: bool) -> [(&'static str, &'static str); 5] {
     [
-        ("Ctrl", "Command"),
-        ("Win", "Control"),
+        ("Ctrl", if swap_ctrl_cmd { "Command" } else { "Control" }),
+        ("Win", if swap_ctrl_cmd { "Control" } else { "Command" }),
         ("Alt", "Option"),
         ("Backspace", "Delete"),
         ("Delete", tr("向前删除", "Forward Delete")),
@@ -61,6 +73,16 @@ pub fn key_map() -> [(&'static str, &'static str); 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pc_hints_change_without_rewriting_the_chord() {
+        let app = &SHORTCUTS[0];
+        assert_eq!(app.pc_hint(true), "Ctrl+Tab");
+        assert_eq!(app.pc_hint(false), "Win+Tab");
+        assert_eq!(app.scans, &[0x1D, 0x0F]);
+        assert_eq!(SHORTCUTS[2].pc_hint(false), "Ctrl+↑");
+        assert_eq!(key_map_for(false)[0], ("Ctrl", "Control"));
+    }
 
     #[test]
     fn every_shortcut_lets_go_of_what_it_pressed() {

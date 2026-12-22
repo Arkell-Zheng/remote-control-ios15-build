@@ -40,7 +40,7 @@ use windows::Win32::{
             GetClassNameW, GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, MSG,
             PM_NOREMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE, PEN_MASK_NONE,
             POINTER_INPUT_TYPE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, XBUTTON1, XBUTTON2,
+            SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, XBUTTON1, XBUTTON2,
         },
     },
 };
@@ -111,6 +111,7 @@ pub struct Injector {
     keys: HashSet<u16>,
     extra_info: usize,
     buttons: [bool; 5],
+    swap_primary: bool,
     pen_device: Option<Option<PointerDevice>>,
     touch_device: Option<PointerDevice>,
     touch_slots: TouchSlots,
@@ -377,6 +378,8 @@ fn prepare_touch(
     Ok(next)
 }
 
+fn system_swap_primary() -> bool { unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 } }
+
 impl Injector {
     pub fn new(display: RECT) -> Injector {
         Injector {
@@ -386,6 +389,7 @@ impl Injector {
             keys: HashSet::new(),
             extra_info: 0,
             buttons: [false; 5],
+            swap_primary: false,
             pen_device: None,
             touch_device: None,
             touch_slots: [None; MAX_TOUCH_CONTACTS],
@@ -850,10 +854,19 @@ impl Injector {
     }
 
     pub fn button(&mut self, button: u8, down: bool) -> bool {
+        self.button_with(button, down, system_swap_primary, send)
+    }
+
+    fn button_with(&mut self, button: u8, down: bool, swapped: impl FnOnce() -> bool, emit: impl FnOnce(&[INPUT]) -> bool) -> bool {
         // An ordinary left-button transition supersedes fallback pen ownership,
         // even on failure. The held-button ledger still retries cleanup.
         if button == 0 && matches!(self.pen_device, Some(None)) { self.pen_down = false; }
-        let (flags, data) = match (button, down) {
+        // Both primary buttons share one mapping until the overlapping gesture ends.
+        let physical = if button < 2 {
+            if !self.buttons[0] && !self.buttons[1] { self.swap_primary = swapped(); }
+            button ^ u8::from(self.swap_primary)
+        } else { button };
+        let (flags, data) = match (physical, down) {
             (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (0, false) => (MOUSEEVENTF_LEFTUP, 0),
             (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
@@ -864,7 +877,7 @@ impl Injector {
             (4, d) => (if d { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, XBUTTON2 as i32),
             _ => return false,
         };
-        let inserted = send(&[mouse(0, 0, data, flags)]);
+        let inserted = emit(&[mouse(0, 0, data, flags)]);
         if inserted { self.buttons[button as usize] = down; }
         inserted
     }
@@ -883,7 +896,9 @@ impl Injector {
         send(&[scan_key_input(scan, down, self.extra_info)]);
     }
 
-    pub fn sync_lock_keys(&mut self, target: u8) {
+    pub fn lock_keys_supported() -> u8 { 0x07 }
+
+    pub fn sync_lock_keys(&mut self, valid: u8, mask: u8) {
         if crate::desktop::enabled() && crate::desktop::follow_cached(Duration::from_millis(100)).is_err() {
             return;
         }
@@ -891,7 +906,7 @@ impl Injector {
         // Create its input queue before asking Windows for toggle state.
         let mut msg = MSG::default();
         unsafe { let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); }
-        let changed = crate::keys::lock_keys() ^ target;
+        let changed = (crate::keys::lock_keys() ^ mask) & valid;
         let mut inputs = Vec::with_capacity(6);
         for &(bit, vk, scan) in &crate::keys::LOCK_KEYS {
             if changed & bit == 0 || self.keys.contains(&scan) || unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0 {
@@ -982,9 +997,13 @@ impl Injector {
             self.keys.remove(&scan);
         }
         self.pen_down = false;
+        self.release_buttons(send);
+    }
+
+    fn release_buttons(&mut self, mut emit: impl FnMut(&[INPUT]) -> bool) {
         for b in 0..5u8 {
             if self.buttons[b as usize] {
-                self.button(b, false);
+                self.button_with(b, false, system_swap_primary, &mut emit);
             }
         }
     }
@@ -1096,6 +1115,36 @@ fn unclipped_foreground_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_primary_gesture_uses_one_mapping_through_release_all() {
+        for swapped in [false, true] {
+            let mut inj = Injector::new(RECT::default());
+            let mut events = Vec::new();
+            let mut emit = |inputs: &[INPUT]| {
+                let mi = unsafe { inputs[0].Anonymous.mi };
+                events.push((mi.dwFlags, mi.mouseData));
+                true
+            };
+            let held = || panic!("a held gesture must not re-read the system setting");
+            assert!(inj.button_with(0, true, || swapped, &mut emit));
+            assert!(inj.button_with(1, true, held, &mut emit));
+            assert!(inj.button_with(0, false, held, &mut emit));
+            assert_eq!(inj.buttons, [false, true, false, false, false]);
+            assert!(inj.button_with(3, true, held, &mut emit));
+            inj.release_buttons(&mut emit);
+            assert_eq!(inj.buttons, [false; 5]);
+            assert!(inj.button_with(0, true, || !swapped, &mut emit));
+            inj.release_buttons(emit);
+            let (pd, pu, sd, su) = if swapped {
+                (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+            } else {
+                (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+            };
+            assert_eq!(events, [(pd, 0), (sd, 0), (pu, 0), (MOUSEEVENTF_XDOWN, XBUTTON1 as u32),
+                (su, 0), (MOUSEEVENTF_XUP, XBUTTON1 as u32), (sd, 0), (su, 0)]);
+        }
+    }
 
     #[test]
     fn unclipped_foreground_anchor_pins_only_unclipped_app_windows() {

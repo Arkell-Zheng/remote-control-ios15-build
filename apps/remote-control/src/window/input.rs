@@ -11,8 +11,8 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
-            SetCapture, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON,
-            VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_RBUTTON, VK_RWIN, VK_SCROLL, VK_SHIFT,
+            SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON,
+            VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_RBUTTON, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
@@ -48,6 +48,8 @@ pub fn set_inject_loop_guard(tag: usize) {
 struct UiInputState {
     hook: Option<HHOOK>,
     router: KeyRouter,
+    mod_swap: keys::ModSwapLatch,
+    ordinary_remote: HashSet<u16>,
     pending_surrogate: Option<u16>,
     ordinary_shortcuts: HashSet<u32>,
     /// Suppresses WM_CAPTURECHANGED when we call ReleaseCapture ourselves.
@@ -102,7 +104,7 @@ pub(super) fn sync_lock_keys() {
     {
         let _ = win.input.lock_keys.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
         if let Some(s) = win.state.get() {
-            let _ = s.ctrl.send(Msg::LockKeys { mask: keys::lock_keys() });
+            let _ = s.ctrl.send(Msg::LockKeys { valid: 0x07, mask: keys::lock_keys() });
         }
     }
 }
@@ -123,6 +125,8 @@ pub(super) fn clear_router() {
     {
         let mut ui = native_ctx.input.events.borrow_mut();
         ui.router.clear();
+        ui.ordinary_remote.clear();
+        ui.mod_swap.clear();
         ui.pending_surrogate = None;
     };
 }
@@ -333,18 +337,41 @@ pub(super) fn set_focused(on: bool) {
     }
 }
 
+fn send_physical_key(scan: u16, down: bool) {
+    let quality = crate::quality::current();
+    // The Mac host already maps the wire Ctrl scan to Command by default.
+    let swap = quality.show_swap_ctrl_cmd() && !quality.effective_swap_ctrl_cmd();
+    let scan = crate::window::ui_ctx().input.events.borrow_mut().mod_swap.map(scan, down, swap);
+    send(Msg::Key { scan, down });
+}
+
+fn send_ordinary_key(scan: u16, down: bool) {
+    let ctx = crate::window::ui_ctx();
+    if down { ctx.input.events.borrow_mut().ordinary_remote.insert(scan); }
+    else { ctx.input.events.borrow_mut().ordinary_remote.remove(&scan); }
+    send_physical_key(scan, down);
+}
+
+fn release_sibling_keys() {
+    let ctx = crate::window::ui_ctx();
+    let held = {
+        let mut ui = ctx.input.events.borrow_mut();
+        let mut held = std::mem::take(&mut ui.ordinary_remote);
+        held.extend(ui.router.drain_remote());
+        held
+    };
+    for scan in held { send_physical_key(scan, false); }
+    ctx.input.events.borrow_mut().mod_swap.clear();
+}
+
 /// Releases held keys/buttons when this window loses focus. When focus moved to
 /// one of our own detached display windows on the same host, release only
 /// tracked keyboard keys instead of sending `Msg::ReleaseAll`, which would
 /// unplug the shared virtual gamepad on the host.
 pub(super) fn release_on_focus_loss() {
-    let native_ctx = crate::window::ui_ctx();
     game_mouse::stop("focus lost");
     if sibling_foreground_state(true).0 {
-        let held = native_ctx.input.events.borrow_mut().router.drain_remote();
-        for scan in held {
-            send(Msg::Key { scan, down: false });
-        }
+        release_sibling_keys();
     } else {
         send(Msg::ReleaseAll);
         clear_router();
@@ -513,14 +540,19 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
             if down { "down" } else { "up" }
         );
     }
+    // A fallback-window press may predate successful installation of this hook.
+    let ordinary_up = !down && native_ctx.input.events.borrow_mut().ordinary_remote.remove(&scan);
     match route {
-        Route::Local => false,
+        Route::Local => {
+            if ordinary_up { send_physical_key(scan, false); }
+            false
+        }
         Route::Remote { scan, down } => {
-            send(Msg::Key { scan, down });
+            send_physical_key(scan, down);
             // Our own keyboard must see the lock toggle too, or refocusing would undo it.
             // The hook still forwards it here, in order before the next keypad key.
-            !(lock_keys_enabled()
-                && [VK_CAPITAL, VK_NUMLOCK, VK_SCROLL].iter().any(|k| u32::from(k.0) == kb.vkCode))
+            let supported = win.local.lock_keys_supported.load(Ordering::Acquire);
+            !keys::LOCK_KEYS.iter().any(|&(bit, vk, _)| supported & bit != 0 && u32::from(vk.0) == kb.vkCode)
         }
         Route::Drop => true,
         Route::Monitor(_) => {
@@ -700,7 +732,7 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if scan == 0 {
         return true;
     }
-    send(Msg::Key { scan, down: pressed });
+    send_ordinary_key(scan, pressed);
     true
 }
 
@@ -737,6 +769,54 @@ mod tests {
     use crate::keys::inject_tag;
     use crate::window::cursor_state::should_hide_cursor;
     use windows::Win32::Foundation::RECT;
+
+    #[cfg(not(feature = "preview"))]
+    #[test]
+    fn physical_modifiers_release_on_the_same_wire_side_and_menu_chords_stay_raw() {
+        use crate::{audio::config::AudioSession, proto::{Msg, Streaming}, quality::QualitySession, window};
+        use std::{sync::Arc, time::Instant};
+        let dir = std::env::temp_dir().join(format!("rc-modswap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let quality = QualitySession::at(dir.join("quality.txt"), "mac", None, None);
+        let win = Arc::new(window::WindowInstance::empty());
+        win.bind_sessions(quality.clone(), AudioSession::at(dir.join("audio.txt"), "mac")).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(win.state.set(window::WindowState::new(crate::view::CtrlTx::new(tx, Instant::now()), (320, 240), true, false)).is_ok());
+        window::ViewerWindowHandle(win).with(|| {
+            assert!(quality.set_swap_ctrl_cmd(false));
+            let next = || Msg::Key { scan: 0x1D, down: true };
+            for mac in [None, Some(false), Some(true)] {
+                if let Some(host_mac) = mac { quality.set_streaming((320, 240), Streaming { host_mac, ..Default::default() }); }
+                super::send_ordinary_key(0x1D, true);
+                if mac == Some(true) { break; }
+                assert_eq!(rx.try_recv().unwrap().msg, next());
+                super::clear_router();
+            }
+            assert_eq!(rx.try_recv().unwrap().msg, Msg::Key { scan: 0xE05B, down: true });
+            // Window-message and hook sources retain raw scans for a sibling-window handoff.
+            let ctx = window::ui_ctx();
+            ctx.input.events.borrow_mut().router.route(0x5C, 0xE05C, true, Default::default(), window::viewer_hotkeys());
+            super::send_physical_key(0xE05C, true);
+            assert_eq!(rx.try_recv().unwrap().msg, Msg::Key { scan: 0xE01D, down: true });
+            assert!(quality.set_swap_ctrl_cmd(true));
+            super::release_sibling_keys();
+            let releases = [rx.try_recv().unwrap().msg, rx.try_recv().unwrap().msg];
+            for scan in [0xE05B, 0xE01D] { assert!(releases.contains(&Msg::Key { scan, down: false })); }
+            super::send_physical_key(0x1D, true);
+            assert_eq!(rx.try_recv().unwrap().msg, next());
+            assert!(quality.set_swap_ctrl_cmd(false));
+            super::send_chord(crate::mac_keys::SHORTCUTS[0].scans);
+            for msg in [Msg::ReleaseAll, next(), Msg::Key { scan: 0x0F, down: true },
+                Msg::Key { scan: 0x0F, down: false }, Msg::Key { scan: 0x1D, down: false }] {
+                assert_eq!(rx.try_recv().unwrap().msg, msg);
+            }
+            super::send_physical_key(0x1D, true);
+            assert_eq!(rx.try_recv().unwrap().msg, Msg::Key { scan: 0xE05B, down: true });
+            super::clear_router();
+            assert!(rx.is_empty());
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn should_skip_hook_event_matrix() {

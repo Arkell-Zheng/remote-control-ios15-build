@@ -8,7 +8,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER},
 };
 
-use super::actions::{mon_hit_at, run_mon_action, slider_at, slider_vol};
+use super::actions::{MonEffect, mon_hit_at, run_mon_action, slider_at, slider_vol};
 use super::*;
 use crate::{
     gdi::{Canvas, rect, rgb},
@@ -414,6 +414,8 @@ fn test_look() -> Look {
         audio_enabled: true,
         audio_mute_host: false,
         host_mac: false,
+        invert_scroll: false,
+        swap_ctrl_cmd: true,
     }
 }
 
@@ -477,7 +479,7 @@ fn more_menu_exposes_privacy_and_lock_on_disconnect() {
     assert!(!texts(&top_layout).iter().any(|t| t == "privacy notice"));
 
     // Clicking Privacy opens the dedicated Privacy subview with controls, error banner, and mode switcher.
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenPrivacy), None);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenPrivacy), MonEffect::Refresh);
     assert!(st.more_privacy);
     let layout = more_menu_layout(&px, &st, &look, &PAL_DARK);
     assert!(texts(&layout).iter().any(|t| t == "privacy notice"));
@@ -520,7 +522,7 @@ fn more_menu_exposes_privacy_and_lock_on_disconnect() {
     assert!(hits_denied.iter().any(|(a, _)| matches!(a, MonAction::MoreBackFromPrivacy)));
 
     // Back returns to level 1 More menu.
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromPrivacy), None);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromPrivacy), MonEffect::Refresh);
     assert!(!st.more_privacy);
 }
 
@@ -530,7 +532,7 @@ fn more_menu_opens_and_closes_user_guide_subview() {
     let look = test_look();
     let px = |v: i32| v;
 
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenGuide), None);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenGuide), MonEffect::Refresh);
     assert!(st.more_guide);
     let guide = more_menu_layout(&px, &st, &look, &PAL_DARK);
     assert!(guide.size.0 >= 324 && guide.size.1 > 160);
@@ -550,7 +552,7 @@ fn more_menu_opens_and_closes_user_guide_subview() {
     assert!(texts.contains(&"Ctrl+Alt+Shift+Q"));
     assert!(texts.contains(&"Ctrl+Alt+End"));
 
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromGuide), None);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromGuide), MonEffect::Refresh);
     assert!(!st.more_guide);
 }
 
@@ -620,7 +622,7 @@ fn mac_host_menus_support_virtual_displays_while_keeping_mac_rules() {
     // Force Quit names the same keys here as in the shortcut list.
     assert!(texts(&more).iter().any(|t| t == crate::mac_keys::FORCE_QUIT_PC));
 
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenMacKeys), None);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenMacKeys), MonEffect::Refresh);
     let keys = more_menu_layout(&px, &st, &look, &PAL_DARK);
     let hits = paint_hits(&keys, &st);
     assert!(hits.iter().any(|(a, _)| *a == MonAction::MoreBackFromMacKeys));
@@ -628,10 +630,10 @@ fn mac_host_menus_support_virtual_displays_while_keeping_mac_rules() {
     assert_eq!(sends, crate::mac_keys::SHORTCUTS.len());
     assert!(texts(&keys).iter().any(|t| t == "Ctrl+Tab"));
     assert!(texts(&keys).iter().any(|t| t == crate::mac_keys::FORCE_QUIT_PC));
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromMacKeys), None);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromMacKeys), MonEffect::Refresh);
     assert!(!st.more_mac_keys);
 
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenGuide), None);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenGuide), MonEffect::Refresh);
     let guide = texts(&more_menu_layout(&px, &st, &look, &PAL_DARK));
     assert!(guide.iter().any(|t| t == "Command"));
     assert!(guide.iter().any(|t| t == "Ctrl+Alt+Shift+G"));
@@ -639,6 +641,72 @@ fn mac_host_menus_support_virtual_displays_while_keeping_mac_rules() {
     assert!(guide.iter().any(|t| t.starts_with(crate::mac_keys::FORCE_QUIT_PC) && t.ends_with("End")));
     // No Mac key symbols: the Windows UI font has none.
     assert!(!guide.iter().any(|t| t.contains(['⌘', '⌥', '⌃', '⇧'])));
+}
+
+#[cfg(not(feature = "preview"))]
+#[test]
+fn swap_and_invert_actions_refresh_only_after_a_saved_preference() {
+    use crate::{audio::config::AudioSession, proto::Streaming, quality::QualitySession, view::CtrlTx};
+    let dir = std::env::temp_dir().join(format!("rc-toolbar-input-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let quality = QualitySession::at(dir.join("quality.txt"), "peer", None, None);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let state = window::WindowState::new(CtrlTx::new(tx, Instant::now()), (320, 240), true, false);
+    let viewer = window::create_instance(state, quality.clone(), AudioSession::at(dir.join("audio.txt"), "peer"),
+        "input preferences", (320, 240), false, || {}).unwrap();
+    viewer.ready().unwrap();
+    viewer.with(|| {
+        let mut st = test_state();
+        st.more_menu = true;
+        assert_eq!(run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd), MonEffect::Unchanged);
+        quality.set_streaming((320, 240), Streaming { host_mac: true, ..Default::default() });
+        assert_eq!(run_mon_action(&mut st, MonAction::ToggleInvertScroll), MonEffect::Refresh);
+        assert_eq!(run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd), MonEffect::Refresh);
+        let saved = QualitySession::at(dir.join("quality.txt"), "peer", None, None);
+        assert!(saved.invert_scroll() && !saved.effective_swap_ctrl_cmd() && st.more_menu);
+        std::fs::write(dir.join("vdisplay-view.txt"), [0xff]).unwrap();
+        assert_eq!(run_mon_action(&mut st, MonAction::ToggleInvertScroll), MonEffect::Unchanged);
+        assert_eq!(run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd), MonEffect::Unchanged);
+        assert!(quality.invert_scroll() && !quality.effective_swap_ctrl_cmd());
+    });
+    viewer.close();
+    viewer.wait_closed();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invert_and_swap_rows_follow_input_host_and_checked_state() {
+    let mut st = test_state();
+    let mut look = test_look();
+    for mac in [false, true] {
+        look.host_mac = mac;
+        for input in [false, true] {
+            look.input = input;
+            for on in [false, true] {
+                look.invert_scroll = on;
+                look.swap_ctrl_cmd = !on;
+                let layout = more_menu_layout(&|v| v, &st, &look, &PAL_DARK);
+                let row = |want| layout.elems.windows(2).find_map(|pair| match pair {
+                    [MonElem::Button { action, .. }, MonElem::ActionIcon { kind: ActionIconKind::Checkbox(on), .. }]
+                        if *action == want => Some(*on),
+                    _ => None,
+                });
+                assert_eq!(row(MonAction::ToggleInvertScroll), input.then_some(on));
+                assert_eq!(row(MonAction::ToggleSwapCtrlCmd), (input && mac).then_some(!on));
+            }
+        }
+    }
+    look.input = true;
+    look.host_mac = true;
+    look.swap_ctrl_cmd = false;
+    st.more_mac_keys = true;
+    let keys = texts(&more_menu_layout(&|v| v, &st, &look, &PAL_DARK));
+    for hint in ["Win+Tab", "Ctrl+↑", "Win+Alt+Esc"] { assert!(keys.iter().any(|s| s == hint)); }
+    st.more_mac_keys = false;
+    st.more_guide = true;
+    let guide = texts(&more_menu_layout(&|v| v, &st, &look, &PAL_DARK));
+    assert!(guide.iter().any(|s| s.contains("Win+C / Win+V")));
+    assert!(guide.iter().any(|s| s.starts_with("Win+Alt+Esc") && s.ends_with("End")));
 }
 
 #[test]

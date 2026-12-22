@@ -152,7 +152,7 @@ pub(super) fn spawn_ctrl_read(
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
     pause_route: Option<(Endpoint, Connection)>,
     input: bool,
-) -> (AbortHandle, Arc<AtomicBool>, Arc<Mutex<DpiRestore>>) {
+) -> (AbortHandle, watch::Receiver<u8>, Arc<Mutex<DpiRestore>>) {
     let device = input.then(crate::quality::current_device_id).flatten();
     let dpi = Arc::new(Mutex::new(DpiRestore {
         #[cfg(win_mac_desktop)]
@@ -163,8 +163,7 @@ pub(super) fn spawn_ctrl_read(
     }));
     let reader_dpi = dpi.clone();
     // The ack must belong to this exact reader, never a failed/replaced attempt.
-    let lock_keys = Arc::new(AtomicBool::new(false));
-    let ack = lock_keys.clone();
+    let (ack, lock_keys) = watch::channel(0);
     let mouse_stream = window::game_mouse::begin_hint_stream();
     let reader = sh.paused.begin_reader();
     let notify_pause = pause_route.map(|(ep, conn)| {
@@ -184,7 +183,7 @@ pub(super) fn spawn_ctrl_read(
                 window::invalidate_absolute_position();
             }
             match m {
-                Msg::LockKeysReady => ack.store(true, Ordering::Release),
+                Msg::LockKeysReady { supported } if input => { ack.send_replace(supported); }
                 Msg::Info { width, height, encoder, streaming: s } => {
                     let _ = sh.startup.info.set(Instant::now());
                     local().popouts.store(s.detached_display_supported, Ordering::Release);
@@ -616,7 +615,7 @@ mod tests {
         ctrl.send(Msg::Throttle { fps: 5 }).unwrap();
         ctrl.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
-        ctrl.send(Msg::LockKeys { mask: 2 }).unwrap();
+        ctrl.send(Msg::LockKeys { valid: 7, mask: 2 }).unwrap();
         ctrl.send(Msg::RequestKeyframe).unwrap();
         ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
         ctrl.send(Msg::ReleaseAll).unwrap();

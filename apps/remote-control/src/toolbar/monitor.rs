@@ -451,6 +451,15 @@ pub(super) fn append_privacy_card(
     *y += px(4);
 }
 
+pub(super) fn input_preference_rows(items: &mut Vec<(ActionIconKind, &str, Option<&str>, MonAction)>, look: &Look) {
+    items.push((ActionIconKind::Checkbox(look.invert_scroll),
+        tr("反转滚轮方向（上下和左右）", "Invert Scroll Direction (Vertical & Horizontal)"), None, MonAction::ToggleInvertScroll));
+    if look.host_mac {
+        items.push((ActionIconKind::Checkbox(look.swap_ctrl_cmd),
+            tr("交换 Ctrl 与 Win（对方 Mac）", "Swap Ctrl & Win (Mac Host)"), None, MonAction::ToggleSwapCtrlCmd));
+    }
+}
+
 /// Shared action rows in the `···` menu.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_more_rows(
@@ -517,6 +526,7 @@ pub(super) enum ActionIconKind {
     PullWindow,
     Privacy,
     GameMouse,
+    Checkbox(bool),
     SendSas,
     Terminal,
     Guide,
@@ -1774,6 +1784,7 @@ pub(super) fn more_menu_layout_with_dc(
             game_mouse.as_deref(),
             MonAction::MoreGameMouse,
         ));
+        input_preference_rows(&mut items, look);
     }
     if look.input && window::remote_can_unlock() {
         items.push((
@@ -2044,6 +2055,10 @@ fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind
                 (7.0, 1.5),
             ]);
             ln(&[(4.5, 4.5), (9.5, 9.5)]);
+        }
+        ActionIconKind::Checkbox(on) => {
+            ln(&[(1.5, 1.5), (12.5, 1.5), (12.5, 12.5), (1.5, 12.5), (1.5, 1.5)]);
+            if on { ln(&[(3.5, 7.0), (6.1, 9.4), (10.5, 4.4)]); }
         }
         ActionIconKind::GameMouse => {
             ln(&[(7.0, 1.0), (7.0, 5.0)]);

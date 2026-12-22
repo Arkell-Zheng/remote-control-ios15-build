@@ -13,7 +13,7 @@
 //! frame rate is that screen's refresh rate (at most `AUTO_FPS_MAX`); the
 //! host sends no more frames than its own screen shows.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
+use std::{collections::BTreeMap, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, Ordering}}};
 
 use tokio::sync::mpsc::UnboundedSender;
 #[cfg(windows)]
@@ -121,18 +121,27 @@ pub struct QualitySession {
     pub(crate) prefs: PathBuf,
     state: Mutex<Option<State>>,
     vdisp_cache: Mutex<Option<VdispCache>>,
+    invert_scroll: Arc<AtomicBool>,
+    swap_ctrl_cmd: AtomicBool,
+    default_swap: bool,
+    // 0: no Info yet, 1: non-Mac, 2: Mac.
+    host_platform: AtomicU8,
     #[cfg(windows)]
     pub(crate) toolbar: Mutex<std::sync::Weak<crate::toolbar::ToolbarInstance>>,
 }
 
 impl QualitySession {
-    pub(crate) fn empty() -> Self { Self::empty_at(path()) }
+    pub(crate) fn empty() -> Self { Self::empty_at(path(), !cfg!(target_os = "macos")) }
 
-    fn empty_at(prefs: PathBuf) -> Self {
+    fn empty_at(prefs: PathBuf, default_swap: bool) -> Self {
         Self {
             prefs,
             state: Mutex::new(None),
             vdisp_cache: Mutex::new(None),
+            invert_scroll: Arc::new(AtomicBool::new(false)),
+            swap_ctrl_cmd: AtomicBool::new(default_swap),
+            default_swap,
+            host_platform: AtomicU8::new(0),
             #[cfg(windows)] toolbar: Default::default(),
 
         }
@@ -277,8 +286,8 @@ pub fn saved(device: &str) -> Choice {
 /// The session with `device` starts: its saved choice, or the command
 /// line's frame rate and bitrate (not saved). Before the window exists the
 /// screen is the one under the pointer.
-pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) {
-    let session = QualitySession::new(device, fps, mbps);
+pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>, default_swap: bool) {
+    let session = QualitySession::at_with_default(path(), device, fps, mbps, default_swap);
     *PRIMARY.write().unwrap() = session;
 }
 
@@ -356,6 +365,8 @@ pub struct VdisplayPref {
     pub remembered_vdisplays: Vec<VdisplaySpec>,
     pub monitor_dpi: BTreeMap<String, u16>,
     pub remember_monitor_dpi: bool,
+    pub invert_scroll: bool,
+    pub swap_ctrl_cmd: Option<bool>,
 }
 
 impl Default for VdisplayPref {
@@ -374,6 +385,8 @@ impl Default for VdisplayPref {
             remembered_vdisplays: Vec::new(),
             monitor_dpi: BTreeMap::new(),
             remember_monitor_dpi: false,
+            invert_scroll: false,
+            swap_ctrl_cmd: None,
         }
     }
 }
@@ -384,6 +397,7 @@ impl QualitySession {
         let mut cache = self.vdisp_cache.lock().unwrap();
         if cache.as_ref().is_none_or(|c| c.device != dev) {
             let pref = read_vdisp_pref(&self.vdisp_pref_path(), &dev);
+            self.cache_input(&pref);
             *cache = Some(VdispCache { device: dev, pref });
         }
         Some(f(&cache.as_ref().unwrap().pref))
@@ -393,22 +407,39 @@ impl QualitySession {
         self.with_display_pref(Clone::clone).unwrap_or_default()
     }
 
-    pub(crate) fn update_display_pref(&self, f: impl FnOnce(&mut VdisplayPref)) {
-        if let Some(device) = self.device_id() {
-            if let Some(pref) = write_vdisp_pref(&self.vdisp_pref_path(), &device, f) {
-                *self.vdisp_cache.lock().unwrap() = Some(VdispCache { device, pref });
-            } else {
-                *self.vdisp_cache.lock().unwrap() = None;
-            }
-        }
+    fn cache_input(&self, pref: &VdisplayPref) {
+        self.invert_scroll.store(pref.invert_scroll, Ordering::Relaxed);
+        self.swap_ctrl_cmd.store(pref.swap_ctrl_cmd.unwrap_or(self.default_swap), Ordering::Relaxed);
     }
 
-    fn invalidate_display_pref(&self) {
-        *self.vdisp_cache.lock().unwrap() = None;
+    pub(crate) fn update_display_pref(&self, f: impl FnOnce(&mut VdisplayPref)) -> bool {
+        let Some(device) = self.device_id() else { return false };
+        let mut cache = self.vdisp_cache.lock().unwrap();
+        let Some(pref) = write_vdisp_pref(&self.vdisp_pref_path(), &device, f) else { return false };
+        self.cache_input(&pref);
+        *cache = Some(VdispCache { device, pref });
+        true
     }
 
-    fn saves_prefs(&self) -> bool {
-        self.state.lock().unwrap().as_ref().is_some_and(|s| s.save)
+    fn reload_display_pref(&self, device: &str) {
+        let mut cache = self.vdisp_cache.lock().unwrap();
+        let pref = read_vdisp_pref(&self.vdisp_pref_path(), device);
+        self.cache_input(&pref);
+        *cache = Some(VdispCache { device: device.into(), pref });
+    }
+
+    #[allow(dead_code)] // Native preference menus in wave 2.
+    pub fn invert_scroll(&self) -> bool { self.invert_scroll.load(Ordering::Relaxed) }
+    pub fn invert_scroll_flag(&self) -> Arc<AtomicBool> { self.invert_scroll.clone() }
+    #[allow(dead_code)]
+    pub fn set_invert_scroll(&self, on: bool) -> bool { self.update_display_pref(|p| p.invert_scroll = on) }
+    #[allow(dead_code)]
+    pub fn effective_swap_ctrl_cmd(&self) -> bool { self.swap_ctrl_cmd.load(Ordering::Relaxed) }
+    #[allow(dead_code)]
+    pub fn set_swap_ctrl_cmd(&self, on: bool) -> bool { self.update_display_pref(|p| p.swap_ctrl_cmd = Some(on)) }
+    #[allow(dead_code)]
+    pub fn show_swap_ctrl_cmd(&self) -> bool {
+        self.host_mac_state().is_some_and(|mac| mac != cfg!(target_os = "macos"))
     }
 
     fn vdisp_pref_path(&self) -> PathBuf { self.prefs.with_file_name("vdisplay-view.txt") }
@@ -445,7 +476,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
     let remembered = format_remembered_vdisplays(&p.remembered_vdisplays);
     let dpi = serde_json::to_string(&p.monitor_dpi).expect("string keys and integer values");
     format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}\t{}",
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}\t{}\t{}\t{}",
         p.has_auto as u8,
         p.auto_mode as u8,
         p.custom_w,
@@ -456,6 +487,8 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
         p.remember_vdisplays as u8,
         p.remember_monitor_dpi as u8,
         p.privacy_overlay as u8,
+        p.invert_scroll as u8,
+        match p.swap_ctrl_cmd { Some(true) => "1", Some(false) => "0", None => "" },
     )
 }
 
@@ -484,6 +517,8 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             monitor_dpi: f.get(11).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
             remember_monitor_dpi: f.get(12).is_some_and(|s| *s == "1"),
             privacy_overlay: f.get(13).is_none_or(|s| *s != "0"),
+            invert_scroll: f.get(14) == Some(&"1"),
+            swap_ctrl_cmd: match f.get(15) { Some(&"1") => Some(true), Some(&"0") => Some(false), _ => None },
         },
     ))
 }
@@ -661,28 +696,31 @@ pub fn follow_shared(device: String) {
 }
 
 pub fn follow_shared_for(session: std::sync::Arc<QualitySession>) {
-    if !session.saves_prefs() {
-        return;
-    }
+    let Some(device) = session.device_id() else { return };
+    let watch_quality = session.state.lock().unwrap().as_ref().is_some_and(|s| s.save);
     let prefs = session.prefs.clone();
     let vdisp_prefs = session.vdisp_pref_path();
     let session = std::sync::Arc::downgrade(&session);
     if let Err(e) = std::thread::Builder::new().name("follow-picture".into()).spawn(crate::session_log::log_worker(move || {
-        let mut seen = stamp(&prefs);
+        let mut seen = watch_quality.then(|| stamp(&prefs));
         let mut vdisp_seen = stamp(&vdisp_prefs);
+        // Catch a sibling save between session startup and the first stamp.
+        if let Some(session) = session.upgrade() { session.reload_display_pref(&device); }
         loop {
             std::thread::sleep(std::time::Duration::from_millis(1200));
             let Some(session) = session.upgrade() else { break };
             let mut changed = false;
-            let now = stamp(&prefs);
-            if now != seen {
-                seen = now;
-                if session.reload() { changed = true; }
+            if let Some(prev) = &mut seen {
+                let now = stamp(&prefs);
+                if now != *prev {
+                    *prev = now;
+                    if session.reload() { changed = true; }
+                }
             }
             let vdisp_now = stamp(&vdisp_prefs);
             if vdisp_now != vdisp_seen {
                 vdisp_seen = vdisp_now;
-                session.invalidate_display_pref();
+                session.reload_display_pref(&device);
                 changed = true;
             }
             if changed { session.refresh(); }
@@ -719,7 +757,11 @@ impl QualitySession {
     }
 
     pub(crate) fn at(prefs: PathBuf, device: &str, fps: Option<u8>, mbps: Option<f64>) -> std::sync::Arc<Self> {
-        let session = std::sync::Arc::new(Self::empty_at(prefs));
+        Self::at_with_default(prefs, device, fps, mbps, !cfg!(target_os = "macos"))
+    }
+
+    fn at_with_default(prefs: PathBuf, device: &str, fps: Option<u8>, mbps: Option<f64>, default_swap: bool) -> Arc<Self> {
+        let session = Arc::new(Self::empty_at(prefs, default_swap));
         let mut choice = load(&session.prefs, device).unwrap_or_default();
         let save = fps.is_none() && mbps.is_none();
         if let Some(f) = fps {
@@ -732,6 +774,7 @@ impl QualitySession {
         log!("picture: {choice:?} on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
         *session.state.lock().unwrap() =
             Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None });
+        session.reload_display_pref(device);
         session
     }
 
@@ -926,11 +969,11 @@ impl QualitySession {
 
         let mut g = self.state.lock().unwrap();
         let Some(s) = g.as_mut() else { return false };
-        let want = load(&self.prefs, &s.device).unwrap_or_default();
         // The command line said what this window shows: it is not in the file.
         if !s.save {
             return false;
         }
+        let want = load(&self.prefs, &s.device).unwrap_or_default();
         if !takes(&s.choice, &want) {
             return false;
         }
@@ -946,6 +989,7 @@ impl QualitySession {
     /// The host said what it streams now (`Msg::Info`).
     pub fn set_streaming(&self, size: (u32, u32), streaming: Streaming) {
         if let Some(s) = self.state.lock().unwrap().as_mut() {
+            self.host_platform.store(if streaming.host_mac { 2 } else { 1 }, Ordering::Relaxed);
             s.streaming = Some((size, streaming));
         }
         self.refresh();
@@ -958,7 +1002,11 @@ impl QualitySession {
 
     /// The host is a Mac (it said so in `Msg::Info`).
     pub fn host_mac(&self) -> bool {
-        self.streaming().is_some_and(|(_, s)| s.host_mac)
+        self.host_mac_state() == Some(true)
+    }
+
+    pub fn host_mac_state(&self) -> Option<bool> {
+        match self.host_platform.load(Ordering::Relaxed) { 0 => None, value => Some(value == 2) }
     }
 
     /// Frames come no faster than the screen the session window is on shows
@@ -1026,6 +1074,67 @@ mod tests {
         // Cap at MAX_REMEMBERED_VDISPLAYS and skip malformed entries.
         let raw = "1920x1080@60:100,bad,2560x1440@120:125,1280x720@60:100,3840x2160@60:200,1920x1080@144:100";
         assert_eq!(parse_remembered_vdisplays(raw).len(), crate::proto::MAX_REMEMBERED_VDISPLAYS);
+    }
+
+    #[test]
+    fn input_preferences_roundtrip_as_two_trailing_columns() {
+        let legacy = "peer\t\t0\t1\t1920\t1080\t60\t0\t0\t0\t\t{}\t0\t1";
+        let p = parse_vdisp_pref_line(legacy).unwrap().1;
+        assert!(!p.invert_scroll);
+        assert_eq!(p.swap_ctrl_cmd, None);
+        for (swap, column) in [(None, ""), (Some(false), "0"), (Some(true), "1")] {
+            let pref = VdisplayPref { invert_scroll: true, swap_ctrl_cmd: swap, ..p.clone() };
+            let line = format_vdisp_pref_line("peer", &pref);
+            assert_eq!(line, format!("{legacy}\t1\t{column}"));
+            assert_eq!(parse_vdisp_pref_line(&line).unwrap().1, pref);
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "preview"))]
+    fn input_prefs_survive_cli_overrides_and_follow_sibling_writes() {
+        let dir = std::env::temp_dir().join(format!("rc-input-prefs-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("quality.txt");
+        let a = QualitySession::at_with_default(path.clone(), "a", Some(30), Some(5.0), true);
+        let flag = a.invert_scroll_flag();
+        let (tx, mut video) = tokio::sync::mpsc::unbounded_channel();
+        a.connect(tx);
+        assert_eq!(a.host_mac_state(), None);
+        assert!(!a.show_swap_ctrl_cmd());
+        for mac in [true, false] {
+            a.set_streaming((800, 600), Streaming { host_mac: mac, ..Default::default() });
+            assert_eq!((a.host_mac_state(), a.host_mac()), (Some(mac), mac));
+            assert_eq!(a.show_swap_ctrl_cmd(), mac != cfg!(target_os = "macos"));
+        }
+        assert!(a.effective_swap_ctrl_cmd());
+        assert!(a.set_invert_scroll(true));
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(a.set_swap_ctrl_cmd(false));
+        let b = QualitySession::at_with_default(path.clone(), "b", None, None, false);
+        assert!(!b.invert_scroll() && !b.effective_swap_ctrl_cmd());
+        let sibling = QualitySession::at_with_default(path, "a", None, None, true);
+        assert!(sibling.invert_scroll() && !sibling.effective_swap_ctrl_cmd());
+        sibling.update_display_pref(|p| p.custom_w = 2560);
+        let saved = read_vdisp_pref(&a.vdisp_pref_path(), "a");
+        assert_eq!((saved.custom_w, saved.invert_scroll, saved.swap_ctrl_cmd), (2560, true, Some(false)));
+        follow_shared_for(a.clone());
+        assert!(sibling.set_invert_scroll(false) && sibling.set_swap_ctrl_cmd(true));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while flag.load(Ordering::Relaxed) || !a.effective_swap_ctrl_cmd() {
+            assert!(std::time::Instant::now() < deadline, "sibling changes did not reach CLI session");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!((a.choice().fps, a.choice().mbps), (30, 5));
+        assert!(video.try_recv().is_err(), "input changes must not renegotiate video");
+        assert!(!dir.join("devices.txt").exists() && !dir.join("settings.txt").exists());
+        drop(a); // Release the watched session before exercising failed writes.
+        std::fs::write(sibling.vdisp_pref_path(), [0xff]).unwrap();
+        assert!(!sibling.set_invert_scroll(true) && !sibling.set_swap_ctrl_cmd(false));
+        assert!(!sibling.invert_scroll() && sibling.effective_swap_ctrl_cmd());
+        assert_eq!(std::fs::read(sibling.vdisp_pref_path()).unwrap(), [0xff]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

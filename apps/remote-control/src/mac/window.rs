@@ -24,7 +24,7 @@ use crate::{
 };
 
 #[allow(unused_imports)]
-pub use crate::macviewer::{Handle, close, create, fullscreen, initial_client_size, picture, refresh_chrome, run_loop, toggle_fullscreen};
+pub use crate::macviewer::{Handle, close, create, fullscreen, initial_client_size, picture, refresh_chrome, release_all as release_remote_keys, run_loop, toggle_fullscreen};
 
 pub struct WindowState {
     pub ctrl: CtrlTx,
@@ -711,17 +711,13 @@ mod unlock_dialog_tests {
 
 /// Ctrl+Alt+Del on the host.
 pub fn send_sas() {
-    send_input(Msg::ReleaseAll);
+    release_remote_keys();
     send_ctrl(Msg::SendSas);
 }
 
 pub fn disconnect() {
-    send_input(Msg::ReleaseAll);
+    release_remote_keys();
     close();
-}
-
-pub fn release_remote_keys() {
-    send_input(Msg::ReleaseAll);
 }
 
 pub fn release_mouse_capture() {
@@ -1043,14 +1039,11 @@ pub fn toggle_remember_vdisplays() -> bool {
 
 // ---- lock keys sync (Caps Lock)
 
-static LOCK_KEYS: AtomicBool = AtomicBool::new(false);
-
 pub fn lock_keys_enabled() -> bool {
-    LOCK_KEYS.load(Ordering::Acquire)
+    crate::view::local().lock_keys_supported.load(Ordering::Acquire) & 1 != 0
 }
 
 pub fn enable_lock_keys(enabled: bool) {
-    LOCK_KEYS.store(enabled, Ordering::Release);
     if enabled {
         crate::macviewer::sync_lock_keys_soon();
     }
@@ -1058,7 +1051,7 @@ pub fn enable_lock_keys(enabled: bool) {
 
 pub(crate) fn sync_lock_keys_mask(caps_on: bool) {
     if lock_keys_enabled() && input() {
-        send_input(Msg::LockKeys { mask: u8::from(caps_on) });
+        send_input(Msg::LockKeys { valid: 1, mask: u8::from(caps_on) });
     }
 }
 

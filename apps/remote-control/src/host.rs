@@ -1003,8 +1003,8 @@ async fn stream(
     }
     // Send initial virtual display driver status right away so the viewer knows whether
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
-    let lock_keys = !read_only && hello.caps & crate::proto::CAN_LOCK_KEYS != 0;
-    if lock_keys { let _ = wtx.send(Msg::LockKeysReady); }
+    let lock_keys = if !read_only && hello.caps & crate::proto::CAN_LOCK_KEYS != 0 { Injector::lock_keys_supported() } else { 0 };
+    if lock_keys != 0 { let _ = wtx.send(Msg::LockKeysReady { supported: lock_keys }); }
     if let Some(state) = init_driver_state { let _ = wtx.send(driver_status_msg(state)); }
     else if let Some(vd) = vdisplay.clone() {
         let wtx = wtx.clone();
@@ -1677,7 +1677,7 @@ enum InjectCmd {
     Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
     Wheel { display: DisplayRect, delta: i16, horizontal: bool },
     Key { display: DisplayRect, scan: u16, down: bool },
-    LockKeys(u8),
+    LockKeys { valid: u8, mask: u8 },
     Text { display: DisplayRect, text: String },
     FocusWindow {
         hwnd: u64,
@@ -2220,7 +2220,7 @@ async fn control_loop(
     allow_privacy: bool,
     can_unlock: bool,
     read_only: bool,
-    lock_keys: bool,
+    lock_keys: u8,
     want_windows: bool,
     supports_vdisplay_memory: bool,
     gamepad_install_seen: &Arc<AtomicBool>,
@@ -2387,7 +2387,7 @@ async fn control_loop(
                     inj.set_display(display);
                     inj.wheel(delta, horizontal);
                 }
-                InjectCmd::LockKeys(mask) => inj.sync_lock_keys(mask),
+                InjectCmd::LockKeys { valid, mask } => inj.sync_lock_keys(valid, mask),
                 InjectCmd::Key { display, scan, down } => {
                     inj.set_display(display);
                     inj.key(scan, down);
@@ -2615,9 +2615,10 @@ async fn control_loop(
                     let _ = send_input(InjectCmd::Wheel { display, delta, horizontal });
                 }
             }
-            Msg::LockKeys { mask } if lock_keys && mask & !7 == 0 => {
+            Msg::LockKeys { valid, mask } if valid & lock_keys != 0 => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
-                    let _ = send_input(InjectCmd::LockKeys(mask));
+                    let valid = valid & lock_keys;
+                    let _ = send_input(InjectCmd::LockKeys { valid, mask: mask & valid });
                 }
             }
             Msg::Key { scan, down } => {

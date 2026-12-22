@@ -64,6 +64,7 @@ const MOD_SETTLE: Duration = Duration::from_millis(30);
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceCreate(state: i32) -> CGEventSourceRef;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventSourceSetLocalEventsSuppressionInterval(src: CGEventSourceRef, seconds: f64);
     fn CGEventSourceSetUserData(src: CGEventSourceRef, data: i64);
     fn CGEventCreate(src: CGEventSourceRef) -> CGEventRef;
@@ -77,8 +78,21 @@ unsafe extern "C" {
     fn CGEventSetDoubleValueField(e: CGEventRef, field: u32, v: f64);
     fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
     fn CGEventPost(tap: u32, e: CGEventRef);
-    fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGCursorIsVisible() -> u32;
+}
+
+const HID_PARAM_CONNECT: u32 = 1;
+const HID_CAPS_LOCK: i32 = 1;
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+    fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> u32;
+    fn IOServiceOpen(service: u32, task: u32, kind: u32, connection: *mut u32) -> i32;
+    fn IOObjectRelease(object: u32) -> i32;
+    fn IOServiceClose(connection: u32) -> i32;
+    fn IOHIDGetModifierLockState(connection: u32, selector: i32, state: *mut bool) -> i32;
+    fn IOHIDSetModifierLockState(connection: u32, selector: i32, state: bool) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -352,6 +366,10 @@ fn modifier_of(mac_key: u16) -> Option<Mod> {
         0x37 | 0x36 => Some(Mod::Command),
         _ => None,
     }
+}
+
+fn keyboard_flags(event: u64, hid: u64, held: u64, mac: u16) -> u64 {
+    (event & !(MODIFIER_FLAGS | FLAG_ALPHA_SHIFT)) | (hid & FLAG_ALPHA_SHIFT) | held | key_flags(mac)
 }
 
 /// Keys that macOS flags as keypad or function keys (arrows need both).
@@ -630,19 +648,32 @@ impl Injector {
                 std::thread::sleep(wait);
             }
         }
+        let was_down = self.keys.contains(&mac);
         if down {
-            if !self.keys.contains(&mac) {
+            if !was_down {
                 self.keys.push(mac);
             }
         } else {
             self.keys.retain(|&k| k != mac);
         }
+        // Raw Caps Lock CGEvents do not toggle macOS HID lock state; toggle via IOKit on fresh press.
+        if mac == 0x39 && with_hid_connection(|conn| {
+            let mut current = false;
+            let ok = unsafe { IOHIDGetModifierLockState(conn, HID_CAPS_LOCK, &mut current) == 0 };
+            if ok && down && !was_down {
+                unsafe { IOHIDSetModifierLockState(conn, HID_CAPS_LOCK, !current) };
+            }
+            ok
+        }) == Some(true)
+        {
+            return;
+        }
         // A modifier's event is a "flags changed" one; its flags say which are held after it.
         let e = unsafe { CGEventCreateKeyboardEvent(self.src, mac, down) };
         if !e.is_null() {
             unsafe {
-                let other = CGEventGetFlags(e) & !MODIFIER_FLAGS;
-                CGEventSetFlags(e, other | self.flags() | key_flags(mac));
+                let hid = CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID);
+                CGEventSetFlags(e, keyboard_flags(CGEventGetFlags(e), hid, self.flags(), mac));
             }
         }
         post(e);
@@ -711,20 +742,41 @@ impl Injector {
 
     pub fn touch(&mut self, _frame: &crate::proto::TouchFrame, _ready: &impl Fn(Rect) -> Option<&'static str>) {}
 
-    /// Sync Caps Lock state (bit 0); macOS has no Num or Scroll Lock to line up.
-    pub fn sync_lock_keys(&mut self, target: u8) {
-        if !crate::macsys::can_post_events() {
-            return;
-        }
-        let want_caps = target & 1 != 0;
-        let current_caps = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID) } & FLAG_ALPHA_SHIFT != 0;
-        if want_caps == current_caps {
-            return;
-        }
-        for down in [true, false] {
-            let e = unsafe { CGEventCreateKeyboardEvent(self.src, 0x39, down) };
-            post(e);
-        }
+    /// Only Caps Lock has a corresponding Mac lock state, and only when an HID keyboard service is writable.
+    pub fn lock_keys_supported() -> u8 {
+        let supported = with_hid_connection(|conn| {
+            let mut current = false;
+            unsafe { IOHIDGetModifierLockState(conn, HID_CAPS_LOCK, &mut current) == 0 }
+        }) == Some(true);
+        u8::from(supported)
+    }
+
+    pub fn sync_lock_keys(&mut self, valid: u8, mask: u8) {
+        if valid & 1 == 0 || !crate::macsys::can_post_events() { return; }
+        let desired = mask & 1 != 0;
+        with_hid_connection(|connection| unsafe {
+            let mut current = false;
+            if IOHIDGetModifierLockState(connection, HID_CAPS_LOCK, &mut current) == 0 && current != desired {
+                IOHIDSetModifierLockState(connection, HID_CAPS_LOCK, desired);
+            }
+        });
+    }
+}
+
+fn with_hid_connection<R>(f: impl FnOnce(u32) -> R) -> Option<R> {
+    unsafe {
+        let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
+        if matching.is_null() { return None; }
+        let service = IOServiceGetMatchingService(0, matching); // consumes the dictionary
+        if service == 0 { return None; }
+        let mut connection = 0;
+        #[allow(deprecated)] // libc exposes the Mach task port without another dependency.
+        let opened = IOServiceOpen(service, libc::mach_task_self(), HID_PARAM_CONNECT, &mut connection);
+        IOObjectRelease(service);
+        if opened != 0 { return None; }
+        let out = f(connection);
+        IOServiceClose(connection);
+        Some(out)
     }
 }
 
@@ -831,6 +883,14 @@ mod tests {
         assert_eq!(vertical.pixels(1, start + Duration::from_millis(300)), 1);
         assert_eq!(horizontal.pixels(-1, start + Duration::from_millis(301)), 0);
         assert_eq!(horizontal.pixels(-2, start + Duration::from_millis(302)), -1);
+    }
+
+    #[test]
+    fn keyboard_flags_use_only_live_caps_and_remote_modifiers() {
+        let unrelated = 1u64 << 32;
+        assert_eq!(keyboard_flags(unrelated | FLAG_SHIFT, FLAG_ALPHA_SHIFT | FLAG_CONTROL, FLAG_COMMAND, 0x00),
+            unrelated | FLAG_ALPHA_SHIFT | FLAG_COMMAND);
+        assert_eq!(keyboard_flags(FLAG_ALPHA_SHIFT, 0, 0, 0x7B), FLAG_NUMERIC_PAD | FLAG_SECONDARY_FN);
     }
 
     #[test]

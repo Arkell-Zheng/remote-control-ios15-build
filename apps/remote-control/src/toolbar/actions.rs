@@ -613,26 +613,29 @@ fn submit_mon_create(st: &mut State) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum MonEffect { Refresh, Unchanged, Select(usize) }
+
 /// Selecting a display can synchronously re-enter the toolbar. Return its index to the caller.
-pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize> {
+pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
     match action {
         MonAction::SetMonitorDpi(id, dpi) => window::set_monitor_dpi(id, dpi),
         MonAction::ToggleRememberMonitorDpi => {
             if !window::input() {
-                return None;
+                return MonEffect::Refresh;
             }
             window::toggle_remember_monitor_dpi();
         }
         MonAction::SelectMonitor(idx, id) => {
             let (_, list) = window::monitors_list();
-            let index = resolve_monitor_row(&list, idx, &id)?;
+            let Some(index) = resolve_monitor_row(&list, idx, &id) else { return MonEffect::Refresh };
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_hover_since = None;
             st.mon_pressed = None;
-            return Some(index);
+            return MonEffect::Select(index);
         }
         MonAction::Detach(id, label, private) => {
             crate::view::detach_display(id, label, private);
@@ -646,11 +649,11 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
         }
         MonAction::CloseVirtual(id) => {
             if st.mon_closing.contains(&id) {
-                return None;
+                return MonEffect::Refresh;
             }
             let (_, list) = window::monitors_list();
             if list.iter().any(|m| m.id == id && (m.protected || m.kind == VDISP_KIND_PERSISTENT)) {
-                return None;
+                return MonEffect::Refresh;
             }
             window::clear_vdisplay_error();
             if window::try_send_ctrl(Msg::VirtualDisplayClose { id: id.clone() }) {
@@ -700,7 +703,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
         }
         MonAction::InstallDriver => {
             if quality::host_mac() {
-                return None;
+                return MonEffect::Refresh;
             }
             window::clear_vdisplay_error();
             window::send_ctrl(Msg::VirtualDisplayDriverInstall);
@@ -711,33 +714,33 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
         }
         MonAction::TogglePrivacy => {
             if !window::privacy_allowed() {
-                return None;
+                return MonEffect::Refresh;
             }
             window::clear_vdisplay_error();
             window::request_privacy_screen(!window::privacy_screen());
         }
         MonAction::ToggleAutoPrivacy => {
             if !window::privacy_allowed() {
-                return None;
+                return MonEffect::Refresh;
             }
             quality::current().toggle_auto_privacy();
         }
         MonAction::ToggleLockOnDisconnect => {
             if !window::privacy_allowed() || window::privacy_screen() {
-                return None;
+                return MonEffect::Refresh;
             }
             let on = quality::current().toggle_lock_on_disconnect();
             window::send_ctrl(Msg::SetLockOnDisconnect { on });
         }
         MonAction::SetPrivacyMode(overlay) => {
             if window::privacy_screen() {
-                return None;
+                return MonEffect::Refresh;
             }
             quality::current().set_privacy_overlay(overlay);
         }
         MonAction::ToggleRememberVdisplays => {
             if !window::input() || window::detached() {
-                return None;
+                return MonEffect::Refresh;
             }
             window::toggle_remember_vdisplays();
         }
@@ -752,6 +755,15 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_pressed = None;
+        }
+        MonAction::ToggleInvertScroll | MonAction::ToggleSwapCtrlCmd => {
+            let quality = crate::quality::current();
+            let saved = window::input() && if action == MonAction::ToggleInvertScroll {
+                quality.set_invert_scroll(!quality.invert_scroll())
+            } else {
+                quality.show_swap_ctrl_cmd() && quality.set_swap_ctrl_cmd(!quality.effective_swap_ctrl_cmd())
+            };
+            if !saved { return MonEffect::Unchanged; }
         }
         MonAction::MoreGameMouse => {
             st.more_menu = false;
@@ -819,7 +831,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             }
         }
     }
-    None
+    MonEffect::Refresh
 }
 
 fn start_animation(hwnd: HWND, st: &mut State) {
@@ -1449,13 +1461,15 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     c.choose();
                     changed();
                 } else if let Some(action) = mon {
-                    if let Some(index) = with(|s| run_mon_action(s, action)).flatten() {
-                        window::select_monitor_index(index);
-                        if !window::detached() {
-                            window::request_remote_windows(false);
+                    match with(|s| run_mon_action(s, action)) {
+                        Some(MonEffect::Select(index)) => {
+                            window::select_monitor_index(index);
+                            if !window::detached() { window::request_remote_windows(false); }
+                            changed();
                         }
+                        Some(MonEffect::Refresh) => changed(),
+                        _ => { let _ = InvalidateRect(Some(hwnd), None, false); }
                     }
-                    changed();
                 } else {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     let _ = UpdateWindow(hwnd);

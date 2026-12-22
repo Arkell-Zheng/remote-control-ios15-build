@@ -403,6 +403,8 @@ pub(super) enum MonAction {
     SetPrivacyMode(bool),
     ToggleRememberVdisplays,
     MoreGameMouse,
+    ToggleInvertScroll,
+    ToggleSwapCtrlCmd,
     MoreSendSas,
     MoreUnlock,
     MoreTerminal,
@@ -493,6 +495,8 @@ pub(super) struct Look {
     pub(super) audio_mute_host: bool,
     /// The host is a Mac: its own menus (`mac_host`).
     pub(super) host_mac: bool,
+    pub(super) invert_scroll: bool,
+    pub(super) swap_ctrl_cmd: bool,
 }
 
 /// Lightweight snapshot for caption/bar repaints and non-popup ticks:
@@ -537,7 +541,9 @@ pub(super) fn look_bar() -> Look {
         no_display: window::no_display(),
         audio_enabled: audio.viewer_enabled(),
         audio_mute_host: audio.host_muted(),
-        host_mac: quality.host_mac(),
+        host_mac: quality.show_swap_ctrl_cmd(),
+        invert_scroll: quality.invert_scroll(),
+        swap_ctrl_cmd: quality.effective_swap_ctrl_cmd(),
     }
 }
 
@@ -583,7 +589,9 @@ pub(super) fn look() -> Look {
         no_display: window::no_display(),
         audio_enabled: audio.viewer_enabled(),
         audio_mute_host: audio.host_muted(),
-        host_mac: quality.host_mac(),
+        host_mac: quality.show_swap_ctrl_cmd(),
+        invert_scroll: quality.invert_scroll(),
+        swap_ctrl_cmd: quality.effective_swap_ctrl_cmd(),
     }
 }
 

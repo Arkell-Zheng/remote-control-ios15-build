@@ -487,7 +487,12 @@ impl Encoder {
             );
         }
         let fps = if codec == Codec::H264 {
-            fps.min(h264_max_fps(width, height))
+            let cap = if hw_only {
+                h264_max_fps(width, height)
+            } else {
+                h264_max_fps(width, height).min(60)
+            };
+            fps.min(cap)
         } else {
             fps
         }
@@ -546,7 +551,7 @@ impl Encoder {
             set_property!(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
             set_property!(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
             set_property!(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
-            if e.fps > 60 || yuv444 {
+            if (hw_only && e.fps > 60) || yuv444 {
                 set_property!(session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, cf_bool(true));
             }
         }
@@ -600,7 +605,12 @@ impl Encoder {
 
     pub fn set_fps(&mut self, fps: u32) -> u32 {
         let clamped = if self.format == Codec::H264 {
-            fps.min(h264_max_fps(self.width, self.height))
+            let cap = if self.hardware {
+                h264_max_fps(self.width, self.height)
+            } else {
+                h264_max_fps(self.width, self.height).min(60)
+            };
+            fps.min(cap)
         } else {
             fps
         }
@@ -674,7 +684,10 @@ impl Encoder {
             self.sink.inner.finish(id, Out::Dropped);
         } else if self.flush_each_frame {
             // Software VideoToolbox refuses MaxFrameDelayCount=0 and otherwise buffers frame 1 indefinitely.
-            let _ = unsafe { VTCompressionSessionCompleteFrames(self.session, pts) };
+            let flush_st = unsafe { VTCompressionSessionCompleteFrames(self.session, pts) };
+            if flush_st != 0 {
+                log!("VideoToolbox: CompleteFrames frame {id} failed (OSStatus {flush_st})");
+            }
         }
         match self.sink.inner.wait(id, t0, timeout) {
             Some(Out::Frame(e)) => {

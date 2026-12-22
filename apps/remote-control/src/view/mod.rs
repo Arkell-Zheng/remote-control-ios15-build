@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Once,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -224,16 +224,25 @@ pub struct CtrlTx {
     tx: mpsc::UnboundedSender<StampedMsg>,
     epoch: Instant,
     key_stream: Arc<Mutex<Option<KeyframeStream>>>,
+    invert_scroll: Arc<AtomicBool>,
 }
 
 impl CtrlTx {
+    #[cfg(test)]
     pub fn new(tx: mpsc::UnboundedSender<StampedMsg>, epoch: Instant) -> Self {
-        Self { tx, epoch, key_stream: Arc::default() }
+        Self::with_scroll(tx, epoch, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn with_scroll(tx: mpsc::UnboundedSender<StampedMsg>, epoch: Instant, invert_scroll: Arc<AtomicBool>) -> Self {
+        Self { tx, epoch, key_stream: Arc::default(), invert_scroll }
     }
 
     pub fn elapsed_ms(&self) -> u64 { self.epoch.elapsed().as_millis() as u64 }
 
-    pub fn send(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
+    pub fn send(&self, mut msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
+        if let Msg::Wheel { delta, .. } = &mut msg && self.invert_scroll.load(Ordering::Relaxed) {
+            *delta = delta.saturating_neg();
+        }
         let tick_ms = is_input_msg(&msg).then(|| self.epoch.elapsed().as_millis() as u32);
         self.enqueue(StampedMsg { msg, tick_ms })
     }
@@ -618,6 +627,7 @@ pub(crate) struct ViewLocal {
     opening: Mutex<Vec<String>>,
     popouts: AtomicBool,
     pub(crate) private_switch: AtomicBool,
+    pub(crate) lock_keys_supported: AtomicU8,
     child_grant: Mutex<Option<String>>,
     private_epoch: AtomicU64,
     picture_epoch: AtomicU64,
@@ -1028,6 +1038,8 @@ pub fn run(a: ViewArgs) -> Result<()> {
     crate::macviewer::init_keys(&key);
     #[cfg(windows)]
     window::init_hotkeys(&key);
+    #[cfg(not(windows))]
+    crate::quality::start(&a.id.to_string(), a.fps, a.mbps, !cfg!(target_os = "macos") || prefs.cmd_as_ctrl);
     let r = run_inner(&a);
     if let Err(e) = &r {
         println!("@status failed\t{e:#}");
@@ -1044,7 +1056,8 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     window::set_preview_mode();
 
     let (stamped_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StampedMsg>();
-    let ctrl_tx = CtrlTx::new(stamped_tx, Instant::now());
+    crate::quality::start("preview-device", None, None, !cfg!(target_os = "macos"));
+    let ctrl_tx = CtrlTx::with_scroll(stamped_tx, Instant::now(), crate::quality::current().invert_scroll_flag());
     let plain_ctrl = ctrl_tx.clone();
     let (plain_tx, mut plain_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
     std::thread::Builder::new().name("preview-plain-fwd".into()).spawn(crate::session_log::worker(move || {
@@ -1055,7 +1068,6 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
         }
     }))?;
     let state = window::WindowState::new(ctrl_tx, (1920, 1080), true, false);
-    crate::quality::start("preview-device", None, None);
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
@@ -1443,6 +1455,29 @@ mod tests {
         last = None;
         ctrl.request_key(stream, &mut last, t);
         assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
+    }
+
+    #[test]
+    fn scroll_inversion_is_live_shared_stamped_and_wheel_only() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let origin = Instant::now() - Duration::from_millis(25);
+        let flag = Arc::new(AtomicBool::new(false));
+        let early = CtrlTx::with_scroll(tx.clone(), origin, flag.clone());
+        let connected = CtrlTx::with_scroll(tx, origin, flag.clone());
+        early.send(Msg::Wheel { delta: -120, horizontal: true }).unwrap();
+        let p = rx.try_recv().unwrap();
+        assert_eq!(p.msg, Msg::Wheel { delta: -120, horizontal: true });
+        assert!(p.tick_ms.unwrap() >= 25);
+        flag.store(true, Ordering::Relaxed);
+        for (ctrl, delta, horizontal, expected) in [(&early, -120, true, 120), (&connected, i16::MIN, false, i16::MAX)] {
+            ctrl.send(Msg::Wheel { delta, horizontal }).unwrap();
+            let p = rx.try_recv().unwrap();
+            assert_eq!(p.msg, Msg::Wheel { delta: expected, horizontal });
+            assert!(p.tick_ms.unwrap() >= 25);
+        }
+        let key = Msg::Key { scan: 0x1D, down: true };
+        connected.send(key.clone()).unwrap();
+        assert_eq!(rx.try_recv().unwrap().msg, key);
     }
 
     #[cfg(windows)]
