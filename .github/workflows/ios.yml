@@ -131,10 +131,9 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Install protobuf compiler for EasyTier
-        run: |
-          command -v protoc >/dev/null || brew install protobuf
-          protoc --version
+      - name: Install pinned protobuf compiler for EasyTier
+        timeout-minutes: 8
+        run: bash apps/rc-ios/scripts/install-protoc-ci.sh
 
       - name: Checkout EasyTier core
         uses: actions/checkout@v4
