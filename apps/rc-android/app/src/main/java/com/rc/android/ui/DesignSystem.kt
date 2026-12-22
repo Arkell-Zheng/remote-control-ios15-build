@@ -101,11 +101,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 
-private val FrostedDarkGlassFill = Brush.verticalGradient(listOf(Color(0x9E383A46), Color(0x8F1A1B22)))
-private val FrostedLightGlassFill = Brush.verticalGradient(listOf(Color(0xD6FFFFFF), Color(0xA3FFFFFF)))
-private val OverlayDarkGlassFill = Brush.verticalGradient(listOf(Color(0xB82E303A), Color(0xAD16171E)))
-private val PlainDarkGlassFill = Brush.verticalGradient(listOf(Color(0xC42E303A), Color(0xB5181921)))
-private val PlainLightGlassFill = Brush.verticalGradient(listOf(Color(0xDBFFFFFF), Color(0xC2F4F6FA)))
+private val FrostedDarkGlassColors = Color(0x9E383A46) to Color(0x8F1A1B22)
+private val FrostedLightGlassColors = Color(0xD6FFFFFF) to Color(0xA3FFFFFF)
+private val OverlayDarkGlassColors = Color(0xB82E303A) to Color(0xAD16171E)
+private val PlainDarkGlassColors = Color(0xC42E303A) to Color(0xB5181921)
+private val PlainLightGlassColors = Color(0xDBFFFFFF) to Color(0xC2F4F6FA)
+private val FrostedDarkGlassFill = Brush.verticalGradient(listOf(FrostedDarkGlassColors.first, FrostedDarkGlassColors.second))
+private val FrostedLightGlassFill = Brush.verticalGradient(listOf(FrostedLightGlassColors.first, FrostedLightGlassColors.second))
+private val OverlayDarkGlassFill = Brush.verticalGradient(listOf(OverlayDarkGlassColors.first, OverlayDarkGlassColors.second))
+private val PlainDarkGlassFill = Brush.verticalGradient(listOf(PlainDarkGlassColors.first, PlainDarkGlassColors.second))
+private val PlainLightGlassFill = Brush.verticalGradient(listOf(PlainLightGlassColors.first, PlainLightGlassColors.second))
 private val DarkGlassRim = Brush.linearGradient(
     0.0f to Color(0x6BFFFFFF),
     0.32f to Color(0x1AFFFFFF),
@@ -139,15 +144,36 @@ fun FloatingGlass(
     content: @Composable BoxScope.() -> Unit,
 ) {
     val c = RcThemeColors.current
+    val translucency = LocalGlassTranslucency.current
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
     val isDarkGlass = darkOverlay || c.isDark
     val frosted = backdrop != null && supportsBackdropBlur
-    val glassFill = when {
-        frosted && isDarkGlass -> FrostedDarkGlassFill
-        frosted -> FrostedLightGlassFill
-        darkOverlay -> OverlayDarkGlassFill
-        c.isDark -> PlainDarkGlassFill
-        else -> PlainLightGlassFill
+    val glassFill = remember(frosted, isDarkGlass, darkOverlay, c.isDark, translucency) {
+        if (translucency == com.rc.android.model.DEFAULT_GLASS_TRANSLUCENCY) {
+            when {
+                frosted && isDarkGlass -> FrostedDarkGlassFill
+                frosted -> FrostedLightGlassFill
+                darkOverlay -> OverlayDarkGlassFill
+                c.isDark -> PlainDarkGlassFill
+                else -> PlainLightGlassFill
+            }
+        } else {
+            val (top, bottom) = when {
+                frosted && isDarkGlass -> FrostedDarkGlassColors
+                frosted -> FrostedLightGlassColors
+                darkOverlay -> OverlayDarkGlassColors
+                c.isDark -> PlainDarkGlassColors
+                else -> PlainLightGlassColors
+            }
+            val minFactor = if (isDarkGlass) 0.48f else 0.45f
+            val maxFactor = if (isDarkGlass) 1.35f else 1.25f
+            Brush.verticalGradient(
+                listOf(
+                    top.withGlassTranslucency(translucency, minFactor = minFactor, maxFactor = maxFactor),
+                    bottom.withGlassTranslucency(translucency, minFactor = minFactor, maxFactor = maxFactor),
+                ),
+            )
+        }
     }
     val borderBrush = if (isDarkGlass) DarkGlassRim else LightGlassRim
     val shadowAmbient = if (isDarkGlass) Color(0x9E000000) else Color(0x3319243E)

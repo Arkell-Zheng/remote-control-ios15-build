@@ -69,6 +69,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,6 +112,7 @@ import com.rc.android.state.EASYTIER_PUBLIC_PEERS
 import com.rc.android.state.UnlockVaultMeta
 import com.rc.android.update.UpdatePhase
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 private const val EASYTIER_PLUGIN_REPO_URL = "https://github.com/Peteroooooooo/rc-easytier-plugin"
 
@@ -140,6 +142,8 @@ fun SettingsScreen(
     onSetName: (String) -> Unit,
     themeMode: ThemeMode,
     onSetThemeMode: (ThemeMode) -> Unit,
+    glassTranslucency: Int,
+    onSetGlassTranslucency: (Int, Boolean) -> Unit,
     appLanguage: AppLanguage,
     onSetAppLanguage: (AppLanguage) -> Unit,
     easyTier: EasyTierState,
@@ -225,6 +229,12 @@ fun SettingsScreen(
                             selected = themeMode,
                             compact = isCompact,
                             onSelect = onSetThemeMode,
+                        )
+                        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+                        GlassTranslucencyRow(
+                            title = s.glassTranslucencyTitle,
+                            value = glassTranslucency,
+                            onChange = onSetGlassTranslucency,
                         )
                         HairlineDivider(modifier = Modifier.padding(start = 16.dp))
                         SegmentedSettingRow(
@@ -760,6 +770,68 @@ private fun DeviceIdRow(localDeviceId: String) {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun GlassTranslucencyRow(
+    title: String,
+    value: Int,
+    onChange: (Int, Boolean) -> Unit,
+) {
+    val c = RcThemeColors.current
+    val currentOnChange by rememberUpdatedState(onChange)
+    var dragging by remember { mutableStateOf(false) }
+    val clamped = value.coerceIn(0, 100)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = title,
+                color = c.label,
+                style = settingsTextStyle(
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "$clamped%",
+                color = c.label2,
+                style = settingsTextStyle(fontSize = 13.5.sp).copy(fontFeatureSettings = "tnum"),
+                textAlign = TextAlign.End,
+                maxLines = 1,
+            )
+        }
+        P2Slider(
+            fraction = clamped / 100f,
+            dragging = dragging,
+            accentColor = c.accent,
+            trackColor = c.segTrack,
+            onDragStart = { frac ->
+                dragging = true
+                currentOnChange((frac * 100f).roundToInt().coerceIn(0, 100), false)
+            },
+            onDragMove = { frac, _ ->
+                currentOnChange((frac * 100f).roundToInt().coerceIn(0, 100), false)
+            },
+            onDragEnd = { frac ->
+                dragging = false
+                currentOnChange((frac * 100f).roundToInt().coerceIn(0, 100), true)
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 

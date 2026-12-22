@@ -10,7 +10,9 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import com.rc.android.model.DEFAULT_GLASS_TRANSLUCENCY
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -318,13 +320,45 @@ private val RcTypography = Typography(
     ),
 )
 
+private fun RcColorPalette.withGlassTranslucency(translucency: Int): RcColorPalette {
+    val t = translucency.coerceIn(0, 100)
+    if (t == DEFAULT_GLASS_TRANSLUCENCY) return this
+    return if (isDark) {
+        copy(
+            // White-tint surfaces on obsidian stay subtle so light text keeps high contrast.
+            bgGrouped = bgGrouped.withGlassTranslucency(t, maxAlpha = 0.22f, minFactor = 0.45f, maxFactor = 1.65f),
+            bgGroupedMuted = bgGroupedMuted.withGlassTranslucency(t, maxAlpha = 0.12f, minFactor = 0.45f, maxFactor = 1.65f),
+            navBtnBg = navBtnBg.withGlassTranslucency(t, maxAlpha = 0.24f, minFactor = 0.45f, maxFactor = 1.65f),
+            navStuck = navStuck.withGlassTranslucency(t),
+            dockBg = dockBg.withGlassTranslucency(t),
+            sheetBg = sheetBg.withGlassTranslucency(t),
+            popBg = popBg.withGlassTranslucency(t),
+        )
+    } else {
+        copy(
+            bgGrouped = bgGrouped.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.45f, maxFactor = 1.25f),
+            bgGroupedMuted = bgGroupedMuted.withGlassTranslucency(t, maxAlpha = 0.72f, minFactor = 0.45f, maxFactor = 1.30f),
+            navBtnBg = navBtnBg.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.45f, maxFactor = 1.25f),
+            navStuck = navStuck.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.45f, maxFactor = 1.25f),
+            dockBg = dockBg.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.45f, maxFactor = 1.25f),
+            sheetBg = sheetBg.withGlassTranslucency(t, maxAlpha = 0.98f, minFactor = 0.55f, maxFactor = 1.15f),
+            popBg = popBg.withGlassTranslucency(t, maxAlpha = 0.98f, minFactor = 0.55f, maxFactor = 1.15f),
+        )
+    }
+}
+
 @Composable
 fun RcTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    glassTranslucency: Int = DEFAULT_GLASS_TRANSLUCENCY,
     strings: RcStrings = ZhRcStrings,
     content: @Composable () -> Unit,
 ) {
-    val palette = if (darkTheme) DarkRcPalette else LightRcPalette
+    val clampedTranslucency = glassTranslucency.coerceIn(0, 100)
+    val basePalette = if (darkTheme) DarkRcPalette else LightRcPalette
+    val palette = remember(basePalette, clampedTranslucency) {
+        basePalette.withGlassTranslucency(clampedTranslucency)
+    }
     val colorScheme = if (darkTheme) {
         darkColorScheme(
             primary = palette.accent,
@@ -355,6 +389,7 @@ fun RcTheme(
 
     CompositionLocalProvider(
         LocalRcColors provides palette,
+        LocalGlassTranslucency provides clampedTranslucency,
         LocalRcStrings provides strings,
     ) {
         MaterialTheme(

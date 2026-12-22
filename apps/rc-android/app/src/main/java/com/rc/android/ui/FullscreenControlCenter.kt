@@ -2211,6 +2211,7 @@ internal fun P2Slider(
     onDragMove: (Float, Boolean) -> Unit,
     onDragEnd: (Float) -> Unit,
     modifier: Modifier = Modifier,
+    trackColor: Color = RcInk.fill,
 ) {
     val thumbSize = 17.dp
     val trackHeight = 4.dp
@@ -2307,7 +2308,7 @@ internal fun P2Slider(
         ) {
             val r = size.height / 2f
             drawRoundRect(
-                color = RcInk.fill,
+                color = trackColor,
                 cornerRadius = CornerRadius(r, r),
                 size = size,
             )

@@ -699,7 +699,7 @@ float4 ps_bg(BgVsOut i) : SV_Target {
             } else {
                 float out_a = mix_a + base_a * (1.0 - mix_a);
                 rgb = (g * mix_a + base_solid.rgb * base_a * (1.0 - mix_a)) / max(out_a, 1e-4);
-                a = min(0.68, out_a);
+                a = min(max(0.68, base_a + 0.10), min(0.90, out_a));
             }
         }
     }
@@ -1590,6 +1590,7 @@ struct ActiveHost<A: LobbyApp> {
     /// frame unless egui or input actually asked for another one.
     skip_next_redraw: bool,
     window_focused: bool,
+    was_minimized: bool,
     bg_time: f32,
     bg_last_step: Option<Instant>,
     next_bg_tick: Option<Instant>,
@@ -1677,6 +1678,26 @@ impl<A: LobbyApp> ActiveHost<A> {
 
     fn is_window_drawable(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
+    }
+
+    fn try_restore_sequential(&mut self) {
+        if !self.is_window_drawable() {
+            return;
+        }
+        self.renderer.gpu.occluded_streak = 0;
+        self.renderer.gpu.flip_fallback_failed = false;
+        if self.renderer.swap_mode() == SwapMode::FlipDiscard {
+            match self.renderer.switch_swap_mode(SwapMode::Sequential) {
+                Ok(()) => {
+                    self.renderer.gpu.present_occluded = false;
+                    crate::log!("lobby: restored swap chain to Sequential");
+                    self.schedule_repaint(Instant::now());
+                }
+                Err(e) => {
+                    crate::log!("lobby: failed to restore swap chain to Sequential: {e:#}");
+                }
+            }
+        }
     }
 
     fn bg_active(&self, bg: &BgAmbient) -> bool {
@@ -1894,6 +1915,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             next_repaint: None,
             skip_next_redraw: false,
             window_focused: false,
+            was_minimized: false,
             bg_time: 0.0,
             bg_last_step: None,
             next_bg_tick: None,
@@ -1941,6 +1963,8 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                     unsafe {
                         let _ = SetForegroundWindow(host.hwnd);
                     }
+                    host.was_minimized = false;
+                    host.try_restore_sequential();
                     host.window.request_redraw();
                 } else {
                     match self.create_host(event_loop) {
@@ -1966,20 +1990,35 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             WindowEvent::Resized(size) => {
                 let _ = host.egui_state.on_window_event(&host.window, &event);
                 if size.width > 0 && size.height > 0 {
+                    if std::mem::take(&mut host.was_minimized) {
+                        host.try_restore_sequential();
+                    }
                     host.paint(event_loop, true);
                     // Avoid an immediately redundant WM_PAINT for the same
                     // frame unless egui already scheduled an immediate repaint.
                     host.skip_next_redraw = host.next_repaint.is_none_or(|t| t > Instant::now());
+                } else {
+                    host.was_minimized = true;
                 }
             }
             WindowEvent::Focused(focused) => {
                 host.window_focused = focused;
-                if !focused { host.app.on_focus_lost(); }
+                if focused {
+                    host.try_restore_sequential();
+                } else {
+                    host.app.on_focus_lost();
+                }
                 host.bg_last_step = None;
                 let bg = host.app.bg_ambient();
                 host.next_bg_tick = host.bg_active(&bg).then(|| Instant::now() + BG_FRAME_INTERVAL);
                 let _ = host.egui_state.on_window_event(&host.window, &event);
                 host.schedule_repaint(Instant::now());
+            }
+            WindowEvent::Occluded(occluded) => {
+                if !occluded {
+                    host.try_restore_sequential();
+                }
+                let _ = host.egui_state.on_window_event(&host.window, &event);
             }
             WindowEvent::RedrawRequested => {
                 if host.skip_next_redraw {

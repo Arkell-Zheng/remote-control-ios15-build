@@ -296,6 +296,7 @@ impl ThemeAxes {
             | ((a.angle as u64) << 23)
             | ((a.motion as u64) << 32)
             | ((a.style.to_u8() as u64) << 39)
+            | ((a.translucency as u64) << 42)
     }
 
     pub const fn unpack(v: u64) -> Self {
@@ -306,6 +307,7 @@ impl ThemeAxes {
             angle: ((v >> 23) & 0x1ff) as u16,
             motion: ((v >> 32) & 0x7f) as u8,
             style: ThemeStyle::from_u8(((v >> 39) & 0x7) as u8),
+            translucency: ((v >> 42) & 0x7f) as u8,
         }
         .clamped()
     }
@@ -315,12 +317,67 @@ impl ThemeAxes {
     }
 
     pub fn matches_preset(self, p: &ThemePreset) -> bool {
-        if p.axes.vivid == 0 {
-            self.vivid == 0 && self.motion == 0
+        let a = self.clamped();
+        let b = p.axes.clamped();
+        if b.vivid == 0 {
+            a.vivid == 0 && a.motion == 0
         } else {
-            self.clamped() == p.axes.clamped()
+            a.hue == b.hue
+                && a.harmony == b.harmony
+                && a.vivid == b.vivid
+                && a.angle == b.angle
+                && a.motion == b.motion
+                && a.style == b.style
         }
     }
+}
+
+/// Maps the 0..=100 translucency axis (`0` = dense tint, `50` = default,
+/// `100` = ultra-clear glass) onto Windows Acrylic `base_alpha`.
+pub fn glass_base_alpha(default_alpha: f32, translucency: u8) -> f32 {
+    let t = (translucency.min(100) as f32) / 100.0;
+    let dense = (default_alpha + 0.42).min(0.82);
+    let clear = (default_alpha * 0.18).max(0.04);
+    if t <= 0.5 {
+        dense + (default_alpha - dense) * (t * 2.0)
+    } else {
+        default_alpha + (clear - default_alpha) * ((t - 0.5) * 2.0)
+    }
+}
+
+/// Maps the 0..=100 translucency axis onto macOS `NSVisualEffectView` overlay `base_alpha`.
+/// At 50% this reproduces the baseline `(default_alpha * 0.52).min(0.20)`.
+pub fn macos_glass_base_alpha(default_alpha: f32, translucency: u8) -> f32 {
+    let t = (translucency.min(100) as f32) / 100.0;
+    let mid = (default_alpha * 0.52).min(0.20);
+    let dense = (mid + 0.42).min(0.66);
+    let clear = (mid * 0.15).max(0.02);
+    if t <= 0.5 {
+        dense + (mid - dense) * (t * 2.0)
+    } else {
+        mid + (clear - mid) * ((t - 0.5) * 2.0)
+    }
+}
+
+/// Gently scales ambient wash glow with translucency so 100% feels airy and 0% feels rich.
+pub fn glass_glow_scale(translucency: u8) -> f32 {
+    let t = (translucency.min(100) as f32) / 100.0;
+    if t <= 0.5 {
+        1.22 + (1.0 - 1.22) * (t * 2.0)
+    } else {
+        1.0 + (0.55 - 1.0) * ((t - 0.5) * 2.0)
+    }
+}
+
+/// Gently scales card surface alpha with translucency while keeping text legible.
+pub fn glass_card_alpha(default_alpha: f32, translucency: u8) -> f32 {
+    let t = (translucency.min(100) as f32) / 100.0;
+    let scale = if t <= 0.5 {
+        1.28 + (1.0 - 1.28) * (t * 2.0)
+    } else {
+        1.0 + (0.76 - 1.0) * ((t - 0.5) * 2.0)
+    };
+    (default_alpha * scale).clamp(0.03, 0.82)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -336,37 +393,37 @@ pub const PRESETS: &[ThemePreset] = &[
         id: "glacier",
         zh: "冰川蓝",
         en: "Glacier",
-        axes: ThemeAxes { hue: 245, harmony: 26, vivid: 58, angle: 315, motion: 25, style: ThemeStyle::Glow },
+        axes: ThemeAxes { hue: 245, harmony: 26, vivid: 58, angle: 315, motion: 25, style: ThemeStyle::Glow, translucency: ThemeAxes::DEFAULT_TRANSLUCENCY },
     },
     ThemePreset {
         id: "aurora",
         zh: "极光青",
         en: "Aurora",
-        axes: ThemeAxes { hue: 196, harmony: 56, vivid: 64, angle: 300, motion: 40, style: ThemeStyle::Aurora },
+        axes: ThemeAxes { hue: 196, harmony: 56, vivid: 64, angle: 300, motion: 40, style: ThemeStyle::Aurora, translucency: ThemeAxes::DEFAULT_TRANSLUCENCY },
     },
     ThemePreset {
         id: "nebula",
         zh: "星云紫",
         en: "Nebula",
-        axes: ThemeAxes { hue: 302, harmony: 62, vivid: 62, angle: 225, motion: 35, style: ThemeStyle::Glow },
+        axes: ThemeAxes { hue: 302, harmony: 62, vivid: 62, angle: 225, motion: 35, style: ThemeStyle::Glow, translucency: ThemeAxes::DEFAULT_TRANSLUCENCY },
     },
     ThemePreset {
         id: "dawn",
         zh: "晨曦暖",
         en: "Dawn",
-        axes: ThemeAxes { hue: 62, harmony: 52, vivid: 55, angle: 330, motion: 20, style: ThemeStyle::Beam },
+        axes: ThemeAxes { hue: 62, harmony: 52, vivid: 55, angle: 330, motion: 20, style: ThemeStyle::Beam, translucency: ThemeAxes::DEFAULT_TRANSLUCENCY },
     },
     ThemePreset {
         id: "sunset",
         zh: "日落海",
         en: "Sunset",
-        axes: ThemeAxes { hue: 256, harmony: 86, vivid: 66, angle: 205, motion: 42, style: ThemeStyle::Aurora },
+        axes: ThemeAxes { hue: 256, harmony: 86, vivid: 66, angle: 205, motion: 42, style: ThemeStyle::Aurora, translucency: ThemeAxes::DEFAULT_TRANSLUCENCY },
     },
     ThemePreset {
         id: "neutral",
         zh: "纯净无色",
         en: "Neutral",
-        axes: ThemeAxes { hue: 245, harmony: 0, vivid: 0, angle: 315, motion: 0, style: ThemeStyle::Glow },
+        axes: ThemeAxes { hue: 245, harmony: 0, vivid: 0, angle: 315, motion: 0, style: ThemeStyle::Glow, translucency: ThemeAxes::DEFAULT_TRANSLUCENCY },
     },
 ];
 
@@ -646,6 +703,51 @@ mod tests {
         }
         assert_eq!(ThemeAxes::parse("not-a-theme"), None);
         assert_eq!(ThemeAxes::parse("1,2,3,4,5,invalid"), None);
+        assert_eq!(ThemeAxes::parse("1,2,3,4,5,glow,50,extra"), None);
+
+        // Legacy 6-field strings default translucency to 50.
+        let legacy = ThemeAxes::parse("196,56,64,300,40,aurora").unwrap();
+        assert_eq!(legacy.translucency, ThemeAxes::DEFAULT_TRANSLUCENCY);
+        assert_eq!(legacy, PRESETS[1].axes);
+
+        // 7-field strings round-trip translucency and clamp out-of-range values.
+        let custom = ThemeAxes { translucency: 85, ..PRESETS[0].axes };
+        assert_eq!(ThemeAxes::unpack(custom.pack()), custom);
+        assert_eq!(ThemeAxes::parse(&custom.as_str()), Some(custom));
+        assert_eq!(ThemeAxes::parse(&custom.code_str()), Some(custom));
+        assert!(custom.matches_preset(&PRESETS[0]));
+        assert_eq!(ThemeAxes::parse("245,26,58,315,25,glow,150").unwrap().translucency, 100);
+    }
+
+    #[test]
+    fn translucency_alpha_curves_are_bounded_monotonic_and_match_default() {
+        for base in [0.28_f32, 0.30, 0.34, 0.41] {
+            let win_0 = glass_base_alpha(base, 0);
+            let win_50 = glass_base_alpha(base, 50);
+            let win_100 = glass_base_alpha(base, 100);
+            assert!((win_50 - base).abs() < 1e-6);
+            assert!(win_0 > win_50 && win_50 > win_100);
+            assert!((0.04..=0.82).contains(&win_100) && (0.04..=0.82).contains(&win_0));
+
+            let mac_0 = macos_glass_base_alpha(base, 0);
+            let mac_50 = macos_glass_base_alpha(base, 50);
+            let mac_100 = macos_glass_base_alpha(base, 100);
+            assert!((mac_50 - (base * 0.52).min(0.20)).abs() < 1e-6);
+            assert!(mac_0 > mac_50 && mac_50 > mac_100);
+            assert!((0.02..=0.66).contains(&mac_100) && (0.02..=0.66).contains(&mac_0));
+        }
+
+        assert!((glass_glow_scale(50) - 1.0).abs() < 1e-6);
+        assert!(glass_glow_scale(0) > 1.0 && glass_glow_scale(100) < 1.0 && glass_glow_scale(100) >= 0.5);
+
+        for card in [0.05_f32, 0.065, 0.52, 0.64] {
+            let c0 = glass_card_alpha(card, 0);
+            let c50 = glass_card_alpha(card, 50);
+            let c100 = glass_card_alpha(card, 100);
+            assert!((c50 - card).abs() < 1e-6);
+            assert!(c0 > c50 && c50 > c100);
+            assert!((0.03..=0.82).contains(&c100) && (0.03..=0.82).contains(&c0));
+        }
     }
 
     #[test]
@@ -655,7 +757,15 @@ mod tests {
             (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
         }
         for h in (0..360).step_by(15) {
-            let a = ThemeAxes { hue: h, harmony: 60, vivid: 75, angle: 315, motion: 30, style: ThemeStyle::Aurora };
+            let a = ThemeAxes {
+                hue: h,
+                harmony: 60,
+                vivid: 75,
+                angle: 315,
+                motion: 30,
+                style: ThemeStyle::Aurora,
+                translucency: ThemeAxes::DEFAULT_TRANSLUCENCY,
+            };
             for is_light in [false, true] {
                 let d = derive_theme(a, is_light);
                 assert!(d.tinted);

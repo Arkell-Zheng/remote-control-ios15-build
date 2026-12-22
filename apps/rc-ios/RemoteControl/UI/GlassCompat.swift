@@ -4,19 +4,51 @@ import SwiftUI
 // target stays at iOS 16, so every glass API is gated here and screens call these helpers.
 // Use them only for the functional layer: controls floating over the remote screen.
 
+private struct FloatingGlassModifier<S: Shape>: ViewModifier {
+    let shape: S
+    let interactive: Bool
+    let tint: Color?
+    @AppStorage(GlassTranslucency.storageKey) private var translucency = GlassTranslucency.defaultValue
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            let resolvedTint = GlassTranslucency.glassTint(base: tint, translucency: translucency)
+            content.glassEffect(Glass.regular.tint(resolvedTint).interactive(interactive), in: shape)
+        } else if translucency == GlassTranslucency.defaultValue {
+            if let tint {
+                content
+                    .background(.ultraThinMaterial, in: shape)
+                    .background(tint.opacity(0.55), in: shape)
+            } else {
+                content.background(.ultraThinMaterial, in: shape)
+            }
+        } else {
+            let matOpacity = GlassTranslucency.materialOpacity(for: translucency)
+            let boost = GlassTranslucency.opaqueBoost(for: translucency)
+            content.background {
+                shape
+                    .fill(.ultraThinMaterial)
+                    .opacity(matOpacity)
+                    .overlay {
+                        if boost > 0 {
+                            shape.fill(Theme.Colors.surface.opacity(boost))
+                        }
+                    }
+                    .overlay {
+                        if let tint {
+                            shape.fill(tint.opacity(GlassTranslucency.tintOpacity(for: translucency)))
+                        }
+                    }
+            }
+        }
+    }
+}
+
 extension View {
     /// Regular Liquid Glass in `shape`, or an ultra-thin material before iOS 26.
     /// `interactive` is for custom views people touch; `tint` signals the primary control.
-    @ViewBuilder
     func floatingGlass<S: Shape>(in shape: S, interactive: Bool = false, tint: Color? = nil) -> some View {
-        if #available(iOS 26.0, *) {
-            glassEffect(Glass.regular.tint(tint).interactive(interactive), in: shape)
-        } else if let tint {
-            background(.ultraThinMaterial, in: shape)
-                .background(tint.opacity(0.55), in: shape)
-        } else {
-            background(.ultraThinMaterial, in: shape)
-        }
+        modifier(FloatingGlassModifier(shape: shape, interactive: interactive, tint: tint))
     }
 
     /// `glassEffectID` on iOS 26 and later; no-op before.

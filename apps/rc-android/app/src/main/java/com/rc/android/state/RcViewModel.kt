@@ -874,6 +874,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }, {}).also { it.enabled(true) }
         val customName = sp.getString("device_name", "").orEmpty()
         val themeMode = ThemeMode.fromPref(sp.getString("theme_mode", null))
+        val glassTranslucency = sp.getInt("glass_translucency", com.rc.android.model.DEFAULT_GLASS_TRANSLUCENCY).coerceIn(0, 100)
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
         val touchMode = TouchMode.fromPref(sp.getString("touch_mode", null))
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
@@ -884,6 +885,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 customName = customName,
                 modelName = modelName,
                 themeMode = themeMode,
+                glassTranslucency = glassTranslucency,
                 appLanguage = appLanguage,
                 feedbackPrefs = feedbackPrefs,
                 touchMode = touchMode,
@@ -1176,6 +1178,17 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(themeMode = mode) }
         appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
             ?.edit()?.putString("theme_mode", mode.prefValue)?.apply()
+    }
+
+    fun setGlassTranslucency(value: Int, commit: Boolean = true) {
+        val clamped = value.coerceIn(0, 100)
+        if (_ui.value.glassTranslucency != clamped) {
+            _ui.update { it.copy(glassTranslucency = clamped) }
+        }
+        if (commit) {
+            appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+                ?.edit()?.putInt("glass_translucency", clamped)?.apply()
+        }
     }
 
     fun setAppLanguage(lang: AppLanguage) {

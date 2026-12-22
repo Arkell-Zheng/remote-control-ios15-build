@@ -230,13 +230,24 @@ pub(super) fn rgba3(c: [u8; 3], a: f32) -> Color32 {
 
 pub(super) fn build_pal(light: bool, axes: theme::ThemeAxes) -> Pal {
     let mut p = if light { LIGHT } else { DARK };
+    let default_card_a = if light {
+        if cfg!(target_os = "macos") { 0.52 } else { 0.64 }
+    } else if cfg!(target_os = "macos") {
+        0.065
+    } else {
+        0.05
+    };
+    p.card = rgba(0xffffff, theme::glass_card_alpha(default_card_a, axes.translucency));
     let d = theme::derive_theme(axes, light);
     if !d.tinted {
+        let base_hex = if light { 0xf8f9fc } else { 0x0a0c14 };
+        p.tint = rgba(base_hex, theme::glass_base_alpha(0.30, axes.translucency));
         return p;
     }
     let v = axes.vivid as f32 / 100.0;
     p.tinted = true;
-    p.tint = rgba3(d.base_tint, if light { 0.28 + 0.10 * v } else { 0.30 + 0.11 * v });
+    let tint_default = if light { 0.28 + 0.10 * v } else { 0.30 + 0.11 * v };
+    p.tint = rgba3(d.base_tint, theme::glass_base_alpha(tint_default, axes.translucency));
     p.solid = rgb3(d.solid_base);
     p.accent = rgb3(d.accent);
     p.accent_text = rgb3(if light { d.accent_lo } else { d.accent_hi });
@@ -937,7 +948,7 @@ pub(super) fn random_theme_axes(prev: theme::ThemeAxes) -> theme::ThemeAxes {
     let angle = ((next() % 72) as u16) * 5;
     let motion = 15 + (next() % 36) as u8;
     let style = theme::ThemeStyle::from_u8((next() % 3) as u8);
-    theme::ThemeAxes { hue, harmony, vivid, angle, motion, style }
+    theme::ThemeAxes { hue, harmony, vivid, angle, motion, style, translucency: prev.translucency }
 }
 
 pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_last: bool) -> Option<ThemeDiyAction> {
@@ -989,6 +1000,7 @@ pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_las
             let sliders_w = (avail - dial_col_w - gap_main).max(200.0);
             let col_gap = 14.0;
             let col_w = ((sliders_w - col_gap) * 0.5).max(90.0);
+            let col_w3 = ((sliders_w - col_gap * 2.0) / 3.0).max(70.0);
 
             // Build gradient stops once per frame
             let hue_l = if light { 0.68 } else { 0.64 };
@@ -1060,7 +1072,7 @@ pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_las
                     });
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = col_gap;
-                        ui.allocate_ui(vec2(col_w, 38.0), |ui| {
+                        ui.allocate_ui(vec2(col_w3, 38.0), |ui| {
                             let readout = if axes.vivid <= 3 {
                                 tr("无色", "Off").to_string()
                             } else {
@@ -1080,7 +1092,7 @@ pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_las
                                 dragged = true;
                             }
                         });
-                        ui.allocate_ui(vec2(col_w, 38.0), |ui| {
+                        ui.allocate_ui(vec2(col_w3, 38.0), |ui| {
                             let readout = if axes.motion == 0 {
                                 tr("静态", "Static").to_string()
                             } else {
@@ -1102,6 +1114,31 @@ pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_las
                                 Some(prog),
                             ) {
                                 dragged_axes.motion = v.round() as u8;
+                                dragged = true;
+                            }
+                        });
+                        ui.allocate_ui(vec2(col_w3, 38.0), |ui| {
+                            let readout = format!("{}%", axes.translucency);
+                            let dense_stop = if d.tinted {
+                                rgb3(d.c1)
+                            } else if light {
+                                hex(0xc8cdd8)
+                            } else {
+                                hex(0x2e3240)
+                            };
+                            let clear_stop = if light { rgba(0xffffff, 0.20) } else { rgba(0xffffff, 0.06) };
+                            let trans_stops = [(0.0, dense_stop), (1.0, clear_stop)];
+                            if let Some(v) = theme_gradient_slider(
+                                ui,
+                                "theme-translucency",
+                                tr("通透度", "Glass"),
+                                &readout,
+                                axes.translucency as f32,
+                                0.0..=100.0,
+                                &trans_stops,
+                                None,
+                            ) {
+                                dragged_axes.translucency = v.round() as u8;
                                 dragged = true;
                             }
                         });

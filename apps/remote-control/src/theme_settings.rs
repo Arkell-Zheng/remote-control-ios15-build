@@ -54,8 +54,8 @@ impl ThemeStyle {
     }
 }
 
-/// Five orthogonal perceptual axes + light style driving OKLCH theme derivation
-/// and the lobby's static/24fps D3D11 ambient background pass.
+/// Orthogonal perceptual axes + light style driving OKLCH theme derivation
+/// and the lobby's static/24fps ambient background pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemeAxes {
     /// OKLCH primary hue in degrees (`0..360`).
@@ -69,9 +69,13 @@ pub struct ThemeAxes {
     /// Background drift speed (`0..=100`, `0` = fully static 0% idle wake).
     pub motion: u8,
     pub style: ThemeStyle,
+    /// Glass background translucency (`0..=100`: `0` = dense/rich tint, `50` = default, `100` = ultra-clear).
+    pub translucency: u8,
 }
 
 impl ThemeAxes {
+    pub const DEFAULT_TRANSLUCENCY: u8 = 50;
+
     /// Default Glacier Blue preset matching the app icon and classic blue tone.
     pub const DEFAULT: Self = Self {
         hue: 245,
@@ -80,6 +84,7 @@ impl ThemeAxes {
         angle: 315,
         motion: 25,
         style: ThemeStyle::Glow,
+        translucency: Self::DEFAULT_TRANSLUCENCY,
     };
 
     pub const fn clamped(self) -> Self {
@@ -90,15 +95,26 @@ impl ThemeAxes {
             angle: self.angle % 360,
             motion: if self.motion > 100 { 100 } else { self.motion },
             style: self.style,
+            translucency: if self.translucency > 100 { 100 } else { self.translucency },
         }
     }
 
     pub fn as_str(self) -> String {
         let a = self.clamped();
-        format!("{},{},{},{},{},{}", a.hue, a.harmony, a.vivid, a.angle, a.motion, a.style.as_str())
+        format!(
+            "{},{},{},{},{},{},{}",
+            a.hue,
+            a.harmony,
+            a.vivid,
+            a.angle,
+            a.motion,
+            a.style.as_str(),
+            a.translucency
+        )
     }
 
-    /// Parses either `245,26,58,315,25,glow` or `rc-theme:245,26,58,315,25,glow`.
+    /// Parses 6-field (`245,26,58,315,25,glow`) or 7-field (`245,26,58,315,25,glow,50`)
+    /// forms, with optional `rc-theme:` prefix.
     pub fn parse(s: &str) -> Option<Self> {
         let trimmed = s.trim();
         let body = trimmed
@@ -113,10 +129,14 @@ impl ThemeAxes {
         let angle = parts.next()?.trim().parse::<u16>().ok()?;
         let motion = parts.next()?.trim().parse::<u8>().ok()?;
         let style = ThemeStyle::parse(parts.next()?)?;
+        let translucency = match parts.next() {
+            Some(raw) => raw.trim().parse::<u8>().ok()?,
+            None => Self::DEFAULT_TRANSLUCENCY,
+        };
         if parts.next().is_some() {
             return None;
         }
-        Some(Self { hue, harmony, vivid, angle, motion, style }.clamped())
+        Some(Self { hue, harmony, vivid, angle, motion, style, translucency }.clamped())
     }
 }
 

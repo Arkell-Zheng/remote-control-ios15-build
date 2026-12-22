@@ -340,7 +340,11 @@ class MainActivity : ComponentActivity() {
             }
 
             CompositionLocalProvider(LocalFeedbackPrefs provides state.feedbackPrefs) {
-            RcTheme(darkTheme = isDark, strings = strings) {
+            RcTheme(
+                darkTheme = isDark,
+                glassTranslucency = state.glassTranslucency,
+                strings = strings,
+            ) {
                 val receivedTexts by RcViewModel.receivedTexts.collectAsState()
                 val textPreview by vm.textPreview.collectAsState()
                 val isFullscreenOverlay = state.layer == AppLayer.Fullscreen
@@ -415,6 +419,8 @@ class MainActivity : ComponentActivity() {
                                         onSetName = { vm.setDeviceName(it) },
                                         themeMode = state.themeMode,
                                         onSetThemeMode = { vm.setThemeMode(it) },
+                                        glassTranslucency = state.glassTranslucency,
+                                        onSetGlassTranslucency = { v, commit -> vm.setGlassTranslucency(v, commit) },
                                         appLanguage = state.appLanguage,
                                         onSetAppLanguage = { vm.setAppLanguage(it) },
                                         ownRelays = state.ownRelays,

@@ -12,6 +12,7 @@ struct SettingsSheet: View {
     @State private var relayToRemove: OwnRelay?
     @FocusState private var nameFocused: Bool
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system
+    @AppStorage(GlassTranslucency.storageKey) private var glassTranslucency = GlassTranslucency.defaultValue
 
     private var relayOnlyBinding: Binding<Bool> {
         Binding(get: { model.relayOnly }, set: { model.setRelayOnly($0) })
@@ -79,6 +80,18 @@ struct SettingsSheet: View {
                         Text(model.tr("深色", "Dark")).tag(AppAppearance.dark)
                     } label: {
                         Label(model.tr("主题", "Theme"), systemImage: "circle.lefthalf.filled")
+                    }
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                        LabeledContent {
+                            Text(glassTranslucency.rounded() / 100, format: .percent.precision(.fractionLength(0)))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        } label: {
+                            Label(model.tr("背景通透度", "Background Translucency"), systemImage: "square.2.layers.3d")
+                        }
+                        Slider(value: $glassTranslucency, in: 0...100, step: 1)
+                            .accessibilityLabel(model.tr("背景通透度", "Background Translucency"))
+                            .accessibilityValue(Text(glassTranslucency.rounded() / 100, format: .percent.precision(.fractionLength(0))))
                     }
                     Picker(selection: languageBinding) {
                         ForEach(AppLanguage.allCases) { lang in

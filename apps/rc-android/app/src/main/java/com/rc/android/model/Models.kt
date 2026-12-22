@@ -6,6 +6,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import com.rc.android.input.KBM_DEFAULT_PROFILE_ID
 import java.util.Locale
 
+const val DEFAULT_GLASS_TRANSLUCENCY = 50
+
 enum class AppLayer {
     Devices,
     Hub,
@@ -601,6 +603,7 @@ data class RcUiState(
     val customName: String = "",
     val modelName: String = "",
     val themeMode: ThemeMode = ThemeMode.System,
+    val glassTranslucency: Int = DEFAULT_GLASS_TRANSLUCENCY,
     val appLanguage: AppLanguage = AppLanguage.System,
     val feedbackPrefs: FeedbackPrefs = FeedbackPrefs(),
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,

@@ -38,4 +38,19 @@ class AppPrefsL10nTest {
         assertEquals("2 台", ZhRcStrings.countDevices(2))
         assertEquals("2", EnRcStrings.countDevices(2))
     }
+
+    @Test
+    fun glassTranslucencyScalesAlphaAndPreservesBaseline() {
+        val base = 0.72f
+        assertEquals(base, scaleGlassOverlayAlpha(base, 50), 0.0001f)
+        val opaque = scaleGlassOverlayAlpha(base, 0)
+        val clear = scaleGlassOverlayAlpha(base, 100)
+        assertTrue(opaque > base && opaque <= 0.96f)
+        assertTrue(clear < base && clear >= base * 0.48f - 0.001f)
+        assertEquals(opaque, scaleGlassOverlayAlpha(base, -25), 0.0001f)
+        assertEquals(clear, scaleGlassOverlayAlpha(base, 150), 0.0001f)
+
+        assertEquals("背景通透度", ZhRcStrings.glassTranslucencyTitle)
+        assertEquals("Background Translucency", EnRcStrings.glassTranslucencyTitle)
+    }
 }

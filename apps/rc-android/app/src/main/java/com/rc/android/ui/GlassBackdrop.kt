@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.scale
@@ -36,6 +37,43 @@ import androidx.compose.ui.unit.IntSize
 import kotlin.math.ceil
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.rc.android.model.DEFAULT_GLASS_TRANSLUCENCY
+
+/** Global glass translucency (0 = richer/more opaque, 50 = default baseline, 100 = clearer). */
+val LocalGlassTranslucency = staticCompositionLocalOf { DEFAULT_GLASS_TRANSLUCENCY }
+
+/**
+ * Scales a glass overlay tint alpha from user translucency (0..100).
+ * 50 preserves [baseAlpha] verbatim; lower values increase opacity up to [maxAlpha],
+ * higher values reduce opacity down to [baseAlpha] * [minFactor] so text/icons stay legible.
+ */
+fun scaleGlassOverlayAlpha(
+    baseAlpha: Float,
+    translucency: Int,
+    maxAlpha: Float = 0.96f,
+    minFactor: Float = 0.48f,
+    maxFactor: Float = 1.35f,
+): Float {
+    val t = translucency.coerceIn(0, 100)
+    if (t == DEFAULT_GLASS_TRANSLUCENCY) return baseAlpha
+    return if (t < DEFAULT_GLASS_TRANSLUCENCY) {
+        val k = (DEFAULT_GLASS_TRANSLUCENCY - t) / DEFAULT_GLASS_TRANSLUCENCY.toFloat()
+        (baseAlpha * (1f + (maxFactor - 1f) * k)).coerceAtMost(maxAlpha)
+    } else {
+        val k = (t - DEFAULT_GLASS_TRANSLUCENCY) / (100 - DEFAULT_GLASS_TRANSLUCENCY).toFloat()
+        (baseAlpha * (1f - (1f - minFactor) * k)).coerceIn(0f, maxAlpha)
+    }
+}
+
+fun Color.withGlassTranslucency(
+    translucency: Int,
+    maxAlpha: Float = 0.96f,
+    minFactor: Float = 0.48f,
+    maxFactor: Float = 1.35f,
+): Color {
+    val scaled = scaleGlassOverlayAlpha(alpha, translucency, maxAlpha, minFactor, maxFactor)
+    return if (scaled == alpha) this else copy(alpha = scaled)
+}
 
 /**
  * Real frosted glass. The page records what it draws into [layer]; glass surfaces placed

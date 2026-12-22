@@ -377,8 +377,8 @@ impl App {
             let ambient_desc = match preset_name {
                 Some(name) if is_en() => format!("{name} · ambient glass tint and accent"),
                 Some(name) => format!("当前：{name} · 为毛玻璃添加柔和色彩与动效"),
-                None if is_en() => format!("Custom ({}°) · expand 5-axis tuner", cur_axes.hue),
-                None => format!("自定义（色相 {}°）· 展开 5 根自由轴微调", cur_axes.hue),
+                None if is_en() => format!("Custom ({}°) · expand 6-axis tuner", cur_axes.hue),
+                None => format!("自定义（色相 {}°）· 展开 6 根自由轴微调", cur_axes.hue),
             };
             Item::new(Lead::Icon(ic::BRUSH), tr("氛围配色", "Ambient Color"))
                 .desc(&ambient_desc)
@@ -403,7 +403,7 @@ impl App {
                     ui.add_space(4.0);
                     if let Some(picked) = theme_swatch_strip(ui, cur_axes) {
                         *theme_save_due = None;
-                        b.set_theme_axes(picked);
+                        b.set_theme_axes(theme::ThemeAxes { translucency: cur_axes.translucency, ..picked });
                         ui.ctx().request_repaint();
                     }
                 });

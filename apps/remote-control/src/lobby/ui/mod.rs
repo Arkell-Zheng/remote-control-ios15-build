@@ -526,12 +526,19 @@ impl host::LobbyApp for App {
             } else {
                 [0x0a as f32 / 255.0, 0x0c as f32 / 255.0, 0x14 as f32 / 255.0]
             };
+            let base_alpha = if solid {
+                1.0
+            } else if cfg!(target_os = "macos") {
+                theme::macos_glass_base_alpha(0.30, axes.translucency)
+            } else {
+                theme::glass_base_alpha(0.30, axes.translucency)
+            };
             return host::BgAmbient {
                 c1: base,
                 c2: base,
                 c3: base,
                 base,
-                base_alpha: if solid { 1.0 } else { 0.30 },
+                base_alpha,
                 glow_boost: 0.0,
                 angle_rad: 0.0,
                 vivid: 0.0,
@@ -542,14 +549,19 @@ impl host::LobbyApp for App {
             };
         }
         let v = axes.vivid as f32 / 100.0;
+        let default_alpha = if light { 0.28 + 0.10 * v } else { 0.30 + 0.11 * v };
         let base_alpha = if solid {
             1.0
-        } else if light {
-            0.28 + 0.10 * v
+        } else if cfg!(target_os = "macos") {
+            theme::macos_glass_base_alpha(default_alpha, axes.translucency)
         } else {
-            0.30 + 0.11 * v
+            theme::glass_base_alpha(default_alpha, axes.translucency)
         };
-        let glow_boost = (if solid { 0.46 } else { 0.36 }) * v.powf(0.9);
+        let glow_boost = if solid {
+            0.46 * v.powf(0.9)
+        } else {
+            0.36 * v.powf(0.9) * theme::glass_glow_scale(axes.translucency)
+        };
         let motion_speed = if axes.motion == 0 { 0.0 } else { 0.18 + (axes.motion as f32 / 100.0) * 1.15 };
         let animate = axes.motion > 0 && axes.vivid > 3 && self.b.sessions().is_empty() && !self.hosting_active;
         host::BgAmbient {

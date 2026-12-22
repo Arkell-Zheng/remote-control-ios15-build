@@ -323,7 +323,7 @@ fn fs_bg(in: BgVsOut) -> @location(0) vec4<f32> {
             } else {
                 let out_a = mix_a + base_a * (1.0 - mix_a);
                 rgb = (g * mix_a + u.base_solid.rgb * base_a * (1.0 - mix_a)) / max(out_a, 1e-4);
-                a = min(0.40, out_a);
+                a = min(max(0.40, base_a + 0.18), min(0.80, out_a));
             }
         }
     }
@@ -350,16 +350,11 @@ const _: () = assert!(size_of::<BgUniform>() == 80);
 
 impl BgUniform {
     fn from_bg(bg: &BgAmbient, bg_time: f32) -> Self {
-        // Keep base_alpha low over macOS Tahoe's NSVisualEffectView (Sidebar / BehindWindow)
-        // so behind-window wallpaper and apps visibly breathe through the frosted glass, while
-        // keeping glow_boost vivid enough for sculpted Glow/Aurora/Beam color presence.
-        let (base_alpha, glow_boost) = if bg.solid {
-            (bg.base_alpha, bg.glow_boost * 1.12)
-        } else {
-            ((bg.base_alpha * 0.52).min(0.20), bg.glow_boost * 1.22)
-        };
+        // `bg.base_alpha` is already mapped through `theme::macos_glass_base_alpha`
+        // for NSVisualEffectView glass, so it spans ultra-clear to rich frosted tint.
+        let glow_boost = if bg.solid { bg.glow_boost * 1.12 } else { bg.glow_boost * 1.22 };
         Self {
-            c1_alpha: [bg.c1[0], bg.c1[1], bg.c1[2], base_alpha],
+            c1_alpha: [bg.c1[0], bg.c1[1], bg.c1[2], bg.base_alpha],
             c2_boost: [bg.c2[0], bg.c2[1], bg.c2[2], glow_boost],
             c3_vivid: [bg.c3[0], bg.c3[1], bg.c3[2], bg.vivid],
             base_solid: [bg.base[0], bg.base[1], bg.base[2], if bg.solid { 1.0 } else { 0.0 }],
