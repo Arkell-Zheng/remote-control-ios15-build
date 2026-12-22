@@ -201,13 +201,20 @@ struct BackoffState {
     retry_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingFailover {
+    epoch: u32,
+    path_id: u32,
+    started_at: Instant,
+}
+
 /// Deterministic virtual-clock path referee for a single desktop session.
 pub struct PathReferee {
     epoch: u32,
     active_path: u32,
     active_epoch: u32,
     active_window: ActiveWindow,
-    active_degraded: bool,
+    pending_failover: Option<PendingFailover>,
     trial: Option<TrialState>,
     demand: ActiveDemand,
     backoffs: HashMap<u32, BackoffState>,
@@ -222,7 +229,7 @@ impl PathReferee {
             active_path: initial_path_id,
             active_epoch: 0,
             active_window: ActiveWindow::default(),
-            active_degraded: false,
+            pending_failover: None,
             trial: None,
             demand: ActiveDemand { demanded_bps: 0, active: false },
             backoffs: HashMap::new(),
@@ -248,6 +255,17 @@ impl PathReferee {
     }
 
     pub fn on_nomination_ack(&mut self, now: Instant, epoch: u32, ok: bool) -> RefereeDecision {
+        if let Some(pf) = self.pending_failover
+            && pf.epoch == epoch
+        {
+            self.pending_failover = None;
+            if ok {
+                self.active_path = pf.path_id;
+                self.active_epoch = pf.epoch;
+                self.active_window.clear();
+            }
+            return RefereeDecision::Keep;
+        }
         let Some(trial) = self.trial else {
             return RefereeDecision::Keep;
         };
@@ -271,11 +289,6 @@ impl PathReferee {
         }
         if snap.path_epoch == self.active_epoch {
             self.active_window.record(snap);
-            let degraded = self.active_window.snapshot().undersupplied(self.demand.demanded_bps);
-            if degraded && !self.active_degraded {
-                self.backoffs.clear();
-            }
-            self.active_degraded = degraded;
             return RefereeDecision::Keep;
         }
 
@@ -323,6 +336,14 @@ impl PathReferee {
         self.has_seen_candidates = true;
         self.last_candidate_ids = verified_ids;
 
+        if let Some(pf) = self.pending_failover {
+            let target_alive = candidates.iter().any(|c| c.id == pf.path_id && c.alive);
+            if target_alive && now.saturating_duration_since(pf.started_at) < ACK_TIMEOUT {
+                return RefereeDecision::Keep;
+            }
+            self.pending_failover = None;
+        }
+
         let active_cand = candidates.iter().find(|c| c.id == self.active_path);
         let active_alive = active_cand.is_some_and(|c| c.alive);
         if !active_alive {
@@ -334,10 +355,11 @@ impl PathReferee {
                 Some(target) => {
                     let epoch = self.next_epoch();
                     self.trial = None;
-                    self.active_path = target.id;
-                    self.active_epoch = epoch;
-                    self.active_window.clear();
-                    self.active_degraded = false;
+                    self.pending_failover = Some(PendingFailover {
+                        epoch,
+                        path_id: target.id,
+                        started_at: now,
+                    });
                     RefereeDecision::Failover {
                         epoch,
                         path_id: target.id,
@@ -368,20 +390,42 @@ impl PathReferee {
             return self.maybe_decide_trial(now);
         }
 
+        let active_tier = active_cand.expect("checked alive").tier;
+        // Host pauses video while on PublicRelay (setting demand_active = false), and even with
+        // active demand we should leave PublicRelay as soon as any verified non-PublicRelay path exists.
+        if active_tier == PathTier::PublicRelay {
+            let best = candidates
+                .iter()
+                .filter(|c| {
+                    c.id != self.active_path
+                        && c.alive
+                        && c.verified
+                        && c.tier != PathTier::PublicRelay
+                        && !self.in_backoff(c.id, now)
+                })
+                .min_by_key(|c| (c.tier, c.rtt, c.id));
+            if let Some(target) = best {
+                let epoch = self.next_epoch();
+                self.trial = None;
+                self.pending_failover = Some(PendingFailover {
+                    epoch,
+                    path_id: target.id,
+                    started_at: now,
+                });
+                return RefereeDecision::Failover {
+                    epoch,
+                    path_id: target.id,
+                    reason: "leave_public_relay",
+                };
+            }
+        }
         if !demand_active {
             return RefereeDecision::Keep;
         }
-
-        let active_tier = active_cand.expect("checked alive").tier;
         let demanded = self.demand.demanded_bps;
         let active_snapshot = self.active_window.snapshot();
         let active_undersupplied = active_snapshot.undersupplied(demanded);
         let active_satisfied = active_snapshot.satisfies(demanded);
-
-        if active_undersupplied && !self.active_degraded {
-            self.backoffs.clear();
-        }
-        self.active_degraded = active_undersupplied;
 
         let (candidate, reason) = if active_undersupplied {
             let c = candidates
@@ -494,7 +538,6 @@ impl PathReferee {
                     span: trial.stats.span,
                     control_ok: trial.stats.control_ok,
                 });
-                self.active_degraded = trial.stats.undersupplied(demanded);
                 RefereeDecision::CommitTrial {
                     epoch: trial.epoch,
                     path_id: trial.path_id,
@@ -511,7 +554,6 @@ impl PathReferee {
         let epoch = self.next_epoch();
         self.active_path = trial.prev_active;
         self.active_epoch = epoch;
-        self.active_degraded = self.active_window.snapshot().undersupplied(self.demand.demanded_bps);
         RefereeDecision::RollbackTrial {
             epoch,
             path_id: trial.prev_active,
@@ -645,8 +687,23 @@ mod tests {
             }
             other => panic!("expected Failover, got {other:?}"),
         }
+        // Failover stays pending until the host ACKs it; NACK keeps active_path unchanged.
+        assert_eq!(r.active_path(), 1);
+        assert_eq!(r.active_epoch(), 0);
+        r.on_nomination_ack(t0 + Duration::from_millis(50), 1, false);
+        assert_eq!(r.active_path(), 1);
+
+        // Next tick retries failover with a new epoch; ACK commits it.
+        match r.tick(t0 + Duration::from_millis(100), &with_backup, demand) {
+            RefereeDecision::Failover { epoch, path_id, .. } => {
+                assert_eq!(epoch, 2);
+                assert_eq!(path_id, 2);
+            }
+            other => panic!("expected retry Failover, got {other:?}"),
+        }
+        r.on_nomination_ack(t0 + Duration::from_millis(150), 2, true);
         assert_eq!(r.active_path(), 2);
-        assert_eq!(r.active_epoch(), 1);
+        assert_eq!(r.active_epoch(), 2);
     }
 
     #[test]
@@ -1029,5 +1086,28 @@ mod tests {
             r.tick(t0 + Duration::from_millis(2000), &cands, healthy),
             RefereeDecision::Keep
         );
+    }
+
+    #[test]
+    fn paused_on_public_relay_still_promotes_to_verified_direct_path() {
+        let t0 = Instant::now();
+        let mut r = PathReferee::new(0);
+        let paused = ActiveDemand { demanded_bps: 0, active: false };
+        let cands = [
+            cand(0, PathTier::PublicRelay, true, true, 60),
+            cand(1, PathTier::Direct, true, true, 15),
+        ];
+
+        assert_eq!(
+            r.tick(t0, &cands, paused),
+            RefereeDecision::Failover {
+                epoch: 1,
+                path_id: 1,
+                reason: "leave_public_relay",
+            }
+        );
+        assert_eq!(r.active_path(), 0);
+        r.on_nomination_ack(t0 + Duration::from_millis(20), 1, true);
+        assert_eq!(r.active_path(), 1);
     }
 }

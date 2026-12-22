@@ -190,7 +190,12 @@ fn decode_batch(
     for f in batch.drain(..) {
         let size = (f.header.width as u32, f.header.height as u32);
         // Datagrams from the previous codec may arrive after SetCodec.
-        if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && state.reject_444)) { continue; }
+        if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && state.reject_444)) {
+            if f.header.key {
+                send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
+            }
+            continue;
+        }
         let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
         if dec.as_ref().is_none_or(|d| d.1 != size || d.2 != codec || d.3 != f.header.yuv444) {
             if !f.header.key {
@@ -222,8 +227,16 @@ fn decode_batch(
                             size.0,
                             size.1
                         );
-                        state.downgrade(&sh.caps, f.header.hevc && f.header.yuv444);
-                        if f.header.hevc { break; }
+                        let is_444 = f.header.hevc && f.header.yuv444;
+                        state.downgrade(&sh.caps, is_444);
+                        if f.header.hevc {
+                            // 4:4:4 downgrade sets `discard_picture = true`, which requests a single
+                            // keyframe after clearing the cached picture; only 4:2:0 restarts here.
+                            if !is_444 {
+                                send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
+                            }
+                            break;
+                        }
                         Decoder::new_software(gpu, size.0, size.1, Codec::H264)
                             .map_err(|e| e.context(format!("hardware: {hw_err:#}; software")))
                     }
@@ -249,7 +262,12 @@ fn decode_batch(
                     if state.init_fails >= MAX_DECODER_INIT_FAILS {
                         break;
                     }
-                    maybe_request_key(sh, last_key_req, Instant::now());
+                    if f.header.key && f.epoch > 0 {
+                        *last_key_req = Some(Instant::now());
+                        send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
+                    } else {
+                        maybe_request_key(sh, last_key_req, Instant::now());
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -285,8 +303,15 @@ fn decode_batch(
                     state.downgrade(&sh.caps, true);
                     break;
                 }
-                state.note_decode_err(&sh.caps, f.header.hevc && f.header.yuv444);
-                maybe_request_key(sh, last_key_req, Instant::now());
+                if state.note_decode_err(&sh.caps, f.header.hevc && f.header.yuv444) && state.discard_picture {
+                    break;
+                }
+                if f.header.key && f.epoch > 0 {
+                    *last_key_req = Some(Instant::now());
+                    send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
+                } else {
+                    maybe_request_key(sh, last_key_req, Instant::now());
+                }
             }
         }
     }
@@ -416,6 +441,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             pending_present = false;
             *sh.last_picture.lock().unwrap() = None;
             pres.as_mut().expect("present above").clear_cache();
+            last_key_req = None;
             maybe_request_key(sh, &mut last_key_req, Instant::now());
         }
         let now = current_epoch();

@@ -221,7 +221,12 @@ fn is_proxy_tun_interface(iface: &netdev::Interface) -> bool {
         "nebula",
         "headscale",
     ];
-    if VIRTUAL_LANS.iter().any(|k| label_lower.contains(k)) {
+    // Windows EasyTier Wintun adapters default to friendly names like `et_abc123`.
+    let is_easytier_if = [Some(iface.name.as_str()), iface.friendly_name.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|s| s.to_ascii_lowercase().starts_with("et_"));
+    if is_easytier_if || VIRTUAL_LANS.iter().any(|k| label_lower.contains(k)) {
         return false;
     }
 
@@ -272,15 +277,15 @@ fn is_proxy_tun_interface(iface: &netdev::Interface) -> bool {
     if TUN_SUBSTRS.iter().any(|k| label_lower.contains(k)) {
         return true;
     }
-    let has_token = label_lower
+    label_lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "tun" | "utun" | "meta" | "warp" | "mihomo" | "clash"));
-    has_token
-        || matches!(
-            iface.if_type,
-            netdev::interface::types::InterfaceType::Tunnel
-                | netdev::interface::types::InterfaceType::ProprietaryVirtual
-        )
+        .any(|tok| {
+            matches!(tok, "tun" | "utun" | "meta" | "warp" | "mihomo" | "clash")
+                || tok
+                    .strip_prefix("utun")
+                    .or_else(|| tok.strip_prefix("tun"))
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// Builds the machine's [`LocalAddresses`] from a raw `netdev` interface list.
@@ -453,10 +458,21 @@ mod tests {
         easytier.flags = IFF_UP;
         easytier.ipv4 = vec!["10.126.126.2/24".parse().unwrap()];
 
-        let ips = local_addresses(&[phys, clash, utun, easytier]).regular;
+        // Windows EasyTier Wintun adapter: name is a GUID, description is Wintun,
+        // friendly_name starts with `et_` (no "easytier" substring).
+        let mut win_easytier = netdev::Interface::dummy();
+        win_easytier.name = "{12345678-1234-1234-1234-1234567890AB}".into();
+        win_easytier.friendly_name = Some("et_1a2b3c4d".into());
+        win_easytier.description = Some("Wintun Userspace Tunnel".into());
+        win_easytier.if_type = netdev::interface::types::InterfaceType::ProprietaryVirtual;
+        win_easytier.flags = IFF_UP;
+        win_easytier.ipv4 = vec!["10.126.126.3/24".parse().unwrap()];
+
+        let ips = local_addresses(&[phys, clash, utun, easytier, win_easytier]).regular;
         assert_eq!(
             ips,
-            ["10.126.126.2", "192.168.1.10"].map(|ip| ip.parse::<IpAddr>().unwrap())
+            ["10.126.126.2", "10.126.126.3", "192.168.1.10"]
+                .map(|ip| ip.parse::<IpAddr>().unwrap())
         );
     }
 }

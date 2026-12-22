@@ -22,22 +22,22 @@ pub const MAX_KEYFRAME_BYTES: u32 = 16 * 1024 * 1024;
 
 pub async fn read_keyframe_stream(
     recv: &mut iroh::endpoint::RecvStream,
-) -> Option<(KeyframeStreamHeader, Bytes)> {
+) -> Result<(KeyframeStreamHeader, Bytes), Option<u32>> {
     let mut hdr = [0u8; KeyframeStreamHeader::SIZE];
     if recv.read_exact(&mut hdr).await.is_err() {
         let _ = recv.stop(0u32.into());
-        return None;
+        return Err(None);
     }
     let Some(header) = KeyframeStreamHeader::parse(&hdr, MAX_KEYFRAME_BYTES) else {
         let _ = recv.stop(0u32.into());
-        return None;
+        return Err(None);
     };
     let mut payload = vec![0u8; header.len as usize];
     if recv.read_exact(&mut payload).await.is_err() {
         let _ = recv.stop(0u32.into());
-        return None;
+        return Err(Some(header.epoch));
     }
-    Some((header, payload.into()))
+    Ok((header, payload.into()))
 }
 
 pub enum FramePush {
@@ -51,7 +51,9 @@ pub enum FramePush {
 pub enum RxEvent {
     Keyframe { header: KeyframeStreamHeader, payload: Bytes },
     KeyDecoded { epoch: u32, frame: u32 },
-    RestartEpoch,
+    /// Restart recovery; when `Some(epoch)`, only restart if that epoch is still active.
+    RestartEpoch(Option<u32>),
+    ExpectPathEpoch(u64),
     PathEpoch(u64),
 }
 
@@ -101,7 +103,7 @@ impl Pictures {
         sample: &mut impl FnMut(Sample),
     ) {
         if let Some((h, _)) = ShardHeader::parse(datagram)
-            && u64::from(h.path_epoch) == self.asm.path_epoch()
+            && self.asm.accepts_path_epoch(u64::from(h.path_epoch))
         {
             self.ro.on_shard(self.ro.epoch(), h.frame, now);
             sample(Sample::Shard(h, datagram.len()));
@@ -213,7 +215,14 @@ pub async fn run(
                 let now = Instant::now();
                 match ev {
                     RxEvent::Keyframe { header, payload } => {
+                        let bytes = payload.len();
                         if let Some(d) = rx.ro.keyframe_received(header, payload, now) {
+                            sample(Sample::Picture {
+                                frame: d.frame,
+                                host_us: d.header.host_us,
+                                bytes,
+                                recovered: false,
+                            });
                             delivered.push(d);
                             if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
                                 return;
@@ -228,17 +237,21 @@ pub async fn run(
                             sample(Sample::Recovered(after, still));
                         }
                     }
-                    RxEvent::RestartEpoch => {
-                        let epoch = rx.ro.epoch();
+                    RxEvent::RestartEpoch(target_epoch) => {
+                        let epoch = target_epoch.unwrap_or_else(|| rx.ro.epoch());
                         if let Some(msg) = rx.ro.restart_epoch(epoch) {
                             rx.clear_meta();
                             let _ = ctrl.send(msg);
                             sample(Sample::Loss { missing: None, asked: true });
                         }
                     }
+                    RxEvent::ExpectPathEpoch(epoch) => {
+                        rx.asm.expect_path_epoch(epoch);
+                    }
                     RxEvent::PathEpoch(epoch) => {
                         rx.asm.set_path_epoch(epoch);
-                        rx.clear_meta();
+                        let cur = rx.asm.path_epoch();
+                        rx.assembled_meta.retain(|_, (pe, _)| *pe == cur);
                     }
                 }
             }

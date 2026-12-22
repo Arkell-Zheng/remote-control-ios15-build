@@ -404,7 +404,11 @@ pub(super) async fn stats_loop(
             || (path == net::PathKind::Relay && path_rtt.is_finite() && path_rtt >= 150.0);
         let active_degrade_hint = if degraded {
             if degrade_hint_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
-                degrade_hint = crate::doctor::session_degrade_hint(is_en());
+                let en = is_en();
+                degrade_hint = tokio::task::spawn_blocking(move || crate::doctor::session_degrade_hint(en))
+                    .await
+                    .ok()
+                    .flatten();
                 degrade_hint_checked = Some(Instant::now());
             }
             degrade_hint.as_deref()
@@ -526,6 +530,7 @@ async fn apply_referee_decision(
                 .then(|| iroh::endpoint::PathId::from(prev_active));
             let ep = sh.active_ep.lock().unwrap().endpoint.clone();
             let _ = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), keep_backup).await;
+            send_rx_event(sh, rc_viewer::video_rx::RxEvent::ExpectPathEpoch(u64::from(epoch)));
             let _ = sh.ctrl.send(Msg::PathEpoch { epoch, path_id });
             log!(
                 "path_referee: {:?} epoch={} path_id={} reason={} paths={}",
@@ -595,18 +600,19 @@ pub(super) async fn referee_loop(
                 referee.on_delivery(now, snap)
             }
             RefereeInput::Ack(epoch, ok) => {
+                let decision = referee.on_nomination_ack(now, epoch, ok);
                 if ok && (epoch == referee.active_epoch() || referee.trial_path().is_some_and(|(e, _)| e == epoch)) {
                     send_rx_event(&sh, rc_viewer::video_rx::RxEvent::PathEpoch(u64::from(epoch)));
                 } else if !ok && referee.trial_path().is_none() {
                     log!("path_referee: host rejected non-trial nomination epoch={epoch}");
                 }
-                referee.on_nomination_ack(now, epoch, ok)
+                decision
             }
             RefereeInput::Tick => {
                 let candidates = rc_net::referee::candidates_from_conn(
                     &conn,
                     &primary_relays,
-                    |ip| net::is_lan(ip) || net::on_own_link(ip),
+                    net::on_own_link,
                 );
                 let demanded_bps = sh.demanded_bps.load(Ordering::Relaxed);
                 let active = !sh.paused.load(Ordering::Relaxed)

@@ -1700,11 +1700,15 @@ fn stream(
             r => r?,
         }};
     }
+    let create_bps = if quirks.dies { start_bps } else { max_bps };
     let (mut enc, mut bridge, (pic_w, pic_h)) = picture_result!(
-        open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444));
+        open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, create_bps, yuv444));
     if !startup.reported { startup.encoder = Some(Instant::now()); }
     let rate_adapter = bridge.encoder_adapter(gpu).unwrap_or(gpu.luid);
     quirks.bind_rate(rate_adapter, &mut enc);
+    if !quirks.dies && start_bps < max_bps {
+        let _ = enc.set_bitrate(start_bps);
+    }
     if !bridge.is_direct() || (!yuv444 && cfg.hevc && enc.format != Codec::Hevc) {
         // HEVC 4:4:4 is only supported on the direct same-adapter hardware path.
         probe = None;
@@ -2441,7 +2445,12 @@ fn stream(
         }
         let hevc = enc.format == Codec::Hevc;
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
-        if e.data.is_empty() { continue; }
+        if e.data.is_empty() {
+            if e.key {
+                sh.want_key.store(true, Ordering::Release);
+            }
+            continue;
+        }
         if announce_444 {
             let _ = info.send(info_msg(&enc, can444, max_bps));
             announce_444 = false;

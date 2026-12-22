@@ -1233,6 +1233,7 @@ async fn accept_uni_loop(
     let mut children = tokio::task::JoinSet::new();
     while let Ok(mut recv) = conn.accept_uni().await {
         while children.try_join_next().is_some() {}
+        let conn_c = conn.clone();
         let audio_tx = audio_tx.clone();
         let audio_runtime = audio_runtime.clone();
         let aux_in_tx = aux_in_tx.clone();
@@ -1250,8 +1251,14 @@ async fn accept_uni_loop(
                     crate::audio::recv_bounded_lossless(recv, audio_tx, audio_runtime, audio_gen).await
                 }
                 STREAM_KEYFRAME => {
-                    if let Some((header, payload)) = video_rx::read_keyframe_stream(&mut recv).await {
-                        let _ = rx_ev_tx.send(RxEvent::Keyframe { header, payload });
+                    match video_rx::read_keyframe_stream(&mut recv).await {
+                        Ok((header, payload)) => {
+                            let _ = rx_ev_tx.send(RxEvent::Keyframe { header, payload });
+                        }
+                        Err(Some(epoch)) if conn_c.close_reason().is_none() => {
+                            let _ = rx_ev_tx.send(RxEvent::RestartEpoch(Some(epoch)));
+                        }
+                        Err(_) => {}
                     }
                 }
                 STREAM_AUX => {
@@ -1794,7 +1801,7 @@ async fn run_session(
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
             LoopEvent::Outbound(Some(Msg::NeedKey { epoch: 0 })) => {
-                let _ = tasks.rx_ev_tx.send(RxEvent::RestartEpoch);
+                let _ = tasks.rx_ev_tx.send(RxEvent::RestartEpoch(None));
             }
             LoopEvent::Outbound(Some(msg)) => {
                 if let Msg::SetMonitorDpi { monitor_id, dpi_percent } = &msg {
