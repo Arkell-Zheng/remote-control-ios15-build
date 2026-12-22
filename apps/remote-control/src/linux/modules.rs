@@ -5,6 +5,7 @@ mod input;
 mod keys;
 mod lobby;
 mod sound;
+mod unlock;
 #[path = "viewer.rs"]
 mod view;
 mod wayland;

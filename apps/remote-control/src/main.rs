@@ -226,6 +226,16 @@ enum Cmd {
     #[cfg(linux_desktop)]
     #[command(hide = true)]
     SelftestCodec,
+    #[cfg(linux_desktop)]
+    /// Run the root lock-screen unlock helper daemon (managed by systemd).
+    #[command(hide = true)]
+    UnlockHelper,
+    #[cfg(linux_desktop)]
+    /// Install and start the Linux lock-screen unlock helper service (requires pkexec/root).
+    InstallUnlockHelper,
+    #[cfg(linux_desktop)]
+    /// Remove the Linux lock-screen unlock helper service (requires pkexec/root).
+    UninstallUnlockHelper,
     /// Open an interactive shell on a remote device in this terminal.
     Shell {
         /// Device name (exact or partial match from the lobby) or device id.
@@ -727,6 +737,12 @@ fn main() -> Result<()> {
         }
         #[cfg(linux_desktop)]
         Cmd::SelftestCodec => codec::selftest(),
+        #[cfg(linux_desktop)]
+        Cmd::UnlockHelper => unlock::run_helper(),
+        #[cfg(linux_desktop)]
+        Cmd::InstallUnlockHelper => unlock::install_helper(),
+        #[cfg(linux_desktop)]
+        Cmd::UninstallUnlockHelper => unlock::uninstall_helper(),
         #[cfg(win_mac_desktop)]
         Cmd::Devices(a) => cli::devices(a),
         Cmd::Shell { device } => exit_with(term::shell(&device)),

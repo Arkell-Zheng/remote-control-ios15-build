@@ -1333,8 +1333,8 @@ impl App {
                 }
             } else {
                 tr(
-                    "连入已锁屏的 Windows / macOS 电脑时自动解锁（凭据仅本地加密存储）",
-                    "Auto-unlock locked Windows / macOS computers on connect (credentials encrypted locally)",
+                    "连入已锁屏的 Windows / macOS / Linux 电脑时自动解锁（凭据仅本地加密存储）",
+                    "Auto-unlock locked Windows / macOS / Linux computers on connect (credentials encrypted locally)",
                 )
                 .to_string()
             };
@@ -1366,13 +1366,13 @@ impl App {
             reveal(ui, Id::new("unlock-help"), self.auto_unlock.info_open, 0.0, |ui| {
                 let help_body = if cfg!(target_os = "macos") {
                     tr(
-                        "· 凭据通过 macOS 钥匙串仅加密保存在本机（不同步至 iCloud），绝不上传或写入被控端\n· 控制 Windows 时支持 PIN 或密码；控制 macOS 时使用系统登录密码\n· macOS 被控端需授予「辅助功能」权限，Windows 被控端需安装后台服务，且仅对「我的设备」生效",
-                        "· Credentials are stored locally in macOS Keychain (never synced via iCloud or saved on the host)\n· Supports Windows Hello PIN/password for Windows hosts and login password for macOS hosts\n· Requires Accessibility permission on macOS hosts or the background service on Windows hosts, and applies only to \"My Devices\"",
+                        "· 凭据通过 macOS 钥匙串仅加密保存在本机（不同步至 iCloud），绝不上传或写入被控端\n· 控制 Windows 时支持 PIN 或密码；控制 macOS / Linux 时使用系统登录密码\n· Windows 需后台服务，macOS 需「辅助功能」权限，Linux 需解锁辅助服务；仅对「我的设备」生效",
+                        "· Credentials are stored locally in macOS Keychain (never synced via iCloud or saved on the host)\n· Supports Windows Hello PIN/password for Windows hosts and login password for macOS / Linux hosts\n· Requires background service (Windows), Accessibility permission (macOS), or unlock helper (Linux); applies only to \"My Devices\"",
                     )
                 } else {
                     tr(
-                        "· 凭据使用 Windows DPAPI 仅加密保存在当前控制端本机，绝不上传或写入被控端硬盘\n· 控制 Windows 时支持 Windows Hello PIN、Microsoft 账号密码与本地密码；控制 macOS 时使用系统登录密码\n· Windows 被控端需安装后台服务、macOS 被控端需授予辅助功能权限，且仅对「我的设备」免确认连接生效",
-                        "· Credentials are encrypted locally with Windows DPAPI on the controller only — never synced or stored on the host\n· Supports Windows Hello PIN/passwords for Windows hosts and macOS login passwords for macOS hosts\n· Windows host requires background service; macOS host requires Accessibility permission; applies only to \"My Devices\" auto-accept",
+                        "· 凭据使用 Windows DPAPI 仅加密保存在当前控制端本机，绝不上传或写入被控端硬盘\n· Windows 支持 PIN / 账号密码（需后台服务），macOS 需辅助功能权限，Linux 支持登录密码（需安装解锁辅助服务）\n· 仅对「我的设备」免确认连接生效",
+                        "· Credentials are encrypted locally with Windows DPAPI on the controller only — never synced or stored on the host\n· Windows supports PIN / password (requires service); macOS requires Accessibility permission; Linux supports login password (requires unlock helper)\n· Applies only to \"My Devices\" auto-accept connections",
                     )
                 };
                 if set_band(
@@ -1395,7 +1395,9 @@ impl App {
                             && !d.phone
                             && matches!(
                                 d.platform,
-                                rc_proto::proto::PLATFORM_WINDOWS | rc_proto::proto::PLATFORM_MACOS
+                                rc_proto::proto::PLATFORM_WINDOWS
+                                    | rc_proto::proto::PLATFORM_MACOS
+                                    | rc_proto::proto::PLATFORM_LINUX
                             )
                             && (d.auto || self.auto_unlock.meta.contains_key(&d.id.to_string()))
                     })
@@ -1413,8 +1415,8 @@ impl App {
                         if target_devs.is_empty() {
                             ui.label(
                                 RichText::new(tr(
-                                    "暂无「我的设备」中的 Windows / macOS 设备",
-                                    "No Windows or macOS devices in My Devices yet",
+                                    "暂无「我的设备」中的 Windows / macOS / Linux 设备",
+                                    "No Windows, macOS, or Linux devices in My Devices yet",
                                 ))
                                 .font(font(12.0))
                                 .color(c.text3),
@@ -1423,13 +1425,15 @@ impl App {
                             for dev in target_devs {
                                 let dev_id = dev.id.to_string();
                                 let is_mac_dev = dev.platform == rc_proto::proto::PLATFORM_MACOS;
+                                let is_linux_dev = dev.platform == rc_proto::proto::PLATFORM_LINUX;
+                                let password_only = is_mac_dev || is_linux_dev;
                                 let meta = self.auto_unlock.meta.get(&dev_id).cloned();
                                 let is_editing = self.auto_unlock.editing_id.as_deref() == Some(dev_id.as_str());
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.label(RichText::new(&dev.name).font(font(13.0)).color(c.text));
                                     let (tag_txt, tag_bg, tag_fg) = if let Some(m) = &meta {
-                                        let kind = if !is_mac_dev && m.is_pin {
+                                        let kind = if !password_only && m.is_pin {
                                             "PIN"
                                         } else {
                                             tr("密码", "Password")
@@ -1476,7 +1480,7 @@ impl App {
                                                 self.auto_unlock.editing_id = None;
                                             } else {
                                                 self.auto_unlock.editing_id = Some(dev_id.clone());
-                                                self.auto_unlock.is_pin = if is_mac_dev {
+                                                self.auto_unlock.is_pin = if password_only {
                                                     false
                                                 } else {
                                                     meta.as_ref().map_or(true, |m| m.is_pin)
@@ -1501,7 +1505,7 @@ impl App {
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
-                                        if !is_mac_dev {
+                                        if !password_only {
                                             if Btn::new("PIN")
                                                 .look(if self.auto_unlock.is_pin { Look::Primary } else { Look::Normal })
                                                 .height(26.0)
@@ -1523,6 +1527,8 @@ impl App {
                                         }
                                         let hint = if is_mac_dev {
                                             tr("输入 macOS 登录密码", "Enter macOS login password")
+                                        } else if is_linux_dev {
+                                            tr("输入 Linux 登录密码", "Enter Linux login password")
                                         } else if self.auto_unlock.is_pin {
                                             tr("输入 Windows Hello PIN", "Enter Windows Hello PIN")
                                         } else {
@@ -1542,7 +1548,7 @@ impl App {
                                             .show(ui)
                                             .clicked()
                                         {
-                                            let is_pin = if is_mac_dev { false } else { self.auto_unlock.is_pin };
+                                            let is_pin = if password_only { false } else { self.auto_unlock.is_pin };
                                             let res = crate::unlock_vault::save(
                                                 &dev_id,
                                                 &self.auto_unlock.secret,

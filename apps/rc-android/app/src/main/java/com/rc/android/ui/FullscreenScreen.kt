@@ -35,12 +35,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
@@ -55,8 +59,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -148,6 +158,7 @@ import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
 import com.rc.android.model.GDRIVER_UNKNOWN
 import com.rc.android.model.HINT_ELEVATED
+import com.rc.android.model.HINT_LOCKED
 import com.rc.android.model.HINT_MAC_PERMISSION
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HINT_RDP
@@ -264,6 +275,7 @@ fun FullscreenScreen(
     onSetPrivacyOverlay: (Boolean) -> Unit = {},
     onToggleLockOnDisconnect: () -> Unit = {},
     onUnlockNow: () -> Unit = {},
+    onSubmitUnlockPassword: (String, Boolean) -> Unit = { _, _ -> },
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
     onImeTapUp: () -> Long? = { null },
@@ -1893,6 +1905,105 @@ fun FullscreenScreen(
                             .widthIn(max = 420.dp)
                             .padding(horizontal = 24.dp),
                     )
+                }
+            } else if (state.remoteLocked && state.remoteCanUnlock && state.hintCode == HINT_LOCKED) {
+                val en = state.appLanguage == com.rc.android.model.AppLanguage.En
+                val hasSaved = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true
+                var typedSecret by remember(state.remoteLocked) { mutableStateOf("") }
+                var saveSecret by remember(state.remoteLocked) { mutableStateOf(false) }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xCC0B0C10))
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent().changes.forEach { it.consume() }
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xFF1A1D24),
+                        modifier = Modifier
+                            .widthIn(max = 360.dp)
+                            .padding(horizontal = 24.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(
+                                text = if (en) "Remote device is locked" else "远程设备已锁屏",
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (hasSaved) {
+                                Button(
+                                    onClick = onUnlockNow,
+                                    enabled = !state.unlockBusy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(if (en) "One-click unlock (saved)" else "一键解锁（已存密码）")
+                                }
+                            }
+                            OutlinedTextField(
+                                value = typedSecret,
+                                onValueChange = { typedSecret = it },
+                                singleLine = true,
+                                enabled = !state.unlockBusy,
+                                visualTransformation = PasswordVisualTransformation(),
+                                label = { Text(if (en) "Password" else "输入解锁密码") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = saveSecret,
+                                    onCheckedChange = { saveSecret = it },
+                                    enabled = !state.unlockBusy,
+                                )
+                                Text(
+                                    text = if (en) "Remember for one-click unlock" else "记住密码（下次一键解锁）",
+                                    color = Color(0xFFD0D5DD),
+                                    fontSize = 13.sp,
+                                )
+                            }
+                            if (!state.unlockError.isNullOrBlank()) {
+                                Text(
+                                    text = state.unlockError,
+                                    color = Color(0xFFFF6B6B),
+                                    fontSize = 13.sp,
+                                )
+                            }
+                            val submit: () -> Unit = {
+                                val s = typedSecret
+                                typedSecret = ""
+                                onSubmitUnlockPassword(s, saveSecret)
+                            }
+                            val submitLabel = if (state.unlockBusy) {
+                                if (en) "Unlocking..." else "正在解锁..."
+                            } else {
+                                if (en) "Unlock" else "解锁"
+                            }
+                            val canSubmit = !state.unlockBusy && typedSecret.isNotEmpty()
+                            if (hasSaved) {
+                                OutlinedButton(
+                                    onClick = submit,
+                                    enabled = canSubmit,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text(submitLabel) }
+                            } else {
+                                Button(
+                                    onClick = submit,
+                                    enabled = canSubmit,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text(submitLabel) }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -976,11 +976,13 @@ fn admin_settings_text(s: &Settings, _service: bool) -> String {
     #[cfg(win_mac_desktop)]
     {
         out += &format!("boot_online={}\n", s.boot_online as u8);
-        out += &format!("lock_control={}\n", s.lock_control as u8);
         out += &format!("stay_awake={}\n", s.stay_awake as u8);
     }
     #[cfg(feature = "desktop")]
-    out.push_str(&format!("host_only={}\n", s.host_only as u8));
+    {
+        out += &format!("lock_control={}\n", s.lock_control as u8);
+        out.push_str(&format!("host_only={}\n", s.host_only as u8));
+    }
     out
 }
 
@@ -1038,9 +1040,9 @@ impl<'a> AdminConfig<'a> {
                 #[cfg(win_mac_desktop)]
                 "boot_online" => s.boot_online = enabled,
                 #[cfg(win_mac_desktop)]
-                "lock_control" => s.lock_control = enabled,
-                #[cfg(win_mac_desktop)]
                 "stay_awake" => s.stay_awake = enabled,
+                #[cfg(feature = "desktop")]
+                "lock_control" => s.lock_control = enabled,
                 #[cfg(feature = "desktop")]
                 "host_only" => s.host_only = matches!(v, "1" | "true"),
                 _ => {}
@@ -1120,14 +1122,14 @@ mod admin_tests {
         assert!(text.lines().any(|line| line == format!("platform={LOCAL_PLATFORM}")));
         for (key, supported) in [
             ("service=1", cfg!(windows)), ("boot_online=1", cfg!(win_mac_desktop)),
-            ("lock_control=1", cfg!(win_mac_desktop)), ("stay_awake=1", cfg!(win_mac_desktop)),
+            ("lock_control=1", cfg!(feature = "desktop")), ("stay_awake=1", cfg!(win_mac_desktop)),
             ("host_only=0", cfg!(feature = "desktop")), ("public_relays=1", true), ("lan_visible=1", true),
         ] {
             assert_eq!(text.lines().any(|line| line == key), supported, "{key}");
         }
         AdminConfig::parse("boot_online=0\nlock_control=0\nstay_awake=0\nhost_only=1\nlan_visible=0").unwrap().apply(&mut s);
-        assert_eq!((s.boot_online, s.lock_control, s.stay_awake), (!cfg!(win_mac_desktop), !cfg!(win_mac_desktop), !cfg!(win_mac_desktop)));
-        assert_eq!(s.host_only, cfg!(feature = "desktop"));
+        assert_eq!((s.boot_online, s.stay_awake), (!cfg!(win_mac_desktop), !cfg!(win_mac_desktop)));
+        assert_eq!((s.lock_control, s.host_only), (!cfg!(feature = "desktop"), cfg!(feature = "desktop")));
         assert!(!s.lan_visible);
     }
 }

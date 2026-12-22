@@ -23,6 +23,13 @@ mod portal;
 #[path = "portal_clipboard.rs"]
 mod clipboard;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionState {
+    Unlocked,
+    Locked,
+    Inactive,
+}
+
 #[derive(Debug)]
 pub(crate) struct Locked(pub &'static str);
 
@@ -154,14 +161,21 @@ impl Login {
         Ok(Self { session, probe, screensaver })
     }
 
-    pub(crate) async fn active(&self) -> Result<bool> {
+    pub(crate) async fn state(&self) -> Result<SessionState> {
         let active: bool = self.probe.get_property("Active").await?;
+        if !active {
+            return Ok(SessionState::Inactive);
+        }
         let locked: bool = self.probe.get_property("LockedHint").await?;
         let saved: bool = match &self.screensaver {
             Some(saver) => saver.call("GetActive", &()).await?,
             None => false,
         };
-        Ok(active && !locked && !saved)
+        Ok(if locked || saved { SessionState::Locked } else { SessionState::Unlocked })
+    }
+
+    pub(crate) async fn active(&self) -> Result<bool> {
+        Ok(self.state().await? == SessionState::Unlocked)
     }
 
     // Never resume an old permission after a lock/unlock cycle. Watch signals
@@ -271,7 +285,28 @@ mod login_tests {
 
 /// The host checks the session before presenting a local consent dialog.
 pub(crate) async fn unlocked() -> Result<bool> {
-    timeout(Duration::from_secs(5), async { Login::connect().await?.active().await }).await?
+    Ok(session_state().await? == SessionState::Unlocked)
+}
+
+pub(crate) async fn session_state() -> Result<SessionState> {
+    timeout(Duration::from_secs(5), async { Login::connect().await?.state().await }).await?
+}
+
+/// Best-effort display wake after remote unlock (GNOME Mutter DPMS).
+pub(crate) async fn wake_display() {
+    let _ = timeout(Duration::from_secs(1), async {
+        let bus = zbus::Connection::session().await?;
+        let proxy = zbus::Proxy::new(
+            &bus,
+            "org.gnome.Mutter.DisplayConfig",
+            "/org/gnome/Mutter/DisplayConfig",
+            "org.gnome.Mutter.DisplayConfig",
+        )
+        .await?;
+        proxy.set_property("PowerSaveMode", 0i32).await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
 }
 
 #[cfg(feature = "wayland-host")]

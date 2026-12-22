@@ -821,6 +821,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     private var gamepadController: GamepadController? = null
     @Volatile
     private var autoUnlockSent: Boolean = false
+    @Volatile
+    private var pendingUnlockSave: Pair<String, String>? = null
 
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
@@ -1422,6 +1424,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHz: Int = 60,
     ) {
         autoUnlockSent = false
+        pendingUnlockSave = null
         val gen = beginSessionGeneration()
         clipboardSync?.session(null)
         decoder.resetSession(gen)
@@ -2359,8 +2362,19 @@ class RcViewModel : ViewModel(), NativeCallback {
             return
         }
         val (secret, meta) = entry
+        _ui.update { it.copy(unlockBusy = true, unlockError = null) }
         sessionCtrlExecutor.execute {
             RcNative.nativeSendUnlock(secret, meta.isPin, false)
+        }
+    }
+
+    fun submitUnlockPassword(secret: String, saveToVault: Boolean) {
+        if (secret.isEmpty()) return
+        val devId = _ui.value.activeDevice?.id ?: return
+        pendingUnlockSave = if (saveToVault) devId to secret else null
+        _ui.update { it.copy(unlockBusy = true, unlockError = null) }
+        sessionCtrlExecutor.execute {
+            RcNative.nativeSendUnlock(secret, false, false)
         }
     }
 
@@ -2927,10 +2941,16 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (sessionGen.get() != sessionToken) return
         _ui.update {
             if (sessionGen.get() != sessionToken) it
-            else it.copy(remoteLocked = locked, remoteCanUnlock = canUnlock)
+            else it.copy(
+                remoteLocked = locked,
+                remoteCanUnlock = canUnlock,
+                unlockBusy = if (!locked) false else it.unlockBusy,
+                unlockError = if (!locked) null else it.unlockError,
+            )
         }
         if (!locked) {
             autoUnlockSent = false
+            pendingUnlockSave = null
             return
         }
         if (canUnlock && !autoUnlockSent) {
@@ -2940,6 +2960,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             val (secret, meta) = entry
             if (meta.auto) {
                 autoUnlockSent = true
+                _ui.update { it.copy(unlockBusy = true, unlockError = null) }
                 sessionCtrlExecutor.execute {
                     if (sessionGen.get() == sessionToken) {
                         RcNative.nativeSendUnlock(secret, meta.isPin, true)
@@ -2951,15 +2972,35 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {
         if (sessionGen.get() != sessionToken) return
-        if (!ok) {
+        val pending = pendingUnlockSave
+        pendingUnlockSave = null
+        if (ok && pending != null) {
+            val ctx = appContext
+            if (ctx != null) {
+                val (devId, secret) = pending
+                val existing = _ui.value.unlockVaultMeta[devId]
+                if (UnlockVault.save(ctx, devId, secret, isPin = false, auto = existing?.auto ?: false)) {
+                    _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+                }
+            }
+        }
+        val msg = if (ok) {
+            null
+        } else {
             val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
-            val msg = when (reason) {
-                2 -> if (en) "Host does not support remote auto-unlock (requires background service)" else "被控端不支持远程自动解锁（需安装后台服务）"
+            when (reason) {
+                2 -> if (en) "Host does not support remote unlock" else "被控端未启用远程解锁"
                 3 -> if (en) "Unlock rate-limited, try again shortly" else "解锁尝试过于频繁，请稍后重试"
-                4 -> if (en) "Lock screen did not respond in time" else "等待锁屏输入框超时"
-                5 -> if (en) "Unlock failed — check your PIN or password" else "自动解锁未成功，请核对 PIN 或密码"
+                4 -> if (en) "Lock screen did not respond in time" else "等待锁屏响应超时"
+                5, 6 -> if (en) "Incorrect PIN or password" else "密码或 PIN 不正确，请重试"
                 else -> if (en) "Unlock failed" else "远程解锁失败"
             }
+        }
+        _ui.update {
+            if (sessionGen.get() != sessionToken) it
+            else it.copy(unlockBusy = false, unlockError = msg)
+        }
+        if (msg != null) {
             mainHandler.post { if (sessionGen.get() == sessionToken) showToast(msg) }
         }
     }

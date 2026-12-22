@@ -195,7 +195,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     #[cfg(linux_desktop)]
     let _ = (allow_privacy, new_slot);
     #[cfg(linux_desktop)]
-    let paired;
+    let (paired, lock_control);
     #[cfg(win_mac_desktop)]
     let peer_id = device.to_string();
     {
@@ -215,6 +215,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         #[cfg(linux_desktop)]
         {
             paired = st.store.get(&device).is_some();
+            lock_control = st.settings.lock_control;
             crate::sessions::track_slot(&conn, slot);
         }
         #[cfg(win_mac_desktop)]
@@ -244,7 +245,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     }
     #[cfg(linux_desktop)]
     let r = host::session(
-        conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept, floor,
+        conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept, lock_control, floor,
     ).await;
     #[cfg(win_mac_desktop)]
     let r = host::session(

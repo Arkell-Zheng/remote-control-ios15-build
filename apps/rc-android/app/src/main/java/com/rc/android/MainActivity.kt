@@ -539,6 +539,7 @@ class MainActivity : ComponentActivity() {
                                     onSetPrivacyOverlay = { vm.setPrivacyOverlay(it) },
                                     onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
                                     onUnlockNow = { vm.requestManualUnlock() },
+                                    onSubmitUnlockPassword = { secret, save -> vm.submitUnlockPassword(secret, save) },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
                                     onImeTapUp = vm::sendImeTapUp,
