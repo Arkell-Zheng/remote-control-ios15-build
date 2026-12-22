@@ -456,7 +456,7 @@ impl Socket {
     /// If `None`, then we are not connected to any relay endpoints.
     pub(crate) fn my_relay(&self) -> Option<RelayUrl> {
         self.local_addr().into_iter().find_map(|a| {
-            if let transports::Addr::Relay(url, _, _) = a {
+            if let transports::Addr::Relay(url, _) = a {
                 Some(url)
             } else {
                 None
@@ -532,33 +532,6 @@ impl Socket {
         }
     }
 
-    /// remote-control patch: applies a connection-scoped path nomination on `id`/`conn_id`.
-    pub(crate) async fn apply_path_nomination(
-        &self,
-        id: EndpointId,
-        conn_id: usize,
-        active_path_id: noq_proto::PathId,
-        keep_backup_path_id: Option<noq_proto::PathId>,
-    ) -> bool {
-        let Some(tx) = self.remote_actors.get(&id).map(|s| s.clone()) else {
-            return false;
-        };
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if tx
-            .send(RemoteStateMessage::NominatePath {
-                conn_id,
-                active_path_id,
-                keep_backup_path_id,
-                reply: reply_tx,
-            })
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        reply_rx.await.unwrap_or(false)
-    }
-
     /// Returns a [`Watcher`] for this socket's direct addresses.
     ///
     /// The [`Socket`] continuously monitors the direct addresses, the network addresses
@@ -606,7 +579,7 @@ impl Socket {
             addrs
                 .into_iter()
                 .filter_map(|addr| {
-                    if let transports::Addr::Relay(url, _, _) = addr {
+                    if let transports::Addr::Relay(url, _) = addr {
                         Some(url)
                     } else {
                         None
@@ -746,7 +719,7 @@ impl Socket {
                 transports::Addr::Ip(SocketAddr::V6(..)) => {
                     self.metrics.socket.recv_data_ipv6.inc_by(noq_meta.len as _);
                 }
-                transports::Addr::Relay(src_url, src_node, carrier) => {
+                transports::Addr::Relay(src_url, src_node) => {
                     self.metrics
                         .socket
                         .recv_data_relay
@@ -756,7 +729,7 @@ impl Socket {
                     let mapped_addr = self
                         .mapped_addrs
                         .relay_addrs
-                        .get(&(src_url.clone(), *src_node, *carrier));
+                        .get(&(src_url.clone(), *src_node));
                     noq_meta.addr = mapped_addr.private_socket_addr();
                 }
                 transports::Addr::Custom(remote) => {
@@ -1034,10 +1007,8 @@ impl EndpointInner {
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
 
-        let my_relay = HomeRelayWatch::default();
-        let udp_relays = my_relay.udp_relays.clone();
         let relay_actor_config = RelayActorConfig {
-            my_relay,
+            my_relay: HomeRelayWatch::default(),
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
@@ -1088,7 +1059,7 @@ impl EndpointInner {
 
         let direct_addrs = DiscoveredDirectAddrs::default();
 
-        let mut remote_map = {
+        let remote_map = {
             RemoteMap::new(
                 metrics.socket.clone(),
                 direct_addrs.addrs.watch(),
@@ -1099,7 +1070,6 @@ impl EndpointInner {
             )
         };
 
-        remote_map.mapped_addrs.udp_relays = udp_relays;
         let home_relay_watch = transports.home_relay_watch();
 
         let sock = Arc::new(Socket {

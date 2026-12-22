@@ -757,7 +757,7 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
                 serve_meet(sh, conn).await;
             } else if conn.alpn() == proto::ALPN {
                 #[cfg(feature = "desktop")]
-                super::hosting::serve_desktop(sh, ep, conn).await;
+                super::hosting::serve_desktop(sh, conn).await;
                 #[cfg(not(feature = "desktop"))]
                 conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"headless host");
             } else if conn.alpn() == term::ALPN {

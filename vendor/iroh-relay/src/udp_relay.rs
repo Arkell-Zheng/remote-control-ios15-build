@@ -1,8 +1,10 @@
 //! UDP data forwarding channel for self-hosted `rc-relay` servers.
 //!
-//! Authentication and control use the HTTPS/WebSocket relay connection. Its upgrade response
-//! advertises the UDP port and per-connection token. UDP data is forwarded only to a fresh UDP
-//! binding; the independent WebSocket path never forwards to or from UDP.
+//! Control messages, authentication, peer-gone notifications and fallback traffic remain on the
+//! authenticated HTTPS/WebSocket relay connection. When enabled on the server, the `/relay`
+//! upgrade response includes an [`UDP_RELAY_HEADER`] (`x-rc-udp: <port>,<hex-token>`) header so
+//! capable clients can forward datagrams over UDP on the same port, falling back transparently to
+//! TCP whenever UDP is blocked, expired, unready, or congested.
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -345,13 +347,14 @@ pub(crate) mod hub {
         time::{Duration, Instant},
     };
 
+    use bytes::Bytes;
     use dashmap::DashMap;
     use iroh_base::EndpointId;
     use rand::RngExt;
     use socket2::{Domain, Protocol, Socket, Type};
     use tokio::net::UdpSocket;
     use tokio_util::sync::CancellationToken;
-    use tracing::{Instrument, debug, info, info_span, warn};
+    use tracing::{Instrument, debug, info, info_span, trace, warn};
 
     use super::{
         ClientUdpMsg, MAX_UDP_FRAME_LEN, MAX_UDP_PAYLOAD, TOKEN_LEN, UDP_SOCKET_BUF_SIZE,
@@ -359,15 +362,16 @@ pub(crate) mod hub {
     };
     use crate::{
         KeyCache,
+        protos::relay::Datagrams,
         server::{ConnectionId, DynAccessControl, Metrics, clients::Clients},
     };
 
     /// How long a client's confirmed UDP peer address stays active without receiving READY/SEND.
     ///
     /// Bounds how long the server keeps pushing downlink packets into a UDP path that died
-    /// (the client's BYE may be lost with it); expired routes drop UDP datagrams.
+    /// (the client's BYE may be lost with it); after this, the endpoint falls back to TCP.
     /// Clients send READY every second while active, so a live route never lapses.
-    const UDP_PEER_TTL: Duration = Duration::from_secs(3);
+    const UDP_PEER_TTL: Duration = Duration::from_secs(6);
     /// Minimum interval between refreshing `last_seen` when the peer address hasn't changed.
     ///
     /// Must be well below the clients' 1 s READY cadence so every READY refreshes the route.
@@ -590,6 +594,61 @@ pub(crate) mod hub {
         }
 
 
+        /// Attempts to deliver [`Datagrams`] (splitting GSO batches if needed) over UDP to `dst`.
+        ///
+        /// Returns `true` if handled over UDP, or `false` if the caller should fall back to TCP.
+        pub(crate) fn try_send_datagrams(
+            &self,
+            dst: EndpointId,
+            src: EndpointId,
+            data: &Datagrams,
+        ) -> bool {
+            let now = Instant::now();
+            let Some(peer_addr) = self.active_peer_addr(dst, now) else {
+                return false;
+            };
+
+            let mut frame = [0u8; MAX_UDP_FRAME_LEN];
+            if let Some(ss) = data.segment_size {
+                let seg = ss.get() as usize;
+                if seg > MAX_UDP_PAYLOAD {
+                    return false;
+                }
+                let mut sent_any = false;
+                for chunk in data.contents.chunks(seg) {
+                    let Some(n) = encode_recv_into(&mut frame, &src, None, chunk) else {
+                        return sent_any;
+                    };
+                    match self.0.socket.try_send_to(&frame[..n], peer_addr) {
+                        Ok(_) => sent_any = true,
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            return sent_any;
+                        }
+                        Err(err) => {
+                            debug!(dst = %dst.fmt_short(), %peer_addr, "UDP send_to failed: {err}");
+                            return sent_any;
+                        }
+                    }
+                }
+                true
+            } else {
+                if data.contents.len() > MAX_UDP_PAYLOAD {
+                    return false;
+                }
+                let Some(n) = encode_recv_into(&mut frame, &src, None, &data.contents) else {
+                    return false;
+                };
+                match self.0.socket.try_send_to(&frame[..n], peer_addr) {
+                    Ok(_) => true,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+                    Err(err) => {
+                        debug!(dst = %dst.fmt_short(), %peer_addr, "UDP send_to failed: {err}");
+                        false
+                    }
+                }
+            }
+        }
+
         /// Spawns the background UDP receive & forward loop.
         pub(crate) fn spawn_recv_loop(
             &self,
@@ -668,15 +727,29 @@ pub(crate) mod hub {
                                     continue;
                                 }
 
-                                // An unavailable UDP destination is loss on this path, not a WebSocket write.
+                                // Fast path: UDP -> UDP with zero heap allocations.
                                 if clients.is_connected(&dst)
                                     && hub.try_send_raw(dst, src, segment_size, payload, now)
                                 {
                                     clients.record_sent_to(src, dst);
                                     metrics.send_packets_sent.inc();
                                     metrics.bytes_sent.inc_by(payload.len() as u64);
-                                } else {
-                                    metrics.send_packets_dropped.inc();
+                                    continue;
+                                }
+
+                                // Transparent fallback: UDP -> TCP WebSocket queue.
+                                let datagrams = Datagrams {
+                                    ecn: None,
+                                    segment_size,
+                                    contents: Bytes::copy_from_slice(payload),
+                                };
+                                if let Err(err) =
+                                    clients.send_packet_tcp(dst, datagrams, src, &metrics)
+                                {
+                                    trace!(
+                                        dst = %dst.fmt_short(),
+                                        "UDP->TCP forward failed: {err:#}"
+                                    );
                                 }
                             }
                         }

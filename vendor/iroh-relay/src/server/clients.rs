@@ -274,8 +274,33 @@ impl Clients {
         self.0.sent_to.entry(src).or_default().insert(dst);
     }
 
-    /// Forwards a WebSocket datagram only to the destination WebSocket queue.
+    /// Attempt to send a packet to client with [`EndpointId`] `dst`.
+    ///
+    /// Prefers the destination's active UDP channel when available, falling back to its
+    /// authenticated TCP WebSocket queue.
     pub(super) fn send_packet(
+        &self,
+        dst: EndpointId,
+        data: Datagrams,
+        src: EndpointId,
+        metrics: &Metrics,
+    ) -> Result<(), ForwardPacketError> {
+        if let Some(hub) = self.0.udp_hub.get()
+            && self.is_connected(&dst)
+            && hub.try_send_datagrams(dst, src, &data)
+        {
+            self.record_sent_to(src, dst);
+            metrics.send_packets_sent.inc();
+            if let Ok(len) = data.contents.len().try_into() {
+                metrics.bytes_sent.inc_by(len);
+            }
+            return Ok(());
+        }
+        self.send_packet_tcp(dst, data, src, metrics)
+    }
+
+    /// Sends a packet to `dst` via its TCP WebSocket queue.
+    pub(crate) fn send_packet_tcp(
         &self,
         dst: EndpointId,
         data: Datagrams,

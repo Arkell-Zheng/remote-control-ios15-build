@@ -108,7 +108,7 @@ fn wake_on_admission_is_only_for_a_new_interactive_primary() {
 
 #[cfg(feature = "desktop")]
 /// A desktop session request: who it is (its proof), whether it may, then the session.
-pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Connection) {
+pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     let remote = conn.remote_id();
     let streams = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await;
     let Ok(Ok((mut send, mut recv))) = streams else {
@@ -197,11 +197,10 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
     }
     #[cfg(linux_desktop)]
     let r = host::session(
-        ep, conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept,
+        conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept,
     ).await;
     #[cfg(win_mac_desktop)]
     let r = host::session(
-        ep,
         conn.clone(),
         send,
         recv,

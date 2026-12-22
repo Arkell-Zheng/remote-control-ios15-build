@@ -31,7 +31,7 @@
     public void onPrivacyScreenState(long, boolean, java.lang.String, boolean, boolean);
     public void onVdisplayPref(long, java.lang.String);
     public void onRouteChanged(long, boolean);
-    public void onVideoFrame(long, int, boolean, int, int, long, java.nio.ByteBuffer);
+    public void onVideoFrame(long, int, boolean, int, int, long, int, int, java.nio.ByteBuffer);
     public void onAudioState(long, java.lang.String);
     public void onAudioPcm(long, int, int, java.nio.ByteBuffer);
 }

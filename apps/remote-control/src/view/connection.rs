@@ -140,10 +140,6 @@ impl Link {
         self.own_with_primary(&self.primary)
     }
 
-    pub(super) fn primary(&self) -> &[RelayUrl] {
-        &self.primary
-    }
-
     fn dial_parts_with_primary(&self, relay_only: bool, primary: &[RelayUrl]) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let own = self.own_with_primary(primary);
         match (relay_only, own.is_empty()) {
@@ -873,7 +869,7 @@ async fn local_node_reply_or_closed(conn: &Connection, cmd: String) -> Option<St
 /// Pure candidate discovery for an active lobby Viewer session:
 /// asks the local node for a fresh verified physical LAN address and probes it
 /// via QUIC multipath (`try_direct_addr`) while keeping egress classification
-/// fresh on local address changes. Quality arbitration lives in `PathReferee`.
+/// fresh on local address changes.
 pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
     use iroh::Watcher;
     const POLL_INTERVAL: Duration = Duration::from_secs(10);

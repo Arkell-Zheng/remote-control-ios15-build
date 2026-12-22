@@ -408,14 +408,8 @@ struct Shared {
     gamepad: Mutex<Option<Arc<crate::gamepad::GamepadViewer>>>,
     /// Set once the host sends `Msg::GamepadDriverStatus` (proving it understands gamepad tags 90..93).
     gamepad_ready: Arc<AtomicBool>,
-    /// Active `video_rx::run` event channel for `KeyDecoded`, `RestartEpoch`, and `PathEpoch`.
+    /// Active `video_rx::run` event channel for `KeyDecoded` and `RestartEpoch`.
     rx_events: Mutex<Option<mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>>>,
-    /// Host path-epoch ACK channel fed into the per-session `PathReferee` loop.
-    path_ack_tx: mpsc::UnboundedSender<(u32, bool)>,
-    /// Configured stream max bitrate in bits per second (`Msg::Info.streaming.max_kbps * 1000`).
-    max_bps: AtomicU64,
-    /// Effective media demand in bits per second fed into `PathReferee`.
-    demanded_bps: AtomicU64,
 }
 
 impl Shared {

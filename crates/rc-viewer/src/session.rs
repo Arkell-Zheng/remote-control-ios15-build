@@ -18,16 +18,12 @@ use iroh::{
 };
 use rc_ident::proof::{DeviceProof, unix_now};
 use rc_net::net::{
-    FastRtt, PathId, PathKind, has_self_hosted_relay, is_lan, public_index, public_relays,
+    FastRtt, PathKind, has_self_hosted_relay, public_index, public_relays,
     selected_path, self_hosted_relays, transport_config,
 };
 #[cfg(test)]
 use rc_net::read_msg;
 use rc_net::frame::read_msg_into;
-use rc_net::referee::{
-    ActiveDemand, DeliverySnapshot, PathReferee, RefereeDecision, candidates_from_conn,
-    initial_path_id,
-};
 use rc_net::select::same_relay;
 use rc_proto::{
     i18n::{is_english, tr, tr_for},
@@ -46,7 +42,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::control::{InputCoalescer, MousePacer, StampedMsg, WheelPolicy, encode_stamped_batch, is_common_input};
-use crate::video_rx::{self, FramePush, RxEvent, Sample};
+use crate::video_rx::{self, FramePush, RxEvent};
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {
@@ -99,6 +95,7 @@ pub trait Callback: Send + Sync + 'static {
     /// Remote clipboard payload received from host (`format`: 1 = UTF-8 text, 2 = PNG image).
     fn on_clipboard(&self, _session_token: u64, _format: u8, _data: &[u8]) {}
     /// `codec`: 0 = H.264, 1 = HEVC
+    #[allow(clippy::too_many_arguments)]
     fn on_video_frame(
         &self,
         session_token: u64,
@@ -107,6 +104,8 @@ pub trait Callback: Send + Sync + 'static {
         width: i32,
         height: i32,
         host_us: i64,
+        epoch: u32,
+        frame: u32,
         data: &[u8],
     );
 }
@@ -237,6 +236,7 @@ pub struct ActiveSession {
     conn: Arc<Mutex<Option<Connection>>>,
     /// The session's own endpoint (只走中转 only; 自动 uses the lobby's).
     ep: Arc<Mutex<Option<Endpoint>>>,
+    key_decoded: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>>,
     /// Network changed: a redial waiting out its backoff tries at once.
     net_change: Arc<tokio::sync::Notify>,
     /// Latest requested wire throttle, including the special background pause value.
@@ -298,6 +298,7 @@ impl ActiveSession {
         let cancel = Arc::new(AtomicBool::new(false));
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
         let ep_slot: Arc<Mutex<Option<Endpoint>>> = Arc::new(Mutex::new(None));
+        let key_decoded: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>> = Arc::new(Mutex::new(None));
         let net_change = Arc::new(tokio::sync::Notify::new());
         let is_away = audio.runtime.is_away();
         let throttle = Arc::new(AtomicU8::new(if is_away { THROTTLE_AWAY } else { 0 }));
@@ -336,6 +337,7 @@ impl ActiveSession {
             cancel.clone(),
             conn_slot.clone(),
             ep_slot.clone(),
+            key_decoded.clone(),
             net_change.clone(),
             cb,
             token,
@@ -361,6 +363,7 @@ impl ActiveSession {
             cancel,
             conn: conn_slot,
             ep: ep_slot,
+            key_decoded,
             net_change,
             throttle,
             away,
@@ -388,6 +391,12 @@ impl ActiveSession {
             });
         }
         self.net_change.notify_one();
+    }
+
+    pub fn on_key_decoded(&self, epoch: u32, frame: u32) {
+        if let Some(tx) = self.key_decoded.lock().unwrap().as_ref() {
+            let _ = tx.send(RxEvent::KeyDecoded { epoch, frame });
+        }
     }
 
     pub fn send(&self, msg: Msg) {
@@ -1109,7 +1118,6 @@ struct ConnTasks {
     first_video: FirstVideo,
     out_tx: mpsc::UnboundedSender<Msg>,
     rx_ev_tx: mpsc::UnboundedSender<RxEvent>,
-    delivery_rx: mpsc::UnboundedReceiver<DeliverySnapshot>,
     inbound_rx: mpsc::UnboundedReceiver<Msg>,
     aux_rx: mpsc::UnboundedReceiver<Msg>,
     clip: Arc<crate::clipboard::ClipSession>,
@@ -1395,7 +1403,6 @@ fn spawn_conn_tasks(
 ) -> ConnTasks {
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Msg>();
     let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel::<RxEvent>();
-    let (delivery_tx, delivery_rx) = mpsc::unbounded_channel::<DeliverySnapshot>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
     let (aux_in_tx, aux_rx) = mpsc::unbounded_channel::<Msg>();
     let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
@@ -1492,19 +1499,7 @@ fn spawn_conn_tasks(
             }
         },
         || false,
-        move |sample| {
-            if let Sample::Report { path_epoch, rx_bytes_delta, span, .. } = sample {
-                let _ = delivery_tx.send(DeliverySnapshot {
-                    path_epoch: path_epoch as u32,
-                    offered_bytes: rx_bytes_delta,
-                    rx_bytes: rx_bytes_delta,
-                    valid_frames: 0,
-                    offered_frames: 0,
-                    span,
-                    control_ok: true,
-                });
-            }
-        },
+        |_| {},
     ));
 
     let audio_gen = audio_runtime.generation();
@@ -1524,7 +1519,6 @@ fn spawn_conn_tasks(
         first_video,
         out_tx,
         rx_ev_tx,
-        delivery_rx,
         inbound_rx,
         aux_rx,
         clip,
@@ -1533,56 +1527,6 @@ fn spawn_conn_tasks(
         pinger,
         video,
         uni_tasks,
-    }
-}
-
-async fn apply_referee_decision(
-    line: &Line,
-    conn: &Connection,
-    tasks: &ConnTasks,
-    prev_active: u32,
-    decision: RefereeDecision,
-) {
-    match decision {
-        RefereeDecision::Keep => {}
-        RefereeDecision::Failover { epoch, path_id, reason }
-        | RefereeDecision::StartTrial { epoch, path_id, reason }
-        | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
-            let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
-                .then(|| PathId::from(prev_active));
-            let _ = line.ep.apply_path_nomination(conn, PathId::from(path_id), keep_backup).await;
-            let _ = tasks.out_tx.send(Msg::PathEpoch { epoch, path_id });
-            let open_paths: Vec<_> = conn
-                .paths()
-                .iter()
-                .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
-                .collect();
-            tracing::info!(
-                target: "path_referee",
-                ?decision,
-                epoch,
-                path_id,
-                reason,
-                ?open_paths,
-                "path_referee transition"
-            );
-        }
-        RefereeDecision::CommitTrial { epoch, path_id, reason } => {
-            let open_paths: Vec<_> = conn
-                .paths()
-                .iter()
-                .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
-                .collect();
-            tracing::info!(
-                target: "path_referee",
-                decision = "CommitTrial",
-                epoch,
-                path_id,
-                reason,
-                ?open_paths,
-                "path_referee commit"
-            );
-        }
     }
 }
 
@@ -1599,6 +1543,7 @@ async fn run_session(
     cancel: Arc<AtomicBool>,
     conn_slot: Arc<Mutex<Option<Connection>>>,
     ep_slot: Arc<Mutex<Option<Endpoint>>>,
+    key_decoded_slot: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>>,
     net_change: Arc<tokio::sync::Notify>,
     cb: Arc<dyn Callback>,
     token: u64,
@@ -1651,8 +1596,6 @@ async fn run_session(
     // Dedicated non-blocking frame queue so platform decoder callbacks never stall QUIC acks.
     let frame_q = Arc::new(FrameQueue::new());
     let _frame_q_guard = FrameQueueCloseGuard(frame_q.clone());
-    let key_decoded_slot: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>> = Arc::new(Mutex::new(None));
-    let key_decoded_tx = key_decoded_slot.clone();
     let frame_q_rx = frame_q.clone();
     let cb_frame = cb.clone();
     let cancel_frame = cancel.clone();
@@ -1673,13 +1616,10 @@ async fn run_session(
                     d.header.width as i32,
                     d.header.height as i32,
                     d.header.host_us as i64,
+                    d.epoch,
+                    d.frame,
                     &d.data,
                 );
-                if d.header.key
-                    && let Some(tx) = key_decoded_tx.lock().unwrap().as_ref()
-                {
-                    let _ = tx.send(RxEvent::KeyDecoded { epoch: d.epoch, frame: d.frame });
-                }
             }
         })
     {
@@ -1728,8 +1668,6 @@ async fn run_session(
     let mut fast_rtt = FastRtt::default();
     let mut last_fps: i32 = 0;
     let mut last_kbps: i32 = 0;
-    let mut max_bps: u64 = 0;
-    let mut demanded_bps: u64 = 0;
     let mut last_path_kind: String = selected_path(&conn).0.as_str().to_string();
     let mut last_emitted_rtt: i32 = 0;
     // The silence check (as on Windows): when the host last sent anything,
@@ -1741,10 +1679,6 @@ async fn run_session(
     let mut paused = false;
     let mut hint = HINT_NONE;
     let mut rejoin_since: Option<Instant> = None;
-    let mut referee = PathReferee::new(initial_path_id(&conn));
-    let mut ref_tick = tokio::time::interval(Duration::from_millis(250));
-    ref_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ref_tick.tick().await;
     let silence = tokio::time::sleep_until(last_heard + silence_limit(live, consent));
     tokio::pin!(silence);
 
@@ -1755,8 +1689,6 @@ async fn run_session(
             Outbound(Option<Msg>),
             Clipboard(Option<(u8, Vec<u8>)>),
             SwitchRoute(Option<bool>),
-            Delivery(DeliverySnapshot),
-            RefereeTick,
             CodecFallback,
             Watch,
         }
@@ -1771,11 +1703,9 @@ async fn run_session(
         let ev = tokio::select! {
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             Some(m) = tasks.aux_rx.recv() => LoopEvent::Aux(m),
-            Some(snap) = tasks.delivery_rx.recv() => LoopEvent::Delivery(snap),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             c = clip_rx.recv() => LoopEvent::Clipboard(c),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
-            _ = ref_tick.tick() => LoopEvent::RefereeTick,
             Ok(()) = peer.can_hevc.changed() => LoopEvent::CodecFallback,
             _ = &mut silence => LoopEvent::Watch,
         };
@@ -1819,28 +1749,6 @@ async fn run_session(
             }
             LoopEvent::Clipboard(None) => break,
             LoopEvent::SwitchRoute(None) => break,
-            LoopEvent::Delivery(mut snap) => {
-                if conn.close_reason().is_none() {
-                    let prev_active = referee.active_path();
-                    snap.control_ok =
-                        tokio::time::Instant::now().saturating_duration_since(last_heard)
-                            < Duration::from_secs(2);
-                    let decision = referee.on_delivery(Instant::now(), snap);
-                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
-                }
-            }
-            LoopEvent::RefereeTick => {
-                if conn.close_reason().is_none() {
-                    let primary_relays = rc_net::select::primary();
-                    let candidates = candidates_from_conn(&conn, &primary_relays, is_lan);
-                    let away = peer.throttle.load(Ordering::Relaxed) == THROTTLE_AWAY;
-                    let active = live && !paused && !away && demanded_bps > 0;
-                    let demand = ActiveDemand { demanded_bps, active };
-                    let prev_active = referee.active_path();
-                    let decision = referee.tick(Instant::now(), &candidates, demand);
-                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
-                }
-            }
             LoopEvent::CodecFallback => {
                 conn.close(0u32.into(), b"retry");
                 lost = Some(Rejoin::CodecFallback);
@@ -1988,7 +1896,6 @@ async fn run_session(
                     touch_supported.store(s.multi_touch_supported, Ordering::Relaxed);
                     cb.on_touch_capability(token, s.multi_touch_supported);
                     cb.on_host_mac(token, s.host_mac);
-                    max_bps = u64::from(s.max_kbps).saturating_mul(1000);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
@@ -2101,12 +2008,6 @@ async fn run_session(
                     let rtt = fast_rtt.get_i32().unwrap_or(host_rtt);
                     last_fps = s.fps as i32;
                     last_kbps = s.kbps as i32;
-                    demanded_bps = rc_net::referee::effective_demanded_bps(
-                        s.kbps,
-                        s.rate_kbps,
-                        s.skipped_pm,
-                        max_bps,
-                    );
                     last_path_kind = kind.as_str().to_string();
                     last_emitted_rtt = rtt;
                     cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
@@ -2194,17 +2095,6 @@ async fn run_session(
                 Msg::ClipOffer { seq, .. } => {
                     tasks.clip.on_offer(seq);
                 }
-                Msg::PathEpochAck { epoch, ok } => {
-                    if ok
-                        && (epoch == referee.active_epoch()
-                            || referee.trial_path().is_some_and(|(e, _)| e == epoch))
-                    {
-                        let _ = tasks.rx_ev_tx.send(RxEvent::PathEpoch(u64::from(epoch)));
-                    }
-                    let prev_active = referee.active_path();
-                    let decision = referee.on_nomination_ack(Instant::now(), epoch, ok);
-                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
-                }
                 _ => {}
             },
         }
@@ -2291,15 +2181,12 @@ async fn run_session(
         last_emitted_rtt = 0;
         last_fps = 0;
         last_kbps = 0;
-        max_bps = 0;
-        demanded_bps = 0;
         last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
         touch_supported.store(false, Ordering::Relaxed);
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
         *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
-        referee = PathReferee::new(initial_path_id(&conn));
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -3004,7 +2891,7 @@ mod tests {
         fn on_audio_state(&self, _: u64, _: &str) {}
         fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
         fn on_route_changed(&self, _: u64, _: bool) {}
-        fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
+        fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: u32, _: u32, _: &[u8]) {}
     }
 
     #[tokio::test]
@@ -3186,7 +3073,7 @@ mod tests {
         let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (_route_tx, route_rx) = mpsc::unbounded_channel();
         let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, input_rx, clip_rx,
-            route_rx, Default::default(), Default::default(), Default::default(), Default::default(), cb.clone(), 99);
+            route_rx, Default::default(), Default::default(), Default::default(), Default::default(), Default::default(), cb.clone(), 99);
         tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(session, async {
                 let conn = host.accept().await.unwrap().await.unwrap();

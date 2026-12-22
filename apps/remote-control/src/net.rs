@@ -379,9 +379,11 @@ fn select_path_congestion(paths: impl IntoIterator<Item = (bool, PathStats)>) ->
 /// Single-snapshot path stats for video pacing: `(bandwidth_estimate_bps, selected_kind, selected_rtt_ms)`.
 ///
 /// Reads `conn.paths()` once and `p.stats()` at most once per path, returning
-/// immediately when the selected path is live (`cwnd > 0`). Otherwise preserves
-/// the fallback bandwidth from the live path with the most sent bytes alongside
-/// the selected path's kind and RTT (or `(PathKind::None, 0.0)` if none is selected).
+/// immediately when the selected path is live (`cwnd > 0`). Never mixes another
+/// path's bandwidth estimate with the selected path's RTT: if a selected path
+/// exists with `cwnd == 0`, returns `(None, selected_kind, selected_rtt_ms)`.
+/// Only when no path is selected does it fall back coherently to the live path
+/// with the most sent bytes (returning that path's own bandwidth, kind, and RTT).
 pub fn pacing_path(conn: &Connection) -> (Option<u64>, PathKind, f64) {
     let paths = conn.paths();
     select_pacing_path(paths.iter(), |p| p.is_selected(), |p| path_kind(p.remote_addr()), |p| p.stats())
@@ -395,7 +397,7 @@ fn select_pacing_path<P>(
     mut stats_of: impl FnMut(&P) -> PathStats,
 ) -> (Option<u64>, PathKind, f64) {
     let mut selected: Option<(PathKind, f64)> = None;
-    let mut fallback: Option<(u64, Option<u64>)> = None;
+    let mut fallback: Option<(u64, Option<u64>, f64, P)> = None;
     for p in paths {
         let s = stats_of(&p);
         if is_selected(&p) {
@@ -408,12 +410,20 @@ fn select_pacing_path<P>(
             }
             continue;
         }
-        if s.cwnd > 0 && fallback.is_none_or(|(best_sent, _)| s.sent_bytes >= best_sent) {
-            fallback = Some((s.sent_bytes, s.bandwidth_estimate));
+        if selected.is_none()
+            && s.cwnd > 0
+            && fallback.as_ref().is_none_or(|(best_sent, _, _, _)| s.sent_bytes >= *best_sent)
+        {
+            fallback = Some((s.sent_bytes, s.bandwidth_estimate, s.rtt.as_secs_f64() * 1000.0, p));
         }
     }
-    let (kind, rtt) = selected.unwrap_or((PathKind::None, 0.0));
-    (fallback.and_then(|(_, bw)| bw), kind, rtt)
+    if let Some((kind, rtt)) = selected {
+        return (None, kind, rtt);
+    }
+    match fallback {
+        Some((_, bw, rtt, p)) => (bw, kind_of(&p), rtt),
+        None => (None, PathKind::None, 0.0),
+    }
 }
 
 /// Whether a global IPv6 address is on one of this computer's own on-link
@@ -1040,7 +1050,7 @@ mod tests {
         assert_eq!(stats_calls.get(), 2, "must not inspect paths after live selected");
         assert_eq!(kind_calls.get(), 1, "must only resolve path_kind for the selected path");
 
-        // Dead selected path (cwnd == 0): keeps selected kind & rtt, takes fallback bw with last-wins tie-break.
+        // Dead selected path (cwnd == 0): keeps selected kind & rtt, does NOT mix another path's bw.
         let dead_sel = [
             (true, PathKind::Direct, make_stats(0, Some(1_000_000), 0, 0, 99_999, 7)),
             (false, PathKind::Relay, make_stats(10_000, Some(12_000_000), 0, 0, 4_000, 35)),
@@ -1052,10 +1062,10 @@ mod tests {
             |p| p.1,
             |p| make_stats(p.2.cwnd, p.2.bandwidth_estimate, p.2.lost_packets, p.2.congestion_events, p.2.sent_bytes, p.2.rtt.as_millis() as u64),
         );
-        assert_eq!((bw, kind), (Some(18_000_000), PathKind::Direct));
+        assert_eq!((bw, kind), (None, PathKind::Direct));
         assert!((rtt - 7.0).abs() < 1e-6);
 
-        // No selected path: keeps fallback bw, returns (PathKind::None, 0.0).
+        // No selected path: falls back coherently to the live path with the most sent bytes (bw, kind, rtt from same path).
         let no_sel = [
             (false, PathKind::Relay, make_stats(10_000, Some(9_000_000), 0, 0, 1_000, 50)),
             (false, PathKind::Direct, make_stats(10_000, None, 0, 0, 2_000, 10)),
@@ -1066,7 +1076,7 @@ mod tests {
             |p| p.1,
             |p| make_stats(p.2.cwnd, p.2.bandwidth_estimate, p.2.lost_packets, p.2.congestion_events, p.2.sent_bytes, p.2.rtt.as_millis() as u64),
         );
-        assert_eq!((bw, kind), (None, PathKind::None));
-        assert_eq!(rtt, 0.0);
+        assert_eq!((bw, kind), (None, PathKind::Direct));
+        assert!((rtt - 10.0).abs() < 1e-6);
     }
 }

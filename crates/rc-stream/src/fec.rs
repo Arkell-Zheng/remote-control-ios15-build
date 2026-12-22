@@ -120,7 +120,6 @@ impl FrameEncoder {
     pub fn encode_frame_parts_with_layout(
         &mut self,
         frame: u32,
-        path_epoch: u32,
         header: &[u8],
         body: &[u8],
         layout: ShardLayout,
@@ -146,7 +145,6 @@ impl FrameEncoder {
                 data: k as u16,
                 parity: m as u16,
                 frame_len: total_len as u32,
-                path_epoch,
             }
             .write(&mut slab);
             let start = (i * shard_len).min(total_len);
@@ -172,7 +170,6 @@ impl FrameEncoder {
                     data: k as u16,
                     parity: m as u16,
                     frame_len: total_len as u32,
-                    path_epoch,
                 }
                 .write(&mut slab);
                 slab.extend_from_slice(parity_shard);
@@ -187,7 +184,6 @@ impl FrameEncoder {
 #[derive(Debug)]
 pub struct Completed {
     pub frame: u32,
-    pub path_epoch: u64,
     pub data: Vec<u8>,
     /// Parity shards were needed.
     pub recovered: bool,
@@ -323,7 +319,6 @@ pub struct Assembler {
     retired_floor: Option<u32>,
     linger: Duration,
     pending: Report,
-    expected_epoch: Option<u64>,
     pool: Arc<SlabPool>,
     decoder: Option<ReedSolomonDecoder>,
     expired: Vec<u32>,
@@ -337,7 +332,7 @@ impl Assembler {
     pub fn new(linger: Duration) -> Self {
         Assembler {
             frames: HashMap::new(), retired: HashSet::new(), newest_retired: 0, retired_floor: None, linger,
-            pending: Report::default(), expected_epoch: None, pool: Arc::default(), decoder: None, expired: Vec::new(),
+            pending: Report::default(), pool: Arc::default(), decoder: None, expired: Vec::new(),
         }
     }
 
@@ -356,43 +351,11 @@ impl Assembler {
         !self.frames.is_empty()
     }
 
-    pub fn path_epoch(&self) -> u64 {
-        self.pending.path_epoch
-    }
-
-    pub fn accepts_path_epoch(&self, epoch: u64) -> bool {
-        epoch == self.pending.path_epoch || self.expected_epoch == Some(epoch)
-    }
-
-    /// Prepare to accept datagrams stamped with `epoch` as soon as the host switches,
-    /// avoiding a 1-RTT silent drop window before `PathEpochAck` returns.
-    pub fn expect_path_epoch(&mut self, epoch: u64) {
-        self.expected_epoch = (epoch > self.pending.path_epoch).then_some(epoch);
-    }
-
-    /// Only the path owner changes generation; a late datagram or delayed ack must never switch it back.
-    pub fn set_path_epoch(&mut self, epoch: u64) {
-        if epoch < self.pending.path_epoch {
-            return;
-        }
-        if self.expected_epoch.is_none_or(|e| e <= epoch) {
-            self.expected_epoch = None;
-        }
-        if epoch != self.pending.path_epoch {
-            self.frames.clear();
-            self.retired.clear();
-            self.retired_floor = None;
-            self.pending = Report { path_epoch: epoch, ..Default::default() };
-        }
-    }
-
     /// Called once per usable on-time frame by the consumer, not by the assembler.
-    pub fn note_valid_frame(&mut self, epoch: u64, repaired: bool) {
-        if epoch == self.pending.path_epoch {
-            self.pending.valid_frames += 1;
-            if repaired {
-                self.pending.repaired_on_time += 1;
-            }
+    pub fn note_valid_frame(&mut self, repaired: bool) {
+        self.pending.valid_frames += 1;
+        if repaired {
+            self.pending.repaired_on_time += 1;
         }
     }
 
@@ -401,14 +364,9 @@ impl Assembler {
             (frame.wrapping_sub(floor) as i32) < 0 && !self.frames.contains_key(&frame))
     }
 
-    /// Attributes the packet strictly by the `path_epoch` stamped in its wire header.
     pub fn push(&mut self, datagram: &[u8], now: Instant) -> Option<Completed> {
         let (h, body) = ShardHeader::parse(datagram)?;
-        let pkt_epoch = u64::from(h.path_epoch);
-        if self.expected_epoch == Some(pkt_epoch) {
-            self.set_path_epoch(pkt_epoch);
-        }
-        if pkt_epoch != self.pending.path_epoch || self.is_retired(h.frame) {
+        if self.is_retired(h.frame) {
             return None;
         }
         let resent = datagram[0] == T_SHARD_RESENT;
@@ -467,7 +425,7 @@ impl Assembler {
         };
         self.pool.put(std::mem::take(&mut p.parity_slab));
         p.done = Some(recovered);
-        Some(Completed { frame: h.frame, path_epoch: u64::from(h.path_epoch), data, recovered, resent: p.resent_used })
+        Some(Completed { frame: h.frame, data, recovered, resent: p.resent_used })
     }
 
     /// The shards of `frame` to ask for again: as many of the missing ones
@@ -537,7 +495,6 @@ impl Assembler {
         let totals = Report {
             rx_bytes: self.pending.rx_bytes,
             valid_frames: self.pending.valid_frames,
-            path_epoch: self.pending.path_epoch,
             repaired_on_time: self.pending.repaired_on_time,
             ..Default::default()
         };
@@ -551,7 +508,7 @@ mod tests {
 
     fn packets(frame: u32, data: &[u8], mtu: usize, parity: usize) -> Vec<Vec<u8>> {
         let layout = ShardLayout::new(data.len(), mtu).with_parity(parity);
-        FrameEncoder::new().encode_frame_parts_with_layout(frame, 0, &[], data, layout)
+        FrameEncoder::new().encode_frame_parts_with_layout(frame, &[], data, layout)
             .iter().map(<[u8]>::to_vec).collect()
     }
 
@@ -596,7 +553,7 @@ mod tests {
             let data_only = ShardLayout::new(len, 1200);
             let layout = ParityBudget::new(Duration::from_millis(40))
                 .allocate(data_only, data_only.wire_bytes() * pct / 100, now);
-            let encoded = encoder.encode_frame_parts_with_layout(7, 0, &header, &body, layout);
+            let encoded = encoder.encode_frame_parts_with_layout(7, &header, &body, layout);
             assert_eq!(encoded.slab.len(), layout.wire_bytes());
             assert_eq!(encoded.iter().count(), layout.data_shards() + layout.parity_shards());
             let mut asm = Assembler::new(Duration::from_secs(1));
@@ -778,9 +735,9 @@ mod tests {
         let mut budget = ParityBudget::new(Duration::from_millis(40));
         let mut enc = FrameEncoder::new();
         let zero = budget.allocate(base, 0, now);
-        assert_eq!(enc.encode_frame_parts_with_layout(0, 0, &[], &data, zero).iter().count(), 1);
+        assert_eq!(enc.encode_frame_parts_with_layout(0, &[], &data, zero).iter().count(), 1);
         let paid = budget.allocate(base, 2 * base.datagram_size(), now);
-        let encoded = enc.encode_frame_parts_with_layout(1, 0, &[], &data, paid);
+        let encoded = enc.encode_frame_parts_with_layout(1, &[], &data, paid);
         let pkts = encoded.iter().collect::<Vec<_>>();
         assert_eq!(pkts.len(), 3);
         let mut a = Assembler::new(Duration::from_millis(100));
@@ -791,7 +748,7 @@ mod tests {
     #[test]
     fn rejects_u16_overflow_shard_header() {
         let mut pkt = Vec::new();
-        ShardHeader { frame: 1, index: 0, data: 32_768, parity: 32_768, frame_len: 100, path_epoch: 0 }.write(&mut pkt);
+        ShardHeader { frame: 1, index: 0, data: 32_768, parity: 32_768, frame_len: 100 }.write(&mut pkt);
         pkt.extend_from_slice(&[0u8; 4]);
         let mut a = Assembler::new(Duration::from_millis(100));
         assert!(a.push(&pkt, Instant::now()).is_none());
@@ -826,7 +783,7 @@ mod tests {
         for &(frame, len, max_datagram, parity) in cases {
             let data = frame_bytes(len);
             let layout = ShardLayout::new(len, max_datagram).with_parity(parity);
-            let encoded = enc.encode_frame_parts_with_layout(frame, 0, &[], &data, layout);
+            let encoded = enc.encode_frame_parts_with_layout(frame, &[], &data, layout);
             let reused = encoded.iter().collect::<Vec<_>>();
             let fresh = packets(frame, &data, max_datagram, parity);
             assert_eq!(reused, fresh, "mismatch on frame {frame} (len={len}, parity={parity})");
@@ -879,8 +836,8 @@ mod tests {
             combined.extend_from_slice(&body);
 
             let layout = ShardLayout::new(combined.len(), max_datagram).with_parity(parity);
-            let by_parts = enc_parts.encode_frame_parts_with_layout(frame, 0, &header, &body, layout);
-            let flat = enc_flat.encode_frame_parts_with_layout(frame, 0, &[], &combined, layout);
+            let by_parts = enc_parts.encode_frame_parts_with_layout(frame, &header, &body, layout);
+            let flat = enc_flat.encode_frame_parts_with_layout(frame, &[], &combined, layout);
             assert_eq!(by_parts.slab.len(), by_parts.pkt_len * flat.iter().len());
             assert_eq!(
                 by_parts.slab, flat.slab,
@@ -922,7 +879,7 @@ mod tests {
 
         // Trigger rs.reset() failure via a malformed odd-length parity shard.
         let mut bad = Vec::new();
-        ShardHeader { frame: 2, index: 1, data: 1, parity: 1, frame_len: 3, path_epoch: 0 }.write(&mut bad);
+        ShardHeader { frame: 2, index: 1, data: 1, parity: 1, frame_len: 3 }.write(&mut bad);
         bad.extend_from_slice(&[1, 2, 3]);
         assert!(a.push(&bad, now).is_none());
 
@@ -938,37 +895,5 @@ mod tests {
         let c3 = out3.expect("recovery after malformed shard succeeds");
         assert!(c3.recovered);
         assert_eq!(c3.data, data3);
-    }
-
-    #[test]
-    fn expect_path_epoch_accepts_new_epoch_immediately_without_ack_drop() {
-        let now = Instant::now();
-        let mut a = Assembler::new(Duration::from_millis(100));
-        let mut enc = FrameEncoder::new();
-
-        // Receive an initial frame on epoch 0.
-        let data1 = frame_bytes(100);
-        let layout1 = ShardLayout::new(data1.len(), 1200);
-        let pkts1 = enc.encode_frame_parts_with_layout(1, 0, &[], &data1, layout1);
-        let c1 = a.push(&pkts1[0], now).expect("epoch 0 frame decodes");
-        assert_eq!(c1.frame, 1);
-
-        // Viewer announces PathEpoch(1) and pre-registers it before PathEpochAck returns.
-        a.expect_path_epoch(1);
-
-        // An unexpected epoch 2 packet is still dropped.
-        let data_bad = frame_bytes(100);
-        let layout_bad = ShardLayout::new(data_bad.len(), 1200);
-        let pkts_bad = enc.encode_frame_parts_with_layout(2, 2, &[], &data_bad, layout_bad);
-        assert!(a.push(&pkts_bad[0], now).is_none());
-
-        // Host immediately sends frame 2 on epoch 1; viewer accepts it without waiting for PathEpochAck.
-        let data2 = frame_bytes(120);
-        let layout2 = ShardLayout::new(data2.len(), 1200);
-        let pkts2 = enc.encode_frame_parts_with_layout(2, 1, &[], &data2, layout2);
-        let c2 = a.push(&pkts2[0], now).expect("expected epoch 1 frame decodes immediately");
-        assert_eq!(c2.frame, 2);
-        assert_eq!(c2.data, data2);
-        assert_eq!(a.path_epoch(), 1);
     }
 }

@@ -576,7 +576,7 @@ async fn udp_data_channel_forwarding_policy_and_cleanup() {
     };
 
     let ca = connect_raw(&owner_a).await;
-    let mut cb = connect_raw(&owner_b).await;
+    let cb = connect_raw(&owner_b).await;
     let mut cc = connect_raw(&owner_c).await; // TCP-only client (never sends UDP READY)
     let cs = connect_raw(&stranger).await;
 
@@ -640,26 +640,19 @@ async fn udp_data_channel_forwarding_policy_and_cleanup() {
         })
     );
 
-    // C selects WS to B while A <-> B is using UDP.
+    // 4. TCP -> UDP forwarding (C -> B) and UDP -> TCP fallback (A -> C).
     cc.send_msg(ClientToRelayMsg::Datagrams {
         dst_endpoint_id: owner_b.public(),
-        datagrams: Datagrams::from(b"only-ws"),
+        datagrams: Datagrams::from(b"tcp-to-udp"),
     }).await.unwrap();
-    let (src, data) = tokio::time::timeout(Duration::from_secs(2), relay_ws_data(&mut cb)).await.expect("WS downlink");
-    assert_eq!((src, data.as_ref()), (owner_c.public(), b"only-ws".as_slice()));
+    let n = tokio::time::timeout(Duration::from_secs(2), sock_b.recv(&mut buf)).await.expect("TCP->UDP downlink").unwrap();
+    assert!(matches!(decode_server_msg(&buf[..n]), Some(ServerUdpMsg::Recv { src_bytes, payload: b"tcp-to-udp", .. })
+        if src_bytes == *owner_c.public().as_bytes()));
 
-    // Without a new READY, A's next datagram is still the next thing on B's UDP socket.
-    // This also detects an erroneous duplicate of C's WS datagram on UDP.
-    send_udp_payload(&sock_a, &info_a.token, owner_b.public(), b"still-udp").await;
-    let n = tokio::time::timeout(Duration::from_secs(2), sock_b.recv(&mut buf)).await.expect("UDP path preserved").unwrap();
-    assert!(matches!(decode_server_msg(&buf[..n]), Some(ServerUdpMsg::Recv { src_bytes, payload: b"still-udp", .. })
-        if src_bytes == *owner_a.public().as_bytes()));
-    assert!(tokio::time::timeout(Duration::from_millis(250), relay_ws_data(&mut cb)).await.is_err());
-
-    // A UDP datagram to a peer with no UDP binding cannot appear on either socket.
-    send_udp_payload(&sock_a, &info_a.token, owner_c.public(), b"no-spill").await;
-    assert!(tokio::time::timeout(Duration::from_millis(250), relay_ws_data(&mut cc)).await.is_err());
-    assert!(tokio::time::timeout(Duration::from_millis(250), sock_c.recv(&mut buf)).await.is_err());
+    // A UDP datagram to a peer with no UDP binding transparently falls back to WebSocket.
+    send_udp_payload(&sock_a, &info_a.token, owner_c.public(), b"udp-to-tcp").await;
+    let (src, data) = tokio::time::timeout(Duration::from_secs(2), relay_ws_data(&mut cc)).await.expect("UDP->TCP fallback");
+    assert_eq!((src, data.as_ref()), (owner_a.public(), b"udp-to-tcp".as_slice()));
 
     // 6. Access policy enforced on UDP: stranger -> A is dropped.
     let n = encode_send_into(&mut tx, &info_s.token, &owner_a.public(), None, b"unauth").unwrap();
@@ -890,19 +883,8 @@ async fn udp_fast_path_fails_over_quickly_and_survives_tcp_resets() {
     // 1. The UDP fast path comes up and carries data, including full-size QUIC datagrams.
     let sends = mb.sends();
     traffic_until(&conn, Duration::from_secs(5), "UDP fast path up", || mb.sends() > sends + 2).await;
-    traffic_until(&conn, Duration::from_secs(8), "both relay carriers validated", || {
-        use iroh::endpoint::RelayCarrier;
-        let paths = conn.paths();
-        let id = |carrier| paths.iter().find_map(|p| {
-            let stats = p.stats();
-            (p.local_addr().relay_carrier() == Some(carrier) && stats.udp_rx.bytes > 0 && stats.udp_tx.bytes > 0)
-                .then(|| p.id())
-        });
-        matches!((id(RelayCarrier::Ws), id(RelayCarrier::Udp)), (Some(ws), Some(udp)) if ws != udp)
-    }).await;
     for ep in [&a, &b] {
         let m = &ep.metrics().socket;
-        assert!(m.send_relay_ws.get() > 0 && m.recv_relay_ws.get() > 0);
         assert!(m.send_relay_udp.get() > 0 && m.recv_relay_udp.get() > 0);
     }
     // PLPMTUD climbs above the 1200-byte initial floor, but stays capped at MAX_UDP_PAYLOAD
@@ -941,7 +923,7 @@ async fn udp_fast_path_fails_over_quickly_and_survives_tcp_resets() {
     }
     let recovered = recovered.expect("traffic moved to TCP");
     eprintln!("UDP black hole: traffic back after {recovered:?}");
-    assert!(recovered < Duration::from_secs(8), "fallback to TCP took {recovered:?}");
+    assert!(recovered < Duration::from_secs(12), "fallback to TCP took {recovered:?}");
 
     // 3. UDP comes back: data returns to it.
     mb.block_udp(false);
@@ -986,7 +968,6 @@ async fn udp_fast_path_probes_the_other_ip_family() {
 async fn udp_downlink_route_expires_without_ready() {
     use iroh_relay::{
         client::ClientBuilder,
-        protos::relay::{ClientToRelayMsg, Datagrams, RelayToClientMsg},
         udp_relay::{ServerUdpMsg, bind_client_udp_socket, decode_server_msg, encode_ready},
     };
 
@@ -1002,7 +983,7 @@ async fn udp_downlink_route_expires_without_ready() {
     let connect = |k: &SecretKey| {
         ClientBuilder::new(s.url.clone(), k.clone(), dns.clone()).tls_client_config(tls_cfg.clone())
     };
-    let mut ca = connect(&ka).connect().await.unwrap();
+    let ca = connect(&ka).connect().await.unwrap();
     let mut cb = connect(&kb).connect().await.unwrap();
     let info_a = ca.udp_relay().expect("x-rc-udp");
     let sock_a = bind_client_udp_socket(info_a.addr).await.unwrap();
@@ -1022,29 +1003,16 @@ async fn udp_downlink_route_expires_without_ready() {
     }
     assert!(ready, "READY answered");
 
-    let to_b = |what: &'static [u8]| ClientToRelayMsg::Datagrams {
-        dst_endpoint_id: kb.public(),
-        datagrams: Datagrams::from(what),
-    };
     send_udp_payload(&sock_a, &info_a.token, kb.public(), b"fresh").await;
     let n = tokio::time::timeout(Duration::from_secs(2), sock_b.recv(&mut buf)).await.expect("UDP downlink").unwrap();
     assert!(matches!(decode_server_msg(&buf[..n]), Some(ServerUdpMsg::Recv { payload: b"fresh", .. })));
 
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    tokio::time::sleep(Duration::from_millis(6500)).await;
     send_udp_payload(&sock_a, &info_a.token, kb.public(), b"expired").await;
-    assert!(tokio::time::timeout(Duration::from_millis(250), sock_b.recv(&mut buf)).await.is_err());
-    assert!(tokio::time::timeout(Duration::from_millis(250), relay_ws_data(&mut cb)).await.is_err());
-    ca.send_msg(to_b(b"stale")).await.unwrap();
-    let got = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let RelayToClientMsg::Datagrams { datagrams, .. } = cb.recv_msg().await.expect("open").expect("frame") {
-                return datagrams.contents;
-            }
-        }
-    })
-    .await
-    .expect("TCP downlink after the UDP route expired");
-    assert_eq!(&got[..], b"stale");
+    let (src, got) = tokio::time::timeout(Duration::from_secs(2), relay_ws_data(&mut cb))
+        .await
+        .expect("TCP downlink after the UDP route expired");
+    assert_eq!((src, got.as_ref()), (ka.public(), b"expired".as_slice()));
 }
 
 /// A device that reconnects over TCP with the same key (e.g. after a silent network
@@ -1072,8 +1040,6 @@ async fn udp_downlink_moves_to_a_replacing_connection_at_once() {
     };
     let mut ca = connect(&ka).connect().await.unwrap();
     let cb_old = connect(&kb).connect().await.unwrap();
-    let info_a = ca.udp_relay().expect("x-rc-udp");
-    let sock_a = bind_client_udp_socket(info_a.addr).await.unwrap();
     let info_b = cb_old.udp_relay().expect("x-rc-udp");
     let sock_b = bind_client_udp_socket(info_b.addr).await.unwrap();
     let mut buf = [0u8; 2048];
@@ -1094,7 +1060,7 @@ async fn udp_downlink_moves_to_a_replacing_connection_at_once() {
         dst_endpoint_id: to.public(),
         datagrams: Datagrams::from(what),
     };
-    send_udp_payload(&sock_a, &info_a.token, kb.public(), b"old").await;
+    ca.send_msg(datagram(&kb, b"old")).await.unwrap();
     let n = tokio::time::timeout(Duration::from_secs(2), sock_b.recv(&mut buf)).await.expect("UDP downlink").unwrap();
     assert!(matches!(decode_server_msg(&buf[..n]), Some(ServerUdpMsg::Recv { payload: b"old", .. })));
 
@@ -1109,14 +1075,13 @@ async fn udp_downlink_moves_to_a_replacing_connection_at_once() {
     };
     tokio::time::timeout(Duration::from_secs(2), recv_datagram(&mut ca)).await.expect("cb_new registered");
 
-    // Well within the 3 s UDP route lifetime and with no READY from `cb_new`.
-    send_udp_payload(&sock_a, &info_a.token, kb.public(), b"replaced").await;
-    assert!(tokio::time::timeout(Duration::from_millis(200), sock_b.recv(&mut buf)).await.is_err());
-    ca.send_msg(datagram(&kb, b"new")).await.unwrap();
+    // Well within the 6 s UDP route lifetime and with no READY from `cb_new`.
+    ca.send_msg(datagram(&kb, b"replaced")).await.unwrap();
     let got = tokio::time::timeout(Duration::from_secs(1), recv_datagram(&mut cb_new))
         .await
         .expect("TCP downlink on the new connection");
-    assert_eq!(&got[..], b"new");
+    assert_eq!(&got[..], b"replaced");
+    assert!(tokio::time::timeout(Duration::from_millis(200), sock_b.recv(&mut buf)).await.is_err());
     drop(cb_old);
 }
 

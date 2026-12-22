@@ -545,7 +545,7 @@ mod tests {
         // Add 10 relay addresses
         for _ in 0..10 {
             let id = SecretKey::from_bytes(&rng.random()).public();
-            let relay_addr = transports::Addr::Relay(relay_url.clone(), id, transports::RelayCarrier::Ws);
+            let relay_addr = transports::Addr::Relay(relay_url.clone(), id);
             paths.insert(relay_addr, PathState::default());
         }
 

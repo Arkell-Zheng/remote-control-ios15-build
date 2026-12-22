@@ -6,28 +6,19 @@ use std::{
 
 use crate::proto::{FRAME_HDR, FrameHeader, KeyframeStreamHeader, Msg};
 
-/// How long the FEC assembler keeps a frame open after its latest shard.
+/// Minimum time the FEC assembler keeps a frame open after its latest shard.
 pub const FRAME_LINGER: Duration = Duration::from_millis(150);
-/// A later frame is complete but this one is not: give it this long. The host
-/// sends frames one after another, so only the network can reorder them, by
-/// a few milliseconds at most; every millisecond more is frozen picture.
-const GAP_WAIT: Duration = Duration::from_millis(12);
-/// A shard of a later frame came this long ago and this one is still
-/// missing shards: ask for them again.
-const RESEND_AFTER: Duration = Duration::from_millis(3);
-/// The newest frame is missing shards and none came for this long: ask for
-/// them again.
-const TAIL_WAIT: Duration = Duration::from_millis(50);
+/// Floor for waiting on an out-of-order gap before declaring loss (scales with SRTT).
+const GAP_WAIT_MIN: Duration = Duration::from_millis(12);
+/// Floor/cap for delaying a selective resend request after a later frame arrives (scales with SRTT).
+const RESEND_AFTER_MIN: Duration = Duration::from_millis(3);
+const RESEND_AFTER_MAX: Duration = Duration::from_millis(30);
+/// Floor for requesting a tail resend on the newest incomplete frame (scales with SRTT).
+const TAIL_WAIT_MIN: Duration = Duration::from_millis(50);
 /// What shards sent again may take beyond one and a half round trips.
 pub const RESEND_SLACK: Duration = Duration::from_millis(60);
-/// No shard of an incomplete frame for this long, and nothing came after it.
-/// Counted from the latest shard, so a large frame on a slow link may take
-/// as long as it needs.
-const STUCK_WAIT: Duration = Duration::from_millis(120);
-/// How often missing frames are looked for. Every millisecond here is a
-/// millisecond of frozen picture after a loss (the report interval, 100 ms,
-/// made the freeze about 50 ms longer on average).
-pub const CHECK_EVERY: Duration = Duration::from_millis(4);
+/// Floor for declaring an incomplete frame stuck when nothing follows it (scales with SRTT).
+const STUCK_WAIT_MIN: Duration = Duration::from_millis(150);
 /// How often the viewer reports what arrived.
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);
 /// More frames than this missing at once (an outage, not a loss): a key
@@ -171,15 +162,38 @@ impl Reorder {
         }
     }
 
+    fn resend_after(&self) -> Duration {
+        RESEND_AFTER_MIN.max(self.rtt / 4).min(RESEND_AFTER_MAX)
+    }
+
+    fn gap_wait(&self) -> Duration {
+        GAP_WAIT_MIN.max(self.rtt / 2)
+    }
+
+    fn tail_wait(&self) -> Duration {
+        TAIL_WAIT_MIN.max(self.rtt.mul_f64(1.25))
+    }
+
+    fn stuck_wait(&self) -> Duration {
+        STUCK_WAIT_MIN.max(self.rtt.saturating_mul(2))
+    }
+
+    /// Assembler linger duration matched to the current SRTT so resent shards still find their frame.
+    pub fn frame_linger(&self) -> Duration {
+        FRAME_LINGER.max(self.tail_wait() + self.rtt.mul_f64(1.5) + RESEND_SLACK)
+    }
+
     /// One selective repair per missing frame; QUIC, not this map, repairs keyframe streams.
     pub fn resends(&mut self, now: Instant) -> Vec<u32> {
+        let resend_after = self.resend_after();
+        let tail_wait = self.tail_wait();
         let mut out: Vec<_> = self.behind.iter()
-            .filter(|&(f, t)| now.duration_since(*t) >= RESEND_AFTER && !self.asked.contains(f))
+            .filter(|&(f, t)| now.duration_since(*t) >= resend_after && !self.asked.contains(f))
             .map(|(&f, _)| f)
             .collect();
         if let Some((&f, &t)) = self.incomplete.last_key_value()
             && self.newest == Some(f)
-            && now.duration_since(t) >= TAIL_WAIT
+            && now.duration_since(t) >= tail_wait
             && !self.asked.contains(&f)
         {
             out.push(f);
@@ -190,11 +204,13 @@ impl Reorder {
     }
 
     fn waits(&self, f: u32) -> (Duration, Duration) {
+        let gap = self.gap_wait();
+        let stuck = self.stuck_wait();
         if self.asked.contains(&f) {
             let back = self.rtt.mul_f64(1.5) + RESEND_SLACK;
-            (GAP_WAIT.max(RESEND_AFTER + back), STUCK_WAIT.max(TAIL_WAIT + back))
+            (gap.max(self.resend_after() + back), stuck.max(self.tail_wait() + back))
         } else {
-            (GAP_WAIT, STUCK_WAIT)
+            (gap, stuck)
         }
     }
 
@@ -245,15 +261,17 @@ impl Reorder {
         let mut schedule = |t: Instant| {
             earliest = Some(earliest.map_or(t, |prev| prev.min(t)));
         };
+        let tail_wait = self.tail_wait();
+        let resend_after = self.resend_after();
         for (&f, &t) in &self.incomplete {
             schedule(t + self.waits(f).1 + after);
             if self.newest == Some(f) && !self.asked.contains(&f) {
-                schedule(t + TAIL_WAIT);
+                schedule(t + tail_wait);
             }
         }
         for (&f, &t) in &self.behind {
             if !self.asked.contains(&f) {
-                schedule(t + RESEND_AFTER);
+                schedule(t + resend_after);
             }
         }
         earliest
@@ -460,10 +478,11 @@ mod tests {
         r.on_shard(1, 1, t);
         r.on_shard(1, 2, ms(1));
         assert!(push(&mut r, 1, 2, false, ms(1)).is_empty());
-        assert_eq!(r.next_deadline(ms(1)), Some(ms(4)));
-        assert!(r.resends(ms(2)).is_empty());
-        assert_eq!(r.resends(ms(4)), [1]);
-        assert!(r.resends(ms(6)).is_empty());
+        // At 20 ms SRTT, resend_after = max(3 ms, 20/4 ms) = 5 ms -> deadline at 1 + 5 = 6 ms.
+        assert_eq!(r.next_deadline(ms(1)), Some(ms(6)));
+        assert!(r.resends(ms(4)).is_empty());
+        assert_eq!(r.resends(ms(6)), [1]);
+        assert!(r.resends(ms(8)).is_empty());
         assert_eq!(r.tick(ms(40)), None);
         assert_eq!(push(&mut r, 1, 1, false, ms(45)), [1, 2]);
         assert_eq!((r.lost, r.key_requests, r.resend_asked, r.resend_saved), (0, 1, 1, 1));
@@ -474,10 +493,11 @@ mod tests {
     fn missing_whole_frame_repair_times_out_without_a_keyframe_retry_deadline() {
         let t = Instant::now();
         let mut r = playing(t);
+        let ra = r.resend_after();
         r.on_shard(1, 2, t);
         assert!(push(&mut r, 1, 2, false, t).is_empty());
-        assert_eq!(r.resends(t + RESEND_AFTER), [1]);
-        let expire = r.next_deadline(t + RESEND_AFTER).unwrap();
+        assert_eq!(r.resends(t + ra), [1]);
+        let expire = r.next_deadline(t + ra).unwrap();
         assert_eq!(r.tick(expire - Duration::from_nanos(1)), None);
         assert_eq!(r.tick(expire), need(2));
         assert_eq!(r.next_deadline(expire), None);
@@ -505,13 +525,30 @@ mod tests {
     }
 
     #[test]
+    fn srtt_scaled_timers_absorb_5g_hol_stall_without_nack_or_need_key_storm() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut r = playing(t);
+        r.rtt = Duration::from_millis(100);
+        // 100 ms RLC-AM HoL stall on an incomplete newest frame must not trigger tail NACK or NeedKey.
+        r.on_shard(1, 1, t);
+        assert!(r.resends(ms(105)).is_empty());
+        assert_eq!(r.tick(ms(190)), None);
+        assert_eq!(r.resends(ms(125)), [1]);
+        assert_eq!(r.tick(ms(250)), None);
+        assert_eq!(push(&mut r, 1, 1, false, ms(260)), [1]);
+        assert_eq!((r.lost, r.key_requests), (0, 1));
+    }
+
+    #[test]
     fn large_gap_is_not_repaired_frame_by_frame() {
         let t = Instant::now();
         let mut r = playing(t);
+        let ra = r.resend_after();
         let far = BEHIND_MAX + 2;
         r.on_shard(1, far, t);
         assert!(push(&mut r, 1, far, false, t).is_empty());
-        assert!(r.resends(t + RESEND_AFTER).is_empty());
+        assert!(r.resends(t + ra).is_empty());
         assert_eq!(r.tick(t + Duration::from_millis(20)), need(2));
     }
 

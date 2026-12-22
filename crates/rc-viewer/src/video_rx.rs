@@ -10,7 +10,7 @@ use bytes::Bytes;
 use iroh::endpoint::Connection;
 use rc_proto::{
     proto::{FrameHeader, KeyframeStreamHeader, Msg},
-    reorder::{Delivered, FRAME_LINGER, REPORT_EVERY, RESEND_SLACK, Reorder},
+    reorder::{Delivered, FRAME_LINGER, REPORT_EVERY, Reorder},
 };
 use rc_stream::{
     fec::Assembler,
@@ -37,6 +37,10 @@ pub async fn read_keyframe_stream(
         let _ = recv.stop(0u32.into());
         return Err(Some(header.epoch));
     }
+    // Consume the stream FIN before dropping `recv`, otherwise QUIC sends STOP_SENDING(0)
+    // and tricks the host into thinking STREAM_KEYFRAME failed and re-sending a duplicate IDR.
+    let mut eof = [0u8; 1];
+    let _ = recv.read(&mut eof).await;
     Ok((header, payload.into()))
 }
 
@@ -53,8 +57,6 @@ pub enum RxEvent {
     KeyDecoded { epoch: u32, frame: u32 },
     /// Restart recovery; when `Some(epoch)`, only restart if that epoch is still active.
     RestartEpoch(Option<u32>),
-    ExpectPathEpoch(u64),
-    PathEpoch(u64),
 }
 
 /// Synchronous taps for tracing and counters, not a second media queue.
@@ -70,9 +72,6 @@ pub enum Sample {
         resend_asked: u64,
         resend_saved: u64,
         failed: u16,
-        path_epoch: u64,
-        rx_bytes_delta: u64,
-        span: Duration,
     },
 }
 
@@ -80,8 +79,8 @@ struct Pictures {
     asm: Assembler,
     ro: Reorder,
     recent_acked: VecDeque<u32>,
-    /// Tracks `(path_epoch, repaired)` for assembled frames until `push()` confirms they are queued.
-    assembled_meta: HashMap<(u32, u32), (u64, bool)>,
+    /// Tracks `repaired` for assembled frames until `push()` confirms they are queued.
+    assembled_meta: HashMap<(u32, u32), bool>,
 }
 
 impl Pictures {
@@ -94,6 +93,14 @@ impl Pictures {
         }
     }
 
+    fn set_linger(&mut self, linger: Duration) {
+        self.asm.set_linger(linger);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.asm.expire(now);
+    }
+
     fn push(
         &mut self,
         datagram: &[u8],
@@ -102,17 +109,16 @@ impl Pictures {
         ack: impl FnOnce(Ack),
         sample: &mut impl FnMut(Sample),
     ) {
-        if let Some((h, _)) = ShardHeader::parse(datagram)
-            && self.asm.accepts_path_epoch(u64::from(h.path_epoch))
-        {
-            self.ro.on_shard(self.ro.epoch(), h.frame, now);
-            sample(Sample::Shard(h, datagram.len()));
-        }
+        let Some((h, _)) = ShardHeader::parse(datagram) else { return };
+        self.ro.on_shard(self.ro.epoch(), h.frame, now);
+        sample(Sample::Shard(h, datagram.len()));
         let Some(c) = self.asm.push(datagram, now) else { return };
-        sample(Sample::Complete(c.frame));
+        let pooled = Bytes::from_owner(self.asm.pooled_data(c.data));
+        let (frame, recovered, resent) = (c.frame, c.recovered, c.resent);
+        sample(Sample::Complete(frame));
         let mut prev_mask = 0u32;
         for &f in &self.recent_acked {
-            let diff = c.frame.wrapping_sub(f);
+            let diff = frame.wrapping_sub(f);
             if (1..=32).contains(&diff) {
                 prev_mask |= 1u32 << (diff - 1);
             }
@@ -120,29 +126,29 @@ impl Pictures {
         if self.recent_acked.len() == 64 {
             self.recent_acked.pop_front();
         }
-        self.recent_acked.push_back(c.frame);
+        self.recent_acked.push_back(frame);
         // ACK assembly, not playout: out-of-order frames can wait for their predecessors.
-        ack(Ack { frame: c.frame, recovered: c.recovered, resent: c.resent, prev_mask });
+        ack(Ack { frame, recovered, resent, prev_mask });
 
-        let Some((header, body)) = FrameHeader::parse(&c.data) else { return };
-        let bytes = c.data.len();
+        let Some((header, body)) = FrameHeader::parse(&pooled) else { return };
+        let bytes = pooled.len();
         let body_at = bytes - body.len();
         let epoch = self.ro.epoch();
-        self.assembled_meta.insert((epoch, c.frame), (c.path_epoch, c.recovered || c.resent));
-        sample(Sample::Picture { frame: c.frame, host_us: header.host_us, bytes, recovered: c.recovered });
+        self.assembled_meta.insert((epoch, frame), recovered || resent);
+        sample(Sample::Picture { frame, host_us: header.host_us, bytes, recovered });
         let d = Delivered {
             epoch,
-            frame: c.frame,
+            frame,
             header,
-            data: Bytes::from_owner(self.asm.pooled_data(c.data)).slice(body_at..),
+            data: pooled.slice(body_at..),
             complete_at: now,
         };
         self.ro.push_into(d, now, out);
     }
 
     fn note_queued(&mut self, epoch: u32, frame: u32) {
-        if let Some((path_epoch, repaired)) = self.assembled_meta.remove(&(epoch, frame)) {
-            self.asm.note_valid_frame(path_epoch, repaired);
+        if let Some(repaired) = self.assembled_meta.remove(&(epoch, frame)) {
+            self.asm.note_valid_frame(repaired);
         }
     }
 
@@ -162,15 +168,14 @@ pub async fn run(
 ) {
     let mut first_idr_since = Some(Instant::now());
     let mut rx = Pictures::new();
+    rx.ro.rtt = Duration::from_secs_f64(rc_net::net::selected_path(&conn).1.max(0.0) / 1000.0);
+    rx.set_linger(rx.ro.frame_linger());
     let mut tick = tokio::time::interval(REPORT_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut delivered = Vec::new();
     let mut prev_key_requests = 0u64;
     let mut prev_lost = 0u64;
     let mut prev_resends = (0u64, 0u64);
-    let mut prev_report_epoch: Option<u64> = None;
-    let mut prev_rx_bytes = 0u64;
-    let mut prev_report_at: Option<Instant> = None;
     loop {
         // Both timers stop while there is nothing to look for or report.
         let now = Instant::now();
@@ -245,14 +250,6 @@ pub async fn run(
                             sample(Sample::Loss { missing: None, asked: true });
                         }
                     }
-                    RxEvent::ExpectPathEpoch(epoch) => {
-                        rx.asm.expect_path_epoch(epoch);
-                    }
-                    RxEvent::PathEpoch(epoch) => {
-                        rx.asm.set_path_epoch(epoch);
-                        let cur = rx.asm.path_epoch();
-                        rx.assembled_meta.retain(|_, (pe, _)| *pe == cur);
-                    }
                 }
             }
             _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => {
@@ -262,34 +259,18 @@ pub async fn run(
                 let now = Instant::now();
                 rx.ro.rtt = Duration::from_secs_f64(rc_net::net::selected_path(&conn).1.max(0.0) / 1000.0);
                 // Shards sent again must still find their frame.
-                rx.asm.set_linger(FRAME_LINGER.max(rx.ro.rtt * 2 + RESEND_SLACK));
-                rx.asm.expire(now);
+                rx.set_linger(rx.ro.frame_linger());
+                rx.expire(now);
                 let r = rx.asm.take_report();
                 if r.shards_expected > 0 {
                     let _ = conn.send_datagram(r.encode().into());
                 }
-                let (rx_bytes_delta, span) = if prev_report_epoch == Some(r.path_epoch) {
-                    (
-                        r.rx_bytes.saturating_sub(prev_rx_bytes),
-                        prev_report_at
-                            .map_or(REPORT_EVERY, |at| now.saturating_duration_since(at))
-                            .min(REPORT_EVERY * 2),
-                    )
-                } else {
-                    (r.rx_bytes, REPORT_EVERY)
-                };
-                prev_report_epoch = Some(r.path_epoch);
-                prev_rx_bytes = r.rx_bytes;
-                prev_report_at = Some(now);
                 sample(Sample::Report {
                     key_requests: rx.ro.key_requests - prev_key_requests,
                     lost: rx.ro.lost - prev_lost,
                     resend_asked: rx.ro.resend_asked - prev_resends.0,
                     resend_saved: rx.ro.resend_saved - prev_resends.1,
                     failed: r.frames_failed,
-                    path_epoch: r.path_epoch,
-                    rx_bytes_delta,
-                    span,
                 });
                 prev_key_requests = rx.ro.key_requests;
                 prev_lost = rx.ro.lost;
@@ -406,7 +387,7 @@ mod tests {
             } else {
                 data_only
             };
-            let encoded = encoder.encode_frame_parts_with_layout(frame, 0, &header.to_bytes(), &body, layout);
+            let encoded = encoder.encode_frame_parts_with_layout(frame, &header.to_bytes(), &body, layout);
             let shards: Vec<&[u8]> = encoded.iter().collect();
             for (i, pkt) in shards.into_iter().enumerate() {
                 if frame == 11 && i == 0 {
@@ -433,10 +414,9 @@ mod tests {
     }
 
     #[test]
-    fn keyframe_stream_and_stale_path_epoch_filtering() {
+    fn keyframe_stream_gating_opens_after_key_decoded() {
         let now = Instant::now();
         let mut rx = Pictures::new();
-        rx.asm.set_path_epoch(5);
         assert_eq!(rx.ro.tick(now), Some(Msg::NeedKey { epoch: 1 }));
 
         // Stale recovery epoch keyframe is ignored.
@@ -449,19 +429,12 @@ mod tests {
         assert_eq!(key.frame, 1);
         assert_eq!(rx.ro.key_decoded(1, 1), Some(Msg::KeyReady { epoch: 1, frame: 1 }));
 
-        // Stale path_epoch datagram is ignored by Assembler; current path_epoch completes.
         let mut enc = FrameEncoder::new();
         let fh = FrameHeader { key: false, hevc: false, yuv444: false, width: 64, height: 64, host_us: 2 };
         let body = [2u8; 12];
         let layout = ShardLayout::new(fh.to_bytes().len() + body.len(), wire::SHARD_HDR + 12);
-        let stale = enc.encode_frame_parts_with_layout(2, 4, &fh.to_bytes(), &body, layout);
+        let cur = enc.encode_frame_parts_with_layout(2, &fh.to_bytes(), &body, layout);
         let mut out = Vec::new();
-        for pkt in stale.iter() {
-            rx.push(pkt, now, &mut out, |_| panic!("stale path_epoch must not ack"), &mut |_| {});
-        }
-        assert!(out.is_empty());
-
-        let cur = enc.encode_frame_parts_with_layout(2, 5, &fh.to_bytes(), &body, layout);
         let mut acks = Vec::new();
         for pkt in cur.iter() {
             rx.push(pkt, now, &mut out, |a| acks.push(a), &mut |_| {});
@@ -470,6 +443,6 @@ mod tests {
         assert_eq!(out.len(), 1);
         rx.note_queued(out[0].epoch, out[0].frame);
         let r = rx.asm.take_report();
-        assert_eq!((r.path_epoch, r.valid_frames), (5, 1));
+        assert_eq!(r.valid_frames, 1);
     }
 }

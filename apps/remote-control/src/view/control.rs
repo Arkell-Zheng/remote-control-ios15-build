@@ -162,23 +162,11 @@ pub(super) fn spawn_ctrl_read(
                         s.max_kbps as f64 / 1000.0,
                         if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
                     );
-                    sh.max_bps.store(u64::from(s.max_kbps).saturating_mul(1000), Ordering::Relaxed);
                     crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::Stats(s) => {
-                    let max_bps = sh.max_bps.load(Ordering::Relaxed);
-                    let demand = rc_net::referee::effective_demanded_bps(
-                        s.kbps,
-                        s.rate_kbps,
-                        s.skipped_pm,
-                        max_bps,
-                    );
-                    sh.demanded_bps.store(demand, Ordering::Relaxed);
                     *sh.host.lock().unwrap() = Some(s);
-                }
-                Msg::PathEpochAck { epoch, ok } => {
-                    let _ = sh.path_ack_tx.send((epoch, ok));
                 }
                 Msg::Waiting => {
                     sh.waiting.store(true, Ordering::SeqCst);
@@ -396,8 +384,6 @@ fn is_connection_ephemeral_msg(msg: &Msg) -> bool {
         msg,
         Msg::NeedKey { .. }
             | Msg::KeyReady { .. }
-            | Msg::PathEpoch { .. }
-            | Msg::PathEpochAck { .. }
             | Msg::Ping { .. }
             | Msg::Pong { .. }
     )
@@ -603,7 +589,6 @@ mod tests {
         ctrl.send(Msg::LockKeys { mask: 2 }).unwrap();
         ctrl.send(Msg::NeedKey { epoch: 5 }).unwrap();
         ctrl.send(Msg::KeyReady { epoch: 5, frame: 10 }).unwrap();
-        ctrl.send(Msg::PathEpoch { epoch: 3, path_id: 2 }).unwrap();
         ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
         ctrl.send(Msg::ReleaseAll).unwrap();
 

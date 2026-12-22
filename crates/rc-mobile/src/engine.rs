@@ -692,7 +692,7 @@ impl Callback for DesktopCallback {
         on_gamepad_rumble(session_token: u64, slot: i32, large_motor: i32, small_motor: i32);
         on_gamepad_driver_status(session_token: u64, status: i32, error: &str);
         on_clipboard(session_token: u64, format: u8, data: &[u8]);
-        on_video_frame(session_token: u64, codec: i32, key: bool, width: i32, height: i32, host_us: i64, data: &[u8]);
+        on_video_frame(session_token: u64, codec: i32, key: bool, width: i32, height: i32, host_us: i64, epoch: u32, frame: u32, data: &[u8]);
     }
 }
 
@@ -2287,6 +2287,14 @@ impl Engine {
     pub fn request_keyframe(&self) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::NeedKey { epoch: 0 });
+        }
+    }
+
+    pub fn on_key_decoded(&self, session_token: u64, epoch: u32, frame: u32) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref()
+            && s.token == session_token
+        {
+            s.on_key_decoded(epoch, frame);
         }
     }
 
@@ -5211,7 +5219,7 @@ mod keep_tests {
             fn on_audio_state(&self, _: u64, _: &str) {}
             fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
             fn on_route_changed(&self, _: u64, _: bool) {}
-            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
+            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: u32, _: u32, _: &[u8]) {}
         }
 
         let dir = std::env::temp_dir().join(format!("rc-vdisp-pref-{}", SecretKey::generate().public()));
@@ -5383,7 +5391,7 @@ mod keep_tests {
             fn on_audio_state(&self, _: u64, _: &str) {}
             fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
             fn on_route_changed(&self, _: u64, _: bool) {}
-            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
+            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: u32, _: u32, _: &[u8]) {}
         }
 
         let (secret, store) = Store::load(dir).unwrap();

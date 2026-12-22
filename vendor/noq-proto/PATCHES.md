@@ -1,0 +1,17 @@
+# noq-proto 1.4.0 Patches
+
+Vendored copy of crates.io `noq-proto` 1.4.0 (excluding `.cargo-ok`, `.cargo_vcs_info.json`, and `Cargo.lock`), wired via root `Cargo.toml` `[patch.crates-io]`.
+
+All BBRv3 congestion-control mechanics (`ProbeRTT`, `LOSS_THRESH`, `app_limited`, and normal loss-bound adaptation) remain 100% stock. Only two spec-compliant fixes (16 production LOC) are applied in `src/congestion/bbr3/mod.rs`:
+
+| Location | Change | Rationale |
+|---|---|---|
+| `Bbr3::on_congestion_event` (`is_persistent_congestion` branch, +15 LOC) | On RFC 9002 persistent congestion only, reset `min_rtt`, `min_rtt_stamp`, `probe_rtt_min_delay`, `probe_rtt_min_stamp`, `probe_rtt_expired`, short-term/long-term bounds (`reset_short_term_model()`, `inflight_longterm`), `loss_in_round`, `max_bw`/`bw`/`max_bw_filter`, `full_bw_reached`/`reset_full_bw()`, call `enter_startup()`, and restore initial Startup `pacing_rate`. | Stock `noq-proto` only collapses `cwnd = min_pipe_cwnd` on persistent congestion while retaining stale `min_rtt` and lowered short-term/long-term bounds for up to 10s, causing multi-second crawls after 3s+ link blackouts or path shifts. |
+| `Bbr3::metrics` (`bandwidth_estimate`, 1 LOC) | Report `(self.bw > 0.0).then_some((self.bw * 8.0).round() as u64)` instead of `self.max_bw * 8.0`. | `self.bw` is BBRv3's effective pacing bandwidth `min(max_bw, bw_shortterm)`. Reporting raw `max_bw` causes the video encoder to overdrive the QUIC pacer whenever loss reduces `bw_shortterm`. |
+
+## Verification on Upgrade
+
+1. Re-copy upstream `noq-proto`, re-apply the two hunks above plus the unit tests in `src/congestion/bbr3/mod.rs`.
+2. Run:
+   - `cargo check -p noq-proto -p rc-net`
+   - `cargo test --manifest-path vendor/noq-proto/Cargo.toml --lib congestion::bbr3`

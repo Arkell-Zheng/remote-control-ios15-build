@@ -40,7 +40,6 @@ pub enum PathSignal {
 /// One encoder opportunity. Dropping an unused grant spends nothing.
 pub struct VideoGrant {
     pub payload_bytes: usize,
-    epoch: u64,
     repair_bytes: usize,
 }
 
@@ -48,7 +47,6 @@ pub struct VideoGrant {
 #[must_use]
 pub struct CommittedFrame {
     layout: ShardLayout,
-    epoch: u64,
     remaining: usize,
 }
 
@@ -57,7 +55,6 @@ impl CommittedFrame {
 }
 
 pub struct ByteLedger {
-    epoch: u64,
     bps: u64,
     at: Instant,
     outstanding: u128,
@@ -71,14 +68,20 @@ pub struct ByteLedger {
     evidence: Option<(Instant, PathSignal)>,
     recent_saved_until: Option<Instant>,
     recent_loss: Option<(Instant, u32, u32)>,
-    unrepaired_loss_streak: u8,
+    queuing_delay: Option<Duration>,
 }
 
 impl ByteLedger {
-    pub fn new(epoch: u64, bps: u64, now: Instant, playout: Duration) -> Self {
-        Self { epoch, bps, at: now, outstanding: 0, reserved_shards: 0, overhead: (1, 1), playout,
+    pub fn new(bps: u64, now: Instant, playout: Duration) -> Self {
+        Self { bps, at: now, outstanding: 0, reserved_shards: 0, overhead: (1, 1), playout,
             parity: ParityBudget::new(playout.max(Duration::from_secs(1))), last: None, previous: None,
-            evidence: None, recent_saved_until: None, recent_loss: None, unrepaired_loss_streak: 0 }
+            evidence: None, recent_saved_until: None, recent_loss: None, queuing_delay: None }
+    }
+
+    /// Supply measured queuing delay (e.g. `srtt - min_rtt`) so cellular burst fading
+    /// with low queuing delay keeps FEC active instead of tripping `Undersupplied`.
+    pub fn set_queuing_delay(&mut self, delay: Duration) {
+        self.queuing_delay = Some(delay);
     }
 
     fn advance(&mut self, now: Instant) {
@@ -99,19 +102,23 @@ impl ByteLedger {
         self.at = now;
     }
 
-    /// Supply the native estimate for *this* path. Never carry service, debt,
-    /// overhead, repair change or a previous measurement across a path switch.
-    pub fn set_path(&mut self, epoch: u64, bps: u64, now: Instant) {
-        if epoch != self.epoch { *self = Self::new(epoch, bps, now, self.playout); }
-        else { self.advance(now); self.bps = bps; }
+    /// Supply the native estimate for the current path.
+    pub fn set_path(&mut self, bps: u64, now: Instant) {
+        self.advance(now);
+        self.bps = bps;
     }
 
     /// Charge actual control, audio/RED, or accepted selective RTX bytes once.
     /// For first-send data and parity use `shards_sent` against the committed layout.
-    pub fn charge_sent(&mut self, epoch: u64, now: Instant, wire_bytes: usize) {
-        if epoch != self.epoch { return; }
+    pub fn charge_sent(&mut self, now: Instant, wire_bytes: usize) {
         self.advance(now);
         self.outstanding += wire_bytes as u128 * BYTE;
+    }
+
+    /// Clear outstanding debt once a reliable recovery keyframe is confirmed delivered (`KeyReady`).
+    pub fn settle_outstanding(&mut self, now: Instant) {
+        self.advance(now);
+        self.outstanding = 0;
     }
 
     /// Reserve *yet to be sent* control and audio first. Never bank unused idle
@@ -134,16 +141,27 @@ impl ByteLedger {
         };
         let (wire, payload) = self.overhead;
         let payload_bytes = ((media - repair_bytes) as u128 * payload as u128 / wire as u128) as usize;
-        (payload_bytes >= min_payload.max(1)).then_some(VideoGrant { payload_bytes, epoch: self.epoch, repair_bytes })
+        (payload_bytes >= min_payload.max(1)).then_some(VideoGrant { payload_bytes, repair_bytes })
     }
 
     /// Commit a complete encoded frame for transmission. The returned layout
     /// (`frame.layout()`) is the one to pass to `encode_frame_parts_with_layout`. Reserve its exact
     /// geometry once, even when the encoder overshot; the next grant repays it.
-    /// A stale encoded frame after a path switch is not committed on the new path.
     pub fn commit_frame(&mut self, now: Instant, grant: VideoGrant, data: ShardLayout,
-                        codec_payload: usize) -> Option<CommittedFrame> {
-        if grant.epoch != self.epoch { return None; }
+                        codec_payload: usize) -> CommittedFrame {
+        self.commit_frame_with_min_parity(now, grant, data, codec_payload, 0)
+    }
+
+    /// Like `commit_frame`, but guarantees at least `min_parity` Reed-Solomon parity shards
+    /// (e.g. to protect large datagram keyframes against single-shard loss).
+    pub fn commit_frame_with_min_parity(
+        &mut self,
+        now: Instant,
+        grant: VideoGrant,
+        data: ShardLayout,
+        codec_payload: usize,
+        min_parity: usize,
+    ) -> CommittedFrame {
         let first = data.wire_bytes();
         assert!(data.parity_shards() == 0 && codec_payload > 0 && codec_payload <= first);
         let repair = match self.signal(now) {
@@ -151,28 +169,28 @@ impl ByteLedger {
                 ((first as u128 * u128::from(missing) / u128::from(expected)) as usize).min(grant.repair_bytes),
             _ => 0,
         };
-        let layout = self.parity.allocate(data, repair, now);
+        let mut layout = self.parity.allocate(data, repair, now);
+        if layout.parity_shards() < min_parity {
+            layout = layout.with_parity(min_parity);
+        }
         self.overhead = (first, codec_payload);
         self.reserved_shards += layout.wire_bytes();
-        Some(CommittedFrame { epoch: self.epoch, layout, remaining: layout.data_shards() + layout.parity_shards() })
+        CommittedFrame { layout, remaining: layout.data_shards() + layout.parity_shards() }
     }
 
     /// Move accepted datagrams from the reservation into actual wire spending.
     /// A stalled local queue cannot silently pay off bytes that have not left it.
     pub fn shards_sent(&mut self, now: Instant, frame: &mut CommittedFrame, count: usize) {
-        if frame.epoch != self.epoch { return; }
         assert!(count <= frame.remaining);
         let sent = count * frame.layout.datagram_size();
         self.reserved_shards -= sent;
         frame.remaining -= count;
-        self.charge_sent(frame.epoch, now, sent);
+        self.charge_sent(now, sent);
     }
 
     /// Cancelling a partly submitted frame never rebates already sent datagrams.
     pub fn discard_unsent(&mut self, frame: CommittedFrame) {
-        if frame.epoch == self.epoch {
-            self.reserved_shards -= frame.remaining * frame.layout.datagram_size();
-        }
+        self.reserved_shards -= frame.remaining * frame.layout.datagram_size();
     }
 
     pub fn signal(&self, now: Instant) -> PathSignal {
@@ -181,9 +199,8 @@ impl ByteLedger {
 
     /// Two adjacent measured intervals are needed to compare rates. Do not
     /// substitute ACK arrival spacing or use a flat RTT as evidence of spare
-    /// capacity. Stale, regressive and other-path reports do not change state.
+    /// capacity. Stale and regressive reports do not change state.
     pub fn observe(&mut self, next: DeliverySample) {
-        if next.report.path_epoch != self.epoch { return; }
         let Some(old) = self.last else { self.last = Some(next); return };
         if next.at <= old.at || next.sent_shard_bytes < old.sent_shard_bytes ||
            next.offered_frames < old.offered_frames || next.repaired_on_time < old.repaired_on_time ||
@@ -223,24 +240,23 @@ impl ByteLedger {
         let severe_gap = rx > 0 && rx.saturating_mul(10) < tx.saturating_mul(9);
         let severe_loss = effective_loss
             .is_some_and(|(m, e)| e > 0 && u64::from(m).saturating_mul(10) >= u64::from(e));
+        let low_queue = self.queuing_delay.is_some_and(|d| d < self.playout / 2);
         let mild_repair = !severe_gap && rx > 0 && w.d > 0.0;
-        if missing > 0 && !severe_loss && !severe_gap && valid < offered && saved == 0 {
-            self.unrepaired_loss_streak = self.unrepaired_loss_streak.saturating_add(1);
-        } else {
-            self.unrepaired_loss_streak = 0;
-        }
-        let sustained_unrepaired = self.unrepaired_loss_streak >= 3 && !severe_loss && !severe_gap && effective_loss.is_some();
-        let sustained_undersupplied = prior_signal.is_some_and(|(until, s)| next.at <= until && matches!(s, PathSignal::Undersupplied { .. }))
+        let fading_loss = low_queue && severe_loss && w.d > 0.0;
+        let sustained_unrepaired = missing > 0 && valid < offered && saved == 0
+            && ((!severe_loss && !severe_gap) || fading_loss)
+            && effective_loss.is_some();
+        let sustained_undersupplied = !low_queue
+            && prior_signal.is_some_and(|(until, s)| next.at <= until && matches!(s, PathSignal::Undersupplied { .. }))
             && severe_loss && severe_gap && valid < offered && w.d <= prev.d;
-        if (severe_loss && w.s > prev.s && w.d <= prev.d && severe_gap && valid < offered && w.completion <= prev.completion)
+        if (!low_queue && severe_loss && w.s > prev.s && w.d <= prev.d && severe_gap && valid < offered && w.completion <= prev.completion)
             || sustained_undersupplied
         {
             self.recent_saved_until = None;
-            self.unrepaired_loss_streak = 0;
             self.evidence = Some((next.at + span.saturating_mul(2), PathSignal::Undersupplied { media_bps: (w.d * 8.0) as u64 }));
-        } else if (fresh_repair || sustained_unrepaired)
+        } else if (fresh_repair || sustained_unrepaired || fading_loss)
             && let Some((m, e)) = effective_loss
-            && (improvement || steady_repair || sustained_repair || mild_repair)
+            && (improvement || steady_repair || sustained_repair || mild_repair || fading_loss)
         {
             self.evidence = Some((next.at + span.saturating_mul(3), PathSignal::Repair { missing: m, expected: e }));
         } else if let Some((until, sig)) = active_repair {

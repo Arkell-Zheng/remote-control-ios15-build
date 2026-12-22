@@ -348,7 +348,7 @@ mod tests {
         use super::super::{Access, Display, handle, tests::{test_channels, test_pair}};
         use rc_stream::wire::ShardHeader;
         let config = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(crate::net::SEND_BUFFER).build();
-        let (host, _peer, local, remote) = test_pair(config, Default::default()).await?;
+        let (_host, _peer, local, remote) = test_pair(config, Default::default()).await?;
         let (ch, _input) = test_channels();
         let settings = ch.quality.subscribe();
         let tx = VideoTx::start(local.clone(), 60, 20e6, ch.key.clone(), ch.output.clone());
@@ -361,7 +361,7 @@ mod tests {
         for n in 0..3 {
             if n > 0 {
                 handle(Msg::SetCodec { hevc: n == 2, yuv444: false, epoch: if n == 1 { 2 } else { 1 } },
-                    &access, &host, &local, &ch, &tx, &mut None).await?;
+                    &access, &ch, &tx, &mut None).await?;
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
             frames.send(Frame { width: 640, height: 360, stride: 2560, bgra: vec![0; 640*360*4] }).await?;

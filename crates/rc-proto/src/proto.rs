@@ -633,12 +633,6 @@ pub enum Msg {
     NeedKey { epoch: u32 },
     /// Viewer decoded the requested frame and can accept dependent frames.
     KeyReady { epoch: u32, frame: u32 },
-    /// Viewer -> host: client switched or nominated QUIC `path_id` for this `epoch`; host applies
-    /// local Available/Backup priority on that connection, clears Layer 3 observation window /
-    /// old-epoch debt, and replies with `PathEpochAck { epoch, ok }`.
-    PathEpoch { epoch: u32, path_id: u32 },
-    /// Host -> viewer: confirms `PathEpoch { epoch, path_id }` was applied on the host.
-    PathEpochAck { epoch: u32, ok: bool },
     Ping { t_us: u64 },
     Pong { t_us: u64 },
     /// Host -> viewer, sent before the first frame and whenever the stream changes.
@@ -1067,8 +1061,6 @@ impl Msg {
             Msg::ReleaseAll => 6,
             Msg::NeedKey { .. } => 7,
             Msg::KeyReady { .. } => 103,
-            Msg::PathEpoch { .. } => 104,
-            Msg::PathEpochAck { .. } => 105,
             Msg::Ping { .. } => 8,
             Msg::Pong { .. } => 9,
             Msg::Info { .. } => 10,
@@ -1230,8 +1222,6 @@ impl Msg {
             }
             Msg::NeedKey { epoch } => { w.u32(*epoch); }
             Msg::KeyReady { epoch, frame } => { w.u32(*epoch).u32(*frame); }
-            Msg::PathEpoch { epoch, path_id } => { w.u32(*epoch).u32(*path_id); }
-            Msg::PathEpochAck { epoch, ok } => { w.u32(*epoch).u8(*ok as u8); }
             Msg::ReleaseAll
             | Msg::SendSas
             | Msg::CursorHidden
@@ -1483,15 +1473,13 @@ impl Msg {
             46 => Msg::LockKeysReady,
             47 => Msg::LockKeys { mask: r.u8()? },
             6 => Msg::ReleaseAll,
-            7 | 103 | 104 | 105 => {
+            7 | 103 => {
                 let epoch = r.u32()?;
                 let msg = match tag {
                     7 => Msg::NeedKey { epoch },
-                    103 => Msg::KeyReady { epoch, frame: r.u32()? },
-                    104 => Msg::PathEpoch { epoch, path_id: r.u32()? },
-                    _ => Msg::PathEpochAck { epoch, ok: r.u8()? != 0 },
+                    _ => Msg::KeyReady { epoch, frame: r.u32()? },
                 };
-                if !r.0.is_empty() { bail!("trailing key/path epoch bytes"); }
+                if !r.0.is_empty() { bail!("trailing key epoch bytes"); }
                 msg
             }
             8 => Msg::Ping { t_us: r.u64()? },
@@ -1731,8 +1719,6 @@ mod tests {
         for (msg, wire) in [
             (Msg::NeedKey { epoch }, vec![0, 0, 0, 5, 7, 1, 2, 3, 4]),
             (Msg::KeyReady { epoch, frame }, vec![0, 0, 0, 9, 103, 1, 2, 3, 4, 0x90, 0xab, 0xcd, 0xef]),
-            (Msg::PathEpoch { epoch, path_id: frame }, vec![0, 0, 0, 9, 104, 1, 2, 3, 4, 0x90, 0xab, 0xcd, 0xef]),
-            (Msg::PathEpochAck { epoch, ok: true }, vec![0, 0, 0, 6, 105, 1, 2, 3, 4, 1]),
         ] {
             assert_eq!(msg.encode(), wire);
             let body = &wire[4..];

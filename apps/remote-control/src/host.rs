@@ -377,7 +377,6 @@ pub(crate) fn register_desktop(conn: &Connection, hello: &Hello, peer_id: &str, 
 /// `service`: this is the service's helper (files are read as the console user).
 #[allow(clippy::too_many_arguments)]
 pub async fn session(
-    ep: iroh::Endpoint,
     conn: Connection,
     send: SendStream,
     mut recv: RecvStream,
@@ -396,7 +395,6 @@ pub async fn session(
     let mut disconnect_grace = crate::privacy::RECONNECT_GRACE;
     let mut cancelled_prepare = None;
     let r = stream(
-        &ep,
         &conn,
         send,
         &mut recv,
@@ -596,7 +594,6 @@ fn mac_private_preflight(
 
 #[allow(clippy::too_many_arguments)]
 async fn stream(
-    ep: &iroh::Endpoint,
     conn: &Connection,
     mut send: SendStream,
     recv: &mut RecvStream,
@@ -1232,7 +1229,6 @@ async fn stream(
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only, can_unlock, no_display_hints));
     let result = control_loop(
-        ep,
         &tx,
         recv,
         &sh,
@@ -1698,7 +1694,7 @@ fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
         | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. }
         | Msg::Unlock { .. } => !read_only && allow_privacy,
-        Msg::Ping { .. } | Msg::NeedKey { .. } | Msg::KeyReady { .. } | Msg::PathEpoch { .. } | Msg::SetCodec { .. } | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
+        Msg::Ping { .. } | Msg::NeedKey { .. } | Msg::KeyReady { .. } | Msg::SetCodec { .. } | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         _ => !read_only,
     }
 }
@@ -2161,7 +2157,6 @@ async fn display_op_worker(
 /// binding mutated or blocked.
 #[allow(clippy::too_many_arguments)]
 async fn control_loop(
-    ep: &iroh::Endpoint,
     tx: &VideoTx,
     recv: &mut RecvStream,
     sh: &Arc<PipeShared>,
@@ -2766,13 +2761,6 @@ async fn control_loop(
             Msg::KeyReady { epoch, frame } => {
                 tx.on_key_ready(epoch, frame);
             }
-            Msg::PathEpoch { epoch, path_id } => {
-                let ok = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), None).await;
-                if ok {
-                    tx.set_path_epoch(u64::from(epoch));
-                }
-                let _ = wtx.send(Msg::PathEpochAck { epoch, ok });
-            }
             Msg::SetCodec { hevc, yuv444, epoch } => sh.set_codec(hevc, yuv444, epoch),
             Msg::Quality(q) => {
                 let mut cur = sh.quality.lock().unwrap();
@@ -3184,7 +3172,6 @@ mod tests {
         }
         assert!(host_message_allowed(&Msg::NeedKey { epoch: 1 }, true, false));
         assert!(host_message_allowed(&Msg::KeyReady { epoch: 1, frame: 7 }, true, false));
-        assert!(host_message_allowed(&Msg::PathEpoch { epoch: 1, path_id: 2 }, true, false));
         assert!(host_message_allowed(&Msg::SetCodec { hevc: false, yuv444: false, epoch: 2 }, true, false));
         assert!(!host_message_allowed(&Msg::SendSas, true, false));
         assert!(!host_message_allowed(&Msg::Key { scan: 1, down: true }, true, false));

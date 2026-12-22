@@ -35,8 +35,7 @@ const MAX_DATAGRAM: usize = 1400;
 const MIN_PAYLOAD_BYTES: usize = 512;
 const MIN_ENCODER_BPS: u64 = 250_000;
 const STARTUP_GRACE: Duration = Duration::from_secs(1);
-const PRESSURE_HOLD: Duration = Duration::from_millis(500);
-const CONTROL_QUEUE_QUIET: Duration = Duration::from_millis(10);
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 const RESEND_KEEP: Duration = Duration::from_secs(2);
 const RESEND_KEEP_BYTES: usize = 16 << 20;
 
@@ -157,7 +156,6 @@ impl PacketSlab {
 
 struct SentEntry {
     frame: u32,
-    path_epoch: u64,
     sent_at: Instant,
     deadline: Instant,
     rtx: RtxOnce,
@@ -173,11 +171,11 @@ struct Sent {
 }
 
 impl Sent {
-    fn add(&mut self, generation: u64, frame: u32, path_epoch: u64, now: Instant, deadline: Instant, packets: PacketSlab) {
+    fn add(&mut self, generation: u64, frame: u32, now: Instant, deadline: Instant, packets: PacketSlab) {
         if self.generation != generation { *self = Self { generation, ..Self::default() }; }
         self.bytes += packets.byte_len();
         self.frames.push_back(SentEntry {
-            frame, path_epoch, sent_at: now, deadline, rtx: RtxOnce::default(), packets,
+            frame, sent_at: now, deadline, rtx: RtxOnce::default(), packets,
         });
         while let Some(front) = self.frames.front()
             && (now.duration_since(front.sent_at) > RESEND_KEEP || self.bytes > RESEND_KEEP_BYTES)
@@ -187,8 +185,8 @@ impl Sent {
         }
     }
 
-    fn entry_mut(&mut self, frame: u32, path_epoch: u64) -> Option<&mut SentEntry> {
-        self.frames.iter_mut().rev().find(|e| e.frame == frame && e.path_epoch == path_epoch)
+    fn entry_mut(&mut self, frame: u32) -> Option<&mut SentEntry> {
+        self.frames.iter_mut().rev().find(|e| e.frame == frame)
     }
 }
 
@@ -208,7 +206,6 @@ struct State {
     ledger: ByteLedger,
     max_bps: u64,
     last_bw_bps: u64,
-    path_epoch: u64,
     pending_grant: Option<VideoGrant>,
     in_flight: HashMap<u32, (Instant, u64)>,
     frame: u32,
@@ -224,70 +221,49 @@ struct State {
     red_ctrl: crate::audio::red::RedLevelCtrl,
     started_at: Instant,
     last_tx_at: Option<Instant>,
-    tick_queued_max: usize,
-    tick_tx_bytes: u64,
-    last_bw_tick: Instant,
-    pressure_until: Option<Instant>,
+    min_rtt_ms: f64,
+    min_rtt_at: Instant,
     overshoot: f64,
 }
 
 impl State {
-    fn effective_bps(&self, _now: Instant) -> u64 {
+    fn effective_bps(&self, now: Instant) -> u64 {
+        let mut wire_bps = self.last_bw_bps;
+        if let PathSignal::Undersupplied { media_bps } = self.ledger.signal(now) {
+            wire_bps = wire_bps.min(media_bps);
+        }
         // Reserve 20% wire headroom for QUIC/UDP/shard headers, audio, and encoder VBR overshoot,
         // and back off encoder target proportionally when P-frames persistently overshoot budget.
-        let target = ((self.last_bw_bps.saturating_mul(4) / 5) as f64 / self.overshoot) as u64;
+        let target = ((wire_bps.saturating_mul(4) / 5) as f64 / self.overshoot) as u64;
         target.clamp(MIN_ENCODER_BPS.min(self.max_bps), self.max_bps)
     }
 
-    fn on_native_bw(&mut self, native_bps: u64, queued_peak: usize, tx_bps: u64, now: Instant) {
+    fn on_native_bw(&mut self, native_bps: u64, now: Instant) {
         let floor = MIN_ENCODER_BPS.min(self.max_bps);
         let wire_cap = self.max_bps.saturating_mul(5) / 4;
         let undersupplied_bps = match self.ledger.signal(now) {
             PathSignal::Undersupplied { media_bps } => Some(media_bps),
             _ => None,
         };
-        let capped = undersupplied_bps
+        let target = undersupplied_bps
             .map_or(native_bps, |u| native_bps.min(u))
             .clamp(floor, wire_cap);
         let in_startup = now.saturating_duration_since(self.started_at) < STARTUP_GRACE
             || (self.recovery_epoch > 0 && self.recovery_acked_epoch == 0);
-        // Normal QUIC pacing briefly queues a single frame (~10-25 KB) even on an uncongested link;
-        // only treat real queue buildup (>= 40 ms at current rate, floor 32 KB) as congestion pressure.
-        let queue_pressure_bytes = (self.last_bw_bps / 200).max(32_768) as usize;
-        if (queued_peak >= queue_pressure_bytes && !in_startup) || undersupplied_bps.is_some() {
-            self.pressure_until = Some(now + PRESSURE_HOLD);
-        }
-        let under_pressure = self.pressure_until.is_some_and(|u| now <= u);
-        if capped <= self.last_bw_bps {
-            if !under_pressure {
-                // App-limited BBRv3 stays at or below last_bw_bps when encoder outputs less than ceiling;
-                // relax ceiling smoothly upward whenever the stream is active with an empty send queue.
-                if self.last_bw_bps < wire_cap && queued_peak == 0 && tx_bps > 0 {
-                    let next = (self.last_bw_bps + (self.last_bw_bps / 25).max(80_000)).min(wire_cap);
-                    self.last_bw_bps = next;
-                    let epoch = self.path_epoch;
-                    self.ledger.set_path(epoch, next, now);
-                }
-                return;
-            }
-            if capped < self.last_bw_bps {
-                // Damp downward drops to at most -25% per 100 ms tick so a single transient hiccup
-                // cannot snap the encoder down to a stale app-limited BBR floor.
-                let next = (self.last_bw_bps * 3 / 4).max(capped);
-                self.last_bw_bps = next;
-                let epoch = self.path_epoch;
-                self.ledger.set_path(epoch, next, now);
-            }
+        if in_startup && target < self.last_bw_bps && undersupplied_bps.is_none() {
             return;
         }
-        self.last_bw_bps = capped;
-        let epoch = self.path_epoch;
-        self.ledger.set_path(epoch, capped, now);
+        self.last_bw_bps = target;
+        self.ledger.set_path(target, now);
     }
 
-    fn grant_window(&self, now: Instant, interval: Duration) -> Duration {
+    fn grant_window(&self, now: Instant, interval: Duration, queued: usize) -> Duration {
+        let elastic = PLAYOUT_BUDGET.max(interval);
+        if queued == 0 {
+            return elastic;
+        }
         self.last_tx_at
-            .map_or(interval, |t| now.saturating_duration_since(t).clamp(interval, PLAYOUT_BUDGET.max(interval)))
+            .map_or(interval, |t| now.saturating_duration_since(t).clamp(interval, elastic))
     }
 }
 
@@ -328,10 +304,9 @@ impl VideoTx {
             conn,
             rt: tokio::runtime::Handle::current(),
             st: Arc::new(Mutex::new(State {
-                ledger: ByteLedger::new(0, init_bps, now, PLAYOUT_BUDGET),
+                ledger: ByteLedger::new(init_bps, now, PLAYOUT_BUDGET),
                 max_bps: max_u64,
                 last_bw_bps: init_bps,
-                path_epoch: 0,
                 pending_grant: None,
                 in_flight: HashMap::new(),
                 frame: 0,
@@ -345,10 +320,8 @@ impl VideoTx {
                 red_ctrl: crate::audio::red::RedLevelCtrl::new(),
                 started_at: now,
                 last_tx_at: None,
-                tick_queued_max: 0,
-                tick_tx_bytes: 0,
-                last_bw_tick: now,
-                pressure_until: None,
+                min_rtt_ms: 0.0,
+                min_rtt_at: now,
                 overshoot: 1.0,
             })),
             encoder: Mutex::new(FrameEncoder::new()),
@@ -378,8 +351,7 @@ impl VideoTx {
         let wire_cap = max_u64.saturating_mul(5) / 4;
         if s.frame == 0 || s.last_bw_bps > wire_cap {
             s.last_bw_bps = wire_cap;
-            let epoch = s.path_epoch;
-            s.ledger.set_path(epoch, wire_cap, Instant::now());
+            s.ledger.set_path(wire_cap, Instant::now());
         }
     }
 
@@ -408,33 +380,21 @@ impl VideoTx {
     /// Viewer decoded the recovery keyframe; dependent P-frames may resume.
     pub fn on_key_ready(&self, epoch: u32, frame: u32) {
         let mut s = self.st.lock().unwrap();
-        s.recovery_acked_epoch = s.recovery_acked_epoch.max(epoch);
-        if s.recovery_sent.is_some_and(|(e, f)| e == epoch && f == frame) || s.recovery_acked_epoch >= s.recovery_epoch {
+        if let Some((sent_epoch, sent_frame)) = s.recovery_sent
+            && epoch == sent_epoch
+        {
+            s.recovery_acked_epoch = s.recovery_acked_epoch.max(epoch);
             s.recovery_sent = None;
-            s.recovery_abort = None;
+            if let Some(abort) = s.recovery_abort.take() {
+                abort.abort();
+            }
+            s.ledger.settle_outstanding(Instant::now());
+            if frame != sent_frame {
+                self.want_key.store(true, Ordering::Release);
+            }
+        } else if s.recovery_sent.is_none() && epoch <= s.recovery_epoch {
+            s.recovery_acked_epoch = s.recovery_acked_epoch.max(epoch);
         }
-    }
-
-    /// Viewer nominated a new path epoch: reset Layer 3 observation window and old-epoch debt.
-    pub fn set_path_epoch(&self, epoch: u64) {
-        let now = Instant::now();
-        let mut s = self.st.lock().unwrap();
-        if s.path_epoch == epoch {
-            return;
-        }
-        let bps = s.last_bw_bps.min(s.max_bps.saturating_mul(5) / 4);
-        s.path_epoch = epoch;
-        s.pending_grant = None;
-        s.sent_shard_bytes = 0;
-        s.offered_frames = 0;
-        s.tick_queued_max = 0;
-        s.tick_tx_bytes = 0;
-        s.last_bw_tick = now;
-        s.pressure_until = None;
-        s.overshoot = 1.0;
-        s.ledger.set_path(epoch, bps, now);
-        let now_ms = now.saturating_duration_since(s.started_at).as_millis() as u64;
-        s.red_ctrl.on_path_change(now_ms);
     }
 
     fn queued_bytes(&self) -> usize {
@@ -471,7 +431,6 @@ impl VideoTx {
         let queued = self.queued_bytes();
         let mut s = self.st.lock().unwrap();
         s.sec.queued_max = s.sec.queued_max.max(queued);
-        s.tick_queued_max = s.tick_queued_max.max(queued);
 
         // Layer 2: hold dependent P-frames until the viewer confirms KeyReady.
         if s.recovery_sent.is_some() {
@@ -479,12 +438,17 @@ impl VideoTx {
         }
         let chosen = s.effective_bps(now).min(u32::MAX as u64) as u32;
         // One recovery IDR is needed on STREAM_KEYFRAME for the active recovery epoch.
-        if s.recovery_epoch > s.recovery_acked_epoch && self.want_key.load(Ordering::Relaxed) {
+        if s.recovery_epoch > s.recovery_acked_epoch {
+            if queued >= SEND_BUFFER / 4 {
+                s.sec.skipped += 1;
+                return Plan::Skip;
+            }
+            self.want_key.store(true, Ordering::Release);
             return Plan::Encode { chosen };
         }
 
         let interval = Duration::from_secs_f64(1.0 / fps as f64);
-        let window = s.grant_window(now, interval);
+        let window = s.grant_window(now, interval, queued);
         if let Some(grant) = s.ledger.frame_grant(now, window, 0, 0, MIN_PAYLOAD_BYTES) {
             // Gate frames against real QUIC datagram backlog BEFORE encoding:
             // skipping before encode preserves the encoder reference chain with zero keyframes,
@@ -541,16 +505,17 @@ impl VideoTx {
                 let f = s.frame;
                 s.frame = s.frame.wrapping_add(1);
                 let epoch = s.recovery_epoch;
-                let path_epoch = s.path_epoch;
-                s.recovery_sent = Some((epoch, f));
-                s.last_tx_at = Some(now);
                 let wire_bytes = 1 + KeyframeStreamHeader::SIZE + payload_len;
-                s.ledger.charge_sent(path_epoch, now, wire_bytes);
+                s.recovery_sent = Some((epoch, f));
+                s.pending_grant = None;
+                s.ledger.charge_sent(now, wire_bytes);
+                s.last_tx_at = Some(now);
                 s.sec.sent += 1;
                 s.sec.bytes += payload_len as u64;
                 s.sec.host_us.push(host_us as f64);
                 s.sec.encode_us.push(encode_us as f64);
                 s.sec.size_ratio.push(payload_len as f64 / budget.max(1) as f64);
+                self.wire_sent.fetch_add(wire_bytes as u64, Ordering::Relaxed);
                 Some((epoch, f))
             } else if !is_key && s.recovery_epoch > s.recovery_acked_epoch && s.recovery_sent.is_none() {
                 self.want_key.store(true, Ordering::Release);
@@ -616,7 +581,7 @@ impl VideoTx {
             .max(Duration::from_secs_f64(rtt_ms.max(0.0) * 3.0 / 1000.0 + 0.08))
             .min(Duration::from_secs(3));
         let deadline = now + rtx_window;
-        let (f, path_epoch, mut committed) = {
+        let (f, mut committed) = {
             let mut s = self.st.lock().unwrap();
             let grant = match s.pending_grant.take() {
                 Some(g) => g,
@@ -633,21 +598,23 @@ impl VideoTx {
                     }
                 }
             };
-            let Some(committed) = s.ledger.commit_frame(now, grant, data_layout, payload_len) else {
-                self.key_end.store(0, Ordering::Relaxed);
-                self.want_key.store(true, Ordering::Release);
-                return SubmitOutcome::Rejected;
+            // Protect multi-shard datagram keyframes (e.g. post-idle want_key refreshes) with >=20% FEC
+            // so a single lost shard does not trigger a duplicate STREAM_KEYFRAME burst.
+            let min_parity = if is_key && data_layout.data_shards() >= 4 {
+                data_layout.data_shards().div_ceil(5).max(2)
+            } else {
+                0
             };
+            let committed = s.ledger.commit_frame_with_min_parity(now, grant, data_layout, payload_len, min_parity);
             let f = s.frame;
             s.frame = s.frame.wrapping_add(1);
-            let path_epoch = s.path_epoch;
             s.last_tx_at = Some(now);
-            (f, path_epoch, committed)
+            (f, committed)
         };
 
         let layout = committed.layout();
         let encoded = self.encoder.lock().unwrap().encode_frame_parts_with_layout(
-            f, path_epoch as u32, &hdr, body, layout,
+            f, &hdr, body, layout,
         );
         let pkt_len = encoded.pkt_len;
         let packets = PacketSlab::new(Bytes::from(encoded.slab), pkt_len);
@@ -676,7 +643,6 @@ impl VideoTx {
                 return SubmitOutcome::Rejected;
             }
             s.sent_shard_bytes += sent_bytes as u64;
-            s.tick_tx_bytes += sent_bytes as u64;
             s.offered_frames += 1;
             s.in_flight.insert(f, (now, payload_len as u64));
             s.sec.sent += 1;
@@ -698,7 +664,7 @@ impl VideoTx {
         if is_key {
             self.key_end.store(wire_total, Ordering::Relaxed);
         }
-        self.sent.lock().unwrap().add(generation, f, path_epoch, now, deadline, packets);
+        self.sent.lock().unwrap().add(generation, f, now, deadline, packets);
         if !*self.first_frame_tx.borrow() {
             let _ = self.first_frame_tx.send_replace(true);
         }
@@ -800,16 +766,13 @@ impl VideoTx {
                     let max = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
                     let rtt_ms = net::selected_path_kind_rtt(&self.conn).1;
                     let rtt = Duration::from_secs_f64(rtt_ms.max(1.0) / 1000.0);
-                    let (path_epoch, admitter) = {
-                        let s = self.st.lock().unwrap();
-                        (s.path_epoch, s.ledger.admitter(now, max))
-                    };
+                    let admitter = self.st.lock().unwrap().ledger.admitter(now, max);
                     let queued = self.queued_bytes();
                     let (generation, again) = {
                         let mut sent = self.sent.lock().unwrap();
                         let generation = sent.generation;
                         if !self.output.permits(generation) { continue; }
-                        let Some(entry) = sent.entry_mut(r.frame, path_epoch) else { continue };
+                        let Some(entry) = sent.entry_mut(r.frame) else { continue };
                         let packets = entry.wanted(&r);
                         let selected_bytes: usize = packets.iter().map(Bytes::len).sum();
                         if !admitter.admit_rtx(&mut entry.rtx, queued, selected_bytes, now, entry.deadline, rtt) {
@@ -829,9 +792,8 @@ impl VideoTx {
                     if resent_bytes > 0 {
                         self.wire_sent.fetch_add(resent_bytes as u64, Ordering::Relaxed);
                         let mut s = self.st.lock().unwrap();
-                        s.ledger.charge_sent(path_epoch, now, resent_bytes);
+                        s.ledger.charge_sent(now, resent_bytes);
                         s.sent_shard_bytes += resent_bytes as u64;
-                        s.tick_tx_bytes += resent_bytes as u64;
                         s.sec.resend_requests += 1;
                         s.sec.resent_shards += resent_shards;
                     }
@@ -857,17 +819,22 @@ impl VideoTx {
             if s.in_flight.len() < before {
                 s.red_ctrl.on_timeout(now_ms);
             }
-            let dt = now.saturating_duration_since(s.last_bw_tick).as_secs_f64();
-            s.last_bw_tick = now;
-            let tick_bytes = std::mem::take(&mut s.tick_tx_bytes);
-            let tx_bps = if dt > 0.0 { (tick_bytes as f64 * 8.0 / dt) as u64 } else { 0 };
-            let quiet_for_ctrl_queue = s
-                .last_tx_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= CONTROL_QUEUE_QUIET);
-            let ctrl_queued = if quiet_for_ctrl_queue { self.queued_bytes() } else { 0 };
-            let queued_peak = std::mem::take(&mut s.tick_queued_max).max(ctrl_queued);
+            if rtt > 0.0 {
+                let queued = transport_queued(self.conn.datagram_send_buffer_space());
+                let congested = queued > 0
+                    || matches!(s.ledger.signal(now), PathSignal::Undersupplied { .. });
+                if s.min_rtt_ms <= 0.0
+                    || rtt <= s.min_rtt_ms
+                    || (!congested && now.saturating_duration_since(s.min_rtt_at) >= MIN_RTT_WINDOW)
+                {
+                    s.min_rtt_ms = rtt;
+                    s.min_rtt_at = now;
+                }
+                let q_delay = Duration::from_secs_f64((rtt - s.min_rtt_ms).max(0.0) / 1000.0);
+                s.ledger.set_queuing_delay(q_delay);
+            }
             if let Some(native_bps) = bw.filter(|&b| b > 0) {
-                s.on_native_bw(native_bps, queued_peak, tx_bps, now);
+                s.on_native_bw(native_bps, now);
             }
             let red_lv = s.red_ctrl.tick(now_ms);
             self.audio_red_level.store(red_lv, Ordering::Relaxed);
@@ -962,13 +929,12 @@ mod tests {
     }
 
     #[test]
-    fn idle_bbr_decay_does_not_collapse_rate_or_deadlock_low_bps_cadence() {
+    fn native_bbr_tracks_promptly_after_startup_and_low_bps_cadence_avoids_deadlock() {
         let t0 = Instant::now();
         let mut s = State {
-            ledger: ByteLedger::new(0, 20_000_000, t0, PLAYOUT_BUDGET),
+            ledger: ByteLedger::new(20_000_000, t0, PLAYOUT_BUDGET),
             max_bps: 20_000_000,
             last_bw_bps: 20_000_000,
-            path_epoch: 0,
             pending_grant: None,
             in_flight: HashMap::new(),
             frame: 0,
@@ -982,68 +948,55 @@ mod tests {
             red_ctrl: crate::audio::red::RedLevelCtrl::new(),
             started_at: t0,
             last_tx_at: Some(t0),
-            tick_queued_max: 0,
-            tick_tx_bytes: 0,
-            last_bw_tick: t0,
-            pressure_until: None,
+            min_rtt_ms: 0.0,
+            min_rtt_at: t0,
             overshoot: 1.0,
         };
-        // Static desktop sending 20 fps tiny P-frames (~200 kbps) with empty queue must not crush rate.
+        // During startup grace, tiny initial handshake estimate must not crush rate.
         let t1 = t0 + Duration::from_millis(50);
         s.last_tx_at = Some(t1);
-        s.on_native_bw(100_000, 0, 200_000, t1 + Duration::from_millis(50));
+        s.on_native_bw(100_000, t1 + Duration::from_millis(50));
         assert!(s.last_bw_bps >= 20_000_000);
-        assert!(s.ledger.frame_grant(t1, s.grant_window(t1, Duration::from_millis(33)), 0, 0, MIN_PAYLOAD_BYTES).is_some());
+        assert!(s.ledger.frame_grant(t1, s.grant_window(t1, Duration::from_millis(33), 0), 0, 0, MIN_PAYLOAD_BYTES).is_some());
 
-        // Under active backlog (>= 40 ms / 32 KB) after startup grace, BBR drop damps -25%/tick and PRESSURE_HOLD sustains downward tracking.
+        // After startup grace, native BBRv3 rate drops apply immediately without 25% damping or blind probing.
         let t2 = t0 + STARTUP_GRACE + Duration::from_millis(100);
-        let before_drop = s.last_bw_bps;
-        s.on_native_bw(4_000_000, 128_000, 200_000, t2);
-        assert_eq!(s.last_bw_bps, before_drop * 3 / 4);
-        let after_first = s.last_bw_bps;
-        s.on_native_bw(3_000_000, 0, 200_000, t2 + Duration::from_millis(200));
-        assert_eq!(s.last_bw_bps, after_first * 3 / 4);
+        s.on_native_bw(4_000_000, t2);
+        assert_eq!(s.last_bw_bps, 4_000_000);
+        s.on_native_bw(3_000_000, t2 + Duration::from_millis(100));
+        assert_eq!(s.last_bw_bps, 3_000_000);
 
-        // Once PRESSURE_HOLD expires with empty queue, app-limited BBR decay is ignored and ceiling relaxes upward.
-        let t3 = t2 + PRESSURE_HOLD + Duration::from_millis(50);
-        let before_relax = s.last_bw_bps;
-        s.on_native_bw(100_000, 0, 200_000, t3);
-        assert!(s.last_bw_bps > before_relax);
-
-        // Under sustained real backlog and severe bottleneck, damped drop converges to floor + cadence widening avoids 0 fps deadlock.
-        let mut t4 = t3 + Duration::from_millis(100);
-        for _ in 0..20 {
-            s.on_native_bw(5_000, 64_000, 2_000_000, t4);
-            t4 += Duration::from_millis(100);
-        }
+        // Severe bottleneck clamps to MIN_ENCODER_BPS and cadence widening avoids 0-fps deadlock.
+        let t4 = t2 + Duration::from_millis(300);
+        s.on_native_bw(5_000, t4);
         s.last_tx_at = Some(t4);
         assert_eq!(s.last_bw_bps, MIN_ENCODER_BPS);
         let interval_120 = Duration::from_secs_f64(1.0 / 120.0);
         let t_one = t4 + Duration::from_millis(8);
-        assert!(s.ledger.frame_grant(t_one, s.grant_window(t_one, interval_120), 0, 0, MIN_PAYLOAD_BYTES).is_none());
+        assert!(s.ledger.frame_grant(t_one, s.grant_window(t_one, interval_120, 1200), 0, 0, MIN_PAYLOAD_BYTES).is_none());
         let t_two = t4 + Duration::from_millis(20);
-        assert!(s.ledger.frame_grant(t_two, s.grant_window(t_two, interval_120), 0, 0, MIN_PAYLOAD_BYTES).is_some());
+        assert!(s.ledger.frame_grant(t_two, s.grant_window(t_two, interval_120, 1200), 0, 0, MIN_PAYLOAD_BYTES).is_some());
 
-        // PathSignal::Undersupplied also allows downward BBR latching even with queued_peak == 0 and low tx_bps.
+        // PathSignal::Undersupplied caps rate promptly at measured delivery.
         let t5 = t4 + Duration::from_secs(2);
-        s.on_native_bw(10_000_000, 0, 200_000, t5);
+        s.on_native_bw(10_000_000, t5);
         assert_eq!(s.last_bw_bps, 10_000_000);
         s.ledger.observe(DeliverySample {
             at: t5, sent_shard_bytes: 0, offered_frames: 0, repaired_on_time: 0,
-            report: Report { path_epoch: 0, ..Default::default() },
+            report: Report::default(),
         });
         s.ledger.observe(DeliverySample {
             at: t5 + Duration::from_millis(100), sent_shard_bytes: 50_000, offered_frames: 3, repaired_on_time: 0,
-            report: Report { path_epoch: 0, rx_bytes: 25_000, valid_frames: 2, shards_expected: 10, shards_received: 5, ..Default::default() },
+            report: Report { rx_bytes: 25_000, valid_frames: 2, shards_expected: 10, shards_received: 5, ..Default::default() },
         });
         let t6 = t5 + Duration::from_millis(200);
         s.ledger.observe(DeliverySample {
             at: t6, sent_shard_bytes: 120_000, offered_frames: 6, repaired_on_time: 0,
-            report: Report { path_epoch: 0, rx_bytes: 45_000, valid_frames: 3, shards_expected: 10, shards_received: 5, ..Default::default() },
+            report: Report { rx_bytes: 45_000, valid_frames: 3, shards_expected: 10, shards_received: 5, ..Default::default() },
         });
         assert!(matches!(s.ledger.signal(t6), PathSignal::Undersupplied { .. }));
-        s.on_native_bw(1_500_000, 0, 200_000, t6);
-        assert_eq!(s.last_bw_bps, 7_500_000);
+        s.on_native_bw(10_000_000, t6);
+        assert_eq!(s.last_bw_bps, 1_600_000);
     }
 
     #[tokio::test]
@@ -1160,13 +1113,12 @@ mod tests {
     }
 
     #[test]
-    fn zero_loss_active_scene_does_not_ratchet_bitrate_down_and_startup_is_protected() {
+    fn startup_is_protected_and_steady_state_trusts_native_bbr_without_blind_probing() {
         let t0 = Instant::now();
         let mut s = State {
-            ledger: ByteLedger::new(0, 20_000_000, t0, PLAYOUT_BUDGET),
+            ledger: ByteLedger::new(20_000_000, t0, PLAYOUT_BUDGET),
             max_bps: 20_000_000,
             last_bw_bps: 20_000_000,
-            path_epoch: 0,
             pending_grant: None,
             in_flight: HashMap::new(),
             frame: 0,
@@ -1180,39 +1132,29 @@ mod tests {
             red_ctrl: crate::audio::red::RedLevelCtrl::new(),
             started_at: t0,
             last_tx_at: Some(t0),
-            tick_queued_max: 0,
-            tick_tx_bytes: 0,
-            last_bw_tick: t0,
-            pressure_until: None,
+            min_rtt_ms: 0.0,
+            min_rtt_at: t0,
             overshoot: 1.0,
         };
         // Startup grace: tiny initial BBRv3 handshake cwnd estimate during first second must not crush first IDR bitrate.
-        s.on_native_bw(300_000, 16_000, 12_000_000, t0 + Duration::from_millis(200));
+        s.on_native_bw(300_000, t0 + Duration::from_millis(200));
         assert!(s.last_bw_bps >= 10_000_000, "startup BBRv3 estimate crushed bitrate to {}", s.last_bw_bps);
 
-        // Steady-state 0-loss active scene (tx_bps at 65% of last_bw_bps, queued_peak == 0):
-        // app-limited BBRv3 estimate below last_bw_bps must NOT ratchet bitrate down.
+        // Steady-state trusts BBRv3 directly (both cuts and increases) without blind upward probing.
         let t1 = t0 + Duration::from_secs(3);
-        s.last_bw_bps = 10_000_000;
-        s.ledger.set_path(0, 10_000_000, t1);
-        for step in 1..=10 {
-            let now = t1 + Duration::from_millis(step * 100);
-            let tx_bps = s.last_bw_bps * 65 / 100;
-            let app_limited_bbr = s.last_bw_bps * 55 / 100;
-            s.on_native_bw(app_limited_bbr, 0, tx_bps, now);
-        }
-        assert!(s.last_bw_bps >= 10_000_000, "0-loss app-limited BBR ratcheted bitrate down to {}", s.last_bw_bps);
-        assert!(s.last_bw_bps > 10_000_000, "0-loss active scene failed to probe upward past app-limited ceiling");
+        s.on_native_bw(6_000_000, t1);
+        assert_eq!(s.last_bw_bps, 6_000_000);
+        s.on_native_bw(12_000_000, t1 + Duration::from_millis(100));
+        assert_eq!(s.last_bw_bps, 12_000_000);
     }
 
     #[test]
     fn low_fps_grant_window_does_not_panic() {
         let t0 = Instant::now();
         let s = State {
-            ledger: ByteLedger::new(0, 8_000_000, t0, PLAYOUT_BUDGET),
+            ledger: ByteLedger::new(8_000_000, t0, PLAYOUT_BUDGET),
             max_bps: 8_000_000,
             last_bw_bps: 8_000_000,
-            path_epoch: 0,
             pending_grant: None,
             in_flight: HashMap::new(),
             frame: 0,
@@ -1226,14 +1168,12 @@ mod tests {
             red_ctrl: crate::audio::red::RedLevelCtrl::new(),
             started_at: t0,
             last_tx_at: Some(t0),
-            tick_queued_max: 0,
-            tick_tx_bytes: 0,
-            last_bw_tick: t0,
-            pressure_until: None,
+            min_rtt_ms: 0.0,
+            min_rtt_at: t0,
             overshoot: 1.0,
         };
         // 10 fps => interval = 100ms > PLAYOUT_BUDGET (80ms); must not panic on clamp(min > max).
-        let w = s.grant_window(t0 + Duration::from_millis(100), Duration::from_millis(100));
+        let w = s.grant_window(t0 + Duration::from_millis(100), Duration::from_millis(100), 1200);
         assert_eq!(w, Duration::from_millis(100));
     }
 }

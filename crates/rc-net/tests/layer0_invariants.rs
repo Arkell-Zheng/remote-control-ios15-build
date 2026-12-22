@@ -1,9 +1,8 @@
 //! Layer 0 deterministic virtual-clock invariant test suite.
 //!
-//! Covers the three physical invariants from `docs/plans/network-layers-1-3-redesign.md`:
+//! Covers the core physical invariants:
 //! 1. Byte conservation and bounded backlog over FIFO bottleneck and token-bucket policer links.
 //! 2. Finite time to picture without `NeedKey` storm/oscillation after burst loss/blackout.
-//! 3. Demand-gated, load-evidence-driven, label-symmetric path switching via `PathReferee`.
 
 #[allow(dead_code)]
 #[path = "../../../spikes/netshape/src/link.rs"]
@@ -15,9 +14,6 @@ use std::{
 };
 
 use link::{Link, LinkConfig};
-use rc_net::referee::{
-    ActiveDemand, DeliverySnapshot, PathCandidate, PathReferee, PathTier, RefereeDecision,
-};
 use rc_proto::{
     proto::{FRAME_HDR, FrameHeader, KeyframeStreamHeader, Msg},
     reorder::Reorder,
@@ -72,10 +68,9 @@ fn run_ledger_over_link(
     let base = Instant::now();
     let drain_time = cfg.delay + cfg.queue + Duration::from_millis(200);
     let mut net = Link::<Vec<u8>>::new(cfg, seed);
-    let mut ledger = ByteLedger::new(1, initial_ledger_bps, base, PLAYOUT_WINDOW);
+    let mut ledger = ByteLedger::new(initial_ledger_bps, base, PLAYOUT_WINDOW);
     let mut encoder = FrameEncoder::new();
     let mut assembler = Assembler::new(ASSEMBLER_LINGER);
-    assembler.set_path_epoch(1);
 
     let mut next_frame = Duration::ZERO;
     let mut next_report = REPORT_INTERVAL;
@@ -100,7 +95,7 @@ fn run_ledger_over_link(
             let control_bytes = 32usize;
             let audio_bytes = 120usize;
             let grant = ledger.frame_grant(now, FRAME_INTERVAL, control_bytes, audio_bytes, 64);
-            ledger.charge_sent(1, now, control_bytes + audio_bytes);
+            ledger.charge_sent(now, control_bytes + audio_bytes);
 
             if let Some(grant) = grant {
                 if initial_grant_bytes == 0 {
@@ -113,46 +108,41 @@ fn run_ledger_over_link(
                 let body = synthetic_frame_body(codec_payload, frame_id as u8);
                 let data_layout = ShardLayout::new(FRAME_HDR + body.len(), MAX_DATAGRAM);
 
-                if let Some(mut committed) = ledger.commit_frame(now, grant, data_layout, body.len())
-                {
-                    let layout = committed.layout();
-                    let encoded = encoder.encode_frame_parts_with_layout(
-                        frame_id, 1, &hdr, &body, layout,
-                    );
-                    let admitter = ledger.admitter(now, MAX_DATAGRAM);
-                    let deadline = now + PLAYOUT_WINDOW;
-                    let mut local_queued = 0usize;
-                    let mut sent_count = 0usize;
+                let mut committed = ledger.commit_frame(now, grant, data_layout, body.len());
+                let layout = committed.layout();
+                let encoded = encoder.encode_frame_parts_with_layout(
+                    frame_id, &hdr, &body, layout,
+                );
+                let admitter = ledger.admitter(now, MAX_DATAGRAM);
+                let deadline = now + PLAYOUT_WINDOW;
+                let mut local_queued = 0usize;
+                let mut sent_count = 0usize;
 
-                    for pkt in encoded.iter() {
-                        if admitter.admits(local_queued, pkt.len(), now, deadline) {
-                            let pkt_len = pkt.len();
-                            net.push(t, pkt.to_vec(), pkt_len);
-                            ledger.shards_sent(now, &mut committed, 1);
-                            total_offered_bytes += pkt_len as u64;
-                            local_queued += pkt_len;
-                            sent_count += 1;
-                        } else {
-                            break;
-                        }
+                for pkt in encoded.iter() {
+                    if admitter.admits(local_queued, pkt.len(), now, deadline) {
+                        let pkt_len = pkt.len();
+                        net.push(t, pkt.to_vec(), pkt_len);
+                        ledger.shards_sent(now, &mut committed, 1);
+                        total_offered_bytes += pkt_len as u64;
+                        local_queued += pkt_len;
+                        sent_count += 1;
+                    } else {
+                        break;
                     }
-
-                    if sent_count > 0 {
-                        offered_frames += 1;
-                    }
-                    ledger.discard_unsent(committed);
-                    frame_id = frame_id.wrapping_add(1);
                 }
+
+                if sent_count > 0 {
+                    offered_frames += 1;
+                }
+                ledger.discard_unsent(committed);
+                frame_id = frame_id.wrapping_add(1);
             }
         }
 
         for pkt in net.pop_ready(t) {
             total_delivered_bytes += pkt.len() as u64;
             if let Some(completed) = assembler.push(&pkt, now) {
-                assembler.note_valid_frame(
-                    completed.path_epoch,
-                    completed.recovered || completed.resent,
-                );
+                assembler.note_valid_frame(completed.recovered || completed.resent);
                 delivered_frames += 1;
             }
         }
@@ -176,7 +166,7 @@ fn run_ledger_over_link(
                     min_undersupplied_bps.map_or(media_bps, |prev| prev.min(media_bps)),
                 );
                 // Layer 2 caps video wire demand at measured delivery when undersupplied.
-                ledger.set_path(1, media_bps, now);
+                ledger.set_path(media_bps, now);
             }
         }
     }
@@ -303,7 +293,7 @@ fn invariant_1_byte_conservation_and_bounded_backlog() {
 
     // 1c. DeadlineAdmitter explicitly rejects expired deadlines and over-watermark frames.
     let now = Instant::now();
-    let admit_ledger = ByteLedger::new(1, 2_000_000, now, PLAYOUT_WINDOW);
+    let admit_ledger = ByteLedger::new(2_000_000, now, PLAYOUT_WINDOW);
     let admitter = admit_ledger.admitter(now, MAX_DATAGRAM);
     let watermark =
         MAX_DATAGRAM.max((2_000_000u128 * PLAYOUT_WINDOW.as_nanos() / 8_000_000_000) as usize);
@@ -361,12 +351,11 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
     let send_p_frame = |net: &mut Link<Vec<u8>>,
                         enc: &mut FrameEncoder,
                         t: Duration,
-                        epoch: u32,
                         frame: u32| {
         let hdr = frame_header(false, frame).to_bytes();
         let body = synthetic_frame_body(2_000, frame as u8);
         let layout = ShardLayout::new(FRAME_HDR + body.len(), MAX_DATAGRAM);
-        let encoded = enc.encode_frame_parts_with_layout(frame, epoch, &hdr, &body, layout);
+        let encoded = enc.encode_frame_parts_with_layout(frame, &hdr, &body, layout);
         for pkt in encoded.iter() {
             net.push(t, pkt.to_vec(), pkt.len());
         }
@@ -386,7 +375,6 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
     assert_eq!(start_msg, Some(Msg::NeedKey { epoch: 1 }));
     let mut host_epoch = 1u32;
     let mut host_frame = 0u32;
-    assembler.set_path_epoch(u64::from(host_epoch));
     schedule_keyframe(host_epoch, host_frame, Duration::ZERO, &mut sent_key_epochs, &mut inflight_key);
 
     let mut next_frame = FRAME_INTERVAL;
@@ -436,7 +424,7 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
                 let id = host_frame.wrapping_add(1);
                 host_frame = id;
                 if !in_blackout {
-                    send_p_frame(&mut net, &mut encoder, t, host_epoch, id);
+                    send_p_frame(&mut net, &mut encoder, t, id);
                 } else {
                     // During blackout, drop outgoing datagrams to advance frame IDs and create a gap.
                     let _ = id;
@@ -449,9 +437,9 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
         for pkt in net.pop_ready(t) {
             if let Some(completed) = assembler.push(&pkt, now) {
                 let (hdr, body) = FrameHeader::parse(&completed.data).expect("valid frame header");
-                reorder.on_shard(completed.path_epoch as u32, completed.frame, now);
+                reorder.on_shard(host_epoch, completed.frame, now);
                 let delivered = rc_proto::reorder::Delivered {
-                    epoch: completed.path_epoch as u32,
+                    epoch: host_epoch,
                     frame: completed.frame,
                     header: hdr,
                     data: body.to_vec().into(),
@@ -474,7 +462,6 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
         if let Some(Msg::NeedKey { epoch }) = reorder.tick(now) {
             host_epoch = epoch;
             host_frame = host_frame.wrapping_add(1);
-            assembler.set_path_epoch(u64::from(epoch));
             let send_at = if in_blackout { blackout_end } else { t };
             schedule_keyframe(epoch, host_frame, send_at, &mut sent_key_epochs, &mut inflight_key);
         }
@@ -507,255 +494,4 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
         "expected resumed P-frame delivery after recovery, got {delivered_after_recovery}"
     );
     assert!(reorder.next().is_some(), "must remain in Phase::Playing");
-}
-
-fn measure_link_delivery(
-    link: &mut Link<usize>,
-    base_t: Duration,
-    epoch: u32,
-    offered_bps: u64,
-    span: Duration,
-    control_ok: bool,
-) -> DeliverySnapshot {
-    let pkt_len = 1200usize;
-    let total_offered = ((offered_bps as u128 * span.as_nanos()) / 8_000_000_000) as usize;
-    let pkt_count = (total_offered / pkt_len).max(1);
-    let gap = span.div_f64(pkt_count as f64);
-
-    let before_out = link.counters.out_bytes;
-    let mut offered_bytes = 0u64;
-    let mut next_send = base_t;
-    let end_t = base_t + span;
-    let drain_t = end_t + Duration::from_millis(120);
-
-    let mut t = base_t;
-    let mut sent = 0usize;
-    while t <= drain_t {
-        while sent < pkt_count && t >= next_send && next_send < end_t {
-            link.push(next_send, sent, pkt_len);
-            offered_bytes += pkt_len as u64;
-            sent += 1;
-            next_send += gap;
-        }
-        let _ = link.pop_ready(t);
-        t += Duration::from_millis(1);
-    }
-
-    let rx_bytes = link.counters.out_bytes - before_out;
-    let offered_frames = (span.as_millis() / 33).max(1) as u64;
-    let valid_frames = if offered_bytes == 0 {
-        0
-    } else {
-        (offered_frames * rx_bytes / offered_bytes).min(offered_frames)
-    };
-
-    DeliverySnapshot {
-        path_epoch: epoch,
-        offered_bytes,
-        rx_bytes,
-        valid_frames,
-        offered_frames,
-        span,
-        control_ok,
-    }
-}
-
-fn throttled_cfg() -> LinkConfig {
-    LinkConfig {
-        schedule: vec![(800_000.0, Duration::from_secs(1))],
-        queue: Duration::from_millis(10),
-        policer_burst: Some(16 * 1024),
-        delay: Duration::from_micros(7_500),
-        loss: 0.0,
-        loss_burst: 1,
-        hiccup_every: None,
-        hiccup: Duration::ZERO,
-        hiccup_factor: 1.0,
-        catchup_factor: 1.0,
-    }
-}
-
-fn healthy_cfg() -> LinkConfig {
-    LinkConfig {
-        schedule: vec![(6_000_000.0, Duration::from_secs(1))],
-        queue: Duration::from_millis(150),
-        policer_burst: None,
-        delay: Duration::from_micros(22_500),
-        loss: 0.0,
-        loss_burst: 1,
-        hiccup_every: None,
-        hiccup: Duration::ZERO,
-        hiccup_factor: 1.0,
-        catchup_factor: 1.0,
-    }
-}
-
-fn run_symmetric_orientation(throttled_id: u32, healthy_id: u32) -> (RefereeDecision, u32) {
-    let t0 = Instant::now();
-    let mut referee = PathReferee::new(throttled_id);
-    assert_eq!(referee.active_epoch(), 0);
-    let mut throttled_link = Link::<usize>::new(throttled_cfg(), 404);
-    let mut healthy_link = Link::<usize>::new(healthy_cfg(), 505);
-
-    let candidates = [
-        PathCandidate {
-            id: throttled_id,
-            tier: PathTier::Direct,
-            alive: true,
-            verified: true,
-            rtt: Duration::from_millis(15),
-            route_group: 0,
-        },
-        PathCandidate {
-            id: healthy_id,
-            tier: PathTier::Direct,
-            alive: true,
-            verified: true,
-            rtt: Duration::from_millis(45),
-            route_group: 0,
-        },
-    ];
-    let demand = ActiveDemand {
-        demanded_bps: 3_000_000,
-        active: true,
-    };
-
-    // Measure throttled active path under 3 Mbps demand.
-    referee.update_demand(demand);
-    let active_snap = measure_link_delivery(
-        &mut throttled_link,
-        Duration::ZERO,
-        referee.active_epoch(),
-        demand.demanded_bps,
-        Duration::from_secs(1),
-        true,
-    );
-    assert_eq!(referee.on_delivery(t0, active_snap), RefereeDecision::Keep);
-
-    let trial_epoch = match referee.tick(t0, &candidates, demand) {
-        RefereeDecision::StartTrial {
-            epoch, path_id, ..
-        } => {
-            assert_eq!(path_id, healthy_id);
-            epoch
-        }
-        other => panic!("expected StartTrial for healthy path {healthy_id}, got {other:?}"),
-    };
-
-    assert_eq!(
-        referee.on_nomination_ack(t0, trial_epoch, true),
-        RefereeDecision::Keep
-    );
-
-    // Feed real delivery snapshots from the healthy link during the trial window.
-    let mut sim_offset = Duration::ZERO;
-    let mut commit = None;
-    for step in 0..4 {
-        let now = t0 + Duration::from_millis(500 * (step + 1));
-        let snap = measure_link_delivery(
-            &mut healthy_link,
-            sim_offset,
-            trial_epoch,
-            demand.demanded_bps,
-            Duration::from_millis(500),
-            true,
-        );
-        sim_offset += Duration::from_secs(1);
-        let d1 = referee.on_delivery(now, snap);
-        let d2 = referee.tick(now, &candidates, demand);
-        for d in [d1, d2] {
-            if !matches!(d, RefereeDecision::Keep) {
-                commit = Some(d);
-            }
-        }
-        if commit.is_some() {
-            break;
-        }
-    }
-
-    let decision = commit.expect("expected CommitTrial to healthy path");
-    assert_eq!(referee.active_path(), healthy_id);
-
-    // Confirm no oscillation back to the lower-RTT throttled path over 30 s.
-    for s in 1..=30 {
-        let now = t0 + Duration::from_secs(10 + s);
-        let snap = measure_link_delivery(
-            &mut healthy_link,
-            sim_offset,
-            trial_epoch,
-            demand.demanded_bps,
-            Duration::from_millis(500),
-            true,
-        );
-        sim_offset += Duration::from_secs(1);
-        assert_eq!(referee.on_delivery(now, snap), RefereeDecision::Keep);
-        assert_eq!(referee.tick(now, &candidates, demand), RefereeDecision::Keep);
-    }
-
-    (decision, referee.active_path())
-}
-
-#[test]
-fn invariant_3_load_evidence_symmetric_path_switching() {
-    // (a) Under zero demand, lower RTT never starts a trial.
-    let t0 = Instant::now();
-    let mut idle_ref = PathReferee::new(1);
-    let cands = [
-        PathCandidate {
-            id: 1,
-            tier: PathTier::Direct,
-            alive: true,
-            verified: true,
-            rtt: Duration::from_millis(45),
-            route_group: 0,
-        },
-        PathCandidate {
-            id: 2,
-            tier: PathTier::Direct,
-            alive: true,
-            verified: true,
-            rtt: Duration::from_millis(15),
-            route_group: 0,
-        },
-    ];
-    let idle = ActiveDemand {
-        demanded_bps: 3_000_000,
-        active: false,
-    };
-    for s in 0..=60 {
-        assert_eq!(
-            idle_ref.tick(t0 + Duration::from_secs(s), &cands, idle),
-            RefereeDecision::Keep
-        );
-    }
-    assert_eq!(idle_ref.active_path(), 1);
-
-    // (b) & (c) Under active demand (3 Mbps), switch to healthy path and stay there,
-    // symmetrically regardless of path ID assignment.
-    let (d_ab, active_ab) = run_symmetric_orientation(1, 2);
-    let (d_ba, active_ba) = run_symmetric_orientation(2, 1);
-
-    match (d_ab, d_ba) {
-        (
-            RefereeDecision::CommitTrial {
-                epoch: e1,
-                path_id: p1,
-                reason: r1,
-            },
-            RefereeDecision::CommitTrial {
-                epoch: e2,
-                path_id: p2,
-                reason: r2,
-            },
-        ) => {
-            assert_eq!(e1, 1);
-            assert_eq!(e1, e2);
-            assert_eq!(p1, 2);
-            assert_eq!(p2, 1);
-            assert_eq!(r1, r2);
-        }
-        other => panic!("expected symmetric CommitTrial decisions, got {other:?}"),
-    }
-    assert_eq!(active_ab, 2);
-    assert_eq!(active_ba, 1);
 }

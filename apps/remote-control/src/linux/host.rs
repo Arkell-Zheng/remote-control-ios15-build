@@ -317,7 +317,6 @@ fn approval_rejection(approval: Approval) -> Option<(u32, &'static str)> {
 }
 
 pub async fn session(
-    ep: iroh::Endpoint,
     conn: Connection,
     mut send: SendStream,
     recv: RecvStream,
@@ -409,7 +408,6 @@ pub async fn session(
         && (matches!(display, Display::X11) || crate::wayland::clipboard_supported().await);
     ensure!(conn.close_reason().is_none(), "desktop session closed before stream");
     let result = stream(
-        &ep,
         &lease,
         send,
         recv,
@@ -495,7 +493,6 @@ struct Channels {
 }
 
 async fn stream(
-    ep: &iroh::Endpoint,
     lease: &Lease,
     send: SendStream,
     recv: RecvStream,
@@ -624,7 +621,7 @@ async fn stream(
         _ = conn.closed() => Ok(()),
         result = media_workers(capture, video) => result,
         result = supervise(conn, &channels, &tx, public_since) => result,
-        result = receive(recv, &access, ep, conn, &channels, &tx) => result,
+        result = receive(recv, &access, &channels, &tx) => result,
         result = transmit(send, messages, cursor_rx, &tx) => result,
         result = share::audio(conn, &channels, listen, tx.audio_red_level()) => result,
         result = share::file_streams(conn, files.as_ref()) => result,
@@ -877,8 +874,6 @@ impl Channels {
 async fn receive(
     mut recv: RecvStream,
     access: &Access,
-    ep: &iroh::Endpoint,
-    conn: &iroh::endpoint::Connection,
     ch: &Channels,
     tx: &VideoTx,
 ) -> Result<()> {
@@ -898,12 +893,12 @@ async fn receive(
                     }
                 }
                 result=&mut read=>{
-                    handle(result?,access,ep,conn,ch,tx,&mut pending).await?;
+                    handle(result?, access, ch, tx, &mut pending).await?;
                     continue;
                 }
             }
         }
-        handle(read.await?, access, ep, conn, ch, tx, &mut pending).await?;
+        handle(read.await?, access, ch, tx, &mut pending).await?;
     }
 }
 
@@ -917,8 +912,6 @@ fn normalize_ime_up(msg: Msg) -> Msg {
 async fn handle(
     msg: Msg,
     access: &Access,
-    ep: &iroh::Endpoint,
-    conn: &iroh::endpoint::Connection,
     ch: &Channels,
     tx: &VideoTx,
     pending: &mut Option<Motion>,
@@ -935,13 +928,6 @@ async fn handle(
             }
         }
         Msg::KeyReady { epoch, frame } => tx.on_key_ready(epoch, frame),
-        Msg::PathEpoch { epoch, path_id } => {
-            let ok = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), None).await;
-            if ok {
-                tx.set_path_epoch(u64::from(epoch));
-            }
-            ch.response.send(Msg::PathEpochAck { epoch, ok }).await?;
-        }
         Msg::SetCodec { hevc, yuv444, epoch } => {
             ch.quality.send_if_modified(|s| s.codec.update(hevc, yuv444, epoch));
         }
@@ -1311,7 +1297,7 @@ mod tests {
 
     #[tokio::test]
     async fn initial_audio_request_before_first_frame_is_honored_and_survives_away() -> Result<()> {
-        let (host, _peer, local, _remote) =
+        let (_host, _peer, local, _remote) =
             test_pair(Default::default(), Default::default()).await?;
         let (ch, _rx) = test_channels();
         ch.ready.store(false, Ordering::Release);
@@ -1334,8 +1320,6 @@ mod tests {
         handle(
             Msg::Audio(proto::AudioCfg::default()),
             &access,
-            &host,
-            &local,
             &ch,
             &tx,
             &mut pending,
@@ -1344,7 +1328,7 @@ mod tests {
         assert!(audio_rx.borrow().enabled, "initial audio enable should not be swallowed before ready");
 
         let cfg = proto::AudioCfg { channels: 1, lossless: true, max_rate_hz: 96_000, ..Default::default() };
-        handle(Msg::Audio(cfg), &access, &host, &local, &ch, &tx, &mut pending).await?;
+        handle(Msg::Audio(cfg), &access, &ch, &tx, &mut pending).await?;
         assert_eq!(*audio_rx.borrow(), cfg);
 
         // Going away pauses audio without forgetting the viewer's audio preference.
@@ -1353,8 +1337,6 @@ mod tests {
                 fps: proto::THROTTLE_AWAY,
             },
             &access,
-            &host,
-            &local,
             &ch,
             &tx,
             &mut pending,
@@ -1363,7 +1345,7 @@ mod tests {
         assert!(!audio_rx.borrow().enabled);
 
         // Returning from away restores audio.
-        handle(Msg::Throttle { fps: 60 }, &access, &host, &local, &ch, &tx, &mut pending).await?;
+        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
         assert_eq!(*audio_rx.borrow(), cfg);
 
         // Explicitly disabling audio stays disabled across away/resume.
@@ -1373,8 +1355,6 @@ mod tests {
                 ..Default::default()
             }),
             &access,
-            &host,
-            &local,
             &ch,
             &tx,
             &mut pending,
@@ -1386,14 +1366,12 @@ mod tests {
                 fps: proto::THROTTLE_AWAY,
             },
             &access,
-            &host,
-            &local,
             &ch,
             &tx,
             &mut pending,
         )
         .await?;
-        handle(Msg::Throttle { fps: 60 }, &access, &host, &local, &ch, &tx, &mut pending).await?;
+        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
         assert!(!audio_rx.borrow().enabled);
 
         // View-only gate rejects audio enable.
@@ -1401,8 +1379,6 @@ mod tests {
         handle(
             Msg::Audio(proto::AudioCfg::default()),
             &access,
-            &host,
-            &local,
             &ch,
             &tx,
             &mut pending,

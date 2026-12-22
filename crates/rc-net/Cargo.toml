@@ -16,3 +16,7 @@ tracing = "0.1"
 [dev-dependencies]
 fastrand = "2"
 rc-stream = { path = "../rc-stream" }
+socket2 = "0.6"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Media"] }

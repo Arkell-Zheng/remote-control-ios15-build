@@ -13,7 +13,7 @@ use iroh::{
 };
 
 pub use iroh::endpoint::PathId;
-use crate::cc::WirelessBbr3Config;
+use noq_proto::congestion::Bbr3Config;
 use rc_proto::proto::ALPN;
 use crate::select::same_relay;
 
@@ -245,7 +245,8 @@ fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
     iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
     QuicTransportConfig::builder()
         .initial_rtt(Duration::from_millis(150))
-        .congestion_controller_factory(Arc::new(WirelessBbr3Config::default()))
+        .congestion_controller_factory(Arc::new(Bbr3Config::default()))
+        .mtu_discovery_config(None)
         .datagram_send_buffer_size(SEND_BUFFER)
         .max_idle_timeout(Some(IdleTimeout::try_from(idle).expect("a few seconds fit")))
         .keep_alive_interval(keep_alive)
@@ -1025,9 +1026,8 @@ mod tests {
     }
 
     #[test]
-    fn session_and_lobby_transports_use_wireless_bbr3() {
+    fn session_and_lobby_transports_use_bbr3() {
         use iroh::endpoint::{RelayMode, presets};
-        use crate::cc::WirelessBbr3;
 
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let builder = || Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
@@ -1041,7 +1041,7 @@ mod tests {
             });
             for conn in [outgoing.unwrap(), incoming] {
                 let controller = conn.congestion_state(PathId::ZERO).unwrap();
-                assert!(controller.into_any().is::<WirelessBbr3>());
+                assert!(controller.into_any().is::<noq_proto::congestion::Bbr3>());
             }
         });
     }

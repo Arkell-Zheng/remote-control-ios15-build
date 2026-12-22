@@ -112,6 +112,8 @@ mod vp;
 #[cfg(all(test, windows))]
 mod display_matrix_tests;
 #[cfg(all(test, windows))]
+mod fullstack_stress_tests;
+#[cfg(all(test, windows))]
 mod weak_net_tests;
 #[cfg(windows)]
 mod wgc;

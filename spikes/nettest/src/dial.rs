@@ -224,7 +224,7 @@ pub async fn run(a: DialArgs) -> Result<()> {
         in_flight: HashMap::new(),
         min_rtt: f64::INFINITY,
         interval_ms: interval.as_secs_f64() * 1000.0,
-        ledger: ByteLedger::new(0, max_bps, t0, FRAME_TIMEOUT),
+        ledger: ByteLedger::new(max_bps, t0, FRAME_TIMEOUT),
         target_bps: max_bps,
         sent_shard_bytes: 0,
         offered_frames: 0,
@@ -419,12 +419,10 @@ impl Sender {
                 };
                 bytes = bytes.min(grant.payload_bytes).clamp(1, self.max_frame);
                 let data = ShardLayout::new(bytes, mtu);
-                let Some(cf) = s.ledger.commit_frame(now, grant, data, bytes) else {
-                    continue;
-                };
+                let cf = s.ledger.commit_frame(now, grant, data, bytes);
                 (cf.layout(), Some(cf))
             };
-            let encoded = encoder.encode_frame_parts_with_layout(frame, 0, &[], &payload[..bytes], layout);
+            let encoded = encoder.encode_frame_parts_with_layout(frame, &[], &payload[..bytes], layout);
             let parity_pct = if layout.data_shards() == 0 {
                 0
             } else {
@@ -519,7 +517,7 @@ fn spawn_controller(
                 let cc_bps = cc_stats.pacing_rate.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(8);
                 let bps = if cc_bps > 0 { cc_bps.min(max_bps) } else { max_bps };
                 s.target_bps = bps;
-                s.ledger.set_path(0, bps, now);
+                s.ledger.set_path(bps, now);
             }
         }
     });

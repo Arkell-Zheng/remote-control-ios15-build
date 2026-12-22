@@ -799,6 +799,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     val decoder = VideoDecoder(
         sessionGen = sessionGen,
         onRequestKeyframe = { RcNative.nativeRequestKeyframe() },
+        onKeyDecoded = { token, epoch, frame -> RcNative.nativeKeyDecoded(token, epoch, frame) },
         onOutputSizeChanged = { token, width, height ->
             mainHandler.post {
                 _ui.update { it.withDecodedFrame(sessionGen.get(), token, width, height) }
@@ -3018,12 +3019,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         width: Int,
         height: Int,
         hostUs: Long,
+        epoch: Int,
+        frame: Int,
         data: ByteBuffer,
     ) {
         if (sessionGen.get() != sessionToken) return
         // The shown size follows the decoder (onOutputSizeChanged), not the
         // packet, so a new monitor's aspect never stretches the old picture.
-        decoder.submitFrame(sessionToken, codec, key, width, height, data, hostUs)
+        decoder.submitFrame(sessionToken, codec, key, width, height, data, hostUs, epoch, frame)
     }
 
     override fun onAudioState(sessionToken: Long, audioJson: String) {
