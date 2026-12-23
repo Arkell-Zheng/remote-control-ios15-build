@@ -152,7 +152,7 @@ pub(crate) fn write_atomic_with(path: &Path, content: &[u8], options: &std::fs::
 
 /// Serialize a read-modify-write across threads and processes using the
 /// companion lock, which survives atomic replacement of the data file.
-#[cfg(any(windows, test, win_mac_desktop))]
+#[cfg(any(windows, test, feature = "desktop"))]
 pub fn update_locked<F>(path: &Path, f: F) -> Result<()>
 where
     F: FnOnce(Option<&str>) -> Option<Vec<u8>>,
@@ -675,7 +675,7 @@ impl Settings {
         Ok(())
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     pub(crate) fn save_hotkeys(&mut self, path: &Path, keys: hotkeys::Hotkeys) -> Result<()> {
         let saved = Self::update(path, |disk| Self {
             hotkeys: keys,
@@ -990,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     fn hotkeys_failed_save_preserves_current_snapshot() {
         let dir = temp("hotkey-save");
         let path = settings_path(&dir.join("device.key"));

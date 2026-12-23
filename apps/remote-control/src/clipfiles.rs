@@ -56,7 +56,6 @@ const MAX_NAME: usize = 259;
 /// A stalled transfer fails instead of hanging Explorer's copy.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK: usize = 256 * 1024;
-#[cfg(not(linux_desktop))]
 const SERVE_CHUNK: usize = 1024 * 1024;
 pub(crate) const MAX_CONCURRENT_SERVES: usize = 4;
 pub(crate) const SERVE_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,7 +77,6 @@ pub fn describe(entries: &[Entry]) -> String {
     format!("{files} files, {} folders ({:.1} MB)", entries.len() - files, bytes as f64 / 1e6)
 }
 
-#[cfg(any(not(linux_desktop), test))]
 fn filetime(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
 }
@@ -96,7 +94,6 @@ pub(crate) fn name_ok(rel: &str) -> bool {
 /// Validates path segments, directory size invariants, parent-child directory
 /// integrity, and (when `case_insensitive` is true, e.g. APFS) case-folded
 /// path uniqueness.
-#[cfg(any(not(linux_desktop), test))]
 pub(crate) fn validate_tree(entries: &[Entry], case_insensitive: bool) -> Result<()> {
     use std::collections::HashMap;
     let mut tree: HashMap<&str, bool> = HashMap::with_capacity(entries.len());
@@ -129,7 +126,6 @@ pub(crate) fn validate_tree(entries: &[Entry], case_insensitive: bool) -> Result
 
 /// The copied files and folders, with everything in the folders: the list
 /// sent, and where each entry is here. Blocking (the host's runs as its user).
-#[cfg(any(not(linux_desktop), test))]
 pub fn scan(roots: &[PathBuf]) -> Result<(Vec<Entry>, Vec<PathBuf>)> {
     const MAX_DEPTH: usize = 64;
     let (mut entries, mut paths) = (Vec::new(), Vec::new());
@@ -187,7 +183,6 @@ pub fn encode_list(entries: &[Entry]) -> Vec<u8> {
     v
 }
 
-#[cfg(any(not(linux_desktop), test))]
 pub fn decode_list(b: &[u8]) -> Result<Vec<Entry>> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8]> {
@@ -371,7 +366,6 @@ pub fn dropfiles_paths(b: &[u8]) -> Vec<PathBuf> {
 
 // ---- Serving: the side that copied ----
 
-#[cfg(any(not(linux_desktop), test))]
 fn serve_budget(bytes: u64) -> Duration {
     const MIN_SERVE_RATE: u64 = 64 * 1024;
     // Bound slow-loris trickles without cutting off large files on slow links.
@@ -383,7 +377,6 @@ fn serve_budget(bytes: u64) -> Duration {
 
 /// Answers one file request whose kind byte was read; `path` finds the file.
 /// The number of bytes sent.
-#[cfg(not(linux_desktop))]
 pub async fn serve(mut send: SendStream, mut recv: RecvStream, path: impl FnOnce(u32, u32) -> Option<PathBuf>, service: bool) -> Result<u64> {
     let start = tokio::time::Instant::now();
     let deadline = start + SERVE_DEADLINE;
@@ -444,7 +437,6 @@ pub async fn serve(mut send: SendStream, mut recv: RecvStream, path: impl FnOnce
     result
 }
 
-#[cfg(not(linux_desktop))]
 fn open_for_serve(p: PathBuf, offset: u64, service: bool) -> Result<(std::fs::File, u64)> {
     let mut file = crate::term_proc::as_user(service, || std::fs::File::open(&p))?
         .map_err(|e| anyhow!("{}{}{e}", p.display(), crate::i18n::tr("：", ": ")))?;
@@ -453,7 +445,6 @@ fn open_for_serve(p: PathBuf, offset: u64, service: bool) -> Result<(std::fs::Fi
     Ok((file, len.saturating_sub(offset)))
 }
 
-#[cfg(any(not(linux_desktop), test))]
 async fn serve_step<T, E: Into<anyhow::Error>>(
     deadline: tokio::time::Instant, limit: Duration,
     op: impl std::future::Future<Output = std::result::Result<T, E>>,

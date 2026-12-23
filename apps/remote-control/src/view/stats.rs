@@ -127,7 +127,7 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
     })
 }
 
-const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved";
+const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved,session_epoch,window_ms,state,host_sample_seq,rx_shard_B,assembled_frames,ready_frames,picture_age_ms";
 
 /// One outstanding local write per viewer. A stalled helper cannot block stats,
 /// decoding, or shutdown. Retry failure at most three times per refresh period.
@@ -217,6 +217,7 @@ fn format_first_frame(english: bool, metrics: Option<FirstFrameMetrics>) -> Stri
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stats_panel(
     english: bool,
     paused: bool,
@@ -226,6 +227,7 @@ fn stats_panel(
     [host_ms, net_ms, local_ms]: [f64; 3],
     input_ms: f64,
     first_frame: Option<FirstFrameMetrics>,
+    degrade_hint: Option<&str>,
 ) -> StatsPanel {
     use net::PathKind;
     use toolbar::Tone;
@@ -259,7 +261,7 @@ fn stats_panel(
     let ms = |v: f64| if v.is_finite() { format!("{v:.0} ms") } else { "—".to_string() };
     let part = |v: f64| if v.is_finite() { format!("{v:.1}") } else { "—".to_string() };
     let resolution = stream.map_or_else(|| "—".to_string(), |(w, h)| format!("{w}×{h}"));
-    let rows = vec![
+    let mut rows = vec![
         (
             tr("画面", "Display").to_string(),
             format!("{resolution} · {fps} {} · {mbps:.1} Mbps", tr("帧/秒", "fps")),
@@ -274,6 +276,9 @@ fn stats_panel(
         (tr("跳帧", "Skipped frames").to_string(), format!("{skipped:.1}%")),
         (tr("打开会话到首帧", "Session to first frame").to_string(), format_first_frame(english, first_frame)),
     ];
+    if let Some(tip) = degrade_hint {
+        rows.push((tr("网络提示", "Network tip").to_string(), tip.to_string()));
+    }
     StatsPanel { tone, badge, rows }
 }
 
@@ -304,27 +309,57 @@ pub(super) async fn stats_loop(
     let mut last_path = String::new();
     let mut last_reported_route: Option<(net::PathKind, Option<u64>)> = None;
     let mut direct_report = from_lobby.then(DirectReport::default);
+    let mut session_epoch = 1u64;
+    let mut last_conn_id = sh.active_conn.lock().unwrap().stable_id();
+    let mut host_sample_seq = 0u64;
+    let mut last_tick = Instant::now();
+    let mut degrade_hint: Option<String> = None;
+    let mut degrade_hint_checked: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.tick().await;
     for t in 1u64.. {
         tick.tick().await;
+        let window_ms = last_tick.elapsed().as_millis() as u64;
+        last_tick = Instant::now();
         if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if sh.reconnecting.load(Ordering::Relaxed) {
+        let picture_age = sh.last_picture.lock().unwrap().map(|p| p.elapsed().as_secs_f64() * 1000.0);
+        let age_str = picture_age.map_or_else(String::new, |a| format!("{a:.1}"));
+        let conn = sh.active_conn.lock().unwrap().clone();
+        let conn_id = conn.stable_id();
+        if conn_id != last_conn_id {
+            last_conn_id = conn_id;
+            session_epoch += 1;
+        }
+        let reconnecting = sh.reconnecting.load(Ordering::Relaxed) || match conn.close_reason() {
+            Some(reason) if privacy_rebind(&reason) || rejoin_for(&reason, sh.silent.load(Ordering::SeqCst)).is_some() => true,
+            Some(_) => return Ok(()),
+            None => false,
+        };
+        if reconnecting {
+            if let Some(f) = file.as_mut() {
+                writeln!(
+                    f,
+                    "{t},0,0.00,,none,,,,,,,,,,,,,,,,,,,,,,,,,,{session_epoch},{window_ms},reconnecting,,0,0,0,{age_str}",
+                )?;
+            }
+            if seconds.is_some_and(|s| t >= s) {
+                window::close();
+                return Ok(());
+            }
             continue;
         }
-        let conn = sh.active_conn.lock().unwrap().clone();
-        // The task waiting on `closed()` shows why and closes the window, or
-        // rejoins: then keep going even if it has not set `reconnecting` yet.
-        if let Some(reason) = conn.close_reason() {
-            if privacy_rebind(&reason) || rejoin_for(&reason, sh.silent.load(Ordering::SeqCst)).is_some() {
-                continue;
-            }
-            return Ok(());
-        }
         let r = std::mem::take(&mut *sh.render.lock().unwrap());
-        let host = sh.host.lock().unwrap().take().unwrap_or_default();
+        let host_opt = sh.host.lock().unwrap().take();
+        let host_seq_str = if host_opt.is_some() {
+            host_sample_seq += 1;
+            host_sample_seq.to_string()
+        } else {
+            String::new()
+        };
+        let host = host_opt.unwrap_or_default();
+        let has_host = !host_seq_str.is_empty();
         let inp = std::mem::take(&mut *sh.input_rtt.lock().unwrap());
         let k = std::mem::take(&mut *counters.lock().unwrap());
         let (path, path_addr, path_rtt) = net::selected_path(&conn);
@@ -364,6 +399,22 @@ pub(super) async fn stats_loop(
         let stream = Some(*wstate.stream.lock().unwrap()).filter(|&(w, h)| w > 0 && h > 0);
         let paused = sh.paused.load(Ordering::Relaxed);
         let first_frame = *sh.startup.first_frame.lock().unwrap();
+        let degraded = paused
+            || path == net::PathKind::Public
+            || (path == net::PathKind::Relay && path_rtt.is_finite() && path_rtt >= 150.0);
+        let active_degrade_hint = if degraded {
+            if degrade_hint_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                let en = is_en();
+                degrade_hint = tokio::task::spawn_blocking(move || crate::doctor::session_degrade_hint(en))
+                    .await
+                    .ok()
+                    .flatten();
+                degrade_hint_checked = Some(Instant::now());
+            }
+            degrade_hint.as_deref()
+        } else {
+            None
+        };
         let StatsPanel { tone, badge, rows } = stats_panel(
             is_en(),
             paused,
@@ -373,6 +424,7 @@ pub(super) async fn stats_loop(
             [host_ms, net_ms, local_ms],
             in50,
             first_frame,
+            active_degrade_hint,
         );
         let raw_hint = sh.hint.load(Ordering::Relaxed);
         let hint = hint_text(raw_hint);
@@ -411,17 +463,27 @@ pub(super) async fn stats_loop(
             }
         }
         if let Some(f) = file.as_mut() {
+            let state = if paused {
+                "paused"
+            } else if !sh.first_present.is_completed() {
+                "waiting_first"
+            } else {
+                "active"
+            };
+            let rate_str = if has_host { format!("{rate_mbps:.2}") } else { String::new() };
+            let fr50_str = if has_host { format!("{frame_rtt:.2}") } else { String::new() };
+            let fr95_str = if has_host { format!("{:.2}", ms(host.frame_rtt_p95_us)) } else { String::new() };
+            let enc_str = if has_host { format!("{:.2}", ms(host.encode_p50_us)) } else { String::new() };
+            let skip_str = if has_host { format!("{skipped:.1}") } else { String::new() };
+            let sz50_str = if has_host { host.size_p50_pct.to_string() } else { String::new() };
+            let szmax_str = if has_host { host.size_max_pct.to_string() } else { String::new() };
             writeln!(
                 f,
-                "{t},{},{mbps:.2},{rate_mbps:.2},{},{path_rtt:.2},{frame_rtt:.2},{:.2},{host_ms:.2},{:.2},{:.2},{decode_ms:.2},{local_ms:.2},{:.2},{total:.2},{in50:.2},{in95:.2},{skipped:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{}",
+                "{t},{},{mbps:.2},{rate_str},{},{path_rtt:.2},{fr50_str},{fr95_str},{host_ms:.2},{:.2},{enc_str},{decode_ms:.2},{local_ms:.2},{:.2},{total:.2},{in50:.2},{in95:.2},{skip_str},{sz50_str},{szmax_str},{},{},{},{},{},{},{},{:.1},{},{},{session_epoch},{window_ms},{state},{host_seq_str},{},{},{},{age_str}",
                 r.presented,
                 net::path_label(path),
-                ms(host.frame_rtt_p95_us),
                 percentile(&r.host_ms, 95.0),
-                ms(host.encode_p50_us),
                 percentile(&r.local_ms, 95.0),
-                host.size_p50_pct,
-                host.size_max_pct,
                 k.key_requests,
                 k.lost,
                 r.errors,
@@ -432,6 +494,9 @@ pub(super) async fn stats_loop(
                 r.max_gap_ms,
                 k.resend_asked,
                 k.resend_saved,
+                k.rx_shard_bytes,
+                k.frames,
+                k.ready_frames,
             )?;
         }
         if t == 1 {
@@ -628,6 +693,7 @@ mod tests {
             [empty, 187.6, empty],
             empty,
             None,
+            Some("检测到代理 TUN（Meta），可在代理软件设为直连或关闭 TUN"),
         );
         assert_eq!(panel.badge, "正在找直连…");
         assert!(panel.rows.iter().all(|(_, value)| !value.contains("NaN")));
@@ -638,6 +704,10 @@ mod tests {
         assert_eq!(panel.rows[3].1, "— + 187.6 + — ms");
         assert_eq!(panel.rows[4].1, "—");
         assert_eq!(panel.rows[6], ("打开会话到首帧".to_string(), "等待首帧".to_string()));
+        assert_eq!(
+            panel.rows[7],
+            ("网络提示".to_string(), "检测到代理 TUN（Meta），可在代理软件设为直连或关闭 TUN".to_string())
+        );
     }
 
     #[test]
@@ -657,6 +727,7 @@ mod tests {
                 init_path: PathKind::Relay,
                 init_rtt_ms: 120.0,
             }),
+            None,
         );
         assert_eq!(panel.badge, "Relay · 20 ms");
         assert_eq!(panel.rows[0].1, "1280×720 · 60 fps · 8.1 Mbps");
@@ -677,7 +748,7 @@ mod tests {
             (PathKind::Relay, f64::INFINITY, "中转"),
         ] {
             let panel = stats_panel(
-                false, false, None, (0, 0.0, 0.0), (path, rtt), [f64::NAN, 0.0, f64::NAN], 3.0, None,
+                false, false, None, (0, 0.0, 0.0), (path, rtt), [f64::NAN, 0.0, f64::NAN], 3.0, None, None,
             );
             assert_eq!(panel.rows[0].1, "— · 0 帧/秒 · 0.0 Mbps");
             assert_eq!(panel.badge, label);
@@ -695,7 +766,7 @@ mod tests {
             ([1.0, 2.0, f64::NEG_INFINITY], "1.0 + 2.0 + — ms"),
         ] {
             let panel = stats_panel(
-                true, false, Some((800, 600)), (1, 1.0, 0.0), (PathKind::Direct, 4.0), parts, f64::INFINITY, None,
+                true, false, Some((800, 600)), (1, 1.0, 0.0), (PathKind::Direct, 4.0), parts, f64::INFINITY, None, None,
             );
             assert_eq!(panel.rows[2].1, "—");
             assert_eq!(panel.rows[3].1, expected);
@@ -707,7 +778,7 @@ mod tests {
     fn direct_frame_and_input_samples_with_short_rtt() {
         for (rtt, expected) in [(0.1, "<1 ms"), (0.9, "<1 ms"), (1.0, "1 ms"), (2.7, "3 ms")] {
             let panel = stats_panel(
-                true, false, Some((800, 600)), (30, 2.0, 0.0), (PathKind::Direct, rtt), [1.0, 2.0, 3.0], 4.8, None,
+                true, false, Some((800, 600)), (30, 2.0, 0.0), (PathKind::Direct, rtt), [1.0, 2.0, 3.0], 4.8, None, None,
             );
             assert_eq!(panel.badge, format!("Direct · {expected}"));
             assert_eq!(panel.rows[1].1, format!("Direct · RTT {expected}"));

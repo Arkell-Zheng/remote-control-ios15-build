@@ -92,10 +92,12 @@ impl Hotkey {
     }
 
     /// UI only. Keep the canonical settings and IPC spelling platform independent.
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     pub(crate) fn label(self) -> String {
         #[cfg(target_os = "macos")]
         { self.to_string().replace("Alt+", "Option+").replace("Win+", "Cmd+") }
+        #[cfg(target_os = "linux")]
+        { self.to_string().replace("Win+", "Super+") }
         #[cfg(windows)]
         { self.to_string() }
     }
@@ -267,7 +269,7 @@ impl Hotkeys {
     }
 
     /// Read six fields in Action::ALL order; use `-` for disabled.
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     pub(crate) fn parse_fields(fields: &[&str]) -> Result<Self, &'static str> {
         if fields.len() != Action::ALL.len() {
             return Err("expected six shortcut fields");
@@ -283,12 +285,12 @@ impl Hotkeys {
         self == Self::default()
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     pub(crate) fn load_for_key(key_path: &std::path::Path) -> Self {
         crate::store::Settings::load(&crate::store::settings_path(key_path)).hotkeys
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     pub(crate) fn ipc_fields(self) -> String {
         self.0
             .map(|h| h.map_or_else(|| "-".to_owned(), |h| h.to_string()))
@@ -606,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     fn ipc_preserves_disabled_last_field() {
         let defaults = Hotkeys::default();
         assert_eq!(defaults.get(Action::GameMouse).unwrap().to_string(), "Ctrl+Alt+Shift+G");

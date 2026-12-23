@@ -134,14 +134,6 @@ impl DpiRestore {
     }
 }
 
-// Info marks a new capture even if the host reused every stream parameter.
-// Serialize against reader replacement so a late Info cannot reset its successor.
-pub(super) fn reset_key_on_stream_info(ctrl: &CtrlTx, readers: &PauseStatus, reader: u64) {
-    let current = readers.reader.lock().unwrap();
-    if *current == reader {
-        *ctrl.key_stream.lock().unwrap() = None;
-    }
-}
 
 pub(super) fn spawn_ctrl_read(
     rt: &tokio::runtime::Handle,
@@ -195,10 +187,11 @@ pub(super) fn spawn_ctrl_read(
                         if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
                     );
                     crate::quality::set_streaming((width as u32, height as u32), s);
-                    reset_key_on_stream_info(&sh.ctrl, &sh.paused, reader);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
-                Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
+                Msg::Stats(s) => {
+                    *sh.host.lock().unwrap() = Some(s);
+                }
                 Msg::Waiting => {
                     sh.waiting.store(true, Ordering::SeqCst);
                     sh.startup.saw_waiting.store(true, Ordering::Relaxed);
@@ -422,15 +415,30 @@ pub(super) fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
     InputCoalescer(WheelPolicy::SameDirectionChecked).compact(batch);
 }
 
-/// Drains `ctrl_rx` on stream reconnect, dropping any stale queued input events
-/// while keeping non-input control messages in order.
+/// Per-connection session-ephemeral control messages that must never leak onto a new QUIC connection.
+fn is_connection_ephemeral_msg(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::NeedKey { .. }
+            | Msg::KeyReady { .. }
+            | Msg::Ping { .. }
+            | Msg::Pong { .. }
+    )
+}
+
+/// Drains `ctrl_rx`, dropping stale queued input events and per-connection epoch/ping
+/// messages while keeping persistent control messages in order. Connection-bound
+/// `NeedKey`/`KeyReady` messages travel on a dedicated per-connection channel.
 pub(super) fn drain_stale_inputs_for_reconnect(
     ctrl_rx: &mut mpsc::UnboundedReceiver<StampedMsg>,
     kept: &mut Vec<StampedMsg>,
 ) {
     kept.clear();
     while let Ok(item) = ctrl_rx.try_recv() {
-        if item.tick_ms.is_none() && !is_input_msg(&item.msg) {
+        if item.tick_ms.is_none()
+            && !is_input_msg(&item.msg)
+            && !is_connection_ephemeral_msg(&item.msg)
+        {
             kept.push(item);
         }
     }
@@ -601,10 +609,10 @@ mod tests {
             &mut wire,
             vec![
                 StampedMsg::plain(Msg::Ping { t_us: 42 }),
-                StampedMsg::plain(Msg::RequestKeyframe),
+                StampedMsg::plain(Msg::NeedKey { epoch: 1 }),
             ],
         );
-        assert_eq!(decode_wire(&wire), vec![Msg::Ping { t_us: 42 }, Msg::RequestKeyframe]);
+        assert_eq!(decode_wire(&wire), vec![Msg::Ping { t_us: 42 }, Msg::NeedKey { epoch: 1 }]);
     }
 
     #[test]
@@ -616,7 +624,8 @@ mod tests {
         ctrl.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl.send(Msg::LockKeys { valid: 7, mask: 2 }).unwrap();
-        ctrl.send(Msg::RequestKeyframe).unwrap();
+        ctrl.send(Msg::NeedKey { epoch: 5 }).unwrap();
+        ctrl.send(Msg::KeyReady { epoch: 5, frame: 10 }).unwrap();
         ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
         ctrl.send(Msg::ReleaseAll).unwrap();
 
@@ -626,7 +635,7 @@ mod tests {
             assert_eq!(s.tick_ms, None);
             s.msg
         }).collect();
-        assert_eq!(msgs, vec![Msg::Throttle { fps: 5 }, Msg::RequestKeyframe, Msg::ReleaseAll]);
+        assert_eq!(msgs, vec![Msg::Throttle { fps: 5 }, Msg::ReleaseAll]);
 
         // Verify stamping directly on a fresh send.
         ctrl.send(Msg::Key { scan: 0x20, down: false }).unwrap();

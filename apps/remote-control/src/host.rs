@@ -73,10 +73,6 @@ pub struct HostArgs {
     /// Leave out the desktop-streaming hints to the encoder (for comparison).
     #[arg(long)]
     no_hints: bool,
-    /// Lowest pacing rate, as a multiple of the chosen video rate; 0 = plain
-    /// BBR, which slows to a crawl after a still screen (for comparison).
-    #[arg(long, default_value_t = 4.0)]
-    pub floor_pacing: f64,
     /// Device key file (default: device.key in the current user's app data directory).
     #[arg(long)]
     pub key: Option<PathBuf>,
@@ -96,9 +92,8 @@ impl HostArgs {
         <P as clap::Parser>::parse_from(["host"]).a
     }
 
-    /// The node's options (and the pacing floor, which is process-wide).
+    /// The node's options.
     pub fn node_options(&self, service: bool) -> crate::node::Options {
-        crate::cc::set_pacing_gain(self.floor_pacing);
         crate::node::Options {
             key: self.key.clone().unwrap_or_else(net::default_key_path),
             service,
@@ -391,7 +386,6 @@ pub async fn session(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
-    floor: crate::cc::Floor,
     #[cfg(windows)] startup: pipeline::StartupTiming,
 ) -> Result<()> {
     let id = conn.stable_id();
@@ -410,7 +404,6 @@ pub async fn session(
         vdisplay.clone(),
         privacy.clone(),
         allow_privacy,
-        floor,
         &mut disconnect_grace,
         &mut cancelled_prepare,
         #[cfg(windows)] startup,
@@ -610,7 +603,6 @@ async fn stream(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
-    floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
     #[cfg(windows)] mut startup: pipeline::StartupTiming,
@@ -916,7 +908,7 @@ async fn stream(
     if !initial_mons.is_empty() { startup.selected(); }
 
     // The capture loop sets the real rate and highest bitrate before the first frame.
-    let tx = VideoTx::start(conn.clone(), floor, 60, 20e6, sh.want_key.clone(), sh.output.clone());
+    let tx = VideoTx::start(conn.clone(), 60, 20e6, sh.want_key.clone(), sh.output.clone());
     let (sampled, mut samples) = mpsc::unbounded_channel::<(u64, Option<u64>, Msg)>();
     // Both cursor watchers emit generation-tagged messages without a roster revision.
     let (cursor_tx, mut cursors) = mpsc::unbounded_channel::<(u64, Msg)>();
@@ -924,7 +916,7 @@ async fn stream(
     let _ = send.set_priority(100);
     {
         let no_display_hints = no_display_hints.clone();
-        let (tx, sh) = (tx.clone(), sh.clone());
+        let sh = sh.clone();
         #[cfg(windows)]
         let privacy_fwd = privacy.clone();
         tokio::spawn(async move {
@@ -984,7 +976,6 @@ async fn stream(
                     // A control-stream refresh must not overtake the capture pair.
                     if matches!(m, Msg::Monitors { .. }) { continue; }
                     if no_display_hint || matches!(m, Msg::Hint { what: crate::proto::HINT_LOCKED }) {
-                        tx.notify_ctrl();
                         if send.write_all(&crate::vdisplay::no_display_info().encode()).await.is_err() { break; }
                         mac_announced = true;
                         // The placeholder was sent, but the hint may have gone stale during that write.
@@ -993,7 +984,6 @@ async fn stream(
                         mac_announced = true;
                     }
                 }
-                tx.notify_ctrl();
                 if send.write_all(&m.encode()).await.is_err() {
                     break;
                 }
@@ -1225,6 +1215,7 @@ async fn stream(
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone(), away_wake.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only, can_unlock, no_display_hints));
     let result = control_loop(
+        &tx,
         recv,
         &sh,
         &wtx,
@@ -1740,7 +1731,7 @@ fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
         | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. }
         | Msg::Unlock { .. } => !read_only && allow_privacy,
-        Msg::Ping { .. } | Msg::RequestKeyframe | Msg::SetCodec { .. } | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
+        Msg::Ping { .. } | Msg::NeedKey { .. } | Msg::KeyReady { .. } | Msg::SetCodec { .. } | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         _ => !read_only,
     }
 }
@@ -2204,6 +2195,7 @@ async fn display_op_worker(
 /// binding mutated or blocked.
 #[allow(clippy::too_many_arguments)]
 async fn control_loop(
+    tx: &VideoTx,
     recv: &mut RecvStream,
     sh: &Arc<PipeShared>,
     wtx: &mpsc::UnboundedSender<Msg>,
@@ -2794,12 +2786,24 @@ async fn control_loop(
                     }
                 }
             }
-            Msg::RequestKeyframe => {
-                let now = Instant::now();
-                if last_client_key_req.is_none_or(|prev| now.duration_since(prev) >= MIN_CLIENT_KEYFRAME_GAP) {
-                    last_client_key_req = Some(now);
-                    sh.want_key.store(true, Ordering::Relaxed);
+            Msg::NeedKey { epoch } => {
+                let wake = if epoch == 0 {
+                    let now = Instant::now();
+                    if last_client_key_req.is_none_or(|prev| now.duration_since(prev) >= MIN_CLIENT_KEYFRAME_GAP) {
+                        last_client_key_req = Some(now);
+                        tx.on_need_key(0)
+                    } else {
+                        false
+                    }
+                } else {
+                    tx.on_need_key(epoch)
+                };
+                if wake {
+                    sh.notify_wake();
                 }
+            }
+            Msg::KeyReady { epoch, frame } => {
+                tx.on_key_ready(epoch, frame);
             }
             Msg::SetCodec { hevc, yuv444, epoch } => sh.set_codec(hevc, yuv444, epoch),
             Msg::Quality(q) => {
@@ -3261,7 +3265,8 @@ mod tests {
                 assert_eq!(host_message_allowed(&msg, ro, grant), !ro && grant);
             }
         }
-        assert!(host_message_allowed(&Msg::RequestKeyframe, true, false));
+        assert!(host_message_allowed(&Msg::NeedKey { epoch: 1 }, true, false));
+        assert!(host_message_allowed(&Msg::KeyReady { epoch: 1, frame: 7 }, true, false));
         assert!(host_message_allowed(&Msg::SetCodec { hevc: false, yuv444: false, epoch: 2 }, true, false));
         assert!(!host_message_allowed(&Msg::SendSas, true, false));
         assert!(!host_message_allowed(&Msg::Key { scan: 1, down: true }, true, false));

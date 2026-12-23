@@ -1815,7 +1815,7 @@ pub(super) fn menu_send_tiles(ui: &mut egui::Ui, tiles: [(char, &str, bool, Opti
     let tile_w = inner_w / 3.0;
     let c = pal();
     let mut clicked = None;
-    for (idx, (_icon, label, enabled, hint)) in tiles.into_iter().enumerate() {
+    for (idx, (icon, label, enabled, hint)) in tiles.into_iter().enumerate() {
         let left = row_rect.left() + idx as f32 * (tile_w + gap);
         let rect = Rect::from_min_size(pos2(left, row_rect.top()), vec2(tile_w, height));
         let id = ui.id().with(("send_tile", idx));
@@ -1830,10 +1830,7 @@ pub(super) fn menu_send_tiles(ui: &mut egui::Ui, tiles: [(char, &str, bool, Opti
         let icon_color = c.text2.lerp_to_gamma(c.text, t).gamma_multiply(fade);
         let label_color = c.text.gamma_multiply(fade);
         let at = pos2(rect.center().x, rect.top() + 19.0);
-        #[cfg(windows)]
-        glyph(p, at, _icon, 17.0, icon_color);
-        #[cfg(not(windows))]
-        card_files::send_icon(p, at, idx, icon_color);
+        glyph(p, at, icon, 17.0, icon_color);
         p.text(pos2(rect.center().x, rect.bottom() - 12.5), Align2::CENTER_CENTER, label, font(11.0), label_color);
         if let Some(tip) = hint {
             r = r.on_hover_text(tip);

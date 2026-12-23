@@ -59,7 +59,7 @@ impl App {
         }
         let boss_summary = keys.get(Action::Boss).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.label());
         let fs_summary = keys.get(Action::Fullscreen).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.label());
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         let summary = format!("{} {boss_summary} · {} {fs_summary}", tr("最小化", "Minimize"), tr("全屏", "Fullscreen"));
         #[cfg(windows)]
         let summary = if is_en() {
@@ -105,11 +105,11 @@ impl App {
                         let label = match action {
                             #[cfg(windows)]
                             Action::Boss => tr("老板键（全局）", "Boss mode (global)"),
-                            #[cfg(target_os = "macos")]
+                            #[cfg(not(windows))]
                             Action::Boss if current_rec.is_none() && keys.get(action).is_some()
                                 && !super::super::tray::boss_registered() =>
                                 tr("最小化窗口（全局键不可用）", "Minimize (global unavailable)"),
-                            #[cfg(target_os = "macos")]
+                            #[cfg(not(windows))]
                             Action::Boss => tr("最小化 / 恢复本机窗口（全局）", "Minimize / restore local windows (global)"),
                             Action::Fullscreen => tr("进入 / 退出全屏", "Toggle fullscreen"),
                             Action::Release => tr("释放键鼠焦点", "Release input"),
@@ -204,7 +204,7 @@ impl App {
             if let Some(recording) = &mut self.recording {
                 recording.action = action;
             } else {
-                #[cfg(target_os = "macos")]
+                #[cfg(not(windows))]
                 let boss_was_registered = super::super::tray::boss_registered();
                 // The Windows binding lives on the tray thread. Reapplying the
                 // current key is idempotent and detects a startup conflict.
@@ -323,19 +323,11 @@ impl App {
                 theme_toast = Some(tr("已复制本机设备 ID", "Device ID copied").into());
             }
             let cur_lang = i18n::pref();
-            let lang_desc = if cfg!(target_os = "macos") {
-                tr(
-                    "界面显示语言（默认跟随 macOS 系统语言）",
-                    "Interface language (Auto follows macOS language)",
-                )
-            } else {
-                tr(
-                    "界面显示语言（默认跟随 Windows 系统语言）",
-                    "Interface language (Auto follows Windows UI language)",
-                )
-            };
             Item::new(Lead::Icon(ic::GLOBE), tr("语言", "Language"))
-                .desc(lang_desc)
+                .desc(tr(
+                    "界面显示语言（默认跟随系统语言）",
+                    "Interface language (Auto follows system language)",
+                ))
                 .right_width(276.0)
                 .show(ui, |ui| {
                     let prefs = [LangPref::En, LangPref::Zh, LangPref::Auto];
@@ -346,19 +338,11 @@ impl App {
                     }
                 });
             let cur_theme = theme::pref();
-            let theme_desc = if cfg!(target_os = "macos") {
-                tr(
-                    "界面外观（默认跟随 macOS 系统主题）",
-                    "Interface appearance (Auto follows macOS appearance)",
-                )
-            } else {
-                tr(
-                    "界面外观（默认跟随 Windows 系统主题）",
-                    "Interface appearance (Auto follows Windows theme)",
-                )
-            };
             Item::new(Lead::Icon(ic::THEME), tr("主题", "Theme"))
-                .desc(theme_desc)
+                .desc(tr(
+                    "界面外观（默认跟随系统主题）",
+                    "Interface appearance (Auto follows system theme)",
+                ))
                 .right_width(220.0)
                 .show(ui, |ui| {
                     let prefs = [ThemePref::Light, ThemePref::Dark, ThemePref::Auto];
@@ -608,13 +592,12 @@ impl App {
         ui.add_space(22.0);
         let other = self.b.service_other();
         let missing = self.b.service_missing();
-        // The Mac has no service: the lobby is the host, and these are its
-        // own options (a LaunchAgent, power assertions).
-        let mac = cfg!(target_os = "macos");
-        let head = if mac { tr("后台运行", "Background") } else { tr("后台服务", "Background Service") };
+        // Windows runs a service; Linux and macOS start the lobby at login.
+        let windows = cfg!(windows);
+        let head = if windows { tr("后台服务", "Background Service") } else { tr("后台运行", "Background") };
         set_head(ui, head, None);
         group(ui, |ui| {
-            if !mac {
+            if windows {
                 let installed = b.service_installed();
                 let busy = b.busy();
                 let (title, desc) = match (installed, snap.service) {
@@ -674,19 +657,22 @@ impl App {
                     }
                 });
             }
-            let on = snap.service || mac;
+            let on = !windows || snap.service;
             for (key, icon, title, desc, value) in [
                 (
                     "boot",
                     ic::POWER,
-                    if mac { tr("登录后自动上线", "Start at Login") } else { tr("开机自启", "Start with Windows") },
-                    if mac {
+                    if windows { tr("开机自启", "Start with Windows") } else { tr("登录后自动上线", "Start at Login") },
+                    if cfg!(target_os = "macos") {
                         tr("登录后在菜单栏后台保持在线，意外退出会自动重启", "Stays online in the menu bar after you log in; restarts if it crashes")
+                    } else if cfg!(target_os = "linux") {
+                        tr("登录后自动在后台保持在线", "Stays online in the background after you log in")
                     } else {
                         tr("系统启动后自动在后台保持在线", "Stay online in the background after Windows starts")
                     },
                     snap.boot,
                 ),
+                #[cfg(any(windows, target_os = "macos"))]
                 (
                     "lock",
                     ic::LOCK,
@@ -694,11 +680,12 @@ impl App {
                     tr("仅允许「我的设备」在锁屏状态下免确认连入", "Auto-accept connections from \"My Devices\" only"),
                     snap.lock,
                 ),
+                #[cfg(any(windows, target_os = "macos"))]
                 (
                     "awake",
                     ic::BOLT,
                     tr("接通电源时阻止睡眠", "Keep Awake on AC Power"),
-                    if mac {
+                    if cfg!(target_os = "macos") {
                         tr("保持在线，显示器仍按系统设置熄屏、锁屏", "Stays online; the display still sleeps and the screen still locks")
                     } else {
                         tr("保持在线，显示器仍按系统设置熄屏", "Stay online while allowing the display to turn off")
@@ -710,7 +697,7 @@ impl App {
                 let shown_desc = if on { desc } else { tr("安装后台服务后可用", "Available after installing the background service") };
                 Item::new(Lead::Icon(icon), title)
                     .desc(shown_desc)
-                    .first(mac && key == "boot")
+                    .first(!windows && key == "boot")
                     .enabled(on)
                     .show(ui, |ui| {
                         if switch(ui, &mut v, on, title).changed() {
@@ -804,6 +791,8 @@ impl App {
                             self.sync_relays_to_all(ui.ctx(), snap, targets);
                         }
                     });
+                #[cfg(win_mac_desktop)]
+                {
                 Item::new(Lead::Icon(ic::SHIELD), tr("批量部署：仅被控模式", "Batch Deploy: Host-Only"))
                     .desc(tr("部署后的电脑隐藏主控入口，只接受远控", "Provisioned PCs hide viewer UI and only accept control"))
                     .show(ui, |ui| {
@@ -909,13 +898,37 @@ impl App {
                             self.toast(Tone::Ok, tr("已复制；命令含有效注册码，请仅交给管理员", "Copied; this command contains a live enrollment code. Share only with administrators."));
                         }
                     });
+                }
             });
         }
 
+        let title = format!("Remote Control v{}", crate::update::APP_VERSION);
+        #[cfg(target_os = "linux")]
+        {
+            let desc = tr(
+                "Linux 版通过系统包管理器或 GitHub Releases 更新",
+                "Update Linux builds via your package manager or GitHub Releases",
+            );
+            let mut open_repo = false;
+            set_head_with(ui, tr("关于", "About"), None, 0.0, |ui| {
+                if set_head_link(ui, "GitHub", crate::update::GITHUB_URL).clicked() {
+                    open_repo = true;
+                }
+            });
+            if open_repo && let Err(e) = crate::doctor::open_shell_target(crate::update::GITHUB_URL) {
+                self.toast(Tone::Warn, format!("{e:#}"));
+            }
+            group(ui, |ui| {
+                Item::new(Lead::Icon(ic::INFO), &title).desc(desc).first(true).show(ui, |_| {});
+            });
+            ui.spacing_mut().item_spacing = spacing;
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         let phase = self.self_update.snapshot();
         let controlling_others = !self.b.sessions().is_empty();
         let being_controlled = snap.hosting.is_some();
-        let title = format!("Remote Control v{}", crate::update::APP_VERSION);
         let desc = match &phase {
             UpdatePhase::Idle => tr("仅支持手动检查更新，不在后台自动弹窗", "Check for updates manually; never prompts in background").to_string(),
             UpdatePhase::Checking => tr("正在检查更新…", "Checking for updates…").to_string(),
@@ -1074,6 +1087,7 @@ impl App {
             });
         });
         ui.spacing_mut().item_spacing = spacing;
+        }
     }
 
 

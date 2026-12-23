@@ -69,7 +69,7 @@ impl Peer {
 }
 
 async fn session_test(display: Display, scenario: impl AsyncFnOnce(&mut Peer) -> Result<()>) -> Result<()> {
-    let (_host, _peer, local, remote) = test_pair(Default::default(), Default::default()).await?;
+    let (host, _peer, local, remote) = test_pair(Default::default(), Default::default()).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         let (mut send, recv) = remote.open_bi().await?;
         // QUIC makes a stream visible to its receiver only after the first write.
@@ -79,7 +79,7 @@ async fn session_test(display: Display, scenario: impl AsyncFnOnce(&mut Peer) ->
         let (response, messages) = mpsc::channel(8);
         ch.response = response.clone();
         ch.gate = InputGate::new(true, response);
-        let tx = VideoTx::start(local.clone(), cc::Floor::default(), 60, 20e6, ch.key.clone(), ch.output.clone());
+        let tx = VideoTx::start(local.clone(), 60, 20e6, ch.key.clone(), ch.output.clone());
         let access = Access { display, control: true, clipboard: true };
         let files = matches!(display, Display::X11).then(|| {
             let (conn, away, ready, gate) = (local.clone(), ch.away.clone(), ch.ready.clone(), ch.gate.clone());
@@ -96,7 +96,7 @@ async fn session_test(display: Display, scenario: impl AsyncFnOnce(&mut Peer) ->
         let mut peer = Peer { conn: remote, send, recv, local: copies, writes, gate: ch.gate.clone(), fence: ch.output.clone() };
         tokio::select! {
             r = receive(host_recv, &access, &ch, &tx) => { r?; bail!("control receiver exited") }
-            r = transmit(host_send, messages, &tx) => { r?; bail!("control sender exited") }
+            r = transmit(host_send, messages, watch::channel(CursorSync::default()).1, &tx) => { r?; bail!("control sender exited") }
             r = share::file_streams(&local, files.as_ref()) => { r?; bail!("file service exited") }
             r = share::incoming(&local, ch.clips.subscribe(), sink, true, &ch.gate, files.as_ref()) => { r?; bail!("manifest receiver exited") }
             r = share::clipboard(&local, &ch, transfers, output, observations, local_gen, files.as_ref()) => {

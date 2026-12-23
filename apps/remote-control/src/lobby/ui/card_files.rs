@@ -92,29 +92,6 @@ pub(super) fn text_card(ctx: &egui::Context, pending: &mut Option<(String, Strin
     }
 }
 
-/// The send row cannot depend on a Segoe icon font on macOS or Linux.
-#[cfg(not(windows))]
-pub(super) fn send_icon(p: &egui::Painter, center: egui::Pos2, index: usize, color: egui::Color32) {
-    let pt = |x: f32, y: f32| center + egui::vec2(x, y);
-    let pen = egui::Stroke::new(1.5, color);
-    match index {
-        0 => {
-            p.add(egui::Shape::closed_line(vec![pt(-6., -8.), pt(2., -8.), pt(6., -4.), pt(6., 8.), pt(-6., 8.)], pen));
-            p.line_segment([pt(-3., 2.), pt(3., 2.)], pen);
-        }
-        1 => {
-            p.add(egui::Shape::closed_line(vec![
-                pt(-8., -6.), pt(-2., -6.), pt(0., -4.), pt(8., -4.), pt(8., 6.), pt(-8., 6.),
-            ], pen));
-        }
-        _ => {
-            for y in [-5., 0., 5.] {
-                p.line_segment([pt(-7., y), pt(if y > 0. { 2. } else { 7. }, y)], pen);
-            }
-        }
-    }
-}
-
 pub(super) fn folder_message() -> &'static str {
     tr("仅在线电脑支持发送文件夹", "Folders can only be sent to online computers")
 }
@@ -197,7 +174,7 @@ pub(crate) fn take_drop(ui: &Ui, rect: egui::Rect) -> Vec<PathBuf> {
 }
 
 pub(super) type PickResult = std::sync::mpsc::Receiver<Result<Vec<PathBuf>>>;
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub(super) type SavePickResult = std::sync::mpsc::Receiver<Result<Option<PathBuf>>>;
 
 pub(super) fn start_picker(ui: &Ui, folder: bool) -> PickResult {
@@ -217,7 +194,7 @@ pub(super) fn start_picker(ui: &Ui, folder: bool) -> PickResult {
 }
 
 /// Shows a native Save dialog and writes `content` atomically on the worker thread so the UI never blocks.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub(super) fn start_save_text(ui: &Ui, default_name: &str, content: String) -> SavePickResult {
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ui.ctx().clone();
@@ -227,7 +204,7 @@ pub(super) fn start_save_text(ui: &Ui, default_name: &str, content: String) -> S
     std::thread::spawn(move || {
         #[cfg(windows)]
         let picked = pick_save(&default_name, owner);
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         let picked = pick_save(&default_name);
         let result = picked.and_then(|opt| match opt {
             Some(path) => crate::store::write_atomic(&path, content.as_bytes()).map(|()| Some(path)),
@@ -372,6 +349,20 @@ fn pick_save(default_name: &str) -> Result<Option<PathBuf>> {
         .args(["-l", "JavaScript", "-e", script, default_name]).output()?;
     ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[cfg(target_os = "linux")]
+fn pick_save(default_name: &str) -> Result<Option<PathBuf>> {
+    let output = std::process::Command::new("zenity")
+        .args(["--file-selection", "--save", "--confirm-overwrite", "--filename", default_name])
+        .output()?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = std::str::from_utf8(&output.stdout)?;
+    let path = text.trim_end_matches('\n');
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
 }
 
 #[cfg(test)]

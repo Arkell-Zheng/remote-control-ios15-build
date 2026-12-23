@@ -164,12 +164,18 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
             let mut newest: Option<(Picture, Delivered, (u32, u32))> = None;
             for f in batch.drain(..) {
                 if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && reject_444)) {
+                    if f.header.key {
+                        super::send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
+                    }
                     continue;
                 }
                 let t0 = Instant::now();
                 match dec.decode(&f.data, f.header.hevc, f.header.key, f.header.yuv444) {
                     Ok(Some(pic)) => {
                         decode_fails = 0;
+                        if f.header.key {
+                            super::send_rx_event(sh, rc_viewer::video_rx::RxEvent::KeyDecoded { epoch: f.epoch, frame: f.frame });
+                        }
                         let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
                         let size = (f.header.width as u32, f.header.height as u32);
                         decode_throttle.note_decode((size, f.header.hevc, f.header.yuv444), decode_ms);
@@ -181,7 +187,14 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                         }
                         newest = Some((pic, f, size));
                     }
-                    Ok(None) => maybe_request_key(sh, &mut last_key_req, Instant::now()),
+                    Ok(None) => {
+                        if f.header.key && f.epoch > 0 {
+                            last_key_req = Some(Instant::now());
+                            super::send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
+                        } else {
+                            maybe_request_key(sh, &mut last_key_req, Instant::now());
+                        }
+                    }
                     Err(e) => {
                         log!("decode: {e:#}");
                         sh.render.lock().unwrap().errors += 1;
@@ -202,7 +215,12 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                                 log!("decoder fallback: switching to H.264");
                             }
                         }
-                        maybe_request_key(sh, &mut last_key_req, Instant::now());
+                        if f.header.key && f.epoch > 0 {
+                            last_key_req = Some(Instant::now());
+                            super::send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
+                        } else {
+                            maybe_request_key(sh, &mut last_key_req, Instant::now());
+                        }
                     }
                 }
             }
@@ -249,7 +267,6 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
 #[cfg(test)]
 mod macrender {
     use super::*;
-    use crate::video_rx::FramePush;
 
     #[test]
     fn only_scripted_viewers_need_short_idle_waits() {
@@ -273,10 +290,10 @@ mod macrender {
             }
             tx.send(None).unwrap();
         });
-        assert!(matches!(q.push(Delivered {
+        assert!(q.push(Delivered {
             header: crate::proto::FrameHeader { key: true, hevc: false, yuv444: false, width: 2, height: 2, host_us: 0 },
-            data: bytes::Bytes::new(), complete_at: Instant::now(), frame: 7,
-        }), FramePush::Queued));
+            data: bytes::Bytes::new(), complete_at: Instant::now(), frame: 7, epoch: 0,
+        }));
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(Some(7)));
         q.close();
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(None));

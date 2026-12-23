@@ -197,6 +197,97 @@ const fn is_loopback(interface: &netdev::Interface) -> bool {
     interface.flags & IFF_LOOPBACK != 0
 }
 
+const fn is_fake_ip_v4(ip: std::net::Ipv4Addr) -> bool {
+    matches!(ip.octets(), [198, 18..=19, ..])
+}
+
+/// Whether an interface is a proxy/VPN TUN adapter (excluding virtual LAN overlays
+/// such as Tailscale / EasyTier / ZeroTier that can reach peers directly).
+fn is_proxy_tun_interface(iface: &netdev::Interface) -> bool {
+    let label_lower = format!(
+        "{} {} {}",
+        iface.name,
+        iface.friendly_name.as_deref().unwrap_or(""),
+        iface.description.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+
+    const VIRTUAL_LANS: [&str; 7] = [
+        "tailscale",
+        "easytier",
+        "zerotier",
+        "radmin",
+        "hamachi",
+        "nebula",
+        "headscale",
+    ];
+    // Windows EasyTier Wintun adapters default to friendly names like `et_abc123`.
+    let is_easytier_if = [Some(iface.name.as_str()), iface.friendly_name.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|s| s.to_ascii_lowercase().starts_with("et_"));
+    if is_easytier_if || VIRTUAL_LANS.iter().any(|k| label_lower.contains(k)) {
+        return false;
+    }
+
+    if iface.ipv4.iter().any(|n| is_fake_ip_v4(n.addr())) {
+        return true;
+    }
+
+    const TUN_SUBSTRS: [&str; 38] = [
+        "wintun",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "singbox",
+        "v2ray",
+        "xray",
+        "nekoray",
+        "flclash",
+        "clash verge",
+        "clash-verge",
+        "shadowsocks",
+        "wireguard",
+        "openvpn",
+        "tap-windows",
+        "nordlynx",
+        "mullvad",
+        "cloudflare warp",
+        "letsvpn",
+        "sangfor",
+        "easyconnect",
+        "atrust",
+        "anyconnect",
+        "globalprotect",
+        "fortinet",
+        "fortissl",
+        "softether",
+        "hillstone",
+        "sslvpn",
+        "pulse secure",
+        "ivanti",
+        "netextender",
+        "sonicwall",
+        "uu accelerator",
+        "netease uu",
+        "leigod",
+        "uu加速器",
+        "biubiu",
+    ];
+    if TUN_SUBSTRS.iter().any(|k| label_lower.contains(k)) {
+        return true;
+    }
+    label_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(tok, "tun" | "utun" | "meta" | "warp" | "mihomo" | "clash")
+                || tok
+                    .strip_prefix("utun")
+                    .or_else(|| tok.strip_prefix("tun"))
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
 /// Builds the machine's [`LocalAddresses`] from a raw `netdev` interface list.
 ///
 /// Retain IPv6 ULAs alongside other addresses for LAN/VPN peers.
@@ -209,8 +300,8 @@ fn local_addresses(ifaces: &[netdev::Interface]) -> LocalAddresses {
     let mut ula6 = Vec::new();
 
     for iface in ifaces {
-        if !is_up(iface) {
-            // Skip down interfaces
+        if !is_up(iface) || is_proxy_tun_interface(iface) {
+            // Skip down interfaces and proxy/VPN TUN adapters
             continue;
         }
         let ifc_is_loopback = is_loopback(iface);
@@ -228,6 +319,10 @@ fn local_addresses(ifaces: &[netdev::Interface]) -> LocalAddresses {
 
         for ip in addrs {
             let ip = ip.to_canonical();
+
+            if matches!(ip, IpAddr::V4(v4) if is_fake_ip_v4(v4)) {
+                continue;
+            }
 
             if ip.is_loopback() || ifc_is_loopback {
                 loopback.push(ip);
@@ -334,5 +429,50 @@ mod tests {
 
         let random_2603 = Ipv6Addr::new(0x2603, 0x3ff, 0xf1, 0xc3aa, 0x1, 0x2, 0x3, 0x1);
         assert!(is_usable_v6(&random_2603.into()));
+    }
+
+    #[test]
+    fn filters_proxy_tun_and_fake_ip_but_keeps_virtual_lan() {
+        let mut phys = netdev::Interface::dummy();
+        phys.name = "eth0".into();
+        phys.flags = IFF_UP;
+        phys.ipv4 = vec!["192.168.1.10/24".parse().unwrap()];
+
+        let mut clash = netdev::Interface::dummy();
+        clash.name = "Meta".into();
+        clash.description = Some("Wintun Userspace Tunnel".into());
+        clash.if_type = netdev::interface::types::InterfaceType::ProprietaryVirtual;
+        clash.flags = IFF_UP;
+        clash.ipv4 = vec!["198.18.0.1/16".parse().unwrap()];
+
+        let mut utun = netdev::Interface::dummy();
+        utun.name = "utun4".into();
+        utun.if_type = netdev::interface::types::InterfaceType::Tunnel;
+        utun.flags = IFF_UP;
+        utun.ipv4 = vec!["10.255.0.1/24".parse().unwrap()];
+
+        let mut easytier = netdev::Interface::dummy();
+        easytier.name = "et0".into();
+        easytier.friendly_name = Some("EasyTier".into());
+        easytier.if_type = netdev::interface::types::InterfaceType::Tunnel;
+        easytier.flags = IFF_UP;
+        easytier.ipv4 = vec!["10.126.126.2/24".parse().unwrap()];
+
+        // Windows EasyTier Wintun adapter: name is a GUID, description is Wintun,
+        // friendly_name starts with `et_` (no "easytier" substring).
+        let mut win_easytier = netdev::Interface::dummy();
+        win_easytier.name = "{12345678-1234-1234-1234-1234567890AB}".into();
+        win_easytier.friendly_name = Some("et_1a2b3c4d".into());
+        win_easytier.description = Some("Wintun Userspace Tunnel".into());
+        win_easytier.if_type = netdev::interface::types::InterfaceType::ProprietaryVirtual;
+        win_easytier.flags = IFF_UP;
+        win_easytier.ipv4 = vec!["10.126.126.3/24".parse().unwrap()];
+
+        let ips = local_addresses(&[phys, clash, utun, easytier, win_easytier]).regular;
+        assert_eq!(
+            ips,
+            ["10.126.126.2", "10.126.126.3", "192.168.1.10"]
+                .map(|ip| ip.parse::<IpAddr>().unwrap())
+        );
     }
 }

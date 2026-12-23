@@ -3485,8 +3485,6 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c01a35be3ed37558c8db69554419f24eff8a63599b54f711bbe3863ec727c47d"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -4896,12 +4894,16 @@ name = "rc-net"
 version = "1.3.6"
 dependencies = [
  "anyhow",
+ "fastrand",
  "iroh",
  "iroh-base",
  "noq-proto",
  "rc-proto",
+ "rc-stream",
+ "socket2",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5083,6 +5085,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "reis"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b967ec6489a42067a20724f11987bb96178ea796873cbe1afd25fb93ee6f85f"
+dependencies = [
+ "enumflags2",
+ "futures-util",
+ "log",
+ "rustix 1.1.6",
+ "tokio",
+]
+
+[[package]]
 name = "reloadable-core"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5138,7 +5153,6 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "objc2-screen-capture-kit",
  "pipewire",
- "pkg-config",
  "png 0.17.16",
  "pollster",
  "raw-window-handle",
@@ -5150,6 +5164,7 @@ dependencies = [
  "rc-relay",
  "rc-stream",
  "rc-viewer",
+ "reis",
  "reqwest",
  "rusty-opus",
  "serde",
@@ -5158,6 +5173,9 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "vigem-client",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols-plasma",
  "windows",
  "windows-core",
  "windows-service",
@@ -7390,8 +7408,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
 dependencies = [
  "ahash",
  "android-activity",

@@ -1,4 +1,4 @@
-//! Optional EasyTier mesh transport (per-user in normal mode, ACL-hardened ProgramData in service/elevated mode).
+//! Optional EasyTier mesh transport (per-user in normal mode, ACL-hardened ProgramData in Windows service/elevated mode, mode-0700 user data dir on Linux).
 //! No secrets, executable paths or download URLs in node IPC status.
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::EndpointId;
@@ -19,8 +19,8 @@ use std::os::windows::{
     fs::{MetadataExt, OpenOptionsExt},
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -57,7 +57,7 @@ const MANIFESTS: &[&str] = &[
 ];
 #[cfg(windows)]
 const EXE: &str = "rc-easytier.exe";
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 const EXE: &str = "rc-easytier";
 const PIN: &str = "verified.json";
 // Protected DACL: SYSTEM and Administrators full control, Built-in Users read-only
@@ -114,6 +114,11 @@ fn is_privileged() -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_privileged() -> Result<bool> {
+    Ok(unsafe { libc::geteuid() == 0 })
+}
+
 #[cfg(windows)]
 fn user_local_dir() -> Result<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("缺少 LOCALAPPDATA")?);
@@ -121,6 +126,12 @@ fn user_local_dir() -> Result<PathBuf> {
     Ok(dir.join("RemoteControl").join("plugins").join("easytier"))
 }
 
+#[cfg(unix)]
+fn user_local_dir() -> Result<PathBuf> {
+    let dir = crate::service::user_data_dir();
+    ensure!(dir.is_absolute(), "无效的用户目录");
+    Ok(dir.join("plugins").join("easytier"))
+}
 #[cfg(windows)]
 fn program_data_base() -> Result<PathBuf> {
     let base = std::env::var_os("ProgramData")
@@ -147,6 +158,16 @@ fn plugin_dir() -> Result<(PathBuf, bool)> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn plugin_dir() -> Result<(PathBuf, bool)> {
+    Ok((user_local_dir()?, false))
+}
+
+#[cfg(target_os = "linux")]
+fn plugin_dir() -> Result<(PathBuf, bool)> {
+    Ok((user_local_dir()?, is_privileged()?))
+}
+
 #[cfg(windows)]
 fn check_not_reparse(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
@@ -157,6 +178,12 @@ fn check_not_reparse(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn check_not_reparse(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(!meta.file_type().is_symlink(), "插件路径不能是符号链接");
+    Ok(())
+}
 #[cfg(windows)]
 fn check_privileged_owner(path: &Path) -> Result<()> {
     let wpath = HSTRING::from(path.as_os_str());
@@ -262,29 +289,55 @@ fn room_dir(service: bool) -> Result<PathBuf> {
     if service || is_privileged()? { program_data_dir() } else { user_local_dir() }
 }
 
-#[cfg(target_os = "macos")]
-fn user_local_dir() -> Result<PathBuf> {
-    Ok(crate::service::user_data_dir().join("plugins").join("easytier"))
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn room_dir(_service: bool) -> Result<PathBuf> {
     user_local_dir()
 }
 
-#[cfg(target_os = "macos")]
-fn plugin_dir() -> Result<(PathBuf, bool)> {
-    Ok((user_local_dir()?, false))
-}
-
-#[cfg(target_os = "macos")]
-fn ensure_dir(dir: &Path, _privileged: bool) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+#[cfg(unix)]
+fn check_owner_and_mode(path: &Path, require_dir: bool) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(!meta.file_type().is_symlink(), "插件路径不能是符号链接");
+    if require_dir {
+        ensure!(meta.is_dir(), "插件目录路径不是文件夹");
+    }
+    let euid = unsafe { libc::geteuid() };
+    ensure!(meta.uid() == euid, "插件路径所有者与当前用户不匹配");
+    ensure!(meta.mode() & 0o077 == 0, "插件路径权限过于宽松");
     Ok(())
 }
 
+#[cfg(unix)]
+fn ensure_dir(dir: &Path, _privileged: bool) -> Result<()> {
+    if fs::symlink_metadata(dir).is_err() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+    }
+    check_not_reparse(dir)?;
+    ensure!(fs::symlink_metadata(dir)?.is_dir(), "插件目录路径不是文件夹");
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    check_owner_and_mode(dir, true)?;
+    Ok(())
+}
+
+fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        crate::store::write_atomic_with(path, content, &opts)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        crate::store::write_atomic(path, content)
+    }
+}
 pub(crate) const PUBLIC_PEERS: &[(&str, &str, &str)] = &[
     ("浙江电信", "ZJ Telecom", "tcp://ros.scpsl.com.cn:11010"),
     ("张家口", "Zhangjiakou", "tcp://boi.de5.net:11010"),
@@ -391,11 +444,19 @@ impl Asset {
         out
     }
 }
+#[allow(dead_code)]
 #[derive(Deserialize)]
 struct Manifest {
+    #[serde(default)]
     windows_x64: Option<Asset>,
+    #[serde(default)]
     macos_arm64: Option<Asset>,
+    #[serde(default)]
     macos_x64: Option<Asset>,
+    #[serde(default)]
+    linux_x64: Option<Asset>,
+    #[serde(default)]
+    linux_arm64: Option<Asset>,
 }
 
 fn select_asset(m: Manifest) -> Result<Asset> {
@@ -404,6 +465,8 @@ fn select_asset(m: Manifest) -> Result<Asset> {
         ("windows", "x86_64") => m.windows_x64,
         ("macos", "aarch64") => m.macos_arm64,
         ("macos", "x86_64") => m.macos_x64,
+        ("linux", "x86_64") => m.linux_x64,
+        ("linux", "aarch64") => m.linux_arm64,
         _ => bail!("不支持的插件平台：{OS}/{ARCH}"),
     }
     .with_context(|| format!("清单缺少 {OS}/{ARCH} 插件"))
@@ -448,13 +511,40 @@ impl Drop for Staging {
         let _ = fs::remove_file(&self.0);
     }
 }
-async fn fetch_manifest(client: &reqwest::Client) -> Result<Asset> {
+fn is_direct_mirror(url: &str) -> bool {
+    url.starts_with("https://cnb.cool/")
+}
+
+fn build_http_client(no_proxy: bool) -> Result<reqwest::Client> {
+    let tls = iroh_relay::tls::CaTlsConfig::embedded()
+        .client_config(iroh_relay::tls::default_provider())?;
+    let mut builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .https_only(true)
+        .user_agent("Remote-Control-EasyTier")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
+async fn fetch_manifest(direct: &reqwest::Client, proxied: &reqwest::Client) -> Result<Asset> {
     let mut last_err = None;
     for url in MANIFESTS {
-        match fetch(client, url, 32768)
-            .await
-            .and_then(|bytes| select_asset(serde_json::from_slice(&bytes)?))
-        {
+        let parse = |res: Result<Vec<u8>>| {
+            res.and_then(|bytes| select_asset(serde_json::from_slice(&bytes)?))
+        };
+        let res = if is_direct_mirror(url) {
+            parse(fetch(direct, url, 32768).await)
+        } else {
+            match parse(fetch(proxied, url, 32768).await) {
+                Ok(asset) => Ok(asset),
+                Err(_) => parse(fetch(direct, url, 32768).await),
+            }
+        };
+        match res {
             Ok(asset) => return Ok(asset),
             Err(err) => last_err = Some(err),
         }
@@ -467,6 +557,8 @@ fn open_staging(path: &Path) -> std::io::Result<fs::File> {
     opts.share_mode(0);
     #[cfg(target_os = "macos")]
     opts.mode(0o600);
+    #[cfg(target_os = "linux")]
+    opts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
     opts.create_new(true).read(true).write(true).open(path)
 }
 
@@ -486,9 +578,8 @@ async fn download_and_commit(
     ensure_dir(dir, privileged)?;
     let nonce = getrandom::u64().map_err(|_| anyhow!("随机数不可用"))?;
     let tmp = dir.join(format!(".download-{nonce:016x}.tmp"));
-    let file = open_staging(&tmp)?;
+    let mut file = open_staging(&tmp)?;
     let staging = Staging(tmp);
-    let mut file = file;
     let mut size = 0;
     while let Some(chunk) = response.chunk().await? {
         ensure!(chunk.len() <= a.size - size, "插件下载过大");
@@ -501,28 +592,28 @@ async fn download_and_commit(
         file.sync_all()?;
         file.rewind()?;
         verify(&asset, &mut file)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(0o700))?;
         drop(file);
         fs::rename(&staging.0, &dest)?;
         // A crash before this commit leaves the new binary untrusted.
         let pin = serde_json::to_vec(&json!({"size":asset.size,"sha256":asset.sha256}))?;
-        crate::store::write_atomic(&dest.with_file_name(PIN), &pin)
+        write_private_atomic(&dest.with_file_name(PIN), &pin)
     })
     .await??;
     Ok(())
 }
 async fn install(dir: &Path, privileged: bool) -> Result<()> {
-    let tls = iroh_relay::tls::CaTlsConfig::embedded()
-        .client_config(iroh_relay::tls::default_provider())?;
-    let client = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .https_only(true)
-        .user_agent("Remote-Control-EasyTier")
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
-        .build()?;
-    let a = fetch_manifest(&client).await?;
+    #[cfg(windows)]
+    ensure!(cfg!(target_arch = "x86_64"), "此插件仅支持 Windows x64");
+    #[cfg(target_os = "linux")]
+    ensure!(
+        cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
+        "此插件仅支持 Linux x64 / ARM64"
+    );
+    let direct = build_http_client(true)?;
+    let proxied = build_http_client(false)?;
+    let a = fetch_manifest(&direct, &proxied).await?;
     ensure!(
         (1..=128 * 1024 * 1024).contains(&a.size)
             && a.sha256.len() == 64
@@ -533,7 +624,15 @@ async fn install(dir: &Path, privileged: bool) -> Result<()> {
     ensure!(!urls.is_empty(), "清单缺少下载地址");
     let mut last_err = None;
     for url in &urls {
-        match download_and_commit(&client, dir, privileged, &a, url).await {
+        let res = if is_direct_mirror(url) {
+            download_and_commit(&direct, dir, privileged, &a, url).await
+        } else {
+            match download_and_commit(&proxied, dir, privileged, &a, url).await {
+                Ok(()) => Ok(()),
+                Err(_) => download_and_commit(&direct, dir, privileged, &a, url).await,
+            }
+        };
+        match res {
             Ok(()) => return Ok(()),
             Err(err) => last_err = Some(err),
         }
@@ -543,6 +642,7 @@ async fn install(dir: &Path, privileged: bool) -> Result<()> {
 
 // Check the pinned bytes before launch. On Windows the read handle also denies
 // writes and deletes through CreateProcess.
+#[cfg(any(windows, target_os = "macos"))]
 fn verified_image(dir: &Path, _privileged: bool) -> Result<fs::File> {
     use std::io::Read;
     let exe_path = dir.join(EXE);
@@ -577,8 +677,38 @@ fn verified_image(dir: &Path, _privileged: bool) -> Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(target_os = "linux")]
+fn verified_image(dir: &Path, privileged: bool) -> Result<fs::File> {
+    use std::io::Read;
+    let exe_path = dir.join(EXE);
+    let pin_path = dir.join(PIN);
+    check_not_reparse(dir)?;
+    if privileged {
+        check_owner_and_mode(dir, true)?;
+        check_owner_and_mode(&pin_path, false)?;
+        check_owner_and_mode(&exe_path, false)?;
+    } else {
+        check_not_reparse(&pin_path)?;
+        check_not_reparse(&exe_path)?;
+    }
+    let record = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&pin_path)
+        .context("缺少校验记录，请重新下载插件")?;
+    let pin: Asset = serde_json::from_reader(record.take(4096))
+        .map_err(|_| anyhow!("校验记录无效，请重新下载插件"))?;
+    ensure!((1..=128 * 1024 * 1024).contains(&pin.size), "校验记录无效");
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&exe_path)?;
+    verify(&pin, &mut file)?;
+    Ok(file)
+}
+
 #[cfg(windows)]
-type ProcessGuard = OwnedHandle;
+struct ProcessGuard(#[allow(dead_code)] OwnedHandle);
 
 #[cfg(windows)]
 fn spawn_guarded(mut cmd: Command) -> Result<(Child, ProcessGuard)> {
@@ -602,13 +732,13 @@ fn spawn_guarded(mut cmd: Command) -> Result<(Child, ProcessGuard)> {
             HANDLE(child.raw_handle().context("missing child handle")?),
         )?;
     }
-    Ok((child, job))
+    Ok((child, ProcessGuard(job)))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 struct ProcessGuard(libc::pid_t);
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
         if self.0 > 0 {
@@ -625,6 +755,27 @@ fn spawn_guarded(mut cmd: Command) -> Result<(Child, ProcessGuard)> {
     Ok((child, group))
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_guarded(mut cmd: Command) -> Result<(Child, ProcessGuard)> {
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    let pgid = child
+        .id()
+        .and_then(|id| libc::pid_t::try_from(id).ok())
+        .context("missing child pid")?;
+    Ok((child, ProcessGuard(pgid)))
+}
+
 struct Session {
     child: Child,
     input: tokio::process::ChildStdin,
@@ -636,6 +787,12 @@ impl Session {
         let mut cmd = Command::new(dir.join(EXE));
         cmd.arg("--stdio")
             .current_dir(dir)
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -875,7 +1032,7 @@ impl Plugin {
             let dir_for_save = dir.clone();
             let save_res = tokio::task::spawn_blocking(move || {
                 ensure_dir(&dir_for_save, privileged)?;
-                crate::store::write_atomic(&path, &data)
+                write_private_atomic(&path, &data)
             })
                 .await
                 .map_err(anyhow::Error::from)
@@ -1154,12 +1311,16 @@ mod tests {
         let m = serde_json::from_value(json!({
             "windows_x64": asset(1),
             "macos_arm64": asset(2),
-            "macos_x64": asset(3)
+            "macos_x64": asset(3),
+            "linux_x64": asset(4),
+            "linux_arm64": asset(5)
         })).unwrap();
         let expected = match (std::env::consts::OS, std::env::consts::ARCH) {
             ("windows", "x86_64") => 1,
             ("macos", "aarch64") => 2,
             ("macos", "x86_64") => 3,
+            ("linux", "x86_64") => 4,
+            ("linux", "aarch64") => 5,
             _ => { assert!(select_asset(m).is_err()); return; }
         };
         assert_eq!(select_asset(m).unwrap().size, expected);
@@ -1209,5 +1370,29 @@ mod tests {
         let code = room.code().unwrap();
         assert!(code.starts_with("rcet1:"));
         assert!(code.len() <= 512, "code too long: {}", code.len());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn easytier_linux_pin_file_has_private_mode_for_privileged_verification() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!(
+            "rc-et-linux-mode-{}",
+            iroh::SecretKey::generate().public()
+        ));
+        ensure_dir(&root, true).unwrap();
+        let exe = root.join(EXE);
+        fs::write(&exe, b"abc").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let pin = root.join(PIN);
+        write_private_atomic(
+            &pin,
+            br#"{"size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#,
+        )
+        .unwrap();
+        assert_eq!(fs::symlink_metadata(&pin).unwrap().mode() & 0o777, 0o600);
+        drop(verified_image(&root, true).unwrap());
+        fs::set_permissions(&pin, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(verified_image(&root, true).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }

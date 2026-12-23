@@ -2,10 +2,14 @@ package com.rc.android.ui
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.Selection
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
@@ -318,12 +322,12 @@ internal fun shouldForwardHardwareKeyToRemote(
     isKeyboardSource: Boolean,
     flags: Int,
     keyCode: Int,
+    isAlphabeticOrExternal: Boolean = true,
 ): Boolean {
     if (!isFullscreen || editTextFocused) return false
-    if (deviceId <= 0 || !hasDevice || isVirtualDevice || !isKeyboardSource) return false
+    if (deviceId <= 0 || !hasDevice || isVirtualDevice || !isKeyboardSource || !isAlphabeticOrExternal) return false
     if ((flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) return false
-    return keyCode != KeyEvent.KEYCODE_BACK &&
-        keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
+    return keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
         keyCode != KeyEvent.KEYCODE_VOLUME_DOWN
 }
 
@@ -410,6 +414,12 @@ internal fun shouldSkipRedundantDirectImeShow(
     hasLiveConnection: Boolean,
 ): Boolean = imeVisible && hasLiveConnection
 
+internal fun shouldForwardDraftEmptyBackspace(
+    textLength: Int,
+    composingStart: Int,
+    composingEnd: Int,
+): Boolean = textLength == 0 && composingStart < 0 && composingEnd < 0
+
 /**
  * Zero-draft invisible IME sink (P2.3).
  *
@@ -436,9 +446,6 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
 
         /** True while a sticky modifier (Ctrl / Alt / Win / Shift) is active. */
         fun modifierActive(): Boolean
-
-        /** Called when the sink gains focus. */
-        fun onFocused()
 
         /** Called on frame 0 when the system IME hide animation starts. */
         fun onImeHideAnimationStart() {}
@@ -482,7 +489,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
             EditorInfo.IME_FLAG_NO_FULLSCREEN
 
         setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) listener?.onFocused() else discardComposing(restartIme = false)
+            if (!hasFocus) discardComposing(restartIme = false)
         }
 
         setOnEditorActionListener { _, actionId, event ->
@@ -572,20 +579,12 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
         }
     }
 
-    fun clearBuffer() {
-        if (!editableText.isNullOrEmpty()) {
-            editableText?.clear()
-            imm.restartInput(this)
-        }
-    }
-
     fun showKeyboard() {
         if (!isAttachedToWindow || !hasWindowFocus() || !acceptsInput()) return
         isFocusable = true
         isFocusableInTouchMode = true
-        val focused = hasFocus()
         if (!requestFocus()) return
-        if (focused && !icGeneration.connected) imm.restartInput(this)
+        if (!icGeneration.connected) imm.restartInput(this)
         val controller = ViewCompat.getWindowInsetsController(this)
         if (controller != null) {
             controller.show(WindowInsetsCompat.Type.ime())
@@ -850,6 +849,190 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
                 active = false
                 wrapper.setTarget(retiredInput)
                 base.closeConnection()
+            }
+        }
+    }
+}
+
+/**
+ * Native multiline draft EditText sharing the same Android View focus hierarchy as
+ * [RemoteDirectImeView]. Keeping both Draft and Direct editors on Android's native View/IMM stack
+ * lets focus transfer atomically in `InputMethodManager.startInputInner()` without Compose's
+ * deferred `TextInputServiceAndroid.stopInput()` closing the window IME.
+ */
+internal class MorphDraftEditText(context: Context) : EditText(context) {
+    var onTextChangedCallback: (String) -> Unit = {}
+    var onFocusChangedCallback: (Boolean) -> Unit = {}
+    var onEmptyBackspaceCallback: () -> Unit = {}
+    var onBackPressedPreImeCallback: () -> Unit = {}
+    var onLineCountChangedCallback: (Int) -> Unit = {}
+
+    private val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+    private var suppressTextWatcher = false
+    private var lastReportedLineCount = 1
+
+    init {
+        background = null
+        setPadding(0, 0, 0, 0)
+        setTextColor(Color.WHITE)
+        includeFontPadding = false
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        isVerticalScrollBarEnabled = false
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+        val cursorWidthPx = (1.5f * resources.displayMetrics.density).toInt().coerceAtLeast(2)
+        textCursorDrawable = GradientDrawable().apply {
+            setColor(0xFFF5F5F7.toInt())
+            setSize(cursorWidthPx, 0)
+        }
+
+        setOnFocusChangeListener { _, hasFocus ->
+            onFocusChangedCallback(hasFocus)
+        }
+
+        addTextChangedListener(
+            object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    if (!suppressTextWatcher) {
+                        onTextChangedCallback(s?.toString().orEmpty())
+                    }
+                    post { reportLineCount() }
+                }
+            },
+        )
+
+        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            reportLineCount()
+        }
+    }
+
+    private fun reportLineCount() {
+        val count = lineCount.coerceAtLeast(1)
+        if (count != lastReportedLineCount) {
+            lastReportedLineCount = count
+            onLineCountChangedCallback(count)
+        }
+    }
+
+    private fun isBufferEmptyWithoutComposing(): Boolean {
+        val e = editableText ?: return true
+        return shouldForwardDraftEmptyBackspace(
+            textLength = e.length,
+            composingStart = BaseInputConnection.getComposingSpanStart(e),
+            composingEnd = BaseInputConnection.getComposingSpanEnd(e),
+        )
+    }
+
+    fun applyTypography(textSizeSp: Float, lineHeightSp: Float, maxLinesCount: Int) {
+        val targetTextPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, textSizeSp, resources.displayMetrics)
+        if (kotlin.math.abs(textSize - targetTextPx) > 0.5f) {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+        }
+        val targetLinePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, lineHeightSp, resources.displayMetrics).toInt()
+        if (lineHeight != targetLinePx && targetLinePx > 0) {
+            lineHeight = targetLinePx
+        }
+        if (maxLines != maxLinesCount) {
+            maxLines = maxLinesCount
+            post { reportLineCount() }
+        }
+    }
+
+    fun syncText(text: String) {
+        if (editableText?.toString() == text) return
+        suppressTextWatcher = true
+        try {
+            setText(text)
+            setSelection(text.length)
+        } finally {
+            suppressTextWatcher = false
+        }
+        post { reportLineCount() }
+    }
+
+    fun showKeyboard() {
+        if (!isAttachedToWindow || !hasWindowFocus()) return
+        isFocusable = true
+        isFocusableInTouchMode = true
+        if (!requestFocus()) return
+        ViewCompat.getWindowInsetsController(this)?.show(WindowInsetsCompat.Type.ime())
+            ?: imm.showSoftInput(this, 0)
+    }
+
+    fun hideKeyboard() {
+        if (!hasFocus()) return
+        ViewCompat.getWindowInsetsController(this)?.hide(WindowInsetsCompat.Type.ime())
+            ?: imm.hideSoftInputFromWindow(windowToken, 0)
+        clearFocus()
+    }
+
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && event != null && !event.isCanceled) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> return true
+                KeyEvent.ACTION_UP -> {
+                    onBackPressedPreImeCallback()
+                    return true
+                }
+            }
+        }
+        return super.onKeyPreIme(keyCode, event)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_DEL && isBufferEmptyWithoutComposing()) {
+            onEmptyBackspaceCallback()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val base = super.onCreateInputConnection(outAttrs) ?: return null
+        outAttrs.imeOptions = outAttrs.imeOptions or
+            EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            EditorInfo.IME_FLAG_NO_FULLSCREEN
+        return object : InputConnectionWrapper(base, false) {
+            private var consumedEmptyDeleteDown = false
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (beforeLength > 0 && isBufferEmptyWithoutComposing()) {
+                    repeat(beforeLength.coerceIn(0, 64)) { onEmptyBackspaceCallback() }
+                    return true
+                }
+                return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                if (beforeLength > 0 && isBufferEmptyWithoutComposing()) {
+                    repeat(beforeLength.coerceIn(0, 64)) { onEmptyBackspaceCallback() }
+                    return true
+                }
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_DEL) {
+                    when (event.action) {
+                        KeyEvent.ACTION_DOWN -> {
+                            if (isBufferEmptyWithoutComposing()) {
+                                consumedEmptyDeleteDown = true
+                                onEmptyBackspaceCallback()
+                                return true
+                            }
+                            consumedEmptyDeleteDown = false
+                        }
+                        KeyEvent.ACTION_UP -> {
+                            if (consumedEmptyDeleteDown) {
+                                consumedEmptyDeleteDown = false
+                                return true
+                            }
+                        }
+                    }
+                }
+                return super.sendKeyEvent(event)
             }
         }
     }

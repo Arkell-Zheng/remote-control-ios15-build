@@ -4,9 +4,11 @@
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
+    path::Path,
     ptr::{self, NonNull},
     slice,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, mpsc},
+    time::Duration,
 };
 
 use anyhow::{Result, anyhow, bail, ensure};
@@ -24,10 +26,10 @@ unsafe extern "C" {
         c: *mut c_void, pixels: *const u8, w: i32, h: i32, stride: i32,
         force_idr: i32, bytes: *mut *const u8, key: *mut i32,
     ) -> c_int;
+    fn rc_codec_open_decoder(out: *mut *mut c_void, hevc: c_int, backend: c_int, device: *const c_char) -> c_int;
     fn rc_codec_decode(
-        c: *mut c_void, bytes: *const u8, len: i32, w: *mut i32, h: *mut i32, full: *mut i32,
+        c: *mut c_void, bytes: *const u8, len: i32, pic: *mut RawPicture,
     ) -> c_int;
-    fn rc_codec_copy(c: *mut c_void, y: *mut u8, u: *mut u8, v: *mut u8);
     fn rc_codec_has_x264() -> c_int;
     fn rc_codec_strerror(error: c_int, message: *mut c_char, len: usize) -> c_int;
 }
@@ -55,7 +57,7 @@ impl Handle {
     fn open(w: u32, h: u32, fps: u32, bps: u32) -> Result<Self> {
         let mut raw = ptr::null_mut();
         let status = unsafe { rc_codec_open(&mut raw, w as i32, h as i32, fps as i32, bps as i32) };
-        check(if w == 0 { "open h264" } else { "open libx264" }, status)?;
+        check("open libx264", status)?;
         Ok(Self(NonNull::new(raw).expect("rc_codec_open returned success without a codec")))
     }
 }
@@ -290,8 +292,8 @@ impl Encoder {
 
     pub fn encode(&mut self, frame: &Frame) -> Result<Encoded> {
         let Frame { width, height, stride, bgra } = frame;
-        dimensions(*width, *height)?;
-        let row = *width as usize * 4;
+        ensure!(*width > 0 && (1..=i32::MAX as u32).contains(height), "invalid BGRA dimensions");
+        let row = (*width as usize).checked_mul(4).ok_or_else(|| anyhow!("BGRA row size overflow"))?;
         ensure!(*stride >= row && *stride <= i32::MAX as usize, "invalid BGRA stride");
         let end = (*height as usize - 1)
             .checked_mul(*stride)
@@ -326,13 +328,20 @@ impl Encoder {
 
 #[repr(C)]
 struct RawPicture {
-    frame: *mut c_void,
-    free_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+    frame: NonNull<c_void>,
+    free_fn: unsafe extern "C" fn(*mut c_void),
     data: [*const u8; 3],
     linesize: [c_int; 3],
+    width: c_int,
+    height: c_int,
+    full: c_int,
+    nv12: c_int,
 }
 
-/// Owned decoded I420 AVFrame with direct plane pointers and linesizes (zero-copy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat { I420, Nv12 }
+
+/// An owned CPU-accessible AVFrame. Hardware pictures have already been downloaded.
 pub struct Picture {
     frame: NonNull<c_void>,
     free_fn: unsafe extern "C" fn(*mut c_void),
@@ -341,6 +350,7 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub full_range: bool,
+    pub format: PixelFormat,
 }
 
 // FFmpeg AVFrame buffers are refcounted and safe to read or release on another thread;
@@ -354,8 +364,9 @@ impl Drop for Picture {
 }
 
 impl Picture {
-    /// Returns `(plane_bytes, bytes_per_row)` for plane `idx` (0=Y, 1=U, 2=V).
+    /// I420: 0=Y, 1=U, 2=V. NV12: 0=Y, 1=interleaved UV. Strides are bytes.
     pub fn plane(&self, idx: usize) -> (&[u8], u32) {
+        assert!(idx < if self.format == PixelFormat::Nv12 { 2 } else { 3 });
         let h = if idx == 0 { self.height } else { self.height.div_ceil(2) } as usize;
         let stride = self.strides[idx];
         let len = (stride as usize) * h;
@@ -363,74 +374,154 @@ impl Picture {
         let bytes = unsafe { slice::from_raw_parts(self.data[idx], len) };
         (bytes, stride)
     }
+}
 
-    /// Returns `[(y, y_stride), (u, u_stride), (v, v_stride)]`.
-    pub fn planes(&self) -> [(&[u8], u32); 3] {
-        [self.plane(0), self.plane(1), self.plane(2)]
+// Single 320x180 8-bit Main IDR (libx265, solid red, info=0, bframes=0).
+// This checks that the selected device can decode HEVC, not merely open.
+const HEVC_PROBE: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+    0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3c, 0x92, 0x80, 0x90, 0x00, 0x00, 0x00, 0x01,
+    0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+    0x00, 0x3c, 0xa0, 0x0a, 0x08, 0x0b, 0x9f, 0x79, 0x64, 0xa9, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80,
+    0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x0c, 0x84, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc1,
+    0x72, 0xb4, 0x22, 0x40, 0x00, 0x00, 0x01, 0x28, 0x01, 0xaf, 0x1d, 0x80, 0xf7, 0xcf, 0x80, 0xff,
+    0xf1, 0xcc, 0x1f, 0xca, 0x5e, 0x17, 0x33, 0x95, 0xae, 0xbe, 0xb3, 0x58, 0x6d, 0x78, 0xf0, 0x40,
+    0x86, 0x49, 0x8c, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+    0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0xc4, 0x80,
+];
+
+const HW_KEY_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn render_node_driver(path: &str) -> Option<String> {
+    let name = Path::new(path).file_name()?.to_str()?;
+    let target = std::fs::read_link(format!("/sys/class/drm/{name}/device/driver")).ok()?;
+    Some(target.file_name()?.to_str()?.to_owned())
+}
+
+// Qualcomm's stateful V4L2-to-VA-API bridge (Iris / msm_drv_video.so) can block
+// up to 30s waiting for V4L2 SOURCE_CHANGE on real-time desktop IDR frames.
+fn is_stateful_vaapi_driver(driver: &str) -> bool {
+    matches!(driver, "msm" | "msm_dpu")
+}
+
+fn run_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("hw-dec-open".into())
+        .spawn(move || { let _ = tx.send(f()); })?;
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => bail!("timed out after {} ms", timeout.as_millis()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => bail!("hardware decoder probe thread exited"),
     }
 }
+
+#[derive(Clone, Copy, PartialEq)]
+#[repr(i32)]
+enum DecodeBackend { Software, Vaapi, Cuda }
 
 pub struct Decoder {
     codec: Handle,
+    backend: DecodeBackend,
+}
+
+pub fn can_hw_hevc() -> bool {
+    static CAN: OnceLock<bool> = OnceLock::new();
+    *CAN.get_or_init(|| Decoder::hardware_key(true, HEVC_PROBE).is_some())
 }
 
 impl Decoder {
-    pub fn new() -> Result<Self> {
-        Ok(Self { codec: Handle::open(0, 0, 0, 0)? })
+    fn new() -> Result<Self> {
+        Self::open(false, DecodeBackend::Software, None)
     }
 
-    pub fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>> {
-        ensure!(!data.is_empty(), "empty H.264 access unit");
-        let (mut w, mut h, mut full) = (0, 0, 0);
-        let codec = self.codec.0.as_ptr();
-        let status = unsafe {
-            rc_codec_decode(codec, data.as_ptr(), data.len().try_into()?, &mut w, &mut h, &mut full)
-        };
-        if check("decode H.264", status)? == 0 {
-            return Ok(None);
-        }
-        dimensions(w as u32, h as u32)?;
-        let (width, height) = (w as u32, h as u32);
-        let mut raw = RawPicture {
-            frame: ptr::null_mut(),
-            free_fn: None,
-            data: [ptr::null(); 3],
-            linesize: [0; 3],
-        };
-        // Detach the decoded AVFrame into Picture without copying plane bytes.
-        unsafe {
-            rc_codec_copy(
-                codec,
-                (&mut raw as *mut RawPicture).cast::<u8>(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            );
-        }
-        let frame = NonNull::new(raw.frame)
-            .ok_or_else(|| anyhow!("FFmpeg decode: failed to detach AVFrame"))?;
-        let free_fn = raw
-            .free_fn
-            .ok_or_else(|| anyhow!("FFmpeg decode: missing AVFrame free helper"))?;
-        let cw = width.div_ceil(2);
-        let plane_widths = [width, cw, cw];
-        let mut strides = [0u32; 3];
-        for i in 0..3 {
-            let ls = raw.linesize[i];
-            if raw.data[i].is_null() || ls < plane_widths[i] as i32 {
-                unsafe { free_fn(frame.as_ptr()) };
-                bail!("FFmpeg decode: invalid I420 plane {i} (linesize {ls})");
+    fn open(hevc: bool, backend: DecodeBackend, device: Option<&CStr>) -> Result<Self> {
+        let mut raw = ptr::null_mut();
+        check("open decoder", unsafe {
+            rc_codec_open_decoder(&mut raw, hevc.into(), backend as c_int, device.map_or(ptr::null(), CStr::as_ptr))
+        })?;
+        Ok(Self { codec: Handle(NonNull::new(raw).expect("decoder handle")), backend })
+    }
+
+    fn first(hevc: bool, backend: DecodeBackend, device: Option<&CStr>, data: &[u8]) -> Result<(Self, Picture)> {
+        let mut decoder = Self::open(hevc, backend, device)?;
+        let picture = decoder.decode(data)?.ok_or_else(|| anyhow!("no picture from keyframe"))?;
+        Ok((decoder, picture))
+    }
+
+    fn hardware_key(hevc: bool, data: &[u8]) -> Option<(Self, Picture)> {
+        let nodes = render_nodes();
+        let try_hw = |backend, device: Option<&CStr>| {
+            let owned_dev = device.map(CStr::to_owned);
+            let owned_data = data.to_vec();
+            match run_with_timeout(HW_KEY_TIMEOUT, move || {
+                Self::first(hevc, backend, owned_dev.as_deref(), &owned_data)
+            }) {
+                Ok(pair) => Some(pair),
+                Err(e) => {
+                    crate::log!("{} {:?} decoder: {e:#}", if backend == DecodeBackend::Cuda { "CUDA" } else { "VA-API" }, device);
+                    None
+                }
             }
-            strides[i] = ls as u32;
+        };
+        // With no render node FFmpeg may still open the display through libva.
+        if nodes.is_empty() {
+            if let Some(pair) = try_hw(DecodeBackend::Vaapi, None) { return Some(pair); }
+        } else {
+            for node in nodes {
+                if let Some(driver) = render_node_driver(&node)
+                    && is_stateful_vaapi_driver(&driver)
+                {
+                    crate::log!("VA-API {node} decoder: skipping stateful V4L2 driver ({driver})");
+                    continue;
+                }
+                let node = CString::new(node).expect("numeric render node");
+                if let Some(pair) = try_hw(DecodeBackend::Vaapi, Some(&node)) { return Some(pair); }
+            }
         }
-        Ok(Some(Picture {
-            frame,
-            free_fn,
+        try_hw(DecodeBackend::Cuda, None)
+    }
+
+    /// Open against the actual stream and return the first picture exactly once.
+    pub fn from_key(hevc: bool, prefer_hw: bool, data: &[u8]) -> Result<(Self, Picture)> {
+        ensure!(!data.is_empty(), "empty video keyframe");
+        if prefer_hw && let Some(pair) = Self::hardware_key(hevc, data) { return Ok(pair); }
+        Self::first(hevc, DecodeBackend::Software, None, data)
+    }
+
+    pub fn is_hardware(&self) -> bool { self.backend != DecodeBackend::Software }
+
+    pub fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>> {
+        ensure!(!data.is_empty(), "empty video access unit");
+        let mut raw = std::mem::MaybeUninit::<RawPicture>::uninit();
+        let status = unsafe {
+            rc_codec_decode(self.codec.0.as_ptr(), data.as_ptr(), data.len().try_into()?, raw.as_mut_ptr())
+        };
+        if check("decode", status)? == 0 { return Ok(None); }
+        // The shim transfers one complete AVFrame only on success. Take ownership
+        // before checking geometry so every error below releases it.
+        let raw = unsafe { raw.assume_init() };
+        let mut picture = Picture {
+            frame: raw.frame,
+            free_fn: raw.free_fn,
             data: raw.data,
-            strides,
-            width,
-            height,
-            full_range: full != 0,
-        }))
+            strides: [0; 3],
+            width: raw.width as u32,
+            height: raw.height as u32,
+            full_range: raw.full != 0,
+            format: if raw.nv12 != 0 { PixelFormat::Nv12 } else { PixelFormat::I420 },
+        };
+        dimensions(picture.width, picture.height)?;
+        let cw = picture.width.div_ceil(2);
+        let widths = if picture.format == PixelFormat::Nv12 { [picture.width, cw * 2, 0] } else { [picture.width, cw, cw] };
+        for (i, w) in widths.into_iter().enumerate().take_while(|(_, w)| *w != 0) {
+            ensure!(!raw.data[i].is_null() && raw.linesize[i] >= w as i32, "invalid decoded plane {i}");
+            picture.strides[i] = raw.linesize[i] as u32;
+        }
+        Ok(Some(picture))
     }
 }
 
@@ -531,6 +622,29 @@ mod tests {
     }
 
     #[test]
+    fn hevc_key_decodes_without_an_encoder_and_survives_decoder_drop() -> Result<()> {
+        let (sw, picture) = Decoder::from_key(true, false, HEVC_PROBE)?;
+        assert!(!sw.is_hardware());
+        drop(sw);
+        assert_eq!((picture.width, picture.height, picture.format), (320, 180, PixelFormat::I420));
+        assert_eq!(picture.plane(0).0[0], 81);
+        let (auto, pic) = Decoder::from_key(true, true, HEVC_PROBE)?;
+        let hw = auto.is_hardware();
+        drop(auto);
+        assert_eq!(hw, can_hw_hevc());
+        if hw {
+            assert_eq!(pic.format, PixelFormat::Nv12);
+            let (uv, stride) = pic.plane(1);
+            assert!(stride >= 320);
+            assert_eq!(&uv[..2], &[picture.plane(1).0[0], picture.plane(2).0[0]]);
+        } else {
+            assert_eq!(pic.format, PixelFormat::I420);
+        }
+        assert_eq!(pic.plane(0).0[0], picture.plane(0).0[0]);
+        Ok(())
+    }
+
+    #[test]
     fn bitrate_changes_take_effect_on_the_same_encoder() -> Result<()> {
         // Busy video makes both ABR targets reachable; allow time for VBV to settle.
         let mut input = red(320, 180, 320 * 4);
@@ -556,6 +670,17 @@ mod tests {
     }
 
     #[test]
+    fn scales_wide_desktop_without_relaxing_output_limits() -> Result<()> {
+        assert!(Encoder::new(11520, 64, 30, 300_000).is_err());
+        let mut enc = Encoder::new(1920, 360, 30, 3_000_000)?;
+        let input = red(11520, 2160, 11520 * 4);
+        let packet = enc.encode(&input)?;
+        let pic = Decoder::new()?.decode(&packet.data)?.expect("scaled IDR");
+        assert_eq!((pic.width, pic.height), (1920, 360));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_input_before_native_access() -> Result<()> {
         assert!(Encoder::new(63, 64, 30, 300_000).is_err());
         let mut enc = Encoder::new(64, 64, 30, 300_000)?;
@@ -567,5 +692,26 @@ mod tests {
         assert!(enc.encode(&input).is_err());
         assert!(Decoder::new()?.decode(&[]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn skips_stateful_vaapi_drivers_only() {
+        assert!(is_stateful_vaapi_driver("msm"));
+        assert!(is_stateful_vaapi_driver("msm_dpu"));
+        assert!(!is_stateful_vaapi_driver("i915"));
+        assert!(!is_stateful_vaapi_driver("xe"));
+        assert!(!is_stateful_vaapi_driver("amdgpu"));
+        assert!(!is_stateful_vaapi_driver("nouveau"));
+    }
+
+    #[test]
+    fn run_with_timeout_returns_quickly_and_enforces_deadline() {
+        assert_eq!(run_with_timeout(Duration::from_millis(200), || Ok(42)).unwrap(), 42);
+        let err = run_with_timeout(Duration::from_millis(30), || {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "unexpected error: {err:#}");
     }
 }

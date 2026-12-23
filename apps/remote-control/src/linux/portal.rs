@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use ashpd::desktop::{
     PersistMode, Session, SessionPortal,
     clipboard::Clipboard,
@@ -19,7 +19,7 @@ use ashpd::desktop::{
 use futures_util::StreamExt;
 use tokio::time::{sleep, timeout};
 
-use super::{Job, Login, capture, clipboard};
+use super::{Job, Login, capture, clipboard, eis};
 use crate::{host::Input, input::{Event, translate}};
 
 /// A portal token is single-use, scoped to one kind of local grant. It is not
@@ -54,7 +54,7 @@ impl Restore {
         !value.is_empty() && value.len() <= 4096 && !value.chars().any(|c| c.is_control() || c.is_whitespace())
     }
 
-    fn consume(&self) -> Result<Option<String>> {
+    fn read(&self) -> Result<Option<(String, fs::Metadata)>> {
         let Some(meta) = self.metadata()? else { return Ok(None) };
         // Discard malformed local state before the single authorization request.
         // Never read a public, oversized, or non-regular file as a grant.
@@ -69,16 +69,33 @@ impl Restore {
             file.take(4097).read_to_end(&mut bytes)?;
             token = String::from_utf8(bytes).ok().filter(|s| Self::valid(s));
         }
-        self.discard(&meta)?;
-        Ok(token)
+        match token {
+            Some(value) => Ok(Some((value, meta))),
+            None => {
+                self.discard(&meta)?;
+                Ok(None)
+            }
+        }
     }
 
-    fn replace(&self, new: Option<&str>) -> Result<()> {
-        let Some(value) = new.filter(|s| Self::valid(s)) else { return Ok(()) };
+    fn replace(&self, previous: Option<&fs::Metadata>, new: Option<&str>) -> Result<()> {
+        let Some(value) = new.filter(|s| Self::valid(s)) else {
+            if let Some(meta) = previous {
+                self.discard(meta)?;
+            }
+            return Ok(());
+        };
         if let Some(dir) = self.0.parent() { fs::create_dir_all(dir)?; }
-        let mut f = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&self.0)?;
+        let tmp = self.0.with_extension(format!("token.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut f = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
         if let Err(e) = f.write_all(value.as_bytes()) {
-            let _ = self.discard(&f.metadata()?);
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp, &self.0) {
+            let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
         Ok(())
@@ -102,8 +119,13 @@ fn events(gate: &crate::host::InputGate, msg: &crate::proto::Msg, width: u32, he
 
 async fn sources(cast: &Screencast) -> Result<SelectSourcesOptions> {
     let mut opts = SelectSourcesOptions::default().set_sources(SourceType::MONITOR).set_multiple(false);
-    if cast.version() >= 2 && cast.available_cursor_modes().await?.contains(CursorMode::EMBEDDED) {
-        opts = opts.set_cursor_mode(CursorMode::EMBEDDED);
+    if cast.version() >= 2 {
+        let modes = cast.available_cursor_modes().await?;
+        if modes.contains(CursorMode::METADATA) {
+            opts = opts.set_cursor_mode(CursorMode::METADATA);
+        } else if modes.contains(CursorMode::EMBEDDED) {
+            opts = opts.set_cursor_mode(CursorMode::EMBEDDED);
+        }
     }
     Ok(opts)
 }
@@ -145,18 +167,26 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
         let session = cast.create_session(Default::default()).await?;
         return authorized(&session, &restore, login, stop, async {
             let mut options = sources(&cast).await?;
-            if cast.version() >= 4 {
+            let prev = if cast.version() >= 4 {
+                let saved = restore.read()?;
                 options = options.set_persist_mode(PersistMode::ExplicitlyRevoked)
-                    .set_restore_token(restore.consume()?.as_deref());
-            }
+                    .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
+                saved.map(|(_, m)| m)
+            } else { None };
             cast.select_sources(&session, options).await?.response()?;
             let grant = cast.start(&session, None, Default::default()).await?.response()?;
+            if cast.version() >= 4 { restore.replace(prev.as_ref(), grant.restore_token())?; }
             let stream = one(grant.streams())?;
             let fd = cast.open_pipe_wire_remote(&session, Default::default()).await?;
             ensure!(login.active().await?, super::Locked("desktop locked or inactive"));
             ensure!(!job.stopped.load(Ordering::Acquire), "desktop session ended");
-            if cast.version() >= 4 { restore.replace(grant.restore_token())?; }
-            capture::run(fd, stream.pipe_wire_node_id(), job.frames.clone(), Default::default()).await
+            let cursor = capture::CursorConfig {
+                sync: job.cursor_sync.clone(),
+                last_inject_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                origin: std::time::Instant::now(),
+                view_only: true,
+            };
+            capture::run(fd, stream.pipe_wire_node_id(), job.frames.clone(), Default::default(), cursor, job.target_fps.clone(), job.key.clone()).await
         }).await;
     }
 
@@ -173,37 +203,84 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
     let session = desktop.create_session(Default::default()).await?;
     authorized(&session, &restore, login, stop, async {
         let mut options = SelectDevicesOptions::default().set_devices(devices);
-        if desktop.version() >= 2 {
+        let prev = if desktop.version() >= 2 {
+            let saved = restore.read()?;
             options = options.set_persist_mode(PersistMode::ExplicitlyRevoked)
-                .set_restore_token(restore.consume()?.as_deref());
-        }
+                .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
+            saved.map(|(_, m)| m)
+        } else { None };
         desktop.select_devices(&session, options).await?.response()?;
         cast.select_sources(&session, sources(&cast).await?).await?.response()?;
         if let Some(api) = &clip && api.request(&session, Default::default()).await.is_err() {
             clip = None;
         }
         let grant = desktop.start(&session, None, Default::default()).await?.response()?;
+        if desktop.version() >= 2 {
+            let next = grant.devices().contains(devices).then(|| grant.restore_token()).flatten();
+            restore.replace(prev.as_ref(), next)?;
+        }
         let stream = one(grant.streams())?;
         let fd = cast.open_pipe_wire_remote(&session, Default::default()).await?;
         ensure!(login.active().await?, super::Locked("desktop locked or inactive"));
         ensure!(!job.stopped.load(Ordering::Acquire), "desktop session ended");
         let frames = job.frames.clone();
+        let origin = std::time::Instant::now();
+        let last_inject_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         if !granted(job, grant.devices()) {
-            return capture::run(fd, stream.pipe_wire_node_id(), frames, Default::default()).await;
+            let cursor = capture::CursorConfig {
+                sync: job.cursor_sync.clone(),
+                last_inject_ms,
+                origin,
+                view_only: true,
+            };
+            return capture::run(fd, stream.pipe_wire_node_id(), frames, Default::default(), cursor, job.target_fps.clone(), job.key.clone()).await;
         }
-        if desktop.version() >= 2 { restore.replace(grant.restore_token())?; }
         let clip = clip.filter(|_| grant.is_clipboard_enabled());
         let rx = job.clipboard.take().filter(|_| clip.is_some());
         let outgoing = job.outbound.take().filter(|_| clip.is_some());
         let stopped = job.stopped.clone();
         let geometry = capture::Geometry::default();
+        let node = stream.pipe_wire_node_id();
+        let logical = stream.size().and_then(|(w, h)| (w > 0 && h > 0).then_some((w as u32, h as u32)));
+        let backend = if desktop.version() >= 2 {
+            match desktop.connect_to_eis(&session, Default::default()).await {
+                Ok(eis_fd) => match eis::Client::connect(eis_fd, stream.mapping_id(), stream.position(), logical).await {
+                    Ok(client) => {
+                        crate::log!("Portal input: EIS (node {node}, region {})", client.region_summary());
+                        Backend::Eis(client)
+                    }
+                    Err(e) => {
+                        crate::log!("Portal EIS init failed: {e:#}");
+                        return Err(e);
+                    }
+                },
+                Err(e) => {
+                    crate::log!("Portal ConnectToEIS unavailable, using D-Bus: {e}");
+                    Backend::Dbus { desktop: &desktop, session: &session, node, logical }
+                }
+            }
+        } else {
+            crate::log!("Portal input: D-Bus (node {node}, logical {logical:?})");
+            Backend::Dbus { desktop: &desktop, session: &session, node, logical }
+        };
+        let cursor = capture::CursorConfig {
+            sync: job.cursor_sync.clone(),
+            last_inject_ms: last_inject_ms.clone(),
+            origin,
+            view_only: false,
+        };
+        let target_fps = job.target_fps.clone();
+        let key = job.key.clone();
         let pointer = Controller {
-            desktop: &desktop, session: &session, node: stream.pipe_wire_node_id(),
-            logical: stream.size().and_then(|(w,h)| (w > 0 && h > 0).then_some((w as u32, h as u32))),
-            keys: BTreeSet::new(), buttons: BTreeSet::new(), wheel: [0.; 2],
+            backend,
+            keys: BTreeSet::new(),
+            buttons: BTreeSet::new(),
+            wheel: [0.; 2],
+            last_inject_ms,
+            origin,
         };
         tokio::select! {
-            result = capture::run(fd, pointer.node, frames, geometry.clone()) => result,
+            result = capture::run(fd, node, frames, geometry.clone(), cursor, target_fps, key) => result,
             result = pointer.drive(job, geometry) => result,
             result = async {
                 if let (Some(portal), Some(receiver), Some(local_clip_tx)) = (&clip, rx, outgoing)
@@ -219,96 +296,190 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
     }).await
 }
 
+enum Backend<'a> {
+    Eis(eis::Client),
+    Dbus {
+        desktop: &'a RemoteDesktop,
+        session: &'a Session<RemoteDesktop>,
+        node: u32,
+        logical: Option<(u32, u32)>,
+    },
+}
+
 struct Controller<'a> {
-    desktop: &'a RemoteDesktop,
-    session: &'a Session<RemoteDesktop>,
-    node: u32,
-    logical: Option<(u32, u32)>,
+    backend: Backend<'a>,
     keys: BTreeSet<u32>,
     buttons: BTreeSet<u32>,
     wheel: [f64; 2],
+    last_inject_ms: Arc<std::sync::atomic::AtomicU64>,
+    origin: std::time::Instant,
 }
 
 impl Controller<'_> {
     async fn drive(mut self, job: &mut Job, geometry: capture::Geometry) -> Result<()> {
         // Reject pre-authorization events, but don't drop a pending consent barrier.
         let mut stale = job.input.len();
-        while let Some(item) = job.input.recv().await {
+        loop {
+            let item = match &mut self.backend {
+                Backend::Eis(client) => tokio::select! {
+                    biased;
+                    res = client.pump() => { res?; continue; }
+                    item = job.input.recv() => item,
+                },
+                Backend::Dbus { .. } => job.input.recv().await,
+            };
+            let Some(item) = item else { break };
             if job.stopped.load(Ordering::Acquire) || job.input.is_closed() { break; }
             let msg = match item {
                 Input::Pause(ack) => {
                     // The host stops accepting remote input before sending Pause.
                     // Complete every key/button release before a local dialog appears.
-                    self.release_all().await?;
+                    self.release_all().await;
                     stale = job.input.len();
                     let _ = ack.send(());
                     continue;
                 }
                 Input::Event(_) if stale > 0 => { stale -= 1; continue; }
                 Input::Event(crate::proto::Msg::ReleaseAll) => {
-                    self.release_all().await?;
+                    self.release_all().await;
                     continue;
                 }
                 Input::Event(msg) => msg,
             };
-            let Some(area) = geometry.get() else { continue };
-            let events = events(&job.gate, &msg, area.width, area.height);
+            let area = match geometry.get() {
+                Some(area) => Some(area),
+                None if matches!(
+                    msg,
+                    crate::proto::Msg::Key { down: false, .. }
+                        | crate::proto::Msg::MouseButton { down: false, .. }
+                ) => None,
+                None => continue,
+            };
+            let (w, h) = area.map_or((1, 1), |a| (a.width, a.height));
+            let events = events(&job.gate, &msg, w, h);
             for event in events {
                 if job.stopped.load(Ordering::Acquire) || job.input.is_closed() { return Ok(()); }
-                if geometry.get() != Some(area) { break; }
-                self.dispatch(event, area).await?;
+                if area.is_some() && geometry.get() != area { break; }
+                self.dispatch(event, area).await;
             }
         }
         Ok(())
     }
 
-    async fn dispatch(&mut self, event: Event, area: capture::Area) -> Result<()> {
-        use KeyState::{Pressed, Released};
-        let api = self.desktop;
-        let s = self.session;
-        let state = |down| if down { Pressed } else { Released };
+    async fn dispatch(&mut self, event: Event, area: Option<capture::Area>) {
         match event {
             Event::Key { code, down } => {
-                api.notify_keyboard_keycode(s, code as i32, state(down), Default::default()).await?;
-                if down { self.keys.insert(code); } else { self.keys.remove(&code); }
+                if self.send_key(code, down).await {
+                    if down { self.keys.insert(code); } else { self.keys.remove(&code); }
+                }
             }
-            Event::Text { keysym } => {
-                api.notify_keyboard_keysym(s, keysym as i32, Pressed, Default::default()).await?;
-                api.notify_keyboard_keysym(s, keysym as i32, Released, Default::default()).await?;
-            }
+            Event::Text { keysym } => match &mut self.backend {
+                Backend::Eis(client) => client.text_ascii(keysym),
+                Backend::Dbus { desktop, session, .. } => {
+                    if let Err(e) = desktop.notify_keyboard_keysym(session, keysym as i32, KeyState::Pressed, Default::default()).await {
+                        crate::log!("Portal keysym press error: {e}");
+                        return;
+                    }
+                    let _ = desktop.notify_keyboard_keysym(session, keysym as i32, KeyState::Released, Default::default()).await;
+                }
+            },
             Event::Button { code, down } => {
-                api.notify_pointer_button(s, code as i32, state(down), Default::default()).await?;
-                if down { self.buttons.insert(code); } else { self.buttons.remove(&code); }
+                if self.send_button(code, down).await {
+                    if down { self.buttons.insert(code); } else { self.buttons.remove(&code); }
+                }
             }
             Event::Move { x, y } => {
-                let (x, y) = area.logical(x, y, self.logical.context("missing portal coordinate space")?);
-                api.notify_pointer_motion_absolute(s, self.node, x, y, Default::default()).await?;
-            }
-            Event::Relative { dx, dy } => api.notify_pointer_motion(s, dx, dy, Default::default()).await?,
-            Event::Axis { x, y } => {
-                for (index, (axis, delta)) in [(Axis::Horizontal, x), (Axis::Vertical, y)].into_iter().enumerate() {
-                    self.wheel[index] += delta;
-                    let steps = self.wheel[index].trunc() as i32;
-                    if steps != 0 {
-                        api.notify_pointer_axis_discrete(s, axis, steps, Default::default()).await?;
-                        self.wheel[index] -= f64::from(steps);
+                let Some(area) = area else { return };
+                self.last_inject_ms.store((self.origin.elapsed().as_millis() as u64).max(1), Ordering::Relaxed);
+                match &mut self.backend {
+                    Backend::Eis(client) => {
+                        if let Err(e) = client.motion_absolute(area, x, y) {
+                            crate::log!("EIS motion error: {e}");
+                        }
+                    }
+                    Backend::Dbus { desktop, session, node, logical } => {
+                        let Some(size) = *logical else { return };
+                        let (x, y) = area.logical(x, y, size);
+                        if let Err(e) = desktop.notify_pointer_motion_absolute(session, *node, x, y, Default::default()).await {
+                            crate::log!("Portal motion error: {e}");
+                        }
                     }
                 }
             }
-            Event::ReleaseAll => self.release_all().await?,
+            Event::Relative { dx, dy } => {
+                self.last_inject_ms.store((self.origin.elapsed().as_millis() as u64).max(1), Ordering::Relaxed);
+                match &mut self.backend {
+                    Backend::Eis(client) => client.motion_relative(dx, dy),
+                    Backend::Dbus { desktop, session, .. } => {
+                        if let Err(e) = desktop.notify_pointer_motion(session, dx, dy, Default::default()).await {
+                            crate::log!("Portal relative motion error: {e}");
+                        }
+                    }
+                }
+            }
+            Event::Axis { x, y } => match &mut self.backend {
+                Backend::Eis(client) => {
+                    self.wheel[0] += x * 120.0;
+                    self.wheel[1] += y * 120.0;
+                    let dx = self.wheel[0].trunc() as i32;
+                    let dy = self.wheel[1].trunc() as i32;
+                    if dx != 0 || dy != 0 {
+                        client.scroll_discrete(dx, dy);
+                        self.wheel[0] -= f64::from(dx);
+                        self.wheel[1] -= f64::from(dy);
+                    }
+                }
+                Backend::Dbus { desktop, session, .. } => {
+                    for (index, (axis, delta)) in [(Axis::Horizontal, x), (Axis::Vertical, y)].into_iter().enumerate() {
+                        self.wheel[index] += delta;
+                        let steps = self.wheel[index].trunc() as i32;
+                        if steps != 0 {
+                            if let Err(e) = desktop.notify_pointer_axis_discrete(session, axis, steps, Default::default()).await {
+                                crate::log!("Portal axis error: {e}");
+                            }
+                            self.wheel[index] -= f64::from(steps);
+                        }
+                    }
+                }
+            },
+            Event::ReleaseAll => self.release_all().await,
         }
-        Ok(())
     }
 
-    async fn release_all(&mut self) -> Result<()> {
+    async fn send_key(&mut self, code: u32, down: bool) -> bool {
+        match &mut self.backend {
+            Backend::Eis(client) => { client.key(code, down); true }
+            Backend::Dbus { desktop, session, .. } => {
+                let state = if down { KeyState::Pressed } else { KeyState::Released };
+                match desktop.notify_keyboard_keycode(session, code as i32, state, Default::default()).await {
+                    Ok(()) => true,
+                    Err(e) => { crate::log!("Portal key error: {e}"); false }
+                }
+            }
+        }
+    }
+
+    async fn send_button(&mut self, code: u32, down: bool) -> bool {
+        match &mut self.backend {
+            Backend::Eis(client) => { client.button(code, down); true }
+            Backend::Dbus { desktop, session, .. } => {
+                let state = if down { KeyState::Pressed } else { KeyState::Released };
+                match desktop.notify_pointer_button(session, code as i32, state, Default::default()).await {
+                    Ok(()) => true,
+                    Err(e) => { crate::log!("Portal button error: {e}"); false }
+                }
+            }
+        }
+    }
+
+    async fn release_all(&mut self) {
         self.wheel = [0.; 2];
         for code in std::mem::take(&mut self.keys) {
-            self.desktop.notify_keyboard_keycode(self.session, code as i32, KeyState::Released, Default::default()).await?;
+            let _ = self.send_key(code, false).await;
         }
         for code in std::mem::take(&mut self.buttons) {
-            self.desktop.notify_pointer_button(self.session, code as i32, KeyState::Released, Default::default()).await?;
+            let _ = self.send_button(code, false).await;
         }
-        Ok(())
     }
 }
 
@@ -317,19 +488,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokens_are_optional_private_and_single_use() -> Result<()> {
+    fn tokens_are_optional_private_and_rotated_on_start() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("rc-portal-test-{}", std::process::id()));
         fs::create_dir(&dir)?;
         let token = Restore(dir.join("view.token"));
-        token.replace(None)?;
-        assert!(token.consume()?.is_none());
-        token.replace(Some("first"))?;
+        token.replace(None, None)?;
+        assert!(token.read()?.is_none());
+        token.replace(None, Some("first"))?;
         assert_eq!(fs::metadata(&token.0)?.mode() & 0o777, 0o600);
-        assert_eq!(token.consume()?.as_deref(), Some("first"));
-        // A rejected restore or backend without a replacement cannot replay it.
-        assert!(token.consume()?.is_none());
-        token.replace(Some("second"))?;
-        assert_eq!(token.consume()?.as_deref(), Some("second"));
+        let (val, meta) = token.read()?.unwrap();
+        assert_eq!(val, "first");
+        // Rotating to a replacement overwrites atomically.
+        token.replace(Some(&meta), Some("second"))?;
+        let (val, meta) = token.read()?.unwrap();
+        assert_eq!(val, "second");
+        // A grant without a replacement discards the consumed token.
+        token.replace(Some(&meta), None)?;
+        assert!(token.read()?.is_none());
         fs::remove_dir(dir)?;
         Ok(())
     }
@@ -343,16 +518,16 @@ mod tests {
         for bytes in [vec![], vec![0xff], b"bad\0token".to_vec(), vec![b'a'; 4097]] {
             fs::write(&token.0, bytes)?;
             fs::set_permissions(&token.0, fs::Permissions::from_mode(0o600))?;
-            assert_eq!(token.consume()?, None);
+            assert!(token.read()?.is_none());
             assert!(!token.0.exists());
         }
         fs::write(&token.0, "not-private")?;
         fs::set_permissions(&token.0, fs::Permissions::from_mode(0o644))?;
-        assert_eq!(token.consume()?, None);
+        assert!(token.read()?.is_none());
         let unrelated = dir.join("other");
         fs::write(&unrelated, "keep")?;
         symlink(&unrelated, &token.0)?;
-        assert!(token.consume().is_err());
+        assert!(token.read().is_err());
         assert!(token.0.is_symlink());
         assert_eq!(fs::read(&unrelated)?, b"keep");
         fs::remove_dir_all(dir)?;
@@ -365,13 +540,24 @@ mod tests {
         use crate::{host::InputGate, proto::Msg};
         for devices in [DeviceType::empty(), DeviceType::KEYBOARD, DeviceType::POINTER] {
             let (response, mut notices) = mpsc::channel(2);
+            let (cursor_sync, _) = tokio::sync::watch::channel(Default::default());
             let gate = InputGate::new(true, response);
             let (tx, input) = mpsc::channel(2);
             let (clip, rx) = mpsc::channel(1);
             let (outbound, out) = mpsc::channel(1);
             let (sender, _video) = mpsc::channel(1);
             let frames = std::rc::Rc::new(crate::host::CaptureSink::new(sender, || false).0);
-            let mut job = Job { gate, input, frames, stopped: Arc::default(), clipboard: Some(rx), outbound: Some(outbound) };
+            let mut job = Job {
+                gate,
+                input,
+                frames,
+                stopped: Arc::default(),
+                clipboard: Some(rx),
+                outbound: Some(outbound),
+                cursor_sync,
+                target_fps: Arc::new(std::sync::atomic::AtomicU32::new(60)),
+                key: Arc::new(AtomicBool::new(false)),
+            };
             let (pause, mut ack) = oneshot::channel();
             assert!(tx.try_send(Input::Event(Msg::ReleaseAll)).is_ok());
             assert!(tx.try_send(Input::Pause(pause)).is_ok());

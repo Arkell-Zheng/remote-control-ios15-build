@@ -28,11 +28,12 @@ use crate::{
     gpu::Gpu,
     present::{Presenter, is_minimized},
 };
+#[cfg(windows)]
+use crate::mf::{self, Codec};
 #[cfg_attr(not(windows), allow(unused_imports))]
 use crate::{
     i18n::{is_en, tr},
     log,
-    mf::{self, Codec},
     net,
     proto::{CAN_HEVC, CAN_HEVC444, HostStats, MonitorDesc, Msg, read_msg},
     stats::{now_us, percentile},
@@ -41,10 +42,13 @@ use crate::{
     window::{self, WindowState},
 };
 
-/// The Mac viewer’s counterpart to `decode::render_loop`.
+/// The Mac/Linux viewer’s counterpart to `decode::render_loop`.
 #[cfg(target_os = "macos")]
 #[path = "../mac/render.rs"]
 mod render;
+#[cfg(target_os = "linux")]
+#[path = "../linux/render.rs"]
+pub(crate) mod render;
 
 mod connection;
 mod control;
@@ -58,7 +62,6 @@ mod stats;
 pub(crate) use connection::DialPlan;
 use connection::{parse_dial_reply, run_inner};
 
-pub(crate) const DEFAULT_FLOOR_PACING: f64 = 4.0;
 pub(crate) const DEFAULT_SIM_LOSS: f64 = 0.0;
 pub(crate) const DEFAULT_SIM_BURST: f64 = 1.0;
 
@@ -131,9 +134,6 @@ pub struct ViewArgs {
     /// Append one line of statistics per second to this CSV file.
     #[arg(long)]
     csv: Option<PathBuf>,
-    /// Lowest pacing rate, as a multiple of 2 Mbps; 0 = plain BBR (for comparison).
-    #[arg(long, default_value_t = DEFAULT_FLOOR_PACING)]
-    floor_pacing: f64,
     /// Run lines appended to this file during the session (for tests):
     /// `move X Y` and `click X Y` (fractions of the picture), `keys SCAN...`
     /// (hex scan codes, pressed in order, released in reverse), `sas`,
@@ -188,7 +188,6 @@ impl ViewArgs {
             probe: false,
             view_only: false,
             csv: None,
-            floor_pacing: DEFAULT_FLOOR_PACING,
             script: None,
             hook_test: false,
             cursor_dump: None,
@@ -223,7 +222,6 @@ pub fn is_input_msg(m: &Msg) -> bool {
 pub struct CtrlTx {
     tx: mpsc::UnboundedSender<StampedMsg>,
     epoch: Instant,
-    key_stream: Arc<Mutex<Option<KeyframeStream>>>,
     invert_scroll: Arc<AtomicBool>,
 }
 
@@ -234,7 +232,7 @@ impl CtrlTx {
     }
 
     fn with_scroll(tx: mpsc::UnboundedSender<StampedMsg>, epoch: Instant, invert_scroll: Arc<AtomicBool>) -> Self {
-        Self { tx, epoch, key_stream: Arc::default(), invert_scroll }
+        Self { tx, epoch, invert_scroll }
     }
 
     pub fn elapsed_ms(&self) -> u64 { self.epoch.elapsed().as_millis() as u64 }
@@ -244,24 +242,12 @@ impl CtrlTx {
             *delta = delta.saturating_neg();
         }
         let tick_ms = is_input_msg(&msg).then(|| self.epoch.elapsed().as_millis() as u32);
-        self.enqueue(StampedMsg { msg, tick_ms })
+        self.tx.send(StampedMsg { msg, tick_ms })
     }
 
     /// Preserve the timestamp policy of the toolbar's plain control channel.
     pub fn send_plain(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
-        self.enqueue(StampedMsg::plain(msg))
-    }
-
-    fn enqueue(&self, stamped: StampedMsg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
-        // Serialize an explicit stream switch with decoder requests from either
-        // platform. Never hold this lock on the ordinary input path.
-        let mut switching = matches!(&stamped.msg, Msg::SelectMonitor { .. } | Msg::Quality(_))
-            .then(|| self.key_stream.lock().unwrap());
-        self.tx.send(stamped)?;
-        if let Some(scope) = switching.as_deref_mut() {
-            *scope = None;
-        }
-        Ok(())
+        self.tx.send(StampedMsg::plain(msg))
     }
 }
 
@@ -436,6 +422,8 @@ struct Shared {
     gamepad: Mutex<Option<Arc<crate::gamepad::GamepadViewer>>>,
     /// Set once the host sends `Msg::GamepadDriverStatus` (proving it understands gamepad tags 90..93).
     gamepad_ready: Arc<AtomicBool>,
+    /// Active `video_rx::run` event channel for `KeyDecoded` and `RestartEpoch`.
+    rx_events: Mutex<Option<mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>>>,
 }
 
 impl Shared {
@@ -554,10 +542,10 @@ fn closed_status(why: String) {
 }
 
 fn route_status(kind: net::PathKind, rtt: f64) {
-    let measured = (kind != net::PathKind::None && rtt.is_finite() && rtt > 0.0)
-        .then(|| (rtt * 10.0).round().max(1.0) as u32);
     #[cfg(windows)]
     if let Some(report) = local().report.get() {
+        let measured = (kind != net::PathKind::None && rtt.is_finite() && rtt > 0.0)
+            .then(|| (rtt * 10.0).round().max(1.0) as u32);
         report(ViewEvent::Route(kind, measured));
         return;
     }
@@ -1036,7 +1024,7 @@ pub fn run(a: ViewArgs) -> Result<()> {
     crate::theme::set_pref(prefs.theme);
     #[cfg(target_os = "macos")]
     crate::macviewer::init_keys(&key);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     window::init_hotkeys(&key);
     #[cfg(not(windows))]
     crate::quality::start(&a.id.to_string(), a.fps, a.mbps, !cfg!(target_os = "macos") || prefs.cmd_as_ctrl);
@@ -1289,35 +1277,17 @@ fn note_first_present(shown: bool, first: &Once, on_first: impl FnOnce()) {
     }
 }
 
-const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(500);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct KeyframeStream {
-    connection: usize,
-    monitor: usize,
-    format: Option<((u32, u32), crate::proto::Streaming)>,
-}
-
-impl CtrlTx {
-    fn request_key(&self, stream: KeyframeStream, last: &mut Option<Instant>, now: Instant) {
-        let mut current = self.key_stream.lock().unwrap();
-        if *current != Some(stream) {
-            *current = Some(stream);
-            *last = None;
-        }
-        if last.is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_COOLDOWN)
-            && self.tx.send(StampedMsg::plain(Msg::RequestKeyframe)).is_ok()
-        {
-            *last = Some(now);
-        }
-    }
+fn send_rx_event(sh: &Shared, ev: rc_viewer::video_rx::RxEvent) -> bool {
+    sh.rx_events.lock().unwrap().as_ref().is_some_and(|tx| tx.send(ev).is_ok())
 }
 
 fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Instant) {
-    let connection = sh.active_conn.lock().unwrap().stable_id();
-    let monitor = window::monitors().0;
-    let format = crate::quality::streaming();
-    sh.ctrl.request_key(KeyframeStream { connection, monitor, format }, last_key_req, now);
+    if last_key_req.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300)) {
+        *last_key_req = Some(now);
+        if !send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(None)) {
+            let _ = sh.ctrl.send(Msg::NeedKey { epoch: 0 });
+        }
+    }
 }
 
 // A detached window survives a privacy transition, but none of its old pixels may.
@@ -1333,6 +1303,7 @@ pub(crate) fn popout_picture_wait(waiting: bool) {
 
 // Serialize only the final detached-window pixel consumer against permission changes.
 // Checking before decode is not enough: Present can wait and a resize reuses the last image.
+#[cfg(any(windows, test))]
 fn with_current_picture<T>(detached: bool, epoch: u64, f: impl FnOnce() -> T) -> Option<T> {
     let state = local();
     let _guard = detached.then(|| state.present.lock().unwrap());
@@ -1358,104 +1329,6 @@ fn popout_picture_rejects_pre_transition_and_paused_frames_after_reopen() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn keyframe_cooldown_tracks_connection_monitor_and_stream_format() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let t = Instant::now();
-        let ctrl = CtrlTx::new(tx, t);
-        let mut last = None;
-        let mut stream = KeyframeStream { connection: 1, monitor: 0, format: None };
-        let mut request = |stream, ms| {
-            ctrl.request_key(stream, &mut last, t + Duration::from_millis(ms));
-            rx.try_recv().is_ok_and(|m| matches!(m.msg, Msg::RequestKeyframe))
-        };
-        assert!(request(stream, 0));
-        assert!(!request(stream, 499));
-        assert!(request(stream, 500));
-        stream.connection += 1;
-        assert!(request(stream, 501));
-        stream.monitor += 1;
-        assert!(request(stream, 502));
-        stream.format = Some(((1920, 1080), Default::default()));
-        assert!(request(stream, 503));
-        assert!(!request(stream, 504));
-    }
-
-    #[test]
-    fn same_format_host_reopen_allows_one_immediate_keyframe_request() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let t = Instant::now();
-        let ctrl = CtrlTx::new(tx, t);
-        let readers = PauseStatus::default();
-        let old = readers.begin_reader();
-        let reader = readers.begin_reader();
-        let stream = KeyframeStream {
-            connection: 1, monitor: 0, format: Some(((1920, 1080), Default::default())),
-        };
-        let mut last = None;
-        let mut request = |ms| {
-            ctrl.request_key(stream, &mut last, t + Duration::from_millis(ms));
-            rx.try_recv().is_ok_and(|m| matches!(m.msg, Msg::RequestKeyframe))
-        };
-
-        assert!(request(0));
-        control::reset_key_on_stream_info(&ctrl, &readers, old);
-        assert!(!request(1)); // A replaced reader must not reset this stream.
-        control::reset_key_on_stream_info(&ctrl, &readers, reader);
-        assert!(request(1)); // Same connection, monitor, format and timestamp.
-        assert!(!request(500));
-        assert!(request(501));
-    }
-
-    #[test]
-    fn plain_quality_is_unstamped_and_resets_shared_keyframe_cooldown() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let t = Instant::now();
-        let ctrl = CtrlTx::new(tx, t);
-        let toolbar = ctrl.clone();
-        let stream = KeyframeStream { connection: 1, monitor: 0, format: None };
-        let mut last = None;
-        ctrl.request_key(stream, &mut last, t);
-        assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
-        ctrl.request_key(stream, &mut last, t);
-        assert!(rx.try_recv().is_err());
-
-        toolbar.send_plain(Msg::Quality(Default::default())).unwrap();
-        let quality = rx.try_recv().unwrap();
-        assert!(matches!(quality.msg, Msg::Quality(_)));
-        assert_eq!(quality.tick_ms, None);
-        ctrl.request_key(stream, &mut last, t);
-        assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
-        ctrl.request_key(stream, &mut last, t + Duration::from_millis(499));
-        assert!(rx.try_recv().is_err());
-        ctrl.request_key(stream, &mut last, t + Duration::from_millis(500));
-        assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
-    }
-
-    #[test]
-    fn explicit_monitor_and_quality_switch_reset_keyframe_cooldown_across_ctrl_clones() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let t = Instant::now();
-        let ctrl = CtrlTx::new(tx, t);
-        let ui = ctrl.clone();
-        let stream = KeyframeStream { connection: 1, monitor: 0, format: None };
-        let mut last = None;
-        ctrl.request_key(stream, &mut last, t);
-        assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
-        for change in [Msg::SelectMonitor { index: 1 }, Msg::Quality(Default::default())] {
-            ui.send(change).unwrap();
-            let _changed = rx.try_recv().unwrap();
-            ctrl.request_key(stream, &mut last, t);
-            assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
-            ctrl.request_key(stream, &mut last, t);
-            assert!(rx.try_recv().is_err());
-        }
-        // A renderer starting a new epoch also explicitly clears its own timestamp.
-        last = None;
-        ctrl.request_key(stream, &mut last, t);
-        assert!(matches!(rx.try_recv().unwrap().msg, Msg::RequestKeyframe));
-    }
 
     #[test]
     fn scroll_inversion_is_live_shared_stamped_and_wheel_only() {

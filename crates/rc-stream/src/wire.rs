@@ -13,18 +13,13 @@
 //! - Report (receiver -> sender, every 100 ms): shard and frame counts for frames
 //!   the receiver has finished with since the last report, and the longest run
 //!   of consecutive shards missing from any one of them.
-//! - Probe (sender -> receiver): type, probe number, then padding (see `probe`).
-//! - Probe result (receiver -> sender): type, probe number, bytes received
-//!   after the probe's first datagram up to its last one, and the time between
-//!   them in microseconds.
+//!   The same report includes path-scoped cumulative unique shard bytes and usable on-time frames.
 
 pub const T_SHARD: u8 = 0x10;
 pub const T_ACK: u8 = 0x11;
 pub const T_REPORT: u8 = 0x12;
 pub const T_AUDIO: u8 = 0x13;
 pub const T_AUDIO_PCM24: u8 = 0x14;
-pub const T_PROBE: u8 = 0x15;
-pub const T_PROBE_RESULT: u8 = 0x16;
 pub const T_RESEND: u8 = 0x17;
 pub const T_SHARD_RESENT: u8 = 0x18;
 /// Opus audio datagram carrying primary + 1–2 historical redundant copies (RED).
@@ -33,12 +28,9 @@ pub const T_AUDIO_RED: u8 = 0x19;
 /// Most shard indexes one resend request names.
 pub const RESEND_MAX: usize = 256;
 
-pub const PROBE_HDR: usize = 3;
-pub const PROBE_RESULT_LEN: usize = 1 + 2 + 4 + 4;
-
 pub const SHARD_HDR: usize = 1 + 4 + 2 + 2 + 2 + 4;
 pub const ACK_LEN: usize = 10;
-pub const REPORT_LEN: usize = 1 + 4 + 4 + 2 + 2 + 2 + 1;
+pub const REPORT_LEN: usize = 16 + 8 + 8 + 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShardHeader {
@@ -169,6 +161,12 @@ pub struct Report {
     pub frames_failed: u16,
     /// Longest run of consecutive shards missing from one frame.
     pub max_run: u8,
+    /// Unique accepted shard datagram bytes (including parity, padding and headers) in this epoch.
+    pub rx_bytes: u64,
+    /// Frames confirmed usable by their playout deadline in this epoch, not just assembled.
+    pub valid_frames: u64,
+    /// Subset of `valid_frames` that needed parity or selective retransmission.
+    pub repaired_on_time: u64,
 }
 
 impl Report {
@@ -181,11 +179,14 @@ impl Report {
         v.extend_from_slice(&self.frames_recovered.to_be_bytes());
         v.extend_from_slice(&self.frames_failed.to_be_bytes());
         v.push(self.max_run);
+        v.extend_from_slice(&self.rx_bytes.to_be_bytes());
+        v.extend_from_slice(&self.valid_frames.to_be_bytes());
+        v.extend_from_slice(&self.repaired_on_time.to_be_bytes());
         v
     }
 
     pub fn parse(b: &[u8]) -> Option<Report> {
-        if b.len() < REPORT_LEN || b[0] != T_REPORT {
+        if b.len() != REPORT_LEN || b[0] != T_REPORT {
             return None;
         }
         Some(Report {
@@ -195,6 +196,9 @@ impl Report {
             frames_recovered: u16::from_be_bytes(b[11..13].try_into().ok()?),
             frames_failed: u16::from_be_bytes(b[13..15].try_into().ok()?),
             max_run: b[15],
+            rx_bytes: u64::from_be_bytes(b[16..24].try_into().ok()?),
+            valid_frames: u64::from_be_bytes(b[24..32].try_into().ok()?),
+            repaired_on_time: u64::from_be_bytes(b[32..40].try_into().ok()?),
         })
     }
 
@@ -207,60 +211,12 @@ impl Report {
     }
 }
 
-/// A probe datagram of `len` bytes (at least `PROBE_HDR`).
-pub fn probe_datagram(id: u16, len: usize) -> Vec<u8> {
-    let mut v = vec![0u8; len.max(PROBE_HDR)];
-    v[0] = T_PROBE;
-    v[1..3].copy_from_slice(&id.to_be_bytes());
-    v
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProbeResult {
-    pub id: u16,
-    pub bytes: u32,
-    pub span_us: u32,
-}
-
-impl ProbeResult {
-    pub fn encode(&self) -> [u8; PROBE_RESULT_LEN] {
-        let mut out = [0u8; PROBE_RESULT_LEN];
-        out[0] = T_PROBE_RESULT;
-        out[1..3].copy_from_slice(&self.id.to_be_bytes());
-        out[3..7].copy_from_slice(&self.bytes.to_be_bytes());
-        out[7..11].copy_from_slice(&self.span_us.to_be_bytes());
-        out
-    }
-
-    pub fn parse(b: &[u8]) -> Option<ProbeResult> {
-        if b.len() < PROBE_RESULT_LEN || b[0] != T_PROBE_RESULT {
-            return None;
-        }
-        Some(ProbeResult {
-            id: u16::from_be_bytes(b[1..3].try_into().ok()?),
-            bytes: u32::from_be_bytes(b[3..7].try_into().ok()?),
-            span_us: u32::from_be_bytes(b[7..11].try_into().ok()?),
-        })
-    }
-
-    /// Bits per second received while the probe arrived.
-    pub fn bps(&self) -> f64 {
-        self.bytes as f64 * 8.0 / (self.span_us.max(1) as f64 / 1e6)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn round_trips() {
-        let p = ProbeResult { id: 3, bytes: 100_000, span_us: 200_000 };
-        assert_eq!(ProbeResult::parse(&p.encode()), Some(p));
-        assert_eq!(p.bps(), 4e6);
-        let d = probe_datagram(7, 1200);
-        assert_eq!((d.len(), d[0], u16::from_be_bytes([d[1], d[2]])), (1200, T_PROBE, 7));
-
         let h = ShardHeader { frame: 7, index: 3, data: 30, parity: 6, frame_len: 41_666 };
         let mut v = Vec::new();
         h.write(&mut v);
@@ -283,8 +239,14 @@ mod tests {
         let again = resent_shard(&s);
         assert_eq!((again[0], ShardHeader::parse(&again)), (T_SHARD_RESENT, Some((h, &[1u8, 2][..]))));
 
-        let r = Report { shards_expected: 100, shards_received: 90, frames_ok: 2, frames_recovered: 1, frames_failed: 0, max_run: 4 };
-        assert_eq!(Report::parse(&r.encode()), Some(r));
+        let r = Report { shards_expected: 100, shards_received: 90, frames_ok: 2, frames_recovered: 1, frames_failed: 0, max_run: 4,
+            rx_bytes: (1 << 40) + 17, valid_frames: (1 << 32) + 3, repaired_on_time: 5 };
+        let encoded = r.encode();
+        assert_eq!(&encoded[16..], &[
+            0, 0, 1, 0, 0, 0, 0, 17, 0, 0, 0, 1, 0, 0, 0, 3,
+            0, 0, 0, 0, 0, 0, 0, 5,
+        ]);
+        assert_eq!(Report::parse(&encoded), Some(r));
         assert!((r.shard_loss() - 0.1).abs() < 1e-9);
     }
 
@@ -314,6 +276,9 @@ mod tests {
 
         let r = Report { shards_expected: 10, ..Default::default() }.encode();
         assert_eq!(r.len(), REPORT_LEN);
-        assert!(Report::parse(&r[..REPORT_LEN - 1]).is_none());
+        assert!((0..REPORT_LEN).all(|n| Report::parse(&r[..n]).is_none()));
+        let mut wrong = r.clone();
+        wrong[0] = T_ACK;
+        assert!(Report::parse(&wrong).is_none());
     }
 }

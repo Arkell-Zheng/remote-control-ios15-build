@@ -9,12 +9,16 @@ pub(crate) use backend::OutboundEndpoint;
 #[cfg(windows)]
 pub(crate) mod handoff;
 #[cfg_attr(target_os = "macos", path = "../mac/lobby_host.rs")]
+#[cfg_attr(target_os = "linux", path = "../linux/lobby_host.rs")]
 mod host;
 mod qr;
 #[cfg_attr(target_os = "macos", path = "../mac/lobby_tray.rs")]
+#[cfg_attr(target_os = "linux", path = "../linux/lobby_tray.rs")]
 mod tray;
 #[cfg(target_os = "macos")]
-pub(crate) use tray::{ViewerSocket, clear_hosting_indicator, profile_id, set_hosting_indicator};
+pub(crate) use tray::{ViewerSocket, clear_hosting_indicator, set_hosting_indicator};
+#[cfg(any(target_os = "macos", all(unix, test)))]
+pub(crate) use tray::profile_id;
 mod ui;
 
 use std::path::PathBuf;
@@ -170,7 +174,7 @@ fn leave_own_console(log: &std::path::Path) -> bool {
     crate::service::redirect_to(log).is_ok()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 /// One lobby per data directory. Keep the returned file locked until shutdown;
 /// a second launch asks only that directory's tray to show its window unless
 /// started with `--hidden` (e.g. LaunchAgent bootstrap while already in tray).
@@ -201,7 +205,7 @@ pub(crate) fn is_running_instance_locked() -> bool {
         .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn lobby_lock_excludes_other_keys_only_in_the_same_directory() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("rc-lobby-lock-{}", std::process::id()));
@@ -248,7 +252,7 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     if !first_lobby(&key) {
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     let Some(_lobby_lock) = first_lobby(&key, a.hidden)? else { return Ok(()) };
     #[cfg(windows)]
     if leave_own_console(&log) {
@@ -281,15 +285,20 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         crate::macsys::log_host_permissions();
         crate::power::stay_awake_on_mains();
     }
+    #[cfg(win_mac_desktop)]
     let deploy_outcome = if !backend::PREVIEW {
         crate::deploy::maybe_apply_adjacent_deploy_toml(&key)
     } else {
         None
     };
+    #[cfg(win_mac_desktop)]
     let hidden = a.hidden || deploy_outcome.as_ref().is_some_and(|o| !o.open_lobby);
+    #[cfg(not(win_mac_desktop))]
+    let hidden = a.hidden;
     crate::goaway::install(false);
     let view_args = a.view_args.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
     let b = backend::Backend::start(key.clone(), view_args, !a.no_lan, !hidden, a.own_node)?;
+    #[cfg(win_mac_desktop)]
     if let Some(receipt) = deploy_outcome.and_then(|o| o.after_elevation) {
         b.service_after_deploy(receipt);
     }

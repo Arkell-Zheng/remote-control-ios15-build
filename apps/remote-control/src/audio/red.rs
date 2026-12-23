@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use rc_stream::wire::{T_AUDIO, T_AUDIO_RED};
 
+#[cfg(test)]
 pub use rc_audio::decode_audio_datagram;
 
 /// Maximum total datagram size (in bytes) when attaching redundant audio copies.

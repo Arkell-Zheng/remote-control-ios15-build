@@ -150,7 +150,7 @@ async fn privacy_blocking(sh: &Arc<Shared>, token: &HostingToken, job: impl FnOn
 
 #[cfg(feature = "desktop")]
 /// A desktop session request: who it is (its proof), whether it may, then the session.
-pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floor) {
+pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     let remote = conn.remote_id();
     let streams = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await;
     let Ok(Ok((mut send, mut recv))) = streams else {
@@ -245,7 +245,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     }
     #[cfg(linux_desktop)]
     let r = host::session(
-        conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept, lock_control, floor,
+        conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept, lock_control,
     ).await;
     #[cfg(win_mac_desktop)]
     let r = host::session(
@@ -260,7 +260,6 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         sh.vdisplay.clone(),
         sh.privacy.clone(),
         allow_privacy,
-        floor,
         #[cfg(windows)] startup,
     )
     .await;

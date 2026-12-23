@@ -253,7 +253,7 @@ fn draw_footer_caption(rgba: &mut [u8], w: usize, qr_h: usize, foot_h: usize, ca
 }
 
 /// macOS: the same caption with CoreText (PingFang, `#5c6170`).
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn draw_footer_caption(rgba: &mut [u8], w: usize, qr_h: usize, foot_h: usize, caption: &str) {
     let start = qr_h * w * 4;
     let Some(band) = rgba.get_mut(start..start + foot_h * w * 4) else { return };
@@ -261,6 +261,15 @@ fn draw_footer_caption(rgba: &mut [u8], w: usize, qr_h: usize, foot_h: usize, ca
         px.copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
     }
     crate::macsys::draw_text_line(band, w, foot_h, 8, caption, 20.0, true, (0x5c, 0x61, 0x70));
+}
+
+#[cfg(target_os = "linux")]
+fn draw_footer_caption(rgba: &mut [u8], w: usize, qr_h: usize, foot_h: usize, _caption: &str) {
+    let start = qr_h * w * 4;
+    let Some(band) = rgba.get_mut(start..start + foot_h * w * 4) else { return };
+    for px in band.chunks_exact_mut(4) {
+        px.copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
 }
 
 // =========================================================================

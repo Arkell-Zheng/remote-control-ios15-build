@@ -970,9 +970,8 @@ fn stream(
         }
         let since_new = last_new_frame.elapsed();
         let slot = due.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
-        // SCK frame/stop and controller notifications now share this wait. Some
-        // writers (e.g. RequestKeyframe) set only an atomic: bound the fallback
-        // by the next source/permission check, rather than polling at 20 Hz.
+        // SCK frame/stop and controller notifications (including NeedKey) share
+        // this wait; bound the fallback by the next source/permission check.
         let maintenance = SOURCE_CHECK.saturating_sub(checked.elapsed());
         let wait = if pending.is_none() { maintenance }
             else { capture_wait(true, false, since_new, slot).min(maintenance) };
@@ -1004,7 +1003,7 @@ fn stream(
         if due.is_some_and(|d| Instant::now() < d) {
             continue;
         }
-        let Plan::Encode { chosen, normal } = tx.plan(enc.bitrate) else {
+        let Plan::Encode { chosen } = tx.plan() else {
             due = Some(pace.next(due, Instant::now()));
             continue;
         };
@@ -1075,7 +1074,7 @@ fn stream(
             || crate::privacy::cover_gen() != cover_gen { return Ok(Next::Capture); }
         sh.recovery().check(Instant::now())?;
         let Some(outcome) = source.submit(sh, generation, *rect, ||
-            tx.submit(generation, hdr, &e.data, normal, budget, host_us, encode_us))
+            tx.submit(generation, hdr, &e.data, budget, host_us, encode_us))
         else { return Ok(Next::Capture); };
         let Some(f) = sh.recovery().submitted(outcome) else {
             if !sent_info { sh.want_key.store(true, Ordering::Relaxed); }

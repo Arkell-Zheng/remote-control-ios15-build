@@ -185,23 +185,23 @@ fn show(carry: &mut Vec<u8>, b: &[u8]) {
     let _ = o.flush();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(unix, feature = "desktop"))]
 /// The device of this session window, for its 【终端】 button.
 static SESSION: std::sync::Mutex<Option<(iroh::EndpointId, String)>> = std::sync::Mutex::new(None);
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn set_session(id: iroh::EndpointId, name: &str) {
     #[cfg(windows)]
     let _ = crate::view::local().terminal.set((id, name.to_string()));
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     { *SESSION.lock().unwrap() = Some((id, name.to_string())); }
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn open_for_session() {
     #[cfg(windows)]
     let session = crate::view::local().terminal.get().cloned();
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     let session = SESSION.lock().unwrap().clone();
     if let Some((id, name)) = session
         && let Err(e) = open_window(id, &name)
@@ -274,6 +274,38 @@ pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     Ok(())
+}
+
+/// Linux: open a terminal emulator running `remote-control shell <id>`.
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
+    use std::process::Stdio;
+    let exe = crate::install::live_exe()?;
+    let id = id.to_string();
+    let exe_str = exe.to_string_lossy().into_owned();
+    let candidates: &[(&str, &[&str])] = &[
+        ("x-terminal-emulator", &["-e"]),
+        ("gnome-terminal", &["--"]),
+        ("konsole", &["-e"]),
+        ("xfce4-terminal", &["-x"]),
+        ("kitty", &["--"]),
+        ("alacritty", &["-e"]),
+        ("xterm", &["-e"]),
+    ];
+    for &(term, flag) in candidates {
+        if std::process::Command::new(term)
+            .args(flag)
+            .args([&exe_str, "shell", &id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("{}", tr("未找到可用的终端程序", "No supported terminal emulator found"))
 }
 
 fn clean_title(s: &str) -> String {

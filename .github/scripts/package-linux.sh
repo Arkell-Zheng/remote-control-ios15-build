@@ -71,8 +71,8 @@ case "$kind" in
         grep -Eq '^[[:space:]]+lobby[[:space:]]' <<<"$help" &&
         grep -Eq '^[[:space:]]+view[[:space:]]' <<<"$help" ||
             { echo 'Expected the Linux desktop command set' >&2; exit 1; }
-        depends+=', libpulse0, libavcodec61 | libavcodec-extra61 | libavcodec60 | libavcodec-extra60 | libavcodec59 | libavcodec-extra59 | libavcodec58 | libavcodec-extra58'
-        depends+=', libavutil59 | libavutil58 | libavutil57 | libavutil56, libswscale8 | libswscale7 | libswscale6 | libswscale5'
+        depends+=', libpulse0, libavcodec62 | libavcodec-extra62 | libavcodec61 | libavcodec-extra61 | libavcodec60 | libavcodec-extra60 | libavcodec59 | libavcodec-extra59 | libavcodec58 | libavcodec-extra58'
+        depends+=', libavutil60 | libavutil59 | libavutil58 | libavutil57 | libavutil56, libswscale9 | libswscale8 | libswscale7 | libswscale6 | libswscale5'
         depends+=', libx11-6, libxext6, libxkbcommon0, libxkbcommon-x11-0, libxcb-xkb1, libegl1'
         recommends='libwayland-client0, libgl1, libvulkan1, mesa-vulkan-drivers, xdg-desktop-portal, zenity'
         pipewire='libpipewire-0.3-0t64 | libpipewire-0.3-0'

@@ -175,7 +175,7 @@ impl Shared {
     /// distinct saved routes and the peer's advertised public fallback.
     pub(super) fn session_plan(&self, st: &St, id: &EndpointId) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let (addrs, relays)=self.session_base_plan(st,id);
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         let addrs = {
             let mut addrs=addrs;
             if !is_lan_temp(st,id) && let Some(a)=self.easytier.candidate(*id) && !addrs.contains(&a) { addrs.push(a); }
@@ -193,7 +193,7 @@ impl Shared {
         let live = peer.and_then(|p| p.conn.as_ref())
             .filter(|c| c.close_reason().is_none()).and_then(net::direct_addr);
         let lan = peer.and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         let live = live.filter(|a| !a.ip().to_canonical().is_loopback());
         if live.is_some() || lan.is_some() {
             addrs = net::merge_live_addrs(live, lan, &addrs);
@@ -300,7 +300,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 return;
             }
             let (addrs, relays) = sh.dial_plan(&st, &id, round);
-            #[cfg(win_mac_desktop)]
+            #[cfg(feature = "desktop")]
             let addrs = { let mut ips = addrs; if !is_lan_temp(&st,&id) && let Some(a)=sh.easytier.candidate(id) && !ips.contains(&a) { ips.push(a); } ips };
             let lan_fallback = if relays.is_empty() {
                 st.peers
@@ -741,10 +741,9 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
         let ep = ep.clone();
         tokio::spawn(async move {
             let from = sh.incoming_from(&incoming.remote_addr());
-            let floor = crate::cc::Floor::new();
             let server_cfg = ep
                 .create_server_config_builder(net::node_protocols())
-                .set_transport_config(net::meet_transport_config_with_floor(floor.clone()))
+                .set_transport_config(net::meet_transport_config())
                 .build();
             let accepting = match incoming.accept_with(Arc::new(server_cfg)) {
                 Ok(a) => a,
@@ -758,7 +757,7 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
                 serve_meet(sh, conn).await;
             } else if conn.alpn() == proto::ALPN {
                 #[cfg(feature = "desktop")]
-                super::hosting::serve_desktop(sh, conn, floor).await;
+                super::hosting::serve_desktop(sh, conn).await;
                 #[cfg(not(feature = "desktop"))]
                 conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"headless host");
             } else if conn.alpn() == term::ALPN {

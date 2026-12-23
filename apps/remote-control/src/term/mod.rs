@@ -39,7 +39,7 @@ pub use protocol::{
     TIMEOUT,
 };
 pub use shell::shell;
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub use shell::{open_for_session, open_window, set_session};
 
 #[cfg(test)]

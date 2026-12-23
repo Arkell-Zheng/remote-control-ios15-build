@@ -251,12 +251,14 @@ impl Clients {
         endpoint_id: EndpointId,
         connection_id: ConnectionId,
         publish: impl FnOnce(),
-    ) {
+    ) -> bool {
         if let Some(state) = self.0.clients.get(&endpoint_id)
             && state.active.as_ref().is_some_and(|c| c.connection_id() == connection_id)
         {
             publish();
+            return true;
         }
+        false
     }
 
     /// Records that `src` has forwarded data to `dst` (for `EndpointGone` notifications).

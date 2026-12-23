@@ -71,7 +71,6 @@ pub(super) fn parse_dial_reply(reply: &str) -> Option<DialPlan> {
 pub(super) struct Link {
     id: EndpointId,
     secret: Option<SecretKey>,
-    pacing: f64,
     primary: Vec<RelayUrl>,
     #[cfg(windows)]
     source: Option<crate::lobby::ViewerSource>,
@@ -115,7 +114,6 @@ impl Link {
             None => primary_snapshot(&a.key.clone().unwrap_or_else(net::default_key_path))?,
         };
         Ok(Link {
-            pacing: a.floor_pacing,
             primary,
             #[cfg(windows)] source: None,
             #[cfg(windows)] confirmed: false,
@@ -171,12 +169,12 @@ impl Link {
         self.relays.public = allow_public;
 
         // A previous plugin generation's local port is never a fallback.
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         self.addrs.retain(|a| !a.ip().to_canonical().is_loopback());
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         let (ephemeral, ordinary): (Vec<_>, Vec<_>) = plan.addrs.into_iter()
             .partition(|a| a.ip().to_canonical().is_loopback());
-        #[cfg(not(win_mac_desktop))]
+        #[cfg(not(feature = "desktop"))]
         let (ephemeral, ordinary) = (Vec::<SocketAddr>::new(), plan.addrs);
         if !ordinary.is_empty() {
             let max_addrs = 8usize.max(ordinary.len());
@@ -235,17 +233,18 @@ impl Link {
     /// always finds the direct paths and one without never does, so another
     /// 线路 is another endpoint.
     async fn open(&mut self, relay_only: bool) -> Result<crate::lobby::OutboundEndpoint> {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut policy = self.endpoint_relays(relay_only);
         #[cfg(windows)]
         if let Some(source) = &self.source {
             policy.token = None;
             policy.theirs.retain(|url| net::public_index(url).is_none());
-            let endpoint = source.open(policy, self.primary.clone(), relay_only, self.pacing, self.confirmed).await?;
+            let endpoint = source.open(policy, self.primary.clone(), relay_only, self.confirmed).await?;
             self.relays.token = Some(endpoint.proof.clone());
             return Ok(endpoint);
         }
         let key = self.secret.as_ref().expect("standalone viewer owns its key").clone();
-        let endpoint = net::viewer_endpoint(key, &policy, !relay_only, Some(self.pacing), Some(self.primary.clone())).await?;
+        let endpoint = net::viewer_endpoint(key, &policy, !relay_only, Some(self.primary.clone())).await?;
         Ok(crate::lobby::OutboundEndpoint { endpoint, proof: self.proof(), borrowed: false, reused: false })
     }
 
@@ -648,6 +647,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         let connected_at = Instant::now();
         let dial_ms = connected_at.duration_since(dial_start).as_millis() as u64;
         let (init_path, _, init_rtt_ms) = net::selected_path(&conn);
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut initial_dial = InitialDial {
             dial_at: dial_start, capability_wait: Duration::ZERO, warm_ep: lease.reused,
             t_start,
@@ -696,9 +696,13 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             } else {
                 crate::proto::CAN_PRIVATE_POPOUT | if a.view_only { 0 } else { crate::proto::CAN_VDISPLAY_MEMORY }
             };
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let caps = caps & !(crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS
-            | crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT | crate::proto::CAN_VDISPLAY_MEMORY);
+        // On Linux, lock-key sync is only available on native X11 with XKB.
+        #[cfg(target_os = "linux")]
+        let caps = if crate::x11::viewer_lock_keys_supported() != 0 {
+            caps
+        } else {
+            caps & !crate::proto::CAN_LOCK_KEYS
+        };
         let (_, mut initial_caps) = watch::channel(caps);
         let hello = desktop_hello(&mut initial_caps, link.proof(), hello_quality, hello_display, restore);
         let first_stream = rt.block_on(while_open(Some(&conn), super::session::send_hello(&conn, hello, primary)))?;
@@ -854,27 +858,6 @@ fn parse_live_lan(reply: &str) -> Option<SocketAddr> {
     (addr.port() != 0).then_some(addr)
 }
 
-/// Returns `(sent, lost, rtt)` for the currently selected physical on-link IP
-/// path, if any.
-fn selected_physical_stats(conn: &Connection) -> Option<(SocketAddr, u64, u64, Duration)> {
-    for p in conn.paths().iter() {
-        if !p.is_selected() {
-            continue;
-        }
-        let iroh::TransportAddr::Ip(sa) = p.remote_addr() else {
-            return None;
-        };
-        if !rc_net::select::is_physical_on_link(*sa) {
-            return None;
-        }
-        let s = p.stats();
-        let sent = s.sent_packets.saturating_sub(s.sent_plpmtud_probes);
-        let lost = s.lost_packets.saturating_sub(s.lost_plpmtud_probes);
-        return Some((*sa, sent, lost, s.rtt));
-    }
-    None
-}
-
 async fn local_node_reply_or_closed(conn: &Connection, cmd: String) -> Option<String> {
     tokio::select! {
         biased;
@@ -883,83 +866,35 @@ async fn local_node_reply_or_closed(conn: &Connection, cmd: String) -> Option<St
     }
 }
 
-/// Seamless physical-LAN hot migration and degraded-LAN fallback for an active
-/// lobby Viewer session:
-/// - While off physical LAN (overlay/WAN/relay), asks the local node for a fresh
-///   verified physical LAN address and probes it via QUIC multipath (`try_direct_addr`).
-/// - While on physical LAN, keeps monitoring at low cadence (so remote LAN loss or
-///   fallback to relay is noticed promptly) and, if the physical LAN path degrades
-///   (sustained loss >= 15% or RTT >= 40 ms), re-probes the previous or saved
-///   non-physical direct/overlay address so `Prefer` can fall back cleanly.
+/// Pure candidate discovery for an active lobby Viewer session:
+/// asks the local node for a fresh verified physical LAN address and probes it
+/// via QUIC multipath (`try_direct_addr`) while keeping egress classification
+/// fresh on local address changes.
 pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
     use iroh::Watcher;
     const POLL_INTERVAL: Duration = Duration::from_secs(10);
     const PROBE_COOLDOWN: Duration = Duration::from_secs(60);
-    const DEGRADED_MIN_PACKETS: u64 = 20;
-    const DEGRADED_LOSS_RATIO: f64 = 0.15;
-    const DEGRADED_RTT: Duration = Duration::from_millis(40);
 
     let id = conn.remote_id();
     let mut addr_watch = ep.watch_addr();
     let mut net_gen: u64 = 0;
     let mut last_lan_probe: Option<(SocketAddr, u64, std::time::Instant)> = None;
-    let mut last_alt_probe: Option<(SocketAddr, u64, std::time::Instant)> = None;
-    let mut last_alt_direct: Option<SocketAddr> = None;
-    let mut prev_phys: Option<(SocketAddr, u64, u64)> = None;
 
     loop {
         if conn.close_reason().is_some() {
             return;
         }
-        if let Some((phys_addr, sent, lost, rtt)) = selected_physical_stats(&conn) {
-            let degraded = match prev_phys {
-                Some((prev_addr, prev_sent, prev_lost)) if prev_addr == phys_addr => {
-                    let d_sent = sent.saturating_sub(prev_sent);
-                    let d_lost = lost.saturating_sub(prev_lost).min(d_sent);
-                    let high_loss = d_sent >= DEGRADED_MIN_PACKETS
-                        && (d_lost as f64 / d_sent as f64) >= DEGRADED_LOSS_RATIO;
-                    high_loss || rtt >= DEGRADED_RTT
-                }
-                _ => rtt >= DEGRADED_RTT,
-            };
-            prev_phys = Some((phys_addr, sent, lost));
-            if degraded {
-                let alt = match last_alt_direct.filter(|a| *a != phys_addr) {
-                    Some(a) => Some(a),
-                    None => local_node_reply_or_closed(&conn, format!("dial-live-alt\t{id}"))
-                        .await
-                        .and_then(|r| parse_live_lan(&r))
-                        .filter(|a| *a != phys_addr && !rc_net::select::is_physical_on_link(*a)),
-                };
-                if let Some(alt_addr) = alt {
-                    let cooled_down = last_alt_probe.is_none_or(|(prev_addr, prev_gen, at)| {
-                        prev_addr != alt_addr || prev_gen != net_gen || at.elapsed() >= PROBE_COOLDOWN
-                    });
-                    if cooled_down && conn.close_reason().is_none() {
-                        last_alt_probe = Some((alt_addr, net_gen, std::time::Instant::now()));
-                        ep.try_direct_addr(id, alt_addr);
-                    }
-                }
-            }
-        } else {
-            prev_phys = None;
-            if let Some(cur) = net::direct_addr(&conn)
-                && !rc_net::select::is_physical_on_link(cur)
-            {
-                last_alt_direct = Some(cur);
-            }
-            if let Some(reply) = local_node_reply_or_closed(&conn, format!("dial-live-lan\t{id}")).await
-                && let Some(lan) = parse_live_lan(&reply)
-                && rc_net::select::is_physical_on_link(lan)
-                && net::direct_addr(&conn) != Some(lan)
-            {
-                let cooled_down = last_lan_probe.is_none_or(|(prev_addr, prev_gen, at)| {
-                    prev_addr != lan || prev_gen != net_gen || at.elapsed() >= PROBE_COOLDOWN
-                });
-                if cooled_down && conn.close_reason().is_none() {
-                    last_lan_probe = Some((lan, net_gen, std::time::Instant::now()));
-                    ep.try_direct_addr(id, lan);
-                }
+        if let Some(reply) = local_node_reply_or_closed(&conn, format!("dial-live-lan\t{id}")).await
+            && let Some(lan) = parse_live_lan(&reply)
+            && rc_net::select::is_physical_on_link(lan)
+            && net::direct_addr(&conn) != Some(lan)
+        {
+            let cooled_down = last_lan_probe.is_none_or(|(prev_addr, prev_gen, at)| {
+                prev_addr != lan || prev_gen != net_gen || at.elapsed() >= PROBE_COOLDOWN
+            });
+            if cooled_down && conn.close_reason().is_none() {
+                last_lan_probe = Some((lan, net_gen, std::time::Instant::now()));
+                ep.try_direct_addr(id, lan);
             }
         }
         tokio::select! {
@@ -1067,7 +1002,7 @@ mod tests {
         assert_eq!(link.relays.theirs, link.via);
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     #[test]
     fn easytier_fresh_and_stale_local_ports_never_evict_an_existing_vpn() {
         let mut link = cli_link(&["--proof-stdin"]);
@@ -1112,7 +1047,7 @@ mod tests {
         let peer_id = SecretKey::from_bytes(&[9; 32]).public();
         let mut link = Link {
             id: peer_id,
-            secret: Some(secret.clone()), pacing: 4.0, primary: Vec::new(),
+            secret: Some(secret.clone()), primary: Vec::new(),
             #[cfg(windows)] source: None, #[cfg(windows)] confirmed: false,
             relays: net::Relays { own: vec![], public: false, theirs: vec![r1.clone()], token: Some("proof".into()), keep: false },
             addrs: vec![a_old],
@@ -1138,7 +1073,7 @@ mod tests {
 
         // 2) relay_only=true excludes direct IPs & public relays and honors primary().
         let mut link_ro = Link {
-            id: peer_id, secret: Some(secret), pacing: 4.0, primary: Vec::new(),
+            id: peer_id, secret: Some(secret), primary: Vec::new(),
             #[cfg(windows)] source: None, #[cfg(windows)] confirmed: false,
             relays: net::Relays { own: vec![], public: true, theirs: vec![r1.clone()], token: Some("proof".into()), keep: false },
             addrs: vec![a_old],

@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(win_mac_desktop)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InstallPhase {
     Unavailable,
@@ -11,7 +10,6 @@ enum InstallPhase {
     Installed,
 }
 
-#[cfg(win_mac_desktop)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PreviewSim {
     NotInstalled,
@@ -20,7 +18,6 @@ enum PreviewSim {
     Removing(Instant),
 }
 
-#[cfg(win_mac_desktop)]
 impl PreviewSim {
     /// 预览模式本地推进「未安装 → 安装中 → 已安装 → 卸载中 → 未安装」动效状态。
     fn step<'a>(
@@ -55,14 +52,14 @@ impl PreviewSim {
     }
 }
 
-#[cfg(win_mac_desktop)]
 const EASYTIER_PLUGIN_REPO_URL: &str = "https://github.com/Peteroooooooo/rc-easytier-plugin";
+#[cfg(target_os = "linux")]
+const BLUR_MY_SHELL_REPO_URL: &str = "https://github.com/aunetx/blur-my-shell";
 #[cfg(windows)]
 const SUDOVDA_REPO_URL: &str = "https://github.com/SudoMaker/SudoVDA";
 #[cfg(windows)]
 const VIGEMBUS_REPO_URL: &str = crate::gamepad::VIGEMBUS_REPO_URL;
 
-#[cfg(win_mac_desktop)]
 pub(super) struct RoomEditor {
     id: iroh::EndpointId,
     service: bool,
@@ -79,7 +76,6 @@ pub(super) struct RoomEditor {
     preview: PreviewSim,
 }
 
-#[cfg(win_mac_desktop)]
 impl RoomEditor {
     pub(super) fn clear_qr(&mut self) {
         self.qr = None;
@@ -208,6 +204,7 @@ fn builtin_vdisplay_settings_has_only_readonly_native_status_rows() {
     }
 }
 
+#[cfg(win_mac_desktop)]
 pub(super) struct VdispUi {
     pub(super) expanded: bool,
     info_open: bool,
@@ -219,6 +216,7 @@ pub(super) struct VdispUi {
     form_init: bool,
 }
 
+#[cfg(win_mac_desktop)]
 impl Default for VdispUi {
     fn default() -> Self {
         Self {
@@ -234,6 +232,7 @@ impl Default for VdispUi {
     }
 }
 
+#[cfg(windows)]
 #[derive(Default)]
 pub(super) struct GamepadUi {
     expanded: bool,
@@ -266,6 +265,235 @@ impl Default for AutoUnlockUi {
             is_pin: true,
             auto: true,
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlurMyShellBusy {
+    Installing,
+    Enabling,
+    Disabling,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct BlurMyShellShared {
+    status: Option<host::compositor_blur::BlurMyShellStatus>,
+    probing: bool,
+    busy: Option<BlurMyShellBusy>,
+    generation: u64,
+    toast: Option<(Tone, String)>,
+    last_probe: Option<Instant>,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct BlurMyShellUi {
+    shared: Arc<Mutex<BlurMyShellShared>>,
+    expanded: bool,
+    info_open: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl BlurMyShellUi {
+    pub(super) fn new() -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(BlurMyShellShared::default())),
+            expanded: false,
+            info_open: false,
+        }
+    }
+
+    pub(super) fn needs_prompt(&self) -> bool {
+        host::compositor_blur::needs_gnome_plugin_prompt()
+    }
+
+    pub(super) fn snapshot_for_banner(
+        &self,
+        ctx: &egui::Context,
+    ) -> (Option<host::compositor_blur::BlurMyShellStatus>, Option<BlurMyShellBusy>, Option<(Tone, String)>) {
+        self.ensure_probed(ctx, false);
+        let mut s = self.shared.lock().unwrap();
+        (s.status, s.busy, s.toast.take())
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.last_probe = None;
+        }
+    }
+
+    fn ensure_probed(&self, ctx: &egui::Context, force: bool) {
+        if super::backend::PREVIEW {
+            let mut s = self.shared.lock().unwrap();
+            if s.status.is_none() {
+                s.status = Some(host::compositor_blur::BlurMyShellStatus::NotInstalled);
+            }
+            s.last_probe = Some(Instant::now());
+            return;
+        }
+        let probe_gen = {
+            let mut s = self.shared.lock().unwrap();
+            if s.probing || s.busy.is_some() {
+                return;
+            }
+            if !force && s.last_probe.is_some() {
+                return;
+            }
+            s.probing = true;
+            s.generation
+        };
+        let shared = self.shared.clone();
+        let repaint_ctx = ctx.clone();
+        let res = std::thread::Builder::new().name("bms-probe".into()).spawn(move || {
+            let (status, active) = host::compositor_blur::probe_blur_my_shell_readonly();
+            let mut s = shared.lock().unwrap();
+            s.probing = false;
+            if s.generation == probe_gen && s.busy.is_none() {
+                if host::compositor_blur::needs_gnome_plugin_prompt() {
+                    host::compositor_blur::set_compositor_blur_active(active);
+                }
+                s.status = Some(status);
+                s.last_probe = Some(Instant::now());
+            }
+            drop(s);
+            repaint_ctx.request_repaint();
+        });
+        if res.is_err() {
+            let mut s = self.shared.lock().unwrap();
+            s.probing = false;
+        }
+    }
+
+    pub(super) fn run_action(&self, ctx: &egui::Context, kind: BlurMyShellBusy) {
+        if super::backend::PREVIEW {
+            use host::compositor_blur::BlurMyShellStatus;
+            let mut s = self.shared.lock().unwrap();
+            s.status = Some(match kind {
+                BlurMyShellBusy::Installing | BlurMyShellBusy::Enabling => BlurMyShellStatus::Active,
+                BlurMyShellBusy::Disabling => BlurMyShellStatus::InstalledInactive,
+            });
+            s.last_probe = Some(Instant::now());
+            ctx.request_repaint();
+            return;
+        }
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.busy.is_some() {
+                return;
+            }
+            s.busy = Some(kind);
+            s.generation = s.generation.wrapping_add(1);
+        }
+        ctx.request_repaint();
+        let shared = self.shared.clone();
+        let repaint_ctx = ctx.clone();
+        let res = std::thread::Builder::new().name("bms-action".into()).spawn(move || {
+            use host::compositor_blur::{BlurInstallOutcome, BlurMyShellStatus};
+            let (next_status, toast) = match kind {
+                BlurMyShellBusy::Installing => match host::compositor_blur::install_and_enable_blur_my_shell() {
+                    Ok(BlurInstallOutcome::Installed(BlurMyShellStatus::Active)) => (
+                        Some(BlurMyShellStatus::Active),
+                        Some((
+                            Tone::Ok,
+                            tr("已安装并启用 Blur my Shell 实时毛玻璃", "Installed and enabled Blur my Shell").into(),
+                        )),
+                    ),
+                    Ok(BlurInstallOutcome::Installed(st)) => (
+                        Some(st),
+                        Some((
+                            Tone::Info,
+                            tr("Blur my Shell 已安装，点击「启用」即可生效", "Blur my Shell installed; click Enable to activate").into(),
+                        )),
+                    ),
+                    Ok(BlurInstallOutcome::Cancelled) => (
+                        Some(BlurMyShellStatus::NotInstalled),
+                        Some((Tone::Info, tr("已取消安装 Blur my Shell", "Blur my Shell installation cancelled").into())),
+                    ),
+                    Err(e) => (
+                        Some(host::compositor_blur::probe_blur_my_shell()),
+                        Some((
+                            Tone::Err,
+                            if is_en() {
+                                format!("Install failed: {e:#}")
+                            } else {
+                                format!("安装失败：{e:#}")
+                            },
+                        )),
+                    ),
+                },
+                BlurMyShellBusy::Enabling => match host::compositor_blur::enable_blur_my_shell() {
+                    Ok(st) => {
+                        let msg = if st == BlurMyShellStatus::Active {
+                            (Tone::Ok, tr("已开启实时毛玻璃（Acrylic）", "Live Acrylic blur enabled").into())
+                        } else {
+                            (
+                                Tone::Warn,
+                                tr("已尝试启用扩展，但未检测到应用模糊生效", "Attempted to enable extension, but app blur is still inactive").into(),
+                            )
+                        };
+                        (Some(st), Some(msg))
+                    }
+                    Err(e) => (
+                        Some(host::compositor_blur::probe_blur_my_shell()),
+                        Some((
+                            Tone::Err,
+                            if is_en() {
+                                format!("Enable failed: {e:#}")
+                            } else {
+                                format!("启用失败：{e:#}")
+                            },
+                        )),
+                    ),
+                },
+                BlurMyShellBusy::Disabling => match host::compositor_blur::disable_blur_my_shell_apps() {
+                    Ok(st) => (
+                        Some(st),
+                        Some((Tone::Ok, tr("已关闭应用模糊，恢复零依赖纯 Mica", "App blur disabled; switched back to pure Mica").into())),
+                    ),
+                    Err(e) => (
+                        Some(host::compositor_blur::probe_blur_my_shell()),
+                        Some((
+                            Tone::Err,
+                            if is_en() {
+                                format!("Disable failed: {e:#}")
+                            } else {
+                                format!("关闭失败：{e:#}")
+                            },
+                        )),
+                    ),
+                },
+            };
+            let mut s = shared.lock().unwrap();
+            if let Some(st) = next_status {
+                s.status = Some(st);
+            }
+            s.busy = None;
+            s.last_probe = Some(Instant::now());
+            if toast.is_some() {
+                s.toast = toast;
+            }
+            drop(s);
+            repaint_ctx.request_repaint();
+        });
+        if let Err(e) = res {
+            let mut s = self.shared.lock().unwrap();
+            s.busy = None;
+            s.toast = Some((Tone::Err, e.to_string()));
+        }
+    }
+
+    fn open_prefs(&self, ctx: &egui::Context) {
+        let shared = self.shared.clone();
+        let repaint_ctx = ctx.clone();
+        let _ = std::thread::Builder::new().name("bms-prefs".into()).spawn(move || {
+            if let Err(e) = host::compositor_blur::open_blur_my_shell_prefs() {
+                let mut s = shared.lock().unwrap();
+                s.toast = Some((Tone::Warn, format!("{e:#}")));
+                drop(s);
+                repaint_ctx.request_repaint();
+            }
+        });
     }
 }
 
@@ -303,6 +531,7 @@ fn drawer_bar(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
+#[cfg(win_mac_desktop)]
 fn skill_badge(st: crate::term::SkillState, c: &Pal) -> Option<(&'static str, Color32, Color32)> {
     match st {
         crate::term::SkillState::Installed => Some((tr("已安装", "Installed"), c.green_tint, c.green)),
@@ -311,7 +540,6 @@ fn skill_badge(st: crate::term::SkillState, c: &Pal) -> Option<(&'static str, Co
     }
 }
 
-#[cfg(win_mac_desktop)]
 fn easytier_phase(status: &str) -> InstallPhase {
     match status {
         "未安装" => InstallPhase::NotInstalled,
@@ -325,7 +553,6 @@ fn easytier_phase(status: &str) -> InstallPhase {
     }
 }
 
-#[cfg(win_mac_desktop)]
 fn easytier_status_badge(status: &str, available: bool, c: &Pal) -> (&'static str, Color32, Color32) {
     if !available || status == "无 IPv4 监听端口" {
         return (tr("未就绪", "Unavailable"), c.fill, c.text2);
@@ -362,19 +589,19 @@ impl App {
             tr("扩展插件", "Extensions"),
             Some(tr("按需安装，点击展开配置", "Install on demand, expand to configure")),
         );
-        #[cfg(win_mac_desktop)]
         self.easytier_card(ui, snap);
+        ui.add_space(12.0);
+        #[cfg(win_mac_desktop)]
+        self.vdisplay_plugin_card(ui, snap);
         #[cfg(not(win_mac_desktop))]
         {
             group(ui, |ui| {
-                Item::new(Lead::Icon(ic::GLOBE), "EasyTier")
-                    .desc(tr("当前平台暂未提供 EasyTier 插件", "EasyTier plugin is not available on this platform yet"))
+                Item::new(Lead::Icon(ic::DESKTOP), tr("虚拟显示器", "Virtual Display"))
+                    .desc(tr("当前平台暂不支持虚拟显示器插件", "Virtual Display plugin is not supported on this platform yet"))
                     .first(true)
                     .show(ui, |_| {});
             });
         }
-        ui.add_space(12.0);
-        self.vdisplay_plugin_card(ui, snap);
         ui.add_space(12.0);
         #[cfg(windows)]
         self.gamepad_plugin_card(ui, snap);
@@ -392,14 +619,19 @@ impl App {
             ui.add_space(12.0);
             self.auto_unlock_plugin_card(ui, snap);
         }
+        #[cfg(not(target_os = "linux"))]
         if !snap.host_only {
             ui.add_space(12.0);
             self.ai_skill_plugin_card(ui);
         }
+        #[cfg(target_os = "linux")]
+        if self.blur_my_shell.needs_prompt() {
+            ui.add_space(12.0);
+            self.blur_my_shell_card(ui);
+        }
         ui.spacing_mut().item_spacing = spacing;
     }
 
-    #[cfg(win_mac_desktop)]
     fn easytier_card(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         let mut install_plugin = false;
         let mut remove_plugin = false;
@@ -1580,6 +1812,7 @@ impl App {
     }
 
     /// AI 集成插件卡片：双入口（一键安装到本机目录 + 导出/复制 SKILL.md）。
+    #[cfg(win_mac_desktop)]
     fn ai_skill_plugin_card(&mut self, ui: &mut egui::Ui) {
         use crate::term::{SkillState, SkillTarget};
         enum SkillAct {
@@ -1798,5 +2031,190 @@ impl App {
             SkillAct::CopyText => unreachable!(),
         }
         self.skill_states = crate::term::skill_states();
+    }
+
+    /// GNOME 专属可选插件卡片：Blur my Shell 实时毛玻璃（Acrylic）。
+    #[cfg(target_os = "linux")]
+    fn blur_my_shell_card(&mut self, ui: &mut egui::Ui) {
+        use host::compositor_blur::BlurMyShellStatus;
+        enum BlurAct {
+            Install,
+            Enable,
+            Disable,
+            OpenPrefs,
+            Refresh,
+        }
+
+        self.blur_my_shell.ensure_probed(ui.ctx(), false);
+        let (status, busy, pending_toast) = {
+            let mut s = self.blur_my_shell.shared.lock().unwrap();
+            (s.status, s.busy, s.toast.take())
+        };
+        if let Some((tone, msg)) = pending_toast {
+            self.toast(tone, msg);
+        }
+        if !matches!(status, Some(BlurMyShellStatus::InstalledInactive | BlurMyShellStatus::Active)) {
+            self.blur_my_shell.expanded = false;
+        }
+
+        let mut act: Option<BlurAct> = None;
+        let mut open_repo = false;
+
+        group(ui, |ui| {
+            let c = pal();
+            let desc = match status {
+                None => tr("正在检测 GNOME 扩展状态…", "Checking GNOME extension status…"),
+                Some(BlurMyShellStatus::NotInstalled) => tr(
+                    "默认使用零依赖纯 Mica；安装 GNOME 扩展 Blur my Shell 可开启窗口后实时毛玻璃（Acrylic）",
+                    "Default uses zero-dependency pure Mica; install GNOME's Blur my Shell for real Acrylic blur",
+                ),
+                Some(BlurMyShellStatus::InstalledInactive) => tr(
+                    "已安装扩展但未开启应用模糊，当前为纯 Mica 模式",
+                    "Extension installed but applications blur is off (pure Mica active)",
+                ),
+                Some(BlurMyShellStatus::Active) => tr(
+                    "窗口后实时毛玻璃已生效，拖动窗口可透出背后桌面模糊效果",
+                    "Live translucent Acrylic blur is active behind the window",
+                ),
+            };
+            let badge = if busy.is_some() {
+                Some((tr("处理中", "Working"), c.amber_tint, c.amber_text))
+            } else {
+                match status {
+                    Some(BlurMyShellStatus::Active) => Some((
+                        tr("已启用 · 实时毛玻璃", "Active · Live blur"),
+                        c.green_tint,
+                        c.green,
+                    )),
+                    Some(BlurMyShellStatus::InstalledInactive) => Some((tr("未启用", "Off"), c.fill, c.text2)),
+                    Some(BlurMyShellStatus::NotInstalled) | None => None,
+                }
+            };
+            let right_w = match (busy, status) {
+                (Some(_), _) | (None, None) => 124.0,
+                (None, Some(BlurMyShellStatus::NotInstalled)) => 136.0,
+                (None, Some(BlurMyShellStatus::InstalledInactive | BlurMyShellStatus::Active)) => 156.0,
+            };
+
+            let mut item = Item::new(Lead::Icon(ic::BRUSH), "Blur my Shell")
+                .title_info(
+                    self.blur_my_shell.info_open,
+                    tr("Blur my Shell 说明", "About Blur my Shell"),
+                )
+                .desc(desc)
+                .first(true)
+                .right_width(right_w);
+            if let Some((bt, bg, fg)) = badge {
+                item = item.title_badge(bt, bg, fg);
+            }
+
+            let info_resp = item.show(ui, |ui| match (busy, status) {
+                (Some(b), _) => {
+                    let label = match b {
+                        BlurMyShellBusy::Installing => tr("安装中…", "Installing…"),
+                        BlurMyShellBusy::Enabling => tr("启用中…", "Enabling…"),
+                        BlurMyShellBusy::Disabling => tr("关闭中…", "Disabling…"),
+                    };
+                    Btn::new(label).busy().enabled(false).height(30.0).show(ui);
+                }
+                (None, None) => {
+                    Btn::new(tr("检测中…", "Checking…")).busy().enabled(false).height(30.0).show(ui);
+                }
+                (None, Some(BlurMyShellStatus::NotInstalled)) => {
+                    if Btn::new(tr("安装并启用", "Install & Enable"))
+                        .look(Look::Primary)
+                        .height(30.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        act = Some(BlurAct::Install);
+                    }
+                }
+                (None, Some(BlurMyShellStatus::InstalledInactive | BlurMyShellStatus::Active)) => {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut on = status == Some(BlurMyShellStatus::Active);
+                    if switch(ui, &mut on, true, "Blur my Shell").changed() {
+                        act = Some(if on { BlurAct::Enable } else { BlurAct::Disable });
+                    }
+                    if expand_pill_btn(ui, self.blur_my_shell.expanded).clicked() {
+                        self.blur_my_shell.expanded = !self.blur_my_shell.expanded;
+                    }
+                }
+            });
+            if info_resp.is_some_and(|r| r.clicked()) {
+                self.blur_my_shell.info_open = !self.blur_my_shell.info_open;
+            }
+
+            reveal(ui, Id::new("bms-help"), self.blur_my_shell.info_open, 0.0, |ui| {
+                let (hide, clicked_repo) = set_band_with_link(
+                    ui,
+                    tr(
+                        "· 默认模式零依赖，使用桌面壁纸采样纯 Mica 背景\n· 点击「安装并启用」会调起 GNOME 原生扩展安装确认框，绝不静默安装\n· 仅更新 remote-control 在 Blur my Shell 名单中的条目，不改全局扩展或 Applications 模糊设置",
+                        "· Default mode has zero dependencies and uses wallpaper-sampled pure Mica\n· \"Install & Enable\" opens GNOME's native confirmation dialog — never installs silently\n· Only updates remote-control in Blur my Shell's allow/exclude list without altering global extension settings",
+                    ),
+                    c.text2,
+                    tr("仅 GNOME 桌面可用，如无需要可不安装", "GNOME desktop only; optional"),
+                    tr("收起", "Hide"),
+                    Some(("GitHub", BLUR_MY_SHELL_REPO_URL)),
+                );
+                if hide {
+                    self.blur_my_shell.info_open = false;
+                }
+                if clicked_repo {
+                    open_repo = true;
+                }
+            });
+
+            if !matches!(status, Some(BlurMyShellStatus::InstalledInactive | BlurMyShellStatus::Active)) {
+                return;
+            }
+
+            reveal(ui, Id::new("bms-drawer"), self.blur_my_shell.expanded, 0.0, |ui| {
+                drawer_bar(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if Btn::new(tr("扩展设置", "Extension Settings"))
+                        .icon(ic::GEAR)
+                        .enabled(busy.is_none())
+                        .height(28.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        act = Some(BlurAct::OpenPrefs);
+                    }
+                    if Btn::new(tr("刷新状态", "Refresh"))
+                        .look(Look::Ghost)
+                        .icon(ic::REFRESH)
+                        .enabled(busy.is_none())
+                        .height(28.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        act = Some(BlurAct::Refresh);
+                    }
+                    ui.add_space(4.0);
+                    if set_head_link(ui, "GitHub", BLUR_MY_SHELL_REPO_URL).clicked() {
+                        open_repo = true;
+                    }
+                });
+            });
+        });
+
+        if open_repo && let Err(e) = crate::doctor::open_shell_target(BLUR_MY_SHELL_REPO_URL) {
+            self.toast(Tone::Warn, format!("{e:#}"));
+        }
+        match act {
+            Some(BlurAct::Install) => self.blur_my_shell.run_action(ui.ctx(), BlurMyShellBusy::Installing),
+            Some(BlurAct::Enable) => self.blur_my_shell.run_action(ui.ctx(), BlurMyShellBusy::Enabling),
+            Some(BlurAct::Disable) => self.blur_my_shell.run_action(ui.ctx(), BlurMyShellBusy::Disabling),
+            Some(BlurAct::OpenPrefs) => {
+                if super::backend::PREVIEW {
+                    self.b.preview_only();
+                } else {
+                    self.blur_my_shell.open_prefs(ui.ctx());
+                }
+            }
+            Some(BlurAct::Refresh) => self.blur_my_shell.ensure_probed(ui.ctx(), true),
+            None => {}
+        }
     }
 }

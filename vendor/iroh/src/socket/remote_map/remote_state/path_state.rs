@@ -87,7 +87,7 @@ impl RemotePathState {
     pub(super) fn insert_open_path(&mut self, addr: transports::Addr, source: Source) {
         match addr {
             transports::Addr::Ip(_) => self.metrics.transport_ip_paths_added.inc(),
-            transports::Addr::Relay(_, _) => self.metrics.transport_relay_paths_added.inc(),
+            transports::Addr::Relay(..) => self.metrics.transport_relay_paths_added.inc(),
             transports::Addr::Custom(_) => self.metrics.transport_custom_paths_added.inc(),
         };
         let state = self.paths.entry(addr).or_default();
@@ -106,7 +106,7 @@ impl RemotePathState {
             if matches!(state.status, PathStatus::Open) {
                 match addr {
                     transports::Addr::Ip(_) => self.metrics.transport_ip_paths_removed.inc(),
-                    transports::Addr::Relay(_, _) => {
+                    transports::Addr::Relay(..) => {
                         self.metrics.transport_relay_paths_removed.inc()
                     }
                     transports::Addr::Custom(_) => {

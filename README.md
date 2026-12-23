@@ -110,8 +110,11 @@
 
 双端均支持控制 **Windows、macOS 与 Linux**（连接 Mac 自动切换 Mac 键位与快捷键），并支持与电脑双向互传文件、相册图片与文本：
 
-- **Android**：下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、双向剪贴板同步、虚拟屏刷新率选择、触控板 / 直触双模式、外接游戏鼠标、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、分享码导入导出），详见 [Android 使用指南](docs/guides/android.md)。
+- **Android**：下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、双向剪贴板同步、虚拟屏刷新率选择、触控板 / 直触双模式、外接键鼠与游戏鼠标、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、分享码导入导出），详见 [Android 使用指南](docs/guides/android.md)。
 - **iOS / iPadOS（测试版，iOS 16+）**：从 GitHub Actions 获取未签名 IPA 自签安装，支持导播台、画中画（PiP）、Apple Pencil 与 iPad 外接键鼠，详见 [iOS 使用指南](docs/guides/ios.md)。
+
+> [!TIP]
+> **Android 外接键鼠 & 游戏鼠标**：插上或蓝牙配对键鼠即可像电脑一样直接操作。3D 游戏视角与游戏内菜单默认**自动切换**；若个别游戏视角转不动，在控制中心点 **「游戏鼠标」** 或按 `Ctrl+Alt+Shift+G` 手动接管；短按 `Esc` 正常传给电脑（开菜单 / 取消），**长按 `Esc` 1 秒**强制释放鼠标指针。
 
 <p align="center">
   <img src="docs/images/android-hub.png" width="760" alt="Android 电脑导播台" />

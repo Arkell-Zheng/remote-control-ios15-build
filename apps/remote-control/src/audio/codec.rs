@@ -3,7 +3,9 @@
 use anyhow::{Result, bail};
 use rusty_opus::{Application, Bandwidth, OpusEncoder, SignalType};
 
-pub use rc_audio::{CODEC_OPUS, CODEC_PCM24, Decoder, FRAME_SAMPLES, SAMPLE_RATE, decode_pcm24, encode_pcm24, normalize_lossless_rate};
+#[cfg(test)]
+pub use rc_audio::Decoder;
+pub use rc_audio::{CODEC_OPUS, CODEC_PCM24, FRAME_SAMPLES, SAMPLE_RATE, decode_pcm24, encode_pcm24, normalize_lossless_rate};
 
 /// Largest Opus packet expected for a 20 ms frame.
 pub const MAX_PACKET_BYTES: usize = 1500;
@@ -72,6 +74,7 @@ impl Encoder {
     }
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleFmt {
     F32,
@@ -80,6 +83,7 @@ pub enum SampleFmt {
     I32,
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcmFormat {
     pub rate: u32,
@@ -89,6 +93,7 @@ pub struct PcmFormat {
 
 /// Converts interleaved PCM across sample formats, channel layouts, and sample rates,
 /// keeping fractional resampling phase across calls.
+#[cfg(any(test, not(target_os = "linux")))]
 #[derive(Default)]
 pub struct DownmixResampler {
     has_prev: bool,
@@ -99,6 +104,7 @@ pub struct DownmixResampler {
     stereo_buf: Vec<[f32; 2]>,
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 impl DownmixResampler {
     pub fn new() -> Self {
         Self::default()
@@ -220,6 +226,7 @@ pub fn convert_pcm(src: &[f32], src_rate: u32, src_ch: usize, dst_rate: u32, dst
     out
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 #[inline]
 fn to_stereo(frame: &[f32]) -> [f32; 2] {
     const SQRT1_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -246,6 +253,7 @@ fn to_stereo(frame: &[f32]) -> [f32; 2] {
     }
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 #[inline]
 fn push_channels(out: &mut Vec<f32>, l: f32, r: f32, dst_ch: usize) {
     match dst_ch {

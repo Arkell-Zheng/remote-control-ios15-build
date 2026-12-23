@@ -602,6 +602,18 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
         );
         return;
     }
+    #[cfg(target_os = "linux")]
+    let drag_rect = Rect::from_min_max(bar.left_top(), pos2(bar.right() - host::CAPTION_BTN_W * 3.0, bar.bottom()));
+    #[cfg(target_os = "linux")]
+    {
+        let r = ui.interact(drag_rect, Id::new("chrome-drag"), Sense::click_and_drag());
+        if r.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if r.double_clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!host::maximized()));
+        }
+    }
     #[allow(unreachable_code)]
     let p = ui.painter();
     chrome_app_icon(p, pos2(bar.left() + 14.0, bar.center().y - 8.0));
@@ -612,6 +624,7 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
         FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
         pal().text2,
     );
+    #[cfg(not(target_os = "linux"))]
     let hot = host::caption_hot();
     let maxed = host::maximized();
     for (i, b) in [host::CaptionBtn::Close, host::CaptionBtn::Max, host::CaptionBtn::Min].into_iter().enumerate() {
@@ -619,7 +632,21 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
             pos2(bar.right() - host::CAPTION_BTN_W * (i + 1) as f32, bar.top()),
             pos2(bar.right() - host::CAPTION_BTN_W * i as f32, bar.bottom()),
         );
-        let t = ui.ctx().animate_bool_with_time_and_easing(Id::new(("chrome-cap", i)), hot == Some(b), 0.12, chrome_ease);
+        #[cfg(target_os = "linux")]
+        let hovered = {
+            let r = ui.interact(rect, Id::new(("chrome-cap-click", i)), Sense::click());
+            if r.clicked() {
+                match b {
+                    host::CaptionBtn::Min => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    host::CaptionBtn::Max => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed)),
+                    host::CaptionBtn::Close => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                }
+            }
+            r.hovered()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let hovered = hot == Some(b);
+        let t = ui.ctx().animate_bool_with_time_and_easing(Id::new(("chrome-cap", i)), hovered, 0.12, chrome_ease);
         let close = b == host::CaptionBtn::Close;
         let (fill, on) = if close { (hex(0xc42b1c), Color32::WHITE) } else { (pal().fill, pal().text) };
         if t > 0.0 {
@@ -680,7 +707,6 @@ fn mac_titlebar_double_click(ctx: &egui::Context) {
         }
     }
 }
-
 /// Inline 30px create/rename input row inside the sidebar groups section.
 /// Returns `(committed, cancelled)`.
 fn sidebar_group_inline_input(ui: &mut egui::Ui, id: Id, text: &mut String, hint: &str) -> (bool, bool) {
@@ -840,6 +866,16 @@ impl App {
 
         // At the foot: the virtual displays on, then the relays.
         if relays.is_empty() && snap.vdisplays.is_empty() {
+            #[cfg(target_os = "linux")]
+            if self.dragging_dev.is_none() && self.dragging_group.is_none() {
+                let empty = ui.available_rect_before_wrap();
+                if empty.width() > 1.0 && empty.height() > 1.0 {
+                    let r = ui.interact(empty, Id::new("chrome-side-drag"), Sense::drag());
+                    if r.drag_started_by(egui::PointerButton::Primary) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                }
+            }
             return;
         }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -882,6 +918,16 @@ impl App {
                 let vd_tip = tr("本机当前开启了虚拟屏，点击管理", "Virtual displays are active on this PC — click to manage");
                 if r.on_hover_text(vd_tip).clicked() {
                     self.jump_settings(SettingsTarget::Vdisplay);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if self.dragging_dev.is_none() && self.dragging_group.is_none() {
+                let empty = ui.available_rect_before_wrap();
+                if empty.width() > 1.0 && empty.height() > 1.0 {
+                    let r = ui.interact(empty, Id::new("chrome-side-drag"), Sense::drag());
+                    if r.drag_started_by(egui::PointerButton::Primary) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
                 }
             }
         });
@@ -1316,9 +1362,12 @@ impl App {
         let mut show = false;
         // `.banner.quiet { margin-bottom: 14px }`.
         dev_reveal(ui, Id::new("card-asking"), snap.asking.is_some(), 14.0, |ui| show = dev_quiet_banner(ui, &who));
+        #[cfg(win_mac_desktop)]
         if show {
             crate::consent::peek();
         }
+        #[cfg(not(win_mac_desktop))]
+        let _ = show;
 
         let retired = self.b.retired();
         let other = !retired && self.b.service_other() && !self.update_later;
@@ -1376,51 +1425,119 @@ impl App {
         });
         self.update_later |= later;
 
-        let show_trans_tip = theme::has_backdrop()
-            && !theme::transparency_enabled()
-            && !snap.hide_trans_tip
-            && !self.trans_tip_dismissed
-            && snap.hosting.is_none();
-        let mut open_trans = false;
-        let mut dismiss_trans = false;
-        dev_reveal(ui, Id::new("card-trans"), show_trans_tip, GAP, |ui| {
-            #[cfg(target_os = "macos")]
-            let (tip, btn_label) = (
-                tr(
-                    "关闭 macOS「减弱透明度」可体验毛玻璃界面",
-                    "Turn off macOS \"Reduce transparency\" for the translucent glass look",
-                ),
-                tr("前往设置", "Open Settings"),
-            );
-            #[cfg(not(target_os = "macos"))]
-            let (tip, btn_label) = (
-                tr(
-                    "开启 Windows「透明效果」可体验毛玻璃界面",
-                    "Turn on Windows \"Transparency effects\" for the translucent glass look",
-                ),
-                tr("去开启", "Open Settings"),
-            );
-            banner(
-                ui,
-                Tint::Blue,
-                Lead::Icon(ic::THEME),
-                tip,
-                |ui| {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let show_trans_tip = theme::has_backdrop()
+                && !theme::transparency_enabled()
+                && !snap.hide_trans_tip
+                && !self.trans_tip_dismissed
+                && snap.hosting.is_none();
+            let mut open_trans = false;
+            let mut dismiss_trans = false;
+            dev_reveal(ui, Id::new("card-trans"), show_trans_tip, GAP, |ui| {
+                #[cfg(target_os = "macos")]
+                let (tip, btn_label) = (
+                    tr(
+                        "关闭 macOS「减弱透明度」可体验毛玻璃界面",
+                        "Turn off macOS \"Reduce transparency\" for the translucent glass look",
+                    ),
+                    tr("前往设置", "Open Settings"),
+                );
+                #[cfg(not(target_os = "macos"))]
+                let (tip, btn_label) = (
+                    tr(
+                        "开启 Windows「透明效果」可体验毛玻璃界面",
+                        "Turn on Windows \"Transparency effects\" for the translucent glass look",
+                    ),
+                    tr("去开启", "Open Settings"),
+                );
+                banner(ui, Tint::Blue, Lead::Icon(ic::THEME), tip, |ui| {
                     if Btn::new(btn_label).look(Look::Primary).show(ui).clicked() {
                         open_trans = true;
                     }
                     if Btn::new(tr("不再提示", "Dismiss")).look(Look::Ghost).show(ui).clicked() {
                         dismiss_trans = true;
                     }
-                },
-            )
-        });
-        if open_trans {
-            self.open_transparency_settings();
+                })
+            });
+            if open_trans {
+                self.open_transparency_settings();
+            }
+            if dismiss_trans {
+                self.trans_tip_dismissed = true;
+                b.act("set\thide-trans-tip\t1");
+            }
         }
-        if dismiss_trans {
-            self.trans_tip_dismissed = true;
-            b.act("set\thide-trans-tip\t1");
+
+        #[cfg(target_os = "linux")]
+        {
+            use super::plugins::BlurMyShellBusy;
+            use crate::lobby::host::compositor_blur::BlurMyShellStatus;
+
+            let can_prompt = self.blur_my_shell.needs_prompt()
+                && !snap.hide_trans_tip
+                && !self.trans_tip_dismissed
+                && snap.hosting.is_none();
+            let (status, busy, pending_toast) = if can_prompt {
+                self.blur_my_shell.snapshot_for_banner(ui.ctx())
+            } else {
+                (None, None, None)
+            };
+            if let Some((tone, msg)) = pending_toast {
+                self.toast(tone, msg);
+            }
+            let show_gnome_blur_tip = can_prompt
+                && matches!(
+                    status,
+                    Some(BlurMyShellStatus::NotInstalled | BlurMyShellStatus::InstalledInactive)
+                );
+            let mut run_act: Option<BlurMyShellBusy> = None;
+            let mut dismiss_trans = false;
+            dev_reveal(ui, Id::new("card-trans"), show_gnome_blur_tip, GAP, |ui| {
+                let installed_off = status == Some(BlurMyShellStatus::InstalledInactive);
+                let msg = if installed_off {
+                    tr(
+                        "启用「Blur my Shell」可开启实时毛玻璃",
+                        "Enable \"Blur my Shell\" for live frosted glass",
+                    )
+                } else {
+                    tr(
+                        "安装「Blur my Shell」可开启 GNOME 实时毛玻璃",
+                        "Install \"Blur my Shell\" for live frosted glass on GNOME",
+                    )
+                };
+                banner(ui, Tint::Blue, Lead::Icon(ic::THEME), msg, |ui| {
+                    if let Some(kind) = busy {
+                        let lbl = match kind {
+                            BlurMyShellBusy::Installing => tr("安装中…", "Installing…"),
+                            BlurMyShellBusy::Enabling => tr("启用中…", "Enabling…"),
+                            BlurMyShellBusy::Disabling => tr("关闭中…", "Disabling…"),
+                        };
+                        Btn::new(lbl).busy().enabled(false).show(ui);
+                    } else if installed_off {
+                        if Btn::new(tr("启用", "Enable")).look(Look::Primary).show(ui).clicked() {
+                            run_act = Some(BlurMyShellBusy::Enabling);
+                        }
+                    } else if Btn::new(tr("安装并启用", "Install & Enable")).look(Look::Primary).show(ui).clicked() {
+                        run_act = Some(BlurMyShellBusy::Installing);
+                    }
+                    if Btn::new(tr("不再提示", "Dismiss"))
+                        .look(Look::Ghost)
+                        .enabled(busy.is_none())
+                        .show(ui)
+                        .clicked()
+                    {
+                        dismiss_trans = true;
+                    }
+                })
+            });
+            if let Some(kind) = run_act {
+                self.blur_my_shell.run_action(ui.ctx(), kind);
+            }
+            if dismiss_trans {
+                self.trans_tip_dismissed = true;
+                b.act("set\thide-trans-tip\t1");
+            }
         }
 
     }

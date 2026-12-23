@@ -5,7 +5,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    thread::JoinHandle,
     time::Duration,
 };
 
@@ -152,6 +151,19 @@ async fn permission(
     }
 }
 
+const CLIP_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn read_body(stream: &mut RecvStream, len: usize) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    loop {
+        // Read one extra byte at the boundary to distinguish FIN from an oversized body.
+        let chunk = timeout(CLIP_TIMEOUT, stream.read_chunk((len - data.len() + 1).min(64 * 1024))).await.ok()?.ok()?;
+        let Some(chunk) = chunk else { return (data.len() == len).then_some(data); };
+        if chunk.len() > len - data.len() { return None; }
+        data.extend_from_slice(&chunk);
+    }
+}
+
 async fn read_clip(
     stream: &mut RecvStream,
     mut decisions: watch::Receiver<Option<Decision>>,
@@ -160,17 +172,15 @@ async fn read_clip(
     conn: &Connection,
     gate: &super::InputGate,
 ) -> Option<Transfer> {
-    let mut kind = [0];
-    stream.read_exact(&mut kind).await.ok()?;
-    // Audio/video are outbound at this endpoint. Reject an unsupported kind
-    // without reading it as either a clipboard header or a clipboard payload.
-    if kind[0] != STREAM_CLIPBOARD {
-        return None;
-    }
-    let mut header = [0; 13];
-    stream.read_exact(&mut header).await.ok()?;
-    let offer = rc_proto::clipboard::decode_stream_header(&header);
-    let decision = permission(decisions.clone(), offer).await?;
+    let decision = timeout(CLIP_TIMEOUT, async {
+        let mut kind = [0];
+        stream.read_exact(&mut kind).await.ok()?;
+        if kind[0] != STREAM_CLIPBOARD { return None; }
+        let mut header = [0; 13];
+        stream.read_exact(&mut header).await.ok()?;
+        permission(decisions.clone(), rc_proto::clipboard::decode_stream_header(&header)).await
+    }).await.ok()??;
+    let offer = decision.offer;
     if *decisions.borrow_and_update() != Some(decision) {
         return None;
     }
@@ -178,9 +188,9 @@ async fn read_clip(
         let bytes = tokio::select! {
             biased;
             _ = decisions.changed() => return None,
-            result = stream.read_to_end(offer.3) => result.ok()?,
+            result = read_body(stream, offer.3) => result?,
         };
-        if bytes.len() != offer.3 || bytes.contains(&0) || *decisions.borrow() != Some(decision) {
+        if bytes.contains(&0) || *decisions.borrow() != Some(decision) {
             return None;
         }
         return Some(Transfer { decision, content: IncomingClip::Text(String::from_utf8(bytes).ok()?), _heavy: None });
@@ -192,10 +202,9 @@ async fn read_clip(
     // Do not cancel just the JoinHandle and release its permit: the blocking
     // decoder itself owns the slot until it actually exits.
     let decode = async {
-        let slot = heavy.acquire_owned().await.ok()?;
+        let slot = timeout(CLIP_TIMEOUT, heavy.acquire_owned()).await.ok()?.ok()?;
         if !permit.is_valid() { return None; }
-        let bytes = stream.read_to_end(offer.3).await.ok()?;
-        if bytes.len() != offer.3 { return None; }
+        let bytes = read_body(stream, offer.3).await?;
         tokio::task::spawn_blocking(move || (clipfiles::decode_list_strict(&bytes), slot)).await.ok()
     };
     let (decoded, slot) = tokio::select! {
@@ -247,13 +256,13 @@ pub(super) async fn incoming(
                 let tx = sink.clone();
                 let (files, heavy, conn, gate) = (files.cloned(), heavy.clone(), conn.clone(), gate.clone());
                 readers.spawn(async move {
-                    match timeout(Duration::from_secs(5), read_clip(&mut stream, decisions, files.as_ref(), heavy, &conn, &gate)).await {
-                        Ok(Some(copy)) => {
+                    match read_clip(&mut stream, decisions, files.as_ref(), heavy, &conn, &gate).await {
+                        Some(copy) => {
                             // A newer decision already invalidated older queued transfers.
                             // Wait for a slot rather than dropping the only current one.
                             let _ = tx.send(copy).await;
                         }
-                        _ => { let _ = stream.stop(0u32.into()); }
+                        None => { let _ = stream.stop(0u32.into()); }
                     }
                 });
             }
@@ -473,77 +482,40 @@ pub(super) async fn clipboard(
     }
 }
 
-/// Signal shutdown on every path, including cancellation of the surrounding
-/// select. The playback/capture worker never blocks the async session thread.
-struct AudioStop {
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl Drop for AudioStop {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            tokio::task::spawn_blocking(move || {
-                let _ = worker.join();
-            });
-        }
-    }
-}
-
 pub(super) async fn audio(
     conn: &Connection,
     ch: &Channels,
-    mut enabled: watch::Receiver<bool>,
+    mut config: watch::Receiver<AudioCfg>,
     red: Arc<AtomicU8>,
 ) -> Result<()> {
-    'listen: loop {
-        enabled.wait_for(|on| *on).await?;
-        while (!ch.ready.load(Ordering::Acquire) || !ch.output.permits(ch.output.generation()))
-            && *enabled.borrow()
-        {
-            if !ch.gate.enabled() {
-                ch.audio.send_replace(false);
-                continue 'listen;
-            }
+    let mut seq = 0;
+    loop {
+        let cfg = *config.borrow_and_update();
+        if !cfg.enabled { config.changed().await?; continue; }
+        if !ch.gate.enabled() {
+            ch.audio.send_modify(|cfg| cfg.enabled = false);
+            continue;
+        }
+        let generation = ch.output.generation();
+        if !ch.ready.load(Ordering::Acquire) || !ch.output.permits(generation) {
             tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
         }
-        if *enabled.borrow_and_update() && ch.gate.enabled() {
-            let mut audio = AudioStop {
-                stop: Arc::default(),
-                worker: None,
-            };
-            match crate::sound::capture(conn.clone(), audio.stop.clone(), red.clone()) {
-                Ok(worker) => {
-                    audio.worker = Some(worker);
-                    loop {
-                        tokio::select! {
-                            result = enabled.wait_for(|on| !*on) => { result?; break; }
-                            _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                                if !ch.gate.enabled() {
-                                    ch.audio.send_replace(false);
-                                    continue 'listen;
-                                }
-                                if !ch.output.permits(ch.output.generation()) { continue 'listen; }
-                                if audio.worker.as_ref().is_none_or(|w| w.is_finished()) { break; }
-                            }
-                        }
-                    }
-                }
-                Err(e) => crate::log!("system audio unavailable: {e:#}"),
-            }
-        }
-        if *enabled.borrow_and_update() {
+        let permitted = || !ch.away.load(Ordering::Acquire) && ch.permitted(generation);
+        let result = tokio::select! {
+            biased;
+            _ = async {
+                while permitted() { tokio::time::sleep(Duration::from_millis(100)).await; }
+            } => continue,
+            r = crate::sound::capture(conn, cfg, &mut config, red.clone(), &ch.response, &mut seq, permitted) => r,
+        };
+        if let Err(e) = result {
+            crate::log!("system audio unavailable: {e:#}");
             ch.audio_wanted.store(false, Ordering::Release);
-            ch.audio.send_replace(false);
-            ch.response
-                .send(Msg::Audio(AudioCfg {
-                    enabled: false,
-                    ..Default::default()
-                }))
-                .await?;
-            ch.gate
-                .reject("Audio sharing is unavailable on this computer.".into());
+            ch.audio.send_modify(|cfg| cfg.enabled = false);
+            let cfg = *ch.audio.borrow();
+            ch.response.send(Msg::Audio(cfg)).await?;
+            ch.gate.reject("Audio sharing is unavailable on this computer.".into());
         }
     }
 }
@@ -562,6 +534,39 @@ mod tests {
         assert!(supported((1, 0, FORMAT_TEXT, CLIP_LIMIT), false));
         assert!(!supported((1, 0, FORMAT_TEXT, CLIP_LIMIT + 1), true));
         assert!(!supported((0, 0, FORMAT_FILES, 26), true));
+    }
+
+    #[tokio::test]
+    async fn clipboard_progress_renews_deadline_but_stalled_fin_expires() -> Result<()> {
+        let (_host, _peer, local, remote) = test_pair(Default::default(), Default::default()).await?;
+        let (ch, _) = test_channels();
+        let d = Decision { offer: (1, 0, FORMAT_TEXT, 3), allowed: true, generation: 0, file_gen: 0 };
+        ch.clips.send_replace(Some(d));
+        let scenario = async {
+            let mut send = remote.open_uni().await?;
+            send.write_all(&encode_stream_header(1, 0, FORMAT_TEXT, 3)).await?;
+            let mut stream = local.accept_uni().await?;
+            let produce = async {
+                for byte in b"abc" {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    send.write_all(&[*byte]).await?;
+                }
+                send.finish()?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (sent, transfer) = tokio::join!(produce, read_clip(&mut stream, ch.clips.subscribe(), None,
+                Arc::new(Semaphore::new(1)), &local, &ch.gate));
+            sent?;
+            assert!(matches!(transfer.unwrap().content, IncomingClip::Text(ref s) if s == "abc"));
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(10), scenario).await??;
+        // Keep the stream alive: exactly len bytes are not a substitute for FIN.
+        let mut open = remote.open_uni().await?;
+        open.write_all(b"abc").await?;
+        let mut stream = local.accept_uni().await?;
+        assert!(timeout(Duration::from_secs(7), read_body(&mut stream, 3)).await?.is_none());
+        Ok(())
     }
 
     #[tokio::test]

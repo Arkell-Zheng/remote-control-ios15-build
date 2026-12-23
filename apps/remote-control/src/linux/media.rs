@@ -89,6 +89,7 @@ pub(super) struct Video {
     pub target_fps: Arc<AtomicU32>,
     pub tx: Arc<VideoTx>,
     pub key: Arc<AtomicBool>,
+    pub key_wake: Arc<tokio::sync::Notify>,
     pub ready: Arc<AtomicBool>,
     pub output: Arc<OutputFence>,
     pub response: mpsc::Sender<Msg>,
@@ -98,6 +99,7 @@ pub(super) struct Video {
 pub(super) struct Settings {
     pub quality: Quality,
     pub codec: crate::video_tx::CodecPreference,
+    pub throttle_fps: u8,
 }
 
 impl Video {
@@ -139,22 +141,50 @@ impl Video {
         let mut bitrate = 0;
         let mut rates = RateChanges::new(Instant::now());
         let mut last = Instant::now() - Duration::from_secs(1);
-        // Returning the previous frame here also covers every pacing/pause skip.
-        let mut previous: Option<Frame> = None;
+        // Keep the latest raw frame for the current generation so static-desktop
+        // RequestKeyframe can immediately re-encode an IDR without waiting for a new repaint.
+        let mut cached: Option<(u64, Frame)> = None;
+        let rt = tokio::runtime::Handle::current();
         loop {
-            if let Some(done) = previous.take() {
-                let _ = recycle.try_send(done.bgra);
-            }
-            let Some(next) = frames.blocking_recv() else { break };
-            let frame = previous.insert(next);
+            let woken_for_key = rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    next = frames.recv() => {
+                        match next {
+                            Some(next) => {
+                                if let Some((_, done)) = cached.take() {
+                                    let _ = recycle.try_send(done.bgra);
+                                }
+                                cached = Some((self.output.generation(), next));
+                                Some(false)
+                            }
+                            None => None,
+                        }
+                    }
+                    _ = self.key_wake.notified(), if cached.is_some() => Some(true),
+                }
+            });
+            let Some(woken_for_key) = woken_for_key else { break };
             let started = Instant::now();
             let generation = self.output.generation();
-            if !self.output.permits(generation) {
+            if !self.output.permits(generation) || self.tx.is_paused() {
+                if let Some((_, done)) = cached.take() {
+                    let _ = recycle.try_send(done.bgra);
+                }
                 continue;
             }
-            if self.tx.is_paused() {
-                continue;
+            if woken_for_key {
+                if cached.as_ref().is_none_or(|(g, _)| *g != generation) {
+                    if let Some((_, done)) = cached.take() {
+                        let _ = recycle.try_send(done.bgra);
+                    }
+                    continue;
+                }
+                if !self.key.load(Ordering::Acquire) {
+                    continue;
+                }
             }
+            let Some((_, frame)) = cached.as_ref() else { continue };
             let settings = *settings.borrow();
             let (allow_hevc, _) = settings.codec.allowed(allow_hevc, false);
             if previous_hevc != allow_hevc {
@@ -178,20 +208,30 @@ impl Video {
                     self.response.blocking_send(format.info(encoder, limit))?;
                 }
             }
+            let pace_fps = if settings.throttle_fps > 0 {
+                format.fps.min(u32::from(settings.throttle_fps))
+            } else {
+                format.fps
+            };
+            self.target_fps.store(pace_fps, Ordering::Relaxed);
             // Only a usable key of this format and generation can cover a
-            // duplicate request. Keep a required key pending across Plan::Skip.
+            // duplicate request. Keep self.key set until tx.plan() grants the
+            // encode slot, because recovery keyframes check want_key inside plan().
+            let want_key = self.key.load(Ordering::Acquire);
+            let force_key = keyed_generation != Some(generation)
+                || (want_key && !self.tx.key_frame_queued());
+            if !force_key
+                && started.duration_since(last).as_micros() + 750 < 1_000_000 / u128::from(pace_fps)
+            {
+                continue;
+            }
+            let Plan::Encode { chosen } = self.tx.plan() else { continue };
             if self.key.swap(false, Ordering::AcqRel)
                 && keyed_generation == Some(generation) && !self.tx.key_frame_queued()
             {
                 keyed_generation = None;
             }
             let force_key = keyed_generation != Some(generation);
-            if !force_key
-                && started.duration_since(last).as_micros() + 750 < 1_000_000 / u128::from(format.fps)
-            {
-                continue;
-            }
-            let Plan::Encode { chosen, normal } = self.tx.plan(bitrate) else { continue };
             let (_, mut encoder) = stream.take().expect("configured above");
             let chosen = chosen.min(limit);
             let backend = encoder.backend();
@@ -229,7 +269,7 @@ impl Video {
                 hevc: encoder.is_hevc(), yuv444: false, key: packet.key, host_us,
             };
             let budget = (bitrate / 8 / format.fps).max(1) as usize;
-            let outcome = self.tx.submit(generation, header, &packet.data, normal, budget, host_us, encode_us);
+            let outcome = self.tx.submit(generation, header, &packet.data, budget, host_us, encode_us);
             stream = Some((format, encoder));
             if let SubmitOutcome::Accepted(_frame) = outcome && self.output.permits(generation) {
                 keyed_generation = Some(generation);
@@ -250,7 +290,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_queued_key_only_suppresses_duplicate_requests() -> Result<()> {
-        use crate::{cc, net};
+        use crate::net;
         use rc_stream::wire::ShardHeader;
 
         // Leave a small, deterministic queue bias: the previous key still
@@ -261,13 +301,14 @@ mod tests {
         let key = Arc::new(AtomicBool::new(true));
         let output = Arc::new(OutputFence::default());
         let ready = Arc::new(AtomicBool::new(false));
-        let tx = VideoTx::start(local, cc::Floor::new(), 60, 20e6, key.clone(), output.clone());
+        let tx = VideoTx::start(local, 60, 20e6, key.clone(), output.clone());
         let (response, _rx) = mpsc::channel(2);
         let video = Video {
             caps: 0,
             target_fps: Arc::new(AtomicU32::new(60)),
             tx: tx.clone(),
             key: key.clone(),
+            key_wake: Arc::new(tokio::sync::Notify::new()),
             ready: ready.clone(),
             output: output.clone(),
             response,
@@ -310,10 +351,10 @@ mod tests {
         let (_host, _peer, local, remote) = test_pair(config, Default::default()).await?;
         let (ch, _input) = test_channels();
         let settings = ch.quality.subscribe();
-        let tx = VideoTx::start(local, crate::cc::Floor::new(), 60, 20e6, ch.key.clone(), ch.output.clone());
+        let tx = VideoTx::start(local.clone(), 60, 20e6, ch.key.clone(), ch.output.clone());
         let (response, _messages) = mpsc::channel(8);
         let video = Video { caps: crate::proto::CAN_HEVC, target_fps: Arc::new(AtomicU32::new(60)),
-            tx: tx.clone(), key: ch.key.clone(), ready: ch.ready.clone(), output: ch.output.clone(), response };
+            tx: tx.clone(), key: ch.key.clone(), key_wake: ch.key_wake.clone(), ready: ch.ready.clone(), output: ch.output.clone(), response };
         let (frames, rx) = mpsc::channel(1);
         let mut worker = tokio::task::spawn_blocking(move || video.run(rx, settings, std::sync::mpsc::sync_channel(1).0));
         let access = Access { display: Display::X11, control: false, clipboard: false };

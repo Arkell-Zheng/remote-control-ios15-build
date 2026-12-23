@@ -16,6 +16,14 @@ pub struct Metrics {
     pub send_ipv6: Counter,
     /// Number of bytes sent over the relay transport.
     pub send_relay: Counter,
+    /// Relay data payload bytes flushed to WebSocket.
+    pub send_relay_ws: Counter,
+    /// Relay data payload bytes submitted to the UDP socket.
+    pub send_relay_udp: Counter,
+    /// Relay data bytes received over WebSocket, excluding control frames.
+    pub recv_relay_ws: Counter,
+    /// Relay data bytes received over UDP, excluding keepalives.
+    pub recv_relay_udp: Counter,
 
     /// Number of data bytes received over the relay transport.
     pub recv_data_relay: Counter,

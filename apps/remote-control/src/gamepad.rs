@@ -102,20 +102,23 @@ pub async fn install_driver() -> Result<()> {
     res
 }
 
-async fn install_driver_inner() -> Result<()> {
+fn build_installer_http_client(no_proxy: bool) -> Result<reqwest::Client> {
     let tls = rc_relay::tls::ca()
         .client_config(iroh_relay::tls::default_provider())
         .context("TLS setup for ViGEmBus download")?;
-    let http = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .user_agent(format!("remote-control/{}", crate::update::APP_VERSION))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
-        .build()
-        .context("build HTTP client")?;
+        .timeout(Duration::from_secs(120));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().context("build HTTP client")
+}
 
-    log!("gamepad: downloading ViGEmBus installer from {VIGEMBUS_INSTALLER_URL}");
-    let resp = http
+async fn download_installer(client: &reqwest::Client) -> Result<bytes::Bytes> {
+    let resp = client
         .get(VIGEMBUS_INSTALLER_URL)
         .send()
         .await
@@ -126,6 +129,20 @@ async fn install_driver_inner() -> Result<()> {
     if bytes.is_empty() {
         bail!("downloaded ViGEmBus installer is empty");
     }
+    Ok(bytes)
+}
+
+async fn install_driver_inner() -> Result<()> {
+    let http = build_installer_http_client(false)?;
+    log!("gamepad: downloading ViGEmBus installer from {VIGEMBUS_INSTALLER_URL}");
+    let bytes = match download_installer(&http).await {
+        Ok(b) => b,
+        Err(err) => {
+            log!("gamepad: ViGEmBus download via system proxy failed ({err:#}), retrying direct");
+            let direct = build_installer_http_client(true)?;
+            download_installer(&direct).await?
+        }
+    };
 
     let exe_path: PathBuf = std::env::temp_dir().join(format!(
         "ViGEmBus_1.22.0_x64_x86_arm64_{}.exe",

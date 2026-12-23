@@ -314,8 +314,11 @@ mod config_tests {
             snap.relays.push(backend::Relay {
                 url: "https://a.test/".into(), state: state.into(), via: String::new(), rtt_ms: None,
             });
-            let cfg = DeployExportOpts::default().build_deploy_config(&snap, String::new());
-            assert_eq!(cfg.relay_primary, Some(primary));
+            #[cfg(win_mac_desktop)]
+            {
+                let cfg = DeployExportOpts::default().build_deploy_config(&snap, String::new());
+                assert_eq!(cfg.relay_primary, Some(primary));
+            }
             assert_eq!(m.save_payload(&snap), format!("clear_relays=1\\nrelay_primary={}\\nrelay=https://a.test/", primary as u8));
         }
     }
@@ -350,6 +353,7 @@ impl Default for DeployExportOpts {
 }
 
 
+#[cfg(win_mac_desktop)]
 impl DeployExportOpts {
     pub(super) fn build_deploy_config(&self, snap: &Snap, allow_entry: String) -> crate::deploy::DeployConfig {
         let mut relays = Vec::new();

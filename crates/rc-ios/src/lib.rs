@@ -278,9 +278,23 @@ impl Callback for CCallback {
         (cb.on_route_changed)(cb.ctx, session_token, relay_only);
     }
 
-    fn on_video_frame(&self, session_token: u64, codec: i32, key: bool, width: i32, height: i32, host_us: i64, data: &[u8]) {
+    fn on_video_frame(
+        &self,
+        session_token: u64,
+        codec: i32,
+        key: bool,
+        width: i32,
+        height: i32,
+        host_us: i64,
+        epoch: u32,
+        frame: u32,
+        data: &[u8],
+    ) {
         let cb = self.current();
         (cb.on_video_frame)(cb.ctx, session_token, codec, key, width, height, host_us, data.as_ptr(), data.len());
+        if key && let Some(eng) = get_engine() {
+            eng.on_key_decoded(session_token, epoch, frame);
+        }
     }
 
     fn on_audio_pcm(&self, session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]) {
@@ -650,7 +664,10 @@ pub unsafe extern "C" fn rc_diagnose_network(net_info_json: *const c_char, platf
         if platform.is_empty() {
             platform = "iOS".into();
         }
-        let info: AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
+        let mut info: AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
+        if info.platform.is_empty() {
+            info.platform = platform.clone();
+        }
         let report = match get_engine() {
             Some(eng) => retitle_report(eng.diagnose_network(info), &platform),
             None => DoctorReport {

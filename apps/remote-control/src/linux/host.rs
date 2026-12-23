@@ -13,7 +13,6 @@ use iroh::{EndpointId, endpoint::{Connection, RecvStream, SendStream}};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    cc,
     i18n::tr,
     net,
     proto::{self, Msg, Quality, VdisplayHello, VdisplaySpec, read_msg},
@@ -29,9 +28,12 @@ mod media;
 mod share;
 
 use consent::Approval;
-pub use consent::{Request, lobby_active, lobby_visible, take_request};
-#[cfg(feature = "desktop")]
-pub(crate) use consent::on_prompt;
+pub use consent::lobby_active;
+
+#[cfg(test)]
+pub(crate) const POPOUT_REBIND: &[u8] = b"privacy display rebind";
+pub(crate) const POPOUT_CAPTURE_UNAVAILABLE: &[u8] = b"private display capture unavailable";
+pub(crate) const POPOUT_CAPTURE_INTERRUPTED: &[u8] = b"private display capture interrupted";
 
 pub fn file_approval_available() -> bool {
     Display::current().is_ok()
@@ -326,7 +328,6 @@ pub async fn session(
     trusted: bool,
     auto_accept: bool,
     lock_control: bool,
-    floor: cc::Floor,
 ) -> Result<()> {
     // The node registered this connection under its admission mutex. The
     // contender must release that registration before returning without a lease.
@@ -419,7 +420,6 @@ pub async fn session(
         hello.quality,
         hello.caps,
         allow_lock_wait,
-        floor,
         Access {
             display,
             control,
@@ -493,7 +493,8 @@ struct Channels {
     response: mpsc::Sender<Msg>,
     quality: watch::Sender<media::Settings>,
     key: Arc<AtomicBool>,
-    audio: watch::Sender<bool>,
+    key_wake: Arc<tokio::sync::Notify>,
+    audio: watch::Sender<proto::AudioCfg>,
     audio_wanted: AtomicBool,
     clips: watch::Sender<Option<share::Decision>>,
     allow_lock_wait: bool,
@@ -544,9 +545,11 @@ async fn run_media(
     caps: u8,
     tx: &Arc<VideoTx>,
     key: &Arc<AtomicBool>,
+    key_wake: &Arc<tokio::sync::Notify>,
     ready: &Arc<AtomicBool>,
     gate: &InputGate,
     response: &mpsc::Sender<Msg>,
+    cursor_tx: &watch::Sender<CursorSync>,
     updates: &watch::Receiver<media::Settings>,
     observed_gen: &Arc<AtomicU64>,
     local_clip_tx: &mpsc::Sender<LocalClip>,
@@ -587,10 +590,14 @@ async fn run_media(
         let stopped = lease.stopped.clone();
         let clip_ready = ready.clone();
         let capture_fps = target_fps.clone();
+        #[cfg(feature = "wayland-host")]
+        let capture_key = key.clone();
+        #[cfg(feature = "wayland-host")]
         let gate_c = gate.clone();
         let local_clip_c = local_clip_tx.clone();
         let observed_c = observed_gen.clone();
         let report_c = response.clone();
+        let cursor_c = cursor_tx.clone();
         let capture = tokio::task::spawn_blocking(move || match display {
             #[cfg(not(feature = "wayland-host"))]
             Display::Wayland => unreachable!("Wayland hosting rejected before consent"),
@@ -603,6 +610,9 @@ async fn run_media(
                 attempt_clip_rx,
                 local_clip_c,
                 gate_c,
+                cursor_c,
+                capture_fps,
+                capture_key,
             ),
             Display::X11 => crate::x11::run(
                 control,
@@ -615,6 +625,7 @@ async fn run_media(
                 observed_c,
                 clip_ready,
                 report_c,
+                cursor_c,
                 capture_fps,
             ),
         });
@@ -623,6 +634,7 @@ async fn run_media(
             target_fps: target_fps.clone(),
             tx: tx.clone(),
             key: key.clone(),
+            key_wake: key_wake.clone(),
             ready: ready.clone(),
             output: lease.output.clone(),
             response: response.clone(),
@@ -668,7 +680,6 @@ async fn stream(
     quality: Quality,
     caps: u8,
     allow_lock_wait: bool,
-    floor: cc::Floor,
     access: Access,
 ) -> Result<()> {
     let conn = &lease.conn;
@@ -677,13 +688,14 @@ async fn stream(
     let (local_clip_tx, local_clip_rx) = mpsc::channel(4);
     let (clips, decisions) = watch::channel(None);
     let (incoming, transfers) = mpsc::channel(4);
-    let (audio, listen) = watch::channel(false);
+    let (audio, listen) = watch::channel(proto::AudioCfg { enabled: false, ..Default::default() });
     let (response, messages) = mpsc::channel(32);
+    let (cursor_tx, cursor_rx) = watch::channel(CursorSync::default());
     let (settings, updates) = watch::channel(media::Settings { quality, ..Default::default() });
     let key = Arc::new(AtomicBool::new(true));
+    let key_wake = Arc::new(tokio::sync::Notify::new());
     let tx = VideoTx::start(
         conn.clone(),
-        floor,
         60,
         20e6,
         key.clone(),
@@ -696,6 +708,12 @@ async fn stream(
         response: response.clone(),
     };
     *FILE_CONTROL.lock().unwrap() = Some((conn.stable_id(), gate.clone(), ready.clone()));
+    let _ = response.try_send(Msg::PrivacyScreenState {
+        on: false,
+        error: String::new(),
+        allowed: false,
+        physical: false,
+    });
     let channels = Channels {
         away: Arc::default(),
         ready: ready.clone(),
@@ -703,6 +721,7 @@ async fn stream(
         response: response.clone(),
         quality: settings,
         key: key.clone(),
+        key_wake: key_wake.clone(),
         audio,
         audio_wanted: AtomicBool::new(false),
         clips,
@@ -742,9 +761,11 @@ async fn stream(
             caps,
             &tx,
             &key,
+            &key_wake,
             &ready,
             &gate,
             &response,
+            &cursor_tx,
             &updates,
             &observed_gen,
             &local_clip_tx,
@@ -754,7 +775,7 @@ async fn stream(
         ) => result,
         result = supervise(conn, &channels, &tx, public_since) => result,
         result = receive(recv, &access, &channels, &tx) => result,
-        result = transmit(send, messages, &tx) => result,
+        result = transmit(send, messages, cursor_rx, &tx) => result,
         result = share::audio(conn, &channels, listen, tx.audio_red_level()) => result,
         result = share::file_streams(conn, files.as_ref()) => result,
         result = share::incoming(conn, decisions, incoming, access.clipboard, &channels.gate, files.as_ref()) => result,
@@ -808,6 +829,7 @@ async fn supervise(
                 ch.output.block();
                 ch.gate.files.lock().unwrap().revoke();
                 tx.paused.store(true, Ordering::Release);
+                let _ = ch.input.try_send(Input::Event(Msg::ReleaseAll));
                 since = Some(tokio::time::Instant::now());
                 notice = Some(true);
             }
@@ -819,6 +841,7 @@ async fn supervise(
             (false, Some(_)) => {
                 since = None;
                 ch.key.store(true, Ordering::Release);
+                ch.key_wake.notify_one();
                 ch.gate.files.lock().unwrap().revoke();
                 ch.output.resume();
                 tx.paused.store(away, Ordering::Release);
@@ -838,16 +861,102 @@ async fn supervise(
     }
 }
 
-async fn transmit(mut send: SendStream, mut rx: mpsc::Receiver<Msg>, tx: &VideoTx) -> Result<()> {
+#[derive(Clone, Debug)]
+pub(crate) enum CursorShape {
+    Hidden,
+    Visible { hash: u64, image: Arc<proto::CursorImage> },
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CursorSync {
+    pub monitors: Option<(u32, u32)>,
+    pub shape: Option<CursorShape>,
+    pub shape_seq: u64,
+    pub pos: Option<Option<(u16, u16)>>,
+    pub pos_seq: u64,
+}
+
+async fn write_msg(send: &mut SendStream, _tx: &VideoTx, msg: &Msg) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), send.write_all(&msg.encode())).await??;
+    Ok(())
+}
+
+async fn transmit(
+    mut send: SendStream,
+    mut rx: mpsc::Receiver<Msg>,
+    mut cursor: watch::Receiver<CursorSync>,
+    tx: &VideoTx,
+) -> Result<()> {
     let mut stats = tokio::time::interval(Duration::from_secs(1));
     stats.tick().await;
+    let mut sent_monitors: Option<(u32, u32)> = None;
+    let mut sent_shape_seq: u64 = 0;
+    let mut sent_pos_seq: u64 = 0;
+    let mut ids: std::collections::HashMap<u64, (u32, u64)> = std::collections::HashMap::new();
+    let mut next_id: u32 = 1;
+    let mut tick: u64 = 0;
     loop {
-        let msg = tokio::select! {
-            Some(msg) = rx.recv() => msg,
-            _ = stats.tick() => Msg::Stats(tx.take_stats()),
-        };
-        tx.notify_ctrl();
-        tokio::time::timeout(Duration::from_secs(30), send.write_all(&msg.encode())).await??;
+        tokio::select! {
+            Some(msg) = rx.recv() => write_msg(&mut send, tx, &msg).await?,
+            Ok(()) = cursor.changed() => {
+                let snap = cursor.borrow_and_update().clone();
+                if let Some((w, h)) = snap.monitors
+                    && sent_monitors != Some((w, h))
+                {
+                    let mon = proto::MonitorDesc {
+                        name: "Display".into(),
+                        id: "linux-0".into(),
+                        width: w,
+                        height: h,
+                        primary: true,
+                        ..Default::default()
+                    };
+                    write_msg(&mut send, tx, &Msg::Monitors { list: vec![mon], current: 0 }).await?;
+                    sent_monitors = Some((w, h));
+                }
+                if snap.shape_seq != sent_shape_seq {
+                    if let Some(shape) = snap.shape {
+                        match shape {
+                            CursorShape::Hidden => {
+                                write_msg(&mut send, tx, &Msg::CursorHidden).await?;
+                            }
+                            CursorShape::Visible { hash, image } => {
+                                tick += 1;
+                                if let Some(entry) = ids.get_mut(&hash) {
+                                    entry.1 = tick;
+                                    let id = entry.0;
+                                    write_msg(&mut send, tx, &Msg::CursorUse { id }).await?;
+                                } else {
+                                    let id = next_id;
+                                    write_msg(&mut send, tx, &Msg::CursorShape { id, image: (*image).clone() }).await?;
+                                    if ids.len() >= 256
+                                        && let Some(old) = ids.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k)
+                                    {
+                                        ids.remove(&old);
+                                    }
+                                    next_id = next_id.wrapping_add(1).max(1);
+                                    ids.insert(hash, (id, tick));
+                                }
+                            }
+                        }
+                    }
+                    sent_shape_seq = snap.shape_seq;
+                }
+                if snap.pos_seq != sent_pos_seq {
+                    if let Some(pos) = snap.pos {
+                        let msg = match pos {
+                            Some((x, y)) => Msg::CursorPos { visible: true, x, y },
+                            None => Msg::CursorPos { visible: false, x: 0, y: 0 },
+                        };
+                        write_msg(&mut send, tx, &msg).await?;
+                    }
+                    sent_pos_seq = snap.pos_seq;
+                }
+            }
+            _ = stats.tick() => {
+                write_msg(&mut send, tx, &Msg::Stats(tx.take_stats())).await?;
+            }
+        }
     }
 }
 
@@ -923,7 +1032,12 @@ impl Channels {
     }
 }
 
-async fn receive(mut recv: RecvStream, access: &Access, ch: &Channels, tx: &VideoTx) -> Result<()> {
+async fn receive(
+    mut recv: RecvStream,
+    access: &Access,
+    ch: &Channels,
+    tx: &VideoTx,
+) -> Result<()> {
     let mut pending: Option<Motion> = None;
     loop {
         // read_msg reads a length and body in stages, so never cancel and
@@ -940,7 +1054,7 @@ async fn receive(mut recv: RecvStream, access: &Access, ch: &Channels, tx: &Vide
                     }
                 }
                 result=&mut read=>{
-                    handle(result?,access,ch,tx,&mut pending).await?;
+                    handle(result?, access, ch, tx, &mut pending).await?;
                     continue;
                 }
             }
@@ -968,7 +1082,13 @@ async fn handle(
     let active = !tx.is_paused() && ch.permitted(generation);
     match msg {
         Msg::Ping { t_us } => ch.response.send(Msg::Pong { t_us }).await?,
-        Msg::RequestKeyframe => ch.key.store(true, Ordering::Release),
+        Msg::NeedKey { epoch } => {
+            tx.on_need_key(epoch);
+            if ch.key.load(Ordering::Acquire) {
+                ch.key_wake.notify_one();
+            }
+        }
+        Msg::KeyReady { epoch, frame } => tx.on_key_ready(epoch, frame),
         Msg::SetCodec { hevc, yuv444, epoch } => {
             ch.quality.send_if_modified(|s| s.codec.update(hevc, yuv444, epoch));
         }
@@ -977,29 +1097,40 @@ async fn handle(
         }
         Msg::Throttle { fps } => {
             let away = fps == proto::THROTTLE_AWAY;
+            let cap = if away { 0 } else { fps };
+            ch.quality.send_if_modified(|s| {
+                if s.throttle_fps == cap {
+                    return false;
+                }
+                s.throttle_fps = cap;
+                true
+            });
             {
                 let mut epoch = ch.gate.files.lock().unwrap();
                 if ch.away.swap(away, Ordering::AcqRel) != away { epoch.revoke(); }
             }
             tx.paused.store(away || !ch.output.permits(generation), Ordering::Release);
             if away {
-                ch.audio.send_replace(false);
+                ch.audio.send_modify(|cfg| cfg.enabled = false);
                 *pending = None;
                 if active {
                     ch.deliver(generation, Msg::ReleaseAll).await?;
                 }
             } else {
                 ch.key.store(true, Ordering::Release);
+                ch.key_wake.notify_one();
                 if ch.gate.enabled() && ch.audio_wanted.load(Ordering::Acquire) {
-                    ch.audio.send_replace(true);
+                    ch.audio.send_modify(|cfg| cfg.enabled = true);
                 }
             }
         }
         Msg::Audio(cfg) => {
-            let want = ch.gate.enabled() && cfg.enabled && !cfg.lossless && cfg.channels == 2;
+            let want = ch.gate.enabled() && cfg.enabled;
             ch.audio_wanted.store(want, Ordering::Release);
-            ch.audio
-                .send_replace(want && !ch.away.load(Ordering::Acquire));
+            ch.audio.send_replace(proto::AudioCfg {
+                enabled: want && !ch.away.load(Ordering::Acquire),
+                ..cfg
+            });
         }
         Msg::ClipOffer {
             seq,
@@ -1231,7 +1362,8 @@ mod tests {
             response,
             quality: watch::channel(media::Settings::default()).0,
             key: Default::default(),
-            audio: watch::channel(false).0,
+            key_wake: Arc::new(tokio::sync::Notify::new()),
+            audio: watch::channel(proto::AudioCfg { enabled: false, ..Default::default() }).0,
             audio_wanted: AtomicBool::new(false),
             clips: watch::channel(None).0,
             allow_lock_wait: false,
@@ -1376,8 +1508,7 @@ mod tests {
         ch.ready.store(false, Ordering::Release);
         let audio_rx = ch.audio.subscribe();
         let tx = VideoTx::start(
-            local,
-            cc::Floor::default(),
+            local.clone(),
             60,
             20e6,
             ch.key.clone(),
@@ -1399,7 +1530,11 @@ mod tests {
             &mut pending,
         )
         .await?;
-        assert!(*audio_rx.borrow(), "initial audio enable should not be swallowed before ready");
+        assert!(audio_rx.borrow().enabled, "initial audio enable should not be swallowed before ready");
+
+        let cfg = proto::AudioCfg { channels: 1, lossless: true, max_rate_hz: 96_000, ..Default::default() };
+        handle(Msg::Audio(cfg), &access, &ch, &tx, &mut pending).await?;
+        assert_eq!(*audio_rx.borrow(), cfg);
 
         // Going away pauses audio without forgetting the viewer's audio preference.
         handle(
@@ -1412,11 +1547,11 @@ mod tests {
             &mut pending,
         )
         .await?;
-        assert!(!*audio_rx.borrow());
+        assert!(!audio_rx.borrow().enabled);
 
         // Returning from away restores audio.
         handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
-        assert!(*audio_rx.borrow());
+        assert_eq!(*audio_rx.borrow(), cfg);
 
         // Explicitly disabling audio stays disabled across away/resume.
         handle(
@@ -1430,7 +1565,7 @@ mod tests {
             &mut pending,
         )
         .await?;
-        assert!(!*audio_rx.borrow());
+        assert!(!audio_rx.borrow().enabled);
         handle(
             Msg::Throttle {
                 fps: proto::THROTTLE_AWAY,
@@ -1442,7 +1577,7 @@ mod tests {
         )
         .await?;
         handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
-        assert!(!*audio_rx.borrow());
+        assert!(!audio_rx.borrow().enabled);
 
         // View-only gate rejects audio enable.
         ch.gate.view_only();
@@ -1454,7 +1589,7 @@ mod tests {
             &mut pending,
         )
         .await?;
-        assert!(!*audio_rx.borrow());
+        assert!(!audio_rx.borrow().enabled);
         Ok(())
     }
 }

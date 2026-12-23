@@ -336,7 +336,7 @@ impl Node {
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             generation: watch::channel(0).0,
             lan_visibility,
-            #[cfg(win_mac_desktop)]
+            #[cfg(feature = "desktop")]
             easytier: Arc::new(crate::plugin_easytier::Plugin::new(me)),
             files: Default::default(),
             detoured: detoured.into(),
@@ -386,13 +386,13 @@ impl Node {
                 sh.ensure_after(&mut st, id, START_STAGGER * i as u32);
             }
         }
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         sh.sync_easytier(&sh.st.lock().unwrap().settings, false);
         serve_endpoint(&sh, &ep);
         if sh.opts.lan {
             tokio::spawn(discovery_loop(sh.clone()));
         }
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         tokio::spawn(super::state::easytier_discovery_loop(sh.clone()));
         tokio::spawn(housekeeping(sh.clone()));
         tokio::spawn(guests_loop(sh.clone()));
@@ -447,7 +447,7 @@ impl Node {
     /// transient state to `handoff.txt`, closes peers/sessions with
     /// `CLOSE_HANDOFF`, keeps own-relay guests/invites, and frees `IdLock`.
     pub async fn stop_for_handoff(&self) {
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         self.sh.easytier.stop().await;
         {
             let st = self.sh.st.lock().unwrap();
@@ -484,7 +484,7 @@ impl Node {
     /// relay's guest list loses the temporary devices first, and the
     /// connection codes not used yet go.
     pub async fn goodbye(&self, code: u32) {
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         self.sh.easytier.stop().await;
         let deadline = Instant::now() + GOODBYE_BUDGET;
         self.sh.leaving.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -774,7 +774,7 @@ async fn resume_loop(sh: Arc<Shared>, v6_wake: Arc<Notify>) {
     }
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 impl Shared {
     pub(super) fn sync_easytier(&self, settings: &Settings, renewed: bool) {
         let port = self.ep().bound_sockets().into_iter().find(|a| a.is_ipv4()).map(|a| a.port());
@@ -823,7 +823,7 @@ pub(super) async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
         ep.close().await;
         return Ok(());
     };
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     sh.sync_easytier(&sh.st.lock().unwrap().settings, true);
     applied.clear();
     // iroh bounds the drain itself. Cancelling close mid-drain leaves the

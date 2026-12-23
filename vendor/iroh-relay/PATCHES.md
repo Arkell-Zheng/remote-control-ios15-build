@@ -23,7 +23,7 @@
 
 | 文件 | 改动 | 为什么 |
 |---|---|---|
-| `src/udp_relay.rs` | 服务端 `UDP_PEER_TTL` 10 秒改 3 秒，`TOUCH_REFRESH_INTERVAL` 2 秒改 500 ms | 客户端的 BYE 可能和 UDP 一起丢掉，服务端原来要 10 秒才停止往死掉的 UDP 推下行；现在 3 秒后就改走 TCP。客户端活跃时每 1 秒发 READY，路由不会过期。要求中转和客户端都用这一版（不再兼容旧客户端的 3 秒 READY） |
+| `src/udp_relay.rs` | 服务端 `UDP_PEER_TTL` 设为 6 秒，`TOUCH_REFRESH_INTERVAL` 500 ms；UDP 未就绪、过期、超长或 `WouldBlock`/错误时透明回退 TCP WebSocket | 避免蜂窝短暂抖动误判超时导致下行黑洞，同时客户端 BYE 丢失时最多 6 秒自然回退 TCP，零静默丢包 |
 | `src/relay_map.rs` | `RelayConfig` 加 `keep` 字段（serde 默认 false、为 false 时不序列化）和 `keep_connected()`（2026-11-29） | 让 iroh 常连这台中转，见 `vendor/iroh/PATCHES.md` 同日条目；只是客户端配置，中转服务端不用重新部署 |
 | `src/udp_relay.rs`、`src/server/clients.rs` | 加 `UdpRelayHub::deactivate_endpoint`；`Clients::register` 用新连接顶掉同一 `EndpointId` 的旧连接时，立即删掉旧连接的 UDP 下行路由（token 保留）（2026-12-01） | 客户端切网后重连 TCP，原来服务端最多 3 秒（`UDP_PEER_TTL`）还把下行往旧的 UDP 地址发，全部丢掉；现在马上改走新的 TCP 连接。测试 `udp_downlink_moves_to_a_replacing_connection_at_once` |
 | `src/server/client.rs` | `write_frame` 由 `send` 改成 `feed`（只写缓冲）；发包分支顺手再取最多 15 个已排队的包；每轮末尾的 flush 加上写超时（2026-12-01） | 原来每个包都单独 flush 一次（一个 TLS 记录、一次 write 系统调用）。现在一轮最多 16 个包合成一次 flush，TCP 回退路径上中转的系统调用和 TLS 开销更少 |

@@ -26,6 +26,7 @@ use windows::{
             GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         System::{
+            Environment::ExpandEnvironmentStringsW,
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
             Threading::{GetCurrentProcess, OpenProcessToken},
@@ -34,17 +35,17 @@ use windows::{
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{
                 CURSOR_CREATION_SCALING_NONE, CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateIconIndirect,
-                DI_NORMAL, DrawIconEx, GetClipCursor, GetCursorInfo, GetForegroundWindow, GetIconInfo,
-                GetSystemMetrics, GetWindowRect, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND,
-                IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, LoadCursorW,
-                SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN,
-                SM_YVIRTUALSCREEN,
+                DI_NORMAL, DestroyCursor, DrawIconEx, GetClipCursor, GetCursorInfo, GetForegroundWindow, GetIconInfo,
+                GetSystemMetrics, GetWindowRect, HCURSOR, HICON, ICONINFO, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS,
+                IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+                IDC_UPARROW, IDC_WAIT, IMAGE_CURSOR, IsIconic, LR_LOADFROMFILE, LoadCursorW, LoadImageW, SM_CXCURSOR,
+                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
             },
         },
     },
-    core::{PWSTR, s, w},
+    core::{HSTRING, PCWSTR, PWSTR, s, w},
 };
-use crate::reg::{Key, HKEY_CURRENT_USER, HKEY_USERS, HKEY};
+use crate::reg::{HKEY_CURRENT_USER, HKEY_USERS, Key};
 
 use crate::{log, pipeline::PipeShared, proto::Msg};
 
@@ -238,25 +239,19 @@ fn token_user_sid_string(tok: HANDLE) -> Option<String> {
     }
 }
 
-/// Reads the active console user's `CursorBaseSize` (32..=256, default 32).
+/// Opens the active console user's `Control Panel\Cursors` registry key.
 /// Works both from SYSTEM service `helper` (via `WTSQueryUserToken` -> `HKEY_USERS\<SID>`)
 /// and from a regular user process (`HKEY_CURRENT_USER`).
-pub fn read_console_cursor_base_size() -> u32 {
-    let reg_read = |root: HKEY, path: &str| -> Option<u32> {
-        let key = Key::open(root, path).ok()?;
-        let v: u32 = key.dword("CursorBaseSize").ok()?;
-        Some(v.clamp(32, 256))
-    };
-
+fn open_console_cursors_key() -> Option<Key> {
     unsafe {
         let mut tok = HANDLE::default();
         if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut tok).is_ok() {
             let sid = token_user_sid_string(tok);
             let _ = CloseHandle(tok);
             if let Some(sid) = sid
-                && let Some(v) = reg_read(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
+                && let Ok(key) = Key::open(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
             {
-                return v;
+                return Some(key);
             }
         }
         let mut own = HANDLE::default();
@@ -264,14 +259,78 @@ pub fn read_console_cursor_base_size() -> u32 {
             let sid = token_user_sid_string(own);
             let _ = CloseHandle(own);
             if let Some(sid) = sid
-                && let Some(v) = reg_read(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
+                && let Ok(key) = Key::open(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
             {
-                return v;
+                return Some(key);
             }
         }
     }
 
-    reg_read(HKEY_CURRENT_USER, r"Control Panel\Cursors").unwrap_or(32)
+    Key::open(HKEY_CURRENT_USER, r"Control Panel\Cursors").ok()
+}
+
+/// Reads the active console user's `CursorBaseSize` (32..=256, default 32).
+pub fn read_console_cursor_base_size() -> u32 {
+    open_console_cursors_key()
+        .and_then(|key| key.dword("CursorBaseSize").ok())
+        .map(|v| v.clamp(32, 256))
+        .unwrap_or(32)
+}
+
+fn expand_env_string(raw: &str) -> Option<String> {
+    let wide = HSTRING::from(raw);
+    unsafe {
+        let needed = ExpandEnvironmentStringsW(&wide, None);
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = ExpandEnvironmentStringsW(&wide, Some(&mut buf));
+        if written == 0 || written > needed {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+fn load_cur_file_at_size(path: &Path, target_w: u16, target_h: u16) -> Option<CursorImage> {
+    let is_cur = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cur"));
+    if !is_cur || !path.is_file() {
+        return None;
+    }
+    let wide = HSTRING::from(path.as_os_str());
+    let handle = unsafe {
+        LoadImageW(
+            None,
+            PCWSTR(wide.as_ptr()),
+            IMAGE_CURSOR,
+            target_w as i32,
+            target_h as i32,
+            LR_LOADFROMFILE,
+        )
+    }
+    .ok()?;
+    let hcursor = HCURSOR(handle.0);
+    let img = read(hcursor);
+    let _ = unsafe { DestroyCursor(hcursor) };
+    img
+}
+
+/// Loads a native hi-res static `.cur` frame for a standard system cursor from the
+/// active console user's `Control Panel\Cursors` registry path at `target_w x target_h`.
+/// Returns `None` for `.ani` cursors, empty/missing paths, or unreadable files.
+fn read_system_cursor_hires(reg_name: &str, target_w: u16, target_h: u16) -> Option<CursorImage> {
+    let raw_path = open_console_cursors_key()?.text(reg_name).ok()?;
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = expand_env_string(trimmed)?;
+    load_cur_file_at_size(Path::new(&expanded), target_w, target_h)
 }
 
 fn cursor_dpi_metrics(pt: POINT) -> (u32, u32) {
@@ -671,6 +730,25 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
     .into_iter()
     .filter_map(|id| unsafe { LoadCursorW(None, id) }.ok())
     .collect();
+    let standard_cursor_names: Vec<(HCURSOR, &'static str)> = [
+        (IDC_ARROW, "Arrow"),
+        (IDC_IBEAM, "IBeam"),
+        (IDC_HAND, "Hand"),
+        (IDC_SIZEWE, "SizeWE"),
+        (IDC_SIZENS, "SizeNS"),
+        (IDC_SIZENWSE, "SizeNWSE"),
+        (IDC_SIZENESW, "SizeNESW"),
+        (IDC_SIZEALL, "SizeAll"),
+        (IDC_CROSS, "Crosshair"),
+        (IDC_WAIT, "Wait"),
+        (IDC_APPSTARTING, "AppStarting"),
+        (IDC_NO, "No"),
+        (IDC_HELP, "Help"),
+        (IDC_UPARROW, "UpArrow"),
+    ]
+    .into_iter()
+    .filter_map(|(id, name)| unsafe { LoadCursorW(None, id) }.ok().map(|h| (h, name)))
+    .collect();
 
     const DESKTOP_FOLLOW_TTL: Duration = Duration::from_millis(250);
     const BASE_SIZE_TTL: Duration = Duration::from_secs(5);
@@ -867,12 +945,21 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
                     mon_metric,
                     base_size,
                 );
-                img.disp_w = disp_w;
-                img.disp_h = disp_h;
                 let is_ibeam = ibeam_cursor.is_some_and(|ib| ib == cursor_h)
                     || ibeam_img.as_ref().is_some_and(|ref_img| *ref_img == img);
                 let is_interactive = interactive_cursors.iter().any(|&ic| ic == cursor_h);
                 let is_arrow = arrow_cursor.is_some_and(|a| a == cursor_h);
+                if (disp_w > img.width || disp_h > img.height)
+                    && disp_w <= MAX_SIDE
+                    && disp_h <= MAX_SIDE
+                    && let Some(&(_, reg_name)) = standard_cursor_names.iter().find(|&&(sh, _)| sh == cursor_h)
+                    && let Some(hires) = read_system_cursor_hires(reg_name, disp_w, disp_h)
+                    && (hires.width > img.width || hires.height > img.height)
+                {
+                    img = hires;
+                }
+                img.disp_w = disp_w;
+                img.disp_h = disp_h;
                 let meta_kind = if is_ibeam {
                     2u8
                 } else if is_interactive {
@@ -970,6 +1057,24 @@ mod tests {
             unsafe { DestroyCursor(built) }.unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_cur_file_at_size_reads_native_hires_frame() {
+        let expanded = expand_env_string(r"%SystemRoot%\Cursors\aero_arrow.cur").unwrap();
+        let path = Path::new(&expanded);
+        if path.is_file() {
+            let img48 = load_cur_file_at_size(path, 48, 48).expect("48x48 aero_arrow.cur");
+            assert!(img48.valid());
+            assert_eq!((img48.width, img48.height), (48, 48));
+            let img64 = load_cur_file_at_size(path, 64, 64).expect("64x64 aero_arrow.cur");
+            assert!(img64.valid());
+            assert_eq!((img64.width, img64.height), (64, 64));
+        }
+        if let Some(arrow) = read_system_cursor_hires("Arrow", 48, 48) {
+            assert!(arrow.valid());
+            assert_eq!((arrow.width, arrow.height), (48, 48));
+        }
     }
 
     #[test]

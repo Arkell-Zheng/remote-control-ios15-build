@@ -22,11 +22,4 @@ class ThreeFingerKeyboardTest {
         assertEquals(OpenBarOnly, resolveThreeFingerKeyboardAction(autoImeEnabled = false, inputBarOpen = false))
         assertEquals(CloseBar, resolveThreeFingerKeyboardAction(autoImeEnabled = false, inputBarOpen = true))
     }
-
-    @Test
-    fun imeDismissIsImmediateOutsideModeSwitchWindow() {
-        assertEquals(0L, imeDismissDelayMs(nowMs = 1000L, suppressUntilMs = 0L))
-        assertEquals(0L, imeDismissDelayMs(nowMs = 1500L, suppressUntilMs = 1450L))
-        assertEquals(200L, imeDismissDelayMs(nowMs = 1250L, suppressUntilMs = 1450L))
-    }
 }

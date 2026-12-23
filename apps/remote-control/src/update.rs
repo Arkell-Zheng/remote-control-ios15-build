@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::io::IsTerminal as _;
 use std::{
     ffi::OsString,
     io::{self, Read as _, Write as _},
@@ -298,17 +300,23 @@ fn verify_manifest_with_key(manifest: &Manifest, pubkey_hex: &str) -> Result<()>
         .map_err(|_| anyhow!("manifest signature verification failed"))
 }
 
-fn http_client(timeout: Duration) -> Result<reqwest::Client> {
+fn is_direct_mirror(url: &str) -> bool {
+    url.starts_with("https://cnb.cool/")
+}
+
+fn http_client(timeout: Duration, no_proxy: bool) -> Result<reqwest::Client> {
     let tls = rc_relay::tls::ca()
         .client_config(iroh_relay::tls::default_provider())
         .context("TLS setup")?;
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .user_agent(format!("remote-control/{APP_VERSION}"))
         .connect_timeout(Duration::from_secs(8))
-        .timeout(timeout)
-        .build()
-        .context("HTTP client")
+        .timeout(timeout);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().context("HTTP client")
 }
 
 async fn fetch_manifest(client: &reqwest::Client, url: &str, kind: ManifestKind) -> Result<Manifest> {
@@ -406,11 +414,23 @@ pub fn check_controller_version(controller: &str, latest: &str) -> Result<()> {
 async fn latest_manifest(urls: Vec<String>, kind: ManifestKind) -> Result<Manifest> {
     let source_count = urls.len();
     let mut not_found = 0;
-    let client = http_client(CHECK_TIMEOUT)?;
+    let direct = http_client(CHECK_TIMEOUT, true)?;
+    let proxied = http_client(CHECK_TIMEOUT, false)?;
     let mut set = tokio::task::JoinSet::new();
     for url in urls {
-        let c = client.clone();
-        set.spawn(async move { (url.clone(), fetch_manifest(&c, &url, kind).await) });
+        let d = direct.clone();
+        let p = proxied.clone();
+        set.spawn(async move {
+            let res = if is_direct_mirror(&url) {
+                fetch_manifest(&d, &url, kind).await
+            } else {
+                match fetch_manifest(&p, &url, kind).await {
+                    Ok(m) => Ok(m),
+                    Err(_) => fetch_manifest(&d, &url, kind).await,
+                }
+            };
+            (url, res)
+        });
     }
     let mut valid = Vec::new();
     let mut errors = Vec::new();
@@ -575,8 +595,23 @@ async fn download_executable(manifest: &Manifest, mut on_progress: impl FnMut(u6
             errors.push("download time budget exceeded".into());
             break;
         }
-        let client = http_client(remaining)?;
-        match download_one(&client, url, &part, &manifest.sha256, &mut on_progress).await {
+        let direct_only = is_direct_mirror(url);
+        let client = http_client(remaining, direct_only)?;
+        let res = match download_one(&client, url, &part, &manifest.sha256, &mut on_progress).await {
+            Ok(()) => Ok(()),
+            Err(e) if !direct_only => {
+                let _ = std::fs::remove_file(&part);
+                let retry_remaining = deadline.saturating_duration_since(Instant::now());
+                if retry_remaining >= Duration::from_secs(5) {
+                    let direct_client = http_client(retry_remaining, true)?;
+                    download_one(&direct_client, url, &part, &manifest.sha256, &mut on_progress).await
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match res {
             Ok(()) => {
                 verify_pe_header(&part)?;
                 move_file_replace(&part, &staged)
@@ -730,7 +765,8 @@ async fn download_macos_package(manifest: &Manifest, mut on_progress: impl FnMut
         if remaining < Duration::from_secs(5) { errors.push("download time budget exceeded".into()); break; }
         part.file.set_len(0)?;
         part.file.rewind()?;
-        let client = http_client(remaining)?;
+        let direct_only = is_direct_mirror(url);
+        let client = http_client(remaining, direct_only)?;
         let attempt: Result<()> = async {
             let resp = client.get(url).send().await?.error_for_status()?;
             write_download(resp, &mut part.file, &manifest.sha256, &mut on_progress).await?;
@@ -738,6 +774,27 @@ async fn download_macos_package(manifest: &Manifest, mut on_progress: impl FnMut
             verify_zip_header(&mut part.file)?;
             Ok(())
         }.await;
+        let attempt = match attempt {
+            Ok(()) => Ok(()),
+            Err(e) if !direct_only => {
+                let retry_remaining = deadline.saturating_duration_since(Instant::now());
+                if retry_remaining >= Duration::from_secs(5) {
+                    part.file.set_len(0)?;
+                    part.file.rewind()?;
+                    let direct_client = http_client(retry_remaining, true)?;
+                    async {
+                        let resp = direct_client.get(url).send().await?.error_for_status()?;
+                        write_download(resp, &mut part.file, &manifest.sha256, &mut on_progress).await?;
+                        part.file.rewind()?;
+                        verify_zip_header(&mut part.file)?;
+                        Ok(())
+                    }.await
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        };
         match attempt {
             Ok(()) => {
                 std::fs::rename(&part.path, &dest).with_context(|| format!("finalize {}", dest.display()))?;

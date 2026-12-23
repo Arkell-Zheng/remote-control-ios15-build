@@ -1,7 +1,11 @@
 //! Shared translation for authorized Linux desktop sessions. Neither backend
 //! should inject a prefix of an invalid TextInput or fall back to paste.
 use anyhow::{Result, bail, ensure};
-use crate::{keys, proto::Msg};
+#[cfg(feature = "desktop")]
+use crate::linux_keys as evdev_keys;
+#[cfg(not(feature = "desktop"))]
+use crate::keys as evdev_keys;
+use crate::proto::Msg;
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Event {
@@ -18,7 +22,7 @@ pub enum Event {
 pub fn translate(msg: &Msg, width: u32, height: u32) -> Result<Vec<Event>> {
     let event = match *msg {
         Msg::Key { scan, down } => {
-            let Some(code) = keys::evdev(scan) else { bail!("unsupported Set-1 scan {scan:#06x}") };
+            let Some(code) = evdev_keys::evdev(scan) else { bail!("unsupported Set-1 scan {scan:#06x}") };
             Event::Key { code, down }
         }
         Msg::MouseButton { button, down } => {

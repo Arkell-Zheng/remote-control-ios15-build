@@ -96,6 +96,8 @@ pub const STREAM_FILE: u8 = 2;
 pub const STREAM_AUDIO: u8 = 3;
 /// First byte of a unidirectional auxiliary stream: low-priority `AppIcon` / `WindowThumb` frames.
 pub const STREAM_AUX: u8 = 4;
+/// First byte of a cancellable unidirectional recovery keyframe stream.
+pub const STREAM_KEYFRAME: u8 = 5;
 
 /// Video payload header: flags, stream width, stream height, host time from
 /// the screen update to the encoded frame in microseconds.
@@ -379,6 +381,42 @@ impl FrameHeader {
     }
 }
 
+/// Header following the STREAM_KEYFRAME tag. All integers are big-endian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyframeStreamHeader {
+    pub epoch: u32,
+    /// 0 = H.264, 1 = HEVC 4:2:0, 2 = HEVC 4:4:4.
+    pub codec: u8,
+    pub frame: u32,
+    /// Exact payload size: the ordinary FrameHeader followed by the Annex B access unit.
+    pub len: u32,
+}
+
+impl KeyframeStreamHeader {
+    pub const SIZE: usize = 4 + 1 + 4 + 4;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0; Self::SIZE];
+        b[..4].copy_from_slice(&self.epoch.to_be_bytes());
+        b[4] = self.codec;
+        b[5..9].copy_from_slice(&self.frame.to_be_bytes());
+        b[9..].copy_from_slice(&self.len.to_be_bytes());
+        b
+    }
+
+    /// Read exactly SIZE bytes after the tag; enforce the receiver's frame budget before allocation.
+    pub fn parse(b: &[u8], max_len: u32) -> Option<Self> {
+        let b: &[u8; Self::SIZE] = b.try_into().ok()?;
+        let len = u32::from_be_bytes(b[9..].try_into().unwrap());
+        (b[4] <= 2 && len > FRAME_HDR as u32 && len <= max_len).then(|| Self {
+            epoch: u32::from_be_bytes(b[..4].try_into().unwrap()),
+            codec: b[4],
+            frame: u32::from_be_bytes(b[5..9].try_into().unwrap()),
+            len,
+        })
+    }
+}
+
 /// Once a second from host to viewer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostStats {
@@ -608,7 +646,10 @@ pub enum Msg {
     MouseDelta { dx: i16, dy: i16 },
     /// Viewer lost focus: let go of every key and button.
     ReleaseAll,
-    RequestKeyframe,
+    /// Viewer requests one reliable recovery frame for this epoch.
+    NeedKey { epoch: u32 },
+    /// Viewer decoded the requested frame and can accept dependent frames.
+    KeyReady { epoch: u32, frame: u32 },
     Ping { t_us: u64 },
     Pong { t_us: u64 },
     /// Host -> viewer, sent before the first frame and whenever the stream changes.
@@ -1035,7 +1076,8 @@ impl Msg {
             Msg::LockKeys { .. } => 47,
             Msg::TouchFrame(_) => 48,
             Msg::ReleaseAll => 6,
-            Msg::RequestKeyframe => 7,
+            Msg::NeedKey { .. } => 7,
+            Msg::KeyReady { .. } => 103,
             Msg::Ping { .. } => 8,
             Msg::Pong { .. } => 9,
             Msg::Info { .. } => 10,
@@ -1196,8 +1238,9 @@ impl Msg {
             Msg::RelativeMouse { active } => {
                 w.u8(*active as u8);
             }
+            Msg::NeedKey { epoch } => { w.u32(*epoch); }
+            Msg::KeyReady { epoch, frame } => { w.u32(*epoch).u32(*frame); }
             Msg::ReleaseAll
-            | Msg::RequestKeyframe
             | Msg::SendSas
             | Msg::CursorHidden
             | Msg::VirtualDisplayDriverInstall
@@ -1457,7 +1500,15 @@ impl Msg {
                 Msg::LockKeys { valid, mask }
             }
             6 => Msg::ReleaseAll,
-            7 => Msg::RequestKeyframe,
+            7 | 103 => {
+                let epoch = r.u32()?;
+                let msg = match tag {
+                    7 => Msg::NeedKey { epoch },
+                    _ => Msg::KeyReady { epoch, frame: r.u32()? },
+                };
+                if !r.0.is_empty() { bail!("trailing key epoch bytes"); }
+                msg
+            }
             8 => Msg::Ping { t_us: r.u64()? },
             9 => Msg::Pong { t_us: r.u64()? },
             10 => {
@@ -1714,6 +1765,37 @@ mod tests {
     }
 
     #[test]
+    fn key_recovery_wire_contract() {
+        let epoch = 0x0102_0304;
+        let frame = 0x90ab_cdef;
+        for (msg, wire) in [
+            (Msg::NeedKey { epoch }, vec![0, 0, 0, 5, 7, 1, 2, 3, 4]),
+            (Msg::KeyReady { epoch, frame }, vec![0, 0, 0, 9, 103, 1, 2, 3, 4, 0x90, 0xab, 0xcd, 0xef]),
+        ] {
+            assert_eq!(msg.encode(), wire);
+            let body = &wire[4..];
+            assert_eq!(Msg::decode(body).unwrap(), msg);
+            for cut in 0..body.len() { assert!(Msg::decode(&body[..cut]).is_err()); }
+            assert!(Msg::decode(&[body, &[0]].concat()).is_err());
+        }
+
+        let header = KeyframeStreamHeader { epoch, codec: 2, frame, len: 0x0102_0304 };
+        let wire = [1, 2, 3, 4, 2, 0x90, 0xab, 0xcd, 0xef, 1, 2, 3, 4];
+        assert_eq!(header.to_bytes(), wire);
+        assert_eq!(KeyframeStreamHeader::parse(&wire, header.len), Some(header));
+        for cut in 0..wire.len() { assert!(KeyframeStreamHeader::parse(&wire[..cut], u32::MAX).is_none()); }
+        assert!(KeyframeStreamHeader::parse(&[&wire[..], &[0]].concat(), u32::MAX).is_none());
+        assert!(KeyframeStreamHeader::parse(&wire, header.len - 1).is_none());
+        for codec in 0..=2 {
+            let h = KeyframeStreamHeader { codec, len: FRAME_HDR as u32 + 1, ..header };
+            assert_eq!(KeyframeStreamHeader::parse(&h.to_bytes(), h.len), Some(h));
+        }
+        for h in [KeyframeStreamHeader { codec: 3, ..header }, KeyframeStreamHeader { len: FRAME_HDR as u32, ..header }] {
+            assert!(KeyframeStreamHeader::parse(&h.to_bytes(), u32::MAX).is_none());
+        }
+    }
+
+    #[test]
     fn privacy_preference_wire_contract() {
         let hello = Msg::Hello { caps: 0, proof: String::new(), quality: Default::default(),
             vdisplay: VdisplayHello { prefer_physical: true, ..Default::default() } };
@@ -1834,7 +1916,8 @@ mod tests {
             Msg::LockKeys { valid: 2, mask: 0 },
             Msg::LockKeys { valid: 7, mask: 7 },
             Msg::ReleaseAll,
-            Msg::RequestKeyframe,
+            Msg::NeedKey { epoch: 9 },
+            Msg::KeyReady { epoch: 9, frame: 17 },
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
             Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false } },

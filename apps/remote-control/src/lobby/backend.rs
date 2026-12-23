@@ -20,13 +20,13 @@ use iroh::{EndpointId, SecretKey};
 use std::io::BufRead;
 #[cfg(any(not(windows), test))]
 use std::io::Write;
-use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, host::HostArgs, install, log, net::{self, PathKind}, node};
+#[cfg(win_mac_desktop)]
+use crate::host::HostArgs;
+use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, install, log, net::{self, PathKind}, node};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snap {
-    #[cfg(win_mac_desktop)]
     pub easytier: String,
-    #[cfg(win_mac_desktop)]
     pub easytier_available: bool,
     pub me: String,
     /// The node runs in the service's helper.
@@ -295,7 +295,6 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                 s.service = f[2] == "1";
                 s.form = f[3].parse().unwrap_or(0);
             }
-            #[cfg(win_mac_desktop)]
             "easytier" => {s.easytier = g(1); s.easytier_available = g(2) == "1";}
             "settings" => {
                 s.name = g(1);
@@ -661,15 +660,15 @@ pub(crate) struct ViewerSource {
 }
 
 #[cfg(windows)]
-fn viewer_cacheable(confirmed: bool, relay_only: bool, pacing: f64) -> bool {
-    confirmed && !relay_only && pacing == crate::view::DEFAULT_FLOOR_PACING
+fn viewer_cacheable(confirmed: bool, relay_only: bool) -> bool {
+    confirmed && !relay_only
 }
 
 #[cfg(windows)]
 impl ViewerSource {
-    pub(crate) async fn open(&self, policy: net::Relays, primary: Vec<iroh::RelayUrl>, relay_only: bool, pacing: f64, confirmed: bool) -> Result<OutboundEndpoint> {
+    pub(crate) async fn open(&self, policy: net::Relays, primary: Vec<iroh::RelayUrl>, relay_only: bool, confirmed: bool) -> Result<OutboundEndpoint> {
         let key = WarmKey { device: self.device, policy, primary };
-        self.sh.outbound(key, !relay_only, pacing, viewer_cacheable(confirmed, relay_only, pacing)).await
+        self.sh.outbound(key, !relay_only, viewer_cacheable(confirmed, relay_only)).await
     }
 
     pub(crate) async fn plan(&self, peer: EndpointId) -> Result<crate::view::DialPlan> {
@@ -1098,10 +1097,10 @@ mod admin_reply_tests {
         assert!(!plan.cacheable());
         plan.via = vec!["https://peer.example.invalid/".parse()?];
         assert!(plan.cacheable()); // peer-only self-hosted relay
-        for (confirmed, relay_only, pacing) in [(false,false,4.0),(true,true,4.0),(true,false,2.5)] {
-            assert!(!viewer_cacheable(confirmed, relay_only, pacing));
+        for (confirmed, relay_only) in [(false, false), (true, true)] {
+            assert!(!viewer_cacheable(confirmed, relay_only));
         }
-        assert!(viewer_cacheable(true, false, 4.0));
+        assert!(viewer_cacheable(true, false));
         Ok(())
     }
 
@@ -1180,10 +1179,21 @@ impl Sh {
     }
 
     fn start_local(self: &Arc<Self>) {
-        let host = HostArgs::defaults();
-        let mut opts = host.node_options(false);
-        opts.key = self.key.clone();
-        opts.lan = self.lan;
+        #[cfg(win_mac_desktop)]
+        let opts = {
+            let host = HostArgs::defaults();
+            let mut opts = host.node_options(false);
+            opts.key = self.key.clone();
+            opts.lan = self.lan;
+            opts
+        };
+        #[cfg(not(win_mac_desktop))]
+        let opts = node::Options {
+            key: self.key.clone(),
+            service: false,
+            allow: Vec::new(),
+            lan: self.lan,
+        };
         match self.rt.block_on(node::Node::start(opts)) {
             Ok(n) => {
                 log!("lobby: node running here");
@@ -1240,20 +1250,20 @@ impl Sh {
     }
 
     // The cache owns the bind runtime. A viewer runtime is free to stop at window close.
-    async fn resolve_link(self: &Arc<Self>, cache: &mut Option<WarmClientEndpoint>, key: WarmKey, ip: bool, pacing: f64, reusable: bool) -> Result<OutboundEndpoint> {
+    async fn resolve_link(self: &Arc<Self>, cache: &mut Option<WarmClientEndpoint>, key: WarmKey, ip: bool, reusable: bool) -> Result<OutboundEndpoint> {
         let sign = |id| self.request_async(format!("proof\t{id}"));
         let bind = |secret, signed, primary| async move {
             self.rt.spawn(crate::session_log::task(async move {
-                net::viewer_endpoint(secret, &signed, ip, Some(pacing), Some(primary)).await
+                net::viewer_endpoint(secret, &signed, ip, Some(primary)).await
             })).await?
         };
         resolve_outbound(cache, key, reusable, Instant::now(), sign, bind).await
     }
 
-    async fn outbound(self: &Arc<Self>, key: WarmKey, ip: bool, pacing: f64, reusable: bool) -> Result<OutboundEndpoint> {
-        if !reusable { return self.resolve_link(&mut None, key, ip, pacing, false).await; }
+    async fn outbound(self: &Arc<Self>, key: WarmKey, ip: bool, reusable: bool) -> Result<OutboundEndpoint> {
+        if !reusable { return self.resolve_link(&mut None, key, ip, false).await; }
         let mut cache = self.warm.lock().await;
-        let link = self.resolve_link(&mut cache, key, ip, pacing, true).await?;
+        let link = self.resolve_link(&mut cache, key, ip, true).await?;
         if let Some(warm) = cache.as_mut() { warm.last_lease = Some(Instant::now()); }
         Ok(link)
     }
@@ -1281,7 +1291,7 @@ impl Sh {
             // already be gone. A speculative bind must not replace its cache.
             if cache.is_some() || !sh.visible.load(Ordering::SeqCst) || shown != sh.shown.load(Ordering::SeqCst)
                 || sh.snap.lock().unwrap().host_only { return; }
-            if let Err(e) = sh.resolve_link(&mut cache, key, true, crate::view::DEFAULT_FLOOR_PACING, true).await {
+            if let Err(e) = sh.resolve_link(&mut cache, key, true, true).await {
                 log!("lobby: warm outbound pre-warm skipped: {e:#}");
             }
         });
@@ -1316,7 +1326,7 @@ impl Sh {
         let plan = crate::view::DialPlan::from_node(&plan)?;
         let key = WarmKey { device, policy: plan.policy(), primary };
         let user = self.outbound_users.clone();
-        let link = self.outbound(key, true, crate::view::DEFAULT_FLOOR_PACING, self.confirms(&plan, device)).await?;
+        let link = self.outbound(key, true, self.confirms(&plan, device)).await?;
         let result = net::connect_with_fallback(
             &link.endpoint, peer, &plan.addrs, &plan.via, &[], rc_proto::files::FILES_ALPN, Duration::from_secs(15), || None,
         ).await;
@@ -1426,7 +1436,7 @@ impl Sh {
             let s = self.snap.lock().unwrap();
             (!s.me.is_empty()).then_some(s.boot)
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         let Some(want) = boot else { return false };
         #[cfg(windows)]
         let want = {
@@ -1613,14 +1623,14 @@ impl Sh {
                         }
                         if **cur != s {
                             // This edge is a transfer session, not proof that a file was saved.
-                            #[cfg(target_os = "macos")]
+                            #[cfg(unix)]
                             let transfer_started = !cur.files_active && s.files_active
                                 && !text.lines().any(|line| line == "file-text");
                             *cur = Arc::new(s);
                             #[cfg(target_os = "macos")]
                             self.applied_snap_gen.fetch_max(seq, Ordering::SeqCst);
                             drop(cur);
-                            #[cfg(target_os = "macos")]
+                            #[cfg(unix)]
                             if transfer_started { super::tray::notify_transfer(); }
                             self.changed();
                         } else {
@@ -1803,7 +1813,7 @@ impl Backend {
     /// The preview's stand-in for a device asking to control this computer:
     /// the lobby's banner and the real confirmation popup, its answer only
     /// shown as a note. Again while it is open: the popup pulses.
-    #[cfg(feature = "preview")]
+    #[cfg(all(feature = "preview", win_mac_desktop))]
     pub fn preview_incoming(&self, name: &str) {
         if self.sh.snap.lock().unwrap().asking.is_some() {
             crate::consent::peek();
@@ -1821,7 +1831,7 @@ impl Backend {
     }
 
     /// Toggles the real host "being controlled" floating dark-glass capsule in preview builds.
-    #[cfg(feature = "preview")]
+    #[cfg(all(feature = "preview", win_mac_desktop))]
     pub fn preview_ctlbar(&self, name: &str) {
         static BAR: Mutex<Option<crate::ctlbar::Bar>> = Mutex::new(None);
         let mut slot = BAR.lock().unwrap();
@@ -2009,7 +2019,7 @@ impl Backend {
             }
             return Err(e);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         super::tray::reload_hotkeys();
         #[cfg(windows)]
         {
@@ -2254,15 +2264,29 @@ impl Backend {
         self.sh.changed();
     }
 
-    /// Installs (`true`) or removes the service: one UAC prompt.
+    #[cfg(not(win_mac_desktop))]
+    fn start_service_setup(&self, _install: bool) {
+        if PREVIEW {
+            return self.preview_only();
+        }
+        self.sh.note(
+            Tone::Warn,
+            crate::i18n::tr("Linux 不支持后台服务安装", "Background service installation is not supported on Linux"),
+        );
+    }
     pub fn service(&self, install: bool) {
+        #[cfg(win_mac_desktop)]
         self.start_service_setup(install, None);
+        #[cfg(not(win_mac_desktop))]
+        self.start_service_setup(install);
     }
 
+    #[cfg(win_mac_desktop)]
     pub fn service_after_deploy(&self, receipt: crate::deploy::DeployReceipt) {
         self.start_service_setup(true, Some(receipt));
     }
 
+    #[cfg(win_mac_desktop)]
     fn start_service_setup(&self, install: bool, receipt: Option<crate::deploy::DeployReceipt>) {
         if PREVIEW {
             return self.preview_only();

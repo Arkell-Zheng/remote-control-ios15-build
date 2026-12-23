@@ -46,9 +46,18 @@ pub fn ticks_per_sec() -> i64 {
     f.max(1)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub fn ticks() -> i64 {
     crate::macsys::host_time_ns() as i64
+}
+
+#[cfg(target_os = "linux")]
+pub fn ticks() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    (ts.tv_sec as i64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as i64)
 }
 
 #[cfg(not(windows))]

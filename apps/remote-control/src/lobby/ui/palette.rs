@@ -534,8 +534,22 @@ fn build_fonts() -> egui::FontDefinitions {
             fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_static(bytes)));
             fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
         }
+        #[cfg(target_os = "linux")]
+        if !fonts.font_data.contains_key("cjk")
+            && let Some(fd) = crate::winit_util::load_cjk_font()
+        {
+            fonts.font_data.insert("cjk".into(), Arc::new(fd));
+            fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
+        }
         if let Some(bytes) = read(&[r"C:\Windows\Fonts\consola.ttf", r"C:\Windows\Fonts\lucon.ttf"]) {
             fonts.font_data.insert("mono".into(), Arc::new(FontData::from_static(bytes)));
+            fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
+        }
+        #[cfg(target_os = "linux")]
+        if !fonts.font_data.contains_key("mono")
+            && let Some(fd) = crate::winit_util::match_font("monospace")
+        {
+            fonts.font_data.insert("mono".into(), Arc::new(fd));
             fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
         }
         if fonts.font_data.contains_key("cjk") {
@@ -547,6 +561,13 @@ fn build_fonts() -> egui::FontDefinitions {
             fonts.font_data.insert("cjk-bold".into(), Arc::new(FontData::from_static(bytes)));
             bold.push("cjk-bold".to_string());
         }
+        #[cfg(target_os = "linux")]
+        if bold.is_empty()
+            && let Some(fd) = crate::winit_util::match_font(":lang=zh-cn:weight=bold")
+        {
+            fonts.font_data.insert("cjk-bold".into(), Arc::new(fd));
+            bold.push("cjk-bold".to_string());
+        }
         bold.extend(regular.iter().cloned());
         fonts.families.insert(FontFamily::Name(BOLD.into()), bold);
         // Segoe UI for the title bar's Latin title, as the demo has it.
@@ -554,6 +575,13 @@ fn build_fonts() -> egui::FontDefinitions {
         if let Some(bytes) = read(&[r"C:\Windows\Fonts\segoeui.ttf"]) {
             fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_static(bytes)));
             latin.push("segoe".to_string());
+        }
+        #[cfg(target_os = "linux")]
+        if latin.is_empty()
+            && let Some(fd) = crate::winit_util::match_font("sans-serif")
+        {
+            fonts.font_data.insert("latin-sans".into(), Arc::new(fd));
+            latin.push("latin-sans".to_string());
         }
         latin.extend(regular);
         fonts.families.insert(FontFamily::Name(CHROME_LATIN.into()), latin);

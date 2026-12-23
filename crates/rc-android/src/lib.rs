@@ -53,7 +53,7 @@ impl Binding {
     fn new(env: &mut JNIEnv<'_>, obj: JObject<'_>) -> jni::errors::Result<Self> {
         let class = env.get_object_class(&obj)?;
         Ok(Self {
-            video: env.get_method_id(&class, "onVideoFrame", "(JIZIIJLjava/nio/ByteBuffer;)V")?,
+            video: env.get_method_id(&class, "onVideoFrame", "(JIZIIJIILjava/nio/ByteBuffer;)V")?,
             pcm: env.get_method_id(&class, "onAudioPcm", "(JIILjava/nio/ByteBuffer;)V")?,
             cursor: env.get_method_id(&class, "onCursorPos", "(JZII)V")?,
             stats: env.get_method_id(&class, "onStats", "(JIIILjava/lang/String;)V")?,
@@ -580,6 +580,8 @@ impl Callback for JniCallback {
         width: i32,
         height: i32,
         host_us: i64,
+        epoch: u32,
+        frame: u32,
         data: &[u8],
     ) {
         self.with_binding(|env, b| {
@@ -595,6 +597,8 @@ impl Callback for JniCallback {
                         JValue::Int(width),
                         JValue::Int(height),
                         JValue::Long(host_us),
+                        JValue::Int(epoch as jint),
+                        JValue::Int(frame as jint),
                         JValue::Object(&arr),
                     ].map(|v| v.as_jni()),
                 ) };
@@ -1180,6 +1184,19 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRequestKe
 ) {
     if let Some(eng) = get_engine() {
         eng.request_keyframe();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeKeyDecoded(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    session_token: jlong,
+    epoch: jint,
+    frame: jint,
+) {
+    if let Some(eng) = get_engine() {
+        eng.on_key_decoded(session_token as u64, epoch as u32, frame as u32);
     }
 }
 
