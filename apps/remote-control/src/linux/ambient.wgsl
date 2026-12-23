@@ -62,7 +62,7 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     var a = select(base_a, 1.0, is_solid <= 0.5 && backdrop_opaque > 0.5);
 
     // Desktop Wallpaper Mica layer (beneath Glow/Aurora/Beam wash and top sheen).
-    if is_solid <= 0.5 && mica.a > 0.01 {
+    if is_solid <= 0.5 && backdrop_opaque > 0.5 && mica.a > 0.01 {
         let raw = mica.rgb;
         let lum = dot(raw, vec3<f32>(0.2126, 0.7152, 0.0722));
         if is_light > 0.5 {
@@ -153,14 +153,14 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Subtle overhead ambient lighting gradient on frosted glass panels.
-    if is_solid <= 0.5 {
+    if is_solid <= 0.5 && backdrop_opaque > 0.5 {
         let top_sheen = (1.0 - smoothstep(0.0, 0.36, uv.y)) * select(0.018, 0.024, is_light > 0.5);
         rgb = clamp(rgb + vec3<f32>(top_sheen), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // Interleaved gradient noise dithering (zero 8-bit banding + tactile frosted micro-grain).
     let noise = fract(52.9829189 * fract(0.06711056 * i.pos.x + 0.00583715 * i.pos.y));
-    let grain_amp = select(0.475 / 255.0, 0.010, is_solid <= 0.5);
+    let grain_amp = 0.475 / 255.0;
     let dither = (noise * 2.0 - 1.0) * grain_amp;
     var out_rgb: vec3<f32>;
     if u.target_info.y > 0.5 {

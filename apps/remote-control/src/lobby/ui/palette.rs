@@ -167,13 +167,13 @@ pub(super) static LIGHT: Pal = Pal {
     text: hex(0x1d1d1f),
     text2: rgba(0x3c3c43, 0.72),
     text3: rgba(0x3c3c43, 0.46),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     card: rgba(0xffffff, 0.52),
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     card: rgba(0xffffff, 0.64),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fill: rgba(0xffffff, 0.50),
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fill: rgba(0xffffff, 0.62),
     fill_hover: rgba(0xffffff, 0.92),
     sheen: rgba(0xffffff, 0.90),
@@ -189,9 +189,9 @@ pub(super) static LIGHT: Pal = Pal {
     #[cfg(not(target_os = "macos"))]
     shadow: rgba(0x282c36, 0.20),
     pop: rgba(0xfcfcfe, 0.97),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     nav_ind: rgba(0xffffff, 0.52),
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     nav_ind: rgba(0xffffff, 0.78),
     btn_primary: hex(0x6b6d71),
     btn_primary_hover: hex(0x5e6164),
@@ -231,7 +231,11 @@ pub(super) fn rgba3(c: [u8; 3], a: f32) -> Color32 {
 pub(super) fn build_pal(light: bool, axes: theme::ThemeAxes) -> Pal {
     let mut p = if light { LIGHT } else { DARK };
     let default_card_a = if light {
-        if cfg!(target_os = "macos") { 0.52 } else { 0.64 }
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            0.52
+        } else {
+            0.64
+        }
     } else if cfg!(target_os = "macos") {
         0.065
     } else {
@@ -264,7 +268,11 @@ pub(super) fn build_pal(light: bool, axes: theme::ThemeAxes) -> Pal {
     #[cfg(not(target_os = "macos"))]
     {
         p.shadow = rgba3(d.shadow, if light { 0.22 } else { 0.38 });
-        p.nav_ind = if light { rgba(0xffffff, 0.82) } else { rgba3(d.accent, 0.15) };
+        p.nav_ind = if light {
+            rgba(0xffffff, if cfg!(target_os = "linux") { 0.54 } else { 0.82 })
+        } else {
+            rgba3(d.accent, 0.15)
+        };
     }
     p.av_tint = rgba3(d.accent, if light { 0.13 } else { 0.17 });
     p.av_fg = rgb3(if light { d.accent_lo } else { d.accent_hi });

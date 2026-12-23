@@ -196,10 +196,11 @@ impl BgUniforms {
         size_px: [f32; 2],
         corner_radius_px: f32,
     ) -> Self {
+        let glass_alpha = || if backdrop_opaque { 1.0 } else { bg.base_alpha };
         let (base, base_alpha, glow_boost) = if bg.solid {
             (bg.base, bg.base_alpha, bg.glow_boost)
         } else if bg.vivid <= 0.001 {
-            let alpha = if backdrop_opaque { 1.0 } else { bg.base_alpha };
+            let alpha = glass_alpha();
             if light {
                 (
                     [0xF4 as f32 / 255.0, 0xF6 as f32 / 255.0, 0xFA as f32 / 255.0],
@@ -214,7 +215,7 @@ impl BgUniforms {
                 )
             }
         } else {
-            let alpha = if backdrop_opaque { 1.0 } else { bg.base_alpha };
+            let alpha = glass_alpha();
             let boost = (bg.glow_boost * 1.22).min(0.48);
             (bg.base, alpha, boost)
         };

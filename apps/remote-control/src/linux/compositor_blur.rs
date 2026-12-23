@@ -600,6 +600,19 @@ fn set_app_blur(enabled: bool) -> Result<BlurMyShellStatus> {
     if let Some(value) = updated_app_list(&raw, enabled != (key == "blacklist"))? {
         gsettings_set(schema_dir.as_deref(), BMS_APPS_SCHEMA, key, &value)?;
     }
+    if enabled
+        && gsettings_get(schema_dir.as_deref(), BMS_APPS_SCHEMA, "pipeline-light")
+            .as_deref()
+            .map(str::trim)
+            == Some("'pipeline_default_light'")
+    {
+        let _ = gsettings_set(
+            schema_dir.as_deref(),
+            BMS_APPS_SCHEMA,
+            "pipeline-light",
+            "'pipeline_backdrop'",
+        );
+    }
     Ok(probe_blur_my_shell())
 }
 

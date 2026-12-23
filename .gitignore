@@ -21,3 +21,11 @@ target/
 /target-*/
 /video/
 .agent-bridge/
+
+# Local stress/test harnesses and experimental spikes
+/spikes/
+/tools/netlab/
+/tools/stress/
+/tools/game_mouse_test.py
+/tools/test_game_locked.py
+/tools/test_game_windowed.py

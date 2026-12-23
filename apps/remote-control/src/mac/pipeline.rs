@@ -30,8 +30,8 @@ use crate::{
 pub use crate::pipeline_core::{PipeConfig, PipeShared, picture_size};
 pub(crate) use crate::pipeline_core::{CaptureFailed, ExactCaptureUnavailable, effective_pace_fps};
 use crate::pipeline_core::{
-    AutoSize, ENCODE_TIMEOUT, Next, Pace, capture_wait, normalize_quality_orientation, should_change, stream_bps,
-    stream_fps,
+    AutoSize, ENCODE_TIMEOUT, Next, Pace, cap_software_stream, capture_wait, normalize_quality_orientation,
+    should_change, stream_bps, stream_fps,
 };
 
 impl PipeShared {
@@ -820,13 +820,28 @@ fn stream(
     let full = picture_size(cw, ch, &quality, cfg.max_width);
     let refresh = source.refresh_hz();
     let full_fps = stream_fps(&quality, &cfg, refresh);
-    let ((w, h), requested_fps) = auto.pick(quality, full, full_fps);
+    let ((mut w, mut h), requested_fps) = auto.pick(quality, full, full_fps);
     let mut max_bps = stream_bps(&quality, &cfg, w, h, requested_fps);
     tx.configure(requested_fps, max_bps as f64);
     let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
     let can444 = cfg.viewer444 && cfg.hevc && !quirks.no_hevc && !quirks.no_444 && can_encode_444();
     let mut enc = new_encoder(w, h, requested_fps, &cfg, quirks, start_bps, can444 && quality.yuv444)?;
     let mut fps = enc.fps;
+    if !enc.hardware {
+        let ((sw_w, sw_h), sw_fps) = cap_software_stream(w, h, requested_fps);
+        if (sw_w, sw_h) != (w, h) {
+            drop(enc);
+            w = sw_w;
+            h = sw_h;
+            max_bps = stream_bps(&quality, &cfg, w, h, sw_fps);
+            let sw_start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
+            enc = new_encoder(w, h, sw_fps, &cfg, quirks, sw_start_bps, false)?;
+            fps = enc.fps;
+            tx.configure(fps, max_bps as f64);
+        } else if sw_fps != fps {
+            fps = enc.set_fps(sw_fps);
+        }
+    }
     if fps != requested_fps {
         auto.set_active_fps(fps);
         max_bps = stream_bps(&quality, &cfg, w, h, fps);
@@ -925,7 +940,7 @@ fn stream(
                 due = None;
             }
         }
-        if throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
+        if enc.hardware && throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
             let ((nw, nh), nfps) = auto.pick(quality, full, full_fps);
             if (nw, nh) != (w, h) {
                 return Ok(Next::Picture);

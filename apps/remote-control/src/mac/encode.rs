@@ -170,7 +170,7 @@ pub struct Encoder {
     sink: CallbackSink,
     frame_id: usize,
     skip_drain: bool,
-    flush_each_frame: bool,
+    rate_limits_unsupported: bool,
     pub name: String,
     pub format: Codec,
     pub hardware: bool,
@@ -502,7 +502,7 @@ impl Encoder {
             sink,
             frame_id: 0,
             skip_drain: false,
-            flush_each_frame: false,
+            rate_limits_unsupported: false,
             name: String::new(),
             format: codec,
             hardware: false,
@@ -544,14 +544,12 @@ impl Encoder {
             set_property!(session, kVTCompressionPropertyKey_ExpectedFrameRate, ef.ptr());
             if !low_latency {
                 let zero = cf_i32(0);
-                if set_property!(session, kVTCompressionPropertyKey_MaxFrameDelayCount, zero.ptr()) != 0 {
-                    e.flush_each_frame = true;
-                }
+                set_property!(session, kVTCompressionPropertyKey_MaxFrameDelayCount, zero.ptr());
             }
             set_property!(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
             set_property!(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
             set_property!(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
-            if (hw_only && e.fps > 60) || yuv444 {
+            if !hw_only || e.fps > 60 || yuv444 {
                 set_property!(session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, cf_bool(true));
             }
         }
@@ -587,12 +585,16 @@ impl Encoder {
                 log!("VideoToolbox: bitrate {:.1} Mbps refused ({st})", bps as f64 / 1e6);
                 return;
             }
-            // At most 1.5x the rate over any half second, so a busy picture
-            // cannot fill the link for long.
-            let bytes = cf_i64((bps as f64 / 8.0 * 0.75) as i64);
-            let secs = cf_f64(0.5);
-            let limits = cf_array(&[bytes.ptr(), secs.ptr()]);
-            set_property!(self.session, kVTCompressionPropertyKey_DataRateLimits, limits.ptr());
+            if !self.rate_limits_unsupported {
+                // At most 1.5x the rate over any half second, so a busy picture
+                // cannot fill the link for long.
+                let bytes = cf_i64((bps as f64 / 8.0 * 0.75) as i64);
+                let secs = cf_f64(0.5);
+                let limits = cf_array(&[bytes.ptr(), secs.ptr()]);
+                if set_property!(self.session, kVTCompressionPropertyKey_DataRateLimits, limits.ptr()) == -12902 {
+                    self.rate_limits_unsupported = true;
+                }
+            }
         }
         self.bitrate = bps;
     }
@@ -682,12 +684,6 @@ impl Encoder {
         }
         if info & kVTEncodeInfo_FrameDropped != 0 {
             self.sink.inner.finish(id, Out::Dropped);
-        } else if self.flush_each_frame {
-            // Software VideoToolbox refuses MaxFrameDelayCount=0 and otherwise buffers frame 1 indefinitely.
-            let flush_st = unsafe { VTCompressionSessionCompleteFrames(self.session, pts) };
-            if flush_st != 0 {
-                log!("VideoToolbox: CompleteFrames frame {id} failed (OSStatus {flush_st})");
-            }
         }
         match self.sink.inner.wait(id, t0, timeout) {
             Some(Out::Frame(e)) => {

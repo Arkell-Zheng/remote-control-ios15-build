@@ -5,7 +5,7 @@
 //! 2. Finite time to picture without `NeedKey` storm/oscillation after burst loss/blackout.
 
 #[allow(dead_code)]
-#[path = "../../../spikes/netshape/src/link.rs"]
+#[path = "support/link.rs"]
 mod link;
 
 use std::{

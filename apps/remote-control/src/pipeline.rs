@@ -910,11 +910,9 @@ fn capture_backend(
     users_desktop: bool,
     warp: bool,
     exact: bool,
-    service_mode: bool,
 ) -> Backend {
     if let Some(b) = retry { return b; }
     if warp && !exact { Backend::Gdi }
-    else if service_mode && !exact { Backend::Dxgi }
     else if users_desktop { Backend::Wgc }
     else { Backend::Dxgi }
 }
@@ -1482,7 +1480,6 @@ fn run_once(
             users_desktop,
             gpu.is_warp,
             exact || recovery.restricted || overlay_on,
-            desktop.is_some(),
         )
     };
     let current_target = |r: &Recovery| r.wgc_target(&sh.monitors, &crate::monitors::message(&sh.monitors),
@@ -2742,13 +2739,13 @@ mod tests {
                 assert_eq!(r.retry_wgc_open(now, &error, Some(&changed), &sh, 0), Some(WgcStep::Reselect));
                 assert_eq!(r.retry_wgc_open(now, &error, None, &sh, 0), Some(WgcStep::Reselect));
                 assert!(r.retry.is_none() && r.wgc_retry_target.is_none());
-                assert_eq!(capture_backend(r.retry, true, false, exact, false), Backend::Wgc);
+                assert_eq!(capture_backend(r.retry, true, false, exact), Backend::Wgc);
                 for (step, backend) in [(WgcStep::Retry, Backend::Wgc), (WgcStep::Fallback, Backend::Dxgi)] {
                     assert_eq!(r.retry_wgc_open(now, &error, current, &sh, 0), Some(step));
                     assert!(r.check(deadline).is_err());
                     r.before_open(&sh, false);
                     r.prepare_wgc(selected(&r).as_ref(), "DISPLAY2").unwrap();
-                    assert_eq!(capture_backend(r.retry, true, false, exact, false), backend);
+                    assert_eq!(capture_backend(r.retry, true, false, exact), backend);
                     assert_eq!(r.submitted(SubmitOutcome::Rejected), None);
                     // A new picture (including a quality change) calls begin again.
                     assert_eq!(r.begin(now + Duration::from_secs(7)), deadline);
@@ -2876,12 +2873,12 @@ mod tests {
             let end = r.deadline.unwrap();
             assert!(end >= expired + Duration::from_millis(2500));
             r.after_capture();
-            assert_eq!(capture_backend(r.retry, true, false, false, false), Backend::Dxgi);
+            assert_eq!(capture_backend(r.retry, true, false, false), Backend::Dxgi);
             assert!(r.dispatch(&sh, 0, Backend::Dxgi, Ok(true)).unwrap());
             assert_eq!(r.deadline, Some(end));
             r.submitted(SubmitOutcome::Accepted(1));
             r.after_capture();
-            assert_eq!(capture_backend(r.retry, true, false, false, false), Backend::Wgc);
+            assert_eq!(capture_backend(r.retry, true, false, false), Backend::Wgc);
         }
     }
 
@@ -3114,11 +3111,10 @@ mod tests {
             assert_eq!(recovery.fallback(Window, false, e), None);
             assert_eq!(recovery.fallback(Gdi, false, e), None);
         }
-        assert_eq!(capture_backend(None, true, true, false, false), Gdi);
-        assert_eq!(capture_backend(None, true, true, false, true), Gdi);
-        assert_ne!(capture_backend(None, true, true, true, false), Gdi);
-        assert_eq!(capture_backend(None, true, false, false, true), Dxgi);
-        assert_eq!(capture_backend(None, true, false, true, true), Wgc);
+        assert_eq!(capture_backend(None, true, true, false), Gdi);
+        assert_ne!(capture_backend(None, true, true, true), Gdi);
+        assert_eq!(capture_backend(None, true, false, false), Wgc);
+        assert_eq!(capture_backend(None, true, false, true), Wgc);
         let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe).into();
         use windows::Win32::Foundation::{ERROR_NOT_SUPPORTED, ERROR_SERVICE_DOES_NOT_EXIST};
         let no_service = windows::core::Error::from_hresult(ERROR_SERVICE_DOES_NOT_EXIST.to_hresult()).into();
@@ -3173,7 +3169,7 @@ mod tests {
             assert!(!r.wait_for_output(true, &err, true));
             assert!(!r.wait_for_output(false, &err, false));
             assert!(r.recheck(now + Duration::from_secs(1), &err));
-            assert_eq!(capture_backend(r.retry, true, true, r.restricted, false), Dxgi);
+            assert_eq!(capture_backend(r.retry, true, true, r.restricted), Dxgi);
             assert_eq!(r.fallback(Dxgi, false, &windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED).into()), None);
             assert!(r.check(now + Duration::from_secs(2)).is_ok());
             assert!(r.check(now + Duration::from_secs(3)).is_err());

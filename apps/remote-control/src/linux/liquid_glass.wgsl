@@ -218,7 +218,7 @@ fn fs_glass(i: GlassVsOut) -> @location(0) vec4<f32> {
         tint_rgb = srgb_to_linear(tint_rgb);
     }
     let bg_light = smoothstep(0.0, 1.0, luma);
-    let tint_a = select(mix(0.36, 0.56, bg_light), mix(0.58, 0.42, bg_light), is_light);
+    let tint_a = select(mix(0.36, 0.56, bg_light), mix(0.38, 0.26, bg_light), is_light);
     rgb = mix(rgb, tint_rgb, tint_a);
 
     let sheen = (1.0 - smoothstep(0.0, 0.45, norm_y)) * select(0.032, 0.055, is_light);
@@ -235,7 +235,7 @@ fn fs_glass(i: GlassVsOut) -> @location(0) vec4<f32> {
 
     // Subtle frosted micro-grain (also eliminates 8-bit gradient banding).
     let grain = fract(52.9829189 * fract(0.06711056 * i.pos.x + 0.00583715 * i.pos.y)) - 0.5;
-    let grain_amp = select(0.014, 0.006, is_srgb);
+    let grain_amp = 0.006;
     rgb = saturate(rgb + vec3<f32>(grain * grain_amp));
 
     return vec4<f32>(rgb, alpha_mask * anim_a);
