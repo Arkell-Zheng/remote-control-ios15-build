@@ -12,6 +12,7 @@ import {
   setSystemBarVisible,
 } from '../../entryability/EntryAbility';
 import { RcNative } from '../nativebridge/RcNative';
+import type { MediaStats } from 'libentry.so';
 import {
   AppLanguage,
   AppLayer,
@@ -935,7 +936,7 @@ export class RcAppStore {
       case 'streamInfo': {
         this.streamMeta = ev.meta;
         if (!this.hasFirstFrame && this.activeSessionToken !== 0) {
-          const ms = RcNative.getMediaStats();
+          const ms: MediaStats = RcNative.getMediaStats();
           if (ms.decodedFrames > 0) {
             this.hasFirstFrame = true;
           }
