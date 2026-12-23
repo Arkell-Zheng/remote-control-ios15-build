@@ -643,11 +643,15 @@ impl ViewerSocket {
     pub(crate) fn toggle(profile: u64) -> bool {
         crate::pipe::call(&lobby_pipe(profile), "boss-toggle", Duration::from_millis(150)).is_ok_and(|a| a == "ok")
     }
+
+    pub(crate) fn remove_path(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 impl Drop for ViewerSocket {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        self.remove_path();
     }
 }
 

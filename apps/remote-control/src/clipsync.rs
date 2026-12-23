@@ -471,13 +471,13 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
         #[cfg(not(any(windows, target_os = "linux")))]
         { tokio::task::spawn_blocking(crate::session_log::worker(move || Content::decode(format, &data))).await?? }
     };
-    // Keep the Linux latest-value slot and accepted sequence in the same order.
+    // Keep the Linux/macOS delivery queue and accepted sequence in the same order.
     let mut order = sync.order.lock().unwrap();
     if !order.apply(seq, seen) {
         log!("clipboard: dropped {}, a newer copy exists", content.describe());
         return Ok(());
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     drop(order);
     log!("clipboard: received {} ({} KB in {recv_ms} ms)", content.describe(), len.div_ceil(1024));
     #[cfg(windows)]

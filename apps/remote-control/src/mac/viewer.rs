@@ -3391,7 +3391,7 @@ impl GroupWindows {
                     #[allow(deprecated)]
                     app.activateIgnoringOtherApps(true);
                 }
-            } else if win.isMiniaturized() {
+            } else if request == Some(false) && win.isMiniaturized() {
                 win.deminiaturize(None);
             }
             if self.was_full && win.isVisible() && !win.isMiniaturized() && !fullscreen() {
@@ -3593,7 +3593,11 @@ impl Drop for SocketPump {
         if let Some(src) = self.read_source.take() {
             src.cancel();
         }
-        SOCKET_PUMP_CTX.with_borrow_mut(|slot| *slot = None);
+        SOCKET_PUMP_CTX.with_borrow_mut(|slot| {
+            if let Some((socket, _)) = slot.take() {
+                socket.remove_path();
+            }
+        });
     }
 }
 

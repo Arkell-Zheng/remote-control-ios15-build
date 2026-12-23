@@ -275,19 +275,23 @@ pub fn display_hz(d: CGDirectDisplayID) -> u32 {
     display_pixels_and_hz(d).1
 }
 
-static DISPLAY_CONFIG_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DISPLAY_CONFIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPLAY_RECONFIG_ONCE: std::sync::Once = std::sync::Once::new();
-static DISPLAY_RECONFIG_WAKE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
-    std::sync::Mutex::new(None);
+static DISPLAY_RECONFIG_NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static DISPLAY_RECONFIG_WAKES: std::sync::Mutex<Vec<(u64, std::sync::Arc<dyn Fn() + Send + Sync>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 unsafe extern "C-unwind" fn on_display_reconfig(
     _display: objc2_core_graphics::CGDirectDisplayID,
     _flags: objc2_core_graphics::CGDisplayChangeSummaryFlags,
     _user_info: *mut c_void,
 ) {
-    DISPLAY_CONFIG_DIRTY.store(true, std::sync::atomic::Ordering::Release);
-    let wake = DISPLAY_RECONFIG_WAKE.lock().ok().and_then(|g| g.clone());
-    if let Some(wake) = wake {
+    DISPLAY_CONFIG_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let wakes: Vec<_> = DISPLAY_RECONFIG_WAKES
+        .lock()
+        .map(|g| g.iter().map(|(_, w)| std::sync::Arc::clone(w)).collect())
+        .unwrap_or_default();
+    for wake in wakes {
         wake();
     }
 }
@@ -303,19 +307,29 @@ pub fn ensure_display_reconfig_watch() {
     });
 }
 
-pub fn is_display_config_dirty() -> bool {
-    DISPLAY_CONFIG_DIRTY.load(std::sync::atomic::Ordering::Acquire)
+pub fn display_config_gen() -> u64 {
+    DISPLAY_CONFIG_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
-pub fn take_display_config_dirty() -> bool {
-    DISPLAY_CONFIG_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel)
+pub struct DisplayReconfigWakeGuard {
+    id: u64,
 }
 
-pub fn set_display_reconfig_wake(wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
-    ensure_display_reconfig_watch();
-    if let Ok(mut slot) = DISPLAY_RECONFIG_WAKE.lock() {
-        *slot = wake;
+impl Drop for DisplayReconfigWakeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut wakes) = DISPLAY_RECONFIG_WAKES.lock() {
+            wakes.retain(|(id, _)| *id != self.id);
+        }
     }
+}
+
+pub fn register_display_reconfig_wake(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> DisplayReconfigWakeGuard {
+    ensure_display_reconfig_watch();
+    let id = DISPLAY_RECONFIG_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut wakes) = DISPLAY_RECONFIG_WAKES.lock() {
+        wakes.push((id, wake));
+    }
+    DisplayReconfigWakeGuard { id }
 }
 
 /// Snapshot of a `CGDisplayMode` used to restore a physical display's prior mode.

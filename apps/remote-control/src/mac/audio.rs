@@ -778,7 +778,7 @@ impl CaptureLoop {
                 while pcm_acc.len() - consumed >= frame_floats {
                     let frame = &pcm_acc[consumed..consumed + frame_floats];
                     if gate.check_hangover(frame, hangover_frames) {
-                        if cap.is_tap() {
+                        if cap.is_tap() && gate.last_audible() {
                             tap_verified = true;
                         }
                         if cur_lossless {

@@ -615,13 +615,13 @@ type Notifications = UnboundedSender<(u64, Option<u64>, Msg)>;
 pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notifications) -> Result<()> {
     let _wlan = crate::wlan::LowLatency::enter();
     let wake_display = Arc::clone(&sh);
-    crate::macsys::set_display_reconfig_wake(Some(Arc::new(move || wake_display.notify_wake())));
+    let _display_wake_guard =
+        crate::macsys::register_display_reconfig_wake(Arc::new(move || wake_display.notify_wake()));
     let wake_cover = Arc::clone(&sh);
     crate::privacy::set_cover_wake(Some(Arc::new(move || wake_cover.notify_wake())));
     struct WakeGuard;
     impl Drop for WakeGuard {
         fn drop(&mut self) {
-            crate::macsys::set_display_reconfig_wake(None);
             crate::privacy::set_cover_wake(None);
         }
     }
@@ -896,6 +896,7 @@ fn stream(
     let mut pace = Pace::new(cur_pace_fps, refresh);
     let mut pending: Option<u64> = None;
     let mut have_image = cap.last.is_some();
+    let mut dropped_retries = 0u8;
     let stream_start = Instant::now();
     let mut wake_checked = false;
     let mut due: Option<Instant> = None;
@@ -915,6 +916,8 @@ fn stream(
             PauseStep::Waited => {
                 pending = None;
                 due = None;
+                dropped_retries = 0;
+                have_image = cap.last.is_some();
                 continue;
             }
         }
@@ -994,15 +997,18 @@ fn stream(
             sh.stop.load(Ordering::Acquire) || !sh.output.permits(generation) || tx.is_paused()
                 || sh.quality_changed.load(Ordering::Acquire) || sh.target_window_changed.load(Ordering::Acquire)
                 || sh.throttle_fps.load(Ordering::Relaxed) != throttle
-                || macsys::is_display_config_dirty()
+                || source.display_config_dirty()
                 || crate::privacy::cover_gen() != cover_gen
                 || (have_image && pending.is_none() && sh.want_key.load(Ordering::Relaxed))
         })?;
+        if got {
+            have_image = true;
+            last_new_frame = Instant::now();
+            dropped_retries = 0;
+        }
         if sh.stop.load(Ordering::Acquire) || !sh.output.permits(generation) || tx.is_paused() { continue; }
         if got {
             pending = Some(cap.last.as_ref().map_or_else(macsys::host_time_ns, |f| f.at_ns));
-            have_image = true;
-            last_new_frame = Instant::now();
         } else if !have_image && !wake_checked && stream_start.elapsed() >= Duration::from_millis(500) {
             wake_checked = true;
             sh.wake_if_asleep(tx, generation)?;
@@ -1047,10 +1053,16 @@ fn stream(
             ENCODE_TIMEOUT
         };
         let e = match enc.encode(frame.pixel_buffer(), sh.limit(enc_timeout)) {
-            Ok(Some(e)) => e,
+            Ok(Some(e)) => {
+                dropped_retries = 0;
+                e
+            }
             Ok(None) => {
                 if !sent_info {
                     sh.want_key.store(true, Ordering::Relaxed);
+                } else if dropped_retries < 3 {
+                    dropped_retries += 1;
+                    pending = Some(shown_at);
                 }
                 continue;
             }

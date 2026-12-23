@@ -304,11 +304,32 @@ impl SilenceGate {
             self.quiet_frames <= hangover_frames
         }
     }
+
+    pub fn last_audible(&self) -> bool {
+        self.quiet_frames == 0
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_gate_distinguishes_hangover_from_audible() {
+        let mut gate = SilenceGate::new();
+        let silence = [0.0f32; 64];
+        let audible = [0.1f32; 64];
+
+        assert!(gate.check_hangover(&silence, 5));
+        assert!(!gate.last_audible(), "hangover silence must not count as audible");
+
+        assert!(gate.check_hangover(&audible, 5));
+        assert!(gate.last_audible(), "above-threshold frame must count as audible");
+
+        gate.reset();
+        assert!(gate.check_hangover(&silence, 5));
+        assert!(!gate.last_audible(), "post-reset silence must not count as audible");
+    }
 
     fn sine(freq: f32, channels: usize, frames: usize) -> Vec<f32> {
         let mut v = Vec::with_capacity(frames * channels);

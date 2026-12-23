@@ -518,6 +518,7 @@ pub(crate) struct Source {
     current: usize,
     revision: u64,
     vdisp: Option<VirtualDisplayManager>,
+    display_gen: u64,
 }
 
 impl State {
@@ -572,6 +573,8 @@ impl State {
 
 pub(crate) fn open(sel: &Selection, confirm: impl FnOnce(&MonitorDesc) -> Result<()>) -> Result<Source> {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
+    macsys::ensure_display_reconfig_watch();
+    let display_gen = macsys::display_config_gen();
     let list = enumerate_with(vdisp.as_ref())?;
     let mut s = sel.0.lock().unwrap();
     let (current, replacement) = s.select_source(&list)?;
@@ -590,17 +593,23 @@ pub(crate) fn open(sel: &Selection, confirm: impl FnOnce(&MonitorDesc) -> Result
     s.cancel_submission();
     s.switch = false;
     s.revision = s.revision.wrapping_add(1);
-    Ok(Source { display, rect, list, current, revision: s.revision, vdisp })
+    Ok(Source { display, rect, list, current, revision: s.revision, vdisp, display_gen })
 }
 
 impl Source {
     pub fn refresh_hz(&self) -> u32 { self.list[self.current].hz.max(30) as u32 }
 
+    pub fn display_config_dirty(&self) -> bool {
+        macsys::display_config_gen() != self.display_gen
+    }
+
     pub fn should_reopen(&mut self, first: bool) -> Result<bool> {
         macsys::ensure_display_reconfig_watch();
-        if !first && !macsys::take_display_config_dirty() {
+        let current_gen = macsys::display_config_gen();
+        if !first && current_gen == self.display_gen {
             return Ok(false);
         }
+        self.display_gen = current_gen;
         Ok(enumerate_with(self.vdisp.as_ref())? != self.list || macsys::display_bounds(self.display) != self.rect)
     }
 
@@ -791,7 +800,7 @@ mod tests {
         assert_eq!(s.select_source(&list).unwrap(), (0, true));
         drop(s);
         let rect = Rect { right: 800, bottom: 600, ..Default::default() };
-        let source = Source { display: 2, rect, list, current: 0, revision: 0, vdisp: None };
+        let source = Source { display: 2, rect, list, current: 0, revision: 0, vdisp: None, display_gen: 0 };
         sh.no_display.store(true, std::sync::atomic::Ordering::Release);
         source.submit(&sh, 0, rect, || SubmitOutcome::Rejected);
         assert!(sh.no_display.load(std::sync::atomic::Ordering::Acquire));
@@ -847,7 +856,7 @@ mod tests {
         let list = vec![monitor("a", "5"), monitor("b", "7")];
         let a = Rect { right: 800, bottom: 600, ..Default::default() };
         let b = Rect { left: 800, right: 1600, bottom: 600, top: 0 };
-        let mut source = Source { display: 5, rect: a, list, current: 0, revision: 0, vdisp: None };
+        let mut source = Source { display: 5, rect: a, list, current: 0, revision: 0, vdisp: None, display_gen: 0 };
         source.submit(&sh, 0, a, || SubmitOutcome::Accepted(1));
         assert!(select(&sh.monitors, 1, &sh.output).unwrap());
         assert_eq!(ready(&sh.monitors, 2), None);
@@ -874,7 +883,7 @@ mod tests {
         let a = Rect { right: 800, bottom: 600, ..Default::default() };
         let b = Rect { left: 800, right: 1600, bottom: 600, top: 0 };
         let source = Source { display: 5, rect: a, list: vec![monitor("a", "5"), monitor("b", "7")],
-            current: 0, revision: 0, vdisp: None };
+            current: 0, revision: 0, vdisp: None, display_gen: 0 };
         source.submit(&sh, 0, a, || SubmitOutcome::Accepted(1));
         assert!(source.submit(&sh, 0, b, || {
             assert!(sh.monitors.0.try_lock().is_ok());
@@ -892,7 +901,7 @@ mod tests {
         let sh = crate::pipeline::PipeShared::default();
         let rect = Rect { right: 800, bottom: 600, ..Default::default() };
         let source = Source { display: 5, rect, list: vec![monitor("a", "5")],
-            current: 0, revision: 0, vdisp: None };
+            current: 0, revision: 0, vdisp: None, display_gen: 0 };
         sh.no_display.store(true, std::sync::atomic::Ordering::Release);
         assert!(source.submit(&sh, 0, rect, || {
             assert!(sh.monitors.0.try_lock().is_ok());
@@ -989,7 +998,7 @@ mod tests {
         assert_eq!(choose(&list, Some("mac-left"), Some("20")), Some(0));
 
         let sh = crate::pipeline::PipeShared::default();
-        let source = Source { display: 10, rect: primary_rect, list: list.clone(), current: 1, revision: 0, vdisp: None };
+        let source = Source { display: 10, rect: primary_rect, list: list.clone(), current: 1, revision: 0, vdisp: None, display_gen: 0 };
         source.submit(&sh, 0, primary_rect, || SubmitOutcome::Accepted(1));
         assert_eq!(sh.monitors.active_id().as_deref(), Some("mac-primary"));
 
@@ -1135,7 +1144,7 @@ mod tests {
         // Privacy-pinned session on a virtual display never falls back until restored.
         let sh = crate::pipeline::PipeShared::default();
         let rect = Rect { right: 800, bottom: 600, ..Default::default() };
-        let source = Source { display: 200, rect, list: both.clone(), current: 1, revision: 0, vdisp: None };
+        let source = Source { display: 200, rect, list: both.clone(), current: 1, revision: 0, vdisp: None, display_gen: 0 };
         source.submit(&sh, 0, rect, || SubmitOutcome::Accepted(1));
         assert!(sh.monitors.pin_for_privacy(0));
         assert!(sh.monitors.0.lock().unwrap().select_source(std::slice::from_ref(&phys)).unwrap_err().is::<DisplayUnavailable>());
@@ -1179,7 +1188,7 @@ mod tests {
         // Privacy-pinned session refuses to clear wanted_id until restored.
         let sh = crate::pipeline::PipeShared::default();
         let rect = Rect { right: 800, bottom: 600, ..Default::default() };
-        let source = Source { display: 200, rect, list: both, current: 1, revision: 0, vdisp: None };
+        let source = Source { display: 200, rect, list: both, current: 1, revision: 0, vdisp: None, display_gen: 0 };
         source.submit(&sh, 0, rect, || SubmitOutcome::Accepted(1));
         assert!(sh.monitors.pin_for_privacy(0));
         assert!(sh.monitors.is_pinned());
