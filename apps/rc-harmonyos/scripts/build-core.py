@@ -27,6 +27,8 @@ def resolve_toolchain(env, arch, ndk):
     wrapper_cc = DEFAULT_WRAPPER_DIR / f'{arch}-ohos-clang.cmd'
     wrapper_cxx = DEFAULT_WRAPPER_DIR / f'{arch}-ohos-clang++.cmd'
     ndk_root = ndk.resolve() if ndk else (DEFAULT_NDK if DEFAULT_NDK.exists() else None)
+    if ndk_root and not (ndk_root / 'llvm').exists() and (ndk_root / 'native' / 'llvm').exists():
+        ndk_root = ndk_root / 'native'
 
     if cc_key not in env:
         if os.name == 'nt' and wrapper_cc.exists():
