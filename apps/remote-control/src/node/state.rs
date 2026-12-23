@@ -705,11 +705,19 @@ pub(super) fn lobby_closed(st: &mut St) {
     }
 }
 
+fn should_lapse_ask(listed: bool, met: Option<Met>, ask: Ask, open: bool, lan_visible: bool) -> bool {
+    let keep_headless = !open
+        && ask != Ask::Out
+        && ((lan_visible && met == Some(Met::Lan)) || met == Some(Met::Room));
+    listed || met.is_none() || (!open && !keep_headless)
+}
+
 /// Requests to remember each other that are over: the two remember each
 /// other now, or the other side went away without answering (its window
 /// closed), which this computer's user is told.
 fn lapse_asks(sh: &Shared, st: &mut St) -> bool {
     let open = sh.lobby_open(st);
+    let lan_visible = st.settings.lan_visible;
     let mut unanswered = Vec::new();
     let mut any = false;
     for (id, p) in st.peers.iter_mut() {
@@ -717,7 +725,7 @@ fn lapse_asks(sh: &Shared, st: &mut St) -> bool {
             continue;
         }
         let listed = st.store.get(id).is_some();
-        if listed || p.met.is_none() || !open {
+        if should_lapse_ask(listed, p.met, p.ask, open, lan_visible) {
             if p.ask == Ask::Out && !listed && open {
                 unanswered.push(*id);
             }
@@ -742,6 +750,18 @@ fn lapse_asks(sh: &Shared, st: &mut St) -> bool {
 #[cfg(test)]
 mod idle_state_tests {
     use super::*;
+
+    #[test]
+    fn lapse_ask_preserves_headless_lan_and_room_inbound_requests() {
+        assert!(!should_lapse_ask(false, Some(Met::Lan), Ask::In, false, true));
+        assert!(!should_lapse_ask(false, Some(Met::Lan), Ask::None, false, true));
+        assert!(!should_lapse_ask(false, Some(Met::Room), Ask::In, false, false));
+        assert!(should_lapse_ask(false, Some(Met::Lan), Ask::In, false, false));
+        assert!(should_lapse_ask(false, Some(Met::Lan), Ask::Out, false, true));
+        assert!(should_lapse_ask(false, Some(Met::Code), Ask::In, false, true));
+        assert!(should_lapse_ask(true, Some(Met::Lan), Ask::In, false, true));
+        assert!(should_lapse_ask(false, None, Ask::In, true, true));
+    }
 
     #[test]
     fn lobby_visibility_respects_window_identity_and_heartbeat() {

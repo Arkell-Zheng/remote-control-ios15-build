@@ -307,12 +307,11 @@ pub struct App {
     pub(super) b: Backend,
     page: Page,
     pub(super) active_group: Option<String>,
-    pub(super) groups_expanded: bool,
+    pub(super) offline_expanded: bool,
     pub(super) extra_groups: Vec<String>,
     pub(super) group_edit: Option<GroupEdit>,
     pub(super) dragging_dev: Option<(EndpointId, String)>,
     pub(super) dragging_group: Option<String>,
-    pub(super) spring_expand_at: Option<Instant>,
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     hotkeys_load_failed: bool,
     easytier: Option<plugins::RoomEditor>,
@@ -401,12 +400,11 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 b,
                 page: Page::Devices,
                 active_group: None,
-                groups_expanded: false,
+                offline_expanded: false,
                 extra_groups: Vec::new(),
                 group_edit: None,
                 dragging_dev: None,
                 dragging_group: None,
-                spring_expand_at: None,
                 hotkeys: None,
                 hotkeys_load_failed: false,
                 easytier: None,
@@ -790,7 +788,6 @@ impl host::LobbyApp for App {
         if esc && (self.dragging_dev.is_some() || self.dragging_group.is_some()) {
             self.dragging_dev = None;
             self.dragging_group = None;
-            self.spring_expand_at = None;
         } else if esc && self.group_edit.is_some() {
             self.group_edit = None;
         } else if esc && self.remote_cfg.is_some() {
@@ -909,39 +906,6 @@ impl host::LobbyApp for App {
             if !ctx.input(|i| i.pointer.primary_down()) {
                 self.dragging_dev = None;
                 self.dragging_group = None;
-                self.spring_expand_at = None;
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let drag_latch_id = Id::new("linux-bg-drag-sent");
-            let (primary_down, primary_pressed) =
-                ctx.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed()));
-            if !primary_down || primary_pressed {
-                ctx.data_mut(|d| d.insert_temp(drag_latch_id, false));
-            }
-            if primary_down
-                && self.dragging_dev.is_none()
-                && self.dragging_group.is_none()
-                && self.confirm.is_none()
-                && self.text_send.is_none()
-                && self.remote_cfg.is_none()
-                && self.qr.is_none()
-                && self.incoming_text.is_none()
-                && !ctx.egui_is_using_pointer()
-                && !ctx.data(|d| d.get_temp::<bool>(drag_latch_id).unwrap_or(false))
-            {
-                let drag_origin = ctx.input(|i| {
-                    let origin = i.pointer.press_origin()?;
-                    let pos = i.pointer.interact_pos()?;
-                    (origin.distance(pos) > 4.0).then_some(origin)
-                });
-                if let Some(origin) = drag_origin
-                    && ctx.layer_id_at(origin).is_some_and(|l| l.order == Order::Background)
-                {
-                    ctx.data_mut(|d| d.insert_temp(drag_latch_id, true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
             }
         }
     }
@@ -973,7 +937,6 @@ impl App {
         self.group_edit = None;
         self.dragging_dev = None;
         self.dragging_group = None;
-        self.spring_expand_at = None;
         self.confirm = None;
         if self.text_send.take().is_some() {
             card_files::clear_text_input(ctx);
@@ -1269,17 +1232,19 @@ impl App {
     }
 
     pub(super) fn start_create_group(&mut self, assign_dev: Option<EndpointId>) {
-        self.groups_expanded = true;
         self.group_edit = Some(GroupEdit::Create { text: String::new(), assign_dev });
     }
 
     pub(super) fn start_rename_group(&mut self, old: String) {
-        self.groups_expanded = true;
         self.group_edit = Some(GroupEdit::Rename { text: old.clone(), old });
     }
 
     pub(super) fn assign_device_group(&mut self, snap: &Snap, id: EndpointId, raw_group: &str) {
-        let Some(d) = snap.devs.iter().find(|d| d.id == id && d.listed) else { return };
+        let Some(d) = snap.devs.iter().find(|d| d.id == id) else { return };
+        if !d.listed {
+            self.toast(Tone::Info, tr("临时设备需先点「记住」互相记住后才能分组", "Remember this temporary device before grouping"));
+            return;
+        }
         let target = if raw_group.trim().is_empty() {
             String::new()
         } else {
@@ -1291,9 +1256,9 @@ impl App {
         self.b.act(&format!("set-group\t{id}\t{target}"));
         let msg = if target.is_empty() {
             if is_en() {
-                format!("Removed \"{}\" from group", d.name)
+                format!("Moved \"{}\" back to Main", d.name)
             } else {
-                format!("已将「{}」移出分组", d.name)
+                format!("已将「{}」移回「常用」", d.name)
             }
         } else if is_en() {
             format!("Moved \"{}\" to \"{target}\"", d.name)
@@ -1341,9 +1306,9 @@ impl App {
         self.b.act(&format!("rename-group\t{group}\t"));
         let msg = if cnt > 0 {
             if is_en() {
-                format!("Deleted \"{group}\" ({cnt} devices kept in Devices)")
+                format!("Deleted \"{group}\" ({cnt} devices moved to Main)")
             } else {
-                format!("已解散分组「{group}」（{cnt} 台设备已保留在「设备」中）")
+                format!("已解散分组「{group}」（{cnt} 台设备已移回「常用」）")
             }
         } else if is_en() {
             format!("Deleted empty group \"{group}\"")
@@ -1454,11 +1419,11 @@ mod tests {
         for (path, ms) in [(PathKind::None, 0.0), (PathKind::None, 255.0), (PathKind::Relay, 0.0), (PathKind::Direct, f64::NAN)] {
             let text = label(path, ms);
             assert!(!text.contains(" ms"), "{text}");
-            assert!(text.contains("在线") || text.contains("Online"), "{text}");
+            assert!(!text.is_empty(), "{text}");
         }
         let measured = label(PathKind::Direct, 0.4);
         assert!(measured.contains("<1 ms"), "{measured}");
-        assert!(measured.contains("设备连接") || measured.contains("Device link"), "{measured}");
+        assert!(!measured.contains("设备连接") && !measured.contains("在线"), "{measured}");
         assert!(label(PathKind::Relay, 124.6).contains("125 ms"));
     }
 

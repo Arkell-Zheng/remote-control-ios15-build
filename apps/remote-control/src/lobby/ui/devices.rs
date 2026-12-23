@@ -75,47 +75,59 @@ pub(super) fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color3
     if d.ask == Ask::Out {
         return (tr("等待对方确认", "Waiting for acceptance").into(), pal().text3, true);
     }
-    let via = match d.met.as_str() {
-        _ if d.listed => "",
-        "code" => tr(" · 连接码", " · Code"),
-        "lan" => tr(" · 局域网", " · LAN"),
-        "room" => tr(" · EasyTier", " · EasyTier"),
-        _ => "",
-    };
-    let (s, color, busy) = match d.status {
+    let mut parts: Vec<String> = Vec::new();
+    let (color, busy) = match d.status {
         Status::Online { rtt_ms, path } => {
             let way = match path {
-                PathKind::Direct => tr(" · 直连", " · Direct"),
-                PathKind::Relay => tr(" · 经自建中转", " · Private Relay"),
-                PathKind::Public => tr(" · 正在尝试直连", " · Finding Direct"),
-                PathKind::None => "",
+                PathKind::Direct => Some(tr("直连", "Direct")),
+                PathKind::Relay => Some(tr("中转", "Relay")),
+                PathKind::Public => Some(tr("尝试直连", "Finding Direct")),
+                PathKind::None => None,
             };
-            let ver = if d.version.is_empty() {
-                String::new()
-            } else {
-                format!(" · v{}", d.version)
-            };
-            // This is the lobby's device connection, not the viewer's media link.
             // A missing selected path or zero sample means no RTT is available yet.
-            let online = tr("在线", "Online");
-            let link = tr("设备连接", "Device link");
-            let label = if matches!(path, PathKind::None) {
-                format!("{online} · {}{ver}", tr("设备连接路径待确认", "Device link: path pending"))
+            if matches!(path, PathKind::None) {
+                parts.push(tr("路径待确认", "Path pending").into());
             } else if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
-                format!("{online} · {}{way}{ver}", tr("设备连接延迟待测", "Device link: latency pending"))
-            } else if rtt_ms < 1.0 {
-                format!("{online} · {link} <1 ms{way}{ver}")
+                parts.push(tr("延迟待测", "Latency pending").into());
+                if let Some(w) = way {
+                    parts.push(w.into());
+                }
             } else {
-                format!("{online} · {link} {rtt_ms:.0} ms{way}{ver}")
-            };
-            (label, pal().text3, false)
+                parts.push(if rtt_ms < 1.0 { "<1 ms".into() } else { format!("{rtt_ms:.0} ms") });
+                if let Some(w) = way {
+                    parts.push(w.into());
+                }
+            }
+            if !d.version.is_empty() {
+                parts.push(format!("v{}", d.version));
+            }
+            (pal().text3, false)
         }
-        Status::Checking => (tr("正在连接…", "Connecting…").into(), pal().text3, true),
-        Status::Offline => (tr("离线", "Offline").into(), pal().text3, false),
-        Status::Unreachable => (tr("无法连接", "Unable to connect").into(), pal().amber_text, false),
-        Status::Refused(r) => (meet::refusal_text(r).into(), pal().amber_text, false),
+        Status::Checking => {
+            parts.push(tr("正在连接…", "Connecting…").into());
+            (pal().text3, true)
+        }
+        Status::Offline => (pal().text3, false),
+        Status::Unreachable => {
+            parts.push(tr("无法连接", "Unable to connect").into());
+            (pal().amber_text, false)
+        }
+        Status::Refused(r) => {
+            parts.push(meet::refusal_text(r).into());
+            (pal().amber_text, false)
+        }
     };
-    (format!("{s}{via}"), color, busy)
+    if !d.listed {
+        match d.met.as_str() {
+            "code" => parts.push(tr("连接码", "Code").into()),
+            "lan" => parts.push(tr("局域网", "LAN").into()),
+            "room" => parts.push("EasyTier".into()),
+            _ => {}
+        }
+    } else if d.auto {
+        parts.push(tr("免确认", "No prompt").into());
+    }
+    (parts.join(" · "), color, busy)
 }
 
 // ---- The devices page's drawing helpers: the demo's cards (`lobby7.css` `.group.devs`) ----
@@ -908,17 +920,70 @@ pub(super) fn mobile_uncontrollable_msg(form: u8) -> &'static str {
 }
 
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PillEditOutcome {
+    None,
+    Enter,
+    Blur,
+    Cancel,
+}
+
+fn pill_inline_input(ui: &mut egui::Ui, id: Id, rect: Rect, text: &mut String, hint: &str) -> PillEditOutcome {
+    let c = pal();
+    let p = ui.painter();
+    p.rect_stroke(rect.expand(2.0), 17.0, Stroke::new(2.5, c.av_tint), StrokeKind::Middle);
+    p.rect_filled(rect, 15.0, c.field_focus);
+    p.rect_stroke(rect, 15.0, Stroke::new(1.0, c.accent), StrokeKind::Inside);
+
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(10.0, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let e = child.add(
+        TextEdit::singleline(text)
+            .id(id)
+            .char_limit(24)
+            .frame(Frame::NONE)
+            .font(font(12.5))
+            .text_color(c.text)
+            .margin(Margin::ZERO)
+            .desired_width((rect.width() - 20.0).max(20.0))
+            .hint_text(RichText::new(hint).color(c.text3)),
+    );
+    if !e.has_focus() && !e.lost_focus() {
+        e.request_focus();
+    }
+    let esc = child.input(|i| i.key_pressed(egui::Key::Escape));
+    let enter = e.lost_focus() && child.input(|i| i.key_pressed(egui::Key::Enter));
+    if esc {
+        PillEditOutcome::Cancel
+    } else if enter {
+        PillEditOutcome::Enter
+    } else if e.lost_focus() {
+        PillEditOutcome::Blur
+    } else {
+        PillEditOutcome::None
+    }
+}
+
+fn is_active_or_online(d: &Dev, sessions: &std::collections::BTreeMap<EndpointId, (String, SessionInfo)>) -> bool {
+    !matches!(d.status, Status::Offline) || sessions.contains_key(&d.id) || d.ask == Ask::In
+}
+
 impl App {
     pub(super) fn devices(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         ui.scope(|ui| {
             // The demo's own spacing throughout (margins, `.gap18`, gaps of the grid).
             ui.spacing_mut().item_spacing.y = 0.0;
             self.dev_head(ui, snap);
+            ui.add_space(12.0);
+            self.dev_pills_bar(ui, snap);
             if !snap.codes.is_empty() {
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 self.dev_codes(ui, snap);
             }
-            ui.add_space(20.0);
+            ui.add_space(14.0);
             self.banners(ui, snap);
             if snap.files_active {
                 banner(ui, Tint::Red, Lead::Icon(ic::DESKTOP), tr("正在传输文件", "File transfer in progress"), |ui| {
@@ -931,38 +996,73 @@ impl App {
 
             let sessions = self.b.sessions();
             let at_own_relay = snap.relays.iter().any(|r| matches!(r.state.as_str(), "home" | "on"));
+
             let active_group = self.active_group.clone();
-            type Kind = (&'static str, &'static str, fn(&Dev) -> bool, bool);
-            let kinds: [Kind; 3] = [
-                (tr("我的设备", "My Devices"), tr("连入本机免确认", "Auto-accept connections"), |d| d.listed && d.auto, true),
-                (tr("信任设备", "Trusted Devices"), tr("连入本机需确认", "Ask before connecting"), |d| d.listed && !d.auto, true),
-                (tr("临时设备", "Temporary Devices"), tr("关窗口后移除", "Removed when window closes"), |d| !d.listed, false),
-            ];
+            let temp_ds: Vec<&Dev> = if active_group.is_none() {
+                snap.devs.iter().filter(|d| !d.listed).collect()
+            } else {
+                Vec::new()
+            };
+            let mut online_ds: Vec<&Dev> = Vec::new();
+            let mut offline_ds: Vec<&Dev> = Vec::new();
+            for d in snap.devs.iter().filter(|d| d.listed) {
+                let in_view = match active_group.as_deref() {
+                    Some(g) => d.group == g,
+                    None => d.group.is_empty(),
+                };
+                if !in_view {
+                    continue;
+                }
+                if is_active_or_online(d, &sessions) {
+                    online_ds.push(d);
+                } else {
+                    offline_ds.push(d);
+                }
+            }
+            online_ds.sort_by_key(|d| !d.auto);
+            offline_ds.sort_by_key(|d| !d.auto);
+
             let mut any = false;
-            for (title, note, is, allow_in_group) in kinds {
-                if active_group.is_some() && !allow_in_group {
-                    continue;
-                }
-                let ds: Vec<&Dev> = snap
-                    .devs
-                    .iter()
-                    .filter(|d| is(d) && active_group.as_deref().is_none_or(|g| d.group == g))
-                    .collect();
-                if ds.is_empty() {
-                    continue;
-                }
+            if !online_ds.is_empty() {
+                any = true;
+                self.dev_grid(ui, snap, &online_ds, &sessions, at_own_relay);
+            }
+            if !temp_ds.is_empty() {
                 if any {
-                    ui.add_space(22.0);
+                    ui.add_space(16.0);
                 }
                 any = true;
-                section_head(ui, title, Some(note));
-                self.dev_grid(ui, snap, &ds, &sessions, at_own_relay);
+                let lbl = if is_en() {
+                    format!("Temporary · {}", temp_ds.len())
+                } else {
+                    format!("临时连接 · {}", temp_ds.len())
+                };
+                self.dev_quiet_label(ui, &lbl);
+                ui.add_space(6.0);
+                self.dev_grid(ui, snap, &temp_ds, &sessions, at_own_relay);
             }
+            if !offline_ds.is_empty() {
+                if !any {
+                    // 0 online devices in this view: render offline cards directly without a collapse bar.
+                    any = true;
+                    self.dev_grid(ui, snap, &offline_ds, &sessions, at_own_relay);
+                } else {
+                    ui.add_space(16.0);
+                    self.dev_offline_toggle(ui, offline_ds.len());
+                    if self.offline_expanded {
+                        ui.add_space(8.0);
+                        self.dev_grid(ui, snap, &offline_ds, &sessions, at_own_relay);
+                    }
+                }
+            }
+
             let empty = !any && !snap.me.is_empty();
             dev_enter(ui.ctx(), Id::new("dev-empty"), empty, 0.5);
             if empty {
                 if active_group.is_some() {
                     self.dev_group_empty(ui);
+                } else if !self.all_groups(snap).is_empty() && snap.devs.iter().any(|d| d.listed) {
+                    self.dev_main_empty(ui);
                 } else {
                     self.dev_empty(ui, snap.host_only, snap.lan);
                 }
@@ -970,17 +1070,479 @@ impl App {
         });
     }
 
-    /// `.head.devhead`: the title, the field for the other side's code and the
+    fn dev_quiet_label(&self, ui: &mut egui::Ui, label: &str) {
+        let c = pal();
+        let g = ui.painter().layout_no_wrap(label.to_string(), bold(11.5), c.text3);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y.max(16.0)), Sense::hover());
+        ui.painter().galley(pos2(rect.left() + 2.0, rect.center().y - g.size().y / 2.0), g, c.text3);
+    }
+
+    fn dev_offline_toggle(&mut self, ui: &mut egui::Ui, count: usize) {
+        let c = pal();
+        let ctx = ui.ctx().clone();
+        let label = if is_en() {
+            format!("Offline · {count}")
+        } else {
+            format!("离线 · {count}")
+        };
+        let g = ui.painter().layout_no_wrap(label.clone(), bold(12.0), c.text2);
+        let pill_w = (10.0 + 12.0 + 6.0 + g.size().x + 12.0).ceil();
+        let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let btn_rect = Rect::from_min_size(row_rect.min, vec2(pill_w.min(row_rect.width()), 28.0));
+        let id = Id::new("dev-offline-toggle");
+        let r = ui.interact(btn_rect, id, Sense::click());
+        r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, self.offline_expanded, &label));
+        let ht = dev_tween(&ctx, id.with("hot"), r.hovered() as u8 as f32, 0.14, dev_ease);
+        let ang = dev_tween(
+            &ctx,
+            id.with("ang"),
+            if self.offline_expanded { 0.0 } else { -std::f32::consts::FRAC_PI_2 },
+            0.16,
+            dev_ease,
+        );
+        let p = ui.painter();
+        if ht > 0.0 {
+            p.rect_filled(btn_rect, 14.0, c.fill.gamma_multiply(ht));
+        }
+        let fg = c.text3.lerp_to_gamma(c.text, ht.max(if self.offline_expanded { 0.55 } else { 0.0 }));
+        dev_glyph(p, pos2(btn_rect.left() + 14.0, btn_rect.center().y), ic::CHEVRON_DOWN, 10.0, fg, ang);
+        let g = p.layout_no_wrap(label, bold(12.0), fg);
+        p.galley(pos2(btn_rect.left() + 26.0, btn_rect.center().y - g.size().y / 2.0), g, fg);
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.offline_expanded = !self.offline_expanded;
+        }
+    }
+
+    /// Top single-line Liquid Glass capsules for device groups: `常用` + up to 5 custom groups
+    /// + optional `更多 ▾` overflow + `+` create button.
+    fn dev_pills_bar(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        const PILL_H: f32 = 30.0;
+        const PILL_R: f32 = PILL_H * 0.5;
+        const PILL_GAP: f32 = 8.0;
+        const MAX_VISIBLE: usize = 5;
+
+        let c = pal();
+        let ctx = ui.ctx().clone();
+        let light = theme::light();
+        let groups = self.all_groups(snap);
+        let w = ui.available_width();
+        let (row_rect, _) = ui.allocate_exact_size(vec2(w, PILL_H), Sense::hover());
+
+        let paint_glass_pill = |p: &egui::Painter, rect: Rect, on: bool, ht: f32, drop_hot: bool| {
+            if drop_hot {
+                p.rect_filled(rect, PILL_R, c.av_tint);
+                p.rect_stroke(rect, PILL_R, Stroke::new(1.5, c.accent), StrokeKind::Inside);
+                return;
+            }
+            if on {
+                if light {
+                    dev_shadow(p, rect, PILL_R, 2.0, 8.0, -2.0, rgba(0x181e30, 0.12));
+                    p.rect_filled(rect, PILL_R, rgba(0xffffff, 0.88));
+                    p.rect_stroke(rect, PILL_R, Stroke::new(1.0, rgba(0x0f172a, 0.09)), StrokeKind::Inside);
+                    dev_edge_light(p, rect, PILL_R, rgba(0xffffff, 0.96), true, 1.0);
+                } else {
+                    dev_shadow(p, rect, PILL_R, 3.0, 10.0, -2.0, rgba(0x000000, 0.36));
+                    p.rect_filled(rect, PILL_R, rgba(0xffffff, 0.16));
+                    p.rect_stroke(rect, PILL_R, Stroke::new(1.0, rgba(0xffffff, 0.18)), StrokeKind::Inside);
+                    dev_edge_light(p, rect, PILL_R, rgba(0xffffff, 0.24), true, 1.0);
+                }
+            } else if light {
+                dev_shadow(p, rect, PILL_R, 1.0, 5.0, -2.0, rgba(0x181e30, 0.06 + 0.04 * ht));
+                let bg = rgba(0xffffff, 0.44).lerp_to_gamma(rgba(0xffffff, 0.70), ht);
+                p.rect_filled(rect, PILL_R, bg);
+                p.rect_stroke(rect, PILL_R, Stroke::new(1.0, rgba(0x0f172a, 0.08)), StrokeKind::Inside);
+                dev_edge_light(p, rect, PILL_R, rgba(0xffffff, 0.84), true, 0.65 + 0.25 * ht);
+            } else {
+                let bg = rgba(0xffffff, 0.065).lerp_to_gamma(rgba(0xffffff, 0.12), ht);
+                p.rect_filled(rect, PILL_R, bg);
+                p.rect_stroke(rect, PILL_R, Stroke::new(1.0, rgba(0xffffff, 0.11)), StrokeKind::Inside);
+                dev_edge_light(p, rect, PILL_R, rgba(0xffffff, 0.16), true, 0.55 + 0.3 * ht);
+            }
+        };
+
+        let visible_n = groups.len().min(MAX_VISIBLE);
+        let visible = &groups[..visible_n];
+        let overflow = &groups[visible_n..];
+
+        let mut x = row_rect.left();
+        let y = row_rect.top();
+        let mut select_group: Option<Option<String>> = None;
+        let mut rename_start: Option<String> = None;
+        let mut dissolve_target: Option<String> = None;
+        let mut drop_assign: Option<(EndpointId, String)> = None;
+        let mut drop_create_for: Option<EndpointId> = None;
+        let mut commit_edit: Option<(GroupEdit, bool)> = None;
+        let mut cancel_edit = false;
+        let mut pill_rects: Vec<(usize, Rect, String)> = Vec::new();
+        let mut lifted_drag: Option<(Rect, String)> = None;
+
+        let drop_ptr = ctx.pointer_latest_pos();
+        let drop_clip = ui.clip_rect();
+        let ptr_in = |r: Rect| drop_ptr.is_some_and(|pt| drop_clip.intersect(r).contains(pt));
+
+        // 1. 「常用」 Liquid Glass capsule (default view: ungrouped devices).
+        {
+            let label = tr("常用", "Main");
+            let on = self.active_group.is_none();
+            let f = if on { bold(12.5) } else { font(12.5) };
+            let pw = (ui.painter().layout_no_wrap(label.to_string(), f.clone(), c.text).size().x + 26.0).ceil();
+            let rect = Rect::from_min_size(pos2(x, y), vec2(pw, PILL_H));
+            let id = Id::new("dev-pill-main");
+            let r = ui.interact(rect, id, Sense::click());
+            r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, label));
+            let drag_grouped = self.dragging_dev.as_ref().is_some_and(|(did, _)| {
+                snap.devs.iter().any(|d| d.id == *did && d.listed && !d.group.is_empty())
+            });
+            let drop_hot = drag_grouped && ptr_in(rect);
+            let ht = dev_tween(&ctx, id.with("hot"), (r.hovered() && !on) as u8 as f32, 0.14, dev_ease);
+
+            let p = ui.painter();
+            paint_glass_pill(p, rect, on, ht, drop_hot);
+            let fg = if drop_hot {
+                c.accent_text
+            } else if on {
+                c.text
+            } else {
+                c.text2.lerp_to_gamma(c.text, ht)
+            };
+            let g = p.layout_no_wrap(label.to_string(), f, fg);
+            p.galley(pos2(rect.center().x - g.size().x / 2.0, rect.center().y - g.size().y / 2.0), g, fg);
+
+            if drop_hot && !ctx.input(|i| i.pointer.primary_down())
+                && let Some((drag_id, _)) = self.dragging_dev.clone()
+            {
+                drop_assign = Some((drag_id, String::new()));
+            } else if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                select_group = Some(None);
+            }
+            x += pw + PILL_GAP;
+        }
+
+        // 2. Visible custom group Liquid Glass capsules (up to 5).
+        for (idx, g) in visible.iter().enumerate() {
+            if let Some(GroupEdit::Rename { old, text }) = &mut self.group_edit
+                && old == g
+            {
+                let edit_w = 128.0f32.min((row_rect.right() - x).max(60.0));
+                let rect = Rect::from_min_size(pos2(x, y), vec2(edit_w, PILL_H));
+                let hint = tr("留空回车删除", "Empty + Enter deletes");
+                match pill_inline_input(ui, Id::new(("dev-pill-edit", g)), rect, text, hint) {
+                    PillEditOutcome::Cancel => cancel_edit = true,
+                    PillEditOutcome::Enter => {
+                        commit_edit = Some((GroupEdit::Rename { old: old.clone(), text: text.clone() }, true));
+                    }
+                    PillEditOutcome::Blur => {
+                        commit_edit = Some((GroupEdit::Rename { old: old.clone(), text: text.clone() }, false));
+                    }
+                    PillEditOutcome::None => {}
+                }
+                x += edit_w + PILL_GAP;
+                continue;
+            }
+
+            let on = self.active_group.as_deref() == Some(g.as_str());
+            let f = if on { bold(12.5) } else { font(12.5) };
+            let lbl_g = one_line(ui, g, f.clone(), c.text, 112.0);
+            let pw = (lbl_g.size().x + 26.0).ceil();
+            if x + pw > row_rect.right() - 38.0 && idx > 0 {
+                break;
+            }
+            let rect = Rect::from_min_size(pos2(x, y), vec2(pw, PILL_H));
+            pill_rects.push((idx, rect, g.clone()));
+
+            let id = Id::new(("dev-pill-grp", g));
+            let r = ui.interact(rect, id, Sense::click_and_drag());
+            r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, g));
+
+            if groups.len() > 1
+                && self.dragging_dev.is_none()
+                && self.dragging_group.is_none()
+                && self.group_edit.is_none()
+                && r.dragged_by(egui::PointerButton::Primary)
+                && ctx.input(|i| {
+                    i.pointer
+                        .press_origin()
+                        .zip(i.pointer.latest_pos())
+                        .is_some_and(|(a, b)| a.distance(b) > 4.0)
+                })
+            {
+                self.dragging_group = Some(g.clone());
+            }
+
+            let is_drag_src = self.dragging_group.as_deref() == Some(g.as_str());
+            if is_drag_src {
+                lifted_drag = Some((rect, g.clone()));
+                ui.painter().rect_filled(rect, PILL_R, c.fill.gamma_multiply(0.45));
+                x += pw + PILL_GAP;
+                continue;
+            }
+
+            let drop_hot = self.dragging_dev.is_some() && ptr_in(rect);
+            let ht = dev_tween(&ctx, id.with("hot"), (r.hovered() && !on && self.dragging_group.is_none()) as u8 as f32, 0.14, dev_ease);
+
+            let p = ui.painter();
+            paint_glass_pill(p, rect, on, ht, drop_hot);
+            let fg = if drop_hot {
+                c.accent_text
+            } else if on {
+                c.text
+            } else {
+                c.text2.lerp_to_gamma(c.text, ht)
+            };
+            let lbl_g = one_line(ui, g, f, fg, 112.0);
+            p.galley(pos2(rect.center().x - lbl_g.size().x / 2.0, rect.center().y - lbl_g.size().y / 2.0), lbl_g, fg);
+
+            if drop_hot && !ctx.input(|i| i.pointer.primary_down())
+                && let Some((drag_id, _)) = self.dragging_dev.clone()
+            {
+                drop_assign = Some((drag_id, g.clone()));
+            }
+
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.double_clicked() {
+                rename_start = Some(g.clone());
+            } else if r.clicked() {
+                select_group = Some(Some(g.clone()));
+            }
+
+            egui::Popup::context_menu(&r).show(|ui| {
+                ui.set_width(168.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if menu_item(ui, Some(ic::RENAME), tr("重命名分组", "Rename Group"), None, false, false).clicked() {
+                    rename_start = Some(g.clone());
+                    ui.close();
+                }
+                if menu_item(ui, Some(ic::DEL), tr("解散分组", "Delete Group"), None, false, true).clicked() {
+                    dissolve_target = Some(g.clone());
+                    ui.close();
+                }
+            });
+
+            x += pw + PILL_GAP;
+        }
+
+        // 3. Overflow `更多 ▾` Liquid Glass capsule (when > 5 groups).
+        if !overflow.is_empty() {
+            let overflow_active = self.active_group.as_deref().and_then(|ag| overflow.iter().find(|g| g.as_str() == ag));
+            let label = overflow_active.map_or(tr("更多", "More"), |s| s.as_str());
+            let on = overflow_active.is_some();
+            let f = if on { bold(12.5) } else { font(12.5) };
+            let g = one_line(ui, label, f.clone(), c.text, 96.0);
+            let pw = (13.0 + g.size().x + 5.0 + 10.0 + 11.0).ceil();
+            let rect = Rect::from_min_size(pos2(x, y), vec2(pw, PILL_H));
+            let id = Id::new("dev-pill-more");
+            let r = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let ht = dev_tween(&ctx, id.with("hot"), (r.hovered() && !on) as u8 as f32, 0.14, dev_ease);
+            let p = ui.painter();
+            paint_glass_pill(p, rect, on, ht, false);
+            let fg = if on { c.text } else { c.text2.lerp_to_gamma(c.text, ht) };
+            let g = one_line(ui, label, f, fg, 96.0);
+            p.galley(pos2(rect.left() + 13.0, rect.center().y - g.size().y / 2.0), g, fg);
+            dev_glyph(p, pos2(rect.right() - 14.0, rect.center().y + 0.5), ic::CHEVRON_DOWN, 9.5, fg, 0.0);
+
+            egui::Popup::from_toggle_button_response(&r).show(|ui| {
+                ui.set_width(180.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for og in overflow {
+                    let is_cur = self.active_group.as_deref() == Some(og.as_str());
+                    let ic_ch = is_cur.then_some(ic::CHECK);
+                    let item = menu_item(ui, ic_ch, og, None, false, false);
+                    if item.clicked() {
+                        select_group = Some(Some(og.clone()));
+                        ui.close();
+                    }
+                    egui::Popup::context_menu(&item).show(|ui| {
+                        ui.set_width(156.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if menu_item(ui, Some(ic::RENAME), tr("重命名分组", "Rename Group"), None, false, false).clicked() {
+                            rename_start = Some(og.clone());
+                            ui.close();
+                        }
+                        if menu_item(ui, Some(ic::DEL), tr("解散分组", "Delete Group"), None, false, true).clicked() {
+                            dissolve_target = Some(og.clone());
+                            ui.close();
+                        }
+                    });
+                }
+            });
+            x += pw + PILL_GAP;
+        }
+
+        // 4. Inline create input OR individual circular Liquid Glass `+` capsule.
+        if let Some(GroupEdit::Create { text, assign_dev }) = &mut self.group_edit {
+            let edit_w = 124.0f32.min((row_rect.right() - x).max(60.0));
+            let rect = Rect::from_min_size(pos2(x, y), vec2(edit_w, PILL_H));
+            let ph = tr("分组名称…", "Group name…");
+            match pill_inline_input(ui, Id::new("dev-pill-create"), rect, text, ph) {
+                PillEditOutcome::Cancel => cancel_edit = true,
+                PillEditOutcome::Enter => {
+                    commit_edit = Some((GroupEdit::Create { text: text.clone(), assign_dev: *assign_dev }, true));
+                }
+                PillEditOutcome::Blur => {
+                    commit_edit = Some((GroupEdit::Create { text: text.clone(), assign_dev: *assign_dev }, false));
+                }
+                PillEditOutcome::None => {}
+            }
+        } else if x + PILL_H <= row_rect.right() + 2.0 {
+            let rect = Rect::from_min_size(pos2(x, y), vec2(PILL_H, PILL_H));
+            let id = Id::new("dev-pill-add");
+            let r = ui.interact(rect, id, Sense::click());
+            let drop_hot = self.dragging_dev.is_some() && ptr_in(rect);
+            let ht = dev_tween(&ctx, id.with("hot"), (r.hovered() || drop_hot) as u8 as f32, 0.14, dev_ease);
+            let p = ui.painter();
+            paint_glass_pill(p, rect, false, ht, drop_hot);
+            let fg = if drop_hot { c.accent_text } else { c.text2.lerp_to_gamma(c.text, ht) };
+            dev_glyph(p, rect.center(), ic::PLUS, 12.0, fg, 0.0);
+
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if drop_hot && !ctx.input(|i| i.pointer.primary_down())
+                && let Some((drag_id, _)) = self.dragging_dev.clone()
+            {
+                drop_create_for = Some(drag_id);
+            } else if r.clicked() {
+                self.start_create_group(None);
+            }
+            dev_hover_tip(
+                &ctx,
+                Id::new("dev-add-grp-tip"),
+                &r,
+                tr("新建分组（也可拖设备到此处）", "New group (or drop a device here)"),
+            );
+        }
+
+        // 5. Horizontal pill drag-to-reorder drop indicator & floating ghost pill.
+        let mut reorder_drop: Option<(String, usize)> = None;
+        if let Some(drag_g) = self.dragging_group.clone()
+            && let Some(src_idx) = groups.iter().position(|x| x == &drag_g)
+        {
+            if let Some(ptr) = ctx.pointer_latest_pos() {
+                // Determine target slot among visible pills.
+                let mut dst_idx = src_idx;
+                let mut line_x: Option<f32> = None;
+                for (i, r, _) in &pill_rects {
+                    if ptr.x < r.center().x {
+                        dst_idx = if *i > src_idx { *i - 1 } else { *i };
+                        if dst_idx != src_idx {
+                            line_x = Some(r.left() - PILL_GAP * 0.5);
+                        }
+                        break;
+                    }
+                    if let Some((last_i, last_r, _)) = pill_rects.last()
+                        && i == last_i
+                    {
+                        dst_idx = *last_i;
+                        if dst_idx != src_idx {
+                            line_x = Some(last_r.right() + PILL_GAP * 0.5);
+                        }
+                    }
+                }
+                if let Some(lx) = line_x {
+                    ui.painter().vline(lx, (y + 4.0)..=(y + PILL_H - 4.0), Stroke::new(2.0, c.accent));
+                }
+                if !ctx.input(|i| i.pointer.primary_down()) && dst_idx != src_idx {
+                    reorder_drop = Some((drag_g.clone(), dst_idx));
+                }
+                if let Some((base_rect, name)) = lifted_drag {
+                    let lift = Rect::from_center_size(pos2(ptr.x, base_rect.center().y), base_rect.size());
+                    let lp = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("dev-grp-drag-pill")));
+                    lp.add(chrome_shadow(lift.translate(vec2(0.0, 4.0)), 14.0, 16.0, chrome_nav_shadow()));
+                    lp.rect_filled(lift, 14.0, pal().pop);
+                    lp.rect_stroke(lift, 14.0, Stroke::new(1.0, pal().stroke), StrokeKind::Inside);
+                    lp.add(chrome_top_light(lift, 14.0, pal().btn_rim));
+                    let lbl_g = one_line(ui, &name, bold(12.5), pal().text, (lift.width() - 16.0).max(20.0));
+                    lp.galley(pos2(lift.center().x - lbl_g.size().x / 2.0, lift.center().y - lbl_g.size().y / 2.0), lbl_g, pal().text);
+                }
+            }
+        }
+
+        // Apply deferred state mutations cleanly.
+        if cancel_edit {
+            self.group_edit = None;
+        } else if let Some((edit, via_enter)) = commit_edit {
+            self.group_edit = None;
+            match edit {
+                GroupEdit::Create { text, assign_dev } => {
+                    let target = self.ensure_group_exists(snap, &text);
+                    if !target.is_empty() {
+                        if let Some(dev_id) = assign_dev {
+                            self.assign_device_group(snap, dev_id, &target);
+                        } else {
+                            self.active_group = Some(target.clone());
+                            self.offline_expanded = false;
+                            let msg = if is_en() {
+                                format!("Created group \"{target}\"")
+                            } else {
+                                format!("已创建分组「{target}」，可拖拽设备归入")
+                            };
+                            self.toast(Tone::Ok, msg);
+                        }
+                    }
+                }
+                GroupEdit::Rename { old, text } => {
+                    if crate::store::clean_group(&text).is_empty() {
+                        if via_enter {
+                            self.dissolve_group(snap, &old);
+                        }
+                    } else {
+                        self.rename_group(snap, &old, &text);
+                    }
+                }
+            }
+        }
+        if let Some((drag_id, g)) = drop_assign {
+            self.dragging_dev = None;
+            self.assign_device_group(snap, drag_id, &g);
+        }
+        if let Some(drag_id) = drop_create_for {
+            self.dragging_dev = None;
+            if snap.devs.iter().any(|d| d.id == drag_id && d.listed) {
+                self.start_create_group(Some(drag_id));
+            } else {
+                self.toast(Tone::Info, tr("临时设备需先点「记住」互相记住后才能分组", "Remember this temporary device before grouping"));
+            }
+        }
+        if let Some((drag_g, dst)) = reorder_drop {
+            self.dragging_group = None;
+            if let Some(src_idx) = groups.iter().position(|x| x == &drag_g) {
+                let mut next = groups.clone();
+                let item = next.remove(src_idx);
+                next.insert(dst.min(next.len()), item);
+                if next != groups {
+                    self.reorder_groups(&next);
+                }
+            }
+        }
+        if let Some(next_grp) = select_group {
+            if self.active_group != next_grp {
+                self.active_group = next_grp;
+                self.offline_expanded = false;
+            }
+        }
+        if let Some(g) = rename_start {
+            self.start_rename_group(g);
+        }
+        if let Some(g) = dissolve_target {
+            self.dissolve_group(snap, &g);
+        }
+    }
+
+    /// `.head.devhead`: the title, the field for the other side's code, and the
     /// split 「复制本机连接码 | QR」 capsule in one line, 38 high.
     pub(super) fn dev_head(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         let c = pal();
         let ctx = ui.ctx().clone();
         let w = ui.available_width();
         let row = Rect::from_min_size(ui.cursor().min, vec2(w, 38.0));
-        let head_label = self.active_group.as_deref().unwrap_or(tr("设备", "Devices"));
-        let title = dev_text(ui, head_label, 22.0, true, c.text);
+        let title = dev_text(ui, tr("设备", "Devices"), 22.0, true, c.text);
         let title_w = title.size().x;
         ui.painter().galley(pos2(row.left(), row.center().y - title.size().y / 2.0), title, c.text);
+
+        let light = theme::light();
+        let (pill_bg, pill_stroke, pill_rim, sh_dy, sh_blur, sh_spread, sh_col) = if light {
+            (rgba(0xffffff, 0.86), rgba(0x0f172a, 0.09), rgba(0xffffff, 0.95), 2.0, 8.0, -2.0, rgba(0x181e30, 0.12))
+        } else {
+            (rgba(0xffffff, 0.075), rgba(0xffffff, 0.11), rgba(0xffffff, 0.14), 4.0, 14.0, -4.0, rgba(0x000000, 0.45))
+        };
 
         let enabled = !snap.me.is_empty();
         let fade = if enabled { 1.0 } else { 0.42 };
@@ -1022,13 +1584,8 @@ impl App {
         let qr_open = self.qr.is_some();
 
         let p = ui.painter().clone();
-        let light = theme::light();
+
         // Unified `.code-split` pill container.
-        let (pill_bg, pill_stroke, pill_rim, sh_dy, sh_blur, sh_spread, sh_col) = if light {
-            (rgba(0xffffff, 0.86), rgba(0x0f172a, 0.09), rgba(0xffffff, 0.95), 2.0, 8.0, -2.0, rgba(0x181e30, 0.12))
-        } else {
-            (rgba(0xffffff, 0.075), rgba(0xffffff, 0.11), rgba(0xffffff, 0.14), 4.0, 14.0, -4.0, rgba(0x000000, 0.45))
-        };
         dev_shadow(&p, split_rect, 19.0, sh_dy, sh_blur, sh_spread, sh_col.gamma_multiply(fade));
         p.rect_filled(split_rect, 19.0, pill_bg.gamma_multiply(fade));
 
@@ -1154,8 +1711,10 @@ impl App {
             );
         }
         if !snap.host_only {
-            let field = Rect::from_min_max(pos2(row.left() + title_w + 14.0, row.top()), pos2(split_rect.left() - 14.0, row.bottom()));
-            self.connect_field(ui, field);
+            let field = Rect::from_min_max(pos2(row.left() + title_w + 14.0, row.top()), pos2(split_rect.left() - 12.0, row.bottom()));
+            if field.width() >= 100.0 {
+                self.connect_field(ui, field);
+            }
         }
         ui.advance_cursor_after_rect(row);
     }
@@ -1674,15 +2233,35 @@ impl App {
     }
 
     pub(super) fn dev_group_empty(&self, ui: &mut egui::Ui) {
+        self.dev_placeholder_card(
+            ui,
+            ic::FOLDER,
+            tr("此分组暂无设备", "No devices in this group"),
+            tr(
+                "可从「常用」拖拽设备到上方分组标签，或通过设备菜单移入。",
+                "Drag any saved device from Main onto a group pill above, or use the device menu.",
+            ),
+        );
+    }
+
+    fn dev_main_empty(&self, ui: &mut egui::Ui) {
+        self.dev_placeholder_card(
+            ui,
+            ic::DEVICES,
+            tr("常用列表暂无设备", "No devices in Main"),
+            tr(
+                "已保存设备均已归入分组，可切换上方分组标签查看。",
+                "All saved devices are organized into groups above.",
+            ),
+        );
+    }
+
+    fn dev_placeholder_card(&self, ui: &mut egui::Ui, icon_ch: char, title_str: &str, hint: &str) {
         let e = dev_ease_out(dev_enter(ui.ctx(), Id::new("dev-empty"), true, 0.5));
         let c = pal();
         let w = ui.available_width();
         let top = ui.cursor().min;
-        let title = dev_text(ui, tr("此分组暂无设备", "No devices in this group"), 16.0, true, c.text);
-        let hint = tr(
-            "可从「设备」列表拖拽任意已保存设备到左侧分组，或通过设备菜单移入。",
-            "Drag any saved device from Devices onto this group, or use the device menu.",
-        );
+        let title = dev_text(ui, title_str, 16.0, true, c.text);
         let desc = ui.painter().layout(hint.to_string(), font(12.5), c.text2, w - 40.0);
         let (th, dh) = (title.size().y, desc.size().y);
         let h = 70.0 + 66.0 + 14.0 + th + 4.0 + dh + 70.0;
@@ -1694,7 +2273,7 @@ impl App {
         let cx = area.center().x;
         let icon = Rect::from_center_size(pos2(cx, top.y + 70.0 + 33.0), Vec2::splat(66.0));
         p.rect_filled(icon, 22.0, c.fill);
-        dev_glyph(&p, icon.center(), ic::FOLDER, 28.0, c.text2, 0.0);
+        dev_glyph(&p, icon.center(), icon_ch, 28.0, c.text2, 0.0);
         let y = icon.bottom() + 14.0;
         p.galley(pos2(cx - title.size().x / 2.0, y), title, c.text);
         p.galley(pos2(cx - desc.size().x / 2.0, y + th + 4.0), desc, c.text2);
@@ -1840,10 +2419,10 @@ impl App {
             Tap::Nothing
         };
 
-        let can_drag = d.listed && !renaming;
+        let can_drag = !renaming;
         let card = ui.interact(rect, id, if can_drag { Sense::click_and_drag() } else { Sense::click() });
         card.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &d.name));
-        if can_drag && card.dragged() {
+        if can_drag && card.dragged_by(egui::PointerButton::Primary) {
             let moved = ctx
                 .input(|i| {
                     let origin = i.pointer.press_origin()?;
@@ -2155,12 +2734,15 @@ impl App {
             }
         } else {
             let name_g = one_line(ui, &d.name, font(14.0), lit(c.text), tw);
-            p.galley(pos2(tx, rect.top() + 21.8 - name_g.size().y / 2.0), name_g, c.text);
+            let name_cy = if sub.is_empty() && !spin { rect.center().y } else { rect.top() + 21.8 };
+            p.galley(pos2(tx, name_cy - name_g.size().y / 2.0), name_g, c.text);
         }
         if spin {
             dev_spin(ui, pos2(tx + 6.5, sub_cy));
         }
-        p.galley(pos2(tx + spin_w, sub_cy - sub_g.size().y / 2.0), sub_g, sub_color);
+        if !sub.is_empty() {
+            p.galley(pos2(tx + spin_w, sub_cy - sub_g.size().y / 2.0), sub_g, sub_color);
+        }
 
         // Its own rim on top (`::after`); a green ring while controlled,
         // and a traveling golden rim glint while asking to be remembered.
