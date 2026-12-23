@@ -635,15 +635,15 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
         Kind::Trusted => tr("信任设备", "Trusted device"),
         Kind::Terminal { trusted: true, .. } => tr(
             "信任设备 · 10 分钟内连续操作免重复确认",
-            "Trusted device · 10 min idle grace",
+            "Trusted device · 10 min grace",
         ),
         Kind::Terminal { trusted: false, via_code: true } => tr(
             "临时设备 · 经连接码 · 10 分钟内免重复确认",
-            "Temporary device · via code · 10 min idle grace",
+            "Temp · via code · 10 min grace",
         ),
         Kind::Terminal { trusted: false, via_code: false } => tr(
             "临时设备 · 来自局域网 · 10 分钟内免重复确认",
-            "Temporary device · on LAN · 10 min idle grace",
+            "Temp · on LAN · 10 min grace",
         ),
         Kind::New { via_code: true } => tr("临时设备 · 经连接码", "Temporary device · via code"),
         Kind::New { via_code: false } => tr("临时设备 · 来自局域网", "Temporary device · on LAN"),

@@ -388,6 +388,9 @@ impl Shared {
             if let Some(d) = previous { st.store.devices.push(d); }
             return Err(e);
         }
+        if let Some(h) = st.hosting.as_mut().filter(|h| h.id == id) {
+            h.term_granted = false;
+        }
         self.clear_pending(st, &id)?;
         Ok(())
     }

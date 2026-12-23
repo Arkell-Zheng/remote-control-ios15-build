@@ -365,6 +365,9 @@ impl Node {
                 d.addrs.push(a);
             }
         }
+        if let Some(h) = st.hosting.as_mut().filter(|h| h.id == id) {
+            h.term_granted = false;
+        }
         if let Some(p) = st.peers.get_mut(&id) {
             p.ask = Ask::None;
             p.say_no = false;
@@ -494,6 +497,9 @@ impl Node {
             let kind_changed = d.auto_accept != on;
             downgraded = d.auto_accept && !on;
             d.auto_accept = on;
+            if on && let Some(h) = st.hosting.as_mut().filter(|h| h.id == id) {
+                h.term_granted = false;
+            }
             self.sh.save(&mut st);
             #[cfg(windows)]
             if on

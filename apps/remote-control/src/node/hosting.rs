@@ -291,7 +291,8 @@ fn end_desktop_use(
 ) -> bool {
     // Linux may have promoted this peer to "My devices" in the session prompt.
     let lost = st.store.get(&device).is_some_and(|d| d.auto_accept) && transport_lost(reason);
-    end_use(st, token, lost);
+    let keep_term = st.hosting.as_ref().is_some_and(|h| Arc::ptr_eq(&h.cut, token) && h.term_granted);
+    end_use(st, token, lost || keep_term);
     lost
 }
 
@@ -1357,6 +1358,7 @@ pub(super) async fn unlock_check(_sh: &Shared, _access: Access) -> impl Fn() -> 
     { || true }
 }
 
+#[cfg(win_mac_desktop)]
 async fn send_admin_denied(send: &mut iroh::endpoint::SendStream) {
     let msg = crate::i18n::tr(
         "仅「我的设备」支持 --admin 管理员提权",

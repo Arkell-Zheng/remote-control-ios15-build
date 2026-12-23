@@ -587,9 +587,20 @@ pub(super) async fn housekeeping(sh: Arc<Shared>) {
         let _ = gen_rx.borrow_and_update();
         #[cfg(win_mac_desktop)]
         {
-            let term_peer = sh.st.lock().unwrap().hosting.as_ref().filter(|h| h.term_granted).map(|h| h.id);
-            if let Some(id) = term_peer && !super::hosting::desktop_unlocked() {
-                sh.disconnect_hosted_device(sh.st.lock().unwrap(), id);
+            let term_slot = sh.st.lock().unwrap().hosting.as_ref()
+                .filter(|h| h.term_granted)
+                .map(|h| (h.id, h.cut.clone()));
+            if let Some((id, cut)) = term_slot && !super::hosting::desktop_unlocked() {
+                let mut st = sh.st.lock().unwrap();
+                if st.hosting.as_ref().is_some_and(|h| h.id == id && h.term_granted && Arc::ptr_eq(&h.cut, &cut)) {
+                    if st.active_terms > 0 || st.hosting.as_ref().is_some_and(|h| h.uses == 0) {
+                        sh.disconnect_hosted_device(st, id);
+                    } else if let Some(h) = st.hosting.as_mut() {
+                        h.term_granted = false;
+                        drop(st);
+                        sh.changed();
+                    }
+                }
             }
         }
         let (changed, deadline) = {
