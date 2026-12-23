@@ -280,14 +280,6 @@ enum Cmd {
         from: String,
         to: String,
     },
-    #[cfg(win_mac_desktop)]
-    #[command(flatten)]
-    Desktop(DesktopCmd),
-}
-
-#[cfg(win_mac_desktop)]
-#[derive(Subcommand)]
-enum DesktopCmd {
     /// List monitors, desktop environment state, and visible windows on a remote device.
     Windows {
         /// Device name (exact or partial match) or device id.
@@ -306,7 +298,7 @@ enum DesktopCmd {
     Shot {
         /// Device name (exact or partial match) or device id.
         device: String,
-        /// Output image path (default: a unique `.jpg` in %TEMP%).
+        /// Output image path (default: a unique `.jpg` in the temp dir).
         out: Option<std::path::PathBuf>,
         /// Capture a specific window by HWND (from `windows`).
         #[arg(long, default_value_t = 0)]
@@ -338,6 +330,14 @@ enum DesktopCmd {
         #[command(subcommand)]
         action: UiCmd,
     },
+    #[cfg(win_mac_desktop)]
+    #[command(flatten)]
+    Desktop(DesktopCmd),
+}
+
+#[cfg(win_mac_desktop)]
+#[derive(Subcommand)]
+enum DesktopCmd {
     /// Change settings as the Settings page does, e.g. `set relay rcr1… public off`.
     #[command(after_help = cli::SET_HELP)]
     Set(cli::SetArgs),
@@ -440,7 +440,6 @@ enum DesktopCmd {
     },
 }
 
-#[cfg(win_mac_desktop)]
 #[derive(Subcommand)]
 enum UiCmd {
     /// Dump the UI Automation control tree for a remote window.
@@ -771,6 +770,42 @@ fn main() -> Result<()> {
                 admin,
             },
         ),
+        Cmd::Windows { device, filter, wait, json } => term::windows(&device, filter.as_deref(), wait, json),
+        Cmd::Shot { device, out, hwnd, monitor, region, max_width, vdisplay, format, quality, json } => {
+            term::shot(&device, out, hwnd, monitor, region.as_deref(), max_width, vdisplay, format.as_deref(), quality, json)
+        }
+        Cmd::Ui { action } => match action {
+            UiCmd::Tree { device, hwnd, max_depth, max_nodes, json } => {
+                term::ui(&device, term::GuiReq::UiTree { hwnd, max_depth, max_nodes }, json)
+            }
+            UiCmd::Invoke { device, hwnd, name, auto_id, control_type, json } => {
+                term::ui(&device, term::GuiReq::UiInvoke { hwnd, name, auto_id, control_type }, json)
+            }
+            UiCmd::SetValue { device, hwnd, name, auto_id, value, json } => {
+                term::ui(&device, term::GuiReq::UiSetValue { hwnd, name, auto_id, value }, json)
+            }
+            UiCmd::Click { device, x, y, button, double, hwnd, bg, vdisplay, json } => {
+                let btn = match button.to_ascii_lowercase().as_str() {
+                    "left" | "l" => 0,
+                    "right" | "r" => 1,
+                    "middle" | "m" => 2,
+                    other => anyhow::bail!("unknown button `{other}` (expected left, right, or middle)"),
+                };
+                term::ui(&device, term::GuiReq::UiClick { x, y, button: btn, double, hwnd, bg, vdisplay }, json)
+            }
+            UiCmd::Type { device, text, hwnd, enter, vdisplay, raw_keys, json } => {
+                term::ui(&device, term::GuiReq::UiType { text, hwnd, enter, vdisplay, raw_keys }, json)
+            }
+            UiCmd::Key { device, combo, hwnd, vdisplay, json } => {
+                term::ui(&device, term::GuiReq::UiKey { combo, hwnd, vdisplay }, json)
+            }
+            UiCmd::Scroll { device, x, y, delta, horizontal, json } => {
+                term::ui(&device, term::GuiReq::UiScroll { x, y, delta, horizontal }, json)
+            }
+            UiCmd::Focus { device, hwnd, vdisplay, json } => {
+                term::ui(&device, term::GuiReq::UiFocus { hwnd, vdisplay }, json)
+            }
+        },
         #[cfg(not(win_mac_desktop))]
         Cmd::Host(a) => headless::run(a),
         #[cfg(not(win_mac_desktop))]
@@ -785,42 +820,6 @@ fn main() -> Result<()> {
 #[cfg(win_mac_desktop)]
 fn run_desktop(cmd: DesktopCmd) -> Result<()> {
     match cmd {
-        DesktopCmd::Windows { device, filter, wait, json } => term::windows(&device, filter.as_deref(), wait, json),
-        DesktopCmd::Shot { device, out, hwnd, monitor, region, max_width, vdisplay, format, quality, json } => {
-            term::shot(&device, out, hwnd, monitor, region.as_deref(), max_width, vdisplay, format.as_deref(), quality, json)
-        }
-        DesktopCmd::Ui { action } => match action {
-            UiCmd::Tree { device, hwnd, max_depth, max_nodes, json } => {
-                term::ui(&device, agent_gui::GuiReq::UiTree { hwnd, max_depth, max_nodes }, json)
-            }
-            UiCmd::Invoke { device, hwnd, name, auto_id, control_type, json } => {
-                term::ui(&device, agent_gui::GuiReq::UiInvoke { hwnd, name, auto_id, control_type }, json)
-            }
-            UiCmd::SetValue { device, hwnd, name, auto_id, value, json } => {
-                term::ui(&device, agent_gui::GuiReq::UiSetValue { hwnd, name, auto_id, value }, json)
-            }
-            UiCmd::Click { device, x, y, button, double, hwnd, bg, vdisplay, json } => {
-                let btn = match button.to_ascii_lowercase().as_str() {
-                    "left" | "l" => 0,
-                    "right" | "r" => 1,
-                    "middle" | "m" => 2,
-                    other => anyhow::bail!("unknown button `{other}` (expected left, right, or middle)"),
-                };
-                term::ui(&device, agent_gui::GuiReq::UiClick { x, y, button: btn, double, hwnd, bg, vdisplay }, json)
-            }
-            UiCmd::Type { device, text, hwnd, enter, vdisplay, raw_keys, json } => {
-                term::ui(&device, agent_gui::GuiReq::UiType { text, hwnd, enter, vdisplay, raw_keys }, json)
-            }
-            UiCmd::Key { device, combo, hwnd, vdisplay, json } => {
-                term::ui(&device, agent_gui::GuiReq::UiKey { combo, hwnd, vdisplay }, json)
-            }
-            UiCmd::Scroll { device, x, y, delta, horizontal, json } => {
-                term::ui(&device, agent_gui::GuiReq::UiScroll { x, y, delta, horizontal }, json)
-            }
-            UiCmd::Focus { device, hwnd, vdisplay, json } => {
-                term::ui(&device, agent_gui::GuiReq::UiFocus { hwnd, vdisplay }, json)
-            }
-        },
         DesktopCmd::Set(a) => cli::set(a),
         DesktopCmd::Ctl(a) => cli::ctl(a),
         DesktopCmd::EncTest(a) => enctest::run(a),

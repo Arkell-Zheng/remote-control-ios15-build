@@ -350,11 +350,8 @@ pub struct App {
     scroll_to_settings: Option<SettingsTarget>,
     highlight_settings: Option<(SettingsTarget, Instant)>,
     pub(super) focus_name: bool,
-    #[cfg(win_mac_desktop)]
     pub(super) skill_states: crate::term::SkillStates,
-    #[cfg(win_mac_desktop)]
     pub(super) ai_skill_expanded: bool,
-    #[cfg(win_mac_desktop)]
     pub(super) skill_export_picker: Option<card_files::SavePickResult>,
     self_update: SelfUpdate,
     net_check: NetCheck,
@@ -442,11 +439,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 scroll_to_settings: None,
                 highlight_settings: None,
                 focus_name: false,
-                #[cfg(win_mac_desktop)]
                 skill_states: crate::term::skill_states(),
-                #[cfg(win_mac_desktop)]
                 ai_skill_expanded: false,
-                #[cfg(win_mac_desktop)]
                 skill_export_picker: None,
                 self_update: SelfUpdate::default(),
                 net_check: NetCheck::default(),
@@ -634,7 +628,6 @@ impl host::LobbyApp for App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        #[cfg(win_mac_desktop)]
         if let Some(rx) = &self.skill_export_picker {
             match rx.try_recv() {
                 Ok(result) => {
@@ -1059,7 +1052,6 @@ impl App {
             {
                 e.clear_qr();
             }
-            #[cfg(win_mac_desktop)]
             if page == Page::Plugins {
                 self.skill_states = crate::term::skill_states();
             }

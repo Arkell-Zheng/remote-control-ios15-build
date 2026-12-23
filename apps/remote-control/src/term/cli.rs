@@ -5,12 +5,12 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 
-#[cfg(win_mac_desktop)]
-use super::protocol::DATA;
 use super::{
+    GuiReq,
     client::{connect_session, find, runtime},
+    format_ui_tree,
     protocol::{
-        CHUNK, DONE, END, ERROR, EXIT, EXIT_TIMEOUT, FLAG_DETACH, FLAG_ELEVATED,
+        CHUNK, DATA, DONE, END, ERROR, EXIT, EXIT_TIMEOUT, FLAG_DETACH, FLAG_ELEVATED,
         FLAG_SCRIPT_STDIN, Fields, Frame, INPUT, INPUT_END, MAX_SCRIPT_BYTES, OUTPUT, Open,
         SCRIPT, SCRIPT_END, STDERR, TIMEOUT, What, recv_tree_limited, send_tree_filtered,
         size_text,
@@ -424,9 +424,8 @@ pub fn cp_with_opts(from: &str, to: &str, opts: CpCliOpts) -> Result<()> {
     Ok(())
 }
 
-#[cfg(win_mac_desktop)]
 /// Executes one `GuiReq` on `device` over the pooled `rc/term/1` connection.
-fn gui_call(device: &str, req: &crate::agent_gui::GuiReq) -> Result<(serde_json::Value, Vec<u8>)> {
+fn gui_call(device: &str, req: &GuiReq) -> Result<(serde_json::Value, Vec<u8>)> {
     crate::i18n::init_from_key(&net::default_key_path());
     let payload = serde_json::to_string(req)?;
     let rt = runtime()?;
@@ -468,10 +467,9 @@ fn gui_call(device: &str, req: &crate::agent_gui::GuiReq) -> Result<(serde_json:
 }
 
 /// `remote-control windows <device>`
-#[cfg(win_mac_desktop)]
 pub fn windows(device: &str, filter: Option<&str>, wait_secs: f64, json: bool) -> Result<()> {
     let wait_ms = (wait_secs.clamp(0.0, 30.0) * 1000.0) as u32;
-    let req = crate::agent_gui::GuiReq::Windows { filter: filter.unwrap_or("").to_string(), wait_ms };
+    let req = GuiReq::Windows { filter: filter.unwrap_or("").to_string(), wait_ms };
     let (val, _) = gui_call(device, &req)?;
     if json {
         println!("{}", serde_json::to_string(&val)?);
@@ -520,7 +518,6 @@ pub fn windows(device: &str, filter: Option<&str>, wait_secs: f64, json: bool) -
 }
 
 /// Parses `x,y,w,h` into `[i32; 4]`.
-#[cfg(win_mac_desktop)]
 pub fn parse_region(s: &str) -> Result<[i32; 4]> {
     let parts: Vec<i32> = s
         .split(',')
@@ -533,7 +530,6 @@ pub fn parse_region(s: &str) -> Result<[i32; 4]> {
     Ok([parts[0], parts[1], parts[2], parts[3]])
 }
 
-#[cfg(win_mac_desktop)]
 /// `remote-control shot <device>`
 #[allow(clippy::too_many_arguments)]
 pub fn shot(
@@ -559,7 +555,7 @@ pub fn shot(
     } else {
         "jpg".into()
     };
-    let req = crate::agent_gui::GuiReq::Shot {
+    let req = GuiReq::Shot {
         hwnd,
         monitor,
         region,
@@ -608,14 +604,13 @@ pub fn shot(
 }
 
 /// `remote-control ui <device> ...`
-#[cfg(win_mac_desktop)]
-pub fn ui(device: &str, req: crate::agent_gui::GuiReq, json: bool) -> Result<()> {
-    let is_tree = matches!(req, crate::agent_gui::GuiReq::UiTree { .. });
+pub fn ui(device: &str, req: GuiReq, json: bool) -> Result<()> {
+    let is_tree = matches!(req, GuiReq::UiTree { .. });
     let (val, _) = gui_call(device, &req)?;
     if json {
         println!("{}", serde_json::to_string(&val)?);
     } else if is_tree {
-        print!("{}", crate::agent_gui::format_ui_tree(&val));
+        print!("{}", format_ui_tree(&val));
     } else {
         println!("{}", serde_json::to_string(&val)?);
     }

@@ -7,7 +7,7 @@ use crate::i18n::tr;
 /// The skill that teaches Claude Code and Codex the commands; `{exe}` is this program.
 const SKILL: &str = r#"---
 name: remote-control
-description: Run commands on, inspect, fix, and copy files to or from the user's other Windows and macOS computers (the devices in the remote-control lobby, e.g. a laptop, Mac, or desktop PC). Use when the user asks to do anything on another computer.
+description: Run commands on, inspect, fix, and copy files to or from the user's authorized Windows, macOS, and Linux computers. Use when the user asks to do anything on another computer.
 ---
 
 # Control Another Computer (remote-control)
@@ -17,9 +17,10 @@ Executable: `{exe}` (written below as `remote-control`; keep quotes when the pat
 ## 1. Discover Devices
 
 ```
-remote-control devices [--json]
+remote-control devices
 ```
 
+`devices --json` is available only on Windows and macOS desktop clients. On Linux, `devices` prints tab-separated device ID, status, and name.
 Pass the device name (case-insensitive, unique partial match) or device ID as `<device>`.
 
 ## 2. Run Commands (`exec`)
@@ -70,10 +71,10 @@ remote-control ui scroll <device> <x> <y> -360
 remote-control ui focus <device> --hwnd <HWND> [--vdisplay]
 ```
 
-- **Platform support**: `windows`, `ui` (UI Automation on Windows; Accessibility on macOS), `shot`, and `--vdisplay` all work on both Windows and macOS hosts and can be invoked from either a Windows or macOS client (`ui click --bg` is Windows-only; macOS hosts require Screen Recording and Accessibility permissions).
+- **Platform support**: Windows, macOS, and Linux clients (desktop or headless) can send `windows`, `shot`, and `ui` requests. Only Windows and macOS desktop hosts handle GUI requests. Linux hosts support `exec`, `cp`, and `shell`, but not GUI requests. `ui click --bg` is Windows-only; macOS hosts require Screen Recording and Accessibility permissions.
 - **UI tree first, screenshot as fallback**: Always run `windows` (with `--wait` after launching an app instead of sleeping) -> `ui tree` first (fast, low-token, exact coordinates & zero-focus `ui invoke` / `ui set-value`). Use `shot` (JPEG by default, ~4× smaller than PNG) only when the accessibility tree lacks labels (Electron/Canvas/popups) or to visually verify results, then inspect the saved image with your local image reader. `ui type` automatically uses clipboard paste + restore for long or multiline text (restores prior plain text only; `--raw-keys` forces per-key input).
 - **Virtual displays (`--vdisplay`)**: Virtual displays are supported on both Windows (SudoVDA) and macOS (native virtual display). Pass `--vdisplay` on `shot` / `ui` when a virtual display exists to move and capture the target window on the virtual display (on Windows this avoids disturbing the physical screen; on macOS foreground input still shares focus and pointer).
-- **Headless / locked hosts**: `exec` and `cp` work even when locked or headless; `windows` reports `env: locked|headless` cleanly without hanging.
+- **Headless / locked hosts**: `exec` and `cp` work even when locked or headless; on GUI-capable hosts, `windows` reports `env: locked|headless`.
 
 ## 5. Efficiency & Safety Rules
 
@@ -147,7 +148,7 @@ impl SkillStates {
     }
 }
 
-#[cfg(all(unix, win_mac_desktop))]
+#[cfg(all(unix, feature = "desktop"))]
 fn passwd_home() -> Option<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
@@ -191,7 +192,7 @@ fn passwd_home() -> Option<PathBuf> {
     }
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 fn skill_home() -> Result<PathBuf> {
     let env_path = |key: &str| {
         std::env::var_os(key)
@@ -268,7 +269,7 @@ fn rendered_skill(exe: &Path) -> String {
 }
 
 /// Renders the `SKILL.md` content with this executable's live path filled in.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn render_skill() -> Result<String> {
     let exe = crate::install::live_exe()?;
     Ok(rendered_skill(&exe))
@@ -282,7 +283,7 @@ pub(super) fn install_skill_target_in(home: &Path, exe: &Path, target: SkillTarg
     Ok(target.display_path())
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn install_skill_target(target: SkillTarget) -> Result<&'static str> {
     let home = skill_home()?;
     let exe = crate::install::live_exe()?;
@@ -298,7 +299,7 @@ pub(super) fn install_skill_in(home: &Path, exe: &Path) -> Result<String> {
 }
 
 /// Writes the skill for Claude Code (`~/.claude/skills`) and Codex (`~/.agents/skills`); where it went.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn install_skill() -> Result<String> {
     let home = skill_home()?;
     let exe = crate::install::live_exe()?;
@@ -330,7 +331,7 @@ pub(super) fn skill_states_in(home: &Path, exe: &Path) -> SkillStates {
 }
 
 /// Checks each target's remote-control skill installation state independently.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn skill_states() -> SkillStates {
     let Ok(home) = skill_home() else { return SkillStates::NOT_INSTALLED };
     let Ok(exe) = crate::install::live_exe() else { return SkillStates::NOT_INSTALLED };
@@ -349,7 +350,7 @@ pub(super) fn update_installed_skills_in(home: &Path, exe: &Path) -> Result<Stri
 }
 
 /// Updates only targets that are currently installed and outdated, leaving uninstalled targets untouched.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn update_installed_skills() -> Result<String> {
     let home = skill_home()?;
     let exe = crate::install::live_exe()?;
@@ -367,7 +368,7 @@ pub(super) fn uninstall_skill_target_in(home: &Path, target: SkillTarget) -> Res
     Ok(())
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn uninstall_skill_target(target: SkillTarget) -> Result<()> {
     let home = skill_home()?;
     uninstall_skill_target_in(&home, target)
@@ -510,7 +511,11 @@ mod tests {
         assert_eq!(SkillTarget::Agents.display_path(), "~/.agents/skills");
 
         let rendered = rendered_skill(Path::new("/usr/local/bin/remote-control"));
-        assert!(rendered.contains("Windows and macOS"));
+        assert!(rendered.contains("Windows, macOS, and Linux clients (desktop or headless) can send `windows`, `shot`, and `ui`"));
+        assert!(rendered.contains("Only Windows and macOS desktop hosts handle GUI requests"));
+        assert!(rendered.contains("Linux hosts support `exec`, `cp`, and `shell`, but not GUI requests"));
+        assert!(rendered.contains("`devices --json` is available only on Windows and macOS desktop clients"));
+        assert!(rendered.contains("On Linux, `devices` prints tab-separated device ID, status, and name"));
         assert!(rendered.contains("zsh"));
         assert!(rendered.contains("--shell sh"));
         assert!(rendered.contains("PowerShell"));
@@ -518,14 +523,14 @@ mod tests {
         assert!(rendered.contains("Windows (SudoVDA)"));
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     #[test]
     fn skill_home_resolves_non_empty_path() {
         let home = skill_home().expect("skill_home should resolve on this host");
         assert!(!home.as_os_str().is_empty());
     }
 
-    #[cfg(all(unix, win_mac_desktop))]
+    #[cfg(all(unix, feature = "desktop"))]
     #[test]
     fn passwd_home_resolves_absolute_path() {
         let home = passwd_home().expect("passwd_home should resolve on unix");

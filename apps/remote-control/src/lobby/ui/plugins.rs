@@ -564,7 +564,6 @@ fn drawer_bar(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-#[cfg(win_mac_desktop)]
 fn skill_badge(st: crate::term::SkillState, c: &Pal) -> Option<(&'static str, Color32, Color32)> {
     match st {
         crate::term::SkillState::Installed => Some((tr("已安装", "Installed"), c.green_tint, c.green)),
@@ -652,7 +651,6 @@ impl App {
             ui.add_space(12.0);
             self.auto_unlock_plugin_card(ui, snap);
         }
-        #[cfg(not(target_os = "linux"))]
         if !snap.host_only {
             ui.add_space(12.0);
             self.ai_skill_plugin_card(ui);
@@ -813,7 +811,7 @@ impl App {
                 InstallPhase::Installed => (
                     Some(easytier_status_badge(status_text, true, &c)),
                     if status_text.is_empty() { intro } else { status_text },
-                    156.0,
+                    140.0,
                 ),
             };
 
@@ -851,59 +849,7 @@ impl App {
                     Btn::new(label).busy().enabled(false).height(30.0).show(ui);
                 }
                 InstallPhase::Installed => {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    // Item 右侧为 right_to_left 排布：先画开关放最右，再画展开胶囊放其左。
-                    let prev_enabled = editor.enabled;
-                    if switch(ui, &mut editor.enabled, true, "EasyTier").changed() {
-                        editor.qr = None;
-                        if editor.enabled {
-                            editor.room_name = editor.room_name.trim().to_owned();
-                            if editor.room_name.is_empty() || !editor.has_effective_secret() {
-                                editor.enabled = false;
-                                editor.expanded = true;
-                                toast_msg = Some((
-                                    Tone::Warn,
-                                    tr("请先填写房间名和密码，再点击保存并应用", "Enter room name and password, then click Save and apply").into(),
-                                ));
-                            } else if let Some(bad) = editor.first_invalid_custom_peer() {
-                                editor.enabled = false;
-                                editor.expanded = true;
-                                editor.advanced_open = true;
-                                editor.custom_peers_error = Some(if is_en() {
-                                    format!("Invalid peer address: {bad}")
-                                } else {
-                                    format!("无效节点地址：{bad}")
-                                });
-                            } else {
-                                editor.sync_peers();
-                                if editor.peers.is_empty() {
-                                    editor.enabled = false;
-                                    editor.expanded = true;
-                                    editor.advanced_open = true;
-                                    editor.custom_peers_error = None;
-                                    toast_msg = Some((
-                                        Tone::Err,
-                                        tr("请至少选择一个公共节点或填写自定义节点", "Select at least one public peer or enter a custom peer").into(),
-                                    ));
-                                } else {
-                                    editor.custom_peers_error = None;
-                                    if !super::backend::PREVIEW
-                                        && let Ok(json) = editor.build_save_json()
-                                    {
-                                        save_req = Some((prev_enabled, json));
-                                    }
-                                }
-                            }
-                        } else if !super::backend::PREVIEW {
-                            editor.room_name = editor.room_name.trim().to_owned();
-                            if editor.first_invalid_custom_peer().is_none() {
-                                editor.sync_peers();
-                            }
-                            if let Ok(json) = editor.build_save_json() {
-                                save_req = Some((prev_enabled, json));
-                            }
-                        }
-                    }
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if expand_pill_btn(ui, editor.expanded).clicked() {
                         editor.expanded = !editor.expanded;
                         if !editor.expanded {
@@ -942,6 +888,61 @@ impl App {
 
             // 点击展开后滑落淡入完整配置与卸载按钮。
             reveal(ui, Id::new("et-drawer"), editor.expanded, 0.0, |ui| {
+                Item::new(Lead::Icon(ic::POWER), tr("启用 EasyTier", "Enable EasyTier"))
+                    .desc(tr("开启后按下方房间配置自动组网并发现跨网设备", "Join the mesh room below for cross-network discovery"))
+                    .sub()
+                    .right_width(64.0)
+                    .show(ui, |ui| {
+                        let prev_enabled = editor.enabled;
+                        if switch(ui, &mut editor.enabled, true, "EasyTier").changed() {
+                            editor.qr = None;
+                            if editor.enabled {
+                                editor.room_name = editor.room_name.trim().to_owned();
+                                if editor.room_name.is_empty() || !editor.has_effective_secret() {
+                                    editor.enabled = false;
+                                    toast_msg = Some((
+                                        Tone::Warn,
+                                        tr("请先填写房间名和密码，再点击保存并应用", "Enter room name and password, then click Save and apply").into(),
+                                    ));
+                                } else if let Some(bad) = editor.first_invalid_custom_peer() {
+                                    editor.enabled = false;
+                                    editor.advanced_open = true;
+                                    editor.custom_peers_error = Some(if is_en() {
+                                        format!("Invalid peer address: {bad}")
+                                    } else {
+                                        format!("无效节点地址：{bad}")
+                                    });
+                                } else {
+                                    editor.sync_peers();
+                                    if editor.peers.is_empty() {
+                                        editor.enabled = false;
+                                        editor.advanced_open = true;
+                                        editor.custom_peers_error = None;
+                                        toast_msg = Some((
+                                            Tone::Err,
+                                            tr("请至少选择一个公共节点或填写自定义节点", "Select at least one public peer or enter a custom peer").into(),
+                                        ));
+                                    } else {
+                                        editor.custom_peers_error = None;
+                                        if !super::backend::PREVIEW
+                                            && let Ok(json) = editor.build_save_json()
+                                        {
+                                            save_req = Some((prev_enabled, json));
+                                        }
+                                    }
+                                }
+                            } else if !super::backend::PREVIEW {
+                                editor.room_name = editor.room_name.trim().to_owned();
+                                if editor.first_invalid_custom_peer().is_none() {
+                                    editor.sync_peers();
+                                }
+                                if let Ok(json) = editor.build_save_json() {
+                                    save_req = Some((prev_enabled, json));
+                                }
+                            }
+                        }
+                    });
+
                 Item::new(Lead::Icon(ic::LINK), tr("房间名", "Room name"))
                     .desc(tr("相同房间名与密码的设备会自动互相发现", "Devices sharing the same room name and password discover each other"))
                     .sub()
@@ -1980,7 +1981,6 @@ impl App {
     }
 
     /// AI 集成插件卡片：双入口（一键安装到本机目录 + 导出/复制 SKILL.md）。
-    #[cfg(win_mac_desktop)]
     fn ai_skill_plugin_card(&mut self, ui: &mut egui::Ui) {
         use crate::term::{SkillState, SkillTarget};
         enum SkillAct {
@@ -2031,7 +2031,10 @@ impl App {
             }
             item.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                // right_to_left: 最右侧放主操作按钮，左侧放展开胶囊。
+                // right_to_left: 展开胶囊固定在最右侧，安装或更新按钮在其左侧。
+                if expand_pill_btn(ui, self.ai_skill_expanded).clicked() {
+                    self.ai_skill_expanded = !self.ai_skill_expanded;
+                }
                 match agg {
                     SkillState::NotInstalled => {
                         if Btn::new(tr("安装", "Install")).look(Look::Primary).height(30.0).show(ui).clicked() {
@@ -2044,9 +2047,6 @@ impl App {
                         }
                     }
                     SkillState::Installed => {}
-                }
-                if expand_pill_btn(ui, self.ai_skill_expanded).clicked() {
-                    self.ai_skill_expanded = !self.ai_skill_expanded;
                 }
             });
 
@@ -2261,7 +2261,7 @@ impl App {
             let right_w = match (busy, status) {
                 (Some(_), _) | (None, None) => 124.0,
                 (None, Some(BlurMyShellStatus::NotInstalled)) => 136.0,
-                (None, Some(BlurMyShellStatus::InstalledInactive | BlurMyShellStatus::Active)) => 156.0,
+                (None, Some(BlurMyShellStatus::InstalledInactive | BlurMyShellStatus::Active)) => 140.0,
             };
 
             let mut item = Item::new(Lead::Icon(ic::BRUSH), "Blur my Shell")
@@ -2299,11 +2299,7 @@ impl App {
                     }
                 }
                 (None, Some(BlurMyShellStatus::InstalledInactive | BlurMyShellStatus::Active)) => {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let mut on = status == Some(BlurMyShellStatus::Active);
-                    if switch(ui, &mut on, true, "Blur my Shell").changed() {
-                        act = Some(if on { BlurAct::Enable } else { BlurAct::Disable });
-                    }
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if expand_pill_btn(ui, self.blur_my_shell.expanded).clicked() {
                         self.blur_my_shell.expanded = !self.blur_my_shell.expanded;
                     }
@@ -2338,6 +2334,18 @@ impl App {
             }
 
             reveal(ui, Id::new("bms-drawer"), self.blur_my_shell.expanded, 0.0, |ui| {
+                Item::new(Lead::Icon(ic::POWER), tr("启用实时毛玻璃", "Enable live blur"))
+                    .desc(tr("开启后在窗口后启用 Blur my Shell 实时毛玻璃（Acrylic）", "Enable Blur my Shell live Acrylic blur behind the window"))
+                    .sub()
+                    .right_width(64.0)
+                    .enabled(busy.is_none())
+                    .show(ui, |ui| {
+                        let mut on = status == Some(BlurMyShellStatus::Active);
+                        if switch(ui, &mut on, true, "Blur my Shell").changed() {
+                            act = Some(if on { BlurAct::Enable } else { BlurAct::Disable });
+                        }
+                    });
+
                 drawer_bar(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if Btn::new(tr("扩展设置", "Extension Settings"))

@@ -9,16 +9,16 @@
 
 mod cli;
 mod client;
+mod gui;
 mod host;
 mod protocol;
 mod shell;
-#[cfg(any(test, win_mac_desktop))]
+#[cfg(any(test, feature = "desktop"))]
 mod skill;
 
-pub use cli::{CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, cp_with_opts, exec_with_opts};
-#[cfg(win_mac_desktop)]
-pub use cli::{shot, ui, windows};
-#[cfg(win_mac_desktop)]
+pub use cli::{CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, cp_with_opts, exec_with_opts, shot, ui, windows};
+pub use gui::{GuiReq, format_ui_tree};
+#[cfg(feature = "desktop")]
 pub use skill::{
     SkillState, SkillStates, SkillTarget, install_skill, install_skill_target, render_skill,
     skill_states, uninstall_skill_target, update_installed_skills,
