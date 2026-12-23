@@ -189,6 +189,119 @@ impl CursorImage {
             && (self.color.is_empty() || self.color.len() == w * h * 4)
             && self.mask.len() == Self::stride(self.width) * self.mask_rows()
     }
+
+    /// Converts this color or monochrome cursor into top-down premultiplied
+    /// 32-bit BGRA pixels (for Windows D3D11 and macOS CoreGraphics).
+    pub fn to_premul_bgra(&self) -> Vec<u8> {
+        self.to_premul_pixels(false)
+    }
+
+    /// Converts this color or monochrome cursor into top-down premultiplied
+    /// 32-bit RGBA pixels (for Linux WGPU and mobile viewers).
+    pub fn to_premul_rgba(&self) -> Vec<u8> {
+        self.to_premul_pixels(true)
+    }
+
+    fn to_premul_pixels(&self, rgba: bool) -> Vec<u8> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let stride = Self::stride(self.width);
+        let mask_bit = |row: usize, x: usize| -> bool {
+            self.mask
+                .get(row * stride + (x >> 3))
+                .is_some_and(|b| (b & (0x80 >> (x & 7))) != 0)
+        };
+        let pack = |r: u8, g: u8, b: u8, a: u8| -> [u8; 4] {
+            if rgba { [r, g, b, a] } else { [b, g, r, a] }
+        };
+
+        let mut out = vec![0u8; w * h * 4];
+        // Pixels Windows draws by inverting the screen (AND bit 1, XOR value non-zero).
+        // Overlay/compositor cursors cannot invert what is under them, so draw light
+        // strokes with a subtle 1px dark halo so they stay visible on any background.
+        let mut invert_pts = vec![false; w * h];
+        let invert_px = pack(245, 245, 248, 245);
+        let halo_px = pack(14, 14, 18, 185);
+
+        if self.is_color() && self.color.len() == w * h * 4 {
+            let has_alpha = self.color.chunks_exact(4).any(|px| px[3] != 0);
+            let straight = has_alpha
+                && self
+                    .color
+                    .chunks_exact(4)
+                    .any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    let [b, g, r, a] = [
+                        self.color[i],
+                        self.color[i + 1],
+                        self.color[i + 2],
+                        self.color[i + 3],
+                    ];
+                    if !has_alpha {
+                        if !mask_bit(y, x) {
+                            out[i..i + 4].copy_from_slice(&pack(r, g, b, 255));
+                        } else if (r, g, b) != (0, 0, 0) {
+                            // No alpha channel: the colour bitmap is the XOR mask, so AND 1 with
+                            // a non-zero colour inverts (e.g. Windows IDC_IBEAM scaled to 32 bpp).
+                            invert_pts[y * w + x] = true;
+                            out[i..i + 4].copy_from_slice(&invert_px);
+                        }
+                    } else if straight {
+                        let a16 = a as u16;
+                        out[i..i + 4].copy_from_slice(&pack(
+                            ((r as u16 * a16 + 127) / 255) as u8,
+                            ((g as u16 * a16 + 127) / 255) as u8,
+                            ((b as u16 * a16 + 127) / 255) as u8,
+                            a,
+                        ));
+                    } else {
+                        out[i..i + 4].copy_from_slice(&pack(r, g, b, a));
+                    }
+                }
+            }
+        } else if !self.is_color() {
+            for y in 0..h {
+                for x in 0..w {
+                    let and_b = mask_bit(y, x);
+                    let xor_b = mask_bit(h + y, x);
+                    let i = (y * w + x) * 4;
+                    let px = match (and_b, xor_b) {
+                        (false, false) => pack(0, 0, 0, 255),
+                        (false, true) => pack(255, 255, 255, 255),
+                        (true, false) => [0, 0, 0, 0],
+                        (true, true) => {
+                            invert_pts[y * w + x] = true;
+                            invert_px
+                        }
+                    };
+                    out[i..i + 4].copy_from_slice(&px);
+                }
+            }
+        }
+
+        if invert_pts.iter().any(|&v| v) {
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = y * w + x;
+                    if out[idx * 4 + 3] != 0 {
+                        continue;
+                    }
+                    let touches_invert = (x > 0 && invert_pts[idx - 1])
+                        || (x + 1 < w && invert_pts[idx + 1])
+                        || (y > 0 && invert_pts[idx - w])
+                        || (y + 1 < h && invert_pts[idx + w]);
+                    if touches_invert {
+                        out[idx * 4..idx * 4 + 4].copy_from_slice(&halo_px);
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 /// What the viewer wants the picture to be (its 画面 menu). The host picks
@@ -2281,5 +2394,70 @@ mod tests {
         v.push(9);
         assert_eq!(FrameHeader::parse(&v), Some((h, &[9u8][..])));
         assert!(FrameHeader::parse(&v[..4]).is_none());
+    }
+
+    #[test]
+    fn cursor_to_premul_preserves_32bpp_xor_invert_ibeam_in_bgra_and_rgba() {
+        // Simulates Windows 32bpp IDC_IBEAM: all alpha == 0, AND == 1 everywhere,
+        // non-zero RGB strokes at x=2 (BGRA=[255,255,255,0]), plus an opaque red pixel at x=0 (AND=0).
+        let mut color = vec![0u8; 16 * 4];
+        color[0..4].copy_from_slice(&[0, 0, 255, 0]); // x0: red in BGRA
+        color[8..12].copy_from_slice(&[255, 255, 255, 0]); // x2: XOR invert stroke
+        let img = CursorImage {
+            width: 16,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            disp_w: 16,
+            disp_h: 1,
+            color,
+            mask: 0b0111_1111_1111_1111u16.to_be_bytes().to_vec(),
+        };
+        let bgra = img.to_premul_bgra();
+        assert_eq!(&bgra[0..4], &[0, 0, 255, 255]); // opaque red in BGRA
+        assert_eq!(&bgra[4..8], &[18, 14, 14, 185]); // dark halo in BGRA
+        assert_eq!(&bgra[8..12], &[248, 245, 245, 245]); // visible invert stroke in BGRA
+        assert_eq!(&bgra[12..16], &[18, 14, 14, 185]); // dark halo in BGRA
+        assert_eq!(&bgra[16..20], &[0, 0, 0, 0]); // transparent away from stroke
+
+        let rgba = img.to_premul_rgba();
+        assert_eq!(&rgba[0..4], &[255, 0, 0, 255]); // opaque red in RGBA
+        assert_eq!(&rgba[4..8], &[14, 14, 18, 185]); // dark halo in RGBA
+        assert_eq!(&rgba[8..12], &[245, 245, 248, 245]); // visible invert stroke in RGBA
+        assert_eq!(&rgba[12..16], &[14, 14, 18, 185]);
+        assert_eq!(&rgba[16..20], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn cursor_to_premul_handles_straight_and_premultiplied_alpha() {
+        let mut straight_color = vec![0u8; 16 * 4];
+        straight_color[0..4].copy_from_slice(&[200, 100, 50, 128]); // b > a => straight alpha
+        let straight_img = CursorImage {
+            width: 16,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            disp_w: 16,
+            disp_h: 1,
+            color: straight_color,
+            mask: 0xFFFFu16.to_be_bytes().to_vec(),
+        };
+        assert_eq!(&straight_img.to_premul_bgra()[0..4], &[100, 50, 25, 128]);
+        assert_eq!(&straight_img.to_premul_rgba()[0..4], &[25, 50, 100, 128]);
+
+        let mut premul_color = vec![0u8; 16 * 4];
+        premul_color[0..4].copy_from_slice(&[100, 50, 25, 128]); // all <= a => already premul
+        let premul_img = CursorImage {
+            width: 16,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            disp_w: 16,
+            disp_h: 1,
+            color: premul_color,
+            mask: 0xFFFFu16.to_be_bytes().to_vec(),
+        };
+        assert_eq!(&premul_img.to_premul_bgra()[0..4], &[100, 50, 25, 128]);
+        assert_eq!(&premul_img.to_premul_rgba()[0..4], &[25, 50, 100, 128]);
     }
 }

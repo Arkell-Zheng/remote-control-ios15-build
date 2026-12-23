@@ -131,53 +131,13 @@ pub(crate) struct CursorOverlay {
 
 /// Converts a color or monochrome `CursorImage` into premultiplied top-down RGBA8.
 pub(crate) fn cursor_to_rgba(img: &CursorImage) -> CursorOverlay {
-    let (w, h) = (img.width as usize, img.height as usize);
-    let stride = CursorImage::stride(img.width);
-    let bit = |row: usize, x: usize| -> bool {
-        img.mask.get(row * stride + x / 8).is_some_and(|b| (b & (0x80 >> (x % 8))) != 0)
-    };
-    let mut out = vec![0u8; w * h * 4];
-    let nearest = if img.is_color() {
-        let has_alpha = img.color.chunks_exact(4).any(|px| px[3] != 0);
-        let straight = has_alpha && img.color.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                let [b, g, r, a] = [img.color[i], img.color[i + 1], img.color[i + 2], img.color[i + 3]];
-                if !has_alpha {
-                    if !bit(y, x) {
-                        out[i..i + 4].copy_from_slice(&[r, g, b, 255]);
-                    }
-                } else if straight {
-                    let a16 = a as u16;
-                    out[i..i + 4].copy_from_slice(&[
-                        ((r as u16 * a16 + 127) / 255) as u8,
-                        ((g as u16 * a16 + 127) / 255) as u8,
-                        ((b as u16 * a16 + 127) / 255) as u8,
-                        a,
-                    ]);
-                } else {
-                    out[i..i + 4].copy_from_slice(&[r, g, b, a]);
-                }
-            }
-        }
-        !has_alpha
-    } else {
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                let px = match (bit(y, x), bit(h + y, x)) {
-                    (false, false) => [0, 0, 0, 255],
-                    (false, true) => [255, 255, 255, 255],
-                    (true, false) => [0, 0, 0, 0],
-                    (true, true) => [220, 220, 220, 220],
-                };
-                out[i..i + 4].copy_from_slice(&px);
-            }
-        }
-        true
-    };
-    CursorOverlay { width: img.width as u32, height: img.height as u32, rgba: out, nearest }
+    let nearest = !img.is_color() || !img.color.chunks_exact(4).any(|px| px[3] != 0);
+    CursorOverlay {
+        width: img.width as u32,
+        height: img.height as u32,
+        rgba: img.to_premul_rgba(),
+        nearest,
+    }
 }
 
 /// Decoded frame handed from `render_loop` to `window.rs`.

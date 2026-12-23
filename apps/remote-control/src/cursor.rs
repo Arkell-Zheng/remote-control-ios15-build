@@ -56,54 +56,7 @@ const POLL: Duration = Duration::from_millis(20);
 /// Converts either a color or monochrome cursor into top-down premultiplied
 /// 32-bit BGRA pixels for the D3D11 overlay (blended with `ONE`, see `torgb`).
 pub fn to_bgra(img: &CursorImage) -> Vec<u8> {
-    let (w, h) = (img.width as usize, img.height as usize);
-    let stride = CursorImage::stride(img.width);
-    let bit = |row: usize, x: usize| -> bool {
-        img.mask
-            .get(row * stride + x / 8)
-            .is_some_and(|b| (b & (0x80 >> (x % 8))) != 0)
-    };
-    if img.is_color() {
-        let mut out = img.color.clone();
-        let has_alpha = out.chunks_exact(4).any(|px| px[3] != 0);
-        if !has_alpha {
-            for y in 0..h {
-                for x in 0..w {
-                    let i = (y * w + x) * 4;
-                    if bit(y, x) {
-                        out[i..i + 4].fill(0);
-                    } else {
-                        out[i + 3] = 255;
-                    }
-                }
-            }
-        } else if out.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
-            // A color above its alpha: straight alpha, premultiply it.
-            for px in out.chunks_exact_mut(4) {
-                let a = px[3] as u16;
-                for c in &mut px[..3] {
-                    *c = ((*c as u16 * a + 127) / 255) as u8;
-                }
-            }
-        }
-        return out;
-    }
-    let mut out = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let and_b = bit(y, x);
-            let xor_b = bit(h + y, x);
-            let i = (y * w + x) * 4;
-            let px = match (and_b, xor_b) {
-                (false, false) => [0, 0, 0, 255],
-                (false, true) => [255, 255, 255, 255],
-                (true, false) => [0, 0, 0, 0],
-                (true, true) => [220, 220, 220, 220],
-            };
-            out[i..i + 4].copy_from_slice(&px);
-        }
-    }
-    out
+    img.to_premul_bgra()
 }
 
 struct Bitmaps(ICONINFO);

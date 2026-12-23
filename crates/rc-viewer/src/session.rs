@@ -2307,90 +2307,7 @@ fn flush_takeover_ctrl(
 }
 
 fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
-    if !img.valid() {
-        return None;
-    }
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let stride = CursorImage::stride(img.width);
-    let mut out = vec![0u8; w * h * 4];
-
-    let mask_bit = |row: usize, x: usize| -> bool {
-        let byte = img.mask.get(row * stride + (x >> 3)).copied().unwrap_or(0);
-        (byte & (0x80 >> (x & 7))) != 0
-    };
-
-    // Pixels Windows draws by inverting the screen (AND bit 1, XOR value non-zero). Mobile cannot
-    // invert what is under an overlay, so they are drawn light with a dark halo instead.
-    let mut invert_pts = vec![false; w * h];
-    // Premultiplied RGBA8888.
-    const INVERT_PX: [u8; 4] = [245, 245, 248, 245];
-
-    if img.is_color() {
-        let has_alpha = img.color.chunks_exact(4).any(|p| p[3] != 0);
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                let (b, g, r, a) = (
-                    img.color[i],
-                    img.color[i + 1],
-                    img.color[i + 2],
-                    img.color[i + 3],
-                );
-                if has_alpha {
-                    out[i] = r.min(a);
-                    out[i + 1] = g.min(a);
-                    out[i + 2] = b.min(a);
-                    out[i + 3] = a;
-                } else if !mask_bit(y, x) {
-                    out[i..i + 4].copy_from_slice(&[r, g, b, 255]);
-                } else if (r, g, b) != (0, 0, 0) {
-                    // No alpha channel: the colour bitmap is the XOR mask, so AND 1 with a
-                    // non-zero colour inverts (e.g. a monochrome I-beam Windows scaled to 32 bpp).
-                    invert_pts[y * w + x] = true;
-                    out[i..i + 4].copy_from_slice(&INVERT_PX);
-                }
-            }
-        }
-    } else {
-        for y in 0..h {
-            for x in 0..w {
-                let and_b = mask_bit(y, x);
-                let xor_b = mask_bit(h + y, x);
-                let i = (y * w + x) * 4;
-                match (and_b, xor_b) {
-                    (false, false) => out[i..i + 4].copy_from_slice(&[0, 0, 0, 255]),
-                    (false, true) => out[i..i + 4].copy_from_slice(&[255, 255, 255, 255]),
-                    (true, false) => out[i..i + 4].copy_from_slice(&[0, 0, 0, 0]),
-                    (true, true) => {
-                        invert_pts[y * w + x] = true;
-                        out[i..i + 4].copy_from_slice(&INVERT_PX);
-                    }
-                }
-            }
-        }
-    }
-    if invert_pts.iter().any(|&v| v) {
-        // Add a subtle 1px dark halo around invert pixels (e.g. IDC_IBEAM)
-        // so the cursor stays crisp over both bright white and dark backgrounds.
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                if out[idx * 4 + 3] != 0 {
-                    continue;
-                }
-                let touches_invert = (x > 0 && invert_pts[idx - 1])
-                    || (x + 1 < w && invert_pts[idx + 1])
-                    || (y > 0 && invert_pts[idx - w])
-                    || (y + 1 < h && invert_pts[idx + w]);
-                if touches_invert {
-                    // Premultiplied dark outline (alpha 185).
-                    out[idx * 4..idx * 4 + 4].copy_from_slice(&[14, 14, 18, 185]);
-                }
-            }
-        }
-    }
-    Some(out)
+    img.valid().then(|| img.to_premul_rgba())
 }
 
 #[cfg(test)]
@@ -2722,7 +2639,7 @@ mod tests {
     fn color_with_alpha_is_premultiplied() {
         let img = color_img(0xFFFF, &[[200, 100, 50, 128]]);
         let out = cursor_to_rgba(&img).unwrap();
-        assert_eq!(px(&out, 0), [50, 100, 128, 128]);
+        assert_eq!(px(&out, 0), [25, 50, 100, 128]);
         assert_eq!(px(&out, 1), [0, 0, 0, 0]);
     }
 

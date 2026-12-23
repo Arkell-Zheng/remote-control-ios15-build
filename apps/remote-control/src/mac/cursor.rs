@@ -404,46 +404,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
 
 /// Premultiplied BGRA for drawing (the viewer's overlay).
 pub fn to_bgra(img: &CursorImage) -> Vec<u8> {
-    let (w, h) = (img.width as usize, img.height as usize);
-    let stride = CursorImage::stride(img.width);
-    let bit = |row: usize, x: usize| -> bool { img.mask.get(row * stride + x / 8).is_some_and(|b| (b & (0x80 >> (x % 8))) != 0) };
-    if img.is_color() {
-        let mut out = img.color.clone();
-        if !out.chunks_exact(4).any(|px| px[3] != 0) {
-            for y in 0..h {
-                for x in 0..w {
-                    let i = (y * w + x) * 4;
-                    if bit(y, x) {
-                        out[i..i + 4].fill(0);
-                    } else {
-                        out[i + 3] = 255;
-                    }
-                }
-            }
-        } else if out.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
-            for px in out.chunks_exact_mut(4) {
-                let a = px[3] as u16;
-                for c in &mut px[..3] {
-                    *c = ((*c as u16 * a + 127) / 255) as u8;
-                }
-            }
-        }
-        return out;
-    }
-    let mut out = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let px = match (bit(y, x), bit(h + y, x)) {
-                (false, false) => [0, 0, 0, 255],
-                (false, true) => [255, 255, 255, 255],
-                (true, false) => [0, 0, 0, 0],
-                (true, true) => [220, 220, 220, 220],
-            };
-            let i = (y * w + x) * 4;
-            out[i..i + 4].copy_from_slice(&px);
-        }
-    }
-    out
+    img.to_premul_bgra()
 }
 
 /// Nearest-neighbour scaling of a cursor image to `target_w` x `target_h`.
