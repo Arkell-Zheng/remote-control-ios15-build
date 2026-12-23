@@ -1,12 +1,12 @@
-# iOS / iPadOS Controller Guide (Beta)
+# iOS / iPadOS Controller Guide
 
 <p><a href="ios.md">简体中文</a> · <strong>English</strong></p>
 
 Control a Windows, macOS, or Linux computer from an iPhone or iPad (automatically switches to Mac keymaps and shortcuts when connected to a Mac). iOS / iPadOS is controller-only and cannot be controlled.
 
 - **Requirements**: iOS / iPadOS 16.0+ (arm64).
-- **Installation (Sideloading)**: Not on the App Store yet. Download the unsigned IPA (`remote-control-ios-unsigned`) from GitHub Actions (`ios.yml`) and sideload with Sideloadly or AltStore using your Apple ID. Enable **Developer Mode** under **Settings → Privacy & Security** and trust your developer certificate. Free Apple IDs require re-signing every 7 days.
-- **Updates**: In-app self-update is not allowed on iOS. **Check for Updates** queries `ios-v*` GitHub Releases, though `ios.yml` currently only uploads the unsigned IPA as a GitHub Actions artifact (`remote-control-ios-unsigned`) without creating a Release—download the latest IPA from GitHub Actions and re-sideload manually.
+- **Installation (Sideloading)**: Not on the App Store yet. Download the unsigned IPA (`remote-control-ios-unsigned.ipa`) from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB Mirror](https://cnb.cool/peteroooooooo/remote-control/-/releases) and sideload with Sideloadly, AltStore, SideStore, or TrollStore. Enable **Developer Mode** under **Settings → Privacy & Security** and trust your developer certificate. Free Apple IDs require re-signing every 7 days.
+- **Updates**: In-app self-update is not allowed on iOS. Download the latest IPA from GitHub Releases or CNB Mirror and re-sideload manually.
 
 > [!IMPORTANT]
 > **Version Compatibility**: Major releases are **not guaranteed to stay compatible with older versions**. When updating across major versions, please **update all Windows / macOS / Linux desktops, Android / iOS devices, and self-hosted `rc-relay` servers together** to avoid connection failures or mid-session disconnects.
@@ -37,5 +37,5 @@ Connecting lands on the **PC Hub** (Devices → Hub → Full Screen) with live d
 ## 4. Not Yet Supported
 
 - Hosting / being controlled by other devices.
-- Physical or on-screen gamepads.
+- On-screen virtual gamepads or Virtual KBM (physical Bluetooth/USB gamepad passthrough up to 4 slots with rumble is supported on Windows hosts).
 - In-app self-updates.

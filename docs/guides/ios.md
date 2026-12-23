@@ -1,12 +1,12 @@
-# iOS / iPadOS 控制端使用指南（测试版）
+# iOS / iPadOS 控制端使用指南
 
 <p><strong>简体中文</strong> · <a href="ios.en.md">English</a></p>
 
 用 iPhone 或 iPad 控制 Windows、macOS 或 Linux 电脑（连接 Mac 时自动切换 Mac 键位与快捷键）。iOS / iPadOS 端只做主控，不能被控。
 
 - **系统要求**：iOS / iPadOS 16.0 及以上（arm64）。
-- **安装（自签）**：目前暂未上架 App Store，从 GitHub Actions（`ios.yml` 产物 `remote-control-ios-unsigned`）获取未签名 IPA，通过 Sideloadly 或 AltStore 用个人 Apple ID 签名安装；设备上需在 **设置 → 隐私与安全性** 开启「开发者模式」并信任对应开发者证书。免费 Apple ID 签出的包每 7 天需重签一次。
-- **更新**：iOS 不支持应用内自更新；应用内「检查更新」会查询 GitHub Releases 上的 `ios-v*` 发布页，但当前 `ios.yml` 仅上传 GitHub Actions 产物（`remote-control-ios-unsigned`）而不自动创建 Release，更新时请直接从 GitHub Actions 下载最新 IPA 重新自签安装。
+- **安装（自签）**：目前暂未上架 App Store，可从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载未签名 IPA（`remote-control-ios-unsigned.ipa`），通过 Sideloadly / AltStore / SideStore / TrollStore 自签安装；设备上需在 **设置 → 隐私与安全性** 开启「开发者模式」并信任对应开发者证书。免费 Apple ID 签出的包每 7 天需重签一次。
+- **更新**：iOS 不支持应用内自更新，请从 GitHub Releases 或 CNB 镜像下载最新 IPA 重新自签安装。
 
 > [!IMPORTANT]
 > **版本兼容性说明**：遇到大版本迭代时，新旧版本之间**不一定兼容**。更新时请将 **Windows / macOS / Linux 电脑端、Android / iOS 端以及自建中转服务器同时升级到最新版**，避免无法连接或中途断连。
@@ -37,5 +37,5 @@
 ## 4. 暂不支持
 
 - 不能作为被控端被其他设备控制。
-- 暂不支持实体手柄或屏幕虚拟手柄。
+- 暂不支持屏幕虚拟手柄或屏幕虚拟键鼠（已支持最多 4 个实体蓝牙/USB 手柄直通与震动反馈，需 Windows 被控端）。
 - 不支持应用内自动更新。
